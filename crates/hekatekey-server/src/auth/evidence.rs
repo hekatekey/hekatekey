@@ -10,12 +10,18 @@
 //! Not known here is a password changed in a directory by other means than
 //! this server.
 
+use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::admin::AccessState;
+use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::password_reset::PasswordReset;
+use hekatekey_identity::session::{PasswordSeen, Proof};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::login_hardening::{self, ClientContext};
 use super::HekatekeyState;
+use crate::broker::account::Protocol;
 use crate::{internal_error, ApiError};
 
 /// An account as a sign-in found it, before checking anything.
@@ -28,7 +34,14 @@ pub struct Evidence {
     password_set_at: Option<DateTime<Utc>>,
     /// The identity provider that vouched for the user, and where.
     #[serde(default)]
-    provider: Option<(Uuid, Uuid)>,
+    provider: Option<Provider>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Provider {
+    org_id: Uuid,
+    provider_id: Uuid,
+    protocol: Protocol,
 }
 
 async fn password_set_at(
@@ -53,29 +66,75 @@ async fn access(
 impl Evidence {
     pub(crate) async fn of(state: &HekatekeyState, user_id: Uuid) -> Result<Self, ApiError> {
         Ok(Self {
-            began_at: access(state, user_id, None).await?.read_at,
+            began_at: begin(state).await?,
             password_set_at: password_set_at(state, user_id).await?,
             provider: None,
         })
     }
 
-    /// Vouched for by `provider_id` of `org_id`.
-    pub(crate) fn by_provider(self, org_id: Uuid, provider_id: Uuid) -> Self {
+    /// Of a sign-in that [`begin`] was called for before it was known whose
+    /// it is, and that checked no password kept here.
+    pub(crate) async fn since(
+        state: &HekatekeyState,
+        user_id: Uuid,
+        began_at: DateTime<Utc>,
+    ) -> Result<Self, ApiError> {
+        let password_set_at = password_set_at(state, user_id).await?;
+        if password_set_at.is_some_and(|set_at| began_at <= set_at) {
+            return Err(ended());
+        }
+        Ok(Self {
+            began_at,
+            password_set_at,
+            provider: None,
+        })
+    }
+
+    /// What a reset link stands for.
+    pub(crate) fn of_reset(reset: &PasswordReset) -> Self {
         Self {
-            provider: Some((org_id, provider_id)),
+            began_at: reset.created_at,
+            password_set_at: reset.password_set_at,
+            provider: None,
+        }
+    }
+
+    /// Vouched for by `provider_id` of `org_id`.
+    pub(crate) fn by_provider(self, org_id: Uuid, provider_id: Uuid, protocol: Protocol) -> Self {
+        Self {
+            provider: Some(Provider {
+                org_id,
+                provider_id,
+                protocol,
+            }),
             ..self
         }
     }
 
-    /// From now on: the user changed the password in this very sign-in.
-    pub(crate) async fn renewed(
-        self,
-        state: &HekatekeyState,
-        user_id: Uuid,
-    ) -> Result<Self, ApiError> {
+    pub(crate) fn proof(&self) -> Proof {
+        Proof {
+            began_at: self.began_at,
+            password: Some(self.password()),
+        }
+    }
+
+    pub(crate) fn password(&self) -> PasswordSeen {
+        PasswordSeen(self.password_set_at)
+    }
+
+    /// With the password set at `set_at`, which its user chose just now.
+    pub(crate) fn with_password(self, set_at: Option<DateTime<Utc>>) -> Self {
+        Self {
+            password_set_at: set_at,
+            ..self
+        }
+    }
+
+    /// From now on: its own user ended the others.
+    pub(crate) async fn renewed(self, state: &HekatekeyState) -> Result<Self, ApiError> {
         Ok(Self {
-            provider: self.provider,
-            ..Self::of(state, user_id).await?
+            began_at: begin(state).await?,
+            ..self
         })
     }
 
@@ -86,15 +145,11 @@ impl Evidence {
         user_id: Uuid,
         org_id: Option<Uuid>,
     ) -> Result<bool, ApiError> {
-        if access(state, user_id, org_id)
-            .await?
-            .has_ended(self.began_at)
-            || password_set_at(state, user_id).await? != self.password_set_at
-        {
+        if !holds(state, user_id, org_id, &self.proof()).await? {
             return Ok(false);
         }
         match self.provider {
-            Some((org_id, provider_id)) => still_vouches(state, user_id, org_id, provider_id).await,
+            Some(provider) => still_vouches(state, user_id, provider).await,
             None => Ok(true),
         }
     }
@@ -103,29 +158,78 @@ impl Evidence {
 async fn still_vouches(
     state: &HekatekeyState,
     user_id: Uuid,
-    org_id: Uuid,
-    provider_id: Uuid,
+    provider: Provider,
 ) -> Result<bool, ApiError> {
     let storage = &state.storage;
     let failed = |e| internal_error("checking the identity provider of a sign-in", e);
-    let provider = storage.identity_providers.get_by_id(provider_id).await;
-    if !provider.map_err(failed)?.is_some_and(|p| p.enabled) {
+    let (org_id, id) = (provider.org_id, provider.provider_id);
+    let (enabled, links) = match provider.protocol {
+        Protocol::Oidc => {
+            let found = storage.identity_providers.get_by_id(id).await;
+            let enabled = found.map_err(failed)?.is_some_and(|p| p.enabled);
+            (enabled, &storage.broker_identities)
+        }
+        Protocol::Saml => {
+            let found = state.saml.store.get_provider(org_id, id).await;
+            let enabled = found.map_err(failed)?.is_some_and(|p| p.enabled);
+            (enabled, &storage.saml_identities)
+        }
+    };
+    if !enabled {
         return Ok(false);
     }
-    let links = storage.broker_identities.list_for_account(org_id, user_id);
-    let links = links.await.map_err(failed)?;
-    Ok(links.iter().any(|link| link.provider_id == provider_id))
+    let links = links.list_for_account(org_id, user_id).await;
+    Ok(links
+        .map_err(failed)?
+        .iter()
+        .any(|link| link.provider_id == id))
 }
 
-/// Whether what was proved at `proved_at`, by the storage's clock, no longer
-/// lets `user_id` into `org_id`.
-pub(crate) async fn ended_since(
+/// When a sign-in begins, by the storage's clock.
+pub(crate) async fn begin(state: &HekatekeyState) -> Result<DateTime<Utc>, ApiError> {
+    let access = state.storage.admin.access_state(None, Uuid::nil()).await;
+    let access = access.map_err(|e| internal_error("reading the storage's clock", e))?;
+    Ok(access.read_at)
+}
+
+/// Whether `proof` still lets `user_id` in, in `org_id` once it is known.
+pub(crate) async fn holds(
     state: &HekatekeyState,
     user_id: Uuid,
-    org_id: Uuid,
-    proved_at: DateTime<Utc>,
+    org_id: Option<Uuid>,
+    proof: &Proof,
 ) -> Result<bool, ApiError> {
-    let access = access(state, user_id, Some(org_id)).await?;
-    let password = password_set_at(state, user_id).await?;
-    Ok(access.has_ended(proved_at) || password.is_some_and(|set_at| proved_at <= set_at))
+    let access = access(state, user_id, org_id).await?;
+    Ok(proof.holds(&access, password_set_at(state, user_id).await?))
+}
+
+/// Whether `org_id` accepts no sign-in at all until later: its `notBefore`
+/// is in the future.
+pub(crate) async fn not_yet(state: &HekatekeyState, org_id: Uuid) -> Result<bool, ApiError> {
+    let access = state.storage.admin.access_state(None, org_id).await;
+    let access = access.map_err(|e| internal_error("checking the organization", e))?;
+    Ok(access.is_stale(access.read_at))
+}
+
+/// To whoever tries to finish a sign-in that has ended.
+pub(crate) fn ended() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "this sign-in has ended: sign in again".to_string(),
+    )
+}
+
+/// Record that somebody tried to.
+pub(crate) async fn record_ended(
+    state: &HekatekeyState,
+    client: &ClientContext,
+    user_id: Uuid,
+    org_id: Option<Uuid>,
+) {
+    let event = client
+        .event(AuditEventType::LoginFailed)
+        .maybe_org(org_id)
+        .target_user(user_id)
+        .metadata(serde_json::json!({ "reason": "sign_in_ended" }));
+    login_hardening::record(state, event).await;
 }

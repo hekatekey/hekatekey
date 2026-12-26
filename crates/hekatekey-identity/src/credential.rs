@@ -57,6 +57,7 @@ use uuid::Uuid;
 
 use crate::org_store::{OrganizationStore, User};
 use crate::secret_hash;
+use crate::session::PasswordSeen;
 
 /// Hash a plaintext password. Argon2id with a fresh random salt — see
 /// `secret_hash.rs`'s doc comment for the algorithm/parameter choice. The
@@ -265,12 +266,16 @@ pub trait CredentialStore: Send + Sync {
     ///
     /// In the same step the hash it replaces joins the previous passwords,
     /// of which the newest `keep` stay and the rest is forgotten.
+    ///
+    /// Only while the password is the one that was `seen`, if that is given;
+    /// else nothing is changed and the answer is `false`.
     async fn set_password_hash(
         &self,
         user_id: Uuid,
         password_hash: &str,
         keep: usize,
-    ) -> Result<(), Error>;
+        seen: Option<PasswordSeen>,
+    ) -> Result<bool, Error>;
 
     /// Store the same password as `rehashed` if the hash is still `current`.
     /// Not an error if it is not: the password was changed while the old one
@@ -307,6 +312,8 @@ pub trait CredentialStore: Send + Sync {
     /// error) but is the right call here because callers legitimately call
     /// this defensively ("make sure this user can't password-login anymore")
     /// without first checking whether a password was ever set.
+    ///
+    /// Removing one ends the user's sign-ins in progress in the same step.
     async fn delete_password_hash(&self, user_id: Uuid) -> Result<(), Error>;
 
     /// When the password was last set. Storing the same one hashed again

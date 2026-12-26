@@ -45,12 +45,13 @@ use uuid::Uuid;
 
 use hekatekey_identity::lockout::FailedFactor;
 
+use super::evidence::{self, Evidence};
 use super::login_hardening::{
     enforce_rate_limit, is_account_locked, is_locked_at, record, record_credential_failure,
     record_sign_in, turn, ClientContext,
 };
 use super::routes::{
-    active_organizations, me_response, require_same_origin, start_oidc_session, MeResponse,
+    active_organizations, me_response, require_same_origin, start_session, MeResponse, SignedIn,
 };
 use super::{CurrentUser, HekatekeyState};
 use crate::{internal_error, ApiError, ErrorResponse};
@@ -486,7 +487,7 @@ pub async fn delete_passkey(
     let deleted = state
         .storage
         .webauthn
-        .delete_credential(user.user_id, id)
+        .delete_credential(user.user_id, id, Some(user.session_id))
         .await
         .map_err(|e| internal_error("deleting a passkey", e))?;
     if !deleted {
@@ -652,6 +653,8 @@ pub async fn login_passkey_finish(
     let Ok(raw_cred_id) = URL_SAFE_NO_PAD.decode(body.id.trim()) else {
         return Err(unauthorized("invalid passkey assertion"));
     };
+    // Before the passkey is looked up: it may be removed meanwhile.
+    let began_at = evidence::begin(auth).await?;
     let Some(credential) = auth
         .storage
         .webauthn
@@ -678,6 +681,7 @@ pub async fn login_passkey_finish(
 
     let user_id = credential.account_id;
     let wanted_org = body.organization_id.or(challenge.org_id);
+    let evidence = Evidence::since(auth, user_id, began_at).await?;
     let _turn = turn(auth, user_id).await;
     if is_account_locked(auth, user_id, wanted_org).await? {
         record(
@@ -808,7 +812,8 @@ pub async fn login_passkey_finish(
     // Without user verification the passkey is one factor, like a password.
     if !verified.user_verified {
         if let Some(challenge) =
-            super::mfa_routes::begin_mfa_challenge(auth, user_id, chosen, &client).await?
+            super::mfa_routes::begin_mfa_challenge(auth, user_id, chosen, &client, &evidence)
+                .await?
         {
             return Ok(challenge);
         }
@@ -816,7 +821,13 @@ pub async fn login_passkey_finish(
 
     let amr = amr_for_passkey(verified.user_verified);
     let acr = acr_for(&amr).to_string();
-    let session = start_oidc_session(auth, user_id, chosen, &client, now, &amr, false).await?;
+    let signed_in = SignedIn {
+        auth_time: now,
+        amr: amr.clone(),
+        remember_me: false,
+        proof: evidence.proof(),
+    };
+    let session = start_session(auth, user_id, chosen, &client, &signed_in).await?;
     record_sign_in(auth, user_id, chosen, &client, "passkey").await;
     crate::ssf::events::session_established_with_amr(
         auth,

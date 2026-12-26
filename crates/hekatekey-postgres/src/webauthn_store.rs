@@ -316,7 +316,12 @@ impl WebAuthnStore for PgWebAuthnStore {
     }
 
     #[tracing::instrument(skip(self), fields(%account_id, %id))]
-    async fn delete_credential(&self, account_id: Uuid, id: Uuid) -> Result<bool, Error> {
+    async fn delete_credential(
+        &self,
+        account_id: Uuid,
+        id: Uuid,
+        keep: Option<Uuid>,
+    ) -> Result<bool, Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let result = sqlx::query(
             "DELETE FROM hekatekey_webauthn_credentials WHERE account_id = $1 AND id = $2",
@@ -328,7 +333,7 @@ impl WebAuthnStore for PgWebAuthnStore {
         .map_err(db_err)?;
         let removed = result.rows_affected() == 1;
         if removed {
-            crate::session_store::end_sign_ins(&mut tx, account_id)
+            crate::session_store::end_sign_ins(&mut tx, account_id, keep)
                 .await
                 .map_err(db_err)?;
         }

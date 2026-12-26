@@ -635,8 +635,7 @@ async fn parse_oidc_parameters(
         .filter(|alias| !alias.is_empty());
     let idp_hint = get_param(params, "kc_idp_hint")
         .or_else(|| get_param(params, "idp_hint"))
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty() && s.len() <= hekatekey_identity::broker::MAX_ALIAS_LEN);
+        .and_then(|raw| crate::broker::parse_hint(&raw));
     let login_hint = get_param(params, "login_hint").filter(|hint| hint.len() <= 320);
 
     let claims = match get_param(params, "claims") {

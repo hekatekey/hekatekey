@@ -180,7 +180,7 @@ async fn credential_crud_uniqueness_and_account_isolation() {
         .is_empty());
 
     // Bob cannot delete Alice's credential.
-    assert!(!store.delete_credential(bob, cred.id).await.unwrap());
+    assert!(!store.delete_credential(bob, cred.id, None).await.unwrap());
     assert!(store.get_credential_by_id(cred.id).await.unwrap().is_some());
 
     // Alice deletes her credential, which ends her sign-ins in progress;
@@ -191,9 +191,9 @@ async fn credential_crud_uniqueness_and_account_isolation() {
         since.bind(user).fetch_one(&pool).await.unwrap()
     };
     assert_eq!(since(alice).await, None);
-    assert!(store.delete_credential(alice, cred.id).await.unwrap());
+    assert!(store.delete_credential(alice, cred.id, None).await.unwrap());
     assert!(since(alice).await.is_some() && since(bob).await.is_none());
-    assert!(!store.delete_credential(alice, cred.id).await.unwrap());
+    assert!(!store.delete_credential(alice, cred.id, None).await.unwrap());
     assert!(store.get_credential_by_id(cred.id).await.unwrap().is_none());
 
     db.cleanup().await;

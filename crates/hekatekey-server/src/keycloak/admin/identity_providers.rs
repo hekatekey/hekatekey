@@ -256,14 +256,7 @@ pub(super) async fn create(
     let id = Uuid::now_v7();
     let prepared = prepare_provider(&state, realm.org_id, id, input, None).await?;
     check_trust(&admin, None, &prepared)?;
-    if state
-        .storage
-        .identity_providers
-        .get_by_alias(realm.org_id, &prepared.alias)
-        .await
-        .map_err(db("checking identity provider alias"))?
-        .is_some()
-    {
+    if crate::broker::alias_taken(&state, realm.org_id, &prepared.alias).await? {
         return Err(KcError::conflict(format!(
             "Identity Provider {} already exists.",
             prepared.alias

@@ -4,6 +4,7 @@
 //! request per connection.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -103,6 +104,7 @@ pub struct TestHttps {
     pub ca_der: Vec<u8>,
     routes: Arc<Mutex<HashMap<String, Handler>>>,
     hits: Arc<Mutex<HashMap<String, usize>>>,
+    connections: Arc<AtomicUsize>,
     /// Every request: path, header block, body.
     requests: Recorded,
 }
@@ -121,12 +123,15 @@ impl TestHttps {
         let routes: Arc<Mutex<HashMap<String, Handler>>> = Arc::default();
         let hits: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
         let requests: Recorded = Arc::default();
+        let connections: Arc<AtomicUsize> = Arc::default();
+        let accepted = connections.clone();
         let (r, h, q) = (routes.clone(), hits.clone(), requests.clone());
         tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     return;
                 };
+                accepted.fetch_add(1, Ordering::SeqCst);
                 let acceptor = acceptor.clone();
                 let (routes, hits, requests) = (r.clone(), h.clone(), q.clone());
                 tokio::spawn(async move {
@@ -203,8 +208,14 @@ impl TestHttps {
             ca_der,
             routes,
             hits,
+            connections,
             requests,
         }
+    }
+
+    /// The TCP connections made, whatever came of them.
+    pub fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
     }
 
     /// `https://localhost:<port><path>`.

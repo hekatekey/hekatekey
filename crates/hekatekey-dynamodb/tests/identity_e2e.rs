@@ -64,15 +64,17 @@ async fn join(stores: &Stores, org: Uuid, user: Uuid) {
 }
 
 async fn sign_in(stores: &Stores, user: Uuid, org: Uuid) -> Uuid {
-    let session = stores.sessions.create_session(
-        Uuid::new_v4(),
-        user,
-        org,
-        SessionLimits::lasting(HOUR),
-        None,
-        None,
-    );
-    session.await.unwrap().session_id
+    let session = stores
+        .sessions
+        .create_session(hekatekey_storage_contract::started(
+            Uuid::new_v4(),
+            user,
+            org,
+            SessionLimits::lasting(HOUR),
+            None,
+            None,
+        ));
+    session.await.unwrap().unwrap().session_id
 }
 
 async fn is_revoked(stores: &Stores, session: Uuid) -> bool {
@@ -244,7 +246,11 @@ async fn a_deleted_organization_is_gone_at_once_and_leaves_nothing_behind() {
         let code = generate_current_totp_code(&secret.secret_base32, Utc::now()).unwrap();
         let confirm = stores.mfa.confirm_totp_enrollment(ada, &code);
         confirm.await.unwrap();
-        let codes = stores.mfa.generate_backup_codes(ada, 2).await.unwrap();
+        let codes = stores
+            .mfa
+            .generate_backup_codes(ada, 2, None)
+            .await
+            .unwrap();
 
         if interrupted {
             let gate = Expr::new("SET deleted_at = :now").value(":now", Utc::now());
@@ -466,7 +472,11 @@ async fn a_backup_code_works_once_however_requests_race() {
         .confirm_totp_enrollment(ada, &code)
         .await
         .unwrap();
-    let codes = stores.mfa.generate_backup_codes(ada, 10).await.unwrap();
+    let codes = stores
+        .mfa
+        .generate_backup_codes(ada, 10, None)
+        .await
+        .unwrap();
 
     // Each of three codes used twice, all at once.
     let mut tasks = Vec::new();
@@ -565,14 +575,14 @@ async fn many_people_sign_in_to_one_organization_at_once() {
     for user in users {
         let sessions = stores.sessions.clone();
         tasks.push(tokio::spawn(async move {
-            let session = sessions.create_session(
+            let session = sessions.create_session(hekatekey_storage_contract::started(
                 Uuid::new_v4(),
                 user,
                 acme,
                 SessionLimits::lasting(HOUR),
                 None,
                 None,
-            );
+            ));
             session.await.unwrap();
         }));
     }

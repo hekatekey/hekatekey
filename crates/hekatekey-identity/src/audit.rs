@@ -209,6 +209,11 @@ pub enum AuditEventType {
     SamlProviderUpdated,
     /// A SAML 2.0 upstream IdP configuration was deleted.
     SamlProviderDeleted,
+    /// The metadata of a SAML 2.0 upstream IdP could not be read again, or
+    /// said something nobody known vouches for: nothing changed.
+    SamlMetadataRefused,
+    /// A SAML 2.0 upstream IdP changed the mapped groups a user is in.
+    SamlGroupsSynchronized,
     /// A SAML 2.0 downstream SP client was registered for an organization.
     SamlClientCreated,
     /// A SAML 2.0 downstream SP client configuration was updated.
@@ -334,7 +339,7 @@ pub enum AuditEventType {
 }
 
 impl AuditEventType {
-    pub const ALL: [AuditEventType; 120] = [
+    pub const ALL: [AuditEventType; 122] = [
         AuditEventType::LoginSucceeded,
         AuditEventType::LoginFailed,
         AuditEventType::LockedOut,
@@ -399,6 +404,8 @@ impl AuditEventType {
         AuditEventType::SamlProviderCreated,
         AuditEventType::SamlProviderUpdated,
         AuditEventType::SamlProviderDeleted,
+        AuditEventType::SamlMetadataRefused,
+        AuditEventType::SamlGroupsSynchronized,
         AuditEventType::SamlClientCreated,
         AuditEventType::SamlClientUpdated,
         AuditEventType::SamlClientDeleted,
@@ -523,6 +530,8 @@ impl AuditEventType {
             AuditEventType::SamlProviderCreated => "saml_provider_created",
             AuditEventType::SamlProviderUpdated => "saml_provider_updated",
             AuditEventType::SamlProviderDeleted => "saml_provider_deleted",
+            AuditEventType::SamlMetadataRefused => "saml_metadata_refused",
+            AuditEventType::SamlGroupsSynchronized => "saml_groups_synchronized",
             AuditEventType::SamlClientCreated => "saml_client_created",
             AuditEventType::SamlClientUpdated => "saml_client_updated",
             AuditEventType::SamlClientDeleted => "saml_client_deleted",

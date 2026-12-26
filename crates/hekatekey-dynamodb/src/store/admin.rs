@@ -52,7 +52,7 @@ fn add_activity(record: &mut MemberRecord, activity: Option<&Item>) -> Result<()
 
 /// `now`, or just after `since` where another server's clock is ahead: a
 /// sign-in that begins here has not ended already.
-fn after(now: DateTime<Utc>, since: Option<DateTime<Utc>>) -> DateTime<Utc> {
+pub(super) fn after(now: DateTime<Utc>, since: Option<DateTime<Utc>>) -> DateTime<Utc> {
     since.map_or(now, |since| now.max(since + Duration::microseconds(1)))
 }
 
@@ -67,6 +67,32 @@ fn block(attribute: &str, blocked: bool) -> Expr {
     } else {
         Expr::new(format!("REMOVE {attribute}"))
     }
+}
+
+/// A membership and what [`UserAdminStore::access_state`] says of it, of the
+/// member's, the user's, the organization's and the activity's items.
+pub(super) fn standing(
+    [member, user, org, activity]: [Option<Item>; 4],
+) -> Result<(Option<Membership>, AccessState), Error> {
+    let org = live(org)?;
+    // What a deleted organization still holds is on its way out.
+    let member = member.filter(|_| org.is_some());
+    let time = |item: &Option<Item>, name: &str| match item {
+        Some(item) => item.opt_time(name),
+        None => Ok(None),
+    };
+    let since = [&member, &user, &org, &activity].map(|item| time(item, "sign_ins_since"));
+    let since = since.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let sign_ins_since = since.into_iter().flatten().max();
+    let state = AccessState {
+        user_disabled_at: time(&user, "disabled_at")?,
+        membership_suspended_at: time(&member, "suspended_at")?,
+        organization_suspended_at: time(&org, "suspended_at")?,
+        tokens_not_before: time(&org, "tokens_not_before")?,
+        sign_ins_since,
+        read_at: after(now(), sign_ins_since),
+    };
+    Ok((member.as_ref().map(membership_from).transpose()?, state))
 }
 
 impl DynamoAdminStore {
@@ -289,7 +315,6 @@ impl AdminStorage for DynamoAdminStore {
         org_id: Uuid,
         user_id: Uuid,
     ) -> Result<(Option<Membership>, AccessState), Error> {
-        let read_at = now();
         let keys = [
             member_key(org_id, user_id),
             user_key(user_id),
@@ -297,25 +322,6 @@ impl AdminStorage for DynamoAdminStore {
             // Where signing a member out leaves its mark.
             activity_key(org_id, user_id),
         ];
-        let [member, user, org, activity] = get_array(&self.table, keys).await?;
-        let org = live(org)?;
-        // What a deleted organization still holds is on its way out.
-        let member = member.filter(|_| org.is_some());
-        let time = |item: &Option<Item>, name: &str| match item {
-            Some(item) => item.opt_time(name),
-            None => Ok(None),
-        };
-        let since = [&member, &user, &org, &activity].map(|item| time(item, "sign_ins_since"));
-        let since = since.into_iter().collect::<Result<Vec<_>, _>>()?;
-        let sign_ins_since = since.into_iter().flatten().max();
-        let state = AccessState {
-            user_disabled_at: time(&user, "disabled_at")?,
-            membership_suspended_at: time(&member, "suspended_at")?,
-            organization_suspended_at: time(&org, "suspended_at")?,
-            tokens_not_before: time(&org, "tokens_not_before")?,
-            sign_ins_since,
-            read_at: after(read_at, sign_ins_since),
-        };
-        Ok((member.as_ref().map(membership_from).transpose()?, state))
+        standing(get_array(&self.table, keys).await?)
     }
 }

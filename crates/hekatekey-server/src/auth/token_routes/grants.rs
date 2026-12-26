@@ -1,5 +1,6 @@
 use super::*;
-use crate::auth::evidence::Evidence;
+use crate::auth::evidence::{self, Evidence};
+use crate::auth::routes::{start_session, SignedIn};
 
 // ── first pair from a session ────────────────────────────────────────────
 
@@ -935,6 +936,7 @@ pub(crate) async fn operator_password_grant(
     let known = crate::auth::sign_in_name::resolve(auth, None, username)
         .await
         .map_err(TokenRouteError::Api)?;
+    let began_at = evidence::begin(auth).await?;
     let before = match &known {
         Some(user) => Some(Evidence::of(auth, user.user_id).await?),
         None => None,
@@ -985,20 +987,16 @@ pub(crate) async fn operator_password_grant(
         .map_err(|e| internal_error("reading a membership", e))?;
     let config = unsealed(auth, Some(org_id)).await?;
     // The password may have been replaced while it was being checked.
-    if let Some(before) = before {
-        if !before.holds(auth, user.user_id, Some(org_id)).await? {
-            return Err(OAuthError::invalid_grant("Invalid user credentials").into());
-        }
+    let before = match before {
+        Some(before) => before,
+        None => Evidence::since(auth, user.user_id, began_at).await?,
+    };
+    if !before.holds(auth, user.user_id, Some(org_id)).await? {
+        evidence::record_ended(auth, client, user.user_id, Some(org_id)).await;
+        return Err(OAuthError::invalid_grant("Invalid user credentials").into());
     }
-    let session = crate::auth::routes::start_session(
-        auth,
-        user.user_id,
-        org_id,
-        client,
-        &crate::auth::routes::password_authentication(None),
-        false,
-    )
-    .await?;
+    let signed_in = SignedIn::by_password(None, before.proof());
+    let session = start_session(auth, user.user_id, org_id, client, &signed_in).await?;
     login_hardening::record_sign_in(auth, user.user_id, org_id, client, "password").await;
     let session_row = auth
         .sessions

@@ -22,6 +22,7 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::authorization::constant_time_eq;
 use hekatekey_identity::role::MemberStatus;
+use hekatekey_identity::session::Proof;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -29,6 +30,7 @@ use uuid::Uuid;
 
 use super::authorize::AuthorizationRequest;
 use crate::auth::evidence::Evidence;
+use crate::auth::routes::SignedIn;
 use crate::auth::{cookie_session_id, cookie_value, HekatekeyState};
 use crate::ApiError;
 
@@ -107,6 +109,10 @@ pub struct InteractionState {
     /// one first: there is no session until it has one.
     #[serde(default)]
     pub must_change_password: bool,
+    /// Its sign-in ended before it was finished: only a new one counts, not
+    /// a session the browser has.
+    #[serde(default)]
+    pub signs_in_again: bool,
     /// What was typed as the sign-in name last (to re-fill it after an error).
     #[serde(default)]
     pub login_name: Option<String>,
@@ -131,6 +137,7 @@ impl InteractionState {
         self.session_id = None;
         self.consented = false;
         self.must_change_password = false;
+        self.signs_in_again = false;
     }
 }
 
@@ -176,6 +183,7 @@ pub(crate) async fn create(
         locale: None,
         authenticated: None,
         pending_second_factor: None,
+        signs_in_again: false,
         must_change_password: false,
         organization_id: None,
         session_id: None,
@@ -279,6 +287,19 @@ pub struct BrowserSession {
     pub amr: Vec<String>,
     pub expires_at: DateTime<Utc>,
     pub remember_me: bool,
+    pub proof: Proof,
+}
+
+impl BrowserSession {
+    /// For a session that is to start from this one.
+    pub(crate) fn signed_in(&self) -> SignedIn {
+        SignedIn {
+            auth_time: self.auth_time,
+            amr: self.amr.clone(),
+            remember_me: self.remember_me,
+            proof: self.proof,
+        }
+    }
 }
 
 pub(crate) async fn browser_session(
@@ -364,6 +385,7 @@ async fn find_session(
         amr,
         expires_at: life.ends_at(&rule),
         remember_me: session.remember_me,
+        proof: Proof::by_session(&session),
     }))
 }
 

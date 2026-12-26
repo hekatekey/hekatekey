@@ -366,6 +366,9 @@ impl OrganizationStore for PgOrganizationStore {
                 format!("{org_id}/{user_id}"),
             ));
         }
+        crate::session_store::end_former_member_sign_ins(&mut tx, org_id, user_id)
+            .await
+            .map_err(db_err)?;
         member_names::delete_unreachable(&mut tx, &[user_id]).await?;
         tx.commit().await.map_err(db_err)
     }

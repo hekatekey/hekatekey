@@ -31,7 +31,7 @@ use zeroize::Zeroizing;
 use super::member::{self, MemberError, Realm};
 use super::password::{is_replaced, log_unavailable};
 use crate::auth::argon2_pool::authenticate_password;
-use crate::auth::evidence::Evidence;
+use crate::auth::evidence::{self, Evidence};
 use crate::auth::login_hardening::{
     self, is_account_locked, record, record_credential_failure, ClientContext,
 };
@@ -67,9 +67,12 @@ pub(crate) async fn check(
     password: &str,
     client: &ClientContext,
 ) -> Result<Checked, ApiError> {
-    let before = match &known {
-        Some(user) => Some((user.user_id, Evidence::of(state, user.user_id).await?)),
-        None => None,
+    let before = Before {
+        began_at: evidence::begin(state).await?,
+        known: match &known {
+            Some(user) => Some((user.user_id, Evidence::of(state, user.user_id).await?)),
+            None => None,
+        },
     };
     let directories = match org {
         None => Ok(Vec::new()),
@@ -97,19 +100,26 @@ pub(crate) async fn check(
     .await
 }
 
-/// `before`: the account the name was thought to be, as it was before its
-/// password was checked. Another one is of a directory, which has no
-/// password here that could have been replaced meanwhile.
+/// Before any password was checked.
+#[derive(Clone, Copy)]
+struct Before {
+    began_at: DateTime<Utc>,
+    /// The account the name was thought to be. If it turns out to be another
+    /// one, that is a directory's, and its password is not here.
+    known: Option<(Uuid, Evidence)>,
+}
+
 async fn verified(
     state: &HekatekeyState,
-    before: Option<(Uuid, Evidence)>,
+    before: Before,
     user: User,
     federated_org: Option<Uuid>,
     must_change: bool,
 ) -> Result<Checked, ApiError> {
-    let evidence = match before.filter(|(known, _)| *known == user.user_id) {
+    let known = before.known.filter(|(known, _)| *known == user.user_id);
+    let evidence = match known {
         Some((_, evidence)) => evidence,
-        None => Evidence::of(state, user.user_id).await?,
+        None => Evidence::since(state, user.user_id, before.began_at).await?,
     };
     Ok(Checked::Verified(Box::new(Verified {
         user,
@@ -150,7 +160,7 @@ impl Attempt<'_> {
         &self,
         name: &str,
         known: Option<User>,
-        before: Option<(Uuid, Evidence)>,
+        before: Before,
         password: &str,
     ) -> Result<Checked, ApiError> {
         let state = self.state;

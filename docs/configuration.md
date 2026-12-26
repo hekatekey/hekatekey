@@ -525,8 +525,49 @@ In the other direction, a SAML identity provider of an organization
 (`/organizations/current/saml/providers`) has a list of certificates,
 `x509CertsPem`, at most ten, and a response signed by any of them is accepted.
 Importing `metadataXml` keeps every certificate marked for signing or not marked
-at all. The metadata is not read again by itself: import it again when the
-identity provider publishes a new certificate.
+at all, and is read once.
+
+With `metadataUrl` in its place, the server reads the metadata itself, over
+HTTPS and under the rules of [outbound connections](#private-addresses), and
+again when the document's `cacheDuration` says so (between five minutes and a
+day; an hour without it), and in any case five minutes before its
+`validUntil`. Being served by that address does not make a new
+certificate or a new sign-on URL trusted: either is taken only from a document
+signed by a certificate the provider already uses, or by
+`metadataCertificatePem` when there is one. Any other change is left out and
+recorded as `saml_metadata_refused`. Once a document was signed that way, an
+unsigned one is not taken at all, not even its `validUntil`. After checking it, an administrator takes
+it with `POST /organizations/current/saml/providers/{id}/metadata`. Once the
+document's `validUntil` has passed and no newer one could be read, nobody signs
+in through the provider.
+
+Register this server at the provider with the document at
+`/saml/{organization}/metadata?alias={alias}`. The organization can be named by
+its id or its slug in any of these URLs, but the entity id and the assertion
+consumer URL in the metadata and in requests always have the id,
+`/saml/{id}/metadata` and `/saml/{id}/{alias}/acs`, so that they stay the same
+when the slug changes. A provider that knew the organization by its slug must be
+given the new names.
+
+When the application asks for a new sign-in (`prompt=login`, `max_age`, a
+service provider's `ForceAuthn`), the request to the provider has `ForceAuthn`,
+and an answer with an older `AuthnInstant` is refused. `auth_time` is that
+`AuthnInstant`; an assertion without one is refused. The session here lasts from
+now on, however old the sign-in at the provider is. The provider's `NameID` is
+taken as an email only when its format is `emailAddress`. An account that is
+locked here does not come in through the provider.
+
+An alias is one provider's, OpenID Connect or SAML. Where an earlier version
+allowed the same alias for both, the upgrade warns in the log, and the sign-in
+page answers `409` for it until one is disabled or deleted.
+
+What the provider may do beyond that is off until turned on:
+
+| Field | Meaning |
+|---|---|
+| `linkByEmail` | Sign in to the member who has the email the provider asserts. SAML does not say whether an email was verified. A platform operator's account is never linked by email. |
+| `allowIdpInitiated` | Accept a response to no request of this server, as from an application portal. Without it, a response is accepted only in the browser that started the sign-in. |
+| `groupMappings` | Pairs of `value`, a group the provider names, and `groupId`, a group here. Each sign-in puts the user in the mapped groups that are asserted and takes them out of the others. No other group is touched or made, and a group with a role that administers the realm cannot be mapped. |
 
 ### DPoP (sender-constrained tokens)
 
@@ -749,7 +790,7 @@ Organization document fields for clients:
 | `registrationPolicy` | string | Overrides `clients.registration.policy` for registrations into this organization. |
 | `metadataDocumentAllowedDomains`, `metadataDocumentDeniedDomains` | lists | Replace the global lists when this organization is involved. |
 | `authorizationDetailsTypes` | list | RFC 9396 types this organization accepts besides the global ones (same shape as `authorizationDetails.types`). |
-| `jwtBearerIssuers` | list | Issuers whose JWT authorization grants (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, RFC 7523) this organization's clients may exchange for a member's access token. Each entry: `issuer` (the exact `iss`), exactly one of `jwks` (a JWK Set) and `jwksUri` (https), `algorithms` (default: every asymmetric one), `linkByEmail` (default `true`: an unknown `sub` is linked to the active member with the assertion's `email` when `email_verified` is `true`; a platform operator is never linked nor signed in), `allowedClients` (default: any client of the organization registered for the grant), `idJag` (default `true`: accept Identity Assertion JWT Authorization Grants, `typ: oauth-id-jag+jwt`, which must name the presenting client). |
+| `jwtBearerIssuers` | list | Issuers whose JWT authorization grants (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, RFC 7523) this organization's clients may exchange for a member's access token. Each entry: `issuer` (the exact `iss`), exactly one of `jwks` (a JWK Set) and `jwksUri` (https), `algorithms` (default: every asymmetric one), `linkByEmail` (default `true`: an unknown `sub` is linked to the active member with the assertion's `email` when `email_verified` is `true`; a platform operator is never linked nor signed in, and a locked account gets no token), `allowedClients` (default: any client of the organization registered for the grant), `idJag` (default `true`: accept Identity Assertion JWT Authorization Grants, `typ: oauth-id-jag+jwt`, which must name the presenting client). |
 
 Clients also register, for the grants above: `grant_types` with
 `urn:ietf:params:oauth:grant-type:device_code` (a device client needs no

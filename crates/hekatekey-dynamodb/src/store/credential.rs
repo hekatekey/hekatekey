@@ -2,9 +2,11 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::credential::{CredentialStore, PreviousPassword};
+use hekatekey_identity::session::PasswordSeen;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use super::session::end_sign_ins;
 use super::{lost_race, user_key, user_pk, MAX_RACES};
 use crate::item::{Item, REVISION};
 use crate::key::Key;
@@ -15,7 +17,7 @@ store! {
     DynamoCredentialStore
 }
 
-fn credential_key(user_id: Uuid) -> Key {
+pub(super) fn credential_key(user_id: Uuid) -> Key {
     Key::new(user_pk(user_id), "CREDENTIAL")
 }
 
@@ -26,7 +28,7 @@ pub(crate) fn credential_item(user_id: Uuid, password_hash: &str) -> Item {
 }
 
 /// When a password was set; the epoch for an item from before that was kept.
-fn set_at(credential: &Item) -> Result<DateTime<Utc>, Error> {
+pub(super) fn set_at(credential: &Item) -> Result<DateTime<Utc>, Error> {
     Ok(credential
         .opt_time("set_at")?
         .unwrap_or(DateTime::UNIX_EPOCH))
@@ -52,9 +54,14 @@ impl CredentialStore for DynamoCredentialStore {
         user_id: Uuid,
         password_hash: &str,
         keep: usize,
-    ) -> Result<(), Error> {
+        seen: Option<PasswordSeen>,
+    ) -> Result<bool, Error> {
         for attempt in 0..MAX_RACES {
             let current = self.table.get(credential_key(user_id)).await?;
+            let found = PasswordSeen(current.as_ref().map(set_at).transpose()?);
+            if seen.is_some_and(|seen| seen != found) {
+                return Ok(false);
+            }
             let stored = self.table.get(previous_key(user_id)).await?;
             let mut tx = Tx::new();
             let user = tx.check(&self.table, user_key(user_id), Expr::exists());
@@ -85,7 +92,7 @@ impl CredentialStore for DynamoCredentialStore {
                 tx.put(&self.table, item, Some(condition));
             }
             match self.table.commit(tx).await {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(true),
                 Err(e) if e.failed_at(user) => {
                     return Err(e.unexpected("the user does not exist"));
                 }
@@ -117,7 +124,13 @@ impl CredentialStore for DynamoCredentialStore {
     }
 
     async fn delete_password_hash(&self, user_id: Uuid) -> Result<(), Error> {
-        self.table.delete_many(&[credential_key(user_id)]).await
+        let mut tx = Tx::new();
+        let set = tx.delete(&self.table, credential_key(user_id), Some(Expr::exists()));
+        end_sign_ins(&self.table, &mut tx, user_id, user_key(user_id), None).await?;
+        match self.table.commit(tx).await {
+            Err(e) if e.failed_at(set) => Ok(()),
+            done => done.map_err(|e| e.unexpected("remove a password")),
+        }
     }
 
     async fn password_set_at(&self, user_id: Uuid) -> Result<Option<DateTime<Utc>>, Error> {

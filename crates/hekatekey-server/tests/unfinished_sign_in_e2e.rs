@@ -6,12 +6,13 @@ use hekatekey_identity::mfa::generate_current_totp_code;
 use hekatekey_identity::password_reset::{
     generate_password_reset_token, hash_password_reset_token,
 };
+use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_server::testing;
 use reqwest::Method;
 use serde_json::{json, Value};
 use testing::oidc::*;
 use testing::realm::{world, World, REDIRECT};
-use testing::scim::{send, Resp};
+use testing::scim::{bearer, mint, send, Resp};
 
 const NEW: &str = "copper lantern quiet harbor";
 const EMAIL: &str = "ann@example.com";
@@ -74,7 +75,10 @@ impl Ann {
         let user = self.id.parse().unwrap();
         let hash = hekatekey_identity::credential::hash_password(PASSWORD).unwrap();
         let credentials = &self.world.app.state.storage().credentials;
-        credentials.set_password_hash(user, &hash, 0).await.unwrap();
+        credentials
+            .set_password_hash(user, &hash, 0, None)
+            .await
+            .unwrap();
     }
 
     /// A password reset link; its token.
@@ -113,80 +117,307 @@ fn next_code(secret: &str) -> String {
     generate_current_totp_code(secret, Utc::now() + Duration::seconds(30)).unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_sign_in_waiting_at_a_page_ends_with_what_it_proved() {
-    let Some(ann) = ann("unfinished_events").await else {
-        return;
-    };
-    let events = [
-        "reset by an administrator",
-        "reset by link",
-        "changed by the user",
-        "signed out by an administrator",
-        "suspended and let in again",
-        "disabled and enabled again",
-        "every session of the realm ended",
-        "signed out elsewhere by the user",
-    ];
-    for event in events {
-        let (browser, consent) = ann.at_consent(PASSWORD).await;
-        let world = &ann.world;
+/// What ends a sign-in that has not chosen an organization yet, too.
+const EVERYWHERE: [&str; 6] = [
+    "changed by the user",
+    "signed out elsewhere by the user",
+    "reset by an administrator",
+    "reset by link",
+    "password removed by an administrator",
+    "disabled and enabled again",
+];
+
+/// What the realm ends for itself.
+const IN_THE_REALM: [&str; 5] = [
+    "signed out by an administrator",
+    "suspended and let in again",
+    "suspended by provisioning and let in again",
+    "removed and added again",
+    "every session of the realm ended",
+];
+
+impl Ann {
+    /// `event`; the user does theirs from `own`.
+    async fn happens(&self, event: &str, own: &reqwest::Client) {
+        let world = &self.world;
+        let post = async |path: &str, body: Value| {
+            let done = send(own.post(world.app.url(path)).json(&body)).await;
+            assert!(done.status < 300, "{event}: {}", done.text);
+        };
         match event {
+            "changed by the user" => {
+                let body = json!({ "currentPassword": PASSWORD, "newPassword": NEW });
+                post("/auth/password", body).await;
+            }
+            "signed out elsewhere by the user" => {
+                post("/auth/sessions/revoke-others", json!({})).await;
+            }
             "reset by an administrator" => {
                 let body = json!({ "type": "password", "value": NEW, "temporary": false });
-                ann.admin(Method::PUT, "/reset-password", body).await;
+                self.admin(Method::PUT, "/reset-password", body).await;
             }
-            "reset by link" => assert_eq!(ann.reset(&ann.link().await, NEW).await, 204),
-            "changed by the user" | "signed out elsewhere by the user" => {
-                let other = signed_in(world).await;
-                let post = async |path: &str, body: Value| {
-                    send(other.post(world.app.url(path)).json(&body))
-                        .await
-                        .status
-                };
-                let done = match event {
-                    "changed by the user" => {
-                        let body = json!({ "currentPassword": PASSWORD, "newPassword": NEW });
-                        post("/auth/password", body).await
-                    }
-                    _ => post("/auth/sessions/revoke-others", json!({})).await,
-                };
-                assert!(done < 300, "{event}: {done}");
-            }
-            "signed out by an administrator" => {
-                ann.admin(Method::POST, "/logout", json!({})).await;
-            }
-            "suspended and let in again" => {
-                for enabled in [false, true] {
-                    ann.admin(Method::PUT, "", json!({ "enabled": enabled }))
-                        .await;
-                }
+            "reset by link" => assert_eq!(self.reset(&self.link().await, NEW).await, 204),
+            "password removed by an administrator" => {
+                let path = format!("/users/{}/credentials", self.id);
+                let list = world.admin(Method::GET, &path, Value::Null).await.body;
+                let list = list.as_array().unwrap();
+                let password = list.iter().find(|c| c["type"] == "password").unwrap();
+                let path = format!("/credentials/{}", password["id"].as_str().unwrap());
+                self.admin(Method::DELETE, &path, Value::Null).await;
             }
             "disabled and enabled again" => {
                 for state in ["disable", "enable"] {
-                    let url = world.app.url(&format!("/admin/users/{}/{state}", ann.id));
+                    let url = world.app.url(&format!("/admin/users/{}/{state}", self.id));
                     let done = send(world.owner.api.post(url)).await;
                     assert!(done.status < 300, "{}", done.text);
                 }
             }
-            _ => {
+            "signed out by an administrator" => {
+                self.admin(Method::POST, "/logout", json!({})).await;
+            }
+            "suspended and let in again" => {
+                for enabled in [false, true] {
+                    let body = json!({ "enabled": enabled });
+                    self.admin(Method::PUT, "", body).await;
+                }
+            }
+            "suspended by provisioning and let in again" => {
+                let (org, owner) = (&world.owner.org, &world.owner.api);
+                let token = mint(&world.app, owner, org, json!({ "name": "idp" })).await;
+                let scim = bearer(token["token"].as_str().unwrap());
+                let url = format!("/scim/v2/{org}/Users/{}", self.id);
+                for active in [false, true] {
+                    let body = json!({
+                        "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+                        "Operations": [{ "op": "replace", "path": "active", "value": active }],
+                    });
+                    let patch = scim.patch(world.app.url(&url)).json(&body);
+                    let done = send(patch).await;
+                    assert_eq!(done.status, 200, "{}", done.text);
+                }
+            }
+            "removed and added again" => {
+                let orgs = &world.app.state.storage().orgs;
+                let (org, user) = (world.owner.org.parse().unwrap(), self.id.parse().unwrap());
+                orgs.remove_member(org, user).await.unwrap();
+                orgs.add_member(org, user, Role::Member, MemberStatus::Active)
+                    .await
+                    .unwrap();
+            }
+            "every session of the realm ended" => {
                 let done = world.admin(Method::POST, "/logout-all", json!({})).await;
                 assert!(done.status < 300, "{}", done.text);
             }
+            _ => unreachable!("{event}"),
         }
+    }
+
+    /// A client of every organization, and another one for Ann to choose.
+    async fn chooses(&self) -> Authorize {
+        let globex = json!({ "name": "Globex" });
+        let made = self.post("/organizations", globex).await;
+        assert_eq!(made.status, 201, "{}", made.text);
+        let (app, owner) = (&self.world.app, &self.world.owner);
+        let (client, _) = register(app, owner, web_client(REDIRECT)).await;
+        let everywhere = json!({ "allOrganizations": true });
+        set_policy(app, owner, &client, everywhere).await;
+        Authorize::new(&client, REDIRECT)
+    }
+
+    /// How many sign-ins that had ended somebody tried to finish.
+    async fn refused(&self) -> i64 {
+        let sql = "SELECT count(*) FROM hekatekey_audit_events \
+                   WHERE event_type = 'login_failed' AND metadata ->> 'reason' = 'sign_in_ended'";
+        self.world.number(sql).await
+    }
+}
+
+/// At the consent page, where there is a session as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_waiting_for_consent_ends_with_what_it_proved() {
+    consent_after("unfinished_consent", &EVERYWHERE).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_waiting_for_consent_ends_with_what_the_realm_does() {
+    consent_after("unfinished_realm", &IN_THE_REALM).await;
+}
+
+async fn consent_after(label: &str, events: &[&str]) {
+    let Some(ann) = ann(label).await else {
+        return;
+    };
+    for event in events {
+        let (browser, consent) = ann.at_consent(PASSWORD).await;
+        let other = signed_in(&ann.world).await;
+        let refused = ann.refused().await;
+        ann.happens(event, &other).await;
         let answer = browser.approve(&consent).await;
         assert!(answer.param("code").is_none(), "{event}: a code");
         let page = answer.page();
         assert!(page.has("input[name=password]"), "{event}: {}", page.body);
+        assert_eq!(ann.refused().await, refused + 1, "{event}");
         ann.first_password_again().await;
         // It goes on with a new sign-in.
         let again = browser.login(&page, EMAIL, PASSWORD).await.page();
-        assert!(again.has("button#consent-approve"), "{event}");
+        assert!(
+            again.has("button#consent-approve"),
+            "{event}: {}",
+            again.body
+        );
     }
 
     // Nothing happened: nothing is asked again.
     let (browser, consent) = ann.at_consent(PASSWORD).await;
     assert!(browser.approve(&consent).await.param("code").is_some());
+    ann.world.done().await;
+}
+
+/// At the page of the second factor, before there is any session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_waiting_for_its_second_factor_ends_with_what_it_proved() {
+    let Some(ann) = ann("unfinished_mfa").await else {
+        return;
+    };
+    let secret = ann.enroll().await;
+    let browser = Browser::new(&ann.world.app);
+    let (login, _) = ann.world.authorize(&browser, "openid").await;
+    let mut login = login.page();
+    // Neither spends the code.
+    let code = next_code(&secret);
+    for event in EVERYWHERE {
+        let page = browser.login(&login, EMAIL, PASSWORD).await.page();
+        assert!(page.has("input[name=code]"), "{event}: {}", page.body);
+        ann.happens(event, &ann.api).await;
+        let answer = browser.submit(&page, &[("code", &code)], None).await;
+        login = answer.page();
+        assert!(login.has("input[name=password]"), "{event}: {}", login.body);
+        ann.first_password_again().await;
+    }
+    let page = browser.login(&login, EMAIL, PASSWORD).await.page();
+    let done = browser.submit(&page, &[("code", &code)], None).await.page();
+    assert!(done.has("button#consent-approve"), "{}", done.body);
+    ann.world.done().await;
+}
+
+/// At the choice of an organization, before there is any session either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_waiting_for_an_organization_ends_with_what_it_proved() {
+    let Some(ann) = ann("unfinished_choice").await else {
+        return;
+    };
+    let request = ann.chooses().await;
+    let browser = Browser::new(&ann.world.app);
+    let url = request.url(&ann.world.app.base);
+    let mut login = browser.open(&url).await.page();
+    let choose = Some(("organization_id", ann.world.owner.org.as_str()));
+    // The password of an account of two organizations is its user's alone.
+    let by_acme = [
+        "reset by an administrator",
+        "password removed by an administrator",
+    ];
+    let events = EVERYWHERE.iter().chain(&IN_THE_REALM);
+    for event in events.filter(|event| !by_acme.contains(event)) {
+        let own = signed_in(&ann.world).await;
+        let choice = browser.login(&login, EMAIL, PASSWORD).await.page();
+        assert!(
+            choice.has("#organization-first"),
+            "{event}: {}",
+            choice.body
+        );
+        ann.happens(event, &own).await;
+        login = browser.submit(&choice, &[], choose).await.page();
+        assert!(login.has("input[name=password]"), "{event}: {}", login.body);
+        ann.first_password_again().await;
+    }
+    let choice = browser.login(&login, EMAIL, PASSWORD).await.page();
+    let done = browser.submit(&choice, &[], choose).await.page();
+    assert!(done.has("button#consent-approve"), "{}", done.body);
+    ann.world.done().await;
+}
+
+/// A session that no longer proves who its user is starts no other one, and
+/// nothing is done that would need one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_proves_no_more_leads_to_no_other() {
+    let Some(ann) = ann("unfinished_by_session").await else {
+        return;
+    };
+    let storage = ann.world.app.state.storage();
+    let user = ann.id.parse().unwrap();
+    let globex = json!({ "name": "Globex" });
+    let made = ann.post("/organizations", globex.clone()).await;
+    assert_eq!(made.status, 201, "{}", made.text);
+    let ended = storage.sessions.end_sign_ins(user, None, None).await;
+    ended.unwrap();
+
+    let organizations = "SELECT count(*) FROM hekatekey_organizations";
+    let before = ann.world.number(organizations).await;
+    let refused = ann.post("/organizations", globex).await;
+    assert_eq!(refused.status, 403, "{}", refused.text);
+    assert_eq!(ann.world.number(organizations).await, before);
+    let acme = json!({ "organizationId": ann.world.owner.org });
+    let refused = ann.post("/auth/switch-organization", acme.clone()).await;
+    assert_eq!(refused.status, 403, "{}", refused.text);
+    // The session itself goes on, and signing in again is enough.
+    let me = ann.world.app.url("/auth/me");
+    assert_eq!(send(ann.api.get(me)).await.status, 200);
+    let again = signed_in(&ann.world).await;
+    let url = ann.world.app.url("/auth/switch-organization");
+    assert_eq!(send(again.post(url).json(&acme)).await.status, 200);
+    ann.world.done().await;
+}
+
+/// Who was removed from the organization they were signing in to does not end
+/// up in another one of theirs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_factor_counts_only_where_it_was_asked() {
+    let Some(ann) = ann("unfinished_other_org").await else {
+        return;
+    };
+    let globex = json!({ "name": "Globex" });
+    let made = ann.post("/organizations", globex).await;
+    assert_eq!(made.status, 201, "{}", made.text);
+    let secret = ann.enroll().await;
+    let (acme, user) = (
+        ann.world.owner.org.parse().unwrap(),
+        ann.id.parse().unwrap(),
+    );
+    let body = json!({ "email": EMAIL, "password": PASSWORD, "organizationId": acme });
+    let started = ann.post("/auth/login", body).await;
+    assert_eq!(started.status, 202, "{}", started.text);
+    let orgs = &ann.world.app.state.storage().orgs;
+    orgs.remove_member(acme, user).await.unwrap();
+    let verify = json!({
+        "challengeToken": started.body["challengeToken"], "code": next_code(&secret),
+    });
+    let refused = ann.post("/auth/mfa/verify", verify).await;
+    assert_eq!(refused.status, 401, "{}", refused.text);
+    assert!(refused.header("set-cookie").is_none());
+    ann.world.done().await;
+}
+
+/// Its `notBefore` is in the future: signing in again would not help, and
+/// the page says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_realm_that_accepts_no_sign_in_yet_says_so() {
+    let Some(ann) = ann("unfinished_not_yet").await else {
+        return;
+    };
+    let later = (Utc::now() + Duration::days(1)).timestamp();
+    ann.world.set(json!({ "notBefore": later })).await;
+    let browser = Browser::new(&ann.world.app);
+    let (login, _) = ann.world.authorize(&browser, "openid").await;
+    let page = browser.login(&login.page(), EMAIL, PASSWORD).await.page();
+    assert!(
+        page.body.contains("does not accept sign-ins yet"),
+        "{}",
+        page.body
+    );
+    let login = json!({ "email": EMAIL, "password": PASSWORD });
+    let url = ann.world.app.url("/auth/login");
+    let refused = send(reqwest::Client::new().post(url).json(&login)).await;
+    assert!(matches!(refused.status, 401 | 403), "{}", refused.text);
     ann.world.done().await;
 }
 
@@ -269,6 +500,17 @@ async fn a_reset_link_is_for_the_password_it_was_asked_for() {
     let other = "velvet orchard distant tide";
     assert_eq!(ann.reset(&link, other).await, 400);
     assert_eq!(ann.reset(&ann.link().await, other).await, 204);
+
+    // Nor does it outlast being signed out everywhere, or open an account
+    // that is disabled.
+    let storage = ann.world.app.state.storage();
+    let user = ann.id.parse().unwrap();
+    let link = ann.link().await;
+    let signed_out = storage.sessions.revoke_all_sessions_for_user(user).await;
+    signed_out.unwrap();
+    assert_eq!(ann.reset(&link, NEW).await, 400);
+    storage.admin.set_user_disabled(user, true).await.unwrap();
+    assert_eq!(ann.reset(&ann.link().await, NEW).await, 400);
     ann.world.done().await;
 }
 

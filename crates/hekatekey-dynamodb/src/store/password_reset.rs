@@ -4,6 +4,8 @@ use hekatekey_core::Error;
 use hekatekey_identity::password_reset::{PasswordReset, PasswordResetStore};
 use uuid::Uuid;
 
+use super::admin::after;
+use super::credential::{credential_key, set_at};
 use super::org::normalized;
 use super::{lost_race, now, user_key, user_pk, MAX_RACES};
 use crate::item::Item;
@@ -70,6 +72,7 @@ fn reset_from(item: &Item) -> Result<PasswordReset, Error> {
         expires_at: item.time("expires_at")?,
         used_at: item.opt_time("used_at")?,
         superseded_at: item.opt_time("superseded_at")?,
+        password_set_at: item.opt_time("password_set_at")?,
     })
 }
 
@@ -96,7 +99,10 @@ impl PasswordResetStore for DynamoPasswordResetStore {
             };
             let latest = self.table.get(latest_key(user_id)).await?;
             let reset_id = Uuid::now_v7();
-            let created_at = now();
+            let password = self.table.get(credential_key(user_id)).await?;
+            let password_set_at = password.as_ref().map(set_at).transpose()?;
+            let since = account.opt_time("sign_ins_since")?;
+            let created_at = after(now(), since);
             let expires_at = created_at + ttl;
             // Counted for a day whatever its lifetime: the request cap.
             let garbage_at = expires_at.max(created_at) + Duration::days(1);
@@ -107,6 +113,7 @@ impl PasswordResetStore for DynamoPasswordResetStore {
                 .with("token_hash", token_hash)
                 .with("created_at", created_at)
                 .with("expires_at", expires_at)
+                .with_opt("password_set_at", password_set_at)
                 .with_ttl(garbage_at);
             let reset = reset_from(&item)?;
             let own = Key::new(user_pk(user_id), format!("RESET#{reset_id}"));

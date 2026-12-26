@@ -36,6 +36,8 @@ use hekatekey_core::Error;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::session::{PasswordSeen, Proof};
+
 /// How long a reset link stays usable unless a host picks otherwise. One
 /// hour is the ceiling OWASP ASVS and NIST 800-63B guidance converge on for
 /// an emailed recovery secret.
@@ -68,6 +70,18 @@ pub struct PasswordReset {
     /// Set when a newer reset was requested for the same user, or the
     /// account's email became another one.
     pub superseded_at: Option<DateTime<Utc>>,
+    /// When the password was set that it is to replace, if there was one.
+    pub password_set_at: Option<DateTime<Utc>>,
+}
+
+impl PasswordReset {
+    /// It holds as long as a sign-in from when it was created would.
+    pub fn proof(&self) -> Proof {
+        Proof {
+            began_at: self.created_at,
+            password: Some(PasswordSeen(self.password_set_at)),
+        }
+    }
 }
 
 /// Where a reset is in its lifecycle as of a given instant.
@@ -175,7 +189,8 @@ pub trait PasswordResetStore: Send + Sync {
     /// Errors with [`Error::NotFound`] if the user doesn't exist or has
     /// another email by now (whatever the case; an account without one takes
     /// any). A write that gives the account another email supersedes its
-    /// resets with it, used ones too, so that none is given back.
+    /// resets with it, used ones too, so that none is given back. The reset
+    /// keeps when the password it is to replace was set.
     async fn create_password_reset(
         &self,
         user_id: Uuid,
@@ -231,6 +246,7 @@ mod tests {
             expires_at: now + expires_in,
             used_at: used.then_some(now),
             superseded_at: superseded.then_some(now),
+            password_set_at: None,
         }
     }
 

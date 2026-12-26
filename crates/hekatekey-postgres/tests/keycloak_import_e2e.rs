@@ -411,6 +411,7 @@ async fn re_import_is_idempotent_and_keeps_changed_passwords() {
             carol.user_id,
             &hash_password("carol's new password").unwrap(),
             0,
+            None,
         )
         .await
         .unwrap();
@@ -517,6 +518,7 @@ async fn an_existing_account_joins_without_its_password_being_replaced() {
             existing.user_id,
             &hash_password("hekatekey password").unwrap(),
             0,
+            None,
         )
         .await
         .unwrap();

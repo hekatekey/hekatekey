@@ -94,6 +94,7 @@ pub(super) async fn begin(
     ctx: &ClientContext,
     sign_in: SamlSignIn,
     arrival: Arrival,
+    idp_hint: Option<String>,
 ) -> Result<Response, ApiError> {
     if state.is_sealed() {
         return Err(ApiError::new(
@@ -106,7 +107,10 @@ pub(super) async fn begin(
     let created = interaction::create(
         state,
         &secret,
-        authorization_request(sign_in),
+        AuthorizationRequest {
+            idp_hint,
+            ..authorization_request(sign_in)
+        },
         settings.oauth.interaction_ttl,
     )
     .await?;

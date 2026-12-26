@@ -800,6 +800,9 @@ impl ScimStore for PgScimStore {
             .execute(&mut *tx)
             .await
             .map_err(store_err)?;
+        crate::session_store::end_former_member_sign_ins(&mut tx, org_id, user_id)
+            .await
+            .map_err(store_err)?;
         let account_deleted = owns_account.unwrap_or(false)
             && !member_names::relied_on_elsewhere(&mut tx, org_id, user_id).await?;
         if account_deleted {

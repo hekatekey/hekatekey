@@ -46,11 +46,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
+use crate::auth::evidence::Evidence;
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::new_password::{self, Holder};
 use crate::auth::HekatekeyState;
 use crate::keycloak::account;
-use crate::ldap::password::{self, Keeper};
+use crate::ldap::password::{self, Keeper, Own};
 use crate::oauth::authorize::{self, AuthorizationRequest, Flow, InteractionQuery, Step};
 use crate::oauth::interaction::{self, Interaction};
 use crate::oauth::pages;
@@ -573,7 +574,7 @@ pub async fn action_submit(
                 update_password(
                     &state,
                     &client_ctx,
-                    &interaction,
+                    &mut interaction,
                     user_id,
                     org_id,
                     &field("password-new"),
@@ -636,11 +637,6 @@ pub async fn action_submit(
             // Resolved on the page, never posted.
             RequiredAction::VerifyEmail => Ok(Done::Again("error.invalid_request")),
         };
-        if matches!(outcome, Ok(Done::Success)) && action == RequiredAction::UpdatePassword {
-            if let Err(e) = keep_signed_in(&state, &mut interaction, field("password-new")).await {
-                return e.into_response();
-            }
-        }
         match outcome {
             Ok(Done::Success) => {
                 finish(
@@ -662,6 +658,9 @@ pub async fn action_submit(
                 if let Err(e) = interaction::save(&state, &interaction).await {
                     return e.into_response();
                 }
+                authorize::run_interaction(&state, &headers, &client_ctx, interaction).await
+            }
+            Ok(Done::Ended) => {
                 authorize::run_interaction(&state, &headers, &client_ctx, interaction).await
             }
             Ok(Done::Deleted) => {
@@ -687,6 +686,8 @@ enum Done {
     Again(&'static str),
     /// The terms were declined: `access_denied`.
     Declined,
+    /// The sign-in has ended: the user signs in again.
+    Ended,
     /// The account is gone: the "account deleted" page.
     Deleted,
 }
@@ -696,36 +697,6 @@ fn current_session(interaction: &Interaction) -> Option<Uuid> {
     interaction.state.session_id
 }
 
-/// The sign-in that changed the password goes on with the new one, unless
-/// it was replaced again already.
-async fn keep_signed_in(
-    state: &HekatekeyState,
-    interaction: &mut Interaction,
-    password: String,
-) -> Result<(), ApiError> {
-    let Some(done) = interaction.state.authenticated.as_mut() else {
-        return Ok(());
-    };
-    let Some(evidence) = done.evidence.as_mut() else {
-        return Ok(());
-    };
-    let renewed = evidence.renewed(state, done.user_id).await?;
-    let failed = |e| crate::internal_error("reading the new password", e);
-    let ours = match state.credentials.get_password_hash(done.user_id).await {
-        Ok(hash) => crate::auth::argon2_pool::verify_password(password, hash)
-            .await
-            .map_err(failed)?,
-        // A directory's password is not here.
-        Err(e) if e.is_not_found() => true,
-        Err(e) => return Err(failed(e)),
-    };
-    if ours {
-        *evidence = renewed;
-        interaction::save(state, interaction).await?;
-    }
-    Ok(())
-}
-
 /// `UpdatePassword.processAction`: the two fields must match, the password
 /// pass the policy; "sign out from other devices" (checked by default)
 /// ends every other session of the user.
@@ -733,7 +704,7 @@ async fn keep_signed_in(
 async fn update_password(
     state: &HekatekeyState,
     client_ctx: &ClientContext,
-    interaction: &Interaction,
+    interaction: &mut Interaction,
     user_id: Uuid,
     org_id: Uuid,
     new: &str,
@@ -756,13 +727,35 @@ async fn update_password(
         }
         Err(e) => return Err(e),
     }
-    match password::set(state, user_id, new.to_string()).await {
-        Ok(()) => {}
+    let keep = current_session(interaction);
+    // Without a sign-in of its own the interaction uses the browser's session.
+    let done = interaction.state.authenticated.as_ref();
+    let evidence = match done.and_then(|done| done.evidence) {
+        Some(evidence) => evidence,
+        None => Evidence::of(state, user_id).await?,
+    };
+    let own = Own {
+        evidence,
+        session: keep,
+    };
+    let renewed = match password::set(state, user_id, new.to_string(), own).await {
+        Ok(renewed) => renewed,
+        Err(e)
+            if e.error.status() == StatusCode::FORBIDDEN
+                && !evidence.holds(state, user_id, None).await? =>
+        {
+            return Ok(Done::Ended)
+        }
         // The directory's own policy.
         Err(e) if e.error.status() == StatusCode::BAD_REQUEST => {
             return Ok(Done::Again("action.error.password_refused"))
         }
         Err(e) => return Err(e.into()),
+    };
+    // Changed, whether or not the sign-in goes on.
+    if let (Some(done), Some(renewed)) = (interaction.state.authenticated.as_mut(), renewed) {
+        done.evidence = Some(renewed);
+        interaction::save(state, interaction).await?;
     }
     login_hardening::record(
         state,
@@ -784,12 +777,6 @@ async fn update_password(
     )
     .await;
     if logout_sessions {
-        let keep = current_session(interaction);
-        state
-            .sessions
-            .end_sign_ins(user_id, None)
-            .await
-            .map_err(|e| crate::internal_error("ending sign-ins in progress", e))?;
         state
             .tokens
             .refresh

@@ -156,7 +156,8 @@ one (4.8 KB against 0.5 KB), which matters for cookies, headers
   (no account enumeration, per-account cap, single use, signs out everywhere).
 - A sign-in waiting at a page is asked for again once the password changed, a
   factor or the identity provider behind it is gone, or the user was signed out,
-  suspended or disabled.
+  suspended or disabled, and the session it had started ends. Sessions from
+  before go on when a factor or a provider is gone, as in Keycloak.
 - Server-side sessions in an `HttpOnly`, `SameSite=Lax` cookie, re-checked
   against membership on every request; cross-site cookie writes refused.
 

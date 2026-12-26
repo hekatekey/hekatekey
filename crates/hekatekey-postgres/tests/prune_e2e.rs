@@ -194,8 +194,9 @@ async fn pruner_deletes_expired_rows_and_preserves_active_rows() {
     // 7. hekatekey_mfa_challenges (expired + active)
     for (hash, exp) in [("mfa-expired", expired), ("mfa-active", active)] {
         sqlx::query(
-            "INSERT INTO hekatekey_mfa_challenges (challenge_id, token_hash, user_id, org_id, expires_at) \
-             VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO hekatekey_mfa_challenges \
+                (challenge_id, token_hash, user_id, org_id, expires_at, began_at) \
+             VALUES ($1, $2, $3, $4, $5, now())",
         )
         .bind(Uuid::now_v7())
         .bind(hash)

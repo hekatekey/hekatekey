@@ -15,6 +15,7 @@ use tokio::sync::{MutexGuard, OwnedMutexGuard};
 use uuid::Uuid;
 
 use super::member::store;
+use crate::auth::evidence::{self, Evidence};
 use crate::auth::{argon2_pool, login_hardening, new_password};
 use crate::{internal_error, ApiError, HekatekeyState};
 
@@ -215,26 +216,67 @@ impl From<NotSet> for ApiError {
     }
 }
 
+/// A password its own user changes: what entitles them to, and the session
+/// they do it in, if there is one yet.
+#[derive(Clone, Copy)]
+pub(crate) struct Own {
+    pub evidence: Evidence,
+    pub session: Option<Uuid>,
+}
+
 /// Set an account's password, already checked against the policy, where it
-/// is kept. The caller signs out who has to be when it was set.
+/// is kept, for its user (`own`). Every sign-in in progress has ended then,
+/// but for this one: the answer is its evidence from now on, `None` if
+/// something else ended it meanwhile. The caller signs out who has to be.
 pub(crate) async fn set(
     state: &HekatekeyState,
     user_id: Uuid,
     password: String,
-) -> Result<(), NotSet> {
-    match keeper(state, user_id).await? {
-        Keeper::ReadOnly => Err(read_only().into()),
-        Keeper::Directory(directory, link) => write(state, &directory, &link, &password).await,
+    own: Own,
+) -> Result<Option<Evidence>, NotSet> {
+    let evidence = match keeper(state, user_id).await? {
+        Keeper::ReadOnly => return Err(read_only().into()),
+        Keeper::Directory(directory, link) => {
+            write(state, &directory, &link, &password).await?;
+            own.evidence
+        }
         Keeper::Here => {
             let hash = argon2_pool::hash_password(password)
                 .await
                 .map_err(|e| internal_error("hashing a password", e))?;
-            Ok(new_password::store(state, user_id, &hash).await?)
+            // Only the one the user knew, or that the link was for.
+            let seen = own.evidence.password();
+            if !new_password::store(state, user_id, &hash, seen).await? {
+                return Err(evidence::ended().into());
+            }
+            let set_at = state.credentials.password_set_at(user_id).await;
+            let stored = state.credentials.get_password_hash(user_id).await;
+            // Another one took its place already: that is not ours.
+            let ours = stored.is_ok_and(|stored| stored == hash);
+            let set_at = set_at.ok().flatten().filter(|_| ours);
+            own.evidence.with_password(set_at)
         }
-    }
+    };
+    let renewed = async {
+        // Asked before the event of this change hides an earlier one.
+        let held = evidence.holds(state, user_id, None).await?;
+        let keep = own.session.filter(|_| held);
+        let ended = state.sessions.end_sign_ins(user_id, None, keep).await;
+        ended.map_err(|e| internal_error("ending sign-ins in progress", e))?;
+        Ok(if held {
+            Some(evidence.renewed(state).await?)
+        } else {
+            None
+        })
+    };
+    renewed.await.map_err(|error| NotSet {
+        error,
+        unchanged: false,
+    })
 }
 
-/// Write a new password to the directory.
+/// Write a new password to the directory. The caller ends the sign-ins in
+/// progress: nothing here says that it changed.
 pub(crate) async fn write(
     state: &HekatekeyState,
     directory: &Directory,

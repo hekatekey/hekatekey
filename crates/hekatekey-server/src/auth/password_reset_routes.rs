@@ -52,11 +52,12 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::evidence::Evidence;
 use super::login_hardening::{count_request, enforce_rate_limit, record, ClientContext};
 use super::new_password::{self, Holder};
 use super::routes::normalize_email;
 use super::{clear_session_cookie, is_same_origin, HekatekeyState};
-use crate::ldap::password::{keeper, link_of, read_only, set, Keeper};
+use crate::ldap::password::{keeper, link_of, read_only, set, Keeper, Own};
 use crate::{internal_error, ApiError, ErrorResponse};
 
 /// What every well-formed forgot-password request is told.
@@ -306,27 +307,6 @@ pub(crate) async fn issue_password_reset(
     Ok(ResetMail::Sent)
 }
 
-/// Whether the account has a newer password than when the link was sent: the
-/// link was for the one before. For a directory's password, which has no date
-/// here, being signed out everywhere counts: changing it does that.
-async fn password_set_since(
-    auth: &HekatekeyState,
-    reset: &PasswordReset,
-) -> Result<bool, ApiError> {
-    let set_at = auth.credentials.password_set_at(reset.user_id).await;
-    let set_at = set_at.map_err(|e| internal_error("password reset: the password's age", e))?;
-    let since = match set_at {
-        Some(set_at) => Some(set_at),
-        None => {
-            let admin = &auth.storage.admin;
-            let access = admin.access_state(Some(reset.user_id), Uuid::nil()).await;
-            let failed = |e| internal_error("password reset: checking account access", e);
-            access.map_err(failed)?.sign_ins_since
-        }
-    };
-    Ok(since.is_some_and(|since| reset.created_at <= since))
-}
-
 /// Set a new password with the token from a reset link. Signs the account
 /// out everywhere.
 #[utoipa::path(
@@ -371,9 +351,12 @@ pub async fn reset_password(
         Err(e) if e.status_code() == 404 => return Err(invalid_link()),
         Err(e) => return Err(internal_error("password reset: token lookup", e)),
     };
+    let evidence = Evidence::of_reset(&reset);
     if !password_reset_token_matches(token, &reset.token_hash)
         || password_reset_state(&reset, Utc::now()) != PasswordResetState::Pending
-        || password_set_since(auth, &reset).await?
+        || !evidence.holds(auth, reset.user_id, None).await?
+        // Whatever ended before it was created.
+        || super::admin_routes::user_disabled(auth, reset.user_id).await?
         || !is_theirs(auth, &reset).await?
     {
         return Err(invalid_link());
@@ -406,7 +389,11 @@ pub async fn reset_password(
         return Err(invalid_link());
     }
 
-    if let Err(not_set) = set(auth, reset.user_id, body.new_password).await {
+    let own = Own {
+        evidence,
+        session: None,
+    };
+    if let Err(not_set) = set(auth, reset.user_id, body.new_password, own).await {
         if not_set.unchanged {
             // A directory with rules of its own: the link is for another try.
             let resets = &auth.password_resets;

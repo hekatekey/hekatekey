@@ -46,7 +46,7 @@ use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::authorization::validate_resource_indicator;
 use hekatekey_identity::client::is_valid_scope_name;
@@ -67,6 +67,7 @@ use super::interaction::{self, sha256_hex};
 use super::params::Params;
 use super::resources::settings_of;
 use crate::auth::login_hardening::{self, ClientContext};
+use crate::auth::routes::{start_session, SignedIn};
 use crate::auth::token_routes::{parse_token_form, token_config, OAuthError, TokenRequest};
 use crate::auth::{cookie_value, HekatekeyState};
 use crate::clients::authenticator::{
@@ -89,11 +90,8 @@ pub struct DeviceBinding {
 /// Who approved, and how they authenticated.
 pub(crate) struct Approver {
     pub user_id: Uuid,
-    pub auth_time: DateTime<Utc>,
-    pub amr: Vec<String>,
     pub acr: String,
-    /// The session it was approved from is remembered.
-    pub remember_me: bool,
+    pub signed_in: SignedIn,
 }
 
 /// `POST /oauth/device_authorization` success (RFC 8628 §3.2).
@@ -700,14 +698,12 @@ pub(crate) async fn approve(
         .as_ref()
         .and_then(Value::as_array)
         .map(|entries| Value::Array(settings.grants.details.enrich(entries)));
-    let session = crate::auth::routes::start_oidc_session(
+    let session = start_session(
         state,
         approver.user_id,
         org_id,
         client_ctx,
-        approver.auth_time,
-        &approver.amr,
-        approver.remember_me,
+        &approver.signed_in,
     )
     .await?;
     let grant = ApprovedGrant {
@@ -716,9 +712,9 @@ pub(crate) async fn approve(
         session_id: session.session_id,
         scopes: flow.request.scopes.clone(),
         resources: flow.request.resources.clone(),
-        auth_time: approver.auth_time,
+        auth_time: approver.signed_in.auth_time,
         acr: Some(approver.acr.clone()),
-        amr: approver.amr.clone(),
+        amr: approver.signed_in.amr.clone(),
         authorization_details: details,
         agent_id: None,
     };
@@ -741,7 +737,7 @@ pub(crate) async fn approve(
         approver.user_id,
         org_id,
         session.session_id,
-        &approver.amr,
+        &approver.signed_in.amr,
     )
     .await;
     login_hardening::record(

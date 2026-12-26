@@ -8,11 +8,12 @@ use hekatekey_identity::mfa::{
 use hekatekey_identity::totp_seed::TotpSeedKeeper;
 use uuid::Uuid;
 
-use super::{live, now, org_key, org_pk, user_key, user_pk};
+use super::session::end_sign_ins;
+use super::{live, lost_race, now, org_key, org_pk, user_key, user_pk, MAX_RACES};
 use crate::item::Item;
 use crate::key::Key;
 use crate::table::Table;
-use crate::tx::{Expr, Tx};
+use crate::tx::{backoff, Expr, Tx, TxError};
 
 /// TOTP enrollments and backup codes.
 #[derive(Debug)]
@@ -183,24 +184,35 @@ impl MfaStore for DynamoMfaStore {
         Ok(accepted.await?.is_some())
     }
 
-    async fn disable_totp(&self, user_id: Uuid) -> Result<(), Error> {
-        let mut tx = Tx::new();
-        tx.delete(&self.table, mfa_key(user_id), None);
-        tx.delete(&self.table, codes_key(user_id), None);
-        let ended = Expr::new("SET sign_ins_since = :now").value(":now", now());
-        let user = tx.update(&self.table, user_key(user_id), ended, Some(Expr::exists()));
-        match self.table.commit(tx).await {
-            // Nobody has a factor without an account.
-            Err(e) if e.failed_at(user) => Ok(()),
-            done => done.map_err(|e| e.unexpected("disable TOTP")),
+    async fn disable_totp(&self, user_id: Uuid, keep: Option<Uuid>) -> Result<(), Error> {
+        for attempt in 0..MAX_RACES {
+            let mut tx = Tx::new();
+            tx.delete(&self.table, mfa_key(user_id), None);
+            tx.delete(&self.table, codes_key(user_id), None);
+            let key = user_key(user_id);
+            let user = end_sign_ins(&self.table, &mut tx, user_id, key, keep).await?;
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(()),
+                // Nobody has a factor without an account.
+                Err(e) if e.failed_at(user) => return Ok(()),
+                // The session to keep changed meanwhile.
+                Err(TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("disable TOTP")),
+            }
         }
+        Err(lost_race("second factor"))
     }
 
     async fn is_totp_enabled(&self, user_id: Uuid) -> Result<bool, Error> {
         Ok(self.enrollment(user_id, true).await?.is_some())
     }
 
-    async fn generate_backup_codes(&self, user_id: Uuid, count: u8) -> Result<Vec<String>, Error> {
+    async fn generate_backup_codes(
+        &self,
+        user_id: Uuid,
+        count: u8,
+        keep: Option<Uuid>,
+    ) -> Result<Vec<String>, Error> {
         let inactive = || invalid("backup codes require an active TOTP enrollment");
         // Asked first only to not hash for nothing; the transaction decides.
         if !self.is_totp_enabled(user_id).await? {
@@ -213,16 +225,22 @@ impl MfaStore for DynamoMfaStore {
             .iter()
             .map(|code| hash_backup_code(code))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut tx = Tx::new();
-        let active = Expr::new("attribute_exists(confirmed_at)");
-        let active = tx.check(&self.table, mfa_key(user_id), active);
-        let item = Item::new(codes_key(user_id), "mfa_codes").with("code_hashes", &hashes[..]);
-        tx.put(&self.table, item, None);
-        match self.table.commit(tx).await {
-            Ok(()) => Ok(codes),
-            Err(e) if e.failed_at(active) => Err(inactive()),
-            Err(e) => Err(e.unexpected("generate backup codes")),
+        for attempt in 0..MAX_RACES {
+            let mut tx = Tx::new();
+            let active = Expr::new("attribute_exists(confirmed_at)");
+            let active = tx.check(&self.table, mfa_key(user_id), active);
+            let item = Item::new(codes_key(user_id), "mfa_codes").with("code_hashes", &hashes[..]);
+            tx.put(&self.table, item, None);
+            end_sign_ins(&self.table, &mut tx, user_id, user_key(user_id), keep).await?;
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(codes),
+                Err(e) if e.failed_at(active) => return Err(inactive()),
+                // The session to keep changed meanwhile.
+                Err(TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("generate backup codes")),
+            }
         }
+        Err(lost_race("backup codes"))
     }
 
     async fn consume_backup_code(&self, user_id: Uuid, code: &str) -> Result<bool, Error> {

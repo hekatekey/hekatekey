@@ -325,6 +325,7 @@ fn api_routes() -> OpenApiRouter<HekatekeyState> {
             saml::admin::update_saml_provider,
             saml::admin::delete_saml_provider
         ))
+        .routes(routes!(saml::admin::refresh_saml_provider_metadata))
         .routes(routes!(
             saml::admin::list_saml_clients,
             saml::admin::create_saml_client
