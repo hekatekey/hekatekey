@@ -112,6 +112,7 @@ fn print_summary(summary: &ImportSummary) {
         summary.passwords_imported, summary.passwords_kept
     );
     println!("  TOTP: {} imported", summary.totp_imported);
+    println!("  service accounts: {}", summary.service_accounts);
     println!("  groups: {}, roles: {}", summary.groups, summary.roles);
     if summary.dry_run {
         println!("Dry run: nothing was written.");

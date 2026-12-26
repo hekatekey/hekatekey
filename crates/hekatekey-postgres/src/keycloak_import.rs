@@ -1,7 +1,8 @@
 //! Migration from Keycloak: the writing half. [`import`] applies a
 //! [`hekatekey_identity::keycloak_import::ImportPlan`] in ONE transaction:
 //! the organization (by slug), its settings, roles, groups, clients and
-//! users with their password hashes and TOTP secrets. A dry run does
+//! users with their password hashes and TOTP secrets, and the clients'
+//! service accounts. A dry run does
 //! exactly the same work and rolls back, so its counts are the real ones.
 //!
 //! Re-running an import is idempotent: everything is found again through
@@ -22,11 +23,14 @@ use std::collections::BTreeMap;
 
 use hekatekey_core::Error;
 use hekatekey_identity::client::{hash_client_secret, verify_client_secret_hash};
+use hekatekey_identity::keycloak_admin_roles::{realm_management_client_id, REALM_MANAGEMENT};
 use hekatekey_identity::keycloak_import::{
-    Finding, ImportPlan, PlannedClient, PlannedUser, Severity,
+    Finding, ImportPlan, PlannedClient, PlannedServiceAccount, PlannedUser, Severity,
 };
+use hekatekey_identity::keycloak_storage::{service_account_username, ServiceAccount};
 use hekatekey_identity::oauth_client::{
-    validate_metadata, ClientSource, NewOAuthClient, RegistrationPolicy,
+    client_subject_uuid, validate_metadata, ClientSource, NewOAuthClient, RegistrationPolicy,
+    GRANT_CLIENT_CREDENTIALS,
 };
 use hekatekey_identity::scim::precis::user_name_key;
 use serde::Serialize;
@@ -36,6 +40,7 @@ use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::keycloak_service_account_store;
 use crate::keycloak_store;
 use crate::member_names;
 use crate::oidc_store::{put_client_policy, StoredClientPolicy};
@@ -62,6 +67,7 @@ pub struct ImportSummary {
     /// Passwords left alone because they changed since the last import.
     pub passwords_kept: usize,
     pub totp_imported: usize,
+    pub service_accounts: usize,
     pub groups: usize,
     pub roles: usize,
     /// Secrets generated for clients the export masked. Shown once.
@@ -191,7 +197,19 @@ pub async fn import(
         }
     }
     member_names::lock_org(&mut tx, org_id).await?;
-    let roles = write_roles(&mut tx, org_id, plan, &clients, &mut summary).await?;
+    // Every realm's own admin roles, for the mappings that name them.
+    let admin_roles =
+        keycloak_service_account_store::seed_realm_management(&mut tx, org_id).await?;
+    clients.insert(REALM_MANAGEMENT, realm_management_client_id(org_id));
+    let roles = write_roles(
+        &mut tx,
+        org_id,
+        plan,
+        &clients,
+        RoleIds::of_client(&clients[REALM_MANAGEMENT], admin_roles),
+        &mut summary,
+    )
+    .await?;
     let group_ids = write_groups(&mut tx, org_id, plan, &roles, &clients, &mut summary).await?;
     for user in &plan.users {
         write_user(
@@ -204,6 +222,41 @@ pub async fn import(
             &mut summary,
         )
         .await?;
+    }
+    for client in &plan.clients {
+        if let Some(client_id) = clients.get(client.keycloak_client_id.as_str()) {
+            write_service_account(
+                &mut tx,
+                org_id,
+                client,
+                client_id,
+                plan.service_accounts
+                    .iter()
+                    .find(|a| a.client == client.keycloak_client_id),
+                &group_ids,
+                &roles,
+                &clients,
+                &mut summary,
+            )
+            .await?;
+        }
+    }
+    for account in &plan.service_accounts {
+        if !plan
+            .clients
+            .iter()
+            .any(|c| c.keycloak_client_id == account.client && uses_client_credentials(c))
+        {
+            finding(
+                &mut summary,
+                Severity::Skipped,
+                format!("user:{}", service_account_username(&account.client)),
+                format!(
+                    "service account of {}, which is not imported with client_credentials",
+                    account.client
+                ),
+            );
+        }
     }
 
     let owners: i64 = sqlx::query_scalar(
@@ -489,8 +542,10 @@ async fn write_user(
     let subject = format!("user:{}", user.username);
     let key = user_name_key(&user.username)
         .ok_or_else(|| Error::bad_request(format!("{subject}: blank username")))?;
-    let known: Option<(Uuid, bool, Option<String>)> = sqlx::query_as(
-        "SELECT user_id, owns_account AND imported_at IS NOT NULL, imported_hash_sha256 \
+    // Who has the name: the account, whether this organization created it,
+    // whether an earlier import wrote the member, and with what password.
+    let known: Option<(Uuid, bool, bool, Option<String>)> = sqlx::query_as(
+        "SELECT user_id, owns_account, imported_at IS NOT NULL, imported_hash_sha256 \
          FROM hekatekey_scim_users WHERE org_id = $1 AND user_name_key = $2",
     )
     .bind(org_id)
@@ -498,12 +553,30 @@ async fn write_user(
     .fetch_optional(&mut **tx)
     .await
     .map_err(db_err)?;
-    let by_email: Option<Uuid> =
-        sqlx::query_scalar("SELECT user_id FROM hekatekey_users WHERE lower(email) = lower($1)")
-            .bind(&user.email)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(db_err)?;
+    let by_email: Option<Uuid> = sqlx::query_scalar(
+        "SELECT user_id FROM hekatekey_users WHERE lower(email) = lower($1) FOR UPDATE",
+    )
+    .bind(&user.email)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    let kept_email = match &known {
+        Some((id, ..)) => member_names::lock_account(tx, *id).await?.flatten(),
+        None => None,
+    };
+    if let Some((id, _, false, _)) = &known {
+        if by_email != Some(*id) {
+            finding(
+                summary,
+                Severity::Skipped,
+                subject,
+                "a member the import did not create has this user name and not this email: they \
+                 may be two people, so nothing of the member was changed"
+                    .into(),
+            );
+            return Ok(());
+        }
+    }
     // The name and the email must be free, or this user's already.
     let account = known.as_ref().map(|(id, ..)| *id).or(by_email);
     let email_key = user.email.as_deref().and_then(user_name_key);
@@ -519,11 +592,22 @@ async fn write_user(
         }
     }
     let (user_id, owned, last_hash): (Uuid, bool, Option<String>) = match known {
-        Some((user_id, imported, last_hash)) => {
+        Some((user_id, owns_account, imported, last_hash)) => {
             summary.users_updated += 1;
             // As with SCIM: an account other organizations share is not this
             // realm's to change.
-            let owned = imported && !member_names::member_elsewhere(tx, org_id, user_id).await?;
+            let owned = owns_account
+                && imported
+                && !member_names::relied_on_elsewhere(tx, org_id, user_id).await?;
+            if owned && user.email.is_none() && kept_email.is_some() {
+                finding(
+                    summary,
+                    Severity::Changed,
+                    subject.clone(),
+                    "the export has no email for this user: the account keeps the one it has"
+                        .into(),
+                );
+            }
             (user_id, owned, last_hash)
         }
         None => match by_email {
@@ -573,7 +657,8 @@ async fn write_user(
     let mut new_fingerprint = last_hash.clone();
     if owned {
         sqlx::query(
-            "UPDATE hekatekey_users SET email = $2, display_name = $3, email_verified = $5, \
+            "UPDATE hekatekey_users SET email = coalesce($2, email), display_name = $3, \
+                 email_verified = CASE WHEN $2 IS NULL THEN email_verified ELSE $5 END, \
                  updated_at = now(), \
                  disabled_at = CASE WHEN $4 THEN NULL ELSE coalesce(disabled_at, now()) END \
              WHERE user_id = $1",
@@ -736,11 +821,129 @@ fn document(user: &PlannedUser) -> Map<String, Value> {
     document
 }
 
+fn uses_client_credentials(client: &PlannedClient) -> bool {
+    client
+        .metadata
+        .grant_types()
+        .iter()
+        .any(|g| g == GRANT_CLIENT_CREDENTIALS)
+}
+
+/// The service account of `client`, with what the export says of it
+/// (`exported`); none for a client without `client_credentials`. A re-run
+/// keeps its id.
+#[allow(clippy::too_many_arguments)]
+async fn write_service_account(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    client: &PlannedClient,
+    client_id: &str,
+    exported: Option<&PlannedServiceAccount>,
+    group_ids: &BTreeMap<&str, Uuid>,
+    roles: &RoleIds,
+    clients: &BTreeMap<&str, String>,
+    summary: &mut ImportSummary,
+) -> Result<(), Error> {
+    let known = keycloak_service_account_store::of_client(&mut **tx, client_id).await?;
+    if !uses_client_credentials(client) {
+        if let Some(account) = known {
+            keycloak_service_account_store::delete(&mut **tx, org_id, account.user_id).await?;
+        }
+        return Ok(());
+    }
+    let mut account = match known {
+        Some(account) => account,
+        None => {
+            // Keycloak's id, unless another user has it.
+            let kept = match exported.and_then(PlannedServiceAccount::account_id) {
+                Some(id) => sqlx::query_scalar::<_, bool>(
+                    "SELECT NOT EXISTS (SELECT 1 FROM hekatekey_users WHERE user_id = $1) \
+                     AND NOT EXISTS (SELECT 1 FROM hekatekey_keycloak_service_accounts WHERE user_id = $1)",
+                )
+                .bind(id)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(db_err)?
+                .then_some(id),
+                None => None,
+            };
+            let username = service_account_username(&client.keycloak_client_id);
+            let taken: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM hekatekey_keycloak_service_accounts \
+                 WHERE org_id = $1 AND username = $2)",
+            )
+            .bind(org_id)
+            .bind(&username)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db_err)?;
+            if taken {
+                finding(
+                    summary,
+                    Severity::Skipped,
+                    format!("user:{username}"),
+                    "another client's service account has this username".to_string(),
+                );
+                return Ok(());
+            }
+            let account = ServiceAccount {
+                user_id: kept.unwrap_or_else(|| client_subject_uuid(client_id)),
+                client_id: client_id.to_string(),
+                username,
+                enabled: true,
+                first_name: None,
+                last_name: None,
+                attributes: serde_json::json!({}),
+                created_at: chrono::Utc::now(),
+            };
+            keycloak_service_account_store::create(&mut **tx, org_id, &account).await?;
+            account
+        }
+    };
+    summary.service_accounts += 1;
+    let Some(exported) = exported else {
+        return Ok(());
+    };
+    account.enabled = exported.enabled;
+    account.first_name = exported.first_name.clone();
+    account.last_name = exported.last_name.clone();
+    for (name, values) in &exported.attributes {
+        account.attributes[name] = serde_json::json!(values);
+    }
+    keycloak_service_account_store::update(&mut **tx, &account).await?;
+    for path in &exported.groups {
+        if let Some(group_id) = group_ids.get(path.as_str()) {
+            keycloak_service_account_store::set_group(&mut **tx, account.user_id, *group_id, true)
+                .await?;
+        }
+    }
+    let held = roles.mapped(&exported.realm_roles, &exported.client_roles, clients);
+    sqlx::query(
+        "INSERT INTO hekatekey_keycloak_service_account_roles (user_id, role_id) \
+         SELECT $1, unnest($2::uuid[]) ON CONFLICT DO NOTHING",
+    )
+    .bind(account.user_id)
+    .bind(&held)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
 /// Role ids by (Hekatekey client id, or `None` for the realm, name).
 #[derive(Default)]
 struct RoleIds(BTreeMap<(Option<String>, String), Uuid>);
 
 impl RoleIds {
+    fn of_client(client_id: &str, roles: BTreeMap<&'static str, Uuid>) -> Self {
+        RoleIds(
+            roles
+                .into_iter()
+                .map(|(name, id)| ((Some(client_id.to_string()), name.to_string()), id))
+                .collect(),
+        )
+    }
+
     fn get(&self, client: Option<&str>, name: &str) -> Option<Uuid> {
         self.0
             .get(&(client.map(str::to_string), name.to_string()))
@@ -770,18 +973,18 @@ impl RoleIds {
     }
 }
 
-/// Realm and client roles, then their composites. A realm role named like
-/// one of Hekatekey's membership roles is left out (those are realm roles
-/// already; map it with --map-role); a client role of a client not
-/// imported is too.
+/// Realm and client roles, then their composites, added to `ids`. A realm
+/// role named like one of Hekatekey's membership roles is left out (those
+/// are realm roles already; map it with --map-role); a client role of a
+/// client not imported is too.
 async fn write_roles(
     tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
     plan: &ImportPlan,
     clients: &BTreeMap<&str, String>,
+    mut ids: RoleIds,
     summary: &mut ImportSummary,
 ) -> Result<RoleIds, Error> {
-    let mut ids = RoleIds::default();
     for role in &plan.roles {
         let client_id = match role.client.as_deref() {
             None => {

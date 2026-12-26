@@ -85,6 +85,20 @@ pub fn check_email(email: Option<&str>) -> Result<Option<&str>, Error> {
     }
 }
 
+/// `raw` as an account's email (trimmed, lowercase), if mail and a sign-in
+/// can use it.
+pub fn usable_email(raw: &str) -> Option<String> {
+    let email = raw.trim().to_ascii_lowercase();
+    let (local, domain) = email.split_once('@')?;
+    let usable = email.len() <= 254
+        && !email.chars().any(char::is_whitespace)
+        && !local.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.');
+    usable.then_some(email)
+}
+
 /// The refusal for an account without an email in more than one organization.
 pub fn one_organization_only() -> Error {
     Error::bad_request("an account without an email belongs to one organization only")

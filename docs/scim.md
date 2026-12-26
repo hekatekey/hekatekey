@@ -81,8 +81,9 @@ many organizations. A SCIM **User** is one organization's view of one of its
   are one name. It does not have to be an email. It is the name the member
   signs in with where the organization is known, the `preferred_username` of
   tokens and the `username` of the Keycloak Admin API; a `userName` equal to
-  another member's email is refused (`409 uniqueness`), and so is an email
-  equal to another member's `userName`.
+  the email of any other account is refused (`409 uniqueness`), and so is an
+  email equal to another member's `userName`. Only a value that changes is
+  checked.
 - `active` is the membership: `false` suspends it, which blocks the member
   from signing in to or acting in this organization and ends their sessions,
   refresh tokens and access tokens there, at once. `true` lifts the
@@ -101,7 +102,8 @@ many organizations. A SCIM **User** is one organization's view of one of its
 - Everything else (`name`, `displayName`, `emails`, `phoneNumbers`,
   `addresses`, `title`, the enterprise extension, ...) is stored as the
   organization's view and returned as written, canonicalized (lowercase
-  email domains, ISO 3166 country codes).
+  email domains, ISO 3166 country codes). An entry of `emails` that is not a
+  usable address is refused (`400 invalidValue`).
 
 ### Creating a User
 
@@ -121,7 +123,8 @@ many organizations. A SCIM **User** is one organization's view of one of its
 
 While an owned account belongs to no other organization, SCIM changes to
 its primary email and display name also change the account, and SCIM may set
-its password. Once the person joins another organization, that stops:
+its password. Removing `emails` removes the account's email, unless the
+`userName` is one; a new `userName` alone never does. Once the person joins another organization, that stops:
 another organization now depends on the account, and SCIM on one of them
 must not take it over.
 
@@ -213,12 +216,12 @@ plugs in with `HekatekeyState::with_event_sink`:
 
 | SCIM change | Security events |
 |---|---|
-| `active: false` | RISC `account-disabled` and CAEP `session-revoked`, for this organization |
+| `active: false` (ends the member's sessions and refresh tokens, offline ones included, in this organization) | RISC `account-disabled` and CAEP `session-revoked`, for this organization |
 | `active: true` again | RISC `account-enabled` |
 | role changed | CAEP `token-claims-change` (`{"role": ...}`) |
 | password set | CAEP `credential-change` (`password`, `update`) and `session-revoked` (every session) |
 | the account's email changed | RISC `identifier-changed` (subject: the old email, `new-value`: the new one), for every organization of the account |
-| `DELETE` | RISC `account-purged` for this organization (and `session-revoked` when the account remains a member elsewhere) |
+| `DELETE` | CAEP `session-revoked` and RISC `account-purged`, for this organization |
 
 Group membership changes are audited only: no CAEP or RISC event describes
 them, and group memberships are not in tokens.

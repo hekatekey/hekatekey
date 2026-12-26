@@ -227,11 +227,7 @@ impl OrganizationStore for PgOrganizationStore {
         if email.is_none() {
             // The row lock keeps a membership from being added meanwhile
             // (`check_join` takes it too).
-            sqlx::query("SELECT 1 FROM hekatekey_users WHERE user_id = $1 FOR UPDATE")
-                .bind(user_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(db_err)?;
+            member_names::lock_account(&mut tx, user_id).await?;
             let organizations: i64 =
                 sqlx::query_scalar("SELECT count(*) FROM hekatekey_memberships WHERE user_id = $1")
                     .bind(user_id)
@@ -352,6 +348,7 @@ impl OrganizationStore for PgOrganizationStore {
     #[tracing::instrument(skip(self), fields(%org_id, %user_id))]
     async fn remove_member(&self, org_id: Uuid, user_id: Uuid) -> Result<(), Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        member_names::lock_account(&mut tx, user_id).await?;
         let result =
             sqlx::query("DELETE FROM hekatekey_memberships WHERE org_id = $1 AND user_id = $2")
                 .bind(org_id)

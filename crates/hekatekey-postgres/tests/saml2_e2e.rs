@@ -117,7 +117,7 @@ async fn saml2_provider_and_sp_client_crud_with_org_isolation() {
             display_name: "Okta Workforce".into(),
             entity_id: "https://idp.okta.example/app/1".into(),
             sso_url: "https://idp.okta.example/sso/saml".into(),
-            x509_cert_pem: signer.cert_pem().to_string(),
+            x509_certs_pem: vec![signer.cert_pem().to_string()],
             name_id_format: NAMEID_FORMAT_EMAIL.into(),
             want_assertions_signed: true,
             enabled: true,
@@ -148,7 +148,7 @@ async fn saml2_provider_and_sp_client_crud_with_org_isolation() {
                 display_name: "Okta Updated".into(),
                 entity_id: idp.entity_id.clone(),
                 sso_url: idp.sso_url.clone(),
-                x509_cert_pem: idp.x509_cert_pem.clone(),
+                x509_certs_pem: idp.x509_certs_pem.clone(),
                 name_id_format: idp.name_id_format.clone(),
                 want_assertions_signed: true,
                 enabled: true,
@@ -235,7 +235,7 @@ async fn saml2_sp_initiated_login_acs_session_and_replay_rejection() {
         "https://idp.enterprise.test",
         "https://idp.enterprise.test/sso",
         None,
-        idp_signer.cert_pem(),
+        &[idp_signer.cert_pem()],
     )
     .unwrap();
     let parsed_meta = parse_idp_metadata(&idp_meta_xml).unwrap();
@@ -247,7 +247,7 @@ async fn saml2_sp_initiated_login_acs_session_and_replay_rejection() {
             display_name: "Enterprise Okta".into(),
             entity_id: parsed_meta.entity_id.clone(),
             sso_url: parsed_meta.preferred_sso_url().unwrap().to_string(),
-            x509_cert_pem: parsed_meta.x509_cert_pem.clone(),
+            x509_certs_pem: parsed_meta.x509_certs_pem.clone(),
             name_id_format: parsed_meta.preferred_name_id_format().to_string(),
             want_assertions_signed: true,
             enabled: true,
@@ -324,7 +324,7 @@ async fn saml2_sp_initiated_login_acs_session_and_replay_rejection() {
         &built.base64,
         &SamlResponseValidationParams {
             idp_entity_id: &provider.entity_id,
-            idp_x509_cert_pem: &provider.x509_cert_pem,
+            idp_x509_certs_pem: &provider.x509_certs_pem,
             sp_entity_id: &sp_entity_id,
             acs_url: &acs_url,
             expected_in_response_to: None,
@@ -451,7 +451,8 @@ async fn saml2_idp_metadata_and_signed_response_verification() {
     let idp_sso_url = format!("https://id.hekatekey.test/saml/{}/idp/sso", org.org_id);
     let idp_signer = make_signer(SigningAlgorithm::Es256, &idp_entity_id);
     let idp_meta =
-        generate_idp_metadata(&idp_entity_id, &idp_sso_url, None, idp_signer.cert_pem()).unwrap();
+        generate_idp_metadata(&idp_entity_id, &idp_sso_url, None, &[idp_signer.cert_pem()])
+            .unwrap();
     let parsed_idp = parse_idp_metadata(&idp_meta).unwrap();
     assert_eq!(parsed_idp.entity_id, idp_entity_id);
 
@@ -494,7 +495,7 @@ async fn saml2_idp_metadata_and_signed_response_verification() {
         &built.base64,
         &SamlResponseValidationParams {
             idp_entity_id: &parsed_idp.entity_id,
-            idp_x509_cert_pem: &parsed_idp.x509_cert_pem,
+            idp_x509_certs_pem: &parsed_idp.x509_certs_pem,
             sp_entity_id: &sp.entity_id,
             acs_url: &sp.acs_url,
             expected_in_response_to: Some(&req_id),
@@ -507,6 +508,55 @@ async fn saml2_idp_metadata_and_signed_response_verification() {
     .unwrap();
     assert_eq!(verified.name_id, "grace@idp-org.test");
     assert_eq!(verified.groups, vec!["platform"]);
+
+    pool.close().await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_provider_keeps_its_certificate_through_the_migration_to_several() {
+    let Some((pool, db)) = isolated_pool("certs").await else {
+        return;
+    };
+    let org = PgOrganizationStore::new(pool.clone())
+        .create_organization("Acme Corp")
+        .await
+        .unwrap();
+    // The table as `0012_saml` left it.
+    for statement in [
+        "DELETE FROM hekatekey_schema_migrations WHERE version LIKE '%\\_saml\\_signing\\_keys'",
+        "DROP TABLE hekatekey_saml_signing_keys",
+        "ALTER TABLE hekatekey_saml_identity_providers DROP COLUMN x509_certs_pem",
+        "ALTER TABLE hekatekey_saml_identity_providers ADD COLUMN x509_cert_pem TEXT NOT NULL",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO hekatekey_saml_identity_providers \
+            (id, org_id, alias, display_name, entity_id, sso_url, x509_cert_pem) \
+         VALUES ($1, $2, 'corp', 'Corp', 'https://idp.test', 'https://idp.test/sso', 'the one')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(org.org_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let saml = PgSamlStore::new(pool.clone());
+    // The second time as if the bundle had changed: it runs again.
+    for _ in 0..2 {
+        hekatekey_postgres::schema::migrate(&pool).await.unwrap();
+        let provider = saml
+            .get_provider_by_alias(org.org_id, "corp")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(provider.x509_certs_pem, ["the one"]);
+        sqlx::query("UPDATE hekatekey_schema_migrations SET checksum_sha256 = 'stale'")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
 
     pool.close().await;
     db.cleanup().await;

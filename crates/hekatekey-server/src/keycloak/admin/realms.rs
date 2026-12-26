@@ -14,6 +14,8 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use chrono::{DateTime, Utc};
+use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_realm::{self, REALM_COLLECTIONS};
 use hekatekey_identity::keycloak_storage::KeycloakRealm;
 use hekatekey_identity::signing_key::SigningAlgorithm;
@@ -21,13 +23,18 @@ use hekatekey_identity::storage::SettingsScope;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
+use super::identity_providers::MASKED_SECRET;
 use super::{
     created, db, find_realm, log_without_effect, object, realm_name, without_effect, Admin,
     KcError, KcResult, Realm, MASTER_REALM,
 };
+use crate::auth::admin_routes::sign_out_organization;
 use crate::oauth::resources::is_valid_slug;
 use crate::settings::{EffectiveSettings, OrganizationSettings};
 use crate::{HekatekeyState, Principal};
+
+/// The members of `smtpServer` that are never read back.
+const SMTP_SECRETS: [&str; 2] = ["password", "authTokenClientSecret"];
 
 async fn load(state: &HekatekeyState, org_id: Uuid) -> KcResult<KeycloakRealm> {
     state
@@ -52,6 +59,12 @@ async fn representation(state: &HekatekeyState, org: &KeycloakRealm) -> KcResult
             realm[key] = value;
         }
     }
+    for secret in SMTP_SECRETS {
+        if let Some(value) = realm.pointer_mut(&format!("/smtpServer/{secret}")) {
+            *value = json!(MASKED_SECRET);
+        }
+    }
+    realm["notBefore"] = json!(org.tokens_not_before.map_or(0, |at| at.timestamp()));
     let settings = state.org_settings(org.org_id).await?;
     let own = own_settings(state, org.org_id).await?;
     let deployment = state.global_settings().await?;
@@ -70,7 +83,7 @@ async fn representation(state: &HekatekeyState, org: &KeycloakRealm) -> KcResult
 }
 
 /// The fields that are the organization's or its settings', never kept.
-const LIVE: [&str; 4] = ["id", "realm", "displayName", "enabled"];
+const LIVE: [&str; 5] = ["id", "realm", "displayName", "enabled", "notBefore"];
 
 /// The realm signing algorithm, backed by `OrganizationSettings::signing_algorithm`.
 const SIGNING_ALGORITHM: &str = "defaultSignatureAlgorithm";
@@ -286,6 +299,23 @@ fn sign_in_switches(body: &Map<String, Value>) -> KcResult<SignInSwitches> {
     })
 }
 
+/// The `notBefore` of `body`, when it has one: whole seconds since the
+/// epoch, `0` for none (Keycloak's `int`).
+fn not_before(body: &serde_json::Map<String, Value>) -> KcResult<Option<Option<DateTime<Utc>>>> {
+    let Some(value) = body.get("notBefore").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let seconds = value
+        .as_i64()
+        .filter(|s| (0..=i64::from(i32::MAX)).contains(s))
+        .ok_or_else(|| {
+            KcError::bad_request("notBefore: seconds since the epoch, or 0 for no limit")
+        })?;
+    Ok(Some(
+        DateTime::from_timestamp(seconds, 0).filter(|_| seconds > 0),
+    ))
+}
+
 /// Keep the fields of `body` that are neither the organization's, its
 /// settings' nor a collection, over the ones kept before (a field left
 /// out or `null` stays as it was, as in Keycloak's `updateRealm`).
@@ -309,7 +339,16 @@ async fn keep_fields(
         {
             continue;
         }
-        document[key] = value.clone();
+        let mut value = value.clone();
+        if key == "smtpServer" {
+            // A masked secret sent back is the one kept.
+            for secret in SMTP_SECRETS {
+                if value.get(secret).is_some_and(|v| v == MASKED_SECRET) {
+                    value[secret] = document[key][secret].clone();
+                }
+            }
+        }
+        document[key] = value;
     }
     state
         .keycloak()
@@ -393,7 +432,14 @@ pub(super) async fn list(
         realms.push(master());
     }
     for org in rows.into_iter().filter(|org| admin.lists(org.org_id)) {
-        realms.push(representation(&state, &org).await?);
+        realms.push(if admin.sees_realm() {
+            representation(&state, &org).await?
+        } else {
+            json!({ "realm": realm_name(org.org_id, org.slug) })
+        });
+    }
+    if realms.is_empty() {
+        return Err(KcError::forbidden());
     }
     Ok(Json(Value::Array(realms)))
 }
@@ -415,6 +461,17 @@ pub(super) async fn get(
         };
     }
     let realm = admin.realm(&state, &realm).await?;
+    if !admin.sees_realm() {
+        // What `RealmAdminResource.getRealm` shows any other administrator.
+        let org = load(&state, realm.org_id).await?;
+        return Ok(Json(json!({
+            "id": org.org_id,
+            "realm": realm.name,
+            "displayName": org.name,
+            "enabled": !org.suspended
+        }))
+        .into_response());
+    }
     let shown = representation(&state, &load(&state, realm.org_id).await?).await?;
     let inert = shown.as_object().map(keycloak_realm::realm_without_effect);
     let response = Json(shown).into_response();
@@ -466,6 +523,7 @@ pub(super) async fn create(
         .and_then(Value::as_str)
         .ok_or_else(|| KcError::bad_request("realm is required"))?;
     let name = checked_name(name)?;
+    let not_before = not_before(&body)?;
     if find_realm(&state, &name).await?.is_some() {
         return Err(KcError::conflict("Conflict detected. See logs for details"));
     }
@@ -489,6 +547,22 @@ pub(super) async fn create(
             400 => KcError::conflict("Conflict detected. See logs for details"),
             _ => KcError::internal("setting a realm name", e),
         });
+    }
+    admin
+        .audit(
+            &state,
+            org.org_id,
+            AuditEventType::OrganizationCreated,
+            None,
+            json!({ "name": display }),
+        )
+        .await;
+    if let Some(at) = not_before {
+        state
+            .storage
+            .admin
+            .set_tokens_not_before(org.org_id, at)
+            .await?;
     }
     if body.get("enabled") == Some(&Value::Bool(false)) {
         set_enabled(&state, &admin, org.org_id, false).await?;
@@ -522,16 +596,30 @@ async fn set_enabled(
     let store = &state.storage.admin;
     store.set_organization_suspended(org_id, !enabled).await?;
     if !enabled {
-        store.revoke_all_sessions_for_org(org_id).await?;
+        sign_out_organization(state, org_id).await?;
+        crate::ssf::events::organization_sessions_revoked(
+            state,
+            org_id,
+            "The organization was suspended by a platform operator",
+        )
+        .await;
     }
+    let event_type = if enabled {
+        AuditEventType::OrganizationReactivated
+    } else {
+        AuditEventType::OrganizationSuspended
+    };
+    admin
+        .audit(state, org_id, event_type, None, json!({}))
+        .await;
     Ok(())
 }
 
 /// Update a realm: `displayName` renames the organization, `realm` changes
 /// its slug, `enabled` suspends or reactivates it (operators), the
 /// lifetimes and sign-in switches change its settings (see
-/// [`apply_settings`]) and every other
-/// field is kept (see [`keep_fields`]).
+/// [`apply_settings`]), `notBefore` refuses what was issued earlier, and
+/// every other field is kept (see [`keep_fields`]).
 pub(super) async fn update(
     State(state): State<HekatekeyState>,
     admin: Admin,
@@ -547,7 +635,16 @@ pub(super) async fn update(
     let body = object(body)?;
     check_fields(&body)?;
     let current = load(&state, realm.org_id).await?;
+    let before = representation(&state, &current).await?;
+    let not_before = not_before(&body)?;
     apply_settings(&state, &admin, realm.org_id, &body).await?;
+    if let Some(at) = not_before.filter(|at| *at != current.tokens_not_before) {
+        state
+            .storage
+            .admin
+            .set_tokens_not_before(realm.org_id, at)
+            .await?;
+    }
     if let Some(display) = body.get("displayName").and_then(Value::as_str) {
         if !display.trim().is_empty() && display != current.name {
             state
@@ -576,6 +673,23 @@ pub(super) async fn update(
         }
     }
     keep_fields(&state, realm.org_id, &body).await?;
+    let after = representation(&state, &load(&state, realm.org_id).await?).await?;
+    let changes: Vec<&String> = after
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, value)| before.get(key.as_str()) != Some(*value))
+        .map(|(key, _)| key)
+        .collect();
+    admin
+        .audit(
+            &state,
+            realm.org_id,
+            AuditEventType::OrganizationUpdated,
+            None,
+            json!({ "changes": changes }),
+        )
+        .await;
     let inert = keycloak_realm::realm_without_effect(&body);
     log_without_effect("realm", &realm.name, &inert);
     let response = StatusCode::NO_CONTENT.into_response();
@@ -611,6 +725,15 @@ pub(super) async fn delete(
         .delete_orphaned_accounts(&owned)
         .await
         .map_err(db("deleting a realm's accounts"))?;
+    admin
+        .audit(
+            &state,
+            realm.org_id,
+            AuditEventType::OrganizationDeleted,
+            None,
+            json!({}),
+        )
+        .await;
     tracing::warn!(org_id = %realm.org_id, actor = %admin.principal.audit_id(), "keycloak admin: realm deleted");
     Ok(StatusCode::NO_CONTENT.into_response())
 }

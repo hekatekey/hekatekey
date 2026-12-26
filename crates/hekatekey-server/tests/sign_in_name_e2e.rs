@@ -133,8 +133,13 @@ impl World {
 
     /// Sign `name` in to the realm; the token response.
     async fn tokens(&self, name: &str) -> Value {
+        self.tokens_for(name, &[]).await
+    }
+
+    /// [`Self::tokens`] of a request with the parameters `extra`.
+    async fn tokens_for(&self, name: &str, extra: &[(&str, &str)]) -> Value {
         let browser = Browser::new(&self.app);
-        let (login, request) = self.page(&browser, true, &[]).await;
+        let (login, request) = self.page(&browser, true, extra).await;
         // The consent is remembered from an earlier sign-in.
         let landing = match browser.login(&login, name, PASSWORD).await {
             Landing::Page(consent) => browser.approve(&consent).await,
@@ -162,6 +167,22 @@ impl World {
                 .json(&json!({ "email": email, "password": password })),
         )
         .await
+    }
+
+    /// Change one's own profile in the realm's Account API.
+    async fn account(&self, tokens: &Value, email: &str) -> Resp {
+        let account = bearer(tokens["access_token"].as_str().unwrap())
+            .post(self.app.url("/realms/acme/account"))
+            .json(&json!({ "email": email, "firstName": "A", "lastName": "B" }));
+        send(account).await
+    }
+
+    /// A SCIM client of the organization, and its Users URL.
+    async fn scim(&self) -> (reqwest::Client, String) {
+        let org = &self.owner.org;
+        let token = mint(&self.app, &self.owner.api, org, json!({ "name": "idp" })).await;
+        let url = self.app.url(&format!("/scim/v2/{org}/Users"));
+        (bearer(token["token"].as_str().unwrap()), url)
     }
 
     /// Invite `email`, and accept it as `user`.
@@ -311,12 +332,34 @@ async fn the_profile_does_not_choose_the_user_name_tokens_carry() {
         .json(&json!({ "preferredUsername": "ada" }));
     let changed = send(changed).await;
     assert_eq!(changed.status, 200, "{}", changed.text);
-    let tokens = world.tokens("owner@example.com").await;
-    let (_, claims) = decode_jwt(tokens["access_token"].as_str().unwrap());
-    assert_eq!(claims["preferred_username"], "owner@example.com");
-    let tokens = world.tokens("ada@example.com").await;
-    let (_, claims) = decode_jwt(tokens["access_token"].as_str().unwrap());
-    assert_eq!(claims["preferred_username"], "ada", "signed in by email");
+    // Asked for by scope, and by the `claims` parameter with and without it.
+    let asked = json!({
+        "id_token": { "preferred_username": { "essential": true } },
+        "userinfo": { "preferred_username": null },
+    });
+    let asked = asked.to_string();
+    for extra in [
+        &[][..],
+        &[("claims", asked.as_str())],
+        &[("claims", asked.as_str()), ("scope", "openid")],
+    ] {
+        for (email, name) in [
+            ("owner@example.com", "owner@example.com"),
+            ("ada@example.com", "ada"),
+        ] {
+            let tokens = world.tokens_for(email, extra).await;
+            let access = tokens["access_token"].as_str().unwrap();
+            let (_, id_token) = decode_jwt(tokens["id_token"].as_str().unwrap());
+            let (_, claims) = decode_jwt(access);
+            let info = "/realms/acme/protocol/openid-connect/userinfo";
+            let info = send(bearer(access).get(world.app.url(info))).await.body;
+            assert_eq!(id_token["preferred_username"], name, "{extra:?}");
+            assert_eq!(info["preferred_username"], name, "{extra:?}: {info}");
+            let carried = claims.get("preferred_username");
+            assert!(carried.is_none_or(|c| c == name), "{extra:?}: {claims}");
+            assert!(carried.is_some() || extra.len() == 2, "{claims}");
+        }
+    }
     world.done().await;
 }
 
@@ -786,5 +829,134 @@ async fn scim_creates_users_without_an_email_too() {
             .await
             .unwrap();
     assert_eq!(left, 0);
+    world.done().await;
+}
+
+/// With the email as the user name, the name is the account's own email: an
+/// address that is not cannot be typed into it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_name_is_the_accounts_email_and_never_only_a_typed_one() {
+    let Some(world) = world("name_typed", json!({})).await else {
+        return;
+    };
+    world
+        .set(json!({ "registrationEmailAsUsername": true }))
+        .await;
+    // Accounts of the deployment: one that has nothing to do with the realm,
+    // and one that joined it and still has its own organization.
+    signup(&world.app, "ceo@example.com", "Initech").await;
+    let eve = signup(&world.app, "eve@example.com", "Globex").await;
+    assert_eq!(world.invite(&eve, "eve@example.com").await.status, 200);
+    let path = format!("/users/{}", eve.user_id);
+    let tokens = world.tokens("eve@example.com").await;
+    for typed in ["ceo@example.com", "CEO@example.com", "eve@new.test"] {
+        let refused = world.account(&tokens, typed).await;
+        assert_eq!(refused.status, 400, "{typed}: {}", refused.text);
+        assert_eq!(refused.body["field"], "email");
+        let refused = world.update(&eve.user_id, json!({ "email": typed })).await;
+        assert_eq!(refused.status, 400, "{typed}: {}", refused.text);
+        let user = world.get(&path).await.body;
+        assert_eq!(user["username"], "eve@example.com", "{typed}");
+        assert_eq!(user["email"], "eve@example.com", "{typed}");
+    }
+    // The other fields still change.
+    let same = world.account(&tokens, "Eve@example.com").await;
+    assert_eq!(same.status, 204, "{}", same.text);
+    let user = world.get(&path).await.body;
+    assert_eq!(
+        (&user["username"], &user["firstName"]),
+        (&json!("eve@example.com"), &json!("A"))
+    );
+
+    // The realm's own account moves to a free address only.
+    let ada = world.user(json!({ "email": "ada@example.com" })).await;
+    let tokens = world.tokens("ada@example.com").await;
+    let taken = world.account(&tokens, "ceo@example.com").await;
+    assert_eq!(taken.status, 409, "{}", taken.text);
+    assert_eq!(world.account(&tokens, "ada@new.test").await.status, 204);
+    assert_eq!(world.login("ada@new.test", PASSWORD).await.status, 200);
+    let user = world.get(&format!("/users/{ada}")).await.body;
+    assert_eq!(user["username"], "ada@new.test");
+
+    // Nor is another account's address a name where names are free.
+    world
+        .set(json!({ "registrationEmailAsUsername": false }))
+        .await;
+    let named = json!({ "username": "ceo@example.com" });
+    assert_eq!(world.update(&ada, named.clone()).await.status, 409);
+    assert_eq!(world.try_user(named).await.status, 409);
+    world.done().await;
+}
+
+/// An address that no mail reaches is an error on every path, and what the
+/// account had stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unusable_email_is_refused_and_removes_nothing() {
+    let Some(world) = world("name_unusable", json!({})).await else {
+        return;
+    };
+    let id = world
+        .user(json!({ "username": "ada", "email": "ada@example.com" }))
+        .await;
+    let tokens = world.tokens("ada").await;
+    let (scim, users) = world.scim().await;
+    let user = format!("{users}/{id}");
+    for unusable in ["ada", "ada@localhost", "ada@.test", "ada@example."] {
+        let emails = json!([{ "value": unusable, "primary": true }]);
+        let operation = json!({ "op": "replace", "path": "emails", "value": emails });
+        let patch = json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [operation],
+        });
+        let put = json!({ "schemas": [USER_SCHEMA], "userName": "ada", "emails": emails });
+        let post = json!({ "schemas": [USER_SCHEMA], "userName": "new", "emails": emails });
+        for request in [
+            scim.patch(&user).json(&patch),
+            scim.put(&user).json(&put),
+            scim.post(&users).json(&post),
+        ] {
+            let refused = send(request).await;
+            assert_eq!(refused.status, 400, "{unusable}: {}", refused.text);
+            assert_eq!(refused.body["scimType"], "invalidValue", "{unusable}");
+        }
+        let refused = world.update(&id, json!({ "email": unusable })).await;
+        assert_eq!(refused.status, 400, "{unusable}: {}", refused.text);
+        let refused = world.account(&tokens, unusable).await;
+        assert_eq!(refused.status, 400, "{unusable}: {}", refused.text);
+        assert_eq!(refused.body["errorMessage"], "error-invalid-email");
+        let user = world.get(&format!("/users/{id}")).await.body;
+        assert_eq!(user["email"], "ada@example.com", "{unusable}");
+    }
+    assert_eq!(world.login("ada@example.com", PASSWORD).await.status, 200);
+    world.done().await;
+}
+
+/// `email: ""` removes the address the account signs in with, also when the
+/// realm's own record of the user has none.
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_the_email_removes_the_accounts() {
+    let Some(world) = world("name_remove", json!({})).await else {
+        return;
+    };
+    let (scim, users) = world.scim().await;
+    let user = json!({
+        "schemas": [USER_SCHEMA], "userName": "bob@example.com", "password": PASSWORD
+    });
+    let made = send(scim.post(&users).json(&user)).await;
+    assert_eq!(made.status, 201, "{}", made.text);
+    assert_eq!(made.body.get("emails"), None, "only the account has it");
+    let id = made.body["id"].as_str().unwrap().to_string();
+    // A new name is no word about the email.
+    let named = json!({ "schemas": [USER_SCHEMA], "userName": "bob" });
+    let named = send(scim.put(format!("{users}/{id}")).json(&named)).await;
+    assert_eq!(named.status, 200, "{}", named.text);
+    assert_eq!(world.login("bob@example.com", PASSWORD).await.status, 200);
+
+    let removed = world.update(&id, json!({ "email": "" })).await;
+    assert_eq!(removed.status, 204, "{}", removed.text);
+    let user = world.get(&format!("/users/{id}")).await.body;
+    assert_eq!(user.get("email"), None, "{user}");
+    assert_eq!(world.login("bob@example.com", PASSWORD).await.status, 401);
+    assert!(world.passes(true, "bob", PASSWORD).await);
     world.done().await;
 }

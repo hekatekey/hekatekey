@@ -24,7 +24,7 @@
 //!
 //! **Accounts an organization owns.** Creating a User for an email no
 //! account has creates the account, and that organization *owns* it: while
-//! the account belongs to no other organization, SCIM updates also change
+//! nothing else relies on the account, SCIM updates also change
 //! the account's email and display name, and SCIM may set its password.
 //! Creating a User for an email an account already has links that account
 //! instead (adding the membership when missing): the organization's view is
@@ -42,7 +42,8 @@
 //!
 //! **Deleting** a User removes the membership (and the member from the
 //! organization's groups); the account itself is deleted only when the
-//! organization owns it and it belongs to no other organization.
+//! organization owns it, it belongs to no other organization and is not a
+//! platform operator's.
 //!
 //! # Concurrency
 //!
@@ -161,6 +162,31 @@ impl ScimUserRecord {
     }
 }
 
+/// What a write does to the email of the account itself. Only an
+/// organization that created the account and shares it with no other can
+/// change it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccountEmail {
+    /// Leave it as it is.
+    Keep,
+    /// Create the account with this email, or (`None`) without one; on an
+    /// update, change it where the organization can and leave it elsewhere.
+    Set(Option<String>),
+    /// As `Set`, but refuse the whole write
+    /// ([`ScimStoreError::Mutability`]) where the organization cannot.
+    Require(Option<String>),
+}
+
+impl AccountEmail {
+    /// The email asked for, if any.
+    pub fn address(&self) -> Option<&str> {
+        match self {
+            Self::Keep => None,
+            Self::Set(email) | Self::Require(email) => email.as_deref(),
+        }
+    }
+}
+
 /// The full desired state of a User, written by a create or an update.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UserWrite {
@@ -176,9 +202,7 @@ pub struct UserWrite {
     pub active: Option<bool>,
     /// An Argon2id hash to set as the account password.
     pub password_hash: Option<String>,
-    /// The email the account is created with (and kept at, while the
-    /// organization owns it). `None`: an account without one.
-    pub account_email: Option<String>,
+    pub account_email: AccountEmail,
     pub account_display_name: Option<String>,
 }
 

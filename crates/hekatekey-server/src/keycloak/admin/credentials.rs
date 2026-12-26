@@ -13,10 +13,11 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
+use hekatekey_identity::audit::AuditEventType;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::users::record;
+use super::service_accounts::{account, account_to_change, Account};
 use super::{db, millis, Admin, KcError, KcResult, Realm};
 use crate::HekatekeyState;
 
@@ -110,7 +111,9 @@ pub(super) async fn list(
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
-    let user = record(&state, realm.org_id, &id).await?;
+    let Account::Member(user) = account(&state, realm.org_id, &id).await? else {
+        return Ok(Json(json!([])));
+    };
     let stored = stored(&state, user.user_id).await?;
     Ok(Json(Value::Array(representations(user.user_id, &stored))))
 }
@@ -132,7 +135,9 @@ pub(super) async fn delete(
     Path((realm, id, credential)): Path<(String, String, String)>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
-    let user = record(&state, realm.org_id, &id).await?;
+    let user = account_to_change(&state, &admin, &realm, &id)
+        .await?
+        .member()?;
     let not_found = || KcError::not_found("Credential not found");
     let wanted = Uuid::parse_str(&credential).map_err(|_| not_found())?;
     let stored = stored(&state, user.user_id).await?;
@@ -155,6 +160,15 @@ pub(super) async fn delete(
         _ => state.hardening.mfa.disable_totp(user.user_id).await?,
     }
     tracing::info!(org_id = %realm.org_id, user_id = %user.user_id, kind, actor = %admin.principal.audit_id(), "keycloak admin: credential removed");
+    admin
+        .audit(
+            &state,
+            realm.org_id,
+            AuditEventType::CredentialRemoved,
+            Some(user.user_id),
+            json!({ "kind": kind, "credentialId": wanted }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 

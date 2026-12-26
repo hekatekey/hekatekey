@@ -113,7 +113,7 @@ async fn saml2_http_sp_and_idp_full_end_to_end() {
         "https://okta.corp.test/app/1",
         "https://okta.corp.test/sso",
         None,
-        okta_signer.cert_pem(),
+        &[okta_signer.cert_pem()],
     )
     .unwrap();
 
@@ -355,7 +355,7 @@ async fn saml2_http_sp_and_idp_full_end_to_end() {
         &saml_resp_b64,
         &SamlResponseValidationParams {
             idp_entity_id: &parsed_idp.entity_id,
-            idp_x509_cert_pem: &parsed_idp.x509_cert_pem,
+            idp_x509_certs_pem: &parsed_idp.x509_certs_pem,
             sp_entity_id: "https://legacy-sp.corp.test/metadata",
             acs_url: "https://legacy-sp.corp.test/saml/acs",
             expected_in_response_to: Some(&sp_req_id),
@@ -419,7 +419,7 @@ async fn saml2_http_sp_and_idp_full_end_to_end() {
         &kc_resp_b64,
         &SamlResponseValidationParams {
             idp_entity_id: &parsed_kc_idp.entity_id,
-            idp_x509_cert_pem: &parsed_kc_idp.x509_cert_pem,
+            idp_x509_certs_pem: &parsed_kc_idp.x509_certs_pem,
             sp_entity_id: "https://legacy-sp.corp.test/metadata",
             acs_url: "https://legacy-sp.corp.test/saml/acs",
             expected_in_response_to: Some(&kc_req_id),
@@ -499,7 +499,7 @@ async fn saml_provisioning_refuses_an_account_of_another_organization() {
             "displayName": "Corp",
             "entityId": "https://idp.acme.test",
             "ssoUrl": "https://idp.acme.test/sso",
-            "x509CertPem": signer.cert_pem(),
+            "x509CertsPem": [signer.cert_pem()],
         }))
         .send()
         .await
@@ -734,7 +734,7 @@ impl Acme {
             &page.attr("input[name=SAMLResponse]", "value").unwrap(),
             &SamlResponseValidationParams {
                 idp_entity_id: &idp.entity_id,
-                idp_x509_cert_pem: &idp.x509_cert_pem,
+                idp_x509_certs_pem: &idp.x509_certs_pem,
                 sp_entity_id: SP,
                 acs_url: ACS,
                 expected_in_response_to: Some(id),

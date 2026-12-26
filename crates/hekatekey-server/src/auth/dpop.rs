@@ -42,6 +42,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use chrono::{DateTime, Utc};
+use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::storage::{Storage, TokenBindingStore};
 use hekatekey_postgres::ClientTokenSettings;
 use hekatekey_resource::dpop::{
@@ -54,6 +55,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use super::login_hardening::{record_action, ClientContext};
 use super::token_routes::{OAuthError, TokenConfig};
 use super::{CurrentUser, HekatekeyState};
 use crate::{internal_error, ApiError, ErrorResponse};
@@ -283,6 +285,7 @@ pub struct ApiKeyTokenSettings {
 )]
 pub async fn put_api_key_token_settings(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path(key_id): Path<Uuid>,
     Json(body): Json<ApiKeyTokenSettings>,
@@ -317,6 +320,16 @@ pub async fn put_api_key_token_settings(
             404 => ApiError::new(StatusCode::NOT_FOUND, "no such API key"),
             _ => internal_error("storing API key token settings", e),
         })?;
+    record_action(
+        &state,
+        &client,
+        &user,
+        AuditEventType::ApiKeyUpdated,
+        Some(user.org_id),
+        None,
+        serde_json::json!({ "credentialId": key_id }),
+    )
+    .await;
     Ok(Json(body))
 }
 
