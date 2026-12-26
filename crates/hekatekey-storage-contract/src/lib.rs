@@ -131,6 +131,8 @@ macro_rules! identity_contract {
             identity::transfer_ownership_guard,
             identity::create_group_hierarchy_and_list_members,
             identity::group_parent_must_belong_to_the_same_org,
+            identity::groups_end_with_the_membership,
+            identity::links_end_with_the_membership,
             identity::authenticate_with_correct_wrong_and_unknown_credentials,
             identity::previous_passwords_are_kept_newest_first,
             identity::session_created_then_revoked_is_no_longer_active,
