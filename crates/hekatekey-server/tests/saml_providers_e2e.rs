@@ -1199,6 +1199,7 @@ async fn an_alias_names_one_provider_of_either_protocol() {
     let href = page.attr("a#idp-corp", "href").unwrap();
     assert_eq!(browser.get(&href).await.status, 409);
     // Until one is disabled.
+    other["alias"] = json!("corp");
     other["enabled"] = json!(false);
     let (status, answer) = corp.owner("PUT", &format!("{path}/corp"), other).await;
     assert_eq!(status, 200, "{answer}");

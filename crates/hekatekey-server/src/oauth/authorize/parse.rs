@@ -633,7 +633,11 @@ async fn parse_oidc_parameters(
         .and(get_param(params, "kc_action"))
         .and_then(|raw| raw.split(':').next().map(str::to_string))
         .filter(|alias| !alias.is_empty());
+    // An empty `kc_idp_hint` says something, unlike OAuth's parameters.
+    let mut pairs = params.pairs().iter();
+    let no_provider = pairs.any(|(name, value)| name == "kc_idp_hint" && value.is_empty());
     let idp_hint = get_param(params, "kc_idp_hint")
+        .or_else(|| no_provider.then(String::new))
         .or_else(|| get_param(params, "idp_hint"))
         .and_then(|raw| crate::broker::parse_hint(&raw));
     let login_hint = get_param(params, "login_hint").filter(|hint| hint.len() <= 320);

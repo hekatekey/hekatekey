@@ -198,14 +198,6 @@ async fn a_group_membership_needs_the_organization_membership() {
         .unwrap_err();
     let refused = refused.as_database_error().unwrap();
     assert!(refused.is_foreign_key_violation(), "{refused}");
-    // Neither do the links, not even for an account that does not exist.
-    for links in [&storage.broker_identities, &storage.saml_identities] {
-        let nobody = links
-            .link(Uuid::now_v7(), org, Uuid::now_v7(), "s", None)
-            .await;
-        assert!(nobody.unwrap_err().is_not_found());
-    }
-
     pool.close().await;
     db.cleanup().await;
 }

@@ -134,6 +134,7 @@ impl SafeFetcher {
             };
             let content_type = header(reqwest::header::CONTENT_TYPE);
             let cache_control = header(reqwest::header::CACHE_CONTROL);
+            let encoding = header(reqwest::header::CONTENT_ENCODING);
             let status = response.status().as_u16();
             let mut body = Vec::new();
             while let Some(chunk) = response.chunk().await.map_err(OutboundError::from)? {
@@ -141,6 +142,10 @@ impl SafeFetcher {
                 if body.len() > limits.max_bytes {
                     return Err(FetchError::TooLarge);
                 }
+            }
+            // Nothing here asks for it, but Stack Exchange always does it.
+            if encoding.is_some_and(|e| e.trim().eq_ignore_ascii_case("gzip")) {
+                body = gunzip(&body, limits.max_bytes)?;
             }
             Ok(FetchedResponse {
                 status,
@@ -209,6 +214,20 @@ impl Fetcher for SafeFetcher {
     }
 }
 
+/// `body` decompressed, up to `max` bytes of it.
+fn gunzip(body: &[u8], max: usize) -> Result<Vec<u8>, FetchError> {
+    use std::io::Read;
+    let mut text = Vec::new();
+    flate2::read::GzDecoder::new(body)
+        .take(max as u64 + 1)
+        .read_to_end(&mut text)
+        .map_err(|_| FetchError::Transport)?;
+    if text.len() > max {
+        return Err(FetchError::TooLarge);
+    }
+    Ok(text)
+}
+
 /// Fetch a JSON document: 200, a JSON content type, a body that parses.
 pub async fn get_json(
     fetcher: &dyn Fetcher,
@@ -228,4 +247,21 @@ pub async fn get_json(
     }
     let value = serde_json::from_slice(&response.body).map_err(|_| FetchError::NotJson)?;
     Ok((value, response))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_compressed_body_is_no_larger_than_allowed_either() {
+        use std::io::Write;
+        let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        packed.write_all(&[b'a'; 10_000]).unwrap();
+        let packed = packed.finish().unwrap();
+        assert!(packed.len() < 1_000);
+        assert_eq!(gunzip(&packed, 10_000).unwrap().len(), 10_000);
+        assert_eq!(gunzip(&packed, 9_999), Err(FetchError::TooLarge));
+        assert_eq!(gunzip(b"plain", 100), Err(FetchError::Transport));
+    }
 }

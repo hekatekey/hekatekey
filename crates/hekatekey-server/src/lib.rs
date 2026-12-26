@@ -189,7 +189,10 @@ fn api_routes() -> OpenApiRouter<HekatekeyState> {
             broker::admin::delete_identity_provider
         ))
         .routes(routes!(broker::flow::broker_login))
-        .routes(routes!(broker::flow::broker_callback))
+        .routes(routes!(
+            broker::flow::broker_callback,
+            broker::flow::broker_callback_form
+        ))
         .routes(routes!(dpop::put_api_key_token_settings))
         .routes(routes!(
             agent_routes::create_agent,

@@ -189,6 +189,79 @@ fn vary_origin(headers: &mut HeaderMap) {
     headers.append(header::VARY, HeaderValue::from_static("Origin"));
 }
 
+/// The answer to a preflight for a client endpoint.
+async fn client_preflight(state: &HekatekeyState, origin: &str, methods: &'static str) -> Response {
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    let headers = response.headers_mut();
+    vary_origin(headers);
+    let Some(origin) = canonical_origin(origin) else {
+        return response;
+    };
+    let registered = state.provider.oidc.origin_is_registered(&origin).await;
+    if registered.unwrap_or(false) {
+        insert(headers, header::ACCESS_CONTROL_ALLOW_ORIGIN, &origin);
+        insert(headers, header::ACCESS_CONTROL_ALLOW_METHODS, methods);
+        insert(
+            headers,
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            "authorization, content-type, dpop",
+        );
+        insert(headers, header::ACCESS_CONTROL_MAX_AGE, PREFLIGHT_MAX_AGE);
+        keycloak_credentials(headers);
+    }
+    response
+}
+
+/// Let a page of `origin` read `response` if `client`, whose request it was,
+/// allows it.
+async fn allow_client(
+    state: &HekatekeyState,
+    response: &mut Response,
+    origin: &str,
+    client: Option<String>,
+) {
+    let headers = response.headers_mut();
+    vary_origin(headers);
+    let (Some(origin), Some(client)) = (canonical_origin(origin), client) else {
+        return;
+    };
+    if origin_allowed_for(state, &client, &origin).await {
+        insert(headers, header::ACCESS_CONTROL_ALLOW_ORIGIN, &origin);
+        insert(
+            headers,
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            "DPoP-Nonce, WWW-Authenticate",
+        );
+        keycloak_credentials(headers);
+    }
+}
+
+fn header_text(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+/// The preflight of a `GET` that a page makes with its client's access token,
+/// at an address this middleware does not know (a realm's own).
+pub(crate) async fn bearer_preflight(state: &HekatekeyState, headers: &HeaderMap) -> Response {
+    let origin = header_text(headers, header::ORIGIN).unwrap_or_default();
+    client_preflight(state, origin, "GET, OPTIONS").await
+}
+
+/// Let the page that sent `request` read `response`, by the client its access
+/// token is for.
+pub(crate) async fn allow_bearer(
+    state: &HekatekeyState,
+    request: &HeaderMap,
+    response: &mut Response,
+) {
+    let Some(origin) = header_text(request, header::ORIGIN) else {
+        return;
+    };
+    let token = header_text(request, header::AUTHORIZATION).and_then(|v| v.split_once(' '));
+    let client = token.and_then(|(_, token)| jwt_claim(token.trim(), "client_id"));
+    allow_client(state, response, origin, client).await;
+}
+
 /// The middleware (see the module doc comment); every other path passes
 /// through untouched.
 pub async fn middleware(
@@ -234,32 +307,7 @@ pub async fn middleware(
             );
             response
         }
-        (Kind::Client { methods }, true) => {
-            let mut response = StatusCode::NO_CONTENT.into_response();
-            let headers = response.headers_mut();
-            vary_origin(headers);
-            let Some(origin) = canonical_origin(&origin) else {
-                return response;
-            };
-            let known = state
-                .provider
-                .oidc
-                .origin_is_registered(&origin)
-                .await
-                .unwrap_or(false);
-            if known {
-                insert(headers, header::ACCESS_CONTROL_ALLOW_ORIGIN, &origin);
-                insert(headers, header::ACCESS_CONTROL_ALLOW_METHODS, methods);
-                insert(
-                    headers,
-                    header::ACCESS_CONTROL_ALLOW_HEADERS,
-                    "authorization, content-type, dpop",
-                );
-                insert(headers, header::ACCESS_CONTROL_MAX_AGE, PREFLIGHT_MAX_AGE);
-                keycloak_credentials(headers);
-            }
-            response
-        }
+        (Kind::Client { methods }, true) => client_preflight(&state, &origin, methods).await,
         (Kind::Client { .. }, false) => {
             let (parts, body) = request.into_parts();
             let bytes: Bytes = match axum::body::to_bytes(body, MAX_BODY).await {
@@ -269,20 +317,7 @@ pub async fn middleware(
             let client = named_client(&path, &parts.headers, &bytes);
             let request = Request::from_parts(parts, Body::from(bytes));
             let mut response = next.run(request).await;
-            vary_origin(response.headers_mut());
-            let (Some(origin), Some(client)) = (canonical_origin(&origin), client) else {
-                return response;
-            };
-            if origin_allowed_for(&state, &client, &origin).await {
-                let headers = response.headers_mut();
-                insert(headers, header::ACCESS_CONTROL_ALLOW_ORIGIN, &origin);
-                insert(
-                    headers,
-                    header::ACCESS_CONTROL_EXPOSE_HEADERS,
-                    "DPoP-Nonce, WWW-Authenticate",
-                );
-                keycloak_credentials(headers);
-            }
+            allow_client(&state, &mut response, &origin, client).await;
             response
         }
     }

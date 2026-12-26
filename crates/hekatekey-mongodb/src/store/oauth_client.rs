@@ -146,6 +146,57 @@ pub(crate) async fn delete_clients(db: &Db, org_id: Uuid, work: &Pending) -> Res
     }
 }
 
+/// [`OAuthClientStore::create`], in a transaction.
+pub(super) async fn create_client(
+    tx: &mut Tx,
+    new: &NewOAuthClient,
+) -> Result<OAuthClient, TxError> {
+    let client_id = new.client_id.as_str();
+    let at = micros(now());
+    let token = new.registration_token_hash.as_deref();
+    let expiry = new.secret_expires_at.filter(|_| new.secret_hash.is_some());
+    let document = doc! {
+        "_id": client_id,
+        "org_id": uuid(new.org_id),
+        "metadata": json(&new.metadata)?,
+        "source": match new.source {
+            ClientSource::Admin => "admin",
+            ClientSource::Dynamic => DYNAMIC,
+            ClientSource::MetadataDocument => "metadata_document",
+        },
+        "enabled": true,
+        "created_by": new.created_by.map(uuid),
+        "created_at": at,
+        "updated_at": at,
+        "last_used_at": null,
+        // When it was last used, or else created.
+        "idle_since": at,
+        "has_secret": new.secret_hash.is_some(),
+        "secret_expires_at": expiry.map(micros),
+        "registration_token_hash": token,
+    };
+    let client = client_from(&document)?;
+    let taken = || Error::Database("the client id is taken".into());
+    // One created while the organization is being deleted goes with the second
+    // pass of that deletion.
+    require_org(tx, new.org_id).await?;
+    tx.insert_new(OAUTH_CLIENTS, document, taken).await?;
+    let org = new.org_id.to_string();
+    name_value(&[&org, client_id])
+        .claim(tx, client_id, taken)
+        .await?;
+    if let Some(token) = token {
+        registration_value(&[token])
+            .claim(tx, client_id, token_taken)
+            .await?;
+    }
+    if let Some(hash) = &new.secret_hash {
+        let secret = secret_document(client_id, hash, new.sealed_secret.as_ref());
+        tx.put(OAUTH_CLIENT_SECRETS, client_id, secret).await?;
+    }
+    Ok(client)
+}
+
 impl MongoOAuthClientStore {
     pub fn new(db: Db) -> Self {
         Self { db }
@@ -201,53 +252,7 @@ impl MongoOAuthClientStore {
 impl OAuthClientStore for MongoOAuthClientStore {
     #[tracing::instrument(skip_all, fields(org_id = %new.org_id))]
     async fn create(&self, new: NewOAuthClient) -> Result<OAuthClient, Error> {
-        let client_id = new.client_id.as_str();
-        let at = micros(now());
-        let token = new.registration_token_hash.as_deref();
-        let expiry = new.secret_expires_at.filter(|_| new.secret_hash.is_some());
-        let document = doc! {
-            "_id": client_id,
-            "org_id": uuid(new.org_id),
-            "metadata": json(&new.metadata)?,
-            "source": match new.source {
-                ClientSource::Admin => "admin",
-                ClientSource::Dynamic => DYNAMIC,
-                ClientSource::MetadataDocument => "metadata_document",
-            },
-            "enabled": true,
-            "created_by": new.created_by.map(uuid),
-            "created_at": at,
-            "updated_at": at,
-            "last_used_at": null,
-            // When it was last used, or else created.
-            "idle_since": at,
-            "has_secret": new.secret_hash.is_some(),
-            "secret_expires_at": expiry.map(micros),
-            "registration_token_hash": token,
-        };
-        let client = client_from(&document)?;
-        let taken = || Error::Database("the client id is taken".into());
-        let org = new.org_id.to_string();
-        transaction!(&self.db, |tx| {
-            // One created while the organization is being deleted goes with
-            // the second pass of that deletion.
-            require_org(tx, new.org_id).await?;
-            tx.insert_new(OAUTH_CLIENTS, document.clone(), taken)
-                .await?;
-            let name = [org.as_str(), client_id];
-            name_value(&name).claim(tx, client_id, taken).await?;
-            if let Some(token) = token {
-                let token = [token];
-                let token = registration_value(&token);
-                token.claim(tx, client_id, token_taken).await?;
-            }
-            if let Some(hash) = &new.secret_hash {
-                let secret = secret_document(client_id, hash, new.sealed_secret.as_ref());
-                tx.put(OAUTH_CLIENT_SECRETS, client_id, secret).await?;
-            }
-            Ok(())
-        })?;
-        Ok(client)
+        transaction!(&self.db, |tx| { create_client(tx, &new).await })
     }
 
     #[tracing::instrument(skip(self))]

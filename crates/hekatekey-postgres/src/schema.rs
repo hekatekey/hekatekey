@@ -1099,6 +1099,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "Group memberships and provider links that end with the membership",
         sql: crate::memberships::MIGRATIONS,
     },
+    Migration {
+        version: "0027_identity_providers",
+        description: "Identity providers: settings, one default, and the tokens they issue",
+        sql: crate::broker_store::SETTINGS_MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.
