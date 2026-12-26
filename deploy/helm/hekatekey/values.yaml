@@ -158,8 +158,18 @@ autoscaling:
 # Optional Kubernetes NetworkPolicy restricting ingress and egress for pods.
 networkPolicy:
   enabled: false
-  # Custom ingress rules. When empty and `enabled: true`, allows TCP traffic to
-  # `server.bindPort` from any pod in the same namespace.
+  # Custom ingress rules. When empty and `enabled: true`, only pods in the same
+  # namespace can reach `server.bindPort`; an Ingress controller or Prometheus
+  # scraper running in another namespace will be blocked until explicitly
+  # allowed here, for example:
+  #   ingress:
+  #     - from:
+  #         - namespaceSelector:
+  #             matchLabels:
+  #               kubernetes.io/metadata.name: ingress-nginx
+  #       ports:
+  #         - protocol: TCP
+  #           port: http
   ingress: []
   # Custom egress rules. When empty and `enabled: true`, egress is not
   # restricted (only PolicyTypes: [Ingress] is applied unless egress rules are

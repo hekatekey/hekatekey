@@ -178,7 +178,10 @@ jobs:
             --show-only templates/pdb.yaml \
             --set podDisruptionBudget.maxUnavailable=1)
           echo "$pdb" | grep -q "maxUnavailable: 1"
-          ! echo "$pdb" | grep -q "minAvailable:"
+          if echo "$pdb" | grep -q "minAvailable:"; then
+            echo "expected minAvailable to be omitted when maxUnavailable is set" >&2
+            exit 1
+          fi
           # Verify autoscaling refuses empty unsealSecretName unless allowed.
           if helm template hekatekey deploy/helm/hekatekey \
             --set autoscaling.enabled=true >/dev/null 2>&1; then
