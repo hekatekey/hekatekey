@@ -53,53 +53,12 @@ jobs:
         if: runner.os != 'Linux'
         with:
           targets: ${{ matrix.target }}
-      - name: Build release binary (Linux, glibc <= 2.34)
+      - name: Build and verify release binary (Linux, glibc <= 2.34)
         if: runner.os == 'Linux'
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          mkdir -p "target/${TARGET}/release"
-          # Build in AlmaLinux 9 (glibc 2.34, supported until 2032) so both Linux
-          # release archives run on Amazon Linux 2023, RHEL 9, Debian 12, and
-          # Ubuntu 22.04+.
-          docker run --rm \
-            -v "${GITHUB_WORKSPACE}:/src" \
-            -w /src \
-            -e TARGET="${TARGET}" \
-            -e HOST_UID="$(id -u)" \
-            -e HOST_GID="$(id -g)" \
-            -e CARGO_TERM_COLOR=always \
-            -e CARGO_TARGET_DIR=/tmp/target \
-            almalinux:9@sha256:02df05719ef287ebd0df0a1eedb9172a00bd70703aed7b25660e426b8e0d6047 \
-            bash -euo pipefail -c '
-              dnf install -y --setopt=install_weak_deps=False gcc gcc-c++ clang cmake ca-certificates curl-minimal
-              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
-                | sh -s -- -y --profile minimal --default-toolchain stable
-              export PATH="/root/.cargo/bin:${PATH}"
-              rustup target add "${TARGET}"
-              cargo build --locked --release --target "${TARGET}" -p hekatekey --bin hekatekey
-              install -m 0755 "/tmp/target/${TARGET}/release/hekatekey" "/src/target/${TARGET}/release/hekatekey"
-              chown "${HOST_UID}:${HOST_GID}" "/src/target/${TARGET}/release/hekatekey"
-            '
-      - name: Verify Linux glibc compatibility (<= 2.34)
-        if: runner.os == 'Linux'
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-          MAX_GLIBC: "2.34"
-        run: |
-          set -euo pipefail
-          BIN="target/${TARGET}/release/hekatekey"
-          VERSIONS=$(readelf --version-info --wide "${BIN}" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -uV || true)
-          echo "Required glibc symbol versions for ${BIN}:"
-          echo "${VERSIONS:-<none>}"
-          HIGHEST=$(printf '%s\n' "${VERSIONS}" | tail -n 1 | sed 's/^GLIBC_//')
-          if [ -n "${HIGHEST}" ] && [ "$(printf '%s\n%s\n' "${MAX_GLIBC}" "${HIGHEST}" | sort -V | tail -n 1)" != "${MAX_GLIBC}" ]; then
-            echo "error: ${BIN} requires GLIBC_${HIGHEST}, which exceeds the supported ceiling GLIBC_${MAX_GLIBC}" >&2
-            exit 1
-          fi
+        run: ./tools/release/build-linux.sh "${TARGET}"
       - name: Build release binary
         if: runner.os != 'Linux'
         run: cargo build --locked --release --target ${{ matrix.target }} -p hekatekey --bin hekatekey
