@@ -30,6 +30,16 @@ pub use hekatekey_identity::storage::InspectedRefreshToken;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+/// Everything a user, or a client, has live is revoked at once, whatever the
+/// organization: the live families are few among those kept until pruned.
+pub(crate) const LIVE_FAMILY_MIGRATIONS: &str = r#"
+CREATE INDEX IF NOT EXISTS hekatekey_refresh_families_live_user_idx
+    ON hekatekey_refresh_families (user_id) WHERE revoked_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS hekatekey_refresh_families_live_client_idx
+    ON hekatekey_refresh_families (client_id) WHERE revoked_at IS NULL;
+"#;
+
 pub struct PgRefreshTokenStore {
     pool: PgPool,
 }
