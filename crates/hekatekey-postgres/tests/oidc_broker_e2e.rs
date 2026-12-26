@@ -414,6 +414,7 @@ struct BrokerServer {
     base_url: String,
     pool: sqlx::PgPool,
     db: TestDb,
+    state: HekatekeyState,
 }
 
 impl BrokerServer {
@@ -445,7 +446,7 @@ impl BrokerServer {
         let state = HekatekeyState::with_storage(hekatekey_postgres::storage(pool.clone()))
             .with_outbound(outbound);
         state.install_root_key(&RootKey::generate());
-        let app = router(state);
+        let app = router(state.clone());
         tokio::spawn(async move {
             axum::serve(
                 listener,
@@ -455,7 +456,12 @@ impl BrokerServer {
             .unwrap();
         });
 
-        Some(BrokerServer { base_url, pool, db })
+        Some(BrokerServer {
+            base_url,
+            pool,
+            db,
+            state,
+        })
     }
 
     fn client(&self) -> reqwest::Client {
@@ -849,6 +855,31 @@ async fn verified_email_linking_succeeds_and_unverified_email_is_refused() {
         .unwrap();
     assert_eq!(me["user"]["userId"], owner_id.to_string());
     assert_eq!(me["user"]["email"], "alice@link.test");
+
+    // 3. Never a platform operator, however verified the email.
+    hekatekey_postgres::storage(server.pool.clone())
+        .admin
+        .grant_platform_admin(owner_id)
+        .await
+        .unwrap();
+    upstream.set_next_user(MockUserSpec {
+        sub: "ext-alice-operator".to_string(),
+        email: "alice@link.test".to_string(),
+        email_verified: true,
+        name: "Alice".to_string(),
+        override_nonce: None,
+    });
+    let browser = server.client();
+    let login3 = browser
+        .get(server.url(&format!("/auth/broker/{org_id}/corp/login")))
+        .send()
+        .await
+        .unwrap();
+    let cb3 = upstream
+        .simulate_authorize_redirect(login3.headers().get("location").unwrap().to_str().unwrap());
+    let resp3 = browser.get(&cb3).send().await.unwrap();
+    assert_eq!(resp3.status(), StatusCode::FORBIDDEN);
+    assert!(resp3.headers().get("set-cookie").is_none());
 
     server.db.cleanup().await;
 }
@@ -1770,6 +1801,57 @@ async fn a_sign_in_the_provider_cannot_finish_is_not_continued() {
         assert!(finished.headers().get("set-cookie").is_none(), "{path}");
         change(path, allowed).await;
     }
+
+    server.db.cleanup().await;
+}
+
+/// Neither what only an owner does, nor a locked account, comes through the
+/// provider, and nothing stays of a sign-in that expired.
+#[tokio::test]
+async fn a_providers_word_has_limits() {
+    let upstream = MockUpstreamIdp::start("limits-secret-1").await;
+    let Some(server) = BrokerServer::start("broker_limits", &upstream).await else {
+        return;
+    };
+    let link = json!({ "linkByVerifiedEmail": true });
+    let (_, org_id) = corp(&server, &upstream, link).await;
+    let someone_else = someone("l-1", "new@corp.test", "New");
+    let (browser, _) = sign_in(&server, &upstream, &org_id, someone_else).await;
+    let member = me(&server, &browser).await["user"]["userId"].clone();
+
+    let owner = || someone("l-2", "owner@corp.test", "Owner");
+    let (browser, status) = sign_in(&server, &upstream, &org_id, owner()).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        me(&server, &browser).await["user"]["email"],
+        "owner@corp.test"
+    );
+    let transferred = browser
+        .post(server.url("/organizations/current/transfer-ownership"))
+        .json(&json!({ "userId": member }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(transferred.status(), StatusCode::FORBIDDEN);
+
+    for _ in 0..20 {
+        let wrong = json!({ "email": "owner@corp.test", "password": "wrong" });
+        let login = server.client().post(server.url("/auth/login")).json(&wrong);
+        assert_ne!(login.send().await.unwrap().status(), StatusCode::OK);
+    }
+    let (_, status) = sign_in(&server, &upstream, &org_id, owner()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    sqlx::query("UPDATE hekatekey_broker_auth_states SET expires_at = now() - interval '1 minute'")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    server.state.run_logout_worker_once().await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM hekatekey_broker_auth_states")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
 
     server.db.cleanup().await;
 }

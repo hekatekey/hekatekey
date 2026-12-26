@@ -111,6 +111,12 @@ pub fn parse_x509_cert_der(cert_pem_or_b64: &str) -> Result<Vec<u8>, SamlError> 
         .map_err(|e| SamlError::InvalidCertificate(format!("invalid base64: {e}")))
 }
 
+/// The SHA-256 fingerprint of a certificate, in lowercase hex.
+pub fn certificate_fingerprint(cert_pem: &str) -> Result<String, SamlError> {
+    let digest = Sha256::digest(parse_x509_cert_der(cert_pem)?);
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// Format DER certificate bytes as PEM (`-----BEGIN CERTIFICATE-----...`).
 pub fn der_to_pem(der: &[u8]) -> String {
     let b64 = STANDARD.encode(der);

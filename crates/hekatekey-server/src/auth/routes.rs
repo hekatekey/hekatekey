@@ -1423,6 +1423,9 @@ pub async fn change_member_role(
     if (target.role == Role::Owner || new_role == Role::Owner) && user.role != Role::Owner {
         return Err(forbidden("only an owner can grant or change ownership"));
     }
+    if target.role == Role::Owner || new_role == Role::Owner {
+        super::federated::require_direct_sign_in(auth, &user).await?;
+    }
     auth.orgs
         .change_member_role(user.org_id, user_id, new_role)
         .await
@@ -1476,6 +1479,9 @@ pub async fn remove_member(
     let target = membership_of(auth, user.org_id, user_id).await?;
     if target.role == Role::Owner && user.role != Role::Owner {
         return Err(forbidden("only an owner can remove an owner"));
+    }
+    if target.role == Role::Owner {
+        super::federated::require_direct_sign_in(auth, &user).await?;
     }
     let leaving = crate::ssf::events::LeavingMember::read(auth, user_id, user.org_id).await;
     auth.orgs
@@ -1624,6 +1630,9 @@ pub async fn transfer_ownership(
         return Err(bad_request("you already own this organization"));
     }
     let target = membership_of(auth, user.org_id, body.user_id).await?;
+    if user.role == Role::Owner {
+        super::federated::require_direct_sign_in(auth, &user).await?;
+    }
     auth.orgs
         .transfer_ownership(user.org_id, user.user_id, body.user_id)
         .await
