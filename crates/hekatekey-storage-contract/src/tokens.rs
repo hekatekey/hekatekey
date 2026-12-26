@@ -373,6 +373,20 @@ pub async fn a_users_families_are_revoked_together(stores: &Stores) {
     assert_eq!(revoked_for(stores, later).await, None);
 }
 
+pub async fn a_kept_session_is_kept_by_each_of_several_calls(stores: &Stores) {
+    let tokens = &stores.refresh_tokens;
+    for _ in 0..5 {
+        let mine = account(stores).await;
+        let (family, _) = start(stores, &mine, "app", false).await;
+        let keep = || tokens.revoke_families_for_user(mine.user, Some(mine.session));
+        let (a, b, c, d) = tokio::join!(keep(), keep(), keep(), keep());
+        for kept in [a, b, c, d] {
+            kept.unwrap();
+        }
+        assert_eq!(revoked_for(stores, family).await, None);
+    }
+}
+
 pub async fn an_organizations_families_are_revoked_together(stores: &Stores) {
     let mine = account(stores).await;
     let tokens = &stores.refresh_tokens;
