@@ -38,7 +38,7 @@
 //! Creations answer 201 with the new resource's `Location`.
 
 mod attack;
-mod authz;
+pub(crate) mod authz;
 mod clients;
 mod components;
 mod credentials;

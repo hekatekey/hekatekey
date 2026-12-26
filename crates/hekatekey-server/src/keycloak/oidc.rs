@@ -174,6 +174,17 @@ async fn dispatch(State(realms): State<Realms>, request: Request, next: Next) ->
             let rest = tail.trim_start_matches("/account");
             return super::account::handle(&state, &realm, rest, request).await;
         }
+        if let Some(rest) = tail.strip_prefix("/authz/protection/") {
+            let rest = format!("/{rest}");
+            return super::admin::authz::uma::protection::handle(&state, &realm, &rest, request)
+                .await;
+        }
+        if tail == "/.well-known/uma2-configuration" {
+            return match *request.method() {
+                Method::GET | Method::HEAD => uma_configuration(&state, &issuer).await,
+                _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+            };
+        }
         if tail == "/protocol/saml/descriptor" {
             return match *request.method() {
                 Method::GET | Method::HEAD => {
@@ -443,6 +454,10 @@ async fn handle(
     match route.as_str() {
         "/oauth/token" => {
             edit_json(response, |body| async move {
+                // The uma-ticket grant can answer with a decision instead.
+                if !body.contains_key("access_token") {
+                    return body;
+                }
                 token_response(state, realm, issuer, body).await
             })
             .await
@@ -699,6 +714,48 @@ fn userinfo_response(bearer: Option<&str>, mut body: Map<String, Value>) -> Map<
     body
 }
 
+/// `UmaConfiguration.java`: the OpenID Provider metadata a UMA client needs,
+/// and where the Protection API is.
+async fn uma_configuration(state: &HekatekeyState, issuer: &str) -> Response {
+    if state.storage.authorization_services.is_none() {
+        return error(StatusCode::NOT_FOUND, "not_found", "no such endpoint");
+    }
+    let metadata = match crate::oauth::discovery::metadata_response(state).await {
+        Ok(response) => response,
+        Err(e) => return e.into_response(),
+    };
+    let protection = format!("{issuer}/authz/protection");
+    edit_json(metadata, |mut body| async move {
+        body.retain(|name, _| {
+            matches!(
+                name.as_str(),
+                "issuer"
+                    | "authorization_endpoint"
+                    | "token_endpoint"
+                    | "introspection_endpoint"
+                    | "end_session_endpoint"
+                    | "jwks_uri"
+                    | "registration_endpoint"
+                    | "grant_types_supported"
+                    | "response_types_supported"
+                    | "response_modes_supported"
+                    | "scopes_supported"
+                    | "token_endpoint_auth_methods_supported"
+                    | "token_endpoint_auth_signing_alg_values_supported"
+            )
+        });
+        for (name, path) in [
+            ("resource_registration_endpoint", "resource_set"),
+            ("permission_endpoint", "permission"),
+            ("policy_endpoint", "uma-policy"),
+        ] {
+            body.insert(name.into(), json!(format!("{protection}/{path}")));
+        }
+        body
+    })
+    .await
+}
+
 /// What Keycloak adds to an active answer: the claims of the token presented
 /// (`claims`), its `typ` as the `token_type` when the answer has none, and
 /// the user's `username` (`AccessTokenIntrospectionProvider.java`).
@@ -731,6 +788,26 @@ async fn introspection_response(
     }
     if let Some(typ) = claims.get("typ") {
         body.entry("token_type").or_insert(typ.clone());
+    }
+    // UMA's names for the permissions of a requesting party token.
+    if let Some(permissions) = claims
+        .get("authorization")
+        .and_then(|authorization| authorization.get("permissions"))
+        .and_then(Value::as_array)
+    {
+        let permissions: Vec<Value> = permissions
+            .iter()
+            .map(|permission| {
+                let mut permission = permission.clone();
+                permission["resource_id"] = permission["rsid"].clone();
+                permission["resource_scopes"] = match &permission["scopes"] {
+                    Value::Null => json!([]),
+                    scopes => scopes.clone(),
+                };
+                permission
+            })
+            .collect();
+        body.insert("permissions".into(), Value::Array(permissions));
     }
     for (name, value) in claims {
         body.entry(name).or_insert(value);

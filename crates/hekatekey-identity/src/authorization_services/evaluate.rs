@@ -42,6 +42,9 @@ pub struct GroupNode {
 pub struct Caller {
     /// The user, or the service account of a client.
     pub subject: Option<Uuid>,
+    /// Whose resources are theirs: the service account of a resource
+    /// server owns what the resource server does.
+    pub owns: Option<Owner>,
     /// The Hekatekey id of the client the token was issued to.
     pub client: Option<String>,
     /// The roles in the token.
@@ -68,8 +71,6 @@ pub struct Request {
     /// else owns the resource: what is granted about them holds for it too.
     pub same_type: Vec<Uuid>,
     pub scopes: BTreeSet<Uuid>,
-    /// Its owner already gave it to the caller.
-    pub granted: bool,
 }
 
 impl Request {
@@ -95,7 +96,6 @@ impl Request {
             same_type: typed.iter().map(|other| other.id).collect(),
             resource: Some(resource),
             scopes,
-            granted: false,
         }
     }
 
@@ -151,7 +151,7 @@ impl<'a> Evaluator<'a> {
         let lacks_scopes = request.scopes.is_empty()
             && (request.resource.as_ref()).is_some_and(|resource| !resource.scopes.is_empty());
         let nothing = request.resource.is_none() && request.scopes.is_empty();
-        if server.enforcement == Enforcement::Disabled || request.granted {
+        if server.enforcement == Enforcement::Disabled {
             return whole(request, !lacks_scopes && !nothing);
         }
         let applicable = self.applicable(request);
@@ -168,7 +168,7 @@ impl<'a> Evaluator<'a> {
         }
         let answers: Vec<(&Policy, PermissionAnswer)> = applicable
             .into_iter()
-            .map(|permission| (permission, self.answer(permission)))
+            .map(|permission| (permission, self.answer(permission, request)))
             .collect();
         let granted = self.collect(request, &answers);
         Decision {
@@ -198,7 +198,11 @@ impl<'a> Evaluator<'a> {
             if resource.kind.is_some() {
                 add(&|policy| policy.resource_type == resource.kind);
             }
-            add(&|policy| (policy.resources.iter()).any(|other| request.same_type.contains(other)));
+            // What an owner shares is the one resource, not its type.
+            add(&|policy| {
+                policy.kind != PolicyKind::Uma
+                    && (policy.resources.iter()).any(|other| request.same_type.contains(other))
+            });
         }
         add(&|policy| {
             policy.kind == PolicyKind::Scope
@@ -209,7 +213,14 @@ impl<'a> Evaluator<'a> {
         found
     }
 
-    fn answer(&self, permission: &Policy) -> PermissionAnswer {
+    fn answer(&self, permission: &Policy, request: &Request) -> PermissionAnswer {
+        if permission.kind == PolicyKind::Uma {
+            return PermissionAnswer {
+                permission: permission.id,
+                effect: self.shared(permission, request),
+                policies: Vec::new(),
+            };
+        }
         let policies: Vec<(Uuid, Effect)> = permission
             .policies
             .iter()
@@ -221,6 +232,39 @@ impl<'a> Evaluator<'a> {
             effect: combine(permission.strategy, &effects),
             policies,
         }
+    }
+
+    /// An owner's permission: each role, group, client and user it names is a
+    /// policy of its own (`UMAPolicyProviderFactory`), and the owner needs
+    /// none.
+    fn shared(&self, permission: &Policy, request: &Request) -> Effect {
+        let owner = request.resource.as_ref().map(|resource| resource.owner);
+        if owner.is_some() && owner == self.caller.owns {
+            return Effect::Permit;
+        }
+        let caller = self.caller;
+        let effects: Vec<Effect> = (permission.references.iter())
+            .map(|reference| match &reference.target {
+                None => Effect::Failed,
+                Some(target) => {
+                    let holds = match target {
+                        Target::Role(_) | Target::MembershipRole(_) => {
+                            caller.roles.contains(target)
+                        }
+                        Target::Group(id) => caller.groups.contains(id),
+                        Target::Client(id) => caller.client.as_ref() == Some(id),
+                        Target::User(id) => caller.subject == Some(*id),
+                        Target::ClientScope(_) => return Effect::Failed,
+                    };
+                    if holds {
+                        Effect::Permit
+                    } else {
+                        Effect::Deny
+                    }
+                }
+            })
+            .collect();
+        combine(permission.strategy, &effects)
     }
 
     /// The scopes granted; `None` when nothing is
@@ -235,10 +279,30 @@ impl<'a> Evaluator<'a> {
         let mut denied: BTreeSet<Uuid> = BTreeSet::new();
         let mut any_denied = false;
         let mut resource_granted = false;
+        // What owners give holds whatever other permissions deny.
+        let mut given: Option<BTreeSet<Uuid>> = None;
         for (permission, answer) in answers {
             let about_it =
                 resource.is_some_and(|resource| permission.resources.contains(&resource.id));
             let about_scopes = permission.kind == PolicyKind::Scope;
+            if permission.kind == PolicyKind::Uma {
+                if answer.effect != Effect::Permit {
+                    any_denied = true;
+                    denied.extend(&permission.scopes);
+                } else if resource.is_some_and(|resource| resource.owner_managed_access) {
+                    let shared: BTreeSet<Uuid> = (permission.scopes.iter())
+                        .filter(|scope| request.scopes.contains(scope))
+                        .copied()
+                        .collect();
+                    // Without scopes it is the whole of a resource that has
+                    // none.
+                    let whole = permission.scopes.is_empty() && request.scopes.is_empty();
+                    if whole || !shared.is_empty() {
+                        given.get_or_insert_default().extend(shared);
+                    }
+                }
+                continue;
+            }
             if answer.effect == Effect::Permit {
                 if about_scopes {
                     for scope in &permission.scopes {
@@ -270,6 +334,10 @@ impl<'a> Evaluator<'a> {
             denied.retain(|scope| !granted.contains(scope));
         }
         granted.retain(|scope| !denied.contains(scope));
+        if let Some(given) = given {
+            granted.extend(given);
+            return Some(granted);
+        }
         let nothing =
             granted.is_empty() && (any_denied || (!resource_granted && !request.scopes.is_empty()));
         (!nothing).then_some(granted)
@@ -330,7 +398,7 @@ impl<'a> Evaluator<'a> {
                     policy.policies.iter().map(|id| self.policy(*id)).collect();
                 return combine(policy.strategy, &effects);
             }
-            PolicyKind::Resource | PolicyKind::Scope => None,
+            PolicyKind::Resource | PolicyKind::Scope | PolicyKind::Uma => None,
         };
         match holds {
             Some(true) => Effect::Permit,

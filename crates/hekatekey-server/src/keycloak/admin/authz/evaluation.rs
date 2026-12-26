@@ -54,6 +54,8 @@ pub(in crate::keycloak::admin) async fn evaluate(
     }
     let caller = caller(&state, &admin, &mut server, &asked).await?;
     let (requests, known) = requests(&state, &server, &caller, &asked).await?;
+    let about = known.iter().map(|resource| resource.id).collect();
+    server.share(&state, about).await?;
     let evaluator = Evaluator::new(&server.settings, &server.directory.groups, &caller);
     let decided: Vec<(Request, Decision)> = requests
         .into_iter()
@@ -136,20 +138,7 @@ async fn caller(
             None => Some(state.orgs.get_membership(org_id, subject).await?.role),
         };
         caller.claims = token_claims(state, server, &client, subject, role, &names).await?;
-        caller.groups = match account {
-            Some(_) => {
-                let groups = state.keycloak().service_account_groups(subject).await?;
-                groups.into_iter().collect()
-            }
-            None => {
-                let groups = state
-                    .storage
-                    .groups
-                    .list_groups_for_user(org_id, subject)
-                    .await?;
-                groups.into_iter().map(|group| group.group_id).collect()
-            }
-        };
+        caller.groups = groups_of(state, org_id, subject, account.is_some()).await?;
         let held = state.keycloak().effective_roles(org_id, subject).await?;
         caller.stored_roles = held.into_iter().map(Target::Role).collect();
         caller.stored_roles.extend(role.map(Target::MembershipRole));
@@ -162,6 +151,14 @@ async fn caller(
         let account = state.keycloak().client_service_account(&client).await?;
         caller.subject = account.map(|account| account.user_id);
     }
+    let own = state
+        .keycloak()
+        .client_service_account(&server.client.client_id);
+    let own = own.await?.map(|account| account.user_id);
+    caller.owns = caller.subject.map(|subject| match own == Some(subject) {
+        true => Owner::Server,
+        false => Owner::User(subject),
+    });
     for role in asked.role_ids.iter().flatten() {
         let role = server
             .directory
@@ -170,6 +167,22 @@ async fn caller(
         caller.roles.insert(role.target.clone());
     }
     Ok(caller)
+}
+
+/// The groups a member, or a service account, is directly in.
+pub(super) async fn groups_of(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    subject: Uuid,
+    account: bool,
+) -> KcResult<HashSet<Uuid>> {
+    if account {
+        let groups = state.keycloak().service_account_groups(subject).await?;
+        return Ok(groups.into_iter().collect());
+    }
+    let groups = &state.storage.groups;
+    let groups = groups.list_groups_for_user(org_id, subject).await?;
+    Ok(groups.into_iter().map(|group| group.group_id).collect())
 }
 
 async fn token_claims(
@@ -227,7 +240,8 @@ async fn requests(
     let mut requests = Vec::new();
     let named = asked.resources.as_deref().unwrap_or_default();
     if named.is_empty() {
-        for owner in [Some(Owner::Server), caller.subject.map(Owner::User)] {
+        let own = caller.owns.filter(|owner| *owner != Owner::Server);
+        for owner in [Some(Owner::Server), own] {
             let query = ResourceQuery {
                 owner,
                 ..ResourceQuery::default()

@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use async_trait::async_trait;
 use hekatekey_core::Error;
+use hekatekey_identity::authorization_services::uma::{NewTicket, Ticket, TicketQuery};
 use hekatekey_identity::authorization_services::{
     Applied, AuthorizationServicesStore, Change, Enforcement, Logic, Owner, Policy, PolicyKind,
     Reference, Resource, ResourceQuery, ResourceServer, Scope, Settings, Strategy, Target,
@@ -163,6 +164,43 @@ CREATE INDEX IF NOT EXISTS hekatekey_authz_policy_references_user_idx
     ON hekatekey_authz_policy_references (org_id, user_id);
 "#;
 
+/// What is asked of the owners of resources (idempotent; run by
+/// [`crate::schema::migrate`]).
+pub const TICKET_MIGRATIONS: &str = r#"
+-- One scope of a resource, or the whole of one without scopes, that a member
+-- or a service account asked its owner for.
+CREATE TABLE IF NOT EXISTS hekatekey_authz_permission_tickets (
+    ticket_id          UUID        PRIMARY KEY,
+    client_id          TEXT        NOT NULL REFERENCES hekatekey_authz_servers (client_id) ON DELETE CASCADE,
+    org_id             UUID        NOT NULL,
+    resource_id        UUID        NOT NULL REFERENCES hekatekey_authz_resources (resource_id) ON DELETE CASCADE,
+    scope_id           UUID        REFERENCES hekatekey_authz_scopes (scope_id) ON DELETE CASCADE,
+    requester_user     UUID,
+    requester_account  UUID        REFERENCES hekatekey_keycloak_service_accounts (user_id) ON DELETE CASCADE,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    granted_at         TIMESTAMPTZ,
+    FOREIGN KEY (org_id, requester_user) REFERENCES hekatekey_memberships (org_id, user_id) ON DELETE CASCADE,
+    CHECK ((requester_user IS NULL) <> (requester_account IS NULL))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS hekatekey_authz_permission_tickets_once_idx
+    ON hekatekey_authz_permission_tickets
+       (resource_id, coalesce(requester_user, requester_account),
+        coalesce(scope_id, '00000000-0000-0000-0000-000000000000'::uuid));
+
+CREATE INDEX IF NOT EXISTS hekatekey_authz_permission_tickets_client_idx
+    ON hekatekey_authz_permission_tickets (client_id);
+
+CREATE INDEX IF NOT EXISTS hekatekey_authz_permission_tickets_scope_idx
+    ON hekatekey_authz_permission_tickets (scope_id);
+
+CREATE INDEX IF NOT EXISTS hekatekey_authz_permission_tickets_user_idx
+    ON hekatekey_authz_permission_tickets (org_id, requester_user);
+
+CREATE INDEX IF NOT EXISTS hekatekey_authz_permission_tickets_account_idx
+    ON hekatekey_authz_permission_tickets (requester_account);
+"#;
+
 /// Holds for a policy `p` that named resources, all of them gone.
 const ORPHANED: &str =
     "EXISTS (SELECT 1 FROM hekatekey_authz_policy_resources l WHERE l.policy_id = p.policy_id) \
@@ -228,6 +266,132 @@ impl AuthorizationServicesStore for PgAuthorizationServicesStore {
     async fn apply(&self, client_id: &str, changes: &[Change]) -> Result<Applied, Error> {
         let mut conn = self.pool.acquire().await.map_err(db_err)?;
         apply(&mut conn, client_id, changes).await
+    }
+
+    async fn tickets(&self, client_id: &str, query: &TicketQuery) -> Result<Vec<Ticket>, Error> {
+        let mut sql: QueryBuilder<Postgres> = QueryBuilder::new(
+            "SELECT t.ticket_id, t.resource_id, t.scope_id, t.granted_at IS NOT NULL AS granted, \
+                 coalesce(t.requester_user, t.requester_account) AS requester, \
+                 coalesce(r.owner_user, r.owner_account) AS owner \
+             FROM hekatekey_authz_permission_tickets t \
+             JOIN hekatekey_authz_resources r USING (resource_id) WHERE t.client_id = ",
+        );
+        sql.push_bind(client_id);
+        if let Some(id) = query.id {
+            sql.push(" AND t.ticket_id = ").push_bind(id);
+        }
+        if let Some(resources) = &query.resources {
+            sql.push(" AND t.resource_id = ANY(")
+                .push_bind(resources)
+                .push(")");
+        }
+        if let Some(scope) = query.scope {
+            sql.push(" AND t.scope_id = ").push_bind(scope);
+        }
+        match query.owner {
+            None => {}
+            Some(Owner::Server) => {
+                sql.push(" AND r.owner_user IS NULL AND r.owner_account IS NULL");
+            }
+            Some(Owner::User(user)) => {
+                sql.push(" AND coalesce(r.owner_user, r.owner_account) = ")
+                    .push_bind(user);
+            }
+        }
+        if let Some(requester) = query.requester {
+            sql.push(" AND coalesce(t.requester_user, t.requester_account) = ")
+                .push_bind(requester);
+        }
+        if let Some(granted) = query.granted {
+            sql.push(" AND (t.granted_at IS NOT NULL) = ")
+                .push_bind(granted);
+        }
+        sql.push(" ORDER BY t.created_at, t.ticket_id");
+        let rows = sql.build().fetch_all(&self.pool).await.map_err(db_err)?;
+        rows.iter()
+            .map(|row| {
+                let owner: Option<Uuid> = row.try_get("owner")?;
+                Ok(Ticket {
+                    id: row.try_get("ticket_id")?,
+                    resource: row.try_get("resource_id")?,
+                    scope: row.try_get("scope_id")?,
+                    owner: owner.map_or(Owner::Server, Owner::User),
+                    requester: row.try_get("requester")?,
+                    granted: row.try_get("granted")?,
+                })
+            })
+            .collect::<Result<_, sqlx::Error>>()
+            .map_err(db_err)
+    }
+
+    async fn add_tickets(
+        &self,
+        client_id: &str,
+        tickets: &[NewTicket],
+    ) -> Result<Vec<Uuid>, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let mut added = Vec::new();
+        for ticket in tickets {
+            // Everything is looked up in the resource server and its
+            // organization: what is not found there makes no row.
+            let id: Option<Uuid> = sqlx::query_scalar(
+                "INSERT INTO hekatekey_authz_permission_tickets \
+                     (ticket_id, client_id, org_id, resource_id, scope_id, requester_user, \
+                      requester_account, granted_at) \
+                 SELECT $1, r.client_id, r.org_id, r.resource_id, $4, m.user_id, a.user_id, \
+                        CASE WHEN $6 THEN clock_timestamp() END \
+                 FROM hekatekey_authz_resources r \
+                 LEFT JOIN hekatekey_keycloak_service_accounts a \
+                     ON a.org_id = r.org_id AND a.user_id = $5 \
+                 LEFT JOIN hekatekey_memberships m \
+                     ON m.org_id = r.org_id AND m.user_id = $5 AND a.user_id IS NULL \
+                 WHERE r.client_id = $2 AND r.resource_id = $3 \
+                   AND coalesce(m.user_id, a.user_id) IS NOT NULL \
+                   AND ($4::uuid IS NULL OR EXISTS \
+                        (SELECT 1 FROM hekatekey_authz_scopes s \
+                         WHERE s.client_id = $2 AND s.scope_id = $4)) \
+                 ON CONFLICT DO NOTHING RETURNING ticket_id",
+            )
+            .bind(Uuid::new_v4())
+            .bind(client_id)
+            .bind(ticket.resource)
+            .bind(ticket.scope)
+            .bind(ticket.requester)
+            .bind(ticket.granted)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            added.extend(id);
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(added)
+    }
+
+    async fn grant_ticket(&self, client_id: &str, id: Uuid, granted: bool) -> Result<bool, Error> {
+        let result = sqlx::query(
+            "UPDATE hekatekey_authz_permission_tickets \
+             SET granted_at = CASE WHEN $3 THEN coalesce(granted_at, clock_timestamp()) END \
+             WHERE client_id = $1 AND ticket_id = $2",
+        )
+        .bind(client_id)
+        .bind(id)
+        .bind(granted)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn delete_ticket(&self, client_id: &str, id: Uuid) -> Result<bool, Error> {
+        let result = sqlx::query(
+            "DELETE FROM hekatekey_authz_permission_tickets WHERE client_id = $1 AND ticket_id = $2",
+        )
+        .bind(client_id)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(result.rows_affected() > 0)
     }
 }
 

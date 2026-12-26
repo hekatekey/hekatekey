@@ -368,6 +368,9 @@ fn normalize_grant_type(raw: &str) -> &'static str {
         }
         "ciba" | "urn:openid:params:grant-type:ciba" => "urn:openid:params:grant-type:ciba",
         "password" => "password",
+        "urn:ietf:params:oauth:grant-type:uma-ticket" => {
+            "urn:ietf:params:oauth:grant-type:uma-ticket"
+        }
         _ => "other",
     }
 }

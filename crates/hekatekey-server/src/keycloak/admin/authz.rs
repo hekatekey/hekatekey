@@ -22,6 +22,7 @@ use hekatekey_identity::authorization_services::{
     uri, Applied, AuthorizationServicesStore, Owner, Policy, PolicyKind, Resource, ResourceQuery,
     ResourceServer, Settings, Target,
 };
+use hekatekey_identity::keycloak_storage::KeycloakRole;
 use hekatekey_identity::oauth_client::OAuthClient;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -35,6 +36,7 @@ use super::{db, object, page, scopes, service_accounts, Admin, KcError, KcResult
 use crate::HekatekeyState;
 
 pub(super) mod evaluation;
+pub(crate) mod uma;
 
 const DEFAULT_MAX: i64 = 100;
 
@@ -60,11 +62,21 @@ fn store(state: &HekatekeyState) -> KcResult<&dyn AuthorizationServicesStore> {
 async fn load(state: &HekatekeyState, admin: &Admin, realm: &str, id: &str) -> KcResult<Server> {
     let realm = admin.realm(state, realm).await?;
     let client = client_by_uuid(state, &realm, id).await?;
-    let settings = store(state)?
-        .settings(&client.client_id)
-        .await
-        .map_err(db("reading a resource server"))?
-        .ok_or_else(|| KcError::not_found("The client is not a resource server"))?;
+    open(state, realm, client)
+        .await?
+        .ok_or_else(|| KcError::not_found("The client is not a resource server"))
+}
+
+/// `client`, of `realm`, as a resource server; `None` when it is none.
+async fn open(
+    state: &HekatekeyState,
+    realm: Realm,
+    client: OAuthClient,
+) -> KcResult<Option<Server>> {
+    let settings = store(state)?.settings(&client.client_id).await;
+    let Some(settings) = settings.map_err(db("reading a resource server"))? else {
+        return Ok(None);
+    };
     let directory = directory(state, &realm).await?;
     let mut server = Server {
         realm,
@@ -74,14 +86,32 @@ async fn load(state: &HekatekeyState, admin: &Admin, realm: &str, id: &str) -> K
     };
     let users = users_of_policies(&server.settings);
     server.know(state, users).await?;
-    Ok(server)
+    Ok(Some(server))
 }
 
 /// Everything of the realm that has a name, but its users.
 async fn directory(state: &HekatekeyState, realm: &Realm) -> KcResult<Directory> {
     let ids = ClientIds::load(state, realm).await?;
-    let stored = all_stored(state, realm.org_id).await?;
-    let roles = (BUILT_IN.into_iter())
+    let roles = roles(realm, &ids, all_stored(state, realm.org_id).await?);
+    let clients = (org_clients(state, realm).await?.into_iter())
+        .map(|client| NamedClient {
+            id: client_uuid(&client.client_id),
+            name: ids.of(&client.client_id).to_string(),
+            client_id: client.client_id,
+        })
+        .collect();
+    Ok(Directory {
+        roles,
+        clients,
+        groups: groups(state, realm).await?,
+        client_scopes: client_scopes(state, realm).await?,
+        users: Vec::new(),
+    })
+}
+
+/// The realm's own roles and the stored ones.
+fn roles(realm: &Realm, ids: &ClientIds, stored: Vec<KeycloakRole>) -> Vec<NamedRole> {
+    (BUILT_IN.into_iter())
         .map(|role| NamedRole {
             target: Target::MembershipRole(role),
             id: built_in_id(realm.org_id, role),
@@ -94,32 +124,24 @@ async fn directory(state: &HekatekeyState, realm: &Realm) -> KcResult<Directory>
             client: role.client_id.map(|client| ids.of(&client).to_string()),
             name: role.name,
         }))
-        .collect();
-    let clients = (org_clients(state, realm).await?.into_iter())
-        .map(|client| NamedClient {
-            id: client_uuid(&client.client_id),
-            name: ids.of(&client.client_id).to_string(),
-            client_id: client.client_id,
-        })
-        .collect();
-    let groups = (group_paths(state, realm.org_id).await?.into_iter())
+        .collect()
+}
+
+async fn groups(state: &HekatekeyState, realm: &Realm) -> KcResult<Vec<GroupNode>> {
+    Ok((group_paths(state, realm.org_id).await?.into_iter())
         .map(|(path, group)| GroupNode {
             id: group.group_id,
             parent: group.parent_group_id,
             name: group.name,
             path,
         })
-        .collect();
-    let client_scopes = (scopes::all(state, realm).await?.into_iter())
+        .collect())
+}
+
+async fn client_scopes(state: &HekatekeyState, realm: &Realm) -> KcResult<Vec<(Uuid, String)>> {
+    Ok((scopes::all(state, realm).await?.into_iter())
         .map(|scope| (scope.scope_id, scope.name))
-        .collect();
-    Ok(Directory {
-        roles,
-        clients,
-        groups,
-        client_scopes,
-        users: Vec::new(),
-    })
+        .collect())
 }
 
 fn users_of_policies(settings: &Settings) -> Vec<String> {
@@ -206,6 +228,19 @@ impl Server {
             }
         }
         Ok(resources)
+    }
+
+    /// The resource of its own with the pattern `target` matches best.
+    async fn by_pattern(&self, state: &HekatekeyState, target: &str) -> KcResult<Option<Resource>> {
+        let all = ResourceQuery {
+            owner: Some(Owner::Server),
+            with_uris: true,
+            ..ResourceQuery::default()
+        };
+        let candidates = self.find(state, &all).await?;
+        let patterns = (candidates.iter()).flat_map(|r| r.uris.iter().map(String::as_str));
+        let best = uri::best_match(patterns, target).map(str::to_string);
+        Ok(best.and_then(|best| candidates.into_iter().find(|r| r.uris.contains(&best))))
     }
 
     /// The resource whose id is `raw`.
@@ -437,6 +472,7 @@ pub(super) async fn set_enabled(
         .enable(realm.org_id, &ResourceServer::new(&client.client_id))
         .await
         .map_err(db("creating a resource server"))?;
+    uma::give_protection_role(state, realm.org_id, &client.client_id).await?;
     let mut server = load(state, admin, &realm.name, &id).await?;
     if let Some(settings) = settings {
         let mut draft = server.draft(state, settings, Vec::new()).await?;
@@ -619,17 +655,9 @@ async fn filtered(
     else {
         return Ok(found);
     };
-    // Nothing has the URI itself: the resource whose pattern it matches.
-    let all = ResourceQuery {
-        owner: Some(Owner::Server),
-        with_uris: true,
-        ..ResourceQuery::default()
-    };
-    let candidates = server.find(state, &all).await?;
-    let patterns = (candidates.iter()).flat_map(|r| r.uris.iter().map(String::as_str));
-    let best = uri::best_match(patterns, target).map(str::to_string);
-    Ok(best
-        .and_then(|best| candidates.iter().find(|r| r.uris.contains(&best)).cloned())
+    Ok(server
+        .by_pattern(state, target)
+        .await?
         .into_iter()
         .collect())
 }
@@ -1124,9 +1152,9 @@ pub(super) async fn providers<const PERMISSION: bool>(
     Ok(Json(
         (PolicyKind::ALL.into_iter())
             .filter(|kind| !PERMISSION || kind.is_permission())
-            .map(|kind| {
-                let (name, group) = kind.provider();
-                json!({ "type": kind.as_str(), "name": name, "group": group })
+            .filter_map(|kind| {
+                let (name, group) = kind.provider()?;
+                Some(json!({ "type": kind.as_str(), "name": name, "group": group }))
             })
             .collect(),
     ))
@@ -1369,7 +1397,8 @@ pub(super) async fn get_typed<const PERMISSION: bool>(
 }
 
 fn kind_or_404(name: &str) -> KcResult<PolicyKind> {
-    PolicyKind::parse(name).ok_or_else(|| KcError::not_found("HTTP 404 Not Found"))
+    let kind = PolicyKind::parse(name).filter(|kind| kind.provider().is_some());
+    kind.ok_or_else(|| KcError::not_found("HTTP 404 Not Found"))
 }
 
 pub(super) async fn update_typed(

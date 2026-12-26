@@ -316,6 +316,8 @@ macro_rules! authorization_services_contract {
             authorization_services::changes_are_made_together_or_not_at_all,
             authorization_services::a_policy_does_not_find_a_new_thing_under_an_old_id,
             authorization_services::a_permission_goes_with_the_last_resource_it_was_about,
+            authorization_services::a_ticket_is_made_once_and_granted_or_removed,
+            authorization_services::a_ticket_stays_in_its_resource_server_and_goes_with_what_it_names,
         }
     };
 }

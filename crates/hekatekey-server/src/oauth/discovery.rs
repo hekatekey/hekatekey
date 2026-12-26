@@ -420,6 +420,10 @@ pub async fn metadata_response(state: &HekatekeyState) -> Result<Response, ApiEr
     // RFC 9728 §4: the deployment-wide registrations (an organization's
     // own resources are its business).
     document.protected_resources = super::resources::registered_resources(state, None).await?;
+    if crate::keycloak::current().is_some() && state.storage.authorization_services.is_some() {
+        let uma = hekatekey_identity::authorization_services::uma::GRANT_UMA_TICKET;
+        document.grant_types_supported.push(uma.to_string());
+    }
     super::grant_settings::advertise(&mut document, &config, &settings.grants);
     if settings.fapi_profile.is_fapi() {
         restrict_to_fapi(&mut document, settings.fapi_profile);

@@ -163,6 +163,9 @@ pub async fn session_token(
 /// - `grant_type=urn:ietf:params:oauth:grant-type:token-exchange` — RFC
 ///   8693: exchange a subject token (and an actor token) for a narrower
 ///   or delegated access token; see `token_exchange`.
+/// - `grant_type=urn:ietf:params:oauth:grant-type:uma-ticket` — at a realm's
+///   token endpoint: what somebody may do with the resources of the resource
+///   server named by `audience`, as a requesting party token (UMA 2.0).
 ///
 /// With a `DPoP` header (a proof for `POST {issuer}/oauth/token`) the access
 /// token is DPoP-bound: `token_type` is `DPoP` and it carries `cnf.jkt`.
@@ -267,8 +270,8 @@ pub async fn token_endpoint(
 }
 
 /// The form body of a token request: `application/x-www-form-urlencoded`,
-/// every parameter at most once except the repeatable `resource` and
-/// `audience`. Parameters without a value are treated as omitted and
+/// every parameter at most once except the repeatable `resource`,
+/// `audience` and `permission`. Parameters without a value are treated as omitted and
 /// unknown ones are ignored (RFC 6749 §3.2).
 pub(crate) fn parse_token_form(
     headers: &HeaderMap,
@@ -293,6 +296,7 @@ pub(crate) fn parse_token_form(
     })?;
     let mut resource = Vec::new();
     let mut audience = Vec::new();
+    let mut permission = Vec::new();
     let mut single: Vec<(String, String)> = Vec::new();
     for (name, value) in pairs {
         if value.is_empty() {
@@ -301,6 +305,7 @@ pub(crate) fn parse_token_form(
         match name.as_str() {
             "resource" => resource.push(value),
             "audience" => audience.push(value),
+            "permission" => permission.push(value),
             _ => {
                 if single.iter().any(|(seen, _)| *seen == name) {
                     return Err(OAuthError::invalid_request(format!(
@@ -317,6 +322,7 @@ pub(crate) fn parse_token_form(
         .map_err(|_| OAuthError::invalid_request("malformed token request"))?;
     request.resource = resource;
     request.audience = audience;
+    request.permission = permission;
     Ok(request)
 }
 
@@ -397,6 +403,12 @@ pub(super) async fn token_grant(
     };
     if grant_type == hekatekey_identity::delegation::TOKEN_EXCHANGE_GRANT {
         return super::super::token_exchange::grant(auth, config, headers, &request, proof).await;
+    }
+    if grant_type == hekatekey_identity::authorization_services::uma::GRANT_UMA_TICKET {
+        return crate::keycloak::admin::authz::uma::grant::grant(
+            auth, client_ctx, headers, &request, proof,
+        )
+        .await;
     }
     let credentials = crate::clients::authenticator::PresentedCredentials::from_request(
         headers,

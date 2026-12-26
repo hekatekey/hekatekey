@@ -246,6 +246,34 @@ pub struct TokenRequest {
     /// RFC 8693 audiences (repeatable).
     #[serde(skip_deserializing)]
     pub audience: Vec<String>,
+    /// For `grant_type=urn:ietf:params:oauth:grant-type:uma-ticket`
+    /// (repeatable): `resource#scope1,scope2`, either part being optional.
+    /// Without any, everything is evaluated.
+    #[serde(skip_deserializing)]
+    pub permission: Vec<String>,
+    /// uma-ticket: the permission ticket a resource server answered with.
+    pub ticket: Option<String>,
+    /// uma-ticket: a requesting party token to renew with what is asked for.
+    pub rpt: Option<String>,
+    /// uma-ticket: claims for the policies about the request, as base64url
+    /// JSON (`claim_token_format`
+    /// `urn:ietf:params:oauth:token-type:jwt`).
+    pub claim_token: Option<String>,
+    pub claim_token_format: Option<String>,
+    /// uma-ticket: with a ticket, whether the owners of the resources are
+    /// asked for what is not granted. Default `true`.
+    pub submit_request: Option<String>,
+    /// uma-ticket: `decision` or `permissions` to be told, instead of a
+    /// token.
+    pub response_mode: Option<String>,
+    /// uma-ticket: `false` leaves the names of resources out.
+    pub response_include_resource_name: Option<String>,
+    /// uma-ticket: how many permissions to answer with at most.
+    pub response_permissions_limit: Option<String>,
+    /// uma-ticket: `id` (default) or `uri`: what `permission` names.
+    pub permission_resource_format: Option<String>,
+    /// uma-ticket: `true` lets a URI match the pattern of a resource.
+    pub permission_resource_matching_uri: Option<String>,
     /// The request's TLS client certificate (RFC 8705), filled by the
     /// endpoint from the connection, never from the form.
     #[serde(skip)]

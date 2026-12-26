@@ -5,6 +5,7 @@
 //! - this module: the model and the storage port;
 //! - [`evaluate`]: decisions, a pure function of the model and the caller;
 //! - [`representation`]: Keycloak's JSON, both ways, and what is refused;
+//! - [`uma`]: what owners share, and what is asked of them;
 //! - [`uri`]: which resource a request path belongs to.
 //!
 //! # What an unknown answer means
@@ -17,6 +18,7 @@
 
 pub mod evaluate;
 pub mod representation;
+pub mod uma;
 pub mod uri;
 
 use std::collections::BTreeMap;
@@ -26,6 +28,8 @@ use hekatekey_core::Error;
 use uuid::Uuid;
 
 use crate::role::Role;
+
+use uma::{NewTicket, Ticket, TicketQuery};
 
 /// What a client without a decision gets (`PolicyEnforcementMode`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -132,10 +136,13 @@ pub enum PolicyKind {
     Resource,
     /// A permission about scopes, of given resources or of any.
     Scope,
+    /// A permission the owner of a resource gives about it. Written through
+    /// the Protection API only.
+    Uma,
 }
 
 impl PolicyKind {
-    pub const ALL: [PolicyKind; 10] = [
+    pub const ALL: [PolicyKind; 11] = [
         PolicyKind::Role,
         PolicyKind::Client,
         PolicyKind::User,
@@ -146,6 +153,7 @@ impl PolicyKind {
         PolicyKind::Aggregate,
         PolicyKind::Resource,
         PolicyKind::Scope,
+        PolicyKind::Uma,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -160,6 +168,7 @@ impl PolicyKind {
             PolicyKind::Aggregate => "aggregate",
             PolicyKind::Resource => "resource",
             PolicyKind::Scope => "scope",
+            PolicyKind::Uma => "uma",
         }
     }
 
@@ -169,12 +178,16 @@ impl PolicyKind {
 
     /// Whether it grants something, rather than only being a condition.
     pub fn is_permission(self) -> bool {
-        matches!(self, PolicyKind::Resource | PolicyKind::Scope)
+        matches!(
+            self,
+            PolicyKind::Resource | PolicyKind::Scope | PolicyKind::Uma
+        )
     }
 
-    /// The provider's name and group in the admin console.
-    pub fn provider(self) -> (&'static str, &'static str) {
-        match self {
+    /// The provider's name and group in the admin console; `None` for what
+    /// is not written there.
+    pub fn provider(self) -> Option<(&'static str, &'static str)> {
+        Some(match self {
             PolicyKind::Role => ("Role", "Identity Based"),
             PolicyKind::Client => ("Client", "Identity Based"),
             PolicyKind::User => ("User", "Identity Based"),
@@ -185,7 +198,8 @@ impl PolicyKind {
             PolicyKind::Aggregate => ("Aggregated", "Others"),
             PolicyKind::Resource => ("Resource-Based", "Permission"),
             PolicyKind::Scope => ("Scope-Based", "Permission"),
-        }
+            PolicyKind::Uma => return None,
+        })
     }
 }
 
@@ -327,4 +341,19 @@ pub trait AuthorizationServicesStore: Send + Sync {
 
     /// Apply every change, in order, or none.
     async fn apply(&self, client_id: &str, changes: &[Change]) -> Result<Applied, Error>;
+
+    /// In the order they were made.
+    async fn tickets(&self, client_id: &str, query: &TicketQuery) -> Result<Vec<Ticket>, Error>;
+
+    /// Make those there is none for yet, whether granted or not, and answer
+    /// their ids. One about something that is not the resource server's, or
+    /// for somebody who is not of its organization, is not made.
+    async fn add_tickets(&self, client_id: &str, tickets: &[NewTicket])
+        -> Result<Vec<Uuid>, Error>;
+
+    /// `false`: there is no such ticket.
+    async fn grant_ticket(&self, client_id: &str, id: Uuid, granted: bool) -> Result<bool, Error>;
+
+    /// `false`: there is no such ticket.
+    async fn delete_ticket(&self, client_id: &str, id: Uuid) -> Result<bool, Error>;
 }

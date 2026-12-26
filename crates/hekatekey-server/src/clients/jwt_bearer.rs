@@ -80,7 +80,9 @@ use hekatekey_identity::refresh::{
 };
 use hekatekey_identity::role::MemberStatus;
 use hekatekey_identity::session::{SessionLimits, SessionToken};
-use hekatekey_identity::token::{parse_scope_string, AccessTokenGrant, TokenSubjectKind};
+use hekatekey_identity::token::{
+    parse_scope_string, AccessTokenClaims, AccessTokenGrant, TokenSubjectKind,
+};
 
 use super::authenticator::{
     authenticate, AuthEndpoint, AuthenticatedClient, ClientAuthError, PresentedCredentials,
@@ -194,36 +196,7 @@ pub(crate) async fn oauth_client_grant(
             "this client is not registered for the {grant_type} grant"
         )));
     }
-    // RFC 9449 §5.2.
-    if client.client.metadata.requires_dpop() && proof.is_none() {
-        return Err(OAuthError::dpop_required(
-            "this client must send a DPoP proof (dpop_bound_access_tokens)",
-        ));
-    }
-    // RFC 8705 §3.4.
-    if client.missing_bound_certificate() {
-        return Err(missing_certificate());
-    }
-    // FAPI 2.0 §5.3.2.1-4, -5, §5.4.1: every access token sender-constrained,
-    // by a DPoP proof signed with PS256, ES256 or EdDSA, or else by the
-    // TLS client certificate.
-    if client.profile.is_fapi() {
-        match proof {
-            Some(proof) if !crate::fapi::is_fapi_algorithm_name(proof.alg.as_str()) => {
-                return Err(OAuthError::dpop_required(
-                    "under the FAPI 2.0 profile DPoP proofs are signed with PS256, ES256 or EdDSA",
-                ))
-            }
-            Some(_) => {}
-            None if client.certificate.is_none() => {
-                return Err(OAuthError::invalid_request(
-                    "under the FAPI 2.0 profile access tokens are sender-constrained: \
-                     send a DPoP proof or make the request over mutual TLS",
-                ))
-            }
-            None => {}
-        }
-    }
+    check_possession(&client, proof)?;
     let agent = crate::auth::agent_routes::agent_for_client(state, &client.client).await?;
     if grant_type == device {
         return crate::oauth::device::device_code_grant(state, client_ctx, &client, request, proof)
@@ -267,17 +240,58 @@ pub(crate) async fn oauth_client_grant(
     }
 }
 
+/// Whether a token request proves possession of what `client`'s tokens must
+/// be bound to.
+pub(crate) fn check_possession(
+    client: &AuthenticatedClient,
+    proof: Option<&VerifiedProof>,
+) -> Result<(), OAuthError> {
+    // RFC 9449 §5.2.
+    if client.client.metadata.requires_dpop() && proof.is_none() {
+        return Err(OAuthError::dpop_required(
+            "this client must send a DPoP proof (dpop_bound_access_tokens)",
+        ));
+    }
+    // RFC 8705 §3.4.
+    if client.missing_bound_certificate() {
+        return Err(missing_certificate());
+    }
+    // FAPI 2.0 §5.3.2.1-4, -5, §5.4.1: every access token sender-constrained,
+    // by a DPoP proof signed with PS256, ES256 or EdDSA, or else by the
+    // TLS client certificate.
+    if client.profile.is_fapi() {
+        match proof {
+            Some(proof) if !crate::fapi::is_fapi_algorithm_name(proof.alg.as_str()) => {
+                return Err(OAuthError::dpop_required(
+                    "under the FAPI 2.0 profile DPoP proofs are signed with PS256, ES256 or EdDSA",
+                ))
+            }
+            Some(_) => {}
+            None if client.certificate.is_none() => {
+                return Err(OAuthError::invalid_request(
+                    "under the FAPI 2.0 profile access tokens are sender-constrained: \
+                     send a DPoP proof or make the request over mutual TLS",
+                ))
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
 /// The OpenID Connect scopes a client may ask for its own token, without
 /// registering them: they release nothing but its service account's name.
 const SERVICE_ACCOUNT_SCOPES: [&str; 3] = ["openid", "profile", "email"];
 
-async fn client_credentials(
+/// An access token `client` gets as its service account.
+pub(crate) async fn own_token(
     state: &HekatekeyState,
     client_ctx: &crate::auth::login_hardening::ClientContext,
     client: &AuthenticatedClient,
-    request: &TokenRequest,
+    scope: Option<&str>,
+    resource: &[String],
     proof: Option<&VerifiedProof>,
-) -> Result<Response, OAuthError> {
+) -> Result<(String, AccessTokenClaims), OAuthError> {
     if client.method == TokenEndpointAuthMethod::None {
         return Err(unauthorized_client(
             "a public client cannot use the client_credentials grant",
@@ -296,7 +310,7 @@ async fn client_credentials(
         .scopes()
         .clone();
     let granted = registered_scopes(&client.client).intersect(&catalog);
-    let scopes = match request.scope.as_deref() {
+    let scopes = match scope {
         None => granted,
         Some(raw) => {
             let requested = parse_scope_string(raw)
@@ -341,15 +355,10 @@ async fn client_credentials(
         .map_err(|e| OAuthError::server("the service account's claims", e))?,
         None => serde_json::Map::new(),
     };
-    let openid = scopes.allows("openid");
-    let audience = crate::auth::token_routes::requested_audience(
-        state,
-        &config,
-        Some(org_id),
-        &request.resource,
-    )
-    .await?;
-    let (access_token, claims) = state
+    let audience =
+        crate::auth::token_routes::requested_audience(state, &config, Some(org_id), resource)
+            .await?;
+    state
         .tokens
         .mint_with(
             config.access_token_alg(),
@@ -378,13 +387,25 @@ async fn client_credentials(
             },
         )
         .await
-        .map_err(|e| OAuthError::server("minting an access token", e))?;
-    let id_token = if openid {
+        .map_err(|e| OAuthError::server("minting an access token", e))
+}
+
+async fn client_credentials(
+    state: &HekatekeyState,
+    client_ctx: &crate::auth::login_hardening::ClientContext,
+    client: &AuthenticatedClient,
+    request: &TokenRequest,
+    proof: Option<&VerifiedProof>,
+) -> Result<Response, OAuthError> {
+    let scope = request.scope.as_deref();
+    let (access_token, claims) =
+        own_token(state, client_ctx, client, scope, &request.resource, proof).await?;
+    let id_token = if claims.scopes().allows("openid") {
         Some(
             crate::oauth::code_grant::service_account_id_token(
                 state,
                 client,
-                &config,
+                &org_config(state, claims.org_id).await?,
                 &claims,
                 &access_token,
             )

@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use hekatekey_identity::authorization_services::uma::{NewTicket, Ticket, TicketQuery};
 use hekatekey_identity::authorization_services::{
     Applied, AuthorizationServicesStore, Change, Enforcement, Logic, Owner, Policy, PolicyKind,
     Reference, Resource, ResourceQuery, ResourceServer, Scope, Settings, Strategy, Target,
@@ -641,4 +642,201 @@ pub async fn a_permission_goes_with_the_last_resource_it_was_about(
     let again = [Change::PutPolicy(about("hers", &[&own]))];
     assert_eq!(store.apply(&api, &again).await.unwrap(), Applied::Done);
     assert_eq!(read(stores, &api).await.policies.len(), 3);
+}
+
+/// A resource server with a resource of `owner`, that has two scopes.
+async fn album_of(
+    stores: &AuthorizationServicesStores,
+    org_id: Uuid,
+    owner: Uuid,
+) -> (String, Resource) {
+    let api = server(stores, org_id).await;
+    let (view, edit) = (scope("view"), scope("edit"));
+    let album = Resource {
+        owner: Owner::User(owner),
+        owner_managed_access: true,
+        ..resource("album", &[&edit, &view])
+    };
+    let changes = [
+        Change::PutScope(view),
+        Change::PutScope(edit),
+        Change::PutResource(album.clone()),
+    ];
+    let applied = stores.authorization_services.apply(&api, &changes).await;
+    assert_eq!(applied.unwrap(), Applied::Done);
+    (api, album)
+}
+
+pub async fn a_ticket_is_made_once_and_granted_or_removed(stores: &AuthorizationServicesStores) {
+    let store = &stores.authorization_services;
+    let acme = org(&stores.stores, "Acme").await;
+    let alice = member(&stores.stores, acme).await;
+    let bob = member(&stores.stores, acme).await;
+    let (api, album) = album_of(stores, acme, alice).await;
+    let robot = account(&api, "service-account-api");
+    keycloak(&stores.stores)
+        .create_service_account(acme, &robot)
+        .await
+        .unwrap();
+    let ask = |scope, requester, granted| NewTicket {
+        resource: album.id,
+        scope,
+        requester,
+        granted,
+    };
+    let (edit, view) = (Some(album.scopes[0]), Some(album.scopes[1]));
+    let asked = [
+        ask(edit, bob, false),
+        ask(None, robot.user_id, true),
+        ask(view, bob, false),
+    ];
+    let ids = store.add_tickets(&api, &asked).await.unwrap();
+    assert_eq!(ids.len(), 3);
+    let again = [ask(edit, bob, true), ask(None, robot.user_id, false)];
+    let again = store.add_tickets(&api, &again).await.unwrap();
+    assert!(again.is_empty(), "there is one, granted or not");
+
+    let all = TicketQuery::default();
+    let made: Vec<Ticket> = (ids.iter().zip(&asked))
+        .map(|(id, new)| Ticket {
+            id: *id,
+            resource: album.id,
+            scope: new.scope,
+            owner: Owner::User(alice),
+            requester: new.requester,
+            granted: new.granted,
+        })
+        .collect();
+    assert_eq!(store.tickets(&api, &all).await.unwrap(), made, "in order");
+    for (query, expected) in [
+        (
+            TicketQuery {
+                id: Some(ids[2]),
+                ..all.clone()
+            },
+            vec![ids[2]],
+        ),
+        (
+            TicketQuery {
+                resources: Some(vec![album.id]),
+                granted: Some(true),
+                ..all.clone()
+            },
+            vec![ids[1]],
+        ),
+        (
+            TicketQuery {
+                resources: Some(vec![Uuid::new_v4()]),
+                ..all.clone()
+            },
+            vec![],
+        ),
+        (
+            TicketQuery {
+                scope: view,
+                ..all.clone()
+            },
+            vec![ids[2]],
+        ),
+        (
+            TicketQuery {
+                requester: Some(robot.user_id),
+                ..all.clone()
+            },
+            vec![ids[1]],
+        ),
+        (
+            TicketQuery {
+                owner: Some(Owner::User(alice)),
+                granted: Some(false),
+                ..all.clone()
+            },
+            vec![ids[0], ids[2]],
+        ),
+        (
+            TicketQuery {
+                owner: Some(Owner::Server),
+                ..all.clone()
+            },
+            vec![],
+        ),
+    ] {
+        let found = store.tickets(&api, &query).await.unwrap();
+        let found: Vec<Uuid> = found.iter().map(|ticket| ticket.id).collect();
+        assert_eq!(found, expected, "{query:?}");
+    }
+
+    let granted = || async {
+        let query = TicketQuery {
+            id: Some(ids[0]),
+            ..TicketQuery::default()
+        };
+        store.tickets(&api, &query).await.unwrap()[0].granted
+    };
+    for wanted in [true, true, false] {
+        assert!(store.grant_ticket(&api, ids[0], wanted).await.unwrap());
+        assert_eq!(granted().await, wanted);
+    }
+    assert!(store.delete_ticket(&api, ids[0]).await.unwrap());
+    assert!(!store.delete_ticket(&api, ids[0]).await.unwrap());
+    assert!(!store.grant_ticket(&api, ids[0], true).await.unwrap());
+    assert_eq!(store.tickets(&api, &all).await.unwrap(), made[1..]);
+}
+
+pub async fn a_ticket_stays_in_its_resource_server_and_goes_with_what_it_names(
+    stores: &AuthorizationServicesStores,
+) {
+    let store = &stores.authorization_services;
+    let acme = org(&stores.stores, "Acme").await;
+    let other = org(&stores.stores, "Other").await;
+    let alice = member(&stores.stores, acme).await;
+    let bob = member(&stores.stores, acme).await;
+    let carol = member(&stores.stores, acme).await;
+    let stranger = member(&stores.stores, other).await;
+    let (api, album) = album_of(stores, acme, alice).await;
+    let (second, theirs) = album_of(stores, acme, alice).await;
+    let ask = |resource: &Resource, scope: Option<Uuid>, requester| NewTicket {
+        resource: resource.id,
+        scope,
+        requester,
+        granted: true,
+    };
+    let (edit, view) = (Some(album.scopes[0]), Some(album.scopes[1]));
+    for (why, wrong) in [
+        ("a resource of another", ask(&theirs, None, bob)),
+        (
+            "a scope of another",
+            ask(&album, Some(theirs.scopes[0]), bob),
+        ),
+        ("of another organization", ask(&album, view, stranger)),
+        ("of nobody", ask(&album, view, Uuid::new_v4())),
+    ] {
+        let added = store.add_tickets(&api, &[wrong]).await.unwrap();
+        assert!(added.is_empty(), "{why}");
+    }
+    let wanted = [
+        ask(&album, edit, bob),
+        ask(&album, view, bob),
+        ask(&album, view, carol),
+    ];
+    let ids = store.add_tickets(&api, &wanted).await.unwrap();
+    let left = || async {
+        let found = store.tickets(&api, &TicketQuery::default()).await.unwrap();
+        found.iter().map(|ticket| ticket.id).collect::<Vec<_>>()
+    };
+    assert_eq!(left().await, ids);
+    let seen = store.tickets(&second, &TicketQuery::default()).await;
+    assert!(seen.unwrap().is_empty());
+    assert!(!store.grant_ticket(&second, ids[0], false).await.unwrap());
+    assert!(!store.delete_ticket(&second, ids[0]).await.unwrap());
+
+    // One about a scope that is gone is not one about the whole.
+    let gone = [Change::DeleteScope(album.scopes[0])];
+    assert_eq!(store.apply(&api, &gone).await.unwrap(), Applied::Done);
+    assert_eq!(left().await, ids[1..]);
+    stores.stores.orgs.remove_member(acme, carol).await.unwrap();
+    assert_eq!(left().await, ids[1..2]);
+    let gone = [Change::DeleteResource(album.id)];
+    assert_eq!(store.apply(&api, &gone).await.unwrap(), Applied::Done);
+    assert!(left().await.is_empty());
 }

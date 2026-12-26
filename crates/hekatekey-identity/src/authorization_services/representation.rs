@@ -781,6 +781,9 @@ impl<'a> Draft<'a> {
             Some(config) => object(config, "policy's config")?,
         };
 
+        if kind == PolicyKind::Uma {
+            return invalid(ONLY_ITS_OWNER);
+        }
         let name = name_of(body, "policy")?;
         let given = id(body, "id")?;
         let same_name = self.settings.policies.iter().find(|p| p.name == name);
@@ -847,6 +850,135 @@ impl<'a> Draft<'a> {
             return Err(policy_taken(&name));
         }
         self.policy(body, form, None)
+    }
+
+    /// Write what the owner of `resource` shares of it: over `target`, or as
+    /// a new permission (`UserManagedPermissionRepresentation`).
+    pub fn share(
+        &mut self,
+        body: &Body,
+        resource: &Resource,
+        target: Option<Uuid>,
+    ) -> Result<Uuid, Refusal> {
+        only(
+            body,
+            "permission",
+            &[
+                "id",
+                "name",
+                "description",
+                "type",
+                "logic",
+                "decisionStrategy",
+                "scopes",
+                "resources",
+                "resourceType",
+                "roles",
+                "groups",
+                "clients",
+                "users",
+                "condition",
+            ],
+        )?;
+        if filled(body, "condition")?.is_some() {
+            return invalid("condition: JavaScript policies are not supported");
+        }
+        if filled(body, "resourceType")?.is_some() {
+            return invalid("Resource type cannot be set on a user-managed permission");
+        }
+        if filled(body, "type")?.is_some_and(|kind| kind != PolicyKind::Uma.as_str()) {
+            return invalid("The type of a user-managed permission is uma");
+        }
+        if one_of(body, "logic", Logic::parse)? == Some(Logic::Negative) {
+            return invalid("A uma policy cannot have NEGATIVE logic");
+        }
+        let given = id(body, "id")?;
+        if target.is_none() && given.is_some() {
+            return invalid("Newly created uma policies should not have an id");
+        }
+        if given.is_some() && given != target {
+            return invalid("The id of a permission cannot be changed");
+        }
+        for named in strings(
+            list(body, "resources")?.map_or(&[], Vec::as_slice),
+            "resources",
+        )? {
+            if named != resource.id.to_string() && named != resource.name {
+                return invalid("A user-managed permission is about its own resource only");
+            }
+        }
+        let name = name_of(body, "permission")?;
+        if (self.settings.policies.iter()).any(|p| p.name == name && Some(p.id) != target) {
+            return Err(policy_taken(&name));
+        }
+        let mut policy = Policy {
+            id: target.unwrap_or_else(Uuid::new_v4),
+            name,
+            description: text(body, "description")?,
+            kind: PolicyKind::Uma,
+            logic: Logic::Positive,
+            strategy: one_of(body, "decisionStrategy", Strategy::parse)?.unwrap_or_default(),
+            resource_type: None,
+            references: Vec::new(),
+            settings: BTreeMap::new(),
+            resources: vec![resource.id],
+            scopes: Vec::new(),
+            policies: Vec::new(),
+        };
+        let names = |field: &str| -> Result<Vec<String>, Refusal> {
+            strings(list(body, field)?.map_or(&[], Vec::as_slice), field)
+        };
+        for text in names("scopes")? {
+            let known = (self.settings.scopes.iter())
+                .find(|scope| scope.name == text || scope.id.to_string() == text)
+                .filter(|scope| resource.scopes.contains(&scope.id));
+            match known {
+                Some(scope) if policy.scopes.contains(&scope.id) => {}
+                Some(scope) => policy.scopes.push(scope.id),
+                None => return invalid(format!("Scope [{text}] is not one of the resource's")),
+            }
+        }
+        if policy.scopes.is_empty() {
+            policy.scopes = resource.scopes.clone();
+        }
+        for text in names("roles")? {
+            let Some(role) = self.directory.role(&text) else {
+                return invalid(format!("Role [{text}] could not be found"));
+            };
+            add_reference(&mut policy, "Role", &text, role.target.clone(), false)?;
+        }
+        for text in names("groups")? {
+            let path = format!("/{}", text.trim_start_matches('/'));
+            let mut found = (self.directory.groups.iter())
+                .filter(|group| group.path == path || group.id.to_string() == text);
+            let (Some(group), None) = (found.next(), found.next()) else {
+                return invalid(format!("Group [{text}] could not be found"));
+            };
+            add_reference(&mut policy, "Group", &text, Target::Group(group.id), false)?;
+        }
+        for text in names("clients")? {
+            let Some(client) = self.directory.client(&text) else {
+                return invalid(format!("Client [{text}] could not be found"));
+            };
+            let client = Target::Client(client.client_id.clone());
+            add_reference(&mut policy, "Client", &text, client, false)?;
+        }
+        for text in names("users")? {
+            let Some(user) = self.directory.user(&text) else {
+                return invalid(format!("User [{text}] could not be found"));
+            };
+            add_reference(&mut policy, "User", &text, Target::User(user), false)?;
+        }
+        if policy.references.is_empty() {
+            return invalid(
+                "A user-managed permission must name roles, groups, clients or users it is for",
+            );
+        }
+        self.settings.policies.retain(|other| other.id != policy.id);
+        self.settings.policies.push(policy.clone());
+        let id = policy.id;
+        self.changes.push(Change::PutPolicy(policy));
+        Ok(id)
     }
 
     fn links(&self, body: &Body, config: &Body, policy: &mut Policy) -> Result<(), Refusal> {
@@ -1006,7 +1138,7 @@ impl<'a> Draft<'a> {
                     (policy.settings).insert("targetContextAttributes".into(), "true".into());
                 }
             }
-            PolicyKind::Aggregate | PolicyKind::Resource | PolicyKind::Scope => {}
+            PolicyKind::Aggregate | PolicyKind::Resource | PolicyKind::Scope | PolicyKind::Uma => {}
         }
         let names_something = matches!(
             policy.kind,
@@ -1104,6 +1236,9 @@ impl<'a> Draft<'a> {
                 }))
     }
 }
+
+const ONLY_ITS_OWNER: &str =
+    "A uma policy is written by the owner of its resource, through the Protection API";
 
 fn taken(what: &str, name: &str) -> Refusal {
     Refusal {
@@ -1297,7 +1432,9 @@ fn typed_fields(kind: PolicyKind) -> Vec<&'static str> {
             "minuteEnd",
         ],
         PolicyKind::Regex => vec!["targetClaim", "pattern", "targetContextAttributes"],
-        PolicyKind::Aggregate | PolicyKind::Resource | PolicyKind::Scope => Vec::new(),
+        PolicyKind::Aggregate | PolicyKind::Resource | PolicyKind::Scope | PolicyKind::Uma => {
+            Vec::new()
+        }
     }
 }
 
@@ -1494,6 +1631,43 @@ pub fn policy_json(policy: &Policy, directory: &Directory, form: Form) -> Value 
     value
 }
 
+/// What an owner shares, by names, as [`Draft::share`] reads it back.
+pub fn shared_policy_json(policy: &Policy, settings: &Settings, directory: &Directory) -> Value {
+    let mut value = policy_base(policy);
+    value["scopes"] = (policy.scopes.iter())
+        .filter_map(|id| settings.scope(*id))
+        .map(|scope| scope.name.clone())
+        .collect();
+    let mut named: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for target in policy.references.iter().filter_map(|r| r.target.as_ref()) {
+        let (list, name) = match target {
+            Target::Role(_) | Target::MembershipRole(_) => (
+                "roles",
+                (directory.roles.iter())
+                    .find(|role| role.target == *target)
+                    .map(|role| match &role.client {
+                        Some(client) => format!("{client}/{}", role.name),
+                        None => role.name.clone(),
+                    }),
+            ),
+            Target::Group(id) => (
+                "groups",
+                (directory.groups.iter())
+                    .find(|group| group.id == *id)
+                    .map(|group| group.path.clone()),
+            ),
+            Target::Client(id) => ("clients", directory.name_of(id).map(str::to_string)),
+            Target::User(id) => ("users", directory.username(*id).map(str::to_string)),
+            Target::ClientScope(_) => continue,
+        };
+        named.entry(list).or_default().extend(name);
+    }
+    for (list, names) in named {
+        value[list] = json!(names);
+    }
+    value
+}
+
 /// The whole of a resource server, by names, as `import` reads it back
 /// (`ModelToRepresentation.toRepresentation` with export).
 pub fn export(settings: &Settings, resources: &[Resource], directory: &Directory) -> Value {
@@ -1522,7 +1696,10 @@ pub fn export(settings: &Settings, resources: &[Resource], directory: &Directory
         })
         .collect();
     let (permissions, policies): (Vec<&Policy>, Vec<&Policy>) =
-        (settings.policies.iter()).partition(|policy| policy.kind.is_permission());
+        // What owners share is theirs, and is not part of an export.
+        (settings.policies.iter())
+            .filter(|policy| policy.kind != PolicyKind::Uma)
+            .partition(|policy| policy.kind.is_permission());
     value["policies"] = (policies.into_iter().chain(permissions))
         .map(|policy| {
             let mut value = without_id(policy_base(policy), "id");

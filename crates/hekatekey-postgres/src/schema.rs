@@ -1088,6 +1088,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "Keycloak Authorization Services: resources, scopes, policies and permissions",
         sql: crate::authorization_services_store::MIGRATIONS,
     },
+    Migration {
+        version: "0024_uma_tickets",
+        description: "What is asked of the owners of resources (UMA 2.0 permission tickets)",
+        sql: crate::authorization_services_store::TICKET_MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.
