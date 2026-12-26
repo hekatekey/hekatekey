@@ -320,7 +320,8 @@ fn a_provider_has_what_its_route_reads_and_the_rest_is_told() {
     let signature = format!("{corp}: config.validateSignature");
     let mode = format!("{corp}: config.syncMode");
     let told = contents.left_out.told();
-    assert_eq!(told, [&mode, &signature, "identityProviders.storeToken"]);
+    let token = format!("{corp}: storeToken");
+    assert_eq!(told, [mode, signature, token]);
     let refused = refused(
         json!({ "identityProviders": [{ "alias": "up", "providerId": "oidc",
         "config": { "clientId": "x", "somethingNew": "hidden" } }] }),

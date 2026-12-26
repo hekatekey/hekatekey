@@ -104,11 +104,11 @@ platform operator and a realm that does not exist yet. It differs from
   request is refused with the first 50 items that are not: `400` for what is
   wrong, `409` for what exists already (an account with the same email or id
   too), `501` for what is not supported. Nothing is left behind.
-- Not supported yet: mappers of identity providers and accounts linked to
-  them, provider settings that keep people out (claim filters, encrypted
+- Not supported yet: mappers of identity providers and accounts linked to them,
+  provider settings that keep people out and have no equivalent (encrypted
   assertions, sign-in flows of their own), required actions and temporary
-  passwords, Authorization Services, protocol mappers, `fullScopeAllowed: false`
-  and scope mappings, client policies, authentication flows other than
+  passwords, Authorization Services, protocol mappers, `fullScopeAllowed:
+  false` and scope mappings, client policies, authentication flows other than
   Keycloak's own or bound in place of them, `verifyEmail`, `sslRequired: all`,
   a one-time code or passkey policy stricter than the one in force, `notBefore`
   of a client, default groups, organizations, user federation, consents,

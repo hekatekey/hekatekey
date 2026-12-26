@@ -86,8 +86,15 @@ fn saml_input(alias: &str, body: &Map<String, Value>) -> KcResult<saml::Provider
     let empty = Map::new();
     let config = body.get("config").and_then(Value::as_object);
     let config = config.unwrap_or(&empty);
-    let on = |key: &str| config.get(key).and_then(switch) == Some(true);
-    let follows = on("useMetadataDescriptorUrl");
+    // Neither on nor off is refused, not taken for off.
+    let on = |key: &str| match config.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::String(text)) if text.trim().is_empty() => Ok(false),
+        Some(value) => switch(value)
+            .ok_or_else(|| KcError::bad_request(format!("config.{key}: true or false"))),
+    };
+    on("validateSignature")?;
+    let follows = on("useMetadataDescriptorUrl")?;
     let metadata_url = cfg_str(config, "metadataDescriptorUrl").filter(|_| follows);
     // What the metadata says takes the place of these.
     let own = |key: &str| cfg_str(config, key).filter(|_| metadata_url.is_none());
@@ -109,7 +116,7 @@ fn saml_input(alias: &str, body: &Map<String, Value>) -> KcResult<saml::Provider
         sso_url: own("singleSignOnServiceUrl"),
         x509_certs_pem: certificates,
         name_id_format: cfg_str(config, "nameIDPolicyFormat"),
-        want_assertions_signed: on("wantAssertionsSigned"),
+        want_assertions_signed: on("wantAssertionsSigned")?,
         enabled: flag("enabled") != Some(false),
         jit_provisioning: flag("linkOnly") != Some(true),
         link_by_email: false,

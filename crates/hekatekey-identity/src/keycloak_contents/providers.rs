@@ -17,7 +17,10 @@ const KNOWN: [&str; 9] = [
     "types",
 ];
 
-const DROPPED: [&str; 2] = ["internalId", "updateProfileFirstLoginMode"];
+/// A provider gets an id of its own.
+const DROPPED: [&str; 1] = ["internalId"];
+
+const UPDATE_PROFILE: &str = "updateProfileFirstLoginMode";
 
 /// Only OpenID Connect and OAuth 2.0 providers have these here.
 const NOT_OF_SAML: [&str; 4] = [
@@ -101,7 +104,16 @@ pub fn unmapped(body: &Map<String, Value>) -> Unmapped {
         found.unsupported.push(message.into());
     }
     let config = body.get("config").and_then(Value::as_object);
-    let unread = if string(body, "providerId") == Some(saml_client::PROTOCOL) {
+    let saml = string(body, "providerId") == Some(saml_client::PROTOCOL);
+    for (field, value) in body {
+        let name = field.as_str();
+        let listed = not_supported::is_listed(Of::Provider, name);
+        let read = listed || KNOWN.contains(&name) || DROPPED.contains(&name);
+        if (name == UPDATE_PROFILE || saml && !read) && not_supported::holds(value) {
+            found.left_out.push(field.clone());
+        }
+    }
+    let unread = if saml {
         if flag(body, "trustEmail") == Some(true) {
             found.left_out.push("trustEmail".into());
         }
@@ -163,10 +175,10 @@ impl Reader<'_> {
                 continue;
             }
             let class = "IdentityProviderRepresentation";
-            let saml = string(body, "providerId") == Some(saml_client::PROTOCOL);
-            let (mut known, mut dropped) = (KNOWN.to_vec(), DROPPED.to_vec());
-            if saml { &mut dropped } else { &mut known }.extend(NOT_OF_SAML);
-            self.known_fields(Of::Provider, class, &subject, body, &known, &dropped);
+            let mut known = KNOWN.to_vec();
+            known.extend(NOT_OF_SAML);
+            known.push(UPDATE_PROFILE);
+            self.known_fields(Of::Provider, class, &subject, body, &known, &DROPPED);
             let config = body.get("config").filter(|value| !value.is_null());
             if config.is_some_and(|config| !config.is_object()) {
                 self.refused.invalid(&subject, "config: an object");
