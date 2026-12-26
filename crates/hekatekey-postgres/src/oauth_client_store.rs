@@ -28,6 +28,7 @@ use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
 use crate::authorization_services_store::allows;
+use crate::memberships;
 
 fn db_err(e: sqlx::Error) -> Error {
     Error::Database(e.to_string())
@@ -642,7 +643,7 @@ impl PgFederatedIdentityStore {
         .bind(user_id)
         .fetch_one(&self.pool)
         .await
-        .map_err(db_err)
+        .map_err(|e| memberships::required(e, user_id))
     }
 
     /// The active member of `org_id` with `email` (case-insensitive), if

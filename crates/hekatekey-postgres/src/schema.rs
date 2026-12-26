@@ -967,7 +967,7 @@ pub struct AppliedMigration {
     pub applied_at: DateTime<Utc>,
 }
 
-const AUTHORIZATION_SERVICES: &str = "0026_authorization_services";
+const AUTHORIZATION_SERVICES: &str = "0027_authorization_services";
 
 /// Ordered registry of every schema migration bundle owned by this crate.
 pub const ALL_MIGRATIONS: &[Migration] = &[
@@ -1098,6 +1098,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description:
             "SAML identity providers: settings, metadata URL, and the sign-in they are for",
         sql: saml_store::PROVIDER_MIGRATIONS,
+    },
+    Migration {
+        version: "0026_memberships",
+        description: "Group memberships and provider links that end with the membership",
+        sql: crate::memberships::MIGRATIONS,
     },
     Migration {
         version: AUTHORIZATION_SERVICES,

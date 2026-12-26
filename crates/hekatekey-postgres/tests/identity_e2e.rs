@@ -12,7 +12,7 @@ use std::str::FromStr;
 use hekatekey_identity::client::{hash_client_secret, ClientStore, ScopeSet};
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::permission::PermissionCatalog;
-use hekatekey_identity::role::Role;
+use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_postgres::{PgClientStore, PgOrganizationStore, PgPermissionCatalog};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
@@ -145,5 +145,67 @@ async fn a_key_without_scopes_reads_back_empty_against_real_postgres() {
     assert_eq!(listed.len(), 1);
     assert!(listed[0].scopes.is_empty());
 
+    db.cleanup().await;
+}
+
+/// 0026 deletes what an older version left, and the database keeps it so.
+#[tokio::test]
+async fn a_group_membership_needs_the_organization_membership() {
+    let Some((pool, db)) = isolated_pool("group_membership").await else {
+        return;
+    };
+    let storage = hekatekey_postgres::storage(pool.clone());
+    let org = storage.orgs.create_organization("Acme").await.unwrap();
+    let org = org.org_id;
+    let group = storage.groups.create_group(org, "Staff", None).await;
+    let group = group.unwrap().group_id;
+    let (stays, left) = (Uuid::now_v7(), Uuid::now_v7());
+    for (user, email) in [(stays, "ada@acme.test"), (left, "bob@acme.test")] {
+        let orgs = &storage.orgs;
+        orgs.upsert_user(user, Some(email), None).await.unwrap();
+        orgs.add_member(org, user, Role::Member, MemberStatus::Active)
+            .await
+            .unwrap();
+        let joined = storage.groups.add_group_member(org, group, user).await;
+        joined.unwrap();
+    }
+    // As before 0026.
+    sqlx::raw_sql(
+        "ALTER TABLE hekatekey_group_members \
+         DROP CONSTRAINT hekatekey_group_members_membership; \
+         DELETE FROM hekatekey_schema_migrations WHERE version = '0026_memberships'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM hekatekey_memberships WHERE user_id = $1")
+        .bind(left)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    hekatekey_postgres::schema::migrate(&pool).await.unwrap();
+
+    let members = "SELECT user_id FROM hekatekey_group_members";
+    let kept: Vec<Uuid> = sqlx::query_scalar(members).fetch_all(&pool).await.unwrap();
+    assert_eq!(kept, [stays]);
+    let refused = sqlx::query("INSERT INTO hekatekey_group_members VALUES ($1, $2, $3)")
+        .bind(org)
+        .bind(group)
+        .bind(left)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    let refused = refused.as_database_error().unwrap();
+    assert!(refused.is_foreign_key_violation(), "{refused}");
+    // Neither do the links, not even for an account that does not exist.
+    for links in [&storage.broker_identities, &storage.saml_identities] {
+        let nobody = links
+            .link(Uuid::now_v7(), org, Uuid::now_v7(), "s", None)
+            .await;
+        assert!(nobody.unwrap_err().is_not_found());
+    }
+
+    pool.close().await;
     db.cleanup().await;
 }
