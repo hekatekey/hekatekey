@@ -189,7 +189,7 @@ either way.
 
 or a `jwks_uri` (refetched once when an unknown certificate is presented,
 for rotation). The presented certificate must be byte-for-byte one of the
-registered `x5c[0]` values; its validity dates are not checked.
+registered `x5c[0]` values, and within its own validity period.
 
 Both methods need the `client_id` form parameter on every request — the
 certificate never selects a client by itself — and no secret is issued.

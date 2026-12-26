@@ -453,9 +453,10 @@ Each is one pull request and leaves the main branch working.
 4. OpenID Connect, logout, settings, hosted pages, SAML, SCIM, shared signals.
    Done so far: settings, hosted pages, external identity providers with the
    accounts linked and the tokens kept, SAML except who is signed in to a service
-   provider (which comes with the sessions) and the two `saml_keycloak_contract!`
-   scenarios shared with Keycloak realms (client names and persistent NameIDs in
-   user attributes, which come with `KeycloakStore` in step 5).
+   provider (which comes with the sessions) and the `saml_keycloak_contract!`
+   scenarios shared with Keycloak realms (client names, SAML client roles, and
+   persistent NameIDs in user attributes, which come with `KeycloakStore` in
+   step 5).
 5. Keycloak API and import. `hekatekey init` and `serve` accept the URL from
    step 4 on, without the Keycloak routes until this one.
 6. Benchmark against PostgreSQL, with its method, in `performance.md`.

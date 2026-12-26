@@ -480,6 +480,13 @@ async fn a_realms_not_before_refuses_everything_issued_earlier() {
     w.assert_live("lifted", &w.acme, &mut online).await;
     assert!(w.active(&w.acme, &service).await);
 
+    // A time to come refuses what is issued until then, but not whoever sets
+    // it back from another realm.
+    w.ok("notBefore ahead", set(json!(now() + 3600))).await;
+    assert!(!w.active(&w.acme, &machine().await).await);
+    w.ok("lift notBefore", set(json!(0))).await;
+    w.assert_live("lifted", &w.acme, &mut online).await;
+
     // Signing everyone out sets it to now, and revokes what it can.
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let before = now();

@@ -80,7 +80,7 @@ that the role of the person approving does not hold.
 ## 2. Register the agent
 
 An owner, admin or member registers an agent they sponsor, with its public
-key and its ceiling (see [configuration.md](configuration.md#token-exchange-and-agents)):
+key and its ceiling, which for a member is their own role's scopes (see [configuration.md](configuration.md#token-exchange-and-agents)):
 
 ```http
 POST /organizations/current/agents

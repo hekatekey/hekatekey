@@ -3,7 +3,7 @@
 
 use chrono::Utc;
 use hekatekey_identity::mfa::generate_current_totp_code;
-use hekatekey_server::testing::{isolated_pool, spawn};
+use hekatekey_server::testing::{database, spawn};
 use serde_json::{json, Value};
 
 fn browser() -> reqwest::Client {
@@ -22,10 +22,10 @@ async fn call(req: reqwest::RequestBuilder) -> (u16, Value) {
 
 #[tokio::test]
 async fn signup_rejects_commonly_breached_passwords_by_default() {
-    let Some((pool, _db)) = isolated_pool("pw_breached").await else {
+    let Some(db) = database("pw_breached").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let client = browser();
 
     for weak in ["password", "PASSWORD", "12345678", "qwerty123", "letmein1"] {
@@ -48,15 +48,16 @@ async fn signup_rejects_commonly_breached_passwords_by_default() {
     })))
     .await;
     assert_eq!(status, 201, "passphrase should succeed: {body}");
+    db.cleanup().await;
 }
 
 #[tokio::test]
 async fn nist_standalone_15_char_policy_relaxes_to_8_chars_once_mfa_is_enabled() {
-    let Some((pool, _db)) = isolated_pool("pw_nist15").await else {
+    let Some(db) = database("pw_nist15").await else {
         return;
     };
     let app = spawn(
-        &pool,
+        &db,
         json!({
             "passwordPolicy": {
                 "minLength": 8,
@@ -146,4 +147,5 @@ async fn nist_standalone_15_char_policy_relaxes_to_8_chars_once_mfa_is_enabled()
         status, 400,
         "breached password should still be rejected with MFA: {body}"
     );
+    db.cleanup().await;
 }

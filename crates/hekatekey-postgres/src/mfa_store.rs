@@ -136,17 +136,19 @@ impl MfaStore for PgMfaStore {
         let matched_counter = check_totp_code(&secret_base32, code, Utc::now())?
             .ok_or_else(|| Error::Forbidden("invalid TOTP code".to_string()))?;
 
-        // Same "still pending" guard as the SELECT above, re-checked
-        // atomically at write time so a concurrent confirm/disable call in
+        // Same "still pending" guard as the SELECT above, and the same seed:
+        // re-checked atomically at write time, so a concurrent call in
         // between the SELECT and this UPDATE can't leave the row in an
-        // inconsistent state.
+        // inconsistent state, nor have a new enrollment confirmed by a code
+        // of the one it replaced.
         let result = sqlx::query(
             "UPDATE hekatekey_mfa \
              SET confirmed_at = now(), last_accepted_counter = $2, updated_at = now() \
-             WHERE user_id = $1 AND confirmed_at IS NULL",
+             WHERE user_id = $1 AND confirmed_at IS NULL AND secret_base32 = $3",
         )
         .bind(user_id)
         .bind(matched_counter as i64)
+        .bind(&stored)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -188,16 +190,28 @@ impl MfaStore for PgMfaStore {
         // after an older code inside the skew window moved the counter
         // back (RFC 6238 §5.2: a code is accepted once). The single
         // statement also stops two concurrent requests replaying the same
-        // code from both returning `Ok(true)`.
+        // code from both returning `Ok(true)`. The seed is still the one the
+        // code was checked against, and one stored as it came is sealed now
+        // if this process has the key.
+        let sealed = match TotpSeedKeeper::is_sealed(&stored) {
+            true => stored.clone(),
+            false => self
+                .seeds
+                .seal(user_id, &stored)
+                .unwrap_or_else(|_| stored.clone()),
+        };
         let result = sqlx::query(
             "UPDATE hekatekey_mfa \
-             SET last_accepted_counter = $2, updated_at = now() \
+             SET last_accepted_counter = $2, secret_base32 = $4, updated_at = now() \
              WHERE user_id = $1 \
                AND confirmed_at IS NOT NULL \
+               AND secret_base32 = $3 \
                AND (last_accepted_counter IS NULL OR last_accepted_counter < $2)",
         )
         .bind(user_id)
         .bind(matched_counter as i64)
+        .bind(&stored)
+        .bind(&sealed)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;

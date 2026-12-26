@@ -7,7 +7,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use chrono::{Duration, Utc};
 use hekatekey_identity::keycloak_import::{
-    parse_realm_export, plan_import, ImportOptions, ImportRun,
+    parse_realm_export, plan_import, ImportOptions, ImportRun, TotpSeeds,
 };
 use hekatekey_identity::saml::xmldsig::cert_pem_to_base64_body;
 use hekatekey_identity::saml::{
@@ -535,7 +535,7 @@ async fn a_name_id_is_the_members_present_user_name() {
     let plan = plan_import(&export, &ImportOptions::default(), &mut || "s".to_string());
     let (policy, run) = (
         hekatekey_identity::oauth_client::RegistrationPolicy::default(),
-        ImportRun::default(),
+        ImportRun::new(TotpSeeds::AsTheyCame),
     );
     hekatekey_postgres::keycloak_import::import(&realm.pool, &plan, &policy, &run)
         .await
