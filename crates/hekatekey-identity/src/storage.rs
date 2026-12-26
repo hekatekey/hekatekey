@@ -27,8 +27,10 @@ use crate::client::ClientStore;
 use crate::credential::CredentialStore;
 use crate::device::DeviceAuthorizationStore;
 use crate::group::GroupStore;
+use crate::install::Installer;
 use crate::invitation::Invitation;
 use crate::invitation::InvitationStore;
+use crate::keycloak_import::KeycloakImporter;
 use crate::keycloak_storage::KeycloakStore;
 use crate::lockout::LockoutStore;
 use crate::mfa::MfaStore;
@@ -938,6 +940,10 @@ pub struct Storage {
     pub saml: Arc<dyn SamlStorage>,
     /// The Keycloak-compatible surface; its routes exist only when it does.
     pub keycloak: Option<Arc<dyn KeycloakStore>>,
+    /// Writes an imported Keycloak realm; `None` where that is unsupported.
+    pub keycloak_importer: Option<Arc<dyn KeycloakImporter>>,
+    /// Schema and first-time initialization.
+    pub installer: Arc<dyn Installer>,
     /// Backend health probe and optional connection-pool diagnostics.
     pub diagnostics: Arc<dyn StorageDiagnostics>,
     /// Unified background TTL / expired-row pruner.

@@ -33,7 +33,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use hekatekey_identity::storage::{LogoutStore, Storage};
-use hekatekey_postgres::PgPool;
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -55,10 +54,6 @@ pub struct LogoutService {
 }
 
 impl LogoutService {
-    pub fn new(pool: PgPool) -> Self {
-        Self::with_storage(&hekatekey_postgres::storage(pool))
-    }
-
     /// The same over any backend.
     pub fn with_storage(storage: &Storage) -> Self {
         LogoutService {

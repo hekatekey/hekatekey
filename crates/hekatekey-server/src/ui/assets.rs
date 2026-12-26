@@ -1,4 +1,4 @@
-//! Uploaded images and fonts for the hosted pages, stored in Postgres and
+//! Uploaded images and fonts for the hosted pages, stored in the database and
 //! served from this origin (`/ui/assets/<id>`), so the pages' Content
 //! Security Policy never has to allow another host.
 //!

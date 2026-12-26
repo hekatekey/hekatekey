@@ -1,6 +1,6 @@
 //! `hekatekey.toml`: process-level connection configuration.
 //!
-//! Every identity setting lives in PostgreSQL. The file holds only what
+//! Every identity setting lives in the database. The file holds only what
 //! cannot live in the database:
 //!
 //! ```toml
@@ -200,14 +200,6 @@ pub fn read_secret_file(path: &Path, what: &str) -> Result<String, String> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("reading the {what} file {}: {e}", path.display()))?;
     Ok(raw.trim_end_matches(['\n', '\r']).to_string())
-}
-
-pub async fn connect(url: &str, max_connections: u32) -> Result<sqlx::PgPool, String> {
-    sqlx::postgres::PgPoolOptions::new()
-        .max_connections(max_connections)
-        .connect(url)
-        .await
-        .map_err(|e| format!("connecting to the database: {e}"))
 }
 
 #[cfg(test)]

@@ -210,7 +210,7 @@ pub async fn spawn_with(
     let base = format!("http://{addr}");
     store_settings(pool, &merged_settings(&base, &patch)).await;
 
-    let mut state = HekatekeyState::new(pool.clone());
+    let mut state = HekatekeyState::with_storage(hekatekey_postgres::storage(pool.clone()));
     if let Some(mailer) = mailer {
         state = state.with_mailer(mailer);
     }
@@ -233,7 +233,8 @@ pub async fn spawn_with_fetcher(
     let addr = listener.local_addr().expect("local_addr");
     let base = format!("http://{addr}");
     store_settings(pool, &merged_settings(&base, &patch)).await;
-    let state = HekatekeyState::new(pool.clone()).with_fetcher(fetcher);
+    let state = HekatekeyState::with_storage(hekatekey_postgres::storage(pool.clone()))
+        .with_fetcher(fetcher);
     state.install_root_key(&RootKey::generate());
     serve(state, listener, base)
 }
@@ -253,7 +254,9 @@ pub async fn spawn_with_routes(
         .expect("bind ephemeral port");
     let base = format!("http://{}", listener.local_addr().expect("local_addr"));
     store_settings(pool, &merged_settings(&base, &patch)).await;
-    let state = customize(HekatekeyState::new(pool.clone()));
+    let state = customize(HekatekeyState::with_storage(hekatekey_postgres::storage(
+        pool.clone(),
+    )));
     state.install_root_key(&RootKey::generate());
     serve_app(router_with(state.clone(), extra), listener);
     App { base, state }

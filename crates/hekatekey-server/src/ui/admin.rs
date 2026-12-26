@@ -13,7 +13,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hekatekey_identity::role::Role;
-use hekatekey_postgres::{SettingsScope, UiAsset, UiVersion};
+use hekatekey_identity::storage::{SettingsScope, UiAsset, UiVersion};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use utoipa::ToSchema;

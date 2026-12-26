@@ -62,6 +62,11 @@ jobs:
       - name: Clippy (workspace)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # Without the test features, so any use of a storage backend or a
+      # database driver in the server fails to compile here.
+      - name: The server builds without a storage backend
+        run: cargo check -p hekatekey-server --lib
+
       - name: Check OpenAPI document
         run: cargo run -p hekatekey -- openapi --check
 

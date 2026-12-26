@@ -8,6 +8,7 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+mod backend;
 mod cli;
 mod config;
 mod import_keycloak;

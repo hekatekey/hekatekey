@@ -7,7 +7,7 @@ database are:
 
 | Input | How | Notes |
 |---|---|---|
-| Database connection | `--database-url <url>` or `database_url` in `hekatekey.toml` | `--config <path>` points at another file. The flag wins over the file. |
+| Database connection | `--database-url <url>` or `database_url` in `hekatekey.toml` | `--config <path>` points at another file. The flag wins over the file. The scheme of the URL chooses the storage backend; PostgreSQL (`postgres://`) is the only one so far. |
 | SMTP mailer | `[smtp]` in `hekatekey.toml` | Optional built-in SMTP mailer (STARTTLS, implicit TLS via `aws-lc-rs`, or plain local relay). |
 | Listen address | `hekatekey serve --bind <addr:port>` | Default `127.0.0.1:8080`. |
 | TLS | `hekatekey serve --tls-cert <pem> --tls-key <pem> [--tls-client-ca <pem>]` | Terminate TLS 1.3 (AWS-LC with post-quantum hybrid `X25519MLKEM768` key exchange) in hekatekey itself, requesting (never requiring) client certificates for mutual TLS; `--tls-client-ca` adds CAs for `tls_client_auth`. Without these flags hekatekey speaks HTTP to a TLS-terminating proxy. See [mtls.md](mtls.md). |

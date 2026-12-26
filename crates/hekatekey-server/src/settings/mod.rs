@@ -2,7 +2,7 @@
 //! environment.
 //!
 //! Two documents shapes, both JSON in `hekatekey_settings` (see
-//! `hekatekey_postgres::settings_store`):
+//! `hekatekey_identity::storage::SettingsStore`):
 //!
 //! - [`GlobalSettings`] — one per deployment. Every field has a safe
 //!   [`Default`]; a stored document may omit any of them.

@@ -11,8 +11,9 @@ use hekatekey_server::setup::{self, InitRequest, InitResult};
 use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::backend;
 use crate::cli::InitArgs;
-use crate::config::{connect, database_url, read_secret_file};
+use crate::config::{database_url, read_secret_file};
 
 /// Exit status of `hekatekey init` when the database was already
 /// initialized (nothing was changed).
@@ -333,9 +334,11 @@ fn request_interactively(passphrase_flag: Option<&Path>) -> Result<InitRequest, 
 pub async fn init(args: InitArgs) -> Result<ExitCode, String> {
     let (_, config) = crate::config::load(args.database.config.as_deref())?;
     let url = database_url(args.database.database_url.as_deref(), &config)?;
-    let pool = connect(&url, 2).await?;
+    let storage = backend::open(&url, 2).await?;
     // Checked before asking anything, so a second run does not prompt.
-    if hekatekey_postgres::install::is_initialized(&pool)
+    if storage
+        .installer
+        .is_initialized()
         .await
         .map_err(|e| e.to_string())?
     {
@@ -354,7 +357,7 @@ pub async fn init(args: InitArgs) -> Result<ExitCode, String> {
         }
         None => request_interactively(args.unseal_passphrase_file.as_deref())?,
     };
-    match setup::initialize(&pool, request).await {
+    match setup::initialize(&storage, request).await {
         Ok(InitResult::Initialized {
             operator_id,
             org_id,

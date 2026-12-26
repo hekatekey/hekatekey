@@ -27,7 +27,7 @@ use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::oauth_client::{
     generate_client_id, ClientSource, NewOAuthClient, OAuthClient, TokenEndpointAuthMethod,
 };
-use hekatekey_postgres::InitialAccessToken;
+use hekatekey_identity::storage::InitialAccessToken;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use utoipa::ToSchema;

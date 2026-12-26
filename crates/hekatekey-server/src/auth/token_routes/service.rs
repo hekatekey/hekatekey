@@ -30,10 +30,6 @@ pub(super) fn sealed_error() -> Error {
 impl TokenService {
     /// A sealed service: it verifies, but mints nothing until
     /// [`Self::install_keys`].
-    pub fn new(pool: PgPool) -> Self {
-        Self::with_storage(&hekatekey_postgres::storage(pool))
-    }
-
     /// The same over any backend.
     pub fn with_storage(storage: &Storage) -> Self {
         TokenService {

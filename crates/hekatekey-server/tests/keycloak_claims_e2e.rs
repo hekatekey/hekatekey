@@ -6,9 +6,10 @@
 //! `AudienceResolveProtocolMapper`). Skipped without
 //! `HEKATEKEY_TEST_DATABASE_URL`.
 
+use hekatekey_identity::keycloak_import::ImportRun;
 use hekatekey_identity::keycloak_import::{parse_realm_export, plan_import, ImportOptions};
 use hekatekey_identity::oauth_client::RegistrationPolicy;
-use hekatekey_postgres::keycloak_import::{import, ImportRun};
+use hekatekey_postgres::keycloak_import::import;
 use hekatekey_server::testing::oidc::{self, Authorize, Browser};
 use hekatekey_server::testing::{isolated_pool, spawn};
 use serde_json::{json, Value};

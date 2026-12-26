@@ -17,13 +17,14 @@ use std::sync::Arc;
 use hekatekey_identity::credential::{
     hash_password, password_needs_rehash, Authenticator, CredentialStore, PasswordAuthenticator,
 };
+use hekatekey_identity::keycloak_import::ImportRun;
 use hekatekey_identity::keycloak_import::{
     parse_realm_export, plan_import, ImportOptions, ImportPlan, Severity,
 };
 use hekatekey_identity::oauth_client::RegistrationPolicy;
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::role::Role;
-use hekatekey_postgres::keycloak_import::{import, ImportRun};
+use hekatekey_postgres::keycloak_import::import;
 use hekatekey_postgres::keycloak_store::{hekatekey_client_id, role_claims};
 use hekatekey_postgres::{PgCredentialStore, PgOrganizationStore};
 use sqlx::postgres::PgConnectOptions;
