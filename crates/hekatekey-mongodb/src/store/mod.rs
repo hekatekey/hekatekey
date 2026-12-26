@@ -3,8 +3,10 @@
 mod agent;
 mod audit;
 mod authorization;
+pub(crate) mod broker;
 mod client;
 mod credential;
+mod federated;
 mod grant;
 mod group;
 mod install;
@@ -39,8 +41,13 @@ use crate::value::{date, uuid, Fields};
 pub use agent::MongoAgentStore;
 pub use audit::MongoAuditStore;
 pub use authorization::MongoAuthorizationStore;
+pub use broker::{
+    MongoBrokerIdentityStore, MongoBrokerStateStore, MongoBrokerTokenStore,
+    MongoIdentityProviderStore,
+};
 pub use client::MongoClientStore;
 pub use credential::MongoCredentialStore;
+pub use federated::MongoFederatedIdentityStore;
 pub use grant::{MongoBackchannelStore, MongoDeviceAuthorizationStore};
 pub use group::MongoGroupStore;
 pub use install::{MongoInstaller, MongoSealStore};
@@ -149,6 +156,11 @@ pub(crate) const SAML_ASSERTIONS: &str = "saml_assertions";
 pub(crate) const SAML_SIGNING_KEYS: &str = "saml_signing_keys";
 pub(crate) const SAML_REALM_KEYS: &str = "saml_realm_keys";
 pub(crate) const USER_ATTRIBUTES: &str = "user_attributes";
+pub(crate) const IDENTITY_PROVIDERS: &str = "identity_providers";
+pub(crate) const BROKER_STATES: &str = "broker_auth_states";
+pub(crate) const BROKER_LINKS: &str = "broker_federated_identities";
+pub(crate) const SAML_LINKS: &str = "saml_federated_identities";
+pub(crate) const FEDERATED_IDENTITIES: &str = "federated_identities";
 
 /// How long a code or a request is kept after it expired: one presented late is
 /// then still answered as expired, denied or used, and not as unknown.

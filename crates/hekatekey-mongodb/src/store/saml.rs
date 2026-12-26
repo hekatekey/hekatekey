@@ -6,7 +6,7 @@
 //! comes with the sessions.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
 use hekatekey_core::Error;
 use hekatekey_identity::keycloak_admin_roles::{BROKER, REALM_MANAGEMENT};
@@ -23,6 +23,7 @@ use mongodb::bson::{doc, Document};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
+use super::broker::{after, alias_taken, alias_value};
 use super::oauth_client::name_value;
 use super::org::{member_id, no_member};
 use super::{
@@ -34,7 +35,7 @@ use crate::transaction;
 use crate::tx::{Tx, TxError};
 use crate::unique::{hashed, Unique};
 use crate::value::{date, json, now, uuid, Fields};
-use crate::work::Pending;
+use crate::work::{Job, Pending};
 
 #[derive(Clone, Debug)]
 pub struct MongoSamlStore {
@@ -59,15 +60,6 @@ impl MongoSamlStore {
             return Ok(None);
         }
         in_live_org(&self.db, Some(found)).await
-    }
-}
-
-/// The aliases of an organization's identity providers, whatever their
-/// protocol, in lowercase.
-fn alias_value<'a>(org_and_alias: &'a [&'a str]) -> Unique<'a> {
-    Unique {
-        kind: "provider_alias",
-        value: org_and_alias,
     }
 }
 
@@ -111,16 +103,17 @@ fn provider_from(document: &Document) -> Result<SamlIdentityProvider, Error> {
     })
 }
 
-async fn delete_provider(tx: &mut Tx, org_id: Uuid, id: Uuid) -> Result<bool, TxError> {
+/// Delete a provider. Its links end with it. Returns their epoch.
+async fn delete_provider(tx: &mut Tx, org_id: Uuid, id: Uuid) -> Result<Option<Uuid>, TxError> {
     let found = find_of_org(tx, SAML_IDENTITY_PROVIDERS, org_id, id).await?;
-    let Some(found) = found else { return Ok(false) };
+    let Some(found) = found else { return Ok(None) };
     let (org, alias) = (org_id.to_string(), found.text("alias")?.to_lowercase());
     alias_value(&[&org, &alias])
         .release(tx, &id.to_string())
         .await?;
     tx.delete(SAML_IDENTITY_PROVIDERS, doc! { "_id": uuid(id) })
         .await?;
-    Ok(true)
+    Ok(Some(found.uuid("epoch")?))
 }
 
 impl MongoSamlStore {
@@ -131,7 +124,8 @@ impl MongoSamlStore {
         fields: Document,
     ) -> Result<Option<SamlIdentityProvider>, Error> {
         let own = doc! { "_id": uuid(provider.id) };
-        transaction!(&self.db, |tx| {
+        let epoch = Uuid::new_v4();
+        let changed = transaction!(&self.db, |tx| {
             let Some(mut found) = tx.find(SAML_IDENTITY_PROVIDERS, own.clone()).await? else {
                 return Ok(None);
             };
@@ -139,16 +133,29 @@ impl MongoSamlStore {
             if changed != provider.updated_at {
                 return Ok(None);
             }
-            // Later than the change before, whatever the clocks.
-            let at = now().max(changed + Duration::microseconds(1));
             let mut fields = fields.clone();
-            fields.insert("updated_at", micros(at));
+            fields.insert("updated_at", micros(after(changed)));
+            // Another entity id is another provider's subjects.
+            let entity_id = fields.get("entity_id");
+            let ended = if entity_id.is_some_and(|new| Some(new) != found.get("entity_id")) {
+                fields.insert("epoch", uuid(epoch));
+                Some(Job::Links(found.uuid("epoch")?).leave(tx).await?)
+            } else {
+                None
+            };
             found.extend(fields.clone());
             let set = doc! { "$set": fields };
             tx.update(SAML_IDENTITY_PROVIDERS, uuid(provider.id), set)
                 .await?;
-            Ok(Some(provider_from(&found)?))
-        })
+            Ok(Some((provider_from(&found)?, ended)))
+        })?;
+        let Some((changed, ended)) = changed else {
+            return Ok(None);
+        };
+        if let Some(ended) = ended {
+            ended.start(&self.db).await;
+        }
+        Ok(Some(changed))
     }
 }
 
@@ -164,6 +171,7 @@ impl SamlProviderStore for MongoSamlStore {
             "_id": uuid(id),
             "org_id": uuid(input.org_id),
             "alias": &input.alias,
+            "epoch": uuid(Uuid::new_v4()),
             "display_name": &input.display_name,
             "entity_id": &input.entity_id,
             "sso_url": &input.sso_url,
@@ -181,16 +189,10 @@ impl SamlProviderStore for MongoSamlStore {
         };
         let provider = provider_from(&document)?;
         let (org, alias) = (input.org_id.to_string(), input.alias.to_lowercase());
-        let taken = || {
-            let alias = &input.alias;
-            Error::bad_request(format!(
-                "already exists: an identity provider with the alias {alias}"
-            ))
-        };
         transaction!(&self.db, |tx| {
             require_org(tx, input.org_id).await?;
             alias_value(&[&org, &alias])
-                .claim(tx, &id.to_string(), taken)
+                .claim(tx, &id.to_string(), || alias_taken(&input.alias))
                 .await?;
             tx.insert_missing(SAML_IDENTITY_PROVIDERS, document.clone())
                 .await
@@ -260,9 +262,15 @@ impl SamlProviderStore for MongoSamlStore {
 
     #[tracing::instrument(skip(self))]
     async fn delete_provider(&self, org_id: Uuid, provider_id: Uuid) -> Result<bool, Error> {
-        transaction!(&self.db, |tx| {
-            delete_provider(tx, org_id, provider_id).await
-        })
+        let ended = transaction!(&self.db, |tx| {
+            match delete_provider(tx, org_id, provider_id).await? {
+                Some(epoch) => Ok(Some(Job::Links(epoch).leave(tx).await?)),
+                None => Ok(None),
+            }
+        })?;
+        let Some(ended) = ended else { return Ok(false) };
+        ended.start(&self.db).await;
+        Ok(true)
     }
 
     #[tracing::instrument(skip(self))]
@@ -635,13 +643,13 @@ impl SamlRequestStore for MongoSamlStore {
             "ttl": date(expires_at + KEPT),
         };
         transaction!(&self.db, |tx| {
+            if !has_provider(tx, org_id, provider_id).await? {
+                return Err(no_provider(provider_id).into());
+            }
             if let Some(seen) = tx.find(SAML_ASSERTIONS, doc! { "_id": &id }).await? {
                 if seen.at("expires_at")? > at {
                     return Ok(false);
                 }
-            }
-            if !has_provider(tx, org_id, provider_id).await? {
-                return Err(no_provider(provider_id).into());
             }
             tx.put(SAML_ASSERTIONS, &id, document.clone()).await?;
             Ok(true)

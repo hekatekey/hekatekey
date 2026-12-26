@@ -15,10 +15,11 @@ use uuid::Uuid;
 
 use crate::db::{db_error, micros, Db};
 use crate::store::{
-    oauth_client, org, saml, settings, AGENTS, AUTHORIZATION_CODES, BACKCHANNEL_REQUESTS, CLIENTS,
-    CONSENTS, CREDENTIALS, DEVICE_AUTHORIZATIONS, GROUPS, GROUP_MEMBERS, INITIAL_ACCESS_TOKENS,
-    INVITATIONS, LOCKOUTS, MEMBERSHIPS, MFA, MFA_CHALLENGES, PASSWORD_RESETS, PLATFORM_ADMINS,
-    RESOURCES, SAML_REALM_KEYS, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USER_ATTRIBUTES,
+    broker, oauth_client, org, saml, settings, AGENTS, AUTHORIZATION_CODES, BACKCHANNEL_REQUESTS,
+    BROKER_LINKS, BROKER_STATES, CLIENTS, CONSENTS, CREDENTIALS, DEVICE_AUTHORIZATIONS,
+    FEDERATED_IDENTITIES, GROUPS, GROUP_MEMBERS, INITIAL_ACCESS_TOKENS, INVITATIONS, LOCKOUTS,
+    MEMBERSHIPS, MFA, MFA_CHALLENGES, PASSWORD_RESETS, PLATFORM_ADMINS, RESOURCES, SAML_LINKS,
+    SAML_REALM_KEYS, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USER_ATTRIBUTES,
 };
 use crate::transaction;
 use crate::tx::{Tx, TxError};
@@ -38,6 +39,10 @@ pub(crate) enum Job {
     Account(Uuid),
     /// A group and all below it, the group first.
     Groups(Vec<Uuid>),
+    /// The links to accounts of a former epoch of an identity provider.
+    Links(Uuid),
+    /// The tokens kept on links, of a former epoch.
+    Tokens(Uuid),
 }
 
 impl Job {
@@ -46,12 +51,16 @@ impl Job {
             Job::Organization(_) => "organization",
             Job::Account(_) => "account",
             Job::Groups(_) => "groups",
+            Job::Links(_) => "links",
+            Job::Tokens(_) => "tokens",
         }
     }
 
     fn ids(&self) -> &[Uuid] {
         match self {
-            Job::Organization(id) | Job::Account(id) => std::slice::from_ref(id),
+            Job::Organization(id) | Job::Account(id) | Job::Links(id) | Job::Tokens(id) => {
+                std::slice::from_ref(id)
+            }
             Job::Groups(ids) => ids,
         }
     }
@@ -74,6 +83,8 @@ impl Job {
             ("organization", [id]) => Ok(Job::Organization(*id)),
             ("account", [id]) => Ok(Job::Account(*id)),
             ("groups", [_, ..]) => Ok(Job::Groups(ids)),
+            ("links", [epoch]) => Ok(Job::Links(*epoch)),
+            ("tokens", [epoch]) => Ok(Job::Tokens(*epoch)),
             (kind, _) => Err(Error::Database(format!("unknown work {kind:?}"))),
         }
     }
@@ -146,6 +157,9 @@ impl Pending {
                 oauth_client::delete_clients(db, *org_id, self).await?;
                 settings::delete_settings(db, *org_id, self).await?;
                 saml::delete_saml(db, *org_id, self).await?;
+                broker::delete_providers(db, *org_id, self).await?;
+                let own = doc! { "_id": uuid(*org_id) };
+                self.delete_all(db, SAML_REALM_KEYS, &own).await?;
                 let pages = doc! { "scope": SettingsScope::Organization(*org_id).id() };
                 for collection in [UI_ASSETS, UI_VERSIONS, UI_CUSTOMIZATIONS] {
                     self.delete_all(db, collection, &pages).await?;
@@ -163,8 +177,11 @@ impl Pending {
                     AUTHORIZATION_CODES,
                     CONSENTS,
                     RESOURCES,
-                    SAML_REALM_KEYS,
                     USER_ATTRIBUTES,
+                    BROKER_STATES,
+                    BROKER_LINKS,
+                    SAML_LINKS,
+                    FEDERATED_IDENTITIES,
                     DEVICE_AUTHORIZATIONS,
                     BACKCHANNEL_REQUESTS,
                 ] {
@@ -182,6 +199,9 @@ impl Pending {
                     AUTHORIZATION_CODES,
                     CONSENTS,
                     USER_ATTRIBUTES,
+                    BROKER_LINKS,
+                    SAML_LINKS,
+                    FEDERATED_IDENTITIES,
                     BACKCHANNEL_REQUESTS,
                 ] {
                     self.delete_all(db, collection, &of_user).await?;
@@ -201,6 +221,26 @@ impl Pending {
                     self.delete_all(db, GROUP_MEMBERS, &of_groups).await?;
                 }
             }
+            Job::Links(epoch) => {
+                let of_epoch = doc! { "epoch": uuid(*epoch) };
+                for collection in [BROKER_LINKS, SAML_LINKS] {
+                    self.delete_all(db, collection, &of_epoch).await?;
+                }
+            }
+            Job::Tokens(epoch) => loop {
+                let kept = doc! { "token.epoch": uuid(*epoch) };
+                let links = ids(db, BROKER_LINKS, kept.clone()).await?;
+                if links.is_empty() {
+                    break;
+                }
+                transaction!(db, |tx| {
+                    self.require(tx).await?;
+                    let mut kept = kept.clone();
+                    kept.insert("_id", doc! { "$in": links.clone() });
+                    let gone = doc! { "$set": { "token": null } };
+                    tx.update_all(BROKER_LINKS, kept, gone).await
+                })?;
+            },
         }
         Ok(())
     }

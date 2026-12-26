@@ -20,7 +20,8 @@ use mongodb::options::ReturnDocument;
 use uuid::Uuid;
 
 use super::{
-    of_one_moment, owners, GROUP_MEMBERS, MEMBERSHIPS, ORGANIZATIONS, USERS, USER_ATTRIBUTES,
+    of_one_moment, owners, BROKER_LINKS, FEDERATED_IDENTITIES, GROUP_MEMBERS, MEMBERSHIPS,
+    ORGANIZATIONS, SAML_LINKS, USERS, USER_ATTRIBUTES,
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
@@ -317,7 +318,11 @@ async fn end_membership(
     }
     // Group memberships follow the membership.
     tx.delete(GROUP_MEMBERS, of_member.clone()).await?;
-    tx.delete(USER_ATTRIBUTES, of_member).await?;
+    let own = doc! { "_id": member_id(org_id, user_id) };
+    tx.delete(USER_ATTRIBUTES, own).await?;
+    for collection in [FEDERATED_IDENTITIES, BROKER_LINKS, SAML_LINKS] {
+        tx.delete(collection, of_member.clone()).await?;
+    }
     let user = tx.find(USERS, doc! { "_id": uuid(user_id) }).await?;
     let Some(user) = user else { return Ok(None) };
     let elsewhere = doc! { "user_id": uuid(user_id) };

@@ -6,9 +6,11 @@ use std::sync::Arc;
 use crate::support::{migrated, TestDb};
 use hekatekey_identity::mfa::MfaStore;
 use hekatekey_mongodb::store::*;
+use hekatekey_storage_contract::broker::BrokerStores;
 use hekatekey_storage_contract::configuration::ConfigurationStores;
 use hekatekey_storage_contract::installation::InstallationStores;
 use hekatekey_storage_contract::pages::PagesStores;
+use hekatekey_storage_contract::saml::SamlStores;
 use hekatekey_storage_contract::Stores;
 
 struct Guard(TestDb);
@@ -54,6 +56,7 @@ async fn open() -> Option<(Stores, Guard)> {
         pushed_requests: Arc::new(MongoPushedRequestStore::new(db())),
         device: Arc::new(MongoDeviceAuthorizationStore::new(db())),
         backchannel: Arc::new(MongoBackchannelStore::new(db())),
+        federated_identities: Arc::new(MongoFederatedIdentityStore::new(db())),
         ..hekatekey_postgres::storage(nowhere()).into()
     };
     Some((stores, Guard(test)))
@@ -80,6 +83,7 @@ hekatekey_storage_contract::contract_tests! { open;
     identity::totp_disable_deactivates_mfa_and_backup_codes,
     identity::deleting_an_organization_deletes_the_second_factors_enrolled_in_it,
     identity::groups_end_with_the_membership,
+    identity::links_end_with_the_membership,
     identity::the_last_owner_keeps_their_groups,
     identity::an_account_without_an_email_belongs_to_one_organization,
     identity::an_empty_email_is_refused,
@@ -157,5 +161,31 @@ async fn open_pages() -> Option<(PagesStores, Guard)> {
     Some((PagesStores { ui }, Guard(test)))
 }
 
+async fn open_broker() -> Option<(BrokerStores, Guard)> {
+    let (stores, guard) = open().await?;
+    let db = || guard.0.db.clone();
+    let stores = BrokerStores {
+        providers: Arc::new(MongoIdentityProviderStore::new(db())),
+        links: Arc::new(MongoBrokerIdentityStore::new(db())),
+        tokens: Arc::new(MongoBrokerTokenStore::new(db())),
+        stores,
+    };
+    Some((stores, guard))
+}
+
+async fn open_saml() -> Option<(SamlStores, Guard)> {
+    let (stores, guard) = open().await?;
+    let db = || guard.0.db.clone();
+    let stores = SamlStores {
+        saml: Arc::new(MongoSamlStore::new(db())),
+        identity_providers: Arc::new(MongoIdentityProviderStore::new(db())),
+        links: Arc::new(MongoBrokerIdentityStore::saml(db())),
+        stores,
+    };
+    Some((stores, guard))
+}
+
+hekatekey_storage_contract::saml_contract!(open_saml);
+hekatekey_storage_contract::broker_contract!(open_broker);
 hekatekey_storage_contract::installation_contract!(open_installation);
 hekatekey_storage_contract::pages_contract!(open_pages);
