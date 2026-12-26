@@ -543,6 +543,11 @@ async fn verify_certificate(
             Ok(())
         }
         _ => {
+            if !certificate.is_valid_at(now.timestamp()) {
+                return Err(invalid(
+                    "the TLS client certificate is outside its validity period",
+                ));
+            }
             for force in [false, true] {
                 let keys = state
                     .oauth

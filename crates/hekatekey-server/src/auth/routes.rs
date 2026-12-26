@@ -1719,7 +1719,8 @@ pub async fn list_invitations(
     ))
 }
 
-/// Invite someone by email. The response carries the redemption token.
+/// Invite someone by email. The response carries the redemption token, for
+/// whoever invites to hand over when this server sends no email.
 #[utoipa::path(
     post,
     path = "/organizations/current/invitations",
@@ -1881,17 +1882,12 @@ async fn joined(
     .await;
 }
 
-/// Opening an invitation's link proved that the address receives mail.
-async fn email_proved(auth: &HekatekeyState, user_id: Uuid) {
-    if let Err(e) = auth.provider.oidc.set_email_verified(user_id, true).await {
-        tracing::warn!(error = %e, "could not mark the email verified");
-    }
-}
-
 /// Accept an invitation and sign in to its organization: as the signed-in
 /// user (whose email must match), with the existing account's password, or
 /// by creating the account with a new password. An existing account with MFA
 /// joins and is answered 202 with a challenge, as `POST /auth/login` does.
+/// Accepting does not verify the email: whoever invites also gets the token,
+/// so it says nothing about who reads that address.
 #[utoipa::path(
     post,
     path = "/invitations/{token}/accept",
@@ -1990,7 +1986,6 @@ pub async fn accept_invitation(
                 super::mfa_routes::begin_mfa_challenge(auth, account_id, invitation.org_id, &client)
                     .await?
             {
-                email_proved(auth, account_id).await;
                 return Ok(challenge);
             }
             login_hardening::clear_failures(auth, account_id, org_id, Cleared::Password).await;
@@ -2047,7 +2042,6 @@ pub async fn accept_invitation(
             .await;
         }
     }
-    email_proved(auth, user_id).await;
     let session = start_session(
         auth,
         user_id,
