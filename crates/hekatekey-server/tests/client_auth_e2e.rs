@@ -1060,6 +1060,145 @@ async fn an_issuer_named_like_a_saml_provider_links_again() {
     db.cleanup().await;
 }
 
+/// An organization whose clients present its own issuer's assertions.
+struct Grants<'a> {
+    app: &'a App,
+    idp: JwsSigningKey,
+    client: (String, String),
+}
+
+impl Grants<'_> {
+    async fn trusted<'a>(app: &'a App, pool: &sqlx::PgPool, owner: &Owner) -> Grants<'a> {
+        let idp = JwsSigningKey::generate_ec(JwsAlgorithm::Es256).unwrap();
+        let keys = json!({"keys": [idp.public_jwk("idp").unwrap()]});
+        let issuer = json!({"issuer": "https://idp.example", "jwks": keys});
+        trust_issuer(pool, app, &owner.org, issuer).await;
+        let metadata = json!({"grant_types": [JWT_BEARER], "response_types": [],
+                              "scope": "realm-admin reports:read"});
+        let (id, secret) = create_client(app, owner, metadata).await;
+        Grants {
+            app,
+            idp,
+            client: (id, secret.unwrap()),
+        }
+    }
+
+    async fn present(&self, claims: &Value) -> (u16, Value) {
+        let assertion = self.idp.sign(&json!({"kid": "idp"}), claims).unwrap();
+        jwt_grant(self.app, &self.client.0, &self.client.1, &assertion).await
+    }
+
+    /// Why the assertion of `sub`, with this verified email, is refused.
+    async fn refused(&self, sub: &str, email: Option<&str>) -> String {
+        let (status, body) = self.present(&grant_claims(sub, email)).await;
+        assert_eq!((status, &body["error"]), (400, &json!("invalid_grant")));
+        body["error_description"].as_str().unwrap().to_string()
+    }
+}
+
+/// Another account's owner, now also a member of `org`.
+async fn colleague(app: &App, org: &str, email: &str) -> Uuid {
+    let user_id = owner(app, email).await.user_id.parse().unwrap();
+    app.state
+        .storage()
+        .orgs
+        .add_member(
+            org.parse().unwrap(),
+            user_id,
+            Role::Admin,
+            MemberStatus::Active,
+        )
+        .await
+        .unwrap();
+    user_id
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_assertion_links_only_a_member_by_a_verified_email() {
+    let Some((pool, db)) = isolated_pool("jwt_linking").await else {
+        return;
+    };
+    let app = spawn(&pool, issuer_patch()).await;
+    let acme = owner(&app, "ada@example.com").await;
+    let grants = Grants::trusted(&app, &pool, &acme).await;
+    let org: Uuid = acme.org.parse().unwrap();
+    let links = &app.state.storage().federated_identities;
+
+    // An account of another organization only.
+    owner(&app, "eve@example.com").await;
+    let why = grants.refused("eve", Some("eve@example.com")).await;
+    assert!(why.contains("no member"), "{why}");
+
+    // An email the issuer did not verify, or does not say it did.
+    let bob = colleague(&app, &acme.org, "bob@example.com").await;
+    for verified in [json!(false), Value::Null] {
+        let mut claims = grant_claims("bob", Some("bob@example.com"));
+        claims["email_verified"] = verified;
+        let (status, body) = grants.present(&claims).await;
+        assert_eq!((status, &body["error"]), (400, &json!("invalid_grant")));
+    }
+
+    // A platform operator, member or not.
+    let ops = colleague(&app, &acme.org, "ops@example.com").await;
+    let admin = &app.state.storage().admin;
+    admin.grant_platform_admin(ops).await.unwrap();
+    let why = grants.refused("ops", Some("ops@example.com")).await;
+    assert!(why.contains("operator"), "{why}");
+
+    for subject in ["eve", "bob", "ops"] {
+        let link = links.find(org, "https://idp.example", subject).await;
+        assert_eq!(link.unwrap(), None, "{subject}");
+    }
+
+    // Bob's own verified email links him.
+    let claims = grant_claims("bob", Some("Bob@example.com"));
+    let (status, body) = grants.present(&claims).await;
+    assert_eq!(status, 200, "{body}");
+    let link = links.find(org, "https://idp.example", "bob").await;
+    assert_eq!(link.unwrap(), Some(bob));
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_issuers_word_operates_nothing() {
+    let Some((pool, db)) = isolated_pool("jwt_operator").await else {
+        return;
+    };
+    let app = spawn(
+        &pool,
+        json!({
+            "issuer": ISSUER,
+            "scopeCatalog": ["reports:read", "reports:write", "realm-admin"],
+            "roleScopes": { "admin": ["realm-admin"] }
+        }),
+    )
+    .await;
+    let acme = owner(&app, "ada@example.com").await;
+    owner(&app, "eve@example.com").await;
+    let grants = Grants::trusted(&app, &pool, &acme).await;
+    let bob = colleague(&app, &acme.org, "bob@example.com").await;
+    let mut claims = grant_claims("bob", Some("bob@example.com"));
+    claims["scope"] = json!("realm-admin");
+    let (status, body) = grants.present(&claims).await;
+    assert_eq!(status, 200, "{body}");
+    let token = bearer(body["access_token"].as_str().unwrap());
+    let realms = || async {
+        let (status, _, realms) = call(token.get(app.url("/admin/realms"))).await;
+        assert_eq!(status, 200, "{realms}");
+        realms.as_array().unwrap().len()
+    };
+    assert_eq!(realms().await, 1);
+
+    // He becomes an operator: the token reaches no further, and the linked
+    // subject gets no new one.
+    let admin = &app.state.storage().admin;
+    admin.grant_platform_admin(bob).await.unwrap();
+    assert_eq!(realms().await, 1);
+    let why = grants.refused("bob", None).await;
+    assert!(why.contains("operator"), "{why}");
+    db.cleanup().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_id_jag_from_a_remote_key_set_must_name_the_presenting_client() {
     let Some((pool, db)) = isolated_pool("id_jag").await else {
