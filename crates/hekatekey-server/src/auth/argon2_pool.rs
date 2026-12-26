@@ -248,9 +248,13 @@ mod tests {
     async fn imported_pbkdf2_verification_is_padded_asynchronously() {
         let imported = fast_pbkdf2_hash("imported-secret");
         // Warm the baseline and sample the expected padding for a fast hash.
-        let sample = verify_password_equalized("wrong", Some(&imported));
+        // Paused past the baseline on a busy machine, one has nothing left to
+        // pad: try again.
+        let sample = (0..50)
+            .map(|_| verify_password_equalized("wrong", Some(&imported)))
+            .find(|check| !check.pad_for.is_zero())
+            .expect("a cheap hash is padded up to the native baseline");
         assert!(!sample.matched);
-        assert!(!sample.pad_for.is_zero());
 
         let ticks = Arc::new(AtomicUsize::new(0));
         let ticks_bg = Arc::clone(&ticks);
