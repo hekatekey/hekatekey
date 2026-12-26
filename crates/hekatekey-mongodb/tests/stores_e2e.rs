@@ -5,10 +5,16 @@ mod support;
 
 use chrono::{Duration, Utc};
 use futures_util::future::join_all;
+use hekatekey_identity::credential::CredentialStore;
 use hekatekey_identity::group::GroupStore;
+use hekatekey_identity::invitation::{Invitation, InvitationStore};
 use hekatekey_identity::lockout::{FailedFactor, LockoutKey, LockoutPolicy, LockoutStore};
+use hekatekey_identity::mfa::{generate_current_totp_code, MfaStore};
+use hekatekey_identity::mfa_challenge::MfaChallengeStore;
 use hekatekey_identity::org_store::OrganizationStore;
+use hekatekey_identity::password_reset::PasswordResetStore;
 use hekatekey_identity::role::{MemberStatus, Role};
+use hekatekey_identity::storage::{NewAccount, Provisioner};
 use hekatekey_mongodb::bson::{doc, Document};
 use hekatekey_mongodb::store::*;
 use hekatekey_mongodb::{work, Db};
@@ -20,15 +26,29 @@ struct World {
     orgs: MongoOrganizationStore,
     groups: MongoGroupStore,
     lockouts: MongoLockoutStore,
+    credentials: MongoCredentialStore,
+    invitations: MongoInvitationStore,
+    resets: MongoPasswordResetStore,
+    provisioner: MongoProvisioner,
+    mfa: MongoMfaStore,
+    challenges: MongoMfaChallengeStore,
 }
 
 async fn world() -> Option<World> {
     let test = migrated().await?;
     let db = || test.db.clone();
+    let mfa = MongoMfaStore::new(db());
+    mfa.install_seed_key(&[7; 32]);
     Some(World {
+        mfa,
+        challenges: MongoMfaChallengeStore::new(db()),
         orgs: MongoOrganizationStore::new(db()),
         groups: MongoGroupStore::new(db()),
         lockouts: MongoLockoutStore::new(db()),
+        credentials: MongoCredentialStore::new(db()),
+        invitations: MongoInvitationStore::new(db()),
+        resets: MongoPasswordResetStore::new(db()),
+        provisioner: MongoProvisioner::new(db()),
         test,
     })
 }
@@ -50,6 +70,36 @@ impl World {
             .add_member(org_id, user_id, Role::Member, MemberStatus::Active)
             .await
             .expect("member");
+    }
+
+    async fn invite(&self, org_id: Uuid, by: Uuid, email: &str) -> Invitation {
+        let (role, week) = (Role::Member, Duration::days(7));
+        self.invitations
+            .create_invitation(org_id, email, role, by, &format!("token of {email}"), week)
+            .await
+            .expect("invitation")
+    }
+
+    /// A confirmed second factor. Returns its secret.
+    async fn second_factor(&self, org_id: Uuid, user_id: Uuid) -> String {
+        let enrolled = self.mfa.enroll_totp(org_id, user_id).await.expect("enroll");
+        let code = generate_current_totp_code(&enrolled.secret_base32, Utc::now()).expect("code");
+        let confirmed = self.mfa.confirm_totp_enrollment(user_id, &code);
+        confirmed.await.expect("confirm");
+        enrolled.secret_base32.clone()
+    }
+
+    /// A password and a reset of it.
+    async fn password(&self, user_id: Uuid) {
+        let user = self.orgs.get_user(user_id).await.expect("account");
+        let email = user.email.unwrap_or("nobody@acme.test".to_string());
+        let set = self.credentials.set_password_hash(user_id, "hash", 0, None);
+        set.await.expect("password");
+        let (token, hour) = (format!("reset {user_id}"), Duration::hours(1));
+        let reset = self
+            .resets
+            .create_password_reset(user_id, &email, &token, hour);
+        reset.await.expect("reset");
     }
 }
 
@@ -151,6 +201,10 @@ async fn an_interrupted_deletion_is_finished_later() {
     let group = w.groups.create_group(org, "Staff", None).await.unwrap();
     let group = group.group_id;
     w.groups.add_group_member(org, group, ada).await.unwrap();
+    w.second_factor(org, ada).await;
+    w.password(named).await;
+    w.password(ada).await;
+    w.invite(org, ada, "grace@acme.test").await;
     let key = LockoutKey::organization(ada, org);
     let (policy, now) = (LockoutPolicy::default(), Utc::now());
     let failed = FailedFactor::Password;
@@ -185,14 +239,29 @@ async fn an_interrupted_deletion_is_finished_later() {
         .await
         .unwrap()
         .is_empty());
+    let token = "token of grace@acme.test";
+    let left = w.invitations.get_invitation_by_token_hash(token).await;
+    assert!(left.unwrap_err().is_not_found());
+    assert!(!w.mfa.is_totp_enabled(ada).await.unwrap());
     let again = w.orgs.create_organization_with_id(org, "Again").await;
     assert!(again.is_err(), "its members would be the old ones");
 
     assert_eq!(work::finish_due(db, Utc::now()).await.unwrap(), 0);
     let later = Utc::now() + Duration::minutes(11);
     assert_eq!(work::finish_due(db, later).await.unwrap(), 1);
-    for collection in ["memberships", "groups", "group_members", "login_lockouts"] {
+    for collection in [
+        "memberships",
+        "groups",
+        "group_members",
+        "login_lockouts",
+        "invitations",
+        "mfa",
+    ] {
         assert_eq!(count(db, collection).await, 0, "{collection}");
+    }
+    // Those of the account that stays.
+    for collection in ["credentials", "password_resets"] {
+        assert_eq!(count(db, collection).await, 1, "{collection}");
     }
     assert!(w.orgs.get_user(named).await.is_err());
     w.orgs.get_user(ada).await.unwrap();
@@ -206,13 +275,158 @@ async fn an_interrupted_deletion_is_finished_later() {
     w.test.drop().await;
 }
 
+/// More of them than are read at once.
+#[tokio::test]
+async fn deletions_that_fail_do_not_hold_up_the_rest() {
+    let Some(w) = world().await else { return };
+    let db = &w.test.db;
+    let broken = (0..500).map(|n| doc! { "_id": format!("broken:{n}"), "due": n as i64 });
+    let jobs = db.collection::<Document>("work");
+    jobs.insert_many(broken).await.unwrap();
+    w.orgs.delete_organization(w.org().await).await.unwrap();
+
+    let due = Utc::now() + Duration::minutes(11);
+    assert!(work::finish_due(db, due).await.is_err());
+    assert_eq!(count(db, "work").await, 501);
+    assert_eq!(work::finish_due(db, due).await.unwrap(), 1);
+    assert_eq!(count(db, "work").await, 500, "they are tried again later");
+    w.test.drop().await;
+}
+
+#[tokio::test]
+async fn an_invitation_is_redeemed_once_by_several_at_once() {
+    let Some(w) = world().await else { return };
+    let (org, ada) = (w.org().await, w.user(Some("ada@acme.test")).await);
+    let invitation = w.invite(org, ada, "grace@acme.test").await;
+    let mut users = Vec::new();
+    for n in 0..4 {
+        users.push(w.user(Some(&format!("{n}@acme.test"))).await);
+    }
+    let join = |user| {
+        w.provisioner
+            .join_organization_from_invitation(user, &invitation)
+    };
+    let account = NewAccount {
+        email: "grace@acme.test",
+        display_name: None,
+        password_hash: "hash",
+    };
+    let new = w
+        .provisioner
+        .create_account_from_invitation(account, &invitation);
+    let (joined, new) = tokio::join!(join_all(users.into_iter().map(join)), new);
+    let joined = joined.iter().filter(|joined| joined.is_ok()).count();
+    assert_eq!(joined + usize::from(new.is_ok()), 1);
+    assert_eq!(w.orgs.list_members(org).await.unwrap().len(), 1);
+    // Who came too late has no account either.
+    let grace = w.orgs.get_user_by_email("grace@acme.test").await;
+    assert_eq!(grace.is_ok(), new.is_ok());
+    w.test.drop().await;
+}
+
+#[tokio::test]
+async fn a_second_factor_is_accepted_once_by_several_at_once() {
+    let Some(w) = world().await else { return };
+    let (org, ada) = (w.org().await, w.user(Some("ada@acme.test")).await);
+    let secret = w.second_factor(org, ada).await;
+    let backup = w.mfa.generate_backup_codes(ada, 2, None).await.unwrap();
+
+    // Confirming used the current code. The next one is good already.
+    let next = generate_current_totp_code(&secret, Utc::now() + Duration::seconds(30)).unwrap();
+    let verified = join_all((0..4).map(|_| w.mfa.verify_totp_code(ada, &next))).await;
+    let accepted = verified.into_iter().filter(|v| *v.as_ref().unwrap());
+    assert_eq!(accepted.count(), 1);
+    let used = join_all((0..4).map(|_| w.mfa.consume_backup_code(ada, &backup[0]))).await;
+    assert_eq!(used.into_iter().filter(|u| *u.as_ref().unwrap()).count(), 1);
+    assert_eq!(w.mfa.count_unused_backup_codes(ada).await.unwrap(), 1);
+    w.test.drop().await;
+}
+
+/// The ports say that a password is replaced only when it is still the one
+/// that was hashed again, and that its history outlives it.
+#[tokio::test]
+async fn a_password_keeps_its_history() {
+    let Some(w) = world().await else { return };
+    let ada = w.user(Some("ada@acme.test")).await;
+    let set = |hash| w.credentials.set_password_hash(ada, hash, 5, None);
+    set("one").await.unwrap();
+    set("two").await.unwrap();
+    w.credentials
+        .rehash_password(ada, "one", "stale")
+        .await
+        .unwrap();
+    let hash = || w.credentials.get_password_hash(ada);
+    assert_eq!(hash().await.unwrap(), "two");
+
+    w.credentials.delete_password_hash(ada).await.unwrap();
+    assert!(hash().await.unwrap_err().is_not_found());
+    assert_eq!(w.credentials.password_set_at(ada).await.unwrap(), None);
+    set("three").await.unwrap();
+    let previous = w.credentials.previous_passwords(ada).await.unwrap();
+    let previous: Vec<_> = previous.iter().map(|p| p.password_hash.as_str()).collect();
+    assert_eq!(previous, ["one"]);
+
+    let nobody = w
+        .credentials
+        .set_password_hash(Uuid::now_v7(), "hash", 5, None);
+    assert!(nobody.await.unwrap_err().is_not_found());
+    w.test.drop().await;
+}
+
+/// Until sessions are stored here only the mark shows it: what a sign-in
+/// proved with a password or a factor ends when that goes.
+#[tokio::test]
+async fn what_takes_away_a_proof_ends_the_sign_ins_in_progress() {
+    let Some(w) = world().await else { return };
+    let (org, ada) = (w.org().await, w.user(Some("ada@acme.test")).await);
+    w.join(org, ada).await;
+    let since = async || {
+        let users = w.test.db.collection::<Document>("users");
+        let user = users.find_one(doc! { "email": "ada@acme.test" }).await;
+        user.unwrap().unwrap().get_i64("sign_ins_since").ok()
+    };
+    // There was none.
+    w.credentials.delete_password_hash(ada).await.unwrap();
+    assert_eq!(since().await, None);
+
+    w.password(ada).await;
+    w.second_factor(org, ada).await;
+    assert_eq!(since().await, None);
+    w.mfa.generate_backup_codes(ada, 2, None).await.unwrap();
+    let codes = since().await;
+    assert!(codes.is_some());
+    w.mfa.disable_totp(ada, None).await.unwrap();
+    let factor = since().await;
+    assert!(factor > codes);
+    w.credentials.delete_password_hash(ada).await.unwrap();
+    assert!(since().await > factor);
+    w.test.drop().await;
+}
+
 #[tokio::test]
 async fn reads_that_authorize_are_linearizable() {
     let Some(w) = world().await else { return };
     let (org, ada) = (w.org().await, w.user(Some("ada@acme.test")).await);
     w.join(org, ada).await;
+    w.password(ada).await;
+    w.invite(org, ada, "grace@acme.test").await;
+    w.second_factor(org, ada).await;
+    let minute = Duration::minutes(1);
+    let (challenges, now) = (&w.challenges, Utc::now());
+    let challenge = challenges.create_challenge(ada, org, "challenge", minute, now, None);
+    challenge.await.unwrap();
     w.test.sent.lock().unwrap().clear();
 
+    w.credentials.get_password_hash(ada).await.unwrap();
+    assert!(w.mfa.is_totp_enabled(ada).await.unwrap());
+    let challenge = w.challenges.find_open_challenge("challenge", Utc::now());
+    assert!(challenge.await.unwrap().is_some());
+    let token = "token of grace@acme.test";
+    let invitation = w.invitations.get_invitation_by_token_hash(token);
+    invitation.await.unwrap();
+    let token = format!("reset {ada}");
+    let reset = w.resets.get_password_reset_by_token_hash(&token);
+    reset.await.unwrap();
     w.orgs.get_organization(org).await.unwrap();
     w.orgs.get_membership(org, ada).await.unwrap();
     w.orgs.get_user(ada).await.unwrap();
@@ -230,7 +444,7 @@ async fn reads_that_authorize_are_linearizable() {
     }
     reads.sort_unstable();
     drop_last_unique(&mut reads);
-    assert_eq!(reads.len(), 8, "{reads:?}");
+    assert_eq!(reads.len(), 18, "{reads:?}");
     assert!(
         reads.iter().all(|(_, level)| *level == "linearizable"),
         "{reads:?}"
@@ -289,11 +503,11 @@ async fn a_late_deletion_spares_a_new_organization_with_the_same_id() {
     let (late, sent) = w.test.instance_named(&app).await;
     let fault = w
         .test
-        .fail(
-            2,
+        .fail_after(
+            1,
             doc! {
                 "failCommands": ["find"], "blockConnection": true,
-                "blockTimeMS": 1500, "appName": &app,
+                "blockTimeMS": 8000, "appName": &app,
             },
         )
         .await;
@@ -312,9 +526,9 @@ async fn a_late_deletion_spares_a_new_organization_with_the_same_id() {
         again.unwrap();
         w.join(org, ada).await;
         w.groups.create_group(org, "Staff", None).await.unwrap();
+        fault.clear().await;
     };
     let (finished, ()) = tokio::join!(slow, meanwhile);
-    fault.clear().await;
 
     assert_eq!(finished.unwrap(), 0);
     assert_eq!(w.orgs.list_members(org).await.unwrap().len(), 1);

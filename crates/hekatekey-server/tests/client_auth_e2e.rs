@@ -722,6 +722,31 @@ async fn request_objects_by_value_and_by_registered_reference() {
             .await
             .unwrap_err();
     assert_eq!(err.code(), "invalid_request_object");
+    // Excessive lifetime and jti without exp are refused.
+    let too_long = key
+        .sign(
+            &json!({"kid": "ro", "typ": "oauth-authz-req+jwt"}),
+            &json!({"iss": id, "aud": ISSUER, "client_id": id, "response_type": "code",
+                    "scope": "openid", "redirect_uri": "https://app.example.com/cb",
+                    "exp": Utc::now().timestamp() + 7200, "jti": "too-long"}),
+        )
+        .unwrap();
+    let err = verify_authorization_request(&app.state, &client, Some(&id), Some(&too_long), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_request_object");
+    let jti_no_exp = key
+        .sign(
+            &json!({"kid": "ro", "typ": "oauth-authz-req+jwt"}),
+            &json!({"iss": id, "aud": ISSUER, "client_id": id, "response_type": "code",
+                    "scope": "openid", "redirect_uri": "https://app.example.com/cb",
+                    "jti": "no-exp"}),
+        )
+        .unwrap();
+    let err = verify_authorization_request(&app.state, &client, Some(&id), Some(&jti_no_exp), None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_request_object");
     // By reference, fetched with GET from the registered URI.
     let mut route = Route::json(&json!({}));
     route.headers = vec![(

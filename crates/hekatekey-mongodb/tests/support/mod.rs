@@ -12,7 +12,7 @@ use hekatekey_mongodb::bson::{doc, Document};
 use hekatekey_mongodb::{connect, schema, Db};
 use mongodb::event::command::{CommandEvent, CommandStartedEvent};
 use mongodb::event::EventHandler;
-use mongodb::options::ClientOptions;
+use mongodb::options::{ClientOptions, WriteConcern};
 use mongodb::Client;
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard, OnceCell};
 
@@ -88,7 +88,16 @@ impl TestDb {
 
     /// Fail this database's commands as `failCommand` does, `times` times,
     /// until [`Fault::clear`].
-    pub async fn fail(&self, times: i32, mut data: Document) -> Fault {
+    pub async fn fail(&self, times: i32, data: Document) -> Fault {
+        self.fault(doc! { "times": times }, data).await
+    }
+
+    /// As [`Self::fail`], every time but the first `skipped`.
+    pub async fn fail_after(&self, skipped: i32, data: Document) -> Fault {
+        self.fault(doc! { "skip": skipped }, data).await
+    }
+
+    async fn fault(&self, mode: Document, mut data: Document) -> Fault {
         // The server has one such fail point, so one test at a time uses it.
         static FAIL_POINT: AsyncMutex<()> = AsyncMutex::const_new(());
         let turn = FAIL_POINT.lock().await;
@@ -102,7 +111,7 @@ impl TestDb {
         fault
             .configure(doc! {
                 "configureFailPoint": "failCommand",
-                "mode": { "times": times },
+                "mode": mode,
                 "data": data,
             })
             .await;
@@ -110,7 +119,10 @@ impl TestDb {
     }
 
     pub async fn drop(self) {
-        self.db.database().drop().await.expect("drop database");
+        // Without the time limit of the backend: this only cleans up.
+        let dropped = self.db.database().drop();
+        let dropped = dropped.write_concern(WriteConcern::majority()).await;
+        dropped.expect("drop database");
     }
 }
 

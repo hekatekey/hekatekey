@@ -8,6 +8,7 @@
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
 use hekatekey_core::Error;
+use hekatekey_identity::admin::first_after;
 use hekatekey_identity::org_store::{
     check_email, one_organization_only, validate_timezone, Membership, Organization,
     OrganizationStore, User,
@@ -18,7 +19,7 @@ use mongodb::bson::{doc, Document};
 use mongodb::options::ReturnDocument;
 use uuid::Uuid;
 
-use super::{of_one_moment, GROUP_MEMBERS, MEMBERSHIPS, ORGANIZATIONS, USERS};
+use super::{of_one_moment, password_reset, GROUP_MEMBERS, MEMBERSHIPS, ORGANIZATIONS, USERS};
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
 use crate::tx::{Tx, TxError};
@@ -73,11 +74,11 @@ fn member_id(org_id: Uuid, user_id: Uuid) -> String {
     format!("{org_id}:{user_id}")
 }
 
-fn no_org(org_id: Uuid) -> Error {
+pub(crate) fn no_org(org_id: Uuid) -> Error {
     Error::not_found("Organization", org_id.to_string())
 }
 
-fn no_user(user_id: Uuid) -> Error {
+pub(crate) fn no_user(user_id: Uuid) -> Error {
     Error::not_found("User", user_id.to_string())
 }
 
@@ -85,8 +86,20 @@ fn no_member(org_id: Uuid, user_id: Uuid) -> Error {
     Error::not_found("Membership", format!("{org_id}/{user_id}"))
 }
 
+/// End the sign-ins in progress of the account, part of a transaction that
+/// takes away what they proved: they count from later. The time never moves
+/// back, whatever this server's clock says. Returns whether the account exists.
+pub(crate) async fn end_sign_ins(tx: &mut Tx, user_id: Uuid) -> Result<bool, TxError> {
+    let Some(user) = tx.find(USERS, doc! { "_id": uuid(user_id) }).await? else {
+        return Ok(false);
+    };
+    let at = first_after(now(), user.opt_at("sign_ins_since")?);
+    let ended = doc! { "$set": { "sign_ins_since": micros(at) }, "$inc": { "rev": 1_i64 } };
+    tx.update(USERS, uuid(user_id), ended).await
+}
+
 /// How emails are compared.
-fn normalized(email: &str) -> String {
+pub(crate) fn normalized(email: &str) -> String {
     email.to_lowercase()
 }
 
@@ -126,7 +139,11 @@ pub(crate) async fn authorization_changed(tx: &mut Tx, org_id: Uuid) -> Result<(
     }
 }
 
-async fn create_org(tx: &mut Tx, org_id: Uuid, name: &str) -> Result<Organization, TxError> {
+pub(crate) async fn create_org(
+    tx: &mut Tx,
+    org_id: Uuid,
+    name: &str,
+) -> Result<Organization, TxError> {
     let taken = || Error::Database("the organization id is taken".into());
     if Job::Organization(org_id).is_pending(tx).await? {
         return Err(taken().into());
@@ -148,14 +165,15 @@ async fn create_org(tx: &mut Tx, org_id: Uuid, name: &str) -> Result<Organizatio
     Ok(organization)
 }
 
-/// Create the account, or replace its email and name.
-async fn put_user(
+/// Create the account, or replace its email and name. The answer is `taken`
+/// when the email is that of another account.
+pub(crate) async fn put_user(
     tx: &mut Tx,
     user_id: Uuid,
     email: Option<&str>,
     display_name: Option<&str>,
+    taken: fn() -> Error,
 ) -> Result<User, TxError> {
-    let taken = || Error::Database("the email belongs to another account".into());
     let id = uuid(user_id);
     let mut user = User {
         user_id,
@@ -185,6 +203,7 @@ async fn put_user(
         tx.insert_missing(USERS, document).await?;
     }
     if new != old {
+        password_reset::end_newest(tx, user_id).await?;
         let owner = user_id.to_string();
         if let Some(old) = &old {
             email_value(&[old]).release(tx, &owner).await?;
@@ -247,7 +266,7 @@ async fn check_join(tx: &mut Tx, org_id: Uuid, user_id: Uuid) -> Result<(), TxEr
     Ok(())
 }
 
-async fn create_member(
+pub(crate) async fn create_member(
     tx: &mut Tx,
     org_id: Uuid,
     user_id: Uuid,
@@ -282,6 +301,11 @@ async fn create_member(
     let already = || Error::Database("the account is a member already".into());
     tx.insert_new(MEMBERSHIPS, document, already).await?;
     Ok(membership)
+}
+
+pub(crate) async fn is_member(tx: &mut Tx, org_id: Uuid, user_id: Uuid) -> Result<bool, TxError> {
+    let id = member_id(org_id, user_id);
+    Ok(tx.find(MEMBERSHIPS, doc! { "_id": id }).await?.is_some())
 }
 
 /// End a membership, and the account with it when nobody could sign in to it
@@ -470,8 +494,9 @@ impl OrganizationStore for MongoOrganizationStore {
         display_name: Option<&str>,
     ) -> Result<User, Error> {
         let email = check_email(email)?;
+        let taken = || Error::Database("the email belongs to another account".into());
         transaction!(&self.db, |tx| {
-            put_user(tx, user_id, email, display_name).await
+            put_user(tx, user_id, email, display_name, taken).await
         })
     }
 
