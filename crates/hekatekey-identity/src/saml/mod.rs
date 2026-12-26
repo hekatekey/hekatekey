@@ -958,4 +958,122 @@ mod tests {
         assert_eq!(parsed.name_id, "alice@example.com");
         assert_eq!(parsed.session_indexes, ["_sess_1"]);
     }
+
+    #[test]
+    fn unsigned_response_in_response_to_is_ignored_when_only_assertion_is_signed() {
+        let signer = test_signer(SigningAlgorithm::Rs256, "https://idp.example.com");
+        let now = Utc::now();
+        let built = build_signed_saml_response(
+            &SamlResponseBuildParams {
+                idp_entity_id: "https://idp.example.com",
+                sp_entity_id: "https://sp.example.com/metadata",
+                acs_url: "https://sp.example.com/acs",
+                in_response_to: None,
+                name_id: "carol@example.com",
+                name_id_format: NAMEID_FORMAT_EMAIL,
+                session_index: "_sess_idp_init",
+                email: Some("carol@example.com"),
+                given_name: None,
+                surname: None,
+                display_name: None,
+                groups: &[],
+                sign_response: false,
+                sign_assertion: true,
+                now,
+                authn_instant: now,
+                authn_context: AUTHN_CONTEXT_PASSWORD_PROTECTED,
+                assertion_ttl: Duration::minutes(5),
+                ..SamlResponseBuildParams::default()
+            },
+            &signer,
+        )
+        .unwrap();
+        let wrapped = built.xml.replacen(
+            "<samlp:Response ",
+            "<samlp:Response InResponseTo=\"_unsigned_req\" ",
+            1,
+        );
+        let params = SamlResponseValidationParams {
+            idp_entity_id: "https://idp.example.com",
+            idp_x509_certs_pem: &[signer.cert_pem().to_string()],
+            sp_entity_id: "https://sp.example.com/metadata",
+            acs_url: "https://sp.example.com/acs",
+            expected_in_response_to: None,
+            require_in_response_to: false,
+            want_assertions_signed: true,
+            now,
+            clock_skew_seconds: 60,
+        };
+        let validated = validate_saml_response_xml(&wrapped, &params).unwrap();
+        assert_eq!(validated.in_response_to, None);
+    }
+
+    #[test]
+    fn every_audience_restriction_must_match_the_service_provider() {
+        let signer = test_signer(SigningAlgorithm::Rs256, "https://idp.example.com");
+        let now = Utc::now();
+        let built = build_signed_saml_response(
+            &SamlResponseBuildParams {
+                idp_entity_id: "https://idp.example.com",
+                sp_entity_id: "https://sp.example.com/metadata",
+                acs_url: "https://sp.example.com/acs",
+                in_response_to: Some("_req_aud"),
+                name_id: "alice@example.com",
+                name_id_format: NAMEID_FORMAT_EMAIL,
+                session_index: "_sess_aud",
+                email: Some("alice@example.com"),
+                given_name: None,
+                surname: None,
+                display_name: None,
+                groups: &[],
+                sign_response: false,
+                sign_assertion: false,
+                now,
+                authn_instant: now,
+                authn_context: AUTHN_CONTEXT_PASSWORD_PROTECTED,
+                assertion_ttl: Duration::minutes(5),
+                ..SamlResponseBuildParams::default()
+            },
+            &signer,
+        )
+        .unwrap();
+        let extra = "<saml:AudienceRestriction><saml:Audience>https://other-sp.example.com/metadata</saml:Audience></saml:AudienceRestriction></saml:Conditions>";
+        let unsigned = built.xml.replacen("</saml:Conditions>", extra, 1);
+        let signed = xmldsig::sign_enveloped_xml(&unsigned, &built.response_id, &signer).unwrap();
+        let params = SamlResponseValidationParams {
+            idp_entity_id: "https://idp.example.com",
+            idp_x509_certs_pem: &[signer.cert_pem().to_string()],
+            sp_entity_id: "https://sp.example.com/metadata",
+            acs_url: "https://sp.example.com/acs",
+            expected_in_response_to: Some("_req_aud"),
+            require_in_response_to: true,
+            want_assertions_signed: false,
+            now,
+            clock_skew_seconds: 60,
+        };
+        assert!(matches!(
+            validate_saml_response_xml(&signed, &params).unwrap_err(),
+            SamlError::AudienceMismatch { .. }
+        ));
+    }
+
+    #[test]
+    fn saml_endpoint_urls_require_https_or_loopback_without_userinfo() {
+        for good in [
+            "https://idp.example.com/sso",
+            "http://localhost:8080/sso",
+            "http://127.0.0.1:8080/sso",
+            "http://[::1]:8080/sso",
+        ] {
+            assert!(validate_http_url("ssoUrl", good).is_ok(), "{good}");
+        }
+        for bad in [
+            "http://idp.example.com/sso",
+            "https://user:pass@idp.example.com/sso",
+            "https://idp.example.com/sso#frag",
+            "javascript:alert(1)",
+        ] {
+            assert!(validate_http_url("ssoUrl", bad).is_err(), "{bad}");
+        }
+    }
 }

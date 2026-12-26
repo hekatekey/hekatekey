@@ -30,7 +30,7 @@
 //!   (`clients.requestObjects.rejectReplayedJti`), remembered until `exp`
 //!   (or one hour when there is none).
 
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use hekatekey_identity::client_assertion::single_jwt;
 use hekatekey_identity::jose::{JwsAlgorithm, TimeRules, VerificationKeys};
 use hekatekey_identity::oauth_client::{is_https_url, OAuthClient};
@@ -196,7 +196,7 @@ pub async fn verify_authorization_request_under(
                 leeway
             },
             require_exp: fapi,
-            max_lifetime_seconds: None,
+            max_lifetime_seconds: Some(clients.assertion_max_lifetime.num_seconds()),
         },
         require_aud: clients.request_object_require_audience || fapi,
         nbf_window_seconds: fapi.then_some(crate::fapi::FAPI_REQUEST_OBJECT_MAX_SECONDS),
@@ -246,10 +246,10 @@ pub async fn verify_authorization_request_under(
         .insert("client_id".into(), client.client_id.clone().into());
     if clients.reject_replayed_request_objects {
         if let Some(jti) = &parameters.jti {
-            let until = parameters
-                .exp
-                .map(|exp| rules.time.accepted_until(exp))
-                .unwrap_or(now + Duration::hours(1));
+            let exp = parameters.exp.ok_or_else(|| {
+                JarError::InvalidRequestObject("a request object with jti must include exp".into())
+            })?;
+            let until = rules.time.accepted_until(exp);
             let first_use = state
                 .oauth
                 .replay
