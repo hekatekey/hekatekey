@@ -15,6 +15,7 @@ use hekatekey_server::testing::ldap::{
     Fault, Security, TestLdap, BIND_DN, BIND_PASSWORD, GROUPS, PEOPLE,
 };
 use hekatekey_server::testing::scim::{bearer, mint, send, Resp};
+use hekatekey_server::testing::smtp::SmtpRelay;
 use hekatekey_server::testing::{isolated_pool, oidc::*, serve, spawn_with_routes, App, TestDb};
 use hekatekey_server::HekatekeyState;
 use reqwest::Method;
@@ -2496,6 +2497,56 @@ async fn an_email_a_directory_states_is_the_organizations_only() {
     world.full_sync(&directory).await;
     let account = orgs.get_user_by_email(email).await.unwrap();
     assert_eq!(account.user_id.to_string(), owner.user_id);
+    world.done().await;
+}
+
+/// A new password for someone whose only email is the directory's: through
+/// their realm's mail server, unless they operate the platform.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directorys_user_is_mailed_by_their_realms_server() {
+    let deployment = Arc::new(Mail::default());
+    let (ldap, relay) = (
+        TestLdap::start(Security::Tls).await,
+        SmtpRelay::start().await,
+    );
+    let config = OutboundConfig {
+        trusted_cas: vec![ldap.ca_der.clone().into(), relay.ca_der.clone().into()],
+        private_hosts: PrivateHosts::parse(&["localhost"]).unwrap(),
+        ..OutboundConfig::default()
+    };
+    let (outbound, mailer) = (Arc::new(Outbound::new(config).unwrap()), deployment.clone());
+    let customize = |state: HekatekeyState| state.with_outbound(outbound).with_mailer(mailer);
+    let settings = json!({ "publicUrl": "https://id.example.test" });
+    let Some(world) = world_from("ldap_mail_server", ldap, settings, customize).await else {
+        return;
+    };
+    world.ldap.add_person("ana", SECRET);
+    world.connect(&[("editMode", "WRITABLE")]).await;
+    world.tokens("ana", SECRET).await;
+    let smtp = json!({ "smtpServer": {
+        "host": "localhost", "port": relay.port, "ssl": true, "from": "login@acme.test",
+    } });
+    let set = world.admin(Method::PUT, "", smtp).await;
+    assert_eq!(set.status, 204, "{}", set.text);
+
+    let id = world.id_of("ana").await;
+    let path = format!("/users/{id}/execute-actions-email");
+    let sent = async || {
+        let sent = world
+            .admin(Method::PUT, &path, json!(["UPDATE_PASSWORD"]))
+            .await;
+        assert_eq!(sent.status, 204, "{}", sent.text);
+        let own = relay.messages();
+        let to_ana = own.iter().filter(|m| m.contains("ana@directory.example"));
+        let theirs = deployment.0.lock().unwrap();
+        let by_deployment = theirs.iter().filter(|m| m.to == "ana@directory.example");
+        (to_ana.count(), by_deployment.count())
+    };
+    assert_eq!(sent().await, (1, 0));
+    let admins = &world.app.state.storage().admin;
+    let ana = uuid::Uuid::parse_str(&id).unwrap();
+    admins.grant_platform_admin(ana).await.unwrap();
+    assert_eq!(sent().await, (1, 1));
     world.done().await;
 }
 

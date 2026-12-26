@@ -532,6 +532,12 @@ impl OrganizationSettings {
         for (field, message) in self.brute_force.iter().flat_map(|own| own.problems()) {
             errors.push(&format!("bruteForce.{field}"), message);
         }
+        for (field, message) in self.security_headers.iter().flat_map(|own| own.problems()) {
+            errors.push(&format!("securityHeaders.{field}"), message);
+        }
+        for (field, message) in self.languages.iter().flat_map(|own| own.problems()) {
+            errors.push(&format!("languages.{field}"), message);
+        }
         if let Some(Err(problem)) = self.password_policy.as_deref().map(PasswordRules::parse) {
             errors.push("passwordPolicy", problem);
         }

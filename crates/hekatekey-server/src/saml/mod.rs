@@ -236,7 +236,7 @@ pub(crate) async fn resolve_org(
         .await
         .map_err(|e| internal_error("looking up organization slug", e))?
     {
-        Some(org_id) => Ok((org_id, trimmed.to_string())),
+        Some(found) => Ok(found),
         None => Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "organization not found",

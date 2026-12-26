@@ -776,6 +776,7 @@ async fn parse_organization(
                     .oidc
                     .organization_by_slug(&raw)
                     .await
+                    .map(|found| found.map(|(org_id, _)| org_id))
                     .map_err(|e| {
                         Rejection::Server(crate::internal_error("organization lookup", e))
                     })?,

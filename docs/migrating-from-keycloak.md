@@ -23,7 +23,9 @@ hekatekey import-keycloak --realm-file /tmp/export/acme-realm.json \
 
 The database must already be initialized (`hekatekey init`). The organization's
 slug is the realm name, so Keycloak's `/realms/acme/...` URLs map to it; pass
-`--slug` when the realm name is not a valid slug (2 to 63 of `a-z`, `0-9`, `-`).
+`--slug` when the realm name is not a valid slug (1 to 255 of `A-Z`, `a-z`,
+`0-9`, `-`, `_` and `.`, starting with a letter, a digit or `_`; so not a name
+with a space or an accent). The case is kept, and is part of the URL.
 
 ## Options
 
@@ -53,6 +55,8 @@ errors, nothing was written), `1` any other failure.
 | Client `access.token.lifespan`, `client.session.*`, `client.offline.session.*` | The client's own lifetimes; one that is out of range is reported and left out, the others are kept. |
 | `bruteForceProtected` and its settings, `permanentLockout` | The organization's `bruteForce`, the same rule. Not protected in Keycloak: the deployment's `lockout` stays on, and the report says so. |
 | `passwordPolicy` | The organization's `passwordPolicy`, for the next password set. Rules without effect are reported. |
+| `browserSecurityHeaders` | The organization's [`securityHeaders`](configuration.md#pages-of-an-organization). |
+| `internationalizationEnabled`, `supportedLocales`, `defaultLocale` | The organization's [`languages`](configuration.md#pages-of-an-organization). Pages exist in English and Portuguese; the report names the others. |
 | `directAccessGrantsEnabled` | The client's `password` grant, on the realm's token endpoint. |
 | `registrationAllowed` | `signup`: `open` / `invite-only` — deployment-wide, with `--apply-global-settings`. |
 | `sslRequired` (`external`, `all`) | `secureCookies: true` — deployment-wide, with `--apply-global-settings`. |
@@ -172,7 +176,8 @@ import never takes an email away.
   those of SAML clients included
   (there is no way to add custom claims to tokens yet).
 - Identity providers, custom authentication flows, SMTP
-  settings (SMTP lives in `hekatekey.toml`), user required actions and linked
+  settings (an export masks the password: write the realm's `smtpServer` with
+  the Admin API, see [Mail](configuration.md#mail-of-an-organization)), user required actions and linked
   identity-provider accounts.
 - Deployment-wide settings, unless `--apply-global-settings`.
 - Keycloak's `defaultSignatureAlgorithm` when set to an algorithm Hekatekey

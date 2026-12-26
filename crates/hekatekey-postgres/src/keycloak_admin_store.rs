@@ -13,9 +13,16 @@
 //! it.
 
 use hekatekey_core::Error;
+use hekatekey_identity::browser_headers::BrowserHeaders;
+use hekatekey_identity::keycloak_storage::RealmMailServer;
 pub use hekatekey_identity::keycloak_storage::{BuiltinScope, ClientScopeRow};
-use serde_json::Value;
-use sqlx::PgPool;
+use hekatekey_identity::languages::{self, Languages};
+use hekatekey_identity::signing_key::SealedPrivateKey;
+use hekatekey_identity::smtp_server::SmtpServer;
+use serde_json::{json, Map, Value};
+use sqlx::postgres::PgRow;
+use sqlx::types::Json;
+use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
 /// The schema (idempotent; run by [`crate::schema::migrate`]).
@@ -75,6 +82,144 @@ CREATE TABLE IF NOT EXISTS hekatekey_keycloak_user_profiles (
 );
 "#;
 
+/// A realm's mail server, with its password sealed. What realms had kept
+/// without effect until then is settled by [`settle_realm_documents`].
+pub(crate) const MAIL_MIGRATIONS: &str = r#"
+CREATE TABLE IF NOT EXISTS hekatekey_keycloak_realm_mail_servers (
+    org_id       UUID   PRIMARY KEY REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
+    fields       JSONB  NOT NULL,
+    kek_id       TEXT,
+    wrapped_dek  BYTEA,
+    dek_nonce    BYTEA,
+    ciphertext   BYTEA,
+    nonce        BYTEA
+)
+"#;
+
+/// The version [`settle_realm_documents`] belongs to.
+pub(crate) const MAIL_VERSION: &str = "0023_realm_mail";
+
+const HEADERS: &str = "browserSecurityHeaders";
+
+/// The rest of [`MAIL_VERSION`]: a realm's `smtpServer`, security headers and
+/// languages were kept and did nothing. The mail server and the headers are
+/// forgotten, because whoever administers a realm could write them, and only
+/// a platform operator may; the languages become settings of the
+/// organization, unless it has them already. Returns what an operator should
+/// look at.
+pub(crate) async fn settle_realm_documents(
+    conn: &mut PgConnection,
+) -> Result<Vec<String>, sqlx::Error> {
+    let mut notes = Vec::new();
+    let mut fields = vec!["smtpServer".to_string(), HEADERS.to_string()];
+    fields.extend(languages::FIELDS.map(str::to_string));
+    let realms: Vec<(Uuid, Value, Option<Value>)> = sqlx::query_as(
+        "SELECT r.org_id, r.representation, s.document FROM hekatekey_keycloak_realms r \
+         LEFT JOIN hekatekey_settings s ON s.org_id = r.org_id \
+         WHERE r.representation ?| $1 ORDER BY r.org_id",
+    )
+    .bind(&fields)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (org_id, realm, settings) in realms {
+        let mut note = |text: String| notes.push(format!("organization {org_id}: {text}"));
+        let Some(realm) = realm.as_object() else {
+            continue;
+        };
+        let mail = realm.get("smtpServer").and_then(Value::as_object);
+        if mail.is_some_and(|mail| !matches!(SmtpServer::parse(mail), Ok(None))) {
+            note(
+                "the smtpServer of its realm was never used and is forgotten; a platform operator \
+                 can write it again. If it had a password, change it at the mail server: it was \
+                 kept in clear, and backups still have it"
+                    .to_string(),
+            );
+        }
+        if let Some(headers) = headers_of(realm) {
+            note(format!(
+                "the {HEADERS} of its realm never took effect and is forgotten; a platform \
+                 operator can write it again: {headers}"
+            ));
+        }
+        let own = settings.as_ref().and_then(|own| own.get("languages"));
+        let has_languages = own.is_some_and(|own| !own.is_null());
+        let mut new = Map::new();
+        match languages_of(realm) {
+            Ok(None) => {}
+            Ok(Some(_)) if has_languages => note(
+                "the supportedLocales of its realm was never used and is forgotten, because its \
+                 settings have languages"
+                    .to_string(),
+            ),
+            Ok(Some(mut value)) => {
+                if let Some(own) = value.as_object_mut() {
+                    own.retain(|_, value| !value.is_null());
+                }
+                note(format!(
+                    "the supportedLocales of its realm did nothing until now and takes effect, \
+                     as languages in its settings: {value}"
+                ));
+                new.insert("languages".to_string(), value);
+            }
+            Err(problem) => note(format!(
+                "the supportedLocales of its realm was never used and is forgotten, because it \
+                 is not valid: {problem}"
+            )),
+        }
+        if !new.is_empty() {
+            sqlx::query(
+                "INSERT INTO hekatekey_settings (id, org_id, document) \
+                 VALUES ('org:' || $1::text, $1, $2) \
+                 ON CONFLICT (id) DO UPDATE SET version = hekatekey_settings.version + 1, \
+                     document = hekatekey_settings.document || EXCLUDED.document, \
+                     updated_at = now()",
+            )
+            .bind(org_id)
+            .bind(Value::Object(new))
+            .execute(&mut *conn)
+            .await?;
+        }
+        let forget = "UPDATE hekatekey_keycloak_realms SET representation = representation - $2 \
+                      WHERE org_id = $1";
+        let forget = sqlx::query(forget).bind(org_id).bind(&fields);
+        forget.execute(&mut *conn).await?;
+    }
+    Ok(notes)
+}
+
+/// The security headers `realm` asks for, as they were written; `None` when
+/// they are the deployment's.
+fn headers_of(realm: &Map<String, Value>) -> Option<&Value> {
+    let given = realm.get(HEADERS).filter(|given| !given.is_null())?;
+    let own = given
+        .as_object()
+        .map(|given| BrowserHeaders::default().with(given));
+    (own != Some(Ok(BrowserHeaders::default()))).then_some(given)
+}
+
+/// The languages `realm` asks for, as a setting; `None` when they are the
+/// deployment's. A realm read and written back had
+/// `internationalizationEnabled: false` without anyone asking for it: alone,
+/// it says nothing.
+fn languages_of(realm: &Map<String, Value>) -> Result<Option<Value>, String> {
+    let empty = |value: &Value| match value {
+        Value::Null => true,
+        Value::Array(tags) => tags.is_empty(),
+        Value::String(tag) => tag.trim().is_empty(),
+        _ => false,
+    };
+    let given = languages::FIELDS.map(|field| realm.get(field).filter(|value| !empty(value)));
+    if let [None | Some(Value::Bool(false)), None, None] = given {
+        return Ok(None);
+    }
+    let told = |problem: String| format!("{problem}, in {}", json!(given));
+    let own = Languages::default().with(realm).map_err(told)?;
+    if let Some((field, message)) = own.problems().first() {
+        return Err(told(format!("{field}: {message}")));
+    }
+    Ok((own != Languages::default()).then(|| json!(own)))
+}
+
 fn db_err(e: sqlx::Error) -> Error {
     Error::Internal(format!("keycloak admin store: {e}"))
 }
@@ -110,6 +255,72 @@ pub async fn set_realm_document(
     .await
     .map_err(db_err)?;
     Ok(())
+}
+
+/// The realm's mail server.
+pub async fn realm_mail_server(
+    pool: &PgPool,
+    org_id: Uuid,
+) -> Result<Option<RealmMailServer>, Error> {
+    let row = sqlx::query(
+        "SELECT fields, kek_id, wrapped_dek, dek_nonce, ciphertext, nonce \
+         FROM hekatekey_keycloak_realm_mail_servers WHERE org_id = $1",
+    )
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(db_err)?;
+    let read = |row: PgRow| -> Result<RealmMailServer, sqlx::Error> {
+        let Json(fields) = row.try_get("fields")?;
+        let password = match row.try_get("kek_id")? {
+            None => None,
+            Some(kek_id) => Some(SealedPrivateKey {
+                kek_id,
+                wrapped_dek: row.try_get("wrapped_dek")?,
+                dek_nonce: row.try_get("dek_nonce")?,
+                ciphertext: row.try_get("ciphertext")?,
+                nonce: row.try_get("nonce")?,
+            }),
+        };
+        Ok(RealmMailServer { fields, password })
+    };
+    row.map(read).transpose().map_err(db_err)
+}
+
+/// Replace, or forget, the realm's mail server.
+pub async fn set_realm_mail_server(
+    pool: &PgPool,
+    org_id: Uuid,
+    server: Option<&RealmMailServer>,
+) -> Result<(), Error> {
+    let done = match server {
+        None => {
+            let forget = "DELETE FROM hekatekey_keycloak_realm_mail_servers WHERE org_id = $1";
+            sqlx::query(forget).bind(org_id).execute(pool).await
+        }
+        Some(server) => {
+            let password = server.password.as_ref();
+            sqlx::query(
+                "INSERT INTO hekatekey_keycloak_realm_mail_servers \
+                     (org_id, fields, kek_id, wrapped_dek, dek_nonce, ciphertext, nonce) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                 ON CONFLICT (org_id) DO UPDATE SET fields = EXCLUDED.fields, \
+                     kek_id = EXCLUDED.kek_id, wrapped_dek = EXCLUDED.wrapped_dek, \
+                     dek_nonce = EXCLUDED.dek_nonce, ciphertext = EXCLUDED.ciphertext, \
+                     nonce = EXCLUDED.nonce",
+            )
+            .bind(org_id)
+            .bind(Json(&server.fields))
+            .bind(password.map(|sealed| &sealed.kek_id))
+            .bind(password.map(|sealed| &sealed.wrapped_dek))
+            .bind(password.map(|sealed| &sealed.dek_nonce))
+            .bind(password.map(|sealed| &sealed.ciphertext))
+            .bind(password.map(|sealed| &sealed.nonce))
+            .execute(pool)
+            .await
+        }
+    };
+    done.map(|_| ()).map_err(db_err)
 }
 
 // ── client scopes ────────────────────────────────────────────────────────

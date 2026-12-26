@@ -203,7 +203,7 @@ pub struct SmtpSection {
     /// Transport security: `starttls` (default), `tls`, or `none`.
     #[serde(default)]
     pub tls: Option<String>,
-    /// Per-send timeout in seconds (default 10).
+    /// How long a whole send may take, in seconds (default 30).
     #[serde(default)]
     pub timeout_seconds: Option<u64>,
 }

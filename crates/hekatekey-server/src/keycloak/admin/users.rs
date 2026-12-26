@@ -25,6 +25,7 @@ use super::service_accounts::{self, account, account_to_change, Account};
 use super::{created, db, millis, object, page, search_term, Admin, KcError, KcResult, Realm};
 use crate::auth::admin_routes::sign_out_in_org;
 use crate::auth::login_hardening::ClientContext;
+use crate::auth::password_reset_routes::{issue_password_reset, ResetMail};
 use crate::scim::service;
 use crate::HekatekeyState;
 
@@ -790,16 +791,25 @@ pub(super) async fn execute_actions_email(
             ))
         }
     };
-    if crate::auth::password_reset_routes::issue_password_reset(&state, &account, lasting).await? {
-        admin
-            .audit(
-                &state,
-                realm.org_id,
-                AuditEventType::PasswordResetRequested,
-                Some(account.user_id),
-                json!({}),
-            )
-            .await;
+    match issue_password_reset(&state, &account, lasting).await? {
+        ResetMail::Sent => {
+            admin
+                .audit(
+                    &state,
+                    realm.org_id,
+                    AuditEventType::PasswordResetRequested,
+                    Some(account.user_id),
+                    json!({}),
+                )
+                .await;
+        }
+        ResetMail::TooMany => {
+            return Err(KcError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "The account was sent as many password reset emails as it may within an hour",
+            ));
+        }
+        ResetMail::Pointless => {}
     }
     Ok(StatusCode::NO_CONTENT)
 }
