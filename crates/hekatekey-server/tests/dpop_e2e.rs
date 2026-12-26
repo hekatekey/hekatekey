@@ -449,6 +449,7 @@ async fn metadata_advertises_dpop_and_bound_tokens_stay_short_lived() {
             "PS512",
             "ES256",
             "ES384",
+            "ES512",
             "EdDSA",
             "ML-DSA-65",
             "ML-DSA-87"

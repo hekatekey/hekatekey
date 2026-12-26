@@ -130,7 +130,7 @@ certificate-bound tokens are refused. The RFC 9728 metadata advertises
 | `token::Actor` | One `act` level: `sub`, `iss`, `claims`, nested `act`; `chain()`. Authorize on the current actor only (RFC 8693 §4.1). |
 | `token::verify_jwt`, `token::TokenValidation` | Offline RFC 9068 verification. |
 | `dpop` | `DpopVerifier` (`new`, `with_nonces`, `verify`, `fresh_nonce`), `DpopPolicy`, `ProofRequest`, `VerifiedProof`, `verify_proof`, `proof_from_headers`, `check_bound_key`, `access_token_hash`, `normalize_htu`, `NonceIssuer` (stateless HMAC nonces), `ReplayCache` + `MemoryReplayCache`, `DpopError::error_code`. |
-| `jose` | `JwsAlgorithm` (ML-DSA-65, ML-DSA-87, ES256, ES384, EdDSA, PS256, RS256 — nothing else), `PublicJwk` (`from_json`, `thumbprint`, `verify`), `JwkSet`, `CompactJws`. |
+| `jose` | `JwsAlgorithm` (ML-DSA-65, ML-DSA-87, ES256, ES384, ES512, EdDSA, PS256, PS384, PS512, RS256, RS384, RS512, and HS256, HS384, HS512 with a shared secret), `PublicJwk` (`from_json`, `thumbprint`, `verify`), `JwkSet`, `CompactJws`. |
 | `challenge` | `Challenge` (`error`, `scope`, `resource_metadata`, `algs`, `step_up`, `to_header_value`), `AuthScheme`, `ErrorCode`, `parse_challenge`. |
 | `metadata` | `ProtectedResourceMetadata` (`validate`), `well_known_path`, `well_known_url`, `is_valid_resource`. |
 | `discovery` | `Discovery` (RFC 8414 metadata with the issuer check, JWKS cache), `metadata_url`. |
