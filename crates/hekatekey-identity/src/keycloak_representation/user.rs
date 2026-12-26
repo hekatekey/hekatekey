@@ -57,3 +57,30 @@ pub fn attributes(attributes: &Value) -> Result<Value, Refusal> {
 pub fn email(raw: &str) -> Result<String, Refusal> {
     usable_email(raw).ok_or_else(|| Refusal::invalid("Invalid email address."))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_password_and_attributes_are_read_as_keycloak_writes_them() {
+        let of = |credentials: Value| {
+            password(json!({ "credentials": credentials }).as_object().unwrap())
+        };
+        assert_eq!(
+            of(json!([{ "value": "secret" }])).unwrap().unwrap(),
+            "secret"
+        );
+        assert_eq!(of(json!([])).unwrap(), None);
+        let otp = of(json!([{ "type": "otp", "value": "secret" }])).unwrap_err();
+        assert!(matches!(&otp, Refusal::Unsupported(told) if !told.contains("secret")));
+
+        let read = attributes(&json!({ "a": "1", "b": ["2", 3], "c": null, "d": true }));
+        let expected = json!({ "a": ["1"], "b": ["2", "3"], "d": ["true"] });
+        assert_eq!(read.unwrap(), expected);
+        assert!(attributes(&json!([])).is_err());
+        assert_eq!(email(" Ada@Example.test ").unwrap(), "ada@example.test");
+        assert!(email("ada").is_err());
+    }
+}

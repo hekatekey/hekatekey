@@ -445,3 +445,63 @@ pub fn is_valid_client_id(raw: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "-._~:".contains(c))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asked(body: Value, base: ClientParts) -> Result<ClientParts, Refusal> {
+        apply(body.as_object().unwrap(), base)
+    }
+
+    #[test]
+    fn a_representation_goes_where_the_server_reads_it() {
+        let parts = asked(
+            json!({
+                "clientId": "app", "name": "App", "description": "Ours",
+                "redirectUris": ["https://app.test/cb"], "webOrigins": ["+", "https://b.test"],
+                "consentRequired": true, "serviceAccountsEnabled": true,
+                "attributes": { PKCE_METHOD: "S256", "acme.owner": "ops", "gone": "" }
+            }),
+            ClientParts::new(false),
+        )
+        .unwrap();
+        assert_eq!(parts.metadata["client_name"], "App");
+        assert_eq!(
+            parts.metadata["grant_types"],
+            json!([
+                GRANT_AUTHORIZATION_CODE,
+                GRANT_REFRESH_TOKEN,
+                GRANT_CLIENT_CREDENTIALS
+            ])
+        );
+        assert!(!parts.policy.first_party && parts.policy.require_pkce);
+        assert_eq!(parts.policy.web_origins, ["https://b.test"]);
+        assert_eq!(parts.extras["description"], "Ours");
+        assert_eq!(parts.extras["attributes"], json!({ "acme.owner": "ops" }));
+        // What is left out stays.
+        let again = asked(json!({ "name": "" }), parts.clone()).unwrap();
+        assert!(!again.metadata.contains_key("client_name"));
+        assert_eq!((again.extras, again.policy), (parts.extras, parts.policy));
+    }
+
+    #[test]
+    fn what_a_client_cannot_be_is_refused() {
+        for (body, supported) in [
+            (json!({ "implicitFlowEnabled": true }), true),
+            (json!({ "bearerOnly": true }), false),
+            (json!({ "protocol": "docker-v2" }), false),
+            (
+                json!({ "publicClient": true, "serviceAccountsEnabled": true }),
+                true,
+            ),
+            (json!({ "webOrigins": ["*"] }), true),
+            (json!({ "clientAuthenticatorType": "mine" }), true),
+            (json!({ "standardFlowEnabled": false }), true),
+        ] {
+            let refused = asked(body.clone(), ClientParts::new(false)).unwrap_err();
+            let invalid = matches!(refused, Refusal::Invalid(_));
+            assert_eq!(invalid, supported, "{body}: {refused:?}");
+        }
+    }
+}
