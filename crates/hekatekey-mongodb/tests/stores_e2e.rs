@@ -189,6 +189,14 @@ async fn an_interrupted_deletion_is_finished_later() {
     assert_eq!(count(db, "memberships").await, 2, "it was interrupted");
     assert!(w.orgs.get_organization(org).await.is_err());
     assert!(w.orgs.get_membership(org, ada).await.is_err());
+    assert!(w.orgs.list_members(org).await.unwrap().is_empty());
+    assert!(w.groups.get_group(org, group).await.is_err());
+    let left = w.groups.list_groups_for_org(org).await;
+    assert!(left.unwrap().is_empty());
+    let left = w.groups.list_groups_for_user(org, ada).await;
+    assert!(left.unwrap().is_empty());
+    let left = w.groups.list_group_members(org, group).await;
+    assert!(left.unwrap().is_empty());
     assert!(w
         .orgs
         .list_organizations_for_user(ada)
@@ -229,6 +237,7 @@ async fn reads_that_authorize_are_linearizable() {
     w.orgs.get_user_by_email("ada@acme.test").await.unwrap();
     let key = LockoutKey::deployment(ada);
     w.lockouts.get_lockout_state(key).await.unwrap();
+    assert!(w.groups.get_group(org, ada).await.is_err());
 
     let sent = w.test.sent.lock().unwrap().clone();
     let mut reads = Vec::new();
@@ -239,11 +248,95 @@ async fn reads_that_authorize_are_linearizable() {
     }
     reads.sort_unstable();
     drop_last_unique(&mut reads);
-    assert_eq!(reads.len(), 6, "{reads:?}");
+    assert_eq!(reads.len(), 8, "{reads:?}");
     assert!(
         reads.iter().all(|(_, level)| *level == "linearizable"),
         "{reads:?}"
     );
+    w.test.drop().await;
+}
+
+/// They read many documents, so they end with the revision of the organization.
+#[tokio::test]
+async fn lists_that_authorize_confirm_that_nothing_changed() {
+    let Some(w) = world().await else { return };
+    let (org, ada) = (w.org().await, w.user(Some("ada@acme.test")).await);
+    w.join(org, ada).await;
+    let group = w.groups.create_group(org, "Staff", None).await.unwrap();
+    let group = group.group_id;
+    w.groups.add_group_member(org, group, ada).await.unwrap();
+
+    let confirmed = |list: &str| {
+        let mut sent = w.test.sent.lock().unwrap();
+        let last = sent.iter().rfind(|e| e.command_name == "find").unwrap();
+        let level = last.command.get_document("readConcern").unwrap();
+        assert_eq!(
+            last.command.get_str("find").unwrap(),
+            "organizations",
+            "{list}"
+        );
+        assert_eq!(level.get_str("level").unwrap(), "linearizable", "{list}");
+        sent.clear();
+    };
+    assert_eq!(w.orgs.list_members(org).await.unwrap().len(), 1);
+    confirmed("list_members");
+    assert_eq!(w.orgs.count_active_owners(org).await.unwrap(), 0);
+    confirmed("count_active_owners");
+    let found = w.groups.list_groups_for_org(org).await.unwrap();
+    assert_eq!(found.len(), 1);
+    confirmed("list_groups_for_org");
+    let found = w.groups.list_groups_for_user(org, ada).await.unwrap();
+    assert_eq!(found.len(), 1);
+    confirmed("list_groups_for_user");
+    let found = w.groups.list_group_members(org, group).await.unwrap();
+    assert_eq!(found, [ada]);
+    confirmed("list_group_members");
+    w.test.drop().await;
+}
+
+/// An instance looks for what to delete, and is slow to read it. By then the
+/// deletion is over and the id is that of a new organization.
+#[tokio::test]
+async fn a_late_deletion_spares_a_new_organization_with_the_same_id() {
+    let Some(w) = world().await else { return };
+    let ada = w.user(Some("ada@acme.test")).await;
+    let org = w.org().await;
+    w.orgs.delete_organization(org).await.unwrap();
+    let due = Utc::now() + Duration::minutes(11);
+    let app = format!("late-{org}");
+    let (late, sent) = w.test.instance_named(&app).await;
+    let fault = w
+        .test
+        .fail(
+            2,
+            doc! {
+                "failCommands": ["find"], "blockConnection": true,
+                "blockTimeMS": 1500, "appName": &app,
+            },
+        )
+        .await;
+
+    let slow = work::finish_due(&late, due);
+    let meanwhile = async {
+        let finds = || {
+            let sent = sent.lock().unwrap();
+            sent.iter().filter(|e| e.command_name == "find").count()
+        };
+        while finds() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(work::finish_due(&w.test.db, due).await.unwrap(), 1);
+        let again = w.orgs.create_organization_with_id(org, "Again").await;
+        again.unwrap();
+        w.join(org, ada).await;
+        w.groups.create_group(org, "Staff", None).await.unwrap();
+    };
+    let (finished, ()) = tokio::join!(slow, meanwhile);
+    fault.clear().await;
+
+    assert_eq!(finished.unwrap(), 0);
+    assert_eq!(w.orgs.list_members(org).await.unwrap().len(), 1);
+    assert_eq!(w.groups.list_groups_for_org(org).await.unwrap().len(), 1);
     w.test.drop().await;
 }
 

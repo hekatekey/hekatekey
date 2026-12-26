@@ -18,13 +18,13 @@ use mongodb::bson::{doc, Document};
 use mongodb::options::ReturnDocument;
 use uuid::Uuid;
 
-use super::{GROUP_MEMBERS, MEMBERSHIPS, ORGANIZATIONS, USERS};
+use super::{of_one_moment, GROUP_MEMBERS, MEMBERSHIPS, ORGANIZATIONS, USERS};
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
 use crate::tx::{Tx, TxError};
 use crate::unique::{hashed, Unique};
 use crate::value::{now, uuid, uuids, Fields};
-use crate::work::Job;
+use crate::work::{Job, Pending};
 
 #[derive(Clone, Debug)]
 pub struct MongoOrganizationStore {
@@ -157,12 +157,33 @@ async fn put_user(
 ) -> Result<User, TxError> {
     let taken = || Error::Database("the email belongs to another account".into());
     let id = uuid(user_id);
+    let mut user = User {
+        user_id,
+        email: email.map(str::to_string),
+        display_name: display_name.map(str::to_string),
+        created_at: now(),
+    };
     let new = email.map(normalized);
     let found = tx.find(USERS, doc! { "_id": &id }).await?;
     let old = match &found {
         Some(found) => found.opt_text("email")?.as_deref().map(normalized),
         None => None,
     };
+    if found.is_none() {
+        if Job::Account(user_id).is_pending(tx).await? {
+            return Err(Error::Database("the account id is taken".into()).into());
+        }
+        // Before its email: two requests that create it conflict here, and
+        // not over the email, which would not be another account's.
+        let document = doc! {
+            "_id": &id,
+            "email": email,
+            "email_verified": false,
+            "display_name": display_name,
+            "created_at": micros(user.created_at),
+        };
+        tx.insert_missing(USERS, document).await?;
+    }
     if new != old {
         let owner = user_id.to_string();
         if let Some(old) = &old {
@@ -173,26 +194,7 @@ async fn put_user(
             email_value(&[new]).claim(tx, &owner, taken).await?;
         }
     }
-    let mut user = User {
-        user_id,
-        email: email.map(str::to_string),
-        display_name: display_name.map(str::to_string),
-        created_at: now(),
-    };
-    let Some(found) = found else {
-        if Job::Account(user_id).is_pending(tx).await? {
-            return Err(Error::Database("the account id is taken".into()).into());
-        }
-        let document = doc! {
-            "_id": id,
-            "email": email,
-            "email_verified": false,
-            "display_name": display_name,
-            "created_at": micros(user.created_at),
-        };
-        tx.insert_missing(USERS, document).await?;
-        return Ok(user);
-    };
+    let Some(found) = found else { return Ok(user) };
     user.created_at = found.at("created_at")?;
     if email.is_none() {
         let of_user = doc! { "user_id": &id };
@@ -285,7 +287,11 @@ async fn create_member(
 /// End a membership, and the account with it when nobody could sign in to it
 /// any more: it has no email and no other organization. The caller has called
 /// [`authorization_changed`], unless the organization is already deleted.
-async fn end_membership(tx: &mut Tx, org_id: Uuid, user_id: Uuid) -> Result<Option<Job>, TxError> {
+async fn end_membership(
+    tx: &mut Tx,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<Option<Pending>, TxError> {
     let of_member = doc! { "org_id": uuid(org_id), "user_id": uuid(user_id) };
     if tx.delete(MEMBERSHIPS, of_member.clone()).await? == 0 {
         return Err(no_member(org_id, user_id).into());
@@ -300,13 +306,12 @@ async fn end_membership(tx: &mut Tx, org_id: Uuid, user_id: Uuid) -> Result<Opti
     }
     // Conflicts with joining another organization, which writes to it.
     tx.delete(USERS, doc! { "_id": uuid(user_id) }).await?;
-    let job = Job::Account(user_id);
-    job.leave(tx).await?;
-    Ok(Some(job))
+    Ok(Some(Job::Account(user_id).leave(tx).await?))
 }
 
-/// Delete what is left of the memberships of a deleted organization.
-pub(crate) async fn delete_memberships(db: &Db, org_id: Uuid) -> Result<(), Error> {
+/// Delete what is left of the memberships of a deleted organization, for the
+/// job `work`.
+pub(crate) async fn delete_memberships(db: &Db, org_id: Uuid, work: &Pending) -> Result<(), Error> {
     const BATCH: i64 = 500;
     let memberships = db.collection::<Document>(MEMBERSHIPS);
     loop {
@@ -335,24 +340,27 @@ pub(crate) async fn delete_memberships(db: &Db, org_id: Uuid) -> Result<(), Erro
             .map_err(db_error)?;
         for user in &unreachable {
             let user_id = user.uuid("_id")?;
-            let ended: Result<_, Error> =
-                transaction!(db, |tx| { end_membership(tx, org_id, user_id).await });
+            let ended: Result<_, Error> = transaction!(db, |tx| {
+                work.require(tx).await?;
+                end_membership(tx, org_id, user_id).await
+            });
             match ended {
                 // Boxed: this function is itself part of a job.
-                Ok(Some(job)) => Box::pin(job.start(db)).await,
+                Ok(Some(account)) => Box::pin(account.start(db)).await,
                 Ok(None) => {}
                 // Another instance did it.
                 Err(e) if e.is_not_found() => {}
                 Err(e) => return Err(e),
             }
         }
-        memberships
-            .delete_many(doc! {
-                "org_id": uuid(org_id),
-                "user_id": { "$in": uuids(members) },
-            })
-            .await
-            .map_err(db_error)?;
+        let read = doc! {
+            "org_id": uuid(org_id),
+            "user_id": { "$in": uuids(members) },
+        };
+        transaction!(db, |tx| {
+            work.require(tx).await?;
+            tx.delete(MEMBERSHIPS, read.clone()).await
+        })?;
     }
 }
 
@@ -440,8 +448,7 @@ impl OrganizationStore for MongoOrganizationStore {
 
     #[tracing::instrument(skip(self), fields(%org_id))]
     async fn delete_organization(&self, org_id: Uuid) -> Result<(), Error> {
-        let job = Job::Organization(org_id);
-        transaction!(&self.db, |tx| {
+        let work = transaction!(&self.db, |tx| {
             if tx
                 .delete(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
                 .await?
@@ -449,9 +456,9 @@ impl OrganizationStore for MongoOrganizationStore {
             {
                 return Err(no_org(org_id).into());
             }
-            job.leave(tx).await
+            Job::Organization(org_id).leave(tx).await
         })?;
-        job.start(&self.db).await;
+        work.start(&self.db).await;
         Ok(())
     }
 
@@ -560,8 +567,10 @@ impl OrganizationStore for MongoOrganizationStore {
 
     #[tracing::instrument(skip(self), fields(%org_id))]
     async fn list_members(&self, org_id: Uuid) -> Result<Vec<Membership>, Error> {
-        let of_org = doc! { "org_id": uuid(org_id) };
-        let found = self.db.list(MEMBERSHIPS, of_org).await?;
+        let found = of_one_moment!(&self.db, org_id, |tx| {
+            tx.list(MEMBERSHIPS, doc! { "org_id": uuid(org_id) }).await
+        })?;
+        let found = found.unwrap_or_default();
         let members: Result<Vec<_>, _> = found.iter().map(membership_from).collect();
         let mut members = members?;
         members.sort_by_key(|member| (member.invited_at, member.user_id));
@@ -575,13 +584,10 @@ impl OrganizationStore for MongoOrganizationStore {
             "role": Role::Owner.as_str(),
             "status": MemberStatus::Active.as_str(),
         };
-        let owners = self
-            .db
-            .collection::<Document>(MEMBERSHIPS)
-            .count_documents(owners)
-            .await
-            .map_err(db_error)?;
-        Ok(u32::try_from(owners).unwrap_or(u32::MAX))
+        let owners = of_one_moment!(&self.db, org_id, |tx| {
+            tx.count(MEMBERSHIPS, owners.clone()).await
+        })?;
+        Ok(u32::try_from(owners.unwrap_or(0)).unwrap_or(u32::MAX))
     }
 
     #[tracing::instrument(skip(self), fields(%user_id))]

@@ -335,7 +335,10 @@ There are no foreign keys. Deleting an organization, account or client:
    a `work` document. The parent now reads as not found. Its id cannot be used
    again until the `work` document is gone.
 2. The children are deleted in batches of 500, normally in the same call. If it
-   is interrupted, the pruner continues from the `work` document.
+   is interrupted, the pruner continues from the `work` document. Each batch is
+   a transaction that also writes that document, found by its `nonce`: a batch
+   that comes late, when the document is gone and the id may be used again,
+   deletes nothing.
 
 A read of a child that can grant access therefore also reads its parent.
 

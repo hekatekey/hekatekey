@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::db::{db_error, micros, Db};
 use crate::store::{org, GROUPS, GROUP_MEMBERS, LOCKOUTS, MEMBERSHIPS};
+use crate::transaction;
 use crate::tx::{Tx, TxError};
 use crate::value::{as_uuid, now, uuid, uuids, Fields};
 
@@ -72,14 +73,17 @@ impl Job {
     }
 
     /// Leave the job, in the transaction that deletes the parent.
-    pub async fn leave(&self, tx: &mut Tx) -> Result<(), TxError> {
+    pub async fn leave(self, tx: &mut Tx) -> Result<Pending, TxError> {
+        let nonce = Uuid::new_v4();
         let document = doc! {
             "_id": self.id(),
+            "nonce": uuid(nonce),
             "kind": self.kind(),
             "ids": uuids(self.ids().iter().copied()),
             "due": micros(now() + SECOND_PASS),
         };
-        tx.insert_missing(WORK, document).await
+        tx.insert_missing(WORK, document).await?;
+        Ok(Pending { job: self, nonce })
     }
 
     /// Whether the same parent was deleted a short time ago.
@@ -87,50 +91,90 @@ impl Job {
         let pending = tx.find(WORK, doc! { "_id": self.id() }).await?;
         Ok(pending.is_some())
     }
+}
+
+/// A job as its document has it. Every write of a job is a transaction that
+/// first calls [`Self::require`]. The id of the parent is free only when the
+/// document is gone, so a job that is late, or run twice, deletes nothing of
+/// a new parent with the same id.
+#[derive(Clone, Debug)]
+pub(crate) struct Pending {
+    job: Job,
+    nonce: Uuid,
+}
+
+impl Pending {
+    fn from(document: &Document) -> Result<Self, Error> {
+        Ok(Self {
+            job: Job::from(document)?,
+            nonce: document.uuid("nonce")?,
+        })
+    }
+
+    fn filter(&self) -> Document {
+        doc! { "_id": self.job.id(), "nonce": uuid(self.nonce) }
+    }
+
+    /// Conflict with the end of this job. Not found when it has ended.
+    pub async fn require(&self, tx: &mut Tx) -> Result<(), TxError> {
+        if tx.find(WORK, self.filter()).await?.is_some() && tx.touch(WORK, self.job.id()).await? {
+            Ok(())
+        } else {
+            Err(Error::not_found("Work", self.job.id()).into())
+        }
+    }
 
     /// The first pass. What it does not finish is left for the second one: the
     /// parent is gone, so its children no longer count.
     pub async fn start(&self, db: &Db) {
         if let Err(error) = self.run(db).await {
-            tracing::warn!(%error, job = self.id(), "a deletion will be finished later");
+            tracing::warn!(%error, job = self.job.id(), "a deletion will be finished later");
         }
     }
 
     async fn run(&self, db: &Db) -> Result<(), Error> {
-        match self {
+        match &self.job {
             Job::Organization(org_id) => {
                 let of_org = doc! { "org_id": uuid(*org_id) };
-                org::delete_memberships(db, *org_id).await?;
-                loop {
-                    let groups = ids(db, GROUPS, of_org.clone()).await?;
-                    if groups.is_empty() {
-                        break;
-                    }
-                    delete_all(db, GROUP_MEMBERS, doc! { "group_id": { "$in": &groups } }).await?;
-                    delete(db, GROUPS, groups).await?;
+                org::delete_memberships(db, *org_id, self).await?;
+                for collection in [GROUP_MEMBERS, GROUPS, LOCKOUTS] {
+                    self.delete_all(db, collection, &of_org).await?;
                 }
-                delete_all(db, LOCKOUTS, of_org).await
             }
             Job::Account(user_id) => {
                 let of_user = doc! { "user_id": uuid(*user_id) };
                 for collection in [MEMBERSHIPS, GROUP_MEMBERS, LOCKOUTS] {
-                    delete_all(db, collection, of_user.clone()).await?;
+                    self.delete_all(db, collection, &of_user).await?;
                 }
-                Ok(())
             }
             Job::Groups(groups) => {
                 for groups in groups.chunks(BATCH as usize) {
-                    let groups = uuids(groups.iter().copied());
-                    delete_all(db, GROUP_MEMBERS, doc! { "group_id": { "$in": groups } }).await?;
+                    let of_groups = doc! { "group_id": { "$in": uuids(groups.iter().copied()) } };
+                    self.delete_all(db, GROUP_MEMBERS, &of_groups).await?;
                 }
-                Ok(())
             }
+        }
+        Ok(())
+    }
+
+    async fn delete_all(&self, db: &Db, collection: &str, filter: &Document) -> Result<(), Error> {
+        loop {
+            let ids = ids(db, collection, filter.clone()).await?;
+            if ids.is_empty() {
+                return Ok(());
+            }
+            transaction!(db, |tx| {
+                self.require(tx).await?;
+                tx.delete(collection, doc! { "_id": { "$in": ids.clone() } })
+                    .await
+            })?;
         }
     }
 }
 
 /// Run the second pass of every job that is due at `now`. Safe to run from
-/// several instances at once. Returns how many it finished.
+/// several instances at once. Returns how many it finished. A job that fails
+/// does not keep the others from running; the last failure is the answer.
 pub async fn finish_due(db: &Db, now: DateTime<Utc>) -> Result<u64, Error> {
     let due: Vec<Document> = db
         .collection::<Document>(WORK)
@@ -141,18 +185,30 @@ pub async fn finish_due(db: &Db, now: DateTime<Utc>) -> Result<u64, Error> {
         .try_collect()
         .await
         .map_err(db_error)?;
-    let mut finished = 0;
+    let (mut finished, mut failure) = (0, None);
     for document in &due {
-        let job = Job::from(document)?;
-        job.run(db).await?;
-        let deleted = db
-            .collection::<Document>(WORK)
-            .delete_one(doc! { "_id": job.id() })
-            .await
-            .map_err(db_error)?;
-        finished += deleted.deleted_count;
+        match finish(db, document).await {
+            Ok(deleted) => finished += deleted,
+            // Another instance finished it.
+            Err(e) if e.is_not_found() => {}
+            Err(error) => {
+                tracing::warn!(%error, "a deletion could not be finished");
+                failure = Some(error);
+            }
+        }
     }
-    Ok(finished)
+    failure.map_or(Ok(finished), Err)
+}
+
+async fn finish(db: &Db, document: &Document) -> Result<u64, Error> {
+    let pending = Pending::from(document)?;
+    pending.run(db).await?;
+    let deleted = db
+        .collection::<Document>(WORK)
+        .delete_one(pending.filter())
+        .await
+        .map_err(db_error)?;
+    Ok(deleted.deleted_count)
 }
 
 async fn ids(db: &Db, collection: &str, filter: Document) -> Result<Vec<Bson>, Error> {
@@ -170,22 +226,4 @@ async fn ids(db: &Db, collection: &str, filter: Document) -> Result<Vec<Bson>, E
         .into_iter()
         .filter_map(|mut document| document.remove("_id"))
         .collect())
-}
-
-async fn delete(db: &Db, collection: &str, ids: Vec<Bson>) -> Result<(), Error> {
-    db.collection::<Document>(collection)
-        .delete_many(doc! { "_id": { "$in": ids } })
-        .await
-        .map_err(db_error)?;
-    Ok(())
-}
-
-async fn delete_all(db: &Db, collection: &str, filter: Document) -> Result<(), Error> {
-    loop {
-        let ids = ids(db, collection, filter.clone()).await?;
-        if ids.is_empty() {
-            return Ok(());
-        }
-        delete(db, collection, ids).await?;
-    }
 }

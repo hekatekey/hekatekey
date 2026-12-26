@@ -79,13 +79,22 @@ impl TestDb {
         open(&self.url).await.0
     }
 
+    /// An instance that [`Self::fail`] can tell from the others by `app`, and
+    /// what it sent.
+    pub async fn instance_named(&self, app: &str) -> (Db, Sent) {
+        let own = format!("appName={}", self.app);
+        open(&self.url.replace(&own, &format!("appName={app}"))).await
+    }
+
     /// Fail this database's commands as `failCommand` does, `times` times,
     /// until [`Fault::clear`].
     pub async fn fail(&self, times: i32, mut data: Document) -> Fault {
         // The server has one such fail point, so one test at a time uses it.
         static FAIL_POINT: AsyncMutex<()> = AsyncMutex::const_new(());
         let turn = FAIL_POINT.lock().await;
-        data.insert("appName", &self.app);
+        if !data.contains_key("appName") {
+            data.insert("appName", &self.app);
+        }
         let fault = Fault {
             db: self.db.clone(),
             _turn: turn,

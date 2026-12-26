@@ -9,7 +9,7 @@ use mongodb::bson::{doc, Document};
 use uuid::Uuid;
 
 use super::org::authorization_changed;
-use super::{GROUPS, GROUP_MEMBERS, MEMBERSHIPS};
+use super::{of_one_moment, GROUPS, GROUP_MEMBERS, MEMBERSHIPS, ORGANIZATIONS};
 use crate::db::{micros, Db};
 use crate::transaction;
 use crate::value::{now, uuid, uuids, Fields};
@@ -24,14 +24,14 @@ impl MongoGroupStore {
     pub fn new(db: Db) -> Self {
         Self { db }
     }
+}
 
-    async fn groups(&self, filter: Document) -> Result<Vec<Group>, Error> {
-        let found = self.db.list(GROUPS, filter).await?;
-        let groups: Result<Vec<_>, _> = found.iter().map(group_from).collect();
-        let mut groups = groups?;
-        groups.sort_by_key(|group| (group.created_at, group.group_id));
-        Ok(groups)
-    }
+fn groups_from(found: Option<Vec<Document>>) -> Result<Vec<Group>, Error> {
+    let found = found.unwrap_or_default();
+    let groups: Result<Vec<_>, _> = found.iter().map(group_from).collect();
+    let mut groups = groups?;
+    groups.sort_by_key(|group| (group.created_at, group.group_id));
+    Ok(groups)
 }
 
 fn group_from(document: &Document) -> Result<Group, Error> {
@@ -107,13 +107,24 @@ impl GroupStore for MongoGroupStore {
 
     #[tracing::instrument(skip(self), fields(%org_id, %group_id))]
     async fn get_group(&self, org_id: Uuid, group_id: Uuid) -> Result<Group, Error> {
-        let found = self.db.read(GROUPS, of_org(org_id, group_id)).await?;
-        group_from(&found.ok_or_else(|| no_group(group_id))?)
+        // Groups go after their organization, so both have to be there.
+        let (group, org): (Option<Document>, Option<Document>) = tokio::try_join!(
+            self.db.authorizing_read(GROUPS, uuid(group_id)),
+            self.db.authorizing_read(ORGANIZATIONS, uuid(org_id)),
+        )?;
+        let (Some(group), Some(_)) = (group, org) else {
+            return Err(no_group(group_id));
+        };
+        let group = group_from(&group)?;
+        if group.org_id != org_id {
+            return Err(no_group(group_id));
+        }
+        Ok(group)
     }
 
     #[tracing::instrument(skip(self), fields(%org_id, %group_id))]
     async fn delete_group(&self, org_id: Uuid, group_id: Uuid) -> Result<(), Error> {
-        let job = transaction!(&self.db, |tx| {
+        let work = transaction!(&self.db, |tx| {
             if tx.find(GROUPS, of_org(org_id, group_id)).await?.is_none() {
                 return Err(no_group(group_id).into());
             }
@@ -123,11 +134,9 @@ impl GroupStore for MongoGroupStore {
             let deleted = subtree(&groups?, group_id);
             let ids = uuids(deleted.iter().copied());
             tx.delete(GROUPS, doc! { "_id": { "$in": ids } }).await?;
-            let job = Job::Groups(deleted);
-            job.leave(tx).await?;
-            Ok(job)
+            Job::Groups(deleted).leave(tx).await
         })?;
-        job.start(&self.db).await;
+        work.start(&self.db).await;
         Ok(())
     }
 
@@ -183,19 +192,17 @@ impl GroupStore for MongoGroupStore {
 
     #[tracing::instrument(skip(self), fields(%org_id, %group_id))]
     async fn list_group_members(&self, org_id: Uuid, group_id: Uuid) -> Result<Vec<Uuid>, Error> {
-        // Members go after their group.
-        if self
-            .db
-            .read(GROUPS, of_org(org_id, group_id))
-            .await?
-            .is_none()
-        {
-            return Ok(Vec::new());
-        }
-        let of_group = doc! { "group_id": uuid(group_id), "org_id": uuid(org_id) };
-        let found = self.db.list(GROUP_MEMBERS, of_group).await?;
+        let found = of_one_moment!(&self.db, org_id, |tx| {
+            // Members go after their group.
+            if tx.find(GROUPS, of_org(org_id, group_id)).await?.is_none() {
+                return Ok(Vec::new());
+            }
+            let of_group = doc! { "group_id": uuid(group_id), "org_id": uuid(org_id) };
+            tx.list(GROUP_MEMBERS, of_group).await
+        })?;
         let mut members = found
             .iter()
+            .flatten()
             .map(|member| Ok((member.at("added_at")?, member.uuid("user_id")?)))
             .collect::<Result<Vec<_>, Error>>()?;
         members.sort_unstable();
@@ -204,16 +211,23 @@ impl GroupStore for MongoGroupStore {
 
     #[tracing::instrument(skip(self), fields(%org_id))]
     async fn list_groups_for_org(&self, org_id: Uuid) -> Result<Vec<Group>, Error> {
-        self.groups(doc! { "org_id": uuid(org_id) }).await
+        groups_from(of_one_moment!(&self.db, org_id, |tx| {
+            tx.list(GROUPS, doc! { "org_id": uuid(org_id) }).await
+        })?)
     }
 
     #[tracing::instrument(skip(self), fields(%org_id, %user_id))]
     async fn list_groups_for_user(&self, org_id: Uuid, user_id: Uuid) -> Result<Vec<Group>, Error> {
         let of_user = doc! { "org_id": uuid(org_id), "user_id": uuid(user_id) };
-        let found = self.db.list(GROUP_MEMBERS, of_user).await?;
-        let ids: Result<Vec<_>, _> = found.iter().map(|member| member.uuid("group_id")).collect();
-        self.groups(doc! { "_id": { "$in": uuids(ids?) }, "org_id": uuid(org_id) })
-            .await
+        groups_from(of_one_moment!(&self.db, org_id, |tx| {
+            let found = tx.list(GROUP_MEMBERS, of_user.clone()).await?;
+            if found.is_empty() {
+                return Ok(Vec::new());
+            }
+            let ids: Result<Vec<_>, _> = found.iter().map(|m| m.uuid("group_id")).collect();
+            let theirs = doc! { "_id": { "$in": uuids(ids?) }, "org_id": uuid(org_id) };
+            tx.list(GROUPS, theirs).await
+        })?)
     }
 }
 
