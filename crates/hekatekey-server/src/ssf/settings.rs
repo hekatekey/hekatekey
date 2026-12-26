@@ -4,11 +4,16 @@
 use std::time::Duration as StdDuration;
 
 use chrono::Duration;
+use hekatekey_identity::ssf::delivery::MAX_POLL_EVENTS;
 use hekatekey_identity::ssf::subject::{DefaultSubjects, SubjectFormat};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::settings::SettingsErrors;
+
+/// Longest a poll may wait, in seconds: below the time every request has
+/// (`HTTP_REQUEST_TIMEOUT`), so that the wait ends with an answer.
+const MAX_POLL_WAIT_SECONDS: i64 = 25;
 
 /// Push delivery (RFC 8935).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -37,7 +42,7 @@ pub struct SsfPollSettingsDocument {
     /// Most SETs one poll returns, whatever `maxEvents` asks (1 to 1000).
     pub max_events: i64,
     /// How long a poll with `returnImmediately: false` waits for a SET
-    /// (0 to 60 seconds).
+    /// (0 to 25 seconds).
     pub max_wait_seconds: i64,
 }
 
@@ -120,8 +125,18 @@ impl SsfSettingsDocument {
         );
         errors.range("ssf.push.timeoutMs", self.push.timeout_ms, 100, 60_000);
         errors.range("ssf.push.maxAttempts", self.push.max_attempts, 1, 100);
-        errors.range("ssf.poll.maxEvents", self.poll.max_events, 1, 1000);
-        errors.range("ssf.poll.maxWaitSeconds", self.poll.max_wait_seconds, 0, 60);
+        errors.range(
+            "ssf.poll.maxEvents",
+            self.poll.max_events,
+            1,
+            MAX_POLL_EVENTS as i64,
+        );
+        errors.range(
+            "ssf.poll.maxWaitSeconds",
+            self.poll.max_wait_seconds,
+            0,
+            MAX_POLL_WAIT_SECONDS,
+        );
     }
 
     /// The typed form. Call only on a validated document.
@@ -138,8 +153,10 @@ impl SsfSettingsDocument {
             max_streams_per_receiver: self.max_streams_per_receiver.clamp(1, 100) as u32,
             push_timeout: StdDuration::from_millis(self.push.timeout_ms.clamp(100, 60_000) as u64),
             push_max_attempts: self.push.max_attempts.clamp(1, 100) as u32,
-            poll_max_events: self.poll.max_events.clamp(1, 1000) as u32,
-            poll_max_wait: StdDuration::from_secs(self.poll.max_wait_seconds.clamp(0, 60) as u64),
+            poll_max_events: self.poll.max_events.clamp(1, MAX_POLL_EVENTS as i64) as u32,
+            poll_max_wait: StdDuration::from_secs(
+                self.poll.max_wait_seconds.clamp(0, MAX_POLL_WAIT_SECONDS) as u64,
+            ),
         }
     }
 }
@@ -204,7 +221,7 @@ mod tests {
             },
             poll: SsfPollSettingsDocument {
                 max_events: 0,
-                max_wait_seconds: 61,
+                max_wait_seconds: 26,
             },
         };
         assert_eq!(errors_of(&bad, None).len(), 8);

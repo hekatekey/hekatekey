@@ -49,6 +49,17 @@ pub struct SetErrorBody {
     pub description: Option<String>,
 }
 
+impl SetErrorBody {
+    /// What to keep of the receiver's error, each part cut to
+    /// [`MAX_ERROR_CHARS`] and without control characters.
+    pub fn summary(&self) -> String {
+        match &self.description {
+            Some(description) => format!("{}: {}", truncate(&self.err), truncate(description)),
+            None => truncate(&self.err),
+        }
+    }
+}
+
 /// Classify a push response: `status`, the body, and the `Retry-After`
 /// header (seconds) if any.
 pub fn classify_push_response(status: u16, body: &[u8], retry_after: Option<&str>) -> PushOutcome {
@@ -60,10 +71,7 @@ pub fn classify_push_response(status: u16, body: &[u8], retry_after: Option<&str
         200..=299 => PushOutcome::Delivered,
         400 => {
             let reason = match serde_json::from_slice::<SetErrorBody>(body) {
-                Ok(error) => match error.description {
-                    Some(description) => format!("{}: {}", error.err, truncate(&description)),
-                    None => error.err,
-                },
+                Ok(error) => error.summary(),
                 Err(_) => "400 without an RFC 8935 error body".to_string(),
             };
             PushOutcome::Rejected { reason }
@@ -83,8 +91,14 @@ pub fn classify_push_response(status: u16, body: &[u8], retry_after: Option<&str
     }
 }
 
+/// Most characters kept of each part of a receiver's error.
+const MAX_ERROR_CHARS: usize = 200;
+
 fn truncate(text: &str) -> String {
-    text.chars().take(200).collect()
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_ERROR_CHARS)
+        .collect()
 }
 
 /// How long to wait before attempt `attempt + 1` after `attempt` failed
@@ -103,6 +117,9 @@ pub fn retry_delay(attempt: u32, retry_after: Option<Duration>, jitter: f64) -> 
     );
     (base + spread).max(retry_after.unwrap_or(Duration::zero()))
 }
+
+/// Most SETs one poll returns, and so the most one has to report on.
+pub const MAX_POLL_EVENTS: usize = 1000;
 
 /// An RFC 8936 §2.2 poll request.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -170,6 +187,11 @@ impl PollRequest {
                 .collect::<Result<_, _>>()?,
             Some(_) => return Err(PollRequestError("setErrs must be an object".into())),
         };
+        if ack.len() + set_errs.len() > MAX_POLL_EVENTS {
+            return Err(PollRequestError(format!(
+                "at most {MAX_POLL_EVENTS} SETs in ack and setErrs together"
+            )));
+        }
         Ok(PollRequest {
             max_events,
             return_immediately,
@@ -287,5 +309,45 @@ mod tests {
         );
         assert_eq!(poll_response(&[], false), json!({"sets": {}}));
         assert_eq!(SET_ERROR_CODES.len(), 6);
+    }
+
+    #[test]
+    fn a_poll_reports_on_no_more_sets_than_one_poll_returns() {
+        let request = |acked: usize, refused: usize| {
+            let ack: Vec<String> = (0..acked).map(|i| format!("a{i}")).collect();
+            let errors: serde_json::Map<String, Value> = (0..refused)
+                .map(|i| (format!("e{i}"), json!({ "err": "invalid_key" })))
+                .collect();
+            PollRequest::parse(
+                json!({ "ack": ack, "setErrs": errors })
+                    .to_string()
+                    .as_bytes(),
+            )
+        };
+        assert!(request(MAX_POLL_EVENTS, 0).is_ok());
+        assert!(request(1, MAX_POLL_EVENTS - 1).is_ok());
+        for (acked, refused) in [
+            (MAX_POLL_EVENTS + 1, 0),
+            (0, MAX_POLL_EVENTS + 1),
+            (1, MAX_POLL_EVENTS),
+        ] {
+            assert!(request(acked, refused).is_err(), "{acked} {refused}");
+        }
+    }
+
+    #[test]
+    fn a_receivers_error_is_kept_short_and_printable() {
+        let error = SetErrorBody {
+            err: "e".repeat(5000),
+            description: Some(format!("a\u{0}b\n{}", "d".repeat(5000))),
+        };
+        let summary = error.summary();
+        assert_eq!(summary.chars().count(), 2 * MAX_ERROR_CHARS + 2);
+        assert!(!summary.contains(char::is_control));
+        let body = serde_json::to_vec(&error).unwrap();
+        assert_eq!(
+            classify_push_response(400, &body, None),
+            PushOutcome::Rejected { reason: summary }
+        );
     }
 }

@@ -86,8 +86,8 @@ What is supported, in short:
 The token endpoint is `POST /oauth/token` (rate limited per client
 address), UserInfo is `GET|POST /oauth/userinfo`.
 
-Browser-based clients may call the token, PAR, UserInfo, introspection and
-revocation endpoints cross-origin (CORS) from the origin of any of their
+Browser-based clients may call the token, PAR, device authorization, UserInfo,
+introspection and revocation endpoints cross-origin (CORS) from the origin of any of their
 `http(s)` redirect URIs, and from the `webOrigins` of their client policy;
 the metadata documents and the JWKS answer every origin. The answer is
 readable only by the calling client's origins (no cookies are involved), but

@@ -807,7 +807,7 @@ by platform operators at `GET|PUT /admin/oauth-clients/{client_id}/policy`:
 | `allOrganizations` | `false` | Members of any organization may authorize the client (they choose, or the `organization` parameter names, which one). Otherwise only members of the client's own organization. |
 | `headlessLoginUri` | `null` | First-party clients only: sign-in is sent here to the client's own UI, which drives the headless interaction API (see [integration.md](integration.md#headless-sign-in)). |
 | `headlessOrigins` | `[]` | Origins allowed to call the headless API from a browser (CORS). |
-| `webOrigins` | `[]` | Origins (`https://host[:port]`, `http` only on loopback) a browser-based client may call the token, PAR, UserInfo, introspection and revocation endpoints and Keycloak's Account and Admin APIs from (CORS), besides the origins of its `http(s)` redirect URIs. |
+| `webOrigins` | `[]` | Origins (`https://host[:port]`, `http` only on loopback) a browser-based client may call the token, PAR, device authorization, UserInfo, introspection and revocation endpoints and Keycloak's Account and Admin APIs from (CORS), besides the origins of its `http(s)` redirect URIs. |
 | `fapiProfile` | `null` | Hold this client to a FAPI 2.0 profile (`fapi2-security` or `fapi2-message-signing`, see [FAPI 2.0](#fapi-20)) whatever its organization's. It can raise the client's profile, never lower the organization's or deployment's. |
 
 Resources (RFC 8707 resource indicators, which become the access token's
@@ -976,7 +976,7 @@ overrides.
 | `ssf.push.timeoutMs` | integer 100–60000 | `10000` | Timeout of one push attempt, response included. |
 | `ssf.push.maxAttempts` | integer 1–100 | `10` | Attempts per SET (exponential backoff from 2 s, up to 10 min between attempts) before it is given up. |
 | `ssf.poll.maxEvents` | integer 1–1000 | `100` | Most SETs one poll returns, whatever `maxEvents` asks. |
-| `ssf.poll.maxWaitSeconds` | integer 0–60 | `20` | How long a poll with `"returnImmediately": false` waits for a SET before answering empty. |
+| `ssf.poll.maxWaitSeconds` | integer 0–25 | `20` | How long a poll with `"returnImmediately": false` waits for a SET before answering empty. |
 
 Receivers authenticate with a client of their organization holding the
 `ssf.manage` or `ssf.read` scope: add both to `scopeCatalog` so API keys
