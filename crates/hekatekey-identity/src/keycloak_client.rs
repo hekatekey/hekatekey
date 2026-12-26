@@ -23,6 +23,7 @@ const USE_JWKS_URL: &str = "use.jwks.url";
 const JWKS_STRING: &str = "jwks.string";
 const USE_JWKS_STRING: &str = "use.jwks.string";
 const USE_REFRESH_TOKENS: &str = "use.refresh.tokens";
+const CLIENT_CREDENTIALS_REFRESH: &str = "client_credentials.use_refresh_token";
 const REQUEST_OBJECT_REQUIRED: &str = "request.object.required";
 
 /// Attributes that are a metadata member with another name.
@@ -316,6 +317,11 @@ pub fn apply_attributes(
         return Err(
             "x509.allow.regex.pattern.comparison: the subject is compared exactly".to_string(),
         );
+    }
+    if text(attributes, CLIENT_CREDENTIALS_REFRESH) == Some("true") {
+        return Err(format!(
+            "{CLIENT_CREDENTIALS_REFRESH}: a service account gets no refresh token, it asks again"
+        ));
     }
     if text(attributes, PKCE_METHOD).is_some_and(|m| m != "S256") {
         return Err(format!("{PKCE_METHOD}: only S256 is supported"));

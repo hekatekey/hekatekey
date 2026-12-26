@@ -387,6 +387,10 @@ async fn resolve_principal(
     headers: &HeaderMap,
     certificate: &crate::mtls::PresentedCertificate,
 ) -> Result<Option<Resolved>, ApiError> {
+    let realm = match dpop_token(headers).or_else(|| bearer_token(headers)) {
+        Some(token) => crate::keycloak::oidc::issuing_realm(auth, path, token).await?,
+        None => None,
+    };
     if let Some(token) = dpop_token(headers) {
         if !hekatekey_identity::token::looks_like_jwt(token) {
             return Err(ApiError::dpop_challenge(
@@ -394,13 +398,15 @@ async fn resolve_principal(
                 "the credential is invalid, expired or revoked",
             ));
         }
-        return token_routes::principal_from_presented_token(
-            auth,
-            token,
-            Some((method.as_str(), path, headers)),
-            certificate,
-        )
-        .await
+        let proof = Some((method.as_str(), path, headers));
+        return match realm {
+            Some(realm) => {
+                token_routes::client_from_realm_token(auth, realm, token, proof, certificate).await
+            }
+            None => {
+                token_routes::principal_from_presented_token(auth, token, proof, certificate).await
+            }
+        }
         .map(|resolved| Some(Resolved::from_token(resolved.principal, resolved.claims)));
     }
     if let Some(token) = bearer_token(headers) {
@@ -411,9 +417,17 @@ async fn resolve_principal(
             return Ok(None);
         }
         if hekatekey_identity::token::looks_like_jwt(token) {
-            return token_routes::principal_from_presented_token(auth, token, None, certificate)
-                .await
-                .map(|resolved| Some(Resolved::from_token(resolved.principal, resolved.claims)));
+            return match realm {
+                Some(realm) => {
+                    token_routes::client_from_realm_token(auth, realm, token, None, certificate)
+                        .await
+                }
+                None => {
+                    token_routes::principal_from_presented_token(auth, token, None, certificate)
+                        .await
+                }
+            }
+            .map(|resolved| Some(Resolved::from_token(resolved.principal, resolved.claims)));
         }
         let Some((org_id, client_id, secret)) = parse_api_key(token) else {
             return Err(ApiError::invalid_token());
