@@ -14,6 +14,7 @@ fn ci_provides_every_storage_backend() {
     for name in [
         "HEKATEKEY_TEST_DATABASE_URL",
         "HEKATEKEY_TEST_DYNAMODB_ENDPOINT",
+        "HEKATEKEY_TEST_MONGODB_URL",
     ] {
         assert!(is_set(name), "{name} is unset: its tests would be skipped");
     }
