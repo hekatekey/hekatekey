@@ -210,6 +210,12 @@ A failed transaction reports one cancellation reason per action, in order.
 That order maps a failure back to "email already registered" as opposed to
 "already a member", so callers see today's errors.
 
+**Limitation:** removing a member also deletes their group memberships and
+provider links. Up to 49 of them go in the transaction that ends the
+membership. With more, the first ones go in transactions before it: if the
+removal is interrupted, the caller gets an error, the member stays with part of
+their groups, and removing them again finishes it.
+
 ## 4. Concurrency
 
 DynamoDB has no row locks. PostgreSQL's `SELECT ... FOR UPDATE` and advisory

@@ -326,7 +326,8 @@ pub async fn federated_links_and_the_pairwise_salt(stores: &Stores) {
     let find = || links.find(acme, "https://idp", "s1");
     assert_eq!(find().await.unwrap(), None);
     let link = |user| links.link(acme, "https://idp", "s1", user);
-    assert!(link(Uuid::now_v7()).await.is_err(), "no such user");
+    let nobody = link(Uuid::now_v7()).await;
+    assert!(nobody.unwrap_err().is_not_found());
     assert_eq!(link(ada).await.unwrap(), ada);
     assert_eq!(find().await.unwrap(), Some(ada));
     // A second link attempt keeps the first user.

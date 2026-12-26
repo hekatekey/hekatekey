@@ -797,6 +797,8 @@ pub async fn a_link_goes_with_its_provider(
     stores.orgs.remove_member(org, eve).await.unwrap();
     assert_eq!(holder(two.id).await, None);
     assert!(link(eve, two.id).await.unwrap_err().is_not_found());
+    let nobody = link(Uuid::now_v7(), two.id).await;
+    assert!(nobody.unwrap_err().is_not_found());
 }
 
 pub async fn an_alias_is_one_providers(stores: &SamlStores) {

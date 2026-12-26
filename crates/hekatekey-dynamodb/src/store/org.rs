@@ -197,24 +197,31 @@ pub(crate) fn tie_to_member(table: &Table, tx: &mut Tx, org_id: Uuid, user_id: U
     tx.update(table, key, bump, Some(Expr::exists()))
 }
 
-/// The items that end with a membership, each next to its reverse.
-async fn tied_to_member(table: &Table, org_id: Uuid, user_id: Uuid) -> Result<Vec<Key>, Error> {
+/// The items that end with a membership, each next to its reverse, and what
+/// has to hold to delete it.
+async fn tied_to_member(
+    table: &Table,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<Vec<(Key, Option<Expr>)>, Error> {
     let (groups, links) = (format!("UG#{user_id}#"), format!("UF#{user_id}#"));
     let (groups, links) = tokio::try_join!(
         query_org(table, org_id, &groups),
         query_org(table, org_id, &links)
     )?;
-    let mut keys = Vec::new();
+    let mut tied = Vec::new();
     for reverse in groups {
         let group_id = reverse.uuid("group_id")?;
-        keys.push(group::group_member_key(org_id, group_id, user_id));
-        keys.push(reverse.key()?);
+        tied.push((group::group_member_key(org_id, group_id, user_id), None));
+        tied.push((reverse.key()?, None));
     }
     for reverse in links {
-        keys.push(federation::link_key(org_id, reverse.str("link_hash")?));
-        keys.push(reverse.key()?);
+        let link = federation::link_key(org_id, reverse.str("link_hash")?);
+        let theirs = Expr::new("attribute_not_exists(pk) OR user_id = :user_id");
+        tied.push((link, Some(theirs.value(":user_id", user_id))));
+        tied.push((reverse.key()?, None));
     }
-    Ok(keys)
+    Ok(tied)
 }
 
 /// Require that the account may join `org_id`: it exists and, without an
@@ -459,25 +466,28 @@ impl OrganizationStore for DynamoOrganizationStore {
             let key = member_key(org_id, user_id);
             let member = self.table.get(key.clone()).await?;
             let member = member.ok_or_else(|| no_member(org_id, user_id))?;
-            let unchanged = Expr::at_revision(member.revision()?);
+            let mut revision = member.revision()?;
             let tied = tied_to_member(&self.table, org_id, user_id).await?;
             let mut chunks = tied.chunks(MAX_ACTIONS - 2).peekable();
             loop {
                 let mut tx = Tx::new();
-                for key in chunks.next().unwrap_or_default() {
-                    tx.delete(&self.table, key.clone(), None);
+                for (key, condition) in chunks.next().unwrap_or_default() {
+                    tx.delete(&self.table, key.clone(), condition.clone());
                 }
                 let last = chunks.peek().is_none();
-                let condition = unchanged.clone();
+                let unchanged = Some(Expr::at_revision(revision));
                 let member = if last {
                     tx.delete(&self.table, user_org_key(user_id, org_id), None);
-                    tx.delete(&self.table, key.clone(), Some(condition))
+                    tx.delete(&self.table, key.clone(), unchanged)
                 } else {
-                    tx.check(&self.table, key.clone(), condition)
+                    // Moved, so that of two removals only one goes on: what
+                    // the other read may be someone else's by now.
+                    let bump = Expr::new("SET v = v + :one").value(":one", 1);
+                    tx.update(&self.table, key.clone(), bump, unchanged)
                 };
                 match self.table.commit(tx).await {
                     Ok(()) if last => return delete_unreachable(&self.table, user_id).await,
-                    Ok(()) => {}
+                    Ok(()) => revision += 1,
                     Err(e) if e.failed_at(member) => {
                         backoff(attempt).await;
                         continue 'race;
