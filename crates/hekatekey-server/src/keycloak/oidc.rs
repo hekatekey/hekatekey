@@ -132,8 +132,14 @@ async fn dispatch(State(realms): State<Realms>, request: Request, next: Next) ->
             };
         }
         if tail == "/protocol/saml" {
-            return crate::saml::idp_routes::serve_realm_idp_sso(&state, &realm, &issuer, request)
+            return crate::saml::idp_routes::serve_realm_idp(&state, &realm, &issuer, request)
                 .await;
+        }
+        if let Some(name) = tail.strip_prefix("/protocol/saml/clients/") {
+            return crate::saml::idp_routes::serve_realm_idp_initiated(
+                &state, &realm, &issuer, name, request,
+            )
+            .await;
         }
         if let Some(page) = tail.strip_prefix("/protocol/openid-connect/3p-cookies/") {
             if !matches!(*request.method(), Method::GET | Method::HEAD) {

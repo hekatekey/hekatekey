@@ -24,7 +24,9 @@
 //!    exponential backoff (`hekatekey_identity::ssf::delivery::retry_delay`)
 //!    up to `logout.backchannel.maxAttempts`; a 400 (the RP's logout
 //!    failed) or any other answer is final (§2.5, §2.8).
-//! 4. Once an hour, prune what is finished.
+//! 4. **Tell SAML Service Providers** ([`crate::saml::logout`]), under the
+//!    same rules.
+//! 5. Once an hour, prune what is finished.
 //!
 //! Several instances may run the worker at once: grants are handled by an
 //! atomic update and requests are leased.
@@ -93,54 +95,86 @@ impl BackchannelClient {
     /// POST `logout_token` to `uri`. Never errors: every failure is an
     /// outcome.
     pub async fn send(&self, uri: &str, logout_token: &str) -> BackchannelOutcome {
+        match self.post_form(uri, "logout_token", logout_token).await {
+            Ok((status, _)) => classify_backchannel_response(status),
+            Err(outcome) => outcome,
+        }
+    }
+
+    /// POST `value` as form field `name`. The answer's status and the
+    /// beginning of its body, or why there was none.
+    pub(crate) async fn post_form(
+        &self,
+        uri: &str,
+        name: &str,
+        value: &str,
+    ) -> Result<(u16, Vec<u8>), BackchannelOutcome> {
+        let body = form_urlencoded::Serializer::new(String::new())
+            .append_pair(name, value)
+            .finish();
+        self.post(uri, "application/x-www-form-urlencoded", None, body)
+            .await
+    }
+
+    /// POST a SOAP 1.1 envelope with a SAML message (SAML Bindings §3.2.3).
+    pub(crate) async fn post_soap(
+        &self,
+        uri: &str,
+        envelope: String,
+    ) -> Result<(u16, Vec<u8>), BackchannelOutcome> {
+        const ACTION: &str = "http://www.oasis-open.org/committees/security";
+        self.post(uri, "text/xml; charset=utf-8", Some(ACTION), envelope)
+            .await
+    }
+
+    async fn post(
+        &self,
+        uri: &str,
+        content_type: &str,
+        soap_action: Option<&str>,
+        body: String,
+    ) -> Result<(u16, Vec<u8>), BackchannelOutcome> {
+        let rejected = |reason: &str| {
+            Err(BackchannelOutcome::Rejected {
+                reason: reason.into(),
+            })
+        };
         let Ok(url) = url::Url::parse(uri) else {
-            return BackchannelOutcome::Rejected {
-                reason: "the logout URI does not parse".into(),
-            };
+            return rejected("the logout URI does not parse");
         };
         if url.scheme() != "https" {
-            return BackchannelOutcome::Rejected {
-                reason: "logout requests are only sent over https".into(),
-            };
+            return rejected("logout requests are only sent over https");
         }
         if crate::ssf::push::literal_refused(&url, &self.allowed_private) {
-            return BackchannelOutcome::Rejected {
-                reason: "the logout URI is an address this server does not send to".into(),
-            };
+            return rejected("the logout URI is an address this server does not send to");
         }
-        let body = form_urlencoded::Serializer::new(String::new())
-            .append_pair("logout_token", logout_token)
-            .finish();
-        let request = crate::telemetry::inject_trace_headers(
-            self.client
-                .post(url)
-                .header(
-                    reqwest::header::CONTENT_TYPE,
-                    "application/x-www-form-urlencoded",
-                )
-                .body(body),
-        );
+        let mut request = self
+            .client
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body);
+        if let Some(action) = soap_action {
+            request = request.header("SOAPAction", action);
+        }
+        let request = crate::telemetry::inject_trace_headers(request);
         let exchange = async {
             let mut response = request.send().await?;
             let status = response.status().as_u16();
             // Read (a bounded part of) the body so the connection completes.
-            let mut read = 0;
+            let mut read = Vec::new();
             while let Some(chunk) = response.chunk().await? {
-                read += chunk.len();
-                if read >= MAX_RESPONSE_BYTES {
+                read.extend_from_slice(&chunk);
+                if read.len() >= MAX_RESPONSE_BYTES {
                     break;
                 }
             }
-            Ok::<_, reqwest::Error>(status)
+            Ok::<_, reqwest::Error>((status, read))
         };
+        let retry = |reason| Err(BackchannelOutcome::Retry { reason });
         match tokio::time::timeout(self.timeout, exchange).await {
-            Err(_) => BackchannelOutcome::Retry {
-                reason: "timed out".into(),
-            },
-            Ok(Err(e)) => BackchannelOutcome::Retry {
-                reason: crate::ssf::push::describe(&e),
-            },
-            Ok(Ok(status)) => classify_backchannel_response(status),
+            Err(_) => retry("timed out".into()),
+            Ok(Err(e)) => retry(crate::ssf::push::describe(&e)),
+            Ok(Ok(answer)) => Ok(answer),
         }
     }
 }
@@ -295,7 +329,7 @@ async fn deliver(
 }
 
 /// A fraction in `[0, 1)` for retry jitter; needs no cryptographic quality.
-fn jitter() -> f64 {
+pub(crate) fn jitter() -> f64 {
     f64::from(Utc::now().timestamp_subsec_nanos() % 1000) / 1000.0
 }
 
@@ -355,6 +389,10 @@ pub async fn run_once(state: &HekatekeyState) -> Result<PassReport, Error> {
                         break;
                     }
                 }
+                let (delivered, failures) =
+                    crate::saml::logout::deliver_ended(state, &client, &logout_settings).await?;
+                report.delivered += delivered;
+                report.failures += failures;
             }
         }
     }
@@ -368,7 +406,9 @@ pub async fn run_once(state: &HekatekeyState) -> Result<PassReport, Error> {
         due
     };
     if prune_due {
-        let pruned = state.logout.store.prune(Utc::now() - KEEP_FOR).await?;
+        let before = Utc::now() - KEEP_FOR;
+        let pruned = state.logout.store.prune(before).await?
+            + state.saml.store.prune_participants(before).await?;
         tracing::debug!(pruned, "logout housekeeping");
     }
     Ok(report)

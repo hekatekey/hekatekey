@@ -332,6 +332,10 @@ fn api_routes() -> OpenApiRouter<HekatekeyState> {
             saml::admin::update_saml_client,
             saml::admin::delete_saml_client
         ))
+        .routes(routes!(
+            saml::admin::get_own_saml_signing_key,
+            saml::admin::delete_own_saml_signing_key
+        ))
         .routes(routes!(saml::sp_routes::sp_metadata))
         .routes(routes!(saml::sp_routes::sp_login))
         .routes(routes!(saml::sp_routes::sp_acs))
@@ -344,6 +348,7 @@ fn api_routes() -> OpenApiRouter<HekatekeyState> {
             saml::idp_routes::idp_slo_get,
             saml::idp_routes::idp_slo_post
         ))
+        .routes(routes!(saml::logout::continue_logout))
         .merge(oauth_routes())
 }
 

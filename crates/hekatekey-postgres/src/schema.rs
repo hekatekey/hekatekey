@@ -1049,6 +1049,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "SAML signing keys and several certificates per SAML identity provider",
         sql: crate::saml_store::SIGNING_KEY_MIGRATIONS,
     },
+    Migration {
+        version: "0025_saml_clients",
+        description: "Keycloak's SAML clients: settings, roles, sessions and a realm's own key",
+        sql: crate::saml_store::CLIENT_MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.

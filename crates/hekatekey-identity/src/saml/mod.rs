@@ -4,14 +4,20 @@
 //! - SAML 2.0 Metadata XML parsing and generation ([`metadata`])
 //! - Phase 1 — Service Provider (SP / Enterprise SSO Broker) ([`sp`])
 //! - Phase 2 — Identity Provider (IdP) ([`idp`])
+//! - Single logout messages, both ways ([`logout`])
+//! - Which `NameID` a user has at a Service Provider ([`name_id`])
+//! - A Service Provider as Keycloak's SAML client ([`keycloak`])
 //! - The signing keys and how they are rolled over ([`keys`])
 //! - Domain models & storage port traits ([`models`], [`store`])
 
 pub mod c14n;
 pub mod idp;
+pub mod keycloak;
 pub mod keys;
+pub mod logout;
 pub mod metadata;
 pub mod models;
+pub mod name_id;
 pub mod sp;
 pub mod store;
 pub mod xmldsig;
@@ -21,16 +27,19 @@ pub use c14n::{
     reject_dtd_and_entities, validate_unique_ids,
 };
 pub use idp::{
-    build_signed_logout_response, build_signed_saml_response, parse_authn_request_post,
-    parse_authn_request_redirect, parse_authn_request_xml, parse_logout_request_post,
-    parse_logout_request_redirect, parse_logout_request_xml, post_binding_csp,
-    render_post_binding_html, BuiltSamlResponse, SamlResponseBuildParams,
+    build_signed_saml_response, parse_authn_request_post, parse_authn_request_redirect,
+    parse_authn_request_xml, post_binding_csp, render_post_binding_html, BuiltSamlResponse,
+    SamlAttribute, SamlResponseBuildParams,
+};
+pub use logout::{
+    build_logout_request, build_logout_response, parse_logout_request_xml,
+    parse_logout_response_xml, LogoutRequestParams, SamlMessage,
 };
 pub use metadata::{generate_idp_metadata, generate_sp_metadata, parse_idp_metadata};
 pub use models::{
     validate_alias, validate_entity_id, validate_http_url, validate_signing_certs,
     validate_x509_cert_pem, NewSamlIdentityProvider, NewSamlServiceProvider, ParsedAuthnRequest,
-    ParsedIdpMetadata, ParsedLogoutRequest, SamlAuthRequestRecord, SamlBinding,
+    ParsedIdpMetadata, ParsedLogoutRequest, SamlAuthRequestRecord, SamlBinding, SamlClientSettings,
     SamlIdentityProvider, SamlServiceProvider, UpdateSamlIdentityProvider,
     UpdateSamlServiceProvider, ValidatedSamlAssertion,
 };
@@ -40,8 +49,8 @@ pub use sp::{
     SamlResponseValidationParams, DEFAULT_SAML_CLOCK_SKEW_SECONDS,
 };
 pub use store::{
-    KeyStepOutcome, SamlProviderStore, SamlRequestStore, SamlServiceProviderStore,
-    SamlSigningKeyStore, SamlStorage,
+    KeyStepOutcome, SamlNameIdStore, SamlProviderStore, SamlRequestStore, SamlServiceProviderStore,
+    SamlSessionStore, SamlSigningKeyStore, SamlStorage,
 };
 pub use xmldsig::{
     build_self_signed_cert, cert_pem_to_base64_body, der_to_pem, extract_public_key_from_der,
@@ -60,6 +69,8 @@ pub const NS_EC: &str = "http://www.w3.org/2001/10/xml-exc-c14n#";
 pub const BINDING_HTTP_POST: &str = "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST";
 pub const BINDING_HTTP_REDIRECT: &str = "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect";
 
+pub const BINDING_SOAP: &str = "urn:oasis:names:tc:SAML:2.0:bindings:SOAP";
+
 pub const NAMEID_FORMAT_EMAIL: &str = "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress";
 pub const NAMEID_FORMAT_PERSISTENT: &str = "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent";
 pub const NAMEID_FORMAT_TRANSIENT: &str = "urn:oasis:names:tc:SAML:2.0:nameid-format:transient";
@@ -72,6 +83,12 @@ pub const STATUS_RESPONDER: &str = "urn:oasis:names:tc:SAML:2.0:status:Responder
 pub const STATUS_NO_PASSIVE: &str = "urn:oasis:names:tc:SAML:2.0:status:NoPassive";
 /// Second level: the identity provider declines to answer the request.
 pub const STATUS_REQUEST_DENIED: &str = "urn:oasis:names:tc:SAML:2.0:status:RequestDenied";
+/// Second level: no identifier of the format asked for.
+pub const STATUS_INVALID_NAME_ID_POLICY: &str =
+    "urn:oasis:names:tc:SAML:2.0:status:InvalidNameIDPolicy";
+/// Second level: some participant's session may still be open.
+pub const STATUS_PARTIAL_LOGOUT: &str = "urn:oasis:names:tc:SAML:2.0:status:PartialLogout";
+pub const ATTRNAME_FORMAT_BASIC: &str = "urn:oasis:names:tc:SAML:2.0:attrname-format:basic";
 pub const AUTHN_CONTEXT_PASSWORD_PROTECTED: &str =
     "urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport";
 /// Any method this list has no class for (passkeys, brokered sign-ins).
@@ -84,6 +101,10 @@ pub const TRANSFORM_ENVELOPED_SIGNATURE: &str =
 pub const ALG_DIGEST_SHA256: &str = "http://www.w3.org/2001/04/xmlenc#sha256";
 pub const ALG_RSA_SHA256: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
 pub const ALG_ECDSA_SHA256: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256";
+
+/// Longest `RelayState` taken from a Service Provider. The specification says
+/// 80 bytes; deployed ones send the page to return to.
+pub const MAX_RELAY_STATE_BYTES: usize = 2048;
 
 /// Domain errors for SAML 2.0 XML processing, cryptography, and protocol validation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -269,6 +290,7 @@ mod tests {
                     authn_instant: now,
                     authn_context: AUTHN_CONTEXT_PASSWORD_PROTECTED,
                     assertion_ttl: Duration::minutes(5),
+                    ..SamlResponseBuildParams::default()
                 },
                 &signer,
             )
@@ -323,6 +345,7 @@ mod tests {
                 authn_instant: now,
                 authn_context: AUTHN_CONTEXT_PASSWORD_PROTECTED,
                 assertion_ttl: Duration::minutes(5),
+                ..SamlResponseBuildParams::default()
             },
             &signer,
         )
@@ -392,6 +415,7 @@ mod tests {
                 authn_instant: now,
                 authn_context: AUTHN_CONTEXT_PASSWORD_PROTECTED,
                 assertion_ttl: Duration::minutes(5),
+                ..SamlResponseBuildParams::default()
             },
             &signer,
         )
@@ -448,6 +472,7 @@ mod tests {
                 authn_instant: now,
                 authn_context: AUTHN_CONTEXT_PASSWORD_PROTECTED,
                 assertion_ttl: Duration::minutes(5),
+                ..SamlResponseBuildParams::default()
             },
             &signer,
         )
@@ -500,6 +525,7 @@ mod tests {
                 authn_instant: now,
                 authn_context: AUTHN_CONTEXT_PASSWORD_PROTECTED,
                 assertion_ttl: Duration::minutes(5),
+                ..SamlResponseBuildParams::default()
             },
             &signer,
         )
@@ -566,6 +592,7 @@ mod tests {
             "https://idp.example.com/saml/acme/idp",
             "https://idp.example.com/saml/acme/idp/sso",
             Some("https://idp.example.com/saml/acme/idp/slo"),
+            false,
             &[signer.cert_pem()],
         )
         .unwrap();
@@ -631,7 +658,14 @@ mod tests {
                 .to_string()
         });
         let metadata = |certs: &[&str]| {
-            generate_idp_metadata("https://idp.test", "https://idp.test/sso", None, certs).unwrap()
+            generate_idp_metadata(
+                "https://idp.test",
+                "https://idp.test/sso",
+                None,
+                false,
+                certs,
+            )
+            .unwrap()
         };
         let trusted = |xml: &str| parse_idp_metadata(xml).map(|idp| idp.x509_certs_pem);
         let clean = |certs: &[&str]| -> Vec<String> {
@@ -708,6 +742,7 @@ mod tests {
                 authn_instant: now,
                 authn_context: AUTHN_CONTEXT_PASSWORD_PROTECTED,
                 assertion_ttl: Duration::minutes(5),
+                ..SamlResponseBuildParams::default()
             },
             &signer,
         )
@@ -787,6 +822,7 @@ mod tests {
                 authn_instant: now,
                 authn_context: AUTHN_CONTEXT_PASSWORD_PROTECTED,
                 assertion_ttl: Duration::minutes(5),
+                ..SamlResponseBuildParams::default()
             },
             &signer,
         )
@@ -828,16 +864,14 @@ mod tests {
         assert!(!html.contains("<script>alert(1)</script>"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
 
-        let csp = post_binding_csp("https://sp.example.com/acs", "nonce123");
+        let csp = post_binding_csp(&["https://sp.example.com/acs"], "nonce123");
         assert!(csp.contains("script-src 'nonce-nonce123'"));
         assert!(csp.contains("form-action https://sp.example.com"));
         assert!(csp.contains("frame-ancestors 'none'"));
     }
 
     #[test]
-    fn logout_request_and_signed_logout_response_round_trip() {
-        let now = Utc::now();
-        let signer = test_signer(SigningAlgorithm::Rs256, "https://idp.example.com");
+    fn a_logout_request_is_read() {
         let lr_xml = format!(
             "<samlp:LogoutRequest xmlns:samlp=\"{NS_SAMLP}\" xmlns:saml=\"{NS_SAML}\" \
              ID=\"_lo_1\" Version=\"2.0\" IssueInstant=\"2026-01-01T00:00:00Z\" \
@@ -851,23 +885,6 @@ mod tests {
         assert_eq!(parsed.id, "_lo_1");
         assert_eq!(parsed.issuer, "https://sp.example.com/metadata");
         assert_eq!(parsed.name_id, "alice@example.com");
-        assert_eq!(parsed.session_index.as_deref(), Some("_sess_1"));
-
-        let resp = build_signed_logout_response(
-            "https://idp.example.com",
-            "https://sp.example.com/slo",
-            &parsed.id,
-            now,
-            &signer,
-        )
-        .unwrap();
-        let doc = parse_xml_strict(&resp.xml).unwrap();
-        let root = doc.root_element();
-        let sig = root
-            .children()
-            .find(|c| c.is_element() && c.tag_name().name() == "Signature")
-            .unwrap();
-        let key = extract_public_key_from_pem(signer.cert_pem()).unwrap();
-        verify_enveloped_signature(root, sig, &[key]).expect("logout response signature verifies");
+        assert_eq!(parsed.session_indexes, ["_sess_1"]);
     }
 }

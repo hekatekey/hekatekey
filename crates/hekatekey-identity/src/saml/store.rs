@@ -1,13 +1,13 @@
 //! Storage port traits for SAML 2.0 Identity Providers (SP broker),
-//! SAML 2.0 Service Providers (IdP clients), single-use request / assertion
-//! replay tracking, and the SAML signing keys.
+//! SAML 2.0 Service Providers (IdP clients) and who is signed in to them,
+//! single-use request / assertion replay tracking, and the SAML signing keys.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
 use uuid::Uuid;
 
-use super::keys::{NewSamlSigningKey, SamlSigningKey};
+use super::keys::{NewSamlSigningKey, RealmSamlKey, SamlSigningKey};
 use super::models::{
     NewSamlIdentityProvider, NewSamlServiceProvider, SamlAuthRequestRecord, SamlIdentityProvider,
     SamlServiceProvider, UpdateSamlIdentityProvider, UpdateSamlServiceProvider,
@@ -64,6 +64,14 @@ pub trait SamlServiceProviderStore: Send + Sync {
         &self,
         org_id: Uuid,
         entity_id: &str,
+    ) -> Result<Option<SamlServiceProvider>, Error>;
+
+    /// The Service Provider whose IdP-initiated sign-in URL ends in
+    /// `url_name`. One organization has at most one.
+    async fn get_service_provider_by_url_name(
+        &self,
+        org_id: Uuid,
+        url_name: &str,
     ) -> Result<Option<SamlServiceProvider>, Error>;
 
     async fn list_service_providers(&self, org_id: Uuid)
@@ -153,15 +161,130 @@ pub trait SamlSigningKeyStore: Send + Sync {
     /// [`super::keys::retirement_step`].
     async fn retire_saml_key(&self, kid: &str, now: DateTime<Utc>)
         -> Result<KeyStepOutcome, Error>;
+
+    /// The key organization `org_id` signs with instead of the deployment's:
+    /// one it brought from Keycloak, which its Service Providers already know.
+    async fn realm_saml_key(
+        &self,
+        org_id: Uuid,
+    ) -> Result<Option<(RealmSamlKey, SealedPrivateKey)>, Error>;
+
+    /// Give `org_id` a key of its own, in place of the one it had.
+    async fn set_realm_saml_key(&self, org_id: Uuid, key: &NewSamlSigningKey) -> Result<(), Error>;
+
+    /// Forget `org_id`'s own key. `false` when it had none.
+    async fn delete_realm_saml_key(&self, org_id: Uuid) -> Result<bool, Error>;
+}
+
+/// A Service Provider a session signed in to, and how it knows the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewSamlParticipant {
+    pub session_id: Uuid,
+    pub org_id: Uuid,
+    pub user_id: Uuid,
+    pub sp_id: Uuid,
+    /// The identity provider the assertion came from.
+    pub idp_entity_id: String,
+    pub session_index: String,
+    pub name_id: String,
+    pub name_id_format: String,
+}
+
+/// A stored [`NewSamlParticipant`], until its logout is over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SamlParticipant {
+    pub id: Uuid,
+    pub participant: NewSamlParticipant,
+    /// Logout requests sent without success.
+    pub attempts: i32,
+}
+
+/// Which Service Providers a session signed in to, for single logout. A
+/// session that ends, however it does, leaves its participants to be told:
+/// by the browser ([`Self::finish_participant`] as it goes to each) or by the
+/// back-channel worker ([`Self::claim_ended_participants`]).
+#[async_trait]
+pub trait SamlSessionStore: Send + Sync {
+    /// Record a sign-in. The latest one to a Service Provider in a session
+    /// counts.
+    async fn record_participant(&self, participant: &NewSamlParticipant) -> Result<(), Error>;
+
+    /// The participants of `session_id` whose logout is not over, oldest
+    /// first.
+    async fn participants_of_session(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<SamlParticipant>, Error>;
+
+    /// The participant Service Provider `sp_id` calls `session_index`.
+    async fn participant_by_index(
+        &self,
+        org_id: Uuid,
+        sp_id: Uuid,
+        session_index: &str,
+    ) -> Result<Option<SamlParticipant>, Error>;
+
+    /// Keep the worker away from `ids` for `by`, on the database clock: the
+    /// browser is about to go to them.
+    async fn defer_participants(&self, ids: &[Uuid], by: Duration) -> Result<(), Error>;
+
+    /// The logout of `id` is over, or somebody else is about to finish it.
+    /// `false` when it already was.
+    async fn finish_participant(&self, id: Uuid) -> Result<bool, Error>;
+
+    /// Lease up to `limit` due participants whose session was revoked or
+    /// deleted, for `lease`, on the database clock.
+    async fn claim_ended_participants(
+        &self,
+        limit: u32,
+        lease: Duration,
+    ) -> Result<Vec<SamlParticipant>, Error>;
+
+    /// An attempt to tell `id` failed: retry after `retry_in`, or give up.
+    async fn participant_failed(
+        &self,
+        id: Uuid,
+        retry_in: Option<Duration>,
+        reason: &str,
+    ) -> Result<(), Error>;
+
+    /// Drop participants whose logout was over, or whose session expired,
+    /// before `before`.
+    async fn prune_participants(&self, before: DateTime<Utc>) -> Result<u64, Error>;
+}
+
+/// The persistent identifiers of users (see [`super::name_id`]).
+#[async_trait]
+pub trait SamlNameIdStore: Send + Sync {
+    /// The identifier member `user_id` has at Service Provider `entity_id`:
+    /// the client's own, else the one for every client, else `candidate`,
+    /// which is then kept. Every caller gets the same one.
+    async fn persistent_name_id(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        entity_id: &str,
+        candidate: &str,
+    ) -> Result<String, Error>;
 }
 
 /// Combined SAML 2.0 storage trait (matching `AuthorizationStorage` and `ScimStorage`).
 pub trait SamlStorage:
-    SamlProviderStore + SamlServiceProviderStore + SamlRequestStore + SamlSigningKeyStore
+    SamlProviderStore
+    + SamlServiceProviderStore
+    + SamlRequestStore
+    + SamlSigningKeyStore
+    + SamlSessionStore
+    + SamlNameIdStore
 {
 }
 
-impl<T: SamlProviderStore + SamlServiceProviderStore + SamlRequestStore + SamlSigningKeyStore>
-    SamlStorage for T
+impl<T> SamlStorage for T where
+    T: SamlProviderStore
+        + SamlServiceProviderStore
+        + SamlRequestStore
+        + SamlSigningKeyStore
+        + SamlSessionStore
+        + SamlNameIdStore
 {
 }

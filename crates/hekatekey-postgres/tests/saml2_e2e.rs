@@ -174,6 +174,7 @@ async fn saml2_provider_and_sp_client_crud_with_org_isolation() {
             sign_assertion: true,
             name_id_format: NAMEID_FORMAT_EMAIL.into(),
             enabled: true,
+            settings: Default::default(),
         })
         .await
         .unwrap();
@@ -195,6 +196,7 @@ async fn saml2_provider_and_sp_client_crud_with_org_isolation() {
                 sign_assertion: true,
                 name_id_format: NAMEID_FORMAT_EMAIL.into(),
                 enabled: true,
+                settings: Default::default(),
             },
         )
         .await
@@ -235,6 +237,7 @@ async fn saml2_sp_initiated_login_acs_session_and_replay_rejection() {
         "https://idp.enterprise.test",
         "https://idp.enterprise.test/sso",
         None,
+        false,
         &[idp_signer.cert_pem()],
     )
     .unwrap();
@@ -313,6 +316,7 @@ async fn saml2_sp_initiated_login_acs_session_and_replay_rejection() {
             authn_instant: now,
             authn_context: hekatekey_identity::saml::AUTHN_CONTEXT_PASSWORD_PROTECTED,
             assertion_ttl: Duration::minutes(5),
+            ..SamlResponseBuildParams::default()
         },
         &idp_signer,
     )
@@ -442,6 +446,7 @@ async fn saml2_idp_metadata_and_signed_response_verification() {
             sign_assertion: true,
             name_id_format: NAMEID_FORMAT_EMAIL.into(),
             enabled: true,
+            settings: Default::default(),
         })
         .await
         .unwrap();
@@ -450,9 +455,14 @@ async fn saml2_idp_metadata_and_signed_response_verification() {
     let idp_entity_id = format!("https://id.hekatekey.test/saml/{}/idp", org.org_id);
     let idp_sso_url = format!("https://id.hekatekey.test/saml/{}/idp/sso", org.org_id);
     let idp_signer = make_signer(SigningAlgorithm::Es256, &idp_entity_id);
-    let idp_meta =
-        generate_idp_metadata(&idp_entity_id, &idp_sso_url, None, &[idp_signer.cert_pem()])
-            .unwrap();
+    let idp_meta = generate_idp_metadata(
+        &idp_entity_id,
+        &idp_sso_url,
+        None,
+        false,
+        &[idp_signer.cert_pem()],
+    )
+    .unwrap();
     let parsed_idp = parse_idp_metadata(&idp_meta).unwrap();
     assert_eq!(parsed_idp.entity_id, idp_entity_id);
 
@@ -485,6 +495,7 @@ async fn saml2_idp_metadata_and_signed_response_verification() {
             authn_instant: now,
             authn_context: hekatekey_identity::saml::AUTHN_CONTEXT_PASSWORD_PROTECTED,
             assertion_ttl: Duration::minutes(5),
+            ..SamlResponseBuildParams::default()
         },
         &idp_signer,
     )

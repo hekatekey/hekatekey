@@ -112,6 +112,7 @@ async fn saml2_http_sp_and_idp_full_end_to_end() {
         "https://okta.corp.test/app/1",
         "https://okta.corp.test/sso",
         None,
+        false,
         &[okta_signer.cert_pem()],
     )
     .unwrap();
@@ -199,6 +200,7 @@ async fn saml2_http_sp_and_idp_full_end_to_end() {
             authn_instant: now,
             authn_context: hekatekey_identity::saml::AUTHN_CONTEXT_PASSWORD_PROTECTED,
             assertion_ttl: Duration::minutes(5),
+            ..SamlResponseBuildParams::default()
         },
         &okta_signer,
     )
@@ -466,10 +468,11 @@ async fn saml2_http_sp_and_idp_full_end_to_end() {
     ] {
         let request = format!(
             "<samlp:LogoutRequest xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" \
-             xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"{}\" Version=\"2.0\">\
-             <saml:Issuer>https://legacy-sp.corp.test/metadata</saml:Issuer>\
+             xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"{}\" Version=\"2.0\" \
+             IssueInstant=\"{}\"><saml:Issuer>https://legacy-sp.corp.test/metadata</saml:Issuer>\
              <saml:NameID>owner@acme.test</saml:NameID>{names}</samlp:LogoutRequest>",
-            generate_saml_id()
+            generate_saml_id(),
+            Utc::now().format("%Y-%m-%dT%H:%M:%SZ")
         );
         let url = encode_redirect_binding(&app.url("/saml/acme/idp/slo"), &request, None).unwrap();
         let response = admin.get(&url).send().await.unwrap();
@@ -539,6 +542,7 @@ async fn saml_provisioning_refuses_an_account_of_another_organization() {
             authn_instant: Utc::now(),
             authn_context: hekatekey_identity::saml::AUTHN_CONTEXT_PASSWORD_PROTECTED,
             assertion_ttl: Duration::minutes(5),
+            ..SamlResponseBuildParams::default()
         },
         &signer,
     )

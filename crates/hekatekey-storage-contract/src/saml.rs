@@ -1,13 +1,23 @@
-//! SAML: the deployment's signing keys. Run with [`crate::saml_contract!`].
+//! SAML: signing keys, Service Providers, who is signed in to them and how
+//! they know a user. Run with [`crate::saml_contract!`].
 
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, SubsecRound, Utc};
+use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::saml::keys::{generate_saml_signing_key, NewSamlSigningKey};
-use hekatekey_identity::saml::store::{KeyStepOutcome, SamlStorage};
+use hekatekey_identity::saml::models::{
+    NewSamlServiceProvider, SamlClientSettings, SamlServiceProvider, UpdateSamlServiceProvider,
+};
+use hekatekey_identity::saml::store::{KeyStepOutcome, NewSamlParticipant, SamlStorage};
+use hekatekey_identity::saml::{NAMEID_FORMAT_PERSISTENT, NAMEID_FORMAT_TRANSIENT};
 use hekatekey_identity::signing_key::{
     open_private_key, seal_private_key, KeyEncryptionKey, KeyEncryptionKeyRing, SigningKeyState,
 };
+use hekatekey_identity::storage::Storage;
+use uuid::Uuid;
+
+use crate::Stores;
 
 fn kek() -> KeyEncryptionKey {
     KeyEncryptionKey::from_bytes(&[42; 32]).unwrap()
@@ -29,7 +39,22 @@ async fn states(saml: &Arc<dyn SamlStorage>) -> Vec<(String, SigningKeyState)> {
     keys.into_iter().map(|key| (key.kid, key.state)).collect()
 }
 
-pub async fn a_saml_key_is_rolled_over_one_step_at_a_time(saml: &Arc<dyn SamlStorage>) {
+/// The SAML stores and the others of the same backend.
+pub struct SamlStores {
+    pub saml: Arc<dyn SamlStorage>,
+    pub stores: Stores,
+}
+
+impl From<Storage> for SamlStores {
+    fn from(storage: Storage) -> Self {
+        SamlStores {
+            saml: storage.saml.clone(),
+            stores: storage.into(),
+        }
+    }
+}
+
+pub async fn a_saml_key_is_rolled_over_one_step_at_a_time(SamlStores { saml, .. }: &SamlStores) {
     use SigningKeyState::{Active, Next, Retired, Retiring};
     let start = Utc::now().trunc_subsecs(6);
     let at = |minutes| start + Duration::minutes(minutes);
@@ -106,7 +131,7 @@ pub async fn a_saml_key_is_rolled_over_one_step_at_a_time(saml: &Arc<dyn SamlSto
     assert_eq!(states(saml).await, expected);
 }
 
-pub async fn instances_agree_on_one_saml_key(saml: &Arc<dyn SamlStorage>) {
+pub async fn instances_agree_on_one_saml_key(SamlStores { saml, .. }: &SamlStores) {
     let now = Utc::now().trunc_subsecs(6);
     let instances = || {
         (0..6).map(|_| {
@@ -152,4 +177,258 @@ pub async fn instances_agree_on_one_saml_key(saml: &Arc<dyn SamlStorage>) {
     let (active, _) = saml.active_saml_key().await.unwrap().unwrap();
     assert_eq!(active.kid, next);
     assert_eq!(states(saml).await.len(), 2);
+}
+
+async fn org(stores: &Stores, name: &str) -> Uuid {
+    let org = stores.orgs.create_organization(name).await.unwrap();
+    org.org_id
+}
+
+async fn member(stores: &Stores, org_id: Uuid, email: &str) -> Uuid {
+    let user = stores
+        .orgs
+        .upsert_user(Uuid::now_v7(), email, None)
+        .await
+        .unwrap();
+    stores
+        .orgs
+        .add_member(org_id, user.user_id, Role::Member, MemberStatus::Active)
+        .await
+        .unwrap();
+    user.user_id
+}
+
+async fn session(stores: &Stores, org_id: Uuid, user_id: Uuid) -> Uuid {
+    let ttl = Duration::hours(1);
+    stores
+        .sessions
+        .create_session(Uuid::new_v4(), user_id, org_id, ttl, None, None)
+        .await
+        .unwrap()
+        .session_id
+}
+
+fn new_sp(org_id: Uuid, entity_id: &str, url_name: Option<&str>) -> NewSamlServiceProvider {
+    NewSamlServiceProvider {
+        org_id,
+        entity_id: entity_id.into(),
+        acs_url: format!("https://{entity_id}/acs"),
+        slo_url: Some(format!("https://{entity_id}/slo")),
+        sp_x509_cert_pem: None,
+        sign_response: true,
+        sign_assertion: false,
+        name_id_format: NAMEID_FORMAT_PERSISTENT.into(),
+        enabled: true,
+        settings: SamlClientSettings {
+            idp_initiated_url_name: url_name.map(str::to_string),
+            assertion_lifespan: Some(90),
+            redirect_uris: vec!["https://other.test/acs".into()],
+            ..SamlClientSettings::default()
+        },
+    }
+}
+
+fn update_of(sp: &SamlServiceProvider) -> UpdateSamlServiceProvider {
+    UpdateSamlServiceProvider {
+        entity_id: sp.entity_id.clone(),
+        acs_url: sp.acs_url.clone(),
+        slo_url: sp.slo_url.clone(),
+        sp_x509_cert_pem: sp.sp_x509_cert_pem.clone(),
+        sign_response: sp.sign_response,
+        sign_assertion: sp.sign_assertion,
+        name_id_format: sp.name_id_format.clone(),
+        enabled: sp.enabled,
+        settings: sp.settings.clone(),
+    }
+}
+
+pub async fn a_service_provider_keeps_its_settings(SamlStores { saml, stores }: &SamlStores) {
+    let (acme, other) = (org(stores, "Acme").await, org(stores, "Other").await);
+    let input = new_sp(acme, "one.test", Some("one"));
+    let one = saml.create_service_provider(&input).await.unwrap();
+    assert_eq!(one.settings, input.settings);
+    let found = saml.get_service_provider_by_url_name(acme, "one").await;
+    assert_eq!(found.unwrap().as_ref(), Some(&one));
+
+    // The name is one client's, in its own organization.
+    let found = saml.get_service_provider_by_url_name(other, "one").await;
+    assert!(found.unwrap().is_none());
+    let taken = new_sp(acme, "two.test", Some("one"));
+    assert!(saml.create_service_provider(&taken).await.is_err());
+    let elsewhere = new_sp(other, "one.test", Some("one"));
+    saml.create_service_provider(&elsewhere).await.unwrap();
+    // Having none is not a name.
+    for entity_id in ["three.test", "four.test"] {
+        let unnamed = new_sp(acme, entity_id, None);
+        saml.create_service_provider(&unnamed).await.unwrap();
+    }
+
+    let mut update = update_of(&one);
+    update.settings.idp_initiated_url_name = Some("renamed".into());
+    update.settings.force_post_binding = false;
+    let updated = saml.update_service_provider(acme, one.id, &update).await;
+    assert_eq!(updated.unwrap().unwrap().settings, update.settings);
+    let found = saml.get_service_provider_by_url_name(acme, "one").await;
+    assert!(found.unwrap().is_none());
+}
+
+fn participant(sp: &SamlServiceProvider, user_id: Uuid, session_id: Uuid) -> NewSamlParticipant {
+    NewSamlParticipant {
+        session_id,
+        org_id: sp.org_id,
+        user_id,
+        sp_id: sp.id,
+        idp_entity_id: "https://idp.test".into(),
+        session_index: format!("_{}", session_id.simple()),
+        name_id: "G-1".into(),
+        name_id_format: NAMEID_FORMAT_TRANSIENT.into(),
+    }
+}
+
+pub async fn an_ended_session_leaves_its_service_providers_to_be_told(
+    SamlStores { saml, stores }: &SamlStores,
+) {
+    let (hour, none) = (Duration::hours(1), Duration::zero());
+    let acme = org(stores, "Acme").await;
+    let user = member(stores, acme, "a@acme.test").await;
+    let (ended, open) = (
+        session(stores, acme, user).await,
+        session(stores, acme, user).await,
+    );
+    let mut sps = Vec::new();
+    for name in ["one.test", "two.test", "three.test"] {
+        let sp = saml
+            .create_service_provider(&new_sp(acme, name, None))
+            .await;
+        sps.push(sp.unwrap());
+    }
+    for sp in &sps {
+        for session_id in [ended, open] {
+            let first = participant(sp, user, session_id);
+            saml.record_participant(&first).await.unwrap();
+        }
+    }
+    // The latest sign-in to a Service Provider is the one it remembers.
+    let again = NewSamlParticipant {
+        name_id: "G-2".into(),
+        ..participant(&sps[0], user, ended)
+    };
+    saml.record_participant(&again).await.unwrap();
+    let recorded = saml.participants_of_session(ended).await.unwrap();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[0].participant, again);
+
+    let index = |sp: &SamlServiceProvider, index: &str| {
+        let (saml, sp_id, index) = (saml.clone(), sp.id, index.to_string());
+        async move {
+            saml.participant_by_index(acme, sp_id, &index)
+                .await
+                .unwrap()
+        }
+    };
+    let found = index(&sps[0], &again.session_index).await;
+    assert_eq!(found.as_ref(), Some(&recorded[0]));
+    assert!(index(&sps[0], "_other").await.is_none());
+
+    // Nobody is told while the session lasts.
+    assert!(saml
+        .claim_ended_participants(9, hour)
+        .await
+        .unwrap()
+        .is_empty());
+    let [first, second, third] = [recorded[0].id, recorded[1].id, recorded[2].id];
+    saml.defer_participants(&[first], hour).await.unwrap();
+    stores.sessions.revoke_session(ended).await.unwrap();
+
+    // The browser is on its way to the first; the others are leased once.
+    let claimed = saml.claim_ended_participants(9, hour).await.unwrap();
+    let mut ids: Vec<Uuid> = claimed.iter().map(|p| p.id).collect();
+    ids.sort();
+    let mut expected = vec![second, third];
+    expected.sort();
+    assert_eq!(ids, expected);
+    assert!(saml
+        .claim_ended_participants(9, hour)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // One attempt may come again, the other was the last.
+    saml.participant_failed(second, Some(none), "503")
+        .await
+        .unwrap();
+    saml.participant_failed(third, None, "400").await.unwrap();
+    let claimed = saml.claim_ended_participants(9, hour).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!((claimed[0].id, claimed[0].attempts), (second, 1));
+
+    // Whoever finishes a participant does it alone, and it is then gone.
+    assert!(saml.finish_participant(first).await.unwrap());
+    assert!(!saml.finish_participant(first).await.unwrap());
+    assert!(saml.finish_participant(second).await.unwrap());
+    assert!(!saml.finish_participant(third).await.unwrap());
+    assert!(saml
+        .participants_of_session(ended)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(index(&sps[0], &again.session_index).await.is_none());
+
+    // A session deleted with its account has ended too.
+    assert_eq!(saml.participants_of_session(open).await.unwrap().len(), 3);
+    let later = Utc::now() + Duration::minutes(1);
+    assert_eq!(saml.prune_participants(later).await.unwrap(), 3);
+    assert_eq!(saml.participants_of_session(open).await.unwrap().len(), 3);
+}
+
+pub async fn a_persistent_name_id_is_given_once(SamlStores { saml, stores }: &SamlStores) {
+    let acme = org(stores, "Acme").await;
+    let user = member(stores, acme, "a@acme.test").await;
+    let asked: Vec<_> = (0..6)
+        .map(|n| {
+            let saml = saml.clone();
+            tokio::spawn(async move {
+                let candidate = format!("G-{n}");
+                saml.persistent_name_id(acme, user, "one.test", &candidate)
+                    .await
+            })
+        })
+        .collect();
+    let mut answers = Vec::new();
+    for answer in asked {
+        answers.push(answer.await.unwrap().unwrap());
+    }
+    assert!(answers.iter().all(|answer| *answer == answers[0]));
+    // Another client, and another user, get their own.
+    let other = saml
+        .persistent_name_id(acme, user, "two.test", "G-other")
+        .await;
+    assert_eq!(other.unwrap(), "G-other");
+    let someone = member(stores, acme, "b@acme.test").await;
+    let theirs = saml
+        .persistent_name_id(acme, someone, "one.test", "G-b")
+        .await;
+    assert_eq!(theirs.unwrap(), "G-b");
+    let again = saml
+        .persistent_name_id(acme, user, "one.test", "G-new")
+        .await;
+    assert_eq!(again.unwrap(), answers[0]);
+}
+
+pub async fn a_realm_may_have_its_own_saml_key(SamlStores { saml, stores }: &SamlStores) {
+    let now = Utc::now().trunc_subsecs(6);
+    let (acme, other) = (org(stores, "Acme").await, org(stores, "Other").await);
+    assert!(saml.realm_saml_key(acme).await.unwrap().is_none());
+    for key in [candidate(now), candidate(now)] {
+        saml.set_realm_saml_key(acme, &key).await.unwrap();
+        let (stored, sealed) = saml.realm_saml_key(acme).await.unwrap().unwrap();
+        assert_eq!((stored.kid, stored.created_at), (key.kid, now));
+        assert_eq!(stored.certificate_pem, key.certificate_pem);
+        assert_eq!(sealed, key.sealed_private);
+    }
+    assert!(saml.realm_saml_key(other).await.unwrap().is_none());
+    // It is not one of the deployment's.
+    assert!(saml.list_saml_keys().await.unwrap().is_empty());
+    assert!(saml.delete_realm_saml_key(acme).await.unwrap());
+    assert!(!saml.delete_realm_saml_key(acme).await.unwrap());
 }
