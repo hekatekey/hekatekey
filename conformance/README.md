@@ -60,9 +60,10 @@ page of `oidcc-prompt-login` and `oidcc-max-age-1`, the error page of
 `oidcc-ensure-registered-redirect-uri`). `review-uploader.py`, started by
 `oidc-run.sh`, answers them: it captures the same hekatekey page with
 headless Chrome (a fresh browser on the host, which reaches
-`https://hekatekey.test` through the front's port 9444) and uploads it, so the module finishes with **REVIEW** instead of being
-interrupted by the next one. A certification submission needs a person to
-look at those; the automated screenshots are for local runs.
+`https://hekatekey.test` through the front's port 9444) and uploads it, so
+the module finishes with **REVIEW** instead of being interrupted by the next
+one. A certification submission needs a person to look at those; the
+automated screenshots are for local runs.
 
 `run.sh` prints one line per module and the failures' messages, and exits
 non-zero if a module failed. Summaries of runs are committed under
