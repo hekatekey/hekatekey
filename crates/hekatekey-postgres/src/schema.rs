@@ -1092,7 +1092,7 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         sql: crate::settings_store::DOMAIN_MIGRATIONS,
     },
     Migration {
-        version: "0026_sign_ins",
+        version: "0025_sign_ins",
         description: "When the sign-ins in progress of a user or an organization ended",
         sql: crate::session_store::SIGN_IN_MIGRATIONS,
     },
