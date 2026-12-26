@@ -176,6 +176,25 @@ impl Tx {
         Ok(deleted.session(&mut self.session).await?.deleted_count)
     }
 
+    /// Create the document `id`, or replace it.
+    pub(crate) async fn put(
+        &mut self,
+        collection: &str,
+        id: &str,
+        document: Document,
+    ) -> Result<(), TxError> {
+        let documents = self.db.collection::<Document>(collection);
+        let put = documents
+            .replace_one(doc! { "_id": id }, document)
+            .upsert(true)
+            .session(&mut self.session)
+            .await;
+        match put {
+            Err(e) if is_duplicate(&e) => Err(TxError::Raced),
+            other => Ok(other.map(|_| ())?),
+        }
+    }
+
     /// Increment `rev` of the document `id`, so that of two transactions that
     /// do this only one commits. Returns whether the document exists.
     pub async fn touch(&mut self, collection: &str, id: impl Into<Bson>) -> Result<bool, TxError> {

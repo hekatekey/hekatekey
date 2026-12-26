@@ -217,13 +217,26 @@ fn rand_fraction() -> f64 {
 
 /// Run passes forever (see the module doc comment). Returns the task.
 pub fn spawn(state: HekatekeyState) -> tokio::task::JoinHandle<()> {
+    spawn_with_shutdown(state, std::future::pending())
+}
+
+/// Run SSF delivery passes until `shutdown` resolves.
+pub fn spawn_with_shutdown<F>(state: HekatekeyState, shutdown: F) -> tokio::task::JoinHandle<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     let state = Arc::new(state);
     tokio::spawn(async move {
+        tokio::pin!(shutdown);
         loop {
             if let Err(e) = run_once(&state).await {
                 tracing::error!(error = %e, "ssf delivery pass failed");
             }
             tokio::select! {
+                _ = &mut shutdown => {
+                    tracing::info!("ssf delivery worker shutting down");
+                    break;
+                }
                 _ = state.ssf.wake.notified() => {}
                 _ = tokio::time::sleep(TICK) => {}
             }

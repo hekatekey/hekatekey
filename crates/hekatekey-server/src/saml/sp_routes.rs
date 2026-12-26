@@ -190,6 +190,8 @@ pub(crate) async fn start(
 ) -> Result<Response, ApiError> {
     let org_id = provider.org_id;
     let provider = provider_metadata::up_to_date(state, ctx, provider).await?;
+    hekatekey_identity::saml::models::validate_http_url("ssoUrl", &provider.sso_url)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
     let base = effective_base_url(state, org_id).await?;
     let (sp_entity_id, acs_url) = names(&base, org_id, Some(&provider.alias));
 

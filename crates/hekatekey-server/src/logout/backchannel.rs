@@ -408,13 +408,26 @@ pub async fn run_once(state: &HekatekeyState) -> Result<PassReport, Error> {
 /// process) and at least every [`TICK`] (sessions ended by another
 /// instance, retries coming due).
 pub fn spawn(state: HekatekeyState) -> tokio::task::JoinHandle<()> {
+    spawn_with_shutdown(state, std::future::pending())
+}
+
+/// Run back-channel logout delivery passes until `shutdown` resolves.
+pub fn spawn_with_shutdown<F>(state: HekatekeyState, shutdown: F) -> tokio::task::JoinHandle<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     let state = Arc::new(state);
     tokio::spawn(async move {
+        tokio::pin!(shutdown);
         loop {
             if let Err(e) = run_once(&state).await {
                 tracing::error!(error = %e, "back-channel logout pass failed");
             }
             tokio::select! {
+                _ = &mut shutdown => {
+                    tracing::info!("back-channel logout worker shutting down");
+                    break;
+                }
                 _ = state.logout.wake.notified() => {}
                 _ = tokio::time::sleep(TICK) => {}
             }

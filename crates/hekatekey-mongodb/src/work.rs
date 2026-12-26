@@ -14,7 +14,9 @@ use uuid::Uuid;
 
 use crate::db::{db_error, micros, Db};
 use crate::store::{
-    org, CREDENTIALS, GROUPS, GROUP_MEMBERS, INVITATIONS, LOCKOUTS, MEMBERSHIPS, PASSWORD_RESETS,
+    oauth_client, org, AGENTS, AUTHORIZATION_CODES, BACKCHANNEL_REQUESTS, CLIENTS, CONSENTS,
+    CREDENTIALS, DEVICE_AUTHORIZATIONS, GROUPS, GROUP_MEMBERS, INITIAL_ACCESS_TOKENS, INVITATIONS,
+    LOCKOUTS, MEMBERSHIPS, MFA, MFA_CHALLENGES, PASSWORD_RESETS, RESOURCES,
 };
 use crate::transaction;
 use crate::tx::{Tx, TxError};
@@ -139,19 +141,48 @@ impl Pending {
             Job::Organization(org_id) => {
                 let of_org = doc! { "org_id": uuid(*org_id) };
                 org::delete_memberships(db, *org_id, self).await?;
-                for collection in [GROUP_MEMBERS, GROUPS, LOCKOUTS, INVITATIONS] {
+                oauth_client::delete_clients(db, *org_id, self).await?;
+                for collection in [
+                    GROUP_MEMBERS,
+                    GROUPS,
+                    LOCKOUTS,
+                    INVITATIONS,
+                    MFA,
+                    MFA_CHALLENGES,
+                    CLIENTS,
+                    AGENTS,
+                    INITIAL_ACCESS_TOKENS,
+                    AUTHORIZATION_CODES,
+                    CONSENTS,
+                    RESOURCES,
+                    DEVICE_AUTHORIZATIONS,
+                    BACKCHANNEL_REQUESTS,
+                ] {
                     self.delete_all(db, collection, &of_org).await?;
                 }
             }
             Job::Account(user_id) => {
                 let of_user = doc! { "user_id": uuid(*user_id) };
-                for collection in [MEMBERSHIPS, GROUP_MEMBERS, LOCKOUTS, PASSWORD_RESETS] {
+                for collection in [
+                    MEMBERSHIPS,
+                    GROUP_MEMBERS,
+                    LOCKOUTS,
+                    PASSWORD_RESETS,
+                    MFA_CHALLENGES,
+                    AUTHORIZATION_CODES,
+                    CONSENTS,
+                    BACKCHANNEL_REQUESTS,
+                ] {
                     self.delete_all(db, collection, &of_user).await?;
                 }
                 let own = doc! { "_id": uuid(*user_id) };
-                self.delete_all(db, CREDENTIALS, &own).await?;
+                for collection in [CREDENTIALS, MFA] {
+                    self.delete_all(db, collection, &own).await?;
+                }
                 let sent = doc! { "invited_by": uuid(*user_id) };
                 self.delete_all(db, INVITATIONS, &sent).await?;
+                let sponsored = doc! { "sponsor_user_id": uuid(*user_id) };
+                self.delete_all(db, AGENTS, &sponsored).await?;
             }
             Job::Groups(groups) => {
                 for groups in groups.chunks(BATCH as usize) {

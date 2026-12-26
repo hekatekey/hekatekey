@@ -23,6 +23,16 @@ use crate::config::{database_url, read_secret_file, relative_to_config, ConfigFi
 /// Interval between background TTL garbage-collection passes.
 const PRUNE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
+/// Upper bound on startup jitter added before the periodic prune schedule so
+/// replicas booted together do not contend on the same prune window.
+const PRUNE_JITTER_MAX: Duration = Duration::from_secs(60);
+
+/// Total time allowed from SIGINT/SIGTERM for listener drain plus all
+/// background workers to exit cleanly before remaining workers are aborted.
+/// Leaves headroom below the Helm chart's 45s `terminationGracePeriodSeconds`
+/// (including its 5s `preStop` sleep).
+const SHUTDOWN_DRAIN_DEADLINE: Duration = Duration::from_secs(30);
+
 pub async fn serve(
     args: ServeArgs,
     config_path: Option<PathBuf>,
@@ -127,21 +137,25 @@ pub async fn serve(
         ),
     }
 
+    let listener = bind(args.bind).await?;
     let shutdown = Shutdown::on_signal();
+    let shutdown_signal = || {
+        let mut s = shutdown.clone();
+        async move {
+            s.wait().await;
+        }
+    };
 
     // Delivers Shared Signals events (a no-op pass while the transmitter is off).
-    let _ssf_worker = state.spawn_ssf_worker();
+    let ssf_worker = state.spawn_ssf_worker_with_shutdown(shutdown_signal());
     // Sends back-channel logouts for sessions that ended, however they ended.
-    let _logout_worker = state.spawn_logout_worker();
+    let logout_worker = state.spawn_logout_worker_with_shutdown(shutdown_signal());
     // Switches to the next signing keys once they have been published long enough.
-    let _signing_key_worker = state.spawn_signing_key_worker();
+    let signing_key_worker = state.spawn_signing_key_worker_with_shutdown(shutdown_signal());
     // Keeps the members who come from LDAP directories up to date.
-    let _directory_worker = state.spawn_directory_worker();
+    let directory_worker = state.spawn_directory_worker_with_shutdown(shutdown_signal());
     // Delivers queued CIBA ping/push callbacks with durable retries.
-    let mut ciba_shutdown = shutdown.clone();
-    let ciba_worker = state.spawn_ciba_worker_with_shutdown(async move {
-        ciba_shutdown.wait().await;
-    });
+    let ciba_worker = state.spawn_ciba_worker_with_shutdown(shutdown_signal());
     // Periodically prunes expired ephemeral rows; exits cleanly on shutdown.
     let prune_worker = spawn_prune_worker(state.clone(), shutdown.clone());
 
@@ -151,7 +165,6 @@ pub async fn serve(
     ));
     let app = hekatekey_server::router(state).merge(health);
 
-    let listener = bind(args.bind).await?;
     tracing::info!(
         address = %args.bind,
         tls = tls.is_some(),
@@ -163,22 +176,102 @@ pub async fn serve(
             .is_some(),
         "hekatekey listening"
     );
-    let serve_result = listen(listener, app, tls, shutdown).await;
+    let serve_result = listen(listener, app, tls, shutdown.clone()).await;
+    let workers = vec![
+        ("ssf", ssf_worker),
+        ("logout", logout_worker),
+        ("signing_key", signing_key_worker),
+        ("directory_sync", directory_worker),
+        ("ciba", ciba_worker),
+        ("storage_prune", prune_worker),
+    ];
     if serve_result.is_err() {
-        prune_worker.abort();
-        ciba_worker.abort();
+        for (_, worker) in &workers {
+            worker.abort();
+        }
+        for (_, worker) in workers {
+            let _ = worker.await;
+        }
+    } else {
+        let remaining = shutdown
+            .triggered_at()
+            .map(|started| SHUTDOWN_DRAIN_DEADLINE.saturating_sub(started.elapsed()))
+            .unwrap_or(SHUTDOWN_DRAIN_DEADLINE);
+        drain_workers(workers, remaining).await;
     }
-    let _ = prune_worker.await;
-    let _ = ciba_worker.await;
     serve_result?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// Wait for all background workers to exit within one shared `budget`. Any
+/// worker still running when the budget expires is aborted and logged by name.
+async fn drain_workers(
+    workers: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
+    budget: Duration,
+) {
+    let abort_handles: Vec<(&'static str, tokio::task::AbortHandle)> = workers
+        .iter()
+        .map(|(name, handle)| (*name, handle.abort_handle()))
+        .collect();
+    let mut join_all = tokio::task::JoinSet::new();
+    for (idx, (_, handle)) in workers.into_iter().enumerate() {
+        join_all.spawn(async move {
+            let _ = handle.await;
+            idx
+        });
+    }
+    let mut finished = vec![false; abort_handles.len()];
+    let deadline = tokio::time::sleep(budget);
+    tokio::pin!(deadline);
+    loop {
+        if finished.iter().all(|done| *done) {
+            return;
+        }
+        tokio::select! {
+            biased;
+            Some(res) = join_all.join_next() => {
+                if let Ok(idx) = res {
+                    finished[idx] = true;
+                }
+            }
+            _ = &mut deadline => {
+                for (idx, (name, abort_handle)) in abort_handles.iter().enumerate() {
+                    if !finished[idx] {
+                        tracing::warn!(
+                            worker = *name,
+                            "background worker did not exit before shutdown deadline; aborting"
+                        );
+                        abort_handle.abort();
+                    }
+                }
+                while join_all.join_next().await.is_some() {}
+                return;
+            }
+        }
+    }
+}
+
+fn prune_startup_jitter() -> Duration {
+    let bytes = uuid::Uuid::new_v4().into_bytes();
+    let sample = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    Duration::from_millis(sample % PRUNE_JITTER_MAX.as_millis() as u64)
 }
 
 fn spawn_prune_worker(
     state: HekatekeyState,
     mut shutdown: Shutdown,
 ) -> tokio::task::JoinHandle<()> {
+    let jitter = prune_startup_jitter();
     tokio::spawn(async move {
+        tokio::select! {
+            _ = shutdown.wait() => {
+                tracing::info!("storage prune worker shutting down");
+                return;
+            }
+            _ = tokio::time::sleep(jitter) => {}
+        }
         let mut interval = tokio::time::interval(PRUNE_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Skip the immediate startup tick so boot does not contend with
@@ -244,5 +337,46 @@ async fn readyz(State(state): State<HekatekeyState>) -> StatusCode {
             tracing::warn!(error = %e, "readiness check failed");
             StatusCode::SERVICE_UNAVAILABLE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_startup_jitter_stays_within_bounds() {
+        let mut saw_nonzero = false;
+        for _ in 0..64 {
+            let jitter = prune_startup_jitter();
+            assert!(jitter < PRUNE_JITTER_MAX, "{jitter:?}");
+            if !jitter.is_zero() {
+                saw_nonzero = true;
+            }
+        }
+        assert!(saw_nonzero);
+    }
+
+    #[tokio::test]
+    async fn drain_workers_aborts_stuck_worker_at_deadline() {
+        let fast = tokio::spawn(async {});
+        let stuck = tokio::spawn(std::future::pending::<()>());
+        let stuck_abort = stuck.abort_handle();
+
+        let started = tokio::time::Instant::now();
+        drain_workers(
+            vec![("fast", fast), ("stuck", stuck)],
+            Duration::from_millis(50),
+        )
+        .await;
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "shutdown should not hang on stuck worker"
+        );
+        assert!(
+            stuck_abort.is_finished(),
+            "stuck worker must be aborted when the shutdown deadline expires"
+        );
     }
 }
