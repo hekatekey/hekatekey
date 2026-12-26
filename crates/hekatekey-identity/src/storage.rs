@@ -286,8 +286,9 @@ pub trait OidcStore: Send + Sync {
     /// Mark `user_id`'s email address verified (or not).
     async fn set_email_verified(&self, user_id: Uuid, verified: bool) -> Result<(), Error>;
 
-    /// The organization whose slug is `slug` (case-insensitive).
-    async fn organization_by_slug(&self, slug: &str) -> Result<Option<Uuid>, Error>;
+    /// The organization whose slug is `slug`, whatever the case, and its
+    /// slug as it was written.
+    async fn organization_by_slug(&self, slug: &str) -> Result<Option<(Uuid, String)>, Error>;
 
     /// Set (or clear) `org_id`'s slug. A slug taken by another organization
     /// is a validation error.
@@ -591,6 +592,12 @@ pub trait TokenBindingStore: Send + Sync {
 }
 
 /// Settings documents. Untyped here: the server validates before writing.
+///
+/// One field is the store's to look at: no two organizations have the same
+/// `customDomain`, compared by [`host_name`](crate::custom_domain::host_name).
+/// The transaction that writes the second one fails with
+/// [`taken`](crate::custom_domain::taken) and changes nothing, however many
+/// write at once.
 #[async_trait]
 pub trait SettingsStore: Send + Sync {
     /// The document for `scope`, if one was ever written.

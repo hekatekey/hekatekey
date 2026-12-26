@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 
+use hekatekey_core::Error;
+use hekatekey_identity::custom_domain::{host_name, taken};
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::session_lifetimes::ClientLifetimes;
 use hekatekey_identity::storage::{OidcStore, SettingsScope, SettingsStore, StoredClientPolicy};
@@ -96,4 +98,111 @@ pub async fn settings_are_replaced_only_at_the_version_that_was_read(stores: &Co
     };
     let (a, b) = tokio::join!(write(5), write(6));
     assert!(a ^ b);
+}
+
+fn domain(name: &str) -> serde_json::Value {
+    json!({ "customDomain": name })
+}
+
+fn is_taken<T>(written: Result<T, Error>) -> bool {
+    match written {
+        Ok(_) => false,
+        Err(e) => {
+            assert_eq!((e.status_code(), e.to_string()), (400, taken().to_string()));
+            true
+        }
+    }
+}
+
+pub async fn a_custom_domain_is_of_one_organization(stores: &ConfigurationStores) {
+    let settings = &stores.settings;
+    let mut scopes = Vec::new();
+    for name in ["Northwind", "Contoso"] {
+        let org = stores.orgs.create_organization(name).await.unwrap();
+        scopes.push(SettingsScope::Organization(org.org_id));
+    }
+    let (first, second) = (scopes[0], scopes[1]);
+    let kept = settings
+        .put(first, &domain("login.acme.test"), None)
+        .await
+        .unwrap();
+    // However it is written, as the lookup by host compares it.
+    for same in [
+        "login.acme.test",
+        "LOGIN.acme.test",
+        "login.acme.test.",
+        "login.acme.test:8443",
+        "Login.acme.test.:443",
+    ] {
+        assert_eq!(host_name(same), "login.acme.test");
+        let document = domain(same);
+        assert!(
+            is_taken(settings.put(second, &document, None).await),
+            "{same}"
+        );
+        let written = settings.replace(second, &document, None, None).await;
+        assert!(is_taken(written), "{same}");
+    }
+    assert!(settings.get(second).await.unwrap().is_none());
+    // What the second one had stays when its write is refused.
+    let other = json!({ "customDomain": "other.acme.test", "a": 1 });
+    let had = settings.put(second, &other, None).await.unwrap();
+    let written = settings.replace(second, &kept.document, Some(had.version), None);
+    assert!(is_taken(written.await));
+    let read = settings.get(second).await.unwrap().unwrap();
+    assert_eq!((read.version, read.document), (had.version, other));
+    // Its own domain is no conflict, nor is having none.
+    let again = json!({ "customDomain": "login.acme.test", "a": 2 });
+    settings.put(first, &again, None).await.unwrap();
+    for none in [json!({}), json!({ "customDomain": null }), json!({})] {
+        for scope in [first, second] {
+            settings.put(scope, &none, None).await.unwrap();
+        }
+    }
+    // Free again: given up, or its settings removed.
+    settings.put(second, &kept.document, None).await.unwrap();
+    assert!(is_taken(settings.put(first, &kept.document, None).await));
+    let SettingsScope::Organization(id) = second else {
+        unreachable!()
+    };
+    assert!(settings.delete_organization(id).await.unwrap());
+    settings.put(first, &kept.document, None).await.unwrap();
+}
+
+pub async fn of_writes_at_once_one_has_the_custom_domain(stores: &ConfigurationStores) {
+    let mut scopes = Vec::new();
+    for name in ["Northwind", "Contoso"] {
+        let org = stores.orgs.create_organization(name).await.unwrap();
+        scopes.push(SettingsScope::Organization(org.org_id));
+    }
+    // By `put` and by `replace`, creating the settings and changing them.
+    for round in 0..20 {
+        let write = |scope: SettingsScope, name: String| {
+            let settings = stores.settings.clone();
+            async move {
+                let version = settings.get(scope).await.unwrap().map(|row| row.version);
+                let document = domain(&name);
+                if round % 2 == 0 {
+                    return is_taken(settings.put(scope, &document, None).await);
+                }
+                let written = settings.replace(scope, &document, version, None).await;
+                if let Ok(row) = &written {
+                    assert!(row.is_some(), "nobody else wrote it");
+                }
+                is_taken(written)
+            }
+        };
+        let name = format!("login{round}.acme.test");
+        let (a, b) = tokio::join!(
+            tokio::spawn(write(scopes[0], name.clone())),
+            tokio::spawn(write(scopes[1], name.to_uppercase())),
+        );
+        assert!(a.unwrap() ^ b.unwrap(), "round {round}");
+        let mut have = 0;
+        for row in stores.settings.list().await.unwrap() {
+            let stored = row.document["customDomain"].as_str().map(host_name);
+            have += usize::from(stored.as_deref() == Some(name.as_str()));
+        }
+        assert_eq!(have, 1, "round {round}");
+    }
 }

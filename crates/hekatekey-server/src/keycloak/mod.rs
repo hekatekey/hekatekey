@@ -49,6 +49,7 @@ mod broker_token;
 pub mod claims;
 pub(crate) mod client_ids;
 pub mod login_status;
+pub(crate) mod mail;
 pub mod oidc;
 
 // [`admin`]: the Keycloak Admin REST API under `/admin/realms`, and the
@@ -59,7 +60,9 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use uuid::Uuid;
 
+use hekatekey_identity::browser_headers::BrowserHeaders;
 use hekatekey_identity::keycloak_storage::KeycloakStore;
+use hekatekey_identity::languages::Languages;
 use hekatekey_identity::storage::Storage;
 
 use crate::ApiError;
@@ -77,6 +80,8 @@ pub struct Realm {
     /// The organization's configured default access-token audience
     /// (`TokenConfig::audience()`).
     pub(crate) default_audience: String,
+    pub(crate) security_headers: BrowserHeaders,
+    pub(crate) languages: Languages,
     /// The stores, for the claims the realm adds to tokens.
     pub(crate) storage: Arc<Storage>,
 }
@@ -101,6 +106,8 @@ impl Realm {
             name: name.to_string(),
             org_id,
             default_audience: String::new(),
+            security_headers: settings.security_headers.clone(),
+            languages: settings.languages.clone(),
             storage: state.storage.clone(),
         };
         let issuer = realm.issuer_under(issuer);
@@ -301,6 +308,8 @@ mod tests {
             name: "acme".into(),
             org_id: Uuid::nil(),
             default_audience: "https://id.example.test/realms/acme".into(),
+            security_headers: Default::default(),
+            languages: Default::default(),
             storage: Arc::new(hekatekey_postgres::storage(
                 sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap(),
             )),

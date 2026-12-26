@@ -416,17 +416,9 @@ async fn page_context(
 ) -> Value {
     let base = render::base_path(state).await;
     let id = interaction.id;
-    let languages: Vec<Value> = Locale::ALL
-        .into_iter()
-        .map(|option| {
-            json!({
-                "tag": option.tag(),
-                "label": match option { Locale::En => "English", Locale::PtBr => "Português (Brasil)" },
-                "href": format!("{base}{path}?interaction={id}&lang={}", option.tag()),
-                "current": option == locale,
-            })
-        })
-        .collect();
+    let languages = render::language_links(locale, |option| {
+        format!("{base}{path}?interaction={id}&lang={}", option.tag())
+    });
     json!({
         "interaction": id.to_string(),
         "csrf": interaction.state.csrf,

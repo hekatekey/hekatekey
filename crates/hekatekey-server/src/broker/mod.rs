@@ -427,5 +427,6 @@ pub(crate) async fn resolve_org_id(
         .oidc
         .organization_by_slug(raw)
         .await
+        .map(|found| found.map(|(org_id, _)| org_id))
         .map_err(|e| internal_error("organization lookup", e))
 }
