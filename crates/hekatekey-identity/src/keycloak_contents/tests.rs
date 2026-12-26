@@ -8,8 +8,16 @@ fn stock_realm() -> Map<String, Value> {
 }
 
 fn read_body(body: Value) -> Result<Contents, Refused> {
-    let body = body.as_object().unwrap();
-    read(body, "bakery", &RegistrationPolicy::default(), false)
+    let mut body = body.as_object().cloned().unwrap();
+    // As the route does before it.
+    type_fields(Kind::Realm, &mut body).unwrap();
+    let rules = Rules {
+        realm: "bakery",
+        registration: &RegistrationPolicy::default(),
+        fapi: false,
+        email_as_username: false,
+    };
+    read(&body, rules)
 }
 
 fn refused(body: Value) -> Refused {
@@ -204,6 +212,11 @@ fn each_unsupported_part_is_named_without_its_value() {
             client(json!({ "attributes": { "minimum.acr.value": "hidden" } })),
             "minimum.acr.value",
         ),
+        (client(json!({ "notBefore": 1_700_000_000 })), "notBefore"),
+        (
+            client(json!({ "attributes": { "token.endpoint.auth.signing.max.exp": "60" } })),
+            "token.endpoint.auth.signing.max.exp",
+        ),
     ];
     for (body, named) in cases {
         let refused = refused(body);
@@ -290,7 +303,7 @@ fn a_provider_has_what_its_route_reads_and_the_rest_is_told() {
         .ok()
         .unwrap();
     assert_eq!(contents.identity_providers[0].alias, "up");
-    let told: Vec<&str> = contents.left_out.iter().map(String::as_str).collect();
+    let told = contents.left_out.told();
     let up = "identityProviders up";
     let secret = format!("{up}: clientSecret (masked: set it again)");
     let mode = format!("{up}: config.syncMode");
@@ -339,26 +352,212 @@ fn a_masked_secret_is_not_the_secret() {
     );
     assert!(left_out.contains("clients.shop.defaultClientScopes.gone"));
     let wildcard = "clients.shop.redirectUris (a wildcard";
-    assert!(left_out.iter().any(|item| item.starts_with(wildcard)));
+    let told = left_out.told();
+    assert!(told.iter().any(|item| item.starts_with(wildcard)));
     let (masked, left_out) = client("**********");
     assert!(masked.secret.is_none());
     assert!(left_out
+        .told()
         .iter()
         .any(|item| item.starts_with("clients.shop.secret")));
 }
 
+/// What a realm asks of whoever signs in is refused when it is not asked
+/// here; what lets more in, or only looks different, is told.
 #[test]
-fn a_realm_has_a_limit() {
-    let users: Vec<Value> = (0..=MAX_SECRETS)
-        .map(|n| json!({ "username": format!("u{n}"), "credentials": [{ "value": "x" }] }))
-        .collect();
-    let refused = refused(json!({ "users": users }));
-    assert_eq!(refused.invalid.len(), 1);
-    assert!(refused.invalid[0].contains("hekatekey import"));
+fn a_realm_that_asks_for_more_than_this_server_does_is_refused() {
+    for (field, value) in [
+        ("verifyEmail", json!(true)),
+        ("sslRequired", json!("ALL")),
+        ("browserFlow", json!("hidden")),
+        ("registrationFlow", json!("hidden")),
+        ("directGrantFlow", json!("hidden")),
+        ("resetCredentialsFlow", json!("hidden")),
+        ("clientAuthenticationFlow", json!("hidden")),
+        ("dockerAuthenticationFlow", json!("hidden")),
+        ("firstBrokerLoginFlow", json!("hidden")),
+        ("requiredCredentials", json!(["password", "hidden"])),
+        ("otpPolicyType", json!("hotp")),
+        ("otpPolicyAlgorithm", json!("HmacSHA512")),
+        ("otpPolicyDigits", json!(8)),
+        ("otpPolicyPeriod", json!("15")),
+        ("otpPolicyLookAheadWindow", json!(0)),
+        (
+            "webAuthnPolicyUserVerificationRequirement",
+            json!("required"),
+        ),
+        ("webAuthnPolicyAcceptableAaguids", json!(["hidden"])),
+        (
+            "webAuthnPolicyPasswordlessAcceptableAaguids",
+            json!(["hidden"]),
+        ),
+        (
+            "webAuthnPolicyAuthenticatorAttachment",
+            json!("cross-platform"),
+        ),
+        (
+            "webAuthnPolicyPasswordlessAuthenticatorAttachment",
+            json!("platform"),
+        ),
+    ] {
+        let refused = refused(json!({ field: value }));
+        assert_eq!(refused.unsupported.len(), 1, "{field}: {refused:?}");
+        assert!(refused.unsupported[0].contains(field), "{refused:?}");
+        assert!(!format!("{refused:?}").contains("hidden"), "{refused:?}");
+    }
+    let told = read_body(json!({
+        "resetPasswordAllowed": false, "otpPolicyLookAheadWindow": 3, "otpPolicyPeriod": 60,
+        "webAuthnPolicyPasswordlessUserVerificationRequirement": "required",
+        "sslRequired": "none", "attributes": { "acr.loa.map": "{\"gold\":2}" }
+    }));
+    let told = told.ok().unwrap().left_out;
+    for field in [
+        "resetPasswordAllowed",
+        "otpPolicyLookAheadWindow",
+        "otpPolicyPeriod",
+        "sslRequired",
+        "attributes.acr.loa.map",
+    ] {
+        assert!(told.contains(field), "{field}: {told:?}");
+    }
 }
 
 #[test]
-fn a_message_says_no_value() {
-    let message = r#"redirect "https://a.example/\"x" is not "exact""#;
-    assert_eq!(without_values(message), r#"redirect "..." is not "...""#);
+fn a_switch_written_as_text_is_the_switch() {
+    let contents = read_body(json!({
+        "clients": [{ "clientId": "till", "enabled": "false", "publicClient": "true",
+            "consentRequired": "true", "redirectUris": ["https://till.example/cb"] }],
+        "users": [{ "username": "ada", "enabled": "false" }]
+    }));
+    let contents = contents.ok().unwrap();
+    let till = &contents.clients[0];
+    assert!(!till.enabled && !till.parts.policy.first_party);
+    assert!(!contents.users[0].user.enabled);
+    let scoped = json!({ "clients": [{ "clientId": "till", "fullScopeAllowed": "false" }] });
+    assert_eq!(refused(scoped).unsupported.len(), 1);
+    for (body, named) in [
+        (
+            json!({ "users": [{ "username": "ada", "enabled": "hidden" }] }),
+            "users ada: enabled",
+        ),
+        (
+            json!({ "groups": [{ "name": "a", "subGroups": [{ "name": "b",
+                "subGroupCount": "hidden" }] }] }),
+            "groups b: subGroupCount",
+        ),
+        (
+            json!({ "roles": { "client": { "till": [{ "name": "a", "composite": 1 }] } } }),
+            "roles of till a: composite",
+        ),
+    ] {
+        let refused = refused(body);
+        assert!(refused.invalid[0].starts_with(named), "{refused:?}");
+        assert!(!format!("{refused:?}").contains("hidden"), "{refused:?}");
+    }
+}
+
+#[test]
+fn a_part_of_another_shape_is_refused() {
+    for body in [
+        json!({ "attributes": ["x"] }),
+        json!({ "components": [] }),
+        json!({ "components": { "org.keycloak.keys.KeyProvider": "x" } }),
+        json!({ "components": { "org.keycloak.keys.KeyProvider": ["x"] } }),
+        json!({ "components": { USER_PROFILE_PROVIDER: [{ "config": "x" }] } }),
+        json!({ "components": { USER_PROFILE_PROVIDER: [
+            { "config": { USER_PROFILE_CONFIG: "{}" } }] } }),
+        json!({ "roles": { "client": [] , "realm": [] } }),
+        json!({ "clients": [{ "clientId": "till", "publicClient": true, "attributes": "x" }] }),
+        json!({ "identityProviders": [{ "alias": "up", "providerId": "oidc", "config": "x" }] }),
+    ] {
+        let refused = refused(body.clone());
+        assert!(!refused.invalid.is_empty(), "{body}: {refused:?}");
+    }
+}
+
+#[test]
+fn a_user_goes_by_the_email_where_the_realm_says_so() {
+    let body = json!({
+        "clients": [{ "clientId": "shop", "serviceAccountsEnabled": true,
+            "standardFlowEnabled": false }],
+        "users": [{ "username": "ada", "email": "Ada@example.com" },
+            { "username": "service-account-shop", "serviceAccountClientId": "shop" }]
+    });
+    let rules = Rules {
+        realm: "bakery",
+        registration: &RegistrationPolicy::default(),
+        fapi: false,
+        email_as_username: true,
+    };
+    let contents = read(body.as_object().unwrap(), rules).ok().unwrap();
+    assert_eq!(contents.users[0].user.username, "ada@example.com");
+    assert_eq!(contents.service_accounts.len(), 1);
+    let nameless = json!({ "users": [{ "username": "ada" }] });
+    let refused = read(nameless.as_object().unwrap(), rules).err().unwrap();
+    assert!(refused.invalid[0].contains("User name"), "{refused:?}");
+}
+
+/// The id this server derives from the id of a client is not for a user.
+#[test]
+fn the_subject_of_a_client_is_not_kept_for_a_user() {
+    let id = crate::oauth_client::client_subject_uuid("bakery-shop");
+    let body = json!({ "users": [{ "username": "ada", "id": id }] });
+    let contents = read_body(body).ok().unwrap();
+    assert!(contents.users[0].user.account_id().is_none());
+    let told = contents.left_out.told();
+    assert!(told[0].starts_with("users.id") && !told[0].contains("ada"));
+}
+
+#[test]
+fn what_is_left_out_is_counted_and_cut() {
+    let users: Vec<Value> = (0..3)
+        .map(|n| json!({ "username": format!("u{n}"), "createdTimestamp": 1 }))
+        .collect();
+    let long = "x".repeat(500);
+    let clients = json!([{ "clientId": "till", "publicClient": true,
+        "redirectUris": ["https://till.example/cb"],
+        "defaultClientScopes": [long] }]);
+    let read = read_body(json!({ "users": users, "clients": clients }));
+    let told = read.ok().unwrap().left_out.told();
+    assert_eq!(told[1], "users.createdTimestamp (3 times)");
+    assert!(told[0].len() < 200 && told[0].ends_with("..."), "{told:?}");
+
+    let names: Vec<String> = (0..300).map(|n| format!("s{n}")).collect();
+    let clients = json!([{ "clientId": "till", "publicClient": true,
+        "redirectUris": ["https://till.example/cb"],
+        "defaultClientScopes": names }]);
+    let told = read_body(json!({ "clients": clients })).ok().unwrap();
+    let told = told.left_out.told();
+    assert_eq!(told.len(), 201);
+    assert_eq!(told[200], "and 100 more");
+}
+
+/// Counted before anything is read: the refusal is the only one.
+#[test]
+fn a_realm_has_a_limit() {
+    let users = |most: usize, user: fn(usize) -> Value| {
+        let users: Vec<Value> = (0..=most).map(user).collect();
+        json!({ "users": users })
+    };
+    let groups: Vec<Value> = (0..MAX_ITEMS).map(|_| json!({ "name": "same" })).collect();
+    let roles: Vec<String> = (0..=MAX_LINKS).map(|n| format!("r{n}")).collect();
+    let hashed = json!({ "type": "password", "secretData": "{}" });
+    let hashed: Vec<Value> = (0..=MAX_LINKS).map(|_| hashed.clone()).collect();
+    for body in [
+        users(MAX_ITEMS, |_| json!({ "username": "same" })),
+        users(
+            MAX_SECRETS,
+            |_| json!({ "username": "same", "credentials": [{ "value": "x" }] }),
+        ),
+        json!({ "groups": [{ "name": "one", "subGroups": groups }] }),
+        json!({ "users": [{ "username": "ada", "realmRoles": roles }] }),
+        json!({ "users": [{ "username": "ada", "credentials": hashed }] }),
+        json!({ "groups": [{ "name": "one", "clientRoles": { "shop": roles } }] }),
+        json!({ "roles": { "realm": [{ "name": "one", "composites": { "realm": roles } }] } }),
+        json!({ "clients": [{ "clientId": "shop", "optionalClientScopes": roles }] }),
+    ] {
+        let refused = refused(body);
+        assert_eq!(refused.invalid.len(), 1);
+        assert!(refused.invalid[0].contains("hekatekey import"));
+    }
 }

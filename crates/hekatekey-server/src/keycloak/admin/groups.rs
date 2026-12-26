@@ -18,7 +18,7 @@ use super::clients::ClientIds;
 use super::roles::{group_grants, group_role_view};
 use super::service_accounts;
 use super::users::{all_records, representations};
-use super::{created, db, object, page, search_term, Admin, KcError, KcResult, Realm};
+use super::{created, db, page, search_term, typed, Admin, KcError, KcResult, Kind, Realm};
 use crate::auth::login_hardening::{record, ClientContext};
 use crate::{HekatekeyState, Principal};
 
@@ -262,7 +262,7 @@ async fn create_in(
     parent: Option<Uuid>,
     body: Value,
 ) -> KcResult<Uuid> {
-    let body = object(body)?;
+    let body = typed(Kind::Group, body)?;
     if let Some(id) = body.get("id").and_then(Value::as_str) {
         if Uuid::parse_str(id).is_ok_and(|_| true) && find(state, realm, id).await.is_ok() {
             return Err(KcError::not_implemented(
@@ -359,7 +359,7 @@ pub(super) async fn update(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     let (_, group) = find(&state, &realm, &id).await?;
-    let body = object(body)?;
+    let body = typed(Kind::Group, body)?;
     let attributes = group::attributes(&body)?;
     let mut changed = attributes.is_some();
     if body.contains_key("name") {

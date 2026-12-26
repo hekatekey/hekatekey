@@ -432,9 +432,15 @@ async fn re_import_is_idempotent_and_keeps_changed_passwords() {
     for t in tables {
         before.push(count(&pool, &format!("SELECT count(*) FROM {t}")).await);
     }
+    // An operator disables alice, whom the export has enabled.
+    let disable = "UPDATE hekatekey_users SET disabled_at = now() \
+                   WHERE email = 'alice@acme.example.test'";
+    sqlx::query(disable).execute(&pool).await.unwrap();
     let second = import(&pool, &plan, &policy, &ImportRun::default())
         .await
         .unwrap();
+    let disabled = "SELECT count(*) FROM hekatekey_users WHERE disabled_at IS NOT NULL";
+    assert_eq!(count(&pool, disabled).await, 1, "still disabled");
     let mut after = Vec::new();
     for t in tables {
         after.push(count(&pool, &format!("SELECT count(*) FROM {t}")).await);

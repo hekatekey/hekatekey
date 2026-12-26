@@ -7,7 +7,10 @@ pub mod group;
 pub mod profile;
 pub mod role;
 pub mod scope;
+mod typed;
 pub mod user;
+
+pub use typed::{switch, type_fields, Kind};
 
 use serde_json::{Map, Value};
 
@@ -36,7 +39,8 @@ impl Refusal {
     }
 }
 
-/// The member `name` of `body`, when it is true or false.
+/// The member `name` of `body`, when it is true or false
+/// ([`type_fields`] makes it so).
 pub fn flag(body: &Map<String, Value>, name: &str) -> Option<bool> {
     body.get(name).and_then(Value::as_bool)
 }

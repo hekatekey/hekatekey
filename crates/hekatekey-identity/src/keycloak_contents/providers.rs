@@ -169,6 +169,10 @@ impl Reader<'_> {
             }
             let class = "IdentityProviderRepresentation";
             self.known_fields(Of::Provider, class, &subject, body, &KNOWN, &DROPPED);
+            let config = body.get("config").filter(|value| !value.is_null());
+            if config.is_some_and(|config| !config.is_object()) {
+                self.refused.invalid(&subject, "config: an object");
+            }
             let found = unmapped(body);
             for message in found.unsupported {
                 self.refused.unsupported(&subject, &message);

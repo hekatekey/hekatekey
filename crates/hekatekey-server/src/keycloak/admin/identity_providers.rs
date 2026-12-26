@@ -29,7 +29,9 @@ use hekatekey_identity::saml::{NewSamlIdentityProvider, SamlIdentityProvider};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use super::{created, db, object, Admin, KcError, KcResult};
+use super::{
+    created, db, log_without_effect, typed, without_effect, Admin, KcError, KcResult, Kind,
+};
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::broker::{prepare_provider, PreparedProvider, ProviderInput};
 use crate::saml::admin as saml;
@@ -386,7 +388,7 @@ pub(super) async fn create(
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
-    let body = object(body)?;
+    let body = typed(Kind::Provider, body)?;
     // An identity provider signs in whoever it vouches for.
     admin.check_everything()?;
     let saml = body.get("providerId").and_then(Value::as_str) == Some(SAML);
@@ -398,6 +400,8 @@ pub(super) async fn create(
         let message = format!("not supported: {}", unsupported.join("; "));
         return Err(KcError::not_implemented(message));
     }
+    // An OpenID Connect provider is made without them, and says so.
+    let unread: Vec<String> = unsupported.into_iter().chain(left_out).collect();
     let provider = prepare(&state, realm.org_id, &body).await?;
     let taken = provider.alias().to_string();
     if crate::broker::alias_taken(&state, realm.org_id, &taken).await? {
@@ -415,9 +419,10 @@ pub(super) async fn create(
             let made = state.saml.store.create_provider(&provider).await?;
             let event = AuditEventType::SamlProviderCreated;
             let mut told = saml::audited(&made);
-            told["leftOut"] = json!(left_out);
+            told["leftOut"] = json!(unread);
             admin.audit(&state, realm.org_id, event, None, told).await;
-            return Ok(created(&state, &path).await);
+            log_without_effect("identity provider", &taken, &unread);
+            return Ok(without_effect(created(&state, &path).await, &unread));
         }
     };
 
@@ -435,7 +440,8 @@ pub(super) async fn create(
     }
     login_hardening::record(&state, event).await;
 
-    Ok(created(&state, &path).await)
+    log_without_effect("identity provider", &taken, &unread);
+    Ok(without_effect(created(&state, &path).await, &unread))
 }
 
 /// `GET /admin/realms/{realm}/identity-provider/instances/{alias}`.
@@ -479,7 +485,7 @@ pub(super) async fn update(
         .await
         .map_err(db("loading identity provider"))?
         .ok_or_else(|| KcError::not_found("Identity provider not found"))?;
-    let body = object(body)?;
+    let body = typed(Kind::Provider, body)?;
     let input = parse_kc_input(&body, Some(&existing.alias), Some(&existing))?;
     let prepared =
         prepare_provider(&state, realm.org_id, existing.id, input, Some(&existing)).await?;

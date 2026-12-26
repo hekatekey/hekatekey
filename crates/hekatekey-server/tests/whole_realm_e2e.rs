@@ -6,6 +6,7 @@
 //!
 //! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
 
+use hekatekey_identity::mfa::generate_current_totp_code;
 use hekatekey_server::testing::realm::{world, World};
 use hekatekey_server::testing::saml::signer;
 use hekatekey_server::testing::scim::{bearer, send, Resp};
@@ -86,6 +87,22 @@ fn corp() -> Value {
             "singleSignOnServiceUrl": "https://corp.test/sso", "validateSignature": "true",
             "wantAssertionsSigned": "true", "principalType": "SUBJECT",
             "nameIDPolicyFormat": "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent" } })
+}
+
+/// What the audit log says of the last realm created.
+async fn told(world: &World) -> Value {
+    sqlx::query_scalar(
+        "SELECT metadata FROM hekatekey_audit_events WHERE event_type = 'organization_created' \
+         ORDER BY event_id DESC LIMIT 1",
+    )
+    .fetch_one(&world.pool)
+    .await
+    .unwrap()
+}
+
+async fn sign_in(world: &World, path: &str, body: Value) -> Resp {
+    let request = reqwest::Client::new().post(world.app.url(path));
+    send(request.json(&body)).await
 }
 
 /// How many rows there are of everything a realm brings.
@@ -238,19 +255,13 @@ async fn an_export_of_keycloak_becomes_a_realm() {
     assert_eq!(bia["enabled"], true);
 
     // What was left out is in the audit log, by name.
-    let told: Value = sqlx::query_scalar(
-        "SELECT metadata FROM hekatekey_audit_events WHERE event_type = 'organization_created' \
-         ORDER BY event_id DESC LIMIT 1",
-    )
-    .fetch_one(&world.pool)
-    .await
-    .unwrap();
+    let told = told(&world).await;
     assert_eq!((&told["users"], &told["clients"]), (&json!(3), &json!(3)));
     let left_out = told["leftOut"].as_array().unwrap();
     for item in [
         "authenticationFlows",
-        "clients.id",
-        "users.createdTimestamp",
+        "clients.id (2 times)",
+        "users.createdTimestamp (3 times)",
     ] {
         assert!(left_out.contains(&json!(item)), "{item}: {left_out:?}");
     }
@@ -278,7 +289,7 @@ async fn a_realm_with_one_item_refused_is_not_created() {
     };
     let admin = Admin::of(&world).await;
     let before = rows(&world).await;
-    let refusals: [Refusal; 19] = [
+    let refusals: [Refusal; 22] = [
         (501, "clients shop: fullScopeAllowed", |realm| {
             client(realm, "shop")["fullScopeAllowed"] = json!(false);
         }),
@@ -338,6 +349,16 @@ async fn a_realm_with_one_item_refused_is_not_created() {
         (400, "defaultSignatureAlgorithm", |realm| {
             realm["defaultSignatureAlgorithm"] = json!("none");
         }),
+        (501, "realm: verifyEmail", |realm| {
+            realm["verifyEmail"] = json!("true");
+        }),
+        (400, "enabled: true or false", |realm| {
+            realm["enabled"] = json!("hidden-host");
+        }),
+        (400, "more than 2000 items", |realm| {
+            let user = json!({ "username": "same" });
+            realm["users"] = json!(vec![user; 2001]);
+        }),
         (409, "roles owner", |realm| {
             let roles = realm["roles"]["realm"].as_array_mut().unwrap();
             roles.push(json!({ "name": "owner" }));
@@ -393,11 +414,25 @@ async fn an_account_is_never_taken_by_a_new_realm() {
     assert_eq!(refused.status, 409, "{}", refused.text);
     let found = admin.send(Method::GET, "/bakery", &Value::Null).await;
     assert_eq!(found.status, 404);
+
+    // Nor the id the service account of a client has, in either direction.
+    let id = uuid::Uuid::new_v4();
+    let shop = json!({ "clientId": "shop", "serviceAccountsEnabled": true,
+        "standardFlowEnabled": false });
+    let account = json!({ "id": id, "username": "service-account-shop", "enabled": true,
+        "serviceAccountClientId": "shop" });
+    let first = json!({ "realm": "first", "clients": [shop], "users": [account] });
+    let made = admin.create(&first).await;
+    assert_eq!(made.status, 201, "{}", made.text);
+    let person = json!({ "realm": "second", "users": [{ "id": id, "username": "zoe" }] });
+    assert_eq!(admin.create(&person).await.status, 409);
+    let mut client = first.clone();
+    client["realm"] = json!("second");
+    assert_eq!(admin.create(&client).await.status, 409);
     world.done().await;
 }
 
-/// What a mapping grants inside the realm stays inside it: no import makes a
-/// platform operator or an owner.
+/// A provider is what its own route makes of the same representation.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_realm_has_its_identity_providers() {
     let Some(world) = world("wr_providers").await else {
@@ -419,6 +454,9 @@ async fn a_new_realm_has_its_identity_providers() {
     let sealed = "SELECT count(*) FROM hekatekey_identity_providers p \
                   WHERE p.alias = 'hub' AND strpos(p::text, 'hub-secret') = 0";
     assert_eq!(world.number(sealed).await, 1);
+
+    let providers = &told(&world).await["identityProviders"];
+    assert_eq!(*providers, json!(["hub", "corp"]));
 
     let read = admin.read(&format!("{instances}/corp")).await;
     for field in ["alias", "providerId", "enabled", "linkOnly"] {
@@ -453,6 +491,8 @@ async fn a_new_realm_has_its_identity_providers() {
     world.done().await;
 }
 
+/// What a mapping grants inside the realm stays inside it: no import makes a
+/// platform operator or an owner.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_realm_has_its_own_administrators_only() {
     let Some(world) = world("wr_admins").await else {
@@ -474,6 +514,8 @@ async fn a_new_realm_has_its_own_administrators_only() {
                 JOIN hekatekey_users u USING (user_id) \
                 WHERE u.email = 'zoe@example.test' AND m.role <> 'member'";
     assert_eq!(world.number(more).await, 0);
+    let grant = json!([{ "to": "user", "id": zoe["id"], "roles": ["realm-admin"] }]);
+    assert_eq!(told(&world).await["adminGrants"], grant);
     let owner = json!({ "realm": "other", "users": [{ "username": "zoe",
         "realmRoles": ["owner"] }] });
     assert_eq!(admin.create(&owner).await.status, 501);
@@ -489,8 +531,119 @@ async fn a_large_representation_is_taken_up_to_a_limit() {
     let admin = Admin::of(&world).await;
     let of_size =
         |bytes: usize| json!({ "realm": "bakery", "attributes": { "x": "x".repeat(bytes) } });
-    assert_eq!(admin.create(&of_size(9 * 1024 * 1024)).await.status, 413);
+    // Over by its last bytes, so that all of it is sent before the answer.
+    assert_eq!(admin.create(&of_size(8 * 1024 * 1024)).await.status, 413);
     let created = admin.create(&of_size(2 * 1024 * 1024)).await;
     assert_eq!(created.status, 201, "{}", created.text);
+    world.done().await;
+}
+
+/// Hashes Keycloak made, and its one-time codes, sign their users in.
+#[tokio::test(flavor = "multi_thread")]
+async fn users_sign_in_with_what_they_had() {
+    let Some(world) = world("wr_sign_in").await else {
+        return;
+    };
+    let admin = Admin::of(&world).await;
+    let export = include_str!("../../hekatekey-postgres/tests/fixtures/keycloak/acme-realm.json");
+    let export: Value = serde_json::from_str(export).unwrap();
+    let user = |name: &str| {
+        let mut users = export["users"].as_array().unwrap().iter();
+        let user = users.find(|user| user["username"] == name).unwrap();
+        json!({ "username": name, "enabled": true, "email": user["email"],
+            "credentials": user["credentials"] })
+    };
+    let realm = json!({ "realm": "bakery", "users": [user("alice"), user("bob"), user("dave")] });
+    let created = admin.create(&realm).await;
+    assert_eq!(created.status, 201, "{}", created.text);
+
+    for (name, password) in [
+        ("alice", "Alice-Argon2-Passw0rd!"),
+        ("bob", "Bob-Pbkdf2-256-Passw0rd!"),
+    ] {
+        let email = format!("{name}@acme.example.test");
+        let with = |password: &str| json!({ "email": email, "password": password });
+        let wrong = sign_in(&world, "/auth/login", with("another password")).await;
+        assert_eq!(wrong.status, 401, "{name}: {}", wrong.text);
+        let right = sign_in(&world, "/auth/login", with(password)).await;
+        assert_eq!(right.status, 200, "{name}: {}", right.text);
+    }
+    let dave = json!({ "email": "dave@acme.example.test", "password": "Dave-Totp-Passw0rd!" });
+    let asked = sign_in(&world, "/auth/login", dave).await;
+    assert_eq!(asked.status, 202, "{}", asked.text);
+    let secret: String = sqlx::query_scalar("SELECT secret_base32 FROM hekatekey_mfa")
+        .fetch_one(&world.pool)
+        .await
+        .unwrap();
+    let code = generate_current_totp_code(&secret, chrono::Utc::now()).unwrap();
+    let code = json!({ "challengeToken": asked.body["challengeToken"], "code": code });
+    let done = sign_in(&world, "/auth/mfa/verify", code).await;
+    assert_eq!(done.status, 200, "{}", done.text);
+    world.done().await;
+}
+
+/// Of two that want the same name, or the same account, one is made and the
+/// other is told.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_realms_at_once_with_the_same_one_is_made() {
+    let Some(world) = world("wr_race").await else {
+        return;
+    };
+    let admin = Admin::of(&world).await;
+    let users = |first: &str, last: &str| {
+        let user = |name: &str| {
+            let email = format!("{name}@example.test");
+            json!({ "username": name, "enabled": true, "email": email })
+        };
+        json!([user(first), user(last)])
+    };
+    let realm = |name: &str, users: Value| json!({ "realm": name, "users": users });
+    for (one, other) in [
+        (realm("same", json!([])), realm("same", json!([]))),
+        (
+            realm("east", users("ada", "bia")),
+            realm("west", users("bia", "ada")),
+        ),
+    ] {
+        let (one, other) = tokio::join!(admin.create(&one), admin.create(&other));
+        let mut statuses = [one.status, other.status];
+        statuses.sort_unstable();
+        assert_eq!(statuses, [201, 409], "{} {}", one.text, other.text);
+    }
+    world.done().await;
+}
+
+/// `"false"` is not taken for nothing by the single routes either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_written_as_text_is_the_switch() {
+    let Some(world) = world("wr_switches").await else {
+        return;
+    };
+    let admin = Admin::of(&world).await;
+    let made = admin
+        .create(&json!({ "realm": "bakery", "enabled": "true" }))
+        .await;
+    assert_eq!(made.status, 201, "{}", made.text);
+    for (path, key, field) in [
+        ("/clients", "clientId", "consentRequired"),
+        ("/users", "username", "enabled"),
+    ] {
+        let mut body = json!({ key: "true", field: "true" });
+        if path == "/clients" {
+            body["redirectUris"] = json!(["https://till.example/cb"]);
+        }
+        let made = admin
+            .send(Method::POST, &format!("/bakery{path}"), &body)
+            .await;
+        assert_eq!(made.status, 201, "{path}: {}", made.text);
+        assert_eq!(admin.find(path, key, "true").await[field], true);
+        body[field] = json!("no-such-thing");
+        body[key] = json!("another");
+        let refused = admin
+            .send(Method::POST, &format!("/bakery{path}"), &body)
+            .await;
+        assert_eq!(refused.status, 400, "{path}: {}", refused.text);
+        assert!(refused.text.contains(field) && !refused.text.contains("no-such"));
+    }
     world.done().await;
 }

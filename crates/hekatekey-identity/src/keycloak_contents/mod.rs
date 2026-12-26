@@ -12,6 +12,7 @@
 //! `hekatekey import` is lenient instead ([`crate::keycloak_import`]): it
 //! writes what it can and reports the rest.
 
+mod limits;
 mod not_supported;
 mod providers;
 mod roles;
@@ -20,6 +21,7 @@ mod stock;
 mod tests;
 mod users;
 
+pub use limits::{MAX_ITEMS, MAX_LINKS, MAX_SECRETS};
 pub use providers::{unmapped, Unmapped};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,7 +34,7 @@ use crate::keycloak_import::{
 };
 use crate::keycloak_realm;
 use crate::keycloak_representation::client::{self, ClientParts};
-use crate::keycloak_representation::{flag, profile, scope, string, Refusal};
+use crate::keycloak_representation::{flag, profile, scope, string, type_fields, Kind, Refusal};
 use crate::ldap::component::STORAGE_PROVIDER;
 use crate::oauth_client::{validate_metadata, ClientMetadata, RegistrationPolicy};
 use crate::saml::keycloak as saml_client;
@@ -40,12 +42,9 @@ use crate::saml::keycloak as saml_client;
 use not_supported::Of;
 use stock::Stock;
 
-/// How many items one representation may hold.
-pub const MAX_ITEMS: usize = 2_000;
-
-/// How many clients, identity providers and passwords in clear it may hold:
-/// each takes a hash, or a request to the provider's own server.
-pub const MAX_SECRETS: usize = 200;
+/// How many of the parts left out are told, and how long each may be.
+const MAX_TOLD: usize = 200;
+const MAX_TOLD_LENGTH: usize = 160;
 
 const USER_PROFILE_PROVIDER: &str = "org.keycloak.userprofile.UserProfileProvider";
 const USER_PROFILE_CONFIG: &str = "kc.user.profile.config";
@@ -108,8 +107,62 @@ pub struct Contents {
     pub identity_providers: Vec<NewProvider>,
     /// The configuration of its user profile, when it is not Keycloak's.
     pub user_profile: Option<Value>,
-    /// What was in the representation and is not in the realm, by name.
-    pub left_out: BTreeSet<String>,
+    pub left_out: LeftOut,
+}
+
+/// What was in the representation and is not in the realm: fields and names
+/// of its configuration, never of its users, and how many times each.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeftOut(BTreeMap<String, usize>);
+
+impl LeftOut {
+    fn add(&mut self, what: String) {
+        *self.0.entry(what).or_default() += 1;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn contains(&self, what: &str) -> bool {
+        self.0.contains_key(what)
+    }
+
+    /// As it is told, in the log and in the audit event.
+    pub fn told(&self) -> Vec<String> {
+        let mut told: Vec<String> = self
+            .0
+            .iter()
+            .take(MAX_TOLD)
+            .map(|(what, times)| {
+                let mut shown: String = what.chars().take(MAX_TOLD_LENGTH).collect();
+                if shown.len() < what.len() {
+                    shown.push_str("...");
+                }
+                match times {
+                    1 => shown,
+                    times => format!("{shown} ({times} times)"),
+                }
+            })
+            .collect();
+        let more = self.0.len().saturating_sub(MAX_TOLD);
+        if more > 0 {
+            told.push(format!("and {more} more"));
+        }
+        told
+    }
+}
+
+/// What the new realm goes by.
+#[derive(Clone, Copy)]
+pub struct Rules<'a> {
+    pub realm: &'a str,
+    /// What an administrator of the realm registers clients under.
+    pub registration: &'a RegistrationPolicy,
+    /// Whether the realm follows a FAPI profile.
+    pub fapi: bool,
+    /// `registrationEmailAsUsername`: a user goes by the email.
+    pub email_as_username: bool,
 }
 
 /// Why a representation is refused: every item, never its values.
@@ -173,35 +226,52 @@ pub fn without_values(message: &str) -> String {
 /// The parts of a representation, read one after the other.
 struct Reader<'a> {
     body: &'a Map<String, Value>,
+    rules: Rules<'a>,
     stock: Stock,
     contents: Contents,
     refused: Refused,
+    /// Where what others name is in `contents`.
+    scopes: BTreeMap<String, usize>,
+    clients: BTreeSet<String>,
+    /// The clients with a service account.
+    accounts: BTreeSet<String>,
+    roles: BTreeMap<roles::RoleKey, usize>,
+    groups: BTreeSet<String>,
 }
 
-/// Read what `body`, the representation of the new realm `realm`, holds.
-/// `policy` is what an administrator of the realm registers clients under,
-/// and `fapi` whether the realm follows a FAPI profile.
-pub fn read(
-    body: &Map<String, Value>,
-    realm: &str,
-    policy: &RegistrationPolicy,
-    fapi: bool,
-) -> Result<Contents, Refused> {
+/// Read what `body`, the representation of a new realm, holds. Its own
+/// fields have their types already ([`type_fields`]).
+pub fn read(body: &Map<String, Value>, rules: Rules<'_>) -> Result<Contents, Refused> {
+    let mut refused = Refused::default();
+    limits::check(body, &mut refused);
+    if !refused.is_empty() {
+        return Err(refused);
+    }
+    let mut body = body.clone();
+    type_items(&mut body, &mut refused);
+    if !refused.is_empty() {
+        return Err(refused);
+    }
     let mut reader = Reader {
-        body,
-        stock: Stock::of(realm),
+        body: &body,
+        rules,
+        stock: Stock::of(rules.realm),
         contents: Contents::default(),
-        refused: Refused::default(),
+        refused,
+        scopes: BTreeMap::new(),
+        clients: BTreeSet::new(),
+        accounts: BTreeSet::new(),
+        roles: BTreeMap::new(),
+        groups: BTreeSet::new(),
     };
     reader.realm();
     reader.scopes();
-    reader.clients(policy, fapi);
+    reader.clients();
     reader.roles();
     reader.groups();
     reader.users();
     reader.identity_providers();
     reader.role_cycles();
-    reader.limits();
     if reader.refused.is_empty() {
         Ok(reader.contents)
     } else {
@@ -209,9 +279,48 @@ pub fn read(
     }
 }
 
+/// Make the switches and numbers of every item what they are.
+fn type_items(body: &mut Map<String, Value>, refused: &mut Refused) {
+    fn typed(kind: Kind, what: &str, key: &str, items: &mut Value, refused: &mut Refused) {
+        for item in items.as_array_mut().into_iter().flatten() {
+            let Some(item) = item.as_object_mut() else {
+                continue;
+            };
+            if let Err(refusal) = type_fields(kind, item) {
+                let name = string(item, key).unwrap_or("without a name");
+                refused.refusal(&format!("{what} {name}"), &refusal);
+            }
+            if let Some(children) = item.get_mut("subGroups").filter(|_| kind == Kind::Group) {
+                typed(kind, what, key, children, refused);
+            }
+        }
+    }
+    for (field, kind, key) in [
+        ("clients", Kind::Client, "clientId"),
+        ("users", Kind::User, "username"),
+        ("groups", Kind::Group, "name"),
+        ("identityProviders", Kind::Provider, "alias"),
+    ] {
+        if let Some(items) = body.get_mut(field) {
+            typed(kind, field, key, items, refused);
+        }
+    }
+    let Some(roles) = body.get_mut("roles").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if let Some(items) = roles.get_mut("realm") {
+        typed(Kind::Role, "roles", "name", items, refused);
+    }
+    let clients = roles.get_mut("client").and_then(Value::as_object_mut);
+    for (client, items) in clients.into_iter().flatten() {
+        let what = format!("roles of {client}");
+        typed(Kind::Role, &what, "name", items, refused);
+    }
+}
+
 impl Reader<'_> {
     fn left_out(&mut self, what: impl Into<String>) {
-        self.contents.left_out.insert(what.into());
+        self.contents.left_out.add(what.into());
     }
 
     /// The objects of the list `field` of `body`.
@@ -278,6 +387,15 @@ impl Reader<'_> {
     fn realm(&mut self) {
         let body = self.body;
         not_supported::check(Of::Realm, "realm", body, &mut self.refused);
+        for field in ["attributes", "components"] {
+            let given = body.get(field).filter(|value| !value.is_null());
+            if given.is_some_and(|value| !value.is_object()) {
+                self.refused.invalid(field, "an object");
+            }
+        }
+        for field in keycloak_realm::realm_without_effect(body) {
+            self.left_out(field);
+        }
         if body.get("id").is_some_and(not_supported::holds) {
             // The realm gets an id of its own.
             self.left_out("id");
@@ -293,6 +411,11 @@ impl Reader<'_> {
         for (kind, given) in components.into_iter().flatten() {
             let refused = &mut self.refused;
             if !not_supported::holds(given) {
+                continue;
+            }
+            let items = given.as_array().map(Vec::as_slice).unwrap_or_default();
+            if items.is_empty() || !items.iter().all(Value::is_object) {
+                refused.invalid("components", &format!("{kind}: a list of objects"));
                 continue;
             }
             if not_supported::check_components(kind, given, &self.stock, refused) {
@@ -312,20 +435,24 @@ impl Reader<'_> {
 
     fn user_profile(&mut self, given: &Value) {
         const SUBJECT: &str = "components: user profile";
-        let config = match given.as_array().map(Vec::as_slice) {
-            Some([one]) => one.get("config"),
-            _ => None,
+        let Some([one]) = given.as_array().map(Vec::as_slice) else {
+            return self.refused.invalid(SUBJECT, "one component");
         };
-        let text = config
-            .and_then(|config| config.get(USER_PROFILE_CONFIG))
-            .and_then(|values| values.get(0))
-            .and_then(Value::as_str);
-        // A component without the configuration follows Keycloak's.
+        let given = match one.get("config") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(config)) => config.get(USER_PROFILE_CONFIG),
+            Some(_) => return self.refused.invalid(SUBJECT, "config is an object"),
+        };
+        let text = match given {
+            // A component without the configuration follows Keycloak's.
+            None | Some(Value::Null) => return,
+            Some(Value::Array(texts)) if texts.is_empty() => return,
+            Some(Value::Array(texts)) if texts.len() == 1 => texts[0].as_str(),
+            Some(_) => None,
+        };
         let Some(text) = text else {
-            if config.is_none() {
-                self.refused.invalid(SUBJECT, "one component");
-            }
-            return;
+            let message = format!("{USER_PROFILE_CONFIG} is a list of one text");
+            return self.refused.invalid(SUBJECT, &message);
         };
         match serde_json::from_str::<Value>(text) {
             Err(_) => self.refused.invalid(SUBJECT, "not a JSON document"),
@@ -365,6 +492,9 @@ impl Reader<'_> {
                 })
                 .collect();
         }
+        for (at, scope) in self.contents.scopes.iter().enumerate() {
+            self.scopes.insert(scope.name.clone(), at);
+        }
         for body in self.list(self.body, "clientScopes") {
             self.scope(body);
         }
@@ -383,9 +513,11 @@ impl Reader<'_> {
         }
         for (field, optional) in lists {
             for name in self.names("realm", self.body, field) {
-                let mut scopes = self.contents.scopes.iter_mut();
-                match scopes.find(|scope| scope.name == name) {
-                    Some(scope) => scope.optional = scope.optional.or(Some(optional)),
+                match self.scopes.get(&name) {
+                    Some(at) => {
+                        let scope = &mut self.contents.scopes[*at];
+                        scope.optional = scope.optional.or(Some(optional));
+                    }
                     // As Keycloak, which logs it.
                     None => self.left_out(format!("{field}.{name}")),
                 }
@@ -421,18 +553,21 @@ impl Reader<'_> {
         kept.remove("protocolMappers");
         match scope::parse(kept) {
             Err(refusal) => self.refused.refusal("clientScopes", &refusal),
-            Ok((name, _)) if self.contents.scopes.iter().any(|scope| scope.name == name) => {
+            Ok((name, _)) if self.scopes.contains_key(&name) => {
                 self.refused.conflict(&subject, "named twice");
             }
-            Ok((name, representation)) => self.contents.scopes.push(NewScope {
-                name,
-                representation,
-                optional: None,
-            }),
+            Ok((name, representation)) => {
+                self.scopes.insert(name.clone(), self.contents.scopes.len());
+                self.contents.scopes.push(NewScope {
+                    name,
+                    representation,
+                    optional: None,
+                });
+            }
         }
     }
 
-    fn clients(&mut self, policy: &RegistrationPolicy, fapi: bool) {
+    fn clients(&mut self) {
         let mut seen = BTreeSet::new();
         for body in self.list(self.body, "clients") {
             let id = string(body, "clientId").map(str::trim).unwrap_or_default();
@@ -454,7 +589,7 @@ impl Reader<'_> {
                 None if string(body, "protocol") == Some(saml_client::PROTOCOL) => {
                     self.saml_client(&subject, id, body);
                 }
-                None => self.client(&subject, id, body, policy, fapi),
+                None => self.client(&subject, id, body),
             }
         }
     }
@@ -462,9 +597,13 @@ impl Reader<'_> {
     /// The fields of a client nothing is done with.
     fn client_fields(&mut self, subject: &str, id: &str, body: &Map<String, Value>) {
         not_supported::check(Of::Client, subject, body, &mut self.refused);
-        if let Some(attributes) = body.get("attributes").and_then(Value::as_object) {
-            let of = Of::ClientAttributes;
-            not_supported::check(of, subject, attributes, &mut self.refused);
+        match body.get("attributes") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(attributes)) => {
+                let of = Of::ClientAttributes;
+                not_supported::check(of, subject, attributes, &mut self.refused);
+            }
+            Some(_) => self.refused.invalid(subject, "attributes: an object"),
         }
         for field in keycloak_realm::client_unknown(body) {
             let message = format!("Unrecognized field (class ClientRepresentation): {field}");
@@ -494,6 +633,7 @@ impl Reader<'_> {
                     let message = "another client has its saml_idp_initiated_sso_url_name";
                     self.refused.conflict(subject, message);
                 }
+                self.clients.insert(id.to_string());
                 self.contents.saml_clients.push(PlannedSamlClient {
                     keycloak_client_id: id.to_string(),
                     client: wanted.client,
@@ -502,25 +642,20 @@ impl Reader<'_> {
         }
     }
 
-    fn client(
-        &mut self,
-        subject: &str,
-        id: &str,
-        body: &Map<String, Value>,
-        policy: &RegistrationPolicy,
-        fapi: bool,
-    ) {
+    fn client(&mut self, subject: &str, id: &str, body: &Map<String, Value>) {
         self.client_fields(subject, id, body);
         if !client::is_valid_client_id(id) {
             let message = "clientId: 1 to 255 characters of letters, digits and - . _ ~ :";
             return self.refused.invalid(subject, message);
         }
-        let parts = match client::apply(body, ClientParts::new(fapi)) {
+        let parts = match client::apply(body, ClientParts::new(self.rules.fapi)) {
             Ok(parts) => parts,
             Err(refusal) => return self.refused.refusal(subject, &refusal),
         };
         let metadata = ClientMetadata::from_json(&Value::Object(parts.metadata.clone()));
-        if let Err(e) = metadata.and_then(|metadata| validate_metadata(metadata, policy)) {
+        if let Err(e) =
+            metadata.and_then(|metadata| validate_metadata(metadata, self.rules.registration))
+        {
             self.refused
                 .invalid(subject, &without_values(&e.description));
         }
@@ -542,23 +677,25 @@ impl Reader<'_> {
             .iter()
             .any(|field| body.get(*field).is_some_and(Value::is_array));
         let scopes = scopes.then(|| {
-            let mut kept = lists.map(|field| {
+            let kept = lists.map(|field| {
                 let names = self.names(subject, body, field).into_iter();
                 let (kept, unknown): (Vec<String>, Vec<String>) =
-                    names.partition(|name| self.contents.scopes.iter().any(|s| s.name == *name));
+                    names.partition(|name| self.scopes.contains_key(name));
                 // As Keycloak, which logs it.
                 for name in unknown {
                     self.left_out(format!("clients.{id}.{field}.{name}"));
                 }
                 kept
             });
-            kept[1].retain({
-                let default = kept[0].clone();
-                move |name| !default.contains(name)
-            });
-            let [default, optional] = kept;
+            let [default, mut optional] = kept;
+            let both: BTreeSet<&String> = default.iter().collect();
+            optional.retain(|name| !both.contains(name));
             ScopeNames { default, optional }
         });
+        self.clients.insert(id.to_string());
+        if users::has_service_account(&parts) {
+            self.accounts.insert(id.to_string());
+        }
         self.contents.clients.push(NewClient {
             client_id: id.to_string(),
             parts,
@@ -568,36 +705,5 @@ impl Reader<'_> {
                 .map(|secret| Zeroizing::new(secret.to_string())),
             scopes,
         });
-    }
-
-    fn limits(&mut self) {
-        let contents = &self.contents;
-        let items = contents.scopes.len()
-            + contents.roles.len()
-            + contents.groups.len()
-            + contents.clients.len()
-            + contents.saml_clients.len()
-            + contents.users.len()
-            + contents.identity_providers.len();
-        let secrets = contents.clients.len()
-            + contents.identity_providers.len()
-            + contents
-                .users
-                .iter()
-                .filter(|user| user.password.is_some())
-                .count();
-        for (count, most, what) in [
-            (items, MAX_ITEMS, "items"),
-            (
-                secrets,
-                MAX_SECRETS,
-                "clients, identity providers and passwords in clear",
-            ),
-        ] {
-            if count > most {
-                let message = format!("more than {most} {what}: use `hekatekey import`");
-                self.refused.invalid("realm", &message);
-            }
-        }
     }
 }

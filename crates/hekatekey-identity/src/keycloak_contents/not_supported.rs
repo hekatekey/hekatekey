@@ -3,7 +3,7 @@
 //! A feature that lands takes its entry out of here. Everything else a
 //! realm holds is created, or [reported](super::Contents::left_out).
 
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 use super::stock::Stock;
 use super::Refused;
@@ -51,6 +51,9 @@ fn document(value: &Value) -> bool {
 }
 
 const LEGACY: &str = "a form older releases of Keycloak wrote: export the realm again";
+
+const FLOW: &str = "an authentication flow other than Keycloak's own";
+const OTP: &str = "one-time codes other than TOTP, SHA-1, 6 digits, 30 s, one step of delay";
 
 /// The field, whether it asks for something, and why it is refused.
 const NOT_SUPPORTED: &[(Of, &str, Asks, &str)] = &[
@@ -115,7 +118,139 @@ const NOT_SUPPORTED: &[(Of, &str, Asks, &str)] = &[
         off,
         "role scope mappings: tokens carry every role of the user",
     ),
+    // What a realm asks of whoever signs in. Dropped, it would let more in.
+    (
+        Of::Realm,
+        "verifyEmail",
+        holds,
+        "an email verified before the first sign-in",
+    ),
+    (
+        Of::Realm,
+        "sslRequired",
+        |mode| {
+            mode.as_str()
+                .is_some_and(|mode| mode.eq_ignore_ascii_case("all"))
+        },
+        "HTTPS asked of private addresses too",
+    ),
+    (Of::Realm, "browserFlow", |flow| flow != "browser", FLOW),
+    (
+        Of::Realm,
+        "registrationFlow",
+        |flow| flow != "registration",
+        FLOW,
+    ),
+    (
+        Of::Realm,
+        "directGrantFlow",
+        |flow| flow != "direct grant",
+        FLOW,
+    ),
+    (
+        Of::Realm,
+        "resetCredentialsFlow",
+        |flow| flow != "reset credentials",
+        FLOW,
+    ),
+    (
+        Of::Realm,
+        "clientAuthenticationFlow",
+        |flow| flow != "clients",
+        FLOW,
+    ),
+    (
+        Of::Realm,
+        "dockerAuthenticationFlow",
+        |flow| flow != "docker auth",
+        FLOW,
+    ),
+    (
+        Of::Realm,
+        "firstBrokerLoginFlow",
+        |flow| flow != "first broker login",
+        FLOW,
+    ),
+    (
+        Of::Realm,
+        "requiredCredentials",
+        |kinds| holds(kinds) && *kinds != json!(["password"]),
+        "credentials other than a password",
+    ),
+    (
+        Of::Realm,
+        "otpPolicyType",
+        |kind| holds(kind) && kind != "totp",
+        OTP,
+    ),
+    (
+        Of::Realm,
+        "otpPolicyAlgorithm",
+        |name| holds(name) && name != "HmacSHA1",
+        OTP,
+    ),
+    (
+        Of::Realm,
+        "otpPolicyDigits",
+        |digits| digits.as_i64().is_some_and(|digits| digits > 6),
+        OTP,
+    ),
+    (
+        Of::Realm,
+        "otpPolicyPeriod",
+        |seconds| seconds.as_i64().is_some_and(|s| (1..30).contains(&s)),
+        OTP,
+    ),
+    (
+        Of::Realm,
+        "otpPolicyLookAheadWindow",
+        |steps| *steps == json!(0),
+        OTP,
+    ),
+    // For a passkey instead of a password, "required" is Keycloak's own.
+    (
+        Of::Realm,
+        "webAuthnPolicyUserVerificationRequirement",
+        |asked| asked == "required",
+        "a second factor that verifies the user",
+    ),
+    (
+        Of::Realm,
+        "webAuthnPolicyAuthenticatorAttachment",
+        |kind| holds(kind) && kind != "not specified",
+        "passkeys of one kind of device",
+    ),
+    (
+        Of::Realm,
+        "webAuthnPolicyAcceptableAaguids",
+        holds,
+        "passkeys of some authenticators only",
+    ),
+    (
+        Of::Realm,
+        "webAuthnPolicyPasswordlessAuthenticatorAttachment",
+        |kind| holds(kind) && kind != "not specified",
+        "passkeys of one kind of device",
+    ),
+    (
+        Of::Realm,
+        "webAuthnPolicyPasswordlessAcceptableAaguids",
+        holds,
+        "passkeys of some authenticators only",
+    ),
     // Authentication flows and policies.
+    (
+        Of::Client,
+        "notBefore",
+        holds,
+        "a time before which its tokens do not hold",
+    ),
+    (
+        Of::ClientAttributes,
+        "token.endpoint.auth.signing.max.exp",
+        holds,
+        "a limit on how long its assertions hold",
+    ),
     (
         Of::Client,
         "authenticationFlowBindingOverrides",
@@ -211,7 +346,10 @@ pub(super) fn asked(
     body: &Map<String, Value>,
 ) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
     let entries = NOT_SUPPORTED.iter().filter(move |entry| entry.0 == of);
-    let asked = entries.filter(|entry| body.get(entry.1).is_some_and(entry.2));
+    let asked = entries.filter(|entry| {
+        let given = body.get(entry.1).filter(|given| !given.is_null());
+        given.is_some_and(entry.2)
+    });
     asked.map(|(_, field, _, why)| (*field, *why))
 }
 

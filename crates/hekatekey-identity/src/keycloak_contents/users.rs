@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::keycloak_import::{
-    password_hash_from_keycloak, totp_secret_from_keycloak, CredentialExport,
+    password_hash_from_keycloak, totp_secret_from_keycloak, uuid_of, CredentialExport,
 };
 use crate::keycloak_representation::user;
 use crate::keycloak_storage::service_account_username;
@@ -55,14 +55,17 @@ impl Reader<'_> {
         let mut names = BTreeSet::new();
         let mut emails = BTreeSet::new();
         let accounts: BTreeSet<String> = self
-            .contents
-            .clients
+            .accounts
             .iter()
-            .filter(|client| has_service_account(client))
-            .map(|client| service_account_username(&client.client_id))
+            .map(|client| service_account_username(client))
             .collect();
         for body in self.list(self.body, "users") {
-            let username = string(body, "username").unwrap_or_default();
+            let service_account = string(body, "serviceAccountClientId");
+            let name = match service_account {
+                None if self.rules.email_as_username => "email",
+                _ => "username",
+            };
+            let username = string(body, name).unwrap_or_default();
             let username = username.trim().to_lowercase();
             let Some(key) = user_name_key(&username) else {
                 self.refused.invalid("users", "User name is missing");
@@ -71,7 +74,6 @@ impl Reader<'_> {
             let subject = format!("users {username}");
             let class = "UserRepresentation";
             self.fields(Of::User, class, &subject, body, &KNOWN, &DROPPED);
-            let service_account = string(body, "serviceAccountClientId");
             let reserved = service_account.is_none() && accounts.contains(&username);
             if !names.insert(key) || reserved {
                 self.refused
@@ -112,7 +114,7 @@ impl Reader<'_> {
     ) {
         let credentials = self.credentials(subject, body);
         let mapped = self.mapped(subject, body, "realmRoles", "clientRoles", true);
-        let id = self.account_id(subject, body);
+        let id = self.account_id(body);
         let name = |field: &str| {
             let name = string(body, field).filter(|name| !name.is_empty());
             name.map(str::to_string)
@@ -149,12 +151,12 @@ impl Reader<'_> {
     }
 
     /// Keycloak's id, kept when it is a UUID.
-    fn account_id(&mut self, subject: &str, body: &Map<String, Value>) -> Option<String> {
+    fn account_id(&mut self, body: &Map<String, Value>) -> Option<String> {
         let given = string(body, "id")?;
-        if uuid::Uuid::parse_str(given).is_ok_and(|id| !id.is_nil()) {
+        if uuid_of(Some(given)).is_some() {
             return Some(given.to_string());
         }
-        self.left_out(format!("{subject}: id (not a UUID)"));
+        self.left_out("users.id (not a UUID of Keycloak's: a new one is made)");
         None
     }
 
@@ -177,7 +179,7 @@ impl Reader<'_> {
         let mut groups = Vec::new();
         for given in self.names(subject, body, "groups") {
             let path = format!("/{}", given.trim_start_matches('/'));
-            if self.contents.groups.iter().any(|group| group.path == path) {
+            if self.groups.contains(&path) {
                 groups.push(path);
             } else {
                 let message = format!("no group {path} in the representation");
@@ -267,8 +269,7 @@ impl Reader<'_> {
         username: &str,
         body: &Map<String, Value>,
     ) {
-        let mut clients = self.contents.clients.iter();
-        let known = clients.any(|c| c.client_id == client && has_service_account(c));
+        let known = self.accounts.contains(client);
         if !known || username != service_account_username(client) {
             let message = "not the service account of a client with serviceAccountsEnabled";
             return self.refused.invalid(subject, message);
@@ -281,7 +282,7 @@ impl Reader<'_> {
         let mapped = self.mapped(subject, body, "realmRoles", "clientRoles", true);
         let account = PlannedServiceAccount {
             client: client.to_string(),
-            keycloak_id: self.account_id(subject, body),
+            keycloak_id: self.account_id(body),
             enabled: flag(body, "enabled") == Some(true),
             first_name: string(body, "firstName").map(str::to_string),
             last_name: string(body, "lastName").map(str::to_string),
@@ -294,8 +295,8 @@ impl Reader<'_> {
     }
 }
 
-fn has_service_account(client: &NewClient) -> bool {
-    let grants = client.parts.metadata.get("grant_types");
+pub(super) fn has_service_account(client: &ClientParts) -> bool {
+    let grants = client.metadata.get("grant_types");
     let mut grants = grants.and_then(Value::as_array).into_iter().flatten();
     grants.any(|grant| grant == GRANT_CLIENT_CREDENTIALS)
 }

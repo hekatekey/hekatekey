@@ -3,10 +3,14 @@
 //! ([`hekatekey_identity::keycloak_contents`]), checked against the settings
 //! the realm will have, its secrets sealed and hashed.
 
-use std::collections::BTreeSet;
+use std::time::Duration;
 
 use axum::http::StatusCode;
-use hekatekey_identity::keycloak_contents::{self, without_values, Contents, NewClient, Refused};
+use futures_util::future::BoxFuture;
+use futures_util::{stream, FutureExt, StreamExt, TryStreamExt};
+use hekatekey_identity::keycloak_contents::{
+    self, without_values, Contents, LeftOut, NewClient, NewUser, Refused, Rules,
+};
 use hekatekey_identity::keycloak_import::{
     hekatekey_client_id, ImportPlan, ImportRun, ImportSummary, IssuedSecret, NewRealm,
     PlannedClient, PlannedUser, Severity,
@@ -54,18 +58,55 @@ fn refused(refused: Refused) -> KcError {
     listed(status, problems.chain(unsupported).collect())
 }
 
+/// How long the clients, passwords and providers of a realm may take to be
+/// made ready: less than a request may.
+const PREPARED_IN: Duration = Duration::from_secs(20);
+
+/// [`prepared`], in the time there is for it.
+pub(super) async fn plan(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: (Uuid, &str),
+    settings: &EffectiveSettings,
+    body: &Map<String, Value>,
+) -> KcResult<(ImportPlan, LeftOut)> {
+    let prepared = prepared(state, admin, realm, settings, body);
+    tokio::time::timeout(PREPARED_IN, prepared)
+        .await
+        .unwrap_or_else(|_| {
+            let message = "its clients, passwords and identity providers took too long to \
+                           prepare: use `hekatekey import`, or fewer of them";
+            let status = StatusCode::GATEWAY_TIMEOUT;
+            Err(listed(status, vec![message.to_string()]))
+        })
+}
+
 /// The plan for the new realm `org_id`, whose settings will be `settings`,
 /// and what of `body` it leaves out.
-pub(super) async fn plan(
+async fn prepared(
     state: &HekatekeyState,
     admin: &Admin,
     (org_id, name): (Uuid, &str),
     settings: &EffectiveSettings,
     body: &Map<String, Value>,
-) -> KcResult<(ImportPlan, BTreeSet<String>)> {
+) -> KcResult<(ImportPlan, LeftOut)> {
     let policy = administrator_policy(settings);
     let fapi = settings.fapi_profile.is_fapi();
-    let contents = keycloak_contents::read(body, name, &policy, fapi).map_err(refused)?;
+    let email_as_username = settings.registration_email_as_username;
+    let (whole, realm) = (body.clone(), name.to_string());
+    let read = tokio::task::spawn_blocking(move || {
+        let rules = Rules {
+            realm: &realm,
+            registration: &policy,
+            fapi,
+            email_as_username,
+        };
+        keycloak_contents::read(&whole, rules)
+    });
+    let contents = read
+        .await
+        .map_err(|e| KcError::internal("reading a realm", e))?
+        .map_err(refused)?;
     let Contents {
         scopes,
         roles,
@@ -78,27 +119,23 @@ pub(super) async fn plan(
         user_profile,
         left_out,
     } = contents;
-    let mut clients = Vec::new();
-    for new in new_clients {
-        clients.push(client(state, admin, name, settings, new).await?);
-    }
-    let mut users = Vec::new();
-    for mut new in new_users {
-        if let Some(password) = new.password {
-            new.user.password_hash = Some(hashed(state, settings, &new.user, &password).await?);
-        }
-        users.push(new.user);
-    }
+    let clients = new_clients.into_iter();
+    let clients = clients.map(|new| client(state, admin, name, settings, new).boxed());
+    let clients = at_once(clients.collect()).await?;
+    let users = new_users.into_iter();
+    let users = at_once(
+        users
+            .map(|new| user(state, settings, new).boxed())
+            .collect(),
+    )
+    .await?;
+    let providers = new_providers.into_iter();
+    let providers = providers.map(|new| provider(state, org_id, new).boxed());
     let (mut identity_providers, mut saml_identity_providers) = (Vec::new(), Vec::new());
-    for new in new_providers {
-        match prepare(state, org_id, &new.representation).await {
-            Ok(NewProvider::Oidc(provider)) => identity_providers.push(*provider),
-            Ok(NewProvider::Saml(provider)) => saml_identity_providers.push(*provider),
-            Err(e) => {
-                let message = without_values(e.message());
-                let problem = format!("identityProviders {}: {message}", new.alias);
-                return Err(listed(e.status(), vec![problem]));
-            }
+    for provider in at_once(providers.collect()).await? {
+        match provider {
+            NewProvider::Oidc(provider) => identity_providers.push(*provider),
+            NewProvider::Saml(provider) => saml_identity_providers.push(*provider),
         }
     }
     let plan = ImportPlan {
@@ -117,6 +154,40 @@ pub(super) async fn plan(
         ..ImportPlan::default()
     };
     Ok((plan, left_out))
+}
+
+/// How many clients, users or providers are made ready at a time: each waits
+/// for a hash, or for the server of another.
+const AT_ONCE: usize = 4;
+
+async fn at_once<T>(all: Vec<BoxFuture<'_, KcResult<T>>>) -> KcResult<Vec<T>> {
+    stream::iter(all).buffered(AT_ONCE).try_collect().await
+}
+
+async fn user(
+    state: &HekatekeyState,
+    settings: &EffectiveSettings,
+    mut new: NewUser,
+) -> KcResult<PlannedUser> {
+    if let Some(password) = &new.password {
+        let hash = hashed(state, settings, &new.user, password).await?;
+        new.user.password_hash = Some(hash);
+    }
+    Ok(new.user)
+}
+
+async fn provider(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    new: keycloak_contents::NewProvider,
+) -> KcResult<NewProvider> {
+    prepare(state, org_id, &new.representation)
+        .await
+        .map_err(|e| {
+            let message = without_values(e.message());
+            let problem = format!("identityProviders {}: {message}", new.alias);
+            listed(e.status(), vec![problem])
+        })
 }
 
 /// As `POST /clients` prepares one.

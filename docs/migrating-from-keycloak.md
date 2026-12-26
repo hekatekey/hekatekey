@@ -99,7 +99,7 @@ platform operator and a realm that does not exist yet. It differs from
 `hekatekey import` in this:
 
 - **All or nothing.** Every item is one its own endpoint would create, or the
-  request is refused with the list of items that are not: `400` for what is
+  request is refused with the first 50 items that are not: `400` for what is
   wrong, `409` for what exists already (an account with the same email or id
   too), `501` for what is not supported. Nothing is left behind.
 - Not supported yet: mappers of identity providers and accounts linked to
@@ -107,7 +107,9 @@ platform operator and a realm that does not exist yet. It differs from
   assertions, sign-in flows of their own), required actions and temporary
   passwords, Authorization Services, protocol mappers, `fullScopeAllowed: false`
   and scope mappings, client policies, authentication flows other than
-  Keycloak's own, default groups, organizations, user federation, consents,
+  Keycloak's own or bound in place of them, `verifyEmail`, `sslRequired: all`,
+  a one-time code or passkey policy stricter than the one in force, `notBefore`
+  of a client, default groups, organizations, user federation, consents,
   credentials other than a password and one TOTP device.
 - Identity providers of both protocols are created with their secret sealed. A
   provider whose secret is masked in the export has none: set it again. A SAML
@@ -116,10 +118,16 @@ platform operator and a realm that does not exist yet. It differs from
   left out if it is the same as in Keycloak 26.8.4, and refused if it was
   changed.
 - What was left out is in the audit event `organization_created` (`leftOut`)
-  and in the log, by name: the answer has no place for it.
+  and in the log, by name and without the names of users: the answer has no
+  place for it. The same event names who was given a role that administers the
+  realm (`adminGrants`). `resetPasswordAllowed: false` is one of what is left
+  out: users can ask for a new password.
 - The realm gets its own signing keys: keys in the export are not taken.
-- The limits are 8 MB, 2,000 items, and 200 clients, identity providers and
-  passwords in clear together. Beyond them, use `hekatekey import`.
+- The limits are 8 MB, 2,000 items, 20,000 names that items give one another
+  (role mappings, composites, groups of users, client scopes of clients) and
+  credentials, 200 clients, identity providers and passwords in clear
+  together, and 20 seconds to prepare those. Beyond them, use
+  `hekatekey import`.
 
 ## Client ids
 
@@ -180,7 +188,7 @@ import rows of the
   changes. Rename one of them, or give the member the email first.
 - Passwords of users of a federation provider that is not imported
   (Kerberos, custom ones), password hashes with an
-  unsupported algorithm or more than 1,000,000 PBKDF2 iterations (the user
+  unsupported algorithm or [beyond the limits](#passwords) (the user
   resets), HOTP and non-default TOTP devices (the user enrolls again), WebAuthn
   and other credential types.
 
@@ -265,7 +273,8 @@ slug and the `hekatekey_keycloak_*` tables and updated in place, with nothing
 duplicated. A re-run never undoes a password changed (or rehashed at sign-in)
 in Hekatekey since the last import: the import remembers a fingerprint of the
 hash it wrote and replaces only a credential still equal to it. An existing
-TOTP enrollment is kept. Masked secrets are not regenerated on a re-run.
+TOTP enrollment is kept, and an account a platform operator disabled stays so.
+Masked secrets are not regenerated on a re-run.
 
 ## Passwords
 
@@ -278,6 +287,12 @@ import turns it into a PHC string without ever seeing the password:
   `aws_lc_rs::pbkdf2::verify` (constant-time comparison).
 - `argon2` (Keycloak's default since 24): `$argon2id$v=19$m=7168,t=5,p=1$…`,
   checked by the same Argon2 verifier as Hekatekey's own hashes.
+
+A hash that would make every sign-in attempt expensive is refused: more than
+1,000,000 PBKDF2 iterations (the default Keycloak has for `pbkdf2`, 1,300,000
+with SHA-1, is one of these), a hash or salt longer than 64 bytes, or Argon2
+with more than 64 MiB, 10 passes, 4 lanes, or 256 MiB in all its passes
+together.
 
 At the first successful sign-in the hash is replaced by Hekatekey's Argon2id
 (current parameters). A failed sign-in changes nothing, and an unknown name

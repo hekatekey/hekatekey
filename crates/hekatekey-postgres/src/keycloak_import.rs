@@ -27,8 +27,8 @@ use hekatekey_identity::client::{hash_client_secret, verify_client_secret_hash};
 use hekatekey_identity::keycloak_admin_roles::{realm_management_client_id, REALM_MANAGEMENT};
 use hekatekey_identity::keycloak_contents::{NewScope, ScopeNames};
 use hekatekey_identity::keycloak_import::{
-    Finding, GeneratedSecret, ImportPlan, ImportRun, ImportSummary, NewRealm, PlannedClient,
-    PlannedSamlClient, PlannedServiceAccount, PlannedUser, Severity,
+    AdminGrant, Finding, GeneratedSecret, ImportPlan, ImportRun, ImportSummary, NewRealm,
+    PlannedClient, PlannedSamlClient, PlannedServiceAccount, PlannedUser, Severity,
 };
 use hekatekey_identity::keycloak_storage::{service_account_username, ServiceAccount};
 use hekatekey_identity::ldap::store::Link;
@@ -62,7 +62,15 @@ use crate::settings_store::put_in;
 const MEMBERSHIP_ROLES: [&str; 4] = ["owner", "admin", "member", "viewer"];
 
 fn db_err(e: sqlx::Error) -> Error {
-    Error::Internal(format!("keycloak import: {e}"))
+    let code = e.as_database_error().and_then(|e| e.code());
+    match code.as_deref() {
+        // Something written meanwhile is in the way, or was locked in
+        // another order.
+        Some("23505" | "40P01") => Error::Conflict(
+            "another request was changing the same at that time: nothing was written".to_string(),
+        ),
+        _ => Error::Internal(format!("keycloak import: {e}")),
+    }
 }
 
 fn fingerprint(hash: &str) -> String {
@@ -237,7 +245,14 @@ pub async fn import(
             );
         }
     }
-    for user in &plan.users {
+    // In one order in every import, as each locks the accounts it finds; and
+    // who has an email before who only goes by it.
+    let mut users: Vec<&PlannedUser> = plan.users.iter().collect();
+    users.sort_by_cached_key(|user| {
+        let email = user.email.as_deref().map(str::to_lowercase);
+        (email.is_none(), email, &user.username)
+    });
+    for user in users {
         write_user(
             &mut tx,
             org_id,
@@ -303,6 +318,9 @@ pub async fn import(
         );
     }
 
+    if run.new_realm.is_some() {
+        summary.admin_grants = admin_grants(&mut tx, org_id).await?;
+    }
     // A new realm is as it was asked for, or there is none.
     summary.refused = run.new_realm.is_some()
         && summary
@@ -315,6 +333,63 @@ pub async fn import(
         tx.commit().await.map_err(db_err)?;
     }
     Ok(summary)
+}
+
+/// Whoever a role of `realm-management` was mapped to in `org_id`, itself or
+/// in a composite.
+async fn admin_grants(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+) -> Result<Vec<AdminGrant>, Error> {
+    let rows: Vec<(String, Uuid, Vec<String>)> = sqlx::query_as(
+        "WITH RECURSIVE carries (role_id, name) AS ( \
+             SELECT role_id, name FROM hekatekey_keycloak_roles WHERE org_id = $1 AND client_id = $2 \
+             UNION \
+             SELECT c.parent_id, a.name FROM hekatekey_keycloak_role_composites c \
+             JOIN carries a ON a.role_id = c.child_id \
+             JOIN hekatekey_keycloak_roles r ON r.role_id = c.parent_id \
+             WHERE r.client_id IS DISTINCT FROM $2 \
+         ), held (kind, id, role_id) AS ( \
+             SELECT 'user', user_id, role_id FROM hekatekey_keycloak_user_roles WHERE org_id = $1 \
+             UNION ALL \
+             SELECT 'serviceAccount', r.user_id, r.role_id \
+             FROM hekatekey_keycloak_service_account_roles r \
+             JOIN hekatekey_keycloak_service_accounts a \
+                 ON a.user_id = r.user_id AND a.org_id = $1 \
+             UNION ALL \
+             SELECT 'group', r.group_id, r.role_id FROM hekatekey_keycloak_group_roles r \
+             JOIN hekatekey_groups g ON g.group_id = r.group_id AND g.org_id = $1 \
+             UNION ALL \
+             SELECT 'role', c.parent_id, c.child_id FROM hekatekey_keycloak_role_composites c \
+             JOIN hekatekey_keycloak_roles r ON r.role_id = c.parent_id AND r.org_id = $1 \
+             WHERE r.client_id IS DISTINCT FROM $2 \
+         ) \
+         SELECT h.kind, h.id, array_agg(DISTINCT c.name ORDER BY c.name) \
+         FROM held h JOIN carries c ON c.role_id = h.role_id GROUP BY h.kind, h.id \
+         ORDER BY h.kind, h.id",
+    )
+    .bind(org_id)
+    .bind(realm_management_client_id(org_id))
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    let grants = rows.into_iter();
+    Ok(grants
+        .map(|(to, id, roles)| AdminGrant { to, id, roles })
+        .collect())
+}
+
+/// Whether nobody has `id` as a subject: neither an account nor the service
+/// account of a client, in any realm.
+async fn is_free(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM hekatekey_users WHERE user_id = $1) \
+         AND NOT EXISTS (SELECT 1 FROM hekatekey_keycloak_service_accounts WHERE user_id = $1)",
+    )
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db_err)
 }
 
 fn refused(mut summary: ImportSummary, subject: &str, message: &str) -> ImportSummary {
@@ -916,14 +991,7 @@ async fn write_user(
             None => {
                 // Keycloak's user id, unless an account already has it.
                 let kept = match user.account_id() {
-                    Some(id) => sqlx::query_scalar::<_, bool>(
-                        "SELECT NOT EXISTS (SELECT 1 FROM hekatekey_users WHERE user_id = $1)",
-                    )
-                    .bind(id)
-                    .fetch_one(&mut **tx)
-                    .await
-                    .map_err(db_err)?
-                    .then_some(id),
+                    Some(id) => is_free(tx, id).await?.then_some(id),
                     None => None,
                 };
                 if kept.is_none() && user.account_id().is_some() {
@@ -949,17 +1017,16 @@ async fn write_user(
     let created = owned && known_member.is_none();
     let mut new_fingerprint = last_hash.clone();
     if owned {
+        // `disabled_at` is a platform operator's, not the export's.
         sqlx::query(
             "UPDATE hekatekey_users SET email = coalesce($2, email), display_name = $3, \
-                 email_verified = CASE WHEN $2 IS NULL THEN email_verified ELSE $5 END, \
-                 updated_at = now(), \
-                 disabled_at = CASE WHEN $4 THEN NULL ELSE disabled_at END \
+                 email_verified = CASE WHEN $2 IS NULL THEN email_verified ELSE $4 END, \
+                 updated_at = now() \
              WHERE user_id = $1",
         )
         .bind(user_id)
         .bind(account_email)
         .bind(&user.display_name)
-        .bind(user.enabled)
         .bind(user.email_verified)
         .execute(&mut **tx)
         .await
@@ -1191,15 +1258,7 @@ async fn write_service_account(
         None => {
             // Keycloak's id, unless another user has it.
             let kept = match exported.and_then(PlannedServiceAccount::account_id) {
-                Some(id) => sqlx::query_scalar::<_, bool>(
-                    "SELECT NOT EXISTS (SELECT 1 FROM hekatekey_users WHERE user_id = $1) \
-                     AND NOT EXISTS (SELECT 1 FROM hekatekey_keycloak_service_accounts WHERE user_id = $1)",
-                )
-                .bind(id)
-                .fetch_one(&mut **tx)
-                .await
-                .map_err(db_err)?
-                .then_some(id),
+                Some(id) => is_free(tx, id).await?.then_some(id),
                 None => None,
             };
             let username = service_account_username(&client.keycloak_client_id);

@@ -19,6 +19,7 @@ use chrono::{DateTime, Utc};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::browser_headers::BrowserHeaders;
 use hekatekey_identity::brute_force::{is_brute_force, BruteForce};
+use hekatekey_identity::keycloak_contents::LeftOut;
 use hekatekey_identity::keycloak_import::{ImportPlan, NewRealm};
 use hekatekey_identity::keycloak_realm::{self, REALM_COLLECTIONS};
 use hekatekey_identity::keycloak_storage::KeycloakRealm;
@@ -32,8 +33,8 @@ use uuid::Uuid;
 
 use super::clients::actor;
 use super::{
-    contents, created, db, find_realm, log_without_effect, object, realm_name, without_effect,
-    Admin, KcError, KcResult, Realm, MASTER_REALM,
+    contents, created, db, find_realm, log_without_effect, realm_name, typed, without_effect,
+    Admin, KcError, KcResult, Kind, Realm, MASTER_REALM,
 };
 use crate::auth::admin_routes::sign_out_organization;
 use crate::keycloak::mail;
@@ -724,7 +725,7 @@ pub(super) async fn create(
     let Json(body) = Json::<Value>::from_request(request, &state)
         .await
         .map_err(|rejection| KcError::raw(rejection.into_response()))?;
-    let body = object(body)?;
+    let body = typed(Kind::Realm, body)?;
     check_fields(&body)?;
     let name = body
         .get("realm")
@@ -776,18 +777,65 @@ pub(super) async fn create(
         enabled,
         document: kept_document(json!({}), &body),
     };
-    let summary = contents::write(&state, &in_force, &plan, new_realm).await?;
-    let created_event = AuditEventType::OrganizationCreated;
+    let location = format!("/admin/realms/{name}");
+    let new = NewContents {
+        settings: in_force,
+        plan,
+        realm: new_realm,
+        left_out,
+        body,
+    };
+    // Once begun it goes on, told and all, when the caller does not wait.
+    let written = tokio::spawn(write_new(state.clone(), admin, new));
+    let inert = written
+        .await
+        .map_err(|e| KcError::internal("creating a realm", e))??;
+    Ok(without_effect(created(&state, &location).await, &inert))
+}
+
+struct NewContents {
+    settings: EffectiveSettings,
+    plan: ImportPlan,
+    realm: NewRealm,
+    left_out: LeftOut,
+    body: Map<String, Value>,
+}
+
+/// Write the realm and tell it; what of its own fields has no effect. A
+/// realm that is written is an answer of success, whatever fails after.
+async fn write_new(state: HekatekeyState, admin: Admin, new: NewContents) -> KcResult<Vec<String>> {
+    let NewContents { plan, body, .. } = new;
+    let (org_id, enabled, name) = (new.realm.org_id, new.realm.enabled, &plan.slug);
+    let summary = contents::write(&state, &new.settings, &plan, new.realm).await?;
+
+    let failed = |what: &str, e: KcError| {
+        tracing::error!(%org_id, error = e.message(), "keycloak admin: {what} of a new realm");
+    };
+    let mut inert = keycloak_realm::realm_without_effect(&body);
+    match idle_framing(&state, org_id, &body).await {
+        Ok(idle) => inert.extend(idle),
+        Err(e) => failed("reading the security headers", e),
+    }
+    match contradictions(&state, org_id, &body).await {
+        Ok(contradictions) => inert.extend(contradictions),
+        Err(e) => failed("reading the password policies", e),
+    }
+    let oidc = plan.identity_providers.iter().map(|p| &p.alias);
+    let saml = plan.saml_identity_providers.iter().map(|p| &p.alias);
+    let providers: Vec<&String> = oidc.chain(saml).collect();
     // The answer has no place for what was left out: the log has.
+    let left_out = new.left_out.told();
     let told = json!({
-        "name": display_name,
+        "name": plan.display_name,
         "clients": summary.clients_created,
         "roles": summary.roles,
         "groups": summary.groups,
         "users": summary.users_created,
-        "identityProviders": plan.identity_providers.len() + plan.saml_identity_providers.len(),
+        "identityProviders": providers,
+        "adminGrants": summary.admin_grants,
         "leftOut": left_out,
     });
+    let created_event = AuditEventType::OrganizationCreated;
     admin.audit(&state, org_id, created_event, None, told).await;
     if !enabled {
         let event = AuditEventType::OrganizationSuspended;
@@ -801,17 +849,11 @@ pub(super) async fn create(
             "keycloak admin: not in the new realm"
         );
     }
-    state
-        .settings
-        .reload()
-        .await
-        .map_err(|e| KcError::internal("reloading settings", e))?;
-    let mut inert = keycloak_realm::realm_without_effect(&body);
-    inert.extend(idle_framing(&state, org_id, &body).await?);
-    inert.extend(contradictions(&state, org_id, &body).await?);
-    log_without_effect("realm", &name, &inert);
-    let response = created(&state, &format!("/admin/realms/{name}")).await;
-    Ok(without_effect(response, &inert))
+    if let Err(e) = state.settings.reload().await {
+        tracing::error!(%org_id, error = %e, "keycloak admin: reloading the settings of a new realm");
+    }
+    log_without_effect("realm", name, &inert);
+    Ok(inert)
 }
 
 async fn set_enabled(
@@ -864,7 +906,7 @@ pub(super) async fn update(
         ));
     }
     let realm: Realm = admin.realm(&state, &realm).await?;
-    let body = object(body)?;
+    let body = typed(Kind::Realm, body)?;
     check_fields(&body)?;
     let current = load(&state, realm.org_id).await?;
     let before = representation(&state, &current).await?;

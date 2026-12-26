@@ -24,6 +24,11 @@ pub enum Error {
     #[error("{entity} not found: {id}")]
     NotFound { entity: &'static str, id: String },
 
+    /// What is there already, or was changed meanwhile, stands in the way
+    /// (409).
+    #[error("Conflict: {0}")]
+    Conflict(String),
+
     /// A bug or an invariant that did not hold (500).
     #[error("Internal server error: {0}")]
     Internal(String),
@@ -41,6 +46,7 @@ impl Error {
             Self::Forbidden(_) => 403,
             Self::Validation { .. } => 400,
             Self::NotFound { .. } => 404,
+            Self::Conflict(_) => 409,
             Self::Internal(_) | Self::Database(_) => 500,
         }
     }
@@ -51,6 +57,7 @@ impl Error {
             Self::Forbidden(_) => "FORBIDDEN",
             Self::Validation { .. } => "VALIDATION_ERROR",
             Self::NotFound { .. } => "RESOURCE_NOT_FOUND",
+            Self::Conflict(_) => "CONFLICT",
             Self::Internal(_) => "INTERNAL_SERVER_ERROR",
             Self::Database(_) => "DATABASE_ERROR",
         }

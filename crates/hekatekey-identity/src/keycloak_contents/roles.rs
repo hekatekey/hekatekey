@@ -5,7 +5,7 @@ use crate::keycloak_representation::{group, role};
 
 /// A role: the Keycloak `clientId` of its client, `None` for the realm's,
 /// and its name.
-type RoleKey = (Option<String>, String);
+pub(super) type RoleKey = (Option<String>, String);
 
 /// The roles something is mapped to.
 #[derive(Default)]
@@ -28,11 +28,15 @@ impl Reader<'_> {
         for body in self.list(given, "realm") {
             all.push((None, body));
         }
-        let by_client = given.get("client").and_then(Value::as_object);
+        let by_client = match given.get("client") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(by_client)) => Some(by_client),
+            Some(_) => return self.refused.invalid("roles", "client: an object"),
+        };
         for (client, _) in by_client.into_iter().flatten() {
             let bodies = by_client.map(|clients| self.list(clients, client));
             let bodies = bodies.unwrap_or_default();
-            if !self.stock.has_client(client) && !self.has_client(client) {
+            if !self.stock.has_client(client) && !self.clients.contains(client) {
                 let message = "roles of a client that is not in the representation";
                 self.refused.invalid(&format!("roles of {client}"), message);
                 continue;
@@ -53,18 +57,18 @@ impl Reader<'_> {
         }
     }
 
-    fn has_client(&self, id: &str) -> bool {
-        let contents = &self.contents;
-        contents.clients.iter().any(|client| client.client_id == id)
-            || contents
-                .saml_clients
-                .iter()
-                .any(|client| client.keycloak_client_id == id)
+    fn role_index(&self, client: Option<&str>, name: &str) -> Option<usize> {
+        let key = (client.map(str::to_string), name.to_string());
+        self.roles.get(&key).copied()
     }
 
-    fn role_index(&self, client: Option<&str>, name: &str) -> Option<usize> {
-        let mut roles = self.contents.roles.iter();
-        roles.position(|role| role.client.as_deref() == client && role.name == name)
+    /// Plan `role`; its place.
+    fn add_role(&mut self, role: PlannedRole) -> usize {
+        let at = self.contents.roles.len();
+        self.roles
+            .insert((role.client.clone(), role.name.clone()), at);
+        self.contents.roles.push(role);
+        at
     }
 
     /// Plan one role; its place and the composites it is still to be given.
@@ -122,15 +126,21 @@ impl Reader<'_> {
                 .conflict(&subject, "a role with this name already exists");
             return None;
         }
-        self.contents.roles.push(PlannedRole {
+        let at = self.add_role(PlannedRole {
             client: client.map(str::to_string),
             name,
             description: fields.description,
             attributes: fields.attributes.unwrap_or_else(|| json!({})),
             composites: None,
         });
-        let composites = body.get("composites").and_then(Value::as_object)?;
-        Some((self.contents.roles.len() - 1, composites))
+        match body.get("composites") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(composites)) => Some((at, composites)),
+            Some(_) => {
+                self.refused.invalid(&subject, "composites: an object");
+                None
+            }
+        }
     }
 
     /// The roles `body` names in its `realm` and `client` members. As in
@@ -191,7 +201,7 @@ impl Reader<'_> {
             self.refused.unsupported(subject, &message);
             return false;
         }
-        if client.is_some_and(|client| !self.has_client(client)) {
+        if client.is_some_and(|client| !self.clients.contains(client)) {
             let message = format!("{shown}: no such client in the representation");
             self.refused.invalid(subject, &message);
             return false;
@@ -201,7 +211,7 @@ impl Reader<'_> {
             self.refused.invalid(subject, &message);
             return false;
         }
-        self.contents.roles.push(PlannedRole {
+        self.add_role(PlannedRole {
             client: client.map(str::to_string),
             name: name.to_string(),
             description: None,
@@ -236,17 +246,27 @@ impl Reader<'_> {
             waiting.insert(key(role), children);
         }
         // Take away the roles whose children are all gone: a cycle stays.
-        loop {
-            let done: Vec<RoleKey> = waiting
-                .iter()
-                .filter(|(_, children)| !children.iter().any(|child| waiting.contains_key(child)))
-                .map(|(role, _)| role.clone())
-                .collect();
-            if done.is_empty() {
-                break;
+        let mut parents: BTreeMap<RoleKey, Vec<RoleKey>> = BTreeMap::new();
+        for (role, children) in &waiting {
+            for child in children.iter().filter(|child| waiting.contains_key(child)) {
+                parents.entry(child.clone()).or_default().push(role.clone());
             }
-            for role in done {
-                waiting.remove(&role);
+        }
+        let mut left: BTreeMap<RoleKey, usize> = waiting.keys().map(|k| (k.clone(), 0)).collect();
+        for role in parents.values().flatten() {
+            *left.entry(role.clone()).or_default() += 1;
+        }
+        let free = left.iter().filter(|(_, children)| **children == 0);
+        let mut done: Vec<RoleKey> = free.map(|(role, _)| role.clone()).collect();
+        while let Some(role) = done.pop() {
+            waiting.remove(&role);
+            for parent in parents.remove(&role).unwrap_or_default() {
+                if let Some(children) = left.get_mut(&parent) {
+                    *children -= 1;
+                    if *children == 0 {
+                        done.push(parent);
+                    }
+                }
             }
         }
         for (client, name) in waiting.keys() {
@@ -287,7 +307,7 @@ impl Reader<'_> {
             Ok(attributes) => attributes.unwrap_or_else(|| json!({})),
             Err(refusal) => return self.refused.refusal(&subject, &refusal),
         };
-        if self.contents.groups.iter().any(|group| group.path == path) {
+        if !self.groups.insert(path.clone()) {
             self.refused
                 .conflict(&subject, "a group with this name already exists there");
             return;

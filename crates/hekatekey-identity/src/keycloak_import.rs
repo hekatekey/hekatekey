@@ -42,7 +42,7 @@ use uuid::Uuid;
 use crate::broker::NewIdentityProvider;
 use crate::browser_headers::BrowserHeaders;
 use crate::brute_force::{self, BruteForce};
-use crate::credential::MAX_PBKDF2_ITERATIONS;
+use crate::credential::{MAX_HASH_BYTES, MAX_PBKDF2_ITERATIONS};
 use crate::keycloak_admin_roles::{AdminRole, REALM_MANAGEMENT};
 use crate::keycloak_contents::{NewScope, ScopeNames};
 use crate::keycloak_realm;
@@ -111,9 +111,22 @@ pub struct ImportSummary {
     /// Findings only the database could tell (validation, existing data).
     pub findings: Vec<Finding>,
     pub dry_run: bool,
+    /// Who holds a role that administers a new realm, and through what.
+    pub admin_grants: Vec<AdminGrant>,
     /// Nothing was written: `findings` says what stands in the way of the
     /// realm [`ImportRun::new_realm`] asks for.
     pub refused: bool,
+}
+
+/// A holder of roles of `realm-management`, by itself or through the roles
+/// mapped to it.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct AdminGrant {
+    /// `user`, `serviceAccount`, `group` or `role`.
+    pub to: String,
+    pub id: Uuid,
+    /// The roles of `realm-management` it gives.
+    pub roles: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -581,11 +594,13 @@ pub struct ImportPlan {
     pub findings: Vec<Finding>,
 }
 
-/// A Keycloak user id as a UUID, when it is one (Keycloak's default).
-fn uuid_of(keycloak_id: Option<&str>) -> Option<uuid::Uuid> {
+/// A Keycloak user id as a UUID, when it is one (Keycloak's default). Not
+/// one of the form this server derives from the id of a client
+/// ([`crate::oauth_client::client_subject_uuid`]): those are its own.
+pub(crate) fn uuid_of(keycloak_id: Option<&str>) -> Option<uuid::Uuid> {
     keycloak_id
         .and_then(|id| uuid::Uuid::parse_str(id).ok())
-        .filter(|id| !id.is_nil())
+        .filter(|id| !id.is_nil() && id.get_version() != Some(uuid::Version::Custom))
 }
 
 impl PlannedServiceAccount {
@@ -2090,6 +2105,14 @@ fn decode_b64(raw: &str, what: &str) -> Result<Vec<u8>, String> {
         .map_err(|_| format!("{what} is not base64"))
 }
 
+/// The most memory (KiB), passes and lanes an imported Argon2 hash may ask
+/// for, and the most memory times passes: every sign-in attempt pays it.
+/// Keycloak's defaults are 7168 KiB, 5 passes, 1 lane.
+const MAX_ARGON2_MEMORY: u32 = 65_536;
+const MAX_ARGON2_ITERATIONS: u32 = 10;
+const MAX_ARGON2_PARALLELISM: u32 = 4;
+const MAX_ARGON2_WORK: u64 = 262_144;
+
 /// A Keycloak `password` credential as a PHC string
 /// [`crate::credential::verify_password`] accepts:
 /// `$pbkdf2-sha256$i=27500$<salt>$<hash>` for PBKDF2, `$argon2id$v=19$...`
@@ -2104,6 +2127,9 @@ pub fn password_hash_from_keycloak(credential: &CredentialExport) -> Result<Stri
     let salt = decode_b64(secret.salt.as_deref().unwrap_or(""), "the salt")?;
     if salt.is_empty() || hash.len() < 16 {
         return Err("salt or hash missing".to_string());
+    }
+    if salt.len() > MAX_HASH_BYTES || hash.len() > MAX_HASH_BYTES {
+        return Err(format!("salt or hash longer than {MAX_HASH_BYTES} bytes"));
     }
     let algorithm = data.algorithm.as_deref().unwrap_or("pbkdf2-sha256");
     let iterations = data.hash_iterations.unwrap_or(0);
@@ -2151,8 +2177,12 @@ pub fn password_hash_from_keycloak(credential: &CredentialExport) -> Result<Stri
                 .parse()
                 .map_err(|_| "Argon2 parallelism".to_string())?;
             let iterations = if iterations == 0 { 5 } else { iterations };
-            // Bounds of what the verifier is asked to spend per attempt.
-            if memory > 1_048_576 || iterations > 100 || parallelism > 16 {
+            let work = u64::from(memory) * u64::from(iterations);
+            if memory > MAX_ARGON2_MEMORY
+                || iterations > MAX_ARGON2_ITERATIONS
+                || parallelism > MAX_ARGON2_PARALLELISM
+                || work > MAX_ARGON2_WORK
+            {
                 return Err("Argon2 parameters beyond what a sign-in may cost".to_string());
             }
             let phc = format!(
@@ -2291,6 +2321,34 @@ mod tests {
             serde_json::json!({"hashIterations": 50_000_000, "algorithm": "pbkdf2-sha256"}),
         );
         assert!(password_hash_from_keycloak(&huge).is_err());
+    }
+
+    /// Every attempt to sign in pays for the hash.
+    #[test]
+    fn a_hash_costs_a_sign_in_so_much_at_most() {
+        let pbkdf2 = |salt: usize, hash: usize| {
+            let secret = json!({ "value": STANDARD.encode(vec![1u8; hash]),
+                "salt": STANDARD.encode(vec![1u8; salt]) });
+            let data = json!({ "hashIterations": 1000, "algorithm": "pbkdf2-sha256" });
+            password_hash_from_keycloak(&credential("password", secret, data)).is_ok()
+        };
+        assert!(pbkdf2(16, 64) && pbkdf2(64, 64));
+        assert!(!pbkdf2(16, 65) && !pbkdf2(65, 64));
+        let argon2 = |memory: u32, iterations: u32, parallelism: u32| {
+            let secret = json!({ "value": STANDARD.encode([1u8; 32]),
+                "salt": STANDARD.encode([1u8; 16]) });
+            let data = json!({ "hashIterations": iterations, "algorithm": "argon2",
+                "additionalParameters": { "memory": [memory.to_string()],
+                    "parallelism": [parallelism.to_string()] } });
+            password_hash_from_keycloak(&credential("password", secret, data)).is_ok()
+        };
+        // Keycloak's, and those OWASP recommends.
+        for (memory, iterations) in [(7168, 5), (9216, 4), (12288, 3), (19456, 2), (47104, 1)] {
+            assert!(argon2(memory, iterations, 1), "{memory}");
+        }
+        assert!(argon2(65_536, 4, 4) && argon2(7168, 10, 1));
+        assert!(!argon2(65_537, 1, 1) && !argon2(7168, 11, 1) && !argon2(7168, 1, 5));
+        assert!(!argon2(65_536, 5, 1));
     }
 
     #[test]
