@@ -9,14 +9,17 @@ use uuid::Uuid;
 
 use super::keys::{NewSamlSigningKey, RealmSamlKey, SamlSigningKey};
 use super::models::{
-    NewSamlIdentityProvider, NewSamlServiceProvider, SamlAuthRequestRecord, SamlIdentityProvider,
-    SamlServiceProvider, UpdateSamlIdentityProvider, UpdateSamlServiceProvider,
+    MetadataUpdate, NewSamlIdentityProvider, NewSamlServiceProvider, SamlAuthRequestRecord,
+    SamlIdentityProvider, SamlServiceProvider, UpdateSamlIdentityProvider,
+    UpdateSamlServiceProvider,
 };
 use crate::signing_key::SealedPrivateKey;
 
 /// Organization-scoped storage for upstream SAML 2.0 Identity Providers.
 #[async_trait]
 pub trait SamlProviderStore: Send + Sync {
+    /// Fails with a 400 when the organization has a provider with the alias,
+    /// of any protocol.
     async fn create_provider(
         &self,
         input: &NewSamlIdentityProvider,
@@ -44,6 +47,23 @@ pub trait SamlProviderStore: Send + Sync {
     ) -> Result<Option<SamlIdentityProvider>, Error>;
 
     async fn delete_provider(&self, org_id: Uuid, provider_id: Uuid) -> Result<bool, Error>;
+
+    /// Whether the caller is to read the provider's metadata URL, which is
+    /// due. Nobody else is told so until `next`.
+    async fn claim_metadata_refresh(
+        &self,
+        provider_id: Uuid,
+        now: DateTime<Utc>,
+        next: DateTime<Utc>,
+    ) -> Result<bool, Error>;
+
+    /// Store what the metadata of `provider` said, unless somebody changed
+    /// the provider since it was read: `None` then.
+    async fn update_metadata(
+        &self,
+        provider: &SamlIdentityProvider,
+        update: &MetadataUpdate,
+    ) -> Result<Option<SamlIdentityProvider>, Error>;
 }
 
 /// Organization-scoped storage for downstream SAML 2.0 Service Providers (IdP clients).

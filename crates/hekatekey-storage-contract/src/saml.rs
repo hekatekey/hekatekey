@@ -4,10 +4,13 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, SubsecRound, Utc};
+use hekatekey_identity::broker::{IdentityProviderStore, NewIdentityProvider, ProviderPreset};
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::saml::keys::{generate_saml_signing_key, NewSamlSigningKey};
 use hekatekey_identity::saml::models::{
-    NewSamlServiceProvider, SamlClientSettings, SamlServiceProvider, UpdateSamlServiceProvider,
+    GroupMapping, MetadataSource, MetadataUpdate, NewSamlIdentityProvider, NewSamlServiceProvider,
+    SamlAuthRequestRecord, SamlClientSettings, SamlProviderSettings, SamlServiceProvider,
+    UpdateSamlIdentityProvider, UpdateSamlServiceProvider,
 };
 use hekatekey_identity::saml::store::{KeyStepOutcome, NewSamlParticipant, SamlStorage};
 use hekatekey_identity::saml::{NAMEID_FORMAT_PERSISTENT, NAMEID_FORMAT_TRANSIENT};
@@ -44,6 +47,7 @@ async fn states(saml: &Arc<dyn SamlStorage>) -> Vec<(String, SigningKeyState)> {
 /// The SAML stores and the others of the same backend.
 pub struct SamlStores {
     pub saml: Arc<dyn SamlStorage>,
+    pub identity_providers: Arc<dyn IdentityProviderStore>,
     pub stores: Stores,
 }
 
@@ -51,6 +55,7 @@ impl From<Storage> for SamlStores {
     fn from(storage: Storage) -> Self {
         SamlStores {
             saml: storage.saml.clone(),
+            identity_providers: storage.identity_providers.clone(),
             stores: storage.into(),
         }
     }
@@ -248,7 +253,7 @@ fn update_of(sp: &SamlServiceProvider) -> UpdateSamlServiceProvider {
     }
 }
 
-pub async fn a_service_provider_keeps_its_settings(SamlStores { saml, stores }: &SamlStores) {
+pub async fn a_service_provider_keeps_its_settings(SamlStores { saml, stores, .. }: &SamlStores) {
     let (acme, other) = (org(stores, "Acme").await, org(stores, "Other").await);
     let input = new_sp(acme, "one.test", Some("one"));
     let one = saml.create_service_provider(&input).await.unwrap();
@@ -292,7 +297,7 @@ fn participant(sp: &SamlServiceProvider, user_id: Uuid, session_id: Uuid) -> New
 }
 
 pub async fn an_ended_session_leaves_its_service_providers_to_be_told(
-    SamlStores { saml, stores }: &SamlStores,
+    SamlStores { saml, stores, .. }: &SamlStores,
 ) {
     let (hour, none) = (Duration::hours(1), Duration::zero());
     let acme = org(stores, "Acme").await;
@@ -408,7 +413,7 @@ pub async fn an_ended_session_leaves_its_service_providers_to_be_told(
     );
 }
 
-pub async fn a_replaced_session_is_no_logout(SamlStores { saml, stores }: &SamlStores) {
+pub async fn a_replaced_session_is_no_logout(SamlStores { saml, stores, .. }: &SamlStores) {
     let hour = Duration::hours(1);
     let acme = org(stores, "Acme").await;
     let user = member(stores, acme, "a@acme.test").await;
@@ -474,7 +479,7 @@ pub async fn a_replaced_session_is_no_logout(SamlStores { saml, stores }: &SamlS
 
 /// An OAuth client and a SAML one never have the same name in an
 /// organization, whoever comes first.
-pub async fn a_client_name_is_one_clients(SamlStores { saml, stores }: &SamlStores) {
+pub async fn a_client_name_is_one_clients(SamlStores { saml, stores, .. }: &SamlStores) {
     let keycloak = stores.keycloak.clone();
     let keycloak = keycloak.expect("a backend with SAML has a KeycloakStore");
     let (acme, other) = (org(stores, "Acme").await, org(stores, "Other").await);
@@ -512,7 +517,7 @@ pub async fn a_client_name_is_one_clients(SamlStores { saml, stores }: &SamlStor
     }
 }
 
-pub async fn a_persistent_name_id_is_given_once(SamlStores { saml, stores }: &SamlStores) {
+pub async fn a_persistent_name_id_is_given_once(SamlStores { saml, stores, .. }: &SamlStores) {
     let acme = org(stores, "Acme").await;
     let user = member(stores, acme, "a@acme.test").await;
     let asked: Vec<_> = (0..6)
@@ -570,7 +575,7 @@ pub async fn a_persistent_name_id_is_given_once(SamlStores { saml, stores }: &Sa
     assert!(stored[&user].get("team").is_none());
 }
 
-pub async fn a_realm_may_have_its_own_saml_key(SamlStores { saml, stores }: &SamlStores) {
+pub async fn a_realm_may_have_its_own_saml_key(SamlStores { saml, stores, .. }: &SamlStores) {
     let now = Utc::now().trunc_subsecs(6);
     let (acme, other) = (org(stores, "Acme").await, org(stores, "Other").await);
     assert!(saml.realm_saml_key(acme).await.unwrap().is_none());
@@ -586,4 +591,205 @@ pub async fn a_realm_may_have_its_own_saml_key(SamlStores { saml, stores }: &Sam
     assert!(saml.list_saml_keys().await.unwrap().is_empty());
     assert!(saml.delete_realm_saml_key(acme).await.unwrap());
     assert!(!saml.delete_realm_saml_key(acme).await.unwrap());
+}
+
+fn provider(org_id: Uuid, alias: &str) -> NewSamlIdentityProvider {
+    NewSamlIdentityProvider {
+        org_id,
+        alias: alias.into(),
+        display_name: "Acme SSO".into(),
+        entity_id: "https://idp.test".into(),
+        sso_url: "https://idp.test/sso".into(),
+        x509_certs_pem: vec!["one".into(), "two".into()],
+        name_id_format: NAMEID_FORMAT_PERSISTENT.into(),
+        want_assertions_signed: true,
+        enabled: true,
+        jit_provisioning: false,
+        settings: SamlProviderSettings::default(),
+        metadata_valid_until: None,
+        metadata_refresh_at: None,
+    }
+}
+
+pub async fn an_identity_provider_keeps_its_settings(SamlStores { saml, stores, .. }: &SamlStores) {
+    let org = org(stores, "Acme").await;
+    let now = Utc::now().trunc_subsecs(6);
+    let plain = saml.create_provider(&provider(org, "plain")).await.unwrap();
+    assert_eq!(plain.settings, SamlProviderSettings::default());
+    assert_eq!(plain.metadata_valid_until, None);
+
+    let settings = SamlProviderSettings {
+        link_by_email: true,
+        allow_idp_initiated: true,
+        group_mappings: vec![GroupMapping {
+            value: "engineering".into(),
+            group_id: Uuid::now_v7(),
+        }],
+        metadata: Some(MetadataSource {
+            url: "https://idp.test/metadata".into(),
+            certificate_pem: Some("pinned".into()),
+        }),
+    };
+    let update = UpdateSamlIdentityProvider {
+        display_name: plain.display_name.clone(),
+        entity_id: plain.entity_id.clone(),
+        sso_url: plain.sso_url.clone(),
+        x509_certs_pem: plain.x509_certs_pem.clone(),
+        name_id_format: plain.name_id_format.clone(),
+        want_assertions_signed: true,
+        enabled: true,
+        jit_provisioning: false,
+        settings: settings.clone(),
+        metadata_valid_until: Some(now),
+        metadata_refresh_at: Some(now),
+    };
+    saml.update_provider(org, plain.id, &update)
+        .await
+        .unwrap()
+        .unwrap();
+    // Found whatever the case of the alias.
+    let found = saml.get_provider_by_alias(org, "PLAIN").await.unwrap();
+    let found = found.unwrap();
+    assert_eq!(found.settings, settings);
+    assert_eq!(found.metadata_valid_until, Some(now));
+    assert_eq!(found.x509_certs_pem, ["one", "two"]);
+}
+
+pub async fn provider_metadata_is_refreshed_once_and_not_over_a_change(
+    SamlStores { saml, stores, .. }: &SamlStores,
+) {
+    let org = org(stores, "Acme").await;
+    let now = Utc::now().trunc_subsecs(6);
+    let at = |minutes| now + Duration::minutes(minutes);
+    let claim = |id, when, next| saml.claim_metadata_refresh(id, when, next);
+
+    let without = saml
+        .create_provider(&provider(org, "manual"))
+        .await
+        .unwrap();
+    assert!(!claim(without.id, at(1), at(2)).await.unwrap());
+
+    let mut new = provider(org, "by-url");
+    new.metadata_refresh_at = Some(at(10));
+    let read = saml.create_provider(&new).await.unwrap();
+    assert!(!claim(read.id, at(9), at(14)).await.unwrap());
+    let (one, other) = tokio::join!(
+        claim(read.id, at(10), at(15)),
+        claim(read.id, at(10), at(15))
+    );
+    assert!(one.unwrap() ^ other.unwrap());
+    assert!(!claim(read.id, at(14), at(20)).await.unwrap());
+
+    let update = MetadataUpdate {
+        sso_url: "https://idp.test/new".into(),
+        x509_certs_pem: vec!["three".into()],
+        valid_until: Some(at(60)),
+        refresh_at: at(30),
+    };
+    let stored = saml.update_metadata(&read, &update).await.unwrap().unwrap();
+    assert_eq!(stored.sso_url, update.sso_url);
+    assert_eq!(stored.x509_certs_pem, update.x509_certs_pem);
+    assert_eq!(stored.metadata_valid_until, update.valid_until);
+    assert_eq!(stored.settings, read.settings);
+    assert!(!claim(read.id, at(29), at(40)).await.unwrap());
+    assert!(claim(read.id, at(30), at(40)).await.unwrap());
+
+    // `read` is no longer what is stored.
+    assert!(saml
+        .update_metadata(&read, &update)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(saml
+        .update_metadata(&stored, &update)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+pub async fn an_alias_is_one_providers(stores: &SamlStores) {
+    let SamlStores {
+        saml,
+        identity_providers,
+        stores,
+    } = stores;
+    let (acme, globex) = (org(stores, "Acme").await, org(stores, "Globex").await);
+    let oidc = |org_id, alias: &str| NewIdentityProvider {
+        id: Uuid::now_v7(),
+        org_id,
+        alias: alias.into(),
+        display_name: "OIDC".into(),
+        provider_preset: ProviderPreset::GenericOidc,
+        issuer_url: "https://op.test".into(),
+        authorization_endpoint: "https://op.test/authorize".into(),
+        token_endpoint: "https://op.test/token".into(),
+        jwks_uri: Some("https://op.test/jwks".into()),
+        userinfo_endpoint: None,
+        client_id: "hekatekey".into(),
+        encrypted_client_secret: None,
+        scopes: vec!["openid".into()],
+        enabled: true,
+        jit_provisioning: false,
+        link_by_verified_email: false,
+    };
+    saml.create_provider(&provider(acme, "corp")).await.unwrap();
+    identity_providers.create(oidc(acme, "op")).await.unwrap();
+    let refused = [
+        identity_providers
+            .create(oidc(acme, "corp"))
+            .await
+            .unwrap_err(),
+        identity_providers
+            .create(oidc(acme, "op"))
+            .await
+            .unwrap_err(),
+        saml.create_provider(&provider(acme, "op"))
+            .await
+            .unwrap_err(),
+        saml.create_provider(&provider(acme, "corp"))
+            .await
+            .unwrap_err(),
+    ];
+    for error in refused {
+        assert_eq!(error.status_code(), 400, "{error}");
+    }
+    // Another organization's aliases are its own.
+    saml.create_provider(&provider(globex, "op")).await.unwrap();
+    identity_providers
+        .create(oidc(globex, "corp"))
+        .await
+        .unwrap();
+
+    // Whichever comes first, one of the two has it.
+    let raced = provider(acme, "raced");
+    let (one, other) = tokio::join!(
+        saml.create_provider(&raced),
+        identity_providers.create(oidc(acme, "raced"))
+    );
+    assert!(one.is_ok() ^ other.is_ok());
+}
+
+pub async fn a_saml_request_is_answered_once_for_its_interaction(
+    SamlStores { saml, stores, .. }: &SamlStores,
+) {
+    let org = org(stores, "Acme").await;
+    let corp = saml.create_provider(&provider(org, "corp")).await.unwrap();
+    let now = Utc::now().trunc_subsecs(6);
+    let record = SamlAuthRequestRecord {
+        request_id: "_request".into(),
+        org_id: org,
+        provider_id: corp.id,
+        relay_state: Some("/next".into()),
+        interaction_id: Some(Uuid::now_v7()),
+        created_at: now,
+        expires_at: now + Duration::minutes(10),
+        consumed_at: None,
+    };
+    saml.store_auth_request(&record).await.unwrap();
+    let consume = |provider| saml.consume_auth_request(org, provider, "_request", now);
+    assert!(consume(Uuid::now_v7()).await.unwrap().is_none());
+    let taken = consume(corp.id).await.unwrap().unwrap();
+    assert_eq!(taken.interaction_id, record.interaction_id);
+    assert_eq!(taken.relay_state, record.relay_state);
+    assert!(consume(corp.id).await.unwrap().is_none());
 }

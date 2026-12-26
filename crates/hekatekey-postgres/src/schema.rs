@@ -1071,6 +1071,12 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "Idle limit and remember-me of sessions, and per-client lifetimes",
         sql: crate::session_store::LIFETIME_MIGRATIONS,
     },
+    Migration {
+        version: "0021_saml_providers",
+        description:
+            "SAML identity providers: settings, metadata URL, and the sign-in they are for",
+        sql: crate::saml_store::PROVIDER_MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.

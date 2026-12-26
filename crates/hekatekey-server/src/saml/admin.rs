@@ -11,17 +11,17 @@ use hekatekey_identity::role::Role;
 use hekatekey_identity::saml::metadata::parse_idp_metadata;
 use hekatekey_identity::saml::models::{
     validate_alias, validate_entity_id, validate_http_url, validate_signing_certs,
-    validate_x509_cert_pem, NewSamlIdentityProvider, NewSamlServiceProvider, SamlClientSettings,
-    SamlIdentityProvider, SamlServiceProvider, UpdateSamlIdentityProvider,
-    UpdateSamlServiceProvider,
+    validate_x509_cert_pem, GroupMapping, MetadataSource, NewSamlIdentityProvider,
+    NewSamlServiceProvider, SamlClientSettings, SamlIdentityProvider, SamlProviderSettings,
+    SamlServiceProvider, UpdateSamlIdentityProvider, UpdateSamlServiceProvider,
 };
-use hekatekey_identity::saml::{name_id, NAMEID_FORMAT_EMAIL};
+use hekatekey_identity::saml::{name_id, SamlError, NAMEID_FORMAT_EMAIL};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::audit_saml;
+use super::{audit_saml, group_sync, provider_metadata};
 use crate::auth::login_hardening::ClientContext;
 use crate::auth::CurrentUser;
 use crate::state::HekatekeyState;
@@ -63,12 +63,27 @@ pub struct SamlProviderView {
     pub want_assertions_signed: bool,
     pub enabled: bool,
     pub jit_provisioning: bool,
+    /// Its word on an email signs in to the member who has it.
+    pub link_by_email: bool,
+    /// Accepts responses to no request of this server.
+    pub allow_idp_initiated: bool,
+    /// The groups it decides about.
+    pub group_mappings: Vec<SamlGroupMapping>,
+    pub metadata_url: Option<String>,
+    pub metadata_certificate_pem: Option<String>,
+    /// Until when its metadata holds. Past it nobody signs in with it.
+    pub metadata_valid_until: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
 impl From<SamlIdentityProvider> for SamlProviderView {
     fn from(p: SamlIdentityProvider) -> Self {
+        let (metadata_url, metadata_certificate_pem) = p
+            .settings
+            .metadata
+            .map(|m| (m.url, m.certificate_pem))
+            .unzip();
         Self {
             id: p.id,
             organization_id: p.org_id,
@@ -81,14 +96,37 @@ impl From<SamlIdentityProvider> for SamlProviderView {
             want_assertions_signed: p.want_assertions_signed,
             enabled: p.enabled,
             jit_provisioning: p.jit_provisioning,
+            link_by_email: p.settings.link_by_email,
+            allow_idp_initiated: p.settings.allow_idp_initiated,
+            group_mappings: p
+                .settings
+                .group_mappings
+                .into_iter()
+                .map(|m| SamlGroupMapping {
+                    value: m.value,
+                    group_id: m.group_id,
+                })
+                .collect(),
+            metadata_url,
+            metadata_certificate_pem: metadata_certificate_pem.flatten(),
+            metadata_valid_until: p.metadata_valid_until,
             created_at: p.created_at,
             updated_at: p.updated_at,
         }
     }
 }
 
+/// Who the provider puts in its group `value` is in group `groupId` here, and
+/// nobody else it signs in is.
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamlGroupMapping {
+    pub value: String,
+    pub group_id: Uuid,
+}
+
 /// Request to register an upstream SAML 2.0 Identity Provider.
-/// Supply either `metadataXml` (auto-populating `entityId`, `ssoUrl`, `x509CertsPem`
+/// Supply `metadataUrl` or `metadataXml` (either gives `entityId`, `ssoUrl`, `x509CertsPem`
 /// with every signing certificate, `nameIdFormat`) or explicit manual fields.
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -108,6 +146,25 @@ pub struct CreateSamlProviderRequest {
     pub enabled: bool,
     #[serde(default = "default_true")]
     pub jit_provisioning: bool,
+    /// Sign in to the member who has the email it asserts. SAML does not say
+    /// whether an email was verified: turn it on only for a provider that
+    /// verifies them.
+    #[serde(default)]
+    pub link_by_email: bool,
+    /// Accept responses to no request of this server. The user of the browser
+    /// may then not know who they are signed in as.
+    #[serde(default)]
+    pub allow_idp_initiated: bool,
+    /// The groups it decides about at every sign-in, none of which may
+    /// administer the realm. Other groups it names are ignored.
+    #[serde(default)]
+    pub group_mappings: Vec<SamlGroupMapping>,
+    /// Where its metadata is read from, `https` only, now and whenever it is
+    /// due. `ssoUrl` and `x509CertsPem` come from it.
+    pub metadata_url: Option<String>,
+    /// The certificate that signs the metadata. Without it, a change of
+    /// certificates or address must be signed with one it already uses.
+    pub metadata_certificate_pem: Option<String>,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -127,6 +184,25 @@ pub struct UpdateSamlProviderRequest {
     pub enabled: bool,
     #[serde(default = "default_true")]
     pub jit_provisioning: bool,
+    /// Sign in to the member who has the email it asserts. SAML does not say
+    /// whether an email was verified: turn it on only for a provider that
+    /// verifies them.
+    #[serde(default)]
+    pub link_by_email: bool,
+    /// Accept responses to no request of this server. The user of the browser
+    /// may then not know who they are signed in as.
+    #[serde(default)]
+    pub allow_idp_initiated: bool,
+    /// The groups it decides about at every sign-in, none of which may
+    /// administer the realm. Other groups it names are ignored.
+    #[serde(default)]
+    pub group_mappings: Vec<SamlGroupMapping>,
+    /// Where its metadata is read from, `https` only, now and whenever it is
+    /// due. `ssoUrl` and `x509CertsPem` come from it.
+    pub metadata_url: Option<String>,
+    /// The certificate that signs the metadata. Without it, a change of
+    /// certificates or address must be signed with one it already uses.
+    pub metadata_certificate_pem: Option<String>,
 }
 
 // ── Wire types: SAML Service Providers (IdP Clients) ─────────────────────
@@ -201,54 +277,177 @@ pub struct UpdateSamlClientRequest {
 
 // ── IdP provider resolution helper ───────────────────────────────────────
 
-fn resolve_idp_fields(
-    display_name: &str,
-    metadata_xml: Option<&str>,
-    entity_id: Option<&str>,
-    sso_url: Option<&str>,
-    x509_certs_pem: Option<&[String]>,
-    name_id_format: Option<&str>,
-) -> Result<(String, String, String, Vec<String>, String), ApiError> {
-    let display = display_name.trim();
-    if display.is_empty() || display.len() > 120 {
+/// What a create or an update says about the provider.
+struct ProviderInput {
+    display_name: String,
+    metadata_xml: Option<String>,
+    entity_id: Option<String>,
+    sso_url: Option<String>,
+    x509_certs_pem: Option<Vec<String>>,
+    name_id_format: Option<String>,
+    want_assertions_signed: bool,
+    enabled: bool,
+    jit_provisioning: bool,
+    link_by_email: bool,
+    allow_idp_initiated: bool,
+    group_mappings: Vec<SamlGroupMapping>,
+    metadata_url: Option<String>,
+    metadata_certificate_pem: Option<String>,
+}
+
+fn given(value: Option<String>) -> Option<String> {
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn metadata_unusable(reason: impl std::fmt::Display) -> ApiError {
+    bad_request(format!(
+        "the metadata at metadataUrl cannot be used: {reason}"
+    ))
+}
+
+/// Check the input and complete it from the metadata. `existing` is the
+/// provider it changes: with the same metadata URL and certificate, its
+/// certificates and address stay as they are.
+async fn prepare(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    input: ProviderInput,
+    existing: Option<&SamlIdentityProvider>,
+) -> Result<UpdateSamlIdentityProvider, ApiError> {
+    let invalid = |e: SamlError| bad_request(e.to_string());
+    let display_name = input.display_name.trim().to_string();
+    if display_name.is_empty() || display_name.len() > 120 {
         return Err(bad_request("displayName must be 1 to 120 characters"));
     }
-
-    let parsed = match metadata_xml.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(xml) => Some(parse_idp_metadata(xml).map_err(|e| bad_request(e.to_string()))?),
+    let mut name_id_format = given(input.name_id_format);
+    let metadata_xml = given(input.metadata_xml);
+    let certificate_pem = given(input.metadata_certificate_pem)
+        .map(|pem| validate_x509_cert_pem(&pem))
+        .transpose()
+        .map_err(invalid)?;
+    let source = match given(input.metadata_url) {
+        Some(url) => Some(MetadataSource {
+            url: validate_http_url("metadataUrl", &url).map_err(invalid)?,
+            certificate_pem,
+        }),
+        None if certificate_pem.is_some() => {
+            return Err(bad_request("metadataCertificatePem needs a metadataUrl"))
+        }
         None => None,
     };
 
-    let raw_entity_id = entity_id
-        .or_else(|| parsed.as_ref().map(|m| m.entity_id.as_str()))
-        .ok_or_else(|| bad_request("entityId is required (or provide metadataXml)"))?;
-    let entity_id = validate_entity_id(raw_entity_id).map_err(|e| bad_request(e.to_string()))?;
+    let (entity_id, sso_url, x509_certs_pem, valid_until, refresh_at);
+    if let Some(source) = &source {
+        if metadata_xml.is_some() || input.sso_url.is_some() || input.x509_certs_pem.is_some() {
+            return Err(bad_request(
+                "metadataXml, ssoUrl and x509CertsPem cannot be given with metadataUrl",
+            ));
+        }
+        let unchanged = existing.filter(|p| p.settings.metadata.as_ref() == Some(source));
+        if let Some(provider) = unchanged {
+            entity_id = provider.entity_id.clone();
+            sso_url = provider.sso_url.clone();
+            x509_certs_pem = provider.x509_certs_pem.clone();
+            valid_until = provider.metadata_valid_until;
+            refresh_at = Some(Utc::now());
+            name_id_format.get_or_insert_with(|| provider.name_id_format.clone());
+        } else {
+            let document = provider_metadata::read(state, source, Utc::now())
+                .await
+                .map_err(metadata_unusable)?;
+            name_id_format
+                .get_or_insert_with(|| document.parsed.preferred_name_id_format().to_string());
+            entity_id = validate_entity_id(&document.parsed.entity_id).map_err(invalid)?;
+            sso_url = document.update.sso_url;
+            x509_certs_pem = document.update.x509_certs_pem;
+            valid_until = document.update.valid_until;
+            refresh_at = Some(document.update.refresh_at);
+        }
+        if input
+            .entity_id
+            .is_some_and(|expected| expected.trim() != entity_id)
+        {
+            return Err(bad_request(format!(
+                "the metadata at metadataUrl describes {entity_id}, not entityId"
+            )));
+        }
+    } else {
+        let parsed = metadata_xml
+            .map(|xml| parse_idp_metadata(&xml))
+            .transpose()
+            .map_err(invalid)?;
+        let missing = |field: &str| {
+            bad_request(format!(
+                "{field} is required (or provide metadataUrl or metadataXml)"
+            ))
+        };
+        let raw = input
+            .entity_id
+            .or_else(|| parsed.as_ref().map(|m| m.entity_id.clone()))
+            .ok_or_else(|| missing("entityId"))?;
+        entity_id = validate_entity_id(&raw).map_err(invalid)?;
+        let raw = input
+            .sso_url
+            .or_else(|| {
+                parsed
+                    .as_ref()
+                    .and_then(|m| m.preferred_sso_url().map(str::to_string))
+            })
+            .ok_or_else(|| missing("ssoUrl"))?;
+        sso_url = validate_http_url("ssoUrl", &raw).map_err(invalid)?;
+        let raw = input
+            .x509_certs_pem
+            .or_else(|| parsed.as_ref().map(|m| m.x509_certs_pem.clone()))
+            .ok_or_else(|| missing("x509CertsPem"))?;
+        x509_certs_pem = validate_signing_certs(&raw).map_err(invalid)?;
+        if let Some(parsed) = &parsed {
+            name_id_format.get_or_insert_with(|| parsed.preferred_name_id_format().to_string());
+        }
+        valid_until = None;
+        refresh_at = None;
+    }
 
-    let raw_sso_url = sso_url
-        .or_else(|| parsed.as_ref().and_then(|m| m.preferred_sso_url()))
-        .ok_or_else(|| bad_request("ssoUrl is required (or provide metadataXml)"))?;
-    let sso_url =
-        validate_http_url("ssoUrl", raw_sso_url).map_err(|e| bad_request(e.to_string()))?;
-
-    let raw_certs = x509_certs_pem
-        .or_else(|| parsed.as_ref().map(|m| m.x509_certs_pem.as_slice()))
-        .ok_or_else(|| bad_request("x509CertsPem is required (or provide metadataXml)"))?;
-    let certs_pem = validate_signing_certs(raw_certs).map_err(|e| bad_request(e.to_string()))?;
-
-    let name_id_format = name_id_format
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| parsed.as_ref().map(|m| m.preferred_name_id_format()))
-        .unwrap_or(NAMEID_FORMAT_EMAIL)
-        .to_string();
-
-    Ok((
-        display.to_string(),
+    let group_mappings: Vec<GroupMapping> = input
+        .group_mappings
+        .into_iter()
+        .map(|m| GroupMapping {
+            value: m.value,
+            group_id: m.group_id,
+        })
+        .collect();
+    group_sync::check_mappings(state, org_id, &group_mappings).await?;
+    Ok(UpdateSamlIdentityProvider {
+        display_name,
         entity_id,
         sso_url,
-        certs_pem,
-        name_id_format,
-    ))
+        x509_certs_pem,
+        name_id_format: name_id_format.unwrap_or_else(|| NAMEID_FORMAT_EMAIL.to_string()),
+        want_assertions_signed: input.want_assertions_signed,
+        enabled: input.enabled,
+        jit_provisioning: input.jit_provisioning,
+        settings: SamlProviderSettings {
+            link_by_email: input.link_by_email,
+            allow_idp_initiated: input.allow_idp_initiated,
+            group_mappings,
+            metadata: source,
+        },
+        metadata_valid_until: valid_until,
+        metadata_refresh_at: refresh_at,
+    })
+}
+
+/// What the audit log keeps of a provider: what decides who signs in.
+fn audited(provider: &SamlIdentityProvider) -> serde_json::Value {
+    json!({
+        "providerId": provider.id,
+        "alias": provider.alias,
+        "entityId": provider.entity_id,
+        "metadataUrl": provider.settings.metadata.as_ref().map(|m| &m.url),
+        "linkByEmail": provider.settings.link_by_email,
+        "allowIdpInitiated": provider.settings.allow_idp_initiated,
+    })
 }
 
 // ── Routes: SAML Identity Providers ──────────────────────────────────────
@@ -297,29 +496,40 @@ pub async fn create_saml_provider(
 ) -> Result<(StatusCode, Json<SamlProviderView>), ApiError> {
     require_saml_manager(&user)?;
     let alias = validate_alias(&body.alias).map_err(|e| bad_request(e.to_string()))?;
-    let (display_name, entity_id, sso_url, x509_certs_pem, name_id_format) = resolve_idp_fields(
-        &body.display_name,
-        body.metadata_xml.as_deref(),
-        body.entity_id.as_deref(),
-        body.sso_url.as_deref(),
-        body.x509_certs_pem.as_deref(),
-        body.name_id_format.as_deref(),
-    )?;
-
+    let input = ProviderInput {
+        display_name: body.display_name,
+        metadata_xml: body.metadata_xml,
+        entity_id: body.entity_id,
+        sso_url: body.sso_url,
+        x509_certs_pem: body.x509_certs_pem,
+        name_id_format: body.name_id_format,
+        want_assertions_signed: body.want_assertions_signed,
+        enabled: body.enabled,
+        jit_provisioning: body.jit_provisioning,
+        link_by_email: body.link_by_email,
+        allow_idp_initiated: body.allow_idp_initiated,
+        group_mappings: body.group_mappings,
+        metadata_url: body.metadata_url,
+        metadata_certificate_pem: body.metadata_certificate_pem,
+    };
+    let fields = prepare(&state, user.org_id, input, None).await?;
     let created = state
         .saml
         .store
         .create_provider(&NewSamlIdentityProvider {
             org_id: user.org_id,
             alias,
-            display_name,
-            entity_id,
-            sso_url,
-            x509_certs_pem,
-            name_id_format,
-            want_assertions_signed: body.want_assertions_signed,
-            enabled: body.enabled,
-            jit_provisioning: body.jit_provisioning,
+            display_name: fields.display_name,
+            entity_id: fields.entity_id,
+            sso_url: fields.sso_url,
+            x509_certs_pem: fields.x509_certs_pem,
+            name_id_format: fields.name_id_format,
+            want_assertions_signed: fields.want_assertions_signed,
+            enabled: fields.enabled,
+            jit_provisioning: fields.jit_provisioning,
+            settings: fields.settings,
+            metadata_valid_until: fields.metadata_valid_until,
+            metadata_refresh_at: fields.metadata_refresh_at,
         })
         .await
         .map_err(|e| {
@@ -337,11 +547,7 @@ pub async fn create_saml_provider(
         Some(user.user_id),
         None,
         &ctx,
-        json!({
-            "providerId": created.id,
-            "alias": created.alias,
-            "entityId": created.entity_id,
-        }),
+        audited(&created),
     )
     .await;
 
@@ -366,14 +572,74 @@ pub async fn get_saml_provider(
     Path(provider_id): Path<Uuid>,
 ) -> Result<Json<SamlProviderView>, ApiError> {
     require_saml_manager(&user)?;
-    let provider = state
+    Ok(Json(find(&state, user.org_id, provider_id).await?.into()))
+}
+
+async fn find(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    provider_id: Uuid,
+) -> Result<SamlIdentityProvider, ApiError> {
+    state
         .saml
         .store
-        .get_provider(user.org_id, provider_id)
+        .get_provider(org_id, provider_id)
         .await
         .map_err(|e| internal_error("loading SAML provider", e))?
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "SAML provider not found"))?;
-    Ok(Json(provider.into()))
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "SAML provider not found"))
+}
+
+/// Read the provider's metadata URL now and take what it says.
+///
+/// Unlike when it is due, new certificates need no signature by a known one:
+/// the administrator who asks vouches for them. With `metadataCertificatePem`
+/// the document must be signed by it all the same.
+#[utoipa::path(
+    post,
+    path = "/organizations/current/saml/providers/{provider_id}/metadata",
+    tag = "saml",
+    params(("provider_id" = Uuid, Path, description = "SAML IdP id")),
+    responses(
+        (status = 200, description = "The SAML IdP with what its metadata says now", body = SamlProviderView),
+        (status = 400, description = "No metadata URL, or its document cannot be used", body = ErrorResponse),
+        (status = 403, description = "Not an owner or admin", body = ErrorResponse),
+        (status = 404, description = "Not found", body = ErrorResponse),
+        (status = 409, description = "The provider was changed meanwhile", body = ErrorResponse),
+    )
+)]
+pub async fn refresh_saml_provider_metadata(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+    ctx: ClientContext,
+    Path(provider_id): Path<Uuid>,
+) -> Result<Json<SamlProviderView>, ApiError> {
+    require_saml_manager(&user)?;
+    let provider = find(&state, user.org_id, provider_id).await?;
+    let source = provider
+        .settings
+        .metadata
+        .as_ref()
+        .ok_or_else(|| bad_request("this provider has no metadataUrl"))?;
+    let (updated, _) = provider_metadata::refresh(&state, &provider, source, true)
+        .await?
+        .map_err(metadata_unusable)?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "the provider was changed meanwhile; try again",
+            )
+        })?;
+    audit_saml(
+        &state,
+        AuditEventType::SamlProviderUpdated,
+        user.org_id,
+        Some(user.user_id),
+        None,
+        &ctx,
+        audited(&updated),
+    )
+    .await;
+    Ok(Json(updated.into()))
 }
 
 /// Update an upstream SAML 2.0 Identity Provider of the current organization.
@@ -398,32 +664,28 @@ pub async fn update_saml_provider(
     Json(body): Json<UpdateSamlProviderRequest>,
 ) -> Result<Json<SamlProviderView>, ApiError> {
     require_saml_manager(&user)?;
-    let (display_name, entity_id, sso_url, x509_certs_pem, name_id_format) = resolve_idp_fields(
-        &body.display_name,
-        body.metadata_xml.as_deref(),
-        body.entity_id.as_deref(),
-        body.sso_url.as_deref(),
-        body.x509_certs_pem.as_deref(),
-        body.name_id_format.as_deref(),
-    )?;
-
+    let existing = find(&state, user.org_id, provider_id).await?;
+    let input = ProviderInput {
+        display_name: body.display_name,
+        metadata_xml: body.metadata_xml,
+        entity_id: body.entity_id,
+        sso_url: body.sso_url,
+        x509_certs_pem: body.x509_certs_pem,
+        name_id_format: body.name_id_format,
+        want_assertions_signed: body.want_assertions_signed,
+        enabled: body.enabled,
+        jit_provisioning: body.jit_provisioning,
+        link_by_email: body.link_by_email,
+        allow_idp_initiated: body.allow_idp_initiated,
+        group_mappings: body.group_mappings,
+        metadata_url: body.metadata_url,
+        metadata_certificate_pem: body.metadata_certificate_pem,
+    };
+    let fields = prepare(&state, user.org_id, input, Some(&existing)).await?;
     let updated = state
         .saml
         .store
-        .update_provider(
-            user.org_id,
-            provider_id,
-            &UpdateSamlIdentityProvider {
-                display_name,
-                entity_id,
-                sso_url,
-                x509_certs_pem,
-                name_id_format,
-                want_assertions_signed: body.want_assertions_signed,
-                enabled: body.enabled,
-                jit_provisioning: body.jit_provisioning,
-            },
-        )
+        .update_provider(user.org_id, provider_id, &fields)
         .await
         .map_err(|e| internal_error("updating SAML provider", e))?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "SAML provider not found"))?;
@@ -435,11 +697,7 @@ pub async fn update_saml_provider(
         Some(user.user_id),
         None,
         &ctx,
-        json!({
-            "providerId": updated.id,
-            "alias": updated.alias,
-            "entityId": updated.entity_id,
-        }),
+        audited(&updated),
     )
     .await;
 

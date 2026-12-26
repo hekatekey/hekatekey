@@ -376,8 +376,27 @@ In the other direction, a SAML identity provider of an organization
 (`/organizations/current/saml/providers`) has a list of certificates,
 `x509CertsPem`, at most ten, and a response signed by any of them is accepted.
 Importing `metadataXml` keeps every certificate marked for signing or not marked
-at all. The metadata is not read again by itself: import it again when the
-identity provider publishes a new certificate.
+at all, and is read once.
+
+With `metadataUrl` in its place, the server reads the metadata itself, over
+HTTPS and under the rules of [outbound connections](#private-addresses), and
+again when the document's `cacheDuration` says so (between five minutes and a
+day; an hour without it). Being served by that address does not make a new
+certificate or a new sign-on URL trusted: either is taken only from a document
+signed by a certificate the provider already uses, or by
+`metadataCertificatePem` when there is one. Any other change is left out and
+recorded as `saml_metadata_refused`. After checking it, an administrator takes
+it with `POST /organizations/current/saml/providers/{id}/metadata`. Once the
+document's `validUntil` has passed and no newer one could be read, nobody signs
+in through the provider.
+
+What the provider may do beyond that is off until turned on:
+
+| Field | Meaning |
+|---|---|
+| `linkByEmail` | Sign in to the member who has the email the provider asserts. SAML does not say whether an email was verified. A platform operator's account is never linked by email. |
+| `allowIdpInitiated` | Accept a response to no request of this server, as from an application portal. Without it, a response is accepted only in the browser that started the sign-in. |
+| `groupMappings` | Pairs of `value`, a group the provider names, and `groupId`, a group here. Each sign-in puts the user in the mapped groups that are asserted and takes them out of the others. No other group is touched or made, and a group with a role that administers the realm cannot be mapped. |
 
 ### DPoP (sender-constrained tokens)
 

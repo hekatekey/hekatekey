@@ -850,6 +850,31 @@ async fn verified_email_linking_succeeds_and_unverified_email_is_refused() {
     assert_eq!(me["user"]["userId"], owner_id.to_string());
     assert_eq!(me["user"]["email"], "alice@link.test");
 
+    // 3. Never a platform operator, however verified the email.
+    hekatekey_postgres::storage(server.pool.clone())
+        .admin
+        .grant_platform_admin(owner_id)
+        .await
+        .unwrap();
+    upstream.set_next_user(MockUserSpec {
+        sub: "ext-alice-operator".to_string(),
+        email: "alice@link.test".to_string(),
+        email_verified: true,
+        name: "Alice".to_string(),
+        override_nonce: None,
+    });
+    let browser = server.client();
+    let login3 = browser
+        .get(server.url(&format!("/auth/broker/{org_id}/corp/login")))
+        .send()
+        .await
+        .unwrap();
+    let cb3 = upstream
+        .simulate_authorize_redirect(login3.headers().get("location").unwrap().to_str().unwrap());
+    let resp3 = browser.get(&cb3).send().await.unwrap();
+    assert_eq!(resp3.status(), StatusCode::FORBIDDEN);
+    assert!(resp3.headers().get("set-cookie").is_none());
+
     server.db.cleanup().await;
 }
 

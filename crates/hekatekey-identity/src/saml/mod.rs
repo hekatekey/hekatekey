@@ -36,12 +36,15 @@ pub use logout::{
     build_logout_request, build_logout_response, parse_logout_request_xml,
     parse_logout_response_xml, LogoutRequestParams, SamlMessage,
 };
-pub use metadata::{generate_idp_metadata, generate_sp_metadata, parse_idp_metadata};
+pub use metadata::{
+    generate_idp_metadata, generate_sp_metadata, metadata_is_signed_by, parse_idp_metadata,
+};
 pub use models::{
     validate_alias, validate_entity_id, validate_http_url, validate_signing_certs,
-    validate_x509_cert_pem, NewSamlIdentityProvider, NewSamlServiceProvider, ParsedAuthnRequest,
-    ParsedIdpMetadata, ParsedLogoutRequest, SamlAuthRequestRecord, SamlBinding, SamlClientSettings,
-    SamlIdentityProvider, SamlServiceProvider, UpdateSamlIdentityProvider,
+    validate_x509_cert_pem, GroupMapping, MetadataSource, MetadataUpdate, NewSamlIdentityProvider,
+    NewSamlServiceProvider, ParsedAuthnRequest, ParsedIdpMetadata, ParsedLogoutRequest,
+    SamlAuthRequestRecord, SamlBinding, SamlClientSettings, SamlIdentityProvider,
+    SamlProviderSettings, SamlServiceProvider, UpdateSamlIdentityProvider,
     UpdateSamlServiceProvider, ValidatedSamlAssertion,
 };
 pub use sp::{

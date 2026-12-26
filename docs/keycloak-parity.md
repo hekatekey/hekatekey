@@ -12,10 +12,10 @@ a row updates it and the counts here.
 | [OAuth 2.0, OpenID Connect, tokens and client policies](keycloak-parity/oidc.md) | 222 | 42 | 31 | 66 | 83 | 10 | 49 | 90 |
 | [Admin REST API, representations and realm import](keycloak-parity/admin-api.md) | 222 | 21 | 6 | 100 | 95 | 35 | 89 | 71 |
 | [Sign-in, account, credentials, pages and languages](keycloak-parity/authentication.md) | 177 | 9 | 18 | 50 | 100 | 36 | 78 | 36 |
-| [SAML, identity brokering, LDAP, organizations and SCIM](keycloak-parity/federation.md) | 184 | 14 | 17 | 46 | 107 | 38 | 52 | 63 |
+| [SAML, identity brokering, LDAP, organizations and SCIM](keycloak-parity/federation.md) | 184 | 17 | 17 | 45 | 105 | 35 | 52 | 63 |
 | [Authorization Services, admin permissions, workflows, events and sessions](keycloak-parity/authorization.md) | 123 | 11 | 12 | 20 | 80 | 25 | 43 | 32 |
 | [Configuration, CLI, clustering, Kubernetes, console and extensions](keycloak-parity/operations.md) | 191 | 12 | 38 | 70 | 71 | 3 | 83 | 55 |
-| **Total** | 1119 | 109 | 122 | 352 | 536 | 147 | 394 | 347 |
+| **Total** | 1119 | 112 | 122 | 351 | 534 | 144 | 394 | 347 |
 
 A row is a feature or a tight group of them, so the counts measure work and not
 a percentage of Keycloak. A feature that two areas touch (service accounts,
@@ -110,5 +110,5 @@ P2 rows have no issue of their own; [#26](https://github.com/hekatekey/hekatekey
 | SCIM 2.0 RFC 7643/7644 | Users, Groups, Bulk, filter, PATCH, discovery | `implemented`; `/Me` answers 501 | `scim_*_e2e` (6 suites) | — | — | — |
 | SSF 1.0 / CAEP / RISC | transmitter, streams, verification, push/poll | `implemented` | `ssf_e2e` | — | — | — |
 | UMA 2.0 Grant / Federated Authorization | | `missing` | — | — | P1 (Keycloak Authorization Services users) | XL |
-| SAML 2.0 Web SSO | | `partial` (service provider and identity provider) | `saml2_e2e`, `saml_clients_e2e`, `saml_logout_e2e`, `saml_signing_key_e2e` | — | P1 | L |
+| SAML 2.0 Web SSO | | `partial` (service provider and identity provider) | `saml2_e2e`, `saml_clients_e2e`, `saml_logout_e2e`, `saml_providers_e2e`, `saml_signing_key_e2e` | — | P1 | L |
 | OpenID4VCI | | `missing` | — | — | P2 | XL |

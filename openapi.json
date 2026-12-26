@@ -3476,7 +3476,7 @@
         "tags": [
           "broker"
         ],
-        "summary": "Start an upstream OIDC brokered sign-in: creates single-use CSRF `state`,\nOIDC `nonce`, and PKCE `S256` challenge, checks the upstream\n`authorization_endpoint` against SSRF rules, and redirects the browser.",
+        "summary": "Start an upstream OIDC brokered sign-in: creates single-use CSRF `state`,\nOIDC `nonce`, and PKCE `S256` challenge, checks the upstream\n`authorization_endpoint` against SSRF rules, and redirects the browser. The\nalias of a SAML provider starts a SAML sign-in.",
         "operationId": "broker_login",
         "parameters": [
           {
@@ -3528,7 +3528,7 @@
         ],
         "responses": {
           "303": {
-            "description": "Redirect to upstream authorization_endpoint"
+            "description": "Redirect to the upstream identity provider"
           },
           "400": {
             "description": "Invalid request or blocked upstream URL",
@@ -8810,6 +8810,80 @@
         }
       }
     },
+    "/organizations/current/saml/providers/{provider_id}/metadata": {
+      "post": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Read the provider's metadata URL now and take what it says.",
+        "description": "Unlike when it is due, new certificates need no signature by a known one:\nthe administrator who asks vouches for them. With `metadataCertificatePem`\nthe document must be signed by it all the same.",
+        "operationId": "refresh_saml_provider_metadata",
+        "parameters": [
+          {
+            "name": "provider_id",
+            "in": "path",
+            "description": "SAML IdP id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The SAML IdP with what its metadata says now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SamlProviderView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No metadata URL, or its document cannot be used",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an owner or admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The provider was changed meanwhile",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/organizations/current/saml/signing-key": {
       "get": {
         "tags": [
@@ -9356,7 +9430,7 @@
         "tags": [
           "saml"
         ],
-        "summary": "Assertion Consumer Service (ACS): receive and validate an HTTP-POST `SAMLResponse`,\nenforce single-use `InResponseTo` & assertion ID replay protection, link or JIT-provision\nthe user, issue an `HttpOnly SameSite=Lax` session cookie, and record an audit event.",
+        "summary": "Assertion Consumer Service (ACS): receive and validate an HTTP-POST `SAMLResponse`,\nenforce single-use `InResponseTo` & assertion ID replay protection, link or JIT-provision\nthe user, issue an `HttpOnly SameSite=Lax` session cookie, and record an audit event. A\nresponse to no request is refused unless the provider has `allowIdpInitiated`.",
         "operationId": "sp_acs",
         "parameters": [
           {
@@ -9404,6 +9478,16 @@
           },
           "404": {
             "description": "Organization or SAML IdP not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The IdP's metadata has expired",
             "content": {
               "application/json": {
                 "schema": {
@@ -9472,6 +9556,16 @@
           },
           "404": {
             "description": "Organization or SAML IdP not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The IdP's metadata has expired",
             "content": {
               "application/json": {
                 "schema": {
@@ -11504,7 +11598,7 @@
       },
       "CreateSamlProviderRequest": {
         "type": "object",
-        "description": "Request to register an upstream SAML 2.0 Identity Provider.\nSupply either `metadataXml` (auto-populating `entityId`, `ssoUrl`, `x509CertsPem`\nwith every signing certificate, `nameIdFormat`) or explicit manual fields.",
+        "description": "Request to register an upstream SAML 2.0 Identity Provider.\nSupply `metadataUrl` or `metadataXml` (either gives `entityId`, `ssoUrl`, `x509CertsPem`\nwith every signing certificate, `nameIdFormat`) or explicit manual fields.",
         "required": [
           "alias",
           "displayName"
@@ -11512,6 +11606,10 @@
         "properties": {
           "alias": {
             "type": "string"
+          },
+          "allowIdpInitiated": {
+            "type": "boolean",
+            "description": "Accept responses to no request of this server. The user of the browser\nmay then not know who they are signed in as."
           },
           "displayName": {
             "type": "string"
@@ -11525,8 +11623,33 @@
               "null"
             ]
           },
+          "groupMappings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SamlGroupMapping"
+            },
+            "description": "The groups it decides about at every sign-in, none of which may\nadminister the realm. Other groups it names are ignored."
+          },
           "jitProvisioning": {
             "type": "boolean"
+          },
+          "linkByEmail": {
+            "type": "boolean",
+            "description": "Sign in to the member who has the email it asserts. SAML does not say\nwhether an email was verified: turn it on only for a provider that\nverifies them."
+          },
+          "metadataCertificatePem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The certificate that signs the metadata. Without it, a change of\ncertificates or address must be signed with one it already uses."
+          },
+          "metadataUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where its metadata is read from, `https` only, now and whenever it is\ndue. `ssoUrl` and `x509CertsPem` come from it."
           },
           "metadataXml": {
             "type": [
@@ -14839,6 +14962,24 @@
           }
         }
       },
+      "SamlGroupMapping": {
+        "type": "object",
+        "description": "Who the provider puts in its group `value` is in group `groupId` here, and\nnobody else it signs in is.",
+        "required": [
+          "value",
+          "groupId"
+        ],
+        "properties": {
+          "groupId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "SamlProviderView": {
         "type": "object",
         "required": [
@@ -14853,12 +14994,19 @@
           "wantAssertionsSigned",
           "enabled",
           "jitProvisioning",
+          "linkByEmail",
+          "allowIdpInitiated",
+          "groupMappings",
           "createdAt",
           "updatedAt"
         ],
         "properties": {
           "alias": {
             "type": "string"
+          },
+          "allowIdpInitiated": {
+            "type": "boolean",
+            "description": "Accepts responses to no request of this server."
           },
           "createdAt": {
             "type": "string",
@@ -14873,12 +15021,43 @@
           "entityId": {
             "type": "string"
           },
+          "groupMappings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SamlGroupMapping"
+            },
+            "description": "The groups it decides about."
+          },
           "id": {
             "type": "string",
             "format": "uuid"
           },
           "jitProvisioning": {
             "type": "boolean"
+          },
+          "linkByEmail": {
+            "type": "boolean",
+            "description": "Its word on an email signs in to the member who has it."
+          },
+          "metadataCertificatePem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "metadataUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "metadataValidUntil": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Until when its metadata holds. Past it nobody signs in with it."
           },
           "nameIdFormat": {
             "type": "string"
@@ -16211,6 +16390,10 @@
           "displayName"
         ],
         "properties": {
+          "allowIdpInitiated": {
+            "type": "boolean",
+            "description": "Accept responses to no request of this server. The user of the browser\nmay then not know who they are signed in as."
+          },
           "displayName": {
             "type": "string"
           },
@@ -16223,8 +16406,33 @@
               "null"
             ]
           },
+          "groupMappings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SamlGroupMapping"
+            },
+            "description": "The groups it decides about at every sign-in, none of which may\nadminister the realm. Other groups it names are ignored."
+          },
           "jitProvisioning": {
             "type": "boolean"
+          },
+          "linkByEmail": {
+            "type": "boolean",
+            "description": "Sign in to the member who has the email it asserts. SAML does not say\nwhether an email was verified: turn it on only for a provider that\nverifies them."
+          },
+          "metadataCertificatePem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The certificate that signs the metadata. Without it, a change of\ncertificates or address must be signed with one it already uses."
+          },
+          "metadataUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where its metadata is read from, `https` only, now and whenever it is\ndue. `ssoUrl` and `x509CertsPem` come from it."
           },
           "metadataXml": {
             "type": [

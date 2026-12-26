@@ -102,6 +102,10 @@ pub(super) async fn start(
         Ok(settings) => settings.oauth.interaction_ttl,
         Err(e) => return e.into_response(),
     };
+    let hint = flow
+        .request
+        .idp_hint
+        .take_if(|_| matches!(step, Step::Login));
     let created = match interaction::create(state, &secret, flow.request.clone(), ttl).await {
         Ok(created) => created,
         Err(e) => return e.into_response(),
@@ -109,51 +113,9 @@ pub(super) async fn start(
     let mut cookies = std::mem::take(&mut flow.cookies);
     cookies.extend(binding_cookie);
 
-    // Honor `kc_idp_hint` / `idp_hint`: when sign-in is required and the hint
-    // matches an enabled upstream Identity Provider for the target organization,
-    // redirect directly to the broker login endpoint carrying this interaction.
-    if matches!(step, Step::Login) {
-        if let Some(alias) = flow.request.idp_hint.as_deref() {
-            let target_org = flow
-                .request
-                .organization
-                .as_ref()
-                .and_then(|o| o.org_id)
-                .or(flow.client.org_id);
-            if let Some(org_id) = target_org {
-                if let Ok(Some(provider)) = state
-                    .storage
-                    .identity_providers
-                    .get_by_alias(org_id, alias)
-                    .await
-                {
-                    if provider.enabled {
-                        let mut broker_url = if crate::keycloak::current().is_some() {
-                            format!(
-                                "{}/broker/{}/login?interaction={}",
-                                flow.config.issuer.trim_end_matches('/'),
-                                provider.alias,
-                                created.id
-                            )
-                        } else {
-                            format!(
-                                "{}/auth/broker/{org_id}/{}/login?interaction={}",
-                                flow.config.issuer.trim_end_matches('/'),
-                                provider.alias,
-                                created.id
-                            )
-                        };
-                        if let Some(hint) = flow.request.login_hint.as_deref() {
-                            broker_url =
-                                super::super::append_query(&broker_url, &[("login_hint", hint)]);
-                        }
-                        return interaction::with_cookies(
-                            super::super::see_other(&broker_url),
-                            cookies,
-                        );
-                    }
-                }
-            }
+    if let Some(hint) = hint {
+        if let Some(url) = hinted_provider(state, &flow, &hint, created.id).await {
+            return interaction::with_cookies(super::super::see_other(&url), cookies);
         }
     }
 
@@ -162,6 +124,30 @@ pub(super) async fn start(
             .into_response();
     };
     interaction::with_cookies(super::super::see_other(&location), cookies)
+}
+
+/// Where to sign in with the identity provider `hint` (`kc_idp_hint`) names,
+/// if the organization the request is for offers it. A hint counts once:
+/// whoever comes back without having signed in there gets the page.
+async fn hinted_provider(
+    state: &HekatekeyState,
+    flow: &Flow,
+    hint: &str,
+    interaction: Uuid,
+) -> Option<String> {
+    let org_id = flow
+        .request
+        .organization
+        .as_ref()
+        .and_then(|o| o.org_id)
+        .or(flow.client.org_id)?;
+    let offered = crate::broker::offered(state, org_id).await.ok()?;
+    let provider = offered.iter().find(|p| p.alias == hint)?;
+    let url = crate::broker::sign_in_url(&flow.config.issuer, org_id, &provider.alias, interaction);
+    Some(match flow.request.login_hint.as_deref() {
+        Some(login) => super::super::append_query(&url, &[("login_hint", login)]),
+        None => url,
+    })
 }
 
 /// The authorization endpoint (RFC 6749 §3.1), `GET`. Parameters in the
@@ -290,6 +276,23 @@ pub(crate) async fn run_interaction(
     let id = flow.interaction.as_ref().map(|i| i.id).unwrap_or_default();
     match advance(state, headers, client_ctx, &mut flow).await {
         Ok(Step::Done(response)) => response,
+        Ok(Step::Login) if flow.request.idp_hint.is_some() => {
+            let hint = flow.request.idp_hint.take().unwrap_or_default();
+            if let Some(interaction) = &mut flow.interaction {
+                interaction.state.request.idp_hint = None;
+                if let Err(e) = interaction::save(state, interaction).await {
+                    return e.into_response();
+                }
+            }
+            let location = match hinted_provider(state, &flow, &hint, id).await {
+                Some(url) => Some(url),
+                None => step_url(&flow.config, &flow.policy, &Step::Login, id),
+            };
+            interaction::with_cookies(
+                super::super::see_other(&location.unwrap_or_default()),
+                std::mem::take(&mut flow.cookies),
+            )
+        }
         Ok(step) => match step_url(&flow.config, &flow.policy, &step, id) {
             Some(location) => interaction::with_cookies(
                 super::super::see_other(&location),

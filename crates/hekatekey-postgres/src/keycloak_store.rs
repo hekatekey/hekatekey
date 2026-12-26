@@ -195,13 +195,21 @@ pub(crate) async fn lock_client_names(
     tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
 ) -> Result<(), Error> {
-    sqlx::query(
-        "SELECT pg_advisory_xact_lock(hashtextextended('hekatekey-client-names:' || $1::text, 0))",
-    )
-    .bind(org_id)
-    .execute(&mut **tx)
-    .await
-    .map_err(db_err)?;
+    lock_names(tx, "client", org_id).await
+}
+
+/// Serialize the writes that name what `kind` says of an organization, where
+/// the names span tables.
+pub(crate) async fn lock_names(
+    tx: &mut Transaction<'_, Postgres>,
+    kind: &str,
+    org_id: Uuid,
+) -> Result<(), Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("hekatekey-{kind}-names:{org_id}"))
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
     Ok(())
 }
 

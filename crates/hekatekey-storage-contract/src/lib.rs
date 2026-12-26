@@ -251,6 +251,10 @@ macro_rules! saml_contract {
             saml::a_client_name_is_one_clients,
             saml::a_persistent_name_id_is_given_once,
             saml::a_realm_may_have_its_own_saml_key,
+            saml::an_identity_provider_keeps_its_settings,
+            saml::provider_metadata_is_refreshed_once_and_not_over_a_change,
+            saml::an_alias_is_one_providers,
+            saml::a_saml_request_is_answered_once_for_its_interaction,
         }
     };
 }

@@ -122,6 +122,9 @@ async fn saml2_provider_and_sp_client_crud_with_org_isolation() {
             want_assertions_signed: true,
             enabled: true,
             jit_provisioning: true,
+            settings: Default::default(),
+            metadata_valid_until: None,
+            metadata_refresh_at: None,
         })
         .await
         .unwrap();
@@ -153,6 +156,9 @@ async fn saml2_provider_and_sp_client_crud_with_org_isolation() {
                 want_assertions_signed: true,
                 enabled: true,
                 jit_provisioning: false,
+                settings: Default::default(),
+                metadata_valid_until: None,
+                metadata_refresh_at: None,
             },
         )
         .await
@@ -255,6 +261,9 @@ async fn saml2_sp_initiated_login_acs_session_and_replay_rejection() {
             want_assertions_signed: true,
             enabled: true,
             jit_provisioning: true,
+            settings: Default::default(),
+            metadata_valid_until: None,
+            metadata_refresh_at: None,
         })
         .await
         .unwrap();
@@ -267,6 +276,7 @@ async fn saml2_sp_initiated_login_acs_session_and_replay_rejection() {
         org_id: org.org_id,
         provider_id: provider.id,
         relay_state: Some("/app/home".into()),
+        interaction_id: None,
         created_at: now,
         expires_at: now + Duration::minutes(10),
         consumed_at: None,
@@ -563,6 +573,56 @@ async fn a_provider_keeps_its_certificate_through_the_migration_to_several() {
             .unwrap()
             .unwrap();
         assert_eq!(provider.x509_certs_pem, ["the one"]);
+        sqlx::query("UPDATE hekatekey_schema_migrations SET checksum_sha256 = 'stale'")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    pool.close().await;
+    db.cleanup().await;
+}
+
+/// A provider from before it had settings keeps working, with all of them off.
+#[tokio::test]
+async fn a_provider_without_settings_trusts_nothing_more() {
+    let Some((pool, db)) = isolated_pool("settings").await else {
+        return;
+    };
+    let org = PgOrganizationStore::new(pool.clone())
+        .create_organization("Acme Corp")
+        .await
+        .unwrap()
+        .org_id;
+    sqlx::raw_sql(
+        "DELETE FROM hekatekey_schema_migrations WHERE version LIKE '%\\_saml\\_providers'; \
+         ALTER TABLE hekatekey_saml_identity_providers DROP COLUMN settings, \
+             DROP COLUMN metadata_valid_until, DROP COLUMN metadata_refresh_at; \
+         ALTER TABLE hekatekey_saml_auth_requests DROP COLUMN interaction_id",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO hekatekey_saml_identity_providers \
+            (id, org_id, alias, display_name, entity_id, sso_url, x509_certs_pem) \
+         VALUES ($1, $2, 'corp', 'Corp', 'https://idp.test', 'https://idp.test/sso', '{one}')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(org)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let saml = PgSamlStore::new(pool.clone());
+    // The second time as if the bundle had changed: it runs again.
+    for _ in 0..2 {
+        hekatekey_postgres::schema::migrate(&pool).await.unwrap();
+        let provider = saml.get_provider_by_alias(org, "corp").await.unwrap();
+        let provider = provider.unwrap();
+        assert_eq!(provider.settings, Default::default());
+        assert!(!provider.settings.link_by_email && !provider.settings.allow_idp_initiated);
+        assert_eq!(provider.metadata_valid_until, None);
         sqlx::query("UPDATE hekatekey_schema_migrations SET checksum_sha256 = 'stale'")
             .execute(&pool)
             .await

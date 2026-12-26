@@ -18,8 +18,10 @@ use hekatekey_identity::broker::{
     ProviderPreset, UpdateIdentityProvider,
 };
 use hekatekey_identity::signing_key::SealedPrivateKey;
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
+
+use crate::keycloak_store::lock_names;
 
 /// DDL for Identity Brokering tables, executed by `crate::schema::migrate`.
 pub const MIGRATIONS: &str = r#"
@@ -183,6 +185,33 @@ pub struct PgIdentityProviderStore {
     pool: PgPool,
 }
 
+/// Refuse an alias that a provider of the organization has, SAML ones
+/// included: it names the provider in URLs and in `kc_idp_hint`.
+pub(crate) async fn check_alias(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    alias: &str,
+) -> Result<(), Error> {
+    lock_names(tx, "provider", org_id).await?;
+    let taken: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM hekatekey_identity_providers \
+                        WHERE org_id = $1 AND lower(alias) = lower($2)) \
+             OR EXISTS (SELECT 1 FROM hekatekey_saml_identity_providers \
+                        WHERE org_id = $1 AND lower(alias) = lower($2))",
+    )
+    .bind(org_id)
+    .bind(alias)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    if taken {
+        return Err(Error::bad_request(format!(
+            "already exists: an identity provider with the alias {alias}"
+        )));
+    }
+    Ok(())
+}
+
 impl PgIdentityProviderStore {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
@@ -206,6 +235,8 @@ impl IdentityProviderStore for PgIdentityProviderStore {
                  $11, $12, $13, $14, $15, $16, $17, $18, $19, $20 \
              ) RETURNING {PROVIDER_COLUMNS}"
         );
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        check_alias(&mut tx, provider.org_id, &provider.alias).await?;
         let row = sqlx::query(&sql)
             .bind(provider.id)
             .bind(provider.org_id)
@@ -227,9 +258,10 @@ impl IdentityProviderStore for PgIdentityProviderStore {
             .bind(provider.enabled)
             .bind(provider.jit_provisioning)
             .bind(provider.link_by_verified_email)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await
             .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         provider_from_row(&row)
     }
 
