@@ -308,6 +308,11 @@ pub const KEYS: &[(&str, &str, &str)] = &[
     ("action.submit", "Submit", "Enviar"),
     ("action.UPDATE_PASSWORD.heading", "Update password", "Atualizar senha"),
     ("action.password_new", "New password", "Nova senha"),
+    (
+        "action.password_expired",
+        "Your password has expired. Choose a new one to continue.",
+        "Sua senha expirou. Escolha uma nova para continuar.",
+    ),
     ("action.password_confirm", "Confirm password", "Confirmar senha"),
     ("action.logout_sessions", "Sign out from other devices", "Sair dos outros dispositivos"),
     ("action.error.password_mismatch", "Passwords don't match.", "As senhas não coincidem."),

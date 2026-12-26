@@ -227,6 +227,14 @@ pub struct TokenRequest {
     /// For `grant_type=urn:openid:params:grant-type:ciba` (CIBA Core
     /// §10.1).
     pub auth_req_id: Option<String>,
+    /// For `grant_type=password`, at a realm's token endpoint: the user's
+    /// name or email, and their password.
+    pub username: Option<String>,
+    pub password: Option<String>,
+    /// The one-time code of a user who has a second factor.
+    pub totp: Option<String>,
+    /// The same; read first.
+    pub otp: Option<String>,
     /// RFC 9396 §6.2: a JSON array narrowing the granted authorization
     /// details (authorization code, device code, CIBA and refresh token
     /// grants, and token exchange).

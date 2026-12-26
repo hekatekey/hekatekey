@@ -46,7 +46,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use crate::auth::login_hardening::ClientContext;
+use crate::auth::login_hardening::{self, ClientContext};
+use crate::auth::new_password::{self, Holder};
 use crate::auth::HekatekeyState;
 use crate::keycloak::account;
 use crate::ldap::password::{self, Keeper};
@@ -125,7 +126,29 @@ impl RequiredAction {
 
     /// Whether a sign-in at `auth_time` is too old to run the action now.
     pub fn needs_recent_login(self, auth_time: DateTime<Utc>, now: DateTime<Utc>) -> bool {
-        auth_time + Duration::seconds(KC_ACTION_MAX_AGE) < now
+        self.older_than(auth_time, KC_ACTION_MAX_AGE, now)
+    }
+
+    fn older_than(self, auth_time: DateTime<Utc>, max_age: i64, now: DateTime<Utc>) -> bool {
+        auth_time + Duration::seconds(max_age) < now
+    }
+
+    /// [`Self::needs_recent_login`], with the `maxAuthAge` of the password
+    /// rules of `org_id` for a password change.
+    pub(crate) async fn needs_login(
+        self,
+        state: &HekatekeyState,
+        org_id: Uuid,
+        auth_time: DateTime<Utc>,
+    ) -> Result<bool, ApiError> {
+        let now = Utc::now();
+        if self == RequiredAction::UpdatePassword {
+            let settings = state.org_settings(org_id).await?;
+            if let Some(max_age) = settings.password_rules.max_auth_age() {
+                return Ok(self.older_than(auth_time, max_age, now));
+            }
+        }
+        Ok(self.needs_recent_login(auth_time, now))
     }
 }
 
@@ -152,6 +175,30 @@ pub(crate) fn pending(
         user_id,
         org_id,
     })
+}
+
+/// The step for a password the organization's rules say has expired: its
+/// change, which nobody asked for and nobody can put off
+/// (`UpdatePassword.evaluateTriggers`).
+pub(crate) fn password_expired(
+    flow: &Flow,
+    user_id: Uuid,
+    org_id: Uuid,
+    session_id: Option<Uuid>,
+) -> Step {
+    if !flow.in_browser || session_id.is_none() {
+        return Step::Resume;
+    }
+    Step::RequiredAction {
+        action: RequiredAction::UpdatePassword,
+        user_id,
+        org_id,
+    }
+}
+
+/// Whether the client asked for `action`, rather than this server.
+fn initiated(interaction: &Interaction, action: RequiredAction) -> bool {
+    RequiredAction::requested(&interaction.state.request) == Some(action)
 }
 
 /// Answer a requested credential change with `error` instead of showing its
@@ -242,17 +289,20 @@ async fn finish(
     headers: &HeaderMap,
     client_ctx: &ClientContext,
     mut interaction: Interaction,
+    action: RequiredAction,
     status: &str,
 ) -> Response {
     // The client is told about the action it asked for, not about one the
-    // user's directory did.
+    // user's directory or the password's age did.
     let demanded = std::mem::take(&mut interaction.state.must_change_password);
-    let asked = RequiredAction::requested(&interaction.state.request);
-    if !demanded || asked == Some(RequiredAction::UpdatePassword) {
+    let asked = initiated(&interaction, action);
+    if asked {
         interaction.state.kc_action_status = Some(status.to_string());
     }
-    if let Err(e) = interaction::save(state, &interaction).await {
-        return e.into_response();
+    if asked || demanded {
+        if let Err(e) = interaction::save(state, &interaction).await {
+            return e.into_response();
+        }
     }
     authorize::run_interaction(state, headers, client_ctx, interaction).await
 }
@@ -264,6 +314,7 @@ async fn render(
     action: RequiredAction,
     extra: Value,
 ) -> Response {
+    let initiated = initiated(&interaction, action);
     pages::render_step_page(
         state,
         headers,
@@ -271,7 +322,8 @@ async fn render(
         Page::RequiredAction,
         PATH,
         move |_| {
-            let mut context = json!({ "action": { "alias": action.alias() } });
+            let mut context =
+                json!({ "action": { "alias": action.alias(), "initiated": initiated } });
             if let (Some(base), Value::Object(extra)) = (context.as_object_mut(), extra) {
                 base.extend(extra);
             }
@@ -305,7 +357,7 @@ pub async fn action_page(
         RequiredAction::VerifyEmail => {
             let verified = email_verified(&state, user_id).await.unwrap_or(false);
             let status = if verified { "success" } else { "error" };
-            finish(&state, &headers, &client_ctx, interaction, status).await
+            finish(&state, &headers, &client_ctx, interaction, action, status).await
         }
         RequiredAction::ConfigureTotp => {
             totp_page(&state, &headers, &client_ctx, interaction, user_id, org_id).await
@@ -350,7 +402,10 @@ async fn totp_page(
     org_id: Uuid,
 ) -> Response {
     match state.hardening.mfa.is_totp_enabled(user_id).await {
-        Ok(true) => return finish(state, headers, client_ctx, interaction, "error").await,
+        Ok(true) => {
+            let action = RequiredAction::ConfigureTotp;
+            return finish(state, headers, client_ctx, interaction, action, "error").await;
+        }
         Ok(false) => {}
         Err(e) => return crate::internal_error("reading MFA status", e).into_response(),
     }
@@ -403,7 +458,10 @@ async fn webauthn_page(
 ) -> Response {
     let (rp, cfg) = match crate::auth::webauthn_routes::resolve_relying_party(state).await {
         Ok(resolved) => resolved,
-        Err(_) => return finish(state, headers, client_ctx, interaction, "error").await,
+        Err(_) => {
+            let action = RequiredAction::WebAuthnRegister;
+            return finish(state, headers, client_ctx, interaction, action, "error").await;
+        }
     };
     let (user, label) = match account_label(state, org_id, user_id).await {
         Ok(found) => found,
@@ -498,7 +556,15 @@ pub async fn action_submit(
     let demanded = interaction.state.must_change_password;
     let cancelled = action != RequiredAction::TermsAndConditions && present("cancel-aia");
     let response = if cancelled && !demanded {
-        finish(&state, &headers, &client_ctx, interaction, "cancelled").await
+        finish(
+            &state,
+            &headers,
+            &client_ctx,
+            interaction,
+            action,
+            "cancelled",
+        )
+        .await
     } else {
         let outcome = match action {
             // No sign-in without it.
@@ -572,7 +638,15 @@ pub async fn action_submit(
         };
         match outcome {
             Ok(Done::Success) => {
-                finish(&state, &headers, &client_ctx, interaction, "success").await
+                finish(
+                    &state,
+                    &headers,
+                    &client_ctx,
+                    interaction,
+                    action,
+                    "success",
+                )
+                .await
             }
             Ok(Done::Again(key)) => {
                 // CONFIGURE_TOTP: the page shows a new secret.
@@ -634,17 +708,18 @@ async fn update_password(
     if new != confirm {
         return Ok(Done::Again("action.error.password_mismatch"));
     }
-    let has_mfa = state
-        .hardening
-        .mfa
-        .is_totp_enabled(user_id)
+    if login_hardening::enforce_rate_limit(state, "password", client_ctx)
         .await
-        .unwrap_or(false);
-    if crate::auth::routes::validate_password_for_policy(state, new, has_mfa)
-        .await
-        .is_err()
+        .is_some()
     {
-        return Ok(Done::Again("action.error.password_weak"));
+        return Ok(Done::Again("login.error.rate_limited"));
+    }
+    match new_password::check(state, Holder::Account(user_id), new).await {
+        Ok(()) => {}
+        Err(e) if e.status() == StatusCode::BAD_REQUEST => {
+            return Ok(Done::Again("action.error.password_weak"));
+        }
+        Err(e) => return Err(e),
     }
     match password::set(state, user_id, new.to_string()).await {
         Ok(()) => {}
@@ -654,7 +729,7 @@ async fn update_password(
         }
         Err(e) => return Err(e.into()),
     }
-    crate::auth::login_hardening::record(
+    login_hardening::record(
         state,
         client_ctx
             .event(AuditEventType::PasswordChanged)
@@ -783,7 +858,7 @@ async fn register_webauthn(
         Err(e) if e.status_code() == 400 => return Ok(Done::Again("action.error.webauthn")),
         Err(e) => return Err(crate::internal_error("storing passkey", e)),
     };
-    crate::auth::login_hardening::record(
+    login_hardening::record(
         state,
         client_ctx
             .event(AuditEventType::PasskeyRegistered)

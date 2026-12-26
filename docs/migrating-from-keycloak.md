@@ -33,7 +33,7 @@ slug is the realm name, so Keycloak's `/realms/acme/...` URLs map to it; pass
 | `--dry-run` | Does every write in a transaction, prints the real counts and the report, then rolls back. |
 | `--drop-wildcard-redirects` | Drops redirect URIs containing `*` (reported) instead of refusing the import. |
 | `--map-role <keycloak>=<owner\|admin\|member\|viewer>` | Repeatable. Without it every user is a `member`. |
-| `--apply-global-settings` | Also writes the realm settings that are deployment-wide in Hekatekey (lockout, signup, secure cookies). They then apply to **every** organization. |
+| `--apply-global-settings` | Also writes the realm settings that are deployment-wide in Hekatekey (signup, secure cookies). They then apply to **every** organization. |
 | `--unseal-passphrase-file <path>` | Keeps the key and certificate the realm signs SAML with, sealed like the server's own keys. Without it they are reported and left out, and every service provider needs a new certificate. |
 | `--slug <slug>` | The organization slug when the realm name is not a valid one. |
 | `--format json` | Machine-readable report. |
@@ -51,7 +51,9 @@ errors, nothing was written), `1` any other failure.
 | `ssoSession*`, `clientSession*`, `offlineSession*`, `clientOfflineSession*`, `rememberMe` | Organization [`sessions`](configuration.md#session-lifetimes-of-an-organization), the same seconds. One equal to the deployment's follows the deployment. |
 | `accessCodeLifespan`, `accessCodeLifespanLogin`, `oauth2DeviceCodeLifespan`, `oauth2DevicePollingInterval`, `actionTokenGeneratedBy*Lifespan` | The organization settings of the same purpose, brought into their range (reported). |
 | Client `access.token.lifespan`, `client.session.*`, `client.offline.session.*` | The client's own lifetimes; one that is out of range is reported and left out, the others are kept. |
-| `bruteForceProtected`, `failureFactor`, `maxFailureWaitSeconds`, `maxDeltaTimeSeconds` | `lockout` (`maxFailures`, `lockSeconds`, `windowSeconds`) — deployment-wide, with `--apply-global-settings`. Keycloak's growing wait becomes one fixed lock. |
+| `bruteForceProtected` and its settings, `permanentLockout` | The organization's `bruteForce`, the same rule. Not protected in Keycloak: the deployment's `lockout` stays on, and the report says so. |
+| `passwordPolicy` | The organization's `passwordPolicy`, for the next password set. Rules without effect are reported. |
+| `directAccessGrantsEnabled` | The client's `password` grant, on the realm's token endpoint. |
 | `registrationAllowed` | `signup`: `open` / `invite-only` — deployment-wide, with `--apply-global-settings`. |
 | `sslRequired` (`external`, `all`) | `secureCookies: true` — deployment-wide, with `--apply-global-settings`. |
 | Client `clientId` | A Hekatekey client id `wsc_…` derived from realm and `clientId` (stable across runs). The application keeps using its `clientId` under `/realms/{realm}`, see [Client ids](#client-ids). Clients created through the Admin REST API get the same treatment. |
@@ -154,17 +156,15 @@ import never takes an email away.
 
 **Unmapped (no Hekatekey equivalent; reported)**
 
-- Implicit flow and direct access grants (resource owner password): OAuth 2.1
-  removed them.
+- Implicit flow: OAuth 2.1 removed it.
 - Every other realm or client field and attribute that asks for something
   Hekatekey does not do, by name (`without effect in Hekatekey: …`). The Admin
   API keeps such a field and names it in the `Hekatekey-Without-Effect` header
   of its answer.
-- Password policy rules. Set `passwordPolicy.minLength` and
-  `passwordPolicy.maxLength` instead: they hold for every realm of the
-  deployment, and common passwords are refused by default. Hash algorithm rules
-  do not apply, since imported hashes are verified as they are.
-- `verifyEmail`, `permanentLockout`.
+- Password policy rules without effect: `hashAlgorithm`, `hashIterations` (an
+  imported hash is verified as it is) and `recoveryCodesWarningThreshold`; the
+  file of `passwordBlacklist` is not read.
+- `verifyEmail`.
 - `duplicateEmailsAllowed: true`. Accounts are shared by email across the
   deployment, so an email names one account; the Admin API answers it with 400.
 - Keycloak-specific client scopes (`roles`, `web-origins`, `acr`, `basic`,

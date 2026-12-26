@@ -95,6 +95,11 @@ A right password that does not lead to a sign-in, because the account must
 change it first, is disabled, or has the name of another member, is recorded
 as `login_failed` with the reason, and does not count towards the lockout.
 
+The password grant (`directAccessGrantsEnabled`) asks the directory in the
+same way. With a password that has to be changed it answers `Account is not
+fully set up`, and with a directory that is down
+`temporarily_unavailable`.
+
 A second factor is kept in Hekatekey, and works with a directory's password
 as with any other.
 
@@ -146,6 +151,11 @@ in the log. If the connection breaks before the directory confirms, nobody
 knows which password holds: the user is signed out everywhere, and the answer
 says so. A reset link is spent once the directory accepted the password or
 may have; after a refusal it can be used again.
+
+The deployment's password rules hold for every password set here, and the
+realm's `passwordPolicy` for those kept here. One written to a directory
+follows the realm's rules only with `validatePasswordPolicy`, and never those
+about its history or age, which the directory keeps.
 
 Only passwords are written to a directory, never names, attributes, groups or
 roles. The name and the email of a user of a `READ_ONLY` or `WRITABLE`

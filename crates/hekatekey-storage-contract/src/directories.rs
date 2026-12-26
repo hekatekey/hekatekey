@@ -88,6 +88,7 @@ fn user(name: &str, email: Option<&str>) -> UserWrite {
         role: None,
         active: None,
         password_hash: None,
+        keep_passwords: 0,
         account_email: AccountEmail::Set(email.map(str::to_string)),
         account_display_name: Some("Ada".into()),
     }

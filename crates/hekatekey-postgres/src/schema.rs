@@ -1072,7 +1072,12 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         sql: crate::session_store::LIFETIME_MIGRATIONS,
     },
     Migration {
-        version: "0021_ldap",
+        version: "0021_realm_policies",
+        description: "Previous passwords, and permanent account locks",
+        sql: crate::credential_store::REALM_POLICY_MIGRATIONS,
+    },
+    Migration {
+        version: "0022_ldap",
         description: "LDAP directories, the members imported from them and their synchronization",
         sql: crate::directory_store::MIGRATIONS,
     },

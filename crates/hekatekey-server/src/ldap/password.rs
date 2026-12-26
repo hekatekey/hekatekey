@@ -11,10 +11,11 @@ use hekatekey_identity::ldap::config::{Directory, EditMode, Vendor};
 use hekatekey_identity::ldap::mapper::{control_with_password, MapperKind};
 use hekatekey_identity::ldap::store::Link;
 use hekatekey_identity::org_store::User;
+use tokio::sync::{MutexGuard, OwnedMutexGuard};
 use uuid::Uuid;
 
 use super::member::store;
-use crate::auth::argon2_pool;
+use crate::auth::{argon2_pool, login_hardening, new_password};
 use crate::{internal_error, ApiError, HekatekeyState};
 
 pub(crate) enum Keeper {
@@ -87,6 +88,41 @@ pub(crate) async fn is_replaced(
         Err(e) if e.is_not_found() => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// Whether an account has its password, if any, on this server.
+pub(crate) async fn is_kept_here(state: &HekatekeyState, user_id: Uuid) -> Result<bool, ApiError> {
+    let kept_here = async {
+        let Some(link) = link_of(state, user_id).await? else {
+            return Ok(true);
+        };
+        is_replaced(state, &directory_of(state, &link).await?, user_id).await
+    };
+    kept_here
+        .await
+        .map_err(|e| internal_error("reading where a password is kept", e))
+}
+
+/// Held while a password is checked: see `auth::login_hardening::turn`.
+pub(crate) enum Turn<'a> {
+    Here(#[allow(dead_code)] MutexGuard<'a, ()>),
+    Directory(#[allow(dead_code)] OwnedMutexGuard<()>),
+}
+
+/// Wait for the other checks of `user_id`'s password, before the lockout is
+/// read and [`verify`] called.
+pub(crate) async fn turn(state: &HekatekeyState, user_id: Uuid) -> Result<Turn<'_>, ApiError> {
+    if !is_kept_here(state, user_id).await? {
+        let link = link_of(state, user_id).await;
+        let link = link.map_err(|e| internal_error("reading where a password is kept", e))?;
+        if let Some(link) = link {
+            let entry = (link.component_id, link.external_id);
+            return Ok(Turn::Directory(
+                login_hardening::turn_at_directory(state, link.org_id, entry).await,
+            ));
+        }
+    }
+    Ok(Turn::Here(login_hardening::turn(state, user_id).await))
 }
 
 /// Whether `password` is the signed-in `user`'s, wherever it is kept. The
@@ -193,8 +229,7 @@ pub(crate) async fn set(
             let hash = argon2_pool::hash_password(password)
                 .await
                 .map_err(|e| internal_error("hashing a password", e))?;
-            let stored = state.credentials.set_password_hash(user_id, &hash).await;
-            stored.map_err(|e| internal_error("changing the password", e).into())
+            Ok(new_password::store(state, user_id, &hash).await?)
         }
     }
 }

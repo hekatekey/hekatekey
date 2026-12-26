@@ -18,7 +18,7 @@ use hekatekey_identity::scim::resource::{check_schemas, normalize};
 use hekatekey_identity::scim::schema::ResourceKind;
 use hekatekey_identity::scim::store::{
     AccountEmail, GroupWrite, ScimGroupRecord, ScimStoreError, ScimUserRecord, UserUpdate,
-    UserWrite,
+    UserWrite, PASSWORD_NOT_PROVISIONED,
 };
 use hekatekey_identity::scim::{ScimError, ScimType, ENTERPRISE_USER_SCHEMA};
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
@@ -30,7 +30,8 @@ use super::auth::Caller;
 use super::http::{internal, tag_matches};
 use super::render::{self, Base};
 use crate::auth::login_hardening::{record, ClientContext};
-use crate::auth::routes::{normalize_email, validate_password_for_policy};
+use crate::auth::new_password::{self, Holder};
+use crate::auth::routes::normalize_email;
 use crate::ldap::password::{keeper, read_only, Keeper};
 use crate::settings::EffectiveSettings;
 use crate::HekatekeyState;
@@ -282,19 +283,27 @@ fn account_display_name(input: &UserInput) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
-/// The password as it is stored, if the deployment's rules accept it.
-async fn check_new_password(ctx: &Ctx, password: &str) -> Result<String, ScimError> {
+/// The password as it is stored, if the password rules accept it.
+async fn check_new_password(
+    ctx: &Ctx,
+    holder: Holder<'_>,
+    password: &str,
+) -> Result<String, ScimError> {
     let prepared = prepare_password(password);
-    validate_password_for_policy(&ctx.state, &prepared, false)
+    new_password::check(&ctx.state, holder, &prepared)
         .await
         .map_err(|e| ScimError::invalid_value(e.message().to_string()))?;
     Ok(prepared)
 }
 
-/// Hash a password set through SCIM: the deployment's password rules,
-/// PRECIS OpaqueString preparation, then Argon2id off the async executor.
-async fn hash_new_password(ctx: &Ctx, password: &str) -> Result<String, ScimError> {
-    let prepared = check_new_password(ctx, password).await?;
+/// Hash a password set through SCIM: the password rules, PRECIS OpaqueString
+/// preparation, then Argon2id off the async executor.
+async fn hash_new_password(
+    ctx: &Ctx,
+    holder: Holder<'_>,
+    password: &str,
+) -> Result<String, ScimError> {
+    let prepared = check_new_password(ctx, holder, password).await?;
     crate::auth::argon2_pool::hash_password(prepared)
         .await
         .map_err(|e| internal("hashing a password", e))
@@ -351,6 +360,7 @@ impl UserInput {
             role: self.role,
             active: self.active,
             password_hash,
+            keep_passwords: 0,
             account_email,
             account_display_name: account_display_name(self),
         }
@@ -507,8 +517,13 @@ pub(crate) async fn create_user(ctx: &Ctx, body: &Value) -> Result<Outcome, Scim
     check_schemas(ResourceKind::User, object)?;
     let input = user_input(normalize(ResourceKind::User, body)?)?;
     let email = account_email(&input, ctx.user_name_is_email)?;
+    let holder = Holder::Member {
+        org_id: ctx.caller.org_id,
+        user_name: Some(&input.user_name),
+        email: email.as_deref(),
+    };
     let password_hash = match &input.password {
-        Some(password) => Some(hash_new_password(ctx, password).await?),
+        Some(password) => Some(hash_new_password(ctx, holder, password).await?),
         None => None,
     };
     let write = input.write(&ctx.caller, password_hash, AccountEmail::Set(email));
@@ -591,6 +606,13 @@ async fn update_user(
             }
         }
         if let Some(password) = next.password.clone() {
+            // First, and the same whatever the password is.
+            let may = ctx.store().may_set_password(ctx.caller.org_id, id).await;
+            if !may.map_err(|e| internal("reading who may set a password", e))? {
+                return Err(store_error(ScimStoreError::Mutability(
+                    PASSWORD_NOT_PROVISIONED.into(),
+                )));
+            }
             if is_current_password(ctx, id, &password).await? {
                 next.password = None;
             }
@@ -644,13 +666,13 @@ async fn update_user(
                 return Err(ScimError::mutability(read_only().message().to_string()));
             }
             Some(password) if matches!(keeper, Keeper::Directory(..)) => {
-                check_new_password(ctx, password).await?;
+                check_new_password(ctx, Holder::Account(id), password).await?;
                 None
             }
             Some(password) => match &hashed {
                 Some((plain, hash)) if plain == password => Some(hash.clone()),
                 _ => {
-                    let hash = hash_new_password(ctx, password).await?;
+                    let hash = hash_new_password(ctx, Holder::Account(id), password).await?;
                     hashed = Some((password.clone(), hash.clone()));
                     Some(hash)
                 }
@@ -669,7 +691,12 @@ async fn update_user(
             // Whatever comes of the rest.
             end_all_sessions(ctx, id).await?;
         }
-        let write = next.write(&ctx.caller, password_hash, email);
+        let mut write = next.write(&ctx.caller, password_hash, email);
+        if write.password_hash.is_some() {
+            write.keep_passwords = new_password::keeps(&ctx.state, id)
+                .await
+                .map_err(|e| internal("reading the password rules", e.message()))?;
+        }
         match ctx
             .store()
             .update_user(ctx.caller.org_id, id, record.revision, &write)

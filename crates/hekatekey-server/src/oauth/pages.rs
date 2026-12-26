@@ -199,7 +199,9 @@ pub(crate) async fn second_factor(
         interaction::save(state, interaction).await?;
         return Ok(Outcome::Refused("mfa.error.expired"));
     };
-    if login_hardening::is_account_locked(state, pending.user_id).await? {
+    let _turn = login_hardening::turn(state, pending.user_id).await;
+    let at = Some(challenge.org_id);
+    if login_hardening::is_account_locked(state, pending.user_id, at).await? {
         let _ = challenges
             .consume_challenge(challenge.challenge_id, Utc::now())
             .await;
@@ -217,6 +219,7 @@ pub(crate) async fn second_factor(
             state,
             pending.user_id,
             Some(challenge.org_id),
+            hekatekey_identity::lockout::FailedFactor::Second,
             client_ctx,
         )
         .await;

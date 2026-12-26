@@ -40,7 +40,7 @@ use hekatekey_identity::cimd::{is_metadata_document_client_id, CimdError};
 use hekatekey_identity::jose::{JwkSet, JwsAlgorithm};
 use hekatekey_identity::oauth_client::{
     looks_like_client_id, OAuthClient, RegistrationPolicy, SubjectType, GRANT_AUTHORIZATION_CODE,
-    GRANT_CLIENT_CREDENTIALS, GRANT_JWT_BEARER, GRANT_REFRESH_TOKEN,
+    GRANT_CLIENT_CREDENTIALS, GRANT_JWT_BEARER, GRANT_PASSWORD, GRANT_REFRESH_TOKEN,
 };
 use hekatekey_identity::storage::{
     FederatedIdentityStore, InitialAccessTokenStore, JwtReplayStore, OAuthClientStorage, Storage,
@@ -201,6 +201,16 @@ pub fn registration_policy(settings: &EffectiveSettings) -> RegistrationPolicy {
     policy
 }
 
+/// What an administrator may register: also the password grant, which a
+/// client cannot give itself.
+pub fn administrator_policy(settings: &EffectiveSettings) -> RegistrationPolicy {
+    let mut policy = registration_policy(settings);
+    if !settings.fapi_profile.is_fapi() {
+        policy.grant_types.push(GRANT_PASSWORD.to_string());
+    }
+    policy
+}
+
 /// Scopes that administer an organization. Only its administrators give them
 /// to a client.
 const ADMINISTRATIVE_SCOPES: [&str; 4] = [
@@ -216,7 +226,8 @@ pub(crate) fn is_administrative_scope(scope: &str) -> bool {
 
 /// [`registration_policy`] for metadata that comes from the client itself
 /// (dynamic registration, metadata documents): without the
-/// [`ADMINISTRATIVE_SCOPES`], except those an administrator already gave it.
+/// [`ADMINISTRATIVE_SCOPES`] and the password grant, except what an
+/// administrator already gave it.
 pub(crate) fn self_registration_policy(
     settings: &EffectiveSettings,
     existing: Option<&hekatekey_identity::oauth_client::ClientMetadata>,
@@ -228,6 +239,10 @@ pub(crate) fn self_registration_policy(
     policy
         .known_scopes
         .retain(|scope| !is_administrative_scope(scope) || held.split(' ').any(|s| s == scope));
+    let granted = existing.and_then(|metadata| metadata.grant_types.as_deref());
+    if granted.is_some_and(|granted| granted.iter().any(|grant| grant == GRANT_PASSWORD)) {
+        policy.grant_types.push(GRANT_PASSWORD.to_string());
+    }
     policy
 }
 

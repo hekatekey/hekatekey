@@ -62,6 +62,11 @@ use super::error::ScimError;
 use super::token::{NewScimToken, ScimToken};
 use crate::role::{MemberStatus, Role};
 
+/// Why a password that is not the organization's to set is refused.
+pub const PASSWORD_NOT_PROVISIONED: &str =
+    "the password can only be set for an account this organization provisioned and that nothing \
+     outside it relies on";
+
 /// Why a SCIM write failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ScimStoreError {
@@ -202,6 +207,9 @@ pub struct UserWrite {
     pub active: Option<bool>,
     /// An Argon2id hash to set as the account password.
     pub password_hash: Option<String>,
+    /// How many previous passwords to keep when `password_hash` replaces one
+    /// (see `CredentialStore::set_password_hash`).
+    pub keep_passwords: usize,
     pub account_email: AccountEmail,
     pub account_display_name: Option<String>,
 }
@@ -293,6 +301,10 @@ pub trait ScimStore: Send + Sync {
         key: &str,
         by_email: bool,
     ) -> Result<Option<Uuid>, Error>;
+
+    /// Whether this organization may set the member's password: it created
+    /// the account and nothing outside it relies on it.
+    async fn may_set_password(&self, org_id: Uuid, user_id: Uuid) -> Result<bool, Error>;
 
     /// Create (or link, see the module doc comment) a User. `password_hash`
     /// only applies to a new account.

@@ -903,6 +903,7 @@ pub(super) async fn release_name(
         role: None,
         active: None,
         password_hash: None,
+        keep_passwords: 0,
         account_email: AccountEmail::Set(None),
         account_display_name: None,
     };

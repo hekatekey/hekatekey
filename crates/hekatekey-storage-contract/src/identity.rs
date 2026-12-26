@@ -547,7 +547,7 @@ pub async fn authenticate_with_correct_wrong_and_unknown_credentials(stores: &St
 
     let hash = hash_password("correct horse battery staple").unwrap();
     credential_store
-        .set_password_hash(user.user_id, &hash)
+        .set_password_hash(user.user_id, &hash, 0)
         .await
         .unwrap();
 
@@ -600,10 +600,56 @@ pub async fn authenticate_with_correct_wrong_and_unknown_credentials(stores: &St
             store.get_password_hash(user.user_id).await.unwrap()
         }
     };
-    let set = credential_store.set_password_hash(user.user_id, "first");
+    let set = credential_store.set_password_hash(user.user_id, "first", 0);
     set.await.unwrap();
     assert_eq!(rehash("first", "second").await, "second");
     assert_eq!(rehash("first", "third").await, "second");
+}
+
+pub async fn previous_passwords_are_kept_newest_first(stores: &Stores) {
+    let store = stores.credentials.clone();
+    let user = stores
+        .orgs
+        .upsert_user(Uuid::now_v7(), Some("previous@acme.test"), None)
+        .await
+        .unwrap();
+    let id = user.user_id;
+    let kept = || async {
+        let kept = store.previous_passwords(id).await.unwrap();
+        let hashes: Vec<String> = kept.into_iter().map(|p| p.password_hash).collect();
+        hashes
+    };
+
+    // Nothing to keep yet.
+    assert_eq!(store.password_set_at(id).await.unwrap(), None);
+    store.set_password_hash(id, "one", 3).await.unwrap();
+    assert!(kept().await.is_empty());
+
+    for hash in ["two", "three", "four"] {
+        store.set_password_hash(id, hash, 2).await.unwrap();
+    }
+    assert_eq!(kept().await, ["three", "two"]);
+
+    // Hashing it again is not setting it.
+    let set_at = store.password_set_at(id).await.unwrap();
+    assert!(set_at.is_some());
+    store.rehash_password(id, "four", "4").await.unwrap();
+    assert_eq!(store.password_set_at(id).await.unwrap(), set_at);
+
+    // Of changes at once, each keeps the one it replaced.
+    let set = |hash| {
+        let store = store.clone();
+        async move { store.set_password_hash(id, hash, 10).await.unwrap() }
+    };
+    tokio::join!(set("five"), set("six"), set("seven"));
+    let mut all = kept().await;
+    assert_eq!(all.len(), 5);
+    all.push(store.get_password_hash(id).await.unwrap());
+    all.sort();
+    assert_eq!(all, ["4", "five", "seven", "six", "three", "two"]);
+
+    store.set_password_hash(id, "eight", 0).await.unwrap();
+    assert!(kept().await.is_empty());
 }
 
 /// A session, once created, is active; once revoked, `get_session` still

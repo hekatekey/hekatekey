@@ -44,6 +44,7 @@ pub(crate) mod federated;
 pub mod login_hardening;
 pub mod mail;
 pub mod mfa_routes;
+pub(crate) mod new_password;
 pub mod password_reset_routes;
 pub mod routes;
 pub mod settings_routes;

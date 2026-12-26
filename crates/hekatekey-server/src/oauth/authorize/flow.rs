@@ -341,10 +341,13 @@ pub(super) async fn needs_fresh_login(
     }
     // Keycloak's `maxAuthAge` of an application-initiated action
     // (`RequiredActionProvider.getMaxAuthAge`, 300 s by default).
-    if crate::ui::required_action::RequiredAction::requested(request)
-        .is_some_and(|action| action.needs_recent_login(session.auth_time, Utc::now()))
-    {
-        return Ok(true);
+    if let Some(action) = crate::ui::required_action::RequiredAction::requested(request) {
+        if action
+            .needs_login(state, session.org_id, session.auth_time)
+            .await?
+        {
+            return Ok(true);
+        }
     }
     // A Service Provider serves one organization: whoever is signed in
     // without belonging to it can still sign in as someone who does.
@@ -592,10 +595,64 @@ pub(crate) async fn advance(
         }
     }
 
+    // An expired password is changed before anything is granted, by someone
+    // who has just used it (`UpdatePassword.evaluateTriggers`): a sign-in
+    // that is too old happens again. Whoever signed in without a password, by
+    // an identity provider or a passkey, did not use it.
+    let used_password = identity.amr.iter().any(|amr| amr == "pwd");
+    let expired = used_password
+        && crate::auth::new_password::expired(state, org_id, identity.user_id).await?;
+    if expired && !identity.fresh {
+        let change = crate::ui::required_action::RequiredAction::UpdatePassword;
+        if change
+            .needs_login(state, org_id, identity.auth_time)
+            .await?
+        {
+            if prompt_none {
+                return Err(error(
+                    flow,
+                    "login_required",
+                    "the user must sign in again to change their password",
+                ));
+            }
+            return Ok(Step::Login);
+        }
+    }
+    if identity.fresh
+        && identity.federated_org.is_none()
+        && flow
+            .interaction
+            .as_ref()
+            .is_some_and(|i| i.state.session_id.is_none())
+        && login_hardening::is_locked_at(state, identity.user_id, org_id, client_ctx).await?
+    {
+        return Err(error(
+            flow,
+            "access_denied",
+            "the user cannot sign in to this organization now",
+        ));
+    }
+
     // 3. The session this authorization belongs to (`None` on the headless
     // API, which cannot set the cookie: the browser establishes it when it
     // resumes, after consent).
     let session_id = establish_session(state, client_ctx, flow, &identity, org_id).await?;
+
+    if expired {
+        if prompt_none {
+            return Err(error(
+                flow,
+                "interaction_required",
+                "the user must change their password",
+            ));
+        }
+        return Ok(crate::ui::required_action::password_expired(
+            flow,
+            identity.user_id,
+            org_id,
+            session_id,
+        ));
+    }
 
     // A sign-in for a backchannel approval ends here: the approval page
     // (which asks the question itself) takes over, now signed in.

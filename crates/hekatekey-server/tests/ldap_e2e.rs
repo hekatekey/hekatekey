@@ -194,14 +194,40 @@ impl World {
         self.sync(directory, "triggerFullSync").await
     }
 
+    /// Change settings of the realm.
+    async fn set(&self, settings: Value) {
+        let set = self.admin(Method::PUT, "", settings).await;
+        assert_eq!(set.status, 204, "{}", set.text);
+    }
+
+    /// The password grant (Keycloak's direct access grants).
+    async fn grant(&self, name: &str, password: &str) -> Resp {
+        self.token(&[
+            ("grant_type", "password"),
+            ("username", name),
+            ("password", password),
+            ("scope", "openid offline_access"),
+        ])
+        .await
+    }
+
+    async fn allow_the_password_grant(&self) {
+        let found = self
+            .get(&format!("/clients?clientId={}", self.client.0))
+            .await;
+        let path = format!("/clients/{}", found[0]["id"].as_str().unwrap());
+        let on = json!({ "directAccessGrantsEnabled": true, "consentRequired": false });
+        let set = self.admin(Method::PUT, &path, on).await;
+        assert_eq!(set.status, 204, "{}", set.text);
+    }
+
     /// Lifetimes of the realm: remembered or not, sessions differ.
     async fn lifetimes(&self) {
         let limits = json!({
             "rememberMe": true, "ssoSessionIdleTimeout": 1800, "ssoSessionMaxLifespan": 3600,
             "ssoSessionIdleTimeoutRememberMe": 7200, "ssoSessionMaxLifespanRememberMe": 86400,
         });
-        let set = self.admin(Method::PUT, "", limits).await;
-        assert_eq!(set.status, 204, "{}", set.text);
+        self.set(limits).await;
     }
 
     /// Whether each session of a user is remembered, and its hours at most.
@@ -473,6 +499,135 @@ async fn a_directorys_session_lasts_as_the_realm_says() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_password_grant_asks_the_directory_too() {
+    let world = world!("ldap_grant");
+    world.ldap.add_person("ana", SECRET);
+    world.connect(&[]).await;
+    world.allow_the_password_grant().await;
+    let refused = |answer: &Resp, status: u16, error: &str| {
+        assert_eq!(answer.status, status, "{}", answer.text);
+        assert_eq!(answer.body["error"], error, "{}", answer.text);
+    };
+    for name in ["ana", "nobody"] {
+        let wrong = world.grant(name, "wrong password").await;
+        refused(&wrong, 400, "invalid_grant");
+        assert_eq!(wrong.body["error_description"], "Invalid user credentials");
+        let empty = world.grant(name, "").await;
+        refused(&empty, 400, "invalid_grant");
+    }
+    let tokens = world.grant("Ana", SECRET).await;
+    assert_eq!(tokens.status, 200, "{}", tokens.text);
+    let (_, id) = decode_jwt(tokens.body["id_token"].as_str().unwrap());
+    // As from the sign-in page: it holds in this organization only.
+    assert_eq!(id["amr"], json!(["pwd", "fed"]));
+    assert_eq!(world.refresh(&tokens.body).await.status, 200);
+
+    world.ldap.fault(Some(Fault::Down));
+    let down = world.grant("ana", SECRET).await;
+    refused(&down, 503, "temporarily_unavailable");
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_realms_lockout_counts_a_directorys_passwords() {
+    let world = world!("ldap_lockout");
+    for uid in ["ana", "bia"] {
+        world.ldap.add_person(uid, SECRET);
+    }
+    world.connect(&[]).await;
+    world
+        .set(json!({
+            "bruteForceProtected": true, "failureFactor": 3, "waitIncrementSeconds": 600,
+            "quickLoginCheckMilliSeconds": 0,
+        }))
+        .await;
+    assert_eq!(world.try_in("ana", SECRET).await, Signed::In);
+    // At the same time: three of them are looked at, and no more.
+    let tries = (0..6).map(|_| world.is_refused("ana", "wrong password"));
+    futures_util::future::join_all(tries).await;
+    let mut reasons = world.failures().await;
+    reasons.sort();
+    let three = |reason: &str| vec![reason.to_string(); 3];
+    let expected = [three("invalid_password"), three("locked")].concat();
+    assert_eq!(reasons, expected);
+    world.is_refused("ana", SECRET).await;
+    // Someone who is not a member yet is protected the same.
+    for _ in 0..3 {
+        world.is_refused("bia", "wrong password").await;
+    }
+    world.is_refused("bia", SECRET).await;
+
+    // Off, for this realm.
+    world.set(json!({ "bruteForceProtected": false })).await;
+    assert_eq!(world.try_in("bia", SECRET).await, Signed::In);
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_realms_password_rules_are_for_passwords_kept_here() {
+    let world = world!("ldap_password_rules");
+    world.ldap.add_person("ana", SECRET);
+    let directory = world.connect(&[("editMode", "WRITABLE")]).await;
+    let mode = |more: &[(&str, &str)]| {
+        let settings = world.settings(&[&[("bindCredential", MASK)], more].concat());
+        let path = format!("/components/{directory}");
+        let world = &world;
+        async move {
+            let changed = world.admin(Method::PUT, &path, settings).await;
+            assert_eq!(changed.status, 204, "{}", changed.text);
+        }
+    };
+    world.allow_the_password_grant().await;
+    world
+        .set(json!({
+            "passwordPolicy": "digits(1) and passwordHistory(3) and forceExpiredPasswordChange(1)"
+        }))
+        .await;
+    const OTHER: &str = "a brand new password";
+    let kept = || world.ldap.values(&dn("ana"), "userPassword");
+
+    // The directory's: by its own rules, and back to an old one.
+    let (browser, _) = world.tokens("ana", SECRET).await;
+    for (old, new) in [(SECRET, OTHER), (OTHER, SECRET)] {
+        let changed = world.change(&browser, old, new).await;
+        assert!((200..300).contains(&changed.status), "{}", changed.text);
+        assert_eq!(kept(), [new]);
+    }
+    // Unless it is to follow the realm's.
+    mode(&[("editMode", "WRITABLE"), ("validatePasswordPolicy", "true")]).await;
+    let refused = world.change(&browser, SECRET, OTHER).await;
+    assert_eq!(refused.status, 400, "{}", refused.text);
+    assert_eq!(kept(), [SECRET]);
+
+    // One set here follows them, and expires.
+    mode(&[("editMode", "UNSYNCED")]).await;
+    let refused = world.change(&browser, SECRET, OTHER).await;
+    assert_eq!(refused.status, 400, "{}", refused.text);
+    let changed = world.change(&browser, SECRET, "password number 1").await;
+    assert!((200..300).contains(&changed.status), "{}", changed.text);
+    assert_eq!(world.try_in("ana", "password number 1").await, Signed::In);
+    let ana = world.id_of("ana").await;
+    let aged = sqlx::query(
+        "UPDATE hekatekey_credentials SET updated_at = now() - interval '2 days' \
+         WHERE user_id = $1::uuid",
+    );
+    let aged = aged.bind(&ana).execute(&world.pool).await.unwrap();
+    assert_eq!(aged.rows_affected(), 1);
+    let expired = world.try_in("ana", "password number 1").await;
+    assert_eq!(expired, Signed::MustChange);
+    let grant = world.grant("ana", "password number 1").await;
+    assert_eq!(
+        grant.body["error_description"],
+        "Account is not fully set up"
+    );
+    // The directory's again: how old that one is, is not known here.
+    mode(&[("editMode", "WRITABLE")]).await;
+    assert_eq!(world.try_in("ana", SECRET).await, Signed::In);
+    assert_eq!(world.grant("ana", SECRET).await.status, 200);
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn no_answer_tells_a_known_name_from_an_unknown_one() {
     let world = world!("ldap_answers");
     world.ldap.add_person("ana", SECRET);
@@ -680,7 +835,7 @@ async fn a_directory_that_is_down_is_an_error_and_no_old_password_works() {
     let ana = uuid::Uuid::parse_str(&world.id_of("ana").await).unwrap();
     let credentials = world.app.state.storage().credentials.clone();
     let hash = hekatekey_identity::credential::hash_password("an old one").unwrap();
-    credentials.set_password_hash(ana, &hash).await.unwrap();
+    credentials.set_password_hash(ana, &hash, 0).await.unwrap();
 
     for fault in [
         Fault::Down,
@@ -1106,6 +1261,12 @@ async fn active_directory_makes_a_user_choose_a_new_password() {
 
     world.is_refused("ana", "wrong password").await;
     world.lifetimes().await;
+    world.allow_the_password_grant().await;
+    let grant = world.grant("ana", SECRET).await;
+    assert_eq!(
+        grant.body["error_description"],
+        "Account is not fully set up"
+    );
     let browser = Browser::new(&world.app);
     let form = world.remembered(&browser, "ana").await.page();
     assert!(form.has("input[name=password-new]"), "{}", form.body);
@@ -1121,9 +1282,7 @@ async fn active_directory_makes_a_user_choose_a_new_password() {
     };
     let again = submit(form, "short").await.page();
     assert!(again.has("input[name=password-new]"), "{}", again.body);
-    let consent = submit(again, "a brand new password").await.page();
-    assert!(consent.has("button#consent-approve"), "{}", consent.body);
-    let landing = browser.approve(&consent).await;
+    let landing = submit(again, "a brand new password").await;
     assert!(landing.param("code").is_some());
     assert_eq!(landing.param("kc_action_status"), None);
     assert_eq!(world.sessions_of("ana").await, [(true, 24)]);

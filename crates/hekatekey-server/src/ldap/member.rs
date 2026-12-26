@@ -721,6 +721,7 @@ fn write(
         role: None,
         active: None,
         password_hash: None,
+        keep_passwords: 0,
         account_email: AccountEmail::Set(account_email(directory, user).map(str::to_string)),
         account_display_name: (!full_name.is_empty()).then_some(full_name),
     })

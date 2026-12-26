@@ -21,6 +21,7 @@ use hekatekey_identity::ldap::client::{Bind, DirectoryError, Entry};
 use hekatekey_identity::ldap::config::{Directory, EditMode};
 use hekatekey_identity::ldap::dn;
 use hekatekey_identity::ldap::store::Link;
+use hekatekey_identity::lockout::FailedFactor;
 use hekatekey_identity::org_store::User;
 use hekatekey_identity::rate_limit::{check_rate_limit, RateLimitPolicy};
 use hekatekey_identity::scim::precis::user_name_key;
@@ -63,12 +64,13 @@ pub(crate) async fn check(
     password: &str,
     client: &ClientContext,
 ) -> Result<Checked, ApiError> {
-    let (org, directories) = match org {
-        None => (Uuid::nil(), Ok(Vec::new())),
-        Some(org) => (org, super::directories(state, org).await),
+    let directories = match org {
+        None => Ok(Vec::new()),
+        Some(org) => super::directories(state, org).await,
     };
-    if directories.as_ref().is_ok_and(Vec::is_empty) {
-        let user = login_hardening::check_password(state, known, password, client).await?;
+    let Some(org) = org.filter(|_| !directories.as_ref().is_ok_and(Vec::is_empty)) else {
+        let user =
+            login_hardening::check_password(state, name, known, org, password, client).await?;
         return Ok(user.map_or(Checked::Wrong, |user| {
             Checked::Verified(Box::new(Verified {
                 user,
@@ -76,7 +78,7 @@ pub(crate) async fn check(
                 must_change: false,
             }))
         }));
-    }
+    };
     let directories = directories.unwrap_or_else(|e| {
         tracing::error!(org_id = %org, error = %e, "the organization's directories cannot be used");
         Vec::new()
@@ -128,7 +130,13 @@ impl Attempt<'_> {
         let read_at = Utc::now();
         let store = member::store(state).map_err(storage)?;
         let known_id = known.as_ref().map_or(Uuid::nil(), |user| user.user_id);
-        let locked = is_account_locked(state, known_id).await?;
+        // Not held while a directory is asked: other organizations' users
+        // wait for the same ones.
+        let turn = match &known {
+            Some(user) => login_hardening::turn(state, user.user_id).await,
+            None => login_hardening::turn(state, name.trim().to_lowercase()).await,
+        };
+        let mut locked = is_account_locked(state, known_id, Some(self.org)).await?;
         let link = store.link_of(self.org, known_id).await.map_err(storage)?;
         // From another organization's directory: not signed in to here.
         let foreign = store.organization_of(known_id).await.map_err(storage)?;
@@ -159,16 +167,27 @@ impl Attempt<'_> {
                 must_change: false,
             })));
         }
+        let ours = (kept_here && (member || replaced)) || (foreign && member);
+        if ours && !locked {
+            self.count(known_id).await;
+        }
+        drop(turn);
 
         // 2. The directories'. For a member whose password is kept here the
         // same is done, without the password.
-        let ours = (kept_here && (member || replaced)) || (foreign && member);
         let (found, mut unavailable) = self.find(name, link.as_ref()).await;
-        let mut candidate = if ours || locked {
-            None
-        } else {
-            self.unlocked(found).await?
+        let entry = found
+            .as_ref()
+            .and_then(|(directory, entry)| Some((&directory.id, directory.external_id(entry)?)));
+        let turn = match entry {
+            Some(entry) => login_hardening::turn_at_directory(state, self.org, entry).await,
+            None => login_hardening::turn_at_directory(state, self.org, name).await,
         };
+        let mut candidate = None;
+        if !ours && !locked {
+            // Others may have been counted since the first look.
+            candidate = self.unlocked(found, &mut locked).await?;
+        }
         // The member's own password took the place of the directory's, and
         // they were not found here by this name.
         if let Some((directory, _, Some(link))) = &candidate {
@@ -189,6 +208,7 @@ impl Attempt<'_> {
             let must_change = answer == Some(Bind::MustChange);
             let writable = directory.edit_mode == EditMode::Writable;
             if answer == Some(Bind::Accepted) || (must_change && writable) {
+                drop(turn);
                 let refused = match self.member(directory, entry, read_at).await? {
                     Ok(user) => {
                         return Ok(Checked::Verified(Box::new(Verified {
@@ -216,9 +236,9 @@ impl Attempt<'_> {
         // 3. Wrong, or not known.
         let refused = candidate.is_some() && answered;
         let whose = entrys.or(known.map(|user| user.user_id));
-        let failed = ours || refused || !unavailable;
+        let failed = !ours && (refused || !unavailable);
         if let (Some(user_id), false, true) = (whose, locked, failed) {
-            record_credential_failure(state, user_id, Some(self.org), self.client).await;
+            self.count(user_id).await;
         }
         let reason = match (locked, unavailable, whose) {
             (true, ..) => "locked",
@@ -232,6 +252,11 @@ impl Attempt<'_> {
         } else {
             Checked::Wrong
         })
+    }
+
+    async fn count(&self, user_id: Uuid) {
+        let (org, client) = (Some(self.org), self.client);
+        record_credential_failure(self.state, user_id, org, FailedFactor::Password, client).await;
     }
 
     async fn failed(&self, whose: Option<Uuid>, reason: &str) {
@@ -363,6 +388,7 @@ impl Attempt<'_> {
     async fn unlocked<'d>(
         &self,
         found: Option<(&'d Directory, Entry)>,
+        locked: &mut bool,
     ) -> Result<Option<(&'d Directory, Entry, Option<Link>)>, ApiError> {
         let Some((directory, entry)) = found else {
             return Ok(None);
@@ -374,12 +400,14 @@ impl Attempt<'_> {
         let ids = [id];
         let link = store.links(self.org, &directory.id, &ids).await;
         let link = link.map_err(storage)?.pop();
-        let locked = match &link {
-            Some(link) => is_account_locked(self.state, link.user_id).await?,
+        *locked = match &link {
+            Some(link) => is_account_locked(self.state, link.user_id, Some(self.org)).await?,
             // No account to lock yet: the attempts are counted all the same.
             None => {
-                let settings = self.state.global_settings().await?;
-                let lockout = settings.hardening.lockout;
+                let lockout = login_hardening::policy_at(self.state, self.org).await?;
+                let Some(lockout) = lockout else {
+                    return Ok(Some((directory, entry, link)));
+                };
                 let policy = RateLimitPolicy {
                     max_requests: lockout.max_failed_attempts,
                     window: lockout.lockout_duration,
@@ -397,7 +425,7 @@ impl Attempt<'_> {
                 !decision.map_err(refused)?.allowed
             }
         };
-        Ok((!locked).then_some((directory, entry, link)))
+        Ok((!*locked).then_some((directory, entry, link)))
     }
 
     /// The member an entry is, imported the first time.

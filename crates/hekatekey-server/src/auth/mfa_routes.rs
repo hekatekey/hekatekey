@@ -34,8 +34,10 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use hekatekey_identity::lockout::FailedFactor;
+
 use super::login_hardening::{
-    enforce_rate_limit, is_account_locked, record, record_credential_failure, record_sign_in,
+    enforce_rate_limit, is_account_locked, record, record_credential_failure, record_sign_in, turn,
     ClientContext,
 };
 use super::routes::{
@@ -43,6 +45,7 @@ use super::routes::{
     with_session,
 };
 use super::{CurrentUser, HekatekeyState};
+use crate::ldap::password::{self, Turn};
 use crate::{internal_error, ApiError, ErrorResponse};
 
 // ── wire types ───────────────────────────────────────────────────────────
@@ -174,22 +177,26 @@ async fn require_step_up(
     client: &ClientContext,
     allow_code: bool,
 ) -> Result<(), ApiError> {
-    if is_account_locked(auth, user.user_id).await? {
+    let password = body.password.as_deref().filter(|p| !p.is_empty());
+    let _turn = match password {
+        Some(_) => password::turn(auth, user.user_id).await?,
+        None => Turn::Here(turn(auth, user.user_id).await),
+    };
+    if is_account_locked(auth, user.user_id, Some(user.org_id)).await? {
         return Err(too_many_attempts());
     }
-    let password = body.password.as_deref().filter(|p| !p.is_empty());
     let code = body
         .code
         .as_deref()
         .filter(|c| allow_code && !c.trim().is_empty());
     let passed = match (password, code) {
-        (Some(password), _) => {
+        (Some(typed), _) => {
             let account = auth
                 .orgs
                 .get_user(user.user_id)
                 .await
                 .map_err(|e| internal_error("loading the user", e))?;
-            crate::ldap::password::verify(auth, account, password).await?
+            password::verify(auth, account, typed).await?
         }
         (None, Some(code)) => {
             let passed = check_second_factor(auth, user.user_id, code)
@@ -223,7 +230,11 @@ async fn require_step_up(
     if passed {
         return Ok(());
     }
-    record_credential_failure(auth, user.user_id, Some(user.org_id), client).await;
+    let factor = match password {
+        Some(_) => FailedFactor::Password,
+        None => FailedFactor::Second,
+    };
+    record_credential_failure(auth, user.user_id, Some(user.org_id), factor, client).await;
     Err(unauthorized(if password.is_some() {
         "wrong password"
     } else {
@@ -325,7 +336,8 @@ pub async fn verify_mfa(
     };
     let user_id = challenge.user_id;
 
-    if is_account_locked(auth, user_id).await? {
+    let _turn = turn(auth, user_id).await;
+    if is_account_locked(auth, user_id, Some(challenge.org_id)).await? {
         // Burn it: a locked account's pending sign-in must not survive
         // until the lock lifts.
         let _ = challenges
@@ -341,7 +353,14 @@ pub async fn verify_mfa(
         {
             tracing::warn!(error = %e, "could not count a wrong MFA code");
         }
-        record_credential_failure(auth, user_id, Some(challenge.org_id), &client).await;
+        record_credential_failure(
+            auth,
+            user_id,
+            Some(challenge.org_id),
+            FailedFactor::Second,
+            &client,
+        )
+        .await;
         record(
             auth,
             client

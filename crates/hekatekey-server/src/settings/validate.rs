@@ -5,6 +5,7 @@ use hekatekey_identity::client::{is_valid_scope_name, ScopeSet};
 use hekatekey_identity::password_policy::{
     MAX_ALLOWED_MAX_LENGTH, MAX_ALLOWED_MIN_LENGTH, MIN_ALLOWED_MAX_LENGTH, MIN_ALLOWED_MIN_LENGTH,
 };
+use hekatekey_identity::password_rules::PasswordRules;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::signing_key::SigningAlgorithm;
 use serde::Serialize;
@@ -364,6 +365,18 @@ impl GlobalSettings {
             1,
             86_400,
         );
+        errors.range(
+            "passwordGrantRateLimit.maxRequests",
+            i64::from(self.password_grant_rate_limit.max_requests),
+            1,
+            1_000_000,
+        );
+        errors.range(
+            "passwordGrantRateLimit.windowSeconds",
+            self.password_grant_rate_limit.window_seconds,
+            1,
+            86_400,
+        );
     }
 
     fn validate_scopes(&self, errors: &mut SettingsErrors) {
@@ -515,6 +528,12 @@ impl OrganizationSettings {
         let mut errors = SettingsErrors::default();
         for (field, message) in self.sessions.iter().flat_map(|own| own.problems()) {
             errors.push(&format!("sessions.{field}"), message);
+        }
+        for (field, message) in self.brute_force.iter().flat_map(|own| own.problems()) {
+            errors.push(&format!("bruteForce.{field}"), message);
+        }
+        if let Some(Err(problem)) = self.password_policy.as_deref().map(PasswordRules::parse) {
+            errors.push("passwordPolicy", problem);
         }
         let code = self.authorization_code_ttl_seconds;
         for (field, value, min, max) in [
