@@ -27,8 +27,9 @@
 //!   ([`crate::keycloak::client_ids`]); the parameters returned carry the
 //!   Hekatekey id.
 //! - Replay: a `jti` already seen for the client is refused
-//!   (`clients.requestObjects.rejectReplayedJti`), remembered until `exp`
-//!   (or one hour when there is none).
+//!   (`clients.requestObjects.rejectReplayedJti`), which requires an `exp`
+//!   within `clients.assertions.maxLifetimeSeconds` so the used `jti` is
+//!   remembered until `exp`.
 
 use chrono::Utc;
 use hekatekey_identity::client_assertion::single_jwt;
