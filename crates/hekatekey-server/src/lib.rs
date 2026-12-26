@@ -31,6 +31,7 @@ pub mod console;
 pub mod cors;
 pub mod fapi;
 pub mod keycloak;
+mod ldap;
 pub mod logout;
 pub mod mtls;
 pub mod oauth;

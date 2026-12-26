@@ -162,6 +162,7 @@ pub mod keycloak_client;
 pub mod keycloak_import;
 pub mod keycloak_realm;
 pub mod keycloak_storage;
+pub mod ldap;
 pub mod lockout;
 pub mod logout;
 pub mod mailer;

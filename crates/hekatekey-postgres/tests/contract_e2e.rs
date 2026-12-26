@@ -6,7 +6,7 @@ use std::str::FromStr;
 use hekatekey_identity::storage::Storage;
 use hekatekey_storage_contract::configuration::ConfigurationStores;
 use hekatekey_storage_contract::saml::SamlStores;
-use hekatekey_storage_contract::{MemberNameStores, Stores};
+use hekatekey_storage_contract::{DirectoryStores, MemberNameStores, Stores};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
 use uuid::Uuid;
@@ -31,6 +31,11 @@ impl TestDb {
 }
 
 async fn scratch() -> Option<(Storage, TestDb)> {
+    let (pool, db) = scratch_pool().await?;
+    Some((hekatekey_postgres::storage(pool), db))
+}
+
+async fn scratch_pool() -> Option<(sqlx::PgPool, TestDb)> {
     let base_url = std::env::var("HEKATEKEY_TEST_DATABASE_URL").ok()?;
     let opts = PgConnectOptions::from_str(&base_url).expect("valid HEKATEKEY_TEST_DATABASE_URL");
     let admin_opts = opts.clone().database("postgres");
@@ -47,7 +52,7 @@ async fn scratch() -> Option<(Storage, TestDb)> {
     .await
     .expect("connect + migrate scratch database");
     Some((
-        hekatekey_postgres::storage(pool),
+        pool,
         TestDb {
             admin_opts,
             db_name,
@@ -70,6 +75,18 @@ async fn open_member_names() -> Option<(MemberNameStores, TestDb)> {
     Some((stores, db))
 }
 
+async fn open_directories() -> Option<(DirectoryStores, TestDb)> {
+    let (storage, db) = scratch().await?;
+    let stores = DirectoryStores {
+        orgs: storage.orgs,
+        directories: storage.directories.expect("PostgreSQL has directories"),
+        admin: storage.admin,
+        groups: storage.groups,
+        scim: storage.scim,
+    };
+    Some((stores, db))
+}
+
 async fn open_saml() -> Option<(SamlStores, TestDb)> {
     let (storage, db) = scratch().await?;
     Some((storage.into(), db))
@@ -88,5 +105,50 @@ async fn open_configuration() -> Option<(ConfigurationStores, TestDb)> {
 hekatekey_storage_contract::identity_contract!(open);
 hekatekey_storage_contract::configuration_contract!(open_configuration);
 hekatekey_storage_contract::member_name_contract!(open_member_names);
+hekatekey_storage_contract::directory_contract!(open_directories);
 hekatekey_storage_contract::keycloak_contract!(open);
 hekatekey_storage_contract::saml_contract!(open_saml);
+
+/// Over what is there, two groups of one name included.
+#[tokio::test]
+async fn the_directory_migration_runs_again() {
+    let Some((pool, db)) = scratch_pool().await else {
+        return;
+    };
+    let org = Uuid::now_v7();
+    sqlx::query("INSERT INTO hekatekey_organizations (org_id, name) VALUES ($1, 'Acme')")
+        .bind(org)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        sqlx::query("INSERT INTO hekatekey_groups (group_id, org_id, name) VALUES ($1, $2, 'a')")
+            .bind(Uuid::now_v7())
+            .bind(org)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let directory = "INSERT INTO hekatekey_components \
+        (org_id, component_id, name, provider_id, provider_type, config, revision) \
+        VALUES ($1, 'directory', 'corp', 'ldap', 'provider', '{}', $1)";
+    sqlx::query(directory)
+        .bind(org)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let stale = "UPDATE hekatekey_schema_migrations SET checksum_sha256 = 'stale' \
+                     WHERE version LIKE '%\\_ldap'";
+        let marked = sqlx::query(stale).execute(&pool).await.unwrap();
+        assert_eq!(marked.rows_affected(), 1);
+        hekatekey_postgres::schema::migrate(&pool).await.unwrap();
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM hekatekey_components")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 1);
+    }
+    pool.close().await;
+    db.cleanup().await;
+}

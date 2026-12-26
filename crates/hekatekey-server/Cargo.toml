@@ -58,6 +58,10 @@ regex = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 webpki = { workspace = true }
+webpki-roots = { workspace = true }
+# LDAP directories (`ldap`).
+rasn = { workspace = true }
+rasn-ldap = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 tower-service = { workspace = true }
@@ -68,7 +72,7 @@ lettre = { workspace = true }
 # Chrome through the hosted pages (see docs/testing.md). Off by default;
 # nothing in the library uses these.
 chromiumoxide = { workspace = true, optional = true }
-futures-util = { workspace = true, optional = true }
+futures-util = { workspace = true }
 
 # The `test-support` feature: `hekatekey_server::testing`, the harness the
 # HTTP end-to-end tests share (a scratch database, a real server on an
@@ -80,7 +84,7 @@ rcgen = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true }
 
 [features]
-browser-tests = ["dep:chromiumoxide", "dep:futures-util"]
+browser-tests = ["dep:chromiumoxide"]
 test-support = ["dep:hekatekey-postgres", "dep:rcgen", "dep:sqlx"]
 
 [[test]]

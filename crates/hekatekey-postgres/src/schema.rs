@@ -1076,6 +1076,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "Previous passwords, and permanent account locks",
         sql: crate::credential_store::REALM_POLICY_MIGRATIONS,
     },
+    Migration {
+        version: "0022_ldap",
+        description: "LDAP directories, the members imported from them and their synchronization",
+        sql: crate::directory_store::MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.
