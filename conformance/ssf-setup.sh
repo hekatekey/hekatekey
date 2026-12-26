@@ -64,7 +64,7 @@ EOF
 
 dropdb --if-exists "$db"
 createdb "$db"
-url="postgres://localhost/$db"
+url="${POSTGRES_URL:-postgres://localhost}/$db"
 "$bin" init --database-url "$url" --seed "$work/seed.json"
 "$bin" serve --database-url "$url" --bind "127.0.0.1:$port" \
   --unseal-passphrase-file "$work/passphrase.txt" >"$work/hekatekey.log" 2>&1 &

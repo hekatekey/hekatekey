@@ -16,6 +16,13 @@ hekatekey under test is configured the way it would be behind any TLS proxy:
 `issuer` `https://hekatekey.test`, `secureCookies`, and the proxy's
 addresses in `trustedProxies`.
 
+The setup scripts create their databases with `createdb` on the server of
+the `PG*` variables; hekatekey, which reads no environment variable, gets
+`POSTGRES_URL` (default `postgres://localhost`) with the database's name
+appended. `SUITE_TAG` picks the suite's images (default `latest`) and
+`SUITE_REF` the commit its runner scripts come from; record both with the
+results.
+
 ## OpenID Connect OP plans
 
 ```sh
@@ -52,8 +59,8 @@ A few modules wait for a screenshot of what the user saw (the second login
 page of `oidcc-prompt-login` and `oidcc-max-age-1`, the error page of
 `oidcc-ensure-registered-redirect-uri`). `review-uploader.py`, started by
 `oidc-run.sh`, answers them: it captures the same hekatekey page with
-headless Chrome (a fresh browser, straight from the hekatekey on the host)
-and uploads it, so the module finishes with **REVIEW** instead of being
+headless Chrome (a fresh browser on the host, which reaches
+`https://hekatekey.test` through the front's port 9444) and uploads it, so the module finishes with **REVIEW** instead of being
 interrupted by the next one. A certification submission needs a person to
 look at those; the automated screenshots are for local runs.
 
@@ -63,6 +70,10 @@ non-zero if a module failed. Summaries of runs are committed under
 
 ### Expected non-PASSED results
 
+- **WARNING** `WarnOnUnusableJwksKeys`, in every plan whose modules read
+  hekatekey's JWKS: it publishes ML-DSA keys (`kty` `AKP`) next to the
+  classical ones, and the suite does not know that key type yet. A module
+  with nothing else to report ends in WARNING because of it.
 - **REVIEW**: the screenshot modules above.
 - **WARNING** `EnsureIdTokenDoesNotContainNonRequestedClaims`: ID tokens
   carry `org_id`, the organization the grant acts in (a Hekatekey claim that

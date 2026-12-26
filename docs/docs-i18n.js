@@ -99,10 +99,10 @@ window.HEKATEKEY_DOCS_I18N = {
       crates_r6: 'Standalone <code>hekatekey</code> CLI binary (<code>init</code>, <code>serve</code>, <code>openapi</code>).',
 
       conf_k: 'Verification',
-      conf_h: 'OIDF Conformance (815 runs, 0 failed)',
+      conf_h: 'OIDF Conformance (882 runs, 0 failed)',
       conf_th1: 'Suite', conf_th2: 'Profiles', conf_th3: 'Status',
       conf_badge: '0 failed',
-      conf_p: 'Suite 5.3.1, run locally on 2026-09-26: 763 passed, 18 with warnings, 26 for manual review, 8 skipped, 0 failed. This is not an OpenID certification. Full OpenAPI 3.1 contract: <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.'
+      conf_p: 'Suite 5.3.1, run locally on 2026-12-25: 296 passed, 550 with warnings (532 only because the suite does not know ML-DSA keys yet), 26 for manual review, 10 skipped, 0 failed. This is not an OpenID certification. Full OpenAPI 3.1 contract: <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.'
     }
   },
 
@@ -205,10 +205,10 @@ window.HEKATEKEY_DOCS_I18N = {
       crates_r6: 'Binário CLI standalone <code>hekatekey</code> (<code>init</code>, <code>serve</code>, <code>openapi</code>).',
 
       conf_k: 'Verificação',
-      conf_h: 'Conformidade OIDF (815 execuções, 0 falhas)',
+      conf_h: 'Conformidade OIDF (882 execuções, 0 falhas)',
       conf_th1: 'Suíte', conf_th2: 'Perfis', conf_th3: 'Status',
       conf_badge: '0 falhas',
-      conf_p: 'Suíte 5.3.1, execução local em 26/09/2026: 763 aprovadas, 18 com avisos, 26 para revisão manual, 8 puladas, 0 falhas. Não é uma certificação OpenID. Contrato OpenAPI 3.1 completo: <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.'
+      conf_p: 'Suíte 5.3.1, execução local em 25/12/2026: 296 aprovadas, 550 com avisos (532 só porque a suíte ainda não conhece chaves ML-DSA), 26 para revisão manual, 10 puladas, 0 falhas. Não é uma certificação OpenID. Contrato OpenAPI 3.1 completo: <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.'
     }
   },
 
@@ -287,10 +287,10 @@ window.HEKATEKEY_DOCS_I18N = {
       crates_r4: 'SDK Axum con verificación offline JWT, DPoP, mTLS y RFC 9728.',
       crates_r5: 'Servidor HTTP embebible, UI Tesseral, <code>/console</code> y SMTP.',
       crates_r6: 'Binario CLI standalone <code>hekatekey</code>.',
-      conf_k: 'Verificación', conf_h: 'Conformidad OIDF (815 ejecuciones, 0 fallos)',
+      conf_k: 'Verificación', conf_h: 'Conformidad OIDF (882 ejecuciones, 0 fallos)',
       conf_th1: 'Suite', conf_th2: 'Perfiles', conf_th3: 'Estado',
       conf_badge: '0 fallos',
-      conf_p: 'Suite 5.3.1, ejecución local del 26/09/2026: 763 aprobadas, 18 con avisos, 26 para revisión manual, 8 omitidas, 0 fallos. No es una certificación OpenID. Contrato OpenAPI 3.1 completo: <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.'
+      conf_p: 'Suite 5.3.1, ejecución local del 25/12/2026: 296 aprobadas, 550 con avisos (532 solo porque la suite aún no conoce las claves ML-DSA), 26 para revisión manual, 10 omitidas, 0 fallos. No es una certificación OpenID. Contrato OpenAPI 3.1 completo: <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.'
     }
   },
 
@@ -364,10 +364,10 @@ window.HEKATEKEY_DOCS_I18N = {
       crates_r4: 'SDK Axum : vérification hors ligne JWT, DPoP, mTLS et RFC 9728.',
       crates_r5: 'Serveur HTTP embarquable, UI Tesseral, <code>/console</code> et SMTP.',
       crates_r6: 'Binaire CLI autonome <code>hekatekey</code>.',
-      conf_k: 'Vérification', conf_h: 'Conformité OIDF (815 exécutions, 0 échec)',
+      conf_k: 'Vérification', conf_h: 'Conformité OIDF (882 exécutions, 0 échec)',
       conf_th1: 'Suite', conf_th2: 'Profils', conf_th3: 'Statut',
       conf_badge: '0 échec',
-      conf_p: 'Suite 5.3.1, exécution locale du 26/09/2026 : 763 réussies, 18 avec avertissements, 26 à vérifier manuellement, 8 ignorées, 0 échec. Ce n’est pas une certification OpenID. Contrat OpenAPI 3.1 complet : <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.'
+      conf_p: 'Suite 5.3.1, exécution locale du 25/12/2026 : 296 réussies, 550 avec avertissements (dont 532 uniquement parce que la suite ne connaît pas encore les clés ML-DSA), 26 à vérifier manuellement, 10 ignorées, 0 échec. Ce n’est pas une certification OpenID. Contrat OpenAPI 3.1 complet : <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.'
     }
   },
 
@@ -441,10 +441,10 @@ window.HEKATEKEY_DOCS_I18N = {
       crates_r4: 'Axum-SDK für Offline-JWT, DPoP, mTLS und RFC 9728.',
       crates_r5: 'Einbettbarer HTTP-Server, Tesseral UI, <code>/console</code> und SMTP.',
       crates_r6: 'Eigenständige CLI-Binary <code>hekatekey</code>.',
-      conf_k: 'Verifikation', conf_h: 'OIDF-Konformität (815 Läufe, 0 Fehler)',
+      conf_k: 'Verifikation', conf_h: 'OIDF-Konformität (882 Läufe, 0 Fehler)',
       conf_th1: 'Suite', conf_th2: 'Profile', conf_th3: 'Status',
       conf_badge: '0 Fehler',
-      conf_p: 'Suite 5.3.1, lokal ausgeführt am 26.09.2026: 763 bestanden, 18 mit Warnungen, 26 zur manuellen Prüfung, 8 übersprungen, 0 Fehler. Dies ist keine OpenID-Zertifizierung. Vollständiger OpenAPI-3.1-Vertrag: <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.'
+      conf_p: 'Suite 5.3.1, lokal ausgeführt am 25.12.2026: 296 bestanden, 550 mit Warnungen (532 nur, weil die Suite ML-DSA-Schlüssel noch nicht kennt), 26 zur manuellen Prüfung, 10 übersprungen, 0 Fehler. Dies ist keine OpenID-Zertifizierung. Vollständiger OpenAPI-3.1-Vertrag: <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.'
     }
   },
 
@@ -518,10 +518,10 @@ window.HEKATEKEY_DOCS_I18N = {
       crates_r4: 'オフラインJWT・DPoP・mTLS・RFC 9728対応のAxum SDK。',
       crates_r5: '組み込み可能HTTPサーバー、Tesseral UI、<code>/console</code>、SMTP。',
       crates_r6: '単体CLIバイナリ<code>hekatekey</code>。',
-      conf_k: '検証結果', conf_h: 'OIDF準拠テスト (815回実行、失敗0)',
+      conf_k: '検証結果', conf_h: 'OIDF準拠テスト (882回実行、失敗0)',
       conf_th1: 'スイート', conf_th2: 'プロファイル', conf_th3: '結果',
       conf_badge: '0 失敗',
-      conf_p: 'スイート5.3.1を2026年9月26日にローカルで実行：合格763、警告18、手動確認26、スキップ8、失敗0。OpenID認定ではありません。完全なOpenAPI 3.1仕様：<a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>'
+      conf_p: 'スイート5.3.1を2026年12月25日にローカルで実行：合格296、警告550（うち532はスイートがML-DSA鍵に未対応であることのみが理由）、手動確認26、スキップ10、失敗0。OpenID認定ではありません。完全なOpenAPI 3.1仕様：<a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>'
     }
   },
 
@@ -595,10 +595,10 @@ window.HEKATEKEY_DOCS_I18N = {
       crates_r4: 'Axum 资源服务器 SDK：离线 JWT、DPoP、mTLS 与 RFC 9728。',
       crates_r5: '可嵌入 HTTP 服务、Tesseral UI、<code>/console</code> 与 SMTP。',
       crates_r6: '独立 <code>hekatekey</code> CLI 二进制文件。',
-      conf_k: '验证', conf_h: 'OIDF 一致性测试 (815 次运行，0 失败)',
+      conf_k: '验证', conf_h: 'OIDF 一致性测试 (882 次运行，0 失败)',
       conf_th1: '测试套件', conf_th2: '覆盖配置', conf_th3: '状态',
       conf_badge: '0 失败',
-      conf_p: '测试套件 5.3.1，2026 年 9 月 26 日本地运行：763 项通过，18 项有警告，26 项需人工复核，8 项跳过，0 项失败。这不是 OpenID 认证。完整 OpenAPI 3.1 契约：<a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>。'
+      conf_p: '测试套件 5.3.1，2026 年 12 月 25 日本地运行：296 项通过，550 项有警告（其中 532 项仅因测试套件尚不支持 ML-DSA 密钥），26 项需人工复核，10 项跳过，0 项失败。这不是 OpenID 认证。完整 OpenAPI 3.1 契约：<a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>。'
     }
   }
 };

@@ -1,26 +1,30 @@
 # OpenID conformance: OpenID Provider (config, basic, form_post)
 
-Suite `5.3.1` (revision `4bfcdf8`), run locally with
+Suite `5.3.1` (revision `440eec8`), run locally with
 `conformance/docker-compose.yml` against `hekatekey serve` behind
 `https://hekatekey.test` (`conformance/oidc-setup.sh`, then
-`conformance/oidc-run.sh`), on `feat/oidc-authorize` at `80dfb9d` (after
-merging `main`: token binding, SCIM, Shared Signals, mutual TLS).
-Date: 2026-09-26.
+`conformance/oidc-run.sh`), on `main` at
+`cc4f3cd` (version 0.2.1 and what `main` gained since). Date: 2026-12-25.
 
 Static clients (`client_secret_basic`, and `client_secret_post` for its
 module), server metadata from discovery.
 
-| Plan | Modules | PASSED | WARNING | REVIEW | SKIPPED | FAILED |
-|---|---|---|---|---|---|---|
-| `oidcc-config-certification-test-plan` | 1 | 1 | 0 | 0 | 0 | 0 |
-| `oidcc-basic-certification-test-plan[server_metadata=discovery][client_registration=static_client]` | 35 | 29 | 1 | 3 | 2 | 0 |
-| `oidcc-formpost-basic-certification-test-plan[server_metadata=discovery][client_registration=static_client]` | 35 | 29 | 1 | 3 | 2 | 0 |
+| Plan | Modules | PASSED | WARNING, key type only | WARNING, other | REVIEW | SKIPPED | FAILED |
+|---|---|---|---|---|---|---|---|
+| `oidcc-config-certification-test-plan` | 1 | 0 | 1 | 0 | 0 | 0 | 0 |
+| `oidcc-basic-certification-test-plan[server_metadata=discovery][client_registration=static_client]` | 35 | 0 | 29 | 1 | 3 | 2 | 0 |
+| `oidcc-formpost-basic-certification-test-plan[server_metadata=discovery][client_registration=static_client]` | 35 | 0 | 29 | 1 | 3 | 2 | 0 |
 
 71 module runs, none failed.
 
 ## Not PASSED, and why
 
-- **WARNING** `oidcc-server` (both plans):
+- **WARNING, key type only**: `WarnOnUnusableJwksKeys`. Hekatekey's JWKS
+  publishes ML-DSA keys (`kty` `AKP`) next to the classical ones, and the
+  suite does not know that key type yet, so a module that reads the JWKS and
+  has nothing else to report ends in WARNING. No other condition of these
+  modules warned.
+- **WARNING, other** `oidcc-server` (both plans):
   `EnsureIdTokenDoesNotContainNonRequestedClaims` — ID tokens carry
   `org_id`, the organization the grant acts in. It is a Hekatekey claim
   (as in access tokens) that token exchange needs to accept an ID token as
