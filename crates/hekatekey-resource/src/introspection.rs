@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use serde_json::Value;
 
 use crate::jose::sha256_b64;
-use crate::token::AccessToken;
+use crate::token::{int_claim, AccessToken};
 
 /// Why introspection could not answer.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -41,6 +41,7 @@ pub struct IntrospectionClient {
     client_secret: String,
     http: reqwest::Client,
     cache_seconds: i64,
+    leeway_seconds: i64,
     capacity: usize,
     cache: Mutex<HashMap<String, Entry>>,
 }
@@ -83,6 +84,7 @@ impl IntrospectionClient {
             client_secret: client_secret.into(),
             http,
             cache_seconds: 30,
+            leeway_seconds: 30,
             capacity: 10_000,
             cache: Mutex::new(HashMap::new()),
         }
@@ -91,6 +93,12 @@ impl IntrospectionClient {
     /// Cache answers for at most this long (0 disables the cache).
     pub fn with_cache_seconds(mut self, seconds: i64) -> Self {
         self.cache_seconds = seconds.max(0);
+        self
+    }
+
+    /// Clock skew tolerated on `nbf`. Default 30 seconds.
+    pub fn with_leeway_seconds(mut self, seconds: i64) -> Self {
+        self.leeway_seconds = seconds.max(0);
         self
     }
 
@@ -130,7 +138,8 @@ impl IntrospectionClient {
             .json()
             .await
             .map_err(|_| IntrospectionError::Invalid)?;
-        let (token, until) = interpret(body, now, self.cache_seconds)?;
+        let (token, until) =
+            interpret_with_leeway(body, now, self.cache_seconds, self.leeway_seconds)?;
         if self.cache_seconds > 0 {
             let mut cache = self.cache.lock().expect("introspection cache");
             if cache.len() >= self.capacity {
@@ -157,6 +166,17 @@ pub fn interpret(
     now: i64,
     cache_seconds: i64,
 ) -> Result<(Option<AccessToken>, i64), IntrospectionError> {
+    interpret_with_leeway(body, now, cache_seconds, 0)
+}
+
+/// Like [`interpret`], tolerating `leeway_seconds` of clock skew on `nbf`.
+pub fn interpret_with_leeway(
+    body: Value,
+    now: i64,
+    cache_seconds: i64,
+    leeway_seconds: i64,
+) -> Result<(Option<AccessToken>, i64), IntrospectionError> {
+    let leeway = leeway_seconds.max(0);
     let Value::Object(claims) = body else {
         return Err(IntrospectionError::Invalid);
     };
@@ -167,9 +187,26 @@ pub fn interpret(
     if !active {
         return Ok((None, now + cache_seconds));
     }
+    if let Some(token_type) = claims.get("token_type") {
+        let Some(kind) = token_type.as_str() else {
+            return Err(IntrospectionError::Invalid);
+        };
+        if !kind.eq_ignore_ascii_case("Bearer") && !kind.eq_ignore_ascii_case("DPoP") {
+            return Ok((None, now + cache_seconds));
+        }
+    }
+    let nbf = if claims.contains_key("nbf") {
+        Some(int_claim(&claims, "nbf").ok_or(IntrospectionError::Invalid)?)
+    } else {
+        None
+    };
     let token = AccessToken::from_claims(claims).map_err(|_| IntrospectionError::Invalid)?;
     if token.exp <= now {
         return Ok((None, now + cache_seconds));
+    }
+    if let Some(nbf) = nbf.filter(|&t| t > now.saturating_add(leeway)) {
+        let until = (now + cache_seconds).min(nbf.saturating_sub(leeway));
+        return Ok((None, until));
     }
     let until = (now + cache_seconds).min(token.exp);
     Ok((Some(token), until))
@@ -219,5 +256,119 @@ mod tests {
     #[test]
     fn basic_credentials_are_form_encoded() {
         assert_eq!(form_encode("a b:c/é"), "a+b%3Ac%2F%C3%A9");
+    }
+
+    #[test]
+    fn introspection_checks_not_before_and_token_type() {
+        let now = 1_000;
+        let leeway = 30;
+        // Within clock leeway: accepted (including fractional NumericDate).
+        let (token, _) = interpret_with_leeway(
+            json!({ "active": true, "iss": "i", "sub": "s", "exp": now + 600, "nbf": now + 10 }),
+            now,
+            60,
+            leeway,
+        )
+        .unwrap();
+        assert!(token.is_some());
+
+        let (token, _) = interpret_with_leeway(
+            json!({
+                "active": true,
+                "iss": "i",
+                "sub": "s",
+                "exp": now + 600,
+                "nbf": (now + 10) as f64 + 0.5
+            }),
+            now,
+            60,
+            leeway,
+        )
+        .unwrap();
+        assert!(token.is_some());
+
+        // Past clock leeway: refused, and cached only until nbf - leeway.
+        let (token, until) = interpret_with_leeway(
+            json!({
+                "active": true,
+                "iss": "i",
+                "sub": "s",
+                "exp": now + 600,
+                "nbf": now + leeway + 1
+            }),
+            now,
+            60,
+            leeway,
+        )
+        .unwrap();
+        assert!(token.is_none());
+        assert_eq!(until, now + 1);
+
+        let (token, until) = interpret_with_leeway(
+            json!({
+                "active": true,
+                "iss": "i",
+                "sub": "s",
+                "exp": now + 600,
+                "nbf": (now + leeway + 20) as f64 + 0.5
+            }),
+            now,
+            60,
+            leeway,
+        )
+        .unwrap();
+        assert!(token.is_none());
+        assert_eq!(until, now + 20);
+
+        assert!(interpret_with_leeway(
+            json!({ "active": true, "iss": "i", "sub": "s", "exp": now + 600, "nbf": "later" }),
+            now,
+            60,
+            leeway,
+        )
+        .is_err());
+
+        let (token, _) = interpret(
+            json!({
+                "active": true,
+                "iss": "i",
+                "sub": "s",
+                "exp": now + 600,
+                "token_type": "refresh_token"
+            }),
+            now,
+            60,
+        )
+        .unwrap();
+        assert!(token.is_none());
+
+        assert!(interpret(
+            json!({
+                "active": true,
+                "iss": "i",
+                "sub": "s",
+                "exp": now + 600,
+                "token_type": 123
+            }),
+            now,
+            60,
+        )
+        .is_err());
+
+        for valid_type in ["Bearer", "bearer", "DPoP", "dpop"] {
+            let (token, _) = interpret(
+                json!({
+                    "active": true,
+                    "iss": "i",
+                    "sub": "s",
+                    "exp": now + 600,
+                    "token_type": valid_type
+                }),
+                now,
+                60,
+            )
+            .unwrap();
+            assert!(token.is_some(), "expected {valid_type} to be accepted");
+        }
     }
 }
