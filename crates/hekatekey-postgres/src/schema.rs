@@ -1062,7 +1062,12 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         sql: member_names::MIGRATIONS,
     },
     Migration {
-        version: "0019_ldap",
+        version: "0019_saml_clients",
+        description: "Keycloak's SAML clients: settings, roles, sessions and a realm's own key",
+        sql: crate::saml_store::CLIENT_MIGRATIONS,
+    },
+    Migration {
+        version: "0020_ldap",
         description: "LDAP directories, the members imported from them and their synchronization",
         sql: crate::directory_store::MIGRATIONS,
     },

@@ -2,7 +2,6 @@
 //! - `AuthnRequest` parsing (HTTP-Redirect raw DEFLATE + base64, and HTTP-POST base64)
 //! - Signed SAML 2.0 `Response` / `Assertion` builder
 //! - Auto-submit HTTP-POST HTML form with Zero-JS fallback button & strict CSP
-//! - Single Logout (`LogoutRequest` parser & signed `LogoutResponse` builder)
 
 use std::io::Read as _;
 
@@ -16,7 +15,7 @@ use super::c14n::{
     element_text, html_escape, parse_protocol_message, validate_unique_ids, xml_escape,
     MAX_XML_BYTES,
 };
-use super::models::{ParsedAuthnRequest, ParsedLogoutRequest};
+use super::models::ParsedAuthnRequest;
 use super::sp::{generate_saml_id, parse_saml_instant};
 use super::xmldsig::{
     sign_enveloped_xml, verify_enveloped_signature, SamlSigningAlgorithm, SamlXmlSigner,
@@ -48,8 +47,18 @@ pub fn parse_authn_request_post(saml_request_b64: &str) -> Result<ParsedAuthnReq
 pub enum ReceivedRequest<'a> {
     /// The raw query string: the signature covers its exact encoding.
     Redirect { query: &'a str },
-    /// The `SAMLRequest` form field: the signature is inside the XML.
+    /// The form field: the signature is inside the XML.
     Post { saml_request: &'a str },
+}
+
+impl ReceivedRequest<'_> {
+    /// The message in `encoded`, the decoded parameter it came in.
+    pub fn xml(&self, encoded: &str) -> Result<String, SamlError> {
+        match self {
+            ReceivedRequest::Redirect { .. } => decode_redirect_xml(encoded),
+            ReceivedRequest::Post { .. } => decode_post_xml(encoded),
+        }
+    }
 }
 
 /// Verify that the holder of `key` signed the request.
@@ -57,33 +66,55 @@ pub fn verify_request_signature(
     request: ReceivedRequest<'_>,
     key: &X509PublicKey,
 ) -> Result<(), SamlError> {
-    match request {
-        ReceivedRequest::Redirect { query } => verify_redirect_signature(query, key),
+    verify_message_signature(request, "SAMLRequest", key)
+}
+
+/// Verify that the holder of `key` signed the message in parameter
+/// `parameter` (`SAMLRequest` or `SAMLResponse`).
+pub fn verify_message_signature(
+    message: ReceivedRequest<'_>,
+    parameter: &str,
+    key: &X509PublicKey,
+) -> Result<(), SamlError> {
+    match message {
+        ReceivedRequest::Redirect { query } => verify_redirect_signature(query, parameter, key),
         ReceivedRequest::Post { saml_request } => {
             let xml = decode_post_xml(saml_request)?;
             let doc = parse_protocol_message(&xml)?;
             validate_unique_ids(&doc)?;
-            let root = doc.root_element();
-            let mut signatures = root.children().filter(|c| {
-                c.is_element()
-                    && c.tag_name().namespace() == Some(NS_DS)
-                    && c.tag_name().name() == "Signature"
-            });
-            match (signatures.next(), signatures.next()) {
-                (Some(signature), None) => {
-                    verify_enveloped_signature(root, signature, std::slice::from_ref(key))
-                }
-                _ => Err(SamlError::InvalidSignature(
-                    "the request must carry exactly one signature".into(),
-                )),
-            }
+            verify_signed_element(doc.root_element(), key)
         }
     }
 }
 
+/// Verify the one signature `element` carries, over `element` itself: what is
+/// read from it afterwards is what was signed.
+pub(super) fn verify_signed_element(
+    element: roxmltree::Node<'_, '_>,
+    key: &X509PublicKey,
+) -> Result<(), SamlError> {
+    let mut signatures = element.children().filter(|c| {
+        c.is_element()
+            && c.tag_name().namespace() == Some(NS_DS)
+            && c.tag_name().name() == "Signature"
+    });
+    match (signatures.next(), signatures.next()) {
+        (Some(signature), None) => {
+            verify_enveloped_signature(element, signature, std::slice::from_ref(key))
+        }
+        _ => Err(SamlError::InvalidSignature(
+            "the message must carry exactly one signature".into(),
+        )),
+    }
+}
+
 /// The HTTP-Redirect binding's signature (SAML Bindings §3.4.4.1), over
-/// `SAMLRequest=…[&RelayState=…]&SigAlg=…` as the query encodes them.
-fn verify_redirect_signature(query: &str, key: &X509PublicKey) -> Result<(), SamlError> {
+/// `<message>=…[&RelayState=…]&SigAlg=…` as the query encodes them.
+fn verify_redirect_signature(
+    query: &str,
+    message: &str,
+    key: &X509PublicKey,
+) -> Result<(), SamlError> {
     // The raw value and the decoded one of the only parameter named `name`.
     let parameter = |name: &str| -> Result<Option<(&str, String)>, SamlError> {
         let mut found = None;
@@ -103,7 +134,7 @@ fn verify_redirect_signature(query: &str, key: &X509PublicKey) -> Result<(), Sam
         Ok(found)
     };
     let missing = |name: &str| SamlError::InvalidSignature(format!("missing {name}"));
-    let (request, _) = parameter("SAMLRequest")?.ok_or_else(|| missing("SAMLRequest"))?;
+    let (request, _) = parameter(message)?.ok_or_else(|| missing(message))?;
     let (raw_algorithm, algorithm) = parameter("SigAlg")?.ok_or_else(|| missing("SigAlg"))?;
     let (_, signature) = parameter("Signature")?.ok_or_else(|| missing("Signature"))?;
     let relay_state = parameter("RelayState")?
@@ -115,7 +146,7 @@ fn verify_redirect_signature(query: &str, key: &X509PublicKey) -> Result<(), Sam
         .map_err(|_| SamlError::InvalidSignature("invalid base64 in Signature".into()))?;
     key.verify(
         SamlSigningAlgorithm::parse_uri(&algorithm)?,
-        format!("SAMLRequest={request}{relay_state}&SigAlg={raw_algorithm}").as_bytes(),
+        format!("{message}={request}{relay_state}&SigAlg={raw_algorithm}").as_bytes(),
         &signature,
     )
 }
@@ -211,6 +242,11 @@ pub fn parse_authn_request_xml(xml: &str) -> Result<ParsedAuthnRequest, SamlErro
     let flag = |name: &str| matches!(root.attribute(name).map(str::trim), Some("true" | "1"));
     let force_authn = flag("ForceAuthn");
     let is_passive = flag("IsPassive");
+    let protocol_binding = root
+        .attribute("ProtocolBinding")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let issue_instant = root
         .attribute("IssueInstant")
         .map(parse_saml_instant)
@@ -234,14 +270,24 @@ pub fn parse_authn_request_xml(xml: &str) -> Result<ParsedAuthnRequest, SamlErro
         acs_url,
         destination,
         name_id_policy_format,
+        protocol_binding,
         force_authn,
         is_passive,
         issue_instant,
     })
 }
 
+/// An attribute of the assertion's `AttributeStatement`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SamlAttribute {
+    pub name: String,
+    pub name_format: Option<String>,
+    pub friendly_name: Option<String>,
+    pub values: Vec<String>,
+}
+
 /// Parameters for building a signed SAML 2.0 `<samlp:Response>` + `<saml:Assertion>`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SamlResponseBuildParams<'a> {
     pub idp_entity_id: &'a str,
     pub sp_entity_id: &'a str,
@@ -263,6 +309,11 @@ pub struct SamlResponseBuildParams<'a> {
     /// How they did (an `AuthnContextClassRef`).
     pub authn_context: &'a str,
     pub assertion_ttl: Duration,
+    /// Attributes besides the user's profile above.
+    pub attributes: &'a [SamlAttribute],
+    pub omit_authn_statement: bool,
+    /// Tell the Service Provider to use the assertion at once and forget it.
+    pub one_time_use: bool,
 }
 
 /// A built and signed SAML 2.0 Response ready for HTTP-POST delivery.
@@ -309,6 +360,31 @@ pub fn build_signed_saml_response(
         let refs: Vec<&str> = params.groups.iter().map(String::as_str).collect();
         append_attr(&mut attrs_xml, "groups", &refs);
     }
+    for attribute in params.attributes {
+        append_attribute(&mut attrs_xml, attribute);
+    }
+    let authn_statement = if params.omit_authn_statement {
+        String::new()
+    } else {
+        format!(
+            "<saml:AuthnStatement AuthnInstant=\"{authn_instant}\" \
+             SessionIndex=\"{session_index}\">\
+             <saml:AuthnContext>\
+             <saml:AuthnContextClassRef>{authn_context}</saml:AuthnContextClassRef>\
+             </saml:AuthnContext>\
+             </saml:AuthnStatement>",
+            session_index = xml_escape(params.session_index),
+            authn_instant = params
+                .authn_instant
+                .to_rfc3339_opts(SecondsFormat::Secs, true),
+            authn_context = xml_escape(params.authn_context),
+        )
+    };
+    let one_time_use = if params.one_time_use {
+        "<saml:OneTimeUse/>"
+    } else {
+        ""
+    };
     let attr_statement = if attrs_xml.is_empty() {
         String::new()
     } else {
@@ -330,12 +406,9 @@ pub fn build_signed_saml_response(
          <saml:AudienceRestriction>\
          <saml:Audience>{sp_entity_id}</saml:Audience>\
          </saml:AudienceRestriction>\
+         {one_time_use}\
          </saml:Conditions>\
-         <saml:AuthnStatement AuthnInstant=\"{authn_instant}\" SessionIndex=\"{session_index}\">\
-         <saml:AuthnContext>\
-         <saml:AuthnContextClassRef>{authn_context}</saml:AuthnContextClassRef>\
-         </saml:AuthnContext>\
-         </saml:AuthnStatement>\
+         {authn_statement}\
          {attr_statement}\
          </saml:Assertion>",
         idp_issuer = xml_escape(params.idp_entity_id),
@@ -343,11 +416,6 @@ pub fn build_signed_saml_response(
         name_id = xml_escape(params.name_id),
         acs = xml_escape(params.acs_url),
         sp_entity_id = xml_escape(params.sp_entity_id),
-        session_index = xml_escape(params.session_index),
-        authn_instant = params
-            .authn_instant
-            .to_rfc3339_opts(SecondsFormat::Secs, true),
-        authn_context = xml_escape(params.authn_context),
     );
 
     let assertion_xml = if params.sign_assertion {
@@ -389,23 +457,25 @@ pub fn build_signed_saml_response(
 pub fn build_signed_status_response(
     idp_entity_id: &str,
     acs_url: &str,
-    in_response_to: &str,
+    in_response_to: Option<&str>,
     status: &str,
     now: DateTime<Utc>,
     signer: &SamlXmlSigner,
 ) -> Result<BuiltSamlResponse, SamlError> {
     let response_id = generate_saml_id();
     let issue_instant = now.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let in_response_to = in_response_to
+        .map(|id| format!(" InResponseTo=\"{}\"", xml_escape(id)))
+        .unwrap_or_default();
     let unsigned = format!(
         "<samlp:Response xmlns:samlp=\"{NS_SAMLP}\" xmlns:saml=\"{NS_SAML}\" \
          ID=\"{response_id}\" Version=\"2.0\" IssueInstant=\"{issue_instant}\" \
-         Destination=\"{acs}\" InResponseTo=\"{irt}\">\
+         Destination=\"{acs}\"{in_response_to}>\
          <saml:Issuer>{issuer}</saml:Issuer>\
          <samlp:Status><samlp:StatusCode Value=\"{STATUS_RESPONDER}\">\
          <samlp:StatusCode Value=\"{status}\"/></samlp:StatusCode></samlp:Status>\
          </samlp:Response>",
         acs = xml_escape(acs_url),
-        irt = xml_escape(in_response_to),
         issuer = xml_escape(idp_entity_id),
         status = xml_escape(status),
     );
@@ -420,12 +490,32 @@ pub fn build_signed_status_response(
 }
 
 fn append_attr(out: &mut String, name: &str, values: &[&str]) {
-    out.push_str("<saml:Attribute Name=\"");
-    out.push_str(&xml_escape(name));
-    out.push_str("\">");
-    for val in values {
+    append_attribute(
+        out,
+        &SamlAttribute {
+            name: name.to_string(),
+            values: values.iter().map(|value| value.to_string()).collect(),
+            ..SamlAttribute::default()
+        },
+    );
+}
+
+fn append_attribute(out: &mut String, attribute: &SamlAttribute) {
+    out.push_str("<saml:Attribute");
+    let xml_attributes = [
+        ("Name", Some(&attribute.name)),
+        ("NameFormat", attribute.name_format.as_ref()),
+        ("FriendlyName", attribute.friendly_name.as_ref()),
+    ];
+    for (name, value) in xml_attributes {
+        if let Some(value) = value {
+            out.push_str(&format!(" {name}=\"{}\"", xml_escape(value)));
+        }
+    }
+    out.push('>');
+    for value in &attribute.values {
         out.push_str("<saml:AttributeValue>");
-        out.push_str(&xml_escape(val));
+        out.push_str(&xml_escape(value));
         out.push_str("</saml:AttributeValue>");
     }
     out.push_str("</saml:Attribute>");
@@ -457,13 +547,13 @@ pub fn render_post_binding_html(
          <head>\
          <meta charset=\"utf-8\"/>\
          <meta name=\"referrer\" content=\"no-referrer\"/>\
-         <title>Signing in...</title>\
+         <title>Continue</title>\
          </head>\
          <body>\
          <form method=\"post\" action=\"{action}\" id=\"saml-post-form\">\
          <input type=\"hidden\" name=\"{field}\" value=\"{payload}\"/>\
          {relay_input}\
-         <noscript><p>JavaScript is disabled. Click Continue to complete sign-in.</p></noscript>\
+         <noscript><p>JavaScript is disabled. Click Continue.</p></noscript>\
          <button type=\"submit\">Continue</button>\
          </form>\
          <script nonce=\"{nonce}\">document.getElementById('saml-post-form').submit();</script>\
@@ -477,123 +567,23 @@ pub fn render_post_binding_html(
 }
 
 /// Strict `Content-Security-Policy` header for [`render_post_binding_html`].
-/// Constrains `form-action` to the exact target origin and allows only the nonce'd script.
-pub fn post_binding_csp(action_url: &str, csp_nonce: &str) -> String {
-    let form_origin = Url::parse(action_url)
-        .ok()
-        .map(|u| u.origin().ascii_serialization())
-        .filter(|o| o != "null")
-        .unwrap_or_else(|| "'self'".to_string());
-    format!(
-        "default-src 'none'; script-src 'nonce-{csp_nonce}'; form-action {form_origin}; \
-         frame-ancestors 'none'; base-uri 'none'"
-    )
-}
-
-/// Parse a SAML 2.0 `<samlp:LogoutRequest>` received via HTTP-Redirect binding.
-pub fn parse_logout_request_redirect(
-    saml_request_b64: &str,
-) -> Result<ParsedLogoutRequest, SamlError> {
-    let xml = decode_redirect_xml(saml_request_b64)?;
-    parse_logout_request_xml(&xml)
-}
-
-/// Parse a SAML 2.0 `<samlp:LogoutRequest>` received via HTTP-POST binding.
-pub fn parse_logout_request_post(saml_request_b64: &str) -> Result<ParsedLogoutRequest, SamlError> {
-    let xml = decode_post_xml(saml_request_b64)?;
-    parse_logout_request_xml(&xml)
-}
-
-/// Parse a SAML 2.0 `<samlp:LogoutRequest>` XML document (XXE-proof).
-pub fn parse_logout_request_xml(xml: &str) -> Result<ParsedLogoutRequest, SamlError> {
-    let doc = parse_protocol_message(xml)?;
-    validate_unique_ids(&doc)?;
-    let root = doc.root_element();
-    if root.tag_name().namespace() != Some(NS_SAMLP) || root.tag_name().name() != "LogoutRequest" {
-        return Err(SamlError::InvalidRequest(
-            "root element must be samlp:LogoutRequest".into(),
-        ));
+/// `targets`: the form's URL, and those the browser may be redirected to in
+/// answer to it, which `form-action` covers too.
+pub fn post_binding_csp(targets: &[&str], csp_nonce: &str) -> String {
+    let mut origins: Vec<String> = Vec::new();
+    for target in targets {
+        let origin = Url::parse(target)
+            .map(|url| url.origin().ascii_serialization())
+            .ok()
+            .filter(|origin| origin != "null")
+            .unwrap_or_else(|| "'self'".to_string());
+        if !origins.contains(&origin) {
+            origins.push(origin);
+        }
     }
-    let id = root
-        .attribute("ID")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| SamlError::InvalidRequest("LogoutRequest missing ID".into()))?
-        .to_string();
-    let issuer = root
-        .children()
-        .find(|c| {
-            c.is_element()
-                && c.tag_name().namespace() == Some(NS_SAML)
-                && c.tag_name().name() == "Issuer"
-        })
-        .and_then(element_text)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| SamlError::InvalidRequest("LogoutRequest missing saml:Issuer".into()))?;
-    let name_id = root
-        .children()
-        .find(|c| {
-            c.is_element()
-                && c.tag_name().namespace() == Some(NS_SAML)
-                && c.tag_name().name() == "NameID"
-        })
-        .and_then(element_text)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| SamlError::InvalidRequest("LogoutRequest missing saml:NameID".into()))?;
-    let session_index = root
-        .children()
-        .find(|c| {
-            c.is_element()
-                && c.tag_name().namespace() == Some(NS_SAMLP)
-                && c.tag_name().name() == "SessionIndex"
-        })
-        .and_then(element_text)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let destination = root
-        .attribute("Destination")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-
-    Ok(ParsedLogoutRequest {
-        id,
-        issuer,
-        name_id,
-        session_index,
-        destination,
-    })
-}
-
-/// Build and sign a SAML 2.0 `<samlp:LogoutResponse>`.
-pub fn build_signed_logout_response(
-    idp_entity_id: &str,
-    destination: &str,
-    in_response_to: &str,
-    now: DateTime<Utc>,
-    signer: &SamlXmlSigner,
-) -> Result<BuiltSamlResponse, SamlError> {
-    let response_id = generate_saml_id();
-    let issue_instant = now.to_rfc3339_opts(SecondsFormat::Secs, true);
-    let unsigned = format!(
-        "<samlp:LogoutResponse xmlns:samlp=\"{NS_SAMLP}\" xmlns:saml=\"{NS_SAML}\" \
-         ID=\"{response_id}\" Version=\"2.0\" IssueInstant=\"{issue_instant}\" \
-         Destination=\"{dest}\" InResponseTo=\"{irt}\">\
-         <saml:Issuer>{issuer}</saml:Issuer>\
-         <samlp:Status><samlp:StatusCode Value=\"{STATUS_SUCCESS}\"/></samlp:Status>\
-         </samlp:LogoutResponse>",
-        dest = xml_escape(destination),
-        irt = xml_escape(in_response_to),
-        issuer = xml_escape(idp_entity_id),
-    );
-    let xml = sign_enveloped_xml(&unsigned, &response_id, signer)?;
-    let base64 = STANDARD.encode(xml.as_bytes());
-    Ok(BuiltSamlResponse {
-        response_id: response_id.clone(),
-        assertion_id: response_id,
-        xml,
-        base64,
-    })
+    format!(
+        "default-src 'none'; script-src 'nonce-{csp_nonce}'; form-action {}; \
+         frame-ancestors 'none'; base-uri 'none'",
+        origins.join(" ")
+    )
 }

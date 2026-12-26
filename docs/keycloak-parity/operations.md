@@ -1,6 +1,6 @@
 # Configuration, CLI, clustering, Kubernetes, console and extensions
 
-Part of the [Keycloak parity matrix](../keycloak-parity.md), which has the legend. 190 rows, open rows first.
+Part of the [Keycloak parity matrix](../keycloak-parity.md), which has the legend. 191 rows, open rows first.
 
 ## Config: sources
 
@@ -117,7 +117,7 @@ Part of the [Keycloak parity matrix](../keycloak-parity.md), which has the legen
 |---|---|---|---|---|---|---|
 | partial | P1 | S | metrics-enabled; HTTP server metrics; http-metrics-histograms-enabled, http-metrics-slos | Request count and a latency histogram exist with fixed buckets; no configurable SLO buckets, process (CPU, memory), Argon2 queue, outbound HTTP or cache metrics, and no exemplars. | quarkus/config-api/src/main/java/org/keycloak/config/MetricsOptions.java:5 | crates/hekatekey-server/src/telemetry.rs:52 ; crates/hekatekey/src/config.rs:79 |
 | partial | P1 | S | User event metrics: event-metrics-user-enabled, event-metrics-user-tags (realm, idp, clientId), event-metrics-user-events; feature USER_EVENT_METRICS; micrometer-user-event-metrics listener | Only totals of tokens and failures: no login success counter, and no realm, client or identity provider label, so an operator cannot see which realm is failing. | quarkus/config-api/src/main/java/org/keycloak/config/EventOptions.java:7 | crates/hekatekey-server/src/telemetry.rs:215 ; crates/hekatekey-server/src/telemetry.rs:208 |
-| missing | P2 | S | Feature LDAP_METRICS (experimental) | LDAP federation has no metrics of its own. | common/src/main/java/org/keycloak/common/Profile.java:166 | searched: ldap in crates/hekatekey-server/src/telemetry.rs |
+| partial | P2 | S | Feature LDAP_METRICS (experimental) | One metric: when the members of each directory were last checked. No counts or times of requests. | common/src/main/java/org/keycloak/common/Profile.java:166 | crates/hekatekey-server/src/telemetry.rs (hekatekey_directory_last_check_timestamp_seconds) |
 | missing | P2 | S | Grafana dashboards, service level indicators, troubleshooting guides | A ServiceMonitor exists, but no dashboard, alert rules or SLI definitions. | docs/guides/observability/grafana-dashboards.adoc:1 | deploy/helm/hekatekey/templates/servicemonitor.yaml:1 ; searched: grafana, PrometheusRule, alert |
 
 ## Observability: logging

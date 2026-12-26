@@ -347,6 +347,7 @@ impl Corp {
                 authn_instant: Utc::now(),
                 authn_context: AUTHN_CONTEXT_PASSWORD_PROTECTED,
                 assertion_ttl: Duration::minutes(5),
+                ..SamlResponseBuildParams::default()
             },
             signer,
         )
@@ -459,7 +460,7 @@ async fn an_identity_provider_changing_keys_signs_with_either() {
     let corp = Corp::new(&pool).await;
     let (next, stranger) = (signer("next"), signer("stranger"));
     let metadata = |certificates: &[&str]| {
-        generate_idp_metadata(IDP, &format!("{IDP}/sso"), None, certificates).unwrap()
+        generate_idp_metadata(IDP, &format!("{IDP}/sso"), None, false, certificates).unwrap()
     };
     let import = |xml: String| {
         let one = corp.app.url(&format!("{PROVIDERS}/{}", corp.provider));
@@ -639,9 +640,10 @@ fn authn_request(issuer: &str, destination: &str, acs_url: &str) -> String {
 fn logout_request(issuer: &str) -> String {
     format!(
         "<samlp:LogoutRequest xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" \
-         xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_logout\" Version=\"2.0\" \
+         xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"_{}\" Version=\"2.0\" \
          IssueInstant=\"{}\"><saml:Issuer>{issuer}</saml:Issuer>\
          <saml:NameID>owner@acme.test</saml:NameID></samlp:LogoutRequest>",
+        uuid::Uuid::new_v4().simple(),
         Utc::now().format("%Y-%m-%dT%H:%M:%SZ")
     )
 }
@@ -717,7 +719,10 @@ async fn the_identity_provider_answers_only_registered_service_providers() {
         owner.api.put(app.url(&one)).json(&body)
     };
     assert_eq!(call(update(true)).await.0, 200);
+    // The form brought no session cookie: the browser is asked back for it.
     let page = send(logout_request(SP)).await;
+    assert_eq!(page.status, 303, "{}", page.body);
+    let page = browser.get(&page.location().unwrap()).await;
     assert_eq!(page.status, 200, "{}", page.body);
     assert_eq!(
         page.attr("form", "action").as_deref(),

@@ -260,6 +260,8 @@ pub(crate) async fn issue_password_reset(
         (status = 204, description = "Password changed; every session of the account is signed out"),
         (status = 400, description = "Invalid, expired or already used link, or an invalid new password", body = ErrorResponse),
         (status = 403, description = "Cross-site request", body = ErrorResponse),
+        (status = 502, description = "The user's directory did not confirm the password: it may hold, and every session is signed out", body = ErrorResponse),
+        (status = 503, description = "The user's directory cannot be reached; nothing was changed", body = ErrorResponse),
     )
 )]
 pub async fn reset_password(

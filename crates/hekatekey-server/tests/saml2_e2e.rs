@@ -113,6 +113,7 @@ async fn saml2_http_sp_and_idp_full_end_to_end() {
         "https://okta.corp.test/app/1",
         "https://okta.corp.test/sso",
         None,
+        false,
         &[okta_signer.cert_pem()],
     )
     .unwrap();
@@ -200,6 +201,7 @@ async fn saml2_http_sp_and_idp_full_end_to_end() {
             authn_instant: now,
             authn_context: hekatekey_identity::saml::AUTHN_CONTEXT_PASSWORD_PROTECTED,
             assertion_ttl: Duration::minutes(5),
+            ..SamlResponseBuildParams::default()
         },
         &okta_signer,
     )
@@ -467,10 +469,11 @@ async fn saml2_http_sp_and_idp_full_end_to_end() {
     ] {
         let request = format!(
             "<samlp:LogoutRequest xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" \
-             xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"{}\" Version=\"2.0\">\
-             <saml:Issuer>https://legacy-sp.corp.test/metadata</saml:Issuer>\
+             xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"{}\" Version=\"2.0\" \
+             IssueInstant=\"{}\"><saml:Issuer>https://legacy-sp.corp.test/metadata</saml:Issuer>\
              <saml:NameID>owner@acme.test</saml:NameID>{names}</samlp:LogoutRequest>",
-            generate_saml_id()
+            generate_saml_id(),
+            Utc::now().format("%Y-%m-%dT%H:%M:%SZ")
         );
         let url = encode_redirect_binding(&app.url("/saml/acme/idp/slo"), &request, None).unwrap();
         let response = admin.get(&url).send().await.unwrap();
@@ -540,6 +543,7 @@ async fn saml_provisioning_refuses_an_account_of_another_organization() {
             authn_instant: Utc::now(),
             authn_context: hekatekey_identity::saml::AUTHN_CONTEXT_PASSWORD_PROTECTED,
             assertion_ttl: Duration::minutes(5),
+            ..SamlResponseBuildParams::default()
         },
         &signer,
     )
@@ -1250,7 +1254,8 @@ async fn a_sealed_server_leaves_the_sign_in_open() {
 }
 
 /// A user without an email is never named by one: a Service Provider that
-/// asks for the email is refused, any other gets the user name or the id.
+/// asks for the email is refused, any other gets the user name or an id of its
+/// own for the user.
 #[tokio::test]
 async fn a_user_without_an_email_is_named_as_the_service_provider_allows() {
     let Some((pool, db)) = isolated_pool("saml_no_email").await else {
@@ -1266,12 +1271,9 @@ async fn a_user_without_an_email_is_named_as_the_service_provider_allows() {
     for (format, name) in [
         (
             "urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified",
-            "bob",
+            Some("bob"),
         ),
-        (
-            "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent",
-            bob.as_str(),
-        ),
+        ("urn:oasis:names:tc:SAML:2.0:nameid-format:persistent", None),
     ] {
         let (id, xml) = acme.request("/saml/acme/idp/sso", &[]);
         let xml = xml.replace(NAMEID_FORMAT_EMAIL, format);
@@ -1279,7 +1281,10 @@ async fn a_user_without_an_email_is_named_as_the_service_provider_allows() {
         let url = encode_redirect_binding(&sso, &xml, Some("deep/link")).unwrap();
         let page = browser.open(&url).await.page();
         let assertion = acme.assertion(&page, &id).await.unwrap();
-        assert_eq!(assertion.name_id, name);
+        match name {
+            Some(name) => assert_eq!(assertion.name_id, name),
+            None => assert!(assertion.name_id.starts_with("G-") && assertion.name_id != bob),
+        }
         assert_eq!(assertion.email, None);
     }
     pool.close().await;

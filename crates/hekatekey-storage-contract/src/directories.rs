@@ -421,7 +421,7 @@ pub async fn a_mappers_group_is_created_once(stores: &Stores) {
     let sales = groups[0].0.clone();
     assert!(groups.iter().all(|(group, _)| *group == sales));
     let all = stores.groups.list_groups_for_org(acme).await.unwrap();
-    assert_eq!(all, [sales.clone()]);
+    assert_eq!(all, std::slice::from_ref(&sales));
 
     // By its place; of two that are there, the first.
     let under = |parent, name| store.group_under(acme, "mapper", parent, name);
@@ -514,7 +514,7 @@ pub async fn one_instance_synchronizes_a_directory(stores: &Stores) {
     let failed = |held| {
         move |kind| SyncOutcome::Failed {
             kind,
-            held: Some(held).filter(|_| kind == SyncKind::Check),
+            held: (kind == SyncKind::Check).then_some(held),
         }
     };
     for (at, kind) in kinds.into_iter().enumerate() {

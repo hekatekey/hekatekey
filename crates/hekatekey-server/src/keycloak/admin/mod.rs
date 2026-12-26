@@ -49,6 +49,7 @@ mod permissions;
 mod profile;
 mod realms;
 mod roles;
+mod saml_clients;
 mod scopes;
 pub(crate) mod service_accounts;
 mod sessions;
@@ -336,6 +337,26 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             get(clients::get_secret).post(clients::regenerate_secret),
         )
         .at(
+            &format!("{r}/clients/{{id}}/certificates/{{attr}}"),
+            get(saml_clients::get_certificate),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/certificates/{{attr}}/generate"),
+            post(saml_clients::generate_certificate),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/certificates/{{attr}}/upload-certificate"),
+            post(saml_clients::upload_certificate),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/certificates/{{attr}}/download"),
+            post(saml_clients::keystore),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/certificates/{{attr}}/generate-and-download"),
+            post(saml_clients::keystore),
+        )
+        .at(
             &format!("{r}/clients/{{id}}/service-account-user"),
             get(clients::service_account_user),
         )
@@ -419,6 +440,13 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             post(components::synchronize_mapper),
         )
         .0
+        // Many of the answers have a secret in them.
+        .layer(axum::middleware::map_response(
+            |mut response: Response| async {
+                crate::oauth::no_store(&mut response);
+                response
+            },
+        ))
 }
 
 /// Routes registered with and without a trailing slash (the admin

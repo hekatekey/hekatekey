@@ -1007,6 +1007,13 @@ pub async fn switch_organization(
         &authentication,
     )
     .await?;
+    let next = crate::saml::logout::Replacement {
+        user_id: user.user_id,
+        org_id: body.organization_id,
+        session_id: Some(session.session_id),
+    };
+    let ended = (user.session_id, user.user_id, user.org_id);
+    crate::saml::logout::replaced(auth, ended, next).await;
     if let Err(e) = auth.sessions.revoke_session(user.session_id).await {
         tracing::warn!(error = %e, "could not revoke the previous session");
     } else {
@@ -1035,6 +1042,8 @@ pub async fn switch_organization(
     request_body = ChangePasswordRequest,
     responses(
         (status = 204, description = "Changed; the user's other sessions are signed out"),
+        (status = 502, description = "The user's directory did not confirm the password: it may hold, and every session is signed out", body = ErrorResponse),
+        (status = 503, description = "The user's directory cannot be reached; nothing was changed", body = ErrorResponse),
         (status = 400, description = "The new password is invalid or the same as the current one", body = ErrorResponse),
         (status = 401, description = "Not signed in, or wrong current password", body = ErrorResponse),
         (status = 403, description = "Called with an API key, or cross-site", body = ErrorResponse),
@@ -1202,6 +1211,13 @@ pub async fn create_organization(
         &authentication,
     )
     .await?;
+    let next = crate::saml::logout::Replacement {
+        user_id: user.user_id,
+        org_id: organization.org_id,
+        session_id: Some(session.session_id),
+    };
+    let ended = (user.session_id, user.user_id, user.org_id);
+    crate::saml::logout::replaced(auth, ended, next).await;
     if let Err(e) = auth.sessions.revoke_session(user.session_id).await {
         tracing::warn!(error = %e, "could not revoke the previous session");
     } else {
@@ -1918,6 +1934,13 @@ pub async fn accept_invitation(
     };
 
     if let Some(current) = signed_in {
+        let next = crate::saml::logout::Replacement {
+            user_id,
+            org_id: invitation.org_id,
+            session_id: None,
+        };
+        let ended = (current.session_id, current.user_id, current.org_id);
+        crate::saml::logout::replaced(auth, ended, next).await;
         if let Err(e) = auth.sessions.revoke_session(current.session_id).await {
             tracing::warn!(error = %e, "could not revoke the previous session");
         } else {

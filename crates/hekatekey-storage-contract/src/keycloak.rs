@@ -36,7 +36,7 @@ fn metadata(grants: &[&str]) -> ClientMetadata {
     .unwrap()
 }
 
-async fn client(stores: &Stores, org_id: Uuid) -> String {
+pub(crate) async fn client(stores: &Stores, org_id: Uuid) -> String {
     let new = NewOAuthClient {
         client_id: generate_client_id(),
         org_id,

@@ -27,7 +27,7 @@ use hekatekey_identity::client::{hash_client_secret, verify_client_secret_hash};
 use hekatekey_identity::keycloak_admin_roles::{realm_management_client_id, REALM_MANAGEMENT};
 use hekatekey_identity::keycloak_import::{
     Finding, GeneratedSecret, ImportPlan, ImportRun, ImportSummary, PlannedClient,
-    PlannedServiceAccount, PlannedUser, Severity,
+    PlannedSamlClient, PlannedServiceAccount, PlannedUser, Severity,
 };
 use hekatekey_identity::keycloak_storage::{service_account_username, ServiceAccount};
 use hekatekey_identity::ldap::store::Link;
@@ -35,7 +35,11 @@ use hekatekey_identity::oauth_client::{
     client_subject_uuid, validate_metadata, ClientSource, NewOAuthClient, RegistrationPolicy,
     GRANT_CLIENT_CREDENTIALS,
 };
+use hekatekey_identity::saml::keycloak_key::ExportedKey;
+use hekatekey_identity::saml::keys::{seal_label, NewSamlSigningKey};
+use hekatekey_identity::saml::NewSamlServiceProvider;
 use hekatekey_identity::scim::precis::user_name_key;
+use hekatekey_identity::signing_key::seal_private_key;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use sqlx::types::Json;
@@ -47,6 +51,7 @@ use crate::keycloak_service_account_store;
 use crate::keycloak_store;
 use crate::member_names;
 use crate::oidc_store::{put_client_policy, StoredClientPolicy};
+use crate::saml_store::{insert_service_provider, replace_service_provider, set_realm_key};
 
 /// Hekatekey's membership roles, realm roles of every realm already.
 const MEMBERSHIP_ROLES: [&str; 4] = ["owner", "admin", "member", "viewer"];
@@ -147,6 +152,14 @@ pub async fn import(
         {
             clients.insert(client.keycloak_client_id.as_str(), id);
         }
+    }
+    for client in &plan.saml_clients {
+        if let Some(id) = write_saml_client(&mut tx, org_id, client, &mut summary).await? {
+            clients.insert(client.keycloak_client_id.as_str(), id);
+        }
+    }
+    if let Some(key) = &plan.saml_key {
+        write_saml_key(&mut tx, org_id, key, run, &mut summary).await?;
     }
     member_names::lock_org(&mut tx, org_id).await?;
     // Every realm's own admin roles, for the mappings that name them.
@@ -329,6 +342,18 @@ async fn write_client(
             .await?
             .unwrap_or_else(|| client.client_id.clone());
     let subject = format!("client:{}", client.keycloak_client_id);
+    if saml_client_id(tx, org_id, &client.keycloak_client_id)
+        .await?
+        .is_some()
+    {
+        finding(
+            summary,
+            Severity::Skipped,
+            subject,
+            "the organization has a SAML client with this clientId".to_string(),
+        );
+        return Ok(None);
+    }
     let metadata = match validate_metadata(client.metadata.clone(), policy) {
         Ok(metadata) => metadata,
         Err(e) => {
@@ -477,13 +502,8 @@ async fn write_client(
         .execute(&mut **tx)
         .await
         .map_err(db_err)?;
-    if !keycloak_store::set_keycloak_client_id(
-        &mut **tx,
-        org_id,
-        &client.keycloak_client_id,
-        &client_id,
-    )
-    .await?
+    if !keycloak_store::set_keycloak_client_id(tx, org_id, &client.keycloak_client_id, &client_id)
+        .await?
     {
         return Err(Error::Validation {
             field: String::new(),
@@ -494,6 +514,146 @@ async fn write_client(
         });
     }
     Ok(Some(client_id))
+}
+
+/// A SAML client, found again by its entity id, which is Keycloak's
+/// `clientId`. Returns the id its roles are kept under.
+async fn write_saml_client(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    client: &PlannedSamlClient,
+    summary: &mut ImportSummary,
+) -> Result<Option<String>, Error> {
+    let subject = format!("client:{}", client.keycloak_client_id);
+    if keycloak_store::hekatekey_client_id(&mut **tx, org_id, &client.keycloak_client_id)
+        .await?
+        .is_some()
+    {
+        finding(
+            summary,
+            Severity::Skipped,
+            subject,
+            "the organization has an OpenID Connect client with this clientId".to_string(),
+        );
+        return Ok(None);
+    }
+    let known = saml_client_id(tx, org_id, &client.keycloak_client_id).await?;
+    let mut wanted = client.client.clone();
+    if let Some(name) = &wanted.settings.idp_initiated_url_name {
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM hekatekey_saml_service_providers \
+             WHERE org_id = $1 AND settings ->> 'idpInitiatedUrlName' = $2 AND entity_id <> $3)",
+        )
+        .bind(org_id)
+        .bind(name)
+        .bind(&client.keycloak_client_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        if taken {
+            finding(
+                summary,
+                Severity::Changed,
+                subject,
+                format!("another client has the IdP-initiated URL name {name:?}: left out"),
+            );
+            wanted.settings.idp_initiated_url_name = None;
+        }
+    }
+    let id = match known {
+        Some(id) => {
+            replace_service_provider(tx, org_id, id, &wanted).await?;
+            summary.clients_updated += 1;
+            id
+        }
+        None => {
+            summary.clients_created += 1;
+            insert_service_provider(
+                tx,
+                &NewSamlServiceProvider {
+                    org_id,
+                    entity_id: wanted.entity_id,
+                    acs_url: wanted.acs_url,
+                    slo_url: wanted.slo_url,
+                    sp_x509_cert_pem: wanted.sp_x509_cert_pem,
+                    sign_response: wanted.sign_response,
+                    sign_assertion: wanted.sign_assertion,
+                    name_id_format: wanted.name_id_format,
+                    enabled: wanted.enabled,
+                    settings: wanted.settings,
+                },
+            )
+            .await?
+            .id
+        }
+    };
+    Ok(Some(format!("saml:{id}")))
+}
+
+async fn saml_client_id(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    entity_id: &str,
+) -> Result<Option<Uuid>, Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM hekatekey_saml_service_providers WHERE org_id = $1 AND entity_id = $2",
+    )
+    .bind(org_id)
+    .bind(entity_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_err)
+}
+
+async fn write_saml_key(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    key: &ExportedKey,
+    run: &ImportRun,
+    summary: &mut ImportSummary,
+) -> Result<(), Error> {
+    let subject = "realm.keys".to_string();
+    let Some(kek) = &run.kek else {
+        let kept: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM hekatekey_saml_realm_keys WHERE org_id = $1 AND kid = $2)",
+        )
+        .bind(org_id)
+        .bind(&key.kid)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        if kept {
+            return Ok(());
+        }
+        finding(
+            summary,
+            Severity::Changed,
+            subject,
+            "the key the realm signs SAML with is not kept: pass --unseal-passphrase-file to \
+             seal it. Without it every service provider needs the certificate of this server's \
+             metadata"
+                .to_string(),
+        );
+        return Ok(());
+    };
+    set_realm_key(
+        &mut **tx,
+        org_id,
+        &NewSamlSigningKey {
+            kid: key.kid.clone(),
+            certificate_pem: key.certificate_pem.clone(),
+            sealed_private: seal_private_key(kek, &seal_label(&key.kid), &key.private_pkcs8)?,
+            created_at: chrono::Utc::now(),
+        },
+    )
+    .await?;
+    finding(
+        summary,
+        Severity::Info,
+        subject,
+        "the realm keeps the key and certificate it signs SAML with".to_string(),
+    );
+    Ok(())
 }
 
 async fn write_user(

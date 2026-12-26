@@ -271,7 +271,8 @@ pub async fn get_profile(
 /// Replace the signed-in user's standard claims (not the email address).
 #[utoipa::path(put, path = "/auth/profile", tag = "auth", request_body = ProfileDocument,
     responses((status = 200, description = "Saved", body = ProfileDocument),
-              (status = 400, description = "Invalid", body = ErrorResponse)))]
+              (status = 400, description = "Invalid", body = ErrorResponse),
+              (status = 403, description = "The name is kept in the organization's directory", body = ErrorResponse)))]
 pub async fn put_profile(
     State(state): State<HekatekeyState>,
     user: CurrentUser,
