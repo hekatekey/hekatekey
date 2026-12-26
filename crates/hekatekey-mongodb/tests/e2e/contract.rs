@@ -1,14 +1,12 @@
 //! The scenarios of the storage contract whose stores exist here. It becomes
 //! `identity_contract!` with the last one.
 
-mod support;
-
 use std::sync::Arc;
 
+use crate::support::{migrated, TestDb};
 use hekatekey_identity::mfa::MfaStore;
 use hekatekey_mongodb::store::*;
 use hekatekey_storage_contract::Stores;
-use support::{migrated, TestDb};
 
 struct Guard(TestDb);
 

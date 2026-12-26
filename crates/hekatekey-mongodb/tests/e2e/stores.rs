@@ -1,8 +1,7 @@
 //! What the storage contract cannot see: races, interrupted deletions and the
 //! read concern of the reads that authorize.
 
-mod support;
-
+use crate::support::{migrated, TestDb};
 use chrono::{Duration, Utc};
 use futures_util::future::join_all;
 use hekatekey_core::Error;
@@ -27,7 +26,6 @@ use hekatekey_mongodb::bson::{doc, Document};
 use hekatekey_mongodb::store::*;
 use hekatekey_mongodb::{work, Db};
 use serde_json::json;
-use support::{migrated, TestDb};
 use uuid::Uuid;
 
 struct World {

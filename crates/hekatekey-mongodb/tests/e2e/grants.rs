@@ -2,8 +2,7 @@
 //! decoupled grants: races between many, interrupted deletions and the read
 //! concern of the reads that authorize.
 
-mod support;
-
+use crate::support::{migrated, TestDb};
 use chrono::{DateTime, Duration, SubsecRound, Utc};
 use futures_util::future::join_all;
 use hekatekey_identity::authorization::{
@@ -24,7 +23,6 @@ use hekatekey_identity::signing_key::{
 use hekatekey_mongodb::bson::{doc, Document};
 use hekatekey_mongodb::store::*;
 use hekatekey_mongodb::{work, Db};
-use support::{migrated, TestDb};
 use uuid::Uuid;
 
 const API: &str = "https://api.test";
