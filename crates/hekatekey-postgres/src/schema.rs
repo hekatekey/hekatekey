@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 
-use crate::{member_names, saml_store};
+use crate::{keycloak_service_account_store, member_names, saml_store};
 
 pub const MIGRATIONS: &str = r#"
 CREATE TABLE IF NOT EXISTS hekatekey_organizations (
@@ -967,6 +967,8 @@ pub struct AppliedMigration {
     pub applied_at: DateTime<Utc>,
 }
 
+const AUTHORIZATION_SERVICES: &str = "0026_authorization_services";
+
 /// Ordered registry of every schema migration bundle owned by this crate.
 pub const ALL_MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1096,6 +1098,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description:
             "SAML identity providers: settings, metadata URL, and the sign-in they are for",
         sql: saml_store::PROVIDER_MIGRATIONS,
+    },
+    Migration {
+        version: AUTHORIZATION_SERVICES,
+        description: "Keycloak Authorization Services: resources, scopes, policies and permissions",
+        sql: crate::authorization_services_store::MIGRATIONS,
     },
 ];
 
@@ -1232,6 +1239,11 @@ async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error
             for note in crate::settings_store::mark_shared_domains(&mut *conn).await? {
                 tracing::warn!("{note}");
             }
+        }
+
+        if migration.version == AUTHORIZATION_SERVICES {
+            // Realms that already have their admin roles get the new ones.
+            keycloak_service_account_store::complete_admin_roles(&mut *conn).await?;
         }
 
         sqlx::query(

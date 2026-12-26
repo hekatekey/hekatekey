@@ -270,6 +270,11 @@ fn apply_members(
         ("standardFlowEnabled", true, "disable the client instead"),
         ("fullScopeAllowed", true, "every role the user has is sent"),
         ("serviceAccountsEnabled", false, "SAML has none"),
+        (
+            "authorizationServicesEnabled",
+            false,
+            "they decide for OpenID Connect clients",
+        ),
     ] {
         if flag(name).is_some_and(|value| value != unless) {
             unsupported.push(format!("{name} is not {unless}: {why}"));

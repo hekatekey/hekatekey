@@ -33,6 +33,7 @@ use hekatekey_identity::storage::{
 };
 
 pub mod administration;
+pub mod authorization_services;
 pub mod clients;
 pub mod configuration;
 pub mod directories;
@@ -308,6 +309,25 @@ macro_rules! configuration_contract {
             configuration::settings_are_replaced_only_at_the_version_that_was_read,
             configuration::a_custom_domain_is_of_one_organization,
             configuration::of_writes_at_once_one_has_the_custom_domain,
+        }
+    };
+}
+
+/// The scenarios of Keycloak's Authorization Services, for a backend that
+/// has them. `$open` returns
+/// [`AuthorizationServicesStores`](authorization_services::AuthorizationServicesStores).
+#[macro_export]
+macro_rules! authorization_services_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            authorization_services::a_client_of_the_realm_becomes_a_resource_server_once,
+            authorization_services::a_resource_server_reads_back_what_was_written,
+            authorization_services::changes_are_made_together_or_not_at_all,
+            authorization_services::a_policy_does_not_find_a_new_thing_under_an_old_id,
+            authorization_services::a_permission_goes_with_the_last_resource_it_was_about,
+            authorization_services::a_change_is_made_to_what_was_read,
+            authorization_services::settings_and_resources_are_read_at_one_moment,
+            authorization_services::a_resource_server_and_a_public_client_exclude_each_other,
         }
     };
 }

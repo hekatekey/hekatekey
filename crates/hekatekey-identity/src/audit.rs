@@ -329,6 +329,11 @@ pub enum AuditEventType {
     /// A client scope was taken from a client or from the realm's defaults.
     /// `metadata` as for `ClientScopeAssigned`.
     ClientScopeUnassigned,
+    /// The Authorization Services settings of a client changed. `metadata`:
+    /// `clientId`, `kind` (`resource-server`, `resource`, `scope` or
+    /// `policy`), `operation` (`CREATE`, `UPDATE` or `DELETE`) and the `path`
+    /// below the resource server.
+    AuthorizationServicesUpdated,
     /// An organization's user-profile configuration was replaced.
     UserProfileUpdated,
     /// An administrator removed a credential of a user. `metadata.kind`.
@@ -339,7 +344,7 @@ pub enum AuditEventType {
 }
 
 impl AuditEventType {
-    pub const ALL: [AuditEventType; 122] = [
+    pub const ALL: [AuditEventType; 123] = [
         AuditEventType::LoginSucceeded,
         AuditEventType::LoginFailed,
         AuditEventType::LockedOut,
@@ -459,6 +464,7 @@ impl AuditEventType {
         AuditEventType::ClientScopeDeleted,
         AuditEventType::ClientScopeAssigned,
         AuditEventType::ClientScopeUnassigned,
+        AuditEventType::AuthorizationServicesUpdated,
         AuditEventType::UserProfileUpdated,
         AuditEventType::CredentialRemoved,
         AuditEventType::LockoutCleared,
@@ -585,6 +591,7 @@ impl AuditEventType {
             AuditEventType::ClientScopeDeleted => "client_scope_deleted",
             AuditEventType::ClientScopeAssigned => "client_scope_assigned",
             AuditEventType::ClientScopeUnassigned => "client_scope_unassigned",
+            AuditEventType::AuthorizationServicesUpdated => "authorization_services_updated",
             AuditEventType::UserProfileUpdated => "user_profile_updated",
             AuditEventType::CredentialRemoved => "credential_removed",
             AuditEventType::LockoutCleared => "lockout_cleared",

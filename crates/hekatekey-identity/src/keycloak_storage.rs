@@ -79,6 +79,14 @@ pub struct ServiceAccount {
     pub created_at: DateTime<Utc>,
 }
 
+/// The namespace of client representation ids.
+const CLIENT_NAMESPACE: Uuid = Uuid::from_u128(0x6b9f_1d3e_8a4c_4f0e_9d2b_7c5a_3e1f_0a01);
+
+/// The id Keycloak representations give a client.
+pub fn client_uuid(client_id: &str) -> Uuid {
+    Uuid::new_v5(&CLIENT_NAMESPACE, client_id.as_bytes())
+}
+
 /// The username of the service account of the client whose Keycloak
 /// `clientId` is `client` (`ServiceAccountConstants.java`; usernames are
 /// lowercase).

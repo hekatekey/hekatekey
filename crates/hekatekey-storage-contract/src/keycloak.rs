@@ -20,12 +20,12 @@ use uuid::Uuid;
 
 use crate::Stores;
 
-fn keycloak(stores: &Stores) -> Arc<dyn KeycloakStore> {
+pub(crate) fn keycloak(stores: &Stores) -> Arc<dyn KeycloakStore> {
     let store = stores.keycloak.clone();
     store.expect("a backend that runs these scenarios has a KeycloakStore")
 }
 
-async fn org(stores: &Stores, name: &str) -> Uuid {
+pub(crate) async fn org(stores: &Stores, name: &str) -> Uuid {
     let org = stores.orgs.create_organization(name).await.unwrap();
     org.org_id
 }
@@ -52,7 +52,7 @@ pub(crate) async fn client(stores: &Stores, org_id: Uuid) -> String {
     stores.oauth_clients.create(new).await.unwrap().client_id
 }
 
-fn account(client_id: &str, username: &str) -> ServiceAccount {
+pub(crate) fn account(client_id: &str, username: &str) -> ServiceAccount {
     ServiceAccount {
         user_id: client_subject_uuid(client_id),
         client_id: client_id.to_string(),

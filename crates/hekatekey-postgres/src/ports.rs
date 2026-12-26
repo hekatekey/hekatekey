@@ -69,6 +69,7 @@ pub fn storage(pool: PgPool) -> Storage {
         seal: Arc::new(PgSealStore::new(pool.clone())),
         saml: Arc::new(PgSamlStore::new(pool.clone())),
         keycloak: Some(Arc::new(PgKeycloakStore::new(pool.clone()))),
+        authorization_services: Some(Arc::new(PgAuthorizationServicesStore::new(pool.clone()))),
         keycloak_importer: Some(Arc::new(PgKeycloakImporter::new(pool.clone()))),
         installer: Arc::new(PgInstaller::new(pool.clone())),
         directories: Some(Arc::new(PgDirectoryStore::new(pool.clone()))),

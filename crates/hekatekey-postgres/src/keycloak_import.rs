@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 
 use chrono::Utc;
 use hekatekey_core::Error;
+use hekatekey_identity::authorization_services::NEEDS_CONFIDENTIAL;
 use hekatekey_identity::client::{hash_client_secret, verify_client_secret_hash};
 use hekatekey_identity::keycloak_admin_roles::{realm_management_client_id, REALM_MANAGEMENT};
 use hekatekey_identity::keycloak_import::{
@@ -46,6 +47,8 @@ use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::authorization_services_import;
+use crate::authorization_services_store::allows;
 use crate::directory_store;
 use crate::keycloak_service_account_store;
 use crate::keycloak_store;
@@ -221,6 +224,25 @@ pub async fn import(
             .await?;
         }
     }
+    // Last: policies name clients, roles, groups and users.
+    for client in &plan.clients {
+        let written = clients.get(client.keycloak_client_id.as_str());
+        if let (Some(client_id), Some(exported)) = (written, &client.authorization) {
+            let refused =
+                authorization_services_import::import(&mut tx, org_id, client_id, exported).await?;
+            if let Some(why) = refused {
+                finding(
+                    &mut summary,
+                    Severity::Unmapped,
+                    format!("client:{}", client.keycloak_client_id),
+                    format!(
+                        "none of its authorization settings are imported, so that no decision is \
+                         made on part of them: {why}"
+                    ),
+                );
+            }
+        }
+    }
     for account in &plan.service_accounts {
         if !plan
             .clients
@@ -391,12 +413,13 @@ async fn write_client(
         );
     }
 
-    let current_owner: Option<Uuid> =
-        sqlx::query_scalar("SELECT org_id FROM hekatekey_oauth_clients WHERE client_id = $1")
-            .bind(&client_id)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(db_err)?;
+    let current_owner: Option<Uuid> = sqlx::query_scalar(
+        "SELECT org_id FROM hekatekey_oauth_clients WHERE client_id = $1 FOR NO KEY UPDATE",
+    )
+    .bind(&client_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_err)?;
     match current_owner {
         Some(owner) if owner != org_id => {
             finding(
@@ -408,6 +431,15 @@ async fn write_client(
             return Ok(None);
         }
         Some(_) => {
+            if !allows(tx, &client_id, &metadata).await? {
+                finding(
+                    summary,
+                    Severity::Skipped,
+                    subject,
+                    NEEDS_CONFIDENTIAL.to_string(),
+                );
+                return Ok(None);
+            }
             sqlx::query(
                 "UPDATE hekatekey_oauth_clients SET metadata = $2, updated_at = now() WHERE client_id = $1",
             )

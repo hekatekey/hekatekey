@@ -261,6 +261,27 @@ pub(crate) async fn seed_realm_management(
     .execute(&mut *connection)
     .await
     .map_err(db_err)?;
+    seed_admin_roles(connection, org_id).await.map_err(db_err)
+}
+
+/// Give each realm that has `realm-management` the admin roles it lacks:
+/// those added since it was made.
+pub(crate) async fn complete_admin_roles(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
+    let clients = "SELECT org_id, client_id FROM hekatekey_oauth_clients WHERE org_id IS NOT NULL";
+    for row in sqlx::query(clients).fetch_all(&mut *connection).await? {
+        let (org_id, client_id): (Uuid, String) = (row.try_get(0)?, row.try_get(1)?);
+        if client_id == realm_management_client_id(org_id) {
+            seed_admin_roles(connection, org_id).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn seed_admin_roles(
+    connection: &mut PgConnection,
+    org_id: Uuid,
+) -> Result<BTreeMap<&'static str, Uuid>, sqlx::Error> {
+    let client_id = realm_management_client_id(org_id);
     let mut ids = BTreeMap::new();
     let (mut role_ids, mut names, mut descriptions) = (Vec::new(), Vec::new(), Vec::new());
     let (mut parents, mut children) = (Vec::new(), Vec::new());
@@ -287,8 +308,7 @@ pub(crate) async fn seed_realm_management(
     .bind(&names)
     .bind(&descriptions)
     .execute(&mut *connection)
-    .await
-    .map_err(db_err)?;
+    .await?;
     sqlx::query(
         "INSERT INTO hekatekey_keycloak_role_composites (parent_id, child_id) \
          SELECT * FROM unnest($1::uuid[], $2::uuid[]) ON CONFLICT DO NOTHING",
@@ -296,7 +316,6 @@ pub(crate) async fn seed_realm_management(
     .bind(&parents)
     .bind(&children)
     .execute(&mut *connection)
-    .await
-    .map_err(db_err)?;
+    .await?;
     Ok(ids)
 }
