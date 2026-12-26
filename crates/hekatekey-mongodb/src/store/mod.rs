@@ -11,6 +11,7 @@ mod mfa;
 mod mfa_challenge;
 pub(crate) mod oauth_client;
 pub(crate) mod org;
+mod owners;
 mod password_reset;
 mod provision;
 mod rate_limit;
