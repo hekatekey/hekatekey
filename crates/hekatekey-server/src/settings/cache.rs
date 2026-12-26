@@ -214,6 +214,23 @@ impl OrganizationSettings {
             effective.tokens.access_token_ttl =
                 Duration::seconds(seconds).min(global.tokens.access_token_ttl);
         }
+        if let Some(alg) = self
+            .signing_algorithm
+            .as_deref()
+            .and_then(SigningAlgorithm::parse)
+        {
+            effective.tokens.signing_algorithm = alg;
+            if self.response_signing_algorithm.is_none() {
+                effective.tokens.response_signing_algorithm = alg;
+            }
+        }
+        if let Some(alg) = self
+            .response_signing_algorithm
+            .as_deref()
+            .and_then(SigningAlgorithm::parse)
+        {
+            effective.tokens.response_signing_algorithm = alg;
+        }
         if let Some(theme) = &self.theme {
             effective.theme = theme.over(&global.theme);
         }

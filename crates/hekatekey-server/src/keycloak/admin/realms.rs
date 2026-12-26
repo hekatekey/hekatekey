@@ -14,6 +14,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hekatekey_identity::keycloak_storage::KeycloakRealm;
+use hekatekey_identity::signing_key::SigningAlgorithm;
 use hekatekey_identity::storage::SettingsScope;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -34,7 +35,7 @@ async fn load(state: &HekatekeyState, org_id: Uuid) -> KcResult<KeycloakRealm> {
 }
 
 /// A RealmRepresentation, with the organization's effective token and
-/// session lifetimes.
+/// session lifetimes and any per-realm signing algorithm override.
 async fn representation(state: &HekatekeyState, org: &KeycloakRealm) -> KcResult<Value> {
     let mut realm = realm_json(
         &org.org_id.to_string(),
@@ -48,11 +49,41 @@ async fn representation(state: &HekatekeyState, org: &KeycloakRealm) -> KcResult
         }
     }
     lifetimes(&mut realm, &*state.org_settings(org.org_id).await?);
+    if let Some(obj) = realm.as_object_mut() {
+        obj.remove(SIGNING_ALGORITHM);
+    }
+    if let Some(alg) = org_signing_algorithm_override(state, org.org_id).await? {
+        realm[SIGNING_ALGORITHM] = json!(alg);
+    }
     Ok(realm)
+}
+
+async fn org_signing_algorithm_override(
+    state: &HekatekeyState,
+    org_id: Uuid,
+) -> KcResult<Option<String>> {
+    let Some(row) = state
+        .settings
+        .store
+        .get(SettingsScope::Organization(org_id))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let settings: crate::settings::OrganizationSettings = serde_json::from_value(row.document)
+        .map_err(|e| KcError::internal("reading organization settings", e))?;
+    Ok(settings
+        .signing_algorithm
+        .as_deref()
+        .and_then(SigningAlgorithm::parse)
+        .map(|alg| alg.as_str().to_string()))
 }
 
 /// The fields that are the organization's or its settings', never kept.
 const LIVE: [&str; 4] = ["id", "realm", "displayName", "enabled"];
+
+/// The realm signing algorithm, backed by `OrganizationSettings::signing_algorithm`.
+const SIGNING_ALGORITHM: &str = "defaultSignatureAlgorithm";
 
 /// Lifetimes, from the settings (see [`lifetimes`]).
 const LIFETIMES: [&str; 7] = [
@@ -91,19 +122,21 @@ const COLLECTIONS: [&str; 22] = [
     "keycloakVersion",
 ];
 
-/// Set the lifetimes `body` changes. Hekatekey has two per organization:
-/// `accessTokenLifespan` (60 seconds to the deployment's lifetime) and
-/// `ssoSessionMaxLifespan` (whole hours); the others are the
-/// deployment's and must be sent as they are. Changing settings is a
-/// platform operator's act, as at `PUT /admin/organizations/{id}/settings`.
+/// Set the per-organization settings `body` changes: `accessTokenLifespan`
+/// (60 seconds to the deployment's lifetime), `ssoSessionMaxLifespan` (whole
+/// hours) and `defaultSignatureAlgorithm` (`ML-DSA-65`, `ML-DSA-87`, `ES256`,
+/// `RS256` or `PS256`); the other lifetimes are the deployment's and must be
+/// sent as they are. Changing settings is a platform operator's act, as at
+/// `PUT /admin/organizations/{id}/settings`.
 async fn apply_lifetimes(
     state: &HekatekeyState,
     admin: &Admin,
     org_id: Uuid,
     body: &serde_json::Map<String, Value>,
 ) -> KcResult<()> {
+    let org_effective = state.org_settings(org_id).await?;
     let mut current = json!({});
-    lifetimes(&mut current, &*state.org_settings(org_id).await?);
+    lifetimes(&mut current, &org_effective);
     let global = state.global_settings().await?;
     let changed = |key: &str| {
         body.get(key)
@@ -137,6 +170,36 @@ async fn apply_lifetimes(
                 })?,
         );
     }
+    let mut signing_alg: Option<SigningAlgorithm> = None;
+    if let Some(value) = body.get(SIGNING_ALGORITHM).filter(|v| !v.is_null()) {
+        let raw = value.as_str().ok_or_else(|| {
+            KcError::bad_request(
+                "defaultSignatureAlgorithm: must be `ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` \
+                 or `PS256`",
+            )
+        })?;
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let parsed = SigningAlgorithm::parse(trimmed).ok_or_else(|| {
+                KcError::bad_request(
+                    "defaultSignatureAlgorithm: must be `ML-DSA-65`, `ML-DSA-87`, `ES256`, \
+                     `RS256` or `PS256`",
+                )
+            })?;
+            if parsed != org_effective.tokens.signing_algorithm {
+                signing_alg = Some(parsed);
+            } else if admin.operator
+                && org_signing_algorithm_override(state, org_id)
+                    .await?
+                    .is_none()
+            {
+                // An operator explicitly declared the realm's algorithm (e.g.
+                // Terraform setting `default_signature_algorithm`): store the
+                // override so GET echoes it back without drift.
+                signing_alg = Some(parsed);
+            }
+        }
+    }
     for key in &LIFETIMES[2..] {
         if changed(key).is_some() {
             return Err(KcError::bad_request(format!(
@@ -146,7 +209,7 @@ async fn apply_lifetimes(
             )));
         }
     }
-    if access_token_ttl.is_none() && session_hours.is_none() {
+    if access_token_ttl.is_none() && session_hours.is_none() && signing_alg.is_none() {
         return Ok(());
     }
     if !admin.operator {
@@ -167,6 +230,10 @@ async fn apply_lifetimes(
     }
     if session_hours.is_some() {
         settings.session_ttl_hours = session_hours;
+    }
+    if let Some(alg) = signing_alg {
+        settings.signing_algorithm = Some(alg.as_str().to_string());
+        settings.response_signing_algorithm = None;
     }
     settings
         .validate()
@@ -202,9 +269,13 @@ async fn keep_fields(
     body: &serde_json::Map<String, Value>,
 ) -> KcResult<()> {
     let mut document = state.keycloak().realm_document(org_id).await?;
+    if let Some(obj) = document.as_object_mut() {
+        obj.remove(SIGNING_ALGORITHM);
+    }
     for (key, value) in body {
         let key = key.as_str();
         if value.is_null()
+            || key == SIGNING_ALGORITHM
             || LIVE.contains(&key)
             || LIFETIMES.contains(&key)
             || COLLECTIONS.contains(&key)
@@ -229,9 +300,9 @@ fn lifetimes(realm: &mut Value, settings: &crate::settings::EffectiveSettings) {
     realm["clientSessionMaxLifespan"] = json!(0);
     realm["offlineSessionMaxLifespan"] = seconds(settings.tokens.refresh_absolute_lifetime);
     realm["offlineSessionMaxLifespanEnabled"] = json!(true);
-    // `defaultSignatureAlgorithm` is left out: the Terraform provider
-    // reads any value but its own default as drift. The algorithm is in
-    // the discovery document and the JWKS.
+    // `defaultSignatureAlgorithm` is added by `representation` only when the
+    // organization overrides it: when omitted, the Terraform provider sees no
+    // drift on realms that leave `default_signature_algorithm` unset.
 }
 
 fn realm_json(id: &str, realm: &str, display_name: &str, enabled: bool) -> Value {
@@ -359,7 +430,10 @@ pub(super) async fn create(
     if body.get("enabled") == Some(&Value::Bool(false)) {
         set_enabled(&state, &admin, org.org_id, false).await?;
     }
-    apply_lifetimes(&state, &admin, org.org_id, &body).await?;
+    if let Err(e) = apply_lifetimes(&state, &admin, org.org_id, &body).await {
+        let _ = state.orgs.delete_organization(org.org_id).await;
+        return Err(e);
+    }
     keep_fields(&state, org.org_id, &body).await?;
     tracing::info!(org_id = %org.org_id, actor = %admin.principal.audit_id(), "keycloak admin: realm created");
     Ok(created(&state, &format!("/admin/realms/{name}")).await)

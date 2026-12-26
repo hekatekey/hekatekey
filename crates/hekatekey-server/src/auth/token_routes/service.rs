@@ -5,7 +5,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct KeyCache {
     signers: std::collections::HashMap<SigningAlgorithm, (Arc<dyn TokenSigner>, Instant)>,
-    jwks: Option<(Arc<Jwks>, Instant)>,
+    jwks: Option<(Arc<Jwks>, usize, Instant)>,
     last_forced_refresh: Option<Instant>,
 }
 
@@ -190,7 +190,7 @@ impl TokenService {
         if cache
             .jwks
             .as_ref()
-            .is_some_and(|(jwks, _)| jwks.find(&key.kid).is_none())
+            .is_some_and(|(jwks, _, _)| jwks.find(&key.kid).is_none())
         {
             cache.jwks = None;
         }
@@ -199,27 +199,39 @@ impl TokenService {
 
     /// The published key set.
     pub async fn jwks(&self) -> Result<Arc<Jwks>, Error> {
+        self.load_jwks(false).await.map(|(jwks, _)| jwks)
+    }
+
+    /// The published key set together with how many leading entries are
+    /// `Active` (the rest are `Next` or `Retiring`).
+    pub(crate) async fn jwks_with_active_count(&self) -> Result<(Arc<Jwks>, usize), Error> {
         self.load_jwks(false).await
     }
 
-    async fn load_jwks(&self, force: bool) -> Result<Arc<Jwks>, Error> {
+    async fn load_jwks(&self, force: bool) -> Result<(Arc<Jwks>, usize), Error> {
         {
             let mut cache = self.cache.lock().expect("key cache lock");
-            if let Some((jwks, loaded)) = &cache.jwks {
+            if let Some((jwks, active_count, loaded)) = &cache.jwks {
                 let throttled = cache
                     .last_forced_refresh
                     .is_some_and(|at| at.elapsed().as_secs() < FORCED_REFRESH_MIN_INTERVAL_SECONDS);
                 if fresh(*loaded) && (!force || throttled) {
-                    return Ok(jwks.clone());
+                    return Ok((jwks.clone(), *active_count));
                 }
             }
             if force {
                 cache.last_forced_refresh = Some(Instant::now());
             }
         }
-        let jwks = Arc::new(publishable_jwks(&self.keys.list_keys().await?, Utc::now()));
-        self.cache.lock().expect("key cache lock").jwks = Some((jwks.clone(), Instant::now()));
-        Ok(jwks)
+        let keys = self.keys.list_keys().await?;
+        let active_count = keys
+            .iter()
+            .filter(|key| key.state == hekatekey_identity::signing_key::SigningKeyState::Active)
+            .count();
+        let jwks = Arc::new(publishable_jwks(&keys, Utc::now()));
+        self.cache.lock().expect("key cache lock").jwks =
+            Some((jwks.clone(), active_count, Instant::now()));
+        Ok((jwks, active_count))
     }
 
     /// Offline verification against this deployment's own key set,
@@ -233,7 +245,7 @@ impl TokenService {
         let jwks = self.jwks().await?;
         match verify_access_token(token, &jwks, &config.verify_options()) {
             Err(TokenError::UnknownKey(_)) => {
-                let jwks = self.load_jwks(true).await?;
+                let (jwks, _) = self.load_jwks(true).await?;
                 Ok(verify_access_token(token, &jwks, &config.verify_options())?)
             }
             other => Ok(other?),
