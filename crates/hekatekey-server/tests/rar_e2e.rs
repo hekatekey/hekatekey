@@ -13,7 +13,7 @@ use testing::oauth::{
 use testing::oidc::{
     decode_jwt, exchange, make_operator, register, signup, Authorize, Browser, User, PASSWORD,
 };
-use testing::{isolated_pool, spawn, App};
+use testing::{database, spawn, App};
 
 const REDIRECT: &str = "https://app.example.test/cb";
 
@@ -59,10 +59,10 @@ async fn authorized(
 // req: rfc9396-3.1-a, rfc9396-3.1-b, rfc9396-7-a, rfc9396-8-a, rfc9396-9-a, rfc9396-9.1-a
 #[tokio::test]
 async fn details_are_consented_to_granted_and_narrowed() {
-    let Some((pool, db)) = isolated_pool("rar_code").await else {
+    let Some(db) = database("rar_code").await else {
         return;
     };
-    let app = spawn(&pool, settings(false)).await;
+    let app = spawn(&db, settings(false)).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let (client_id, secret) = client(&app, &user, json!({})).await;
     let browser = Browser::new(&app);
@@ -200,10 +200,10 @@ async fn details_are_consented_to_granted_and_narrowed() {
 // req: rfc9396-5-a, rfc9396-5-b, rfc9396-12-a
 #[tokio::test]
 async fn invalid_details_go_back_to_the_client() {
-    let Some((pool, db)) = isolated_pool("rar_invalid").await else {
+    let Some(db) = database("rar_invalid").await else {
         return;
     };
-    let app = spawn(&pool, settings(false)).await;
+    let app = spawn(&db, settings(false)).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let (client_id, _) = client(&app, &user, json!({})).await;
     let browser = Browser::new(&app);
@@ -255,10 +255,10 @@ async fn invalid_details_go_back_to_the_client() {
 // req: rfc9396-10-a
 #[tokio::test]
 async fn types_are_advertised_and_organizations_add_their_own() {
-    let Some((pool, db)) = isolated_pool("rar_registry").await else {
+    let Some(db) = database("rar_registry").await else {
         return;
     };
-    let app = spawn(&pool, settings(false)).await;
+    let app = spawn(&db, settings(false)).await;
     let (_, _, metadata) =
         call(reqwest::Client::new().get(app.url("/.well-known/openid-configuration"))).await;
     assert_eq!(

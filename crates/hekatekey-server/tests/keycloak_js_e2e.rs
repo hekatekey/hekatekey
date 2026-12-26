@@ -16,7 +16,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha384};
 use testing::oidc::*;
-use testing::{isolated_pool, spawn, App};
+use testing::{database, spawn, App};
 
 const REDIRECT: &str = "https://app.example.test/callback";
 
@@ -57,10 +57,10 @@ fn claims(jwt: &str) -> Value {
 // req: keycloak-js-response-mode-fragment, keycloak-js-session-state
 #[tokio::test(flavor = "multi_thread")]
 async fn the_code_comes_back_in_the_fragment_with_the_sid_as_session_state() {
-    let Some((pool, db)) = isolated_pool("kcjs_fragment").await else {
+    let Some(db) = database("kcjs_fragment").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let (user, client_id, secret) = realm(&app, "ada@example.com", "acme").await;
     let base = app.url("/realms/acme");
 
@@ -167,10 +167,10 @@ async fn the_code_comes_back_in_the_fragment_with_the_sid_as_session_state() {
 // req: keycloak-js-login-status-iframe, keycloak-js-3p-cookies
 #[tokio::test(flavor = "multi_thread")]
 async fn the_login_status_iframe_and_its_origin_check_are_keycloaks() {
-    let Some((pool, db)) = isolated_pool("kcjs_iframe").await else {
+    let Some(db) = database("kcjs_iframe").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let (_user, client_id, _) = realm(&app, "ada@example.com", "acme").await;
     let oidc = app.url("/realms/acme/protocol/openid-connect");
     let http = reqwest::Client::new();
@@ -262,10 +262,10 @@ async fn the_login_status_iframe_and_its_origin_check_are_keycloaks() {
 // req: keycloak-js-session-cookie
 #[tokio::test(flavor = "multi_thread")]
 async fn signing_in_sets_the_keycloak_session_cookie_the_iframe_reads() {
-    let Some((pool, db)) = isolated_pool("kcjs_cookie").await else {
+    let Some(db) = database("kcjs_cookie").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let (user, client_id, _) = realm(&app, "ada@example.com", "acme").await;
     let base = app.url("/realms/acme");
     let jar = std::sync::Arc::new(reqwest::cookie::Jar::default());
@@ -310,10 +310,10 @@ async fn signing_in_sets_the_keycloak_session_cookie_the_iframe_reads() {
 // req: keycloak-js-register, oidc-prompt-create
 #[tokio::test(flavor = "multi_thread")]
 async fn registration_is_refused_as_keycloak_refuses_it_without_self_registration() {
-    let Some((pool, db)) = isolated_pool("kcjs_register").await else {
+    let Some(db) = database("kcjs_register").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let (_user, client_id, _) = realm(&app, "ada@example.com", "acme").await;
     let base = app.url("/realms/acme");
     let browser = Browser::new(&app);
@@ -350,10 +350,10 @@ async fn registration_is_refused_as_keycloak_refuses_it_without_self_registratio
 // req: keycloak-clients-registrations
 #[tokio::test(flavor = "multi_thread")]
 async fn dynamic_registration_is_served_at_keycloaks_path() {
-    let Some((pool, db)) = isolated_pool("kcjs_dcr").await else {
+    let Some(db) = database("kcjs_dcr").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let (user, _, _) = realm(&app, "ada@example.com", "acme").await;
     let base = app.url("/realms/acme");
     let endpoint = format!("{base}/clients-registrations/openid-connect");
@@ -533,10 +533,10 @@ kc.init({{ onLoad: "login-required", pkceMethod: "S256", checkLoginIframeInterva
     // req: keycloak-js-response-mode-fragment, keycloak-js-login-status-iframe
     #[tokio::test(flavor = "multi_thread")]
     async fn keycloak_js_signs_in_watches_the_session_and_sees_the_logout() {
-        let Some((pool, db)) = isolated_pool("kcjs_browser").await else {
+        let Some(db) = database("kcjs_browser").await else {
             return;
         };
-        let app = spawn(&pool, json!({})).await;
+        let app = spawn(&db, json!({})).await;
         let (user, _, _) = realm(&app, "ada@example.com", "acme").await;
         let slot = std::sync::Arc::new(std::sync::OnceLock::new());
         let events = Events::default();

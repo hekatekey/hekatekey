@@ -10,17 +10,17 @@
 
 use hekatekey_server::telemetry::{OPENMETRICS_CONTENT_TYPE, REQUEST_ID_HEADER};
 use hekatekey_server::testing::oauth::*;
-use hekatekey_server::testing::{isolated_pool, spawn, spawn_with_routes};
+use hekatekey_server::testing::{database, spawn, spawn_with_routes};
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use serde_json::json;
 use uuid::Uuid;
 
 #[tokio::test]
 async fn request_id_auto_generated_preserved_and_echoed() {
-    let Some((pool, db)) = isolated_pool("obs_req_id").await else {
+    let Some(db) = database("obs_req_id").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let http = reqwest::Client::new();
 
     // Absent X-Request-Id -> auto-generated UUIDv7 echoed in response.
@@ -82,12 +82,12 @@ async fn request_id_auto_generated_preserved_and_echoed() {
 
 #[tokio::test]
 async fn w3c_traceparent_and_prometheus_metrics_live_e2e() {
-    let Some((pool, db)) = isolated_pool("obs_metrics").await else {
+    let Some(db) = database("obs_metrics").await else {
         return;
     };
     opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
 
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let http = reqwest::Client::new();
 
     // Sign up an owner and mint an API key for client_credentials.
@@ -196,14 +196,12 @@ async fn w3c_traceparent_and_prometheus_metrics_live_e2e() {
         !body.contains(agent_id),
         "raw agent UUID must never appear in Prometheus metric labels:\n{body}"
     );
-    assert!(
-        body.contains("hekatekey_db_pool_connections{state=\"active\"}"),
-        "expected db pool active gauge in:\n{body}"
-    );
-    assert!(
-        body.contains("hekatekey_db_pool_connections{state=\"idle\"}"),
-        "expected db pool idle gauge in:\n{body}"
-    );
+    // Not every storage backend has a pool to count.
+    let pooled = app.state.diagnostics().pool_stats().is_some();
+    for state in ["active", "idle"] {
+        let gauge = format!("hekatekey_db_pool_connections{{state=\"{state}\"}}");
+        assert_eq!(body.contains(&gauge), pooled, "{gauge} in:\n{body}");
+    }
     assert!(body.ends_with("# EOF\n"));
 
     db.cleanup().await;
@@ -211,11 +209,11 @@ async fn w3c_traceparent_and_prometheus_metrics_live_e2e() {
 
 #[tokio::test]
 async fn metrics_endpoint_respects_metrics_enabled_false() {
-    let Some((pool, db)) = isolated_pool("obs_metrics_off").await else {
+    let Some(db) = database("obs_metrics_off").await else {
         return;
     };
     let app = spawn_with_routes(
-        &pool,
+        &db,
         json!({}),
         |state| state.with_metrics_enabled(false),
         Default::default(),
