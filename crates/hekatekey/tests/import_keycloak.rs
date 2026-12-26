@@ -84,11 +84,16 @@ impl Scratch {
 }
 
 fn run(args: &[&str], dir: &Path) -> (i32, String) {
+    run_with(args, dir, &[])
+}
+
+fn run_with(args: &[&str], dir: &Path, environment: &[(&str, &str)]) -> (i32, String) {
     let output = Command::new(BIN)
         .args(["--log-level", "warn"])
         .args(args)
         .current_dir(dir)
         .env_clear()
+        .envs(environment.iter().copied())
         .output()
         .expect("run hekatekey");
     let text = format!(
@@ -119,15 +124,11 @@ async fn count(pool: &sqlx::PgPool, sql: &str) -> i64 {
     sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn import_a_keycloak_realm_then_sign_in_with_the_original_passwords() {
-    let Some(db) = Scratch::create().await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
-        return;
-    };
+/// A folder with the configuration of a database that is initialized, for a
+/// server at `port`.
+fn initialized(db: &Scratch, port: u16) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("hekatekey-kc-{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&dir).unwrap();
-    let port = free_port();
     std::fs::write(dir.join("passphrase"), "correct horse battery staple\n").unwrap();
     std::fs::write(dir.join("password"), "operator password 1\n").unwrap();
     std::fs::write(
@@ -156,6 +157,17 @@ issuer = "http://127.0.0.1:{port}"
     .unwrap();
     let (code, text) = run(&["init", "--seed", "seed.toml"], &dir);
     assert_eq!(code, 0, "{text}");
+    dir
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn import_a_keycloak_realm_then_sign_in_with_the_original_passwords() {
+    let Some(db) = Scratch::create().await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let port = free_port();
+    let dir = initialized(&db, port);
     let pool = sqlx::PgPool::connect(&db.url).await.unwrap();
     let certificate = with_saml(&fixture(), &dir.join("realm.json"));
     let realm = "realm.json";
@@ -436,6 +448,99 @@ issuer = "http://127.0.0.1:{port}"
 
     let _ = server.kill();
     let _ = server.wait();
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    db.drop().await;
+}
+
+/// What `kc.sh export --dir` writes: each realm in its file, its users in
+/// others, with variables the environment has.
+#[tokio::test(flavor = "multi_thread")]
+async fn import_a_directory_of_realms() {
+    let Some(db) = Scratch::create().await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let dir = initialized(&db, free_port());
+    let pool = sqlx::PgPool::connect(&db.url).await.unwrap();
+    let export = dir.join("export");
+    std::fs::create_dir(&export).unwrap();
+    let write = |name: &str, body: serde_json::Value| {
+        std::fs::write(export.join(name), body.to_string()).unwrap();
+    };
+    let mut realm: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixture()).unwrap()).unwrap();
+    let mut users = realm["users"].take();
+    let last = users.as_array_mut().unwrap().split_off(2);
+    write("acme-realm.json", realm);
+    let file = |users: serde_json::Value| serde_json::json!({ "realm": "acme", "users": users });
+    write("acme-users-0.json", file(users));
+    write("acme-users-1.json", file(last.into()));
+    let shop = serde_json::json!({ "realm": "shop", "clients": [{ "clientId": "web",
+        "secret": "${WEB_SECRET}", "name": "${client_web}",
+        "redirectUris": ["https://${WEB_HOST:shop.example.test}/cb"] }] });
+    write("shop-realm.json", shop.clone());
+    let organizations =
+        "SELECT count(*) FROM hekatekey_organizations WHERE slug IN ('acme', 'shop')";
+
+    // `acme` is blocked by its wildcard, so `shop` is not written either.
+    let import = ["import-keycloak", "--dir", "export", "--format", "json"];
+    let (code, text) = run(&import, &dir);
+    assert_eq!(code, 3, "{text}");
+    assert_eq!(count(&pool, organizations).await, 0);
+
+    let mut import = import.to_vec();
+    import.push("--drop-wildcard-redirects");
+    let mut dry = import.clone();
+    dry.push("--dry-run");
+    let (code, text) = run(&dry, &dir);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("WEB_HOST, WEB_SECRET"), "{text}");
+    assert!(!text.contains("client_web, "), "{text}");
+
+    import.push("--replace-placeholders");
+    let (code, text) = run_with(&import, &dir, &[("WEB_SECRET", "a-secret-for-the-shop")]);
+    assert_eq!(code, 0, "{text}");
+    assert!(!text.contains("a-secret-for-the-shop"), "{text}");
+    let reports = text.lines().filter(|line| line.starts_with('{'));
+    let reports: Vec<serde_json::Value> = reports.map(json_of).collect();
+    assert_eq!(reports.len(), 2, "{text}");
+    assert_eq!(reports[0]["realm"], "acme");
+    assert_eq!(reports[0]["summary"]["users_created"], 6);
+    assert_eq!(reports[1]["generatedSecrets"], serde_json::json!([]));
+    assert_eq!(count(&pool, organizations).await, 2);
+    let uri = "SELECT count(*) FROM hekatekey_oauth_clients c \
+               WHERE strpos(c::text, 'https://shop.example.test/cb') > 0";
+    assert_eq!(count(&pool, uri).await, 1);
+
+    // One file with several realms, and what is refused before anything.
+    std::fs::write(
+        dir.join("two.json"),
+        serde_json::json!([shop, { "realm": "bakery" }]).to_string(),
+    )
+    .unwrap();
+    let file = ["import-keycloak", "--realm-file", "two.json"];
+    let (code, text) = run(&[&file[..], &["--slug", "x"]].concat(), &dir);
+    assert_eq!(code, 1, "{text}");
+    let (code, text) = run(&file, &dir);
+    assert_eq!(code, 0, "{text}");
+    let bakery = "SELECT count(*) FROM hekatekey_organizations WHERE slug = 'bakery'";
+    assert_eq!(count(&pool, bakery).await, 1);
+    write(
+        "other-users-0.json",
+        serde_json::json!({ "realm": "other", "users": [] }),
+    );
+    let (code, text) = run(&import, &dir);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("there is no other-realm.json"), "{text}");
+    write(
+        "other-realm.json",
+        serde_json::json!({ "realm": "another" }),
+    );
+    let (code, text) = run(&import, &dir);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("of the realm another, not other"), "{text}");
+
     pool.close().await;
     let _ = std::fs::remove_dir_all(&dir);
     db.drop().await;
