@@ -585,3 +585,151 @@ async fn kc_action_runs_a_required_action_and_reports_its_status() {
         1
     );
 }
+
+// req: keycloak-account-api
+#[tokio::test(flavor = "multi_thread")]
+async fn the_account_api_refuses_delegated_agent_and_non_account_tokens() {
+    let Some((pool, db)) = isolated_pool("kc_account_boundaries").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let (user, client_id, secret) = realm(&app, "ada@example.com", "acme").await;
+    let http = reqwest::Client::new();
+    let realm_base = base(&app, "acme");
+    let token_url = format!("{realm_base}/protocol/openid-connect/token");
+
+    // 1. A narrow non-OIDC OAuth token (`reports:read` only, no `openid` or
+    //    `profile`) does not receive the `account` audience or account roles
+    //    and is refused at the Account REST API.
+    let browser = Browser::new(&app);
+    let narrow_req = Authorize::new(&client_id, REDIRECT).set("scope", "reports:read");
+    let narrow_url = narrow_req
+        .url(&realm_base)
+        .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+    let login = browser.open(&narrow_url).await.page();
+    let landing = to_client(&browser, browser.login(&login, &user.email, PASSWORD).await).await;
+    let narrow_tokens = token(&app, "acme", (&client_id, &secret), &landing, &narrow_req).await;
+    let narrow_at = narrow_tokens["access_token"].as_str().unwrap();
+    let narrow_claims = verify_with_jwks(&app, narrow_at).await;
+    assert!(
+        !narrow_claims["aud"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("account")),
+        "{narrow_claims}"
+    );
+    assert!(
+        narrow_claims
+            .get("resource_access")
+            .and_then(|r| r.get("account"))
+            .is_none(),
+        "{narrow_claims}"
+    );
+    let (status, _) = get_json(&account(&app, "acme", "/"), narrow_at).await;
+    assert_eq!(status, 403);
+    let update = http
+        .post(account(&app, "acme", "/"))
+        .bearer_auth(narrow_at)
+        .json(&json!({ "email": "ada@example.com", "firstName": "Ada", "lastName": "Lovelace" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(update.status().as_u16(), 403);
+
+    // 2. A delegated user token obtained by an AI agent via RFC 8693 token
+    //    exchange carries `act`, omits `account` from `aud` and
+    //    `resource_access`, and is refused by the Account REST API.
+    let full_browser = Browser::new(&app);
+    let full_req =
+        Authorize::new(&client_id, REDIRECT).set("scope", "openid profile email reports:read");
+    let full_url = full_req
+        .url(&realm_base)
+        .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+    let login = full_browser.open(&full_url).await.page();
+    let landing = to_client(
+        &full_browser,
+        full_browser.login(&login, &user.email, PASSWORD).await,
+    )
+    .await;
+    let user_tokens = token(&app, "acme", (&client_id, &secret), &landing, &full_req).await;
+    let subject_token = user_tokens["access_token"].as_str().unwrap();
+
+    let key = testing::oauth::DpopKey::generate();
+    let agent = testing::oauth::create_agent(
+        &app,
+        &user.api,
+        &key,
+        json!({ "scopes": ["reports:read"], "mayActFor": "sponsor" }),
+    )
+    .await;
+    let agent_client_id = agent["clientId"].as_str().unwrap();
+    let assertion = key.assertion(agent_client_id, &realm_base);
+    let exchanged = http
+        .post(&token_url)
+        .header("DPoP", key.proof("POST", &token_url, None, None))
+        .form(&[
+            ("grant_type", testing::oauth::TOKEN_EXCHANGE),
+            ("subject_token", subject_token),
+            ("subject_token_type", testing::oauth::ACCESS_TOKEN_TYPE),
+            ("audience", realm_base.as_str()),
+            ("client_assertion_type", testing::oauth::JWT_BEARER),
+            ("client_assertion", assertion.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    let ex_status = exchanged.status().as_u16();
+    let ex_body: Value = exchanged.json().await.unwrap();
+    assert_eq!(ex_status, 200, "{ex_body}");
+    let delegated_at = ex_body["access_token"].as_str().unwrap();
+    let delegated_claims = verify_with_jwks(&app, delegated_at).await;
+    assert!(delegated_claims.get("act").is_some(), "{delegated_claims}");
+    assert!(
+        !delegated_claims["aud"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("account")),
+        "{delegated_claims}"
+    );
+    assert!(
+        delegated_claims
+            .get("resource_access")
+            .and_then(|r| r.get("account"))
+            .is_none(),
+        "{delegated_claims}"
+    );
+
+    let account_url = account(&app, "acme", "/");
+    let delegated_get = http
+        .get(&account_url)
+        .header("accept", "application/json")
+        .header("authorization", format!("DPoP {delegated_at}"))
+        .header(
+            "DPoP",
+            key.proof("GET", &account_url, Some(delegated_at), None),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(delegated_get.status().as_u16(), 403);
+    let delegated_post = http
+        .post(&account_url)
+        .header("authorization", format!("DPoP {delegated_at}"))
+        .header(
+            "DPoP",
+            key.proof("POST", &account_url, Some(delegated_at), None),
+        )
+        .json(&json!({ "email": "ada@example.com", "firstName": "Agent", "lastName": "Bot" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(delegated_post.status().as_u16(), 403);
+
+    // 3. A service-account API key is rejected with 401.
+    let (_key_id, api_key) =
+        testing::oauth::create_api_key(&app, &user.api, json!(["reports:read"])).await;
+    let (status, _) = get_json(&account_url, &api_key).await;
+    assert_eq!(status, 401);
+
+    db.cleanup().await;
+}

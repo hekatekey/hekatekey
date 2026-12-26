@@ -53,22 +53,34 @@ pub fn realm_roles(realm: &str, role: Option<&str>, held: &[String]) -> Vec<Stri
 
 /// `resource_access`: the client roles held, and the `account` client's.
 pub fn resource_access(held: &BTreeMap<String, Vec<String>>) -> Value {
+    resource_access_for(held, true)
+}
+
+fn resource_access_for(held: &BTreeMap<String, Vec<String>>, include_account: bool) -> Value {
     let mut access = Map::new();
-    let mut account: Vec<String> = ACCOUNT_ROLES.iter().map(|r| r.to_string()).collect();
+    let mut account: Vec<String> = if include_account {
+        ACCOUNT_ROLES.iter().map(|r| r.to_string()).collect()
+    } else {
+        Vec::new()
+    };
     for (client, names) in held {
         if client == "account" {
-            account.extend(
-                names
-                    .iter()
-                    .filter(|n| !account.contains(n))
-                    .cloned()
-                    .collect::<Vec<_>>(),
-            );
+            if include_account {
+                account.extend(
+                    names
+                        .iter()
+                        .filter(|n| !account.contains(n))
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                );
+            }
         } else {
             access.insert(client.clone(), json!({ "roles": names }));
         }
     }
-    access.insert("account".into(), json!({ "roles": account }));
+    if !account.is_empty() {
+        access.insert("account".into(), json!({ "roles": account }));
+    }
     Value::Object(access)
 }
 
@@ -119,10 +131,17 @@ pub(crate) async fn enrich_access_token(
     if !origins.is_empty() {
         extra.insert("allowed-origins".into(), json!(origins));
     }
+    let scopes: Vec<String> = claims.scope.split(' ').map(str::to_string).collect();
+    let is_delegated = claims.act.is_some() || claims.agent_id.is_some();
+    let is_handoff = claims.may_act.is_some();
+    let allows_account = claims.kind == TokenSubjectKind::User
+        && !is_delegated
+        && !is_handoff
+        && claims.aud.contains(&claims.iss)
+        && scopes.iter().any(|s| s == "openid" || s == "profile");
     match claims.kind {
         TokenSubjectKind::User => {
             if let Some(user_id) = claims.subject_uuid() {
-                let scopes: Vec<String> = claims.scope.split(' ').map(str::to_string).collect();
                 extra.extend(profile_claims(realm, user_id, &scopes).await?);
             }
             let held = match claims.subject_uuid() {
@@ -134,7 +153,10 @@ pub(crate) async fn enrich_access_token(
                 "realm_access".into(),
                 json!({ "roles": realm_roles(&realm.name, role, &held.realm) }),
             );
-            extra.insert("resource_access".into(), resource_access(&held.clients));
+            let access = resource_access_for(&held.clients, allows_account);
+            if !access.as_object().is_none_or(Map::is_empty) {
+                extra.insert("resource_access".into(), access);
+            }
             if let Some(user_id) = claims.subject_uuid() {
                 let groups = realm.keycloak().group_paths(realm.org_id, user_id).await?;
                 if !groups.is_empty() {
@@ -155,15 +177,17 @@ pub(crate) async fn enrich_access_token(
     }
     // Keycloak clients (keycloak-connect, Spring's audience validators)
     // expect their own client id in `aud`: added after the resource the
-    // token is for, which stays first.
+    // token is for, which stays first. Only direct interactive user tokens
+    // for the realm itself carry the `account` audience.
     let mut audiences: Vec<String> = match &claims.aud {
         Audience::One(one) => vec![one.clone()],
         Audience::Many(many) => many.clone(),
     };
-    for audience in [client.as_str(), "account"] {
-        if !audiences.iter().any(|a| a == audience) {
-            audiences.push(audience.to_string());
-        }
+    if !is_handoff && !audiences.iter().any(|a| a == &client) {
+        audiences.push(client);
+    }
+    if allows_account && !audiences.iter().any(|a| a == "account") {
+        audiences.push("account".to_string());
     }
     claims.aud = Audience::Many(audiences);
     // Never over a claim of Hekatekey's own.
@@ -276,5 +300,16 @@ mod tests {
         let access = resource_access(&held);
         assert_eq!(access["acme-web"]["roles"], json!(["web-admin"]));
         assert_eq!(access["account"]["roles"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn resource_access_for_omits_account_roles_when_disabled() {
+        let held = BTreeMap::from([
+            ("acme-web".to_string(), vec!["web-admin".to_string()]),
+            ("account".to_string(), vec!["manage-account".to_string()]),
+        ]);
+        let access = resource_access_for(&held, false);
+        assert_eq!(access["acme-web"]["roles"], json!(["web-admin"]));
+        assert!(access.get("account").is_none());
     }
 }
