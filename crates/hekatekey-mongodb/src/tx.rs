@@ -180,12 +180,12 @@ impl Tx {
     pub(crate) async fn put(
         &mut self,
         collection: &str,
-        id: &str,
+        id: impl Into<Bson>,
         document: Document,
     ) -> Result<(), TxError> {
         let documents = self.db.collection::<Document>(collection);
         let put = documents
-            .replace_one(doc! { "_id": id }, document)
+            .replace_one(doc! { "_id": id.into() }, document)
             .upsert(true)
             .session(&mut self.session)
             .await;

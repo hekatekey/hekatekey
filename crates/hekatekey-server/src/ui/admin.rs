@@ -180,11 +180,41 @@ pub async fn overview(
 
 // ── theme ────────────────────────────────────────────────────────────────
 
+/// Times a theme is written over settings that changed since they were read.
+const THEME_ATTEMPTS: u32 = 5;
+
+/// The settings document `stored` with `theme`, validated.
+fn with_theme(
+    org: Option<Uuid>,
+    stored: &serde_json::Value,
+    theme: &serde_json::Value,
+) -> Result<serde_json::Value, ApiError> {
+    // Only the theme was submitted: what else is stored is read as such.
+    let mut document = match org {
+        Some(_) => load_stored::<OrganizationSettings>(stored)
+            .and_then(|(settings, _)| serde_json::to_value(settings)),
+        None => load_stored::<GlobalSettings>(stored)
+            .and_then(|(settings, _)| serde_json::to_value(settings)),
+    }
+    .map_err(|e| internal_error("the stored settings do not parse", e))?;
+    document["theme"] = theme.clone();
+    match org {
+        Some(_) => parse_organization(&document).and_then(|parsed| {
+            serde_json::to_value(parsed).map_err(|e| hekatekey_core::Error::Internal(e.to_string()))
+        }),
+        None => parse_global(&document).and_then(|parsed| {
+            serde_json::to_value(parsed).map_err(|e| hekatekey_core::Error::Internal(e.to_string()))
+        }),
+    }
+    .map_err(|e| bad_request(e.to_string()))
+}
+
 /// Replace a scope's theme (the `theme` object of its settings document).
 #[utoipa::path(put, path = "/admin/ui/{scope}/theme", tag = "ui", request_body = ThemeSettings,
     params(("scope" = String, Path, description = "`global` or an organization id")),
     responses((status = 200, description = "The theme now in force", body = ThemeSettings),
-              (status = 400, description = "Invalid theme", body = ErrorResponse)))]
+              (status = 400, description = "Invalid theme", body = ErrorResponse),
+              (status = 409, description = "The settings kept changing meanwhile", body = ErrorResponse)))]
 pub async fn put_theme(
     State(state): State<HekatekeyState>,
     client: ClientContext,
@@ -198,34 +228,29 @@ pub async fn put_theme(
         Some(org) => SettingsScope::Organization(org),
         None => SettingsScope::Global,
     };
-    let stored = store
-        .get(settings_scope)
-        .await
-        .map_err(storage)?
-        .map(|row| row.document)
-        .unwrap_or_else(|| serde_json::json!({}));
-    // Only the theme was submitted: what else is stored is read as such.
-    let mut document = match org {
-        Some(_) => load_stored::<OrganizationSettings>(&stored)
-            .and_then(|(settings, _)| serde_json::to_value(settings)),
-        None => load_stored::<GlobalSettings>(&stored)
-            .and_then(|(settings, _)| serde_json::to_value(settings)),
+    // Written only over the document that was read, so a change made to the
+    // other settings meanwhile stays: read again, with it, and retry.
+    let mut saved = false;
+    for _ in 0..THEME_ATTEMPTS {
+        let row = store.get(settings_scope).await.map_err(storage)?;
+        let version = row.as_ref().map(|row| row.version);
+        let stored = row.map_or_else(|| serde_json::json!({}), |row| row.document);
+        let document = with_theme(org, &stored, &theme)?;
+        let written = store
+            .replace(settings_scope, &document, version, Some(user.user_id))
+            .await
+            .map_err(storage)?;
+        if written.is_some() {
+            saved = true;
+            break;
+        }
     }
-    .map_err(|e| internal_error("the stored settings do not parse", e))?;
-    document["theme"] = theme;
-    let validated = match org {
-        Some(_) => parse_organization(&document).and_then(|parsed| {
-            serde_json::to_value(parsed).map_err(|e| hekatekey_core::Error::Internal(e.to_string()))
-        }),
-        None => parse_global(&document).and_then(|parsed| {
-            serde_json::to_value(parsed).map_err(|e| hekatekey_core::Error::Internal(e.to_string()))
-        }),
+    if !saved {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "the settings keep changing; try again",
+        ));
     }
-    .map_err(|e| bad_request(e.to_string()))?;
-    store
-        .put(settings_scope, &validated, Some(user.user_id))
-        .await
-        .map_err(storage)?;
     state.reload_settings().await?;
     record_action(
         &state,

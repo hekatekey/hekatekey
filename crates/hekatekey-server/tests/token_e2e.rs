@@ -1001,3 +1001,88 @@ async fn a_suspended_organizations_tokens_stop_and_its_clients_get_no_new_ones()
 
     db.cleanup().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn introspection_and_refresh_follow_the_role_a_session_has_now() {
+    let Some((pool, db)) = isolated_pool("introspect_role").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = spawn(&pool, with_issuer()).await;
+    let (owner, _, _) = signup(&app, "owner@example.com", "Acme").await;
+    let (client_id, key) = create_api_key(&app, &owner, json!(["reports:read"])).await;
+    let secret = secret_of(&key);
+    let (_, _, pair) = call(owner.post(app.url("/auth/token"))).await;
+    let access = pair["access_token"].as_str().unwrap();
+    let mut refresh_token = pair["refresh_token"].as_str().unwrap().to_string();
+    let both = "reports:read reports:write";
+    for token in [access, &refresh_token] {
+        let described = introspect(&app, &client_id, &secret, token).await;
+        assert_eq!(described["scope"], both, "{described}");
+    }
+    set_role(&pool, "viewer").await;
+    for token in [access, &refresh_token] {
+        let described = introspect(&app, &client_id, &secret, token).await;
+        assert_eq!(described["active"], true, "{described}");
+        assert_eq!(described["scope"], "reports:read", "{described}");
+    }
+
+    let refresh_with = async |token: &str, scope: &str| {
+        let form = [
+            ("grant_type", "refresh_token"),
+            ("refresh_token", token),
+            ("scope", scope),
+        ];
+        let request = reqwest::Client::new().post(app.url("/oauth/token"));
+        let (status, _, body) = call(request.form(&form)).await;
+        (status, body)
+    };
+    // The scope first granted, or that of the last response: both repeat it.
+    for scope in [both, "reports:read"] {
+        let (status, next) = refresh_with(&refresh_token, scope).await;
+        assert_eq!(status, 200, "{scope}: {next}");
+        assert_eq!(next["scope"], "reports:read");
+        refresh_token = next["refresh_token"].as_str().unwrap().to_string();
+    }
+    // Neither less than the role holds nor more than was granted.
+    for scope in ["reports:write", "reports:read admin"] {
+        let (status, body) = refresh_with(&refresh_token, scope).await;
+        let answer = (status, body["error"].as_str());
+        assert_eq!(answer, (400, Some("invalid_scope")), "{scope}");
+    }
+    set_role(&pool, "owner").await;
+    let (status, body) = refresh_with(&refresh_token, "reports:read").await;
+    let answer = (status, body["error"].as_str());
+    assert_eq!(answer, (400, Some("invalid_scope")), "{body}");
+    let (status, next) = refresh_with(&refresh_token, both).await;
+    assert_eq!(status, 200, "{next}");
+    assert_eq!(next["scope"], both);
+    db.cleanup().await;
+}
+
+async fn set_role(pool: &sqlx::PgPool, role: &str) {
+    sqlx::query("UPDATE hekatekey_memberships SET role = $1")
+        .bind(role)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_is_not_refreshed_while_its_organization_is_suspended() {
+    let Some((pool, db)) = isolated_pool("suspended_refresh").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = spawn(&pool, with_issuer()).await;
+    let (owner, _, _) = signup(&app, "owner@example.com", "Acme").await;
+    let (_, _, pair) = call(owner.post(app.url("/auth/token"))).await;
+    sqlx::query("UPDATE hekatekey_organizations SET suspended_at = now()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, body) = refresh(&app, pair["refresh_token"].as_str().unwrap()).await;
+    let answer = (status, body["error"].as_str());
+    assert_eq!(answer, (400, Some("invalid_grant")), "{body}");
+    db.cleanup().await;
+}

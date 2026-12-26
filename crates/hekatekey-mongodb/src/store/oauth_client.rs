@@ -65,7 +65,7 @@ pub(crate) fn no_client(client_id: &str) -> Error {
 }
 
 /// The names of the clients of an organization, whatever their protocol.
-fn name_value<'a>(org_and_name: &'a [&'a str]) -> Unique<'a> {
+pub(super) fn name_value<'a>(org_and_name: &'a [&'a str]) -> Unique<'a> {
     Unique {
         kind: "client_name",
         value: org_and_name,
