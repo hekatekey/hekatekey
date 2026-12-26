@@ -677,7 +677,7 @@ async fn deliver_one(
         }
     };
 
-    let sender = state.provider.notifiers.client_sender(&settings.grants);
+    let sender = state.provider.notifiers.client_sender(&state.outbound);
     let send_result = sender.send(&endpoint, &secrets.token, &body, timeout).await;
     match classify_send_result(send_result) {
         DeliveryClassification::Delivered => {

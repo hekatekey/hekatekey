@@ -21,7 +21,7 @@ use hekatekey_identity::authorization::{validate_resource_indicator, ResourceSer
 use hekatekey_identity::oauth_client::{validate_redirect_uri, ApplicationType, OAuthClient};
 use hekatekey_identity::role::Role;
 use hekatekey_identity::session_lifetimes::ClientLifetimes;
-use hekatekey_postgres::StoredClientPolicy;
+use hekatekey_identity::storage::StoredClientPolicy;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;

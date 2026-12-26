@@ -2,7 +2,7 @@
 //! environment.
 //!
 //! Two documents shapes, both JSON in `hekatekey_settings` (see
-//! `hekatekey_postgres::settings_store`):
+//! `hekatekey_identity::storage::SettingsStore`):
 //!
 //! - [`GlobalSettings`] — one per deployment. Every field has a safe
 //!   [`Default`]; a stored document may omit any of them.
@@ -21,13 +21,19 @@
 //! at most every [`SETTINGS_REFRESH`], and immediately after a write through
 //! this process; another instance picks a write up within that interval.
 //!
+//! A stored document may come from another version of the server: a field
+//! this one does not know is ignored with a warning, while a submitted
+//! document with one is refused.
+//!
 //! `docs/configuration.md` documents every field.
 
 mod cache;
+mod stored;
 mod types;
 mod validate;
 
 pub use cache::{EffectiveSettings, SettingsCache, SettingsSnapshot, SETTINGS_REFRESH};
+pub(crate) use stored::load_stored;
 pub use types::{
     DpopSettings, GlobalSettings, LockoutSettings, MfaSettings, OAuthRateLimitSettings,
     OAuthSettings, OrganizationSettings, PasswordPolicySettings, RateLimitSettings,

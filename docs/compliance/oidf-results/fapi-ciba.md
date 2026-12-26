@@ -59,8 +59,8 @@ Deployment settings the plan checks, set by `ciba-setup.sh` and the front:
   (`configs/Caddyfile.ciba`). TLS is the deployment's proxy's, not
   hekatekey's.
 - Ping notifications reach the suite through `ssf-push-relay`
-  (`https://localhost:9443`); `ciba.notification.allowedPrivateHosts` and
-  `ciba.notification.trustedCertificates` admit that host and its CA. By
+  (`https://localhost:9443`); the `[outbound]` section of the
+  configuration file admits that host and its CA. By
   default hekatekey calls only public `https` endpoints with Web PKI
   certificates.
 - `acr_value` `urn:hekatekey:acr:1fa` for the second client, which the suite

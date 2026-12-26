@@ -10,8 +10,10 @@ use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::admin::AccessState;
 use hekatekey_identity::audit::NewAuditEvent;
+use hekatekey_identity::install::{InitOutcome, Installation, Installer};
 use hekatekey_identity::invitation::Invitation;
-use hekatekey_identity::oauth_client::OAuthClient;
+use hekatekey_identity::keycloak_import::{ImportPlan, ImportRun, ImportSummary, KeycloakImporter};
+use hekatekey_identity::oauth_client::{OAuthClient, RegistrationPolicy};
 use hekatekey_identity::oidc::UserProfile;
 use hekatekey_identity::org_store::{Membership, Organization, User};
 use hekatekey_identity::refresh::{FamilyRevocationReason, RefreshExchange};
@@ -66,8 +68,63 @@ pub fn storage(pool: PgPool) -> Storage {
         seal: Arc::new(PgSealStore::new(pool.clone())),
         saml: Arc::new(PgSamlStore::new(pool.clone())),
         keycloak: Some(Arc::new(PgKeycloakStore::new(pool.clone()))),
+        keycloak_importer: Some(Arc::new(PgKeycloakImporter::new(pool.clone()))),
+        installer: Arc::new(PgInstaller::new(pool.clone())),
         diagnostics: Arc::new(PgDiagnostics::new(pool.clone())),
         pruner: Arc::new(PgPruner::new(pool)),
+    }
+}
+
+/// Migrations and first-time initialization ([`crate::install`]).
+#[derive(Clone, Debug)]
+pub struct PgInstaller {
+    pool: PgPool,
+}
+
+impl PgInstaller {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl Installer for PgInstaller {
+    async fn migrate(&self) -> Result<(), Error> {
+        schema::migrate(&self.pool)
+            .await
+            .map_err(|e| Error::Database(e.to_string()))
+    }
+
+    async fn is_initialized(&self) -> Result<bool, Error> {
+        install::is_initialized(&self.pool).await
+    }
+
+    async fn initialize(&self, install: Installation<'_>) -> Result<InitOutcome, Error> {
+        install::initialize(&self.pool, install).await
+    }
+}
+
+/// Imports Keycloak realms ([`crate::keycloak_import`]).
+#[derive(Clone, Debug)]
+pub struct PgKeycloakImporter {
+    pool: PgPool,
+}
+
+impl PgKeycloakImporter {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl KeycloakImporter for PgKeycloakImporter {
+    async fn import(
+        &self,
+        plan: &ImportPlan,
+        policy: &RegistrationPolicy,
+        run: &ImportRun,
+    ) -> Result<ImportSummary, Error> {
+        keycloak_import::import(&self.pool, plan, policy, run).await
     }
 }
 

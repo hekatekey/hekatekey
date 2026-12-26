@@ -1252,10 +1252,14 @@ mod tests {
 
     #[test]
     fn migration_registry_has_unique_ordered_versions_with_sha256_checksums() {
-        // Numbered in the order they run, without a repeat.
-        let number = |m: &Migration| m.version[..4].parse::<u32>().unwrap();
-        for pair in ALL_MIGRATIONS.windows(2) {
-            assert!(number(&pair[0]) < number(&pair[1]), "{}", pair[1].version);
+        // Numbered in the order they run, without a gap or a repeat.
+        for (index, migration) in ALL_MIGRATIONS.iter().enumerate() {
+            let number = format!("{:04}_", index + 1);
+            assert!(
+                migration.version.starts_with(&number),
+                "{}",
+                migration.version
+            );
         }
         for migration in ALL_MIGRATIONS {
             assert!(!migration.description.is_empty());

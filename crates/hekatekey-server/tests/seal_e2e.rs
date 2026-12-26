@@ -56,7 +56,11 @@ async fn count(pool: &sqlx::PgPool, table: &str) -> i64 {
 async fn start(pool: &sqlx::PgPool) -> App {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    serve(HekatekeyState::new(pool.clone()), listener, base)
+    serve(
+        HekatekeyState::with_storage(hekatekey_postgres::storage(pool.clone())),
+        listener,
+        base,
+    )
 }
 
 async fn operator_session(app: &App) -> reqwest::Client {
@@ -84,7 +88,9 @@ async fn serve_refuses_an_uninitialized_database_without_touching_it() {
         .connect_with(opts)
         .await
         .unwrap();
-    let refused = setup::ensure_initialized(&pool).await.unwrap_err();
+    let refused = setup::ensure_initialized(&hekatekey_postgres::storage(pool.clone()))
+        .await
+        .unwrap_err();
     assert!(matches!(refused, NotReady::NotInitialized));
     assert!(refused.to_string().contains("hekatekey init"), "{refused}");
     let tables: i64 =
@@ -96,9 +102,9 @@ async fn serve_refuses_an_uninitialized_database_without_touching_it() {
     assert_eq!(tables, 0, "nothing was created");
 
     // Migrated but never initialized is still uninitialized.
-    hekatekey_server::migrate(&pool).await.unwrap();
+    hekatekey_postgres::schema::migrate(&pool).await.unwrap();
     assert!(matches!(
-        setup::ensure_initialized(&pool).await,
+        setup::ensure_initialized(&hekatekey_postgres::storage(pool.clone())).await,
         Err(NotReady::NotInitialized)
     ));
     pool.close().await;
@@ -146,7 +152,9 @@ async fn init_writes_everything_once_and_refuses_a_second_run() {
             "bad email",
         ),
     ] {
-        let error = setup::initialize(&pool, bad).await.unwrap_err();
+        let error = setup::initialize(&hekatekey_postgres::storage(pool.clone()), bad)
+            .await
+            .unwrap_err();
         assert_eq!(error.status_code(), 400, "{why}: {error}");
         assert_eq!(count(&pool, "hekatekey_users").await, 0, "{why}");
     }
@@ -155,7 +163,7 @@ async fn init_writes_everything_once_and_refuses_a_second_run() {
         .unwrap());
 
     let outcome = setup::initialize(
-        &pool,
+        &hekatekey_postgres::storage(pool.clone()),
         request(json!({ "issuer": "https://id.example.test/", "scopeCatalog": ["a:b"] })),
     )
     .await
@@ -171,7 +179,9 @@ async fn init_writes_everything_once_and_refuses_a_second_run() {
     assert!(hekatekey_postgres::install::is_initialized(&pool)
         .await
         .unwrap());
-    setup::ensure_initialized(&pool).await.unwrap();
+    setup::ensure_initialized(&hekatekey_postgres::storage(pool.clone()))
+        .await
+        .unwrap();
     assert_eq!(count(&pool, "hekatekey_users").await, 1);
     assert_eq!(count(&pool, "hekatekey_platform_admins").await, 1);
     assert_eq!(count(&pool, "hekatekey_seal").await, 1);
@@ -207,7 +217,7 @@ async fn init_writes_everything_once_and_refuses_a_second_run() {
 
     // A second run, even with other input, changes nothing.
     let again = setup::initialize(
-        &pool,
+        &hekatekey_postgres::storage(pool.clone()),
         InitRequest {
             operator_email: "someone-else@example.com".to_string(),
             ..request(json!({ "issuer": "https://other.example.test" }))
@@ -254,7 +264,7 @@ async fn a_database_with_accounts_but_no_installation_is_refused() {
         .await
         .unwrap();
     let error = setup::initialize(
-        &pool,
+        &hekatekey_postgres::storage(pool.clone()),
         request(json!({ "issuer": "https://id.example.test" })),
     )
     .await
@@ -280,7 +290,7 @@ async fn a_sealed_server_refuses_to_mint_until_unsealed_and_a_restart_needs_the_
         .await
         .unwrap();
     setup::initialize(
-        &pool,
+        &hekatekey_postgres::storage(pool.clone()),
         request(json!({
             "issuer": "https://id.example.test",
             "scopeCatalog": ["reports:read"],
@@ -560,7 +570,7 @@ async fn a_seed_provisions_accounts_organizations_resources_and_working_clients(
         let mut seeded = provisioning();
         breaks(&mut seeded);
         let error = setup::initialize(
-            &pool,
+            &hekatekey_postgres::storage(pool.clone()),
             InitRequest {
                 provisioning: seeded,
                 ..request(settings.clone())
@@ -574,7 +584,7 @@ async fn a_seed_provisions_accounts_organizations_resources_and_working_clients(
     }
 
     let outcome = setup::initialize(
-        &pool,
+        &hekatekey_postgres::storage(pool.clone()),
         InitRequest {
             provisioning: provisioning(),
             ..request(settings)

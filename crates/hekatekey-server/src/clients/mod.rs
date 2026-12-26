@@ -47,7 +47,6 @@ use hekatekey_identity::storage::{
     SubjectSaltStore,
 };
 use hekatekey_identity::subject::SubjectResolver;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::settings::EffectiveSettings;
@@ -96,10 +95,6 @@ pub struct OAuthClients {
 }
 
 impl OAuthClients {
-    pub fn new(pool: PgPool) -> Self {
-        Self::with_storage(&hekatekey_postgres::storage(pool))
-    }
-
     /// The same over any backend.
     pub fn with_storage(storage: &Storage) -> Self {
         OAuthClients {
@@ -108,7 +103,7 @@ impl OAuthClients {
             replay: storage.jwt_replay.clone(),
             federation: storage.federated_identities.clone(),
             salts: storage.subject_salt.clone(),
-            fetcher: Arc::new(SafeFetcher::new()),
+            fetcher: Arc::new(SafeFetcher::new(Arc::default())),
             documents: cimd::CimdResolver::default(),
             remote_keys: RemoteKeySets::default(),
             subject: tokio::sync::OnceCell::new(),

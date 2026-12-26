@@ -17,8 +17,8 @@
 //!    registered URI, query included (§2.5). The Logout Token is signed at
 //!    each attempt (so a retry is not sent expired) with the same `jti`. The
 //!    endpoint is chosen by the RP, so the HTTP client is the guarded one
-//!    of `crate::ssf::push` (https with a verified certificate, no
-//!    redirects, no proxy, no special-use address unless the operator
+//!    of `crate::outbound` (https with a verified certificate, no
+//!    redirects, no special-use address unless the operator
 //!    allowed the host).
 //! 3. **Retry** only what may succeed later — no answer, 5xx, 429 — with
 //!    exponential backoff (`hekatekey_identity::ssf::delivery::retry_delay`)
@@ -41,9 +41,10 @@ use hekatekey_identity::logout::{
 };
 use hekatekey_identity::signing_key::SigningAlgorithm;
 use hekatekey_identity::ssf::delivery::retry_delay;
-use hekatekey_postgres::BackchannelLogout;
+use hekatekey_identity::storage::BackchannelLogout;
 
 use super::settings::LogoutSettings;
+use crate::outbound::{Outbound, OutboundError};
 use crate::state::HekatekeyState;
 
 /// The longest the worker sleeps between passes.
@@ -69,59 +70,35 @@ pub struct PassReport {
     pub failures: u32,
 }
 
-/// The HTTP client for logout endpoints, built for the current settings.
+/// The HTTP client for logout endpoints.
 pub struct BackchannelClient {
-    client: reqwest::Client,
-    allowed_private: Arc<std::collections::HashSet<String>>,
+    outbound: Arc<Outbound>,
     timeout: StdDuration,
 }
 
 impl BackchannelClient {
-    pub fn build(settings: &LogoutSettings) -> Result<Self, String> {
-        let (client, allowed_private) = crate::ssf::push::guarded_client(
-            settings.backchannel_timeout,
-            &settings.backchannel_trusted_certificates,
-            &settings.backchannel_allowed_private_hosts,
-        )?;
-        Ok(BackchannelClient {
-            client,
-            allowed_private,
-            timeout: settings.backchannel_timeout,
-        })
+    pub fn new(outbound: Arc<Outbound>, timeout: StdDuration) -> Self {
+        BackchannelClient { outbound, timeout }
     }
 
     /// POST `logout_token` to `uri`. Never errors: every failure is an
     /// outcome.
     pub async fn send(&self, uri: &str, logout_token: &str) -> BackchannelOutcome {
-        let Ok(url) = url::Url::parse(uri) else {
-            return BackchannelOutcome::Rejected {
-                reason: "the logout URI does not parse".into(),
-            };
-        };
-        if url.scheme() != "https" {
-            return BackchannelOutcome::Rejected {
-                reason: "logout requests are only sent over https".into(),
-            };
-        }
-        if crate::ssf::push::literal_refused(&url, &self.allowed_private) {
-            return BackchannelOutcome::Rejected {
-                reason: "the logout URI is an address this server does not send to".into(),
-            };
-        }
         let body = form_urlencoded::Serializer::new(String::new())
             .append_pair("logout_token", logout_token)
             .finish();
-        let request = crate::telemetry::inject_trace_headers(
-            self.client
-                .post(url)
-                .header(
-                    reqwest::header::CONTENT_TYPE,
-                    "application/x-www-form-urlencoded",
-                )
-                .body(body),
-        );
         let exchange = async {
-            let mut response = request.send().await?;
+            let mut response = self
+                .outbound
+                .send(reqwest::Method::POST, uri, |request| {
+                    request
+                        .header(
+                            reqwest::header::CONTENT_TYPE,
+                            "application/x-www-form-urlencoded",
+                        )
+                        .body(body)
+                })
+                .await?;
             let status = response.status().as_u16();
             // Read (a bounded part of) the body so the connection completes.
             let mut read = 0;
@@ -131,14 +108,17 @@ impl BackchannelClient {
                     break;
                 }
             }
-            Ok::<_, reqwest::Error>(status)
+            Ok::<_, OutboundError>(status)
         };
         match tokio::time::timeout(self.timeout, exchange).await {
             Err(_) => BackchannelOutcome::Retry {
                 reason: "timed out".into(),
             },
+            Ok(Err(e @ OutboundError::NotHttps)) => BackchannelOutcome::Rejected {
+                reason: e.to_string(),
+            },
             Ok(Err(e)) => BackchannelOutcome::Retry {
-                reason: crate::ssf::push::describe(&e),
+                reason: e.to_string(),
             },
             Ok(Ok(status)) => classify_backchannel_response(status),
         }
@@ -317,44 +297,42 @@ pub async fn run_once(state: &HekatekeyState) -> Result<PassReport, Error> {
     };
     if !state.tokens.is_sealed() {
         let logout_settings = settings.logout.clone();
-        let client = state.logout.client_for(&logout_settings);
-        match client {
-            Err(e) => tracing::error!(error = %e, "back-channel logout client could not be built"),
-            Ok(client) => {
-                let lease = Duration::from_std(logout_settings.backchannel_timeout)
-                    .unwrap_or(Duration::seconds(5))
-                    + Duration::seconds(30);
-                loop {
-                    let claimed = state.logout.store.claim_backchannel(BATCH, lease).await?;
-                    let count = claimed.len();
-                    let mut tasks = tokio::task::JoinSet::new();
-                    for logout in claimed {
-                        let (state, client, settings, issuer) = (
-                            state.clone(),
-                            client.clone(),
-                            logout_settings.clone(),
-                            issuer.clone(),
-                        );
-                        tasks.spawn(async move {
-                            deliver(&state, &client, &settings, &issuer, logout).await
-                        });
+        let client = Arc::new(BackchannelClient::new(
+            state.outbound.clone(),
+            logout_settings.backchannel_timeout,
+        ));
+        let lease = Duration::from_std(logout_settings.backchannel_timeout)
+            .unwrap_or(Duration::seconds(5))
+            + Duration::seconds(30);
+        loop {
+            let claimed = state.logout.store.claim_backchannel(BATCH, lease).await?;
+            let count = claimed.len();
+            let mut tasks = tokio::task::JoinSet::new();
+            for logout in claimed {
+                let (state, client, settings, issuer) = (
+                    state.clone(),
+                    client.clone(),
+                    logout_settings.clone(),
+                    issuer.clone(),
+                );
+                tasks.spawn(
+                    async move { deliver(&state, &client, &settings, &issuer, logout).await },
+                );
+            }
+            while let Some(result) = tasks.join_next().await {
+                match result {
+                    Ok(Ok(true)) => report.delivered += 1,
+                    Ok(Ok(false)) => report.failures += 1,
+                    Ok(Err(e)) => {
+                        tracing::error!(error = %e, "back-channel logout bookkeeping failed")
                     }
-                    while let Some(result) = tasks.join_next().await {
-                        match result {
-                            Ok(Ok(true)) => report.delivered += 1,
-                            Ok(Ok(false)) => report.failures += 1,
-                            Ok(Err(e)) => {
-                                tracing::error!(error = %e, "back-channel logout bookkeeping failed")
-                            }
-                            Err(e) => {
-                                tracing::error!(error = %e, "back-channel logout task failed")
-                            }
-                        }
-                    }
-                    if count < BATCH as usize {
-                        break;
+                    Err(e) => {
+                        tracing::error!(error = %e, "back-channel logout task failed")
                     }
                 }
+            }
+            if count < BATCH as usize {
+                break;
             }
         }
     }

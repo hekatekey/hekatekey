@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::clients::fetch::SafeFetcher;
+use crate::outbound::{Outbound, OutboundConfig};
+use hekatekey_identity::ssrf::PrivateHosts;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -55,6 +57,44 @@ impl Route {
 /// Every request a server received: path, header block, body.
 type Recorded = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
 
+/// A fresh private CA (DER) and a TLS listener side whose certificate it
+/// issued for `names` in the subjectAltName — or, with `cn_only`, only in
+/// the subject Common Name.
+pub fn acceptor(names: &[&str], cn_only: bool) -> (Vec<u8>, tokio_rustls::TlsAcceptor) {
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "hekatekey test CA");
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+
+    let leaf_key = KeyPair::generate().unwrap();
+    let sans: Vec<String> = if cn_only {
+        Vec::new()
+    } else {
+        names.iter().map(|n| n.to_string()).collect()
+    };
+    let mut leaf_params = CertificateParams::new(sans).unwrap();
+    leaf_params
+        .distinguished_name
+        .push(DnType::CommonName, names[0]);
+    let leaf = leaf_params.signed_by(&leaf_key, &ca, &ca_key).unwrap();
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    (ca.der().to_vec(), acceptor)
+}
+
 pub struct TestHttps {
     pub port: u16,
     pub ca_der: Vec<u8>,
@@ -70,40 +110,9 @@ impl TestHttps {
         Self::start_for(&["localhost"], false).await
     }
 
-    /// A server whose certificate names `names` in its subjectAltName —
-    /// or, with `cn_only`, only in the subject Common Name.
+    /// A server with [`acceptor`]'s certificate for `names`.
     pub async fn start_for(names: &[&str], cn_only: bool) -> Self {
-        let ca_key = KeyPair::generate().unwrap();
-        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        ca_params
-            .distinguished_name
-            .push(DnType::CommonName, "hekatekey test CA");
-        let ca = ca_params.self_signed(&ca_key).unwrap();
-
-        let leaf_key = KeyPair::generate().unwrap();
-        let sans: Vec<String> = if cn_only {
-            Vec::new()
-        } else {
-            names.iter().map(|n| n.to_string()).collect()
-        };
-        let mut leaf_params = CertificateParams::new(sans).unwrap();
-        leaf_params
-            .distinguished_name
-            .push(DnType::CommonName, names[0]);
-        let leaf = leaf_params.signed_by(&leaf_key, &ca, &ca_key).unwrap();
-
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![leaf.der().clone()],
-                rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
-            )
-            .unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let (ca_der, acceptor) = acceptor(names, cn_only);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let routes: Arc<Mutex<HashMap<String, Route>>> = Arc::default();
@@ -190,7 +199,7 @@ impl TestHttps {
         });
         TestHttps {
             port,
-            ca_der: ca.der().to_vec(),
+            ca_der,
             routes,
             hits,
             requests,
@@ -221,9 +230,73 @@ impl TestHttps {
         self.hits.lock().unwrap().get(path).copied().unwrap_or(0)
     }
 
-    /// A fetcher trusting this server's CA, with the loopback exception
-    /// (tests only).
+    /// [`outbound`] reaching this server.
+    pub fn outbound(&self) -> Arc<Outbound> {
+        outbound(&self.ca_der, &["localhost"])
+    }
+
+    /// A fetcher reaching this server.
     pub fn fetcher(&self) -> Arc<SafeFetcher> {
-        Arc::new(SafeFetcher::for_tests(&self.ca_der, true))
+        Arc::new(SafeFetcher::new(self.outbound()))
+    }
+}
+
+/// Outbound connections trusting `ca_der` and reaching `private_hosts`, as
+/// an operator would configure them.
+pub fn outbound(ca_der: &[u8], private_hosts: &[&str]) -> Arc<Outbound> {
+    let outbound = Outbound::new(OutboundConfig {
+        trusted_cas: vec![ca_der.to_vec().into()],
+        private_hosts: PrivateHosts::parse(private_hosts).unwrap(),
+        ..OutboundConfig::default()
+    });
+    Arc::new(outbound.unwrap())
+}
+
+/// An HTTP proxy that tunnels every `CONNECT` to `target`, whatever host it
+/// names (as if it resolved the name there), or refuses with 502.
+pub struct TestProxy {
+    pub port: u16,
+    heads: Arc<Mutex<Vec<String>>>,
+}
+
+impl TestProxy {
+    pub async fn start(target: Option<u16>) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let heads: Arc<Mutex<Vec<String>>> = Arc::default();
+        let recorded = heads.clone();
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let recorded = recorded.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match client.read_u8().await {
+                            Ok(byte) => head.push(byte),
+                            Err(_) => return,
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head).to_string();
+                    let connect = head.starts_with("CONNECT ");
+                    recorded.lock().unwrap().push(head);
+                    let Some(target) = target.filter(|_| connect) else {
+                        let refusal = b"HTTP/1.1 502 X\r\ncontent-length: 0\r\n\r\n";
+                        let _ = client.write_all(refusal).await;
+                        return;
+                    };
+                    let mut upstream = tokio::net::TcpStream::connect(("127.0.0.1", target))
+                        .await
+                        .unwrap();
+                    client.write_all(b"HTTP/1.1 200 X\r\n\r\n").await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+        TestProxy { port, heads }
+    }
+
+    /// The request heads received, in order.
+    pub fn heads(&self) -> Vec<String> {
+        self.heads.lock().unwrap().clone()
     }
 }

@@ -13,7 +13,7 @@ use hekatekey_identity::scim::precis::user_name_key;
 use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
-/// 0019: accounts may have no email, and the user names of imported Keycloak
+/// 0018: accounts may have no email, and the user names of imported Keycloak
 /// users move to `hekatekey_scim_users`.
 ///
 /// The `CREATE TABLE` only matters when this bundle runs again: the table is
@@ -48,9 +48,9 @@ CREATE TABLE IF NOT EXISTS hekatekey_keycloak_users (
 "#;
 
 /// The version [`move_imported_names`] belongs to.
-pub(crate) const VERSION: &str = "0019_user_names";
+pub(crate) const VERSION: &str = "0018_user_names";
 
-/// The rest of 0019, in Rust because names compare by [`user_name_key`].
+/// The rest of 0018, in Rust because names compare by [`user_name_key`].
 /// Returns what an operator should look at: members left without their old
 /// name, and names that are another account's email (which wins at sign-in).
 /// Accounts are named by id, not by address.

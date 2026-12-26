@@ -44,7 +44,6 @@ use hekatekey_identity::org_store::User;
 use hekatekey_identity::rate_limit::{check_rate_limit, RateLimitPolicy, RateLimitStore};
 use hekatekey_identity::storage::{MfaChallengeStorage, Storage};
 use hekatekey_identity::webauthn::WebAuthnStore;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::client_ip::{client_ip, TrustedProxies};
@@ -104,10 +103,6 @@ pub struct LoginHardening {
 }
 
 impl LoginHardening {
-    pub fn new(pool: PgPool) -> Self {
-        Self::with_storage(&hekatekey_postgres::storage(pool))
-    }
-
     /// The same over any backend.
     pub fn with_storage(storage: &Storage) -> Self {
         LoginHardening {

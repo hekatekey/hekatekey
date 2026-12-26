@@ -154,6 +154,7 @@ pub mod credential;
 pub mod delegation;
 pub mod device;
 pub mod group;
+pub mod install;
 pub mod invitation;
 pub mod jose;
 pub mod keycloak_admin_roles;

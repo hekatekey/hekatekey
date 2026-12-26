@@ -36,8 +36,8 @@ use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::rules;
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
 use hekatekey_identity::session::SessionToken;
+use hekatekey_identity::storage::NewAccount;
 use hekatekey_identity::storage::SessionAuthentication;
-use hekatekey_postgres::NewAccount;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -48,6 +48,7 @@ use super::{
     clear_session_cookie, cookie_session_id, format_api_key, is_same_origin, session_cookie,
     CurrentUser, HekatekeyState, Principal, SignupPolicy,
 };
+use crate::outbound::Outbound;
 use crate::{internal_error, ApiError, ErrorResponse};
 
 const MAX_NAME_LEN: usize = 120;
@@ -346,7 +347,7 @@ pub(crate) async fn validate_password_for_policy(
         .validate(password, has_mfa)
         .map_err(|v| bad_request(v.to_string()))?;
     if policy.hibp_check_enabled {
-        check_hibp_pwned_password(HIBP_RANGE_BASE_URL, password).await?;
+        check_hibp_pwned_password(&state.outbound, HIBP_RANGE_BASE_URL, password).await?;
     }
     Ok(())
 }
@@ -356,25 +357,19 @@ pub(crate) async fn validate_password_for_policy(
 /// size). Fails open with a warning if the external API is unreachable so an
 /// upstream outage cannot lock out account creation or password recovery.
 pub(crate) async fn check_hibp_pwned_password(
+    outbound: &Outbound,
     base_url: &str,
     password: &str,
 ) -> Result<(), ApiError> {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (prefix, suffix) = hibp_k_anonymity_prefix_and_suffix(password);
-    let client = match reqwest::Client::builder()
-        .timeout(HIBP_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    {
-        Ok(client) => client,
-        Err(e) => {
-            tracing::warn!(error = %e, "building HTTP client for HIBP check failed");
-            return Ok(());
-        }
-    };
     let url = format!("{}/{prefix}", base_url.trim_end_matches('/'));
-    let response = match client
-        .get(&url)
+    let Ok(url) = url::Url::parse(&url) else {
+        tracing::warn!("the HIBP range URL does not parse; continuing with offline policy");
+        return Ok(());
+    };
+    let response = match outbound
+        .operator_request(reqwest::Method::GET, url)
+        .timeout(HIBP_TIMEOUT)
         .header("Add-Padding", "true")
         .header(header::USER_AGENT, "Hekatekey")
         .send()
@@ -2216,9 +2211,10 @@ mod tests {
         });
 
         let base = format!("http://{addr}/range");
-        let err = check_hibp_pwned_password(&base, "cobalt-zebra-breached-99")
-            .await
-            .unwrap_err();
+        let err =
+            check_hibp_pwned_password(&Outbound::default(), &base, "cobalt-zebra-breached-99")
+                .await
+                .unwrap_err();
         assert_eq!(err.status(), StatusCode::BAD_REQUEST);
 
         let (sent_prefix, sent_padding) = captured.lock().unwrap().clone().unwrap();
@@ -2228,11 +2224,13 @@ mod tests {
         assert_eq!(sent_padding.as_deref(), Some("true"));
 
         // An unbreached password passes even when the range returns padded :0 lines.
-        assert!(
-            check_hibp_pwned_password(&base, "unique-unbreached-passphrase-xyz-77")
-                .await
-                .is_ok()
-        );
+        assert!(check_hibp_pwned_password(
+            &Outbound::default(),
+            &base,
+            "unique-unbreached-passphrase-xyz-77"
+        )
+        .await
+        .is_ok());
         server.abort();
     }
 }

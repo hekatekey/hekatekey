@@ -32,7 +32,7 @@ use super::{
 };
 use crate::auth::admin_routes::sign_out_organization;
 use crate::oauth::resources::is_valid_slug;
-use crate::settings::{EffectiveSettings, OrganizationSettings};
+use crate::settings::{load_stored, EffectiveSettings, OrganizationSettings};
 use crate::{HekatekeyState, Principal};
 
 /// The members of `smtpServer` that are never read back.
@@ -154,7 +154,8 @@ async fn own_settings(state: &HekatekeyState, org_id: Uuid) -> KcResult<Organiza
     let Some(row) = state.settings.store.get(scope).await? else {
         return Ok(OrganizationSettings::default());
     };
-    serde_json::from_value(row.document)
+    load_stored(&row.document)
+        .map(|(settings, _)| settings)
         .map_err(|e| KcError::internal("reading organization settings", e))
 }
 

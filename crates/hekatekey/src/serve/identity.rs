@@ -10,12 +10,14 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use axum::Router;
 use hekatekey_identity::seal::PassphraseKeyProvider;
+use hekatekey_server::outbound::Outbound;
 use hekatekey_server::setup::{self, NotReady};
 use hekatekey_server::HekatekeyState;
 
 use super::{bind, serve_http, Shutdown};
+use crate::backend;
 use crate::cli::ServeArgs;
-use crate::config::{connect, database_url, read_secret_file, relative_to_config, ConfigFile};
+use crate::config::{database_url, read_secret_file, relative_to_config, ConfigFile};
 
 /// Interval between background TTL garbage-collection passes.
 const PRUNE_INTERVAL: Duration = Duration::from_secs(10 * 60);
@@ -24,16 +26,18 @@ pub async fn serve(
     args: ServeArgs,
     config_path: Option<PathBuf>,
     config: ConfigFile,
+    outbound: Arc<Outbound>,
 ) -> Result<ExitCode, String> {
     let url = database_url(args.database.database_url.as_deref(), &config)?;
-    let pool = connect(&url, args.max_connections).await?;
-    match setup::ensure_initialized(&pool).await {
+    let storage = backend::open(&url, args.max_connections, &outbound).await?;
+    match setup::ensure_initialized(&storage).await {
         Ok(()) => {}
         Err(NotReady::NotInitialized) => {
             return Err(NotReady::NotInitialized.to_string());
         }
         Err(e) => return Err(e.to_string()),
     }
+    tracing::info!(?outbound, "outbound connections");
     let tls = match (&args.tls_cert, &args.tls_key) {
         (Some(cert), Some(key)) => {
             let read = |path: &Path, what: &str| {
@@ -59,7 +63,9 @@ pub async fn serve(
         .telemetry
         .as_ref()
         .is_none_or(|t| t.metrics_enabled());
-    let mut state = HekatekeyState::new(pool).with_metrics_enabled(metrics_enabled);
+    let mut state = HekatekeyState::with_storage(storage)
+        .with_metrics_enabled(metrics_enabled)
+        .with_outbound(outbound.clone());
     if let Some(tls) = &tls {
         state = state.with_client_cas(tls.client_cas().clone());
     }
@@ -83,6 +89,7 @@ pub async fn serve(
             password,
             tls: tls_mode,
             timeout: Duration::from_secs(smtp.timeout_seconds.unwrap_or(10)),
+            trusted_cas: outbound.trusted_cas().to_vec(),
         })?;
         tracing::info!(host = %smtp.host, from = %smtp.from, "SMTP mailer configured");
         state = state.with_mailer(Arc::new(mailer));

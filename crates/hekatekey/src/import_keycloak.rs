@@ -7,14 +7,15 @@ use std::collections::BTreeMap;
 use std::process::ExitCode;
 
 use hekatekey_identity::keycloak_import::{
-    parse_realm_export, plan_import, Finding, ImportOptions, ImportPlan, Severity,
+    generate_secret, parse_realm_export, plan_import, Finding, ImportOptions, ImportPlan,
+    ImportRun, ImportSummary, Severity,
 };
 use hekatekey_identity::role::Role;
-use hekatekey_postgres::keycloak_import::{generate_secret, import, ImportRun, ImportSummary};
 use hekatekey_server::setup::{self, NotReady};
 
+use crate::backend;
 use crate::cli::{ImportKeycloakArgs, ReportFormat};
-use crate::config::{connect, database_url};
+use crate::config::database_url;
 
 /// Exit status when the report has errors (nothing was written).
 pub const EXIT_BLOCKED: u8 = 3;
@@ -136,10 +137,14 @@ pub async fn import_keycloak(args: ImportKeycloakArgs) -> Result<ExitCode, Strin
     };
     let plan = plan_import(&export, &options, &mut generate_secret);
 
-    let (_, config) = crate::config::load(args.database.config.as_deref())?;
+    let (config_path, config) = crate::config::load(args.database.config.as_deref())?;
     let url = database_url(args.database.database_url.as_deref(), &config)?;
-    let pool = connect(&url, 2).await?;
-    match setup::ensure_initialized(&pool).await {
+    let outbound = config.outbound.build(config_path.as_deref())?;
+    let storage = backend::open(&url, 2, &outbound).await?;
+    let Some(importer) = storage.keycloak_importer.clone() else {
+        return Err("this storage backend cannot import a Keycloak realm".to_string());
+    };
+    match setup::ensure_initialized(&storage).await {
         Ok(()) => {}
         Err(NotReady::NotInitialized) => return Err(NotReady::NotInitialized.to_string()),
         Err(e) => return Err(e.to_string()),
@@ -160,23 +165,23 @@ pub async fn import_keycloak(args: ImportKeycloakArgs) -> Result<ExitCode, Strin
         return Ok(ExitCode::from(EXIT_BLOCKED));
     }
 
-    let settings = hekatekey_server::settings::SettingsCache::new(pool.clone())
+    let settings = hekatekey_server::settings::SettingsCache::with_storage(&storage)
         .snapshot()
         .await
         .map_err(|e| format!("reading the settings: {e}"))?
         .global();
     let policy = hekatekey_server::clients::administrator_policy(&settings);
-    let summary = import(
-        &pool,
-        &plan,
-        &policy,
-        &ImportRun {
-            dry_run: args.dry_run,
-            apply_global_settings: args.apply_global_settings,
-        },
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let summary = importer
+        .import(
+            &plan,
+            &policy,
+            &ImportRun {
+                dry_run: args.dry_run,
+                apply_global_settings: args.apply_global_settings,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
 
     let mut findings = plan.findings.clone();
     findings.extend(summary.findings.iter().cloned());
