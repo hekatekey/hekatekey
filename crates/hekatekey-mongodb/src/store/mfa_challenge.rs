@@ -8,13 +8,13 @@ use hekatekey_identity::mfa_challenge::{
     is_challenge_open, MfaChallenge, MfaChallengeStore, MAX_MFA_CHALLENGE_ATTEMPTS,
 };
 use hekatekey_identity::storage::MfaChallengeStorage;
-use mongodb::bson::{self, doc, Document};
+use mongodb::bson::{doc, Document};
 use mongodb::options::ReturnDocument;
 use uuid::Uuid;
 
 use super::MFA_CHALLENGES;
 use crate::db::{db_error, is_duplicate, micros, Db};
-use crate::value::{now, uuid, Fields};
+use crate::value::{date, now, uuid, Fields};
 
 #[derive(Clone, Debug)]
 pub struct MongoMfaChallengeStore {
@@ -60,7 +60,7 @@ impl MfaChallengeStore for MongoMfaChallengeStore {
             "expires_at": micros(expires_at),
             "failed_attempts": 0_i64,
             "consumed_at": null,
-            "ttl": bson::DateTime::from_millis(expires_at.timestamp_millis()),
+            "ttl": date(expires_at),
         };
         let challenge = challenge_from(&document)?;
         let challenges = self.db.collection(MFA_CHALLENGES);

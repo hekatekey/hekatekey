@@ -1,8 +1,7 @@
 //! What the storage contract cannot see: races, interrupted deletions and the
 //! read concern of the reads that authorize.
 
-mod support;
-
+use crate::support::{migrated, TestDb};
 use chrono::{Duration, Utc};
 use futures_util::future::join_all;
 use hekatekey_core::Error;
@@ -27,7 +26,6 @@ use hekatekey_mongodb::bson::{doc, Document};
 use hekatekey_mongodb::store::*;
 use hekatekey_mongodb::{work, Db};
 use serde_json::json;
-use support::{migrated, TestDb};
 use uuid::Uuid;
 
 struct World {
@@ -433,6 +431,11 @@ async fn an_agent_never_outlives_its_client_or_sponsor() {
         assert!(deleted.unwrap(), "{agent:?}");
         assert_eq!(count(&w.test.db, "agents").await, 0);
     }
+
+    // Nor is it an agent of an organization that is not its client's.
+    w.client(org, "elsewhere").await;
+    let refused = w.agent(other, ada, "elsewhere").await;
+    assert!(refused.unwrap_err().is_not_found());
 
     // An account without an email goes with its only membership.
     let bob = w.user(None).await;

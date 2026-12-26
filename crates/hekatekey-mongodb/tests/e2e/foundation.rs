@@ -1,22 +1,20 @@
 //! The foundation every store relies on, against a real server.
 
-mod support;
-
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use crate::support::{test_db, TestDb};
 use chrono::Utc;
 use futures_util::future::join_all;
 use hekatekey_core::Error;
 use hekatekey_mongodb::bson::{doc, Document};
 use hekatekey_mongodb::lease::{Lease, MIN_DURATION};
 use hekatekey_mongodb::{schema, transaction, Db, TxError, Unique};
-use support::{test_db, TestDb};
 
 const THINGS: &str = "things";
 
 async fn migrated() -> Option<TestDb> {
-    let test = support::migrated().await?;
+    let test = crate::support::migrated().await?;
     test.db
         .database()
         .create_collection(THINGS)
