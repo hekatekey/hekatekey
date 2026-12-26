@@ -707,6 +707,7 @@ pub(crate) async fn approve(
         client_ctx,
         approver.auth_time,
         &approver.amr,
+        false,
     )
     .await?;
     let grant = ApprovedGrant {

@@ -484,6 +484,7 @@ pub(crate) async fn start_session(
     org_id: Uuid,
     client: &ClientContext,
     authentication: &SessionAuthentication,
+    remember_me: bool,
 ) -> Result<NewSession, ApiError> {
     let session = start_oidc_session(
         auth,
@@ -492,6 +493,7 @@ pub(crate) async fn start_session(
         client,
         authentication.auth_time,
         &authentication.amr,
+        remember_me,
     )
     .await?;
     Ok(NewSession {
@@ -507,6 +509,14 @@ pub(crate) fn password_authentication(second_factor: Option<&str>) -> SessionAut
         auth_time: Utc::now(),
         amr: amr_for(second_factor),
     }
+}
+
+/// Whether the user of this session asked to be remembered.
+async fn remembered(auth: &HekatekeyState, session_id: Uuid) -> Result<bool, ApiError> {
+    let session = auth.sessions.get_session(session_id).await;
+    session
+        .map(|session| session.remember_me)
+        .map_err(|e| platform("reading the session", e))
 }
 
 /// When and how the user of this session signed in.
@@ -576,7 +586,8 @@ pub(crate) struct OidcSession {
 
 /// Start a session for `user_id` in `org_id` that authenticated at
 /// `auth_time` with `amr` (an organization switch keeps the original
-/// authentication's time and methods).
+/// authentication's time and methods). `remember_me`: the user asked for it;
+/// it counts only where the organization offers it.
 pub(crate) async fn start_oidc_session(
     auth: &HekatekeyState,
     user_id: Uuid,
@@ -584,8 +595,11 @@ pub(crate) async fn start_oidc_session(
     client: &ClientContext,
     auth_time: DateTime<Utc>,
     amr: &[String],
+    remember_me: bool,
 ) -> Result<OidcSession, ApiError> {
     let settings = auth.org_settings(org_id).await?;
+    let lifetimes = &settings.tokens.sessions;
+    let remember_me = lifetimes.remembers(remember_me);
     // The address comes from `ClientContext`, which only believes a
     // forwarded-for header when the TCP peer is a trusted proxy — see
     // `super::client_ip`.
@@ -596,7 +610,7 @@ pub(crate) async fn start_oidc_session(
             token.session_id(),
             user_id,
             org_id,
-            settings.auth.session_ttl,
+            lifetimes.session(remember_me),
             client.ip_string().as_deref(),
             client.user_agent.as_deref(),
         )
@@ -609,7 +623,7 @@ pub(crate) async fn start_oidc_session(
         .map_err(|e| platform("recording the session's authentication", e))?;
     Ok(OidcSession {
         session_id: session.session_id,
-        cookie: session_cookie(&settings.auth, &token),
+        cookie: session_cookie(&settings.auth, &token, lifetimes.cookie(remember_me)),
     })
 }
 
@@ -800,6 +814,7 @@ pub async fn signup(
         organization.org_id,
         &client,
         &password_authentication(None),
+        false,
     )
     .await?;
     crate::ssf::events::session_established(
@@ -884,6 +899,7 @@ pub async fn login(
         chosen,
         &client,
         &password_authentication(None),
+        false,
     )
     .await?;
     login_hardening::record_sign_in(auth, user.user_id, chosen, &client, "password").await;
@@ -996,6 +1012,7 @@ pub async fn switch_organization(
     super::federated::require_direct_sign_in(&state, &user).await?;
     let auth = &state;
     let authentication = session_authentication(auth, user.session_id).await?;
+    let remembered = remembered(auth, user.session_id).await?;
     let member = auth
         .orgs
         .get_membership(body.organization_id, user.user_id)
@@ -1010,6 +1027,7 @@ pub async fn switch_organization(
         body.organization_id,
         &client,
         &authentication,
+        remembered,
     )
     .await?;
     if let Err(e) = auth.sessions.revoke_session(user.session_id).await {
@@ -1190,6 +1208,7 @@ pub async fn create_organization(
     super::federated::require_direct_sign_in(&state, &user).await?;
     let auth = &state;
     let authentication = session_authentication(auth, user.session_id).await?;
+    let remembered = remembered(auth, user.session_id).await?;
     let name = validate_name(&body.name, "organization name")?;
     let organization = auth
         .orgs
@@ -1216,6 +1235,7 @@ pub async fn create_organization(
         organization.org_id,
         &client,
         &authentication,
+        remembered,
     )
     .await?;
     if let Err(e) = auth.sessions.revoke_session(user.session_id).await {
@@ -1418,6 +1438,7 @@ pub async fn leave_organization(
     let federated = super::federated::is_federated_session(&state, user.session_id).await?;
     let auth = &state;
     let authentication = session_authentication(auth, user.session_id).await?;
+    let remembered = remembered(auth, user.session_id).await?;
     let membership = membership_of(auth, user.org_id, user.user_id).await?;
     let owners = active_owner_count(auth, user.org_id).await?;
     rules::validate_leave(membership.role, membership.status, owners)
@@ -1462,7 +1483,15 @@ pub async fn leave_organization(
         return Ok(response);
     };
     let org_id = next.organization_id;
-    let session = start_session(auth, user.user_id, org_id, &client, &authentication).await?;
+    let session = start_session(
+        auth,
+        user.user_id,
+        org_id,
+        &client,
+        &authentication,
+        remembered,
+    )
+    .await?;
     let me = me_response(auth, user.user_id, org_id).await?;
     Ok(with_session(session, StatusCode::OK, me))
 }
@@ -1820,7 +1849,15 @@ pub async fn accept_invitation(
         }
     }
     email_proved(auth, user_id).await;
-    let session = start_session(auth, user_id, invitation.org_id, &client, &authentication).await?;
+    let session = start_session(
+        auth,
+        user_id,
+        invitation.org_id,
+        &client,
+        &authentication,
+        false,
+    )
+    .await?;
     crate::ssf::events::session_established(
         auth,
         user_id,

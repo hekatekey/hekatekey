@@ -76,6 +76,8 @@ pub struct StoredClientPolicy {
     /// Origins allowed to call the client-facing endpoints from a browser
     /// (CORS), besides its redirect URIs' origins.
     pub web_origins: Vec<String>,
+    /// The client's own token and session lifetimes.
+    pub lifetimes: crate::session_lifetimes::ClientLifetimes,
 }
 
 impl Default for StoredClientPolicy {
@@ -88,6 +90,7 @@ impl Default for StoredClientPolicy {
             headless_origins: Vec::new(),
             fapi_profile: None,
             web_origins: Vec::new(),
+            lifetimes: Default::default(),
         }
     }
 }

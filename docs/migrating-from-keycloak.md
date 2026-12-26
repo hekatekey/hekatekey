@@ -47,7 +47,9 @@ errors, nothing was written), `1` any other failure.
 | --- | --- |
 | Realm (`realm`, `displayName`) | Organization: slug = realm name, name = display name (or realm name). |
 | `accessTokenLifespan` | Organization `accessTokenTtlSeconds` (clamped to 60 to 3600 s, reported; never longer than the deployment's). |
-| `ssoSessionMaxLifespan` | Organization `sessionTtlHours` (rounded up to whole hours, reported). |
+| `ssoSession*`, `clientSession*`, `offlineSession*`, `clientOfflineSession*`, `rememberMe` | Organization [`sessions`](configuration.md#session-lifetimes-of-an-organization), the same seconds. |
+| `accessCodeLifespan`, `accessCodeLifespanLogin`, `oauth2DeviceCodeLifespan`, `oauth2DevicePollingInterval`, `actionTokenGeneratedBy*Lifespan` | The organization settings of the same purpose, brought into their range (reported). |
+| Client `access.token.lifespan`, `client.session.*`, `client.offline.session.*` | The client's own lifetimes. |
 | `bruteForceProtected`, `failureFactor`, `maxFailureWaitSeconds`, `maxDeltaTimeSeconds` | `lockout` (`maxFailures`, `lockSeconds`, `windowSeconds`) — deployment-wide, with `--apply-global-settings`. Keycloak's growing wait becomes one fixed lock. |
 | `registrationAllowed` | `signup`: `open` / `invite-only` — deployment-wide, with `--apply-global-settings`. |
 | `sslRequired` (`external`, `all`) | `secureCookies: true` — deployment-wide, with `--apply-global-settings`. |
@@ -142,14 +144,15 @@ import rows of the
 
 - Implicit flow and direct access grants (resource owner password): OAuth 2.1
   removed them.
-- `ssoSessionIdleTimeout`, client and offline session lifetimes: refresh token
-  lifetimes are deployment-wide (`tokens.refreshIdleTimeoutSeconds`,
-  `tokens.refreshAbsoluteLifetimeSeconds`).
+- Every other realm or client field and attribute that asks for something
+  Hekatekey does not do, by name (`without effect in Hekatekey: …`). The Admin
+  API keeps such a field and names it in the `Hekatekey-Without-Effect` header
+  of its answer.
 - Password policy rules. Set `passwordPolicy.minLength` and
   `passwordPolicy.maxLength` instead: they hold for every realm of the
   deployment, and common passwords are refused by default. Hash algorithm rules
   do not apply, since imported hashes are verified as they are.
-- `verifyEmail`, `rememberMe`, `permanentLockout`.
+- `verifyEmail`, `permanentLockout`.
 - `duplicateEmailsAllowed: true`. Accounts are shared by email across the
   deployment, so an email names one account; the Admin API answers it with 400.
 - Keycloak-specific client scopes (`roles`, `web-origins`, `acr`, `basic`,

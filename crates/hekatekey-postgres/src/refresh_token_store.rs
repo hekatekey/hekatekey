@@ -104,7 +104,8 @@ fn db_err(e: sqlx::Error) -> Error {
 const FAMILY_COLUMNS: &str = "f.family_id, f.org_id, f.user_id, f.session_id, f.scopes, \
      f.created_at, f.absolute_expires_at, f.revoked_at, f.revoked_reason, \
      f.client_id, f.offline, f.context, \
-     s.revoked_at AS session_revoked_at, s.expires_at AS session_expires_at";
+     s.revoked_at AS session_revoked_at, s.expires_at AS session_expires_at, \
+     s.idle_expires_at AS session_idle_expires_at";
 
 const FAMILY_FROM: &str = "hekatekey_refresh_families f \
      LEFT JOIN hekatekey_sessions s ON s.session_id = f.session_id";
@@ -117,7 +118,8 @@ const TOKEN_WITH_FAMILY: &str = "SELECT t.generation, t.created_at AS token_crea
      f.family_id, f.org_id, f.user_id, f.session_id, f.scopes, \
      f.created_at, f.absolute_expires_at, f.revoked_at, f.revoked_reason, \
      f.client_id, f.offline, f.context, f.dpop_jkt, f.tls_x5t_s256, \
-     s.revoked_at AS session_revoked_at, s.expires_at AS session_expires_at \
+     s.revoked_at AS session_revoked_at, s.expires_at AS session_expires_at, \
+     s.idle_expires_at AS session_idle_expires_at \
      FROM hekatekey_refresh_tokens t \
      JOIN hekatekey_refresh_families f ON f.family_id = t.family_id \
      LEFT JOIN hekatekey_sessions s ON s.session_id = f.session_id \
@@ -145,12 +147,13 @@ fn family_from_row(row: &sqlx::postgres::PgRow) -> Result<RefreshFamily, Error> 
 }
 
 /// The same rule as `hekatekey_identity::session::is_session_active`,
-/// applied to the two session columns the family query joins in (a
+/// applied to the session columns the family query joins in (a
 /// missing session — deleted — is not active).
 fn session_active_from_row(row: &sqlx::postgres::PgRow, now: DateTime<Utc>) -> Result<bool, Error> {
     let revoked: Option<DateTime<Utc>> = row.try_get("session_revoked_at").map_err(db_err)?;
     let expires: Option<DateTime<Utc>> = row.try_get("session_expires_at").map_err(db_err)?;
-    Ok(revoked.is_none() && expires.is_some_and(|at| at > now))
+    let idle: Option<DateTime<Utc>> = row.try_get("session_idle_expires_at").map_err(db_err)?;
+    Ok(revoked.is_none() && expires.is_some_and(|at| at > now) && idle.is_none_or(|at| at > now))
 }
 
 /// The token of a [`TOKEN_WITH_FAMILY`] row.

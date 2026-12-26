@@ -1,0 +1,807 @@
+//! Keycloak's `RealmRepresentation` and `ClientRepresentation`: what each
+//! field means here, and which ones mean nothing. Zero I/O.
+//!
+//! A field this server does not act on is reported to whoever sends it
+//! ([`realm_without_effect`], [`client_without_effect`]), unless it asks for
+//! what the server does anyway; one Keycloak does not have is refused.
+
+use chrono::Duration;
+use serde_json::{json, Map, Value};
+
+use crate::session_lifetimes::{
+    ClientLifetimes, LifetimeOverrides, SessionLifetimes, MAX_LIFETIME_SECONDS,
+};
+
+/// Fields of a realm that are acted on, or managed at their own endpoints.
+const REALM_KNOWN: &[&str] = &[
+    "id",
+    "realm",
+    "displayName",
+    "enabled",
+    "notBefore",
+    "defaultSignatureAlgorithm",
+    "accessTokenLifespan",
+    "ssoSessionIdleTimeout",
+    "ssoSessionMaxLifespan",
+    "ssoSessionIdleTimeoutRememberMe",
+    "ssoSessionMaxLifespanRememberMe",
+    "offlineSessionIdleTimeout",
+    "offlineSessionMaxLifespanEnabled",
+    "offlineSessionMaxLifespan",
+    "clientSessionIdleTimeout",
+    "clientSessionMaxLifespan",
+    "clientOfflineSessionIdleTimeout",
+    "clientOfflineSessionMaxLifespan",
+    "accessCodeLifespan",
+    "accessCodeLifespanLogin",
+    "actionTokenGeneratedByAdminLifespan",
+    "actionTokenGeneratedByUserLifespan",
+    "oauth2DeviceCodeLifespan",
+    "oauth2DevicePollingInterval",
+    "rememberMe",
+    "loginWithEmailAllowed",
+    "registrationEmailAsUsername",
+    "duplicateEmailsAllowed",
+    // Kept, and searched for in the attributes below.
+    "attributes",
+    // Read-only in Keycloak: it computes them.
+    "publicKey",
+    "certificate",
+    "otpSupportedApplications",
+    "keycloakVersion",
+    // Refused, see `realm_refused`.
+    "privateKey",
+    "codeSecret",
+];
+
+/// What a realm contains, managed at endpoints of its own.
+pub const REALM_COLLECTIONS: &[&str] = &[
+    "users",
+    "federatedUsers",
+    "clients",
+    "roles",
+    "groups",
+    "defaultRole",
+    "defaultRoles",
+    "defaultGroups",
+    "clientScopes",
+    "defaultDefaultClientScopes",
+    "defaultOptionalClientScopes",
+    "scopeMappings",
+    "clientScopeMappings",
+    "protocolMappers",
+    "components",
+    "identityProviders",
+    "identityProviderMappers",
+    "authenticationFlows",
+    "authenticatorConfig",
+    "requiredActions",
+    "organizations",
+    "applications",
+    "applicationScopeMappings",
+    "oauthClients",
+    "clientTemplates",
+    "userFederationProviders",
+    "userFederationMappers",
+    "adminPermissionsClient",
+];
+
+/// Fields without effect, each with the values (as JSON) that ask for what
+/// happens anyway.
+type Inert = &'static [(&'static str, &'static [&'static str])];
+
+const FALSE: &[&str] = &["false"];
+const TRUE: &[&str] = &["true"];
+const ZERO: &[&str] = &["0"];
+const EMPTY: &[&str] = &["\"\"", "[]", "{}"];
+const NOT_SPECIFIED: &[&str] = &["\"\"", "\"not specified\""];
+const ALGORITHMS: &[&str] = &["[]", r#"["ES256"]"#, r#"["ES256","RS256"]"#];
+
+const REALM_INERT: Inert = &[
+    ("displayNameHtml", EMPTY),
+    ("revokeRefreshToken", TRUE),
+    ("refreshTokenMaxReuse", ZERO),
+    // There is no implicit flow.
+    ("accessTokenLifespanForImplicitFlow", &[]),
+    ("accessCodeLifespanUserAction", &[]),
+    ("sslRequired", &["\"external\""]),
+    ("passwordCredentialGrantAllowed", FALSE),
+    ("registrationAllowed", FALSE),
+    ("verifyEmail", FALSE),
+    ("resetPasswordAllowed", TRUE),
+    ("editUsernameAllowed", FALSE),
+    ("userCacheEnabled", &["true", "false"]),
+    ("realmCacheEnabled", &["true", "false"]),
+    ("bruteForceProtected", TRUE),
+    ("permanentLockout", FALSE),
+    ("maxTemporaryLockouts", ZERO),
+    ("bruteForceStrategy", &[]),
+    ("maxFailureWaitSeconds", &[]),
+    ("minimumQuickLoginWaitSeconds", &[]),
+    ("waitIncrementSeconds", &[]),
+    ("quickLoginCheckMilliSeconds", &[]),
+    ("maxDeltaTimeSeconds", &[]),
+    ("failureFactor", &[]),
+    ("maxSecondaryAuthFailures", &[]),
+    ("requiredCredentials", &["[]", r#"["password"]"#]),
+    ("passwordPolicy", EMPTY),
+    ("otpPolicyType", &["\"totp\""]),
+    ("otpPolicyAlgorithm", &["\"HmacSHA1\""]),
+    ("otpPolicyInitialCounter", ZERO),
+    ("otpPolicyDigits", &["6"]),
+    ("otpPolicyLookAheadWindow", &["1"]),
+    ("otpPolicyPeriod", &["30"]),
+    ("otpPolicyCodeReusable", FALSE),
+    ("localizationTexts", EMPTY),
+    ("webAuthnPolicyRpEntityName", &["\"\"", "\"keycloak\""]),
+    ("webAuthnPolicySignatureAlgorithms", ALGORITHMS),
+    ("webAuthnPolicyRpId", EMPTY),
+    (
+        "webAuthnPolicyAttestationConveyancePreference",
+        NOT_SPECIFIED,
+    ),
+    ("webAuthnPolicyAuthenticatorAttachment", NOT_SPECIFIED),
+    ("webAuthnPolicyRequireResidentKey", NOT_SPECIFIED),
+    ("webAuthnPolicyResidentKey", NOT_SPECIFIED),
+    ("webAuthnPolicyUserVerificationRequirement", NOT_SPECIFIED),
+    ("webAuthnPolicyCreateTimeout", ZERO),
+    ("webAuthnPolicyAvoidSameAuthenticatorRegister", FALSE),
+    ("webAuthnPolicyAcceptableAaguids", EMPTY),
+    ("webAuthnPolicyExtraOrigins", EMPTY),
+    (
+        "webAuthnPolicyPasswordlessRpEntityName",
+        &["\"\"", "\"keycloak\""],
+    ),
+    ("webAuthnPolicyPasswordlessSignatureAlgorithms", ALGORITHMS),
+    ("webAuthnPolicyPasswordlessRpId", EMPTY),
+    (
+        "webAuthnPolicyPasswordlessAttestationConveyancePreference",
+        NOT_SPECIFIED,
+    ),
+    (
+        "webAuthnPolicyPasswordlessAuthenticatorAttachment",
+        NOT_SPECIFIED,
+    ),
+    (
+        "webAuthnPolicyPasswordlessRequireResidentKey",
+        NOT_SPECIFIED,
+    ),
+    ("webAuthnPolicyPasswordlessResidentKey", NOT_SPECIFIED),
+    (
+        "webAuthnPolicyPasswordlessUserVerificationRequirement",
+        NOT_SPECIFIED,
+    ),
+    ("webAuthnPolicyPasswordlessCreateTimeout", ZERO),
+    (
+        "webAuthnPolicyPasswordlessAvoidSameAuthenticatorRegister",
+        FALSE,
+    ),
+    ("webAuthnPolicyPasswordlessAcceptableAaguids", EMPTY),
+    ("webAuthnPolicyPasswordlessExtraOrigins", EMPTY),
+    ("webAuthnPolicyPasswordlessPasskeysEnabled", &[]),
+    ("webAuthnPolicyPasswordlessMediation", EMPTY),
+    ("clientProfiles", &["{}", r#"{"profiles":[]}"#]),
+    ("clientPolicies", &["{}", r#"{"policies":[]}"#]),
+    ("browserSecurityHeaders", EMPTY),
+    ("smtpServer", EMPTY),
+    ("loginTheme", EMPTY),
+    ("accountTheme", EMPTY),
+    ("adminTheme", EMPTY),
+    ("emailTheme", EMPTY),
+    // Every event is recorded and kept, whatever these say.
+    ("eventsEnabled", &["true", "false"]),
+    ("eventsExpiration", ZERO),
+    ("eventsListeners", &["[]", r#"["jboss-logging"]"#]),
+    ("enabledEventTypes", EMPTY),
+    ("adminEventsEnabled", &["true", "false"]),
+    ("adminEventsDetailsEnabled", FALSE),
+    ("internationalizationEnabled", FALSE),
+    ("supportedLocales", EMPTY),
+    ("defaultLocale", EMPTY),
+    ("browserFlow", &["\"browser\""]),
+    ("registrationFlow", &["\"registration\""]),
+    ("directGrantFlow", &["\"direct grant\""]),
+    ("resetCredentialsFlow", &["\"reset credentials\""]),
+    ("clientAuthenticationFlow", &["\"clients\""]),
+    ("dockerAuthenticationFlow", &["\"docker auth\""]),
+    ("firstBrokerLoginFlow", &["\"first broker login\""]),
+    ("userManagedAccessAllowed", FALSE),
+    ("organizationsEnabled", FALSE),
+    ("verifiableCredentialsEnabled", FALSE),
+    ("adminPermissionsEnabled", FALSE),
+    ("scimApiEnabled", &[]),
+    ("social", FALSE),
+    ("updateProfileOnInitialSocialLogin", FALSE),
+    ("socialProviders", EMPTY),
+];
+
+/// Realm attributes Keycloak acts on. Any other is the caller's own note.
+const REALM_ATTRIBUTES: Inert = &[
+    ("cibaBackchannelTokenDeliveryMode", &["\"poll\""]),
+    ("cibaExpiresIn", &[]),
+    ("cibaInterval", &[]),
+    ("cibaAuthRequestedUserHint", &["\"login_hint\""]),
+    ("parRequestUriLifespan", &[]),
+    ("realmReusableOtpCode", &["\"false\""]),
+    ("frontendUrl", EMPTY),
+    ("acr.loa.map", &["\"\"", "\"{}\""]),
+    ("acr.uri.map", &["\"\"", "\"{}\""]),
+    (
+        "client-policies.profiles",
+        &["\"\"", r#""{\"profiles\":[]}""#],
+    ),
+    (
+        "client-policies.policies",
+        &["\"\"", r#""{\"policies\":[]}""#],
+    ),
+    ("adminEventsExpiration", &["\"\"", "\"0\""]),
+    ("firstBrokerLoginFlowId", &[]),
+    ("userProfileEnabled", &["\"true\""]),
+    ("saml.signature.algorithm", EMPTY),
+];
+
+const CLIENT_KNOWN: &[&str] = &[
+    "id",
+    "clientId",
+    "name",
+    "description",
+    "enabled",
+    "clientAuthenticatorType",
+    "secret",
+    "redirectUris",
+    "webOrigins",
+    "bearerOnly",
+    "consentRequired",
+    "standardFlowEnabled",
+    "implicitFlowEnabled",
+    "directAccessGrantsEnabled",
+    "serviceAccountsEnabled",
+    "publicClient",
+    "frontchannelLogout",
+    "protocol",
+    "attributes",
+    // Links the admin console shows.
+    "rootUrl",
+    "baseUrl",
+    "adminUrl",
+    "type",
+    // What the caller may do, computed.
+    "access",
+    "origin",
+    // Managed at endpoints of their own.
+    "protocolMappers",
+    "defaultClientScopes",
+    "optionalClientScopes",
+    "registrationAccessToken",
+];
+
+const CLIENT_INERT: Inert = &[
+    ("surrogateAuthRequired", FALSE),
+    ("alwaysDisplayInConsole", FALSE),
+    ("fullScopeAllowed", TRUE),
+    ("defaultRoles", EMPTY),
+    ("notBefore", ZERO),
+    ("authorizationServicesEnabled", FALSE),
+    ("authorizationSettings", EMPTY),
+    ("directGrantsOnly", FALSE),
+    ("authenticationFlowBindingOverrides", EMPTY),
+    ("nodeReRegistrationTimeout", &["-1", "0"]),
+    ("registeredNodes", EMPTY),
+    ("clientTemplate", EMPTY),
+    ("useTemplateConfig", FALSE),
+    ("useTemplateScope", FALSE),
+    ("useTemplateMappers", FALSE),
+];
+
+const OFF: &[&str] = &["\"\"", "\"false\""];
+const ON: &[&str] = &["\"\"", "\"true\""];
+
+/// Client attributes Keycloak acts on and this server does not. Any other
+/// that is not acted on is the caller's own note.
+const CLIENT_ATTRIBUTES: Inert = &[
+    ("access.token.signed.response.alg", EMPTY),
+    ("access.token.header.type.rfc9068", ON),
+    ("acr.loa.map", &["\"\"", "\"{}\""]),
+    ("acr.uri.map", &["\"\"", "\"{}\""]),
+    ("minimum.acr.value", EMPTY),
+    ("allow.oidc.params.in.redirect.uris", OFF),
+    ("allow.token.introspection.without.audience.check", OFF),
+    ("allow.userinfo.with.lightweight.access.token", OFF),
+    ("authentication-flow-level-of-authentication", EMPTY),
+    ("backchannel.logout.revoke.offline.tokens", OFF),
+    ("client.introspection.response.allow.jwt.claim.enabled", OFF),
+    ("client.use.lightweight.access.token.enabled", OFF),
+    ("client.secret.creation.time", &[]),
+    ("client.secret.expiration.time", EMPTY),
+    ("client_credentials.use_refresh_token", OFF),
+    ("consent.screen.text", EMPTY),
+    ("display.on.consent.screen", OFF),
+    ("exclude.issuer.from.auth.response", OFF),
+    ("exclude.session.state.from.auth.response", OFF),
+    ("external.token.enabled", OFF),
+    ("external.token.idp", EMPTY),
+    ("id.token.as.detached.signature", OFF),
+    ("login_theme", EMPTY),
+    ("logout.confirmation.enabled", OFF),
+    ("oauth2.device.code.lifespan", EMPTY),
+    ("oauth2.device.polling.interval", EMPTY),
+    ("oauth2.jwt.authorization.grant.audience", EMPTY),
+    ("oauth2.jwt.authorization.grant.enabled", OFF),
+    ("oauth2.jwt.authorization.grant.idp", EMPTY),
+    (
+        "standard.token.exchange.allowTokenExpirationAfterSubjectTokenExpiration",
+        OFF,
+    ),
+    (
+        "standard.token.exchange.enableRefreshRequestedTokenType",
+        &["\"\"", "\"NO\""],
+    ),
+    ("token.endpoint.auth.signing.max.exp", EMPTY),
+    ("token.response.type.bearer.lower-case", OFF),
+];
+
+fn unknown(body: &Map<String, Value>, known: &[&[&str]], inert: Inert) -> Vec<String> {
+    body.keys()
+        .filter(|key| {
+            let key = key.as_str();
+            !known.iter().any(|names| names.contains(&key))
+                && !inert.iter().any(|(name, _)| *name == key)
+        })
+        .cloned()
+        .collect()
+}
+
+/// The fields of `body` a `RealmRepresentation` does not have.
+pub fn realm_unknown(body: &Map<String, Value>) -> Vec<String> {
+    unknown(body, &[REALM_KNOWN, REALM_COLLECTIONS], REALM_INERT)
+}
+
+/// The fields of `body` a `ClientRepresentation` does not have.
+pub fn client_unknown(body: &Map<String, Value>) -> Vec<String> {
+    unknown(body, &[CLIENT_KNOWN], CLIENT_INERT)
+}
+
+/// Why `body` cannot be a realm here, whatever else it says.
+pub fn realm_refused(body: &Map<String, Value>) -> Option<String> {
+    ["privateKey", "codeSecret"]
+        .into_iter()
+        .find(|name| body.get(*name).is_some_and(|value| !value.is_null()))
+        .map(|name| {
+            format!("{name}: signing keys are generated here and sealed, never taken in clear")
+        })
+}
+
+fn inert(body: &Map<String, Value>, table: Inert, prefix: &str, out: &mut Vec<String>) {
+    for (name, in_force) in table {
+        let Some(value) = body.get(*name).filter(|value| !value.is_null()) else {
+            continue;
+        };
+        let asked_for = |json: &&str| {
+            serde_json::from_str::<Value>(json).is_ok_and(|in_force| in_force == *value)
+        };
+        if !in_force.iter().any(asked_for) {
+            out.push(format!("{prefix}{name}"));
+        }
+    }
+}
+
+fn without_effect(body: &Map<String, Value>, fields: Inert, attributes: Inert) -> Vec<String> {
+    let mut out = Vec::new();
+    inert(body, fields, "", &mut out);
+    if let Some(Value::Object(given)) = body.get("attributes") {
+        inert(given, attributes, "attributes.", &mut out);
+    }
+    out
+}
+
+/// The fields and attributes of a realm that ask for something this server
+/// does not do.
+pub fn realm_without_effect(body: &Map<String, Value>) -> Vec<String> {
+    let mut out = without_effect(body, REALM_INERT, REALM_ATTRIBUTES);
+    let given = body.get("attributes").and_then(Value::as_object);
+    for name in given.into_iter().flat_map(Map::keys) {
+        // A field written as an attribute, or a security header.
+        let field = REALM_KNOWN.contains(&name.as_str())
+            || REALM_INERT.iter().any(|(field, _)| field == name)
+            || name.starts_with("_browser_header.");
+        if field {
+            out.push(format!("attributes.{name}"));
+        }
+    }
+    out
+}
+
+/// The collections of `body` that hold something.
+pub fn realm_contents(body: &Map<String, Value>) -> Vec<String> {
+    let holds = |value: &Value| match value {
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(members) => !members.is_empty(),
+        other => !other.is_null(),
+    };
+    REALM_COLLECTIONS
+        .iter()
+        .filter(|name| body.get(**name).is_some_and(holds))
+        .map(|name| name.to_string())
+        .collect()
+}
+
+/// The fields and attributes of a client that ask for something this server
+/// does not do.
+pub fn client_without_effect(body: &Map<String, Value>) -> Vec<String> {
+    without_effect(body, CLIENT_INERT, CLIENT_ATTRIBUTES)
+}
+
+// ── lifetimes ────────────────────────────────────────────────────────────
+
+type Member = fn(&mut LifetimeOverrides) -> &mut Option<i64>;
+
+/// The lifetimes, in seconds, by field.
+const LIFETIMES: [(&str, Member); 10] = [
+    ("ssoSessionIdleTimeout", |own| &mut own.idle_seconds),
+    ("ssoSessionMaxLifespan", |own| &mut own.max_seconds),
+    ("ssoSessionIdleTimeoutRememberMe", |own| {
+        &mut own.remember_me_idle_seconds
+    }),
+    ("ssoSessionMaxLifespanRememberMe", |own| {
+        &mut own.remember_me_max_seconds
+    }),
+    ("clientSessionIdleTimeout", |own| {
+        &mut own.client_idle_seconds
+    }),
+    ("clientSessionMaxLifespan", |own| {
+        &mut own.client_max_seconds
+    }),
+    ("offlineSessionIdleTimeout", |own| {
+        &mut own.offline_idle_seconds
+    }),
+    ("offlineSessionMaxLifespan", |own| {
+        &mut own.offline_max_seconds
+    }),
+    ("clientOfflineSessionIdleTimeout", |own| {
+        &mut own.client_offline_idle_seconds
+    }),
+    ("clientOfflineSessionMaxLifespan", |own| {
+        &mut own.client_offline_max_seconds
+    }),
+];
+
+const REMEMBER_ME: &str = "rememberMe";
+const OFFLINE_MAX_ENABLED: &str = "offlineSessionMaxLifespanEnabled";
+
+/// Fields where `0` is "as long as the session's".
+const FOLLOWS_SESSION: [&str; 2] = ["clientSessionIdleTimeout", "clientSessionMaxLifespan"];
+
+/// Fields where `0` is "not set".
+const ZERO_IS_UNSET: [&str; 4] = [
+    "ssoSessionIdleTimeoutRememberMe",
+    "ssoSessionMaxLifespanRememberMe",
+    "clientOfflineSessionIdleTimeout",
+    "clientOfflineSessionMaxLifespan",
+];
+
+/// Whether the realm field `name` is in [`lifetimes_of`].
+pub fn is_lifetime(name: &str) -> bool {
+    name == REMEMBER_ME
+        || name == OFFLINE_MAX_ENABLED
+        || LIFETIMES.iter().any(|(field, _)| *field == name)
+}
+
+/// The realm's lifetimes as Keycloak would say them.
+pub fn lifetimes_of(own: &LifetimeOverrides, deployment: &SessionLifetimes) -> Map<String, Value> {
+    let effective = own.apply(deployment);
+    let session_idle = effective.idle.unwrap_or(effective.max);
+    let seconds = |duration: Duration| json!(duration.num_seconds());
+    // 0 when a client session just follows the session.
+    let client = |own: Option<i64>, inherited: Option<Duration>, session: Duration| match own {
+        Some(own) => json!(own),
+        None => json!(inherited
+            .filter(|inherited| *inherited < session)
+            .map_or(0, |inherited| inherited.num_seconds())),
+    };
+    let or_unset = |own: Option<i64>| json!(own.unwrap_or(0));
+    let mut fields = Map::new();
+    let mut set = |name: &str, value: Value| fields.insert(name.to_string(), value);
+    set("ssoSessionIdleTimeout", seconds(session_idle));
+    set("ssoSessionMaxLifespan", seconds(effective.max));
+    set(REMEMBER_ME, json!(effective.remember_me == Some(true)));
+    set(
+        "ssoSessionIdleTimeoutRememberMe",
+        or_unset(own.remember_me_idle_seconds),
+    );
+    set(
+        "ssoSessionMaxLifespanRememberMe",
+        or_unset(own.remember_me_max_seconds),
+    );
+    set(
+        "clientSessionIdleTimeout",
+        client(own.client_idle_seconds, effective.client_idle, session_idle),
+    );
+    set(
+        "clientSessionMaxLifespan",
+        client(own.client_max_seconds, effective.client_max, effective.max),
+    );
+    set("offlineSessionIdleTimeout", seconds(effective.offline_idle));
+    set(OFFLINE_MAX_ENABLED, json!(effective.offline_max.is_some()));
+    set(
+        "offlineSessionMaxLifespan",
+        json!(own
+            .offline_max_seconds
+            .or(deployment.offline_max.map(|max| max.num_seconds()))
+            .unwrap_or(0)),
+    );
+    set(
+        "clientOfflineSessionIdleTimeout",
+        or_unset(own.client_offline_idle_seconds),
+    );
+    set(
+        "clientOfflineSessionMaxLifespan",
+        or_unset(own.client_offline_max_seconds),
+    );
+    fields
+}
+
+/// Set the lifetime `name` of `own` as Keycloak would read `value`.
+pub fn set_lifetime(own: &mut LifetimeOverrides, name: &str, value: &Value) -> Result<(), String> {
+    match name {
+        REMEMBER_ME | OFFLINE_MAX_ENABLED => {
+            let on = value
+                .as_bool()
+                .ok_or_else(|| format!("{name}: true or false"))?;
+            if name == REMEMBER_ME {
+                own.remember_me = Some(on);
+            } else {
+                own.offline_max_enabled = Some(on);
+            }
+        }
+        _ => {
+            let seconds = value
+                .as_i64()
+                .ok_or_else(|| format!("{name}: a number of seconds"))?;
+            let unset = seconds == 0 && ZERO_IS_UNSET.contains(&name);
+            let follows = seconds == 0 && FOLLOWS_SESSION.contains(&name);
+            if !unset && !follows && !(1..=MAX_LIFETIME_SECONDS).contains(&seconds) {
+                return Err(format!("{name}: from 1 to {MAX_LIFETIME_SECONDS} seconds"));
+            }
+            if let Some((_, member)) = LIFETIMES.iter().find(|(field, _)| *field == name) {
+                *member(own) = (!unset).then_some(seconds);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `own` with the lifetimes `body` changes. A field that repeats what is in
+/// force ([`lifetimes_of`]) changes nothing, so a realm read and written
+/// back keeps following the deployment.
+pub fn set_lifetimes(
+    body: &Map<String, Value>,
+    own: &LifetimeOverrides,
+    deployment: &SessionLifetimes,
+) -> Result<LifetimeOverrides, String> {
+    let mut wanted = own.clone();
+    // Twice: a field set can change what another one, already passed over,
+    // is in force as.
+    for _ in 0..2 {
+        for name in LIFETIMES
+            .iter()
+            .map(|(name, _)| *name)
+            .chain([REMEMBER_ME, OFFLINE_MAX_ENABLED])
+        {
+            let given = body.get(name).filter(|value| !value.is_null());
+            if let Some(value) = given {
+                if lifetimes_of(&wanted, deployment).get(name) != Some(value) {
+                    set_lifetime(&mut wanted, name, value)?;
+                }
+            }
+        }
+    }
+    Ok(wanted)
+}
+
+// ── a client's lifetimes ─────────────────────────────────────────────────
+
+type ClientMember = fn(&mut ClientLifetimes) -> &mut Option<i64>;
+
+const CLIENT_LIFETIMES: [(&str, ClientMember); 5] = [
+    ("access.token.lifespan", |own| &mut own.access_token_seconds),
+    ("client.session.idle.timeout", |own| {
+        &mut own.session_idle_seconds
+    }),
+    ("client.session.max.lifespan", |own| {
+        &mut own.session_max_seconds
+    }),
+    ("client.offline.session.idle.timeout", |own| {
+        &mut own.offline_session_idle_seconds
+    }),
+    ("client.offline.session.max.lifespan", |own| {
+        &mut own.offline_session_max_seconds
+    }),
+];
+
+/// Whether the client attribute `name` is one of its lifetimes.
+pub fn is_client_lifetime(name: &str) -> bool {
+    CLIENT_LIFETIMES.iter().any(|(own, _)| *own == name)
+}
+
+/// The attributes that say `lifetimes`.
+pub fn client_lifetime_attributes(lifetimes: &ClientLifetimes) -> Map<String, Value> {
+    let mut own = lifetimes.clone();
+    CLIENT_LIFETIMES
+        .iter()
+        .filter_map(|(name, member)| {
+            let seconds = (*member(&mut own))?;
+            Some((name.to_string(), Value::String(seconds.to_string())))
+        })
+        .collect()
+}
+
+/// The lifetimes `attributes` (all of the client's) ask for. As in Keycloak
+/// a session lifetime of 0 is none.
+pub fn client_lifetimes(attributes: &Map<String, Value>) -> Result<ClientLifetimes, String> {
+    let mut own = ClientLifetimes::default();
+    for (name, member) in CLIENT_LIFETIMES {
+        let raw = match attributes.get(name) {
+            None | Some(Value::Null) => continue,
+            Some(Value::String(raw)) => raw.trim().to_string(),
+            Some(other) => other.to_string(),
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        let seconds: i64 = raw
+            .parse()
+            .map_err(|_| format!("attributes.{name}: a number of seconds"))?;
+        if seconds != 0 || name == "access.token.lifespan" {
+            *member(&mut own) = Some(seconds);
+        }
+    }
+    Ok(own)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::refresh::RefreshPolicy;
+
+    fn object(value: Value) -> Map<String, Value> {
+        value.as_object().cloned().unwrap()
+    }
+
+    fn deployment() -> SessionLifetimes {
+        SessionLifetimes::new(
+            Duration::hours(168),
+            None,
+            RefreshPolicy {
+                idle_timeout: Duration::days(14),
+                absolute_lifetime: Duration::days(30),
+            },
+        )
+    }
+
+    #[test]
+    fn a_field_is_applied_reported_or_refused() {
+        let body = object(json!({
+            "realm": "acme", "verifyEmail": false, "loginTheme": null, "browserFlow": "browser",
+            "attributes": { "note": "ours" }
+        }));
+        assert!(realm_unknown(&body).is_empty());
+        assert!(realm_without_effect(&body).is_empty());
+        let body = object(json!({
+            "verifyEmail": true, "loginTheme": "acme", "browserFlow": "mine", "wrong": 1,
+            "attributes": {
+                "note": "ours", "frontendUrl": "https://a.test", "ssoSessionMaxLifespan": "60",
+                "_browser_header.xFrameOptions": "DENY"
+            }
+        }));
+        assert_eq!(realm_unknown(&body), ["wrong"]);
+        let mut reported = realm_without_effect(&body);
+        reported.sort();
+        assert_eq!(
+            reported,
+            [
+                "attributes._browser_header.xFrameOptions",
+                "attributes.frontendUrl",
+                "attributes.ssoSessionMaxLifespan",
+                "browserFlow",
+                "loginTheme",
+                "verifyEmail",
+            ]
+        );
+        assert!(realm_refused(&object(json!({ "privateKey": "x" }))).is_some());
+        assert!(realm_refused(&object(json!({ "privateKey": null }))).is_none());
+        let body = object(json!({ "users": [], "clients": [{}], "roles": {} }));
+        assert_eq!(realm_contents(&body), ["clients"]);
+    }
+
+    #[test]
+    fn a_client_attribute_is_a_note_or_reported() {
+        let body = object(json!({
+            "clientId": "app", "fullScopeAllowed": false, "wrong": 1,
+            "attributes": {
+                "acme.owner": "ops", "login_theme": "acme", "logout.confirmation.enabled": "false"
+            }
+        }));
+        assert_eq!(client_unknown(&body), ["wrong"]);
+        assert_eq!(
+            client_without_effect(&body),
+            ["fullScopeAllowed", "attributes.login_theme"]
+        );
+    }
+
+    #[test]
+    fn a_realm_read_and_written_back_changes_nothing() {
+        let deployment = deployment();
+        for own in [
+            LifetimeOverrides::default(),
+            LifetimeOverrides {
+                idle_seconds: Some(1800),
+                client_max_seconds: Some(0),
+                offline_max_enabled: Some(false),
+                remember_me: Some(true),
+                ..LifetimeOverrides::default()
+            },
+        ] {
+            let shown = lifetimes_of(&own, &deployment);
+            assert_eq!(set_lifetimes(&shown, &own, &deployment), Ok(own));
+        }
+    }
+
+    #[test]
+    fn what_is_written_is_what_is_read_back() {
+        let deployment = deployment();
+        let body = object(json!({
+            "ssoSessionIdleTimeout": 1800, "ssoSessionMaxLifespan": 36000, "rememberMe": true,
+            "ssoSessionIdleTimeoutRememberMe": 86400, "ssoSessionMaxLifespanRememberMe": 0,
+            "clientSessionIdleTimeout": 0, "clientSessionMaxLifespan": 600,
+            "offlineSessionIdleTimeout": 2592000, "offlineSessionMaxLifespanEnabled": false,
+            "offlineSessionMaxLifespan": 5184000, "clientOfflineSessionIdleTimeout": 0,
+            "clientOfflineSessionMaxLifespan": 0
+        }));
+        let own = set_lifetimes(&body, &LifetimeOverrides::default(), &deployment).unwrap();
+        assert_eq!(lifetimes_of(&own, &deployment), body);
+        // Setting back to nothing.
+        let body = object(json!({ "clientSessionMaxLifespan": 0 }));
+        let own = set_lifetimes(&body, &own, &deployment).unwrap();
+        let shown = lifetimes_of(&own, &deployment);
+        assert_eq!(shown["clientSessionMaxLifespan"], 0);
+    }
+
+    #[test]
+    fn lifetimes_out_of_range_are_refused_by_their_name() {
+        let deployment = deployment();
+        let own = LifetimeOverrides::default();
+        for (name, value) in [
+            ("ssoSessionIdleTimeout", json!(0)),
+            ("clientSessionIdleTimeout", json!(-1)),
+            ("offlineSessionMaxLifespan", json!(1_000_000_000)),
+            ("ssoSessionMaxLifespan", json!("60")),
+            ("rememberMe", json!("yes")),
+        ] {
+            let body = object(json!({ name: value }));
+            let refused = set_lifetimes(&body, &own, &deployment).unwrap_err();
+            assert!(refused.starts_with(name), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_clients_lifetimes_are_its_attributes() {
+        let attributes = object(json!({
+            "access.token.lifespan": "120", "client.session.idle.timeout": "0",
+            "client.session.max.lifespan": " ", "client.offline.session.max.lifespan": "600"
+        }));
+        let own = client_lifetimes(&attributes).unwrap();
+        assert_eq!(own.access_token_seconds, Some(120));
+        assert_eq!(own.session_idle_seconds, None);
+        assert_eq!(own.offline_session_max_seconds, Some(600));
+        let shown = client_lifetime_attributes(&own);
+        assert_eq!(
+            shown,
+            object(json!({
+                "access.token.lifespan": "120", "client.offline.session.max.lifespan": "600"
+            }))
+        );
+        assert!(shown.keys().all(|name| is_client_lifetime(name)));
+        let wrong = object(json!({ "access.token.lifespan": "soon" }));
+        assert!(client_lifetimes(&wrong).is_err());
+    }
+}

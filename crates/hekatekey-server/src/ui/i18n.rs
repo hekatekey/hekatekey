@@ -93,6 +93,7 @@ pub const KEYS: &[(&str, &str, &str)] = &[
         "Nome de usuário ou e-mail",
     ),
     ("login.password", "Password", "Senha"),
+    ("login.remember_me", "Remember me", "Lembrar de mim"),
     ("login.submit", "Sign in", "Entrar"),
     ("login.or", "or", "ou"),
     ("login.continue_with", "Continue with", "Continuar com"),

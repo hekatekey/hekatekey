@@ -456,6 +456,8 @@ mod tests {
             revoked_at: None,
             ip_address: None,
             user_agent: None,
+            idle_expires_at: None,
+            remember_me: false,
         };
         let list = vec![session.clone()];
         assert_eq!(

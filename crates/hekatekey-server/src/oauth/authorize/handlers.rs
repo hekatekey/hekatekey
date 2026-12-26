@@ -97,7 +97,11 @@ pub(super) async fn start(
         Err(e) => return e.into_response(),
     };
     let (secret, binding_cookie) = interaction::browser_binding(headers, secure);
-    let ttl = match state.global_settings().await {
+    let settings = match flow.client.org_id {
+        Some(org) => state.org_settings(org).await,
+        None => state.global_settings().await,
+    };
+    let ttl = match settings {
         Ok(settings) => settings.oauth.interaction_ttl,
         Err(e) => return e.into_response(),
     };

@@ -197,11 +197,12 @@ pub struct TokenSettingsDocument {
 impl Default for TokenSettingsDocument {
     fn default() -> Self {
         let settings = TokenSettings::default();
+        let refresh = hekatekey_identity::refresh::RefreshPolicy::default();
         TokenSettingsDocument {
             audience: settings.audience,
             access_token_ttl_seconds: settings.access_token_ttl.num_seconds(),
-            refresh_idle_timeout_seconds: settings.refresh_idle_timeout.num_seconds(),
-            refresh_absolute_lifetime_seconds: settings.refresh_absolute_lifetime.num_seconds(),
+            refresh_idle_timeout_seconds: refresh.idle_timeout.num_seconds(),
+            refresh_absolute_lifetime_seconds: refresh.absolute_lifetime.num_seconds(),
             signing_algorithm: settings.signing_algorithm.as_str().to_string(),
             response_signing_algorithm: settings.response_signing_algorithm.as_str().to_string(),
             key_retire_grace_seconds: settings.key_retire_grace.num_seconds(),
@@ -348,6 +349,9 @@ pub struct GlobalSettings {
     pub secure_cookies: bool,
     /// Session lifetime (1 to 8760 hours).
     pub session_ttl_hours: i64,
+    /// A session unused this long ends (60 to 31536000 seconds). `null`:
+    /// only `sessionTtlHours` ends it.
+    pub session_idle_timeout_seconds: Option<i64>,
     pub lockout: LockoutSettings,
     pub rate_limit: RateLimitSettings,
     /// Networks of this deployment's own reverse proxies (CIDR or bare
@@ -412,7 +416,8 @@ impl Default for GlobalSettings {
             signup: auth.signup.as_str().to_string(),
             mailer: auth.mailer.as_str().to_string(),
             secure_cookies: auth.secure_cookies,
-            session_ttl_hours: auth.session_ttl.num_hours(),
+            session_ttl_hours: 168,
+            session_idle_timeout_seconds: None,
             lockout: LockoutSettings::default(),
             rate_limit: RateLimitSettings::default(),
             trusted_proxies: Vec::new(),
@@ -446,9 +451,30 @@ impl Default for GlobalSettings {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct OrganizationSettings {
-    /// Session lifetime for sessions in this organization (1 to 8760
-    /// hours).
-    pub session_ttl_hours: Option<i64>,
+    /// How long sessions and refresh tokens of this organization last, in
+    /// seconds, over the deployment's: `idleSeconds`, `maxSeconds`,
+    /// `rememberMe`, `rememberMeIdleSeconds`, `rememberMeMaxSeconds`,
+    /// `clientIdleSeconds`, `clientMaxSeconds`, `offlineIdleSeconds`,
+    /// `offlineMaxEnabled`, `offlineMaxSeconds`, `clientOfflineIdleSeconds`
+    /// and `clientOfflineMaxSeconds` (see docs/configuration.md).
+    #[schema(value_type = Option<Object>)]
+    pub sessions: Option<hekatekey_identity::session_lifetimes::LifetimeOverrides>,
+    /// How long an authorization code of this organization is good (10 to
+    /// 600 seconds).
+    pub authorization_code_ttl_seconds: Option<i64>,
+    /// How long a sign-in at a client of this organization may take (60 to
+    /// 3600 seconds).
+    pub interaction_ttl_seconds: Option<i64>,
+    /// How long a device code is good (60 to 3600 seconds).
+    pub device_code_ttl_seconds: Option<i64>,
+    /// How often a device may ask for its tokens (1 to 60 seconds).
+    pub device_interval_seconds: Option<i64>,
+    /// How long a link in an email the user asked for is good (60 to 86400
+    /// seconds).
+    pub user_link_ttl_seconds: Option<i64>,
+    /// How long a link in an email an administrator sent is good (60 to
+    /// 86400 seconds).
+    pub admin_link_ttl_seconds: Option<i64>,
     /// Second-factor wait for sign-ins into this organization (30 to 1800
     /// seconds).
     pub mfa_challenge_ttl_seconds: Option<i64>,

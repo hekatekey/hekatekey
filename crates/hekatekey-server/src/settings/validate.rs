@@ -180,6 +180,9 @@ impl GlobalSettings {
             errors.push("mailer", "must be `log` or `none`");
         }
         errors.range("sessionTtlHours", self.session_ttl_hours, 1, 8760);
+        if let Some(seconds) = self.session_idle_timeout_seconds {
+            errors.range("sessionIdleTimeoutSeconds", seconds, 60, 365 * 86_400);
+        }
     }
 
     fn validate_login_hardening(&self, errors: &mut SettingsErrors) {
@@ -510,8 +513,36 @@ impl GlobalSettings {
 impl OrganizationSettings {
     pub fn validate(&self) -> Result<(), SettingsErrors> {
         let mut errors = SettingsErrors::default();
-        if let Some(hours) = self.session_ttl_hours {
-            errors.range("sessionTtlHours", hours, 1, 8760);
+        for (field, message) in self.sessions.iter().flat_map(|own| own.problems()) {
+            errors.push(&format!("sessions.{field}"), message);
+        }
+        let code = self.authorization_code_ttl_seconds;
+        for (field, value, min, max) in [
+            ("authorizationCodeTtlSeconds", code, 10, 600),
+            (
+                "interactionTtlSeconds",
+                self.interaction_ttl_seconds,
+                60,
+                3600,
+            ),
+            (
+                "deviceCodeTtlSeconds",
+                self.device_code_ttl_seconds,
+                60,
+                3600,
+            ),
+            ("deviceIntervalSeconds", self.device_interval_seconds, 1, 60),
+            ("userLinkTtlSeconds", self.user_link_ttl_seconds, 60, 86_400),
+            (
+                "adminLinkTtlSeconds",
+                self.admin_link_ttl_seconds,
+                60,
+                86_400,
+            ),
+        ] {
+            if let Some(value) = value {
+                errors.range(field, value, min, max);
+            }
         }
         if let Some(seconds) = self.mfa_challenge_ttl_seconds {
             errors.range("mfaChallengeTtlSeconds", seconds, 30, 1800);

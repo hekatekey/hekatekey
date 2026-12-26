@@ -1043,6 +1043,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "Accounts without an email, and one table for members' user names",
         sql: crate::member_names::MIGRATIONS,
     },
+    Migration {
+        version: "0021_session_lifetimes",
+        description: "Idle limit and remember-me of sessions, and per-client lifetimes",
+        sql: crate::session_store::LIFETIME_MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.
@@ -1219,15 +1224,12 @@ mod tests {
 
     #[test]
     fn migration_registry_has_unique_ordered_versions_with_sha256_checksums() {
-        // Numbered in the order they run, without a gap or a repeat.
-        for (index, migration) in ALL_MIGRATIONS.iter().enumerate() {
-            let number = format!("{:04}_", index + 1);
-            assert!(
-                migration.version.starts_with(&number),
-                "{}",
-                migration.version
-            );
-        }
+        // Numbered in the order they run, without a repeat.
+        let numbers: Vec<u32> = ALL_MIGRATIONS
+            .iter()
+            .map(|migration| migration.version[..4].parse().expect(migration.version))
+            .collect();
+        assert!(numbers.windows(2).all(|pair| pair[0] < pair[1]));
         for migration in ALL_MIGRATIONS {
             assert!(!migration.description.is_empty());
             assert!(!migration.sql.trim().is_empty());

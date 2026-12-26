@@ -18,6 +18,7 @@ use hekatekey_identity::oauth_client::{ClientMetadata, ClientSource, NewOAuthCli
 use hekatekey_identity::refresh::{
     FamilyRevocationReason, NewRefreshFamily, RefreshExchange, RefreshRejection,
 };
+use hekatekey_identity::session::SessionLimits;
 use hekatekey_identity::signing_key::{generate_signing_key, KeyEncryptionKey, SigningKeyState};
 use hekatekey_storage_contract::Stores;
 use support::{drop_table, stores, test_table};
@@ -53,9 +54,14 @@ async fn account(stores: &Stores) -> Account {
         .upsert_user(user, Some(&email), None)
         .await
         .unwrap();
-    let session = stores
-        .sessions
-        .create_session(Uuid::new_v4(), user, org, DAY, None, None);
+    let session = stores.sessions.create_session(
+        Uuid::new_v4(),
+        user,
+        org,
+        SessionLimits::lasting(DAY),
+        None,
+        None,
+    );
     let session = session.await.unwrap().session_id;
     Account { org, user, session }
 }

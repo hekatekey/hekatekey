@@ -515,7 +515,7 @@ async fn plan(
             client.policy.clone()
         })
         .map_err(|e| seed_error(&what, format!("policy: {e}")))?;
-        let problems = policy.problems();
+        let problems = policy.problems(settings.tokens.access_token_ttl);
         if !problems.is_empty() {
             return Err(seed_error(&what, problems.join("; ")));
         }

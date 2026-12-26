@@ -89,9 +89,41 @@ normalized: trimmed, without a trailing slash.
 | `signup` | string | `"invite-only"` | global | `open` (anyone may create an account and organization), `first-account-only` (only while no account exists — after `hekatekey init` this means invitation only), `invite-only` (accounts are created only by accepting an invitation). An identity provider on the internet should not let strangers create organizations; opt into `open` deliberately. |
 | `mailer` | string | `"log"` | global | `log` writes each email to the log (recipient redacted at `info`, full body only at `debug`); `none` drops them. Neither delivers. With an `[smtp]` section in `hekatekey.toml`, email goes through that relay and this setting is not used; without one, the server warns at start. A host can also plug in a provider through the library (`HekatekeyState::with_mailer`). |
 | `secureCookies` | bool | `false` | global | Add `Secure` to the session cookie. Turn on whenever the server is reached over HTTPS. |
-| `sessionTtlHours` | integer 1–8760 | `168` | global, **organization** | Lifetime of a sign-in session in that organization. |
+| `sessionTtlHours` | integer 1–8760 | `168` | global | Lifetime of a sign-in session. An organization has `sessions.maxSeconds` instead. |
+| `sessionIdleTimeoutSeconds` | integer 60–31536000 or `null` | `null` | global | A session unused this long ends. `null`: only its lifetime ends it. An organization has `sessions.idleSeconds`. |
+| `userLinkTtlSeconds` | integer 60–86400 | `3600` | **organization** only | How long the link of a password reset asked for on the organization's own pages is good. |
+| `adminLinkTtlSeconds` | integer 60–86400 | `3600` | **organization** only | The same for one an administrator sent (`execute-actions-email`, whose `lifespan` wins). |
 | `loginWithEmailAllowed` | bool | `true` | **organization** only | Whether members may sign in to this organization with their email besides their user name. `false`: the user name only (a member who was never given one keeps signing in with the email, which is then the user name). Only where the organization is known: its realm endpoints and its own clients. Also changed by the realm's Admin API. |
 | `registrationEmailAsUsername` | bool | `false` | **organization** only | The realm Admin and Account APIs take the email as the user name: a `username` sent is not used, and a user without an email is refused. |
+
+#### Session lifetimes of an organization
+
+`sessions` in an organization's settings; the realm's Admin API changes the
+same values under Keycloak's names. All are seconds, from 1 to 315360000 (ten
+years), and what is absent follows the deployment.
+
+| Field | Keycloak | Meaning |
+|---|---|---|
+| `idleSeconds` | `ssoSessionIdleTimeout` | A session unused this long ends. |
+| `maxSeconds` | `ssoSessionMaxLifespan` | A session ends this long after the sign-in. |
+| `rememberMe` | `rememberMe` | `true`: the sign-in page asks, and a session not to be remembered ends with the browser window. `false`: all do. Absent: nobody is asked and the cookie stays as long as the session. |
+| `rememberMeIdleSeconds`, `rememberMeMaxSeconds` | `ssoSessionIdleTimeoutRememberMe`, `ssoSessionMaxLifespanRememberMe` | Those of a remembered session, when longer. |
+| `clientIdleSeconds`, `clientMaxSeconds` | `clientSessionIdleTimeout`, `clientSessionMaxLifespan` | Refresh tokens in a session. `0`: as the session's, which is also what they are when only the session's is set. |
+| `offlineIdleSeconds` | `offlineSessionIdleTimeout` | An `offline_access` token unused this long ends. |
+| `offlineMaxEnabled`, `offlineMaxSeconds` | `offlineSessionMaxLifespanEnabled`, `offlineSessionMaxLifespan` | Its lifetime. `false`: none, which here is ten years. |
+| `clientOfflineIdleSeconds`, `clientOfflineMaxSeconds` | `clientOfflineSessionIdleTimeout`, `clientOfflineSessionMaxLifespan` | Those of one client's offline access, within the above. |
+
+The deployment's refresh tokens have `tokens.refreshIdleTimeoutSeconds` and
+`tokens.refreshAbsoluteLifetimeSeconds`, offline or not. A client can have
+lifetimes of its own: `lifetimes` in its policy (`accessTokenSeconds`,
+`sessionIdleSeconds`, `sessionMaxSeconds`, `offlineSessionIdleSeconds`,
+`offlineSessionMaxSeconds`), or Keycloak's `access.token.lifespan` and
+`client.session.*` attributes. No online refresh token outlives its session.
+
+Using a session is stored at most every 5 minutes or tenth of its idle limit,
+whichever is shorter, so one can end that much before the limit. A changed idle
+limit holds from the session's next use, a changed lifetime from the next
+sign-in.
 
 A sign-in that names no organization (`POST /auth/login`, passkeys, a client
 of every organization outside a realm) takes the email only: user names belong
@@ -156,8 +188,8 @@ APIs. Imported hashes are kept as they are.
 | `issuer` | URL or `null` | `null` (→ `publicUrl`) | global | `iss` of every token and the base of every URL in the metadata document: the absolute URL this server's API is reached at, including any path prefix. It must be `https` (plain `http` only on a loopback host, for development) and have no query or fragment: every endpoint URL the metadata publishes is built from it (RFC 8414 §2, RFC 7009 §2). The same applies to `publicUrl` when it stands in for a missing `issuer`. With neither `issuer` nor `publicUrl` the token routes answer 404. When it has a path (`https://id.example.com/tenant`), the RFC 8414 metadata is also served at `/.well-known/oauth-authorization-server/tenant`. |
 | `tokens.audience` | string or `null` | `null` (→ issuer) | global | `aud` of every access token. |
 | `tokens.accessTokenTtlSeconds` | integer 60–3600 | `600` | global, **organization** (`accessTokenTtlSeconds`) | Access-token lifetime. An organization may shorten it, never lengthen it: a longer override is capped at the global value, because signing keys are retired on the global lifetime's schedule. |
-| `tokens.refreshIdleTimeoutSeconds` | integer 300–31536000 | `1209600` (14 days) | global | A refresh token unused this long expires. |
-| `tokens.refreshAbsoluteLifetimeSeconds` | integer ≥ idle timeout, ≤ 31536000 | `2592000` (30 days) | global | Hard limit of a refresh-token family; never past the session it came from. |
+| `tokens.refreshIdleTimeoutSeconds` | integer 300–31536000 | `1209600` (14 days) | global, **organization** (`sessions`) | A refresh token unused this long expires. |
+| `tokens.refreshAbsoluteLifetimeSeconds` | integer ≥ idle timeout, ≤ 31536000 | `2592000` (30 days) | global, **organization** (`sessions`) | Hard limit of a refresh-token family; never past the session it came from. |
 | `tokens.signingAlgorithm` | string | `"ML-DSA-65"` | global, **organization** (`signingAlgorithm`) | `ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`: the algorithm access tokens are signed with. A key for each always exists and is published in the JWKS (the organization's active key is listed first). On an organization, setting `signingAlgorithm` also sets its default for signed responses unless `responseSigningAlgorithm` is set; through the Keycloak Admin API it is exposed as the realm's `defaultSignatureAlgorithm`. |
 | `tokens.responseSigningAlgorithm` | string | `"ML-DSA-65"` | global, **organization** (`responseSigningAlgorithm`) | Same values: the algorithm of ID tokens, JARM responses, back-channel logout tokens and JWT introspection responses for a client that registered none, and what a newly registered client gets as `id_token_signed_response_alg`. On an organization, omitting it follows the organization's `signingAlgorithm` when set, otherwise the global value. A client whose library cannot verify ML-DSA registers `ES256`, `PS256` or `RS256` (OpenID Connect Registration and RFC 9701 name RS256 as the default; Hekatekey deliberately does not). FAPI 2.0 clients always get PS256 or ES256. |
 | `tokens.keyRetireGraceSeconds` | integer 0–86400 | `90` | global | How much longer than the access-token lifetime a rotated-out key stays in the JWKS. A safe floor (lifetime + key cache + clock leeway) always applies. A rotation publishes the new key before it signs: see [Rotating signing keys](#rotating-signing-keys). |
@@ -249,8 +281,8 @@ agent asking a person to approve a payment with the three together.
 | Field | Type | Default | Scope | Meaning |
 |---|---|---|---|---|
 | `deviceAuthorization.enabled` | bool | `true` | global | Offer the device grant: `POST /oauth/device_authorization`, the `/device` page, and the grant type in metadata (`device_authorization_endpoint`) and registration. Only clients registered for `urn:ietf:params:oauth:grant-type:device_code` use it. |
-| `deviceAuthorization.codeTtlSeconds` | integer 60–3600 | `600` | global | Lifetime of a device code and its user code. |
-| `deviceAuthorization.intervalSeconds` | integer 1–60 | `5` | global | Seconds a device waits between polls; polling faster answers `slow_down` and adds 5 seconds for good. |
+| `deviceAuthorization.codeTtlSeconds` | integer 60–3600 | `600` | global, **organization** (`deviceCodeTtlSeconds`) | Lifetime of a device code and its user code. |
+| `deviceAuthorization.intervalSeconds` | integer 1–60 | `5` | global, **organization** (`deviceIntervalSeconds`) | Seconds a device waits between polls; polling faster answers `slow_down` and adds 5 seconds for good. |
 | `deviceAuthorization.userCodeRateLimit.maxRequests` / `.windowSeconds` | integers 1–1000 / 1–86400 | `10` / `300` | global | Codes one client address may submit on `/device` per window (found or not); over it, 429. User codes are 8 characters of `BCDFGHJKLMNPQRSTVWXZ` (34.5 bits); with this limit, guessing a live one is infeasible (RFC 8628 §5.1). |
 | `ciba.enabled` | bool | `false` | global | Offer CIBA: `POST /oauth/bc-authorize`, the `/approve/{id}` page, the inbox (`GET /auth/approvals`, `POST /auth/approvals/{id}`), and the grant type and `backchannel_*` metadata. Off by default: it lets clients make this server contact users. |
 | `ciba.defaultExpirySeconds` | integer 30–3600 | `300` | global | Lifetime of a request without `requested_expiry`. |
@@ -291,8 +323,8 @@ the client did not register (when it registered
 
 | Field | Type | Default | Scope | Meaning |
 |---|---|---|---|---|
-| `oauth.authorizationCodeTtlSeconds` | integer 10–600 | `60` | global | Lifetime of an authorization code. Codes are single-use; a second presentation revokes everything the first one produced. |
-| `oauth.interactionTtlSeconds` | integer 60–3600 | `900` | global | How long a sign-in started at `/oauth/authorize` may take (login, second factor, organization choice, consent). |
+| `oauth.authorizationCodeTtlSeconds` | integer 10–600 | `60` | global, **organization** (`authorizationCodeTtlSeconds`) | Lifetime of an authorization code. Codes are single-use; a second presentation revokes everything the first one produced. |
+| `oauth.interactionTtlSeconds` | integer 60–3600 | `900` | global, **organization** (`interactionTtlSeconds`) | How long a sign-in started at `/oauth/authorize` may take (login, second factor, organization choice, consent). |
 | `oauth.idTokenTtlSeconds` | integer 60–86400 | `3600` | global | Lifetime of an ID token. |
 | `oauth.pushedRequestTtlSeconds` | integer 10–599 | `60` | global | Lifetime of a pushed authorization request's `request_uri` (`expires_in` of `POST /oauth/par`, RFC 9126). It only has to cover the redirect to `/oauth/authorize`: once the browser arrives, the sign-in has `oauth.interactionTtlSeconds`. A `request_uri` authorizes once. |
 | `oauth.requirePushedAuthorizationRequests` | boolean | `false` | global | Refuse every authorization request that does not come through `POST /oauth/par` (published as `require_pushed_authorization_requests`). A client can require it for itself with the `require_pushed_authorization_requests` metadata. |

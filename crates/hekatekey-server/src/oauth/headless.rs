@@ -249,6 +249,7 @@ pub struct StepInput {
     pub csrf: String,
     pub email: Option<String>,
     pub password: Option<String>,
+    pub remember_me: bool,
     pub code: Option<String>,
     pub organization_id: Option<String>,
     pub decision: Option<String>,
@@ -259,7 +260,7 @@ pub struct StepInput {
     params(("id" = Uuid, Path, description = "The interaction id"),
            ("step" = String, Path, description = "login, mfa, organization or consent")),
     request_body(content = String, content_type = "application/json",
-                 description = "{csrf, email, password} | {csrf, code} | {csrf, organizationId} | {csrf, decision}"),
+                 description = "{csrf, email, password, rememberMe?} | {csrf, code} | {csrf, organizationId} | {csrf, decision}"),
     responses((status = 200, description = "The new state (as GET)"),
               (status = 400, description = "Bad input or CSRF token"),
               (status = 429, description = "Too many attempts from this address")))]
@@ -294,6 +295,7 @@ pub async fn post_step(
                 &mut interaction,
                 input.email.as_deref().unwrap_or_default(),
                 input.password.as_deref().unwrap_or_default(),
+                input.remember_me,
             )
             .await
         }

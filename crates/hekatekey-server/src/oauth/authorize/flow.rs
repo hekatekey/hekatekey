@@ -763,6 +763,13 @@ pub(super) async fn establish_session(
     if !flow.in_browser {
         return Ok(None);
     }
+    // A session that only changes organization stays remembered.
+    let remember_me = if identity.fresh {
+        let interaction = flow.interaction.as_ref();
+        interaction.is_some_and(|i| i.state.remember_me)
+    } else {
+        flow.browser.as_ref().is_some_and(|b| b.remember_me)
+    };
     let new = crate::auth::routes::start_oidc_session(
         state,
         identity.user_id,
@@ -770,6 +777,7 @@ pub(super) async fn establish_session(
         client_ctx,
         identity.auth_time,
         &identity.amr,
+        remember_me,
     )
     .await?;
     if let Some(previous) = &flow.browser {
@@ -971,15 +979,19 @@ pub(super) async fn issue_code(
         if let Some(session_state) = session_state {
             params.push(("session_state", session_state));
         }
+        let remembered = flow.browser.as_ref().is_some_and(|b| b.remember_me);
+        let lasting = settings.tokens.sessions.cookie(remembered);
         flow.cookies
             .extend(crate::logout::session::browser_state_cookie(
                 &settings.auth,
                 session_id,
+                lasting,
             ));
         flow.cookies
             .extend(crate::keycloak::login_status::session_cookie(
                 &settings.auth,
                 session_id,
+                lasting,
             ));
     }
     params.extend(crate::ui::required_action::response_params(flow));

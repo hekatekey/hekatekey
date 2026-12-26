@@ -979,6 +979,8 @@ mod tests {
             revoked_at: None,
             ip_address: None,
             user_agent: None,
+            idle_expires_at: None,
+            remember_me: false,
         };
         let view = session_view(&session, session.session_id);
         assert!(view.current);

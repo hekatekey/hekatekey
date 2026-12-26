@@ -60,7 +60,7 @@ mod tests {
         defaults.validate().unwrap();
         let effective = defaults.to_effective();
         let auth = AuthConfig::default();
-        assert_eq!(effective.auth.session_ttl, auth.session_ttl);
+        assert_eq!(effective.tokens.sessions.max, chrono::Duration::hours(168));
         assert_eq!(effective.auth.signup, auth.signup);
         assert_eq!(effective.auth.mailer, auth.mailer);
         assert!(!effective.auth.secure_cookies);
@@ -273,7 +273,7 @@ mod tests {
             &[(
                 org,
                 json!({
-                    "sessionTtlHours": 2,
+                    "sessions": { "maxSeconds": 7200 },
                     "mfaChallengeTtlSeconds": 60,
                     "accessTokenTtlSeconds": 3600
                 }),
@@ -281,9 +281,9 @@ mod tests {
         )
         .unwrap();
         let global = snapshot.global();
-        assert_eq!(global.auth.session_ttl, Duration::hours(24));
+        assert_eq!(global.tokens.sessions.max, Duration::hours(24));
         let overridden = snapshot.for_org(org);
-        assert_eq!(overridden.auth.session_ttl, Duration::hours(2));
+        assert_eq!(overridden.tokens.sessions.max, Duration::hours(2));
         assert_eq!(
             overridden.hardening.mfa_challenge_ttl,
             Duration::seconds(60)
@@ -297,7 +297,7 @@ mod tests {
         assert_eq!(overridden.hardening.lockout, global.hardening.lockout);
         // An organization without overrides gets the global settings.
         assert_eq!(
-            snapshot.for_org(other).auth.session_ttl,
+            snapshot.for_org(other).tokens.sessions.max,
             Duration::hours(24)
         );
 
@@ -315,7 +315,7 @@ mod tests {
     #[test]
     fn organization_documents_are_validated() {
         assert!(parse_organization(&json!({})).is_ok());
-        assert!(parse_organization(&json!({ "sessionTtlHours": 0 })).is_err());
+        assert!(parse_organization(&json!({ "sessions": { "maxSeconds": 0 } })).is_err());
         assert!(parse_organization(&json!({ "mfaChallengeTtlSeconds": 5 })).is_err());
         assert!(parse_organization(&json!({ "accessTokenTtlSeconds": 7200 })).is_err());
     }

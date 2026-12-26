@@ -33,6 +33,7 @@ use hekatekey_identity::keycloak_client::{
     POST_LOGOUT_REDIRECT_URIS,
 };
 use hekatekey_identity::keycloak_import::hekatekey_client_id;
+use hekatekey_identity::keycloak_realm::{self, client_lifetimes};
 use hekatekey_identity::oauth_client::{
     generate_client_secret, ClientSource, NewOAuthClient, OAuthClient, TokenEndpointAuthMethod,
 };
@@ -41,7 +42,9 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use super::{created, db, object, page, Admin, KcError, KcResult, Realm};
+use super::{
+    created, db, log_without_effect, object, page, without_effect, Admin, KcError, KcResult, Realm,
+};
 use crate::auth::login_hardening::ClientContext;
 use crate::clients::registration::{audit, current_secret, issue_given_secret, prepare_metadata};
 use crate::{HekatekeyState, Principal};
@@ -234,6 +237,9 @@ fn attributes(
             all.remove(PKCE_METHOD);
         }
     }
+    all.extend(keycloak_realm::client_lifetime_attributes(
+        &policy.lifetimes,
+    ));
     all
 }
 
@@ -349,6 +355,7 @@ fn check_policy(
     current: &StoredClientPolicy,
     wanted: &StoredClientPolicy,
     fapi: bool,
+    longest: chrono::Duration,
 ) -> KcResult<()> {
     if wanted == current {
         return Ok(());
@@ -359,11 +366,21 @@ fn check_policy(
     if !admin.operator && (current.all_organizations || skips_consent) {
         return Err(KcError::forbidden());
     }
-    let problems = ClientPolicy::from(wanted.clone()).problems();
+    let problems = ClientPolicy::from(wanted.clone()).problems(longest);
     if !problems.is_empty() {
         return Err(KcError::bad_request(problems.join("; ")));
     }
     Ok(())
+}
+
+/// A field Keycloak does not have is refused, as there.
+fn check_fields(body: &Map<String, Value>) -> KcResult<()> {
+    match keycloak_realm::client_unknown(body).first() {
+        None => Ok(()),
+        Some(field) => Err(KcError::bad_request(format!(
+            "Unrecognized field {field:?} (class ClientRepresentation)"
+        ))),
+    }
 }
 
 /// The client a representation asks for, over `base` (the current one on an
@@ -508,6 +525,7 @@ fn apply(body: &Map<String, Value>, base: Parts) -> KcResult<Parts> {
         .and_then(Value::as_object)
         .is_some_and(|a| a.contains_key(PKCE_METHOD));
     // A client that becomes confidential keeps PKCE unless told otherwise.
+    policy.lifetimes = client_lifetimes(&attributes).map_err(KcError::bad_request)?;
     policy.require_pkce = public
         || attributes.get(PKCE_METHOD) == Some(&json!("S256"))
         || (was_public && policy.require_pkce && !pkce_given);
@@ -534,6 +552,7 @@ fn apply(body: &Map<String, Value>, base: Parts) -> KcResult<Parts> {
     attributes.retain(|name, value| match name.as_str() {
         POST_LOGOUT_REDIRECT_URIS => value.as_str().is_some_and(|v| v.contains('+')),
         PKCE_METHOD => public,
+        name if keycloak_realm::is_client_lifetime(name) => false,
         _ => !in_force.contains_key(name),
     });
     extras.insert("attributes".into(), Value::Object(attributes));
@@ -589,13 +608,14 @@ pub(super) async fn get(
     State(state): State<HekatekeyState>,
     admin: Admin,
     Path((realm, id)): Path<(String, String)>,
-) -> KcResult<Json<Value>> {
+) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
     let client = client_by_uuid(&state, &realm, &id).await?;
     let ids = ClientIds::load(&state, &realm).await?;
-    Ok(Json(
-        full(&state, &client, ids.of(&client.client_id)).await?,
-    ))
+    let shown = full(&state, &client, ids.of(&client.client_id)).await?;
+    let inert = shown.as_object().map(keycloak_realm::client_without_effect);
+    let response = Json(shown).into_response();
+    Ok(without_effect(response, &inert.unwrap_or_default()))
 }
 
 fn actor(admin: &Admin) -> Option<Uuid> {
@@ -614,6 +634,7 @@ pub(super) async fn create(
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
     let body = object(body)?;
+    check_fields(&body)?;
     let keycloak_id = body
         .get("clientId")
         .and_then(Value::as_str)
@@ -651,6 +672,7 @@ pub(super) async fn create(
             &before,
             &parts.policy,
             settings.fapi_profile.is_fapi(),
+            settings.tokens.longest_access_token_ttl,
         )?;
         parts
     };
@@ -736,15 +758,14 @@ pub(super) async fn create(
         "keycloak-admin",
     )
     .await;
-    Ok(created(
-        &state,
-        &format!(
-            "/admin/realms/{}/clients/{}",
-            realm.name,
-            client_uuid(&client.client_id)
-        ),
-    )
-    .await)
+    let path = format!(
+        "/admin/realms/{}/clients/{}",
+        realm.name,
+        client_uuid(&client.client_id)
+    );
+    let inert = keycloak_realm::client_without_effect(&body);
+    log_without_effect("client", &keycloak_id, &inert);
+    Ok(without_effect(created(&state, &path).await, &inert))
 }
 
 pub(super) async fn update(
@@ -753,10 +774,11 @@ pub(super) async fn update(
     context: ClientContext,
     Path((realm, id)): Path<(String, String)>,
     Json(body): Json<Value>,
-) -> KcResult<StatusCode> {
+) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
     let client = client_by_uuid(&state, &realm, &id).await?;
     let body = object(body)?;
+    check_fields(&body)?;
     let ids = ClientIds::load(&state, &realm).await?;
     if let Some(wanted) = body.get("clientId").and_then(Value::as_str) {
         if wanted != ids.of(&client.client_id) {
@@ -786,6 +808,7 @@ pub(super) async fn update(
         &current_policy,
         &policy,
         settings.fapi_profile.is_fapi(),
+        settings.tokens.longest_access_token_ttl,
     )?;
     let mut wanted = wanted;
     if settings.fapi_profile.is_fapi() {
@@ -873,7 +896,10 @@ pub(super) async fn update(
         "keycloak-admin",
     )
     .await;
-    Ok(StatusCode::NO_CONTENT)
+    let inert = keycloak_realm::client_without_effect(&body);
+    log_without_effect("client", ids.of(&client.client_id), &inert);
+    let response = StatusCode::NO_CONTENT.into_response();
+    Ok(without_effect(response, &inert))
 }
 
 async fn set_secret(

@@ -8,6 +8,7 @@ use hekatekey_identity::refresh::{
     generate_refresh_token, hash_refresh_token, FamilyRevocationReason, NewRefreshFamily,
     RefreshExchange, RefreshPolicy, RefreshRejection,
 };
+use hekatekey_identity::session::SessionLimits;
 use hekatekey_identity::signing_key::{
     generate_signing_key, generate_signing_key_for, publishable_jwks, KeyEncryptionKey,
     SigningAlgorithm, SigningKeyState,
@@ -24,9 +25,14 @@ struct Account {
 
 async fn sign_in(stores: &Stores, org: Uuid, user: Uuid) -> Uuid {
     let ttl = Duration::days(7);
-    let session = stores
-        .sessions
-        .create_session(Uuid::new_v4(), user, org, ttl, None, None);
+    let session = stores.sessions.create_session(
+        Uuid::new_v4(),
+        user,
+        org,
+        SessionLimits::lasting(ttl),
+        None,
+        None,
+    );
     session.await.unwrap().session_id
 }
 

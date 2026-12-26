@@ -404,6 +404,7 @@ pub async fn verify_mfa(
         org_id,
         &client,
         &password_authentication(Some(method)),
+        false,
     )
     .await?;
     record_sign_in(auth, user_id, org_id, &client, method).await;

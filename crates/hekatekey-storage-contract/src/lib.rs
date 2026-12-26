@@ -124,6 +124,7 @@ macro_rules! identity_contract {
             identity::group_parent_must_belong_to_the_same_org,
             identity::authenticate_with_correct_wrong_and_unknown_credentials,
             identity::session_created_then_revoked_is_no_longer_active,
+            identity::an_idle_session_ends_and_never_comes_back,
             identity::revoke_all_sessions_for_user_signs_out_everywhere,
             identity::totp_confirm_with_correct_code_activates,
             identity::totp_confirm_with_wrong_code_is_rejected_and_does_not_activate,

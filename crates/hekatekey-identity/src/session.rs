@@ -115,17 +115,62 @@ pub struct Session {
     pub revoked_at: Option<DateTime<Utc>>,
     pub ip_address: Option<String>,
     pub user_agent: Option<String>,
+    /// When the session ends unless it is used before; `None`: it has no
+    /// idle limit.
+    pub idle_expires_at: Option<DateTime<Utc>>,
+    /// The user asked to be remembered at sign-in: the session follows the
+    /// remember-me lifetimes.
+    pub remember_me: bool,
+}
+
+/// How long a new session lasts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionLimits {
+    /// From sign-in, however much it is used.
+    pub max: Duration,
+    /// Without use; `None`: no idle limit.
+    pub idle: Option<Duration>,
+    pub remember_me: bool,
+}
+
+impl SessionLimits {
+    /// `max` and nothing else.
+    pub fn lasting(max: Duration) -> Self {
+        SessionLimits {
+            max,
+            idle: None,
+            remember_me: false,
+        }
+    }
+}
+
+/// Whether the use of `session` at `now` must be stored. At most every
+/// `interval`; more often under a short idle limit, whose end is then never
+/// more than a tenth early.
+pub fn needs_touch(
+    session: &Session,
+    now: DateTime<Utc>,
+    interval: Duration,
+    idle: Option<Duration>,
+) -> bool {
+    if idle.is_some() != session.idle_expires_at.is_some() {
+        return true;
+    }
+    let every = idle.map_or(interval, |idle| interval.min(idle / 10));
+    now - session.last_seen_at > every
 }
 
 /// Whether `session` is still usable as of `now` — neither revoked nor
-/// past its `expires_at`. Zero I/O: the caller has already fetched the
+/// past its `expires_at` or its idle limit. Zero I/O: the caller has already fetched the
 /// [`Session`] row (via [`SessionStore::get_session`]); this function only
 /// interprets it. Every caller that authenticates a request BY session
 /// token must run this check — [`SessionStore::get_session`] itself does
 /// not reject an expired/revoked row, deliberately (see that method's doc
 /// comment).
 pub fn is_session_active(session: &Session, now: DateTime<Utc>) -> bool {
-    session.revoked_at.is_none() && session.expires_at > now
+    session.revoked_at.is_none()
+        && session.expires_at > now
+        && session.idle_expires_at.is_none_or(|at| at > now)
 }
 
 /// What a host needs to implement to back session data with its own
@@ -134,7 +179,7 @@ pub fn is_session_active(session: &Session, now: DateTime<Utc>) -> bool {
 pub trait SessionStore: Send + Sync {
     /// Create a new active session, `session_id` (of a fresh
     /// [`SessionToken`]), for `user_id` with `org_id` as its
-    /// active organization, valid for `ttl` from now. `ip_address`/
+    /// active organization, lasting `limits` from now. `ip_address`/
     /// `user_agent` are opaque metadata this trait never interprets (a
     /// host may want them for an audit trail or a "your active sessions"
     /// UI) — pass `None` for either if unavailable.
@@ -143,7 +188,7 @@ pub trait SessionStore: Send + Sync {
         session_id: Uuid,
         user_id: Uuid,
         org_id: Uuid,
-        ttl: Duration,
+        limits: SessionLimits,
         ip_address: Option<&str>,
         user_agent: Option<&str>,
     ) -> Result<Session, Error>;
@@ -166,14 +211,15 @@ pub trait SessionStore: Send + Sync {
     async fn get_session(&self, session_id: Uuid) -> Result<Session, Error>;
 
     /// Bump `last_seen_at` to now. A host typically calls this once per
-    /// request (or throttled, e.g. at most once a minute) on the session
-    /// backing that request — purely observational, never changes
-    /// `expires_at`. Errors with [`Error::NotFound`] if the
+    /// request (or throttled, see [`needs_touch`]) on the session backing
+    /// that request. The session's idle limit becomes `idle` from now
+    /// (`None`: none), unless it has already passed: a session that ended
+    /// idle never comes back. Never changes `expires_at`. Errors with [`Error::NotFound`] if the
     /// session doesn't exist; a caller touching an expired-but-not-yet-
     /// revoked session is not an error at the storage level (that's what
     /// [`is_session_active`] is for) — this method only ever updates the
     /// timestamp.
-    async fn touch_session(&self, session_id: Uuid) -> Result<(), Error>;
+    async fn touch_session(&self, session_id: Uuid, idle: Option<Duration>) -> Result<(), Error>;
 
     /// Revoke exactly one session. Errors with
     /// [`Error::NotFound`] if it doesn't exist. Idempotent in
@@ -215,7 +261,41 @@ mod tests {
             revoked_at,
             ip_address: None,
             user_agent: None,
+            idle_expires_at: None,
+            remember_me: false,
         }
+    }
+
+    #[test]
+    fn an_idle_session_is_not_active() {
+        let now = Utc::now();
+        let mut session = sample_session(None, now + Duration::hours(1));
+        session.idle_expires_at = Some(now);
+        assert!(!is_session_active(&session, now));
+        session.idle_expires_at = Some(now + Duration::seconds(1));
+        assert!(is_session_active(&session, now));
+    }
+
+    #[test]
+    fn use_is_stored_often_enough_for_the_idle_limit() {
+        let now = Utc::now();
+        let five = Duration::minutes(5);
+        let mut session = sample_session(None, now + Duration::hours(9));
+        let seen = |session: &mut Session, ago| session.last_seen_at = now - Duration::seconds(ago);
+        seen(&mut session, 299);
+        assert!(!needs_touch(&session, now, five, None));
+        seen(&mut session, 301);
+        assert!(needs_touch(&session, now, five, None));
+        // An idle limit that came or went is stored at the next use.
+        seen(&mut session, 0);
+        let idle = Some(Duration::minutes(10));
+        assert!(needs_touch(&session, now, five, idle));
+        session.idle_expires_at = Some(now + five);
+        assert!(needs_touch(&session, now, five, None));
+        seen(&mut session, 59);
+        assert!(!needs_touch(&session, now, five, idle));
+        seen(&mut session, 61);
+        assert!(needs_touch(&session, now, five, idle));
     }
 
     #[test]

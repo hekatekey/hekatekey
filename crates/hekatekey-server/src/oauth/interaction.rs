@@ -97,6 +97,9 @@ pub struct InteractionState {
     /// What was typed as the sign-in name last (to re-fill it after an error).
     #[serde(default)]
     pub login_name: Option<String>,
+    /// The user asked to be remembered.
+    #[serde(default)]
+    pub remember_me: bool,
     /// A string key of the error to show on the next render.
     #[serde(default)]
     pub flash: Option<String>,
@@ -153,6 +156,7 @@ pub(crate) async fn create(
         consented: false,
         denied: false,
         login_name: None,
+        remember_me: false,
         flash: None,
         kc_action_status: None,
     };
@@ -248,6 +252,7 @@ pub struct BrowserSession {
     pub auth_time: DateTime<Utc>,
     pub amr: Vec<String>,
     pub expires_at: DateTime<Utc>,
+    pub remember_me: bool,
 }
 
 pub(crate) async fn browser_session(
@@ -260,7 +265,8 @@ pub(crate) async fn browser_session(
     session_by_id(state, session_id).await
 }
 
-/// [`browser_session`] for a known session id.
+/// [`browser_session`] for a known session id. Reading it uses it: its idle
+/// limit starts over.
 pub(crate) async fn session_by_id(
     state: &HekatekeyState,
     session_id: Uuid,
@@ -268,7 +274,8 @@ pub(crate) async fn session_by_id(
     let Ok(session) = state.sessions.get_session(session_id).await else {
         return Ok(None);
     };
-    if !is_session_active(&session, Utc::now()) {
+    let now = Utc::now();
+    if !is_session_active(&session, now) {
         return Ok(None);
     }
     let active_member = state
@@ -282,6 +289,7 @@ pub(crate) async fn session_by_id(
     {
         return Ok(None);
     }
+    crate::auth::session_used(state, &session, now).await?;
     let authentication = state
         .provider
         .oidc
@@ -298,6 +306,7 @@ pub(crate) async fn session_by_id(
         auth_time,
         amr,
         expires_at: session.expires_at,
+        remember_me: session.remember_me,
     }))
 }
 

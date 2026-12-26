@@ -19,6 +19,7 @@ use hekatekey_core::Error;
 use hekatekey_identity::authorization::{validate_resource_indicator, ResourceServer};
 use hekatekey_identity::oauth_client::{validate_redirect_uri, ApplicationType, OAuthClient};
 use hekatekey_identity::role::Role;
+use hekatekey_identity::session_lifetimes::ClientLifetimes;
 use hekatekey_postgres::StoredClientPolicy;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -67,6 +68,13 @@ pub struct ClientPolicy {
     /// the client's redirect URIs.
     #[serde(default)]
     pub web_origins: Vec<String>,
+    /// Token and session lifetimes of the client's own, in seconds:
+    /// `accessTokenSeconds` (60 to the deployment's), `sessionIdleSeconds`,
+    /// `sessionMaxSeconds`, `offlineSessionIdleSeconds` and
+    /// `offlineSessionMaxSeconds`. What is absent follows the organization.
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub lifetimes: ClientLifetimes,
 }
 
 fn yes() -> bool {
@@ -91,6 +99,7 @@ impl From<StoredClientPolicy> for ClientPolicy {
                 .fapi_profile
                 .and_then(|raw| serde_json::from_value(serde_json::Value::String(raw)).ok()),
             web_origins: stored.web_origins,
+            lifetimes: stored.lifetimes,
         }
     }
 }
@@ -107,12 +116,19 @@ impl ClientPolicy {
                 .fapi_profile
                 .map(|profile| profile.as_str().to_string()),
             web_origins: self.web_origins.clone(),
+            lifetimes: self.lifetimes.clone(),
         }
     }
 
-    /// Every problem with this policy.
-    pub fn problems(&self) -> Vec<String> {
-        let mut problems = Vec::new();
+    /// Every problem with this policy, with access tokens lasting at most
+    /// `longest`.
+    pub fn problems(&self, longest: chrono::Duration) -> Vec<String> {
+        let mut problems: Vec<String> = self
+            .lifetimes
+            .problems(longest)
+            .into_iter()
+            .map(|problem| format!("lifetimes.{problem}"))
+            .collect();
         if let Some(uri) = &self.headless_login_uri {
             if !self.first_party {
                 problems.push(
@@ -215,7 +231,8 @@ pub async fn put_client_policy(
 ) -> Result<Json<ClientPolicy>, ApiError> {
     crate::auth::settings_routes::require_operator(&state, &user).await?;
     let client = existing_client(&state, &client_id).await?;
-    let problems = policy.problems();
+    let longest = state.global_settings().await?.tokens.access_token_ttl;
+    let problems = policy.problems(longest);
     if !problems.is_empty() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, problems.join("; ")));
     }
@@ -589,7 +606,7 @@ mod tests {
             headless_origins: vec!["https://app.example/".into(), "http://evil.example".into()],
             ..ClientPolicy::default()
         };
-        let problems = bad.problems().join("; ");
+        let problems = bad.problems(chrono::Duration::hours(1)).join("; ");
         assert!(problems.contains("only first-party"));
         assert!(problems.contains("https URL"));
         assert!(problems.contains("https://app.example/"));
@@ -600,6 +617,6 @@ mod tests {
             headless_origins: vec!["https://app.example".into(), "http://localhost:3000".into()],
             ..ClientPolicy::default()
         };
-        assert!(good.problems().is_empty());
+        assert!(good.problems(chrono::Duration::hours(1)).is_empty());
     }
 }

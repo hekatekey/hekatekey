@@ -55,7 +55,11 @@ pub async fn session_token(
         .await
         .map_err(|_| unauthorized())?;
     let now = Utc::now();
-    let policy = config.refresh_policy();
+    let policy =
+        config
+            .settings
+            .sessions
+            .refresh(false, session.remember_me, &ClientLifetimes::default());
     let absolute = family_absolute_expiry(now, policy, session.expires_at);
     let scopes = role_scopes(auth, user.org_id, user.role).await?;
     let refresh_token = generate_refresh_token();
@@ -558,7 +562,7 @@ pub(super) async fn check_refresh_binding(
     scope: Option<&str>,
     proof: Option<&VerifiedProof>,
     certificate: Option<&ClientCertificate>,
-) -> Result<Option<String>, OAuthError> {
+) -> Result<(RefreshFamily, Option<String>), OAuthError> {
     let Some(inspected) = auth
         .tokens
         .refresh_store()
@@ -566,7 +570,7 @@ pub(super) async fn check_refresh_binding(
         .await
         .map_err(|e| OAuthError::server("reading a refresh token", e))?
     else {
-        return Ok(None);
+        return Err(OAuthError::invalid_grant("the refresh token is invalid"));
     };
     let status = &inspected.status;
     // Only the first-party session's families are refreshed here; an OAuth
@@ -613,7 +617,51 @@ pub(super) async fn check_refresh_binding(
             ));
         }
     }
-    Ok(bound_certificate)
+    Ok((inspected.status.family, bound_certificate))
+}
+
+/// A refresh token about to be used, and the session it is in.
+pub(crate) struct RefreshUse {
+    /// How long the next one is good without use.
+    pub idle_timeout: chrono::Duration,
+    session: Option<Session>,
+}
+
+/// What using a refresh token of `family` does, for a client with `own`
+/// lifetimes.
+pub(crate) async fn refresh_use(
+    auth: &HekatekeyState,
+    family: &RefreshFamily,
+    own: &ClientLifetimes,
+) -> Result<RefreshUse, OAuthError> {
+    // Offline access does not need its session, nor keep it.
+    let session = if family.offline {
+        None
+    } else {
+        auth.sessions.get_session(family.session_id).await.ok()
+    };
+    let remembered = session.as_ref().is_some_and(|s| s.remember_me);
+    let config = org_config(auth, family.org_id).await?;
+    let policy = config
+        .settings
+        .sessions
+        .refresh(family.offline, remembered, own);
+    Ok(RefreshUse {
+        idle_timeout: policy.idle_timeout,
+        session,
+    })
+}
+
+impl RefreshUse {
+    /// The token was good: its session was used, and stays (as in Keycloak).
+    pub(crate) async fn record(&self, auth: &HekatekeyState) -> Result<(), OAuthError> {
+        if let Some(session) = &self.session {
+            crate::auth::session_used(auth, session, Utc::now())
+                .await
+                .map_err(|e| OAuthError::server("loading settings", e.message()))?;
+        }
+        Ok(())
+    }
 }
 
 /// Bind refresh family `family_id` to the certificate with thumbprint
@@ -658,20 +706,16 @@ pub(crate) async fn refresh_grant_with(
     bind_to: Option<String>,
 ) -> Result<Response, OAuthError> {
     let service = &auth.tokens;
-    let global = token_config(auth, None)
-        .await
-        .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?
-        .ok_or_else(|| OAuthError::server("loading settings", "tokens not configured"))?;
-    let cnf_x5t = check_refresh_binding(auth, presented, scope, proof, certificate)
-        .await?
-        .or(bind_to);
+    let (family, bound) = check_refresh_binding(auth, presented, scope, proof, certificate).await?;
+    let cnf_x5t = bound.or(bind_to);
+    let used = refresh_use(auth, &family, &ClientLifetimes::default()).await?;
     let next = generate_refresh_token();
     let outcome = service
         .refresh
         .exchange(
             &hash_refresh_token(presented),
             &hash_refresh_token(&next),
-            global.refresh_policy().idle_timeout,
+            used.idle_timeout,
         )
         .await
         .map_err(|e| OAuthError::server("exchanging a refresh token", e))?;
@@ -708,6 +752,7 @@ pub(crate) async fn refresh_grant_with(
             ));
         }
     };
+    used.record(auth).await?;
     // The token rotated; whether the user may still act in the
     // organization is checked now, not frozen at sign-in.
     let membership = auth
@@ -868,6 +913,7 @@ pub(crate) async fn operator_password_grant(
         org_id,
         client,
         &crate::auth::routes::password_authentication(None),
+        false,
     )
     .await?;
     login_hardening::record_sign_in(auth, user.user_id, org_id, client, "password").await;
@@ -877,7 +923,11 @@ pub(crate) async fn operator_password_grant(
         .await
         .map_err(|e| internal_error("reading a session", e))?;
     let now = Utc::now();
-    let policy = config.refresh_policy();
+    let policy = config.settings.sessions.refresh(
+        false,
+        session_row.remember_me,
+        &ClientLifetimes::default(),
+    );
     let absolute = family_absolute_expiry(now, policy, session_row.expires_at);
     let scopes = role_scopes(auth, org_id, membership.role).await?;
     let refresh_token = generate_refresh_token();

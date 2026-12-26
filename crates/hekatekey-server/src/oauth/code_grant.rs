@@ -377,7 +377,11 @@ pub(crate) async fn issue_user_grant(
     let details = narrow_authorization_details(grant.authorization_details.as_ref(), request)?;
 
     let now = Utc::now();
-    let policy = config.refresh_policy();
+    let policy = config.settings.sessions.refresh(
+        grant.offline_access,
+        session.remember_me,
+        &authenticated.lifetimes,
+    );
     let absolute = if grant.offline_access {
         now + policy.absolute_lifetime
     } else {
@@ -608,7 +612,7 @@ async fn issue(
         client_id: client.client_id.clone(),
         role: Some(role),
         family_id: Some(family.family_id),
-        ttl: config.access_token_ttl(),
+        ttl: config.access_token_ttl_for(&authenticated.lifetimes),
         more_audiences: more,
         auth_time: context.auth_time.map(|at| at.timestamp()),
         acr: context.acr.clone(),
@@ -920,7 +924,6 @@ pub(crate) async fn oauth_client_refresh(
         }
     }
     let cnf_x5t = bound_x5t.or_else(|| authenticated.certificate_binding_with(proof.is_some()));
-    let global = org_config(auth, status.family.org_id).await?;
     // FAPI 2.0 §5.3.2.1-9: no rotation — the same refresh token again,
     // still bound to the client (and its DPoP key or certificate).
     let rotate = !authenticated.profile.is_fapi();
@@ -929,7 +932,10 @@ pub(crate) async fn oauth_client_refresh(
     } else {
         presented.to_string()
     };
-    let idle = global.refresh_policy().idle_timeout;
+    let used =
+        crate::auth::token_routes::refresh_use(auth, &status.family, &authenticated.lifetimes)
+            .await?;
+    let idle = used.idle_timeout;
     // Whether the user may still act in the organization is checked now,
     // not frozen at sign-in. The tokens are minted before the rotation, so
     // that the rotation and its `token_issued` audit event commit in one
@@ -992,7 +998,10 @@ pub(crate) async fn oauth_client_refresh(
     }
     .map_err(|e| OAuthError::server("exchanging a refresh token", e))?;
     let family = match outcome {
-        RefreshExchange::Rotated { family, .. } => family,
+        RefreshExchange::Rotated { family, .. } => {
+            used.record(auth).await?;
+            family
+        }
         RefreshExchange::Unknown => {
             return Err(OAuthError::invalid_grant("the refresh token is invalid"))
         }

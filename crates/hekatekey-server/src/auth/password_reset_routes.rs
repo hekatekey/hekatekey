@@ -42,7 +42,7 @@ use hekatekey_identity::password_reset::{
     generate_password_reset_token, hash_password_reset_token, is_well_formed_password_reset_token,
     may_request_password_reset, password_reset_path, password_reset_state,
     password_reset_token_matches, PasswordResetState, DEFAULT_MAX_PASSWORD_RESETS_PER_WINDOW,
-    DEFAULT_PASSWORD_RESET_TTL_MINUTES, PASSWORD_RESET_WINDOW_MINUTES,
+    PASSWORD_RESET_WINDOW_MINUTES,
 };
 use hekatekey_identity::scim::precis::user_name_key;
 use serde::{Deserialize, Serialize};
@@ -150,7 +150,15 @@ pub async fn forgot_password(
         if let Ok(Some(user)) =
             super::sign_in_name::resolve(&auth, body.organization_id, &name).await
         {
-            if issue_password_reset(&auth, &user).await.is_err() {
+            let settings = match body.organization_id {
+                Some(org_id) => auth.org_settings(org_id).await,
+                None => auth.global_settings().await,
+            };
+            let sent = match settings {
+                Ok(settings) => issue_password_reset(&auth, &user, settings.user_link_ttl).await,
+                Err(e) => Err(e),
+            };
+            if sent.is_err() {
                 tracing::warn!(user_id = %user.user_id, "password reset request failed");
             }
         }
@@ -169,6 +177,7 @@ pub async fn forgot_password(
 pub(crate) async fn issue_password_reset(
     auth: &HekatekeyState,
     user: &User,
+    lasting: Duration,
 ) -> Result<(), ApiError> {
     let Some(email) = user.email.as_deref() else {
         tracing::info!(user_id = %user.user_id, "no password reset: the account has no email");
@@ -198,17 +207,13 @@ pub(crate) async fn issue_password_reset(
 
     let token = generate_password_reset_token();
     auth.password_resets
-        .create_password_reset(
-            user.user_id,
-            &hash_password_reset_token(&token),
-            Duration::minutes(DEFAULT_PASSWORD_RESET_TTL_MINUTES),
-        )
+        .create_password_reset(user.user_id, &hash_password_reset_token(&token), lasting)
         .await
         .map_err(|e| internal_error("password reset: creating the token", e))?;
     // audit: password_reset_requested (actor = target = user.user_id)
 
     let link = public_link(base_url, &password_reset_path(&token));
-    let message = password_reset_email(email, &link, DEFAULT_PASSWORD_RESET_TTL_MINUTES);
+    let message = password_reset_email(email, &link, lasting.num_minutes());
     auth.mailer(&settings)
         .send(&message)
         .await

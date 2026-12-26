@@ -168,6 +168,7 @@ pub(super) async fn decide(
         client_ctx,
         session.auth_time,
         &session.amr,
+        false,
     )
     .await?;
     let grant = ApprovedGrant {
@@ -342,7 +343,7 @@ async fn mint_push_payload(
     auth_req_id: &str,
     client_ctx: &ClientContext,
 ) -> Result<MintedPush, OAuthError> {
-    let profile = crate::fapi::profile_for(state, client)
+    let (profile, lifetimes) = crate::fapi::profile_and_lifetimes(state, client)
         .await
         .map_err(|e| OAuthError::server("loading the client's profile", e.message()))?;
     let authenticated = AuthenticatedClient {
@@ -350,6 +351,7 @@ async fn mint_push_payload(
         client: client.clone(),
         certificate: None,
         profile,
+        lifetimes,
     };
     let (response, family_id, issued) = issue(
         state,

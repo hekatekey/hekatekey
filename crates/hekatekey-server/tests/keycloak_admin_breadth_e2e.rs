@@ -189,12 +189,12 @@ async fn a_realm_representation_round_trips() {
     let realm = get(&app, &api, "/admin/realms/acme").await;
     assert_eq!(realm.body["displayName"], "Acme Inc");
 
-    // Lifetimes Hekatekey has no per-realm value for cannot be changed.
+    // A lifetime out of range is refused.
     let idle = put(
         &app,
         &api,
         "/admin/realms/acme",
-        json!({ "ssoSessionIdleTimeout": 1 }),
+        json!({ "ssoSessionIdleTimeout": 0 }),
     )
     .await;
     assert_eq!(idle.status, 400, "{}", idle.text);

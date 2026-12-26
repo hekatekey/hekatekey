@@ -42,11 +42,15 @@ fn cookie_attributes(config: &AuthConfig) -> &'static str {
 }
 
 /// `Set-Cookie` for the OP browser state of `session_id`.
-pub fn browser_state_cookie(config: &AuthConfig, session_id: Uuid) -> Option<HeaderValue> {
+pub fn browser_state_cookie(
+    config: &AuthConfig,
+    session_id: Uuid,
+    lasting: Option<chrono::Duration>,
+) -> Option<HeaderValue> {
     HeaderValue::from_str(&format!(
-        "{OP_BROWSER_STATE_COOKIE}={}; Path=/; Max-Age={}{}",
+        "{OP_BROWSER_STATE_COOKIE}={}; Path=/{}{}",
         op_browser_state(session_id),
-        config.session_ttl.num_seconds().max(0),
+        crate::auth::max_age(lasting),
         cookie_attributes(config)
     ))
     .ok()
@@ -300,7 +304,7 @@ mod tests {
             ..AuthConfig::default()
         };
         let session = Uuid::now_v7();
-        let cookie = browser_state_cookie(&config, session).unwrap();
+        let cookie = browser_state_cookie(&config, session, None).unwrap();
         let text = cookie.to_str().unwrap();
         assert!(text.starts_with(&format!(
             "{OP_BROWSER_STATE_COOKIE}={}",

@@ -628,12 +628,20 @@ pub(super) async fn reset_password(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+pub(super) struct ActionsQuery {
+    lifespan: Option<i64>,
+}
+
 /// `PUT /users/{id}/execute-actions-email`: `UPDATE_PASSWORD` sends the
-/// Hekatekey password-reset email; other actions have no equivalent.
+/// Hekatekey password-reset email, good for `lifespan` seconds or the
+/// realm's `actionTokenGeneratedByAdminLifespan`; other actions have no
+/// equivalent.
 pub(super) async fn execute_actions_email(
     State(state): State<HekatekeyState>,
     admin: Admin,
     Path((realm, id)): Path<(String, String)>,
+    Query(query): Query<ActionsQuery>,
     Json(actions): Json<Vec<String>>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
@@ -652,7 +660,16 @@ pub(super) async fn execute_actions_email(
         // `UserResource.java`, `executeActionsEmail`.
         return Err(KcError::bad_request("User email missing"));
     }
-    crate::auth::password_reset_routes::issue_password_reset(&state, &account).await?;
+    let lasting = match query.lifespan {
+        None => state.org_settings(realm.org_id).await?.admin_link_ttl,
+        Some(seconds) if (60..=86_400).contains(&seconds) => chrono::Duration::seconds(seconds),
+        Some(_) => {
+            return Err(KcError::bad_request(
+                "lifespan: between 60 and 86400 seconds",
+            ))
+        }
+    };
+    crate::auth::password_reset_routes::issue_password_reset(&state, &account, lasting).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -693,7 +710,7 @@ pub(super) async fn sessions(
                     "ipAddress": s.ip_address,
                     "start": millis(s.created_at),
                     "lastAccess": millis(s.last_seen_at),
-                    "rememberMe": false,
+                    "rememberMe": s.remember_me,
                     "clients": {}
                 })
             })

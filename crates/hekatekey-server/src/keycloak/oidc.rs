@@ -563,8 +563,14 @@ async fn wrap_refresh_token(
         .await
         .map_err(|e| hekatekey_core::Error::Internal(e.message().to_string()))?
         .ok_or_else(|| hekatekey_core::Error::Internal("tokens are not configured".into()))?;
-    let lifetime = config.refresh_policy().idle_timeout.num_seconds();
     let now = Utc::now().timestamp();
+    let stored = state
+        .tokens
+        .refresh_store()
+        .inspect_bound(&hekatekey_identity::refresh::hash_refresh_token(opaque))
+        .await?;
+    // Until its idle limit, which is never past the family's end.
+    let lifetime = stored.map_or(0, |found| found.token.idle_expires_at.timestamp() - now);
     let mut claims = Map::new();
     claims.insert("exp".into(), json!(now + lifetime));
     claims.insert("iat".into(), json!(now));
