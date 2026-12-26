@@ -11582,7 +11582,7 @@
               "null"
             ],
             "format": "uuid",
-            "description": "The member accountable for the agent. Default: the caller."
+            "description": "The member accountable for the agent, whose role limits its scopes\nunless it is owner or admin. Default: the caller."
           }
         },
         "additionalProperties": false

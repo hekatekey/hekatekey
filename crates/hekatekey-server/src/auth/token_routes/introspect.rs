@@ -298,7 +298,8 @@ pub(super) async fn introspect_token(
         let Some(role) = standing.role_for_token(record.created_at) else {
             return Ok(inactive());
         };
-        if let Some(agent_id) = family.context.as_ref().and_then(|ctx| ctx.agent_id) {
+        let agent_id = family.context.as_ref().and_then(|ctx| ctx.agent_id);
+        if let Some(agent_id) = agent_id {
             let agent = live_agent(auth, family.org_id, agent_id)
                 .await
                 .map_err(|e| OAuthError::server("introspecting a token", e.message()))?;
@@ -316,6 +317,9 @@ pub(super) async fn introspect_token(
             .await
             .map_err(|e| OAuthError::server("introspecting a token", e))?;
         let scopes = within_role(auth, family.org_id, Some(role), &family.scopes.to_stored())
+            .await
+            .map_err(|e| OAuthError::server("introspecting a token", e.message()))?;
+        let scopes = within_agent(auth, family.org_id, agent_id, scopes)
             .await
             .map_err(|e| OAuthError::server("introspecting a token", e.message()))?;
         return Ok(IntrospectionResponse {

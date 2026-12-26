@@ -481,5 +481,8 @@ pub(crate) async fn authenticate(
     interaction.state.organization_id = Some(org_id);
     interaction.state.session_id = Some(session_id);
     interaction.state.pending_second_factor = None;
+    // Consent is given by who is signed in.
+    interaction.state.consented = false;
+    interaction.state.offered_scopes = None;
     interaction::save(state, interaction).await
 }

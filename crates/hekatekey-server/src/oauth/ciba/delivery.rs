@@ -65,13 +65,15 @@ pub(super) async fn session_fits(
 }
 
 /// The scopes of `request` a user whose role is now `role` is asked for, and
-/// can approve: what the role lost since the client asked is left out.
+/// can approve: what the role, or the agent asking, lost since the client
+/// asked is left out.
 pub(super) async fn scopes_within(
     state: &HekatekeyState,
     request: &BackchannelRequest,
     role: Option<Role>,
 ) -> Result<Vec<String>, ApiError> {
-    within_role(state, request.org_id, role, &request.parameters.scopes).await
+    let scopes = within_role(state, request.org_id, role, &request.parameters.scopes).await?;
+    within_agent(state, request.org_id, request.agent_id, scopes).await
 }
 
 /// [`scopes_within`] the role the user has now.
@@ -85,15 +87,22 @@ pub(super) async fn scopes_now(
 
 /// How a decision was made, for the audit log.
 #[derive(Clone, Copy)]
-pub(super) enum Channel {
-    Page,
+pub(super) enum Channel<'a> {
+    /// The approval page, with the [`shown`] its form sent back.
+    Page(&'a str),
     Inbox,
 }
 
-impl Channel {
+/// What the approval page of `request` shows with `scopes`, for its form to
+/// send back: a digest that is good for this request and these scopes only.
+pub(super) fn shown(request: &BackchannelRequest, scopes: &[String]) -> String {
+    interaction::sha256_hex(&format!("{} {}", request.csrf, scopes.join(" ")))
+}
+
+impl Channel<'_> {
     fn as_str(self) -> &'static str {
         match self {
-            Channel::Page => "approval_page",
+            Channel::Page(_) => "approval_page",
             Channel::Inbox => "inbox",
         }
     }
@@ -106,6 +115,9 @@ pub(super) enum Decided {
     Denied,
     /// The request was no longer open (decided already, or expired).
     Closed,
+    /// Not decided: the page approved shows other scopes than an approval is
+    /// for now.
+    Changed,
 }
 
 /// Approve or decline `request` as `session`'s user.
@@ -115,7 +127,7 @@ pub(super) async fn decide(
     request: &BackchannelRequest,
     session: &BrowserSession,
     approve: bool,
-    channel: Channel,
+    channel: Channel<'_>,
 ) -> Result<Decided, ApiError> {
     let now = Utc::now();
     let client = crate::clients::lookup_client(state, &request.client_id, None)
@@ -173,6 +185,9 @@ pub(super) async fn decide(
         .await;
         deliver_now(state, request, client_ctx.clone());
         return Ok(Decided::Denied);
+    }
+    if matches!(channel, Channel::Page(seen) if seen != shown(request, &scopes)) {
+        return Ok(Decided::Changed);
     }
     let settings = state.org_settings(request.org_id).await?;
     let details = request

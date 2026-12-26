@@ -113,7 +113,7 @@ use super::interaction::{self, BrowserSession};
 use super::params::Params;
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::token_routes::{
-    member_in_good_standing, token_config, within_role, OAuthError, TokenRequest,
+    member_in_good_standing, token_config, within_agent, within_role, OAuthError, TokenRequest,
 };
 use crate::auth::{CurrentUser, HekatekeyState};
 use crate::clients::authenticator::{

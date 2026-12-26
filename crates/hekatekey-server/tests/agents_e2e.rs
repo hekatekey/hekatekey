@@ -546,3 +546,81 @@ async fn an_agent_stops_when_its_sponsor_leaves() {
     );
     db.cleanup().await;
 }
+
+/// An agent sponsored by a member has what the member's role holds now, in
+/// new tokens and in those it has; it stops while the member is suspended.
+/// One sponsored by who manages the organization has what it was given.
+#[tokio::test]
+async fn an_agents_scopes_follow_its_sponsors_role() {
+    let Some((pool, db)) = isolated_pool("agents_role").await else {
+        return;
+    };
+    // Nobody's role holds `reports:write` but the member's.
+    let roles = json!({ "owner": ["reports:read"], "member": ["reports:read", "reports:write"],
+                        "viewer": ["reports:read"] });
+    let app = spawn(&pool, json!({ "issuer": ISSUER, "roleScopes": roles })).await;
+    let (owner, _) = signup(&app, "owner@example.com", "Acme").await;
+    let (member, me) = add_member(&app, &owner, "member@example.com", "member").await;
+    let sponsor = user_id(&me);
+    let key = DpopKey::generate();
+    let both = json!({ "scopes": ["reports:read", "reports:write"] });
+    let own = create_agent(&app, &member, &key, both.clone()).await;
+    let mut named = both.clone();
+    named["sponsorUserId"] = json!(sponsor);
+    let named = create_agent(&app, &owner, &key, named).await;
+    let owners = create_agent(&app, &owner, &key, both).await;
+    let (api_key, secret) = create_api_key(&app, &owner, json!([])).await;
+    let secret = secret_of(&secret);
+    let change = async |set: &str| {
+        let sql = format!("UPDATE hekatekey_memberships SET {set} WHERE user_id::text = $1");
+        let done = sqlx::query(&sql).bind(&sponsor).execute(&pool).await;
+        assert_eq!(done.unwrap().rows_affected(), 1);
+    };
+    let issued = async |agent: &Value, extra: &[(&str, &str)]| {
+        let (status, _, body) = agent_token(&app, ISSUER, &client_of(agent), &key, extra).await;
+        (status, body)
+    };
+    let holds = async |token: &Value| {
+        let token = token["access_token"].as_str().unwrap();
+        introspect(&app, &api_key, &secret, token).await["scope"].clone()
+    };
+    let (read, all) = ("reports:read", "reports:read reports:write");
+    let mut tokens = Vec::new();
+    for agent in [&own, &named, &owners] {
+        let (status, token) = issued(agent, &[]).await;
+        assert_eq!((status, token["scope"].as_str()), (200, Some(all)));
+        tokens.push(token);
+    }
+    for (role, held) in [("viewer", read), ("member", all), ("viewer", read)] {
+        change(&format!("role = '{role}'")).await;
+        for (agent, token) in [&own, &named].into_iter().zip(&tokens) {
+            assert_eq!(holds(token).await, held, "{role}");
+            assert_eq!(issued(agent, &[]).await.1["scope"], held, "{role}");
+            let (status, _) = issued(agent, &[("scope", "reports:write")]).await;
+            assert_eq!(status, if held == all { 200 } else { 400 }, "{role}");
+        }
+        assert_eq!(holds(&tokens[2]).await, all);
+        assert_eq!(issued(&owners, &[]).await.1["scope"], all);
+    }
+    // Who manages the organization may give it any scope.
+    change("role = 'admin'").await;
+    assert_eq!(holds(&tokens[0]).await, all);
+
+    let member_is = async |done: &str| {
+        let path = format!(
+            "/admin/organizations/{}/users/{sponsor}/{done}",
+            org_id(&me)
+        );
+        let (status, _, body) = call(owner.post(app.url(&path)).json(&json!({}))).await;
+        assert!((200..300).contains(&status), "{done}: {status} {body}");
+    };
+    member_is("suspend").await;
+    let token = tokens[0]["access_token"].as_str().unwrap();
+    let answer = introspect(&app, &api_key, &secret, token).await;
+    assert_eq!(answer, json!({ "active": false }));
+    let (status, body) = issued(&own, &[]).await;
+    assert_eq!((status, &body["error"]), (401, &json!("invalid_client")));
+    member_is("reactivate").await;
+    assert_eq!(issued(&own, &[]).await.0, 200);
+    db.cleanup().await;
+}

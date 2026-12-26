@@ -11,9 +11,9 @@ use hekatekey_identity::jose::{JwsAlgorithm, JwsSigningKey};
 use hekatekey_server::outbound::{Outbound, OutboundConfig, ProxyMappings};
 use hekatekey_server::testing::oauth::now;
 use hekatekey_server::testing::oidc::{
-    decode_jwt, query_params, signup, Browser, Landing, Page, PASSWORD,
+    decode_jwt, query_params, signup, Authorize, Browser, Landing, Page, PASSWORD,
 };
-use hekatekey_server::testing::realm::{world_on, world_reaching, World};
+use hekatekey_server::testing::realm::{world_on, world_reaching, World, REDIRECT};
 use hekatekey_server::testing::scim::{bearer, send, Resp};
 use hekatekey_server::testing::tls::{Route, TestHttps, TestProxy};
 use hekatekey_server::testing::{isolated_pool, serve, spawn_with_outbound};
@@ -1899,5 +1899,32 @@ async fn a_provider_inside_the_network_is_not_asked() {
     let browser = Browser::new(&net.world.app);
     refused(&browser, &browser.get(LOGIN).await, 400).await;
     assert_eq!(net.up.connections(), 0);
+    net.done().await;
+}
+
+/// Consent already given in the sign-in is by who was signed in then.
+#[tokio::test]
+async fn a_sign_in_with_a_provider_asks_for_consent_again() {
+    let Some(net) = Net::granting("idp_consent").await else {
+        return;
+    };
+    let browser = Browser::new(&net.world.app);
+    let request = Authorize::new("web", REDIRECT)
+        .set("scope", "openid")
+        .set("prompt", "consent");
+    let url = request.url(&net.world.app.url("/realms/acme"));
+    let url = url.replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+    let login = browser.open(&url).await.page();
+    let asked = asked(&browser.get(&login.attr("a#idp-up", "href").unwrap()).await);
+    net.run(
+        "UPDATE hekatekey_interactions SET state = state \
+         || '{\"consented\": true, \"offered_scopes\": [\"openid\"]}'",
+    )
+    .await;
+    let id_token = net.id_token(&asked, json!({"sub": "ada", "email": "ada@acme.test"}));
+    net.issues(json!({ "access_token": "at", "id_token": id_token }));
+    let page = net.answer(&browser, &asked).await;
+    let page = browser.follow(page).await.page();
+    assert!(page.has("button#consent-approve"), "{}", page.body);
     net.done().await;
 }

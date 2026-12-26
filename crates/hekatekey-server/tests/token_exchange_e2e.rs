@@ -1027,3 +1027,73 @@ async fn the_kill_switch_ends_tokens_delegated_through_the_agent() {
     );
     world.db.cleanup().await;
 }
+
+/// What an agent gets for a user, and holds, is within what its sponsor's
+/// role holds now, for every agent of the chain.
+#[tokio::test]
+async fn delegated_scopes_follow_the_sponsors_role() {
+    let Some((pool, db)) = isolated_pool("tx_sponsor_role").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({ "issuer": ISSUER })).await;
+    let (owner, owner_me) = signup(&app, "owner@example.com", "Acme").await;
+    let (_, member) = add_member(&app, &owner, "member@example.com", "member").await;
+    let member = user_id(&member);
+    let world = World {
+        app,
+        db,
+        owner,
+        owner_me,
+    };
+    let app = &world.app;
+    let key = DpopKey::generate();
+    let agent = async |sponsor: Value| {
+        let agent = json!({ "scopes": ["reports:read", "reports:write"],
+                            "mayActFor": "members", "sponsorUserId": sponsor });
+        let agent = create_agent(app, &world.owner, &key, agent).await;
+        let text = |name: &str| agent[name].as_str().unwrap().to_string();
+        (text("agentId"), text("clientId"))
+    };
+    let first = agent(json!(member)).await;
+    let second = agent(json!(user_id(&world.owner_me))).await;
+    let (api_key, secret) = create_api_key(app, &world.owner, json!([])).await;
+    let secret = secret_of(&secret);
+    let user = user_access_token(&world).await;
+    let delegated = async |by: &str, subject: &str| {
+        let form = [
+            ("subject_token", subject),
+            ("subject_token_type", ACCESS_TOKEN_TYPE),
+        ];
+        let (status, body) = exchange(app, &form, Some((by, &key)), Some(&key)).await;
+        assert_eq!(status, 200, "{body}");
+        let token = body["access_token"].as_str().unwrap().to_string();
+        (token, body["scope"].clone())
+    };
+    let (read, all) = ("reports:read", "reports:read reports:write");
+    let (through_first, scope) = delegated(&first.1, &user).await;
+    assert_eq!(scope, all);
+    let (through_both, scope) = delegated(&second.1, &through_first).await;
+    assert_eq!(scope, all);
+    for (role, held) in [("viewer", read), ("member", all), ("viewer", read)] {
+        let sql = "UPDATE hekatekey_memberships SET role = $1 WHERE user_id::text = $2";
+        let done = sqlx::query(sql).bind(role).bind(&member).execute(&pool);
+        done.await.unwrap();
+        for token in [&through_first, &through_both] {
+            let answer = introspect(app, &api_key, &secret, token).await;
+            assert_eq!(answer["scope"], held, "{role}");
+        }
+        assert_eq!(delegated(&first.1, &user).await.1, held);
+        assert_eq!(delegated(&second.1, &through_first).await.1, held);
+        // Handed to the agent, the user's token is for as much.
+        let form = [
+            ("subject_token", user.as_str()),
+            ("subject_token_type", ACCESS_TOKEN_TYPE),
+            ("requested_actor", first.0.as_str()),
+        ];
+        let (status, body) = exchange(app, &form, None, None).await;
+        assert_eq!((status, body["scope"].as_str()), (200, Some(held)));
+        // An agent of who manages the organization is not limited.
+        assert_eq!(delegated(&second.1, &user).await.1, all);
+    }
+    world.db.cleanup().await;
+}
