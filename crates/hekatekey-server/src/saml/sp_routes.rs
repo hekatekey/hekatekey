@@ -265,7 +265,7 @@ pub async fn sp_acs(
         &form.saml_response,
         &SamlResponseValidationParams {
             idp_entity_id: &provider.entity_id,
-            idp_x509_cert_pem: &provider.x509_cert_pem,
+            idp_x509_certs_pem: &provider.x509_certs_pem,
             sp_entity_id: &sp_entity_id,
             acs_url: &acs_url,
             expected_in_response_to: None,

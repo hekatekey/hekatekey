@@ -245,7 +245,7 @@ APIs. Imported hashes are kept as they are.
 | `tokens.responseSigningAlgorithm` | string | `"ML-DSA-65"` | global, **organization** (`responseSigningAlgorithm`) | Same values: the algorithm of ID tokens, JARM responses, back-channel logout tokens and JWT introspection responses for a client that registered none, and what a newly registered client gets as `id_token_signed_response_alg`. On an organization, omitting it follows the organization's `signingAlgorithm` when set, otherwise the global value. A client whose library cannot verify ML-DSA registers `ES256`, `PS256` or `RS256` (OpenID Connect Registration and RFC 9701 name RS256 as the default; Hekatekey deliberately does not). FAPI 2.0 clients always get PS256 or ES256. |
 | `tokens.keyRetireGraceSeconds` | integer 0–86400 | `90` | global | How much longer than the access-token lifetime a rotated-out key stays in the JWKS. A safe floor (lifetime + key cache + clock leeway) always applies. A rotation publishes the new key before it signs: see [Rotating signing keys](#rotating-signing-keys). |
 | `tokens.clockLeewaySeconds` | integer 0–300 | `30` | global | Clock-skew tolerance on `exp`/`nbf`/`iat`. |
-| `tokens.keyAdminOrg` | UUID or `null` | `null` | global | Owners of this organization may list and rotate signing keys, besides platform operators. |
+| `tokens.keyAdminOrg` | UUID or `null` | `null` | global | Owners of this organization may list and rotate signing keys, the SAML ones included, besides platform operators. |
 | `tokens.resources` | — | — | — | Removed: resources live in the resource registry (see [Resources](#resources-rfc-8707)). A stored list is moved into the registry as global entries when the server migrates its schema; a settings document naming it is refused. |
 
 ### Rotating signing keys
@@ -271,6 +271,51 @@ set refuse new tokens until they fetch it again.
 
 Upgrade every instance before the first rotation: earlier versions do not know
 the state `next` and fail to load a key set that has one.
+
+### Rolling over the SAML signing key
+
+SAML responses are signed with an RSA key of their own, made on first use and
+the same for every organization, realm and instance.
+`POST /auth/signing-keys/rotate` does not touch it: Service Providers keep the
+certificate, or the metadata they read, for days, and only an operator can know
+when all of them have a new one. The certificate is valid for ten years and is
+stored as it was made, so it never changes by itself.
+
+A deployment that signed SAML responses before it had this key signed them with
+its RS256 token key. Its certificate changes once, with the upgrade: give every
+Service Provider the new one, from the metadata.
+
+The same administrators as for the token keys replace it in three steps:
+
+1. `POST /auth/saml-signing-keys/prepare` makes the next key. The identity
+   provider metadata (`/saml/{org}/idp/metadata` and
+   `/realms/{realm}/protocol/saml/descriptor`) now has two signing
+   `KeyDescriptor`s, the current one first; the next key signs nothing. The
+   answer has its `kid` and `certificatePem`, for the Service Providers that
+   take a certificate by hand.
+2. `POST /auth/saml-signing-keys/{kid}/activate`, once every Service Provider
+   trusts the new certificate. All instances sign with it from that moment, and
+   one that does not trust it refuses sign-ins. The previous key is `retiring`:
+   its private half is destroyed, so there is no way back to it, and its
+   certificate stays in the metadata.
+3. `POST /auth/saml-signing-keys/{kid}/retire` with the previous `kid` takes
+   that certificate out of the metadata.
+
+`GET /auth/saml-signing-keys` lists every key and its state. A repeated request
+changes nothing. A key that was not prepared cannot be activated and the key
+that signs cannot be retired (`409`); a prepared key that is not wanted can.
+Each change is an audit event of the administrator's organization:
+`saml_signing_key_prepared`, `saml_signing_key_activated` and
+`saml_signing_key_retired`. For a key that must stop signing now, take the three
+steps in a row; Service Providers refuse sign-ins until they have the new
+certificate.
+
+In the other direction, a SAML identity provider of an organization
+(`/organizations/current/saml/providers`) has a list of certificates,
+`x509CertsPem`, at most ten, and a response signed by any of them is accepted.
+Importing `metadataXml` keeps every certificate marked for signing or not marked
+at all. The metadata is not read again by itself: import it again when the
+identity provider publishes a new certificate.
 
 ### DPoP (sender-constrained tokens)
 
@@ -546,8 +591,9 @@ are in `hekatekey_seal`, the passphrase is nowhere.
 
 A server starts **sealed**: sign-in, sessions, API keys, the metadata
 document, the JWKS, introspection and revocation work, but minting tokens
-(`POST /auth/token`, `POST /oauth/token`), rotating signing keys, enrolling
-in TOTP and checking a TOTP code answer **503** until it is unsealed, with `--unseal-passphrase-file` at start or
+(`POST /auth/token`, `POST /oauth/token`), rotating signing keys, preparing a
+SAML signing key, signing SAML responses, the SAML identity provider metadata,
+enrolling in TOTP and checking a TOTP code answer **503** until it is unsealed, with `--unseal-passphrase-file` at start or
 `POST /admin/unseal` by a platform operator. Every instance is unsealed
 separately. A wrong passphrase is refused (403); unseal attempts share the
 per-address sign-in rate limit.

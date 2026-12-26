@@ -197,6 +197,12 @@ pub enum AuditEventType {
     SamlLoginFailed,
     /// HekateKey (as SAML 2.0 IdP) issued a signed assertion to an SP.
     SamlAssertionIssued,
+    /// An operator published the next SAML signing key.
+    SamlSigningKeyPrepared,
+    /// An operator made the next SAML signing key the one that signs.
+    SamlSigningKeyActivated,
+    /// An operator took a SAML signing key out of the metadata.
+    SamlSigningKeyRetired,
     /// A password-reset link was sent to the account (`target_user_id`).
     PasswordResetRequested,
     /// A member was suspended from an organization (`target_user_id`).
@@ -304,7 +310,7 @@ pub enum AuditEventType {
 }
 
 impl AuditEventType {
-    pub const ALL: [AuditEventType; 107] = [
+    pub const ALL: [AuditEventType; 110] = [
         AuditEventType::LoginSucceeded,
         AuditEventType::LoginFailed,
         AuditEventType::LockedOut,
@@ -365,6 +371,9 @@ impl AuditEventType {
         AuditEventType::SamlLoginSucceeded,
         AuditEventType::SamlLoginFailed,
         AuditEventType::SamlAssertionIssued,
+        AuditEventType::SamlSigningKeyPrepared,
+        AuditEventType::SamlSigningKeyActivated,
+        AuditEventType::SamlSigningKeyRetired,
         AuditEventType::PasswordResetRequested,
         AuditEventType::MemberSuspended,
         AuditEventType::MemberReactivated,
@@ -476,6 +485,9 @@ impl AuditEventType {
             AuditEventType::SamlLoginSucceeded => "saml_login_succeeded",
             AuditEventType::SamlLoginFailed => "saml_login_failed",
             AuditEventType::SamlAssertionIssued => "saml_assertion_issued",
+            AuditEventType::SamlSigningKeyPrepared => "saml_signing_key_prepared",
+            AuditEventType::SamlSigningKeyActivated => "saml_signing_key_activated",
+            AuditEventType::SamlSigningKeyRetired => "saml_signing_key_retired",
             AuditEventType::PasswordResetRequested => "password_reset_requested",
             AuditEventType::MemberSuspended => "member_suspended",
             AuditEventType::MemberReactivated => "member_reactivated",

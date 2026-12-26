@@ -1044,6 +1044,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         sql: "ALTER TABLE hekatekey_organizations \
               ADD COLUMN IF NOT EXISTS tokens_not_before TIMESTAMPTZ",
     },
+    Migration {
+        version: "0016_saml_signing_keys",
+        description: "SAML signing keys and several certificates per SAML identity provider",
+        sql: crate::saml_store::SIGNING_KEY_MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.

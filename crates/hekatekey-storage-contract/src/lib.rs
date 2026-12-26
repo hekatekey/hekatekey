@@ -36,6 +36,7 @@ pub mod identity;
 pub mod login_hardening;
 pub mod password_reset;
 pub mod provision;
+pub mod saml;
 pub mod tokens;
 
 /// The stores the scenarios use, all of one backend.
@@ -183,6 +184,18 @@ macro_rules! identity_contract {
             tokens::revoking_a_token_revokes_all_exchanged_from_it,
             tokens::signing_keys_rotate_and_retire,
             tokens::a_signing_key_is_published_before_it_signs,
+        }
+    };
+}
+
+/// The same for SAML, which a backend may not have yet: `$open` returns
+/// `Option<(Arc<dyn SamlStorage>, Guard)>`.
+#[macro_export]
+macro_rules! saml_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            saml::a_saml_key_is_rolled_over_one_step_at_a_time,
+            saml::instances_agree_on_one_saml_key,
         }
     };
 }
