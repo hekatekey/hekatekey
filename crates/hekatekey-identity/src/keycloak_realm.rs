@@ -474,16 +474,8 @@ const LIFETIMES: [(&str, Member); 10] = [
 const REMEMBER_ME: &str = "rememberMe";
 const OFFLINE_MAX_ENABLED: &str = "offlineSessionMaxLifespanEnabled";
 
-/// Fields where `0` is "as long as the session's".
+/// Fields where none is "as long as the session's", written `0`.
 const FOLLOWS_SESSION: [&str; 2] = ["clientSessionIdleTimeout", "clientSessionMaxLifespan"];
-
-/// Fields where `0` is "not set".
-const ZERO_IS_UNSET: [&str; 4] = [
-    "ssoSessionIdleTimeoutRememberMe",
-    "ssoSessionMaxLifespanRememberMe",
-    "clientOfflineSessionIdleTimeout",
-    "clientOfflineSessionMaxLifespan",
-];
 
 /// Whether the realm field `name` is in [`lifetimes_of`].
 pub fn is_lifetime(name: &str) -> bool {
@@ -497,12 +489,21 @@ pub fn lifetimes_of(own: &LifetimeOverrides, deployment: &SessionLifetimes) -> M
     let effective = own.apply(deployment);
     let session_idle = effective.idle.unwrap_or(effective.max);
     let seconds = |duration: Duration| json!(duration.num_seconds());
-    // 0 when a client session just follows the session.
+    // 0 when a client session just follows the session, remembered or not.
+    let longest = effective.session(effective.remembers(true));
     let client = |own: Option<i64>, inherited: Option<Duration>, session: Duration| match own {
         Some(own) => json!(own),
         None => json!(inherited
             .filter(|inherited| *inherited < session)
             .map_or(0, |inherited| inherited.num_seconds())),
+    };
+    let (client_idle, client_max) = if effective.remembers(true) {
+        (
+            effective.remembered_client_idle,
+            effective.remembered_client_max,
+        )
+    } else {
+        (effective.client_idle, effective.client_max)
     };
     let or_unset = |own: Option<i64>| json!(own.unwrap_or(0));
     let mut fields = Map::new();
@@ -520,11 +521,15 @@ pub fn lifetimes_of(own: &LifetimeOverrides, deployment: &SessionLifetimes) -> M
     );
     set(
         "clientSessionIdleTimeout",
-        client(own.client_idle_seconds, effective.client_idle, session_idle),
+        client(
+            own.client_idle_seconds,
+            client_idle,
+            longest.idle.unwrap_or(longest.max),
+        ),
     );
     set(
         "clientSessionMaxLifespan",
-        client(own.client_max_seconds, effective.client_max, effective.max),
+        client(own.client_max_seconds, client_max, longest.max),
     );
     set("offlineSessionIdleTimeout", seconds(effective.offline_idle));
     set(OFFLINE_MAX_ENABLED, json!(effective.offline_max.is_some()));
@@ -546,7 +551,8 @@ pub fn lifetimes_of(own: &LifetimeOverrides, deployment: &SessionLifetimes) -> M
     fields
 }
 
-/// Set the lifetime `name` of `own` as Keycloak would read `value`.
+/// Set the lifetime `name` of `own` as Keycloak would read `value`: zero or
+/// less is none, and its default (here the deployment's) applies.
 pub fn set_lifetime(own: &mut LifetimeOverrides, name: &str, value: &Value) -> Result<(), String> {
     match name {
         REMEMBER_ME | OFFLINE_MAX_ENABLED => {
@@ -563,13 +569,12 @@ pub fn set_lifetime(own: &mut LifetimeOverrides, name: &str, value: &Value) -> R
             let seconds = value
                 .as_i64()
                 .ok_or_else(|| format!("{name}: a number of seconds"))?;
-            let unset = seconds == 0 && ZERO_IS_UNSET.contains(&name);
-            let follows = seconds == 0 && FOLLOWS_SESSION.contains(&name);
-            if !unset && !follows && !(1..=MAX_LIFETIME_SECONDS).contains(&seconds) {
-                return Err(format!("{name}: from 1 to {MAX_LIFETIME_SECONDS} seconds"));
+            if seconds > MAX_LIFETIME_SECONDS {
+                return Err(format!("{name}: up to {MAX_LIFETIME_SECONDS} seconds"));
             }
+            let follows = FOLLOWS_SESSION.contains(&name).then_some(0);
             if let Some((_, member)) = LIFETIMES.iter().find(|(field, _)| *field == name) {
-                *member(own) = (!unset).then_some(seconds);
+                *member(own) = Some(seconds).filter(|seconds| *seconds > 0).or(follows);
             }
         }
     }
@@ -641,10 +646,12 @@ pub fn client_lifetime_attributes(lifetimes: &ClientLifetimes) -> Map<String, Va
         .collect()
 }
 
-/// The lifetimes `attributes` (all of the client's) ask for. As in Keycloak
-/// a session lifetime of 0 is none.
-pub fn client_lifetimes(attributes: &Map<String, Value>) -> Result<ClientLifetimes, String> {
+/// The lifetimes `attributes` (all of the client's) ask for, and what is
+/// wrong with the others. As in Keycloak a session lifetime of zero or less
+/// is none, and an access token's of -1 is the session's.
+pub fn client_lifetimes(attributes: &Map<String, Value>) -> (ClientLifetimes, Vec<String>) {
     let mut own = ClientLifetimes::default();
+    let mut problems = Vec::new();
     for (name, member) in CLIENT_LIFETIMES {
         let raw = match attributes.get(name) {
             None | Some(Value::Null) => continue,
@@ -654,14 +661,15 @@ pub fn client_lifetimes(attributes: &Map<String, Value>) -> Result<ClientLifetim
         if raw.is_empty() {
             continue;
         }
-        let seconds: i64 = raw
-            .parse()
-            .map_err(|_| format!("attributes.{name}: a number of seconds"))?;
-        if seconds != 0 || name == "access.token.lifespan" {
-            *member(&mut own) = Some(seconds);
+        match raw.parse::<i64>() {
+            Err(_) => problems.push(format!("attributes.{name}: a number of seconds")),
+            Ok(seconds) if seconds > 0 || name == "access.token.lifespan" => {
+                *member(&mut own) = Some(seconds);
+            }
+            Ok(_) => {}
         }
     }
-    Ok(own)
+    (own, problems)
 }
 
 #[cfg(test)]
@@ -777,8 +785,6 @@ mod tests {
         let deployment = deployment();
         let own = LifetimeOverrides::default();
         for (name, value) in [
-            ("ssoSessionIdleTimeout", json!(0)),
-            ("clientSessionIdleTimeout", json!(-1)),
             ("offlineSessionMaxLifespan", json!(1_000_000_000)),
             ("ssoSessionMaxLifespan", json!("60")),
             ("rememberMe", json!("yes")),
@@ -790,12 +796,64 @@ mod tests {
     }
 
     #[test]
+    fn zero_or_less_is_none_as_in_keycloak() {
+        let deployment = deployment();
+        let own = LifetimeOverrides {
+            idle_seconds: Some(60),
+            client_max_seconds: Some(60),
+            offline_idle_seconds: Some(60),
+            ..LifetimeOverrides::default()
+        };
+        for none in [0, -1] {
+            let body = object(json!({
+                "ssoSessionIdleTimeout": none, "clientSessionMaxLifespan": none,
+                "offlineSessionIdleTimeout": none
+            }));
+            let set = set_lifetimes(&body, &own, &deployment).unwrap();
+            assert_eq!(set.idle_seconds, None);
+            assert_eq!(set.client_max_seconds, Some(0));
+            assert_eq!(set.offline_idle_seconds, None);
+        }
+    }
+
+    #[test]
+    fn a_client_session_follows_a_remembered_one() {
+        let deployment = SessionLifetimes::new(
+            Duration::hours(1),
+            None,
+            RefreshPolicy {
+                idle_timeout: Duration::hours(2),
+                absolute_lifetime: Duration::hours(2),
+            },
+        );
+        let mut own = LifetimeOverrides::default();
+        for (name, value) in [
+            ("rememberMe", json!(true)),
+            ("ssoSessionMaxLifespanRememberMe", json!(86_400)),
+        ] {
+            set_lifetime(&mut own, name, &value).unwrap();
+        }
+        let shown = lifetimes_of(&own, &deployment);
+        assert_eq!(shown["clientSessionMaxLifespan"], 0);
+        // The idle limit is still the deployment's, until told otherwise.
+        assert_eq!(shown["clientSessionIdleTimeout"], 7200);
+        let body = object(json!({ "clientSessionIdleTimeout": 0 }));
+        let own = set_lifetimes(&body, &own, &deployment).unwrap();
+        assert_eq!(own.client_idle_seconds, Some(0));
+        let policy = own
+            .apply(&deployment)
+            .refresh(false, true, &ClientLifetimes::default());
+        assert_eq!(policy.idle_timeout, Duration::days(1));
+    }
+
+    #[test]
     fn a_clients_lifetimes_are_its_attributes() {
         let attributes = object(json!({
-            "access.token.lifespan": "120", "client.session.idle.timeout": "0",
+            "access.token.lifespan": "120", "client.session.idle.timeout": "-1",
             "client.session.max.lifespan": " ", "client.offline.session.max.lifespan": "600"
         }));
-        let own = client_lifetimes(&attributes).unwrap();
+        let (own, problems) = client_lifetimes(&attributes);
+        assert!(problems.is_empty());
         assert_eq!(own.access_token_seconds, Some(120));
         assert_eq!(own.session_idle_seconds, None);
         assert_eq!(own.offline_session_max_seconds, Some(600));
@@ -807,7 +865,11 @@ mod tests {
             }))
         );
         assert!(shown.keys().all(|name| is_client_lifetime(name)));
-        let wrong = object(json!({ "access.token.lifespan": "soon" }));
-        assert!(client_lifetimes(&wrong).is_err());
+        // One that is wrong does not take the others with it.
+        let wrong = object(json!({
+            "access.token.lifespan": "soon", "client.session.idle.timeout": "60"
+        }));
+        let (own, problems) = client_lifetimes(&wrong);
+        assert_eq!((own.session_idle_seconds, problems.len()), (Some(60), 1));
     }
 }

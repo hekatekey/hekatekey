@@ -33,6 +33,7 @@ use hekatekey_identity::storage::{
 
 pub mod administration;
 pub mod clients;
+pub mod configuration;
 pub mod grants;
 pub mod identity;
 pub mod keycloak;
@@ -187,6 +188,7 @@ macro_rules! identity_contract {
             tokens::replaying_an_old_refresh_token_revokes_the_whole_family,
             tokens::concurrent_exchanges_rotate_once_and_burn_the_family,
             tokens::renewing_keeps_the_refresh_token,
+            tokens::a_limit_shortened_since_ends_what_was_issued_before,
             tokens::rotation_is_audited_with_the_rotation,
             tokens::ending_a_session_ends_its_families,
             tokens::a_clients_families_are_revoked_together,
@@ -245,6 +247,18 @@ macro_rules! saml_contract {
         $crate::contract_tests! { $open;
             saml::a_saml_key_is_rolled_over_one_step_at_a_time,
             saml::instances_agree_on_one_saml_key,
+        }
+    };
+}
+
+/// [`identity_contract!`] for settings and client policies; `$open` returns
+/// [`ConfigurationStores`](configuration::ConfigurationStores).
+#[macro_export]
+macro_rules! configuration_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            configuration::a_client_policy_keeps_the_clients_lifetimes,
+            configuration::settings_are_replaced_only_at_the_version_that_was_read,
         }
     };
 }

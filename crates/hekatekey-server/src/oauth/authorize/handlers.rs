@@ -97,11 +97,7 @@ pub(super) async fn start(
         Err(e) => return e.into_response(),
     };
     let (secret, binding_cookie) = interaction::browser_binding(headers, secure);
-    let settings = match flow.client.org_id {
-        Some(org) => state.org_settings(org).await,
-        None => state.global_settings().await,
-    };
-    let ttl = match settings {
+    let ttl = match super::super::resources::settings_of(state, flow.client.org_id).await {
         Ok(settings) => settings.oauth.interaction_ttl,
         Err(e) => return e.into_response(),
     };

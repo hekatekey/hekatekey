@@ -21,11 +21,16 @@ pub struct World {
 }
 
 pub async fn world(label: &str) -> Option<World> {
+    world_with(label, json!({})).await
+}
+
+/// [`world`] in a deployment with `settings`.
+pub async fn world_with(label: &str, settings: Value) -> Option<World> {
     let Some((pool, db)) = isolated_pool(label).await else {
         eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
         return None;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&pool, settings).await;
     let owner = signup(&app, "owner@example.com", "Acme").await;
     let slug = owner
         .api

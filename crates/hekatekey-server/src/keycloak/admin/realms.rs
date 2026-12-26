@@ -68,7 +68,7 @@ async fn representation(state: &HekatekeyState, org: &KeycloakRealm) -> KcResult
     }
     realm["notBefore"] = json!(org.tokens_not_before.map_or(0, |at| at.timestamp()));
     let settings = state.org_settings(org.org_id).await?;
-    let own = own_settings(state, org.org_id).await?;
+    let (own, _) = own_settings(state, org.org_id).await?;
     let deployment = state.global_settings().await?;
     lifetimes(&mut realm, &settings, &own, &deployment);
     sign_in(&mut realm, &settings);
@@ -148,14 +148,17 @@ const SIGN_IN: [&str; 3] = [
     "duplicateEmailsAllowed",
 ];
 
-/// The organization's own settings, as stored.
-async fn own_settings(state: &HekatekeyState, org_id: Uuid) -> KcResult<OrganizationSettings> {
+/// The organization's own settings, as stored, and their version.
+async fn own_settings(
+    state: &HekatekeyState,
+    org_id: Uuid,
+) -> KcResult<(OrganizationSettings, Option<i64>)> {
     let scope = SettingsScope::Organization(org_id);
     let Some(row) = state.settings.store.get(scope).await? else {
-        return Ok(OrganizationSettings::default());
+        return Ok((OrganizationSettings::default(), None));
     };
     load_stored(&row.document)
-        .map(|(settings, _)| settings)
+        .map(|(settings, _)| (settings, Some(row.version)))
         .map_err(|e| KcError::internal("reading organization settings", e))
 }
 
@@ -252,9 +255,34 @@ async fn apply_settings(
     org_id: Uuid,
     body: &Map<String, Value>,
 ) -> KcResult<()> {
-    let in_force = state.org_settings(org_id).await?;
-    let deployment = state.global_settings().await?;
-    let before = own_settings(state, org_id).await?;
+    // Another change in between is read again, not overwritten.
+    for _ in 0..5 {
+        if try_settings(state, admin, org_id, body).await? {
+            return Ok(());
+        }
+    }
+    Err(KcError::conflict(
+        "the realm's settings are being changed by someone else: try again",
+    ))
+}
+
+/// [`apply_settings`], unless the settings changed while it was deciding:
+/// then `false`, and nothing is written.
+async fn try_settings(
+    state: &HekatekeyState,
+    admin: &Admin,
+    org_id: Uuid,
+    body: &Map<String, Value>,
+) -> KcResult<bool> {
+    // What `body` changes is judged by what is stored, not by a copy.
+    let deployment = state
+        .settings
+        .reload()
+        .await
+        .map_err(|e| KcError::internal("reading settings", e))?
+        .global();
+    let (before, version) = own_settings(state, org_id).await?;
+    let in_force = before.apply(&deployment);
     let mut settings = before.clone();
     set_lifetimes(body, &mut settings, &in_force, &deployment)?;
     set_policies(body, &mut settings, &in_force)?;
@@ -295,7 +323,7 @@ async fn apply_settings(
         settings.registration_email_as_username = Some(email);
     }
     if settings == before {
-        return Ok(());
+        return Ok(true);
     }
     if !admin.operator {
         return Err(KcError::forbidden());
@@ -310,13 +338,20 @@ async fn apply_settings(
         _ => None,
     };
     let scope = SettingsScope::Organization(org_id);
-    state.settings.store.put(scope, &document, by).await?;
+    let store = &state.settings.store;
+    if store
+        .replace(scope, &document, version, by)
+        .await?
+        .is_none()
+    {
+        return Ok(false);
+    }
     state
         .settings
         .reload()
         .await
         .map_err(|e| KcError::internal("reloading settings", e))?;
-    Ok(())
+    Ok(true)
 }
 
 struct SignInSwitches {

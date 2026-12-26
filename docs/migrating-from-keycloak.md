@@ -47,9 +47,9 @@ errors, nothing was written), `1` any other failure.
 | --- | --- |
 | Realm (`realm`, `displayName`) | Organization: slug = realm name, name = display name (or realm name). |
 | `accessTokenLifespan` | Organization `accessTokenTtlSeconds` (clamped to 60 to 3600 s, reported; never longer than the deployment's). |
-| `ssoSession*`, `clientSession*`, `offlineSession*`, `clientOfflineSession*`, `rememberMe` | Organization [`sessions`](configuration.md#session-lifetimes-of-an-organization), the same seconds. |
+| `ssoSession*`, `clientSession*`, `offlineSession*`, `clientOfflineSession*`, `rememberMe` | Organization [`sessions`](configuration.md#session-lifetimes-of-an-organization), the same seconds. One equal to the deployment's follows the deployment. |
 | `accessCodeLifespan`, `accessCodeLifespanLogin`, `oauth2DeviceCodeLifespan`, `oauth2DevicePollingInterval`, `actionTokenGeneratedBy*Lifespan` | The organization settings of the same purpose, brought into their range (reported). |
-| Client `access.token.lifespan`, `client.session.*`, `client.offline.session.*` | The client's own lifetimes. |
+| Client `access.token.lifespan`, `client.session.*`, `client.offline.session.*` | The client's own lifetimes; one that is out of range is reported and left out, the others are kept. |
 | `bruteForceProtected` and its settings, `permanentLockout` | The organization's `bruteForce`, the same rule. Not protected in Keycloak: the deployment's `lockout` stays on, and the report says so. |
 | `passwordPolicy` | The organization's `passwordPolicy`, for the next password set. Rules without effect are reported. |
 | `directAccessGrantsEnabled` | The client's `password` grant, on the realm's token endpoint. |

@@ -429,6 +429,16 @@ pub async fn set_policy(app: &App, operator: &User, client_id: &str, policy: Val
     assert_eq!(status, 200, "{body}");
 }
 
+/// Set the settings of `operator`'s organization.
+pub async fn set_organization(app: &App, operator: &User, settings: Value) {
+    let path = format!("/admin/organizations/{}/settings", operator.org);
+    let response = operator.api.put(app.url(&path)).json(&settings);
+    let response = response.send().await.unwrap();
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap();
+    assert_eq!(status, 200, "{body}");
+}
+
 /// Exchange a code at the token endpoint with HTTP Basic.
 pub async fn exchange(
     app: &App,

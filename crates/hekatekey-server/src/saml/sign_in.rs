@@ -93,7 +93,7 @@ pub(super) async fn begin(
             "this server is sealed: unseal it before signing SAML assertions",
         ));
     }
-    let settings = state.global_settings().await?;
+    let settings = state.org_settings(sign_in.org_id).await?;
     let (secret, cookie) = interaction::browser_binding(headers, settings.auth.secure_cookies);
     let created = interaction::create(
         state,
