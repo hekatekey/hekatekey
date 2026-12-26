@@ -65,7 +65,8 @@ One collection per PostgreSQL table, with the same name without the
 is unbounded (group members, sessions, tokens) is never an array.
 
 Tables that only extend one row are merged into it when they are always read
-with it: a SCIM user holds its external ids, and an account's password the
+with it: a SCIM user holds its external ids, a TOTP enrollment its unused backup
+codes, of which there are at most 255, and an account's password the
 previous ones the policy keeps, newest first. The policy of an OAuth client
 stays apart: a client known by its metadata document has one and is not stored.
 Password hashes, TOTP secrets and client secrets keep collections of their own,
@@ -101,7 +102,7 @@ account that has none, simply has no document, so no partial index is needed.
 | Members | user name per organization, one for SCIM and Keycloak |
 | Client names | per organization, one kind for OAuth client ids, Keycloak client ids and SAML entity ids |
 | Provider aliases | per organization, one kind for OpenID Connect and SAML |
-| Credentials found by hash | MFA challenge, WebAuthn challenge, SCIM token, initial access token, registration token |
+| Credentials found by hash | WebAuthn challenge, SCIM token, initial access token, registration token |
 | WebAuthn | credential id |
 | Grants | device user code; CIBA approval id |
 | Agents | one per client |
@@ -122,8 +123,8 @@ before.
 These are composite primary keys instead: a lockout, by account and organization
 or none; a participant of a SAML session, by session and client; the settings
 of an organization. A registration token has its client as primary key, so that
-a rotation replaces it. An invitation and a password reset have the hash of
-their token, which never changes, so one read finds them. A password reset has
+a rotation replaces it. An invitation, a password reset and an MFA challenge
+have the hash of their token, which never changes, so one read finds them. A password reset has
 no unique value for "one pending": the transaction that creates one increments
 `rev` on the account and ends the others.
 
@@ -410,7 +411,7 @@ Each is one pull request and leaves the main branch working.
    `migrate`.
 2. Accounts, organizations, groups, sessions, second factor, lockout, audit.
    Done so far: accounts, organizations, groups, lockout, rate limits, audit,
-   passwords and their resets, invitations, sign-up.
+   passwords and their resets, invitations, sign-up, TOTP and its challenges.
 3. OAuth clients, codes, refresh tokens, agents, CIBA, devices, signing keys;
    `initialize`, which writes accounts and clients.
 4. OpenID Connect, logout, settings, hosted pages, SAML, SCIM, shared signals.
