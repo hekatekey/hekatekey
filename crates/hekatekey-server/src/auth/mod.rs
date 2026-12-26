@@ -371,13 +371,12 @@ pub(crate) struct Resolved {
 
 impl Resolved {
     /// Whether an agent acts through the credential, for itself or in the
-    /// name of a person.
+    /// name of a person, or was given it to act.
     pub(crate) fn is_agents(&self) -> bool {
         matches!(self.principal, Principal::Agent { .. })
-            || self
-                .claims
-                .as_ref()
-                .is_some_and(|claims| claims.act.is_some() || claims.agent_id.is_some())
+            || self.claims.as_ref().is_some_and(|claims| {
+                claims.act.is_some() || claims.agent_id.is_some() || claims.may_act.is_some()
+            })
     }
 
     fn from_token(principal: Principal, claims: AccessTokenClaims) -> Self {

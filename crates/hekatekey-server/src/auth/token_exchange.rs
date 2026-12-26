@@ -503,18 +503,19 @@ fn ttl_within(
     Ok(Duration::seconds(seconds))
 }
 
-/// The subject token's audience as far as narrowing is concerned: a token
-/// only good for exchange (`aud` = the token endpoint) counts as one for
-/// what its `may_act` says, or for the deployment as a whole.
+/// The subject token's audience as far as narrowing is concerned. One handed
+/// to an agent is only good at the token endpoint, and counts as one for what
+/// its `may_act` says, or for the deployment as a whole. Any other stands for
+/// its own audience, also when that is the token endpoint, registered as a
+/// resource.
 fn narrowing_base(config: &TokenConfig, subject: &TokenFacts) -> Audience {
-    if !subject.aud.contains(&config.token_endpoint()) {
-        return subject.aud.clone();
+    match &subject.may_act {
+        Some(may_act) if subject.aud.contains(&config.token_endpoint()) => may_act
+            .aud
+            .clone()
+            .unwrap_or_else(|| Audience::One(config.audience())),
+        _ => subject.aud.clone(),
     }
-    subject
-        .may_act
-        .as_ref()
-        .and_then(|may_act| may_act.aud.clone())
-        .unwrap_or_else(|| Audience::One(config.audience()))
 }
 
 fn grant_for(

@@ -571,6 +571,34 @@ async fn a_hand_off_is_for_its_agent_within_the_audience_it_came_from() {
     world.db.cleanup().await;
 }
 
+/// The token endpoint can be registered as a resource: a token for it is not
+/// one for the whole deployment.
+#[tokio::test]
+async fn a_token_for_the_token_endpoint_is_for_nothing_else() {
+    let settings = json!({ "tokens": { "resources": [MCP, token_url()] } });
+    let Some(world) = setup("tx_endpoint", settings).await else {
+        return;
+    };
+    let app = &world.app;
+    let user = user_access_token(&world).await;
+    let endpoint = token_url();
+    let narrow = |token: String, resource: String| async move {
+        let form = [
+            ("subject_token", token.as_str()),
+            ("subject_token_type", ACCESS_TOKEN_TYPE),
+            ("resource", resource.as_str()),
+        ];
+        exchange(app, &form, None, None).await
+    };
+    let (status, narrowed) = narrow(user, endpoint.clone()).await;
+    assert_eq!(status, 200, "{narrowed}");
+    let narrowed = narrowed["access_token"].as_str().unwrap().to_string();
+    assert_eq!(claims_of(&narrowed)["aud"], endpoint);
+    let (status, body) = narrow(narrowed, MCP.to_string()).await;
+    assert_eq!((status, &body["error"]), (400, &json!("invalid_target")));
+    world.db.cleanup().await;
+}
+
 /// Agents provision nobody, nor in the name of an administrator.
 #[tokio::test]
 async fn an_agent_does_not_provision_users_for_its_sponsor() {
