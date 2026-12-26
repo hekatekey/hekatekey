@@ -124,6 +124,28 @@ pub fn certificate(raw: &str) -> Result<String, String> {
     validate_x509_cert_pem(&pem).map_err(|e| e.to_string())
 }
 
+/// Validate `rootUrl` as an `http` or `https` base URL. It is not an endpoint
+/// itself; every relative URI resolved against it is validated by [`absolute`].
+fn validate_root_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let parsed =
+        url::Url::parse(trimmed).map_err(|_| "rootUrl must be a valid absolute URL".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
+        return Err("rootUrl must be an http or https URL with a host".into());
+    }
+    let has_at_in_authority = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
+        .is_some_and(|authority| authority.contains('@'));
+    if !parsed.username().is_empty() || parsed.password().is_some() || has_at_in_authority {
+        return Err("rootUrl must not contain userinfo".into());
+    }
+    if parsed.fragment().is_some() {
+        return Err("rootUrl must not contain a fragment".into());
+    }
+    Ok(trimmed.to_string())
+}
+
 /// A URL that may be relative to the client's `rootUrl`.
 fn absolute(field: &str, root: Option<&str>, raw: &str) -> Result<String, String> {
     let url = match (raw.starts_with('/'), root) {
@@ -228,7 +250,7 @@ fn apply_members(
         }
     }
     if let Some(root) = &settings.root_url {
-        validate_http_url("rootUrl", root).map_err(|e| e.to_string())?;
+        validate_root_url(root)?;
     }
     if let Some(uris) = body.get("redirectUris") {
         settings.redirect_uris = uris
@@ -734,5 +756,33 @@ mod tests {
         ] {
             assert!(create(body.clone()).is_err(), "{body}");
         }
+    }
+
+    #[test]
+    fn http_root_url_is_allowed_when_endpoints_are_https() {
+        let wanted = create(json!({
+            "clientId": "sp",
+            "protocol": "saml",
+            "rootUrl": "http://legacy.sp.test",
+            "attributes": {
+                "saml_assertion_consumer_url_post": "https://sp.test/acs",
+            },
+        }))
+        .expect("http rootUrl with https ACS should be accepted");
+        assert_eq!(wanted.client.acs_url, "https://sp.test/acs");
+        assert_eq!(
+            wanted.client.settings.root_url.as_deref(),
+            Some("http://legacy.sp.test")
+        );
+
+        // Relative endpoints resolved against a non-loopback http rootUrl are still rejected.
+        let err = create(json!({
+            "clientId": "sp",
+            "protocol": "saml",
+            "rootUrl": "http://legacy.sp.test",
+            "redirectUris": ["/acs"],
+        }))
+        .unwrap_err();
+        assert!(err.contains("redirectUris"), "unexpected error: {err}");
     }
 }

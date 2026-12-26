@@ -372,12 +372,54 @@ impl std::fmt::Debug for CredentialExport {
 
 /// Parse an export file's bytes.
 pub fn parse_realm_export(json: &[u8]) -> Result<RealmExport, String> {
-    let export: RealmExport =
-        serde_json::from_slice(json).map_err(|e| format!("not a Keycloak realm export: {e}"))?;
+    let json = serde_json::from_slice(json).map_err(|e| {
+        let (line, column) = (e.line(), e.column());
+        format!("not a Keycloak realm export: not JSON at line {line}, column {column}")
+    })?;
+    realm_export(json)
+}
+
+/// The export `json` is. An error says where, and never the value: it may be
+/// a secret.
+pub fn realm_export(json: Value) -> Result<RealmExport, String> {
+    let export: RealmExport = serde_path_to_error::deserialize(json).map_err(|e| {
+        let place = place(e.path());
+        format!("not a Keycloak realm export: `{place}` has a value of another type")
+    })?;
     if export.realm.trim().is_empty() {
         return Err("not a Keycloak realm export: `realm` is missing".to_string());
     }
     Ok(export)
+}
+
+/// `path` with the names Keycloak gives, and `*` for those a realm gives.
+fn place(path: &serde_path_to_error::Path) -> String {
+    use serde_path_to_error::Segment;
+    const NAMED_BY_THE_REALM: [&str; 5] = [
+        "attributes",
+        "client",
+        "clientRoles",
+        "components",
+        "smtpServer",
+    ];
+    let mut place = String::new();
+    let mut last = "";
+    for segment in path.iter() {
+        let own = NAMED_BY_THE_REALM.contains(&last);
+        last = "";
+        match segment {
+            Segment::Seq { index } => place.push_str(&format!("[{index}]")),
+            Segment::Map { key } => {
+                if !place.is_empty() {
+                    place.push('.');
+                }
+                place.push_str(if own { "*" } else { key });
+                last = if own { "" } else { key };
+            }
+            _ => {}
+        }
+    }
+    place
 }
 
 // ── the plan ─────────────────────────────────────────────────────────────
@@ -1123,6 +1165,18 @@ fn plan_settings(
             format!(
                 "custom authentication flows are not imported: {}",
                 custom_flows.join(", ")
+            ),
+        );
+    }
+    let federated = export.rest.get("federatedUsers").and_then(Value::as_array);
+    if let Some(users) = federated.filter(|users| !users.is_empty()) {
+        report.push(
+            Severity::Skipped,
+            "realm.federatedUsers",
+            format!(
+                "{} not imported: the roles, groups, credentials and consents Keycloak keeps for \
+                 users it reads from elsewhere",
+                users.len()
             ),
         );
     }
@@ -2282,6 +2336,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_wrong_type_is_told_by_its_place_and_not_its_value() {
+        for (json, place) in [
+            (json!({ "realm": "a", "enabled": "s3cret" }), "`enabled`"),
+            (
+                json!({ "realm": "a", "clients": [{}, { "publicClient": "s3cret" }] }),
+                "`clients[1].publicClient`",
+            ),
+            (
+                json!({ "realm": "a", "users": [{ "attributes": { "s3cret": "s3cret" } }] }),
+                "`users[0].attributes.*`",
+            ),
+        ] {
+            let error = realm_export(json).unwrap_err();
+            assert!(error.contains(place), "{error}");
+            assert!(!error.contains("s3cret"), "{error}");
+        }
+    }
+
+    #[test]
+    fn users_from_elsewhere_are_reported() {
+        let export = json!({ "realm": "a", "federatedUsers": [{ "id": "f:x:ana" }] });
+        let export = realm_export(export).unwrap();
+        let plan = plan_import(&export, &ImportOptions::default(), &mut || "s".to_string());
+        let mut findings = plan.findings.iter();
+        let found = findings.find(|f| f.subject == "realm.federatedUsers");
+        assert_eq!(found.unwrap().severity, Severity::Skipped);
+        assert!(!plan.is_blocked());
+    }
+
     fn keycloak_pbkdf2(
         algorithm: aws_lc_rs::pbkdf2::Algorithm,
         name: &str,
@@ -2758,5 +2842,31 @@ mod tests {
         assert_eq!(plan.organization_settings.security_headers, None);
         let subject = "realm.browserSecurityHeaders";
         assert!(plan.findings.iter().any(|f| f.subject == subject));
+    }
+
+    #[test]
+    fn saml_client_with_non_loopback_http_acs_is_rejected_naming_the_field() {
+        let realm = export(serde_json::json!({
+            "realm": "acme",
+            "clients": [{
+                "clientId": "legacy-saml",
+                "protocol": "saml",
+                "enabled": true,
+                "attributes": {
+                    "saml_assertion_consumer_url_post": "http://sp.acme.test/acs"
+                }
+            }]
+        }));
+        let plan = plan_import(&realm, &ImportOptions::default(), &mut || "x".to_string());
+        assert!(plan.saml_clients.is_empty());
+        assert!(
+            plan.findings.iter().any(|f| {
+                f.subject == "client:legacy-saml"
+                    && f.severity == Severity::Skipped
+                    && f.message.contains("saml_assertion_consumer_url_post")
+            }),
+            "expected finding naming saml_assertion_consumer_url_post, got: {:?}",
+            plan.findings
+        );
     }
 }
