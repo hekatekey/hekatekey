@@ -373,14 +373,6 @@ async fn ending_one_session_leaves_offline_access_alone() {
             .collect();
         assert_eq!(listed.len(), 2, "{listed:?}");
         for id in &listed {
-            // Offline sessions are not listed one by one, so not ended so.
-            let (status, _, body) =
-                call(w.kc.delete(w.realm(&format!("/sessions/{id}?isOffline=true")))).await;
-            assert_eq!(status, 501, "{body}");
-        }
-        let still = w.ok("sessions", w.kc.get(&sessions)).await;
-        assert_eq!(still.as_array().unwrap().len(), 2);
-        for id in &listed {
             let request = if by_keycloak {
                 w.kc.delete(w.realm(&format!("/sessions/{id}")))
             } else {
@@ -392,6 +384,156 @@ async fn ending_one_session_leaves_offline_access_alone() {
         w.assert_ended("online", &w.acme, &online).await;
         w.assert_live("offline", &w.acme, &mut offline).await;
     }
+    w.db.cleanup().await;
+}
+
+/// The Admin API as a new service account of Acme with these
+/// `realm-management` roles.
+async fn limited(w: &World, name: &str, roles: &[&str]) -> reqwest::Client {
+    let find = |client: &str| w.kc.get(w.realm(&format!("/clients?clientId={client}")));
+    let id = |found: Value| found[0]["id"].as_str().unwrap().to_string();
+    let new = json!({
+        "clientId": name, "secret": "a-secret-of-forty-characters-for-testing",
+        "serviceAccountsEnabled": true, "standardFlowEnabled": false, "publicClient": false,
+    });
+    w.ok("client", w.kc.post(w.realm("/clients")).json(&new))
+        .await;
+    let client = id(w.ok("client", find(name)).await);
+    let account = w.realm(&format!("/clients/{client}/service-account-user"));
+    let account = w.ok("account", w.kc.get(account)).await;
+    let management = id(w.ok("realm-management", find("realm-management")).await);
+    let mut mapped = Vec::new();
+    for role in roles {
+        let role = w.realm(&format!("/clients/{management}/roles/{role}"));
+        mapped.push(w.ok("role", w.kc.get(role)).await);
+    }
+    let map = w.realm(&format!(
+        "/users/{}/role-mappings/clients/{management}",
+        account["id"].as_str().unwrap()
+    ));
+    w.ok("map", w.kc.post(map).json(&mapped)).await;
+    let token = w.app.url("/realms/acme/protocol/openid-connect/token");
+    let token = reqwest::Client::new()
+        .post(token)
+        .basic_auth(name, Some("a-secret-of-forty-characters-for-testing"))
+        .form(&[("grant_type", "client_credentials")]);
+    let token = w.ok("token", token).await;
+    bearer(token["access_token"].as_str().unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sessions_are_listed_and_counted_by_client() {
+    let Some(w) = world("sessions_by_client").await else {
+        return;
+    };
+    let get = |path: String| w.ok("get", w.kc.get(w.realm(&path)));
+    let clients = get("/clients".into()).await;
+    let app = clients
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|client| client["clientId"] == w.acme.client_id.as_str())
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let of_app = |path: &str| format!("/clients/{app}/{path}");
+    let offline_of_bob = format!("/users/{}/offline-sessions/{app}", w.bob);
+    let row = |stats: &Value| {
+        let rows = stats.as_array().unwrap().iter();
+        rows.filter(|row| row["id"] == app.as_str())
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        row(&get("/client-session-stats".into()).await),
+        [] as [Value; 0]
+    );
+    assert_eq!(get(of_app("session-count")).await, json!({ "count": 0 }));
+    assert_eq!(get(of_app("user-sessions")).await, json!([]));
+
+    let online = w.sign_in(&w.acme, "openid").await;
+    let offline = w.sign_in(&w.acme, OFFLINE).await;
+    // Another realm's session is no session here.
+    let mut elsewhere = w.sign_in(&w.globex, OFFLINE).await;
+
+    let stats = get("/client-session-stats".into()).await;
+    let wanted = json!({
+        "id": app, "clientId": w.acme.client_id, "active": "2", "offline": "1",
+    });
+    assert_eq!(row(&stats), [wanted]);
+    assert_eq!(get(of_app("session-count")).await, json!({ "count": 2 }));
+    let count = get(of_app("offline-session-count")).await;
+    assert_eq!(count, json!({ "count": 1 }));
+
+    let sessions = get(of_app("user-sessions")).await;
+    assert_eq!(sessions.as_array().unwrap().len(), 2, "{sessions}");
+    let signed_in = json!({ app.as_str(): w.acme.client_id });
+    for session in sessions.as_array().unwrap() {
+        assert_eq!(session["clients"], signed_in, "{session}");
+        assert_eq!(session["username"], "bob@example.com");
+        assert_eq!(session["userId"], w.bob.as_str());
+    }
+    let page = get(of_app("user-sessions?first=1&max=1")).await;
+    assert_eq!(page, json!([sessions[1]]));
+    assert_eq!(get(of_app("user-sessions?max=0")).await, json!([]));
+    let everything = get(of_app("user-sessions?first=-1&max=-1")).await;
+    assert_eq!(everything, sessions);
+    // The member's own list has them too, with their clients.
+    let mine = get(format!("/users/{}/sessions", w.bob)).await;
+    for session in sessions.as_array().unwrap() {
+        assert!(mine.as_array().unwrap().contains(session), "{mine}");
+    }
+
+    // Offline access outlives its session, and is ended by its own id.
+    let listed = get(of_app("offline-sessions")).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed[0]["clients"], signed_in);
+    assert_eq!(get(offline_of_bob.clone()).await, listed);
+    let id = listed[0]["id"].as_str().unwrap().to_string();
+    let end = |query: &str| w.kc.delete(w.realm(&format!("/sessions/{id}{query}")));
+    w.ok("end the session", end("")).await;
+    assert_eq!(get(of_app("session-count")).await, json!({ "count": 1 }));
+    assert_eq!(get(of_app("offline-sessions")).await[0]["id"], id.as_str());
+    assert_eq!(w.userinfo(&offline).await, 200);
+
+    // Whoever may see clients but not users has the numbers only.
+    let clients_only = limited(&w, "clients-only", &["view-clients"]).await;
+    let ask = |http: &reqwest::Client, path: String| call(http.get(w.realm(&path)));
+    let (status, _, body) = ask(&clients_only, of_app("session-count")).await;
+    assert_eq!((status, body), (200, json!({ "count": 1 })));
+    for path in ["user-sessions", "offline-sessions"] {
+        let (status, _, body) = ask(&clients_only, of_app(path)).await;
+        assert_eq!((status, body), (200, json!([])), "{path}");
+    }
+    let (status, _, _) = ask(&clients_only, offline_of_bob.clone()).await;
+    assert_eq!(status, 403);
+    let (status, _, _) = ask(&clients_only, "/client-session-stats".into()).await;
+    assert_eq!(status, 403, "it asks for view-realm");
+    let users_only = limited(&w, "users-only", &["view-users"]).await;
+    for path in [
+        "session-count",
+        "user-sessions",
+        "offline-session-count",
+        "offline-sessions",
+    ] {
+        let (status, _, _) = ask(&users_only, of_app(path)).await;
+        assert_eq!(status, 403, "{path}");
+    }
+    let realm_only = limited(&w, "realm-only", &["view-realm"]).await;
+    let (status, _, body) = ask(&realm_only, "/client-session-stats".into()).await;
+    assert_eq!((status, body), (200, json!([])));
+
+    w.ok("end offline access", end("?isOffline=true")).await;
+    w.assert_ended("offline", &w.acme, &offline).await;
+    assert_eq!(get(of_app("offline-sessions")).await, json!([]));
+    let (status, _, _) = call(end("?isOffline=true")).await;
+    assert_eq!(status, 404, "it has ended");
+    assert_eq!(w.userinfo(&online).await, 200);
+    w.assert_live("elsewhere", &w.globex, &mut elsewhere).await;
+    let unknown = format!("/clients/{}/session-count", w.bob);
+    assert_eq!(call(w.kc.get(w.realm(&unknown))).await.0, 404);
     w.db.cleanup().await;
 }
 
