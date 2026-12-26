@@ -416,13 +416,24 @@ fn flash_text(
     i18n::strings(locale, theme_texts).get(key).cloned()
 }
 
+/// The interaction a page is about. A request that allows no page
+/// (`prompt=none`, a passive SAML request) has none.
+async fn load_for_page(
+    state: &HekatekeyState,
+    id: Uuid,
+    headers: &HeaderMap,
+) -> Result<Option<Interaction>, ApiError> {
+    let found = interaction::load(state, id, headers).await?;
+    Ok(found.filter(|interaction| !interaction.state.request.prompt.none))
+}
+
 pub(crate) async fn load_or_expired(
     state: &HekatekeyState,
     headers: &HeaderMap,
     query: &InteractionQuery,
 ) -> Result<Interaction, Response> {
     let locale = render::locale_for(headers, &[], query.lang.as_deref());
-    match interaction::load(state, query.interaction, headers).await {
+    match load_for_page(state, query.interaction, headers).await {
         Ok(Some(mut interaction)) => {
             if let Some(lang) = query.lang.as_deref().and_then(Locale::from_tag) {
                 interaction.state.locale = Some(lang.tag().to_string());
@@ -605,7 +616,7 @@ pub(crate) async fn posted_interaction(
         )
         .await);
     };
-    let interaction = match interaction::load(state, id, headers).await {
+    let interaction = match load_for_page(state, id, headers).await {
         Ok(Some(interaction)) => interaction,
         Ok(None) => {
             return Err(render::error_page(

@@ -4,7 +4,7 @@
 //! - `GET /saml/{org}/idp/slo` & `POST /saml/{org}/idp/slo` (Single Logout)
 
 use axum::body::to_bytes;
-use axum::extract::{Path, Query, RawQuery, Request, State};
+use axum::extract::{FromRequestParts, Path, Query, RawQuery, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Form;
@@ -273,14 +273,10 @@ pub(crate) async fn serve_realm_idp_sso(
     realm_issuer: &str,
     request: Request,
 ) -> Response {
-    let (parts, body) = request.into_parts();
-    let ctx = ClientContext {
-        ip: None,
-        user_agent: parts
-            .headers
-            .get(header::USER_AGENT)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string),
+    let (mut parts, body) = request.into_parts();
+    let ctx = match ClientContext::from_request_parts(&mut parts, state).await {
+        Ok(ctx) => ctx,
+        Err(err) => return err.into_response(),
     };
     let (saml_req_raw, relay_state, is_post) = match parts.method {
         Method::GET => {
@@ -465,6 +461,7 @@ async fn serve_idp_sso(
             sp_id: sp.id,
             sp_entity_id: sp.entity_id,
             acs_url: sp.acs_url,
+            sp_x509_cert_pem: sp.sp_x509_cert_pem,
             request_id: authn_req.id.clone(),
             name_id_format: authn_req.name_id_policy_format.clone(),
             relay_state: received.relay_state.map(str::to_string),

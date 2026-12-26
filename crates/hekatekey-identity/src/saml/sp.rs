@@ -165,6 +165,63 @@ pub fn validate_saml_response(
     validate_saml_response_xml(&xml, params)
 }
 
+/// Check that the Response `root` is this identity provider's answer to this
+/// service provider: its `Destination`, `Issuer` and `InResponseTo`, which is
+/// returned.
+fn check_response_addressing<'a>(
+    root: Node<'a, '_>,
+    params: &SamlResponseValidationParams<'_>,
+    response_signed: bool,
+) -> Result<Option<&'a str>, SamlError> {
+    // @Destination (required if Response is signed; if present MUST match acs_url).
+    match root.attribute("Destination") {
+        Some(dest) if dest == params.acs_url => {}
+        Some(dest) => {
+            return Err(SamlError::DestinationMismatch {
+                expected: params.acs_url.to_string(),
+                actual: dest.to_string(),
+            });
+        }
+        None if response_signed => {
+            return Err(SamlError::DestinationMismatch {
+                expected: params.acs_url.to_string(),
+                actual: String::new(),
+            });
+        }
+        None => {}
+    }
+
+    // Issuer, if present.
+    if let Some(resp_issuer) = direct_child(root, NS_SAML, "Issuer") {
+        let issuer_text = element_text(resp_issuer).unwrap_or_default();
+        let issuer_text = issuer_text.trim();
+        if issuer_text != params.idp_entity_id {
+            return Err(SamlError::IssuerMismatch {
+                expected: params.idp_entity_id.to_string(),
+                actual: issuer_text.to_string(),
+            });
+        }
+    }
+
+    // @InResponseTo.
+    let resp_in_response_to = root
+        .attribute("InResponseTo")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(expected_irt) = params.expected_in_response_to {
+        if let Some(actual_irt) = resp_in_response_to {
+            if actual_irt != expected_irt {
+                return Err(SamlError::InResponseToMismatch);
+            }
+        } else {
+            return Err(SamlError::InResponseToMismatch);
+        }
+    } else if params.require_in_response_to && resp_in_response_to.is_none() {
+        return Err(SamlError::InResponseToMismatch);
+    }
+    Ok(resp_in_response_to)
+}
+
 /// Validate a decoded SAML 2.0 Response XML string.
 pub fn validate_saml_response_xml(
     xml: &str,
@@ -210,6 +267,7 @@ pub fn validate_saml_response_xml(
         if let [signature] = direct_signatures(root)[..] {
             let trusted_key = extract_public_key_from_pem(params.idp_x509_cert_pem)?;
             verify_enveloped_signature(root, signature, &trusted_key)?;
+            check_response_addressing(root, params, true)?;
             let status = direct_child(root, NS_SAMLP, "Status")
                 .and_then(|status| direct_child(status, NS_SAMLP, "StatusCode"))
                 .and_then(|code| code.attribute("Value"))
@@ -284,54 +342,10 @@ pub fn validate_saml_response_xml(
         return Err(SamlError::StatusNotSuccess(status_val.to_string()));
     }
 
-    // 6. Check Response/@Destination (required if Response is signed; if present MUST match acs_url).
-    match root.attribute("Destination") {
-        Some(dest) if dest == params.acs_url => {}
-        Some(dest) => {
-            return Err(SamlError::DestinationMismatch {
-                expected: params.acs_url.to_string(),
-                actual: dest.to_string(),
-            });
-        }
-        None if response_signed => {
-            return Err(SamlError::DestinationMismatch {
-                expected: params.acs_url.to_string(),
-                actual: String::new(),
-            });
-        }
-        None => {}
-    }
+    // 6. Check who sent the Response, where, and in answer to what.
+    let resp_in_response_to = check_response_addressing(root, params, response_signed)?;
 
-    // 7. Check Response/@Issuer if present.
-    if let Some(resp_issuer) = direct_child(root, NS_SAML, "Issuer") {
-        let issuer_text = element_text(resp_issuer).unwrap_or_default();
-        let issuer_text = issuer_text.trim();
-        if issuer_text != params.idp_entity_id {
-            return Err(SamlError::IssuerMismatch {
-                expected: params.idp_entity_id.to_string(),
-                actual: issuer_text.to_string(),
-            });
-        }
-    }
-
-    // 8. Check Response/@InResponseTo.
-    let resp_in_response_to = root
-        .attribute("InResponseTo")
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let Some(expected_irt) = params.expected_in_response_to {
-        if let Some(actual_irt) = resp_in_response_to {
-            if actual_irt != expected_irt {
-                return Err(SamlError::InResponseToMismatch);
-            }
-        } else {
-            return Err(SamlError::InResponseToMismatch);
-        }
-    } else if params.require_in_response_to && resp_in_response_to.is_none() {
-        return Err(SamlError::InResponseToMismatch);
-    }
-
-    // 9. Validate the EXACT verified <saml:Assertion>.
+    // 7. Validate the EXACT verified <saml:Assertion>.
     if assertion.attribute("Version") != Some("2.0") {
         return Err(SamlError::InvalidResponse(
             "Assertion Version must be 2.0".into(),
@@ -358,7 +372,7 @@ pub fn validate_saml_response_xml(
 
     let skew = Duration::seconds(params.clock_skew_seconds.max(0));
 
-    // 10. Validate <saml:Subject>, <saml:NameID>, and Bearer <saml:SubjectConfirmationData>.
+    // 8. Validate <saml:Subject>, <saml:NameID>, and Bearer <saml:SubjectConfirmationData>.
     let subject = direct_child(assertion, NS_SAML, "Subject")
         .ok_or_else(|| SamlError::InvalidResponse("Assertion missing saml:Subject".into()))?;
     let name_id_node = direct_child(subject, NS_SAML, "NameID")
@@ -428,7 +442,7 @@ pub fn validate_saml_response_xml(
         .or(resp_in_response_to)
         .map(str::to_string);
 
-    // 11. Validate <saml:Conditions>: NotBefore, NotOnOrAfter, AudienceRestriction.
+    // 9. Validate <saml:Conditions>: NotBefore, NotOnOrAfter, AudienceRestriction.
     let conditions = direct_child(assertion, NS_SAML, "Conditions")
         .ok_or_else(|| SamlError::InvalidResponse("Assertion missing saml:Conditions".into()))?;
     if let Some(nb_raw) = conditions.attribute("NotBefore") {
@@ -470,14 +484,14 @@ pub fn validate_saml_response_xml(
         });
     }
 
-    // 12. Extract SessionIndex from <saml:AuthnStatement>.
+    // 10. Extract SessionIndex from <saml:AuthnStatement>.
     let session_index = direct_child(assertion, NS_SAML, "AuthnStatement")
         .and_then(|n| n.attribute("SessionIndex"))
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    // 13. Extract attributes from <saml:AttributeStatement>.
+    // 11. Extract attributes from <saml:AttributeStatement>.
     let mut attributes: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for attr_stmt in assertion.children().filter(|c| {
         c.is_element()
