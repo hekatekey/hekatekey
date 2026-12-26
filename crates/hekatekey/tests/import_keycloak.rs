@@ -166,7 +166,7 @@ issuer = "http://127.0.0.1:{port}"
     assert_eq!(code, 0, "{text}");
     let report = json_of(&text);
     assert_eq!(report["summary"]["dry_run"], true);
-    assert_eq!(report["summary"]["users_created"], 5);
+    assert_eq!(report["summary"]["users_created"], 6);
     assert_eq!(report["summary"]["clients_created"], 2);
     assert_eq!(
         count(
@@ -183,13 +183,14 @@ issuer = "http://127.0.0.1:{port}"
     let (code, text) = run(&real, &dir);
     assert_eq!(code, 0, "{text}");
     let report = json_of(&text);
-    assert_eq!(report["summary"]["users_created"], 5);
+    assert_eq!(report["summary"]["users_created"], 6);
     assert_eq!(report["summary"]["passwords_imported"], 4);
     assert_eq!(report["summary"]["totp_imported"], 1);
     let findings = report["findings"].as_array().unwrap();
-    assert!(findings
-        .iter()
-        .any(|f| f["subject"] == "user:frank" && f["severity"] == "skipped"));
+    assert!(
+        !findings.iter().any(|f| f["subject"] == "user:frank"),
+        "a user without an email is imported as any other"
+    );
     assert!(findings.iter().any(
         |f| f["subject"] == "client:spa" && f["message"].as_str().unwrap().contains("implicit")
     ));
@@ -200,7 +201,7 @@ issuer = "http://127.0.0.1:{port}"
     let again = json_of(&text);
     assert_eq!(again["summary"]["org_id"], report["summary"]["org_id"]);
     assert_eq!(again["summary"]["users_created"], 0);
-    assert_eq!(again["summary"]["users_updated"], 5);
+    assert_eq!(again["summary"]["users_updated"], 6);
     assert_eq!(again["summary"]["clients_created"], 0);
 
     // Serve and sign in.

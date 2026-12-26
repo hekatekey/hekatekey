@@ -37,10 +37,15 @@ use crate::role::{MemberStatus, Role};
 /// because organization features (invites by email, a member list showing
 /// names) are unusable without SOME profile data — this is not meant to
 /// grow into a full user-profile system.
+///
+/// `email` is `None` for an account that has none (a person known only by a
+/// user name). Such an account belongs to at most one organization, whose
+/// member's user name is the only way to sign in to it, and nothing can link
+/// to it by email. An empty string is not an email: stores refuse it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct User {
     pub user_id: Uuid,
-    pub email: String,
+    pub email: Option<String>,
     pub display_name: Option<String>,
     pub created_at: DateTime<Utc>,
 }
@@ -67,6 +72,22 @@ pub struct Organization {
 pub fn validate_timezone(tz: &str) -> Result<chrono_tz::Tz, Error> {
     tz.parse::<chrono_tz::Tz>()
         .map_err(|_| Error::bad_request(format!("not a valid IANA timezone name: {tz:?}")))
+}
+
+/// `email` as an account may store it: `None`, or not blank. The gate every
+/// [`OrganizationStore::upsert_user`] implementation passes it through.
+pub fn check_email(email: Option<&str>) -> Result<Option<&str>, Error> {
+    match email {
+        Some(email) if email.trim().is_empty() => Err(Error::bad_request(
+            "an empty string is not an email; leave the email out",
+        )),
+        email => Ok(email),
+    }
+}
+
+/// The refusal for an account without an email in more than one organization.
+pub fn one_organization_only() -> Error {
+    Error::bad_request("an account without an email belongs to one organization only")
 }
 
 /// One row of an organization's membership: a user, their [`Role`], and
@@ -129,7 +150,8 @@ pub trait OrganizationStore: Send + Sync {
     /// caller should have already checked
     /// [`can_delete_org`](crate::rules::can_delete_org) against the
     /// actor's role — this method itself performs no authorization, only
-    /// the deletion.
+    /// the deletion. Its members without an email are deleted with it, as in
+    /// [`remove_member`](Self::remove_member).
     async fn delete_organization(&self, org_id: Uuid) -> Result<(), Error>;
 
     /// Create-or-update a user's profile fields by id. A host typically
@@ -137,10 +159,14 @@ pub trait OrganizationStore: Send + Sync {
     /// established the user's identity) and on profile edits — this trait
     /// has no separate `create_user`/`update_user` split because nothing
     /// here needs one: there's no credential to set only once.
+    ///
+    /// `email: None` is an account without an email (see [`User`]): a 400
+    /// for an account that belongs to several organizations. A blank email
+    /// is a 400 too ([`check_email`]).
     async fn upsert_user(
         &self,
         user_id: Uuid,
-        email: &str,
+        email: Option<&str>,
         display_name: Option<&str>,
     ) -> Result<User, Error>;
 
@@ -198,6 +224,9 @@ pub trait OrganizationStore: Send + Sync {
     /// (though not required by the trait signature, since rejecting it
     /// cleanly needs a `Error` at the call site rather than a
     /// panic) to reject that role explicitly.
+    ///
+    /// An account without an email that belongs to another organization is
+    /// refused ([`one_organization_only`]).
     async fn add_member(
         &self,
         org_id: Uuid,
@@ -207,7 +236,8 @@ pub trait OrganizationStore: Send + Sync {
     ) -> Result<Membership, Error>;
 
     /// Errors with [`Error::NotFound`] if no membership
-    /// exists for this `(org_id, user_id)` pair.
+    /// exists for this `(org_id, user_id)` pair. An account without an email
+    /// is deleted with its only membership: nobody could sign in to it.
     async fn remove_member(&self, org_id: Uuid, user_id: Uuid) -> Result<(), Error>;
 
     async fn change_member_role(

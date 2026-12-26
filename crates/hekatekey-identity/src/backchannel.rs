@@ -377,7 +377,8 @@ pub trait BackchannelStore: Send + Sync {
 pub struct ApprovalNotice {
     pub approval_id: Uuid,
     pub user_id: Uuid,
-    pub email: String,
+    /// `None`: the account has no email, so no email can be sent.
+    pub email: Option<String>,
     pub org_id: Uuid,
     /// The client's display name.
     pub client_name: String,
@@ -404,8 +405,9 @@ pub trait ApprovalNotifier: Send + Sync {
     async fn notify(&self, notice: &ApprovalNotice) -> Result<(), Error>;
 }
 
-/// The email a user gets for a request.
-pub fn approval_email(notice: &ApprovalNotice) -> EmailMessage {
+/// The email a user gets for a request, if their account has an address.
+pub fn approval_email(notice: &ApprovalNotice) -> Option<EmailMessage> {
+    let to = notice.email.clone()?;
     let requester = match &notice.agent_name {
         Some(agent) if *agent == notice.client_name => format!("{agent} (an agent)"),
         Some(agent) => format!("{agent} (an agent using {})", notice.client_name),
@@ -449,12 +451,12 @@ pub fn approval_email(notice: &ApprovalNotice) -> EmailMessage {
         "<p><a href=\"{}\">Review and approve or decline</a> (sign-in required)</p>",
         escape(&notice.approve_url)
     ));
-    EmailMessage {
-        to: notice.email.clone(),
+    Some(EmailMessage {
+        to,
         subject: format!("Approval requested by {}", notice.client_name),
         text_body,
         html_body: Some(html),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -534,7 +536,7 @@ mod tests {
         let notice = ApprovalNotice {
             approval_id: Uuid::new_v4(),
             user_id: Uuid::new_v4(),
-            email: "ada@example.com".into(),
+            email: Some("ada@example.com".into()),
             org_id: Uuid::new_v4(),
             client_name: "<b>Evil</b>".into(),
             agent_name: Some("Payments bot".into()),
@@ -543,7 +545,7 @@ mod tests {
             approve_url: "https://id.example.com/approve/x".into(),
             expires_at: Utc::now(),
         };
-        let email = approval_email(&notice);
+        let email = approval_email(&notice).unwrap();
         let html = email.html_body.unwrap();
         assert!(!html.contains("<b>Evil</b>"));
         assert!(html.contains("&lt;Supplier Y&gt;"));

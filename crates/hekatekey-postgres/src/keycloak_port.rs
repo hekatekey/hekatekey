@@ -107,10 +107,6 @@ impl KeycloakStore for PgKeycloakStore {
         keycloak_store::keycloak_client_id(&self.pool, org_id, client_id).await
     }
 
-    async fn username(&self, org_id: Uuid, user_id: Uuid) -> Result<Option<String>, Error> {
-        keycloak_store::username(&self.pool, org_id, user_id).await
-    }
-
     async fn group_paths(&self, org_id: Uuid, user_id: Uuid) -> Result<Vec<String>, Error> {
         keycloak_store::group_paths(&self.pool, org_id, user_id).await
     }

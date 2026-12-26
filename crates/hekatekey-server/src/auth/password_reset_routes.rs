@@ -4,11 +4,17 @@
 //! lifecycle).
 //!
 //! **No account enumeration.** `forgot` answers `202` with the same body
-//! for any well-formed email, and it answers before looking anything up:
+//! for any well-formed name, and it answers before looking anything up:
 //! the lookup, the per-account request cap, token creation and the email
 //! all happen on a detached task. So neither the body nor the response time
-//! says whether the address has an account, whether a link was sent, or
-//! whether the account hit its cap.
+//! says whether the name has an account, whether that has an email, whether
+//! a link was sent, or whether the account hit its cap.
+//!
+//! **By email, or by user name in an organization.** With `organizationId`,
+//! what is typed is read as that organization's sign-in page reads it (see
+//! `super::sign_in_name`). The link only ever goes to the account's own
+//! email; an account without one gets none, and an administrator sets its
+//! password.
 //!
 //! **No mail-bombing.** At most
 //! [`DEFAULT_MAX_PASSWORD_RESETS_PER_WINDOW`] resets per account per
@@ -30,15 +36,18 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{Duration, Utc};
-use hekatekey_identity::mailer::{password_reset_email, public_link, redact_email};
+use hekatekey_identity::mailer::{password_reset_email, public_link};
+use hekatekey_identity::org_store::User;
 use hekatekey_identity::password_reset::{
     generate_password_reset_token, hash_password_reset_token, is_well_formed_password_reset_token,
     may_request_password_reset, password_reset_path, password_reset_state,
     password_reset_token_matches, PasswordResetState, DEFAULT_MAX_PASSWORD_RESETS_PER_WINDOW,
     DEFAULT_PASSWORD_RESET_TTL_MINUTES, PASSWORD_RESET_WINDOW_MINUTES,
 };
+use hekatekey_identity::scim::precis::user_name_key;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+use uuid::Uuid;
 
 use super::routes::{normalize_email, validate_password_for_policy};
 use super::{clear_session_cookie, is_same_origin, HekatekeyState};
@@ -46,7 +55,7 @@ use crate::{internal_error, ApiError, ErrorResponse};
 
 /// What every well-formed forgot-password request is told.
 pub const FORGOT_PASSWORD_MESSAGE: &str =
-    "If an account with that email exists, a link to reset its password has been sent.";
+    "If the account exists and has an email, a link to reset its password has been sent to it.";
 
 /// Every way a reset token can be unusable gets this one answer.
 const INVALID_RESET_LINK: &str = "this password reset link is invalid or has expired";
@@ -54,7 +63,12 @@ const INVALID_RESET_LINK: &str = "this password reset link is invalid or has exp
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ForgotPasswordRequest {
+    /// The account's email or, with `organizationId`, the member's user
+    /// name there.
     pub email: String,
+    /// The organization `email` may be a user name of.
+    #[serde(default)]
+    pub organization_id: Option<Uuid>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -86,7 +100,7 @@ fn invalid_link() -> ApiError {
 }
 
 /// Ask for a password reset link by email. Always answers `202` with the
-/// same body for a well-formed email, whether or not it has an account.
+/// same body for a well-formed name, whether or not it has an account.
 #[utoipa::path(
     post,
     path = "/auth/password/forgot",
@@ -95,7 +109,7 @@ fn invalid_link() -> ApiError {
     request_body = ForgotPasswordRequest,
     responses(
         (status = 202, description = "Accepted; if the account exists, a link is on its way", body = ForgotPasswordResponse),
-        (status = 400, description = "Not a valid email address", body = ErrorResponse),
+        (status = 400, description = "Not a valid email address or user name", body = ErrorResponse),
         (status = 403, description = "Cross-site request", body = ErrorResponse),
         (status = 429, description = "Too many requests from this address", body = ErrorResponse),
         (status = 503, description = "The rate limiter is unavailable; nothing was done", body = ErrorResponse),
@@ -117,14 +131,28 @@ pub async fn forgot_password(
     {
         return Ok(refused);
     }
-    let email = normalize_email(&body.email)?;
+    let name = match body.organization_id {
+        None => normalize_email(&body.email)?,
+        Some(_) => user_name_key(&body.email)
+            .filter(|name| name.len() <= 320)
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "enter your user name or email".to_string(),
+                )
+            })?,
+    };
     let auth = state.clone();
     // Detached: the response must not wait on, or reflect, anything below.
     tokio::spawn(async move {
         // A failure is already logged (without the address) where it
-        // happened; add the redacted recipient for correlation.
-        if issue_password_reset(&auth, &email).await.is_err() {
-            tracing::warn!(to = %redact_email(&email), "password reset request failed");
+        // happened.
+        if let Ok(Some(user)) =
+            super::sign_in_name::resolve(&auth, body.organization_id, &name).await
+        {
+            if issue_password_reset(&auth, &user).await.is_err() {
+                tracing::warn!(user_id = %user.user_id, "password reset request failed");
+            }
         }
     });
     Ok((
@@ -140,17 +168,16 @@ pub async fn forgot_password(
 /// case the requester must not be able to tell apart from a sent link.
 pub(crate) async fn issue_password_reset(
     auth: &HekatekeyState,
-    email: &str,
+    user: &User,
 ) -> Result<(), ApiError> {
+    let Some(email) = user.email.as_deref() else {
+        tracing::info!(user_id = %user.user_id, "no password reset: the account has no email");
+        return Ok(());
+    };
     let settings = auth.global_settings().await?;
     let Some(base_url) = settings.auth.public_url.as_deref() else {
         tracing::warn!("the publicUrl setting is empty: password reset links cannot be sent");
         return Ok(());
-    };
-    let user = match auth.orgs.get_user_by_email(email).await {
-        Ok(user) => user,
-        Err(e) if e.status_code() == 404 => return Ok(()),
-        Err(e) => return Err(internal_error("password reset: user lookup", e)),
     };
     match auth.credentials.get_password_hash(user.user_id).await {
         Ok(_) => {}
@@ -181,7 +208,7 @@ pub(crate) async fn issue_password_reset(
     // audit: password_reset_requested (actor = target = user.user_id)
 
     let link = public_link(base_url, &password_reset_path(&token));
-    let message = password_reset_email(&user.email, &link, DEFAULT_PASSWORD_RESET_TTL_MINUTES);
+    let message = password_reset_email(email, &link, DEFAULT_PASSWORD_RESET_TTL_MINUTES);
     auth.mailer(&settings)
         .send(&message)
         .await

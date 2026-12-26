@@ -6,7 +6,7 @@
 //! |-------|-------|-------|
 //! | `typ` | access / ID / refresh | `Bearer` / `ID` / `Refresh` (`Offline` for an `offline_access` refresh token: [`refresh_token_typ`]) |
 //! | `azp` | access | the client the token was issued to, by Keycloak `clientId` (the Hekatekey id for a client without one) |
-//! | `preferred_username` | access, ID, UserInfo | the Keycloak username an import brought, else the user's email (Keycloak's default with "email as username"); `service-account-{clientId}` (lowercase) for a client's own token |
+//! | `preferred_username` | access, ID, UserInfo | the member's user name in the realm (what the Admin API, SCIM and an import set), else the user's email; `service-account-{clientId}` (lowercase) for a client's own token |
 //! | `allowed-origins` | access | the client's web origins: its redirect URIs' origins and its policy's `webOrigins` (Keycloak's `web-origins` scope, `+` included); absent when none |
 //! | `groups` | access | the full paths of the groups the user is a direct member of (what Keycloak's group membership mapper adds, `full.path` on); absent when none |
 //! | `email`, `email_verified`, `name`, … | access, ID | the standard claims the `email` / `profile` scopes release (as in UserInfo) |
@@ -86,19 +86,18 @@ fn resource_access_for(held: &BTreeMap<String, Vec<String>>, include_account: bo
     Value::Object(access)
 }
 
-/// The Keycloak username of `user_id`: the one an import brought, else their
-/// email.
+/// The user name of `user_id` in the realm, else their email.
 pub(crate) async fn username(realm: &Realm, user_id: Uuid) -> Result<Option<String>, Error> {
-    if let Some(username) = realm.keycloak().username(realm.org_id, user_id).await? {
-        return Ok(Some(username));
+    if let Some(name) = realm.storage.scim.user_name(realm.org_id, user_id).await? {
+        return Ok(Some(name));
     }
     let profile = realm.storage.oidc.user_profile(user_id).await?;
     Ok(profile.and_then(|profile| profile.email))
 }
 
 /// The standard claims of `user_id`'s profile that `scopes` release
-/// (`profile`, `email`, …, as UserInfo does), with `preferred_username`
-/// defaulting to the email.
+/// (`profile`, `email`, …, as UserInfo does), and the member's user name as
+/// `preferred_username`.
 async fn profile_claims(
     realm: &Realm,
     user_id: Uuid,
@@ -112,15 +111,11 @@ async fn profile_claims(
         .unwrap_or_default();
     let mut claims = claims_for(&profile, scopes, None);
     claims.remove("updated_at");
-    if scopes.iter().any(|s| s == "profile") {
-        if let Some(username) = realm.keycloak().username(realm.org_id, user_id).await? {
-            claims.insert("preferred_username".into(), json!(username));
-        }
-    }
-    if !claims.contains_key("preferred_username") {
-        if let Some(email) = &profile.email {
-            claims.insert("preferred_username".into(), json!(email));
-        }
+    // The name the user signs in with here, never the one their profile
+    // offers: applications tell users apart by it.
+    claims.remove("preferred_username");
+    if let Some(name) = username(realm, user_id).await? {
+        claims.insert("preferred_username".into(), json!(name));
     }
     Ok(claims)
 }

@@ -44,6 +44,10 @@ pub(crate) struct Ctx {
     pub base: Base,
     pub settings: Arc<EffectiveSettings>,
     pub client: ClientContext,
+    /// Whether an email-shaped `userName` is the email of a user whose
+    /// `emails` has none. Identity providers send it as one; in the Keycloak
+    /// APIs a user name is only a name.
+    pub user_name_is_email: bool,
 }
 
 impl Ctx {
@@ -201,8 +205,8 @@ fn user_input(mut document: Map<String, Value>) -> Result<UserInput, ScimError> 
 
 /// The email an account is created with (and, while the organization owns
 /// it, kept at): the primary email, else the first work email, else the
-/// first email, else an email-shaped `userName`.
-fn account_email(input: &UserInput) -> Option<String> {
+/// first email, else (`user_name_is_email`) an email-shaped `userName`.
+fn account_email(input: &UserInput, user_name_is_email: bool) -> Option<String> {
     let emails: Vec<&Value> = input
         .document
         .get("emails")
@@ -224,7 +228,9 @@ fn account_email(input: &UserInput) -> Option<String> {
             .filter_map(value),
     );
     candidates.extend(emails.iter().filter_map(value));
-    candidates.push(input.user_name.clone());
+    if user_name_is_email {
+        candidates.push(input.user_name.clone());
+    }
     candidates
         .into_iter()
         .find_map(|candidate| normalize_email(&candidate).ok())
@@ -273,7 +279,12 @@ async fn is_current_password(ctx: &Ctx, user_id: Uuid, password: &str) -> Result
 }
 
 impl UserInput {
-    fn write(&self, caller: &Caller, password_hash: Option<String>) -> UserWrite {
+    fn write(
+        &self,
+        caller: &Caller,
+        password_hash: Option<String>,
+        account_email: Option<String>,
+    ) -> UserWrite {
         UserWrite {
             user_name: self.user_name.clone(),
             user_name_key: self.key.clone(),
@@ -283,7 +294,7 @@ impl UserInput {
             role: self.role,
             active: self.active,
             password_hash,
-            account_email: account_email(self),
+            account_email,
             account_display_name: account_display_name(self),
         }
     }
@@ -412,12 +423,13 @@ async fn after_user_update(
         )
         .await;
     }
-    if !before.email.eq_ignore_ascii_case(&after.email) {
+    let lower = |r: &ScimUserRecord| r.email.as_deref().map(str::to_ascii_lowercase);
+    if lower(before) != lower(after) {
         events::identifier_changed(
             state,
             user_id,
-            &before.email,
-            &after.email,
+            before.email.as_deref(),
+            after.email.as_deref(),
             InitiatingEntity::Admin,
             SCIM_REASON,
         )
@@ -456,7 +468,8 @@ pub(crate) async fn create_user(ctx: &Ctx, body: &Value) -> Result<Outcome, Scim
         Some(password) => Some(hash_new_password(ctx, password).await?),
         None => None,
     };
-    let write = input.write(&ctx.caller, password_hash);
+    let email = account_email(&input, ctx.user_name_is_email);
+    let write = input.write(&ctx.caller, password_hash, email);
     let created = ctx
         .store()
         .create_user(ctx.caller.org_id, &write)
@@ -562,7 +575,15 @@ async fn update_user(
         let attributes_changed = next.user_name != now.user_name
             || next.document != now.document
             || next.external_id != now.external_id;
-        let write = next.write(&ctx.caller, password_hash);
+        // Another attribute's change leaves the account's email as it is,
+        // even one this view of the user does not show.
+        let email = account_email(&next, ctx.user_name_is_email);
+        let email = if email == account_email(&now, ctx.user_name_is_email) {
+            record.email.clone()
+        } else {
+            email
+        };
+        let write = next.write(&ctx.caller, password_hash, email);
         match ctx
             .store()
             .update_user(ctx.caller.org_id, id, record.revision, &write)
@@ -653,7 +674,7 @@ pub(crate) async fn delete_user(
         crate::ssf::events::deleted_account_purged(
             &ctx.state,
             id,
-            &record.email,
+            record.email.as_deref(),
             &agents,
             ctx.caller.org_id,
             InitiatingEntity::Admin,
@@ -1032,7 +1053,7 @@ mod tests {
             { "value": "main@x.org", "primary": true }
         ] });
         assert_eq!(
-            account_email(&input(emails, "u")).as_deref(),
+            account_email(&input(emails, "u"), true).as_deref(),
             Some("main@x.org")
         );
         let emails = json!({ "emails": [
@@ -1040,14 +1061,16 @@ mod tests {
             { "value": "work@x.org", "type": "work" }
         ] });
         assert_eq!(
-            account_email(&input(emails, "u")).as_deref(),
+            account_email(&input(emails, "u"), true).as_deref(),
             Some("work@x.org")
         );
         assert_eq!(
-            account_email(&input(json!({}), "Bob@Example.org")).as_deref(),
+            account_email(&input(json!({}), "Bob@Example.org"), true).as_deref(),
             Some("bob@example.org")
         );
-        assert_eq!(account_email(&input(json!({}), "bob")), None);
+        assert_eq!(account_email(&input(json!({}), "bob"), true), None);
+        let named = input(json!({}), "Bob@Example.org");
+        assert_eq!(account_email(&named, false), None, "only a name");
     }
 
     #[test]

@@ -67,7 +67,8 @@ errors, nothing was written), `1` any other failure.
 | Default and optional client scopes `profile`, `email`, `address`, `phone`, `offline_access` | `scope` (plus `openid`), filtered by the deployment's scope catalog. |
 | User `email`, `firstName`, `lastName`, `enabled` | Account email, display name (`first last`), `disabled_at`. |
 | User `emailVerified` | The account's `email_verified`. |
-| User `username`, `firstName`, `lastName` | `hekatekey_keycloak_users` (per organization), how a re-run finds the account again. |
+| User `username`, `firstName`, `lastName` | The member's user name and names in the organization (`hekatekey_scim_users`): what people sign in with, `preferred_username` in tokens, the Admin API's `username` and SCIM's `userName`. |
+| `loginWithEmailAllowed`, `registrationEmailAsUsername` | The organization's settings of the same names. |
 | User `attributes` | `hekatekey_keycloak_user_attributes`, shown by the Admin REST API. |
 | User realm and client role mappings | `hekatekey_keycloak_user_roles`: in `realm_access` / `resource_access` of tokens issued under the realm, and in the Admin REST API. |
 | Realm membership | An active membership, role `member` unless `--map-role` says otherwise. |
@@ -129,8 +130,9 @@ import rows of the
   Keycloak's X.509 subject is a regular expression), clients left with no OAuth
   2.1 grant or no exact redirect URI, and clients the registration policy
   refuses.
-- Users without an email address (Hekatekey accounts are identified by email),
-  and a second user with an email already used in the realm.
+- A second user with an email already used in the realm, and a user whose
+  username is another member's email. A user without an email is imported: the
+  account belongs to this organization only and signs in by username.
 - Passwords of federated (LDAP/Kerberos) users, password hashes with an
   unsupported algorithm or more than 1,000,000 PBKDF2 iterations (the user
   resets), HOTP and non-default TOTP devices (the user enrolls again), WebAuthn
@@ -147,9 +149,9 @@ import rows of the
   `passwordPolicy.maxLength` instead: they hold for every realm of the
   deployment, and common passwords are refused by default. Hash algorithm rules
   do not apply, since imported hashes are verified as they are.
-- `verifyEmail`, `rememberMe`, `permanentLockout`,
-  `loginWithEmailAllowed: false` (users sign in with their email),
-  `duplicateEmailsAllowed`.
+- `verifyEmail`, `rememberMe`, `permanentLockout`.
+- `duplicateEmailsAllowed: true`. Accounts are shared by email across the
+  deployment, so an email names one account; the Admin API answers it with 400.
 - Keycloak-specific client scopes (`roles`, `web-origins`, `acr`, `basic`,
   `microprofile-jwt`, `organization`, `service_account`) and protocol mappers
   (there is no way to add custom claims to tokens yet).
@@ -167,6 +169,8 @@ import rows of the
 - A token or session lifetime outside Hekatekey's range, or not a whole hour.
 - A masked secret (partial export) replaced by a fresh one, printed once.
 - PKCE required for a public client that did not require it.
+- The same email in two realms is one account with two memberships, not two
+  users: one password and one second factor, and a user name in each.
 - An account that already exists in Hekatekey with the same email: it joins the
   organization, its password, MFA and profile are left untouched.
 - A client secret is registered for `client_secret_basic`; Keycloak also
@@ -194,7 +198,7 @@ import turns it into a PHC string without ever seeing the password:
   checked by the same Argon2 verifier as Hekatekey's own hashes.
 
 At the first successful sign-in the hash is replaced by Hekatekey's Argon2id
-(current parameters). A failed sign-in changes nothing, and an unknown email
+(current parameters). A failed sign-in changes nothing, and an unknown name
 still pays for a dummy Argon2id verification, as before.
 
 One property to know about: until a user signs in once, verifying their

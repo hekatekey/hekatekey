@@ -111,9 +111,6 @@ pub trait KeycloakStore: Send + Sync {
         client_id: &str,
     ) -> Result<Option<String>, Error>;
 
-    /// The Keycloak username an import gave `user_id` in organization `org_id`.
-    async fn username(&self, org_id: Uuid, user_id: Uuid) -> Result<Option<String>, Error>;
-
     /// The full paths (`/parent/child`, as Keycloak's group membership mapper
     /// writes them with `full.path`) of the groups `user_id` is a direct member
     /// of in organization `org_id`, sorted.

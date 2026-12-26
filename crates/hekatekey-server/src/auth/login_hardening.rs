@@ -427,29 +427,27 @@ pub(crate) fn wrong_credentials() -> ApiError {
 
 /// The password half of a sign-in, with the lockout applied. `Some(user)`
 /// only when the password is right AND the account is not locked; every
-/// failure is `None` and the caller answers [`wrong_credentials`].
+/// failure is `None` and the caller answers [`wrong_credentials`]. `known` is
+/// whose name was typed (see `super::sign_in_name`), if anyone's.
 ///
-/// Constant work with respect to what failed: the account is looked up and
-/// its lockout read whether or not the email matched anyone (an unknown
-/// email reads the nil id's state, which never exists), and the password is
-/// checked — one Argon2 verification, against a dummy hash for an unknown
-/// email — whether or not the account is locked. The only extra work on
+/// Constant work with respect to what failed: the lockout is read whether or
+/// not the name is anyone's (an unknown one reads the nil id's state, which
+/// never exists), and the password is checked — one Argon2 verification,
+/// against a dummy hash for an unknown name — whether or not the account is
+/// locked. The only extra work on
 /// the known-account path is the failure write, a single-row upsert that is
 /// small against the Argon2 cost.
 pub(crate) async fn check_password(
     auth: &HekatekeyState,
-    email: &str,
+    known: Option<User>,
     password: &str,
     client: &ClientContext,
 ) -> Result<Option<User>, ApiError> {
-    let known = auth.orgs.get_user_by_email(email).await.ok();
     let known_id = known.as_ref().map(|user| user.user_id);
     let locked = is_account_locked(auth, known_id.unwrap_or(Uuid::nil())).await?;
 
     let verified =
-        super::argon2_pool::authenticate_password(&auth.orgs, &auth.credentials, email, password)
-            .await
-            .ok();
+        super::argon2_pool::authenticate_password(&auth.credentials, known, password).await;
 
     match (verified, locked) {
         (Some(user), false) => Ok(Some(user)),

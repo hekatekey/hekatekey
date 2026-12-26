@@ -3,7 +3,7 @@
 
 use std::str::FromStr;
 
-use hekatekey_storage_contract::Stores;
+use hekatekey_storage_contract::{MemberNameStores, Stores};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
 use uuid::Uuid;
@@ -27,7 +27,7 @@ impl TestDb {
     }
 }
 
-async fn open() -> Option<(Stores, TestDb)> {
+async fn open_storage() -> Option<(hekatekey_identity::storage::Storage, TestDb)> {
     let base_url = std::env::var("HEKATEKEY_TEST_DATABASE_URL").ok()?;
     let opts = PgConnectOptions::from_str(&base_url).expect("valid HEKATEKEY_TEST_DATABASE_URL");
     let admin_opts = opts.clone().database("postgres");
@@ -43,9 +43,8 @@ async fn open() -> Option<(Stores, TestDb)> {
     )
     .await
     .expect("connect + migrate scratch database");
-    let stores = hekatekey_postgres::storage(pool).into();
     Some((
-        stores,
+        hekatekey_postgres::storage(pool),
         TestDb {
             admin_opts,
             db_name,
@@ -53,4 +52,19 @@ async fn open() -> Option<(Stores, TestDb)> {
     ))
 }
 
+async fn open() -> Option<(Stores, TestDb)> {
+    let (storage, db) = open_storage().await?;
+    Some((storage.into(), db))
+}
+
+async fn open_member_names() -> Option<(MemberNameStores, TestDb)> {
+    let (storage, db) = open_storage().await?;
+    let stores = MemberNameStores {
+        orgs: storage.orgs,
+        scim: storage.scim,
+    };
+    Some((stores, db))
+}
+
 hekatekey_storage_contract::identity_contract!(open);
+hekatekey_storage_contract::member_name_contract!(open_member_names);

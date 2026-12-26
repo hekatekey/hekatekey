@@ -29,8 +29,10 @@ fn platform_key(user_id: Uuid) -> Key {
 
 /// A member's record, without what only their activity item tells.
 fn record_from(member: &Item, user: &Item) -> Result<MemberRecord, Error> {
+    let account = user_from(user)?;
     Ok(MemberRecord {
-        user: user_from(user)?,
+        user_name: account.email.clone(),
+        user: account,
         membership: membership_from(member)?,
         suspended_at: member.opt_time("suspended_at")?,
         disabled_at: user.opt_time("disabled_at")?,
@@ -93,7 +95,7 @@ impl UserAdminStore for DynamoAdminStore {
         let mut records = self.records(org_id).await?;
         records.retain(|r| {
             (search.is_empty()
-                || found(&r.user.email)
+                || r.user.email.as_deref().is_some_and(found)
                 || r.user.display_name.as_deref().is_some_and(found))
                 && query.status.is_none_or(|s| r.membership.status == s)
                 && query

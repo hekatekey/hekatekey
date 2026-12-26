@@ -499,4 +499,14 @@ pub struct OrganizationSettings {
     /// The FAPI 2.0 profile this organization's clients are held to; it
     /// can only be stricter than the deployment's (the stricter applies).
     pub fapi_profile: Option<crate::fapi::FapiProfile>,
+    /// Whether members sign in with their email besides their user name
+    /// where the organization is known: its realm endpoints and its own
+    /// clients (default `true`; Keycloak's `loginWithEmailAllowed`). A
+    /// member without a user name of their own goes by the email either way.
+    pub login_with_email_allowed: Option<bool>,
+    /// Whether a member's user name is their email: users created and
+    /// updated through the Keycloak Admin and Account APIs get it as their
+    /// user name (default `false`; Keycloak's
+    /// `registrationEmailAsUsername`).
+    pub registration_email_as_username: Option<bool>,
 }

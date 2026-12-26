@@ -85,7 +85,11 @@ pub struct RevokedSessions {
 #[serde(rename_all = "camelCase")]
 pub struct AdminMemberView {
     pub user_id: Uuid,
-    pub email: String,
+    /// `null` for an account without one.
+    pub email: Option<String>,
+    /// The member's user name in this organization; the email if they have
+    /// no other.
+    pub user_name: Option<String>,
     pub display_name: Option<String>,
     pub role: String,
     /// `pending` or `active` (the invitation lifecycle).
@@ -479,6 +483,7 @@ pub async fn list_org_users(
         members.push(AdminMemberView {
             user_id: record.user.user_id,
             email: record.user.email,
+            user_name: record.user_name,
             display_name: record.user.display_name,
             role: record.membership.role.as_str().to_string(),
             status: record.membership.status.as_str().to_string(),

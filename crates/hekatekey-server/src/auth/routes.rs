@@ -58,7 +58,11 @@ const HIBP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 #[serde(rename_all = "camelCase")]
 pub struct UserView {
     pub user_id: Uuid,
-    pub email: String,
+    /// `null` for an account without one.
+    pub email: Option<String>,
+    /// The user's name in the current organization, when it is not the
+    /// email.
+    pub user_name: Option<String>,
     pub display_name: Option<String>,
 }
 
@@ -144,7 +148,11 @@ pub struct UpdateOrganizationRequest {
 #[serde(rename_all = "camelCase")]
 pub struct MemberView {
     pub user_id: Uuid,
-    pub email: String,
+    /// `null` for an account without one.
+    pub email: Option<String>,
+    /// The member's user name in this organization, when it is not the
+    /// email.
+    pub user_name: Option<String>,
     pub display_name: Option<String>,
     pub role: String,
     pub status: String,
@@ -552,6 +560,7 @@ pub(super) async fn me_response(
         user: UserView {
             user_id: user.user_id,
             email: user.email,
+            user_name: super::sign_in_name::user_name(auth, org_id, user_id).await?,
             display_name: user.display_name,
         },
         organization: current,
@@ -807,6 +816,9 @@ pub async fn signup(
 
 /// Sign in with email and password.
 ///
+/// Only an email signs in here: a user name names a member of one
+/// organization, and this endpoint is of none.
+///
 /// For an account with MFA the answer is 202 with a challenge instead of a
 /// session; `POST /auth/mfa/verify` completes the sign-in. After
 /// repeated failures the account is locked for a while, and a locked
@@ -840,8 +852,8 @@ pub async fn login(
         auth.metrics.record_auth_failure("rate_limited");
         return Ok(refused);
     }
-    let email = body.email.trim().to_ascii_lowercase();
-    let Some(user) = login_hardening::check_password(auth, &email, &body.password, &client).await?
+    let known = super::sign_in_name::resolve(auth, None, &body.email).await?;
+    let Some(user) = login_hardening::check_password(auth, known, &body.password, &client).await?
     else {
         auth.metrics.record_auth_failure("login_failed");
         return Err(login_hardening::wrong_credentials());
@@ -1044,12 +1056,11 @@ pub async fn change_password(
     // cookie session, and `authenticate` refuses cross-site writes carrying
     // one before this handler runs.
     let auth = &state;
-    let email = auth
+    let account = auth
         .orgs
         .get_user(user.user_id)
         .await
-        .map_err(|e| platform("loading the user", e))?
-        .email;
+        .map_err(|e| platform("loading the user", e))?;
     // The account lockout, not a separate counter: a wrong current password
     // here is a password guess like any other.
     if login_hardening::is_account_locked(auth, user.user_id).await? {
@@ -1059,13 +1070,12 @@ pub async fn change_password(
         ));
     }
     if super::argon2_pool::authenticate_password(
-        &auth.orgs,
         &auth.credentials,
-        &email,
+        Some(account),
         &body.current_password,
     )
     .await
-    .is_err()
+    .is_none()
     {
         login_hardening::record_credential_failure(auth, user.user_id, Some(user.org_id), &client)
             .await;
@@ -1286,6 +1296,8 @@ pub async fn list_members(
         members.push(MemberView {
             user_id: membership.user_id,
             email: profile.email,
+            user_name: super::sign_in_name::user_name(auth, user.org_id, membership.user_id)
+                .await?,
             display_name: profile.display_name,
             role: role_name(membership.role),
             status: membership.status.as_str().to_string(),
@@ -1721,7 +1733,8 @@ pub async fn accept_invitation(
                 .get_user(current.user_id)
                 .await
                 .map_err(|e| platform("loading the user", e))?;
-            if !profile.email.eq_ignore_ascii_case(&invitation.email) {
+            let invited = |email: &String| email.eq_ignore_ascii_case(&invitation.email);
+            if !profile.email.as_ref().is_some_and(invited) {
                 return Err(forbidden(format!(
                     "this invitation is for {}; sign in with that account",
                     invitation.email
@@ -1744,33 +1757,29 @@ pub async fn accept_invitation(
             {
                 return Ok(refused);
             }
-            if login_hardening::check_password(auth, &invitation.email, password, &client)
-                .await?
-                .is_none()
-            {
+            let Some(verified) =
+                login_hardening::check_password(auth, Some(account), password, &client).await?
+            else {
                 return Err(ApiError::new(
                     StatusCode::UNAUTHORIZED,
                     "wrong password".to_string(),
                 ));
-            }
-            super::admin_routes::refuse_disabled_account(auth, account.user_id).await?;
+            };
+            let account_id = verified.user_id;
+            super::admin_routes::refuse_disabled_account(auth, account_id).await?;
             auth.provisioner
-                .join_organization_from_invitation(account.user_id, &invitation)
+                .join_organization_from_invitation(account_id, &invitation)
                 .await
                 .map_err(|e| platform("accepting the invitation", e))?;
-            if let Some(challenge) = super::mfa_routes::begin_mfa_challenge(
-                auth,
-                account.user_id,
-                invitation.org_id,
-                &client,
-            )
-            .await?
+            if let Some(challenge) =
+                super::mfa_routes::begin_mfa_challenge(auth, account_id, invitation.org_id, &client)
+                    .await?
             {
-                email_proved(auth, account.user_id).await;
+                email_proved(auth, account_id).await;
                 return Ok(challenge);
             }
-            login_hardening::clear_failures(auth, account.user_id).await;
-            account.user_id
+            login_hardening::clear_failures(auth, account_id).await;
+            account_id
         }
         (None, None) => {
             let password = body

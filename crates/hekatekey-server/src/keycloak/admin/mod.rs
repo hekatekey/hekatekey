@@ -633,6 +633,7 @@ impl Admin {
             },
             settings,
             client,
+            user_name_is_email: false,
         })
     }
 }

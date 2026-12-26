@@ -34,7 +34,10 @@ async fn account(stores: &Stores) -> Account {
     let org = stores.orgs.create_organization("Acme").await.unwrap();
     let org = org.org_id;
     let email = format!("{}@acme.test", Uuid::new_v4());
-    let user = stores.orgs.upsert_user(Uuid::now_v7(), &email, None).await;
+    let user = stores
+        .orgs
+        .upsert_user(Uuid::now_v7(), Some(&email), None)
+        .await;
     let user = user.unwrap().user_id;
     let session = sign_in(stores, org, user).await;
     Account { org, user, session }

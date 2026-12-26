@@ -20,8 +20,8 @@ use hekatekey_identity::saml::idp::{
 };
 use hekatekey_identity::saml::models::SamlServiceProvider;
 use hekatekey_identity::saml::{
-    AUTHN_CONTEXT_PASSWORD_PROTECTED, AUTHN_CONTEXT_UNSPECIFIED, STATUS_NO_PASSIVE,
-    STATUS_REQUEST_DENIED,
+    AUTHN_CONTEXT_PASSWORD_PROTECTED, AUTHN_CONTEXT_UNSPECIFIED, STATUS_INVALID_NAME_ID_POLICY,
+    STATUS_NO_PASSIVE, STATUS_REQUEST_DENIED,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -30,6 +30,7 @@ use uuid::Uuid;
 use super::audit_saml;
 use super::sp_routes::random_nonce;
 use crate::auth::login_hardening::ClientContext;
+use crate::auth::sign_in_name;
 use crate::oauth::authorize::{
     self, AuthorizationRequest, Flow, Prompt, Rejection, RequestedOrganization, ResponseMode,
 };
@@ -292,8 +293,12 @@ async fn assertion(
         .unwrap_or(&sp.name_id_format);
     let name_id = if name_id_format.contains("persistent") {
         user_id.to_string()
+    } else if let Some(email) = &user.email {
+        email.clone()
+    } else if name_id_format.ends_with("emailAddress") {
+        return refuse(state, ctx, sign_in, Refusal::NoEmail).await;
     } else {
-        user.email.clone()
+        sign_in_name::label(state, org_id, &user).await?
     };
     let built = build_signed_saml_response(
         &SamlResponseBuildParams {
@@ -304,7 +309,7 @@ async fn assertion(
             name_id: &name_id,
             name_id_format,
             session_index: &session_index(session_id),
-            email: Some(&user.email),
+            email: user.email.as_deref(),
             given_name: profile.as_ref().and_then(|p| p.given_name.as_deref()),
             surname: profile.as_ref().and_then(|p| p.family_name.as_deref()),
             display_name: profile
@@ -356,6 +361,8 @@ pub(crate) enum Refusal {
     NoPassive,
     /// The user may not use this Service Provider.
     Denied,
+    /// It names users by email, and this one has none.
+    NoEmail,
 }
 
 impl Refusal {
@@ -371,6 +378,7 @@ impl Refusal {
         match self {
             Refusal::NoPassive => STATUS_NO_PASSIVE,
             Refusal::Denied => STATUS_REQUEST_DENIED,
+            Refusal::NoEmail => STATUS_INVALID_NAME_ID_POLICY,
         }
     }
 }

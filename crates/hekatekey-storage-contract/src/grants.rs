@@ -26,7 +26,10 @@ fn now() -> DateTime<Utc> {
 async fn account(stores: &Stores) -> (Uuid, Uuid) {
     let org = stores.orgs.create_organization("Acme").await.unwrap();
     let email = format!("{}@acme.test", Uuid::new_v4());
-    let user = stores.orgs.upsert_user(Uuid::now_v7(), &email, None).await;
+    let user = stores
+        .orgs
+        .upsert_user(Uuid::now_v7(), Some(&email), None)
+        .await;
     (org.org_id, user.unwrap().user_id)
 }
 

@@ -21,13 +21,14 @@ use hekatekey_identity::saml::{
     parse_idp_metadata, validate_saml_response, AuthnRequestParams, SamlError,
     SamlResponseBuildParams, SamlResponseValidationParams, SamlSigningAlgorithm, SamlXmlSigner,
     ValidatedSamlAssertion, DEFAULT_SAML_CLOCK_SKEW_SECONDS, NAMEID_FORMAT_EMAIL,
-    STATUS_NO_PASSIVE, STATUS_REQUEST_DENIED, STATUS_RESPONDER,
+    STATUS_INVALID_NAME_ID_POLICY, STATUS_NO_PASSIVE, STATUS_REQUEST_DENIED, STATUS_RESPONDER,
 };
 use hekatekey_identity::signing_key::{
     generate_signing_key_for, open_private_key, KeyEncryptionKey, KeyEncryptionKeyRing,
     SigningAlgorithm,
 };
 use hekatekey_server::testing::oidc::{signup, Browser, Page, User};
+use hekatekey_server::testing::scim::provision;
 use hekatekey_server::testing::{isolated_pool, spawn, App};
 use hekatekey_server::{router, HekatekeyState};
 use reqwest::header::SET_COOKIE;
@@ -1244,6 +1245,43 @@ async fn a_sealed_server_leaves_the_sign_in_open() {
         .page();
     acme.assertion(&done, &id).await.unwrap();
 
+    pool.close().await;
+    db.cleanup().await;
+}
+
+/// A user without an email is never named by one: a Service Provider that
+/// asks for the email is refused, any other gets the user name or the id.
+#[tokio::test]
+async fn a_user_without_an_email_is_named_as_the_service_provider_allows() {
+    let Some((pool, db)) = isolated_pool("saml_no_email").await else {
+        return;
+    };
+    let acme = Acme::new(&pool).await;
+    let bob = provision(&acme.app, &acme.owner, "bob", None).await;
+    let browser = Browser::new(&acme.app);
+    let (id, login) = acme.open(&browser, &[]).await;
+    let page = browser.login(&login, "bob", PASSWORD).await.page();
+    assert_refused(&acme, &page, &id, STATUS_INVALID_NAME_ID_POLICY).await;
+
+    for (format, name) in [
+        (
+            "urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified",
+            "bob",
+        ),
+        (
+            "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent",
+            bob.as_str(),
+        ),
+    ] {
+        let (id, xml) = acme.request("/saml/acme/idp/sso", &[]);
+        let xml = xml.replace(NAMEID_FORMAT_EMAIL, format);
+        let sso = acme.app.url("/saml/acme/idp/sso");
+        let url = encode_redirect_binding(&sso, &xml, Some("deep/link")).unwrap();
+        let page = browser.open(&url).await.page();
+        let assertion = acme.assertion(&page, &id).await.unwrap();
+        assert_eq!(assertion.name_id, name);
+        assert_eq!(assertion.email, None);
+    }
     pool.close().await;
     db.cleanup().await;
 }

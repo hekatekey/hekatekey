@@ -22,6 +22,7 @@ use hekatekey_identity::mfa::SecondFactorCode;
 use hekatekey_identity::mfa_challenge::{generate_challenge_token, hash_challenge_token};
 use hekatekey_identity::oauth_client::OAuthClient;
 use hekatekey_identity::oidc::amr_for;
+use hekatekey_identity::org_store::User;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -29,6 +30,7 @@ use super::authorize::{self, InteractionQuery, OrganizationChoice, Step};
 use super::interaction::{self, Authenticated, Interaction, PendingSecondFactor};
 use super::params::Params;
 use crate::auth::login_hardening::{self, ClientContext};
+use crate::auth::sign_in_name;
 use crate::auth::HekatekeyState;
 use crate::ui::i18n::{self, Locale};
 use crate::ui::render::{self, render_page};
@@ -49,12 +51,13 @@ pub(crate) enum Outcome {
 
 /// Password step. Rate-limited per address; lockout and disabled accounts
 /// answer like a wrong password (the lockout's rule, see
-/// `auth::login_hardening`).
+/// `auth::login_hardening`), and so does a user name where only an email
+/// signs in (see `auth::sign_in_name`).
 pub(crate) async fn login(
     state: &HekatekeyState,
     client_ctx: &ClientContext,
     interaction: &mut Interaction,
-    email: &str,
+    name: &str,
     password: &str,
 ) -> Result<Outcome, ApiError> {
     if login_hardening::enforce_rate_limit(state, "login", client_ctx)
@@ -63,9 +66,12 @@ pub(crate) async fn login(
     {
         return Ok(Outcome::RateLimited);
     }
-    let email = email.trim().to_ascii_lowercase();
-    interaction.state.login_email = Some(email.clone()).filter(|e| e.len() <= 320);
-    let Some(user) = login_hardening::check_password(state, &email, password, client_ctx).await?
+    let name = name.trim().to_lowercase();
+    interaction.state.login_name = Some(name.clone()).filter(|name| name.len() <= 320);
+    let client = authorize::client_of(state, &interaction.state.request).await?;
+    let org = sign_in_name::organization_of(state, &client).await?;
+    let known = sign_in_name::resolve(state, org, &name).await?;
+    let Some(user) = login_hardening::check_password(state, known, password, client_ctx).await?
     else {
         interaction::save(state, interaction).await?;
         return Ok(Outcome::Refused("login.error.credentials"));
@@ -88,7 +94,6 @@ pub(crate) async fn login(
         .await
         .map_err(|e| crate::internal_error("reading MFA status", e))?;
     if mfa {
-        let client = authorize::client_of(state, &interaction.state.request).await?;
         let policy = super::resources::client_policy(state, &client).await?;
         let client_org = client.org_id.filter(|_| !policy.all_organizations);
         let orgs = authorize::eligible_organizations(state, user.user_id, client_org).await?;
@@ -513,21 +518,38 @@ pub async fn login_page(
         Ok(interaction) => interaction,
         Err(response) => return response,
     };
-    let hint_email = hinted_email(&state, &interaction).await;
-    // Re-authentication (prompt=login, max_age): suggest the account the
-    // browser is signed in to.
-    let session_email = match interaction::browser_session(&state, &headers).await {
-        Ok(Some(session)) => state
-            .orgs
-            .get_user(session.user_id)
-            .await
-            .ok()
-            .map(|u| u.email),
-        _ => None,
-    };
     let client = authorize::client_of(&state, &interaction.state.request)
         .await
         .ok();
+    let sign_in_org = match &client {
+        Some(client) => match sign_in_name::organization_of(&state, client).await {
+            Ok(org) => org,
+            Err(e) => return e.into_response(),
+        },
+        None => None,
+    };
+    let asked_for = match sign_in_name::asked_for(&state, sign_in_org).await {
+        Ok(asked_for) => asked_for,
+        Err(e) => return e.into_response(),
+    };
+    // The user an `id_token_hint` names, to pre-fill the form.
+    let hinted = match &interaction.state.request.id_token_hint_sub {
+        Some(sub) => sign_in_name_of(&state, sign_in_org, Uuid::parse_str(sub).ok()).await,
+        None => None,
+    };
+    // A user name does not sign in where only an email does.
+    let login_hint = interaction
+        .state
+        .request
+        .login_hint
+        .clone()
+        .filter(|hint| asked_for != "email" || hint.contains('@'));
+    // Re-authentication (prompt=login, max_age): suggest the account the
+    // browser is signed in to.
+    let signed_in = match interaction::browser_session(&state, &headers).await {
+        Ok(Some(session)) => sign_in_name_of(&state, sign_in_org, Some(session.user_id)).await,
+        _ => None,
+    };
     let org = theme_org(&state, &interaction, client.as_ref()).await;
     let base = render::base_path(&state).await;
     let identity_providers: Vec<Value> = match org {
@@ -569,11 +591,12 @@ pub async fn login_page(
         |interaction| {
             json!({
                 "form": {
-                    "email": interaction.state.login_email.clone()
-                        .or(hint_email)
-                        .or(interaction.state.request.login_hint.clone())
-                        .or(session_email),
+                    "email": interaction.state.login_name.clone()
+                        .or(hinted)
+                        .or(login_hint)
+                        .or(signed_in),
                 },
+                "sign_in_with": asked_for,
                 "identity_providers": identity_providers,
             })
         },
@@ -582,11 +605,28 @@ pub async fn login_page(
     .await
 }
 
-/// The email of the user an `id_token_hint` names, to pre-fill the form.
-async fn hinted_email(state: &HekatekeyState, interaction: &Interaction) -> Option<String> {
-    let sub = interaction.state.request.id_token_hint_sub.as_deref()?;
-    let user = Uuid::parse_str(sub).ok()?;
-    state.orgs.get_user(user).await.ok().map(|user| user.email)
+/// What `user_id` types in the sign-in form.
+async fn sign_in_name_of(
+    state: &HekatekeyState,
+    org: Option<Uuid>,
+    user_id: Option<Uuid>,
+) -> Option<String> {
+    let user = state.orgs.get_user(user_id?).await.ok()?;
+    sign_in_name::of_user(state, org, &user).await.ok()?
+}
+
+/// A signed-in user as the pages of `org` show them. `account` is their
+/// email, or the user name of an account without one.
+pub(crate) async fn user_context(
+    state: &HekatekeyState,
+    org: Uuid,
+    user: &User,
+) -> Result<Value, ApiError> {
+    Ok(json!({
+        "email": user.email,
+        "account": sign_in_name::label(state, org, user).await?,
+        "name": user.display_name,
+    }))
 }
 
 pub(crate) fn form(body: &Bytes) -> Params {
@@ -663,7 +703,7 @@ pub(crate) async fn back_to(
 /// Submit the sign-in form.
 #[utoipa::path(post, path = "/login", security(()), tag = "oauth",
     request_body(content = String, content_type = "application/x-www-form-urlencoded",
-                 description = "interaction, csrf, email, password"),
+                 description = "interaction, csrf, email (or the user name, in an organization's sign-in), password"),
     responses((status = 303, description = "To the next step, or back to the form with an error")))]
 pub async fn login_submit(
     State(state): State<HekatekeyState>,
@@ -946,7 +986,10 @@ pub async fn consent_page(
     };
     let cookies = std::mem::take(&mut flow.cookies);
     let interaction = flow.interaction.take().expect("an interaction flow");
-    let user = state.orgs.get_user(user_id).await.ok();
+    let user = match state.orgs.get_user(user_id).await {
+        Ok(user) => user_context(&state, org_id, &user).await.ok(),
+        Err(_) => None,
+    };
     let organization = state.orgs.get_organization(org_id).await.ok();
     let locale = locale_of(&headers, &interaction);
     let global = render::theme_for(&state, None).await;
@@ -975,7 +1018,7 @@ pub async fn consent_page(
         "/consent",
         |_| {
             json!({
-                "user": { "email": user.as_ref().map(|u| u.email.clone()), "name": user.as_ref().and_then(|u| u.display_name.clone()) },
+                "user": user,
                 "organization": { "name": organization.as_ref().map(|o| o.name.clone()) },
                 "scopes": descriptions,
                 "authorization_details": details,

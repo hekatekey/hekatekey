@@ -274,6 +274,10 @@ pub struct OrganizationSettingsPatch {
     pub access_token_ttl_seconds: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signing_algorithm: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login_with_email_allowed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registration_email_as_username: Option<bool>,
 }
 
 /// Settings that are deployment-wide in Hekatekey (`GlobalSettings`). The
@@ -360,8 +364,9 @@ pub struct PlannedGroup {
 #[derive(Clone, PartialEq, Eq)]
 pub struct PlannedUser {
     pub keycloak_id: Option<String>,
+    /// Lower case, as Keycloak stores it.
     pub username: String,
-    pub email: String,
+    pub email: Option<String>,
     pub email_verified: bool,
     pub enabled: bool,
     pub first_name: Option<String>,
@@ -610,6 +615,8 @@ fn plan_settings(
         }
         None => {}
     }
+    org.login_with_email_allowed = export.login_with_email_allowed;
+    org.registration_email_as_username = export.registration_email_as_username;
     if let Some(allowed) = export.registration_allowed {
         global.signup = Some(if allowed { "open" } else { "invite-only" }.to_string());
     }
@@ -703,19 +710,10 @@ fn plan_settings(
             "no remember-me sessions; sessions last the organization's session lifetime",
         ),
         (
-            "loginWithEmailAllowed",
-            export.login_with_email_allowed == Some(false),
-            "Hekatekey signs in by email; users who used their username now use their email",
-        ),
-        (
             "duplicateEmailsAllowed",
             export.duplicate_emails_allowed == Some(true),
-            "Hekatekey needs one account per email; duplicates are skipped",
-        ),
-        (
-            "registrationEmailAsUsername",
-            export.registration_email_as_username == Some(true),
-            "Hekatekey always identifies accounts by email",
+            "not carried over: an email names one account of the deployment, so of several users \
+             with the same email only the first keeps it; the others sign in by user name",
         ),
         (
             "resetPasswordAllowed",
@@ -1334,27 +1332,33 @@ fn plan_users(
             );
             continue;
         }
-        let Some(email) = user
+        let username = user.username.trim().to_lowercase();
+        if username.is_empty() {
+            report.push(Severity::Skipped, subject, "no username");
+            continue;
+        }
+        let mut email = user
             .email
             .as_deref()
             .map(str::trim)
-            .filter(|e| e.contains('@'))
-            .map(str::to_string)
-        else {
+            .filter(|e| !e.is_empty())
+            .map(str::to_string);
+        if let Some(raw) = email.take_if(|e| !e.contains('@')) {
             report.push(
-                Severity::Skipped,
-                subject,
-                "no email address: Hekatekey accounts are identified by email",
+                Severity::Changed,
+                subject.clone(),
+                format!("{raw:?} is not an email address: imported without an email"),
             );
-            continue;
-        };
-        if !emails.insert(email.to_lowercase()) {
+        }
+        if let Some(raw) = email.take_if(|e| !emails.insert(e.to_lowercase())) {
             report.push(
-                Severity::Skipped,
-                subject,
-                format!("{email} is used by another user of the realm"),
+                Severity::Changed,
+                subject.clone(),
+                format!(
+                    "{raw} is used by another user of the realm: imported without an email, so \
+                     the user signs in by user name and cannot reset the password by email"
+                ),
             );
-            continue;
         }
         if !user.required_actions.is_empty() {
             report.push(
@@ -1463,9 +1467,9 @@ fn plan_users(
         };
         users.push(PlannedUser {
             keycloak_id: user.id.clone(),
-            username: user.username.clone(),
+            username,
+            email_verified: user.email_verified && email.is_some(),
             email,
-            email_verified: user.email_verified,
             enabled: user.enabled.unwrap_or(true),
             first_name: user.first_name.clone(),
             last_name: user.last_name.clone(),
@@ -1871,6 +1875,45 @@ mod tests {
         assert!(plan.findings.iter().any(|f| {
             f.severity == Severity::Unmapped && f.subject == "realm.defaultSignatureAlgorithm"
         }));
+    }
+
+    #[test]
+    fn users_without_an_email_of_their_own_are_planned_without_one() {
+        let e = export(serde_json::json!({
+            "realm": "test", "loginWithEmailAllowed": false, "duplicateEmailsAllowed": true,
+            "registrationEmailAsUsername": false,
+            "users": [
+                {"username": "Ada", "email": "shared@x.test", "emailVerified": true},
+                {"username": "bob", "email": "Shared@x.test", "emailVerified": true},
+                {"username": "carol", "email": ""},
+                {"username": "dan"}
+            ]
+        }));
+        let plan = plan_import(&e, &ImportOptions::default(), &mut || "x".to_string());
+        let users: Vec<_> = plan
+            .users
+            .iter()
+            .map(|u| (u.username.as_str(), u.email.as_deref(), u.email_verified))
+            .collect();
+        assert_eq!(
+            users,
+            [
+                ("ada", Some("shared@x.test"), true),
+                ("bob", None, false),
+                ("carol", None, false),
+                ("dan", None, false),
+            ]
+        );
+        assert_eq!(
+            plan.organization_settings.login_with_email_allowed,
+            Some(false)
+        );
+        assert_eq!(
+            plan.organization_settings.registration_email_as_username,
+            Some(false)
+        );
+        let reported: Vec<&str> = plan.findings.iter().map(|f| f.subject.as_str()).collect();
+        assert_eq!(reported, ["realm.duplicateEmailsAllowed", "user:bob"]);
     }
 
     #[test]

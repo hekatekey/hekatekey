@@ -3562,7 +3562,7 @@
           "auth"
         ],
         "summary": "Sign in with email and password.",
-        "description": "For an account with MFA the answer is 202 with a challenge instead of a\nsession; `POST /auth/mfa/verify` completes the sign-in. After\nrepeated failures the account is locked for a while, and a locked\naccount answers exactly like a wrong password (see\n`auth::login_hardening`). Requests are also limited per client address.",
+        "description": "Only an email signs in here: a user name names a member of one\norganization, and this endpoint is of none.\n\nFor an account with MFA the answer is 202 with a challenge instead of a\nsession; `POST /auth/mfa/verify` completes the sign-in. After\nrepeated failures the account is locked for a while, and a locked\naccount answers exactly like a wrong password (see\n`auth::login_hardening`). Requests are also limited per client address.",
         "operationId": "login",
         "requestBody": {
           "content": {
@@ -4501,7 +4501,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "Ask for a password reset link by email. Always answers `202` with the\nsame body for a well-formed email, whether or not it has an account.",
+        "summary": "Ask for a password reset link by email. Always answers `202` with the\nsame body for a well-formed name, whether or not it has an account.",
         "operationId": "forgot_password",
         "requestBody": {
           "content": {
@@ -4525,7 +4525,7 @@
             }
           },
           "400": {
-            "description": "Not a valid email address",
+            "description": "Not a valid email address or user name",
             "content": {
               "application/json": {
                 "schema": {
@@ -5245,7 +5245,7 @@
         ],
         "responses": {
           "200": {
-            "description": "`step` (login, mfa, organization, consent, complete), the CSRF token, and what the step needs"
+            "description": "`step` (login, mfa, organization, consent, complete), the CSRF token, and what the step needs. On login, `signInWith` says what `email` takes: `email`, `username` or `username_or_email`"
           },
           "403": {
             "description": "Not a headless client, or origin not allowed"
@@ -5494,7 +5494,7 @@
         "summary": "Submit the sign-in form.",
         "operationId": "login_submit",
         "requestBody": {
-          "description": "interaction, csrf, email, password",
+          "description": "interaction, csrf, email (or the user name, in an organization's sign-in), password",
           "content": {
             "application/x-www-form-urlencoded": {
               "schema": {
@@ -10039,7 +10039,6 @@
         "description": "A member as the admin console shows them.",
         "required": [
           "userId",
-          "email",
           "role",
           "status",
           "mfaEnabled"
@@ -10060,7 +10059,11 @@
             ]
           },
           "email": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`null` for an account without one."
           },
           "joinedAt": {
             "type": [
@@ -10107,6 +10110,13 @@
           "userId": {
             "type": "string",
             "format": "uuid"
+          },
+          "userName": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The member's user name in this organization; the email if they have\nno other."
           }
         }
       },
@@ -11731,7 +11741,16 @@
         ],
         "properties": {
           "email": {
-            "type": "string"
+            "type": "string",
+            "description": "The account's email or, with `organizationId`, the member's user\nname there."
+          },
+          "organizationId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The organization `email` may be a user name of."
           }
         }
       },
@@ -12850,7 +12869,6 @@
         "type": "object",
         "required": [
           "userId",
-          "email",
           "role",
           "status"
         ],
@@ -12862,7 +12880,11 @@
             ]
           },
           "email": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`null` for an account without one."
           },
           "joinedAt": {
             "type": [
@@ -12880,6 +12902,13 @@
           "userId": {
             "type": "string",
             "format": "uuid"
+          },
+          "userName": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The member's user name in this organization, when it is not the\nemail."
           }
         }
       },
@@ -13387,6 +13416,14 @@
             "description": "Issuers whose JWT authorization grants (RFC 7523) this\norganization's clients may exchange for tokens.",
             "default": null
           },
+          "loginWithEmailAllowed": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether members sign in with their email besides their user name\nwhere the organization is known: its realm endpoints and its own\nclients (default `true`; Keycloak's `loginWithEmailAllowed`). A\nmember without a user name of their own goes by the email either way.",
+            "default": null
+          },
           "metadataDocumentAllowedDomains": {
             "type": [
               "array",
@@ -13416,6 +13453,14 @@
             ],
             "format": "int64",
             "description": "Second-factor wait for sign-ins into this organization (30 to 1800\nseconds).",
+            "default": null
+          },
+          "registrationEmailAsUsername": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether a member's user name is their email: users created and\nupdated through the Keycloak Admin and Account APIs get it as their\nuser name (default `false`; Keycloak's\n`registrationEmailAsUsername`).",
             "default": null
           },
           "registrationPolicy": {
@@ -14024,6 +14069,7 @@
               "string",
               "null"
             ],
+            "description": "Clients of an organization where the user has a user name of their own\nread that one instead.",
             "default": null
           },
           "profile": {
@@ -15805,8 +15851,7 @@
       "UserView": {
         "type": "object",
         "required": [
-          "userId",
-          "email"
+          "userId"
         ],
         "properties": {
           "displayName": {
@@ -15816,11 +15861,22 @@
             ]
           },
           "email": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`null` for an account without one."
           },
           "userId": {
             "type": "string",
             "format": "uuid"
+          },
+          "userName": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The user's name in the current organization, when it is not the\nemail."
           }
         }
       },

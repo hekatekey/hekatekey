@@ -728,12 +728,8 @@ pub(crate) async fn id_token_with(
     let mut extra: Map<String, Value> = if requested.id_token.is_empty() {
         Map::new()
     } else {
-        let profile = auth
-            .provider
-            .oidc
-            .user_profile(family.user_id)
-            .await
-            .map_err(|e| crate::internal_error("loading the profile", e))?
+        let profile = super::profile::member_profile(auth, family.org_id, family.user_id)
+            .await?
             .unwrap_or_default();
         claims_for(&profile, &[], Some(&requested.id_token))
     };

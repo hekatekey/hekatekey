@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::role::{normalize_role, MemberStatus, Role};
+use hekatekey_identity::scim::precis::user_name_key;
 use hekatekey_identity::scim::store::{
     CreatedUser, DeletedUser, GroupMember, GroupWrite, ProvisionedUser, ScimGroupRecord, ScimStore,
     ScimStoreError, ScimTokenStore, ScimUserRecord, UserUpdate, UserWrite,
@@ -23,6 +24,8 @@ use serde_json::{Map, Value};
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
+
+use crate::member_names;
 
 pub struct PgScimStore {
     pool: PgPool,
@@ -58,16 +61,6 @@ fn unique(e: sqlx::Error, constraint: &str, message: &str) -> ScimStoreError {
 
 const OWNER_PROTECTED: &str =
     "owners cannot be demoted, deactivated or removed through SCIM; transfer ownership first";
-
-/// Serialize SCIM writes to one organization.
-async fn lock_org(tx: &mut Transaction<'_, Postgres>, org_id: Uuid) -> Result<(), ScimStoreError> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('hekatekey-scim:' || $1::text, 0))")
-        .bind(org_id)
-        .execute(&mut **tx)
-        .await
-        .map_err(store_err)?;
-    Ok(())
-}
 
 fn status_from_str(raw: &str) -> Result<MemberStatus, Error> {
     match raw {
@@ -255,50 +248,23 @@ impl PgScimStore {
     }
 }
 
-/// Whether `key` is some other member's `userName` in the organization:
-/// a provisioned one, or the account email of a member not provisioned
-/// yet (their `userName` until then).
-async fn user_name_taken(
+/// Refuse an account email that is another member's user name (see
+/// [`member_names`]).
+async fn email_free(
     tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
-    key: &str,
-    except: Option<Uuid>,
-) -> Result<bool, ScimStoreError> {
-    let taken: bool = sqlx::query_scalar(
-        "SELECT EXISTS ( \
-             SELECT 1 FROM hekatekey_scim_users \
-             WHERE org_id = $1 AND user_name_key = $2 AND ($3::uuid IS NULL OR user_id <> $3) \
-         ) OR EXISTS ( \
-             SELECT 1 FROM hekatekey_memberships m \
-             JOIN hekatekey_users u ON u.user_id = m.user_id \
-             LEFT JOIN hekatekey_scim_users s ON s.org_id = m.org_id AND s.user_id = m.user_id \
-             WHERE m.org_id = $1 AND s.user_id IS NULL AND lower(u.email) = $2 \
-               AND ($3::uuid IS NULL OR m.user_id <> $3) \
-         )",
-    )
-    .bind(org_id)
-    .bind(key)
-    .bind(except)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(store_err)?;
-    Ok(taken)
-}
-
-/// Whether the account belongs to any organization besides `org_id`.
-async fn member_elsewhere(
-    tx: &mut Transaction<'_, Postgres>,
-    org_id: Uuid,
-    user_id: Uuid,
-) -> Result<bool, ScimStoreError> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM hekatekey_memberships WHERE user_id = $1 AND org_id <> $2)",
-    )
-    .bind(user_id)
-    .bind(org_id)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(store_err)
+    email: Option<&str>,
+    account: Option<Uuid>,
+) -> Result<(), ScimStoreError> {
+    let Some(key) = email.and_then(user_name_key) else {
+        return Ok(());
+    };
+    if member_names::taken(tx, org_id, &key, account).await? {
+        return Err(ScimStoreError::Uniqueness(
+            "the email is already in use in this organization".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Owner protection, checked against the role the membership has now.
@@ -480,19 +446,52 @@ impl ScimStore for PgScimStore {
         Ok(self.users(org_id, domain, Some(user_id)).await?.pop())
     }
 
+    async fn user_name(&self, org_id: Uuid, user_id: Uuid) -> Result<Option<String>, Error> {
+        sqlx::query_scalar(
+            "SELECT user_name FROM hekatekey_scim_users WHERE org_id = $1 AND user_id = $2",
+        )
+        .bind(org_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)
+    }
+
+    async fn member_named(
+        &self,
+        org_id: Uuid,
+        key: &str,
+        by_email: bool,
+    ) -> Result<Option<Uuid>, Error> {
+        sqlx::query_scalar(
+            "SELECT user_id FROM ( \
+                 SELECT u.user_id, 0 AS rank FROM hekatekey_users u \
+                 JOIN hekatekey_memberships m ON m.user_id = u.user_id AND m.org_id = $1 \
+                 LEFT JOIN hekatekey_scim_users s ON s.org_id = $1 AND s.user_id = u.user_id \
+                 WHERE lower(u.email) = $2 AND ($3 OR s.user_id IS NULL) \
+                 UNION ALL \
+                 SELECT user_id, 1 FROM hekatekey_scim_users \
+                 WHERE org_id = $1 AND user_name_key = $2 \
+             ) named ORDER BY rank LIMIT 1",
+        )
+        .bind(org_id)
+        .bind(key)
+        .bind(by_email)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)
+    }
+
     async fn create_user(
         &self,
         org_id: Uuid,
         write: &UserWrite,
     ) -> Result<CreatedUser, ScimStoreError> {
-        let email = write.account_email.as_deref().ok_or_else(|| {
-            ScimStoreError::InvalidValue(
-                "a new User needs an email address: give emails, or an email-shaped userName"
-                    .into(),
-            )
-        })?;
         let mut tx = self.pool.begin().await.map_err(store_err)?;
-        lock_org(&mut tx, org_id).await?;
+        member_names::lock_org(&mut tx, org_id).await?;
+        let email = write.account_email.as_deref();
+        // Without an email there is no account to link: `email` is NULL and
+        // equals nothing.
         let account: Option<Uuid> = sqlx::query_scalar(
             "SELECT user_id FROM hekatekey_users WHERE lower(email) = lower($1)",
         )
@@ -500,11 +499,12 @@ impl ScimStore for PgScimStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(store_err)?;
-        if user_name_taken(&mut tx, org_id, &write.user_name_key, account).await? {
+        if member_names::taken(&mut tx, org_id, &write.user_name_key, account).await? {
             return Err(ScimStoreError::Uniqueness(
                 "userName is already in use in this organization".into(),
             ));
         }
+        email_free(&mut tx, org_id, email, account).await?;
         let created = match account {
             Some(user_id) => {
                 let membership: Option<(String, bool)> = sqlx::query_as(
@@ -608,7 +608,7 @@ impl ScimStore for PgScimStore {
         write: &UserWrite,
     ) -> Result<UserUpdate, ScimStoreError> {
         let mut tx = self.pool.begin().await.map_err(store_err)?;
-        lock_org(&mut tx, org_id).await?;
+        member_names::lock_org(&mut tx, org_id).await?;
         let role: Option<String> = sqlx::query_scalar(
             "SELECT role FROM hekatekey_memberships WHERE org_id = $1 AND user_id = $2 FOR UPDATE",
         )
@@ -632,12 +632,13 @@ impl ScimStore for PgScimStore {
             return Err(ScimStoreError::RevisionMismatch);
         }
         guard_owner(Some(role), write)?;
-        if user_name_taken(&mut tx, org_id, &write.user_name_key, Some(user_id)).await? {
+        if member_names::taken(&mut tx, org_id, &write.user_name_key, Some(user_id)).await? {
             return Err(ScimStoreError::Uniqueness(
                 "userName is already in use in this organization".into(),
             ));
         }
-        let exclusive = owns_account && !member_elsewhere(&mut tx, org_id, user_id).await?;
+        let exclusive =
+            owns_account && !member_names::member_elsewhere(&mut tx, org_id, user_id).await?;
         if write.password_hash.is_some() && !exclusive {
             return Err(ScimStoreError::Mutability(
                 "the password can only be set for an account this organization provisioned and \
@@ -683,24 +684,24 @@ impl ScimStore for PgScimStore {
             outcome.password_changed = true;
         }
         if exclusive {
-            if let Some(email) = &write.account_email {
-                sqlx::query(
-                    "UPDATE hekatekey_users \
-                     SET email = $2, email_verified = false, updated_at = now() \
-                     WHERE user_id = $1 AND email <> $2",
+            let email = write.account_email.as_deref();
+            email_free(&mut tx, org_id, email, Some(user_id)).await?;
+            sqlx::query(
+                "UPDATE hekatekey_users \
+                 SET email = $2, email_verified = false, updated_at = now() \
+                 WHERE user_id = $1 AND email IS DISTINCT FROM $2",
+            )
+            .bind(user_id)
+            .bind(email)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                unique(
+                    e,
+                    "hekatekey_users_email",
+                    "an account with this email already exists",
                 )
-                .bind(user_id)
-                .bind(email)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| {
-                    unique(
-                        e,
-                        "hekatekey_users_email",
-                        "an account with this email already exists",
-                    )
-                })?;
-            }
+            })?;
             sqlx::query(
                 "UPDATE hekatekey_users SET display_name = $2, updated_at = now() \
                  WHERE user_id = $1 AND display_name IS DISTINCT FROM $2",
@@ -731,7 +732,7 @@ impl ScimStore for PgScimStore {
         user_id: Uuid,
     ) -> Result<DeletedUser, ScimStoreError> {
         let mut tx = self.pool.begin().await.map_err(store_err)?;
-        lock_org(&mut tx, org_id).await?;
+        member_names::lock_org(&mut tx, org_id).await?;
         let found: Option<(String, Option<bool>)> = sqlx::query_as(
             "SELECT m.role, s.owns_account FROM hekatekey_memberships m \
              LEFT JOIN hekatekey_scim_users s ON s.org_id = m.org_id AND s.user_id = m.user_id \
@@ -758,8 +759,8 @@ impl ScimStore for PgScimStore {
             .execute(&mut *tx)
             .await
             .map_err(store_err)?;
-        let account_deleted =
-            owns_account.unwrap_or(false) && !member_elsewhere(&mut tx, org_id, user_id).await?;
+        let account_deleted = owns_account.unwrap_or(false)
+            && !member_names::member_elsewhere(&mut tx, org_id, user_id).await?;
         if account_deleted {
             sqlx::query("DELETE FROM hekatekey_users WHERE user_id = $1")
                 .bind(user_id)
@@ -787,7 +788,7 @@ impl ScimStore for PgScimStore {
     async fn create_group(&self, org_id: Uuid, write: &GroupWrite) -> Result<Uuid, ScimStoreError> {
         let members = dedup(&write.members);
         let mut tx = self.pool.begin().await.map_err(store_err)?;
-        lock_org(&mut tx, org_id).await?;
+        member_names::lock_org(&mut tx, org_id).await?;
         if group_name_taken(&mut tx, org_id, &write.display_name, None).await? {
             return Err(ScimStoreError::Uniqueness(
                 "a Group with this displayName already exists".into(),
@@ -841,7 +842,7 @@ impl ScimStore for PgScimStore {
     ) -> Result<(), ScimStoreError> {
         let members = dedup(&write.members);
         let mut tx = self.pool.begin().await.map_err(store_err)?;
-        lock_org(&mut tx, org_id).await?;
+        member_names::lock_org(&mut tx, org_id).await?;
         let exists: Option<Uuid> = sqlx::query_scalar(
             "SELECT group_id FROM hekatekey_groups WHERE org_id = $1 AND group_id = $2 FOR UPDATE",
         )
@@ -921,7 +922,7 @@ impl ScimStore for PgScimStore {
 
     async fn delete_group(&self, org_id: Uuid, group_id: Uuid) -> Result<(), ScimStoreError> {
         let mut tx = self.pool.begin().await.map_err(store_err)?;
-        lock_org(&mut tx, org_id).await?;
+        member_names::lock_org(&mut tx, org_id).await?;
         let (exists, has_children): (bool, bool) = sqlx::query_as(
             "SELECT \
                  EXISTS (SELECT 1 FROM hekatekey_groups WHERE org_id = $1 AND group_id = $2), \

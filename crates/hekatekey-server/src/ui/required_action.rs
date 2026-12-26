@@ -36,6 +36,7 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::mfa::{otpauth_url_for, SecondFactorCode};
+use hekatekey_identity::org_store::User;
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
 use hekatekey_identity::webauthn::{
     build_registration_options, generate_challenge, normalize_label, verify_registration,
@@ -52,6 +53,7 @@ use crate::oauth::authorize::{self, AuthorizationRequest, Flow, InteractionQuery
 use crate::oauth::interaction::{self, Interaction};
 use crate::oauth::pages;
 use crate::ui::templates::Page;
+use crate::ApiError;
 
 /// Keycloak's `Constants.KC_ACTION_MAX_AGE`, in seconds.
 pub const KC_ACTION_MAX_AGE: i64 = 300;
@@ -340,17 +342,15 @@ async fn totp_page(
         Ok(enrollment) => enrollment,
         Err(e) => return crate::internal_error("starting MFA enrollment", e).into_response(),
     };
-    let email = state
-        .orgs
-        .get_user(user_id)
-        .await
-        .map(|u| u.email)
-        .unwrap_or_default();
+    let label = match account_label(state, org_id, user_id).await {
+        Ok((_, label)) => label,
+        Err(e) => return e.into_response(),
+    };
     let issuer = match state.global_settings().await {
         Ok(settings) => settings.hardening.totp_issuer.clone(),
         Err(e) => return e.into_response(),
     };
-    let url = otpauth_url_for(&enrollment.secret_base32, &issuer, &email).unwrap_or_default();
+    let url = otpauth_url_for(&enrollment.secret_base32, &issuer, &label).unwrap_or_default();
     render(
         state,
         headers,
@@ -359,6 +359,21 @@ async fn totp_page(
         json!({ "totp": { "secret": enrollment.secret_base32, "url": url } }),
     )
     .await
+}
+
+/// The account, and what an authenticator calls it.
+async fn account_label(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<(User, String), ApiError> {
+    let user = state
+        .orgs
+        .get_user(user_id)
+        .await
+        .map_err(|e| crate::internal_error("loading the user", e))?;
+    let label = crate::auth::sign_in_name::label(state, org_id, &user).await?;
+    Ok((user, label))
 }
 
 /// `webauthn-register`: issue a WebAuthn registration challenge for the page.
@@ -374,9 +389,9 @@ async fn webauthn_page(
         Ok(resolved) => resolved,
         Err(_) => return finish(state, headers, client_ctx, interaction, "error").await,
     };
-    let user = match state.orgs.get_user(user_id).await {
-        Ok(user) => user,
-        Err(e) => return crate::internal_error("loading the user", e).into_response(),
+    let (user, label) = match account_label(state, org_id, user_id).await {
+        Ok(found) => found,
+        Err(e) => return e.into_response(),
     };
     let existing = match state
         .storage
@@ -408,7 +423,7 @@ async fn webauthn_page(
     let options = build_registration_options(
         &rp,
         user_id,
-        &user.email,
+        &label,
         user.display_name.as_deref(),
         &challenge.challenge,
         &existing,

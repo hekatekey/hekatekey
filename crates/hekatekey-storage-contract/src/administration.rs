@@ -13,7 +13,9 @@ async fn user(
     email: &str,
     name: Option<&str>,
 ) -> User {
-    orgs.upsert_user(Uuid::now_v7(), email, name).await.unwrap()
+    orgs.upsert_user(Uuid::now_v7(), Some(email), name)
+        .await
+        .unwrap()
 }
 
 /// An organization with an active owner, an active admin, an active member

@@ -33,7 +33,11 @@ async fn many<T, F: std::future::Future<Output = T>>(call: impl Fn(usize) -> F) 
 
 async fn user(stores: &Stores, email: &str) -> Uuid {
     let id = Uuid::now_v7();
-    stores.orgs.upsert_user(id, email, None).await.unwrap();
+    stores
+        .orgs
+        .upsert_user(id, Some(email), None)
+        .await
+        .unwrap();
     id
 }
 
@@ -396,7 +400,9 @@ async fn an_email_has_one_account_however_requests_race() {
         let orgs = stores.orgs.clone();
         tasks.push(tokio::spawn(async move {
             let id = Uuid::now_v7();
-            orgs.upsert_user(id, "Ada@Example.com", None).await.is_ok()
+            orgs.upsert_user(id, Some("Ada@Example.com"), None)
+                .await
+                .is_ok()
         }));
     }
     let mut created = 0;
@@ -410,7 +416,7 @@ async fn an_email_has_one_account_however_requests_race() {
     let ada = stores.orgs.get_user_by_email("ada@example.COM").await;
     let ada = ada.unwrap().user_id;
     let bob = user(&stores, "bob@example.com").await;
-    let rename = |id, email| stores.orgs.upsert_user(id, email, Some("A"));
+    let rename = |id, email| stores.orgs.upsert_user(id, Some(email), Some("A"));
     assert!(rename(ada, "BOB@example.com").await.is_err());
     rename(ada, "ada@new.example").await.unwrap();
     rename(bob, "ada@example.com").await.unwrap();
@@ -425,7 +431,7 @@ async fn an_email_has_one_account_however_requests_race() {
         let orgs = stores.orgs.clone();
         tasks.push(tokio::spawn(async move {
             let email = format!("ada{n}@example.com");
-            orgs.upsert_user(ada, &email, None).await.unwrap();
+            orgs.upsert_user(ada, Some(&email), None).await.unwrap();
         }));
     }
     for task in tasks {

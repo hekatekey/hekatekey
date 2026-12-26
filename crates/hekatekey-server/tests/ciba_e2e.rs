@@ -16,6 +16,7 @@ use testing::grants::{
 };
 use testing::oauth::{call, create_agent, now, DpopKey, JWT_BEARER};
 use testing::oidc::{decode_jwt, register, signup, Browser, User, PASSWORD};
+use testing::scim::provision;
 use testing::tls::{Route, TestHttps};
 use testing::{isolated_pool, App};
 use uuid::Uuid;
@@ -1595,5 +1596,56 @@ async fn push_mode_retries_transient_failures_without_consuming_the_grant() {
     assert_eq!(again.delivered, 0);
     assert_eq!(receiver.requests("/push").len(), 2);
 
+    world.db.cleanup().await;
+}
+
+/// A member without an email is named by user name, finds the request in the
+/// inbox or at its link, and is sent no email.
+#[tokio::test]
+async fn a_member_without_an_email_is_asked_by_user_name() {
+    let Some(world) = world("ciba_user_name", json!({}), None).await else {
+        return;
+    };
+    let client = ciba_client(&world, "poll", json!({})).await;
+    let bob = provision(&world.app, &world.user, "bob", None).await;
+    let hint = |name: &'static str| [("scope", "openid"), ("login_hint", name)];
+    let (status, started) = bc_authorize(&world, &client, &hint("BOB")).await;
+    assert_eq!(status, 200, "{started}");
+    let auth_req_id = started["auth_req_id"].as_str().unwrap().to_string();
+
+    // The email of someone else, asked after, is the only one sent.
+    let (status, _) = bc_authorize(&world, &client, &hint("ada@example.com")).await;
+    assert_eq!(status, 200);
+    world.mailer.approve_link("ada@example.com").await;
+    let sent = world.mailer.sent.lock().unwrap().len();
+    assert_eq!(sent, 1);
+
+    let approval: String = sqlx::query_scalar(
+        "SELECT approval_id::text FROM hekatekey_backchannel_requests WHERE user_id::text = $1",
+    )
+    .bind(&bob)
+    .fetch_one(&world.pool)
+    .await
+    .unwrap();
+    let browser = Browser::new(&world.app);
+    let page = browser
+        .open(&world.app.url(&format!("/approve/{approval}")))
+        .await
+        .page();
+    assert_eq!(
+        page.attr("input[name=email]", "value").as_deref(),
+        Some("bob"),
+        "the requested account is suggested"
+    );
+    let page = browser.login(&page, "bob", PASSWORD).await.page();
+    assert!(page.has("button#approve"), "{}", page.body);
+    browser
+        .submit(&page, &[], Some(("decision", "approve")))
+        .await
+        .page();
+    let (status, tokens) = poll(&world, &client, &auth_req_id).await;
+    assert_eq!(status, 200, "{tokens}");
+    let (_, id) = decode_jwt(tokens["id_token"].as_str().unwrap());
+    assert_eq!(id["sub"], bob.as_str());
     world.db.cleanup().await;
 }

@@ -407,7 +407,8 @@ pub struct EventUser {
     pub user_id: Uuid,
     /// The account's email at the time of the event (an email-format
     /// subject identifier needs it, and it may change later).
-    pub email: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
 }
 
 /// Who an event is about: an account, optionally one of its sessions, and
@@ -431,12 +432,12 @@ pub struct EventSubject {
 }
 
 impl EventSubject {
-    /// An account.
-    pub fn user(user_id: Uuid, email: impl Into<String>) -> Self {
+    /// An account, and its email if it has one.
+    pub fn user(user_id: Uuid, email: Option<&str>) -> Self {
         EventSubject {
             user: Some(EventUser {
                 user_id,
-                email: email.into(),
+                email: email.map(str::to_string),
             }),
             agent: None,
             session_ref: None,
@@ -636,7 +637,7 @@ mod tests {
     use serde_json::json;
 
     fn subject() -> EventSubject {
-        EventSubject::user(Uuid::nil(), "ada@example.com")
+        EventSubject::user(Uuid::nil(), Some("ada@example.com"))
     }
 
     // req: caep-2-b, caep-2-c, caep-2-d

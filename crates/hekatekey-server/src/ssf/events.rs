@@ -56,7 +56,7 @@ pub enum Audience {
 
 async fn account(state: &HekatekeyState, user_id: Uuid) -> Option<EventSubject> {
     match state.orgs.get_user(user_id).await {
-        Ok(user) => Some(EventSubject::user(user.user_id, user.email)),
+        Ok(user) => Some(EventSubject::user(user.user_id, user.email.as_deref())),
         Err(e) => {
             tracing::warn!(error = %e, %user_id, "security event: account not found");
             None
@@ -471,7 +471,7 @@ pub async fn account_purged(
 pub async fn deleted_account_purged(
     state: &HekatekeyState,
     user_id: Uuid,
-    email: &str,
+    email: Option<&str>,
     agents: &[Agent],
     org_id: Uuid,
     initiator: InitiatingEntity,
@@ -503,21 +503,25 @@ pub async fn deleted_account_purged(
 
 /// The account's email — the identifier receivers may know it by —
 /// changed from `old_email` to `new_email`. The subject names the old one;
-/// every organization of the account is told.
+/// every organization of the account is told. A first email replaces no
+/// identifier, so it is no event; a removed one has no new value.
 pub async fn identifier_changed(
     state: &HekatekeyState,
     user_id: Uuid,
-    old_email: &str,
-    new_email: &str,
+    old_email: Option<&str>,
+    new_email: Option<&str>,
     initiator: InitiatingEntity,
     reason: &str,
 ) {
+    if old_email.is_none() {
+        return;
+    }
     let orgs = organizations(state, user_id, &Audience::AllOrganizations).await;
     state
         .emit_security_event(
             SecurityEvent::new(
                 SecurityEventKind::IdentifierChanged {
-                    new_value: Some(new_email.to_string()),
+                    new_value: new_email.map(str::to_string),
                 },
                 EventSubject::user(user_id, old_email),
                 orgs,

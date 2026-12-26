@@ -14,7 +14,7 @@ async fn seed_user(stores: &Stores, email: &str) -> Uuid {
     stores
         .orgs
         .clone()
-        .upsert_user(user_id, email, None)
+        .upsert_user(user_id, Some(email), None)
         .await
         .expect("seed user");
     user_id

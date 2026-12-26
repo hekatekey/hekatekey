@@ -304,37 +304,11 @@ fn document_text<'a>(record: &'a ScimUserRecord, path: &[&str]) -> Option<&'a st
     value.as_str()
 }
 
-fn username(record: &ScimUserRecord) -> String {
-    record
-        .provisioned
-        .as_ref()
-        .map(|p| p.user_name.clone())
-        .unwrap_or_else(|| record.email.clone())
-}
-
-fn email(record: &ScimUserRecord) -> String {
-    record
-        .provisioned
-        .as_ref()
-        .and_then(|p| p.document.get("emails"))
-        .and_then(Value::as_array)
-        .and_then(|emails| {
-            emails
-                .iter()
-                .find(|e| e.get("primary") == Some(&Value::Bool(true)))
-                .or_else(|| emails.first())
-        })
-        .and_then(|e| e.get("value"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| record.email.clone())
-}
-
 /// The editable profile: `email`, `firstName`, `lastName` (what the
 /// `UPDATE_PROFILE` page shows).
 pub(crate) fn profile_fields(record: &ScimUserRecord) -> Value {
     json!({
-        "email": email(record),
+        "email": super::admin::users::email(record),
         "firstName": document_text(record, &["name", "givenName"]),
         "lastName": document_text(record, &["name", "familyName"]),
     })
@@ -386,7 +360,7 @@ async fn account(
     let fields = profile_fields(&record);
     let mut body = json!({
         "id": record.user_id,
-        "username": username(&record),
+        "username": record.user_name(),
         "email": fields["email"],
         "emailVerified": super::admin::users::email_verified(&record, verified),
         "attributes": attributes.filter(Value::is_object).unwrap_or_else(|| json!({})),
@@ -447,6 +421,7 @@ pub(crate) async fn self_service(
         },
         settings,
         client,
+        user_name_is_email: false,
     })
 }
 
@@ -458,8 +433,9 @@ pub(crate) fn scim_error(e: hekatekey_identity::scim::ScimError) -> ApiError {
 
 /// Update `email`, `firstName` and `lastName` from a UserRepresentation, as
 /// Keycloak's default user profile validates them (all three required, the
-/// email well-formed); the user name is read-only and other attributes are
-/// unmanaged, so both are ignored. `Ok(Err(…))` is a validation failure.
+/// email well-formed); the user name is read-only (it follows the email with
+/// `registrationEmailAsUsername`) and other attributes are unmanaged, so both
+/// are ignored. `Ok(Err(…))` is a validation failure.
 pub(crate) async fn update_profile(
     state: &HekatekeyState,
     org_id: Uuid,
@@ -509,8 +485,11 @@ pub(crate) async fn update_profile(
     let replace =
         |path: &str, value: Value| json!({ "op": "replace", "path": path, "value": value });
     let mut operations = Vec::new();
-    if record.provisioned.is_none() {
-        operations.push(replace("userName", Value::String(username(&record))));
+    let settings = state.org_settings(org_id).await?;
+    if settings.registration_email_as_username {
+        operations.push(replace("userName", Value::String(email.to_lowercase())));
+    } else if record.provisioned.is_none() {
+        operations.push(replace("userName", Value::String(record.user_name())));
     }
     operations.push(replace("name.givenName", Value::String(first)));
     operations.push(replace("name.familyName", Value::String(last)));

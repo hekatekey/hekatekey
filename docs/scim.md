@@ -67,8 +67,8 @@ Another version in the path (`/scim/v1/...`) is answered `400 invalidVers`.
 
 ## What a User is
 
-A hekatekey **account** is global: one email, one password, possibly many
-organizations. A SCIM **User** is one organization's view of one of its
+A hekatekey **account** is global: at most one email, one password, possibly
+many organizations. A SCIM **User** is one organization's view of one of its
 **members**:
 
 - **Every member is a User.** Members nobody provisioned yet (the owner who
@@ -78,7 +78,11 @@ organizations. A SCIM **User** is one organization's view of one of its
 - `id` is the account's id: stable, and the same in every organization.
 - `userName` is unique within the organization, compared case-insensitively
   after Unicode preparation (width mapping, NFC): `Bob`, `bob` and `ｂｏｂ`
-  are one name. It does not have to be an email.
+  are one name. It does not have to be an email. It is the name the member
+  signs in with where the organization is known, the `preferred_username` of
+  tokens and the `username` of the Keycloak Admin API; a `userName` equal to
+  another member's email is refused (`409 uniqueness`), and so is an email
+  equal to another member's `userName`.
 - `active` is the membership: `false` suspends it, which blocks the member
   from signing in to or acting in this organization and ends their sessions,
   refresh tokens and access tokens there, at once. `true` lifts the
@@ -103,8 +107,10 @@ organizations. A SCIM **User** is one organization's view of one of its
 
 - If no account has the User's email, one is created — the organization
   **owns** it. The email is the primary email, else the first `work` email,
-  else the first email, else an email-shaped `userName`; a User with none of
-  these is refused (`400 invalidValue`).
+  else the first email, else an email-shaped `userName`. With none of these
+  the account has no email: it belongs to this organization only, cannot be
+  linked or invited to another, gets no email of any kind, and is deleted with
+  its membership.
 - If an account already has that email, it is **linked**: the membership is
   added (or an existing, not yet provisioned member is taken over). The
   organization's view is its own, but the account's email, display name and

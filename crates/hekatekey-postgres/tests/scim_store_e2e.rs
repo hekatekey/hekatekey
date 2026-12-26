@@ -212,7 +212,7 @@ async fn owners_are_protected_and_linked_accounts_survive_deletion() {
     let store = PgScimStore::new(pool.clone());
     let acme = orgs.create_organization("Acme").await.unwrap();
     let owner = orgs
-        .upsert_user(Uuid::now_v7(), "owner@example.com", None)
+        .upsert_user(Uuid::now_v7(), Some("owner@example.com"), None)
         .await
         .unwrap();
     orgs.add_member(

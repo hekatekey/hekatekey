@@ -47,6 +47,7 @@ pub mod mfa_routes;
 pub mod password_reset_routes;
 pub mod routes;
 pub mod settings_routes;
+pub(crate) mod sign_in_name;
 pub mod token_exchange;
 pub mod token_routes;
 pub mod webauthn_routes;
