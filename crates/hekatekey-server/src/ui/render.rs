@@ -12,7 +12,10 @@
 //! whom it says, and its content security policy comes on top of this one.
 //! `form-action` is deliberately not
 //! restricted: a form posts here, and the answer redirects to the client,
-//! which browsers would check against `form-action` too.
+//! which browsers would check against `form-action` too. That every form
+//! posts here is checked on the page itself: one a customized template has a
+//! part in is shown only if it keeps the contract with the values it was
+//! rendered with ([`templates::serve`]), and is the built-in one otherwise.
 
 use std::sync::Arc;
 
@@ -20,14 +23,13 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use hekatekey_identity::browser_headers::BrowserHeaders;
-use minijinja::Environment;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::i18n::{self, Locale};
-use super::templates::{self, Overrides, Page};
+use super::templates::{self, Overrides, Page, PageTemplates};
 use super::theme::{theme_css, ThemeSettings};
 use crate::auth::HekatekeyState;
 
@@ -161,10 +163,7 @@ async fn fingerprint(state: &HekatekeyState, scope: &str) -> String {
 /// The template environment for `org`: built-ins, global overrides, the
 /// organization's overrides. A broken layer (it passed validation, so this
 /// means storage was edited by hand) falls back to the layers below it.
-pub async fn environment_for(
-    state: &HekatekeyState,
-    org: Option<Uuid>,
-) -> Arc<Environment<'static>> {
+pub async fn environment_for(state: &HekatekeyState, org: Option<Uuid>) -> Arc<PageTemplates> {
     let key = scope_key(org);
     let global_print = fingerprint(state, "global").await;
     let org_print = match org {
@@ -368,10 +367,15 @@ async fn render_with(
     }
     let context = Value::Object(context);
     let env = environment_for(state, org).await;
-    let html = match templates::render(&env, page, &context) {
+    let html = match templates::serve(&env, page, &context) {
         Ok(html) => html,
-        Err(e) => {
-            tracing::error!(error = %e, "a customized template failed to render; using the built-in one");
+        Err(problems) => {
+            tracing::error!(
+                page = page.name(),
+                scope = %scope_key(org),
+                ?problems,
+                "a customized page failed to render or breaks the contract; using the built-in one"
+            );
             let builtin = templates::environment(&[]).expect("built-in templates compile");
             match templates::render(&builtin, page, &context) {
                 Ok(html) => html,

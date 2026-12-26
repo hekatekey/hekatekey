@@ -44,8 +44,8 @@ use crate::challenge::{AuthScheme, Challenge, ErrorCode};
 use crate::credentials::{extract, CredentialError};
 use crate::discovery::{Discovery, DiscoveryError};
 use crate::dpop::{
-    check_bound_key, proof_from_headers, DpopError, DpopPolicy, DpopVerifier, MemoryReplayCache,
-    NonceIssuer, ProofRequest, ReplayCache, VerifiedProof,
+    proof_from_headers, DpopError, DpopPolicy, DpopVerifier, MemoryReplayCache, NonceIssuer,
+    ProofRequest, ReplayCache, VerifiedProof,
 };
 use crate::introspection::IntrospectionClient;
 use crate::jose::JwsAlgorithm;
@@ -282,18 +282,21 @@ fn origin(url: &str) -> String {
 }
 
 impl ResourceServer {
-    /// A resource server over `config`, fetching with a default HTTP
-    /// client and remembering DPoP proofs in memory.
+    /// A resource server over `config`, remembering DPoP proofs in memory
+    /// and fetching with an HTTP client that follows no redirect: the
+    /// documents and answers come from the configured URLs or not at all.
     pub fn new(config: ResourceServerConfig) -> Result<Self, ConfigError> {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| ConfigError::BadIssuer)?;
         Self::with_http_client(config, http)
     }
 
-    /// Like [`Self::new`], fetching with `http`.
+    /// Like [`Self::new`], fetching with `http` (which should follow no
+    /// redirects either).
     pub fn with_http_client(
         config: ResourceServerConfig,
         http: reqwest::Client,
@@ -750,32 +753,25 @@ impl ResourceServer {
                     Err(e) => return Err(self.dpop_rejection(&e, scopes)),
                 };
                 let url = format!("{}{}", self.base_url, uri.path());
-                let request = ProofRequest {
-                    method: method.as_str(),
-                    url: &url,
-                    access_token: Some(&presented.token),
-                };
-                let verified = self
-                    .dpop
-                    .verify(proof, &request, now)
-                    .await
-                    .map_err(|e| self.dpop_rejection(&e, scopes))?;
-                if token.cnf_jkt.is_none() {
+                let Some(bound_to) = token.cnf_jkt.as_deref() else {
                     return Err(self.reject(
                         AuthScheme::Dpop,
                         ErrorCode::InvalidToken,
                         "this access token is not DPoP-bound",
                         scopes,
                     ));
-                }
-                if check_bound_key(token.cnf_jkt.as_deref(), Some(&verified)).is_err() {
-                    return Err(self.reject(
-                        AuthScheme::Dpop,
-                        ErrorCode::InvalidToken,
-                        "the DPoP proof is not signed by the key this token is bound to",
-                        scopes,
-                    ));
-                }
+                };
+                let request = ProofRequest {
+                    method: method.as_str(),
+                    url: &url,
+                    access_token: Some(&presented.token),
+                    bound_to: Some(bound_to),
+                };
+                let verified = self
+                    .dpop
+                    .verify(proof, &request, now)
+                    .await
+                    .map_err(|e| self.dpop_rejection(&e, scopes))?;
                 Ok(Authenticated {
                     token,
                     scheme,
@@ -792,6 +788,12 @@ impl ResourceServer {
                 AuthScheme::Dpop,
                 ErrorCode::UseDpopNonce,
                 "the DPoP proof must carry the nonce this resource provides",
+                scopes,
+            ),
+            DpopError::KeyMismatch => self.reject(
+                AuthScheme::Dpop,
+                ErrorCode::InvalidToken,
+                "the DPoP proof is not signed by the key this token is bound to",
                 scopes,
             ),
             DpopError::Unavailable => Rejection {

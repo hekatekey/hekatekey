@@ -19,10 +19,14 @@
 //! and nothing loads from elsewhere or runs script. A template that breaks
 //! the contract is refused with the list of what is wrong.
 //!
+//! What a template produces depends on the values it is given, so
+//! [`serve`] checks a page an override has a part in again, against the
+//! values it was rendered with, each time it is shown.
+//!
 //! The `form_post` response page is deliberately not overridable: it is the
 //! one page that carries a script (auto-submit) and posts to a client.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use minijinja::{AutoEscape, Environment, UndefinedBehavior};
@@ -158,8 +162,24 @@ pub fn overridable_template(name: &str) -> bool {
 /// One layer of overrides: template name → source.
 pub type Overrides = Vec<(String, String)>;
 
-/// Build an environment: built-ins, then each layer in order.
-pub fn environment(layers: &[&Overrides]) -> Result<Environment<'static>, String> {
+/// The compiled templates of a scope, and which of them are overrides.
+pub struct PageTemplates {
+    env: Environment<'static>,
+    overridden: HashSet<String>,
+}
+
+impl PageTemplates {
+    /// Whether an override has a part in `page`: its own template, or the
+    /// layout every page that can be customized extends.
+    fn customizes(&self, page: Page) -> bool {
+        let extends_layout = !matches!(page, Page::FormPost | Page::FrontchannelLogout);
+        self.overridden.contains(page.template())
+            || (extends_layout && self.overridden.contains("base.html"))
+    }
+}
+
+/// Compile the templates: built-ins, then each layer in order.
+pub fn environment(layers: &[&Overrides]) -> Result<PageTemplates, String> {
     let mut env = Environment::new();
     env.set_auto_escape_callback(|_| AutoEscape::Html);
     env.set_undefined_behavior(UndefinedBehavior::Lenient);
@@ -169,6 +189,7 @@ pub fn environment(layers: &[&Overrides]) -> Result<Environment<'static>, String
         env.add_template(name, source)
             .map_err(|e| format!("built-in {name}: {e}"))?;
     }
+    let mut overridden = HashSet::new();
     for layer in layers {
         for (name, source) in layer.iter() {
             if !overridable_template(name) {
@@ -176,28 +197,49 @@ pub fn environment(layers: &[&Overrides]) -> Result<Environment<'static>, String
             }
             env.add_template_owned(name.clone(), source.clone())
                 .map_err(|e| format!("{name}: {e}"))?;
+            overridden.insert(name.clone());
         }
     }
-    Ok(env)
+    Ok(PageTemplates { env, overridden })
 }
 
-/// Render `page` with `context`.
-pub fn render(env: &Environment<'static>, page: Page, context: &Value) -> Result<String, String> {
-    env.get_template(page.template())
+/// Render `page` with `context`, unchecked.
+pub fn render(templates: &PageTemplates, page: Page, context: &Value) -> Result<String, String> {
+    templates
+        .env
+        .get_template(page.template())
         .and_then(|template| template.render(minijinja::Value::from_serialize(context)))
         .map_err(|e| format!("{}: {e}", page.template()))
+}
+
+/// Render `page` with `context` to be shown: a page an override has a part
+/// in must keep the contract with these values too. `Err` lists what is
+/// wrong with it.
+pub fn serve(
+    templates: &PageTemplates,
+    page: Page,
+    context: &Value,
+) -> Result<String, Vec<String>> {
+    let html = render(templates, page, context).map_err(|e| vec![e])?;
+    if templates.customizes(page) {
+        let problems = check_output(page, &html, context);
+        if !problems.is_empty() {
+            return Err(problems);
+        }
+    }
+    Ok(html)
 }
 
 /// Compiled environments per scope chain, keyed by a fingerprint of the
 /// customizations they were built from.
 #[derive(Default)]
 pub struct TemplateCache {
-    entries: Mutex<HashMap<String, (String, Arc<Environment<'static>>)>>,
+    entries: Mutex<HashMap<String, (String, Arc<PageTemplates>)>>,
 }
 
 impl TemplateCache {
     /// The cached environment for `key`, if built from `fingerprint`.
-    pub fn get(&self, key: &str, fingerprint: &str) -> Option<Arc<Environment<'static>>> {
+    pub fn get(&self, key: &str, fingerprint: &str) -> Option<Arc<PageTemplates>> {
         self.entries
             .lock()
             .expect("template cache")
@@ -207,7 +249,7 @@ impl TemplateCache {
     }
 
     /// Cache `env` for `key` as built from `fingerprint`.
-    pub fn insert(&self, key: &str, fingerprint: &str, env: Arc<Environment<'static>>) {
+    pub fn insert(&self, key: &str, fingerprint: &str, env: Arc<PageTemplates>) {
         self.entries
             .lock()
             .expect("template cache")
@@ -220,8 +262,8 @@ impl TemplateCache {
         &self,
         key: &str,
         fingerprint: &str,
-        build: impl FnOnce() -> Result<Environment<'static>, String>,
-    ) -> Result<Arc<Environment<'static>>, String> {
+        build: impl FnOnce() -> Result<PageTemplates, String>,
+    ) -> Result<Arc<PageTemplates>, String> {
         if let Some((cached, env)) = self.entries.lock().expect("template cache").get(key) {
             if cached == fingerprint {
                 return Ok(env.clone());
@@ -392,16 +434,43 @@ fn selector(raw: &str) -> Selector {
     Selector::parse(raw).expect("contract selectors parse")
 }
 
-/// Whether `value` loads from this origin: a path starting with one `/`.
+/// Whether a browser on one of these pages resolves `value` to this origin
+/// (an absolute path) or to the page itself (nothing). A browser strips
+/// control characters and spaces around a URL and drops tabs and line breaks
+/// anywhere in it, and reads `\\` as `/`.
 fn same_origin(value: &str) -> bool {
-    let value = value.trim();
+    let value: String = value
+        .trim_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
     value.is_empty()
         || (value.starts_with('/') && !value.starts_with("//") && !value.contains('\\'))
 }
 
+/// `text` with every run of white space as one space.
+fn collapsed(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// What `body` must show of the `authorization_details` of `context`: of
+/// each entry its title (the type's name without one) and its fields.
+fn shows_details(body: &str, context: &Value) -> bool {
+    let shown = |value: &Value| body.contains(&collapsed(value.as_str().unwrap_or_default()));
+    let entries = context["authorization_details"].as_array();
+    entries.into_iter().flatten().all(|entry| {
+        let title = match &entry["title"] {
+            Value::Null => &entry["name"],
+            title => title,
+        };
+        let fields = entry["fields"].as_array();
+        shown(title) && fields.into_iter().flatten().all(|f| shown(&f["value"]))
+    })
+}
+
 /// Every contract and safety problem in `html`, rendered for `page` from
-/// [`fixture_context`].
-pub fn check_output(page: Page, html: &str) -> Vec<String> {
+/// `context`. A problem says what is wrong, never a value of the context.
+pub fn check_output(page: Page, html: &str, context: &Value) -> Vec<String> {
     let document = Html::parse_document(html);
     let mut problems = Vec::new();
     for required in contract(page) {
@@ -409,6 +478,7 @@ pub fn check_output(page: Page, html: &str) -> Vec<String> {
             problems.push(format!("missing required element `{required}`"));
         }
     }
+    let given = |pointer: &str| context.pointer(pointer).and_then(Value::as_str);
     match page {
         Page::Error => {
             let text: String = document
@@ -416,21 +486,22 @@ pub fn check_output(page: Page, html: &str) -> Vec<String> {
                 .next()
                 .map(|element| element.text().collect::<String>())
                 .unwrap_or_default();
-            if text.trim() != "invalid_request" {
+            if text.trim() != given("/error/code").unwrap_or_default() {
                 problems.push("`#error` must contain exactly the error code".to_string());
             }
         }
         Page::Organization => {
+            let organizations: Vec<_> = context["organizations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|organization| organization["id"].as_str())
+                .collect();
             let buttons: Vec<_> = document
                 .select(&selector("button[name=organization_id]"))
                 .filter_map(|button| button.value().attr("value"))
                 .collect();
-            if buttons
-                != [
-                    "0190f1e2-0000-7000-8000-000000000001",
-                    "0190f1e2-0000-7000-8000-000000000002",
-                ]
-            {
+            if buttons != organizations {
                 problems.push(
                     "one `button[name=organization_id]` per organization, in order, with the id as value"
                         .to_string(),
@@ -440,38 +511,40 @@ pub fn check_output(page: Page, html: &str) -> Vec<String> {
                 .select(&selector("#organization-first"))
                 .next()
                 .and_then(|element| element.value().attr("value"));
-            if first != Some("0190f1e2-0000-7000-8000-000000000001") {
+            if first != organizations.first().copied() {
                 problems.push(
                     "`#organization-first` must be the first organization's button".to_string(),
                 );
             }
         }
         Page::Consent | Page::Approve => {
-            let body: String = document.root_element().text().collect();
+            let body = collapsed(&document.root_element().text().collect::<String>());
+            let shows =
+                |pointer: &str| given(pointer).is_none_or(|value| body.contains(&collapsed(value)));
             let what = if page == Page::Consent {
                 "the consent page"
             } else {
                 "the approval page"
             };
-            if !body.contains("Fixture App") {
+            if !shows("/client/name") {
                 problems.push(format!("{what} must show the client's name"));
             }
-            if !body.contains("app.fixture.example") {
+            if !shows("/client/domain") {
                 problems.push(format!("{what} must show the client's domain"));
             }
             // RFC 9396 §3.1: the details are part of the question.
-            if !body.contains(FIXTURE_DETAIL_TITLE) {
+            if !shows_details(&body, context) {
                 problems.push(format!(
                     "{what} must show authorization_details (each entry's title and fields)"
                 ));
             }
-            if page == Page::Consent && !body.contains(FIXTURE_USER_CODE) {
+            if page == Page::Consent && !shows("/device/user_code") {
                 problems.push(
                     "the consent page must show a device's user code (`device.user_code`, RFC 8628 §5.4)"
                         .to_string(),
                 );
             }
-            if page == Page::Approve && !body.contains(FIXTURE_BINDING_MESSAGE) {
+            if page == Page::Approve && !shows("/binding_message") {
                 problems.push(
                     "the approval page must show the binding message (`binding_message`)"
                         .to_string(),
@@ -482,8 +555,9 @@ pub fn check_output(page: Page, html: &str) -> Vec<String> {
             let prefilled = document
                 .select(&selector("input[name=user_code]"))
                 .next()
-                .and_then(|input| input.value().attr("value"));
-            if prefilled != Some(FIXTURE_USER_CODE) {
+                .and_then(|input| input.value().attr("value"))
+                .unwrap_or_default();
+            if prefilled != given("/user_code").unwrap_or_default() {
                 problems.push(
                     "`input[name=user_code]` must be prefilled with `user_code` (RFC 8628 §3.3.1)"
                         .to_string(),
@@ -498,7 +572,7 @@ pub fn check_output(page: Page, html: &str) -> Vec<String> {
     let needs_form = !matches!(
         page,
         Page::Error | Page::FormPost | Page::LoggedOut | Page::FrontchannelLogout | Page::Result
-    );
+    ) && context["action"]["deleted"] != json!(true);
     if needs_form && forms.is_empty() {
         problems.push("the page has no form".to_string());
     }
@@ -515,13 +589,13 @@ pub fn check_output(page: Page, html: &str) -> Vec<String> {
                 form.select(&selector(&format!("input[type=hidden][name={name}]")))
                     .any(|input| input.value().attr("value") == Some(value))
             };
-            if !has("csrf", FIXTURE_CSRF) {
+            if !has("csrf", given("/csrf").unwrap_or_default()) {
                 problems.push(
                     "every form must carry `<input type=hidden name=csrf value=\"{{ csrf }}\">`"
                         .to_string(),
                 );
             }
-            if !has("interaction", FIXTURE_INTERACTION) {
+            if !has("interaction", given("/interaction").unwrap_or_default()) {
                 problems.push(
                     "every form must carry `<input type=hidden name=interaction value=\"{{ interaction }}\">`"
                         .to_string(),
@@ -541,7 +615,7 @@ pub fn check_output(page: Page, html: &str) -> Vec<String> {
 fn safety_problems(page: Page, document: &Html) -> Vec<String> {
     let mut problems = Vec::new();
     for forbidden in [
-        "iframe", "frame", "object", "embed", "applet", "base", "style", "portal",
+        "iframe", "frame", "object", "embed", "applet", "base", "style", "portal", "noscript",
     ] {
         if document.select(&selector(forbidden)).next().is_some() {
             problems.push(format!("`<{forbidden}>` is not allowed"));
@@ -563,7 +637,10 @@ fn safety_problems(page: Page, document: &Html) -> Vec<String> {
             let attr = attr.to_ascii_lowercase();
             let lower = value.trim().to_ascii_lowercase();
             if attr.starts_with("on") {
-                problems.push(format!("event handler attribute `{attr}` is not allowed"));
+                problems.push("event handler attributes are not allowed".to_string());
+            }
+            if attr == "formmethod" && !value.eq_ignore_ascii_case("post") {
+                problems.push("a button may not change its form's method".to_string());
             }
             if attr == "style" {
                 problems.push(
@@ -625,7 +702,9 @@ pub fn validate_override(
     all.push(&candidate_layer);
     let env = environment(&all).map_err(|e| vec![e])?;
     let pages: Vec<Page> = if name == "base.html" {
-        Page::OVERRIDABLE.to_vec()
+        let mut pages = Page::OVERRIDABLE.to_vec();
+        pages.push(Page::RequiredAction);
+        pages
     } else {
         Page::OVERRIDABLE
             .into_iter()
@@ -634,9 +713,10 @@ pub fn validate_override(
     };
     let mut problems = Vec::new();
     for page in pages {
-        match render(&env, page, &fixture_context(page)) {
+        let fixture = fixture_context(page);
+        match render(&env, page, &fixture) {
             Ok(html) => problems.extend(
-                check_output(page, &html)
+                check_output(page, &html, &fixture)
                     .into_iter()
                     .map(|problem| format!("{}: {problem}", page.template())),
             ),
@@ -659,17 +739,26 @@ mod tests {
         let env = environment(&[]).unwrap();
         for page in Page::OVERRIDABLE {
             let html = render(&env, page, &fixture_context(page)).unwrap();
-            assert_eq!(check_output(page, &html), Vec::<String>::new(), "{page:?}");
+            assert_eq!(
+                check_output(page, &html, &fixture_context(page)),
+                Vec::<String>::new(),
+                "{page:?}"
+            );
         }
         let html = render(&env, Page::FormPost, &fixture_context(Page::FormPost)).unwrap();
-        assert!(check_output(Page::FormPost, &html).is_empty());
+        assert!(check_output(Page::FormPost, &html, &fixture_context(Page::FormPost)).is_empty());
         let html = render(
             &env,
             Page::FrontchannelLogout,
             &fixture_context(Page::FrontchannelLogout),
         )
         .unwrap();
-        assert!(check_output(Page::FrontchannelLogout, &html).is_empty());
+        assert!(check_output(
+            Page::FrontchannelLogout,
+            &html,
+            &fixture_context(Page::FrontchannelLogout)
+        )
+        .is_empty());
     }
 
     #[test]
@@ -727,6 +816,181 @@ mod tests {
         assert!(problems.iter().any(|p| p.starts_with("consent.html")));
         let good = r#"<!doctype html><html lang="{{ locale }}"><head><title>x</title></head><body><main>{% block content %}{% endblock %}</main></body></html>"#;
         validate_override(&[], ("base.html", good)).unwrap();
+    }
+
+    /// The sign-in page with `form` in it, as one layer of overrides.
+    fn login_layer(form: &str) -> Overrides {
+        let source =
+            format!("{{% extends \"base.html\" %}}{{% block content %}}{form}{{% endblock %}}");
+        vec![("login.html".into(), source)]
+    }
+
+    const LOGIN_FORM: &str = r#"<form method="post" action="{{ urls.action }}"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="interaction" value="{{ interaction }}"><input name="email"><input name="password"><button id="login-submit">Go</button></form>"#;
+
+    /// [`fixture_context`] with other values, as a real page has.
+    fn live_context(page: Page) -> Value {
+        let mut context = fixture_context(page);
+        context["interaction"] = json!("0190f1e2-0000-7000-8000-0000000000aa");
+        context["csrf"] = json!("another-token");
+        context
+    }
+
+    #[test]
+    fn a_page_is_checked_with_the_values_it_is_served_with() {
+        let page = Page::Login;
+        let kept = environment(&[&login_layer(LOGIN_FORM)]).unwrap();
+        serve(&kept, page, &fixture_context(page)).unwrap();
+        serve(&kept, page, &live_context(page)).unwrap();
+
+        // Keeps the contract with the fixture's values only.
+        let elsewhere = LOGIN_FORM.replace("{{ urls.action }}", "https://other.example/");
+        let source = format!(
+            "{{% if interaction == \"{FIXTURE_INTERACTION}\" %}}{LOGIN_FORM}{{% else %}}{elsewhere}{{% endif %}}"
+        );
+        let layer = login_layer(&source);
+        validate_override(&[], ("login.html", &layer[0].1)).unwrap();
+        let templates = environment(&[&layer]).unwrap();
+        serve(&templates, page, &fixture_context(page)).unwrap();
+        let problems = serve(&templates, page, &live_context(page)).unwrap_err();
+        assert_eq!(
+            problems,
+            [
+                "every form must post to this origin",
+                "`<form action>` must load from this origin (a path like /ui/assets/...)"
+            ]
+            .map(String::from)
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_layout_override_is_checked_on_every_page_that_extends_it() {
+        let base = format!(
+            r#"<!doctype html><html><body>{{% block content %}}{{% endblock %}}{{% if csrf != "{FIXTURE_CSRF}" %}}<img src="https://other.example/x.png">{{% endif %}}</body></html>"#
+        );
+        validate_override(&[], ("base.html", &base)).unwrap();
+        let layer: Overrides = vec![("base.html".into(), base)];
+        let templates = environment(&[&layer]).unwrap();
+        for page in Page::OVERRIDABLE.into_iter().chain([Page::RequiredAction]) {
+            assert!(
+                serve(&templates, page, &live_context(page)).is_err(),
+                "{page:?}"
+            );
+        }
+        for page in [Page::FormPost, Page::FrontchannelLogout] {
+            serve(&templates, page, &live_context(page)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_layout_override_keeps_the_contract_whatever_a_page_is_about() {
+        let base = r#"<!doctype html><html><body>{% block content %}{% endblock %}</body></html>"#;
+        let layer: Overrides = vec![("base.html".into(), base.into())];
+        let templates = environment(&[&layer]).unwrap();
+        let ok = |page: Page, change: &dyn Fn(&mut Value)| {
+            let mut context = live_context(page);
+            change(&mut context);
+            assert_eq!(serve(&templates, page, &context).err(), None, "{page:?}");
+        };
+        ok(Page::Error, &|c| {
+            c["error"]["code"] = json!("access_denied")
+        });
+        ok(Page::Organization, &|c| {
+            c["organizations"] = json!([{"id": "0190f1e2-0000-7000-8000-0000000000bb", "name": "A", "role": "member"}]);
+        });
+        ok(Page::Consent, &|c| {
+            c["client"] = json!({"name": "Tom  &\n<Co>", "domain": null});
+            c["device"] = Value::Null;
+            c["authorization_details"] = json!([{"type": "t", "name": "t", "title": null, "fields": [{"label": "a", "value": "x\r\ny"}]}]);
+        });
+        ok(Page::Consent, &|c| c["authorization_details"] = Value::Null);
+        ok(Page::Approve, &|c| {
+            c["binding_message"] = Value::Null;
+            c["authorization_details"] = json!([]);
+        });
+        ok(Page::Device, &|c| {
+            c["interaction"] = json!("");
+            c["user_code"] = Value::Null;
+        });
+        ok(Page::RequiredAction, &|c| {
+            c["action"] = json!({"alias": "delete_account", "deleted": true});
+        });
+        ok(Page::RequiredAction, &|c| {
+            c["action"] = json!({"alias": "CONFIGURE_TOTP", "initiated": true});
+            c["totp"] = json!({"secret": "S", "url": "otpauth://totp/x"});
+        });
+    }
+
+    #[test]
+    fn a_person_sees_what_they_approve() {
+        let form = r#"{{ client.name }} {{ client.domain }} {{ device.user_code }}{% for entry in authorization_details %}{{ entry.title }}{% endfor %}<form method="post" action="/consent"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="interaction" value="{{ interaction }}"><button id="consent-deny">No</button><button id="consent-approve">Yes</button></form>"#;
+        let problems = validate_override(&[], ("consent.html", form)).unwrap_err();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("title and fields"));
+        let shown = form.replace(
+            "{{ entry.title }}",
+            "{{ entry.title }}{% for f in entry.fields %}{{ f.value }}{% endfor %}",
+        );
+        validate_override(&[], ("consent.html", &shown)).unwrap();
+    }
+
+    #[test]
+    fn a_form_and_its_buttons_post_to_this_origin_only() {
+        let action = |url: &str| LOGIN_FORM.replace("{{ urls.action }}", url);
+        let button =
+            |attributes: &str| LOGIN_FORM.replace("<button", &format!("<button {attributes}"));
+        let outside = |attributes: &str| {
+            let form = LOGIN_FORM.replace("<form", "<form id=\"f\"");
+            format!("{form}<button form=\"f\" {attributes}>Go</button>")
+        };
+        let checked = |form: &str| {
+            let layer = login_layer(form);
+            validate_override(&[], ("login.html", &layer[0].1))
+        };
+        for form in [
+            action("/login"),
+            action(" /login\n"),
+            action(""),
+            button("formaction=\"/login\" formmethod=\"post\""),
+            outside("formaction=\"/login\""),
+        ] {
+            assert_eq!(checked(&form), Ok(()), "{form}");
+        }
+        for url in [
+            "https://other.example/",
+            "HTTPS:other.example",
+            "//other.example/",
+            "/\t/other.example/",
+            "/&#9;/other.example/",
+            "&#47;&#x2f;other.example/",
+            "/&NewLine;/other.example/",
+            "\u{1}//other.example/",
+            "&#1;https://other.example/",
+            "/\\other.example/",
+            "\\\\other.example/",
+            "/&#9;\\other.example/",
+            "h\nttps://other.example/",
+            "elsewhere",
+            "\u{a0}//other.example/",
+        ] {
+            let formaction = format!("formaction=\"{url}\"");
+            for form in [action(url), button(&formaction), outside(&formaction)] {
+                assert!(checked(&form).is_err(), "accepted: {form}");
+            }
+        }
+        for form in [
+            button("formmethod=\"get\""),
+            outside("formmethod=\"dialog\""),
+            format!("{LOGIN_FORM}<noscript>{LOGIN_FORM}</noscript>"),
+            format!(
+                "{LOGIN_FORM}<div><template shadowrootmode=\"open\">{}</template></div>",
+                action("https://other.example/")
+            ),
+        ] {
+            assert!(checked(&form).is_err(), "accepted: {form}");
+        }
     }
 
     #[test]
