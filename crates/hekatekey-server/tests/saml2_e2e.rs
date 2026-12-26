@@ -143,8 +143,8 @@ async fn saml2_http_sp_and_idp_full_end_to_end() {
         .unwrap();
     assert_eq!(sp_meta_res.status().as_u16(), 200);
     let sp_meta_xml = sp_meta_res.text().await.unwrap();
-    let expected_sp_entity = format!("{ISSUER}/saml/acme/metadata");
-    let expected_acs_url = format!("{ISSUER}/saml/acme/okta/acs");
+    let expected_sp_entity = format!("{ISSUER}/saml/{org_id}/metadata");
+    let expected_acs_url = format!("{ISSUER}/saml/{org_id}/okta/acs");
     assert!(sp_meta_xml.contains("SPSSODescriptor"));
     assert!(sp_meta_xml.contains(&expected_sp_entity));
     assert!(sp_meta_xml.contains(&expected_acs_url));

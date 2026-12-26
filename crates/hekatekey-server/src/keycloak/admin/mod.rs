@@ -50,6 +50,7 @@ mod permissions;
 mod profile;
 mod realms;
 mod roles;
+pub(crate) use roles::group_administers;
 mod saml_clients;
 mod scopes;
 pub(crate) mod service_accounts;
@@ -528,6 +529,10 @@ impl KcError {
 
     pub fn status(&self) -> StatusCode {
         self.status
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
     }
 }
 

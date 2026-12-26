@@ -804,6 +804,23 @@ async fn a_directorys_sign_in_holds_in_its_organization_and_operates_nothing() {
         assert_eq!(refused.status, 403, "{path}: {}", refused.text);
     }
 
+    // Nor as the organization's owner what only an owner does.
+    let org = uuid::Uuid::parse_str(&world.owner.org).unwrap();
+    let owner = hekatekey_identity::role::Role::Owner;
+    let orgs = &world.app.state.storage().orgs;
+    orgs.change_member_role(org, ana_id, owner).await.unwrap();
+    let transfer = browser
+        .http
+        .post(world.app.url("/organizations/current/transfer-ownership"))
+        .json(&json!({ "userId": world.owner.user_id }));
+    let refused = send(transfer).await;
+    assert_eq!(refused.status, 403, "{}", refused.text);
+    assert!(
+        refused.text.contains("identity provider"),
+        "{}",
+        refused.text
+    );
+
     // The sign-in that belongs to no organization does not take it.
     let login = |name: &str, password: &str| {
         let body = json!({ "email": name, "password": password });
@@ -1971,6 +1988,48 @@ async fn what_cannot_be_read_of_a_member_is_not_their_leaving() {
         enabled.push(world.is_enabled(uid).await);
     }
     assert_eq!(enabled, [true, true, false]);
+    world.done().await;
+}
+
+/// A check and a refresh go on at the same time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_does_not_keep_a_refresh_from_what_it_read() {
+    let world = world!("ldap_check_and_refresh");
+    world.ldap.add_person("ana", SECRET);
+    let ana = dn("ana");
+    world.ldap.add_group("sales", &[&ana]);
+    let directory = world.connect(&[]).await;
+    let config = [("groups.dn", GROUPS), ("mode", "READ_ONLY")];
+    world.mapper(&directory, "group-ldap-mapper", &config).await;
+    assert_eq!(world.try_in("ana", SECRET).await, Signed::In);
+
+    world.ldap.set(&format!("cn=sales,{GROUPS}"), "member", &[]);
+    world.ldap.add_group("support", &[&ana]);
+    world.an_hour_later().await;
+    // As if a check had looked at them after the refresh read their entry.
+    let checked = async |suspended: bool| {
+        let sql = "UPDATE hekatekey_directory_users \
+                   SET checked_at = now() + interval '1 hour', suspended = $1";
+        let sql = sqlx::query(sql).bind(suspended);
+        sql.execute(&world.pool).await.unwrap();
+    };
+    checked(false).await;
+    assert_eq!(world.worker().await, 2);
+    assert_eq!(world.groups_of("ana").await, ["/support"]);
+
+    // Whether they may come in is what the later one found.
+    world.an_hour_later().await;
+    checked(true).await;
+    world.ldap.set(&ana, "sn", &["Souza"]);
+    assert_eq!(world.worker().await, 2);
+    let user = world.user("ana").await.unwrap();
+    assert_eq!(user["lastName"], "Souza");
+    let link = "SELECT suspended AND checked_at > now() + interval '30 minutes' \
+                FROM hekatekey_directory_users";
+    let link = sqlx::query_scalar::<_, bool>(link);
+    assert!(link.fetch_one(&world.pool).await.unwrap());
+    // Nor by signing in, until the directory is asked again.
+    world.is_refused("ana", SECRET).await;
     world.done().await;
 }
 

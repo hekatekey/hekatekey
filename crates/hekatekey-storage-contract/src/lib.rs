@@ -254,6 +254,7 @@ macro_rules! directory_contract {
             directories::links_are_kept_per_organization,
             directories::a_member_goes_by_the_email_of_the_document,
             directories::a_suspension_has_its_reasons,
+            directories::the_later_answer_about_a_member_stands,
             directories::a_mappers_group_is_created_once,
             directories::one_instance_synchronizes_a_directory,
         }
@@ -289,6 +290,11 @@ macro_rules! saml_contract {
             saml::a_client_name_is_one_clients,
             saml::a_persistent_name_id_is_given_once,
             saml::a_realm_may_have_its_own_saml_key,
+            saml::an_identity_provider_keeps_its_settings,
+            saml::provider_metadata_is_refreshed_once_and_not_over_a_change,
+            saml::a_link_goes_with_its_provider,
+            saml::an_alias_is_one_providers,
+            saml::a_saml_request_is_answered_once_for_its_interaction,
         }
     };
 }

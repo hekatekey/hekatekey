@@ -964,6 +964,12 @@ pub(super) async fn delete(
     if !admin.operator && !owner {
         return Err(KcError::forbidden());
     }
+    // An identity provider's word is not enough for what is an owner's alone.
+    if let (false, Principal::User { session_id, .. }) = (admin.operator, &admin.principal) {
+        if crate::auth::federated::is_federated_session(&state, *session_id).await? {
+            return Err(KcError::forbidden());
+        }
+    }
     // Accounts the organization created (and only it holds) go with it, as
     // when SCIM deletes such a member.
     let owned = state
