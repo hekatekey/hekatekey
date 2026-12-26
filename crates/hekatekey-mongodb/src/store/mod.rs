@@ -1,16 +1,20 @@
 //! The storage traits of `hekatekey-identity`.
 
+mod agent;
 mod audit;
+mod client;
 mod credential;
 mod group;
 mod invitation;
 mod lockout;
 mod mfa;
 mod mfa_challenge;
+pub(crate) mod oauth_client;
 pub(crate) mod org;
 mod password_reset;
 mod provision;
 mod rate_limit;
+mod registration;
 
 use hekatekey_core::Error;
 use mongodb::bson::{doc, Document};
@@ -20,17 +24,21 @@ use crate::db::Db;
 use crate::tx::{Tx, TxError};
 use crate::value::{uuid, Fields};
 
+pub use agent::MongoAgentStore;
 pub use audit::MongoAuditStore;
+pub use client::MongoClientStore;
 pub use credential::MongoCredentialStore;
 pub use group::MongoGroupStore;
 pub use invitation::MongoInvitationStore;
 pub use lockout::MongoLockoutStore;
 pub use mfa::MongoMfaStore;
 pub use mfa_challenge::MongoMfaChallengeStore;
+pub use oauth_client::MongoOAuthClientStore;
 pub use org::MongoOrganizationStore;
 pub use password_reset::MongoPasswordResetStore;
 pub use provision::MongoProvisioner;
 pub use rate_limit::MongoRateLimitStore;
+pub use registration::MongoInitialAccessTokenStore;
 
 /// Read what decides who may do what in an organization, with a block like that
 /// of [`transaction!`](crate::transaction). All of it is from one moment, and
@@ -93,3 +101,28 @@ pub(crate) const INVITATIONS: &str = "invitations";
 pub(crate) const MFA: &str = "mfa";
 pub(crate) const MFA_CHALLENGES: &str = "mfa_challenges";
 pub(crate) const PASSWORD_RESETS: &str = "password_resets";
+pub(crate) const CLIENTS: &str = "clients";
+pub(crate) const OAUTH_CLIENTS: &str = "oauth_clients";
+pub(crate) const OAUTH_CLIENT_SECRETS: &str = "oauth_client_secrets";
+pub(crate) const AGENTS: &str = "agents";
+pub(crate) const INITIAL_ACCESS_TOKENS: &str = "initial_access_tokens";
+
+/// What was read, if its organization is still there: it goes after it.
+pub(crate) async fn in_live_org(
+    db: &Db,
+    found: Option<Document>,
+) -> Result<Option<Document>, Error> {
+    let Some(found) = found else { return Ok(None) };
+    let org = uuid(found.uuid("org_id")?);
+    let org: Option<Document> = db.authorizing_read(ORGANIZATIONS, org).await?;
+    Ok(org.map(|_| found))
+}
+
+/// Fails when there is no such organization. It may be deleted at the same
+/// moment: what the transaction adds to it goes with the second pass.
+pub(crate) async fn require_org(tx: &mut Tx, org_id: Uuid) -> Result<(), TxError> {
+    match tx.find(ORGANIZATIONS, doc! { "_id": uuid(org_id) }).await? {
+        Some(_) => Ok(()),
+        None => Err(org::no_org(org_id).into()),
+    }
+}
