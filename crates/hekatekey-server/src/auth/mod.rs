@@ -59,10 +59,12 @@ use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::client::{hash_client_secret, ScopeSet};
 use hekatekey_identity::role::{MemberStatus, Role};
-use hekatekey_identity::session::{is_session_active, SessionToken};
+use hekatekey_identity::session::{
+    is_session_active, needs_touch, Session, SessionLife, SessionRule, SessionToken,
+};
 use hekatekey_identity::token::AccessTokenClaims;
 use uuid::Uuid;
 
@@ -113,8 +115,6 @@ impl SignupPolicy {
 /// [`crate::settings`]).
 #[derive(Debug, Clone)]
 pub struct AuthConfig {
-    /// Session lifetime (default one week).
-    pub session_ttl: Duration,
     /// Adds `Secure` to the session cookie; turn it on whenever the server
     /// is reached over HTTPS.
     pub secure_cookies: bool,
@@ -133,7 +133,6 @@ pub struct AuthConfig {
 impl Default for AuthConfig {
     fn default() -> Self {
         AuthConfig {
-            session_ttl: Duration::hours(168),
             secure_cookies: false,
             signup: SignupPolicy::InviteOnly,
             public_url: None,
@@ -457,7 +456,9 @@ async fn resolve_principal(
         return Ok(None);
     };
     let now = Utc::now();
-    if !is_session_active(&session, now) {
+    let settings = auth.org_settings(session.org_id).await?;
+    let rule = settings.tokens.sessions.rule();
+    if !is_session_active(&session, &rule, now) {
         return Ok(None);
     }
     let Ok(membership) = auth
@@ -481,15 +482,8 @@ async fn resolve_principal(
             "cross-site request refused".to_string(),
         ));
     }
-    if now - session.last_seen_at > Duration::minutes(TOUCH_INTERVAL_MINUTES) {
-        if let Err(e) = auth.sessions.touch_session(session_id).await {
-            tracing::warn!(error = %e, "could not touch session");
-        }
-    }
-    let scopes = auth
-        .org_settings(session.org_id)
-        .await?
-        .scopes_for_role(membership.role);
+    session_used(auth, session_id, &session.life(), &rule, now).await;
+    let scopes = settings.scopes_for_role(membership.role);
     Ok(Some(Resolved::plain(Principal::User {
         user_id: session.user_id,
         org_id: session.org_id,
@@ -497,6 +491,45 @@ async fn resolve_principal(
         session_id,
         scopes,
     })))
+}
+
+/// Store that a live session was used, when it is due ([`needs_touch`]):
+/// its idle limit, now its organization's, starts over.
+pub(crate) async fn session_used(
+    auth: &HekatekeyState,
+    session_id: Uuid,
+    session: &SessionLife,
+    rule: &SessionRule,
+    now: DateTime<Utc>,
+) {
+    let idle = session.limits(rule).and_then(|limits| limits.idle);
+    if needs_touch(
+        session,
+        now,
+        Duration::minutes(TOUCH_INTERVAL_MINUTES),
+        idle,
+    ) {
+        if let Err(e) = auth.sessions.touch_session(session_id, idle).await {
+            tracing::warn!(error = %e, "could not touch session");
+        }
+    }
+}
+
+/// Those of the open `sessions` that their organizations' limits, which may
+/// have changed since, still allow.
+pub(crate) async fn active_sessions(
+    auth: &HekatekeyState,
+    sessions: Vec<Session>,
+) -> Result<Vec<Session>, ApiError> {
+    let now = Utc::now();
+    let mut active = Vec::with_capacity(sessions.len());
+    for session in sessions {
+        let settings = auth.org_settings(session.org_id).await?;
+        if is_session_active(&session, &settings.tokens.sessions.rule(), now) {
+            active.push(session);
+        }
+    }
+    Ok(active)
 }
 
 /// A hash to verify against when the key names no active client, so an
@@ -675,16 +708,29 @@ pub(crate) fn cookie_session_id(headers: &HeaderMap) -> Option<Uuid> {
         .map(|token| token.session_id())
 }
 
-/// `Set-Cookie` establishing the session.
-pub(crate) fn session_cookie(config: &AuthConfig, token: &SessionToken) -> HeaderValue {
-    let max_age = config.session_ttl.num_seconds().max(0);
+/// The `Max-Age` of a cookie kept for `lasting`; none for one that goes with
+/// the browser window.
+pub(crate) fn max_age(lasting: Option<Duration>) -> String {
+    lasting.map_or_else(String::new, |lasting| {
+        format!("; Max-Age={}", lasting.num_seconds().max(0))
+    })
+}
+
+/// `Set-Cookie` establishing the session, kept for `lasting` (see
+/// `SessionLifetimes::cookie`).
+pub(crate) fn session_cookie(
+    config: &AuthConfig,
+    token: &SessionToken,
+    lasting: Option<Duration>,
+) -> HeaderValue {
+    let max_age = max_age(lasting);
     let secure = if config.secure_cookies {
         "; Secure"
     } else {
         ""
     };
     HeaderValue::from_str(&format!(
-        "{SESSION_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}",
+        "{SESSION_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax{max_age}{secure}",
         token.encode().as_str()
     ))
     .expect("cookie is ASCII")
@@ -867,7 +913,7 @@ mod tests {
     #[test]
     fn session_cookies_are_http_only_and_optionally_secure() {
         let mut config = AuthConfig::default();
-        let cookie = session_cookie(&config, &SessionToken::generate());
+        let cookie = session_cookie(&config, &SessionToken::generate(), None);
         let text = cookie.to_str().unwrap();
         assert!(text.contains("HttpOnly") && text.contains("SameSite=Lax"));
         assert!(!text.contains("Secure"));

@@ -633,7 +633,7 @@ async fn check_first_use(
         .ok_or_else(|| refused("this LogoutRequest was already used"))
 }
 
-/// The open sessions `sp` names by an index it knows.
+/// The sessions `sp` names by an index it knows, signed out of by nobody yet.
 async fn named_sessions(
     state: &HekatekeyState,
     sp: &SamlServiceProvider,
@@ -649,7 +649,7 @@ async fn named_sessions(
             .map_err(|e| internal_error("looking up a SAML session", e))?;
         if let Some(found) = found {
             let id = found.participant.session_id;
-            sessions.extend(interaction::session_by_id(state, id).await?);
+            sessions.extend(interaction::session_to_end(state, id).await?);
         }
     }
     Ok(sessions)
@@ -671,7 +671,7 @@ async fn session_here(
     headers: &HeaderMap,
     named: &Named,
 ) -> Result<Here, ApiError> {
-    let session = interaction::browser_session(state, headers).await?;
+    let session = interaction::browser_session_to_end(state, headers).await?;
     let Some(session) = session.filter(|session| session.org_id == sp.org_id) else {
         return Ok(Here::Nobody);
     };

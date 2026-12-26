@@ -1,6 +1,6 @@
 # Configuration, CLI, clustering, Kubernetes, console and extensions
 
-Part of the [Keycloak parity matrix](../keycloak-parity.md), which has the legend. 190 rows, open rows first.
+Part of the [Keycloak parity matrix](../keycloak-parity.md), which has the legend. 191 rows, open rows first.
 
 ## Config: sources
 

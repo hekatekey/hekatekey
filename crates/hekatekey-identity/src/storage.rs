@@ -43,8 +43,8 @@ use crate::par::PushedRequestStore;
 use crate::password_reset::PasswordResetStore;
 use crate::rate_limit::RateLimitStore;
 use crate::refresh::{
-    AccessTokenDenylist, FamilyRevocationReason, FamilyStatus, RefreshExchange, RefreshTokenRecord,
-    RefreshTokenStore,
+    AccessTokenDenylist, FamilyRevocationReason, FamilyStatus, RefreshExchange, RefreshRule,
+    RefreshTokenRecord, RefreshTokenStore,
 };
 use crate::saml::store::SamlStorage;
 use crate::scim::store::{ScimStore, ScimTokenStore};
@@ -79,6 +79,8 @@ pub struct StoredClientPolicy {
     /// Origins allowed to call the client-facing endpoints from a browser
     /// (CORS), besides its redirect URIs' origins.
     pub web_origins: Vec<String>,
+    /// The client's own token and session lifetimes.
+    pub lifetimes: crate::session_lifetimes::ClientLifetimes,
 }
 
 impl Default for StoredClientPolicy {
@@ -91,6 +93,7 @@ impl Default for StoredClientPolicy {
             headless_origins: Vec::new(),
             fapi_profile: None,
             web_origins: Vec::new(),
+            lifetimes: Default::default(),
         }
     }
 }
@@ -604,6 +607,16 @@ pub trait SettingsStore: Send + Sync {
         updated_by: Option<Uuid>,
     ) -> Result<SettingsRow, Error>;
 
+    /// [`Self::put`], only while the document is still at `version` (`None`:
+    /// while there is none). `None`: it is not, and nothing was written.
+    async fn replace(
+        &self,
+        scope: SettingsScope,
+        document: &serde_json::Value,
+        version: Option<i64>,
+        updated_by: Option<Uuid>,
+    ) -> Result<Option<SettingsRow>, Error>;
+
     /// Remove an organization's overrides (it then follows the global
     /// settings). `false` when there were none. The global row cannot be
     /// deleted.
@@ -791,7 +804,7 @@ pub trait RefreshTokenStorage: RefreshTokenStore + AccessTokenDenylist + Send + 
         &self,
         presented_hash: &str,
         next_hash: &str,
-        idle_timeout: Duration,
+        rule: &RefreshRule,
         audit: Option<NewAuditEvent>,
     ) -> Result<RefreshExchange, Error>;
 
@@ -800,7 +813,7 @@ pub trait RefreshTokenStorage: RefreshTokenStore + AccessTokenDenylist + Send + 
     async fn renew_recording(
         &self,
         presented_hash: &str,
-        idle_timeout: Duration,
+        rule: &RefreshRule,
         audit: Option<NewAuditEvent>,
     ) -> Result<RefreshExchange, Error>;
 }

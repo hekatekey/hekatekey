@@ -40,6 +40,7 @@ use uuid::Uuid;
 
 use crate::credential::MAX_PBKDF2_ITERATIONS;
 use crate::keycloak_admin_roles::{AdminRole, REALM_MANAGEMENT};
+use crate::keycloak_realm;
 use crate::oauth_client::{
     ClientMetadata, RegistrationPolicy, CLIENT_ID_PREFIX, GRANT_AUTHORIZATION_CODE,
     GRANT_CLIENT_CREDENTIALS, GRANT_REFRESH_TOKEN,
@@ -49,6 +50,9 @@ use crate::role::Role;
 use crate::saml::keycloak as saml_client;
 use crate::saml::keycloak_key::{active_key, ExportedKey, KEY_PROVIDER};
 use crate::saml::UpdateSamlServiceProvider;
+use crate::session_lifetimes::{
+    ClientLifetimes, LifetimeOverrides, MAX_LIFETIME_SECONDS, WHILE_SIGNED_IN,
+};
 use crate::signing_key::KeyEncryptionKey;
 
 // ── applying a plan ──────────────────────────────────────────────────────
@@ -129,8 +133,8 @@ pub fn generate_secret() -> String {
 
 // ── the export ───────────────────────────────────────────────────────────
 
-/// The parts of Keycloak's `RealmRepresentation` the import reads. Unknown
-/// members are ignored (Keycloak adds some in every release).
+/// Keycloak's `RealmRepresentation`. Members no release up to the one this
+/// server follows has are ignored.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RealmExport {
@@ -138,17 +142,11 @@ pub struct RealmExport {
     pub display_name: Option<String>,
     pub enabled: Option<bool>,
     pub access_token_lifespan: Option<i64>,
-    pub sso_session_max_lifespan: Option<i64>,
-    pub sso_session_idle_timeout: Option<i64>,
-    pub offline_session_idle_timeout: Option<i64>,
-    pub client_session_idle_timeout: Option<i64>,
-    pub client_session_max_lifespan: Option<i64>,
     pub ssl_required: Option<String>,
     pub registration_allowed: Option<bool>,
     pub registration_email_as_username: Option<bool>,
     pub verify_email: Option<bool>,
     pub reset_password_allowed: Option<bool>,
-    pub remember_me: Option<bool>,
     pub login_with_email_allowed: Option<bool>,
     pub duplicate_emails_allowed: Option<bool>,
     pub password_policy: Option<String>,
@@ -171,6 +169,9 @@ pub struct RealmExport {
     pub smtp_server: BTreeMap<String, Value>,
     pub authentication_flows: Vec<FlowExport>,
     pub components: BTreeMap<String, Vec<Value>>,
+    /// Everything else, by its Keycloak name.
+    #[serde(flatten)]
+    pub rest: Map<String, Value>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -234,7 +235,7 @@ pub struct ClientExport {
     pub default_client_scopes: Vec<String>,
     pub optional_client_scopes: Vec<String>,
     pub protocol_mappers: Vec<Value>,
-    /// The members without a field of their own, for SAML clients.
+    /// Everything else, by its Keycloak name.
     #[serde(flatten)]
     pub rest: Map<String, Value>,
 }
@@ -358,7 +359,19 @@ pub fn is_valid_slug(slug: &str) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct OrganizationSettingsPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_ttl_hours: Option<i64>,
+    pub sessions: Option<LifetimeOverrides>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization_code_ttl_seconds: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interaction_ttl_seconds: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_code_ttl_seconds: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_interval_seconds: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_link_ttl_seconds: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admin_link_ttl_seconds: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access_token_ttl_seconds: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -412,6 +425,8 @@ pub struct PlannedClient {
     /// No consent screen (Keycloak's `consentRequired: false`).
     pub first_party: bool,
     pub require_pkce: bool,
+    /// Token and session lifetimes of its own.
+    pub lifetimes: ClientLifetimes,
     /// CORS origins besides the redirect URIs' own.
     pub web_origins: Vec<String>,
     pub enabled: bool,
@@ -695,6 +710,75 @@ pub fn plan_import(
 
 // ── realm settings ───────────────────────────────────────────────────────
 
+/// The realm's session lifetimes; one out of range is reported and left to
+/// the deployment.
+fn plan_sessions(export: &RealmExport, report: &mut Report) -> Option<LifetimeOverrides> {
+    let mut own = LifetimeOverrides::default();
+    for (field, value) in &export.rest {
+        if keycloak_realm::is_lifetime(field) && !value.is_null() {
+            if let Err(problem) = keycloak_realm::set_lifetime(&mut own, field, value) {
+                report.push(Severity::Changed, format!("realm.{field}"), problem);
+            }
+        }
+    }
+    (own != LifetimeOverrides::default()).then_some(own)
+}
+
+/// The other lifetimes, brought into the range each setting takes.
+fn plan_lifetimes(export: &RealmExport, org: &mut OrganizationSettingsPatch, report: &mut Report) {
+    for (field, own, min, max) in [
+        (
+            "accessCodeLifespan",
+            &mut org.authorization_code_ttl_seconds,
+            10,
+            600,
+        ),
+        (
+            "accessCodeLifespanLogin",
+            &mut org.interaction_ttl_seconds,
+            60,
+            3600,
+        ),
+        (
+            "oauth2DeviceCodeLifespan",
+            &mut org.device_code_ttl_seconds,
+            60,
+            3600,
+        ),
+        (
+            "oauth2DevicePollingInterval",
+            &mut org.device_interval_seconds,
+            1,
+            60,
+        ),
+        (
+            "actionTokenGeneratedByAdminLifespan",
+            &mut org.admin_link_ttl_seconds,
+            60,
+            86_400,
+        ),
+        (
+            "actionTokenGeneratedByUserLifespan",
+            &mut org.user_link_ttl_seconds,
+            60,
+            86_400,
+        ),
+    ] {
+        let Some(seconds) = export.rest.get(field).and_then(Value::as_i64) else {
+            continue;
+        };
+        let clamped = seconds.clamp(min, max);
+        *own = Some(clamped);
+        if clamped != seconds {
+            report.push(
+                Severity::Changed,
+                format!("realm.{field}"),
+                format!("{seconds} s is outside {min} to {max} s; set to {clamped} s"),
+            );
+        }
+    }
+}
+
 fn plan_settings(
     export: &RealmExport,
     report: &mut Report,
@@ -702,8 +786,16 @@ fn plan_settings(
     let mut org = OrganizationSettingsPatch::default();
     let mut global = GlobalSettingsPatch::default();
 
-    if let Some(seconds) = export.access_token_lifespan.filter(|s| *s > 0) {
-        let clamped = seconds.clamp(60, 3600);
+    // -1 is "as long as the session".
+    if let Some(seconds) = export
+        .access_token_lifespan
+        .filter(|s| *s > 0 || *s == WHILE_SIGNED_IN)
+    {
+        let clamped = if seconds == WHILE_SIGNED_IN {
+            3600
+        } else {
+            seconds.clamp(60, 3600)
+        };
         org.access_token_ttl_seconds = Some(clamped);
         if clamped != seconds {
             report.push(
@@ -713,42 +805,8 @@ fn plan_settings(
             );
         }
     }
-    if let Some(seconds) = export.sso_session_max_lifespan.filter(|s| *s > 0) {
-        let hours = ((seconds + 3599) / 3600).clamp(1, 8760);
-        org.session_ttl_hours = Some(hours);
-        if hours * 3600 != seconds {
-            report.push(
-                Severity::Changed,
-                "realm.ssoSessionMaxLifespan",
-                format!("{seconds} s becomes {hours} h: Hekatekey sessions last whole hours"),
-            );
-        }
-    }
-    for (field, value) in [
-        ("ssoSessionIdleTimeout", export.sso_session_idle_timeout),
-        (
-            "clientSessionIdleTimeout",
-            export.client_session_idle_timeout,
-        ),
-        (
-            "clientSessionMaxLifespan",
-            export.client_session_max_lifespan,
-        ),
-        (
-            "offlineSessionIdleTimeout",
-            export.offline_session_idle_timeout,
-        ),
-    ] {
-        if value.is_some_and(|v| v > 0) {
-            report.push(
-                Severity::Unmapped,
-                format!("realm.{field}"),
-                "no per-organization equivalent: refresh-token idle and absolute lifetimes are \
-                 deployment-wide (tokens.refreshIdleTimeoutSeconds, \
-                 tokens.refreshAbsoluteLifetimeSeconds)",
-            );
-        }
-    }
+    org.sessions = plan_sessions(export, report);
+    plan_lifetimes(export, &mut org, report);
     match export.ssl_required.as_deref() {
         Some("none") => report.push(
             Severity::Unmapped,
@@ -856,11 +914,6 @@ fn plan_settings(
             "Hekatekey does not hold sign-in until the email is verified",
         ),
         (
-            "rememberMe",
-            export.remember_me == Some(true),
-            "no remember-me sessions; sessions last the organization's session lifetime",
-        ),
-        (
             "duplicateEmailsAllowed",
             export.duplicate_emails_allowed == Some(true),
             "not carried over: an email names one account of the deployment, so of several users \
@@ -948,6 +1001,14 @@ fn plan_settings(
                 "custom authentication flows are not imported: {}",
                 custom_flows.join(", ")
             ),
+        );
+    }
+    let inert = keycloak_realm::realm_without_effect(&export.rest);
+    if !inert.is_empty() {
+        report.push(
+            Severity::Unmapped,
+            "realm",
+            format!("without effect in Hekatekey: {}", inert.join(", ")),
         );
     }
     (org, global)
@@ -1118,6 +1179,53 @@ fn origin_of(uri: &str) -> Option<String> {
         url::Origin::Tuple(..) => Some(url.origin().ascii_serialization()),
         url::Origin::Opaque(_) => None,
     }
+}
+
+/// The client's own lifetimes; an access token's is brought into Hekatekey's
+/// 60 to 3600 seconds, and one the deployment does not reach is capped there.
+/// One that cannot be kept is reported, and the others are.
+fn plan_client_lifetimes(
+    client: &ClientExport,
+    subject: &str,
+    report: &mut Report,
+) -> ClientLifetimes {
+    let attributes: Map<String, Value> = client.attributes.clone().into_iter().collect();
+    let (mut own, problems) = keycloak_realm::client_lifetimes(&attributes);
+    for problem in problems {
+        let message = format!("not imported: {problem}");
+        report.push(Severity::Changed, subject, message);
+    }
+    let asked = own.access_token_seconds;
+    own.access_token_seconds = asked.map(|seconds| match seconds {
+        WHILE_SIGNED_IN => seconds,
+        seconds => seconds.clamp(60, 3600),
+    });
+    if own.access_token_seconds != asked {
+        report.push(
+            Severity::Changed,
+            subject,
+            "access.token.lifespan is brought into Hekatekey's 60 to 3600 s",
+        );
+    }
+    let sessions = [
+        &mut own.session_idle_seconds,
+        &mut own.session_max_seconds,
+        &mut own.offline_session_idle_seconds,
+        &mut own.offline_session_max_seconds,
+    ];
+    let mut shortened = false;
+    for seconds in sessions.into_iter().flatten() {
+        shortened |= *seconds > MAX_LIFETIME_SECONDS;
+        *seconds = MAX_LIFETIME_SECONDS.min(*seconds);
+    }
+    if shortened {
+        report.push(
+            Severity::Changed,
+            subject,
+            format!("its session lifetimes are at most {MAX_LIFETIME_SECONDS} s"),
+        );
+    }
+    own
 }
 
 fn plan_saml_client(
@@ -1429,6 +1537,18 @@ fn plan_client(
         None => {}
     }
 
+    let mut rest = client.rest.clone();
+    rest.insert("attributes".into(), json!(client.attributes));
+    let inert = keycloak_realm::client_without_effect(&rest);
+    if !inert.is_empty() {
+        report.push(
+            Severity::Unmapped,
+            subject.clone(),
+            format!("without effect in Hekatekey: {}", inert.join(", ")),
+        );
+    }
+    let lifetimes = plan_client_lifetimes(client, &subject, report);
+
     // Logout.
     if client.frontchannel_logout {
         if let Some(url) = client.attribute("frontchannel.logout.url") {
@@ -1550,6 +1670,7 @@ fn plan_client(
         secret_generated,
         first_party: !client.consent_required,
         require_pkce,
+        lifetimes,
         enabled: client.enabled != Some(false),
         web_origins,
     })
@@ -2165,6 +2286,8 @@ mod tests {
     fn realm_settings_map_or_are_reported() {
         let e = export(serde_json::json!({
             "realm": "test", "accessTokenLifespan": 30, "ssoSessionMaxLifespan": 36000,
+            "ssoSessionIdleTimeout": 1800, "rememberMe": true, "accessCodeLifespan": 900,
+            "offlineSessionMaxLifespan": -1, "refreshTokenMaxReuse": 2,
             "defaultSignatureAlgorithm": "RS256",
             "bruteForceProtected": true, "failureFactor": 5, "maxFailureWaitSeconds": 900,
             "registrationAllowed": true, "sslRequired": "external",
@@ -2175,7 +2298,19 @@ mod tests {
             plan.organization_settings.access_token_ttl_seconds,
             Some(60)
         );
-        assert_eq!(plan.organization_settings.session_ttl_hours, Some(10));
+        let sessions = plan.organization_settings.sessions.as_ref().unwrap();
+        assert_eq!(sessions.max_seconds, Some(36000));
+        assert_eq!(sessions.idle_seconds, Some(1800));
+        assert_eq!(sessions.remember_me, Some(true));
+        assert_eq!(sessions.offline_max_seconds, None);
+        assert_eq!(
+            plan.organization_settings.authorization_code_ttl_seconds,
+            Some(600)
+        );
+        assert!(plan
+            .findings
+            .iter()
+            .any(|f| f.message == "without effect in Hekatekey: refreshTokenMaxReuse"));
         assert_eq!(
             plan.organization_settings.signing_algorithm.as_deref(),
             Some("RS256")

@@ -807,7 +807,7 @@ pub async fn login_passkey_finish(
 
     let amr = amr_for_passkey(verified.user_verified);
     let acr = acr_for(&amr).to_string();
-    let session = start_oidc_session(auth, user_id, chosen, &client, now, &amr).await?;
+    let session = start_oidc_session(auth, user_id, chosen, &client, now, &amr, false).await?;
     record_sign_in(auth, user_id, chosen, &client, "passkey").await;
     crate::ssf::events::session_established_with_amr(
         auth,

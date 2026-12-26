@@ -836,3 +836,60 @@ async fn a_redirect_only_client_is_not_counted_as_told() {
     assert!(reasons[0].contains("redirect"), "{reasons:?}");
     realm.finish().await;
 }
+
+/// A session past its idle limit signs nobody in, but the Service Providers
+/// it signed the user in to still belong to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_session_still_reaches_its_service_providers() {
+    let server = TestHttps::start().await;
+    let realm = realm!("saml_slo_idle", Some(&server));
+    let app = &realm.app;
+    let (a, b) = (Sp::new("a"), Sp::new("b"));
+    realm.client(told_at(&a, &server, "/a")).await;
+    realm.client(told_at(&b, &server, "/b")).await;
+    let idle = async || {
+        sqlx::query("UPDATE hekatekey_sessions SET idle_expires_at = now() - interval '1 second'")
+            .execute(&realm.pool)
+            .await
+            .unwrap();
+    };
+
+    // Asked by one of them, the other is told.
+    let browser = Browser::new(app);
+    let at_a = realm.sign_in(&browser, &a).await.session_index.unwrap();
+    realm.sign_in(&browser, &b).await;
+    idle().await;
+    assert!(!realm.signed_in(&browser).await);
+    due(&realm).await;
+    let report = app.state.run_logout_worker_once().await.unwrap();
+    assert_eq!(report.delivered, 0, "running out is no logout");
+    let logout = a.logout_request(app, &realm.owner.email, &at_a);
+    let page = Browser::new(app)
+        .post_form(ENDPOINT, &form(&logout, &a, "SAMLRequest"))
+        .await;
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert_eq!(page.attr("form", "action"), Some(server.url("/b")));
+
+    // Asked by the user.
+    let browser = Browser::new(app);
+    realm.sign_in(&browser, &a).await;
+    idle().await;
+    let confirm = browser.get("/oauth/logout").await;
+    let page = browser.submit(&confirm, &[], Some(("decision", "confirm")));
+    let page = page.await.page();
+    assert_eq!(page.attr("form", "action"), Some(server.url("/a")));
+
+    // Signing in again takes its place.
+    let browser = Browser::new(app);
+    let at_a = realm.sign_in(&browser, &a).await.session_index.unwrap();
+    idle().await;
+    sign_in_anew(&realm, &browser, &b).await;
+    assert!(realm.signed_in(&browser).await);
+    let logout = a.logout_request(app, &realm.owner.email, &at_a);
+    let page = Browser::new(app)
+        .post_form(ENDPOINT, &form(&logout, &a, "SAMLRequest"))
+        .await;
+    assert_eq!(page.attr("form", "action"), Some(server.url("/b")));
+    assert!(!realm.signed_in(&browser).await);
+    realm.finish().await;
+}

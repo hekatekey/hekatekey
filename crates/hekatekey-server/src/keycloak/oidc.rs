@@ -620,8 +620,22 @@ async fn wrap_refresh_token(
         .await
         .map_err(|e| hekatekey_core::Error::Internal(e.message().to_string()))?
         .ok_or_else(|| hekatekey_core::Error::Internal("tokens are not configured".into()))?;
-    let lifetime = config.refresh_policy().idle_timeout.num_seconds();
     let now = Utc::now().timestamp();
+    let stored = state
+        .tokens
+        .refresh_store()
+        .inspect_bound(&hekatekey_identity::refresh::hash_refresh_token(opaque))
+        .await?;
+    let sessions = &config.settings.sessions;
+    // Until its idle limit, or its session's end.
+    let ends_at = stored.as_ref().map(|found| {
+        let session = found.status.session.as_ref();
+        let idle = found.token.idle_expires_at;
+        session
+            .filter(|_| !found.status.family.offline)
+            .map_or(idle, |session| idle.min(session.ends_at(&sessions.rule())))
+    });
+    let lifetime = ends_at.map_or(0, |at| at.timestamp() - now);
     let mut claims = Map::new();
     claims.insert("exp".into(), json!(now + lifetime));
     claims.insert("iat".into(), json!(now));

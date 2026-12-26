@@ -16,7 +16,7 @@ use hekatekey_identity::keycloak_import::{ImportPlan, ImportRun, ImportSummary, 
 use hekatekey_identity::oauth_client::{OAuthClient, RegistrationPolicy};
 use hekatekey_identity::oidc::UserProfile;
 use hekatekey_identity::org_store::{Membership, Organization, User};
-use hekatekey_identity::refresh::{FamilyRevocationReason, RefreshExchange};
+use hekatekey_identity::refresh::{FamilyRevocationReason, RefreshExchange, RefreshRule};
 use hekatekey_identity::seal::SealedRootKey;
 use hekatekey_identity::storage::*;
 use serde_json::Value;
@@ -529,6 +529,16 @@ impl SettingsStore for PgSettingsStore {
         PgSettingsStore::put(self, scope, document, updated_by).await
     }
 
+    async fn replace(
+        &self,
+        scope: SettingsScope,
+        document: &serde_json::Value,
+        version: Option<i64>,
+        updated_by: Option<Uuid>,
+    ) -> Result<Option<SettingsRow>, Error> {
+        PgSettingsStore::replace(self, scope, document, version, updated_by).await
+    }
+
     async fn delete_organization(&self, org_id: Uuid) -> Result<bool, Error> {
         PgSettingsStore::delete_organization(self, org_id).await
     }
@@ -700,26 +710,19 @@ impl RefreshTokenStorage for PgRefreshTokenStore {
         &self,
         presented_hash: &str,
         next_hash: &str,
-        idle_timeout: Duration,
+        rule: &RefreshRule,
         audit: Option<NewAuditEvent>,
     ) -> Result<RefreshExchange, Error> {
-        PgRefreshTokenStore::exchange_recording(
-            self,
-            presented_hash,
-            next_hash,
-            idle_timeout,
-            audit,
-        )
-        .await
+        PgRefreshTokenStore::exchange_recording(self, presented_hash, next_hash, rule, audit).await
     }
 
     async fn renew_recording(
         &self,
         presented_hash: &str,
-        idle_timeout: Duration,
+        rule: &RefreshRule,
         audit: Option<NewAuditEvent>,
     ) -> Result<RefreshExchange, Error> {
-        PgRefreshTokenStore::renew_recording(self, presented_hash, idle_timeout, audit).await
+        PgRefreshTokenStore::renew_recording(self, presented_hash, rule, audit).await
     }
 }
 

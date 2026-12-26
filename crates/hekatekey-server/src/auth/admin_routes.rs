@@ -359,7 +359,7 @@ async fn own_sessions(
     if crate::auth::federated::is_federated_session(state, user.session_id).await? {
         sessions.retain(|session| session.org_id == user.org_id);
     }
-    Ok(sessions)
+    super::active_sessions(state, sessions).await
 }
 
 /// The signed-in user's active sessions, newest first: in every
@@ -820,6 +820,7 @@ pub async fn list_org_sessions(
         .list_active_sessions_for_org(org_id, query.user_id)
         .await
         .map_err(|e| internal_error("listing sessions", e))?;
+    let sessions = super::active_sessions(auth, sessions).await?;
     Ok(Json(
         sessions
             .iter()
@@ -1128,6 +1129,8 @@ mod tests {
             revoked_at: None,
             ip_address: None,
             user_agent: None,
+            idle_expires_at: None,
+            remember_me: false,
         };
         let view = session_view(&session, session.session_id);
         assert!(view.current);

@@ -127,7 +127,8 @@ fn member_record_from_row(row: &sqlx::postgres::PgRow) -> Result<MemberRecord, E
 }
 
 const SESSION_COLUMNS: &str = "session_id, user_id, org_id, created_at, last_seen_at, \
-                               expires_at, revoked_at, ip_address, user_agent";
+                               expires_at, revoked_at, ip_address, user_agent, \
+                               idle_expires_at, remember_me";
 
 fn session_from_row(row: &sqlx::postgres::PgRow) -> Result<Session, Error> {
     Ok(Session {
@@ -140,6 +141,8 @@ fn session_from_row(row: &sqlx::postgres::PgRow) -> Result<Session, Error> {
         revoked_at: row.try_get("revoked_at").map_err(db_err)?,
         ip_address: row.try_get("ip_address").map_err(db_err)?,
         user_agent: row.try_get("user_agent").map_err(db_err)?,
+        idle_expires_at: row.try_get("idle_expires_at").map_err(db_err)?,
+        remember_me: row.try_get("remember_me").map_err(db_err)?,
     })
 }
 
@@ -395,6 +398,7 @@ impl SessionAdminStore for PgAdminStore {
             "SELECT {SESSION_COLUMNS} FROM hekatekey_sessions \
              WHERE org_id = $1 AND ($2::uuid IS NULL OR user_id = $2) \
                AND revoked_at IS NULL AND expires_at > now() \
+               AND (idle_expires_at IS NULL OR idle_expires_at > now()) \
              ORDER BY created_at DESC"
         ))
         .bind(org_id)
@@ -413,7 +417,8 @@ impl SessionAdminStore for PgAdminStore {
     ) -> Result<u64, Error> {
         let result = sqlx::query(
             "UPDATE hekatekey_sessions SET revoked_at = now() \
-             WHERE org_id = $1 AND user_id = $2 AND revoked_at IS NULL AND expires_at > now()",
+             WHERE org_id = $1 AND user_id = $2 AND revoked_at IS NULL AND expires_at > now() \
+               AND (idle_expires_at IS NULL OR idle_expires_at > now())",
         )
         .bind(org_id)
         .bind(user_id)
@@ -427,7 +432,8 @@ impl SessionAdminStore for PgAdminStore {
     async fn revoke_all_sessions_for_org(&self, org_id: Uuid) -> Result<u64, Error> {
         let result = sqlx::query(
             "UPDATE hekatekey_sessions SET revoked_at = now() \
-             WHERE org_id = $1 AND revoked_at IS NULL AND expires_at > now()",
+             WHERE org_id = $1 AND revoked_at IS NULL AND expires_at > now() \
+               AND (idle_expires_at IS NULL OR idle_expires_at > now())",
         )
         .bind(org_id)
         .execute(&self.pool)

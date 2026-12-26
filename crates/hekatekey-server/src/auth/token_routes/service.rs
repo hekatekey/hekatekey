@@ -378,7 +378,8 @@ impl TokenConfig {
         options
     }
 
-    /// A token for a member of `org_id`, from refresh family `family_id`.
+    /// A token for a member of `org_id`, from refresh family `family_id`,
+    /// which ends at `ends_at`.
     pub(crate) fn user_grant(
         &self,
         user_id: Uuid,
@@ -386,6 +387,7 @@ impl TokenConfig {
         scopes: ScopeSet,
         role: Role,
         family_id: Uuid,
+        ends_at: DateTime<Utc>,
     ) -> AccessTokenGrant {
         AccessTokenGrant {
             issuer: self.issuer.clone(),
@@ -397,7 +399,7 @@ impl TokenConfig {
             client_id: FIRST_PARTY_CLIENT_ID.to_string(),
             role: Some(role),
             family_id: Some(family_id),
-            ttl: self.access_token_ttl(),
+            ttl: TokenConfig::within(self.access_token_ttl(), ends_at),
             more_audiences: Vec::new(),
             auth_time: None,
             acr: None,
@@ -862,11 +864,11 @@ pub(super) async fn live_principal(
                         .await
                         .map_err(|e| internal_error("token family lookup", e))?
                         .ok_or_else(ApiError::invalid_token)?;
+                    let settings = auth.org_settings(status.family.org_id).await?;
+                    let live =
+                        is_family_live(&status, &settings.tokens.sessions.rule(), Utc::now());
                     let family = status.family;
-                    if !is_family_live(&family, status.session_active, Utc::now())
-                        || family.org_id != claims.org_id
-                        || family.user_id != subject
-                    {
+                    if !live || family.org_id != claims.org_id || family.user_id != subject {
                         return Err(ApiError::invalid_token());
                     }
                     (family.org_id, family.session_id, Some(family))

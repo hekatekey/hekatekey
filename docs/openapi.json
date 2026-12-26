@@ -5507,7 +5507,7 @@
           }
         ],
         "requestBody": {
-          "description": "{csrf, email, password} | {csrf, code} | {csrf, organizationId} | {csrf, decision}",
+          "description": "{csrf, email, password, rememberMe?} | {csrf, code} | {csrf, organizationId} | {csrf, decision}",
           "content": {
             "application/json": {
               "schema": {
@@ -11170,6 +11170,10 @@
             },
             "description": "Origins allowed to call the headless API from a browser (CORS)."
           },
+          "lifetimes": {
+            "type": "object",
+            "description": "Token and session lifetimes of the client's own, in seconds:\n`accessTokenSeconds` (60 to the deployment's), `sessionIdleSeconds`,\n`sessionMaxSeconds`, `offlineSessionIdleSeconds` and\n`offlineSessionMaxSeconds`. What is absent follows the organization."
+          },
           "requirePkce": {
             "type": "boolean",
             "description": "Default true. `false` lets a CONFIDENTIAL client make OpenID Connect\nrequests without PKCE (OpenID Connect Core has no PKCE; the\nconformance suite's clients need this). A public client always\nneeds PKCE whatever this says."
@@ -12411,6 +12415,15 @@
             "type": "boolean",
             "description": "Mark the session cookie `Secure` (turn on behind HTTPS).",
             "default": false
+          },
+          "sessionIdleTimeoutSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "A session unused this long ends (60 to 31536000 seconds). `null`:\nonly `sessionTtlHours` ends it.",
+            "default": null
           },
           "sessionTtlHours": {
             "type": "integer",
@@ -13680,12 +13693,30 @@
             "description": "Access-token lifetime for this organization's tokens (60 to 3600\nseconds). Can shorten the global lifetime, never lengthen it: a\nlonger value is capped at the global one when used, because signing\nkeys are retired on the global lifetime's schedule.",
             "default": null
           },
+          "adminLinkTtlSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long a link in an email an administrator sent is good (60 to\n86400 seconds).",
+            "default": null
+          },
           "allowImpersonation": {
             "type": [
               "boolean",
               "null"
             ],
             "description": "Whether this organization allows impersonation by token exchange.",
+            "default": null
+          },
+          "authorizationCodeTtlSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long an authorization code of this organization is good (10 to\n600 seconds).",
             "default": null
           },
           "authorizationDetailsTypes": {
@@ -13707,6 +13738,24 @@
             "description": "A host name (`login.acme.com`) whose requests are this\norganization's: its theme, and its organization preselected at\nsign-in. TLS and routing for it are the deployment's proxy's job.",
             "default": null
           },
+          "deviceCodeTtlSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long a device code is good (60 to 3600 seconds).",
+            "default": null
+          },
+          "deviceIntervalSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How often a device may ask for its tokens (1 to 60 seconds).",
+            "default": null
+          },
           "fapiProfile": {
             "oneOf": [
               {
@@ -13717,6 +13766,15 @@
                 "description": "The FAPI 2.0 profile this organization's clients are held to; it\ncan only be stricter than the deployment's (the stricter applies)."
               }
             ],
+            "default": null
+          },
+          "interactionTtlSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long a sign-in at a client of this organization may take (60 to\n3600 seconds).",
             "default": null
           },
           "jwtBearerIssuers": {
@@ -13793,14 +13851,12 @@
             "description": "`ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`: the\nalgorithm ID tokens, JARM responses, back-channel logout tokens and\nJWT introspection responses for clients of this organization that\nregistered none are signed with. Absent/`null` follows this\norganization's `signingAlgorithm` when set, otherwise the global\n`tokens.responseSigningAlgorithm`.",
             "default": null
           },
-          "sessionTtlHours": {
+          "sessions": {
             "type": [
-              "integer",
+              "object",
               "null"
             ],
-            "format": "int64",
-            "description": "Session lifetime for sessions in this organization (1 to 8760\nhours).",
-            "default": null
+            "description": "How long sessions and refresh tokens of this organization last, in\nseconds, over the deployment's: `idleSeconds`, `maxSeconds`,\n`rememberMe`, `rememberMeIdleSeconds`, `rememberMeMaxSeconds`,\n`clientIdleSeconds`, `clientMaxSeconds`, `offlineIdleSeconds`,\n`offlineMaxEnabled`, `offlineMaxSeconds`, `clientOfflineIdleSeconds`\nand `clientOfflineMaxSeconds` (see docs/configuration.md)."
           },
           "signingAlgorithm": {
             "type": [
@@ -13828,6 +13884,15 @@
               "null"
             ],
             "description": "Whether this organization offers token exchange.",
+            "default": null
+          },
+          "userLinkTtlSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long a link in an email the user asked for is good (60 to 86400\nseconds).",
             "default": null
           }
         },

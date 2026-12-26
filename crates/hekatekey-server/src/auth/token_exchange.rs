@@ -76,8 +76,7 @@ use hekatekey_identity::delegation::{
     NarrowingError, RequestedTokenType,
 };
 use hekatekey_identity::refresh::{
-    hash_refresh_token, is_family_live, is_refresh_token_active, looks_like_refresh_token,
-    RefreshFamily,
+    hash_refresh_token, is_family_live, looks_like_refresh_token, RefreshFamily,
 };
 use hekatekey_identity::role::Role;
 use hekatekey_identity::token::{
@@ -94,9 +93,10 @@ use uuid::Uuid;
 
 use super::login_hardening::{record, ClientContext};
 use super::token_routes::{
-    audience_of, authenticate_token_client, issued_at, live_agent, member_in_good_standing,
-    member_standing, org_config, resolve_access_token, role_scopes, token_type_of, AudienceRule,
-    ClaimExtras, OAuthError, TokenClient, TokenConfig, TokenRequest, TokenResponse,
+    audience_of, authenticate_token_client, issued_at, lifetimes_of, live_agent,
+    member_in_good_standing, member_standing, org_config, refresh_use, resolve_access_token,
+    role_scopes, token_type_of, AudienceRule, ClaimExtras, OAuthError, TokenClient, TokenConfig,
+    TokenRequest, TokenResponse,
 };
 use super::{HekatekeyState, Principal};
 
@@ -352,6 +352,7 @@ pub(crate) async fn grant(
                     auth,
                     &config,
                     &subject,
+                    &client,
                     raw,
                     requested_scopes.as_ref(),
                     &targets,
@@ -469,10 +470,11 @@ struct Outcome {
     extras: ClaimExtras,
 }
 
-/// The lifetime of a token exchanged from `subject`: the organization's
-/// access-token lifetime, never past the subject token's own expiry.
+/// The lifetime of a token `client` exchanges `subject` for: that of its
+/// access tokens, never past the subject token's own expiry.
 fn ttl_within(
     config: &TokenConfig,
+    client: &TokenClient,
     subject: &TokenFacts,
     cap: Option<i64>,
 ) -> Result<Duration, OAuthError> {
@@ -480,7 +482,11 @@ fn ttl_within(
     if remaining <= 0 {
         return Err(invalid_subject("it has expired"));
     }
-    let mut seconds = config.access_token_ttl().num_seconds().min(remaining);
+    let own = match client {
+        TokenClient::OAuth { client, .. } => config.access_token_ttl_for(&client.lifetimes),
+        TokenClient::ApiKey(_) | TokenClient::Public => config.access_token_ttl(),
+    };
+    let mut seconds = own.num_seconds().min(remaining);
     if let Some(cap) = cap {
         seconds = seconds.min(cap);
     }
@@ -597,7 +603,7 @@ async fn delegate(
     )
     .map_err(narrowing_error)?;
     refuse_other_resources(config, agent, &audiences)?;
-    let ttl = ttl_within(config, subject, None)?;
+    let ttl = ttl_within(config, client, subject, None)?;
     Ok(Outcome {
         mode: "delegation",
         grant: grant_for(config, subject, scopes, agent.client_id.clone(), ttl),
@@ -664,7 +670,7 @@ async fn downscope(
     if let Some(agent) = agent_of(client) {
         refuse_other_resources(config, agent, &audiences)?;
     }
-    let ttl = ttl_within(config, subject, None)?;
+    let ttl = ttl_within(config, client, subject, None)?;
     // The chain's current agent, if any, is still the one acting.
     let agent_id = subject
         .act
@@ -692,6 +698,7 @@ async fn handoff(
     auth: &HekatekeyState,
     config: &TokenConfig,
     subject: &TokenFacts,
+    client: &TokenClient,
     requested_actor: &str,
     requested: Option<&ScopeSet>,
     targets: &[String],
@@ -719,7 +726,7 @@ async fn handoff(
     }
     let scopes = narrow_scopes(requested, &subject.scopes, &[&agent.allowed_scopes])
         .map_err(narrowing_error)?;
-    let ttl = ttl_within(config, subject, Some(HANDOFF_TTL_SECONDS))?;
+    let ttl = ttl_within(config, client, subject, Some(HANDOFF_TTL_SECONDS))?;
     Ok(Outcome {
         mode: "handoff",
         grant: grant_for(config, subject, scopes, subject.client_id.clone(), ttl),
@@ -779,7 +786,7 @@ async fn impersonate(
             .map_err(|e| OAuthError::server("listing resources", e.message()))?,
     )
     .map_err(narrowing_error)?;
-    let ttl = ttl_within(config, subject, None)?;
+    let ttl = ttl_within(config, client, subject, None)?;
     Ok(Outcome {
         mode: "impersonation",
         grant: grant_for(config, subject, scopes, api_key.client_id.to_string(), ttl),
@@ -879,11 +886,13 @@ async fn refresh_token_facts(
         .await
         .map_err(|e| OAuthError::server("reading a refresh token", e))?
         .ok_or_else(|| invalid_subject("unknown refresh token"))?;
-    let family = status.family;
-    if !is_refresh_token_active(&family, &record, status.session_active, Utc::now()) {
+    let own = lifetimes_of(auth, &status.family.client_id).await?;
+    let judged = refresh_use(auth, &status, &own).await?;
+    if !judged.is_active(&status, &record, Utc::now()) {
         return Err(invalid_subject("the refresh token is not active"));
     }
-    let expires = record.idle_expires_at.min(family.absolute_expires_at);
+    let family = status.family;
+    let expires = judged.token_ends_at(&family, &record);
     family_facts(auth, config, family, record.created_at, expires.timestamp()).await
 }
 
@@ -1011,14 +1020,17 @@ async fn id_token_facts(
         .await
         .map_err(|e| OAuthError::server("reading a grant", e))?
         .ok_or_else(|| invalid_subject("the grant it came from is gone"))?;
-    if !is_family_live(&status.family, status.session_active, Utc::now())
+    let own = lifetimes_of(auth, &status.family.client_id).await?;
+    let judged = refresh_use(auth, &status, &own).await?;
+    if !is_family_live(&status, &judged.rule.session, Utc::now())
         || status.family.client_id != client_id
     {
         return Err(invalid_subject("the grant it came from has ended"));
     }
     let time = |name| claims.get(name).and_then(Value::as_i64).unwrap_or(0);
     let issued = issued_at(time("iat"));
-    family_facts(auth, config, status.family, issued, time("exp")).await
+    let expires = time("exp").min(judged.ends_at(&status.family).timestamp());
+    family_facts(auth, config, status.family, issued, expires).await
 }
 
 /// Verify a JWT this deployment signed that is NOT an access token (an ID

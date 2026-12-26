@@ -11,6 +11,7 @@ use hekatekey_identity::saml::models::{
 };
 use hekatekey_identity::saml::store::{KeyStepOutcome, NewSamlParticipant, SamlStorage};
 use hekatekey_identity::saml::{NAMEID_FORMAT_PERSISTENT, NAMEID_FORMAT_TRANSIENT};
+use hekatekey_identity::session::SessionLimits;
 use hekatekey_identity::signing_key::{
     open_private_key, seal_private_key, KeyEncryptionKey, KeyEncryptionKeyRing, SigningKeyState,
 };
@@ -200,10 +201,14 @@ async fn member(stores: &Stores, org_id: Uuid, email: &str) -> Uuid {
 }
 
 async fn session(stores: &Stores, org_id: Uuid, user_id: Uuid) -> Uuid {
-    let ttl = Duration::hours(1);
+    let limits = SessionLimits::lasting(Duration::hours(1));
+    session_with(stores, org_id, user_id, limits).await
+}
+
+async fn session_with(stores: &Stores, org_id: Uuid, user_id: Uuid, limits: SessionLimits) -> Uuid {
     stores
         .sessions
-        .create_session(Uuid::new_v4(), user_id, org_id, ttl, None, None)
+        .create_session(Uuid::new_v4(), user_id, org_id, limits, None, None)
         .await
         .unwrap()
         .session_id
@@ -452,6 +457,19 @@ pub async fn a_replaced_session_is_no_logout(SamlStores { saml, stores }: &SamlS
     assert!(!signed_in(&one, "G-1").await);
     let due = saml.claim_ended_participants(9, hour).await.unwrap();
     assert_eq!(due.len(), 2);
+
+    // Past its idle limit, a session is over and nobody signed out of it.
+    let limits = SessionLimits {
+        idle: Some(-hour),
+        ..SessionLimits::lasting(hour)
+    };
+    let idle = session_with(stores, acme, user, limits).await;
+    let left = participant(&one, user, idle);
+    saml.record_participant(&left).await.unwrap();
+    assert!(!signed_in(&one, "G-1").await);
+    let due = saml.claim_ended_participants(9, hour).await.unwrap();
+    assert!(due.is_empty());
+    assert_eq!(saml.participants_of_session(idle).await.unwrap().len(), 1);
 }
 
 /// An OAuth client and a SAML one never have the same name in an

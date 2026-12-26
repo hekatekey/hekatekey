@@ -33,6 +33,7 @@ use hekatekey_identity::storage::{
 
 pub mod administration;
 pub mod clients;
+pub mod configuration;
 pub mod grants;
 pub mod identity;
 pub mod keycloak;
@@ -130,6 +131,7 @@ macro_rules! identity_contract {
             identity::group_parent_must_belong_to_the_same_org,
             identity::authenticate_with_correct_wrong_and_unknown_credentials,
             identity::session_created_then_revoked_is_no_longer_active,
+            identity::an_idle_session_ends_and_never_comes_back,
             identity::revoke_all_sessions_for_user_signs_out_everywhere,
             identity::totp_confirm_with_correct_code_activates,
             identity::totp_confirm_with_wrong_code_is_rejected_and_does_not_activate,
@@ -184,6 +186,7 @@ macro_rules! identity_contract {
             tokens::replaying_an_old_refresh_token_revokes_the_whole_family,
             tokens::concurrent_exchanges_rotate_once_and_burn_the_family,
             tokens::renewing_keeps_the_refresh_token,
+            tokens::a_limit_shortened_since_ends_what_was_issued_before,
             tokens::rotation_is_audited_with_the_rotation,
             tokens::ending_a_session_ends_its_families,
             tokens::a_clients_families_are_revoked_together,
@@ -248,6 +251,18 @@ macro_rules! saml_contract {
             saml::a_client_name_is_one_clients,
             saml::a_persistent_name_id_is_given_once,
             saml::a_realm_may_have_its_own_saml_key,
+        }
+    };
+}
+
+/// [`identity_contract!`] for settings and client policies; `$open` returns
+/// [`ConfigurationStores`](configuration::ConfigurationStores).
+#[macro_export]
+macro_rules! configuration_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            configuration::a_client_policy_keeps_the_clients_lifetimes,
+            configuration::settings_are_replaced_only_at_the_version_that_was_read,
         }
     };
 }

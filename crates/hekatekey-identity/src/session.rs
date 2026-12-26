@@ -21,7 +21,8 @@
 //! (including an already-revoked or already-expired one) rather than
 //! silently treating either as "not found" — see that method's own doc
 //! comment for why, and use [`is_session_active`] to decide whether a row a
-//! caller just fetched is actually usable, the same "storage returns truth,
+//! caller just fetched is actually usable under its organization's current
+//! limits, the same "storage returns truth,
 //! a pure function decides what it means" split `rules.rs` already
 //! established for organization membership.
 //!
@@ -115,17 +116,143 @@ pub struct Session {
     pub revoked_at: Option<DateTime<Utc>>,
     pub ip_address: Option<String>,
     pub user_agent: Option<String>,
+    /// When the session ends unless it is used before; `None`: it has no
+    /// idle limit.
+    pub idle_expires_at: Option<DateTime<Utc>>,
+    /// The user asked to be remembered at sign-in: the session follows the
+    /// remember-me lifetimes.
+    pub remember_me: bool,
 }
 
-/// Whether `session` is still usable as of `now` — neither revoked nor
-/// past its `expires_at`. Zero I/O: the caller has already fetched the
+/// How long a new session lasts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionLimits {
+    /// From sign-in, however much it is used.
+    pub max: Duration,
+    /// Without use; `None`: no idle limit.
+    pub idle: Option<Duration>,
+    pub remember_me: bool,
+}
+
+impl SessionLimits {
+    /// `max` and nothing else.
+    pub fn lasting(max: Duration) -> Self {
+        SessionLimits {
+            max,
+            idle: None,
+            remember_me: false,
+        }
+    }
+}
+
+/// What an organization allows of its sessions now. A session is judged by it
+/// as well as by the limits it was started with: whichever ends it first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionRule {
+    pub regular: SessionLimits,
+    /// `None`: the organization remembers nobody, and a remembered session
+    /// has ended.
+    pub remembered: Option<SessionLimits>,
+}
+
+impl SessionRule {
+    /// The same `limits` for every session.
+    pub fn every(limits: SessionLimits) -> Self {
+        SessionRule {
+            regular: limits,
+            remembered: Some(limits),
+        }
+    }
+}
+
+/// The part of a [`Session`] that says whether it still lasts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionLife {
+    pub created_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub idle_expires_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub remember_me: bool,
+}
+
+impl SessionLife {
+    /// Neither revoked nor past the limits it was stored with. What a store
+    /// can tell; whether the session is active is [`Self::is_active`].
+    pub fn is_open(&self, now: DateTime<Utc>) -> bool {
+        self.revoked_at.is_none()
+            && self.expires_at > now
+            && self.idle_expires_at.is_none_or(|at| at > now)
+    }
+
+    /// The limits `rule` has for this session; `None`: it is not allowed.
+    pub fn limits(&self, rule: &SessionRule) -> Option<SessionLimits> {
+        if self.remember_me {
+            rule.remembered
+        } else {
+            Some(rule.regular)
+        }
+    }
+
+    /// When the session ends, however much it is used.
+    pub fn ends_at(&self, rule: &SessionRule) -> DateTime<Utc> {
+        self.limits(rule).map_or(self.created_at, |limits| {
+            self.expires_at.min(self.created_at + limits.max)
+        })
+    }
+
+    /// Whether the session still lasts at `now` under `rule`.
+    pub fn is_active(&self, rule: &SessionRule, now: DateTime<Utc>) -> bool {
+        let Some(limits) = self.limits(rule) else {
+            return false;
+        };
+        self.is_open(now)
+            && self.ends_at(rule) > now
+            && limits
+                .idle
+                .is_none_or(|idle| self.last_seen_at + idle > now)
+    }
+}
+
+impl Session {
+    pub fn life(&self) -> SessionLife {
+        SessionLife {
+            created_at: self.created_at,
+            last_seen_at: self.last_seen_at,
+            expires_at: self.expires_at,
+            idle_expires_at: self.idle_expires_at,
+            revoked_at: self.revoked_at,
+            remember_me: self.remember_me,
+        }
+    }
+}
+
+/// Whether the use of `session` at `now` must be stored. At most every
+/// `interval`; more often under a short idle limit, whose end is then never
+/// more than a tenth early.
+pub fn needs_touch(
+    session: &SessionLife,
+    now: DateTime<Utc>,
+    interval: Duration,
+    idle: Option<Duration>,
+) -> bool {
+    if idle.is_some() != session.idle_expires_at.is_some() {
+        return true;
+    }
+    let every = idle.map_or(interval, |idle| interval.min(idle / 10));
+    now - session.last_seen_at > every
+}
+
+/// Whether `session` is still usable as of `now` — neither revoked nor past
+/// its end or its idle limit, those it was started with or those its
+/// organization has now. Zero I/O: the caller has already fetched the
 /// [`Session`] row (via [`SessionStore::get_session`]); this function only
 /// interprets it. Every caller that authenticates a request BY session
 /// token must run this check — [`SessionStore::get_session`] itself does
 /// not reject an expired/revoked row, deliberately (see that method's doc
 /// comment).
-pub fn is_session_active(session: &Session, now: DateTime<Utc>) -> bool {
-    session.revoked_at.is_none() && session.expires_at > now
+pub fn is_session_active(session: &Session, rule: &SessionRule, now: DateTime<Utc>) -> bool {
+    session.life().is_active(rule, now)
 }
 
 /// What a host needs to implement to back session data with its own
@@ -134,16 +261,19 @@ pub fn is_session_active(session: &Session, now: DateTime<Utc>) -> bool {
 pub trait SessionStore: Send + Sync {
     /// Create a new active session, `session_id` (of a fresh
     /// [`SessionToken`]), for `user_id` with `org_id` as its
-    /// active organization, valid for `ttl` from now. `ip_address`/
+    /// active organization, lasting `limits` from now. `ip_address`/
     /// `user_agent` are opaque metadata this trait never interprets (a
     /// host may want them for an audit trail or a "your active sessions"
     /// UI) — pass `None` for either if unavailable.
+    ///
+    /// A session that takes the place of another started at an earlier
+    /// sign-in counts its `max` from then: the caller shortens it.
     async fn create_session(
         &self,
         session_id: Uuid,
         user_id: Uuid,
         org_id: Uuid,
-        ttl: Duration,
+        limits: SessionLimits,
         ip_address: Option<&str>,
         user_agent: Option<&str>,
     ) -> Result<Session, Error>;
@@ -166,14 +296,15 @@ pub trait SessionStore: Send + Sync {
     async fn get_session(&self, session_id: Uuid) -> Result<Session, Error>;
 
     /// Bump `last_seen_at` to now. A host typically calls this once per
-    /// request (or throttled, e.g. at most once a minute) on the session
-    /// backing that request — purely observational, never changes
-    /// `expires_at`. Errors with [`Error::NotFound`] if the
+    /// request (or throttled, see [`needs_touch`]) on the session backing
+    /// that request. The session's idle limit becomes `idle` from now
+    /// (`None`: none), unless it has already passed: a session that ended
+    /// idle never comes back. Never changes `expires_at`. Errors with [`Error::NotFound`] if the
     /// session doesn't exist; a caller touching an expired-but-not-yet-
     /// revoked session is not an error at the storage level (that's what
     /// [`is_session_active`] is for) — this method only ever updates the
     /// timestamp.
-    async fn touch_session(&self, session_id: Uuid) -> Result<(), Error>;
+    async fn touch_session(&self, session_id: Uuid, idle: Option<Duration>) -> Result<(), Error>;
 
     /// Revoke exactly one session. Errors with
     /// [`Error::NotFound`] if it doesn't exist. Idempotent in
@@ -190,13 +321,11 @@ pub trait SessionStore: Send + Sync {
     /// outcome (returns `0`).
     async fn revoke_all_sessions_for_user(&self, user_id: Uuid) -> Result<u64, Error>;
 
-    /// Every session belonging to `user_id` that is currently active per
-    /// [`is_session_active`], evaluated server-side against the same clock
-    /// every other `now()`-stamped column in this crate's Postgres
-    /// reference implementation uses — an implementation filters out
-    /// expired and revoked rows itself rather than making every caller
-    /// re-filter this method's own result with [`is_session_active`] again.
-    /// The point of a "your active sessions" UI is exactly this list.
+    /// Every session belonging to `user_id` that is open
+    /// ([`SessionLife::is_open`]), newest first, evaluated against the
+    /// store's own clock. They may be in several organizations, whose
+    /// current limits the store does not know: a caller showing them keeps
+    /// those [`is_session_active`] accepts.
     async fn list_active_sessions_for_user(&self, user_id: Uuid) -> Result<Vec<Session>, Error>;
 }
 
@@ -215,7 +344,78 @@ mod tests {
             revoked_at,
             ip_address: None,
             user_agent: None,
+            idle_expires_at: None,
+            remember_me: false,
         }
+    }
+
+    fn is_session_active(session: &Session, now: DateTime<Utc>) -> bool {
+        let rule = SessionRule::every(SessionLimits::lasting(Duration::days(365)));
+        super::is_session_active(session, &rule, now)
+    }
+
+    #[test]
+    fn a_session_ends_by_its_own_limits_or_by_the_organizations_whichever_is_first() {
+        let now = Utc::now();
+        let hours = Duration::hours;
+        let mut session = sample_session(None, now + hours(5));
+        session.created_at = now - hours(3);
+        session.last_seen_at = now - hours(1);
+        let limits = |max, idle: Option<i64>| SessionLimits {
+            max: hours(max),
+            idle: idle.map(hours),
+            remember_me: false,
+        };
+        let mut rule = SessionRule {
+            regular: limits(4, Some(2)),
+            remembered: None,
+        };
+        assert!(super::is_session_active(&session, &rule, now));
+        assert_eq!(session.life().ends_at(&rule), now + hours(1));
+        rule.regular = limits(3, None);
+        assert!(!super::is_session_active(&session, &rule, now));
+        rule.regular = limits(4, Some(1));
+        assert!(!super::is_session_active(&session, &rule, now));
+        // A longer limit does not extend it.
+        rule.regular = limits(100, None);
+        assert_eq!(session.life().ends_at(&rule), now + hours(5));
+        // A remembered session needs an organization that remembers.
+        session.remember_me = true;
+        assert!(!super::is_session_active(&session, &rule, now));
+        rule.remembered = Some(limits(4, None));
+        assert!(super::is_session_active(&session, &rule, now));
+    }
+
+    #[test]
+    fn an_idle_session_is_not_active() {
+        let now = Utc::now();
+        let mut session = sample_session(None, now + Duration::hours(1));
+        session.idle_expires_at = Some(now);
+        assert!(!is_session_active(&session, now));
+        session.idle_expires_at = Some(now + Duration::seconds(1));
+        assert!(is_session_active(&session, now));
+    }
+
+    #[test]
+    fn use_is_stored_often_enough_for_the_idle_limit() {
+        let now = Utc::now();
+        let five = Duration::minutes(5);
+        let mut session = sample_session(None, now + Duration::hours(9));
+        let seen = |session: &mut Session, ago| session.last_seen_at = now - Duration::seconds(ago);
+        seen(&mut session, 299);
+        assert!(!needs_touch(&session.life(), now, five, None));
+        seen(&mut session, 301);
+        assert!(needs_touch(&session.life(), now, five, None));
+        // An idle limit that came or went is stored at the next use.
+        seen(&mut session, 0);
+        let idle = Some(Duration::minutes(10));
+        assert!(needs_touch(&session.life(), now, five, idle));
+        session.idle_expires_at = Some(now + five);
+        assert!(needs_touch(&session.life(), now, five, None));
+        seen(&mut session, 59);
+        assert!(!needs_touch(&session.life(), now, five, idle));
+        seen(&mut session, 61);
+        assert!(needs_touch(&session.life(), now, five, idle));
     }
 
     #[test]

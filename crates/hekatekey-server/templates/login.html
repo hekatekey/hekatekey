@@ -15,6 +15,9 @@
     <label class="ws-label" for="password">{{ t["login.password"] }}</label>
     <input class="ws-input" id="password" name="password" type="password" autocomplete="current-password" required{% if form.email %} autofocus{% endif %}>
   </div>
+  {% if remember_me %}
+  <label class="ws-check"><input type="checkbox" id="remember-me" name="rememberMe" value="on"{% if remembered %} checked{% endif %}> {{ t["login.remember_me"] }}</label>
+  {% endif %}
   <button class="ws-button" id="login-submit" type="submit">{{ t["login.submit"] }}</button>
 </form>
 {% if identity_providers %}

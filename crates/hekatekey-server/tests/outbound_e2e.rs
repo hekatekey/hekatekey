@@ -328,7 +328,7 @@ async fn stored_settings_of_another_version_do_not_stop_the_server() {
     .unwrap();
     sqlx::query(
         "INSERT INTO hekatekey_settings (id, org_id, document) \
-         VALUES ('org:' || $1::text, $1::uuid, '{\"sessionTtlHours\": 2, \"later\": {}}')",
+         VALUES ('org:' || $1::text, $1::uuid, '{\"accessTokenTtlSeconds\": 120, \"later\": {}}')",
     )
     .bind(user.org.parse::<uuid::Uuid>().unwrap())
     .execute(&pool)
@@ -342,7 +342,7 @@ async fn stored_settings_of_another_version_do_not_stop_the_server() {
     assert_eq!(view["settings"]["logout"]["backchannel"]["maxAttempts"], 3);
     let (status, view) = get(of_organization.clone()).await;
     assert_eq!(status, 200, "{view}");
-    assert_eq!(view["overrides"]["sessionTtlHours"], 2);
+    assert_eq!(view["overrides"]["accessTokenTtlSeconds"], 120);
 
     // Changing the theme submits the theme only.
     let theme = user

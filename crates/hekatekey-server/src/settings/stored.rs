@@ -167,13 +167,13 @@ mod tests {
 
         // Inside a list too.
         let (parsed, ignored) = load_stored::<OrganizationSettings>(&json!({
-            "sessionTtlHours": 2,
+            "accessTokenTtlSeconds": 120,
             "jwtBearerIssuers": [
                 {"issuer": "https://a.example", "jwksUri": "https://a.example/jwks", "new": 1}
             ],
         }))
         .unwrap();
-        assert_eq!(parsed.session_ttl_hours, Some(2));
+        assert_eq!(parsed.access_token_ttl_seconds, Some(120));
         assert_eq!(parsed.jwt_bearer_issuers.map(|list| list.len()), Some(1));
         assert_eq!(ignored, ["jwtBearerIssuers[0].new"]);
     }

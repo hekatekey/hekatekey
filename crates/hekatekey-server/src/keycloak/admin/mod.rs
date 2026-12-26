@@ -58,7 +58,7 @@ pub(super) mod users;
 
 use axum::extract::{FromRequestParts, MatchedPath};
 use axum::http::request::Parts;
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Json;
@@ -741,6 +741,25 @@ pub(crate) async fn created(state: &HekatekeyState, path: &str) -> Response {
         response.headers_mut().insert(header::LOCATION, value);
     }
     response
+}
+
+/// Names what a representation asks for and this server does not do.
+const WITHOUT_EFFECT: HeaderName = HeaderName::from_static("hekatekey-without-effect");
+
+/// `response`, naming the `fields` it kept that have no effect.
+pub(crate) fn without_effect(mut response: Response, fields: &[String]) -> Response {
+    if !fields.is_empty() {
+        if let Ok(value) = HeaderValue::from_str(&fields.join(", ")) {
+            response.headers_mut().insert(WITHOUT_EFFECT, value);
+        }
+    }
+    response
+}
+
+pub(crate) fn log_without_effect(what: &str, name: &str, fields: &[String]) {
+    if !fields.is_empty() {
+        tracing::warn!(what, name, ?fields, "keycloak admin: kept without effect");
+    }
 }
 
 /// Keycloak's `first`/`max` paging over an in-memory list.

@@ -641,6 +641,7 @@ pub async fn broker_callback(
         &client_ctx,
         auth_time,
         &amr,
+        interaction.as_ref().is_some_and(|i| i.state.remember_me),
     )
     .await?;
 
