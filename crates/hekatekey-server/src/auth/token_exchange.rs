@@ -602,7 +602,7 @@ async fn delegate(
         mode: "delegation",
         grant: grant_for(config, subject, scopes, agent.client_id.clone(), ttl),
         extras: ClaimExtras {
-            realm_claims: Map::new(),
+            realm: Default::default(),
             cnf_jkt: proof.map(|p| p.jkt.clone()),
             cnf_x5t: None,
             act: Some(chain.act),
@@ -676,7 +676,7 @@ async fn downscope(
         mode: "downscope",
         grant: grant_for(config, subject, scopes, subject.client_id.clone(), ttl),
         extras: ClaimExtras {
-            realm_claims: Map::new(),
+            realm: Default::default(),
             cnf_jkt: proof.map(|p| p.jkt.clone()).or(subject.cnf_jkt.clone()),
             cnf_x5t: subject.cnf_x5t.clone(),
             act: subject.act.clone(),
@@ -724,7 +724,7 @@ async fn handoff(
         mode: "handoff",
         grant: grant_for(config, subject, scopes, subject.client_id.clone(), ttl),
         extras: ClaimExtras {
-            realm_claims: Map::new(),
+            realm: Default::default(),
             // Unbound: the agent presents it with its own key.
             cnf_jkt: None,
             cnf_x5t: None,
@@ -784,7 +784,7 @@ async fn impersonate(
         mode: "impersonation",
         grant: grant_for(config, subject, scopes, api_key.client_id.to_string(), ttl),
         extras: ClaimExtras {
-            realm_claims: Map::new(),
+            realm: Default::default(),
             cnf_jkt: proof.map(|p| p.jkt.clone()),
             cnf_x5t: None,
             act: subject.act.clone(),

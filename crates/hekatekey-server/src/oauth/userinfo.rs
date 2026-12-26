@@ -26,6 +26,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hekatekey_identity::oidc::{claims_for, wants_organizations, ClaimsRequest, ORGANIZATIONS};
+use hekatekey_identity::protocol_mapper::SignIn;
 use hekatekey_identity::token::{TokenSubjectKind, FIRST_PARTY_CLIENT_ID};
 use serde_json::{json, Map, Value};
 
@@ -330,8 +331,17 @@ async fn respond(
         Err(_) => return invalid_token(),
     };
     let mut body: Map<String, Value> = Map::new();
+    let realm = crate::keycloak::current();
     if service_account {
         body.insert("sub".into(), json!(claims.sub));
+        if let Some(realm) = &realm {
+            match crate::keycloak::claims::userinfo_claims(realm, claims, None, SignIn::default())
+                .await
+            {
+                Ok(mapped) => body.extend(mapped),
+                Err(e) => return crate::internal_error("UserInfo claims", e).into_response(),
+            }
+        }
         return answer(state, &config, &client, body).await;
     }
     let subjects = match state.oauth.subject_resolver().await {
@@ -340,10 +350,11 @@ async fn respond(
     };
     // The claims request of the authorization, from the token's family
     // (read when the token was checked).
-    let requested = resolved
+    let context = resolved
         .family
         .as_ref()
-        .and_then(|family| family.context.as_ref())
+        .and_then(|family| family.context.as_ref());
+    let requested = context
         .and_then(|context| context.claims.as_ref())
         .and_then(|value| ClaimsRequest::from_value(value).ok())
         .unwrap_or_default();
@@ -354,7 +365,31 @@ async fn respond(
     };
     body.insert("sub".into(), json!(subjects.subject_for(&client, user_id)));
     let userinfo = (!requested.userinfo.is_empty()).then_some(&requested.userinfo);
-    body.extend(claims_for(&profile, &scopes, userinfo));
+    // In a realm the client scopes' mappers say what they release; what the
+    // `claims` parameter asked for by name comes all the same.
+    match &realm {
+        None => body.extend(claims_for(&profile, &scopes, userinfo)),
+        Some(realm) => {
+            body.extend(claims_for(&profile, &[], userinfo));
+            let sign_in = SignIn {
+                auth_time: claims.auth_time,
+                acr: claims.acr.clone(),
+                amr: claims.amr.clone(),
+                session_id: context.and_then(|context| context.sid.clone()),
+                claims_request: context.and_then(|context| context.claims.clone()),
+                ..SignIn::default()
+            };
+            let granted = context.map(|context| context.scopes.as_slice());
+            match crate::keycloak::claims::userinfo_claims(realm, claims, granted, sign_in).await {
+                Ok(mapped) => {
+                    for (name, value) in mapped {
+                        body.entry(name).or_insert(value);
+                    }
+                }
+                Err(e) => return crate::internal_error("UserInfo claims", e).into_response(),
+            }
+        }
+    }
     if wants_organizations(&scopes, userinfo) {
         match super::authorize::organizations_claim(state, &client, user_id).await {
             Ok(organizations) => {

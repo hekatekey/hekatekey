@@ -1,0 +1,1754 @@
+//! Keycloak's OpenID Connect protocol mappers: what a client's tokens say
+//! about the user beyond the protocol's own claims.
+//!
+//! A mapper is a type ([`ProtocolMapper::protocol_mapper`]) and a flat
+//! configuration. It hangs on a client scope or on a client; a token gets
+//! the mappers of the client and of the scopes that apply to it.
+//! [`validate`] says whether a mapper can be stored, [`evaluate`] turns
+//! mappers, a user and a sign-in into claims and audiences. Everything here
+//! is a pure function of its arguments.
+//!
+//! The behaviour is that of
+//! `KC:services/src/main/java/org/keycloak/protocol/oidc/mappers`, with one
+//! limit: a mapper never writes a claim this server itself relies on
+//! ([`is_reserved_claim`]). [`validate`] refuses such a mapper and
+//! [`evaluate`] skips one that got stored some other way.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use uuid::Uuid;
+
+use crate::keycloak_storage::RoleClaims;
+use crate::oidc::UserProfile;
+
+pub const OPENID_CONNECT: &str = "openid-connect";
+
+const CLAIM_NAME: &str = "claim.name";
+const JSON_TYPE: &str = "jsonType.label";
+const MULTIVALUED: &str = "multivalued";
+const AGGREGATE: &str = "aggregate.attrs";
+const IN_ACCESS: &str = "access.token.claim";
+const IN_ID: &str = "id.token.claim";
+const IN_USERINFO: &str = "userinfo.token.claim";
+const IN_INTROSPECTION: &str = "introspection.token.claim";
+const IN_TOKEN_RESPONSE: &str = "access.tokenResponse.claim";
+const USER_ATTRIBUTE: &str = "user.attribute";
+const SESSION_NOTE: &str = "user.session.note";
+const CLAIM_VALUE: &str = "claim.value";
+const FULL_PATH: &str = "full.path";
+const ROLE: &str = "role";
+const NEW_ROLE_NAME: &str = "new.role.name";
+const CLIENT_AUDIENCE: &str = "included.client.audience";
+const CUSTOM_AUDIENCE: &str = "included.custom.audience";
+const ROLE_CLIENT_ID: &str = "usermodel.clientRoleMapping.clientId";
+const CLIENT_ROLE_PREFIX: &str = "usermodel.clientRoleMapping.rolePrefix";
+const REALM_ROLE_PREFIX: &str = "usermodel.realmRoleMapping.rolePrefix";
+const ORGANIZATION_ID: &str = "addOrganizationId";
+const ORGANIZATION_ATTRIBUTES: &str = "addOrganizationAttributes";
+const ORGANIZATION_DOMAIN: &str = "addOrganizationDomain";
+
+const CLIENT_ID_PLACEHOLDER: &str = "${client_id}";
+
+/// A protocol mapper (Keycloak's ProtocolMapperRepresentation).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProtocolMapper {
+    pub id: Uuid,
+    pub name: String,
+    pub protocol: String,
+    /// The mapper type, e.g. `oidc-usermodel-attribute-mapper`.
+    pub protocol_mapper: String,
+    #[serde(default)]
+    pub config: BTreeMap<String, String>,
+}
+
+/// The mapper types [`evaluate`] implements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    UserAttribute,
+    UserProperty,
+    FullName,
+    Address,
+    HardcodedClaim,
+    HardcodedRole,
+    RoleName,
+    SessionNote,
+    Groups,
+    Audience,
+    AudienceResolve,
+    AllowedOrigins,
+    Acr,
+    Amr,
+    ClientRoles,
+    RealmRoles,
+    Sub,
+    SessionState,
+    Nonce,
+    Organization,
+    ClaimsParameter,
+    ClaimsParameterValue,
+}
+
+const KINDS: &[(&str, Kind)] = &[
+    ("oidc-usermodel-attribute-mapper", Kind::UserAttribute),
+    ("oidc-usermodel-property-mapper", Kind::UserProperty),
+    ("oidc-full-name-mapper", Kind::FullName),
+    ("oidc-address-mapper", Kind::Address),
+    ("oidc-hardcoded-claim-mapper", Kind::HardcodedClaim),
+    ("oidc-hardcoded-role-mapper", Kind::HardcodedRole),
+    ("oidc-role-name-mapper", Kind::RoleName),
+    ("oidc-usersessionmodel-note-mapper", Kind::SessionNote),
+    ("oidc-group-membership-mapper", Kind::Groups),
+    ("oidc-audience-mapper", Kind::Audience),
+    ("oidc-audience-resolve-mapper", Kind::AudienceResolve),
+    ("oidc-allowed-origins-mapper", Kind::AllowedOrigins),
+    ("oidc-acr-mapper", Kind::Acr),
+    ("oidc-amr-mapper", Kind::Amr),
+    ("oidc-usermodel-client-role-mapper", Kind::ClientRoles),
+    ("oidc-usermodel-realm-role-mapper", Kind::RealmRoles),
+    ("oidc-sub-mapper", Kind::Sub),
+    ("oidc-session-state-mapper", Kind::SessionState),
+    ("oidc-nonce-backwards-compatible-mapper", Kind::Nonce),
+    ("oidc-organization-membership-mapper", Kind::Organization),
+    ("oidc-claims-param-token-mapper", Kind::ClaimsParameter),
+    (
+        "oidc-claims-param-value-idtoken-mapper",
+        Kind::ClaimsParameterValue,
+    ),
+];
+
+/// The mapper types that can be stored.
+pub fn supported_types() -> impl Iterator<Item = &'static str> {
+    KINDS.iter().map(|(name, _)| *name)
+}
+
+impl Kind {
+    fn of(protocol_mapper: &str) -> Option<Self> {
+        KINDS
+            .iter()
+            .find(|(name, _)| *name == protocol_mapper)
+            .map(|(_, kind)| *kind)
+    }
+
+    /// `ProtocolMapperUtils.java`: lower runs first.
+    fn priority(self) -> i32 {
+        match self {
+            Kind::Sub => -10,
+            Kind::RoleName => 10,
+            Kind::HardcodedRole => 20,
+            Kind::AudienceResolve => 30,
+            Kind::RealmRoles | Kind::ClientRoles => 40,
+            _ => 0,
+        }
+    }
+
+    /// Whether the claim is the one `claim.name` names.
+    fn names_its_claim(self) -> bool {
+        matches!(
+            self,
+            Kind::UserAttribute
+                | Kind::UserProperty
+                | Kind::HardcodedClaim
+                | Kind::SessionNote
+                | Kind::Groups
+                | Kind::ClientRoles
+                | Kind::RealmRoles
+                | Kind::ClaimsParameterValue
+        )
+    }
+}
+
+/// Claims this server reads back or that make up the protocol. `aud` has the
+/// audience mappers; `acr`, `amr` and `auth_time` say how the user signed in
+/// and have theirs.
+const RESERVED_CLAIMS: &[&str] = &[
+    "jti",
+    "typ",
+    "iat",
+    "exp",
+    "nbf",
+    "iss",
+    "sub",
+    "azp",
+    "scope",
+    "nonce",
+    "session_state",
+    "sid",
+    "cnf",
+    "act",
+    "may_act",
+    "client_id",
+    "org_id",
+    "role",
+    "kind",
+    "agent_id",
+    "grant_id",
+    "authorization_details",
+    "at_hash",
+    "c_hash",
+    "s_hash",
+    "aud",
+    "acr",
+    "amr",
+    "auth_time",
+    // Members of an introspection response.
+    "active",
+    "token_type",
+];
+
+/// Whether no mapper may write `claim` (the first segment of a claim path).
+pub fn is_reserved_claim(claim: &str) -> bool {
+    RESERVED_CLAIMS.contains(&claim)
+}
+
+/// The path a `claim.name` stands for: split at dots, `\.` being a dot
+/// within a name (`JsonUtils.splitClaimPath`).
+pub fn claim_path(name: &str) -> Vec<String> {
+    let mut path = vec![String::new()];
+    let mut chars = name.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if let (Some(escaped), Some(last)) = (chars.next(), path.last_mut()) {
+                    last.push(escaped);
+                }
+            }
+            '.' => path.push(String::new()),
+            c => {
+                if let Some(last) = path.last_mut() {
+                    last.push(c);
+                }
+            }
+        }
+    }
+    path
+}
+
+/// Whether `mapper` may write to `path`. `realm_access` and
+/// `resource_access` carry roles, so only role mappers may: a value the user
+/// can edit must not become a role.
+fn may_write(kind: Kind, mapper: &ProtocolMapper, path: &[String]) -> Result<(), String> {
+    let first = path.first().map(String::as_str).unwrap_or_default();
+    if path.iter().any(String::is_empty) {
+        return Err("claim.name has an empty segment".into());
+    }
+    if matches!(first, "realm_access" | "resource_access") {
+        return match kind {
+            Kind::RealmRoles | Kind::ClientRoles => Ok(()),
+            _ => Err(format!("claim.name: only role mappers may write `{first}`")),
+        };
+    }
+    // Two built-in mappers write a server claim, from the server's own note
+    // of it: `auth_time` in the `basic` scope and `client_id` in
+    // `service_account`.
+    if kind == Kind::SessionNote
+        && path.len() == 1
+        && matches!(
+            (first, mapper.config(SESSION_NOTE)),
+            ("auth_time", Some(NOTE_AUTH_TIME)) | ("client_id", Some("client_id"))
+        )
+    {
+        return Ok(());
+    }
+    if first == "aud" {
+        return Err("claim.name: use an audience mapper to add to `aud`".into());
+    }
+    if is_reserved_claim(first) {
+        return Err(format!(
+            "claim.name: `{first}` is set by the server and cannot be mapped"
+        ));
+    }
+    Ok(())
+}
+
+const NOTE_AUTH_TIME: &str = "AUTH_TIME";
+
+/// The session notes there is something to read from
+/// (`AuthenticationManager.AUTH_TIME`, `ServiceAccountConstants`).
+const NOTES: &[&str] = &[
+    NOTE_AUTH_TIME,
+    "clientId",
+    "client_id",
+    "clientHost",
+    "clientAddress",
+];
+
+/// UserModel's properties a property mapper can read.
+const PROPERTIES: &[&str] = &[
+    "id",
+    "username",
+    "email",
+    "emailVerified",
+    "firstName",
+    "lastName",
+    "enabled",
+    "createdTimestamp",
+];
+
+const JSON_TYPES: &[&str] = &["String", "long", "int", "boolean", "JSON"];
+
+/// Check a mapper before it is stored. The error says what is wrong, for
+/// the administrator.
+pub fn validate(mapper: &ProtocolMapper) -> Result<(), String> {
+    if mapper.name.trim().is_empty() {
+        return Err("a protocol mapper needs a name".into());
+    }
+    if mapper.protocol != OPENID_CONNECT {
+        return Err(format!(
+            "protocol {:?} is not supported: only {OPENID_CONNECT} mappers have an effect",
+            mapper.protocol
+        ));
+    }
+    let Some(kind) = Kind::of(&mapper.protocol_mapper) else {
+        return Err(unsupported(&mapper.protocol_mapper));
+    };
+    if mapper.flag(IN_TOKEN_RESPONSE) {
+        return Err(format!(
+            "{IN_TOKEN_RESPONSE}: claims in the token response itself are not supported"
+        ));
+    }
+    if let Some(json_type) = mapper.config(JSON_TYPE) {
+        if !JSON_TYPES.contains(&json_type) {
+            return Err(format!(
+                "{JSON_TYPE}: {json_type:?} is not one of {}",
+                JSON_TYPES.join(", ")
+            ));
+        }
+    }
+    if kind.names_its_claim() {
+        let name = mapper
+            .config(CLAIM_NAME)
+            .ok_or_else(|| format!("{CLAIM_NAME} is required"))?;
+        may_write(kind, mapper, &claim_path(name))?;
+    }
+    let required = |key: &str| {
+        mapper
+            .config(key)
+            .map(str::to_string)
+            .ok_or_else(|| format!("{key} is required"))
+    };
+    match kind {
+        Kind::UserAttribute => {
+            required(USER_ATTRIBUTE)?;
+        }
+        Kind::UserProperty => {
+            let property = property_name(&required(USER_ATTRIBUTE)?);
+            if !PROPERTIES.contains(&property.as_str()) {
+                return Err(format!(
+                    "{USER_ATTRIBUTE}: {property:?} is not a user property ({})",
+                    PROPERTIES.join(", ")
+                ));
+            }
+        }
+        Kind::HardcodedClaim => {
+            let value = mapper
+                .config
+                .get(CLAIM_VALUE)
+                .ok_or_else(|| format!("{CLAIM_VALUE} is required"))?;
+            if convert(mapper.config(JSON_TYPE), value).is_none() {
+                return Err(format!(
+                    "{CLAIM_VALUE}: not a {}",
+                    mapper.config(JSON_TYPE).unwrap_or("String")
+                ));
+            }
+        }
+        Kind::HardcodedRole => {
+            required(ROLE)?;
+        }
+        Kind::RoleName => {
+            required(ROLE)?;
+            required(NEW_ROLE_NAME)?;
+        }
+        Kind::SessionNote => {
+            let note = required(SESSION_NOTE)?;
+            if !NOTES.contains(&note.as_str()) {
+                return Err(format!(
+                    "{SESSION_NOTE}: there is no session note {note:?} ({})",
+                    NOTES.join(", ")
+                ));
+            }
+        }
+        Kind::Audience => {
+            if mapper.config(CLIENT_AUDIENCE).is_none() && mapper.config(CUSTOM_AUDIENCE).is_none()
+            {
+                return Err(format!(
+                    "{CLIENT_AUDIENCE} or {CUSTOM_AUDIENCE} is required"
+                ));
+            }
+        }
+        // `sub` is in every token here, and the introspection response: a
+        // mapper that says otherwise would not be honoured.
+        Kind::Sub
+            if !mapper.included(kind, Target::Access)
+                || !mapper.included(kind, Target::Introspection) =>
+        {
+            return Err(format!(
+                "every access token and introspection response carries `sub`: \
+                 {IN_ACCESS} and {IN_INTROSPECTION} cannot be false"
+            ));
+        }
+        // The `claims` parameter is honoured with or without the mapper.
+        Kind::ClaimsParameter
+            if [IN_ID, IN_USERINFO]
+                .iter()
+                .any(|key| mapper.config(key) == Some("false")) =>
+        {
+            return Err(format!(
+                "the claims parameter is always honoured: {IN_ID} and {IN_USERINFO} cannot be false"
+            ));
+        }
+        Kind::Organization => {
+            for key in [ORGANIZATION_ATTRIBUTES, ORGANIZATION_DOMAIN] {
+                if mapper.flag(key) {
+                    return Err(format!("{key} is not supported"));
+                }
+            }
+            if let Some(name) = mapper.config(CLAIM_NAME) {
+                may_write(kind, mapper, &claim_path(name))?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn unsupported(protocol_mapper: &str) -> String {
+    if protocol_mapper.contains("script") {
+        return format!(
+            "protocolMapper {protocol_mapper:?}: script mappers are not supported; no code \
+             supplied by an administrator runs on this server"
+        );
+    }
+    if protocol_mapper.contains("pairwise") {
+        return format!(
+            "protocolMapper {protocol_mapper:?} is not supported: set the client's subject type \
+             to pairwise instead"
+        );
+    }
+    format!("protocolMapper {protocol_mapper:?} is not supported")
+}
+
+/// `getUserModelValue` looks the property up by its getter, so the case of
+/// the first letter does not matter.
+fn property_name(raw: &str) -> String {
+    let mut chars = raw.trim().chars();
+    chars
+        .next()
+        .map(|first| first.to_lowercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+/// What claims are being made for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Access,
+    Id,
+    UserInfo,
+    Introspection,
+}
+
+impl ProtocolMapper {
+    /// A checked mapper from its ProtocolMapperRepresentation, with a new
+    /// id. `Err` says why it is refused.
+    pub fn parse(representation: &Value) -> Result<Self, String> {
+        let body = representation
+            .as_object()
+            .ok_or("a protocol mapper must be an object")?;
+        let text = |name: &str| body.get(name).and_then(Value::as_str);
+        let mapper = Self {
+            id: Uuid::now_v7(),
+            name: text("name").unwrap_or_default().to_string(),
+            protocol: text("protocol").unwrap_or(OPENID_CONNECT).to_string(),
+            protocol_mapper: text("protocolMapper").unwrap_or_default().to_string(),
+            config: body
+                .get("config")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(key, value)| match value {
+                    Value::Null => None,
+                    Value::String(s) => Some((key.clone(), s.clone())),
+                    // Clients send booleans and numbers for these strings.
+                    other => Some((key.clone(), other.to_string())),
+                })
+                .collect(),
+        };
+        validate(&mapper).map_err(|e| format!("Invalid protocol mapper configuration: {e}"))?;
+        Ok(mapper)
+    }
+
+    fn config(&self, key: &str) -> Option<&str> {
+        self.config
+            .get(key)
+            .map(String::as_str)
+            .filter(|v| !v.trim().is_empty())
+    }
+
+    fn flag(&self, key: &str) -> bool {
+        self.config
+            .get(key)
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    }
+
+    /// The mapper with the flags older Keycloak versions did not write
+    /// filled in, as Keycloak's Admin API shows it (`getEffectiveModel`).
+    pub fn effective(&self) -> Self {
+        let mut mapper = self.clone();
+        let Some(kind) = Kind::of(&self.protocol_mapper) else {
+            return mapper;
+        };
+        if matches!(kind, Kind::AllowedOrigins | Kind::AudienceResolve) {
+            for (key, target) in [
+                (IN_ACCESS, Target::Access),
+                (IN_INTROSPECTION, Target::Introspection),
+            ] {
+                mapper
+                    .config
+                    .insert(key.into(), self.included(kind, target).to_string());
+            }
+            return mapper;
+        }
+        for (key, from) in [(IN_USERINFO, IN_ID), (IN_INTROSPECTION, IN_ACCESS)] {
+            if let (None, Some(value)) = (self.config.get(key), self.config.get(from)) {
+                mapper.config.insert(key.into(), value.clone());
+            }
+        }
+        mapper
+    }
+
+    /// Whether the mapper's configuration puts its claim in `target`
+    /// (`OIDCAttributeMapperHelper.includeIn…`).
+    fn included(&self, kind: Kind, target: Target) -> bool {
+        let is = |key: &str| self.config.get(key).map(|v| v == "true");
+        // Two mappers predate their switches and default to on.
+        let default = matches!(kind, Kind::AllowedOrigins | Kind::AudienceResolve);
+        match target {
+            Target::Access => is(IN_ACCESS).unwrap_or(default),
+            Target::Id => is(IN_ID).unwrap_or(false),
+            Target::UserInfo => is(IN_USERINFO).or_else(|| is(IN_ID)).unwrap_or(false),
+            Target::Introspection => is(IN_INTROSPECTION)
+                .or_else(|| is(IN_ACCESS))
+                .unwrap_or(default),
+        }
+    }
+}
+
+/// Which targets a type writes to at all (the token mapper interfaces each
+/// Keycloak class implements).
+fn applies(kind: Kind, target: Target) -> bool {
+    match kind {
+        Kind::Audience => target != Target::UserInfo,
+        Kind::AudienceResolve | Kind::AllowedOrigins | Kind::Nonce | Kind::Sub => {
+            matches!(target, Target::Access | Target::Introspection)
+        }
+        Kind::Acr | Kind::SessionState => target != Target::UserInfo,
+        Kind::Amr => matches!(target, Target::Access | Target::Id),
+        Kind::ClaimsParameterValue => target == Target::Id,
+        // Already honoured by the endpoints themselves.
+        Kind::ClaimsParameter => false,
+        _ => true,
+    }
+}
+
+/// A group the user is a direct member of.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct GroupMembership {
+    pub name: String,
+    /// `/parent/child`.
+    pub path: String,
+    /// The attributes of the group, then of each parent up to the top.
+    #[serde(default)]
+    pub attributes: Vec<Map<String, Value>>,
+}
+
+/// The user (or service account) a token is about, as stored now.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Subject {
+    pub id: String,
+    pub username: Option<String>,
+    /// Name, email and the standard claims of the account.
+    pub profile: UserProfile,
+    pub created_at: Option<i64>,
+    /// Keycloak's attributes: name to list of values.
+    pub attributes: Map<String, Value>,
+    pub groups: Vec<GroupMembership>,
+    /// The alias and id of the organization the user belongs to.
+    pub organization: Option<(String, Uuid)>,
+}
+
+/// The sign-in a token comes from.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SignIn {
+    pub auth_time: Option<i64>,
+    pub acr: Option<String>,
+    pub amr: Option<Vec<String>>,
+    pub session_id: Option<String>,
+    pub nonce: Option<String>,
+    /// The `claims` request parameter.
+    pub claims_request: Option<Value>,
+    /// A service account's `client_id`, `clientHost` and `clientAddress`.
+    pub notes: BTreeMap<String, String>,
+}
+
+/// The client a token is for.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TokenClient {
+    /// Keycloak's `clientId`.
+    pub client_id: String,
+    pub allowed_origins: Vec<String>,
+    /// Every `clientId` an audience mapper of this evaluation names and the
+    /// realm has.
+    pub known_audiences: Vec<String>,
+}
+
+/// What a set of mappers says.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Mapped {
+    pub claims: Map<String, Value>,
+    /// To add to `aud`, in order, without repeats.
+    pub audiences: Vec<String>,
+}
+
+/// The `clientId`s the audience mappers among `mappers` name.
+pub fn client_audiences(mappers: &[ProtocolMapper]) -> Vec<String> {
+    mappers
+        .iter()
+        .filter(|m| Kind::of(&m.protocol_mapper) == Some(Kind::Audience))
+        .filter_map(|m| m.config(CLIENT_AUDIENCE))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Run `mappers` for `target`. `roles` are the ones the token may carry;
+/// hardcoded and renamed roles change them for this token only.
+pub fn evaluate(
+    mappers: &[ProtocolMapper],
+    target: Target,
+    client: &TokenClient,
+    subject: &Subject,
+    sign_in: &SignIn,
+    roles: &RoleClaims,
+) -> Mapped {
+    let mut ordered: Vec<(Kind, &ProtocolMapper)> = mappers
+        .iter()
+        .filter(|m| m.protocol == OPENID_CONNECT)
+        .filter_map(|m| Some((Kind::of(&m.protocol_mapper)?, m)))
+        .collect();
+    ordered.sort_by_key(|(kind, _)| kind.priority());
+    let mut run = Run {
+        client,
+        subject,
+        sign_in,
+        roles: roles.clone(),
+        out: Mapped::default(),
+    };
+    for (kind, mapper) in ordered {
+        match kind {
+            // Always: the role mappers after them decide what is written.
+            Kind::HardcodedRole => run.hardcoded_role(mapper),
+            Kind::RoleName => run.rename_role(mapper),
+            _ if applies(kind, target) && mapper.included(kind, target) => {
+                run.apply(kind, mapper);
+            }
+            _ => {}
+        }
+    }
+    run.out
+}
+
+struct Run<'a> {
+    client: &'a TokenClient,
+    subject: &'a Subject,
+    sign_in: &'a SignIn,
+    roles: RoleClaims,
+    out: Mapped,
+}
+
+impl Run<'_> {
+    fn apply(&mut self, kind: Kind, mapper: &ProtocolMapper) {
+        let subject = self.subject;
+        match kind {
+            Kind::UserAttribute => {
+                let name = mapper.config(USER_ATTRIBUTE).unwrap_or_default();
+                let values = subject.attribute(name, mapper.flag(AGGREGATE));
+                self.write(kind, mapper, values);
+            }
+            Kind::UserProperty => {
+                let name = property_name(mapper.config(USER_ATTRIBUTE).unwrap_or_default());
+                let value = subject.property(&name);
+                self.write(kind, mapper, value.into_iter().collect());
+            }
+            Kind::FullName => {
+                let parts: Vec<&str> = [&subject.profile.given_name, &subject.profile.family_name]
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                // An account may have only a display name here.
+                let name = if parts.is_empty() {
+                    subject.profile.name.clone().unwrap_or_default()
+                } else {
+                    parts.join(" ")
+                };
+                if !name.is_empty() {
+                    self.out.claims.insert("name".into(), name.into());
+                }
+            }
+            Kind::Address => self.address(mapper),
+            Kind::HardcodedClaim => {
+                let value = mapper.config.get(CLAIM_VALUE).cloned();
+                self.write(kind, mapper, value.into_iter().collect());
+            }
+            Kind::SessionNote => {
+                let note = mapper.config(SESSION_NOTE).unwrap_or_default();
+                let value = match note {
+                    NOTE_AUTH_TIME => self.sign_in.auth_time.map(|at| at.to_string()),
+                    note => self.sign_in.notes.get(note).cloned(),
+                };
+                self.write(kind, mapper, value.into_iter().collect());
+            }
+            Kind::Groups => {
+                // `useFullPath`: on unless switched off.
+                let full = mapper.config(FULL_PATH).is_none_or(|v| v == "true");
+                let groups: Vec<Value> = subject
+                    .groups
+                    .iter()
+                    .map(|g| Value::from(if full { g.path.clone() } else { g.name.clone() }))
+                    .collect();
+                if !groups.is_empty() {
+                    self.put(kind, mapper, None, Value::Array(groups));
+                }
+            }
+            Kind::Audience => {
+                let audience = match mapper.config(CLIENT_AUDIENCE) {
+                    Some(client) => self
+                        .client
+                        .known_audiences
+                        .iter()
+                        .any(|known| known == client)
+                        .then_some(client),
+                    None => mapper.config(CUSTOM_AUDIENCE),
+                };
+                if let Some(audience) = audience {
+                    self.audience(audience.to_string());
+                }
+            }
+            Kind::AudienceResolve => {
+                let clients: Vec<String> = self
+                    .roles
+                    .clients
+                    .iter()
+                    .filter(|(client, roles)| {
+                        **client != self.client.client_id && !roles.is_empty()
+                    })
+                    .map(|(client, _)| client.clone())
+                    .collect();
+                for client in clients {
+                    self.audience(client);
+                }
+            }
+            Kind::AllowedOrigins => {
+                if !self.client.allowed_origins.is_empty() {
+                    self.out
+                        .claims
+                        .insert("allowed-origins".into(), json!(self.client.allowed_origins));
+                }
+            }
+            Kind::Acr => self.server_claim("acr", self.sign_in.acr.as_ref().map(|v| json!(v))),
+            Kind::Amr => self.server_claim("amr", self.sign_in.amr.as_ref().map(|v| json!(v))),
+            Kind::SessionState => self.server_claim(
+                "session_state",
+                self.sign_in.session_id.as_ref().map(|v| json!(v)),
+            ),
+            Kind::Nonce => {
+                self.server_claim("nonce", self.sign_in.nonce.as_ref().map(|v| json!(v)))
+            }
+            Kind::RealmRoles => {
+                let roles = self.roles.realm.clone();
+                let prefix = mapper.config(REALM_ROLE_PREFIX).unwrap_or_default();
+                self.write_roles(kind, mapper, None, &roles, prefix);
+            }
+            Kind::ClientRoles => self.client_roles(mapper),
+            Kind::Organization => self.organization(mapper),
+            Kind::ClaimsParameterValue => self.requested_value(mapper),
+            Kind::HardcodedRole | Kind::RoleName | Kind::Sub | Kind::ClaimsParameter => {}
+        }
+    }
+
+    /// A claim of a sign-in, from the server's own record of it.
+    fn server_claim(&mut self, name: &str, value: Option<Value>) {
+        if let Some(value) = value {
+            self.out.claims.insert(name.into(), value);
+        }
+    }
+
+    fn audience(&mut self, audience: String) {
+        if !self.out.audiences.contains(&audience) {
+            self.out.audiences.push(audience);
+        }
+    }
+
+    /// Convert `values` as the mapper says and write them to its claim
+    /// (`mapAttributeValue`, `mapClaim`).
+    fn write(&mut self, kind: Kind, mapper: &ProtocolMapper, values: Vec<String>) {
+        self.write_at(kind, mapper, None, values);
+    }
+
+    fn write_at(
+        &mut self,
+        kind: Kind,
+        mapper: &ProtocolMapper,
+        client: Option<&str>,
+        values: Vec<String>,
+    ) {
+        let json_type = mapper.config(JSON_TYPE);
+        let value = if mapper.flag(MULTIVALUED) {
+            let all: Vec<Value> = values
+                .iter()
+                .filter_map(|v| convert(json_type, v))
+                .collect();
+            (!all.is_empty()).then_some(Value::Array(all))
+        } else {
+            values.first().and_then(|v| convert(json_type, v))
+        };
+        if let Some(value) = value {
+            self.put(kind, mapper, client, value);
+        }
+    }
+
+    fn put(&mut self, kind: Kind, mapper: &ProtocolMapper, client: Option<&str>, value: Value) {
+        let Some(name) = mapper.config(CLAIM_NAME) else {
+            return;
+        };
+        let name = match client {
+            Some(client) => name.replace(CLIENT_ID_PLACEHOLDER, &escape(client)),
+            None => name.to_string(),
+        };
+        let path = claim_path(&name);
+        if may_write(kind, mapper, &path).is_ok() {
+            insert_at(&mut self.out.claims, &path, value);
+        }
+    }
+
+    fn address(&mut self, mapper: &ProtocolMapper) {
+        let mut address = Map::new();
+        for (part, member) in [
+            ("street", "street_address"),
+            ("locality", "locality"),
+            ("region", "region"),
+            ("postal_code", "postal_code"),
+            ("country", "country"),
+            ("formatted", "formatted"),
+        ] {
+            let attribute = mapper
+                .config(&format!("user.attribute.{part}"))
+                .unwrap_or(part);
+            let value = self.subject.attribute(attribute, false).into_iter().next();
+            if let Some(value) = value {
+                address.insert(member.into(), value.into());
+            }
+        }
+        if !address.is_empty() {
+            self.out.claims.insert("address".into(), address.into());
+        }
+    }
+
+    /// Roles as `realm_access.roles`, `resource_access.{client}.roles` or any
+    /// other claim, joined with what an earlier mapper wrote there.
+    fn write_roles(
+        &mut self,
+        kind: Kind,
+        mapper: &ProtocolMapper,
+        client: Option<&str>,
+        roles: &[String],
+        prefix: &str,
+    ) {
+        let roles = roles.iter().map(|r| format!("{prefix}{r}")).collect();
+        self.write_at(kind, mapper, client, roles);
+    }
+
+    fn client_roles(&mut self, mapper: &ProtocolMapper) {
+        let prefix = mapper.config(CLIENT_ROLE_PREFIX).unwrap_or_default();
+        match mapper.config(ROLE_CLIENT_ID) {
+            Some(client) => {
+                if let Some(roles) = self.roles.clients.get(client).cloned() {
+                    self.write_roles(Kind::ClientRoles, mapper, Some(client), &roles, prefix);
+                }
+            }
+            None => {
+                for (client, roles) in self.roles.clients.clone() {
+                    let prefix = prefix.replace(CLIENT_ID_PLACEHOLDER, &client);
+                    self.write_roles(Kind::ClientRoles, mapper, Some(&client), &roles, &prefix);
+                }
+            }
+        }
+    }
+
+    fn hardcoded_role(&mut self, mapper: &ProtocolMapper) {
+        let Some(role) = mapper.config(ROLE) else {
+            return;
+        };
+        self.add_role(parse_role(role));
+    }
+
+    fn add_role(&mut self, (client, role): (Option<&str>, &str)) {
+        let held = match client {
+            Some(client) => self.roles.clients.entry(client.to_string()).or_default(),
+            None => &mut self.roles.realm,
+        };
+        if !held.iter().any(|r| r == role) {
+            held.push(role.to_string());
+        }
+    }
+
+    fn rename_role(&mut self, mapper: &ProtocolMapper) {
+        let (Some(from), Some(to)) = (mapper.config(ROLE), mapper.config(NEW_ROLE_NAME)) else {
+            return;
+        };
+        let (client, role) = parse_role(from);
+        let held = match client {
+            Some(client) => self.roles.clients.get_mut(client),
+            None => Some(&mut self.roles.realm),
+        };
+        let Some(position) = held.as_ref().and_then(|h| h.iter().position(|r| r == role)) else {
+            return;
+        };
+        if let Some(held) = held {
+            held.remove(position);
+        }
+        self.add_role(parse_role(to));
+    }
+
+    fn organization(&mut self, mapper: &ProtocolMapper) {
+        let Some((alias, id)) = &self.subject.organization else {
+            return;
+        };
+        let multivalued = mapper.config(MULTIVALUED).is_none_or(|v| v == "true");
+        let with_id = multivalued && mapper.flag(ORGANIZATION_ID);
+        let value = if !multivalued {
+            json!(alias)
+        } else if with_id || mapper.config(JSON_TYPE) == Some("JSON") {
+            let mut members = Map::new();
+            if with_id {
+                members.insert("id".into(), json!(id));
+            }
+            json!({ alias: members })
+        } else {
+            json!([alias])
+        };
+        let path = claim_path(mapper.config(CLAIM_NAME).unwrap_or("organization"));
+        if may_write(Kind::Organization, mapper, &path).is_ok() {
+            insert_at(&mut self.out.claims, &path, value);
+        }
+    }
+
+    /// An essential claim the client asked for with a value
+    /// (`ClaimsParameterWithValueIdTokenMapper.java`).
+    fn requested_value(&mut self, mapper: &ProtocolMapper) {
+        let name = mapper.config(CLAIM_NAME).unwrap_or_default();
+        let requested = self
+            .sign_in
+            .claims_request
+            .as_ref()
+            .and_then(|request| request.get("id_token"))
+            .and_then(|claims| claims.get(name));
+        let Some(requested) = requested else { return };
+        if requested.get("essential") != Some(&Value::Bool(true)) {
+            return;
+        }
+        if let Some(value) = requested.get("value").and_then(Value::as_str) {
+            self.put(Kind::ClaimsParameterValue, mapper, None, json!(value));
+        }
+    }
+}
+
+/// `client.role`, split at the last dot (`KeycloakModelUtils.parseRole`).
+fn parse_role(raw: &str) -> (Option<&str>, &str) {
+    match raw.rsplit_once('.') {
+        Some((client, role)) => (Some(client), role),
+        None => (None, raw),
+    }
+}
+
+/// `name` as one segment of a claim path.
+fn escape(name: &str) -> String {
+    name.replace('\\', "\\\\").replace('.', "\\.")
+}
+
+fn convert(json_type: Option<&str>, raw: &str) -> Option<Value> {
+    match json_type {
+        Some("boolean") => Some(Value::Bool(raw.eq_ignore_ascii_case("true"))),
+        Some("long") => raw.trim().parse::<i64>().ok().map(Value::from),
+        Some("int") => raw.trim().parse::<i32>().ok().map(Value::from),
+        Some("JSON") => serde_json::from_str(raw).ok(),
+        _ => Some(raw.into()),
+    }
+}
+
+/// Write `value` at `path`, making the objects on the way. Lists join; a
+/// path through something that is not an object writes nothing.
+fn insert_at(claims: &mut Map<String, Value>, path: &[String], value: Value) {
+    let Some((last, parents)) = path.split_last() else {
+        return;
+    };
+    let mut object = claims;
+    for segment in parents {
+        let next = object
+            .entry(segment.clone())
+            .or_insert_with(|| Value::Object(Map::new()));
+        match next {
+            Value::Object(next) => object = next,
+            _ => return,
+        }
+    }
+    match (object.get_mut(last), value) {
+        (Some(Value::Array(present)), Value::Array(more)) => {
+            for item in more {
+                if !present.contains(&item) {
+                    present.push(item);
+                }
+            }
+        }
+        (_, value) => {
+            object.insert(last.clone(), value);
+        }
+    }
+}
+
+/// The values of a Keycloak attribute map entry.
+fn attribute_values(attributes: &Map<String, Value>, name: &str) -> Vec<String> {
+    match attributes.get(name) {
+        Some(Value::Array(values)) => values
+            .iter()
+            .filter_map(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Null => None,
+                other => Some(other.to_string()),
+            })
+            .collect(),
+        Some(Value::String(value)) => vec![value.clone()],
+        _ => Vec::new(),
+    }
+}
+
+impl Subject {
+    /// A UserModel property.
+    fn property(&self, name: &str) -> Option<String> {
+        match name {
+            "id" => Some(self.id.clone()),
+            "username" => self.username.clone(),
+            "email" => self.profile.email.clone(),
+            "emailVerified" => self.profile.email_verified.map(|v| v.to_string()),
+            "firstName" => self.profile.given_name.clone(),
+            "lastName" => self.profile.family_name.clone(),
+            // A disabled user gets no token.
+            "enabled" => Some("true".into()),
+            "createdTimestamp" => self.created_at.map(|at| at.to_string()),
+            _ => None,
+        }
+    }
+
+    /// The account's own value for the attribute names Keycloak's built-in
+    /// mappers read, when no attribute by that name is stored.
+    fn standard_attribute(&self, name: &str) -> Option<String> {
+        let profile = &self.profile;
+        let address = profile.address.clone().unwrap_or_default();
+        match name {
+            "username" | "email" | "firstName" | "lastName" => self.property(name),
+            "middleName" => profile.middle_name.clone(),
+            "nickname" => profile.nickname.clone(),
+            "profile" => profile.profile.clone(),
+            "picture" => profile.picture.clone(),
+            "website" => profile.website.clone(),
+            "gender" => profile.gender.clone(),
+            "birthdate" => profile.birthdate.clone(),
+            "zoneinfo" => profile.zoneinfo.clone(),
+            "locale" => profile.locale.clone(),
+            "phoneNumber" => profile.phone_number.clone(),
+            "phoneNumberVerified" => profile.phone_number_verified.map(|v| v.to_string()),
+            "street" => address.street_address,
+            "locality" => address.locality,
+            "region" => address.region,
+            "postal_code" => address.postal_code,
+            "country" => address.country,
+            "formatted" => address.formatted,
+            _ => None,
+        }
+        .filter(|value| !value.is_empty())
+    }
+
+    /// The user's own values of an attribute.
+    fn own_attribute(&self, name: &str) -> Vec<String> {
+        // Whether a number is verified is about the number beside it: both
+        // come from the same place.
+        let stored = if name == "phoneNumberVerified" {
+            self.attributes.contains_key("phoneNumber") || self.profile.phone_number.is_none()
+        } else {
+            self.attributes.contains_key(name)
+        };
+        if stored {
+            attribute_values(&self.attributes, name)
+        } else {
+            self.standard_attribute(name).into_iter().collect()
+        }
+    }
+
+    /// `KeycloakModelUtils.resolveAttribute`: the user's values, else the
+    /// first group's that has any (its parents' when it has none itself);
+    /// with `aggregate`, all of them together.
+    fn attribute(&self, name: &str, aggregate: bool) -> Vec<String> {
+        let mut values = self.own_attribute(name);
+        if !values.is_empty() && !aggregate {
+            return values;
+        }
+        for group in &self.groups {
+            for attributes in &group.attributes {
+                let found = attribute_values(attributes, name);
+                if !aggregate && !found.is_empty() {
+                    return found;
+                }
+                values.extend(found);
+            }
+        }
+        let mut unique: Vec<String> = Vec::new();
+        for value in values {
+            if !unique.contains(&value) {
+                unique.push(value);
+            }
+        }
+        unique
+    }
+}
+
+/// The mappers Keycloak gives a built-in client scope
+/// (`OIDCLoginProtocolFactory.java`, `initBuiltIns` and
+/// `createDefaultClientScopesImpl`).
+pub fn builtin_mappers(scope: &str) -> Vec<ProtocolMapper> {
+    const EVERYWHERE: &[&str] = &[IN_ACCESS, IN_ID, IN_USERINFO, IN_INTROSPECTION];
+    const TOKENS: &[&str] = &[IN_ACCESS, IN_ID, IN_INTROSPECTION];
+    const ACCESS: &[&str] = &[IN_ACCESS, IN_INTROSPECTION];
+    let mapper = |name: &str, kind: &str, targets: &[&str], config: &[(&str, &str)]| {
+        let mut all: BTreeMap<String, String> = targets
+            .iter()
+            .map(|key| (key.to_string(), "true".to_string()))
+            .collect();
+        all.extend(config.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        ProtocolMapper {
+            id: Uuid::now_v7(),
+            name: name.into(),
+            protocol: OPENID_CONNECT.into(),
+            protocol_mapper: kind.into(),
+            config: all,
+        }
+    };
+    let user = |kind: &str, name: &str, from: &str, claim: &str, json_type: &str| {
+        mapper(
+            name,
+            kind,
+            EVERYWHERE,
+            &[
+                (USER_ATTRIBUTE, from),
+                (CLAIM_NAME, claim),
+                (JSON_TYPE, json_type),
+            ],
+        )
+    };
+    let attribute = |name: &str, from: &str, claim: &str, json_type: &str| {
+        user(
+            "oidc-usermodel-attribute-mapper",
+            name,
+            from,
+            claim,
+            json_type,
+        )
+    };
+    let property = |name: &str, from: &str, claim: &str, json_type: &str| {
+        user(
+            "oidc-usermodel-property-mapper",
+            name,
+            from,
+            claim,
+            json_type,
+        )
+    };
+    let note = |name: &str, note: &str, claim: &str, json_type: &str, targets: &[&str]| {
+        mapper(
+            name,
+            "oidc-usersessionmodel-note-mapper",
+            targets,
+            &[
+                (SESSION_NOTE, note),
+                (CLAIM_NAME, claim),
+                (JSON_TYPE, json_type),
+            ],
+        )
+    };
+    match scope {
+        "profile" => vec![
+            mapper("full name", "oidc-full-name-mapper", EVERYWHERE, &[]),
+            attribute("family name", "lastName", "family_name", "String"),
+            attribute("given name", "firstName", "given_name", "String"),
+            attribute("middle name", "middleName", "middle_name", "String"),
+            attribute("nickname", "nickname", "nickname", "String"),
+            attribute("username", "username", "preferred_username", "String"),
+            attribute("profile", "profile", "profile", "String"),
+            attribute("picture", "picture", "picture", "String"),
+            attribute("website", "website", "website", "String"),
+            attribute("gender", "gender", "gender", "String"),
+            attribute("birthdate", "birthdate", "birthdate", "String"),
+            attribute("zoneinfo", "zoneinfo", "zoneinfo", "String"),
+            attribute("locale", "locale", "locale", "String"),
+            attribute("updated at", "updatedAt", "updated_at", "long"),
+        ],
+        "email" => vec![
+            attribute("email", "email", "email", "String"),
+            property(
+                "email verified",
+                "emailVerified",
+                "email_verified",
+                "boolean",
+            ),
+        ],
+        "address" => vec![mapper(
+            "address",
+            "oidc-address-mapper",
+            EVERYWHERE,
+            &[
+                ("user.attribute.street", "street"),
+                ("user.attribute.locality", "locality"),
+                ("user.attribute.region", "region"),
+                ("user.attribute.postal_code", "postal_code"),
+                ("user.attribute.country", "country"),
+                ("user.attribute.formatted", "formatted"),
+            ],
+        )],
+        "phone" => vec![
+            attribute("phone number", "phoneNumber", "phone_number", "String"),
+            attribute(
+                "phone number verified",
+                "phoneNumberVerified",
+                "phone_number_verified",
+                "boolean",
+            ),
+        ],
+        "roles" => vec![
+            mapper(
+                "realm roles",
+                "oidc-usermodel-realm-role-mapper",
+                ACCESS,
+                &[
+                    (USER_ATTRIBUTE, "foo"),
+                    (CLAIM_NAME, "realm_access.roles"),
+                    (JSON_TYPE, "String"),
+                    (MULTIVALUED, "true"),
+                ],
+            ),
+            mapper(
+                "client roles",
+                "oidc-usermodel-client-role-mapper",
+                ACCESS,
+                &[
+                    (USER_ATTRIBUTE, "foo"),
+                    (CLAIM_NAME, "resource_access.${client_id}.roles"),
+                    (JSON_TYPE, "String"),
+                    (MULTIVALUED, "true"),
+                ],
+            ),
+            mapper(
+                "audience resolve",
+                "oidc-audience-resolve-mapper",
+                ACCESS,
+                &[],
+            ),
+        ],
+        "web-origins" => vec![mapper(
+            "allowed web origins",
+            "oidc-allowed-origins-mapper",
+            ACCESS,
+            &[],
+        )],
+        "microprofile-jwt" => vec![
+            attribute("upn", "username", "upn", "String"),
+            mapper(
+                "groups",
+                "oidc-usermodel-realm-role-mapper",
+                TOKENS,
+                &[
+                    (USER_ATTRIBUTE, "foo"),
+                    (CLAIM_NAME, "groups"),
+                    (JSON_TYPE, "String"),
+                    (MULTIVALUED, "true"),
+                ],
+            ),
+        ],
+        "acr" => vec![mapper("acr loa level", "oidc-acr-mapper", TOKENS, &[])],
+        "basic" => vec![
+            note("auth_time", NOTE_AUTH_TIME, "auth_time", "long", TOKENS),
+            mapper("sub", "oidc-sub-mapper", ACCESS, &[]),
+        ],
+        "service_account" => vec![
+            note("Client ID", "client_id", "client_id", "String", TOKENS),
+            note("Client Host", "clientHost", "clientHost", "String", TOKENS),
+            note(
+                "Client IP Address",
+                "clientAddress",
+                "clientAddress",
+                "String",
+                TOKENS,
+            ),
+        ],
+        "organization" => vec![mapper(
+            "organization",
+            "oidc-organization-membership-mapper",
+            TOKENS,
+            &[
+                (CLAIM_NAME, "organization"),
+                (JSON_TYPE, "String"),
+                (MULTIVALUED, "true"),
+            ],
+        )],
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mapper(kind: &str, config: &[(&str, &str)]) -> ProtocolMapper {
+        ProtocolMapper {
+            id: Uuid::now_v7(),
+            name: "m".into(),
+            protocol: OPENID_CONNECT.into(),
+            protocol_mapper: kind.into(),
+            config: config
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    fn access(kind: &str, config: &[(&str, &str)]) -> ProtocolMapper {
+        let mut mapper = mapper(kind, config);
+        mapper.config.insert(IN_ACCESS.into(), "true".into());
+        mapper
+    }
+
+    fn attribute(claim: &str, json_type: &str, more: &[(&str, &str)]) -> ProtocolMapper {
+        let mut config = vec![
+            (USER_ATTRIBUTE, "a"),
+            (CLAIM_NAME, claim),
+            (JSON_TYPE, json_type),
+        ];
+        config.extend(more);
+        access("oidc-usermodel-attribute-mapper", &config)
+    }
+
+    fn user(attributes: Value) -> Subject {
+        Subject {
+            id: "u1".into(),
+            username: Some("ada".into()),
+            attributes: attributes.as_object().cloned().unwrap_or_default(),
+            ..Subject::default()
+        }
+    }
+
+    fn run(mappers: &[ProtocolMapper], target: Target, subject: &Subject) -> Value {
+        Value::Object(
+            evaluate(
+                mappers,
+                target,
+                &TokenClient::default(),
+                subject,
+                &SignIn::default(),
+                &RoleClaims::default(),
+            )
+            .claims,
+        )
+    }
+
+    fn with_roles(mappers: &[ProtocolMapper], target: Target) -> Mapped {
+        let roles = RoleClaims {
+            realm: vec!["reader".into()],
+            clients: BTreeMap::from([
+                ("web".to_string(), vec!["admin".to_string()]),
+                ("api.v1".to_string(), vec!["write".to_string()]),
+            ]),
+        };
+        let client = TokenClient {
+            client_id: "web".into(),
+            known_audiences: vec!["api.v1".into()],
+            ..TokenClient::default()
+        };
+        evaluate(
+            mappers,
+            target,
+            &client,
+            &Subject::default(),
+            &SignIn::default(),
+            &roles,
+        )
+    }
+
+    #[test]
+    fn claim_paths_split_at_unescaped_dots() {
+        assert_eq!(claim_path("a.b.c"), ["a", "b", "c"]);
+        assert_eq!(claim_path(r"a\.b.c"), ["a.b", "c"]);
+        assert_eq!(claim_path(r"a\\b"), [r"a\b"]);
+    }
+
+    #[test]
+    fn attributes_convert_to_each_json_type() {
+        let cases = [
+            ("String", "7", json!("7")),
+            ("long", "9000000000", json!(9_000_000_000_i64)),
+            ("int", "7", json!(7)),
+            ("boolean", "TRUE", json!(true)),
+            ("boolean", "yes", json!(false)),
+            ("JSON", r#"{"x":[1]}"#, json!({"x": [1]})),
+        ];
+        for (json_type, raw, expected) in cases {
+            let claims = run(
+                &[attribute("org.dept", json_type, &[])],
+                Target::Access,
+                &user(json!({"a": [raw, "ignored"]})),
+            );
+            assert_eq!(claims, json!({"org": {"dept": expected}}), "{json_type}");
+        }
+        // What does not convert is left out, not written as null.
+        for (json_type, raw) in [("long", "x"), ("int", "9000000000"), ("JSON", "{")] {
+            let claims = run(
+                &[attribute("c", json_type, &[])],
+                Target::Access,
+                &user(json!({"a": [raw]})),
+            );
+            assert_eq!(claims, json!({}), "{json_type}");
+        }
+    }
+
+    #[test]
+    fn multivalued_attributes_are_lists_and_join_at_one_claim() {
+        let all = attribute("c", "int", &[(MULTIVALUED, "true")]);
+        let subject = user(json!({"a": ["1", "2"]}));
+        assert_eq!(
+            run(&[all.clone(), all], Target::Access, &subject),
+            json!({"c": [1, 2]})
+        );
+    }
+
+    #[test]
+    fn a_path_through_a_value_writes_nothing() {
+        let subject = user(json!({"a": ["x"]}));
+        assert_eq!(
+            run(
+                &[
+                    attribute("c", "String", &[]),
+                    attribute("c.d", "String", &[])
+                ],
+                Target::Access,
+                &subject
+            ),
+            json!({"c": "x"})
+        );
+    }
+
+    #[test]
+    fn each_token_has_its_switch_with_keycloaks_defaults() {
+        let subject = user(json!({"a": ["x"]}));
+        let claims = |config: &[(&str, &str)], target| {
+            let mut all = vec![(USER_ATTRIBUTE, "a"), (CLAIM_NAME, "c")];
+            all.extend(config);
+            run(
+                &[mapper("oidc-usermodel-attribute-mapper", &all)],
+                target,
+                &subject,
+            ) != json!({})
+        };
+        let targets = [
+            Target::Access,
+            Target::Id,
+            Target::UserInfo,
+            Target::Introspection,
+        ];
+        let on = |config: &[(&str, &str)]| targets.map(|t| claims(config, t));
+        assert_eq!(on(&[]), [false, false, false, false]);
+        // UserInfo follows the ID token, introspection the access token.
+        assert_eq!(on(&[(IN_ID, "true")]), [false, true, true, false]);
+        assert_eq!(on(&[(IN_ACCESS, "true")]), [true, false, false, true]);
+        assert_eq!(
+            on(&[(IN_ID, "true"), (IN_USERINFO, "false")]),
+            [false, true, false, false]
+        );
+        assert_eq!(
+            on(&[(IN_ACCESS, "false"), (IN_INTROSPECTION, "true")]),
+            [false, false, false, true]
+        );
+    }
+
+    #[test]
+    fn group_attributes_fill_in_and_aggregate() {
+        let mut subject = user(json!({}));
+        let level = |v: &str| json!({"a": [v]}).as_object().cloned().unwrap_or_default();
+        subject.groups = vec![GroupMembership {
+            name: "child".into(),
+            path: "/parent/child".into(),
+            attributes: vec![level("child"), level("parent")],
+        }];
+        let plain = attribute("c", "String", &[(MULTIVALUED, "true")]);
+        let all = attribute("c", "String", &[(MULTIVALUED, "true"), (AGGREGATE, "true")]);
+        assert_eq!(
+            run(std::slice::from_ref(&plain), Target::Access, &subject),
+            json!({"c": ["child"]})
+        );
+        subject.attributes = level("own");
+        assert_eq!(
+            run(&[plain], Target::Access, &subject),
+            json!({"c": ["own"]})
+        );
+        assert_eq!(
+            run(&[all], Target::Access, &subject),
+            json!({"c": ["own", "child", "parent"]})
+        );
+        let groups = |full: &str| {
+            access(
+                "oidc-group-membership-mapper",
+                &[(CLAIM_NAME, "groups"), (FULL_PATH, full)],
+            )
+        };
+        assert_eq!(
+            run(&[groups("true")], Target::Access, &subject),
+            json!({"groups": ["/parent/child"]})
+        );
+        assert_eq!(
+            run(&[groups("false")], Target::Access, &subject),
+            json!({"groups": ["child"]})
+        );
+    }
+
+    #[test]
+    fn role_mappers_run_after_hardcoded_and_renamed_roles() {
+        let mut mappers = builtin_mappers("roles");
+        mappers.push(mapper("oidc-hardcoded-role-mapper", &[(ROLE, "extra")]));
+        mappers.push(mapper("oidc-hardcoded-role-mapper", &[(ROLE, "crm.agent")]));
+        mappers.push(mapper(
+            "oidc-role-name-mapper",
+            &[(ROLE, "reader"), (NEW_ROLE_NAME, "web.viewer")],
+        ));
+        let mapped = with_roles(&mappers, Target::Access);
+        assert_eq!(
+            Value::Object(mapped.claims),
+            json!({
+                "realm_access": {"roles": ["extra"]},
+                "resource_access": {
+                    "api.v1": {"roles": ["write"]},
+                    "crm": {"roles": ["agent"]},
+                    "web": {"roles": ["admin", "viewer"]},
+                }
+            })
+        );
+        // The client itself is not one of its audiences.
+        assert_eq!(mapped.audiences, ["api.v1", "crm"]);
+        // Roles are not in the ID token unless a mapper puts them there.
+        assert!(with_roles(&mappers, Target::Id).claims.is_empty());
+    }
+
+    #[test]
+    fn role_mappers_prefix_and_pick_a_client() {
+        let roles = access(
+            "oidc-usermodel-client-role-mapper",
+            &[
+                (CLAIM_NAME, "roles"),
+                (MULTIVALUED, "true"),
+                (CLIENT_ROLE_PREFIX, "${client_id}:"),
+            ],
+        );
+        assert_eq!(
+            Value::Object(with_roles(&[roles], Target::Access).claims),
+            json!({"roles": ["api.v1:write", "web:admin"]})
+        );
+        let one = access(
+            "oidc-usermodel-client-role-mapper",
+            &[
+                (CLAIM_NAME, "roles"),
+                (MULTIVALUED, "true"),
+                (ROLE_CLIENT_ID, "web"),
+            ],
+        );
+        assert_eq!(
+            Value::Object(with_roles(&[one], Target::Access).claims),
+            json!({"roles": ["admin"]})
+        );
+    }
+
+    #[test]
+    fn audiences_are_known_clients_or_custom() {
+        let audience = |key: &str, value: &str| access("oidc-audience-mapper", &[(key, value)]);
+        let mapped = with_roles(
+            &[
+                audience(CLIENT_AUDIENCE, "api.v1"),
+                audience(CLIENT_AUDIENCE, "gone"),
+                audience(CUSTOM_AUDIENCE, "https://x.example"),
+            ],
+            Target::Access,
+        );
+        assert_eq!(mapped.audiences, ["api.v1", "https://x.example"]);
+    }
+
+    #[test]
+    fn no_mapper_writes_a_claim_the_server_relies_on() {
+        for claim in RESERVED_CLAIMS {
+            let mapper = attribute(claim, "String", &[]);
+            assert!(validate(&mapper).is_err(), "{claim} was accepted");
+            // Nor one below it, nor when it got stored anyway.
+            let below = attribute(&format!("{claim}.x"), "String", &[]);
+            assert!(validate(&below).is_err(), "{claim}.x was accepted");
+            let subject = user(json!({"a": ["forged"]}));
+            assert_eq!(run(&[mapper, below], Target::Access, &subject), json!({}));
+        }
+        for claim in ["realm_access.roles", "resource_access.web.roles", r"iss"] {
+            let mapper = attribute(claim, "String", &[(MULTIVALUED, "true")]);
+            assert!(validate(&mapper).is_err(), "{claim} was accepted");
+        }
+        // Escaping does not get around it.
+        assert!(validate(&attribute(r"\iss", "String", &[])).is_err());
+        // Another client's name cannot redirect a role mapper elsewhere.
+        assert_eq!(claim_path(&escape("a.b")), ["a.b"]);
+    }
+
+    #[test]
+    fn mappers_without_an_effect_here_are_refused() {
+        let refused = [
+            mapper("oidc-script-based-protocol-mapper", &[]),
+            mapper("oidc-sha256-pairwise-sub-mapper", &[]),
+            mapper("saml-role-list-mapper", &[]),
+            mapper("made-up", &[]),
+            mapper("oidc-usermodel-attribute-mapper", &[(CLAIM_NAME, "c")]),
+            mapper("oidc-usermodel-attribute-mapper", &[(USER_ATTRIBUTE, "a")]),
+            mapper(
+                "oidc-usermodel-property-mapper",
+                &[(CLAIM_NAME, "c"), (USER_ATTRIBUTE, "shoeSize")],
+            ),
+            mapper(
+                "oidc-usersessionmodel-note-mapper",
+                &[(CLAIM_NAME, "c"), (SESSION_NOTE, "FEDERATED_ACCESS_TOKEN")],
+            ),
+            mapper("oidc-audience-mapper", &[]),
+            mapper("oidc-sub-mapper", &[(IN_ACCESS, "false")]),
+            attribute("c", "decimal", &[]),
+            attribute("c", "String", &[(IN_TOKEN_RESPONSE, "true")]),
+            attribute("a..b", "String", &[]),
+            ProtocolMapper {
+                protocol: "saml".into(),
+                ..attribute("c", "String", &[])
+            },
+        ];
+        for mapper in refused {
+            assert!(validate(&mapper).is_err(), "accepted {mapper:?}");
+        }
+    }
+
+    #[test]
+    fn built_in_mappers_are_valid_and_carry_the_standard_claims() {
+        for scope in [
+            "profile",
+            "email",
+            "address",
+            "phone",
+            "roles",
+            "web-origins",
+            "microprofile-jwt",
+            "acr",
+            "basic",
+            "service_account",
+            "organization",
+        ] {
+            let mappers = builtin_mappers(scope);
+            assert!(!mappers.is_empty(), "{scope}");
+            for mapper in mappers {
+                assert_eq!(validate(&mapper), Ok(()), "{scope}: {mapper:?}");
+            }
+        }
+        assert!(builtin_mappers("offline_access").is_empty());
+        let mut subject = user(json!({"nickname": ["countess"]}));
+        subject.profile = UserProfile {
+            given_name: Some("Ada".into()),
+            family_name: Some("Lovelace".into()),
+            email: Some("ada@example.test".into()),
+            email_verified: Some(true),
+            nickname: Some("not this one".into()),
+            ..UserProfile::default()
+        };
+        let mut mappers = builtin_mappers("profile");
+        mappers.extend(builtin_mappers("email"));
+        assert_eq!(
+            run(&mappers, Target::Id, &subject),
+            json!({
+                "name": "Ada Lovelace",
+                "given_name": "Ada",
+                "family_name": "Lovelace",
+                "nickname": "countess",
+                "preferred_username": "ada",
+                "email": "ada@example.test",
+                "email_verified": true,
+            })
+        );
+    }
+
+    #[test]
+    fn a_phone_number_and_its_verification_come_from_one_place() {
+        let mut subject = user(json!({"phoneNumberVerified": ["true"]}));
+        subject.profile.phone_number = Some("+5511999990000".into());
+        subject.profile.phone_number_verified = Some(false);
+        assert_eq!(
+            run(&builtin_mappers("phone"), Target::Id, &subject),
+            json!({"phone_number": "+5511999990000", "phone_number_verified": false})
+        );
+    }
+
+    #[test]
+    fn sign_in_claims_come_from_the_server() {
+        let mut mappers = builtin_mappers("acr");
+        mappers.extend(builtin_mappers("basic"));
+        mappers.push(access("oidc-amr-mapper", &[]));
+        mappers.push(access("oidc-session-state-mapper", &[]));
+        mappers.push(access("oidc-nonce-backwards-compatible-mapper", &[]));
+        let sign_in = SignIn {
+            auth_time: Some(1_700_000_000),
+            acr: Some("1".into()),
+            amr: Some(vec!["pwd".into()]),
+            session_id: Some("s".into()),
+            nonce: Some("n".into()),
+            ..SignIn::default()
+        };
+        let mapped = evaluate(
+            &mappers,
+            Target::Access,
+            &TokenClient::default(),
+            &Subject::default(),
+            &sign_in,
+            &RoleClaims::default(),
+        );
+        assert_eq!(
+            Value::Object(mapped.claims),
+            json!({"auth_time": 1_700_000_000, "acr": "1", "amr": ["pwd"],
+                   "session_state": "s", "nonce": "n"})
+        );
+    }
+
+    #[test]
+    fn older_exports_get_the_switches_keycloak_shows() {
+        let effective = mapper(
+            "oidc-usermodel-attribute-mapper",
+            &[(IN_ID, "true"), (IN_ACCESS, "false")],
+        )
+        .effective();
+        assert_eq!(effective.config[IN_USERINFO], "true");
+        assert_eq!(effective.config[IN_INTROSPECTION], "false");
+        let origins = mapper("oidc-allowed-origins-mapper", &[]).effective();
+        assert_eq!(origins.config[IN_ACCESS], "true");
+        assert_eq!(origins.config[IN_INTROSPECTION], "true");
+    }
+}

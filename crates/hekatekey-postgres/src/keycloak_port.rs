@@ -8,13 +8,16 @@ use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::keycloak_storage::{
     BuiltinScope, ClientScopeRow, CredentialDates, KeycloakRealm, KeycloakRole, KeycloakStore,
-    RoleClaims, RoleHolder, ServiceAccount,
+    MapperContainer, MapperWrite, RoleClaims, RoleHolder, ServiceAccount, TokenConfiguration,
 };
+use hekatekey_identity::protocol_mapper::{ProtocolMapper, Subject};
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::{keycloak_admin_store, keycloak_service_account_store, keycloak_store};
+use crate::{
+    keycloak_admin_store, keycloak_mapper_store, keycloak_service_account_store, keycloak_store,
+};
 
 /// The Keycloak-compatible surface's storage.
 #[derive(Clone)]
@@ -150,8 +153,9 @@ impl KeycloakStore for PgKeycloakStore {
         &self,
         org_id: Uuid,
         scope: &ClientScopeRow,
+        mappers: &[ProtocolMapper],
     ) -> Result<bool, Error> {
-        keycloak_admin_store::create_client_scope(&self.pool, org_id, scope).await
+        keycloak_admin_store::create_client_scope(&self.pool, org_id, scope, mappers).await
     }
 
     async fn update_client_scope(
@@ -210,6 +214,14 @@ impl KeycloakStore for PgKeycloakStore {
         keycloak_admin_store::set_client_scope_link(&self.pool, client_id, scope_id, optional).await
     }
 
+    async fn set_client_scope_links(
+        &self,
+        client_id: &str,
+        links: &[(Uuid, bool)],
+    ) -> Result<(), Error> {
+        keycloak_admin_store::set_client_scope_links(&self.pool, client_id, links).await
+    }
+
     async fn remove_client_scope_link(
         &self,
         client_id: &str,
@@ -218,6 +230,73 @@ impl KeycloakStore for PgKeycloakStore {
     ) -> Result<(), Error> {
         keycloak_admin_store::remove_client_scope_link(&self.pool, client_id, scope_id, optional)
             .await
+    }
+
+    async fn all_protocol_mappers(
+        &self,
+        org_id: Uuid,
+    ) -> Result<HashMap<MapperContainer, Vec<ProtocolMapper>>, Error> {
+        keycloak_mapper_store::all(&self.pool, org_id).await
+    }
+
+    async fn protocol_mappers(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+    ) -> Result<Vec<ProtocolMapper>, Error> {
+        keycloak_mapper_store::of(&self.pool, org_id, container).await
+    }
+
+    async fn add_protocol_mappers(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+        mappers: &[ProtocolMapper],
+    ) -> Result<bool, Error> {
+        keycloak_mapper_store::add(&self.pool, org_id, container, mappers).await
+    }
+
+    async fn update_protocol_mapper(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+        mapper: &ProtocolMapper,
+    ) -> Result<MapperWrite, Error> {
+        keycloak_mapper_store::update(&self.pool, org_id, container, mapper).await
+    }
+
+    async fn delete_protocol_mapper(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+        mapper_id: Uuid,
+    ) -> Result<bool, Error> {
+        keycloak_mapper_store::delete(&self.pool, org_id, container, mapper_id).await
+    }
+
+    async fn replace_protocol_mappers(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+        mappers: &[ProtocolMapper],
+    ) -> Result<(), Error> {
+        keycloak_mapper_store::replace(&self.pool, org_id, container, mappers).await
+    }
+
+    async fn token_configuration(
+        &self,
+        org_id: Uuid,
+        client_id: &str,
+    ) -> Result<TokenConfiguration, Error> {
+        keycloak_mapper_store::token_configuration(&self.pool, org_id, client_id).await
+    }
+
+    async fn token_subject(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Option<(Subject, RoleClaims)>, Error> {
+        keycloak_mapper_store::token_subject(&self.pool, org_id, user_id).await
     }
 
     async fn user_profile_config(&self, org_id: Uuid) -> Result<Option<Value>, Error> {

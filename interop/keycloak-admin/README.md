@@ -10,7 +10,7 @@ Hekatekey binary, and against a real Keycloak to compare:
 |---|---|---|
 | `@keycloak/keycloak-admin-client` (npm) | `admin-client.mjs` | 78 steps: admin-cli sign-in, realm (unmapped fields kept, events config), clients and secrets, service account, realm and client roles with a composite, a group tree, users (CRUD, search, count, paging, reset password, credentials, user profile), group and role mappings, client scopes (CRUD, realm and client default/optional), attack detection, keys, events, admin events, sessions, logout, logout-all, push-revocation, deletes |
 | `python-keycloak` `KeycloakAdmin` (PyPI) | `python_keycloak_check.py` | 88 steps over the same ground, through python-keycloak's own calls |
-| `keycloak/keycloak` Terraform provider | `terraform/main.tf` | `apply` of a realm (with attributes), its events config, a client scope, the realm's and a client's scope assignments, a confidential client, realm, client and composite roles, a group tree, group roles, a user with a password, groups and roles; then a `plan` that must be empty; then `destroy` |
+| `keycloak/keycloak` Terraform provider | `terraform/main.tf` | `apply` of a realm (with attributes), its events config, a client scope with a user attribute mapper, the realm's and a client's scope assignments, a confidential client with audience, group, role and hardcoded claim mappers, realm, client and composite roles, a group tree, group roles, a user with a password, groups and roles; then a `plan` that must be empty; then `destroy` |
 
 ## Run
 
@@ -106,8 +106,9 @@ Hekatekey's real ones: 600 s access tokens, refresh families that rotate
   (whole hours) are the organization's settings; the others follow the
   deployment, and another value is refused (400).
 - Events are Hekatekey's audit log: always recorded, never deleted
-  (`DELETE /events` is 501). Client scopes are kept on the Admin side; the
-  token side and their protocol mappers are not there yet. The user
+  (`DELETE /events` is 501). A protocol mapper that would
+  have no effect (scripts, pairwise subject) or that writes a claim the
+  server relies on (`sub`, `scope`, `client_id`, ...) is refused (400). The user
   profile is stored, not enforced. Keys have no `publicKey` or
   `certificate` (the JWKS has the keys).
 - `defaultSignatureAlgorithm` accepts `ML-DSA-65`, `ML-DSA-87`, `ES256`,

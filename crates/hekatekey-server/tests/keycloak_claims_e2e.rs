@@ -1,6 +1,6 @@
 //! Keycloak's claims in tokens of an imported realm, over real HTTP: an
 //! application migrated from Keycloak keeps its `sub`, `preferred_username`,
-//! `azp` and `aud`, and gets `allowed-origins` and `groups` the way
+//! `azp` and `aud`, and gets `allowed-origins` and its mapper's `groups` as
 //! Keycloak 26 issues them (`TokenManager.initToken`,
 //! `AllowedWebOriginsProtocolMapper`, `GroupMembershipMapper`,
 //! `AudienceResolveProtocolMapper`). Skipped without
@@ -35,7 +35,13 @@ fn export() -> Value {
             "redirectUris": [REDIRECT],
             "webOrigins": ["+", SPA],
             "standardFlowEnabled": true,
-            "serviceAccountsEnabled": true
+            "serviceAccountsEnabled": true,
+            "protocolMappers": [{
+                "name": "groups", "protocol": "openid-connect",
+                "protocolMapper": "oidc-group-membership-mapper",
+                "config": { "claim.name": "groups", "full.path": "true",
+                            "access.token.claim": "true" }
+            }]
         }],
         "roles": {
             "realm": [{ "name": "auditor" }],
@@ -205,7 +211,6 @@ async fn an_imported_realm_issues_keycloaks_claims() {
     assert_eq!(at["azp"], "acme-web");
     assert_eq!(at["preferred_username"], "service-account-acme-web");
     assert_eq!(at["sub"], ROBOT_ID, "the service account keeps its id too");
-    assert_eq!(at["clientId"], "acme-web");
     let roles = at["realm_access"]["roles"].as_array().unwrap();
     assert!(roles.contains(&json!("auditor")), "{roles:?}");
     assert_eq!(

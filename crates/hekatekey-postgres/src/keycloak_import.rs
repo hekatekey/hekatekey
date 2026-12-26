@@ -1,8 +1,8 @@
 //! Migration from Keycloak: the writing half. [`import`] applies a
 //! [`hekatekey_identity::keycloak_import::ImportPlan`] in ONE transaction:
-//! the organization (by slug), its settings, roles, groups, clients and
-//! users with their password hashes and TOTP secrets, and the clients'
-//! service accounts. A dry run does
+//! the organization (by slug), its settings, client scopes, roles, groups,
+//! clients (with their scopes and protocol mappers) and users with their
+//! password hashes and TOTP secrets, and the clients' service accounts. A dry run does
 //! exactly the same work and rolls back, so its counts are the real ones.
 //!
 //! Re-running an import is idempotent: everything is found again through
@@ -18,19 +18,23 @@
 //! - an account that existed before the import (same email): it joins the
 //!   organization, but its password, MFA and profile are left alone.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use hekatekey_core::Error;
 use hekatekey_identity::client::{hash_client_secret, verify_client_secret_hash};
+use hekatekey_identity::client_scope;
 use hekatekey_identity::keycloak_admin_roles::{realm_management_client_id, REALM_MANAGEMENT};
 use hekatekey_identity::keycloak_import::{
-    Finding, ImportPlan, PlannedClient, PlannedServiceAccount, PlannedUser, Severity,
+    Finding, ImportPlan, PlannedClient, PlannedServiceAccount, PlannedUser, ScopeNames, Severity,
 };
-use hekatekey_identity::keycloak_storage::{service_account_username, ServiceAccount};
+use hekatekey_identity::keycloak_storage::{
+    service_account_username, MapperContainer, ServiceAccount,
+};
 use hekatekey_identity::oauth_client::{
     client_subject_uuid, validate_metadata, ClientSource, NewOAuthClient, RegistrationPolicy,
     GRANT_CLIENT_CREDENTIALS,
 };
+use hekatekey_identity::oidc::OPENID_SCOPES;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -38,6 +42,8 @@ use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+use crate::keycloak_admin_store;
+use crate::keycloak_mapper_store;
 use crate::keycloak_service_account_store;
 use crate::keycloak_store;
 use crate::oidc_store::{put_client_policy, StoredClientPolicy};
@@ -65,6 +71,7 @@ pub struct ImportSummary {
     pub passwords_kept: usize,
     pub totp_imported: usize,
     pub service_accounts: usize,
+    pub client_scopes: usize,
     pub groups: usize,
     pub roles: usize,
     /// Secrets generated for clients the export masked. Shown once.
@@ -178,6 +185,7 @@ pub async fn import(
 
     write_settings(&mut tx, org_id, plan, run, &mut summary).await?;
 
+    let scopes = write_client_scopes(&mut tx, org_id, plan, policy, &mut summary).await?;
     let mut client_policy = policy.clone();
     if let Some(alg) = plan.organization_settings.signing_algorithm.as_deref() {
         if let Some(pos) = client_policy.id_token_algs.iter().position(|a| a == alg) {
@@ -190,6 +198,7 @@ pub async fn import(
         if let Some(id) =
             write_client(&mut tx, org_id, client, &client_policy, &mut summary).await?
         {
+            write_client_claims(&mut tx, org_id, client, &id, &scopes, &mut summary).await?;
             clients.insert(client.keycloak_client_id.as_str(), id);
         }
     }
@@ -342,6 +351,135 @@ async fn write_settings(
         );
     }
     Ok(())
+}
+
+/// Write the realm's client scopes, their mappers and the scopes new
+/// clients get; the id of every scope of the realm by its name.
+async fn write_client_scopes(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    plan: &ImportPlan,
+    policy: &RegistrationPolicy,
+    summary: &mut ImportSummary,
+) -> Result<HashMap<String, Uuid>, Error> {
+    keycloak_admin_store::seed_client_scopes_in(tx, org_id, &client_scope::builtins()).await?;
+    for scope in &plan.client_scopes {
+        let scope_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO hekatekey_keycloak_client_scopes (scope_id, org_id, name, representation) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (org_id, name) DO UPDATE SET representation = EXCLUDED.representation \
+             RETURNING scope_id",
+        )
+        .bind(Uuid::now_v7())
+        .bind(org_id)
+        .bind(&scope.name)
+        .bind(&scope.representation)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        keycloak_mapper_store::replace_in(
+            tx,
+            org_id,
+            &MapperContainer::Scope(scope_id),
+            &scope.mappers,
+        )
+        .await?;
+        if policy.known_scopes.contains(&scope.name) && !OPENID_SCOPES.contains(&&*scope.name) {
+            finding(
+                summary,
+                Severity::Info,
+                format!("client-scope:{}", scope.name),
+                "is also an API scope of the deployment's catalog: its mappers are imported, \
+                 but a client gets the name in its tokens only once registered for it"
+                    .to_string(),
+            );
+        }
+        summary.client_scopes += 1;
+    }
+    let ids: HashMap<String, Uuid> = sqlx::query_as::<_, (String, Uuid)>(
+        "SELECT name, scope_id FROM hekatekey_keycloak_client_scopes WHERE org_id = $1",
+    )
+    .bind(org_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db_err)?
+    .into_iter()
+    .collect();
+    if let Some(names) = &plan.default_client_scopes {
+        let links = scope_links(names, &ids, "client-scopes", summary);
+        sqlx::query("DELETE FROM hekatekey_keycloak_realm_default_scopes WHERE org_id = $1")
+            .bind(org_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+        let (scopes, optional): (Vec<Uuid>, Vec<bool>) = links.into_iter().unzip();
+        sqlx::query(
+            "INSERT INTO hekatekey_keycloak_realm_default_scopes (org_id, scope_id, optional) \
+             SELECT $1, scope_id, optional \
+             FROM unnest($2::uuid[], $3::boolean[]) AS l (scope_id, optional)",
+        )
+        .bind(org_id)
+        .bind(scopes)
+        .bind(optional)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+    }
+    Ok(ids)
+}
+
+/// `names` as `(scope_id, optional)`; a name the realm has no scope for is
+/// reported.
+fn scope_links(
+    names: &ScopeNames,
+    ids: &HashMap<String, Uuid>,
+    subject: &str,
+    summary: &mut ImportSummary,
+) -> Vec<(Uuid, bool)> {
+    let mut links: Vec<(Uuid, bool)> = Vec::new();
+    let named = names.default.iter().map(|name| (name, false));
+    for (name, optional) in named.chain(names.optional.iter().map(|name| (name, true))) {
+        match ids.get(name) {
+            Some(id) if links.iter().any(|(linked, _)| linked == id) => {}
+            Some(id) => links.push((*id, optional)),
+            None => finding(
+                summary,
+                Severity::Unmapped,
+                subject.to_string(),
+                format!("client scope {name:?} is not in the realm"),
+            ),
+        }
+    }
+    links
+}
+
+/// Write the client scopes and protocol mappers of `client`.
+async fn write_client_claims(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    client: &PlannedClient,
+    client_id: &str,
+    scopes: &HashMap<String, Uuid>,
+    summary: &mut ImportSummary,
+) -> Result<(), Error> {
+    let subject = format!("client:{}", client.keycloak_client_id);
+    if let Some(names) = &client.client_scopes {
+        let mut links = scope_links(names, scopes, &subject, summary);
+        // What its own tokens say of the request comes from this scope.
+        if let Some(id) = scopes.get("service_account") {
+            if uses_client_credentials(client) && !links.iter().any(|(linked, _)| linked == id) {
+                links.push((*id, false));
+            }
+        }
+        keycloak_admin_store::set_client_scope_links_in(tx, client_id, &links).await?;
+    }
+    keycloak_mapper_store::replace_in(
+        tx,
+        org_id,
+        &MapperContainer::Client(client_id.to_string()),
+        &client.protocol_mappers,
+    )
+    .await
 }
 
 async fn write_client(

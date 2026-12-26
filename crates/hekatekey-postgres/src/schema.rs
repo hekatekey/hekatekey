@@ -1043,6 +1043,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "Keycloak service accounts, their roles and groups",
         sql: crate::keycloak_service_account_store::MIGRATIONS,
     },
+    Migration {
+        version: "0016_keycloak_protocol_mappers",
+        description: "Keycloak protocol mappers of client scopes and clients",
+        sql: crate::keycloak_mapper_store::MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.

@@ -9,8 +9,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Map, Value};
 use uuid::Uuid;
+
+use crate::protocol_mapper::{ProtocolMapper, Subject};
 
 /// The custom Keycloak roles a member holds, directly, through a group or
 /// one of its parent groups, and through composites, expanded.
@@ -37,6 +40,145 @@ pub struct BuiltinScope {
     pub name: &'static str,
     pub representation: Value,
     pub optional: Option<bool>,
+    pub mappers: Vec<ProtocolMapper>,
+}
+
+/// What protocol mappers hang on.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MapperContainer {
+    /// A client scope, by its id.
+    Scope(Uuid),
+    /// A client, by its Hekatekey id.
+    Client(String),
+}
+
+/// How a write of a protocol mapper ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapperWrite {
+    Written,
+    /// The container has another mapper of that name.
+    NameTaken,
+    Missing,
+}
+
+/// A client scope a client has, with its mappers.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct TokenScope {
+    pub scope_id: Uuid,
+    pub name: String,
+    /// Applies only when the request asks for it by name.
+    pub optional: bool,
+    /// ClientScopeRepresentation.attributes.
+    #[serde(default)]
+    pub attributes: Map<String, Value>,
+    #[serde(default)]
+    pub mappers: Vec<ProtocolMapper>,
+    /// Its name is also an API scope's of the deployment's catalog, which
+    /// only a client registered for it may have: the client scope brings
+    /// its mappers, never the name.
+    #[serde(default)]
+    pub api: bool,
+}
+
+impl TokenScope {
+    fn attribute(&self, name: &str) -> Option<&str> {
+        self.attributes.get(name).and_then(Value::as_str)
+    }
+
+    /// Whether the scope's name goes in the token's `scope`
+    /// (`ClientScopeModel.isIncludeInTokenScope`: on unless switched off).
+    pub fn in_token_scope(&self) -> bool {
+        self.attribute("include.in.token.scope")
+            .is_none_or(|v| v.eq_ignore_ascii_case("true"))
+    }
+
+    /// Whether the user is asked for it on the consent page
+    /// (`isDisplayOnConsentScreen`: on unless switched off).
+    pub fn on_consent_screen(&self) -> bool {
+        self.attribute("display.on.consent.screen")
+            .is_none_or(|v| v.eq_ignore_ascii_case("true"))
+    }
+
+    /// The text the consent page shows for it, when it has one of its own.
+    pub fn consent_text(&self) -> Option<&str> {
+        self.attribute("consent.screen.text")
+            .filter(|text| !text.trim().is_empty())
+    }
+}
+
+/// What a client's tokens are made from, read in one statement.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TokenConfiguration {
+    /// The realm has its built-in scopes and their mappers.
+    pub seeded: bool,
+    /// Keycloak's `clientId` (the Hekatekey id for a client without one).
+    pub client_id: String,
+    /// The client's scopes; the realm's defaults for a client that has not
+    /// got its own yet.
+    pub scopes: Vec<TokenScope>,
+    /// The client's own mappers.
+    pub mappers: Vec<ProtocolMapper>,
+    pub redirect_uris: Vec<String>,
+    pub web_origins: Vec<String>,
+    /// Whether the user is asked for consent.
+    pub asks_consent: bool,
+    /// The `clientId`s the mappers name as audiences that exist.
+    pub known_audiences: Vec<String>,
+}
+
+impl TokenConfiguration {
+    /// The scopes a token has: the default ones, and the optional ones
+    /// `requested` names (`TokenManager.getRequestedClientScopes`). A
+    /// default scope the user is asked about counts only when they granted
+    /// it: `granted` is what they did, `None` for a token no user is asked
+    /// about.
+    pub fn applied<'a>(
+        &'a self,
+        requested: &'a [String],
+        granted: Option<&'a [String]>,
+    ) -> impl Iterator<Item = &'a TokenScope> {
+        self.scopes.iter().filter(move |scope| {
+            if scope.optional {
+                return requested.contains(&scope.name);
+            }
+            granted.is_none_or(|granted| {
+                !self.asks_consent || !scope.on_consent_screen() || granted.contains(&scope.name)
+            })
+        })
+    }
+
+    /// `requested` with the default scopes that belong in the token's
+    /// `scope` or on the consent page, sorted.
+    pub fn with_defaults(&self, requested: &[String]) -> Vec<String> {
+        let mut all: Vec<String> = requested.to_vec();
+        all.extend(
+            self.scopes
+                .iter()
+                .filter(|s| !s.optional && !s.api && (s.in_token_scope() || s.on_consent_screen()))
+                .map(|s| s.name.clone()),
+        );
+        all.sort();
+        all.dedup();
+        all
+    }
+
+    /// The token's `scope`: what was requested, less the client scopes kept
+    /// out of it, and the applied scopes that belong in it.
+    pub fn scope_claim(&self, requested: &[String], granted: Option<&[String]>) -> String {
+        let mut names: Vec<&str> = requested
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !self.scopes.iter().any(|s| s.name == *name && !s.api))
+            .collect();
+        names.extend(
+            self.applied(requested, granted)
+                .filter(|s| s.in_token_scope() && !s.api)
+                .map(|s| s.name.as_str()),
+        );
+        names.sort_unstable();
+        names.dedup();
+        names.join(" ")
+    }
 }
 
 /// A stored realm or client role (membership roles are not stored).
@@ -163,7 +305,9 @@ pub trait KeycloakStore: Send + Sync {
     /// Replace the stored fields of a realm's representation.
     async fn set_realm_document(&self, org_id: Uuid, document: &Value) -> Result<(), Error>;
 
-    /// Give the realm its built-in client scopes, the first time only.
+    /// Give the realm its built-in client scopes and their mappers, the first
+    /// time only. A realm that got its scopes before they had mappers gets
+    /// the mappers, once.
     async fn seed_client_scopes(
         &self,
         org_id: Uuid,
@@ -173,11 +317,13 @@ pub trait KeycloakStore: Send + Sync {
     /// The realm's client scopes, by name.
     async fn client_scopes(&self, org_id: Uuid) -> Result<Vec<ClientScopeRow>, Error>;
 
-    /// Create a client scope; `false` when the realm has one by that name.
+    /// Create a client scope with its mappers; `false` when the realm has one
+    /// by that name.
     async fn create_client_scope(
         &self,
         org_id: Uuid,
         scope: &ClientScopeRow,
+        mappers: &[ProtocolMapper],
     ) -> Result<bool, Error>;
 
     /// Replace a client scope's name and representation; `false` when the new
@@ -230,6 +376,13 @@ pub trait KeycloakStore: Send + Sync {
         optional: bool,
     ) -> Result<(), Error>;
 
+    /// Make `links` (`(scope_id, optional)`) the client's only scopes.
+    async fn set_client_scope_links(
+        &self,
+        client_id: &str,
+        links: &[(Uuid, bool)],
+    ) -> Result<(), Error>;
+
     /// Take the scope off the client's default (or optional) scopes.
     async fn remove_client_scope_link(
         &self,
@@ -237,6 +390,67 @@ pub trait KeycloakStore: Send + Sync {
         scope_id: Uuid,
         optional: bool,
     ) -> Result<(), Error>;
+
+    /// Every protocol mapper of the realm's scopes and clients, by name.
+    async fn all_protocol_mappers(
+        &self,
+        org_id: Uuid,
+    ) -> Result<HashMap<MapperContainer, Vec<ProtocolMapper>>, Error>;
+
+    /// The mappers of one scope or client, by name.
+    async fn protocol_mappers(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+    ) -> Result<Vec<ProtocolMapper>, Error>;
+
+    /// Add mappers: all of them, or none and `false` when a name is taken.
+    async fn add_protocol_mappers(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+        mappers: &[ProtocolMapper],
+    ) -> Result<bool, Error>;
+
+    /// Replace the mapper with `mapper`'s id.
+    async fn update_protocol_mapper(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+        mapper: &ProtocolMapper,
+    ) -> Result<MapperWrite, Error>;
+
+    /// Delete a mapper; `false` when the container has none by that id.
+    async fn delete_protocol_mapper(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+        mapper_id: Uuid,
+    ) -> Result<bool, Error>;
+
+    /// Make `mappers` the container's only ones. One of the same protocol and
+    /// name keeps its id.
+    async fn replace_protocol_mappers(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+        mappers: &[ProtocolMapper],
+    ) -> Result<(), Error>;
+
+    /// What the tokens of client `client_id` are made from in realm `org_id`.
+    async fn token_configuration(
+        &self,
+        org_id: Uuid,
+        client_id: &str,
+    ) -> Result<TokenConfiguration, Error>;
+
+    /// The member `user_id` as the mappers see them, and the roles they hold
+    /// ([`RoleClaims`]).
+    async fn token_subject(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Option<(Subject, RoleClaims)>, Error>;
 
     /// The realm's user profile configuration, if one was written.
     async fn user_profile_config(&self, org_id: Uuid) -> Result<Option<Value>, Error>;

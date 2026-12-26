@@ -66,7 +66,9 @@ errors, nothing was written), `1` any other failure.
 | `frontchannelLogout` + `frontchannel.logout.url` | `frontchannel_logout_uri`. |
 | `backchannel.logout.url`, `backchannel.logout.session.required` | `backchannel_logout_uri`, `backchannel_logout_session_required`. |
 | `post.logout.redirect.uris` (`##`-separated, `+`) | `post_logout_redirect_uris`. |
-| Default and optional client scopes `profile`, `email`, `address`, `phone`, `offline_access` | `scope` (plus `openid`), filtered by the deployment's scope catalog. |
+| `clientScopes` and their `protocolMappers` | The realm's client scopes with the same names, attributes and mappers. The built-in ones the export does not have are added with Keycloak's mappers. |
+| `defaultDefaultClientScopes`, `defaultOptionalClientScopes` | The scopes new clients of the realm get. |
+| A client's `defaultClientScopes`, `optionalClientScopes` and `protocolMappers` | The same assignment and mappers. They decide the client's tokens, UserInfo and introspection as in Keycloak. |
 | User `email`, `firstName`, `lastName`, `enabled` | Account email, display name (`first last`), `disabled_at`. |
 | User `emailVerified` | The account's `email_verified`. |
 | User `username`, `firstName`, `lastName` | `hekatekey_keycloak_users` (per organization), how a re-run finds the account again. |
@@ -151,9 +153,10 @@ import rows of the
 - `verifyEmail`, `rememberMe`, `permanentLockout`,
   `loginWithEmailAllowed: false` (users sign in with their email),
   `duplicateEmailsAllowed`.
-- Keycloak-specific client scopes (`roles`, `web-origins`, `acr`, `basic`,
-  `microprofile-jwt`, `organization`, `service_account`) and protocol mappers
-  (there is no way to add custom claims to tokens yet).
+- Protocol mappers with no effect in Hekatekey (scripts, pairwise subject,
+  parameterized scopes, providers of your own), mappers that write a claim the
+  server relies on (`sub`, `iss`, `exp`, `scope`, `client_id`, `org_id`,
+  `role`, …), and client scopes of other protocols.
 - Identity providers, user federation, custom authentication flows, SMTP
   settings (SMTP lives in `hekatekey.toml`), user required actions and linked
   identity-provider accounts.

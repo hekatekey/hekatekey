@@ -27,6 +27,8 @@
 //!   registered algorithm (by default the deployment's
 //!   `tokens.responseSigningAlgorithm`).
 
+use std::sync::Arc;
+
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
@@ -44,6 +46,7 @@ use hekatekey_identity::oidc::{
     claims_for, wants_organizations, ClaimsRequest, IdTokenClaims, IdTokenGrant, ID_TOKEN_TYP,
     ORGANIZATIONS,
 };
+use hekatekey_identity::protocol_mapper::SignIn;
 use hekatekey_identity::refresh::{
     family_absolute_expiry, generate_refresh_token, hash_refresh_token, next_idle_expiry,
     FamilyRevocationReason, GrantContext, NewRefreshFamily, RefreshExchange, RefreshFamily,
@@ -61,6 +64,7 @@ use crate::auth::token_routes::{
 };
 use crate::auth::HekatekeyState;
 use crate::clients::authenticator::AuthenticatedClient;
+use crate::keycloak::claims::{enrich_id_token, RealmContext, Scopes, Source};
 use crate::ApiError;
 use hekatekey_identity::signing_key::SigningAlgorithm;
 use hekatekey_resource::dpop::VerifiedProof;
@@ -502,7 +506,7 @@ pub(crate) async fn issue_user_grant(
             access_token: issued.access_token.clone(),
             expires_in: issued.claims.exp - issued.claims.iat,
             refresh_token: returns_refresh_token.then_some(refresh_token),
-            scope: grant.scopes.join(" "),
+            scope: response_scope(&issued.claims, &grant.scopes),
             id_token: issued.id_token.clone(),
             issued_token_type: None,
         },
@@ -555,6 +559,15 @@ pub(crate) struct Issued {
     pub access_token: String,
     pub claims: AccessTokenClaims,
     pub id_token: Option<String>,
+}
+
+/// The `scope` of a token response: what was granted; in a realm the access
+/// token's, which client scopes may be kept out of.
+fn response_scope(claims: &AccessTokenClaims, granted: &[String]) -> String {
+    match crate::keycloak::current() {
+        Some(_) => claims.scope.clone(),
+        None => granted.join(" "),
+    }
 }
 
 struct MintGrantInput<'a> {
@@ -641,6 +654,20 @@ async fn issue(
                 details, &audiences,
             ))
         });
+    let source = match crate::keycloak::current() {
+        Some(realm) => Some(Arc::new(
+            Source::load(&realm, &client.client_id, Some(family.user_id))
+                .await
+                .map_err(|e| OAuthError::server("the client's scopes and the user", e))?,
+        )),
+        None => None,
+    };
+    let realm = RealmContext {
+        source: source.clone(),
+        requested: Some(scopes.to_vec()),
+        granted: Some(context.scopes.clone()),
+        sign_in: sign_in(context, nonce.clone()),
+    };
     let (access_token, claims) = auth
         .tokens
         .mint_with(
@@ -652,6 +679,7 @@ async fn issue(
                 act,
                 agent_id,
                 authorization_details,
+                realm,
                 ..ClaimExtras::default()
             },
         )
@@ -664,9 +692,12 @@ async fn issue(
                 authenticated,
                 family,
                 context,
-                Some(&access_token),
-                nonce,
-                id_extra,
+                IdTokenInput {
+                    access_token: &access_token,
+                    nonce,
+                    more: id_extra,
+                    in_realm: source.as_deref().map(|source| (source, scopes, role)),
+                },
             )
             .await
             .map_err(|e| OAuthError::server("signing the ID token", e.message()))?,
@@ -703,17 +734,41 @@ fn id_token_algorithm(
     }
 }
 
-/// Sign an ID token for `family`'s user, for `client`, with `more` claims
-/// (CIBA push mode's).
-pub(crate) async fn id_token_with(
+/// The sign-in behind `context`, for protocol mappers.
+fn sign_in(context: &GrantContext, nonce: Option<String>) -> SignIn {
+    SignIn {
+        session_id: context.sid.clone(),
+        nonce,
+        claims_request: context.claims.clone(),
+        ..SignIn::default()
+    }
+}
+
+/// What one ID token of a grant is made with.
+struct IdTokenInput<'a> {
+    access_token: &'a str,
+    nonce: Option<String>,
+    /// Claims of its own (CIBA push mode's).
+    more: Map<String, Value>,
+    /// What a realm's ID token is made from, with the scopes requested and
+    /// the user's role.
+    in_realm: Option<(&'a Source, &'a [String], Role)>,
+}
+
+/// Sign an ID token for `family`'s user, for `client`.
+async fn id_token_with(
     auth: &HekatekeyState,
     authenticated: &AuthenticatedClient,
     family: &RefreshFamily,
     context: &GrantContext,
-    access_token: Option<&str>,
-    nonce: Option<String>,
-    more: Map<String, Value>,
+    input: IdTokenInput<'_>,
 ) -> Result<String, ApiError> {
+    let IdTokenInput {
+        access_token,
+        nonce,
+        more,
+        in_realm,
+    } = input;
     let client = &authenticated.client;
     let config = crate::auth::token_routes::token_config(auth, Some(family.org_id))
         .await?
@@ -752,14 +807,6 @@ pub(crate) async fn id_token_with(
         Value::String(family.family_id.to_string()),
     );
     extra.extend(more);
-    if let Some(realm) = crate::keycloak::current() {
-        let scopes: Vec<String> = hekatekey_identity::token::scope_string(&family.scopes)
-            .split(' ')
-            .map(str::to_string)
-            .collect();
-        crate::keycloak::claims::enrich_id_token(&realm, family.user_id, &scopes, &mut extra)
-            .await?;
-    }
     let alg = id_token_algorithm(
         authenticated.profile,
         client,
@@ -773,17 +820,17 @@ pub(crate) async fn id_token_with(
     let client_id = crate::keycloak::client_ids::published(&client.client_id)
         .await
         .map_err(|e| crate::internal_error("client lookup", e))?;
-    let claims = IdTokenClaims::new(
+    let mut claims = IdTokenClaims::new(
         IdTokenGrant {
             issuer: config.issuer.clone(),
             subject: subjects.subject_for(client, family.user_id),
             client_id,
             auth_time: context.auth_time.unwrap_or(family.created_at),
-            nonce,
+            nonce: nonce.clone(),
             acr: context.acr.clone(),
             amr: context.amr.clone(),
             sid: context.sid.clone(),
-            access_token: access_token.map(str::to_string),
+            access_token: Some(access_token.to_string()),
             code: None,
             alg,
             ttl: settings.oauth.id_token_ttl,
@@ -791,6 +838,20 @@ pub(crate) async fn id_token_with(
         },
         Utc::now(),
     );
+    if let (Some(realm), Some((source, scopes, role))) = (crate::keycloak::current(), in_realm) {
+        enrich_id_token(
+            &realm,
+            source,
+            Scopes {
+                requested: scopes,
+                granted: Some(&context.scopes),
+            },
+            Some(role),
+            sign_in(context, nonce),
+            &|name| requested.id_token.contains_key(name),
+            &mut claims,
+        );
+    }
     auth.tokens
         .sign(alg, Some(ID_TOKEN_TYP), &claims)
         .await
@@ -799,13 +860,15 @@ pub(crate) async fn id_token_with(
 
 /// The ID token of a client's own (`client_credentials`) token: its
 /// service account is the subject, and there is no sign-in to describe.
-/// Under a realm it repeats the claims Keycloak's mappers put in both.
+/// `in_realm` is what a realm's ID token is made from, with the scopes
+/// requested and the notes of the client's sign-in.
 pub(crate) async fn service_account_id_token(
     auth: &HekatekeyState,
     authenticated: &AuthenticatedClient,
     config: &TokenConfig,
     access: &hekatekey_identity::token::AccessTokenClaims,
     access_token: &str,
+    in_realm: Option<(&Source, &[String], SignIn)>,
 ) -> Result<String, OAuthError> {
     let settings = auth
         .org_settings(access.org_id)
@@ -816,27 +879,13 @@ pub(crate) async fn service_account_id_token(
         .map_err(|e| OAuthError::server("client lookup", e))?;
     let mut extra = Map::new();
     extra.insert("org_id".into(), Value::String(access.org_id.to_string()));
-    for name in [
-        "preferred_username",
-        "clientId",
-        "clientHost",
-        "clientAddress",
-    ] {
-        if let Some(value) = access.extra.get(name) {
-            extra.insert(name.into(), value.clone());
-        }
-    }
-    if crate::keycloak::current().is_some() {
-        extra.insert("typ".into(), "ID".into());
-        extra.insert("jti".into(), uuid::Uuid::new_v4().to_string().into());
-    }
     let alg = id_token_algorithm(
         authenticated.profile,
         &authenticated.client,
         config.settings.response_signing_algorithm,
     );
     let now = Utc::now();
-    let claims = IdTokenClaims::new(
+    let mut claims = IdTokenClaims::new(
         IdTokenGrant {
             issuer: config.issuer.clone(),
             subject: access.sub.clone(),
@@ -854,6 +903,21 @@ pub(crate) async fn service_account_id_token(
         },
         now,
     );
+    if let (Some(realm), Some((source, scopes, sign_in))) = (crate::keycloak::current(), in_realm) {
+        let scopes = Scopes {
+            requested: scopes,
+            granted: None,
+        };
+        enrich_id_token(
+            &realm,
+            source,
+            scopes,
+            None,
+            sign_in,
+            &|_| false,
+            &mut claims,
+        );
+    }
     auth.tokens
         .sign(alg, Some(ID_TOKEN_TYP), &claims)
         .await
@@ -1106,7 +1170,7 @@ pub(crate) async fn oauth_client_refresh(
             access_token: issued.access_token,
             expires_in: issued.claims.exp - issued.claims.iat,
             refresh_token: Some(next),
-            scope: scopes.join(" "),
+            scope: response_scope(&issued.claims, &scopes),
             id_token: issued.id_token,
             issued_token_type: None,
         },

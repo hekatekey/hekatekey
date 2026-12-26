@@ -44,11 +44,12 @@ mod events;
 mod groups;
 mod identity_providers;
 mod keys;
+mod mappers;
 mod permissions;
 mod profile;
 mod realms;
 mod roles;
-mod scopes;
+pub(crate) mod scopes;
 pub(crate) mod service_accounts;
 mod sessions;
 pub mod settings;
@@ -171,6 +172,43 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
         .only(
             &format!("{r}/clients/{{id}}/optional-client-scopes/{{scope}}"),
             put(scopes::add_client_optional).delete(scopes::remove_client_optional),
+        )
+        // protocol mappers
+        .at(
+            &format!("{r}/clients/{{id}}/protocol-mappers/models"),
+            get(mappers::of_client::models).post(mappers::of_client::create),
+        )
+        .only(
+            &format!("{r}/clients/{{id}}/protocol-mappers/add-models"),
+            post(mappers::of_client::create_all),
+        )
+        .only(
+            &format!("{r}/clients/{{id}}/protocol-mappers/protocol/{{protocol}}"),
+            get(mappers::of_client::by_protocol),
+        )
+        .only(
+            &format!("{r}/clients/{{id}}/protocol-mappers/models/{{mapper}}"),
+            get(mappers::of_client::get)
+                .put(mappers::of_client::update)
+                .delete(mappers::of_client::delete),
+        )
+        .at(
+            &format!("{r}/client-scopes/{{id}}/protocol-mappers/models"),
+            get(mappers::of_scope::models).post(mappers::of_scope::create),
+        )
+        .only(
+            &format!("{r}/client-scopes/{{id}}/protocol-mappers/add-models"),
+            post(mappers::of_scope::create_all),
+        )
+        .only(
+            &format!("{r}/client-scopes/{{id}}/protocol-mappers/protocol/{{protocol}}"),
+            get(mappers::of_scope::by_protocol),
+        )
+        .only(
+            &format!("{r}/client-scopes/{{id}}/protocol-mappers/models/{{mapper}}"),
+            get(mappers::of_scope::get)
+                .put(mappers::of_scope::update)
+                .delete(mappers::of_scope::delete),
         )
         // users
         .only(

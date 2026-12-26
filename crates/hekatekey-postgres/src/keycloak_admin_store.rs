@@ -13,10 +13,14 @@
 //! it.
 
 use hekatekey_core::Error;
+use hekatekey_identity::keycloak_storage::MapperContainer;
 pub use hekatekey_identity::keycloak_storage::{BuiltinScope, ClientScopeRow};
+use hekatekey_identity::protocol_mapper::ProtocolMapper;
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
+
+use crate::keycloak_mapper_store;
 
 /// The schema (idempotent; run by [`crate::schema::migrate`]).
 pub const MIGRATIONS: &str = r#"
@@ -114,54 +118,87 @@ pub async fn set_realm_document(
 
 // ── client scopes ────────────────────────────────────────────────────────
 
-/// Give the realm its built-in client scopes, the first time only.
+/// Give the realm its built-in client scopes and their mappers, the first
+/// time only. A realm that got its scopes before they had mappers gets the
+/// mappers, once.
 pub async fn seed_client_scopes(
     pool: &PgPool,
     org_id: Uuid,
     builtins: &[BuiltinScope],
 ) -> Result<(), Error> {
     let mut tx = pool.begin().await.map_err(db_err)?;
-    let first = sqlx::query(
-        "INSERT INTO hekatekey_keycloak_client_scopes_seeded (org_id) VALUES ($1) \
-         ON CONFLICT DO NOTHING",
+    seed_client_scopes_in(&mut tx, org_id, builtins).await?;
+    tx.commit().await.map_err(db_err)
+}
+
+/// [`seed_client_scopes`] within the caller's transaction.
+pub(crate) async fn seed_client_scopes_in(
+    connection: &mut PgConnection,
+    org_id: Uuid,
+    builtins: &[BuiltinScope],
+) -> Result<(), Error> {
+    // One of two at once waits here for the other's commit, then has
+    // nothing to do. `xmax` is 0 in a row this statement inserted.
+    let first: Option<(bool,)> = sqlx::query_as(
+        "INSERT INTO hekatekey_keycloak_client_scopes_seeded AS seeded (org_id, mappers) \
+         VALUES ($1, TRUE) \
+         ON CONFLICT (org_id) DO UPDATE SET mappers = TRUE WHERE NOT seeded.mappers \
+         RETURNING xmax = 0",
     )
     .bind(org_id)
-    .execute(&mut *tx)
+    .fetch_optional(&mut *connection)
     .await
-    .map_err(db_err)?
-    .rows_affected()
-        == 1;
-    if first {
-        for scope in builtins {
-            let scope_id = Uuid::now_v7();
-            let inserted = sqlx::query(
+    .map_err(db_err)?;
+    let Some((first,)) = first else {
+        return Ok(());
+    };
+    for scope in builtins {
+        let scope_id: Option<(Uuid,)> = if first {
+            sqlx::query_as(
                 "INSERT INTO hekatekey_keycloak_client_scopes (scope_id, org_id, name, representation) \
-                 VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+                 VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING scope_id",
             )
-            .bind(scope_id)
+            .bind(Uuid::now_v7())
             .bind(org_id)
             .bind(scope.name)
             .bind(&scope.representation)
-            .execute(&mut *tx)
+            .fetch_optional(&mut *connection)
             .await
             .map_err(db_err)?
-            .rows_affected()
-                == 1;
-            if let (true, Some(optional)) = (inserted, scope.optional) {
-                sqlx::query(
-                    "INSERT INTO hekatekey_keycloak_realm_default_scopes (org_id, scope_id, optional) \
-                     VALUES ($1, $2, $3)",
-                )
-                .bind(org_id)
-                .bind(scope_id)
-                .bind(optional)
-                .execute(&mut *tx)
-                .await
-                .map_err(db_err)?;
-            }
+        } else {
+            sqlx::query_as(
+                "SELECT scope_id FROM hekatekey_keycloak_client_scopes \
+                 WHERE org_id = $1 AND name = $2",
+            )
+            .bind(org_id)
+            .bind(scope.name)
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(db_err)?
+        };
+        let Some((scope_id,)) = scope_id else {
+            continue;
+        };
+        keycloak_mapper_store::insert(
+            connection,
+            org_id,
+            &MapperContainer::Scope(scope_id),
+            &scope.mappers,
+        )
+        .await?;
+        if let (true, Some(optional)) = (first, scope.optional) {
+            sqlx::query(
+                "INSERT INTO hekatekey_keycloak_realm_default_scopes (org_id, scope_id, optional) \
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(org_id)
+            .bind(scope_id)
+            .bind(optional)
+            .execute(&mut *connection)
+            .await
+            .map_err(db_err)?;
         }
     }
-    tx.commit().await.map_err(db_err)?;
     Ok(())
 }
 
@@ -185,12 +222,15 @@ pub async fn client_scopes(pool: &PgPool, org_id: Uuid) -> Result<Vec<ClientScop
         .collect())
 }
 
-/// Create a client scope; `false` when the realm has one by that name.
+/// Create a client scope with its mappers; `false` when the realm has one by
+/// that name.
 pub async fn create_client_scope(
     pool: &PgPool,
     org_id: Uuid,
     scope: &ClientScopeRow,
+    mappers: &[ProtocolMapper],
 ) -> Result<bool, Error> {
+    let mut tx = pool.begin().await.map_err(db_err)?;
     let result = sqlx::query(
         "INSERT INTO hekatekey_keycloak_client_scopes (scope_id, org_id, name, representation) \
          VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
@@ -199,10 +239,21 @@ pub async fn create_client_scope(
     .bind(org_id)
     .bind(&scope.name)
     .bind(&scope.representation)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(db_err)?;
-    Ok(result.rows_affected() == 1)
+    if result.rows_affected() == 0 {
+        return Ok(false);
+    }
+    keycloak_mapper_store::insert(
+        &mut tx,
+        org_id,
+        &MapperContainer::Scope(scope.scope_id),
+        mappers,
+    )
+    .await?;
+    tx.commit().await.map_err(db_err)?;
+    Ok(true)
 }
 
 /// Replace a client scope's name and representation; `false` when the new
@@ -315,7 +366,8 @@ pub async fn remove_realm_default_scope(
 
 /// A client's default and optional scopes: `(scope_id, optional)`. A client
 /// seen here for the first time gets the realm's, as Keycloak gives a new
-/// client.
+/// client, and `service_account` when it has a service account
+/// (`ClientManager.enableServiceAccount`).
 pub async fn client_scope_links(
     pool: &PgPool,
     org_id: Uuid,
@@ -336,7 +388,13 @@ pub async fn client_scope_links(
         sqlx::query(
             "INSERT INTO hekatekey_keycloak_client_scope_links (client_id, scope_id, optional) \
              SELECT $2, scope_id, optional FROM hekatekey_keycloak_realm_default_scopes \
-             WHERE org_id = $1 ON CONFLICT DO NOTHING",
+             WHERE org_id = $1 \
+             UNION \
+             SELECT $2, s.scope_id, FALSE FROM hekatekey_keycloak_client_scopes s \
+             JOIN hekatekey_oauth_clients c ON c.client_id = $2 \
+             WHERE s.org_id = $1 AND s.name = 'service_account' \
+               AND c.metadata -> 'grant_types' ? 'client_credentials' \
+             ON CONFLICT DO NOTHING",
         )
         .bind(org_id)
         .bind(client_id)
@@ -370,6 +428,50 @@ pub async fn set_client_scope_link(
     .bind(scope_id)
     .bind(optional)
     .execute(pool)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+/// Make `links` (`(scope_id, optional)`) the client's only scopes.
+pub async fn set_client_scope_links(
+    pool: &PgPool,
+    client_id: &str,
+    links: &[(Uuid, bool)],
+) -> Result<(), Error> {
+    let mut tx = pool.begin().await.map_err(db_err)?;
+    set_client_scope_links_in(&mut tx, client_id, links).await?;
+    tx.commit().await.map_err(db_err)
+}
+
+/// [`set_client_scope_links`] within the caller's transaction.
+pub(crate) async fn set_client_scope_links_in(
+    connection: &mut PgConnection,
+    client_id: &str,
+    links: &[(Uuid, bool)],
+) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO hekatekey_keycloak_client_scopes_initialized (client_id) VALUES ($1) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(client_id)
+    .execute(&mut *connection)
+    .await
+    .map_err(db_err)?;
+    sqlx::query("DELETE FROM hekatekey_keycloak_client_scope_links WHERE client_id = $1")
+        .bind(client_id)
+        .execute(&mut *connection)
+        .await
+        .map_err(db_err)?;
+    let (scopes, optional): (Vec<Uuid>, Vec<bool>) = links.iter().copied().unzip();
+    sqlx::query(
+        "INSERT INTO hekatekey_keycloak_client_scope_links (client_id, scope_id, optional) \
+         SELECT $1, scope_id, optional FROM unnest($2::uuid[], $3::boolean[]) AS l (scope_id, optional)",
+    )
+    .bind(client_id)
+    .bind(scopes)
+    .bind(optional)
+    .execute(&mut *connection)
     .await
     .map_err(db_err)?;
     Ok(())

@@ -21,6 +21,7 @@ use hekatekey_identity::keycloak_admin_roles::AdminRole::{self, *};
 use hekatekey_identity::keycloak_admin_roles::{realm_management_client_id, AdminRoles};
 use hekatekey_identity::keycloak_storage::RoleHolder;
 use hekatekey_identity::oauth_client::OAuthClient;
+use hekatekey_identity::protocol_mapper::ProtocolMapper;
 use hekatekey_identity::role::Role;
 use uuid::Uuid;
 
@@ -98,6 +99,13 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         | "/clients/{id}/optional-client-scopes"
         | "/clients/{id}/optional-client-scopes/{scope}" => {
             either(&[READ_CLIENTS], &[&[ManageClients]])
+        }
+        // Changing what tokens say takes the realm's administration too
+        // (`ProtocolMappersResource.requireManageProtocolMappers`).
+        _ if route.starts_with("/clients/{id}/protocol-mappers/")
+            || route.starts_with("/client-scopes/{id}/protocol-mappers/") =>
+        {
+            either(&[READ_CLIENTS], &[&[ManageClients], &[ManageRealm]])
         }
         // users
         "/users/profile" | "/users/profile/metadata" => either(
@@ -250,6 +258,32 @@ impl Admin {
             Access::Full => Ok(()),
             Access::Limited(held) if held.covers(&AdminRoles::among(realm.org_id, roles)) => Ok(()),
             Access::Limited(_) => Err(exceeds()),
+        }
+    }
+
+    /// Refuse to change protocol mappers `from` into `to` to a caller who
+    /// does not administer the realm: they decide what every reader of a
+    /// token believes. Keycloak's allowlist for such callers
+    /// (`ALLOWED_PROTOCOL_MAPPER_TYPES_FOR_CLIENT_ADMINISTRATORS`) is empty
+    /// unless set, and is not kept here.
+    pub(super) fn check_mappers(
+        &self,
+        from: &[ProtocolMapper],
+        to: &[ProtocolMapper],
+    ) -> KcResult<()> {
+        let within = |mappers: &[ProtocolMapper], others: &[ProtocolMapper]| {
+            mappers.iter().all(|m| {
+                let m = m.effective();
+                others
+                    .iter()
+                    .map(ProtocolMapper::effective)
+                    .any(|other| ProtocolMapper { id: m.id, ..other } == m)
+            })
+        };
+        if self.holds(&[ManageRealm]) || (within(from, to) && within(to, from)) {
+            Ok(())
+        } else {
+            Err(KcError::forbidden())
         }
     }
 

@@ -34,12 +34,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::client_scope;
 use crate::credential::MAX_PBKDF2_ITERATIONS;
 use crate::keycloak_admin_roles::{AdminRole, REALM_MANAGEMENT};
 use crate::oauth_client::{
     ClientMetadata, CLIENT_ID_PREFIX, GRANT_AUTHORIZATION_CODE, GRANT_CLIENT_CREDENTIALS,
     GRANT_REFRESH_TOKEN,
 };
+use crate::protocol_mapper::ProtocolMapper;
 use crate::role::Role;
 
 // ── the export ───────────────────────────────────────────────────────────
@@ -81,6 +83,9 @@ pub struct RealmExport {
     pub roles: RolesExport,
     pub groups: Vec<GroupExport>,
     pub clients: Vec<ClientExport>,
+    pub client_scopes: Vec<Value>,
+    pub default_default_client_scopes: Option<Vec<String>>,
+    pub default_optional_client_scopes: Option<Vec<String>>,
     pub users: Vec<UserExport>,
     pub identity_providers: Vec<Value>,
     pub smtp_server: BTreeMap<String, Value>,
@@ -146,8 +151,8 @@ pub struct ClientExport {
     pub redirect_uris: Vec<String>,
     pub web_origins: Vec<String>,
     pub attributes: BTreeMap<String, Value>,
-    pub default_client_scopes: Vec<String>,
-    pub optional_client_scopes: Vec<String>,
+    pub default_client_scopes: Option<Vec<String>>,
+    pub optional_client_scopes: Option<Vec<String>>,
     pub protocol_mappers: Vec<Value>,
 }
 
@@ -323,6 +328,27 @@ pub struct PlannedClient {
     /// CORS origins besides the redirect URIs' own.
     pub web_origins: Vec<String>,
     pub enabled: bool,
+    /// Its client scopes; `None` when the export does not say, and it gets
+    /// the realm's.
+    pub client_scopes: Option<ScopeNames>,
+    /// Its own protocol mappers.
+    pub protocol_mappers: Vec<ProtocolMapper>,
+}
+
+/// The client scopes of a client, or the ones a realm gives new clients.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScopeNames {
+    pub default: Vec<String>,
+    pub optional: Vec<String>,
+}
+
+/// A client scope to create, or to replace on a re-run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlannedClientScope {
+    pub name: String,
+    /// As [`crate::client_scope::parse`] keeps it.
+    pub representation: Value,
+    pub mappers: Vec<ProtocolMapper>,
 }
 
 impl std::fmt::Debug for PlannedClient {
@@ -420,6 +446,11 @@ pub struct ImportPlan {
     pub global_settings: GlobalSettingsPatch,
     pub roles: Vec<PlannedRole>,
     pub groups: Vec<PlannedGroup>,
+    /// The realm's client scopes, with the built-in ones the export's
+    /// Keycloak did not have yet. Empty when the export names none.
+    pub client_scopes: Vec<PlannedClientScope>,
+    /// The scopes of the realm's new clients, when the export says.
+    pub default_client_scopes: Option<ScopeNames>,
     pub clients: Vec<PlannedClient>,
     pub users: Vec<PlannedUser>,
     pub service_accounts: Vec<PlannedServiceAccount>,
@@ -547,10 +578,12 @@ pub fn plan_import(
     for group in &export.groups {
         plan_group(group, None, &mut groups);
     }
+    let client_scopes = plan_client_scopes(export, &mut report);
+    let default_client_scopes = plan_default_scopes(export);
     let clients = export
         .clients
         .iter()
-        .filter_map(|client| plan_client(&realm, client, options, generate_secret, &mut report))
+        .filter_map(|client| plan_client(export, client, options, generate_secret, &mut report))
         .collect();
     for group in &groups {
         report_admin_roles(
@@ -569,11 +602,109 @@ pub fn plan_import(
         global_settings,
         roles,
         groups,
+        client_scopes,
+        default_client_scopes,
         clients,
         users,
         service_accounts,
         findings: report.0,
     }
+}
+
+// ── client scopes and protocol mappers ───────────────────────────────────
+
+/// The mappers of `subject` the server honours; the others are reported.
+fn plan_mappers(mappers: &[Value], subject: &str, report: &mut Report) -> Vec<ProtocolMapper> {
+    let mut kept: Vec<ProtocolMapper> = Vec::new();
+    for representation in mappers {
+        let name = representation
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let refused = match ProtocolMapper::parse(representation) {
+            Ok(mapper) if kept.iter().any(|m| m.name == mapper.name) => {
+                "another mapper has its name".to_string()
+            }
+            Ok(mapper) => {
+                kept.push(mapper);
+                continue;
+            }
+            Err(why) => why,
+        };
+        report.push(
+            Severity::Unmapped,
+            subject,
+            format!("protocol mapper {name:?} not imported: {refused}"),
+        );
+    }
+    kept
+}
+
+fn plan_client_scopes(export: &RealmExport, report: &mut Report) -> Vec<PlannedClientScope> {
+    let mut planned: Vec<PlannedClientScope> = Vec::new();
+    let mut saml = 0;
+    for scope in &export.client_scopes {
+        let Some(mut scope) = scope.as_object().cloned() else {
+            continue;
+        };
+        if scope.get("protocol").and_then(Value::as_str) == Some("saml") {
+            saml += 1;
+            continue;
+        }
+        let name = scope
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let subject = format!("client-scope:{name}");
+        let mappers = match scope.remove("protocolMappers") {
+            Some(Value::Array(mappers)) => mappers,
+            _ => Vec::new(),
+        };
+        match client_scope::parse(scope) {
+            Ok((name, representation)) => planned.push(PlannedClientScope {
+                name,
+                representation,
+                mappers: plan_mappers(&mappers, &subject, report),
+            }),
+            Err(why) => report.push(Severity::Skipped, subject, why),
+        }
+    }
+    if saml > 0 {
+        report.push(
+            Severity::Info,
+            "client-scopes",
+            format!("{saml} SAML client scope(s) not imported: SAML clients have no scopes here"),
+        );
+    }
+    planned
+}
+
+fn plan_default_scopes(export: &RealmExport) -> Option<ScopeNames> {
+    let default = export.default_default_client_scopes.clone();
+    let optional = export.default_optional_client_scopes.clone();
+    (default.is_some() || optional.is_some()).then(|| ScopeNames {
+        default: with_new_builtins(export, default.unwrap_or_default()),
+        optional: optional.unwrap_or_default(),
+    })
+}
+
+/// The default scopes `names` and the built-in ones that carry claims an
+/// older Keycloak wrote without a scope (`basic`, `acr`): its own upgrade
+/// gives them to every client (`MigrateTo25_0_0`, `MigrateTo18_0_0`).
+fn with_new_builtins(export: &RealmExport, mut names: Vec<String>) -> Vec<String> {
+    let known = |name: &str| {
+        export
+            .client_scopes
+            .iter()
+            .any(|s| s.get("name").and_then(Value::as_str) == Some(name))
+    };
+    for name in ["acr", "basic"] {
+        if !export.client_scopes.is_empty() && !known(name) && !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    }
+    names
 }
 
 // ── realm settings ───────────────────────────────────────────────────────
@@ -1011,7 +1142,7 @@ fn origin_of(uri: &str) -> Option<String> {
 }
 
 fn plan_client(
-    realm: &str,
+    export: &RealmExport,
     client: &ClientExport,
     options: &ImportOptions,
     generate_secret: &mut dyn FnMut() -> String,
@@ -1272,41 +1403,27 @@ fn plan_client(
 
     // Scopes.
     let mut scopes = vec!["openid".to_string()];
-    let mut keycloak_only = BTreeSet::new();
     for scope in client
         .default_client_scopes
         .iter()
         .chain(&client.optional_client_scopes)
+        .flatten()
     {
-        if STANDARD_SCOPES.contains(&scope.as_str()) {
-            if !scopes.contains(scope) {
-                scopes.push(scope.clone());
-            }
-        } else {
-            keycloak_only.insert(scope.as_str());
+        if STANDARD_SCOPES.contains(&scope.as_str()) && !scopes.contains(scope) {
+            scopes.push(scope.clone());
         }
     }
     metadata.scope = Some(scopes.join(" "));
-    if !keycloak_only.is_empty() {
-        report.push(
-            Severity::Unmapped,
-            subject.clone(),
-            format!(
-                "Keycloak client scopes without a standard meaning are not registered: {}",
-                keycloak_only.into_iter().collect::<Vec<_>>().join(", ")
-            ),
-        );
-    }
-    if !client.protocol_mappers.is_empty() {
-        report.push(
-            Severity::Unmapped,
-            subject.clone(),
-            format!(
-                "{} protocol mapper(s) not imported: custom claims are configured in Hekatekey",
-                client.protocol_mappers.len()
-            ),
-        );
-    }
+    let client_scopes = (client.default_client_scopes.is_some()
+        || client.optional_client_scopes.is_some())
+    .then(|| ScopeNames {
+        default: with_new_builtins(
+            export,
+            client.default_client_scopes.clone().unwrap_or_default(),
+        ),
+        optional: client.optional_client_scopes.clone().unwrap_or_default(),
+    });
+    let protocol_mappers = plan_mappers(&client.protocol_mappers, &subject, report);
 
     // CORS.
     let redirect_origins: BTreeSet<String> = metadata
@@ -1351,7 +1468,7 @@ fn plan_client(
 
     Some(PlannedClient {
         keycloak_client_id: client.client_id.clone(),
-        client_id: hekatekey_client_id(realm, &client.client_id),
+        client_id: hekatekey_client_id(&export.realm, &client.client_id),
         metadata,
         secret,
         secret_generated,
@@ -1359,6 +1476,8 @@ fn plan_client(
         require_pkce,
         enabled: client.enabled != Some(false),
         web_origins,
+        client_scopes,
+        protocol_mappers,
     })
 }
 
