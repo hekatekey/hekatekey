@@ -130,6 +130,19 @@ fn jti(claims: &Map<String, Value>, required: bool) -> Result<Option<String>, As
     }
 }
 
+/// A string claim that may be absent or null. An empty one is said to be
+/// empty, and any other type is malformed, not absent.
+fn optional_string(
+    claims: &Map<String, Value>,
+    name: &'static str,
+) -> Result<Option<String>, ClaimError> {
+    match claims.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(said)) => Ok(Some(said.clone())),
+        Some(_) => Err(ClaimError::Malformed(name)),
+    }
+}
+
 /// The client a client assertion claims to be (`sub`, when `iss` equals
 /// it), read WITHOUT verification — only to find which client's keys to
 /// verify with when the request carries no `client_id`.
@@ -199,7 +212,7 @@ pub struct VerifiedGrant {
     pub email: Option<String>,
     /// `email_verified` is `true`.
     pub email_verified: bool,
-    /// `scope`, when present.
+    /// `scope`, when present: an empty one is no scope at all.
     pub scope: Option<String>,
     /// Whether this is an ID-JAG (`typ: oauth-id-jag+jwt`).
     pub id_jag: bool,
@@ -250,15 +263,9 @@ pub fn verify_authorization_grant(
         subject,
         jti: jti(&claims, rules.require_jti || id_jag)?,
         exp,
-        email: claims
-            .get("email")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        email: optional_string(&claims, "email")?,
         email_verified: claims.get("email_verified") == Some(&Value::Bool(true)),
-        scope: claims
-            .get("scope")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        scope: optional_string(&claims, "scope")?,
         id_jag,
         client_id,
         claims,
@@ -527,6 +534,37 @@ mod tests {
                 .unwrap()
                 .email_verified
         );
+    }
+
+    #[test]
+    fn an_optional_claim_of_a_grant_is_a_string_or_absent() {
+        let with = |name: &str, value: Value| {
+            let mut c = grant_claims();
+            c[name] = value;
+            check_grant(json!({}), &c, None)
+        };
+        for (value, scope) in [
+            (Value::Null, None),
+            (json!(""), Some("")),
+            (json!("reports:read"), Some("reports:read")),
+        ] {
+            let grant = with("scope", value).unwrap();
+            assert_eq!(grant.scope.as_deref(), scope);
+        }
+        assert_eq!(
+            check_grant(json!({}), &grant_claims(), None).unwrap().scope,
+            None
+        );
+        assert_eq!(with("email", Value::Null).unwrap().email, None);
+        for name in ["scope", "email", "jti", "client_id"] {
+            for value in [json!(7), json!(["reports:read"]), json!({}), json!(true)] {
+                assert_eq!(
+                    with(name, value.clone()).unwrap_err(),
+                    AssertionError::Claim(ClaimError::Malformed(name)),
+                    "{name}: {value}"
+                );
+            }
+        }
     }
 
     // req: rfc7523-3-b, rfc7523-3-c, rfc7523-3-d

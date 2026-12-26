@@ -79,8 +79,16 @@ struct Client {
 
 impl Client {
     fn self_signed(cn: &str) -> Client {
+        Self::self_signed_for(cn, 2000, 4096)
+    }
+
+    /// Valid from the start of the year `from` to that of `until`.
+    fn self_signed_for(cn: &str, from: i32, until: i32) -> Client {
         let key = KeyPair::generate().unwrap();
-        let cert = client_params(cn, Vec::new()).self_signed(&key).unwrap();
+        let mut params = client_params(cn, Vec::new());
+        params.not_before = rcgen::date_time_ymd(from, 1, 1);
+        params.not_after = rcgen::date_time_ymd(until, 1, 1);
+        let cert = params.self_signed(&key).unwrap();
         Client { cert, key }
     }
 
@@ -374,6 +382,16 @@ async fn self_signed_tls_client_auth_matches_a_registered_certificate() {
         claims_of(body["access_token"].as_str().unwrap())["cnf"]["x5t#S256"],
         mine.thumbprint()
     );
+    // Registered, but no longer valid, or not yet.
+    for (from, until) in [(2000, 2001), (4095, 4096)] {
+        let outside = Client::self_signed_for("device-8", from, until);
+        let metadata = json!({ "jwks": outside.jwks() });
+        let metadata = service("self_signed_tls_client_auth", metadata);
+        let (id, _) = create_client(&app, &owner, metadata).await;
+        let (status, _, body) = mtls_token(&app, Some(&id), Some(&outside)).await;
+        assert_eq!(status, 401, "{from}: {body}");
+        assert_eq!(body["error"], "invalid_client");
+    }
     // Same subject, another key: not the registered certificate.
     let impostor = Client::self_signed("device-7");
     let (status, _, body) = mtls_token(&app, Some(&client_id), Some(&impostor)).await;
@@ -1329,5 +1347,77 @@ async fn the_code_grant_binds_tokens_and_a_public_clients_refresh_token_to_its_c
         claims_of(body["access_token"].as_str().unwrap())["cnf"]["x5t#S256"],
         device.thumbprint()
     );
+    db.cleanup().await;
+}
+
+/// The token a client hands to an agent is the agent's to present, with its
+/// own key: it is not bound to the client's certificate, as others are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_handed_to_an_agent_is_not_bound_to_the_clients_certificate() {
+    use testing::oidc::{Authorize, Browser, PASSWORD};
+    let Some((pool, db)) = isolated_pool("mtls_handoff").await else {
+        return;
+    };
+    let app = spawn(&pool, behind_proxy(&Ca::new("unused"))).await;
+    let user = testing::oidc::signup(&app, "ada@acme.test", "Acme").await;
+    let redirect = "https://app.example.test/callback";
+    let mine = Client::self_signed("web");
+    let metadata = json!({
+        "client_name": "Web",
+        "redirect_uris": [redirect],
+        "grant_types": ["authorization_code", TOKEN_EXCHANGE],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "self_signed_tls_client_auth",
+        "jwks": mine.jwks(),
+        "tls_client_certificate_bound_access_tokens": true,
+        "scope": "openid reports:read"
+    });
+    let owner = (user.api.clone(), user.org.clone());
+    let (client_id, _) = create_client(&app, &owner, metadata).await;
+    let agent = create_agent(&app, &user.api, &DpopKey::generate(), json!({})).await;
+    let agent_id = agent["agentId"].as_str().unwrap();
+
+    let browser = Browser::new(&app);
+    let request = Authorize::new(&client_id, redirect).set("scope", "openid reports:read");
+    let login = browser.open(&request.url(&app.base)).await.page();
+    let consent = browser.login(&login, &user.email, PASSWORD).await.page();
+    let code = browser.approve(&consent).await.param("code").unwrap();
+    let token = |form: Vec<(&'static str, String)>| {
+        let mut form = form;
+        form.push(("client_id", client_id.clone()));
+        call(
+            reqwest::Client::new()
+                .post(app.url("/oauth/token"))
+                .header(HEADER, mine.header())
+                .form(&form),
+        )
+    };
+    let (status, _, tokens) = token(vec![
+        ("grant_type", "authorization_code".into()),
+        ("code", code),
+        ("redirect_uri", redirect.into()),
+        ("code_verifier", request.verifier.clone().unwrap()),
+    ])
+    .await;
+    assert_eq!(status, 200, "{tokens}");
+    let subject = vec![
+        ("grant_type", TOKEN_EXCHANGE.to_string()),
+        (
+            "subject_token",
+            tokens["access_token"].as_str().unwrap().into(),
+        ),
+        ("subject_token_type", ACCESS_TOKEN_TYPE.into()),
+    ];
+    let (status, _, narrowed) = token(subject.clone()).await;
+    assert_eq!(status, 200, "{narrowed}");
+    let narrowed = claims_of(narrowed["access_token"].as_str().unwrap());
+    assert_eq!(narrowed["cnf"]["x5t#S256"], mine.thumbprint());
+    let mut handing = subject;
+    handing.push(("requested_actor", agent_id.into()));
+    let (status, _, handed) = token(handing).await;
+    assert_eq!(status, 200, "{handed}");
+    let handed = claims_of(handed["access_token"].as_str().unwrap());
+    assert_eq!(handed["may_act"]["sub"], agent_id);
+    assert!(handed.get("cnf").is_none(), "{handed}");
     db.cleanup().await;
 }

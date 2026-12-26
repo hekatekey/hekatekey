@@ -15,7 +15,7 @@ use hekatekey_server::testing;
 use serde_json::{json, Value};
 use testing::oidc::*;
 use testing::scim::send;
-use testing::{isolated_pool, spawn, App};
+use testing::{database, spawn, App};
 
 const REDIRECT: &str = "https://app.example.test/callback";
 const CLIENT_SECRET: &str = "realm-signing-secret-0123456789abcdef012345";
@@ -171,11 +171,10 @@ async fn introspect_jwt_in_realm(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn realms_choose_classical_signing_independently_while_others_keep_ml_dsa() {
-    let Some((pool, db)) = isolated_pool("realm_signing_multi").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    let Some(db) = database("realm_signing_multi").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
 
     // Platform operator + "modern" realm (stays on deployment default ML-DSA-65).
     let ops = create_org_realm(&app, "ops@example.com", "modern").await;
@@ -443,11 +442,10 @@ async fn realms_choose_classical_signing_independently_while_others_keep_ml_dsa(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn split_signing_overrides_and_realm_admin_restrictions() {
-    let Some((pool, db)) = isolated_pool("realm_signing_acl").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    let Some(db) = database("realm_signing_acl").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
 
     let ops = create_org_realm(&app, "ops@example.com", "platform").await;
     make_operator(&app, &ops).await;

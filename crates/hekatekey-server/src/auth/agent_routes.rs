@@ -5,8 +5,9 @@
 //! # Routes (organization-scoped, signed-in users)
 //!
 //! - `POST /organizations/current/agents` — register an agent. Owners and
-//!   admins may name any active member as sponsor; other members may only
-//!   register agents they sponsor themselves; viewers none.
+//!   admins may name any active member as sponsor. Other members register
+//!   only agents that they sponsor themselves, that have no scope beyond
+//!   their own role's, and that act for nobody else; viewers none.
 //! - `GET /organizations/current/agents`, `GET .../agents/{id}`.
 //! - `PUT .../agents/{id}/keys` — replace its public keys (sponsor, owners,
 //!   admins).
@@ -63,8 +64,8 @@ use uuid::Uuid;
 
 use super::login_hardening::{record, ClientContext};
 use super::token_routes::{
-    member_in_good_standing, org_config, requested_scopes, token_response, token_type_of,
-    ClaimExtras, OAuthError, TokenConfig, TokenRequest, TokenResponse,
+    member_in_good_standing, org_config, requested_scopes, role_scopes, token_response,
+    token_type_of, ClaimExtras, OAuthError, TokenConfig, TokenRequest, TokenResponse,
 };
 use super::{CurrentUser, HekatekeyState};
 use crate::clients::authenticator::AuthenticatedClient;
@@ -85,7 +86,8 @@ pub struct CreateAgentRequest {
     pub description: String,
     /// The member accountable for the agent. Default: the caller.
     pub sponsor_user_id: Option<Uuid>,
-    /// The most any of its tokens may carry; each in the scope catalog.
+    /// The most any of its tokens may carry; each in the scope catalog and,
+    /// unless an owner or admin registers it, among the caller's role's.
     #[serde(default)]
     pub scopes: Vec<String>,
     /// Registered resource indicators it may get tokens for. Empty: only
@@ -99,7 +101,7 @@ pub struct CreateAgentRequest {
     /// Require DPoP on every token it obtains. Default true.
     pub dpop_bound_access_tokens: Option<bool>,
     /// For whom it may act through token exchange: `none`, `sponsor`
-    /// (default) or `members`.
+    /// (default) or `members` (owners and admins only).
     pub may_act_for: Option<String>,
     /// When it expires (at most a year ahead). Default: 90 days.
     pub expires_at: Option<DateTime<Utc>>,
@@ -298,6 +300,20 @@ pub async fn create_agent(
         Some(raw) => DelegationScope::parse(raw)
             .ok_or_else(|| bad_request("mayActFor must be none, sponsor or members"))?,
     };
+    if !user.role.can_manage() {
+        if !scopes.is_subset_of(&role_scopes(auth, user.org_id, user.role).await?) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "members may give an agent only the scopes their own role holds",
+            ));
+        }
+        if may_act_for == DelegationScope::Members {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "only owners and admins may register an agent that acts for every member",
+            ));
+        }
+    }
     let now = Utc::now();
     let expires_at = body.expires_at.unwrap_or(now + Duration::days(90));
     if expires_at <= now || expires_at > now + Duration::days(MAX_AGENT_LIFETIME_DAYS) {
