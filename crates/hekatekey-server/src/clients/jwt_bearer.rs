@@ -682,7 +682,7 @@ async fn jwt_bearer(
         .min(limits.idle.unwrap_or(limits.max))
         .min(limits.max);
     let ended = || OAuthError::invalid_grant("the user was signed out meanwhile");
-    let failed = |e: ApiError| OAuthError::server("reading the account", e.message());
+    let failed = |e: crate::ApiError| OAuthError::server("reading the account", e.message());
     let evidence = Evidence::since(state, user_id, began_at).await;
     let evidence = evidence.map_err(failed)?.ok_or_else(ended)?;
     let held = evidence.check(state, user_id, Some(org_id)).await;
