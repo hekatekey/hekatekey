@@ -1,6 +1,6 @@
 //! See the crate documentation.
 
-use chrono::Duration;
+use chrono::{Duration, TimeZone, Utc};
 use hekatekey_identity::admin::{session_ref, MemberQuery};
 use hekatekey_identity::org_store::{Organization, OrganizationStore, User};
 use hekatekey_identity::role::{MemberStatus, Role};
@@ -346,6 +346,36 @@ pub async fn suspension_disable_and_org_suspension_drive_access_state_and_owner_
             .status_code(),
         404
     );
+}
+
+pub async fn tokens_are_refused_by_age(stores: &Stores) {
+    let admin_store = stores.admin.clone();
+    let (org, [_, _, member, _]) = seeded_org(&stores.orgs, "Fresh").await;
+    let (other, _) = seeded_org(&stores.orgs, "Untouched").await;
+    let at = Utc.timestamp_opt(1_766_700_000, 0).unwrap();
+    let set = |org_id, at| admin_store.set_tokens_not_before(org_id, at);
+
+    set(org.org_id, Some(at)).await.unwrap();
+    for user in [Some(member.user_id), None] {
+        let state = admin_store.access_state(user, org.org_id).await.unwrap();
+        assert_eq!(state.tokens_not_before, Some(at));
+        assert!(!state.is_blocked());
+        assert!(state.is_stale(at - Duration::seconds(1)));
+        assert!(!state.is_stale(at) && !state.is_stale(at + Duration::seconds(1)));
+    }
+    let (_, standing) = admin_store
+        .member_standing(org.org_id, member.user_id)
+        .await
+        .unwrap();
+    assert_eq!(standing.tokens_not_before, Some(at));
+    let state = admin_store.access_state(None, other.org_id).await.unwrap();
+    assert_eq!(state.tokens_not_before, None);
+
+    set(org.org_id, None).await.unwrap();
+    let state = admin_store.access_state(None, org.org_id).await.unwrap();
+    assert!(!state.is_stale(at - Duration::days(365)));
+    let missing = set(Uuid::now_v7(), Some(at)).await.unwrap_err();
+    assert_eq!(missing.status_code(), 404);
 }
 
 pub async fn platform_admin_registry_grants_and_revokes_idempotently(stores: &Stores) {

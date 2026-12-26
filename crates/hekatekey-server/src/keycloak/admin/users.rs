@@ -8,14 +8,18 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
 use hekatekey_identity::admin::session_ref;
+use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::scim::store::ScimUserRecord;
 use hekatekey_identity::scim::token::DEFAULT_PROVISIONING_DOMAIN;
+use hekatekey_identity::security_event::InitiatingEntity;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::groups::{group_brief, group_paths};
 use super::{created, db, millis, object, page, search_term, Admin, KcError, KcResult, Realm};
+use crate::auth::admin_routes::sign_out_in_org;
 use crate::auth::login_hardening::ClientContext;
 use crate::scim::service;
 use crate::HekatekeyState;
@@ -652,7 +656,17 @@ pub(super) async fn execute_actions_email(
         // `UserResource.java`, `executeActionsEmail`.
         return Err(KcError::bad_request("User email missing"));
     }
-    crate::auth::password_reset_routes::issue_password_reset(&state, &account).await?;
+    if crate::auth::password_reset_routes::issue_password_reset(&state, &account).await? {
+        admin
+            .audit(
+                &state,
+                realm.org_id,
+                AuditEventType::PasswordResetRequested,
+                Some(account.user_id),
+                json!({}),
+            )
+            .await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -701,18 +715,40 @@ pub(super) async fn sessions(
     )))
 }
 
-/// `POST /users/{id}/logout`: end the member's sessions (and their refresh
-/// tokens) in this organization.
+/// `POST /users/{id}/logout`: end the member's sessions and refresh tokens
+/// in this organization, offline ones included (`UserResource.java:829`).
 pub(super) async fn logout(
     State(state): State<HekatekeyState>,
     admin: Admin,
-    client: ClientContext,
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     let current = record(&state, realm.org_id, &id).await?;
-    let ctx = admin.scim(&state, &realm, client).await?;
-    service::end_member_access(&ctx, current.user_id).await;
+    let user_id = current.user_id;
+    sign_out_in_org(
+        &state,
+        realm.org_id,
+        user_id,
+        FamilyRevocationReason::Revoked,
+    )
+    .await?;
+    crate::ssf::events::sessions_revoked(
+        &state,
+        user_id,
+        crate::ssf::events::Audience::Organization(realm.org_id),
+        InitiatingEntity::Admin,
+        "Signed out by an administrator",
+    )
+    .await;
+    admin
+        .audit(
+            &state,
+            realm.org_id,
+            AuditEventType::MemberSignedOut,
+            Some(user_id),
+            json!({}),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -797,6 +833,15 @@ pub(super) async fn join_group(
         .groups
         .add_group_member(realm.org_id, group, current.user_id)
         .await?;
+    admin
+        .audit(
+            &state,
+            realm.org_id,
+            AuditEventType::GroupMemberAdded,
+            Some(current.user_id),
+            json!({ "groupId": group }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -813,5 +858,14 @@ pub(super) async fn leave_group(
         .groups
         .remove_group_member(realm.org_id, group, current.user_id)
         .await?;
+    admin
+        .audit(
+            &state,
+            realm.org_id,
+            AuditEventType::GroupMemberRemoved,
+            Some(current.user_id),
+            json!({ "groupId": group }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }

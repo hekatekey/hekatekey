@@ -612,7 +612,7 @@ async fn an_import_never_takes_a_name_or_an_account_it_does_not_own() {
     db.cleanup().await;
 }
 
-/// 0015 moves the names an earlier import kept in a table of their own.
+/// 0019 moves the names an earlier import kept in a table of their own.
 #[tokio::test]
 async fn the_user_names_of_an_earlier_import_move_to_the_members() {
     let Some((pool, db)) = isolated_pool("migrate").await else {
@@ -634,7 +634,7 @@ async fn the_user_names_of_an_earlier_import_move_to_the_members() {
         .unwrap();
         ids.push(id);
     }
-    // As before 0015: the table of its own, and an account whose email is
+    // As before 0019: the table of its own, and an account whose email is
     // the empty string.
     let old = hekatekey_postgres::schema::ALL_MIGRATIONS;
     let old = old.iter().find(|m| m.version == "0008_keycloak").unwrap();
@@ -660,7 +660,7 @@ async fn the_user_names_of_an_earlier_import_move_to_the_members() {
         .unwrap();
     }
     let new = hekatekey_postgres::schema::ALL_MIGRATIONS;
-    let new = new.iter().find(|m| m.version == "0015_user_names").unwrap();
+    let new = new.iter().find(|m| m.version == "0019_user_names").unwrap();
     for _ in 0..2 {
         sqlx::raw_sql(new.sql).execute(&pool).await.unwrap();
     }

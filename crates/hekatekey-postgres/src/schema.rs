@@ -1039,7 +1039,13 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         sql: crate::logout_store::REALM_MIGRATIONS,
     },
     Migration {
-        version: "0015_user_names",
+        version: "0015_not_before",
+        description: "Tokens and sessions of an organization refused by age",
+        sql: "ALTER TABLE hekatekey_organizations \
+              ADD COLUMN IF NOT EXISTS tokens_not_before TIMESTAMPTZ",
+    },
+    Migration {
+        version: "0019_user_names",
         description: "Accounts without an email, and one table for members' user names",
         sql: crate::member_names::MIGRATIONS,
     },

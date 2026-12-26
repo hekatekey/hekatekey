@@ -3,7 +3,9 @@
 //! A family is found through its tokens, so one read of the family decides
 //! for all of them. Like a session (see `session`), it remembers two epochs
 //! from just before it was created, its session's and its client's: revoking
-//! all families of either moves the epoch, and stamping each one follows.
+//! all families of either moves the epoch, and stamping each one follows. It
+//! also remembers the epochs of its user, its organization and the two
+//! together, which are compared only when it is read.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -145,6 +147,10 @@ async fn load(table: &Table, family_id: Uuid) -> Result<Option<Loaded>, Error> {
     ];
     let [session, user, org, activity, client] = get_array(table, keys).await?;
     let by_user = revoked_with_user(user.as_ref(), &item)?;
+    // Families from before these epochs were kept have seen none move.
+    let seen = |name| item.opt_int(name).map(Option::unwrap_or_default);
+    let by_org = revoked_by(org.as_ref(), seen("org_family_epoch")?)?;
+    let by_member = revoked_by(activity.as_ref(), seen("member_family_epoch")?)?;
     let Some(session_item) = session else {
         return Ok(None);
     };
@@ -157,7 +163,7 @@ async fn load(table: &Table, family_id: Uuid) -> Result<Option<Loaded>, Error> {
             client.as_ref(),
             item.int("client_family_epoch")?,
         )?];
-        gates.push(by_user);
+        gates.extend([by_user, by_org, by_member]);
         if !family.offline {
             let seen = item.int("session_family_epoch")?;
             gates.push(revoked_by(Some(&session_item), seen)?);
@@ -238,6 +244,18 @@ async fn revoke_one(
     change_once(table, family_key(family_id), revoked, Expr::new(LIVE)).await
 }
 
+/// Moves the epoch of a gate, and applies `rest` with it.
+fn epoch_moved(reason: FamilyRevocationReason, rest: &str) -> Expr {
+    Expr::new(format!(
+        "SET family_epoch = if_not_exists(family_epoch, :zero) + :one, \
+         families_revoked_at = :now, families_revoked_reason = :reason{rest}"
+    ))
+    .value(":zero", 0)
+    .value(":one", 1)
+    .value(":now", now())
+    .value(":reason", reason.as_str())
+}
+
 /// Revoke the families in `scope`: at once by moving the epoch, then one by
 /// one. Returns how many this call revoked.
 async fn revoke_all(
@@ -245,14 +263,7 @@ async fn revoke_all(
     scope: Scope,
     reason: FamilyRevocationReason,
 ) -> Result<u64, Error> {
-    let moved = Expr::new(
-        "SET family_epoch = if_not_exists(family_epoch, :zero) + :one, \
-         families_revoked_at = :now, families_revoked_reason = :reason",
-    )
-    .value(":zero", 0)
-    .value(":one", 1)
-    .value(":now", now())
-    .value(":reason", reason.as_str());
+    let moved = epoch_moved(reason, "");
     let condition = match scope {
         Scope::Session(_) => Some(Expr::exists()),
         Scope::Client(_) => None,
@@ -413,9 +424,10 @@ impl RefreshTokenStore for DynamoRefreshTokenStore {
             user_key(new.user_id),
             org_key(new.org_id),
             client_epoch_key(&client_hash),
+            activity_key(new.org_id, new.user_id),
         ];
-        let [session, user, org, client] = get_array(&self.table, keys).await?;
-        let (Some(session), Some(user), Some(_)) = (session, user, super::live(org)?) else {
+        let [session, user, org, client, activity] = get_array(&self.table, keys).await?;
+        let (Some(session), Some(user), Some(org)) = (session, user, super::live(org)?) else {
             return Err(Error::Database(
                 "a refresh family needs an existing session, user and organization".to_string(),
             ));
@@ -438,6 +450,8 @@ impl RefreshTokenStore for DynamoRefreshTokenStore {
             .with("session_family_epoch", epoch(Some(&session))?)
             .with("client_family_epoch", epoch(client.as_ref())?)
             .with("user_family_epoch", epoch(Some(&user))?)
+            .with("org_family_epoch", epoch(Some(&org))?)
+            .with("member_family_epoch", epoch(activity.as_ref())?)
             .with_ttl(garbage_at);
         let family = family_from(&item)?;
 
@@ -590,16 +604,7 @@ impl RefreshTokenStorage for DynamoRefreshTokenStore {
         user_id: Uuid,
         except_session: Option<Uuid>,
     ) -> Result<(), Error> {
-        let moved = |rest: &str| {
-            Expr::new(format!(
-                "SET family_epoch = if_not_exists(family_epoch, :zero) + :one, \
-                 families_revoked_at = :now, families_revoked_reason = :reason{rest}"
-            ))
-            .value(":zero", 0)
-            .value(":one", 1)
-            .value(":now", now())
-            .value(":reason", FamilyRevocationReason::Revoked.as_str())
-        };
+        let moved = |rest: &str| epoch_moved(FamilyRevocationReason::Revoked, rest);
         let key = || user_key(user_id);
         let Some(session) = except_session else {
             let all = moved(" REMOVE families_kept_session, families_kept_from");
@@ -621,6 +626,22 @@ impl RefreshTokenStorage for DynamoRefreshTokenStore {
             .value(":kept", session);
             self.table.update(key(), kept, Some(Expr::exists())).await?;
         }
+        Ok(())
+    }
+
+    /// Moves the epoch of the organization, or of the member in it.
+    async fn revoke_families_in_org(
+        &self,
+        org_id: Uuid,
+        user_id: Option<Uuid>,
+        reason: FamilyRevocationReason,
+    ) -> Result<(), Error> {
+        let (key, condition) = match user_id {
+            Some(user_id) => (activity_key(org_id, user_id), None),
+            None => (org_key(org_id), Some(Expr::live())),
+        };
+        let moved = epoch_moved(reason, "");
+        self.table.update(key, moved, condition).await?;
         Ok(())
     }
 

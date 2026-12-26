@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::admin::{
     AccessState, MemberQuery, MemberRecord, SessionAdminStore, UserAdminStore, MAX_MEMBER_PAGE,
@@ -187,6 +188,22 @@ impl UserAdminStore for DynamoAdminStore {
             .ok_or_else(|| Error::not_found("Organization", org_id.to_string()))
     }
 
+    async fn set_tokens_not_before(
+        &self,
+        org_id: Uuid,
+        not_before: Option<DateTime<Utc>>,
+    ) -> Result<(), Error> {
+        let update = match not_before {
+            Some(at) => Expr::new("SET tokens_not_before = :at").value(":at", at),
+            None => Expr::new("REMOVE tokens_not_before"),
+        };
+        self.table
+            .update(org_key(org_id), update, Some(Expr::live()))
+            .await?
+            .map(|_| ())
+            .ok_or_else(|| Error::not_found("Organization", org_id.to_string()))
+    }
+
     async fn access_state(
         &self,
         user_id: Option<Uuid>,
@@ -196,12 +213,13 @@ impl UserAdminStore for DynamoAdminStore {
             return Ok(self.member_standing(org_id, user_id).await?.1);
         }
         let org = live(self.table.get(org_key(org_id)).await?)?;
-        Ok(AccessState {
-            organization_suspended_at: match org {
-                Some(org) => org.opt_time("suspended_at")?,
-                None => None,
+        Ok(match org {
+            Some(org) => AccessState {
+                organization_suspended_at: org.opt_time("suspended_at")?,
+                tokens_not_before: org.opt_time("tokens_not_before")?,
+                ..AccessState::default()
             },
-            ..AccessState::default()
+            None => AccessState::default(),
         })
     }
 
@@ -276,6 +294,7 @@ impl AdminStorage for DynamoAdminStore {
             user_disabled_at: time(&user, "disabled_at")?,
             membership_suspended_at: time(&member, "suspended_at")?,
             organization_suspended_at: time(&org, "suspended_at")?,
+            tokens_not_before: time(&org, "tokens_not_before")?,
         };
         Ok((member.as_ref().map(membership_from).transpose()?, state))
     }

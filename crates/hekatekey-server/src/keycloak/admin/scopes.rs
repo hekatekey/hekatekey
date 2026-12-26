@@ -14,6 +14,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
+use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_storage::{BuiltinScope, ClientScopeRow};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -261,6 +262,15 @@ pub(super) async fn create(
             scope.name
         )));
     }
+    admin
+        .audit(
+            &state,
+            realm.org_id,
+            AuditEventType::ClientScopeCreated,
+            None,
+            json!({ "scopeId": scope.scope_id, "name": scope.name }),
+        )
+        .await;
     Ok(created(
         &state,
         &format!(
@@ -304,6 +314,15 @@ pub(super) async fn update(
             scope.name
         )));
     }
+    admin
+        .audit(
+            &state,
+            realm.org_id,
+            AuditEventType::ClientScopeUpdated,
+            None,
+            json!({ "scopeId": scope.scope_id, "name": scope.name }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -332,6 +351,15 @@ pub(super) async fn delete(
         .keycloak()
         .delete_client_scope(realm.org_id, scope.scope_id)
         .await?;
+    admin
+        .audit(
+            &state,
+            realm.org_id,
+            AuditEventType::ClientScopeDeleted,
+            None,
+            json!({ "scopeId": scope.scope_id, "name": scope.name }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -363,6 +391,15 @@ async fn set_realm_default(
         .keycloak()
         .set_realm_default_scope(realm.org_id, scope.scope_id, optional)
         .await?;
+    admin
+        .audit(
+            state,
+            realm.org_id,
+            AuditEventType::ClientScopeAssigned,
+            None,
+            json!({ "scopeId": scope.scope_id, "optional": optional }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -380,6 +417,15 @@ async fn remove_realm_default(
         .keycloak()
         .remove_realm_default_scope(realm.org_id, scope.scope_id, optional)
         .await?;
+    admin
+        .audit(
+            state,
+            realm.org_id,
+            AuditEventType::ClientScopeUnassigned,
+            None,
+            json!({ "scopeId": scope.scope_id, "optional": optional }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -504,6 +550,23 @@ async fn link(
             .remove_client_scope_link(&client.client_id, scope.scope_id, optional)
             .await?;
     }
+    admin
+        .audit(
+            state,
+            realm.org_id,
+            if add {
+                AuditEventType::ClientScopeAssigned
+            } else {
+                AuditEventType::ClientScopeUnassigned
+            },
+            None,
+            json!({
+                "scopeId": scope.scope_id,
+                "optional": optional,
+                "clientId": client.client_id,
+            }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 

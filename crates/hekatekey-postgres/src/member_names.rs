@@ -13,7 +13,7 @@ use hekatekey_identity::scim::precis::user_name_key;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
-/// 0015: accounts may have no email, and the user names of imported Keycloak
+/// 0019: accounts may have no email, and the user names of imported Keycloak
 /// users move to `hekatekey_scim_users`.
 ///
 /// The first `CREATE TABLE` only matters when this bundle runs again: the

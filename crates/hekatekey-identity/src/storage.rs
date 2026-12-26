@@ -41,7 +41,8 @@ use crate::par::PushedRequestStore;
 use crate::password_reset::PasswordResetStore;
 use crate::rate_limit::RateLimitStore;
 use crate::refresh::{
-    AccessTokenDenylist, FamilyStatus, RefreshExchange, RefreshTokenRecord, RefreshTokenStore,
+    AccessTokenDenylist, FamilyRevocationReason, FamilyStatus, RefreshExchange, RefreshTokenRecord,
+    RefreshTokenStore,
 };
 use crate::saml::store::SamlStorage;
 use crate::scim::store::{ScimStore, ScimTokenStore};
@@ -751,6 +752,19 @@ pub trait RefreshTokenStorage: RefreshTokenStore + AccessTokenDenylist + Send + 
         &self,
         user_id: Uuid,
         except_session: Option<Uuid>,
+    ) -> Result<(), Error>;
+
+    /// Revoke every live refresh family in organization `org_id`, or only
+    /// those of `user_id` there, offline ones included, whatever session
+    /// they came from. The user's families in other organizations stay. For
+    /// when an administrator signs a member, or everyone, out of the
+    /// organization: ending one session leaves offline access
+    /// (`revoke_families_for_session`), this does not.
+    async fn revoke_families_in_org(
+        &self,
+        org_id: Uuid,
+        user_id: Option<Uuid>,
+        reason: FamilyRevocationReason,
     ) -> Result<(), Error>;
 
     /// The organization a client (service account) belongs to, or `None`

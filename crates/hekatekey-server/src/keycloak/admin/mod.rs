@@ -54,13 +54,14 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Json;
+use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::scim::token::DEFAULT_PROVISIONING_DOMAIN;
 use hekatekey_identity::scim::ScimError;
 use serde_json::{json, Value};
 use utoipa_axum::router::OpenApiRouter;
 use uuid::Uuid;
 
-use crate::auth::login_hardening::ClientContext;
+use crate::auth::login_hardening::{record, ClientContext};
 use crate::scim::auth::{Actor, Caller};
 use crate::scim::render::Base;
 use crate::scim::service::Ctx;
@@ -503,6 +504,8 @@ pub(crate) struct Admin {
     pub principal: Principal,
     /// A platform operator: administers every realm.
     pub operator: bool,
+    /// Where the request came from, for the audit log.
+    pub client: ClientContext,
 }
 
 impl FromRequestParts<HekatekeyState> for Admin {
@@ -531,6 +534,7 @@ impl FromRequestParts<HekatekeyState> for Admin {
         Ok(Admin {
             principal,
             operator,
+            client: ClientContext::from_request_parts(parts, state).await?,
         })
     }
 }
@@ -607,6 +611,30 @@ impl Admin {
     /// Whether the caller may see `org_id` in the realm list.
     pub fn lists(&self, org_id: Uuid) -> bool {
         matches!(self.manages(org_id), Ok(true))
+    }
+
+    /// Record in the audit log what the caller did in the realm `org_id`,
+    /// to `target` when it was to a user.
+    pub async fn audit(
+        &self,
+        state: &HekatekeyState,
+        org_id: Uuid,
+        event_type: AuditEventType,
+        target: Option<Uuid>,
+        metadata: Value,
+    ) {
+        let event = self
+            .client
+            .event(event_type)
+            .org(org_id)
+            .maybe_target_user(target)
+            .metadata(metadata);
+        let event = match &self.principal {
+            Principal::User { user_id, .. } => event.actor_user(*user_id),
+            Principal::ApiKey { client_id, .. } => event.actor_client(*client_id),
+            Principal::Agent { .. } => event,
+        };
+        record(state, event).await;
     }
 
     /// The SCIM service context acting for this caller in `realm`.

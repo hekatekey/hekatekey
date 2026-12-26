@@ -49,14 +49,21 @@ fn roles(tuples: Vec<RoleTuple>) -> Vec<KeycloakRole> {
         .collect()
 }
 
-type RealmTuple = (Uuid, String, Option<String>, Option<DateTime<Utc>>);
+type RealmTuple = (
+    Uuid,
+    String,
+    Option<String>,
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
+);
 
-fn realm((org_id, name, slug, suspended_at): RealmTuple) -> KeycloakRealm {
+fn realm((org_id, name, slug, suspended_at, tokens_not_before): RealmTuple) -> KeycloakRealm {
     KeycloakRealm {
         org_id,
         name,
         slug,
         suspended: suspended_at.is_some(),
+        tokens_not_before,
     }
 }
 
@@ -421,7 +428,8 @@ impl KeycloakStore for PgKeycloakStore {
 
     async fn realm(&self, org_id: Uuid) -> Result<Option<KeycloakRealm>, Error> {
         let found: Option<RealmTuple> = sqlx::query_as(
-            "SELECT org_id, name, slug, suspended_at FROM hekatekey_organizations WHERE org_id = $1",
+            "SELECT org_id, name, slug, suspended_at, tokens_not_before \
+             FROM hekatekey_organizations WHERE org_id = $1",
         )
         .bind(org_id)
         .fetch_optional(&self.pool)
@@ -432,7 +440,8 @@ impl KeycloakStore for PgKeycloakStore {
 
     async fn realms(&self) -> Result<Vec<KeycloakRealm>, Error> {
         let rows: Vec<RealmTuple> = sqlx::query_as(
-            "SELECT org_id, name, slug, suspended_at FROM hekatekey_organizations ORDER BY created_at",
+            "SELECT org_id, name, slug, suspended_at, tokens_not_before \
+             FROM hekatekey_organizations ORDER BY created_at",
         )
         .fetch_all(&self.pool)
         .await

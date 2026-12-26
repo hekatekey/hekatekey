@@ -56,8 +56,8 @@ use uuid::Uuid;
 
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::token_routes::{
-    org_config, token_response, token_type_of, ClaimExtras, OAuthError, TokenConfig, TokenRequest,
-    TokenResponse,
+    member_standing, org_config, token_response, token_type_of, ClaimExtras, OAuthError,
+    TokenConfig, TokenRequest, TokenResponse,
 };
 use crate::auth::HekatekeyState;
 use crate::clients::authenticator::AuthenticatedClient;
@@ -935,7 +935,15 @@ pub(crate) async fn oauth_client_refresh(
     // that the rotation and its `token_issued` audit event commit in one
     // transaction; they are handed out only if the rotation commits. The
     // family fields they are minted from never change.
-    let role = active_role(auth, status.family.user_id, status.family.org_id).await?;
+    let family = &status.family;
+    let standing = member_standing(auth, family.org_id, family.user_id)
+        .await
+        .map_err(|_| OAuthError::server("checking access", "access check failed"))?;
+    // A used token goes on, to be recognized as reused.
+    if inspected.token.used_at.is_none() && standing.is_stale(inspected.token.created_at) {
+        return Err(OAuthError::stale_refresh_token());
+    }
+    let role = standing.role;
     let config = org_config(auth, status.family.org_id).await?;
     let mut issuing = context.clone();
     issuing.authorization_details =
@@ -1008,6 +1016,13 @@ pub(crate) async fn oauth_client_refresh(
                             "familyId": family.family_id,
                             "clientId": family.client_id,
                         })),
+                )
+                .await;
+                crate::ssf::events::refresh_reuse_detected(
+                    auth,
+                    family.user_id,
+                    family.org_id,
+                    family.session_id,
                 )
                 .await;
             }
