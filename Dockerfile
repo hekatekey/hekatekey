@@ -13,7 +13,7 @@
 # no environment variables. `/healthz` answers while the process runs,
 # `/readyz` while PostgreSQL is reachable and the instance is unsealed.
 
-FROM rust:1-bookworm AS builder
+FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends cmake clang \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
@@ -24,7 +24,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release -p hekatekey \
     && cp target/release/hekatekey /hekatekey
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --home /nonexistent --shell /usr/sbin/nologin hekatekey
@@ -32,6 +32,6 @@ COPY --from=builder /hekatekey /usr/local/bin/hekatekey
 USER hekatekey
 EXPOSE 8080
 HEALTHCHECK --interval=10s --timeout=3s --start-period=10s \
-  CMD ["sh", "-c", "curl -fsS --max-time 1 http://127.0.0.1:8080/readyz >/dev/null 2>&1 || curl -fsSk --max-time 2 https://127.0.0.1:8080/readyz >/dev/null 2>&1"]
+  CMD ["sh", "-c", "curl -fsS --max-time 1 http://127.0.0.1:8080/healthz >/dev/null 2>&1 || curl -fsSk --max-time 2 https://127.0.0.1:8080/healthz >/dev/null 2>&1"]
 ENTRYPOINT ["/usr/local/bin/hekatekey"]
 CMD ["serve", "--bind", "0.0.0.0:8080"]

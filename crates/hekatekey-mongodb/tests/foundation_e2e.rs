@@ -16,8 +16,7 @@ use support::{test_db, TestDb};
 const THINGS: &str = "things";
 
 async fn migrated() -> Option<TestDb> {
-    let test = test_db().await?;
-    schema::migrate(&test.db).await.expect("migrate");
+    let test = support::migrated().await?;
     test.db
         .database()
         .create_collection(THINGS)
