@@ -16,6 +16,7 @@ use super::{
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
+use crate::tx::{Tx, TxError};
 use crate::unique::hashed;
 use crate::value::{date, json, now, uuid, Fields};
 
@@ -226,6 +227,27 @@ fn resource_from(document: &Document) -> Result<ResourceServer, Error> {
     })
 }
 
+/// [`ResourceStore::create_resource`], in a transaction.
+pub(super) async fn create_resource(
+    tx: &mut Tx,
+    resource: &ResourceServer,
+) -> Result<ResourceServer, TxError> {
+    let document = doc! {
+        "_id": resource_id(&resource.resource, resource.org_id),
+        "resource": &resource.resource,
+        "org_id": resource.org_id.map(uuid),
+        "name": &resource.name,
+        "created_at": micros(resource.created_at),
+    };
+    let created = resource_from(&document)?;
+    let taken = || Error::invalid("resource", "this resource is already registered");
+    if let Some(org_id) = resource.org_id {
+        require_org(tx, org_id).await?;
+    }
+    tx.insert_new(RESOURCES, document, taken).await?;
+    Ok(created)
+}
+
 #[async_trait]
 impl ResourceStore for MongoAuthorizationStore {
     #[tracing::instrument(skip(self))]
@@ -249,22 +271,7 @@ impl ResourceStore for MongoAuthorizationStore {
 
     #[tracing::instrument(skip(self, resource), fields(resource = %resource.resource))]
     async fn create_resource(&self, resource: &ResourceServer) -> Result<ResourceServer, Error> {
-        let document = doc! {
-            "_id": resource_id(&resource.resource, resource.org_id),
-            "resource": &resource.resource,
-            "org_id": resource.org_id.map(uuid),
-            "name": &resource.name,
-            "created_at": micros(resource.created_at),
-        };
-        let created = resource_from(&document)?;
-        let taken = || Error::invalid("resource", "this resource is already registered");
-        transaction!(&self.db, |tx| {
-            if let Some(org_id) = resource.org_id {
-                require_org(tx, org_id).await?;
-            }
-            tx.insert_new(RESOURCES, document.clone(), taken).await
-        })?;
-        Ok(created)
+        transaction!(&self.db, |tx| { create_resource(tx, resource).await })
     }
 
     #[tracing::instrument(skip(self))]

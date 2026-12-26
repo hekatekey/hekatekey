@@ -307,7 +307,7 @@ async fn a_session_that_proves_no_more_signs_in_again_to_approve() {
     for asked in [true, false] {
         let sessions = &world.app.state.storage().sessions;
         let user = world.user.user_id.parse().unwrap();
-        sessions.end_sign_ins(user, None, None).await.unwrap();
+        sessions.end_sign_ins(user, None).await.unwrap();
         let login = if asked {
             browser.submit(&approval, &[], approve).await.page()
         } else {
@@ -323,10 +323,65 @@ async fn a_session_that_proves_no_more_signs_in_again_to_approve() {
     let id = listed[0]["id"].as_str().unwrap();
     let (status, body) = inbox_decide(&world, id, "approve").await;
     assert_eq!(status, 403, "{body}");
+    assert_eq!(body["code"], "sign_in_again");
 
     let done = browser.submit(&approval, &[], approve).await.page();
     let outcome = done.attr("#result", "data-outcome");
     assert_eq!(outcome.as_deref(), Some("approved"));
+    world.db.cleanup().await;
+}
+
+/// A password changed on the way to the approval ends every other sign-in, and
+/// this one goes to its end without another.
+#[tokio::test]
+async fn a_password_changed_on_the_way_to_an_approval_asks_for_no_other_sign_in() {
+    let Some(world) = world("ciba_expired", json!({}), None).await else {
+        return;
+    };
+    make_operator(&world.app, &world.user).await;
+    let client = ciba_client(&world, "poll", json!({})).await;
+    let policy = json!({ "passwordPolicy": "forceExpiredPasswordChange(30)" });
+    set_organization(&world.app, &world.user, policy).await;
+    let old = "UPDATE hekatekey_credentials SET updated_at = now() - interval '31 days'";
+    let form = [("scope", "openid"), ("login_hint", "ada@example.com")];
+    let mut password = PASSWORD;
+    let mut last = None;
+    for (new, decision, outcome) in [
+        ("copper lantern quiet harbor", "deny", "denied"),
+        ("silver lantern quiet harbor", "approve", "approved"),
+    ] {
+        sqlx::query(old).execute(&world.pool).await.unwrap();
+        let (status, started) = bc_authorize(&world, &client, &form).await;
+        assert_eq!(status, 200, "{started}");
+        let id: uuid::Uuid = sqlx::query_scalar(
+            "SELECT approval_id FROM hekatekey_backchannel_requests \
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .fetch_one(&world.pool)
+        .await
+        .unwrap();
+        let browser = Browser::new(&world.app);
+        let link = format!("{}/approve/{id}", world.app.base);
+        let login = browser.open(&link).await.page();
+        let page = browser.login(&login, "ada@example.com", password).await;
+        let page = page.page();
+        assert!(page.has("#password-expired"), "{}", page.body);
+        let fields = [("password-new", new), ("password-confirm", new)];
+        let approval = browser.submit(&page, &fields, None).await.page();
+        assert!(approval.has("button#approve"), "{}", approval.body);
+        // Only for the browser it happened in, and for this approval.
+        let elsewhere = Browser::new(&world.app).open(&approval.url).await.page();
+        assert!(elsewhere.has("input[name=password]"), "{}", elsewhere.body);
+        if let Some(sign_in) = last.replace(approval.url.clone()) {
+            let query = sign_in.split_once('?').expect("its sign-in").1;
+            let reused = browser.open(&format!("{link}?{query}")).await.page();
+            assert!(reused.has("input[name=password]"), "{}", reused.body);
+        }
+        let decided = browser.submit(&approval, &[], Some(("decision", decision)));
+        let decided = decided.await.page().attr("#result", "data-outcome");
+        assert_eq!(decided.as_deref(), Some(outcome));
+        password = new;
+    }
     world.db.cleanup().await;
 }
 

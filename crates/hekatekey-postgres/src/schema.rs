@@ -1100,7 +1100,12 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         sql: crate::memberships::MIGRATIONS,
     },
     Migration {
-        version: "0027_sign_ins",
+        version: "0027_identity_providers",
+        description: "Identity providers: settings, one default, and the tokens they issue",
+        sql: crate::broker_store::SETTINGS_MIGRATIONS,
+    },
+    Migration {
+        version: "0028_sign_ins",
         description:
             "When sign-ins in progress ended, and whom a password reset link was mailed to",
         sql: crate::session_store::SIGN_IN_MIGRATIONS,
@@ -1314,7 +1319,15 @@ async fn backfill_legacy_resources(conn: &mut sqlx::PgConnection) -> Result<(), 
 mod tests {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
+    use sqlx::Connection;
     use uuid::Uuid;
+
+    /// As `migrate`: in one transaction.
+    async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+        let mut tx = conn.begin().await?;
+        super::run_statements(&mut tx).await?;
+        tx.commit().await
+    }
 
     #[test]
     fn migration_registry_has_unique_ordered_versions_with_sha256_checksums() {

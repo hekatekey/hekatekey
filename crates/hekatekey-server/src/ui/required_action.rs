@@ -51,7 +51,7 @@ use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::new_password::{self, Holder};
 use crate::auth::HekatekeyState;
 use crate::keycloak::account;
-use crate::ldap::password::{self, Keeper, Own};
+use crate::ldap::password::{self, Keeper};
 use crate::oauth::authorize::{self, AuthorizationRequest, Flow, InteractionQuery, Step};
 use crate::oauth::interaction::{self, Interaction};
 use crate::oauth::pages;
@@ -731,8 +731,7 @@ async fn second_factor_added(
     user_id: Uuid,
 ) -> Result<Done, crate::ApiError> {
     let evidence = evidence_of(state, interaction, user_id).await?;
-    let session = current_session(interaction);
-    let renewed = evidence.end_others(state, user_id, session).await?;
+    let renewed = evidence.end_others(state, user_id).await?;
     renew(state, interaction, renewed).await?;
     Ok(Done::Success)
 }
@@ -769,11 +768,7 @@ async fn update_password(
     }
     let keep = current_session(interaction);
     let evidence = evidence_of(state, interaction, user_id).await?;
-    let own = Own {
-        evidence,
-        session: keep,
-    };
-    let renewed = match password::set(state, user_id, new.to_string(), own).await {
+    let renewed = match password::set(state, user_id, new.to_string(), evidence).await {
         Ok(renewed) => renewed,
         Err(e)
             if e.error.status() == StatusCode::FORBIDDEN

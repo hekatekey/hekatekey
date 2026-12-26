@@ -165,8 +165,10 @@ client, `exp`, `iat`, `nbf`, `jti`).
   Only Ada's own session can decide — a token issued to an application
   (the agent's delegated token included) is refused, so an agent can
   never approve its own request. When the request asks for a stronger
-  sign-in (`acr_values=urn:hekatekey:acr:2fa`) than the session has,
-  `stepUpRequired` is true and approval happens on the page.
+  sign-in (`acr_values=urn:hekatekey:acr:2fa`) than the session has, or the
+  session [needs a new one](configuration.md#when-a-sign-in-is-asked-for-once-more),
+  `stepUpRequired` is true and approval happens on the page: deciding here
+  answers 403 with `"code": "sign_in_again"`.
 
 ## 5. The approval page
 

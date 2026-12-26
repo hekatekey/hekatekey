@@ -4,9 +4,14 @@
 use std::sync::Arc;
 
 use crate::support::{migrated, TestDb};
+use chrono::{DateTime, Utc};
 use hekatekey_identity::mfa::MfaStore;
+use hekatekey_mongodb::bson::{doc, Document};
 use hekatekey_mongodb::store::*;
+use hekatekey_storage_contract::administration;
+use hekatekey_storage_contract::configuration::ConfigurationStores;
 use hekatekey_storage_contract::Stores;
+use uuid::Uuid;
 
 struct Guard(TestDb);
 
@@ -16,14 +21,18 @@ impl Guard {
     }
 }
 
+/// What is missing here has no database behind it: a scenario that uses it
+/// fails.
+fn nowhere() -> sqlx::PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_millis(100))
+        .connect_lazy("postgres://127.0.0.1:1/none")
+        .expect("pool")
+}
+
 async fn open() -> Option<(Stores, Guard)> {
     let test = migrated().await?;
     let db = || test.db.clone();
-    // What is missing has no database behind it: a scenario that uses it fails.
-    let nowhere = sqlx::postgres::PgPoolOptions::new()
-        .acquire_timeout(std::time::Duration::from_millis(100))
-        .connect_lazy("postgres://127.0.0.1:1/none")
-        .expect("pool");
     let mfa = Arc::new(MongoMfaStore::new(db()));
     mfa.install_seed_key(&[7; 32]);
     let stores = Stores {
@@ -47,7 +56,7 @@ async fn open() -> Option<(Stores, Guard)> {
         pushed_requests: Arc::new(MongoPushedRequestStore::new(db())),
         device: Arc::new(MongoDeviceAuthorizationStore::new(db())),
         backchannel: Arc::new(MongoBackchannelStore::new(db())),
-        ..hekatekey_postgres::storage(nowhere).into()
+        ..hekatekey_postgres::storage(nowhere()).into()
     };
     Some((stores, Guard(test)))
 }
@@ -116,4 +125,38 @@ hekatekey_storage_contract::contract_tests! { open;
     grants::polling_a_device_too_fast_slows_it_down,
     grants::a_backchannel_request_is_decided_by_its_user,
     grants::backchannel_deliveries_are_leased_retried_and_completed,
+}
+
+async fn open_configuration() -> Option<(ConfigurationStores, Guard)> {
+    let test = migrated().await?;
+    let stores = ConfigurationStores {
+        orgs: Arc::new(MongoOrganizationStore::new(test.db.clone())),
+        oidc: hekatekey_postgres::storage(nowhere()).oidc,
+        settings: Arc::new(MongoSettingsStore::new(test.db.clone())),
+    };
+    Some((stores, Guard(test)))
+}
+
+hekatekey_storage_contract::contract_tests! { open_configuration;
+    configuration::settings_are_replaced_only_at_the_version_that_was_read,
+    configuration::a_custom_domain_is_of_one_organization,
+    configuration::of_writes_at_once_one_has_the_custom_domain,
+}
+
+#[tokio::test]
+async fn passwords_are_in_order_whatever_the_clock_says() {
+    let Some((stores, guard)) = open().await else {
+        return;
+    };
+    let ahead = async |user: Uuid, at: DateTime<Utc>| {
+        for (name, time) in [("users", "sign_ins_since"), ("credentials", "set_at")] {
+            let documents = guard.0.db.collection::<Document>(name);
+            let set = doc! { "$set": { time: at.timestamp_micros() } };
+            let id = doc! { "_id": hekatekey_mongodb::bson::Uuid::from_bytes(*user.as_bytes()) };
+            let set = documents.update_one(id, set).await.unwrap();
+            assert_eq!(set.matched_count, 1, "{name}");
+        }
+    };
+    administration::passwords_are_in_order_whatever_the_clock_says(&stores, ahead).await;
+    guard.cleanup().await;
 }

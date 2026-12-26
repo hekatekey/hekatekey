@@ -15,7 +15,7 @@ use chrono::{DateTime, Duration, Utc};
 use futures_util::{stream, StreamExt, TryStreamExt};
 use hekatekey_core::Error;
 use hekatekey_identity::admin::{first_after, session_ref};
-use hekatekey_identity::session::{NewSession, Proof, Session, SessionStore, SignInsEnded};
+use hekatekey_identity::session::{NewSession, Session, SessionStore, SignInsEnded};
 use uuid::Uuid;
 
 use super::admin::standing;
@@ -96,7 +96,6 @@ pub(crate) fn resolve(
         idle_expires_at: item.opt_time("idle_expires_at")?,
         remember_me: item.flag("remember_me")?,
         proved_at: item.time("proved_at")?,
-        own_event_at: item.opt_time("own_event_at")?,
     }))
 }
 
@@ -110,16 +109,13 @@ pub(super) fn next_event(
     Ok((first_after(now(), before), before))
 }
 
-/// End the sign-ins in progress `at` has the mark of, part of a transaction,
-/// but for the session `keep` ([`SessionStore::end_sign_ins`]). `None` if the
-/// item does not exist. The transaction fails if another event is first: try
+/// End the sign-ins in progress `at` has the mark of, part of a transaction
+/// ([`SessionStore::end_sign_ins`]). `None` if the item does not exist. The transaction fails if another event is first: try
 /// again.
 pub(super) async fn end_sign_ins(
     table: &Table,
     tx: &mut Tx,
-    user_id: Uuid,
     at: Key,
-    keep: Option<Uuid>,
 ) -> Result<Option<SignInsEnded>, Error> {
     let Some(mark) = table.get(at.clone()).await? else {
         return Ok(None);
@@ -128,35 +124,10 @@ pub(super) async fn end_sign_ins(
     let ended = Expr::new("SET sign_ins_since = :now").value(":now", ended_at);
     let same = same_mark(Some(&mark))?.and("attribute_exists(pk)");
     tx.update(table, at, ended, Some(same));
-    let done = SignInsEnded {
+    Ok(Some(SignInsEnded {
         at: ended_at,
         before,
-    };
-    let Some(session_id) = keep else {
-        return Ok(Some(done));
-    };
-    let session = load(table, &[session_id]).await?.pop();
-    let Some(session) = session.filter(|s| s.user_id == user_id && s.revoked_at.is_none()) else {
-        return Ok(Some(done));
-    };
-    let keys = [
-        member_key(session.org_id, user_id),
-        user_key(user_id),
-        org_key(session.org_id),
-        activity_key(session.org_id, user_id),
-    ];
-    let (_, access) = standing(get_array(table, keys).await?)?;
-    let last = access.account_sign_ins_since.max(access.sign_ins_since);
-    if Proof::by_session(&session).outlives(last) {
-        let goes_on = Expr::new("SET own_event_at = :own").value(":own", ended_at);
-        let seen = match session.own_event_at {
-            Some(at) => Expr::new("own_event_at = :seen").value(":seen", at),
-            None => Expr::new("attribute_not_exists(own_event_at)"),
-        };
-        let unchanged = seen.and("attribute_exists(pk) AND attribute_not_exists(revoked_at)");
-        tx.update(table, session_key(session_id), goes_on, Some(unchanged));
-    }
-    Ok(Some(done))
+    }))
 }
 
 /// `item`'s mark is still the one read.
@@ -336,7 +307,7 @@ impl SessionStore for DynamoSessionStore {
             let read = [member.clone(), user.clone(), org.clone(), activity.clone()];
             let (_, access) = standing(read)?;
             let password_set_at = password.as_ref().map(set_at).transpose()?;
-            if access.is_blocked() || !new.proof.holds(&access, org_id, password_set_at) {
+            if access.is_blocked() || !new.proof.holds(&access, password_set_at) {
                 return Ok(None);
             }
             let created_at = now();
@@ -355,7 +326,6 @@ impl SessionStore for DynamoSessionStore {
                 .with_opt("idle_expires_at", idle_expires_at)
                 .with("remember_me", new.limits.remember_me)
                 .with("proved_at", new.proof.proved_at(password_set_at))
-                .with_opt("own_event_at", new.proof.own_event.map(|own| own.at))
                 .with("user_epoch", epoch(user.as_ref())?)
                 .with("org_epoch", epoch(org.as_ref())?)
                 .with("member_epoch", epoch(activity.as_ref())?)
@@ -459,7 +429,6 @@ impl SessionStore for DynamoSessionStore {
         &self,
         user_id: Uuid,
         org_id: Option<Uuid>,
-        keep: Option<Uuid>,
     ) -> Result<SignInsEnded, Error> {
         let key = match org_id {
             Some(org_id) => member_key(org_id, user_id),
@@ -467,7 +436,7 @@ impl SessionStore for DynamoSessionStore {
         };
         for attempt in 0..MAX_RACES {
             let mut tx = Tx::new();
-            let ended = end_sign_ins(&self.table, &mut tx, user_id, key.clone(), keep).await?;
+            let ended = end_sign_ins(&self.table, &mut tx, key.clone()).await?;
             let Some(ended) = ended else {
                 return Ok(SignInsEnded {
                     at: now(),

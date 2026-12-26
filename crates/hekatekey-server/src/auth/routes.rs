@@ -50,7 +50,6 @@ use super::{
     clear_session_cookie, cookie_session_id, format_api_key, is_same_origin, session_cookie,
     CurrentUser, HekatekeyState, Principal, SignupPolicy,
 };
-use crate::ldap::password::Own;
 use crate::outbound::Outbound;
 use crate::{internal_error, ApiError, ErrorResponse};
 
@@ -524,10 +523,13 @@ impl SignedIn {
         lifetimes
             .session_since(remember_me, self.auth_time, Utc::now())
             .ok_or_else(sign_in_again)?;
-        if !evidence::holds(auth, user_id, org_id, &self.proof).await? {
-            return Err(evidence::ended());
+        if evidence::holds(auth, user_id, org_id, &self.proof).await? {
+            return Ok(());
         }
-        Ok(())
+        Err(match org_id {
+            Some(org_id) => refusal(auth, org_id).await?,
+            None => evidence::ended(),
+        })
     }
 }
 
@@ -598,7 +600,12 @@ pub(crate) async fn start_session(
     if let Some(session) = try_start_session(auth, user_id, org_id, client, signed_in).await? {
         return Ok(session);
     }
-    Err(if evidence::not_yet(auth, org_id).await? {
+    Err(refusal(auth, org_id).await?)
+}
+
+/// Why a sign-in that has ended starts no session in `org_id`.
+async fn refusal(auth: &HekatekeyState, org_id: Uuid) -> Result<ApiError, ApiError> {
+    Ok(if evidence::not_yet(auth, org_id).await? {
         forbidden("this organization does not accept sign-ins yet")
     } else {
         evidence::ended()
@@ -654,7 +661,7 @@ pub(crate) async fn try_start_session(
 }
 
 fn sign_in_again() -> ApiError {
-    forbidden("you signed in too long ago for that organization: sign in again")
+    ApiError::sign_in_again("you signed in too long ago for that organization: sign in again")
 }
 
 /// 404 unless organization `org_id` exists.
@@ -876,7 +883,7 @@ pub async fn signup(
         (status = 200, description = "Signed in", body = MeResponse),
         (status = 202, description = "Password accepted; a second factor is required", body = super::mfa_routes::MfaChallengeResponse),
         (status = 401, description = "Wrong email or password (also a locked account)", body = ErrorResponse),
-        (status = 403, description = "The account belongs to no organization", body = ErrorResponse),
+        (status = 403, description = "The account belongs to no organization; with the code `sign_in_again` the sign-in was ended while it was made", body = ErrorResponse),
         (status = 429, description = "Too many requests from this address; see Retry-After", body = ErrorResponse),
         (status = 503, description = "The rate limiter is unavailable; nothing was checked", body = ErrorResponse),
     )
@@ -930,15 +937,14 @@ pub async fn login(
         Some(before) => before,
         None => Evidence::since(auth, user.user_id, began_at).await?,
     };
-    let challenge =
-        super::mfa_routes::begin_mfa_challenge(auth, user.user_id, chosen, &client, &before);
-    let challenge = challenge.await?;
     // The password may have been replaced while it was being checked.
     if !before.holds(auth, user.user_id, Some(chosen)).await? {
         evidence::record_ended(auth, &client, user.user_id, Some(chosen)).await;
         return Err(login_hardening::wrong_credentials());
     }
-    if let Some(challenge) = challenge {
+    let challenge =
+        super::mfa_routes::begin_mfa_challenge(auth, user.user_id, chosen, &client, &before);
+    if let Some(challenge) = challenge.await? {
         return Ok(challenge);
     }
     let signed_in = SignedIn::by_password(None, before.proof());
@@ -1041,7 +1047,7 @@ pub async fn me(
     request_body = SwitchOrganizationRequest,
     responses(
         (status = 200, description = "Switched", body = MeResponse),
-        (status = 403, description = "Not a member of that organization", body = ErrorResponse),
+        (status = 403, description = "Not a member of that organization; with the code `sign_in_again` the session is too old or its sign-ins were ended: accepted after signing in again", body = ErrorResponse),
     )
 )]
 pub async fn switch_organization(
@@ -1157,11 +1163,7 @@ pub async fn change_password(
             "the new password must be different from the current one",
         ));
     }
-    let own = Own {
-        evidence: before,
-        session: Some(user.session_id),
-    };
-    crate::ldap::password::set(auth, user.user_id, body.new_password, own).await?;
+    crate::ldap::password::set(auth, user.user_id, body.new_password, before).await?;
 
     // The password has changed; a failure from here on is a 500 rather than
     // a silent success, because other sessions might still be alive.
@@ -1238,6 +1240,7 @@ pub async fn change_password(
     responses(
         (status = 201, description = "Created and switched to", body = MeResponse),
         (status = 400, description = "Invalid name", body = ErrorResponse),
+        (status = 403, description = "The session is for one organization only; with the code `sign_in_again` the session is too old or its sign-ins were ended: accepted after signing in again", body = ErrorResponse),
     )
 )]
 pub async fn create_organization(
@@ -1878,7 +1881,7 @@ async fn joined(
 }
 
 /// The invitation stays open: a client signs its user in and accepts it again.
-const INVITED_SIGN_IN_AGAIN: &str = "invitation_sign_in_again: your sign-in is too old to accept \
+const INVITED_SIGN_IN_AGAIN: &str = "your sign-in is too old to accept \
      this invitation, which is still valid: sign in again and it can be accepted";
 
 /// Opening an invitation's link proved that its address receives mail.
@@ -1905,7 +1908,7 @@ async fn email_proved(auth: &HekatekeyState, user_id: Uuid, invitation: &Invitat
         (status = 202, description = "Joined; a second factor is required to sign in", body = super::mfa_routes::MfaChallengeResponse),
         (status = 400, description = "Invalid, expired or already used invitation", body = ErrorResponse),
         (status = 401, description = "Wrong password for the existing account", body = ErrorResponse),
-        (status = 403, description = "Signed in as a different email, or the existing account is disabled; with `invitation_sign_in_again` the sign-in has ended: the invitation is still valid, and is accepted after another one", body = ErrorResponse),
+        (status = 403, description = "Signed in as a different email, or the existing account is disabled; with the code `sign_in_again` the sign-in has ended: the invitation is still valid, and is accepted after another one", body = ErrorResponse),
     )
 )]
 pub async fn accept_invitation(
@@ -1938,9 +1941,9 @@ pub async fn accept_invitation(
                 Some(invitation.org_id),
                 lifetimes,
             );
-            usable.await.map_err(|e| match e.status() {
-                StatusCode::FORBIDDEN => forbidden(INVITED_SIGN_IN_AGAIN),
-                _ => e,
+            usable.await.map_err(|e| match e.code {
+                Some(_) => ApiError::sign_in_again(INVITED_SIGN_IN_AGAIN),
+                None => e,
             })?;
             let profile = auth
                 .orgs

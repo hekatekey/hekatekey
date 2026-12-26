@@ -157,7 +157,7 @@ pub(super) async fn delete(
     }
     match kind {
         "password" => state.credentials.delete_password_hash(user.user_id).await?,
-        _ => state.hardening.mfa.disable_totp(user.user_id, None).await?,
+        _ => state.hardening.mfa.disable_totp(user.user_id).await?,
     }
     tracing::info!(org_id = %realm.org_id, user_id = %user.user_id, kind, actor = %admin.principal.audit_id(), "keycloak admin: credential removed");
     admin

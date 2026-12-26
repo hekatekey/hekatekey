@@ -46,6 +46,7 @@ use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::credential_store::NEXT_PASSWORD;
 use crate::directory_store;
 use crate::keycloak_service_account_store;
 use crate::keycloak_store;
@@ -843,12 +844,12 @@ async fn write_user(
             };
             if replace {
                 // The same one again is not a password set today.
-                sqlx::query(
+                sqlx::query(&format!(
                     "INSERT INTO hekatekey_credentials (user_id, password_hash) VALUES ($1, $2) \
                      ON CONFLICT (user_id) DO UPDATE SET password_hash = EXCLUDED.password_hash, \
-                         updated_at = clock_timestamp() \
-                     WHERE hekatekey_credentials.password_hash <> EXCLUDED.password_hash",
-                )
+                         updated_at = {NEXT_PASSWORD} \
+                     WHERE hekatekey_credentials.password_hash <> EXCLUDED.password_hash"
+                ))
                 .bind(user_id)
                 .bind(hash)
                 .execute(&mut **tx)

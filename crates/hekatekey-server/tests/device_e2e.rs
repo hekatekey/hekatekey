@@ -223,13 +223,13 @@ async fn a_session_that_proves_no_more_signs_in_again_to_approve() {
     let Some((pool, db)) = isolated_pool("device_again").await else {
         return;
     };
-    let app = spawn(&pool, settings(json!({}))).await;
+    let app = spawn(&pool, settings(false)).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let client_id = device_client(&app, &user, json!({})).await;
     let ended = async || {
         let sessions = &app.state.storage().sessions;
         let user = user.user_id.parse().unwrap();
-        sessions.end_sign_ins(user, None, None).await.unwrap();
+        sessions.end_sign_ins(user, None).await.unwrap();
     };
     let browser = Browser::new(&app);
     let approved = async |consent: &testing::oidc::Page, device: &Value| {

@@ -206,17 +206,20 @@ impl MfaStore for PgMfaStore {
     }
 
     #[tracing::instrument(skip(self), fields(%user_id))]
-    async fn disable_totp(&self, user_id: Uuid, keep: Option<Uuid>) -> Result<(), Error> {
+    async fn disable_totp(&self, user_id: Uuid) -> Result<(), Error> {
         // Backup codes cascade via the FK in schema.rs (they reference
         // hekatekey_mfa.user_id, not hekatekey_users) — one
         // statement is enough.
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // Before what refers to it, as whoever deletes the account does.
+        let account = crate::session_store::SignInsOf::Account(user_id);
+        account.lock(&mut tx).await.map_err(db_err)?;
         sqlx::query("DELETE FROM hekatekey_mfa WHERE user_id = $1")
             .bind(user_id)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
-        crate::session_store::end_sign_ins(&mut tx, user_id, keep)
+        crate::session_store::end_sign_ins(&mut tx, user_id)
             .await
             .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
@@ -243,12 +246,7 @@ impl MfaStore for PgMfaStore {
     }
 
     #[tracing::instrument(skip(self), fields(%user_id, count))]
-    async fn generate_backup_codes(
-        &self,
-        user_id: Uuid,
-        count: u8,
-        keep: Option<Uuid>,
-    ) -> Result<Vec<String>, Error> {
+    async fn generate_backup_codes(&self, user_id: Uuid, count: u8) -> Result<Vec<String>, Error> {
         if !self.is_totp_enabled(user_id).await? {
             return Err(Error::Validation {
                 field: "mfa".to_string(),
@@ -273,6 +271,9 @@ impl MfaStore for PgMfaStore {
 
         let mut tx = self.pool.begin().await.map_err(db_err)?;
 
+        // Before what refers to it, as whoever deletes the account does.
+        let account = crate::session_store::SignInsOf::Account(user_id);
+        account.lock(&mut tx).await.map_err(db_err)?;
         // Regenerating REPLACES the whole set outright — see the trait doc
         // comment.
         sqlx::query("DELETE FROM hekatekey_mfa_backup_codes WHERE user_id = $1")
@@ -293,7 +294,7 @@ impl MfaStore for PgMfaStore {
             .await
             .map_err(db_err)?;
         }
-        crate::session_store::end_sign_ins(&mut tx, user_id, keep)
+        crate::session_store::end_sign_ins(&mut tx, user_id)
             .await
             .map_err(db_err)?;
 

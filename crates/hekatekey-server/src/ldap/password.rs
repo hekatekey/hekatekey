@@ -216,36 +216,28 @@ impl From<NotSet> for ApiError {
     }
 }
 
-/// A password its own user changes: what entitles them to, and the session
-/// they do it in, if there is one yet.
-#[derive(Clone, Copy)]
-pub(crate) struct Own {
-    pub evidence: Evidence,
-    pub session: Option<Uuid>,
-}
-
 /// Set an account's password, already checked against the policy, where it
-/// is kept, for its user (`own`). Every sign-in in progress has ended then,
+/// is kept, for its user, whom `evidence` entitles to. Every sign-in in progress has ended then,
 /// but for this one: the answer is its evidence from now on, `None` if
 /// something else ended it meanwhile. The caller signs out who has to be.
 pub(crate) async fn set(
     state: &HekatekeyState,
     user_id: Uuid,
     password: String,
-    own: Own,
+    evidence: Evidence,
 ) -> Result<Option<Evidence>, NotSet> {
     let evidence = match keeper(state, user_id).await? {
         Keeper::ReadOnly => return Err(read_only().into()),
         Keeper::Directory(directory, link) => {
             write(state, &directory, &link, &password).await?;
-            own.evidence
+            evidence
         }
         Keeper::Here => {
             let hash = argon2_pool::hash_password(password)
                 .await
                 .map_err(|e| internal_error("hashing a password", e))?;
             // Only the one the user knew, or that the link was for.
-            let seen = own.evidence.password();
+            let seen = evidence.password();
             if !new_password::store(state, user_id, &hash, seen).await? {
                 return Err(evidence::ended().into());
             }
@@ -254,10 +246,10 @@ pub(crate) async fn set(
             // Another one took its place already: that is not ours.
             let ours = stored.is_ok_and(|stored| stored == hash);
             let set_at = set_at.ok().flatten().filter(|_| ours);
-            own.evidence.with_password(set_at)
+            evidence.with_password(set_at)
         }
     };
-    let renewed = evidence.end_others(state, user_id, own.session);
+    let renewed = evidence.end_others(state, user_id);
     renewed.await.map_err(|error| NotSet {
         error,
         unchanged: false,

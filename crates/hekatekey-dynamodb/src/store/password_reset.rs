@@ -102,7 +102,7 @@ impl PasswordResetStore for DynamoPasswordResetStore {
             let password = self.table.get(credential_key(user_id)).await?;
             let password_set_at = password.as_ref().map(set_at).transpose()?;
             let since = account.opt_time("sign_ins_since")?;
-            let created_at = first_after(now(), since);
+            let created_at = first_after(now(), since.max(password_set_at));
             let expires_at = created_at + ttl;
             // Counted for a day whatever its lifetime: the request cap.
             let garbage_at = expires_at.max(created_at) + Duration::days(1);

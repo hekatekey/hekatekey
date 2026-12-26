@@ -112,6 +112,7 @@ use super::device::{invalid_details, polling_error, requested_resources, request
 use super::interaction::{self, BrowserSession};
 use super::params::Params;
 use crate::auth::login_hardening::{self, ClientContext};
+use crate::auth::routes::SignedIn;
 use crate::auth::token_routes::{member_in_good_standing, token_config, OAuthError, TokenRequest};
 use crate::auth::{CurrentUser, HekatekeyState};
 use crate::clients::authenticator::{

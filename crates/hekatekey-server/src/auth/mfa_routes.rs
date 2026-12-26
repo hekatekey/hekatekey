@@ -243,10 +243,9 @@ async fn fresh_backup_codes(
     auth: &HekatekeyState,
     user: &CurrentUser,
 ) -> Result<Vec<String>, ApiError> {
-    let (count, keep) = (DEFAULT_BACKUP_CODE_COUNT, Some(user.session_id));
     auth.hardening
         .mfa
-        .generate_backup_codes(user.user_id, count, keep)
+        .generate_backup_codes(user.user_id, DEFAULT_BACKUP_CODE_COUNT)
         .await
         .map_err(|e| internal_error("generating backup codes", e))
 }
@@ -314,7 +313,7 @@ pub(crate) async fn begin_mfa_challenge(
     responses(
         (status = 200, description = "Signed in", body = super::routes::MeResponse),
         (status = 401, description = "Wrong code, or the challenge is unknown, used or expired", body = ErrorResponse),
-        (status = 403, description = "Cross-site, or the account no longer belongs to any organization", body = ErrorResponse),
+        (status = 403, description = "Cross-site, or the account no longer belongs to any organization; with the code `sign_in_again` the sign-in has ended", body = ErrorResponse),
         (status = 429, description = "Too many attempts from this address or against this account", body = ErrorResponse),
         (status = 503, description = "The rate limiter is unavailable, or the server is sealed; nothing was checked", body = ErrorResponse),
     )
@@ -604,7 +603,7 @@ pub async fn disable_mfa(
     require_step_up(auth, &user, &body, &client, true).await?;
     auth.hardening
         .mfa
-        .disable_totp(user.user_id, Some(user.session_id))
+        .disable_totp(user.user_id)
         .await
         .map_err(|e| internal_error("disabling MFA", e))?;
     record(

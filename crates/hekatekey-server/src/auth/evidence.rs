@@ -10,12 +10,11 @@
 //! Not known here is a password changed in a directory by other means than
 //! this server.
 
-use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::admin::AccessState;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::password_reset::PasswordReset;
-use hekatekey_identity::session::{OwnEvent, PasswordSeen, Proof, SignInsEnded};
+use hekatekey_identity::session::{PasswordSeen, Proof, SignInsEnded};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -121,8 +120,14 @@ impl Evidence {
         Proof {
             began_at: self.began_at,
             password: Some(self.password()),
-            own_event: self.own_event_at.map(|at| OwnEvent { at, org_id: None }),
+            own_event: self.own_event_at,
         }
+    }
+
+    /// Whether its user ended the account's other sign-ins from it: a session
+    /// on it proves no more than they do.
+    pub(crate) fn has_own_event(&self) -> bool {
+        self.own_event_at.is_some()
     }
 
     pub(crate) fn password(&self) -> PasswordSeen {
@@ -147,19 +152,16 @@ impl Evidence {
     }
 
     /// Its own user did something that ends the account's sign-ins in
-    /// progress, but not this one and the `session` it happened in, if any.
-    /// What it proves from now on; `None` if something else ended it
-    /// meanwhile.
+    /// progress, but not this one. What it proves from now on; `None` if
+    /// something else ended it meanwhile.
     pub(crate) async fn end_others(
         self,
         state: &HekatekeyState,
         user_id: Uuid,
-        session: Option<Uuid>,
     ) -> Result<Option<Self>, ApiError> {
         // Asked before this event hides an earlier one.
         let held = self.holds(state, user_id, None).await?;
-        let keep = session.filter(|_| held);
-        let ended = state.sessions.end_sign_ins(user_id, None, keep).await;
+        let ended = state.sessions.end_sign_ins(user_id, None).await;
         let ended = ended.map_err(|e| internal_error("ending sign-ins in progress", e))?;
         // Or since it was asked, just before this one.
         Ok(self.after_own(ended).filter(|_| held))
@@ -228,7 +230,7 @@ pub(crate) async fn holds(
 ) -> Result<bool, ApiError> {
     let access = access(state, user_id, org_id).await?;
     let password_set_at = password_set_at(state, user_id).await?;
-    Ok(proof.holds(&access, org_id.unwrap_or_default(), password_set_at))
+    Ok(proof.holds(&access, password_set_at))
 }
 
 /// Whether `org_id` accepts no sign-in at all until later: its `notBefore`
@@ -241,10 +243,7 @@ pub(crate) async fn not_yet(state: &HekatekeyState, org_id: Uuid) -> Result<bool
 
 /// To whoever tries to finish a sign-in that has ended.
 pub(crate) fn ended() -> ApiError {
-    ApiError::new(
-        StatusCode::FORBIDDEN,
-        "this sign-in has ended: sign in again".to_string(),
-    )
+    ApiError::sign_in_again("this sign-in has ended: sign in again")
 }
 
 /// Record that somebody tried to.

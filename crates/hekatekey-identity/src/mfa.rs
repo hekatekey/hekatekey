@@ -401,9 +401,9 @@ pub trait MfaStore: Send + Sync {
     /// [`crate::credential::CredentialStore::delete_password_hash`]
     /// documents, for the same kind of defensive-call use case.
     ///
-    /// In the same step the user's sign-ins in progress end, but for `keep`
+    /// In the same step the user's sign-ins in progress end
     /// ([`crate::session::SessionStore::end_sign_ins`]).
-    async fn disable_totp(&self, user_id: Uuid, keep: Option<Uuid>) -> Result<(), Error>;
+    async fn disable_totp(&self, user_id: Uuid) -> Result<(), Error>;
 
     /// Whether `user_id` currently has a CONFIRMED, active TOTP enrollment.
     /// `false` for no enrollment at all, and `false` for a still-pending
@@ -428,14 +428,9 @@ pub trait MfaStore: Send + Sync {
     /// uses when their phone is unavailable), never a standalone MFA
     /// method on their own.
     ///
-    /// In the same step the user's sign-ins in progress end, but for `keep`
+    /// In the same step the user's sign-ins in progress end
     /// ([`crate::session::SessionStore::end_sign_ins`]).
-    async fn generate_backup_codes(
-        &self,
-        user_id: Uuid,
-        count: u8,
-        keep: Option<Uuid>,
-    ) -> Result<Vec<String>, Error>;
+    async fn generate_backup_codes(&self, user_id: Uuid, count: u8) -> Result<Vec<String>, Error>;
 
     /// Verify `code` against `user_id`'s unused backup codes and, if it
     /// matches, atomically mark that ONE code used — `Ok(true)` at most

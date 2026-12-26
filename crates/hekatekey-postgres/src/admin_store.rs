@@ -125,7 +125,7 @@ fn member_record_from_row(row: &sqlx::postgres::PgRow) -> Result<MemberRecord, E
 pub(crate) const SESSION_COLUMNS: &str = "session_id, user_id, org_id, created_at, last_seen_at, \
                                expires_at, revoked_at, ip_address, user_agent, \
                                idle_expires_at, remember_me, \
-                               COALESCE(proved_at, created_at) AS proved_at, own_event_at";
+                               COALESCE(proved_at, created_at) AS proved_at";
 
 pub(crate) fn session_from_row(row: &sqlx::postgres::PgRow) -> Result<Session, Error> {
     Ok(Session {
@@ -141,7 +141,6 @@ pub(crate) fn session_from_row(row: &sqlx::postgres::PgRow) -> Result<Session, E
         idle_expires_at: row.try_get("idle_expires_at").map_err(db_err)?,
         remember_me: row.try_get("remember_me").map_err(db_err)?,
         proved_at: row.try_get("proved_at").map_err(db_err)?,
-        own_event_at: row.try_get("own_event_at").map_err(db_err)?,
     })
 }
 
@@ -444,7 +443,7 @@ impl SessionAdminStore for PgAdminStore {
         user_id: Uuid,
     ) -> Result<u64, Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        crate::session_store::end_member_sign_ins(&mut tx, org_id, user_id, None)
+        crate::session_store::end_member_sign_ins(&mut tx, org_id, user_id)
             .await
             .map_err(db_err)?;
         let result = sqlx::query(

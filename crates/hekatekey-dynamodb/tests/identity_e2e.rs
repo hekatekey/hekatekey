@@ -261,11 +261,7 @@ async fn a_deleted_organization_is_gone_at_once_and_leaves_nothing_behind() {
         let code = generate_current_totp_code(&secret.secret_base32, Utc::now()).unwrap();
         let confirm = stores.mfa.confirm_totp_enrollment(ada, &code);
         confirm.await.unwrap();
-        let codes = stores
-            .mfa
-            .generate_backup_codes(ada, 2, None)
-            .await
-            .unwrap();
+        let codes = stores.mfa.generate_backup_codes(ada, 2).await.unwrap();
 
         if interrupted {
             let gate = Expr::new("SET deleted_at = :now").value(":now", Utc::now());
@@ -487,11 +483,7 @@ async fn a_backup_code_works_once_however_requests_race() {
         .confirm_totp_enrollment(ada, &code)
         .await
         .unwrap();
-    let codes = stores
-        .mfa
-        .generate_backup_codes(ada, 10, None)
-        .await
-        .unwrap();
+    let codes = stores.mfa.generate_backup_codes(ada, 10).await.unwrap();
 
     // Each of three codes used twice, all at once.
     let mut tasks = Vec::new();
@@ -629,6 +621,27 @@ async fn events_are_in_order_whatever_the_clock_says() {
         }
     };
     administration::events_are_in_order_whatever_the_clock_says(&stores, ahead).await;
+    drop_table(table).await;
+}
+
+#[tokio::test]
+async fn passwords_are_in_order_whatever_the_clock_says() {
+    let Some(table) = test_table().await else {
+        return;
+    };
+    let ahead = async |user: Uuid, at: DateTime<Utc>| {
+        let pk = format!("USER#{user}");
+        for (key, name) in [
+            (Key::meta(pk.clone()), "sign_ins_since"),
+            (Key::new(pk, "CREDENTIAL"), "set_at"),
+        ] {
+            let set = Expr::new(format!("SET {name} = :at")).value(":at", at);
+            let set = table.update(key, set, Some(Expr::exists())).await.unwrap();
+            assert!(set.is_some());
+        }
+    };
+    let stores = stores(&table);
+    administration::passwords_are_in_order_whatever_the_clock_says(&stores, ahead).await;
     drop_table(table).await;
 }
 

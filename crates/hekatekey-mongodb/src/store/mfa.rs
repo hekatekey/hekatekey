@@ -197,7 +197,7 @@ impl MfaStore for MongoMfaStore {
     }
 
     #[tracing::instrument(skip(self), fields(%user_id))]
-    async fn disable_totp(&self, user_id: Uuid, _keep: Option<Uuid>) -> Result<(), Error> {
+    async fn disable_totp(&self, user_id: Uuid) -> Result<(), Error> {
         // `_keep` is for when sessions are stored here too.
         transaction!(&self.db, |tx| {
             tx.delete(MFA, doc! { "_id": uuid(user_id) }).await?;
@@ -212,12 +212,7 @@ impl MfaStore for MongoMfaStore {
     }
 
     #[tracing::instrument(skip(self), fields(%user_id, count))]
-    async fn generate_backup_codes(
-        &self,
-        user_id: Uuid,
-        count: u8,
-        _keep: Option<Uuid>,
-    ) -> Result<Vec<String>, Error> {
+    async fn generate_backup_codes(&self, user_id: Uuid, count: u8) -> Result<Vec<String>, Error> {
         let inactive = || invalid("backup codes require an active TOTP enrollment");
         let active = self.enrollment(user_id, true).await?;
         let secret = active.ok_or_else(inactive)?.text("secret_base32")?;

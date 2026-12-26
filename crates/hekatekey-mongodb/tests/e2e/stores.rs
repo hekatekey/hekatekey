@@ -423,6 +423,22 @@ async fn an_organization_goes_with_its_clients() {
     w.test.drop().await;
 }
 
+/// The secret is read apart from its client, which may lose it in between.
+#[tokio::test]
+async fn a_client_that_has_no_secret_returns_none() {
+    let Some(w) = world().await else { return };
+    w.client(w.org().await, "app").await;
+    let found = w.clients.get_with_secret_hash("app").await.unwrap();
+    assert_eq!(found.unwrap().1.as_deref(), Some("hash"));
+    let clients = w.test.db.collection::<Document>("oauth_clients");
+    let lost = doc! { "$set": { "has_secret": false } };
+    clients.update_one(doc! {}, lost).await.unwrap();
+    let found = w.clients.get_with_secret_hash("app").await.unwrap();
+    assert_eq!(found.unwrap().1, None);
+    assert_eq!(w.clients.secret_hash("app").await.unwrap(), None);
+    w.test.drop().await;
+}
+
 #[tokio::test]
 async fn an_agent_never_outlives_its_client_or_sponsor() {
     let Some(w) = world().await else { return };
@@ -499,7 +515,7 @@ async fn a_second_factor_is_accepted_once_by_several_at_once() {
     let Some(w) = world().await else { return };
     let (org, ada) = (w.org().await, w.user(Some("ada@acme.test")).await);
     let secret = w.second_factor(org, ada).await;
-    let backup = w.mfa.generate_backup_codes(ada, 2, None).await.unwrap();
+    let backup = w.mfa.generate_backup_codes(ada, 2).await.unwrap();
 
     // Confirming used the current code. The next one is good already.
     let next = generate_current_totp_code(&secret, Utc::now() + Duration::seconds(30)).unwrap();
@@ -562,10 +578,10 @@ async fn what_takes_away_a_proof_ends_the_sign_ins_in_progress() {
     w.password(ada).await;
     w.second_factor(org, ada).await;
     assert_eq!(since().await, None);
-    w.mfa.generate_backup_codes(ada, 2, None).await.unwrap();
+    w.mfa.generate_backup_codes(ada, 2).await.unwrap();
     let codes = since().await;
     assert!(codes.is_some());
-    w.mfa.disable_totp(ada, None).await.unwrap();
+    w.mfa.disable_totp(ada).await.unwrap();
     let factor = since().await;
     assert!(factor > codes);
     w.credentials.delete_password_hash(ada).await.unwrap();

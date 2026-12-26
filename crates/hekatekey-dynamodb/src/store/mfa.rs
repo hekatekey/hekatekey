@@ -184,13 +184,13 @@ impl MfaStore for DynamoMfaStore {
         Ok(accepted.await?.is_some())
     }
 
-    async fn disable_totp(&self, user_id: Uuid, keep: Option<Uuid>) -> Result<(), Error> {
+    async fn disable_totp(&self, user_id: Uuid) -> Result<(), Error> {
         for attempt in 0..MAX_RACES {
             let mut tx = Tx::new();
             tx.delete(&self.table, mfa_key(user_id), None);
             tx.delete(&self.table, codes_key(user_id), None);
             let key = user_key(user_id);
-            let ended = end_sign_ins(&self.table, &mut tx, user_id, key, keep).await?;
+            let ended = end_sign_ins(&self.table, &mut tx, key).await?;
             if ended.is_none() {
                 // Nobody has a factor without an account.
                 return Ok(());
@@ -209,12 +209,7 @@ impl MfaStore for DynamoMfaStore {
         Ok(self.enrollment(user_id, true).await?.is_some())
     }
 
-    async fn generate_backup_codes(
-        &self,
-        user_id: Uuid,
-        count: u8,
-        keep: Option<Uuid>,
-    ) -> Result<Vec<String>, Error> {
+    async fn generate_backup_codes(&self, user_id: Uuid, count: u8) -> Result<Vec<String>, Error> {
         let inactive = || invalid("backup codes require an active TOTP enrollment");
         // Asked first only to not hash for nothing; the transaction decides.
         if !self.is_totp_enabled(user_id).await? {
@@ -233,7 +228,7 @@ impl MfaStore for DynamoMfaStore {
             let active = tx.check(&self.table, mfa_key(user_id), active);
             let item = Item::new(codes_key(user_id), "mfa_codes").with("code_hashes", &hashes[..]);
             tx.put(&self.table, item, None);
-            end_sign_ins(&self.table, &mut tx, user_id, user_key(user_id), keep).await?;
+            end_sign_ins(&self.table, &mut tx, user_key(user_id)).await?;
             match self.table.commit(tx).await {
                 Ok(()) => return Ok(codes),
                 Err(e) if e.failed_at(active) => return Err(inactive()),

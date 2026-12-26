@@ -251,8 +251,7 @@ async fn require_recent_sign_in(
                 >= chrono::Utc::now()
         });
     if !recent {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
+        return Err(ApiError::sign_in_again(
             "sign in again to change your passkeys",
         ));
     }
@@ -269,7 +268,7 @@ async fn require_recent_sign_in(
         (status = 200, description = "Registration challenge and PublicKeyCredentialCreationOptions", body = PasskeyRegisterStartResponse),
         (status = 400, description = "WebAuthn relying party is not configured", body = ErrorResponse),
         (status = 401, description = "Not signed in", body = ErrorResponse),
-        (status = 403, description = "Not a recent, direct sign-in", body = ErrorResponse),
+        (status = 403, description = "Not a direct sign-in, or with the code `sign_in_again` not a recent one", body = ErrorResponse),
     )
 )]
 pub async fn register_passkey_start(
@@ -467,7 +466,7 @@ pub async fn list_passkeys(
     responses(
         (status = 204, description = "Passkey deleted"),
         (status = 401, description = "Not signed in", body = ErrorResponse),
-        (status = 403, description = "Not a recent, direct sign-in", body = ErrorResponse),
+        (status = 403, description = "Not a direct sign-in, or with the code `sign_in_again` not a recent one", body = ErrorResponse),
         (status = 404, description = "No such passkey on this account", body = ErrorResponse),
     )
 )]
@@ -487,7 +486,7 @@ pub async fn delete_passkey(
     let deleted = state
         .storage
         .webauthn
-        .delete_credential(user.user_id, id, Some(user.session_id))
+        .delete_credential(user.user_id, id)
         .await
         .map_err(|e| internal_error("deleting a passkey", e))?;
     if !deleted {
@@ -619,7 +618,7 @@ pub async fn login_passkey_start(
     responses(
         (status = 200, description = "Signed in with passkey", body = MeResponse),
         (status = 401, description = "Invalid assertion, unknown/replayed challenge, locked account, or clone detected", body = ErrorResponse),
-        (status = 403, description = "Cross-site request, disabled account, or account has no active organization", body = ErrorResponse),
+        (status = 403, description = "Cross-site request, disabled account, or account has no active organization; with the code `sign_in_again` the sign-in was ended while it was made", body = ErrorResponse),
         (status = 429, description = "Too many requests from this address", body = ErrorResponse),
         (status = 503, description = "Rate limiter unavailable", body = ErrorResponse),
     )

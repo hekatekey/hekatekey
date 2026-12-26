@@ -348,17 +348,19 @@ async fn a_session_that_proves_no_more_leads_to_no_other() {
     let globex = json!({ "name": "Globex" });
     let made = ann.post("/organizations", globex.clone()).await;
     assert_eq!(made.status, 201, "{}", made.text);
-    let ended = storage.sessions.end_sign_ins(user, None, None).await;
+    let ended = storage.sessions.end_sign_ins(user, None).await;
     ended.unwrap();
 
     let organizations = "SELECT count(*) FROM hekatekey_organizations";
     let before = ann.world.number(organizations).await;
     let refused = ann.post("/organizations", globex).await;
     assert_eq!(refused.status, 403, "{}", refused.text);
+    assert_eq!(refused.body["code"], "sign_in_again");
     assert_eq!(ann.world.number(organizations).await, before);
     let acme = json!({ "organizationId": ann.world.owner.org });
     let refused = ann.post("/auth/switch-organization", acme.clone()).await;
     assert_eq!(refused.status, 403, "{}", refused.text);
+    assert_eq!(refused.body["code"], "sign_in_again");
     // The session itself goes on, and signing in again is enough.
     let me = ann.world.app.url("/auth/me");
     assert_eq!(send(ann.api.get(me)).await.status, 200);
@@ -471,7 +473,7 @@ async fn the_sign_in_that_adds_a_second_factor_goes_on() {
     for has_session in [true, false] {
         let user = ann.id.parse().unwrap();
         let mfa = &app.state.storage().mfa;
-        mfa.disable_totp(user, None).await.unwrap();
+        mfa.disable_totp(user).await.unwrap();
         let (other, waiting) = ann.at_consent(PASSWORD).await;
         let browser = if has_session {
             ann.at_consent(PASSWORD).await.0
@@ -501,6 +503,42 @@ async fn the_sign_in_that_adds_a_second_factor_goes_on() {
         ann.world.sql(withdraw).await;
     }
     ann.world.done().await;
+}
+
+/// Who is invited chooses a password, adds a second factor and is in, with the
+/// one sign-in that accepting was.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invited_person_sets_a_password_and_a_factor_and_is_in() {
+    let Some(world) = world("unfinished_invited").await else {
+        return;
+    };
+    let app = &world.app;
+    let invite = json!({ "email": "eve@example.com", "role": "member" });
+    let invited = world
+        .owner
+        .api
+        .post(app.url("/organizations/current/invitations"));
+    let invited = send(invited.json(&invite)).await;
+    assert_eq!(invited.status, 201, "{}", invited.text);
+    let token = invited.body["token"].as_str().unwrap();
+    let eve = reqwest::Client::builder().cookie_store(true);
+    let eve = eve.build().unwrap();
+    let post = async |path: &str, body: Value| {
+        let done = send(eve.post(app.url(path)).json(&body)).await;
+        assert_eq!(done.status, 200, "{path}: {}", done.text);
+        done.body
+    };
+    let accept = json!({ "password": PASSWORD, "displayName": "Eve" });
+    post(&format!("/invitations/{token}/accept"), accept).await;
+    let enrolled = post("/auth/mfa/enroll", json!({ "password": PASSWORD })).await;
+    let secret = enrolled["secret"].as_str().unwrap();
+    let code = generate_current_totp_code(secret, Utc::now()).unwrap();
+    post("/auth/mfa/confirm", json!({ "code": code })).await;
+    let me = send(eve.get(app.url("/auth/me"))).await;
+    assert_eq!(me.status, 200, "{}", me.text);
+    assert_eq!(me.body["organization"]["name"], "Acme");
+    assert_eq!(me.body["organization"]["role"], "member");
+    world.done().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

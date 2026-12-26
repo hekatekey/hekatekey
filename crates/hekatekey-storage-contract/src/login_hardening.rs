@@ -517,10 +517,10 @@ pub async fn unused_backup_codes_are_counted(stores: &Stores) {
     let code = generate_current_totp_code(&enrollment.secret_base32, Utc::now()).unwrap();
     mfa.confirm_totp_enrollment(user_id, &code).await.unwrap();
     // Few codes: each is an Argon2 hash, slow in a debug build.
-    let codes = mfa.generate_backup_codes(user_id, 3, None).await.unwrap();
+    let codes = mfa.generate_backup_codes(user_id, 3).await.unwrap();
     assert_eq!(mfa.count_unused_backup_codes(user_id).await.unwrap(), 3);
     assert!(mfa.consume_backup_code(user_id, &codes[0]).await.unwrap());
     assert_eq!(mfa.count_unused_backup_codes(user_id).await.unwrap(), 2);
-    mfa.disable_totp(user_id, None).await.unwrap();
+    mfa.disable_totp(user_id).await.unwrap();
     assert_eq!(mfa.count_unused_backup_codes(user_id).await.unwrap(), 0);
 }

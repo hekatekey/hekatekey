@@ -4,6 +4,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
+use hekatekey_identity::admin::first_after;
 use hekatekey_identity::credential::{CredentialStore, PreviousPassword};
 use hekatekey_identity::session::PasswordSeen;
 use mongodb::bson::{doc, Bson, Document};
@@ -95,7 +96,8 @@ impl CredentialStore for MongoCredentialStore {
             let changed = doc! {
                 "$set": {
                     "password_hash": password_hash,
-                    "set_at": micros(now()),
+                    // Later than the one it replaces, whatever the clock says.
+                    "set_at": micros(first_after(now(), current.0)),
                     "previous": passwords,
                 },
             };

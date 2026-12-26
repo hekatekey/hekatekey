@@ -91,7 +91,7 @@ impl PasswordResetStore for MongoPasswordResetStore {
             let password = tx.find(CREDENTIALS, doc! { "_id": uuid(user_id) }).await?;
             let set_at = password.map(|password| password.opt_at("set_at"));
             let set_at = set_at.transpose()?.flatten();
-            let created_at = first_after(now(), user.opt_at("sign_ins_since")?);
+            let created_at = first_after(now(), user.opt_at("sign_ins_since")?.max(set_at));
             let expires_at = created_at + ttl;
             let deleted_at = expires_at.max(created_at) + COUNTED;
             let document = doc! {

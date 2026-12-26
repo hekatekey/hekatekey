@@ -14,7 +14,9 @@ use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::audit::{AuditEventType, NewAuditEvent};
 use hekatekey_identity::group::Group;
-use hekatekey_identity::keycloak_admin_roles::{realm_management_client_id, AdminRole};
+use hekatekey_identity::keycloak_admin_roles::{
+    broker_client_id, realm_management_client_id, AdminRole,
+};
 use hekatekey_identity::keycloak_storage::{KeycloakRole, RoleHolder};
 use hekatekey_identity::ldap::client::{DirectoryError, Entry};
 use hekatekey_identity::ldap::config::Directory;
@@ -475,8 +477,14 @@ async fn role_named(
     let client = match client {
         None => None,
         Some(id) => match realm.client(state, id).await? {
-            Some(id) if id != realm_management_client_id(realm.org_id) => Some(id),
-            _ => return Ok(None),
+            None => return Ok(None),
+            Some(id)
+                if id == realm_management_client_id(realm.org_id)
+                    || id == broker_client_id(realm.org_id) =>
+            {
+                return Ok(None);
+            }
+            id => id,
         },
     };
     find_or_create_role(state, realm, client, name).await

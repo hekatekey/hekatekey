@@ -111,7 +111,6 @@ account that has none, simply has no document, so no partial index is needed.
 | SAML clients | name in the URL of an IdP-initiated sign-in, per organization |
 | Signing keys | one active and one next for SAML; one active for security events |
 | Shared signals | event id; delivery `jti`; stream and event |
-| Hosted pages | one active template per scope and page; one active stylesheet per scope |
 | Keycloak | role name per organization and client; client scope name per organization; service account per client, and its user name per organization |
 
 Names that span two tables on PostgreSQL, where a lock and a query keep them
@@ -126,8 +125,11 @@ of an organization; an agent, by its client; a consent, by account, organization
 and client; a resource server, by organization or none and URI; the private half
 of a token signing key, by algorithm and whether it is the active or the next
 one. A registration token is a field of
-its client, so that a rotation replaces it. An invitation, a password reset, an
-MFA challenge, an initial access token, an authorization code, a pushed request,
+its client, so that a rotation replaces it. A stylesheet, by scope, and a
+template, by scope and page, have one document that says which version is active
+and which is the last: so one is active at most, and each number is given once.
+
+An invitation, a password reset, an MFA challenge, an initial access token, an authorization code, a pushed request,
 a device authorization and a CIBA request have the hash of their token, which
 never changes, so one read finds them. A password reset has no unique value for
 "one pending": the transaction that creates one increments `rev` on the account
@@ -241,8 +243,9 @@ twice. PostgreSQL also sends again after a crash; receivers deduplicate by
 - `ON CONFLICT DO NOTHING` has no equivalent inside a transaction: a duplicate
   key ends it. Default client scopes, the built-in client's roles, the subject
   salt, the first settings and memberships that may exist are read first, and
-  inserted as missing. `SettingsStore::replace` for a first version is the
-  exception: there the duplicate is the answer.
+  inserted as missing. So are the first settings that `SettingsStore::replace`
+  writes: of two at once, the second runs again, finds them, and answers that
+  the version is another.
 - A failed condition is an answer, never retried.
 
 Random values (tokens, ids) are generated before the first attempt, so a
@@ -326,9 +329,9 @@ every backend:
 The sign-ins in progress of an account end by a time, `sign_ins_since` on the
 account. Removing its password or second factor, or replacing its backup codes,
 writes it in the same transaction, and never earlier than the last one. The step
-that adds the sessions compares it when one is created, lets the session go on
-that the caller keeps, and has the same time for each membership, which outlives
-it.
+that adds the sessions compares it when one is created, and has the same time
+for each membership, which outlives it. No session is exempt from it, so there
+is nothing to order between the times of an account and of its memberships.
 
 Revoking many things at once (all sessions of a user, all tokens of a client)
 is `updateMany` in one transaction, as in PostgreSQL. A session created by a
@@ -396,8 +399,9 @@ TTL indexes only clean up, and late. Every read compares `expires_at` itself.
 `Installer::migrate` creates the indexes and runs numbered, idempotent steps
 under a lease; the number of the last one is stored. A binary older than the
 stored number refuses to start. `Installer::initialize` is one transaction that
-inserts the installation document: of two concurrent runs, one gets a duplicate
-key and reports that the deployment is already initialized.
+inserts the installation document first: of two concurrent runs, one conflicts
+there, runs again, finds it and reports that the deployment is already
+initialized.
 
 The URL is `mongodb://` or `mongodb+srv://` and must name a database. A URL
 that sets `retryWrites`, `readPreference`, `readConcernLevel`, `w` or `journal`
@@ -434,8 +438,9 @@ Each is one pull request and leaves the main branch working.
    `initialize`, which writes accounts and clients. Done so far: API keys,
    OAuth clients with their credentials, initial access tokens, agents, token
    signing keys, authorization codes, consent, resource servers, pushed requests,
-   devices, CIBA.
+   devices, CIBA, `initialize`.
 4. OpenID Connect, logout, settings, hosted pages, SAML, SCIM, shared signals.
+   Done so far: settings, hosted pages.
 5. Keycloak API and import. `hekatekey init` and `serve` accept the URL from
    step 4 on, without the Keycloak routes until this one.
 6. Benchmark against PostgreSQL, with its method, in `performance.md`.
