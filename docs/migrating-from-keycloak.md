@@ -33,7 +33,7 @@ with a space or an accent). The case is kept, and is part of the URL.
 | --- | --- |
 | `--dir <path>` | The directory `kc.sh export --dir` wrote: every `<realm>-realm.json` in it, with the users in `<realm>-users-<n>.json`. If one realm is refused, none is written; otherwise each is written in a transaction of its own, `master` first. |
 | `--realm-file <path>` | The realm export (JSON), or an array of several. The admin console's *Partial export* works too (no users; masked secrets are replaced by fresh ones, printed once). |
-| `--replace-placeholders` | Replaces `${NAME}` and `${NAME:default}` in the files with environment variables, as Keycloak does. The report names the variables that are not set, which stay as they are. |
+| `--replace-placeholders` | Replaces `${NAME}` and `${NAME:default}` in the files with environment variables, as Keycloak does. The report names the variables that are not set, which stay as they are. One difference: a value with a quote, a backslash or a line break stays inside its string, where Keycloak breaks the file; outside quotes (`"enabled": ${FLAG}`) a variable must give one number, `true`, `false`, `null` or quoted string. |
 | `--dry-run` | Does every write in a transaction, prints the real counts and the report, then rolls back. |
 | `--drop-wildcard-redirects` | Drops redirect URIs containing `*` (reported) instead of refusing the import. |
 | `--map-role <keycloak>=<owner\|admin\|member\|viewer>` | Repeatable. Without it every user is a `member`. |

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use hekatekey_identity::keycloak_import::{
     generate_secret, plan_import, Finding, ImportOptions, ImportPlan, ImportRun, ImportSummary,
-    RealmExport, Severity,
+    Severity,
 };
 use hekatekey_identity::role::Role;
 use hekatekey_identity::seal::{KeyProvider, PassphraseKeyProvider};
@@ -20,7 +20,7 @@ use hekatekey_server::setup::{self, NotReady};
 use crate::backend;
 use crate::cli::{ImportKeycloakArgs, ReportFormat};
 use crate::config::{database_url, read_secret_file};
-use crate::realm_files::Reader;
+use crate::realm_files::{Reader, Realm};
 
 /// Exit status when the report has errors (nothing was written).
 pub const EXIT_BLOCKED: u8 = 3;
@@ -154,35 +154,38 @@ async fn key_encryption_key(
     Ok(root.key_encryption_key())
 }
 
-/// The realms of the files, and what to say about the variables in them.
-fn read_realms(args: &ImportKeycloakArgs) -> Result<(Vec<RealmExport>, Option<Finding>), String> {
+/// The realms of the files.
+fn read_realms(args: &ImportKeycloakArgs) -> Result<Vec<Realm>, String> {
     let environment = |name: &str| std::env::var(name).ok();
     let mut reader = Reader::default();
     if args.replace_placeholders {
         reader.lookup = Some(&environment);
     }
-    let realms = match (&args.realm_file, &args.dir) {
-        (_, Some(dir)) => reader.directory(dir)?,
-        (Some(file), None) => reader.file(file)?,
-        (None, None) => return Err("--realm-file or --dir is needed".to_string()),
-    };
-    let names: Vec<String> = reader.kept.into_iter().collect();
-    let why = if args.replace_placeholders {
+    match (&args.realm_file, &args.dir) {
+        (_, Some(dir)) => reader.directory(dir),
+        (Some(file), None) => reader.file(file),
+        (None, None) => Err("--realm-file or --dir is needed".to_string()),
+    }
+}
+
+/// What to say of the variables a realm still has.
+fn kept_variables(realm: &Realm, replaced: bool) -> Option<Finding> {
+    let names: Vec<&str> = realm.variables.iter().map(String::as_str).collect();
+    let why = if replaced {
         "not set, and kept as they are"
     } else {
         "kept as they are: --replace-placeholders replaces them"
     };
-    let kept = (!names.is_empty()).then(|| Finding {
+    (!names.is_empty()).then(|| Finding {
         severity: Severity::Changed,
         subject: "variables".to_string(),
         message: format!("{}: {why}", names.join(", ")),
-    });
-    Ok((realms, kept))
+    })
 }
 
 pub async fn import_keycloak(args: ImportKeycloakArgs) -> Result<ExitCode, String> {
-    let (exports, variables) = read_realms(&args)?;
-    if exports.len() > 1 && (args.slug.is_some() || args.apply_global_settings) {
+    let realms = read_realms(&args)?;
+    if realms.len() > 1 && (args.slug.is_some() || args.apply_global_settings) {
         return Err("--slug and --apply-global-settings are for one realm".to_string());
     }
     let options = ImportOptions {
@@ -191,9 +194,10 @@ pub async fn import_keycloak(args: ImportKeycloakArgs) -> Result<ExitCode, Strin
         slug: args.slug.clone(),
     };
     let mut plans = Vec::new();
-    for export in &exports {
-        let mut plan = plan_import(export, &options, &mut generate_secret);
-        plan.findings.extend(variables.clone());
+    for realm in &realms {
+        let mut plan = plan_import(&realm.export, &options, &mut generate_secret);
+        let kept = kept_variables(realm, args.replace_placeholders);
+        plan.findings.extend(kept);
         plans.push(plan);
     }
 

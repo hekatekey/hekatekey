@@ -476,6 +476,10 @@ async fn import_a_directory_of_realms() {
     let file = |users: serde_json::Value| serde_json::json!({ "realm": "acme", "users": users });
     write("acme-users-0.json", file(users));
     write("acme-users-1.json", file(last.into()));
+    write(
+        "acme-federated-users-0.json",
+        serde_json::json!({ "realm": "acme", "federatedUsers": [{ "id": "f:x:ana" }] }),
+    );
     let shop = serde_json::json!({ "realm": "shop", "clients": [{ "clientId": "web",
         "secret": "${WEB_SECRET}", "name": "${client_web}",
         "redirectUris": ["https://${WEB_HOST:shop.example.test}/cb"] }] });
@@ -507,6 +511,11 @@ async fn import_a_directory_of_realms() {
     assert_eq!(reports.len(), 2, "{text}");
     assert_eq!(reports[0]["realm"], "acme");
     assert_eq!(reports[0]["summary"]["users_created"], 6);
+    let told = |report: &serde_json::Value, subject: &str| {
+        let findings = report["findings"].as_array().unwrap();
+        findings.iter().any(|f| f["subject"] == subject)
+    };
+    assert!(told(&reports[0], "realm.federatedUsers"), "{text}");
     assert_eq!(reports[1]["generatedSecrets"], serde_json::json!([]));
     assert_eq!(count(&pool, organizations).await, 2);
     let uri = "SELECT count(*) FROM hekatekey_oauth_clients c \
