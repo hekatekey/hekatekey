@@ -4427,6 +4427,16 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Not a direct sign-in, or with the code `sign_in_again` its sign-ins were ended",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
