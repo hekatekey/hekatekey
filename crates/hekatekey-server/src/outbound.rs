@@ -14,6 +14,9 @@
 //! - **Chosen by the operator** ([`Outbound::operator_request`]): the
 //!   telemetry collector, the breached-password service. Any address.
 //!
+//! The mail server of an organization ([`Outbound::smtp_address`]) is under
+//! the rules of the first kind, without the proxies.
+//!
 //! The certificate is always checked against the host name (RFC 6125, by
 //! `rustls`/`webpki`), with the public Web PKI roots plus the operator's.
 //! The proxy variables of the environment are never read.
@@ -429,6 +432,38 @@ impl Outbound {
             }
         }
         Ok(())
+    }
+
+    /// Where to connect for the mail server `host`, which an organization's
+    /// settings name: the first of its addresses that answers on `port`,
+    /// none unless all are permitted. Mail never goes through a proxy.
+    pub async fn smtp_address(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<IpAddr, OutboundError> {
+        let connect = async {
+            let addresses: Vec<IpAddr> = match host.parse() {
+                Ok(literal) => vec![literal],
+                Err(_) => {
+                    let found = lookup(host).await.ok_or(OutboundError::Resolve)?;
+                    found.iter().map(SocketAddr::ip).collect()
+                }
+            };
+            let allowed = &self.config.private_hosts;
+            if !addresses.iter().all(|ip| allowed.permits(host, *ip)) {
+                return Err(OutboundError::ForbiddenAddress);
+            }
+            for ip in addresses {
+                if tokio::net::TcpStream::connect((ip, port)).await.is_ok() {
+                    return Ok(ip);
+                }
+            }
+            Err(OutboundError::Connect)
+        };
+        let answered = tokio::time::timeout(timeout, connect).await;
+        answered.unwrap_or(Err(OutboundError::Timeout))
     }
 
     /// A request to a URL the operator chose: any scheme and address.

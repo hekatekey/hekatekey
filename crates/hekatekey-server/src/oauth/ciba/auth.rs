@@ -672,7 +672,8 @@ pub(super) async fn notify_user(state: &HekatekeyState, input: UserNoticeInput<'
     };
     let mut notifiers = state.provider.notifiers.approval_notifiers();
     if settings.grants.ciba_notify_by_email {
-        notifiers.insert(0, Arc::new(EmailNotifier(state.mailer(&settings))));
+        let notifier = EmailNotifier(state.clone(), settings);
+        notifiers.insert(0, Arc::new(notifier));
     }
     tokio::spawn(async move {
         for notifier in notifiers {
@@ -684,14 +685,15 @@ pub(super) async fn notify_user(state: &HekatekeyState, input: UserNoticeInput<'
 }
 
 /// The default notifier: an email with the approval link.
-pub(super) struct EmailNotifier(Arc<dyn hekatekey_identity::mailer::Mailer>);
+pub(super) struct EmailNotifier(HekatekeyState, Arc<crate::settings::EffectiveSettings>);
 
 #[async_trait]
 impl ApprovalNotifier for EmailNotifier {
     async fn notify(&self, notice: &ApprovalNotice) -> Result<(), hekatekey_core::Error> {
-        match approval_email(notice) {
-            Some(message) => self.0.send(&message).await,
-            None => Ok(()),
-        }
+        let Some(message) = approval_email(notice) else {
+            return Ok(());
+        };
+        let mailer = crate::keycloak::mail::mailer_of(&self.0, notice.org_id, &self.1).await?;
+        mailer.send(&message).await
     }
 }

@@ -245,10 +245,9 @@ pub(super) async fn render_approval(
             "form": { "error": null },
             "urls": {
                 "action": format!("{base}/approve/{}", request.approval_id),
-                "languages": super::super::device::language_links(
-                    &format!("{base}/approve/{}", request.approval_id),
-                    locale,
-                ),
+                "languages": render::language_links(locale, |option| {
+                    format!("{base}/approve/{}?lang={}", request.approval_id, option.tag())
+                }),
             },
         }),
         StatusCode::OK,

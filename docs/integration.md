@@ -195,8 +195,10 @@ Ask for it in the ID token too with the `claims` parameter,
 token's `org_id` and `role`.
 
 The slug is set by an owner at `PUT /organizations/current/slug` with
-`{"slug": "acme"}` (2–63 characters of `a-z`, `0-9` and `-`; `null`
-removes it). Slugs are unique and compared case-insensitively.
+`{"slug": "acme"}` (1–255 characters of `A-Z`, `a-z`, `0-9`, `-`, `_` and
+`.`, starting with a letter, a digit or `_`; not a UUID, nor `master`;
+`null` removes it). Two slugs cannot differ in case only. `organization=`
+takes it in any case; in `/realms/{slug}` it is written as it was set.
 
 A request arriving on an organization's **custom domain** (the
 organization setting `customDomain`) behaves as if it named that

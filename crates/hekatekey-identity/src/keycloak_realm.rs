@@ -8,10 +8,12 @@
 use chrono::Duration;
 use serde_json::{json, Map, Value};
 
+use crate::browser_headers::BrowserHeaders;
 use crate::password_rules::PasswordRules;
 use crate::session_lifetimes::{
     ClientLifetimes, LifetimeOverrides, SessionLifetimes, MAX_LIFETIME_SECONDS,
 };
+use crate::{languages, smtp_server};
 
 /// Fields of a realm that are acted on, or managed at their own endpoints.
 const REALM_KNOWN: &[&str] = &[
@@ -54,8 +56,13 @@ const REALM_KNOWN: &[&str] = &[
     "maxDeltaTimeSeconds",
     "failureFactor",
     "maxSecondaryAuthFailures",
-    // Its rules without effect are found in `realm_without_effect`.
+    // What has no effect in these is found in `realm_without_effect`.
     "passwordPolicy",
+    "smtpServer",
+    "browserSecurityHeaders",
+    "internationalizationEnabled",
+    "supportedLocales",
+    "defaultLocale",
     // Kept, and searched for in the attributes below.
     "attributes",
     // Read-only in Keycloak: it computes them.
@@ -184,8 +191,6 @@ const REALM_INERT: Inert = &[
     ("webAuthnPolicyPasswordlessMediation", EMPTY),
     ("clientProfiles", &["{}", r#"{"profiles":[]}"#]),
     ("clientPolicies", &["{}", r#"{"policies":[]}"#]),
-    ("browserSecurityHeaders", EMPTY),
-    ("smtpServer", EMPTY),
     ("loginTheme", EMPTY),
     ("accountTheme", EMPTY),
     ("adminTheme", EMPTY),
@@ -197,9 +202,6 @@ const REALM_INERT: Inert = &[
     ("enabledEventTypes", EMPTY),
     ("adminEventsEnabled", &["true", "false"]),
     ("adminEventsDetailsEnabled", FALSE),
-    ("internationalizationEnabled", FALSE),
-    ("supportedLocales", EMPTY),
-    ("defaultLocale", EMPTY),
     ("browserFlow", &["\"browser\""]),
     ("registrationFlow", &["\"registration\""]),
     ("directGrantFlow", &["\"direct grant\""]),
@@ -404,6 +406,16 @@ pub fn realm_without_effect(body: &Map<String, Value>) -> Vec<String> {
     if let Some(Ok(rules)) = policy.map(PasswordRules::parse) {
         out.extend(rules.inert().iter().map(|r| format!("passwordPolicy.{r}")));
     }
+    out.extend(languages::without_effect(body));
+    let members = |field: &str, idle: fn(&Map<String, Value>) -> Vec<&str>| {
+        let given = body.get(field).and_then(Value::as_object);
+        let idle = given.map(idle).unwrap_or_default();
+        idle.iter()
+            .map(|name| format!("{field}.{name}"))
+            .collect::<Vec<_>>()
+    };
+    out.extend(members("browserSecurityHeaders", BrowserHeaders::unknown));
+    out.extend(members("smtpServer", smtp_server::without_effect));
     let given = body.get("attributes").and_then(Value::as_object);
     for name in given.into_iter().flat_map(Map::keys) {
         // A field written as an attribute, or a security header.

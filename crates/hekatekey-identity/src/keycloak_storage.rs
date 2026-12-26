@@ -12,6 +12,8 @@ use hekatekey_core::Error;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::signing_key::SealedPrivateKey;
+
 /// The custom Keycloak roles a member holds, directly, through a group or
 /// one of its parent groups, and through composites, expanded.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -161,6 +163,17 @@ pub trait KeycloakStore: Send + Sync {
 
     /// Replace the stored fields of a realm's representation.
     async fn set_realm_document(&self, org_id: Uuid, document: &Value) -> Result<(), Error>;
+
+    /// The password of the realm's mail server, sealed.
+    async fn realm_mail_password(&self, org_id: Uuid) -> Result<Option<SealedPrivateKey>, Error>;
+
+    /// Replace, or with `None` forget, the password of the realm's mail
+    /// server.
+    async fn set_realm_mail_password(
+        &self,
+        org_id: Uuid,
+        password: Option<&SealedPrivateKey>,
+    ) -> Result<(), Error>;
 
     /// Give the realm its built-in client scopes, the first time only.
     async fn seed_client_scopes(

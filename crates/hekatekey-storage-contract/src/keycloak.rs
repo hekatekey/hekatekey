@@ -14,6 +14,7 @@ use hekatekey_identity::keycloak_storage::{
 use hekatekey_identity::oauth_client::{
     client_subject_uuid, generate_client_id, ClientMetadata, ClientSource, NewOAuthClient,
 };
+use hekatekey_identity::signing_key::SealedPrivateKey;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -235,4 +236,36 @@ pub async fn a_realm_gets_its_admin_roles_once(stores: &Stores) {
     granted.await.unwrap();
     let held = store.effective_roles(acme, wanted.user_id).await.unwrap();
     assert_eq!(held, ids(acme), "realm-admin contains the others");
+}
+
+/// The password of a realm's mail server is the realm's own, and comes back
+/// as it was sealed.
+pub async fn a_realm_keeps_its_mail_password_sealed(stores: &Stores) {
+    let store = keycloak(stores);
+    let (acme, other) = (org(stores, "Acme").await, org(stores, "Other").await);
+    let sealed = |byte: u8| SealedPrivateKey {
+        kek_id: "kek-1".to_string(),
+        wrapped_dek: vec![byte; 32],
+        dek_nonce: vec![byte + 1; 12],
+        ciphertext: vec![byte + 2, 0, 255],
+        nonce: vec![byte + 3; 12],
+    };
+    let read = |org| store.realm_mail_password(org);
+    assert!(read(acme).await.unwrap().is_none());
+    for byte in [1, 9] {
+        let wanted = sealed(byte);
+        let set = store.set_realm_mail_password(acme, Some(&wanted));
+        set.await.unwrap();
+        let found = read(acme).await.unwrap().unwrap();
+        assert_eq!(found.kek_id, wanted.kek_id);
+        assert_eq!(found.wrapped_dek, wanted.wrapped_dek);
+        assert_eq!(found.dek_nonce, wanted.dek_nonce);
+        assert_eq!(found.ciphertext, wanted.ciphertext);
+        assert_eq!(found.nonce, wanted.nonce);
+    }
+    assert!(read(other).await.unwrap().is_none());
+    for _ in 0..2 {
+        store.set_realm_mail_password(acme, None).await.unwrap();
+        assert!(read(acme).await.unwrap().is_none());
+    }
 }

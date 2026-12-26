@@ -496,6 +496,18 @@ pub struct OrganizationSettings {
     /// `maxSecondaryAuthFailures` (see docs/configuration.md).
     #[schema(value_type = Option<Object>)]
     pub brute_force: Option<hekatekey_identity::brute_force::BruteForce>,
+    /// The security headers of this organization's pages, instead of the
+    /// deployment's: `xFrameOptions`, `contentSecurityPolicy`,
+    /// `contentSecurityPolicyReportOnly`, `xContentTypeOptions`,
+    /// `xRobotsTag`, `strictTransportSecurity` and `referrerPolicy` (see
+    /// docs/configuration.md). Empty: not sent.
+    #[schema(value_type = Option<Object>)]
+    pub security_headers: Option<hekatekey_identity::browser_headers::BrowserHeaders>,
+    /// The languages of the pages under this organization's realm URLs:
+    /// `enabled` (`false`: English only), `supported` and `default` (see
+    /// docs/configuration.md).
+    #[schema(value_type = Option<Object>)]
+    pub languages: Option<hekatekey_identity::languages::Languages>,
     /// `ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`: the
     /// algorithm access tokens of this organization are signed with. Also
     /// becomes this organization's default for signed responses unless

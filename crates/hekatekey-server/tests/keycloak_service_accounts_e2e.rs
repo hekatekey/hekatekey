@@ -1235,22 +1235,20 @@ async fn a_narrow_role_does_not_lead_to_the_rest() {
 
     // The mail server's password is written, never read back.
     let realm = |smtp: Value| json!({ "realm": "acme", "smtpServer": smtp });
-    let smtp = json!({ "host": "smtp.acme.test", "user": "acme", "password": "hunter2" });
+    let smtp = json!({
+        "host": "smtp.acme.test", "from": "id@acme.test", "auth": "true", "user": "acme",
+        "password": "hunter2"
+    });
     assert_eq!(acme.put("", realm(smtp.clone())).await.status, 204);
     let read = acme.get("").await.body["smtpServer"].clone();
     assert_eq!(read["password"], "**********");
     assert_eq!(read["user"], "acme");
     assert_eq!(acme.put("", realm(read)).await.status, 204);
     let org: Value = acme.get("").await.body["id"].clone();
-    let stored = app
-        .state
-        .storage()
-        .keycloak
-        .as_ref()
-        .unwrap()
-        .realm_document(org.as_str().unwrap().parse().unwrap())
-        .await
-        .unwrap();
-    assert_eq!(stored["smtpServer"], smtp);
+    let org = org.as_str().unwrap().parse().unwrap();
+    let store = app.state.storage().keycloak.clone().unwrap();
+    let stored = store.realm_document(org).await.unwrap();
+    assert_eq!(stored["smtpServer"]["password"], "**********");
+    assert!(store.realm_mail_password(org).await.unwrap().is_some());
     db.cleanup().await;
 }

@@ -84,7 +84,10 @@ pub async fn serve(
         let mailer = hekatekey_server::smtp::SmtpMailer::new(hekatekey_server::smtp::SmtpConfig {
             host: smtp.host.clone(),
             port: smtp.port.unwrap_or_else(|| tls_mode.default_port()),
-            from: smtp.from.clone(),
+            address: None,
+            from: hekatekey_server::smtp::parse_sender(&smtp.from)?,
+            reply_to: None,
+            envelope_from: None,
             username: smtp.username.clone(),
             password,
             tls: tls_mode,

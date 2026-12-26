@@ -5,15 +5,17 @@
 //! (implicit TLS / SMTPS, port 465), and `none` (unencrypted local relay
 //! such as Mailpit/MailHog for development, port 1025).
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use hekatekey_core::Error;
 use hekatekey_identity::mailer::{EmailMessage, Mailer};
+use lettre::address::Envelope;
 use lettre::message::{header::ContentType, Mailbox, MultiPart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};
-use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use rustls::pki_types::CertificateDer;
 
 /// Transport security mode for [`SmtpMailer`].
@@ -53,8 +55,14 @@ impl SmtpTls {
 #[derive(Clone)]
 pub struct SmtpConfig {
     pub host: String,
+    /// Connect here instead of resolving `host`, which the certificate must
+    /// still name.
+    pub address: Option<IpAddr>,
     pub port: u16,
-    pub from: String,
+    pub from: Mailbox,
+    pub reply_to: Option<Mailbox>,
+    /// The return path when it is not `from`; `Some(None)` is the empty one.
+    pub envelope_from: Option<Option<String>>,
     pub username: Option<String>,
     pub password: Option<String>,
     pub tls: SmtpTls,
@@ -69,7 +77,7 @@ impl std::fmt::Debug for SmtpConfig {
         f.debug_struct("SmtpConfig")
             .field("host", &self.host)
             .field("port", &self.port)
-            .field("from", &self.from)
+            .field("from", &self.from.to_string())
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| ".."))
             .field("tls", &self.tls)
@@ -79,10 +87,28 @@ impl std::fmt::Debug for SmtpConfig {
     }
 }
 
+/// `address`, with the name to show for it.
+pub fn mailbox(name: Option<String>, address: &str) -> Result<Mailbox, String> {
+    match address.parse() {
+        Ok(address) => Ok(Mailbox::new(name, address)),
+        Err(e) => Err(format!("invalid email address `{address}`: {e}")),
+    }
+}
+
+/// `Name <address>` or the address alone, as in `hekatekey.toml`.
+pub fn parse_sender(raw: &str) -> Result<Mailbox, String> {
+    raw.trim()
+        .parse()
+        .map_err(|e| format!("invalid SMTP `from` address `{raw}`: {e}"))
+}
+
 /// An SMTP-backed [`Mailer`].
 #[derive(Clone)]
 pub struct SmtpMailer {
     from: Mailbox,
+    reply_to: Option<Mailbox>,
+    /// See [`SmtpConfig::envelope_from`].
+    envelope_from: Option<Option<Address>>,
     transport: AsyncSmtpTransport<Tokio1Executor>,
 }
 
@@ -92,11 +118,15 @@ impl SmtpMailer {
         if config.host.trim().is_empty() {
             return Err("SMTP host must not be empty".to_string());
         }
-        let from: Mailbox = config
-            .from
-            .trim()
-            .parse()
-            .map_err(|e| format!("invalid SMTP `from` address `{}`: {e}", config.from))?;
+        let envelope_from = match config.envelope_from {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(raw)) => {
+                Some(Some(raw.parse().map_err(|e| {
+                    format!("invalid SMTP envelope address `{raw}`: {e}")
+                })?))
+            }
+        };
 
         let tls_parameters = || {
             let mut parameters = TlsParameters::builder(config.host.clone());
@@ -115,7 +145,11 @@ impl SmtpMailer {
             SmtpTls::None => Tls::None,
         };
 
-        let mut builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&config.host)
+        let server = match config.address {
+            Some(address) => address.to_string(),
+            None => config.host.clone(),
+        };
+        let mut builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(server)
             .port(config.port)
             .tls(tls)
             .timeout(Some(config.timeout));
@@ -131,7 +165,9 @@ impl SmtpMailer {
         }
 
         Ok(Self {
-            from,
+            from: config.from,
+            reply_to: config.reply_to,
+            envelope_from,
             transport: builder.build(),
         })
     }
@@ -146,10 +182,14 @@ impl Mailer for SmtpMailer {
             .parse()
             .map_err(|e| Error::Internal(format!("invalid recipient mailbox: {e}")))?;
 
-        let builder = Message::builder()
+        let recipient = to.email.clone();
+        let mut builder = Message::builder()
             .from(self.from.clone())
             .to(to)
             .subject(message.subject.clone());
+        if let Some(reply_to) = &self.reply_to {
+            builder = builder.reply_to(reply_to.clone());
+        }
 
         let email = match &message.html_body {
             Some(html) => builder
@@ -164,8 +204,14 @@ impl Mailer for SmtpMailer {
                 .map_err(|e| Error::Internal(format!("building email: {e}")))?,
         };
 
+        let sender = match &self.envelope_from {
+            None => Some(self.from.email.clone()),
+            Some(sender) => sender.clone(),
+        };
+        let envelope = Envelope::new(sender, vec![recipient])
+            .map_err(|e| Error::Internal(format!("building email: {e}")))?;
         self.transport
-            .send(email)
+            .send_raw(&envelope, &email.formatted())
             .await
             .map(|_| ())
             .map_err(|e| Error::Internal(format!("SMTP send failed: {e}")))
@@ -190,40 +236,28 @@ mod tests {
 
     #[test]
     fn validates_smtp_config_upfront() {
-        let ok = SmtpMailer::new(SmtpConfig {
+        let config = SmtpConfig {
             host: "localhost".into(),
+            address: None,
             port: 1025,
-            from: "Hekatekey <no-reply@example.com>".into(),
+            from: parse_sender("Hekatekey <no-reply@example.com>").unwrap(),
+            reply_to: None,
+            envelope_from: None,
             username: None,
             password: None,
             tls: SmtpTls::None,
             timeout: Duration::from_secs(10),
             trusted_cas: Vec::new(),
-        });
-        assert!(ok.is_ok());
+        };
+        assert!(SmtpMailer::new(config.clone()).is_ok());
+        assert!(parse_sender("not-an-email").is_err());
+        assert!(mailbox(None, "not-an-email").is_err());
 
-        let bad_from = SmtpMailer::new(SmtpConfig {
-            host: "localhost".into(),
-            port: 1025,
-            from: "not-an-email".into(),
-            username: None,
-            password: None,
-            tls: SmtpTls::None,
-            timeout: Duration::from_secs(10),
-            trusted_cas: Vec::new(),
-        });
-        assert!(bad_from.is_err());
-
-        let half_creds = SmtpMailer::new(SmtpConfig {
-            host: "localhost".into(),
-            port: 1025,
-            from: "no-reply@example.com".into(),
-            username: Some("user".into()),
-            password: None,
-            tls: SmtpTls::None,
-            timeout: Duration::from_secs(10),
-            trusted_cas: Vec::new(),
-        });
-        assert!(half_creds.is_err());
+        let mut half_creds = config.clone();
+        half_creds.username = Some("user".into());
+        assert!(SmtpMailer::new(half_creds).is_err());
+        let mut bad_envelope = config;
+        bad_envelope.envelope_from = Some(Some("nobody".into()));
+        assert!(SmtpMailer::new(bad_envelope).is_err());
     }
 }

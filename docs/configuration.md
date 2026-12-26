@@ -76,7 +76,8 @@ What applies to which connection:
 |---|---|---|---|
 | URLs chosen by other parties (all those listed first above) | yes | yes | refused unless in `allowed_private_hosts`; `https` only, no redirects |
 | Breached-password check, telemetry collector | yes | yes | allowed: the operator chose the URL |
-| SMTP relay | yes | no | allowed |
+| SMTP relay of `[smtp]` | yes | no | allowed |
+| Mail server of an organization | yes | no | refused unless in `allowed_private_hosts` |
 | PostgreSQL | yes, added to the URL's own `sslrootcert`; the URL's `sslmode` decides whether the certificate is checked (`verify-ca`, `verify-full`) | no | allowed |
 
 ### Upgrading: the fields that moved here
@@ -282,6 +283,75 @@ signing up with a new organization has the deployment's only.
 | `hashAlgorithm`, `hashIterations`, `recoveryCodesWarningThreshold` | Accepted, without effect. |
 
 Earlier passwords are kept, hashed, only while a rule looks back at them.
+
+### Pages of an organization
+
+`securityHeaders` in the organization settings replaces headers of the
+organization's hosted pages. It is Keycloak's `browserSecurityHeaders`, which
+the Admin API reads and writes. A header left out is the deployment's; an
+empty one is not sent.
+
+| Field | Header | Deployment's |
+|---|---|---|
+| `xFrameOptions` | `X-Frame-Options`: `DENY` or `SAMEORIGIN` | `DENY` |
+| `contentSecurityPolicy` | `Content-Security-Policy` | `frame-ancestors 'none'` |
+| `contentSecurityPolicyReportOnly` | `Content-Security-Policy-Report-Only` | not sent |
+| `xContentTypeOptions` | `X-Content-Type-Options` | `nosniff` |
+| `xRobotsTag` | `X-Robots-Tag` | not sent |
+| `strictTransportSecurity` | `Strict-Transport-Security` | not sent |
+| `referrerPolicy` | `Referrer-Policy` | `no-referrer` |
+
+`contentSecurityPolicy` decides with `frame-ancestors` who may put a page in a
+frame. Its other directives are sent as a second policy next to the page's own
+(`default-src 'self'; script-src 'none'; …`), so they can forbid more, never
+allow more. To let another origin frame the sign-in page, name it in
+`frame-ancestors` and empty `xFrameOptions`.
+
+`xContentTypeOptions`, `xRobotsTag`, `strictTransportSecurity` and
+`referrerPolicy` are also on every other answer under the organization's
+`/realms/{slug}`. The console and the SAML pages that post by themselves keep
+their own headers.
+
+`languages` in the organization settings (Keycloak's
+`internationalizationEnabled`, `supportedLocales`, `defaultLocale`) says which
+languages the pages under `/realms/{slug}` come in:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | `false`: English only. |
+| `supported` | `["en", "pt-BR"]` | Language tags. The pages are written in English and Portuguese; other tags are kept without effect. |
+| `default` | none | For a browser that asks for none of them; without it, English. |
+
+Outside the realm's URLs a page follows the browser. Emails are in English.
+
+### Mail of an organization
+
+An organization can send as itself, through its own mail server: its realm's
+`smtpServer`, written by a platform operator at `PUT /admin/realms/{slug}`.
+Invitations, password reset links and approval requests then go through it;
+without one, through the deployment's (`[smtp]` or `mailer`).
+
+| Member | Meaning |
+|---|---|
+| `host`, `port` | The server. Without `port`: 465 with `ssl`, else 25. |
+| `ssl`, `starttls` | TLS from the first byte, or required before anything is sent. Neither: in clear. |
+| `auth`, `user`, `password` | Sign in with a user name and a password. |
+| `from`, `fromDisplayName` | The sender (`from` is required). |
+| `replyTo`, `replyToDisplayName` | Where answers go. |
+| `envelopeFrom` | The return path, when it is not `from`; `<>` for none. |
+| `timeout` | Milliseconds, 1 to 60000 (default 10000), for connecting and for each answer. |
+
+- The password is sealed (see [Sealing](#sealing)) and reads as `**********`.
+  Written back, that keeps it, unless `host`, `port`, `user`, `ssl` or
+  `starttls` changes: then the password has to be written again.
+- Other members (`authType: token`, `connectionTimeout`, …) are refused or
+  named in the `Hekatekey-Without-Effect` header.
+- The server is reached like any URL other parties choose: a private address
+  has to be in `allowed_private_hosts`. A server that cannot be used is an
+  error in the log; the mail is not sent through the deployment's instead.
+- A password reset link opens the account in every organization it belongs to.
+  For an account of several organizations it goes through the deployment's
+  server, never through one of theirs.
 
 ### Passkeys (WebAuthn)
 

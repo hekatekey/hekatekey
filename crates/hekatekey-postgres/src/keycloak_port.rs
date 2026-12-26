@@ -10,6 +10,7 @@ use hekatekey_identity::keycloak_storage::{
     BuiltinScope, ClientScopeRow, CredentialDates, KeycloakRealm, KeycloakRole, KeycloakStore,
     RoleClaims, RoleHolder, ServiceAccount,
 };
+use hekatekey_identity::signing_key::SealedPrivateKey;
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -135,6 +136,18 @@ impl KeycloakStore for PgKeycloakStore {
 
     async fn set_realm_document(&self, org_id: Uuid, document: &Value) -> Result<(), Error> {
         keycloak_admin_store::set_realm_document(&self.pool, org_id, document).await
+    }
+
+    async fn realm_mail_password(&self, org_id: Uuid) -> Result<Option<SealedPrivateKey>, Error> {
+        keycloak_admin_store::realm_mail_password(&self.pool, org_id).await
+    }
+
+    async fn set_realm_mail_password(
+        &self,
+        org_id: Uuid,
+        password: Option<&SealedPrivateKey>,
+    ) -> Result<(), Error> {
+        keycloak_admin_store::set_realm_mail_password(&self.pool, org_id, password).await
     }
 
     async fn seed_client_scopes(

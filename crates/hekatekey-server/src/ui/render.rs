@@ -7,15 +7,19 @@
 //! `form_post` page alone allows its one auto-submit script by nonce),
 //! `X-Frame-Options: DENY` for older browsers, `X-Content-Type-Options:
 //! nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`
-//! (a page carries a CSRF token). `form-action` is deliberately not
+//! (a page carries a CSRF token). An organization may have others for its
+//! pages ([`hekatekey_identity::browser_headers`]): a page can be framed by
+//! whom it says, and its content security policy comes on top of this one.
+//! `form-action` is deliberately not
 //! restricted: a form posts here, and the answer redirects to the client,
 //! which browsers would check against `form-action` too.
 
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use hekatekey_identity::browser_headers::BrowserHeaders;
 use minijinja::Environment;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -34,15 +38,59 @@ pub const DEFAULT_NAME: &str = "Hekatekey";
 pub const BASE_STYLESHEET: &str = include_str!("../../static/hekatekey.css");
 
 /// The page locale: an explicit choice (`lang` on a page), then
-/// `ui_locales`, then `Accept-Language`.
+/// `ui_locales`, then `Accept-Language`; under a realm, only its languages,
+/// and its default for none of them.
 pub fn locale_for(headers: &HeaderMap, ui_locales: &[String], explicit: Option<&str>) -> Locale {
-    if let Some(locale) = explicit.and_then(Locale::from_tag) {
+    let offered = offered_locales();
+    let explicit = explicit.and_then(Locale::from_tag);
+    if let Some(locale) = explicit.filter(|locale| offered.contains(locale)) {
         return locale;
     }
     let accept = headers
         .get(header::ACCEPT_LANGUAGE)
         .and_then(|value| value.to_str().ok());
-    i18n::negotiate(ui_locales, accept)
+    i18n::negotiate(&offered, ui_locales, accept).unwrap_or_else(|| {
+        let otherwise = crate::keycloak::current().and_then(|realm| {
+            let tag = realm.languages.otherwise()?;
+            Locale::from_tag(tag)
+        });
+        otherwise.unwrap_or(Locale::En)
+    })
+}
+
+/// The languages a page can be asked for in: the current realm's, or all.
+pub fn offered_locales() -> Vec<Locale> {
+    match crate::keycloak::current() {
+        None => Locale::ALL.to_vec(),
+        Some(realm) => {
+            let own: Vec<Locale> = realm
+                .languages
+                .offered()
+                .filter_map(Locale::from_tag)
+                .collect();
+            let mut offered = Locale::ALL.to_vec();
+            offered.retain(|locale| own.contains(locale));
+            offered
+        }
+    }
+}
+
+/// The links that show a page in another language, `href` making each one's;
+/// none where there is no choice.
+pub fn language_links(current: Locale, href: impl Fn(Locale) -> String) -> Vec<Value> {
+    let offered = offered_locales();
+    if offered.len() < 2 {
+        return Vec::new();
+    }
+    let link = |option: Locale| {
+        json!({
+            "tag": option.tag(),
+            "label": match option { Locale::En => "English", Locale::PtBr => "Português (Brasil)" },
+            "href": href(option),
+            "current": option == current,
+        })
+    };
+    offered.into_iter().map(link).collect()
 }
 
 /// `global` or `org:<uuid>`: the storage scope of customizations.
@@ -220,15 +268,11 @@ fn merge(context: &mut Map<String, Value>, extra: Value) {
     }
 }
 
-/// Security headers for a page (see the module doc comment).
-pub fn secure_page(response: Response, script_nonce: Option<&str>) -> Response {
-    secure_page_framing(response, script_nonce, &[])
-}
-
-/// [`secure_page`] for a page that frames `frame_origins` (the
-/// front-channel logout page: one iframe per RP, and only those origins).
-pub fn secure_page_framing(
+/// The security headers of a page that frames `frame_origins` (see the module
+/// doc comment), with those the organization has of its `own`.
+fn secure_page(
     mut response: Response,
+    own: &BrowserHeaders,
     script_nonce: Option<&str>,
     frame_origins: &[String],
 ) -> Response {
@@ -236,29 +280,17 @@ pub fn secure_page_framing(
         Some(nonce) => format!("'nonce-{nonce}'"),
         None => "'none'".to_string(),
     };
-    let frames = if frame_origins.is_empty() {
-        String::new()
-    } else {
-        format!("; frame-src {}", frame_origins.join(" "))
-    };
-    let csp = format!(
+    let policy = format!(
         "default-src 'self'; script-src {script}; style-src 'self'; img-src 'self' data:; \
-         font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; \
-         frame-ancestors 'none'{frames}"
+         font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'"
     );
     let headers = response.headers_mut();
-    if let Ok(value) = HeaderValue::from_str(&csp) {
-        headers.insert(header::CONTENT_SECURITY_POLICY, value);
+    for (name, value) in own.page(&policy, frame_origins) {
+        // Checked when they were written.
+        if let Ok(value) = HeaderValue::from_str(&value) {
+            headers.append(HeaderName::from_static(name), value);
+        }
     }
-    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     headers.insert(
@@ -338,8 +370,15 @@ async fn render_with(
             }
         }
     };
-    secure_page_framing(
+    // A page about no organization in particular is still its realm's.
+    let own = match org.or_else(|| crate::keycloak::current().map(|realm| realm.org_id)) {
+        Some(org) => state.org_settings(org).await,
+        None => state.global_settings().await,
+    };
+    let own = own.map(|settings| settings.security_headers.clone());
+    secure_page(
         (status, html).into_response(),
+        &own.unwrap_or_default(),
         nonce.as_deref(),
         frame_origins,
     )
@@ -477,7 +516,8 @@ mod tests {
     // req: oauth-2.1-7.11-a, oidc-core-3.1.2.3-e
     #[test]
     fn pages_forbid_framing_scripts_and_caching() {
-        let response = secure_page("<p>x</p>".into_response(), None);
+        let own = BrowserHeaders::default();
+        let response = secure_page("<p>x</p>".into_response(), &own, None, &[]);
         let headers = response.headers();
         let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
         assert!(csp.contains("frame-ancestors 'none'"));
@@ -487,7 +527,7 @@ mod tests {
         assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
         assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
-        let with_nonce = secure_page("<p>x</p>".into_response(), Some("abc"));
+        let with_nonce = secure_page("<p>x</p>".into_response(), &own, Some("abc"), &[]);
         assert!(with_nonce.headers()[header::CONTENT_SECURITY_POLICY]
             .to_str()
             .unwrap()

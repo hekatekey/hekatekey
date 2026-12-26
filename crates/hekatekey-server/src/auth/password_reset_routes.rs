@@ -229,7 +229,9 @@ pub(crate) async fn issue_password_reset(
 
     let link = public_link(base_url, &password_reset_path(&token));
     let message = password_reset_email(email, &link, lasting.num_minutes());
-    auth.mailer(&settings)
+    crate::keycloak::mail::mailer_of_account(auth, user.user_id, &settings)
+        .await
+        .map_err(|e| internal_error("password reset: choosing the mail server", e))?
         .send(&message)
         .await
         .map_err(|e| internal_error("password reset: sending the email", e))?;

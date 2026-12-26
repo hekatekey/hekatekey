@@ -6,7 +6,9 @@ use std::time::{Duration as StdDuration, Instant};
 
 use chrono::Duration;
 use hekatekey_core::Error;
+use hekatekey_identity::browser_headers::BrowserHeaders;
 use hekatekey_identity::client::{ScopeCatalog, ScopeSet};
+use hekatekey_identity::languages::Languages;
 use hekatekey_identity::lockout::LockoutPolicy;
 use hekatekey_identity::password_policy::PasswordPolicy;
 use hekatekey_identity::password_reset::DEFAULT_PASSWORD_RESET_TTL_MINUTES;
@@ -85,6 +87,8 @@ impl GlobalSettings {
             admin_link_ttl: Duration::minutes(DEFAULT_PASSWORD_RESET_TTL_MINUTES),
             login_with_email_allowed: true,
             password_rules: PasswordRules::default(),
+            security_headers: BrowserHeaders::default(),
+            languages: Languages::default(),
             registration_email_as_username: false,
             logout: self.logout.to_effective(),
             password_policy: PasswordPolicy {
@@ -226,6 +230,12 @@ impl OrganizationSettings {
         if let Some(own) = &self.brute_force {
             effective.hardening.lockout = own.policy();
         }
+        if let Some(own) = &self.security_headers {
+            effective.security_headers = own.clone();
+        }
+        if let Some(own) = &self.languages {
+            effective.languages = own.clone();
+        }
         // Checked when it was written.
         if let Some(Ok(rules)) = self.password_policy.as_deref().map(PasswordRules::parse) {
             effective.password_rules = rules;
@@ -328,6 +338,10 @@ pub struct EffectiveSettings {
     /// An organization's own password rules (none for the deployment, whose
     /// policy applies anyway).
     pub password_rules: PasswordRules,
+    /// The security headers of pages, and their languages (per organization
+    /// only).
+    pub security_headers: BrowserHeaders,
+    pub languages: Languages,
     pub tokens: TokenSettings,
     /// Per-address limit on the OAuth endpoints.
     pub oauth_rate_limit: RateLimitPolicy,

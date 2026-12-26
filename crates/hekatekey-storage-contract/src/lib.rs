@@ -233,6 +233,7 @@ macro_rules! keycloak_contract {
             keycloak::a_service_account_goes_with_its_client_and_the_grant,
             keycloak::a_service_account_holds_roles_and_groups,
             keycloak::a_realm_gets_its_admin_roles_once,
+            keycloak::a_realm_keeps_its_mail_password_sealed,
         }
     };
 }

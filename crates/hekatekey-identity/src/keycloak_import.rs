@@ -37,10 +37,12 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::browser_headers::BrowserHeaders;
 use crate::brute_force::{self, BruteForce};
 use crate::credential::MAX_PBKDF2_ITERATIONS;
 use crate::keycloak_admin_roles::{AdminRole, REALM_MANAGEMENT};
 use crate::keycloak_realm;
+use crate::languages::{self, Languages};
 use crate::oauth_client::{
     ClientMetadata, RegistrationPolicy, CLIENT_ID_PREFIX, GRANT_AUTHORIZATION_CODE,
     GRANT_CLIENT_CREDENTIALS, GRANT_PASSWORD, GRANT_REFRESH_TOKEN,
@@ -49,6 +51,7 @@ use crate::org_store::usable_email;
 use crate::password_rules::PasswordRules;
 use crate::role::Role;
 use crate::session_lifetimes::{ClientLifetimes, LifetimeOverrides};
+use crate::slug::{is_valid_slug, SLUG_RULE};
 
 // ── applying a plan ──────────────────────────────────────────────────────
 
@@ -327,19 +330,6 @@ pub struct ImportOptions {
     pub slug: Option<String>,
 }
 
-/// Hekatekey's organization slug rule: 2 to 63 characters of `a-z`, `0-9`
-/// and `-`, not starting or ending with `-`, and not a UUID (the server's
-/// `is_valid_slug`).
-pub fn is_valid_slug(slug: &str) -> bool {
-    (2..=63).contains(&slug.len())
-        && slug
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !slug.starts_with('-')
-        && !slug.ends_with('-')
-        && uuid::Uuid::parse_str(slug).is_err()
-}
-
 /// Organization-level settings (Hekatekey's `OrganizationSettings`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -364,6 +354,10 @@ pub struct OrganizationSettingsPatch {
     pub password_policy: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brute_force: Option<BruteForce>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub security_headers: Option<BrowserHeaders>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub languages: Option<Languages>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signing_algorithm: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -622,10 +616,7 @@ pub fn plan_import(
         report.push(
             Severity::Error,
             "realm",
-            format!(
-                "{slug:?} is not a valid organization slug (2 to 63 of a-z, 0-9 and -): pass \
-                 --slug"
-            ),
+            format!("{slug:?} cannot be an organization's slug ({SLUG_RULE}): pass --slug"),
         );
     }
     let (organization_settings, global_settings) = plan_settings(export, &mut report);
@@ -801,6 +792,38 @@ fn plan_password_policy(export: &RealmExport, report: &mut Report) -> Option<Str
     (!kept.is_empty()).then(|| kept.join(" and "))
 }
 
+fn plan_security_headers(export: &RealmExport, report: &mut Report) -> Option<BrowserHeaders> {
+    const FIELD: &str = "browserSecurityHeaders";
+    let given = export.rest.get(FIELD)?.as_object()?;
+    let problem = match BrowserHeaders::from_fields(given) {
+        Err(problem) => problem,
+        Ok(own) => match own.problems().first() {
+            None => return Some(own).filter(|own| *own != BrowserHeaders::default()),
+            Some((field, message)) => format!("{field}: {message}"),
+        },
+    };
+    let message = format!("not carried over; the deployment's apply: {problem}");
+    report.push(Severity::Unmapped, format!("realm.{FIELD}"), message);
+    None
+}
+
+fn plan_languages(export: &RealmExport, report: &mut Report) -> Option<Languages> {
+    let given = |field: &str| export.rest.get(field).is_some_and(|value| !value.is_null());
+    if !languages::FIELDS.into_iter().any(given) {
+        return None;
+    }
+    let problem = match Languages::default().with(&export.rest) {
+        Err(problem) => problem,
+        Ok(own) => match own.problems().first() {
+            None => return Some(own).filter(|own| *own != Languages::default()),
+            Some((field, message)) => format!("{field}: {message}"),
+        },
+    };
+    let message = format!("not carried over; pages come in every language: {problem}");
+    report.push(Severity::Unmapped, "realm.supportedLocales", message);
+    None
+}
+
 fn plan_settings(
     export: &RealmExport,
     report: &mut Report,
@@ -845,6 +868,8 @@ fn plan_settings(
     }
     org.brute_force = plan_brute_force(export, report);
     org.password_policy = plan_password_policy(export, report);
+    org.security_headers = plan_security_headers(export, report);
+    org.languages = plan_languages(export, report);
     let otp_default = export.otp_policy_type.as_deref().unwrap_or("totp") == "totp"
         && export.otp_policy_algorithm.as_deref().unwrap_or("HmacSHA1") == "HmacSHA1"
         && export.otp_policy_digits.unwrap_or(6) == 6
@@ -934,7 +959,9 @@ fn plan_settings(
         report.push(
             Severity::Unmapped,
             "realm.smtpServer",
-            "SMTP is configured in hekatekey.toml ([smtp]), not per organization",
+            "not imported, because an export masks its password: set it on the realm with the \
+             Keycloak Admin API; until then the deployment's mail server ([smtp] in \
+             hekatekey.toml) delivers",
         );
     }
     let custom_flows: Vec<&str> = export
@@ -2287,7 +2314,7 @@ mod tests {
 
     #[test]
     fn a_realm_name_that_is_not_a_slug_needs_one() {
-        let e = export(serde_json::json!({"realm": "My_Realm"}));
+        let e = export(serde_json::json!({"realm": "My Realm"}));
         let plan = plan_import(&e, &ImportOptions::default(), &mut || "x".to_string());
         assert!(plan.is_blocked());
         let plan = plan_import(
@@ -2301,7 +2328,49 @@ mod tests {
         assert!(!plan.is_blocked());
         assert_eq!(
             (plan.realm.as_str(), plan.slug.as_str()),
-            ("My_Realm", "my-realm")
+            ("My Realm", "my-realm")
         );
+        let e = export(serde_json::json!({"realm": "My_Realm.v2"}));
+        let plan = plan_import(&e, &ImportOptions::default(), &mut || "x".to_string());
+        assert_eq!(
+            (plan.is_blocked(), plan.slug.as_str()),
+            (false, "My_Realm.v2")
+        );
+    }
+
+    #[test]
+    fn security_headers_and_languages_are_the_organizations() {
+        let of = |realm: Value| {
+            plan_import(&export(realm), &ImportOptions::default(), &mut || {
+                "x".to_string()
+            })
+        };
+        let plan = of(serde_json::json!({
+            "realm": "acme",
+            "browserSecurityHeaders": {
+                "xFrameOptions": "SAMEORIGIN", "xRobotsTag": "none", "xXSSProtection": "1"
+            },
+            "internationalizationEnabled": true,
+            "supportedLocales": ["pt-BR", "de"], "defaultLocale": "pt-BR",
+            "smtpServer": { "host": "mail.acme.test", "password": "**********" }
+        }));
+        let settings = serde_json::to_value(&plan.organization_settings).unwrap();
+        assert_eq!(settings["securityHeaders"]["xFrameOptions"], "SAMEORIGIN");
+        assert_eq!(settings["securityHeaders"]["xRobotsTag"], "none");
+        assert_eq!(settings["languages"]["default"], "pt-BR");
+        let said = |subject: &str, words: &str| {
+            let mut findings = plan.findings.iter();
+            findings.any(|f| f.subject == subject && f.message.contains(words))
+        };
+        assert!(said("realm", "browserSecurityHeaders.xXSSProtection"));
+        assert!(said("realm", "supportedLocales.de"));
+        assert!(said("realm.smtpServer", "Admin API"));
+
+        let plan = of(serde_json::json!({
+            "realm": "acme", "browserSecurityHeaders": { "xFrameOptions": "ALLOWALL" }
+        }));
+        assert_eq!(plan.organization_settings.security_headers, None);
+        let subject = "realm.browserSecurityHeaders";
+        assert!(plan.findings.iter().any(|f| f.subject == subject));
     }
 }

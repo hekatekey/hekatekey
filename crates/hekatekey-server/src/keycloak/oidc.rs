@@ -23,7 +23,7 @@
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
@@ -78,19 +78,20 @@ fn no_realm() -> Response {
     )
 }
 
-/// The realm `name` and its issuer, when an organization has that slug and
-/// tokens are configured.
+/// The realm `name` and its issuer, when an organization has that slug, to
+/// the letter, and tokens are configured. In another case it would be a
+/// second issuer for the same realm.
 async fn realm_named(
     state: &HekatekeyState,
     name: &str,
 ) -> Result<Option<(Realm, String)>, crate::ApiError> {
-    let Some(org_id) = state
+    let found = state
         .provider
         .oidc
         .organization_by_slug(name)
         .await
-        .map_err(|e| crate::internal_error("realm lookup", e))?
-    else {
+        .map_err(|e| crate::internal_error("realm lookup", e))?;
+    let Some((org_id, _)) = found.filter(|(_, slug)| slug == name) else {
         return Ok(None);
     };
     Realm::load(state, name, org_id).await
@@ -125,7 +126,7 @@ pub(crate) async fn issuing_realm(
     let Some((_, name)) = issuer.rsplit_once("/realms/") else {
         return Ok(None);
     };
-    if !crate::oauth::resources::is_valid_slug(name) {
+    if !hekatekey_identity::slug::is_valid_slug(name) {
         return Ok(None);
     }
     Ok(realm_named(state, name)
@@ -153,7 +154,7 @@ async fn dispatch(State(realms): State<Realms>, request: Request, next: Next) ->
             Err(never) => match never {},
         };
     }
-    if !crate::oauth::resources::is_valid_slug(name) {
+    if !hekatekey_identity::slug::is_valid_slug(name) {
         return no_realm();
     }
     let (realm, issuer) = match realm_named(&realms.state, name).await {
@@ -161,6 +162,25 @@ async fn dispatch(State(realms): State<Realms>, request: Request, next: Next) ->
         Ok(None) => return no_realm(),
         Err(e) => return e.into_response(),
     };
+    let headers = realm.security_headers.everywhere();
+    let mut response = serve(&realms, realm, issuer, tail, request).await;
+    for (name, value) in headers {
+        if let Ok(value) = HeaderValue::from_str(&value) {
+            let name = HeaderName::from_static(name);
+            response.headers_mut().entry(name).or_insert(value);
+        }
+    }
+    response
+}
+
+/// Answer `request`, for `tail` under `realm`.
+async fn serve(
+    realms: &Realms,
+    realm: Realm,
+    issuer: String,
+    tail: String,
+    request: Request,
+) -> Response {
     let state = realms.state.clone();
     let api = realms.api.clone();
     scoped(realm.clone(), async move {
@@ -858,6 +878,8 @@ mod tests {
             name: "acme".into(),
             org_id: Uuid::nil(),
             default_audience: "https://id.example.test/realms/acme".into(),
+            security_headers: Default::default(),
+            languages: Default::default(),
             storage: std::sync::Arc::new(hekatekey_postgres::storage(
                 sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap(),
             )),

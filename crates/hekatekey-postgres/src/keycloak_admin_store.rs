@@ -14,6 +14,7 @@
 
 use hekatekey_core::Error;
 pub use hekatekey_identity::keycloak_storage::{BuiltinScope, ClientScopeRow};
+use hekatekey_identity::signing_key::SealedPrivateKey;
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -75,6 +76,27 @@ CREATE TABLE IF NOT EXISTS hekatekey_keycloak_user_profiles (
 );
 "#;
 
+/// The password of a realm's mail server gets a place of its own, sealed. A
+/// realm's `smtpServer` was only kept so far, with the password in clear:
+/// one that has any is forgotten, and has to be written again. The other
+/// three are settings of the organization now.
+pub(crate) const MAIL_MIGRATIONS: &str = r#"
+CREATE TABLE IF NOT EXISTS hekatekey_keycloak_realm_mail_passwords (
+    org_id       UUID   PRIMARY KEY REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
+    kek_id       TEXT   NOT NULL,
+    wrapped_dek  BYTEA  NOT NULL,
+    dek_nonce    BYTEA  NOT NULL,
+    ciphertext   BYTEA  NOT NULL,
+    nonce        BYTEA  NOT NULL
+);
+UPDATE hekatekey_keycloak_realms SET representation = representation - 'smtpServer'
+    WHERE representation #>> '{smtpServer,password}' <> '**********'
+       OR representation #>> '{smtpServer,authTokenClientSecret}' IS NOT NULL;
+UPDATE hekatekey_keycloak_realms SET representation = representation
+    - 'browserSecurityHeaders' - 'internationalizationEnabled' - 'supportedLocales'
+    - 'defaultLocale'
+"#;
+
 fn db_err(e: sqlx::Error) -> Error {
     Error::Internal(format!("keycloak admin store: {e}"))
 }
@@ -110,6 +132,65 @@ pub async fn set_realm_document(
     .await
     .map_err(db_err)?;
     Ok(())
+}
+
+type SealedRow = (String, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+
+/// The password of the realm's mail server, sealed.
+pub async fn realm_mail_password(
+    pool: &PgPool,
+    org_id: Uuid,
+) -> Result<Option<SealedPrivateKey>, Error> {
+    let row: Option<SealedRow> = sqlx::query_as(
+        "SELECT kek_id, wrapped_dek, dek_nonce, ciphertext, nonce \
+         FROM hekatekey_keycloak_realm_mail_passwords WHERE org_id = $1",
+    )
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(db_err)?;
+    Ok(row.map(
+        |(kek_id, wrapped_dek, dek_nonce, ciphertext, nonce)| SealedPrivateKey {
+            kek_id,
+            wrapped_dek,
+            dek_nonce,
+            ciphertext,
+            nonce,
+        },
+    ))
+}
+
+/// Replace, or forget, the password of the realm's mail server.
+pub async fn set_realm_mail_password(
+    pool: &PgPool,
+    org_id: Uuid,
+    password: Option<&SealedPrivateKey>,
+) -> Result<(), Error> {
+    let done = match password {
+        None => {
+            let forget = "DELETE FROM hekatekey_keycloak_realm_mail_passwords WHERE org_id = $1";
+            sqlx::query(forget).bind(org_id).execute(pool).await
+        }
+        Some(sealed) => {
+            sqlx::query(
+                "INSERT INTO hekatekey_keycloak_realm_mail_passwords \
+                     (org_id, kek_id, wrapped_dek, dek_nonce, ciphertext, nonce) \
+                 VALUES ($1, $2, $3, $4, $5, $6) \
+                 ON CONFLICT (org_id) DO UPDATE SET kek_id = EXCLUDED.kek_id, \
+                     wrapped_dek = EXCLUDED.wrapped_dek, dek_nonce = EXCLUDED.dek_nonce, \
+                     ciphertext = EXCLUDED.ciphertext, nonce = EXCLUDED.nonce",
+            )
+            .bind(org_id)
+            .bind(&sealed.kek_id)
+            .bind(&sealed.wrapped_dek)
+            .bind(&sealed.dek_nonce)
+            .bind(&sealed.ciphertext)
+            .bind(&sealed.nonce)
+            .execute(pool)
+            .await
+        }
+    };
+    done.map(|_| ()).map_err(db_err)
 }
 
 // ── client scopes ────────────────────────────────────────────────────────
