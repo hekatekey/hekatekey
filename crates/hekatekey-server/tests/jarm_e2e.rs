@@ -8,7 +8,7 @@ use hekatekey_server::testing;
 
 use serde_json::{json, Value};
 use testing::oidc::*;
-use testing::{isolated_pool, spawn, App};
+use testing::{database, spawn, App};
 
 const REDIRECT: &str = "https://app.example.test/callback";
 
@@ -35,10 +35,10 @@ async fn response_jwt(app: &App, landing: &Landing) -> (Value, Value) {
 // req: jarm-2.1-a, jarm-2.1-b, jarm-2.1-c, jarm-2.1-d, jarm-2.1-e, jarm-2.1.1-a, jarm-2.2-a, jarm-2.3.1-a, jarm-2.3.4-a, jarm-3-b, jarm-2.1-g
 #[tokio::test(flavor = "multi_thread")]
 async fn a_code_comes_back_as_one_signed_jwt() {
-    let Some((pool, db)) = isolated_pool("jarm_code").await else {
+    let Some(db) = database("jarm_code").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let (user, client_id, secret) = setup(&app).await;
     let browser = Browser::new(&app);
     let request = Authorize::new(&client_id, REDIRECT).set("response_mode", "jwt");
@@ -87,10 +87,10 @@ async fn a_code_comes_back_as_one_signed_jwt() {
 // req: jarm-2.1.1-b, jarm-2.1-e, jarm-2.1-f, jarm-2.3.1-b
 #[tokio::test(flavor = "multi_thread")]
 async fn errors_come_back_signed_too() {
-    let Some((pool, db)) = isolated_pool("jarm_errors").await else {
+    let Some(db) = database("jarm_errors").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let (_, client_id, _) = setup(&app).await;
     let browser = Browser::new(&app);
     let landing = browser
@@ -137,10 +137,10 @@ async fn errors_come_back_signed_too() {
 // req: jarm-2.3.3-a
 #[tokio::test(flavor = "multi_thread")]
 async fn form_post_jwt_posts_the_jwt_as_response() {
-    let Some((pool, db)) = isolated_pool("jarm_form_post").await else {
+    let Some(db) = database("jarm_form_post").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let (user, client_id, _) = setup(&app).await;
     let browser = Browser::new(&app);
     let request = Authorize::new(&client_id, REDIRECT).set("response_mode", "form_post.jwt");
@@ -162,10 +162,10 @@ async fn form_post_jwt_posts_the_jwt_as_response() {
 // req: jarm-3-a, jarm-2.2-b, jarm-3-c, jarm-3-e, jarm-4-a, jarm-4-b
 #[tokio::test(flavor = "multi_thread")]
 async fn the_clients_algorithm_signs_and_the_metadata_says_so() {
-    let Some((pool, db)) = isolated_pool("jarm_alg").await else {
+    let Some(db) = database("jarm_alg").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let browser = Browser::new(&app);
     let mut first = true;
@@ -235,10 +235,10 @@ async fn the_clients_algorithm_signs_and_the_metadata_says_so() {
 // req: jarm-2.2-b
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_can_be_held_to_the_response_modes_it_registered() {
-    let Some((pool, db)) = isolated_pool("jarm_modes").await else {
+    let Some(db) = database("jarm_modes").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let mut metadata = web_client(REDIRECT);
     metadata["response_modes"] = json!(["jwt"]);

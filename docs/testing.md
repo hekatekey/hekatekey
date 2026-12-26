@@ -20,6 +20,27 @@ SAML, `saml_keycloak_contract!` with Keycloak realms, and
 `saml_session_contract!` only with its sessions. A test that needs SQL,
 or is about how DynamoDB is used, stays with its backend.
 
+### The server's tests on a backend
+
+The end-to-end tests of `hekatekey-server` get their database from
+`hekatekey_server::testing::database`. The scheme of
+`HEKATEKEY_TEST_DATABASE_URL` chooses the backend, today only `postgres://`,
+and an unknown one is an error. Without the variable a test says on standard
+error that it is skipped; in CI it fails.
+
+To add a backend:
+
+1. Implement `TestBackend` for it in a file of its own next to
+   `src/testing/postgres.rs`: create an empty database for one test, give its
+   `Storage`, remove it.
+2. Add its scheme to `open` in `src/testing/database.rs`, and its crate as an
+   optional dependency of the `test-support` feature. The server itself
+   depends on no backend.
+3. Run `cargo test -p hekatekey-server` with a URL of it. The tests that still
+   take a pool, from `isolated_pool`, say that they are skipped there.
+
+`hekatekey serve` accepts a backend when all these tests pass on it.
+
 The tests of `hekatekey-dynamodb` need DynamoDB Local, and are skipped
 without it:
 

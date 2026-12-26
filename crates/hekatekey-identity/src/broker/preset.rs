@@ -28,6 +28,21 @@ pub enum ProviderPreset {
     GenericOauth2,
 }
 
+/// How a provider is asked for a new or recent sign-in, and says when the user
+/// signed in there (`auth_time`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignInAge {
+    /// By `prompt` and `max_age` (OpenID Connect Core §3.1.2.1).
+    PromptAndMaxAge,
+    /// Google: only the claim can be asked for, and not a new sign-in
+    /// (<https://developers.google.com/identity/siwg/security-bundle>).
+    EssentialClaim,
+    /// Apple: its ID tokens have the claim, but nothing asks for a sign-in.
+    Unasked,
+    /// It does not say.
+    Unknown,
+}
+
 /// Where a provider is, as far as its preset and settings tell.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Endpoints {
@@ -173,6 +188,26 @@ impl ProviderPreset {
                 | ProviderPreset::Linkedin
                 | ProviderPreset::GenericOidc
         )
+    }
+
+    /// How this provider dates a sign-in. LinkedIn's ID token has no such
+    /// claim, and OAuth 2.0 alone has no word for it.
+    pub fn sign_in_age(self) -> SignInAge {
+        match self {
+            ProviderPreset::GenericOidc | ProviderPreset::Microsoft => SignInAge::PromptAndMaxAge,
+            ProviderPreset::Google => SignInAge::EssentialClaim,
+            ProviderPreset::Apple => SignInAge::Unasked,
+            ProviderPreset::Linkedin
+            | ProviderPreset::Github
+            | ProviderPreset::Facebook
+            | ProviderPreset::Gitlab
+            | ProviderPreset::X
+            | ProviderPreset::Bitbucket
+            | ProviderPreset::Paypal
+            | ProviderPreset::Openshift
+            | ProviderPreset::StackOverflow
+            | ProviderPreset::GenericOauth2 => SignInAge::Unknown,
+        }
     }
 
     /// Whether the ID token must repeat the `nonce`. LinkedIn's does not
@@ -366,6 +401,14 @@ mod tests {
         );
         for unknown in ["unknown", "instagram", ""] {
             assert_eq!(ProviderPreset::parse(unknown), None);
+        }
+    }
+
+    #[test]
+    fn only_an_id_token_dates_a_sign_in() {
+        for preset in ProviderPreset::ALL {
+            let dated = preset.sign_in_age() != SignInAge::Unknown;
+            assert!(preset.signs_id_tokens() || !dated, "{preset}");
         }
     }
 

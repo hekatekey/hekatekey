@@ -22,7 +22,7 @@ use hekatekey_resource::{
 };
 use serde_json::{json, Value};
 use testing::oauth::*;
-use testing::{isolated_pool, spawn, App};
+use testing::{database, spawn, App};
 
 fn scopes_for(method: &str) -> &'static [&'static str] {
     match method {
@@ -87,11 +87,11 @@ async fn serve_rs(
 
 /// Hekatekey with the RS's resource registered, plus the RS listener.
 async fn setup(label: &str) -> Option<(App, testing::TestDb, tokio::net::TcpListener, Rs)> {
-    let (pool, db) = isolated_pool(label).await?;
+    let db = database(label).await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let resource = format!("{base}/mcp");
-    let app = spawn(&pool, json!({ "tokens": { "resources": [resource] } })).await;
+    let app = spawn(&db, json!({ "tokens": { "resources": [resource] } })).await;
     Some((app, db, listener, Rs { base, resource }))
 }
 

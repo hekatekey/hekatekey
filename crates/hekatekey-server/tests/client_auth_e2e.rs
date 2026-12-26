@@ -1186,6 +1186,69 @@ async fn an_assertion_links_only_a_member_by_a_verified_email() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_assertions_scope_is_the_most_its_token_has() {
+    let Some((pool, db)) = isolated_pool("jwt_scope").await else {
+        return;
+    };
+    let app = spawn(&pool, issuer_patch()).await;
+    let acme = owner(&app, "ada@example.com").await;
+    let grants = Grants::trusted(&app, &pool, &acme).await;
+    let metadata = json!({"grant_types": [JWT_BEARER], "response_types": [],
+                          "scope": "reports:read reports:write"});
+    let (id, secret) = create_client(&app, &acme, metadata).await;
+    let secret = secret.unwrap();
+
+    let both = "reports:read reports:write";
+    for (vouched, requested, issued) in [
+        (None, None, Some(both)),
+        (None, Some("reports:write"), Some("reports:write")),
+        (Some("reports:read"), None, Some("reports:read")),
+        (
+            Some("reports:read"),
+            Some("reports:read"),
+            Some("reports:read"),
+        ),
+        (Some(both), Some("reports:write"), Some("reports:write")),
+        (Some("reports:read"), Some("reports:write"), None),
+        (Some("reports:read"), Some(both), None),
+        (Some(""), None, Some("")),
+        (Some(""), Some("reports:read"), None),
+    ] {
+        let mut claims = grant_claims("ada", Some(&acme.email));
+        if let Some(scope) = vouched {
+            claims["scope"] = json!(scope);
+        }
+        let assertion = grants.idp.sign(&json!({"kid": "idp"}), &claims).unwrap();
+        let mut form = vec![("grant_type", JWT_BEARER), ("assertion", &assertion)];
+        form.extend(requested.map(|scope| ("scope", scope)));
+        let request = reqwest::Client::new()
+            .post(app.url("/oauth/token"))
+            .basic_auth(&id, Some(&secret))
+            .form(&form);
+        let (status, _, body) = call(request).await;
+        let case = format!("{vouched:?}, {requested:?}: {body}");
+        match issued {
+            Some(scope) => {
+                assert_eq!(status, 200, "{case}");
+                assert_eq!(body["scope"], scope, "{case}");
+            }
+            None => assert_eq!((status, &body["error"]), (400, &json!("invalid_scope"))),
+        }
+    }
+    // A `scope` that is not a string is not an absent one.
+    let mut claims = grant_claims("ada", Some(&acme.email));
+    claims["scope"] = json!(["reports:read"]);
+    let assertion = grants.idp.sign(&json!({"kid": "idp"}), &claims).unwrap();
+    let request = reqwest::Client::new()
+        .post(app.url("/oauth/token"))
+        .basic_auth(&id, Some(&secret))
+        .form(&[("grant_type", JWT_BEARER), ("assertion", &assertion)]);
+    let (status, _, body) = call(request).await;
+    assert_eq!((status, &body["error"]), (400, &json!("invalid_grant")));
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_issuers_word_operates_nothing() {
     let Some((pool, db)) = isolated_pool("jwt_operator").await else {
         return;

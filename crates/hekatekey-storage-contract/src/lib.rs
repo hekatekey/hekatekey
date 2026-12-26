@@ -288,6 +288,7 @@ macro_rules! keycloak_contract {
             keycloak::a_service_account_is_stored_in_its_realm,
             keycloak::a_service_account_goes_with_its_client_and_the_grant,
             keycloak::a_service_account_holds_roles_and_groups,
+            keycloak::what_a_realm_links_is_all_its_own,
             keycloak::a_realm_gets_its_admin_roles_once,
             keycloak::a_realm_gets_its_broker_client_once,
             keycloak::a_realm_keeps_its_mail_server_and_password_together,
@@ -321,6 +322,7 @@ macro_rules! saml_keycloak_contract {
     ($open:path) => {
         $crate::contract_tests! { $open;
             saml::a_client_name_is_one_clients,
+            saml::a_saml_clients_roles_are_of_its_realm,
             saml::a_persistent_name_id_is_given_once,
         }
     };

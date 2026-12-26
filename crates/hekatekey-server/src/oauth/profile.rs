@@ -1,8 +1,8 @@
 //! The OpenID Connect standard claims of a user (OpenID Connect Core §5.1):
 //! read and edited by the user (`/auth/profile`) or by a platform operator
 //! (`/admin/users/{id}/profile`). Only an operator can mark a phone number
-//! verified; the email address and its verification are managed by sign-up,
-//! invitations and password resets, never here.
+//! verified; the email address is managed by sign-up and invitations and its
+//! verification by password resets, never here.
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
