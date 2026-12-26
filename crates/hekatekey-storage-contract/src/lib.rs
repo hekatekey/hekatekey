@@ -38,9 +38,12 @@ pub mod configuration;
 pub mod directories;
 pub mod grants;
 pub mod identity;
+pub mod installation;
 pub mod keycloak;
 pub mod login_hardening;
+pub mod logout;
 pub mod member_names;
+pub mod pages;
 pub mod password_reset;
 pub mod provision;
 pub mod saml;
@@ -311,6 +314,50 @@ macro_rules! configuration_contract {
             configuration::settings_are_replaced_only_at_the_version_that_was_read,
             configuration::a_custom_domain_is_of_one_organization,
             configuration::of_writes_at_once_one_has_the_custom_domain,
+        }
+    };
+}
+
+/// [`identity_contract!`] for what `init` writes; `$open` returns
+/// [`InstallationStores`](installation::InstallationStores).
+#[macro_export]
+macro_rules! installation_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            installation::an_installation_writes_everything_once,
+            installation::a_seed_is_written_with_the_installation,
+            installation::a_failed_installation_leaves_nothing,
+            installation::storage_with_accounts_is_not_initialized,
+        }
+    };
+}
+
+/// [`identity_contract!`] for OpenID Connect logout; `$open` returns
+/// [`LogoutStores`](logout::LogoutStores).
+#[macro_export]
+macro_rules! logout_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            logout::a_grant_ends_with_its_session_and_is_handled_once,
+            logout::a_logout_request_is_leased_and_retried_until_it_is_finished,
+            logout::a_lease_that_ran_out_is_given_again,
+            logout::ending_offline_access_ends_the_sessions_offline_families_only,
+            logout::a_confirmation_is_of_one_browser_and_answered_once,
+            logout::housekeeping_drops_only_what_is_finished,
+        }
+    };
+}
+
+/// [`identity_contract!`] for the hosted pages; `$open` returns
+/// [`PagesStores`](pages::PagesStores).
+#[macro_export]
+macro_rules! pages_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            pages::an_asset_is_of_one_scope,
+            pages::one_stylesheet_of_a_scope_is_active,
+            pages::one_template_of_a_page_is_active,
+            pages::the_fingerprint_follows_what_is_active,
         }
     };
 }
