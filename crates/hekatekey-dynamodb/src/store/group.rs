@@ -5,7 +5,8 @@ use hekatekey_core::Error;
 use hekatekey_identity::group::{Group, GroupStore};
 use uuid::Uuid;
 
-use super::{get_array, live, lost_race, member_key, now, org_key, org_pk, query_org, MAX_RACES};
+use super::org::tie_to_member;
+use super::{get_array, live, lost_race, now, org_key, org_pk, query_org, MAX_RACES};
 use crate::item::Item;
 use crate::key::Key;
 use crate::tx::{backoff, Expr, Tx, MAX_ACTIONS};
@@ -23,7 +24,7 @@ pub(crate) fn group_key(org_id: Uuid, group_id: Uuid) -> Key {
 pub(crate) fn group_member_prefix(group_id: Uuid) -> String {
     format!("GM#{group_id}#")
 }
-fn group_member_key(org_id: Uuid, group_id: Uuid, user_id: Uuid) -> Key {
+pub(crate) fn group_member_key(org_id: Uuid, group_id: Uuid, user_id: Uuid) -> Key {
     let prefix = group_member_prefix(group_id);
     Key::new(org_pk(org_id), format!("{prefix}{user_id}"))
 }
@@ -173,8 +174,7 @@ impl GroupStore for DynamoGroupStore {
         let key = group_key(org_id, group_id);
         let group = tx.check(&self.table, key, Expr::live());
         let org = tx.check(&self.table, org_key(org_id), Expr::live());
-        let key = member_key(org_id, user_id);
-        let member = tx.check(&self.table, key, Expr::exists());
+        let member = tie_to_member(&self.table, &mut tx, org_id, user_id);
         let item = Item::new(group_member_key(org_id, group_id, user_id), "group_member")
             .with("group_id", group_id)
             .with("user_id", user_id)

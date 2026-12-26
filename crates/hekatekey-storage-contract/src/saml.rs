@@ -736,7 +736,11 @@ pub async fn a_link_goes_with_its_provider(
             .orgs
             .upsert_user(Uuid::now_v7(), Some(email), None)
             .await;
-        users.push(user.unwrap().user_id);
+        let user = user.unwrap().user_id;
+        let member = (Role::Member, MemberStatus::Active);
+        let joined = stores.orgs.add_member(org, user, member.0, member.1).await;
+        joined.unwrap();
+        users.push(user);
     }
     let [ada, eve] = users[..] else { panic!() };
     // The same entity id: only the provider tells their subjects apart.
@@ -788,6 +792,13 @@ pub async fn a_link_goes_with_its_provider(
     assert_eq!(holder(one.id).await, None);
     assert!(links.list_for_account(org, ada).await.unwrap().is_empty());
     assert_eq!(holder(two.id).await, Some(eve));
+
+    // And with the membership.
+    stores.orgs.remove_member(org, eve).await.unwrap();
+    assert_eq!(holder(two.id).await, None);
+    assert!(link(eve, two.id).await.unwrap_err().is_not_found());
+    let nobody = link(Uuid::now_v7(), two.id).await;
+    assert!(nobody.unwrap_err().is_not_found());
 }
 
 pub async fn an_alias_is_one_providers(stores: &SamlStores) {
