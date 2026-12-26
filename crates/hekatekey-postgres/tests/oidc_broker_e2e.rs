@@ -1635,3 +1635,83 @@ async fn the_keycloak_admin_api_manages_identity_providers() {
 
     server.db.cleanup().await;
 }
+
+#[tokio::test]
+async fn a_sign_in_the_provider_cannot_finish_is_not_continued() {
+    use hekatekey_identity::saml::{
+        build_authn_request, encode_redirect_binding, AuthnRequestParams, NAMEID_FORMAT_EMAIL,
+    };
+    let upstream = MockUpstreamIdp::start("other-secret-1").await;
+    let Some(server) = BrokerServer::start("broker_interaction", &upstream).await else {
+        return;
+    };
+    let (_, corp_org) = corp(&server, &upstream, json!({})).await;
+    let acme = server.client();
+    let (_, acme_org) = server.signup_owner(&acme, "owner@acme.test", "Acme").await;
+    let created = acme
+        .post(server.url("/organizations/current/saml/clients"))
+        .json(&json!({ "entityId": "https://sp.test", "acsUrl": "https://sp.test/acs" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+
+    // A service provider's sign-in to acme, waiting on the login page.
+    let sso = server.url(&format!("/saml/{acme_org}/idp/sso"));
+    let request = build_authn_request(&AuthnRequestParams {
+        id: "_request",
+        issue_instant: Utc::now(),
+        destination: &sso,
+        acs_url: "https://sp.test/acs",
+        sp_entity_id: "https://sp.test",
+        name_id_format: NAMEID_FORMAT_EMAIL,
+        force_authn: false,
+    });
+    let browser = server.client();
+    let opened = browser
+        .get(encode_redirect_binding(&sso, &request, None).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(opened.status(), StatusCode::SEE_OTHER);
+    let location = opened.headers()["location"].to_str().unwrap();
+    let (_, id) = location.split_once("interaction=").unwrap();
+    let login = server.url(&format!(
+        "/auth/broker/{corp_org}/corp/login?interaction={id}"
+    ));
+    let change = async |path: &str, value: Value| {
+        sqlx::query(
+            "UPDATE hekatekey_interactions SET state = jsonb_set(state, $1::text[], $2, false)",
+        )
+        .bind(path)
+        .bind(value)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    };
+
+    for (path, refused, allowed) in [
+        // Another organization's sign-in.
+        ("{request,saml,org_id}", json!(acme_org), json!(corp_org)),
+        // A request that allows no page.
+        ("{request,prompt,none}", json!(true), json!(false)),
+    ] {
+        change(path, refused.clone()).await;
+        let status = status_of(&browser, login.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+
+        change(path, allowed.clone()).await;
+        upstream.set_next_user(someone("i-1", "new@corp.test", "New"));
+        let started = browser.get(&login).send().await.unwrap();
+        assert_eq!(started.status(), StatusCode::SEE_OTHER, "{path}");
+        let callback =
+            upstream.simulate_authorize_redirect(started.headers()["location"].to_str().unwrap());
+        change(path, refused).await;
+        let finished = browser.get(&callback).send().await.unwrap();
+        assert_eq!(finished.status(), StatusCode::BAD_REQUEST, "{path}");
+        assert!(finished.headers().get("set-cookie").is_none(), "{path}");
+        change(path, allowed).await;
+    }
+
+    server.db.cleanup().await;
+}

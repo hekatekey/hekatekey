@@ -88,6 +88,22 @@ async fn callback_url(
     }
 }
 
+/// The open interaction `id` that a sign-in through `org_id`'s provider can
+/// continue: not one that allows no page (`prompt=none`, a passive SAML
+/// request), nor a SAML sign-in to another organization.
+async fn interaction_for(
+    state: &HekatekeyState,
+    id: Uuid,
+    headers: &HeaderMap,
+    org_id: Uuid,
+) -> Result<Option<interaction::Interaction>, ApiError> {
+    let found = interaction::load(state, id, headers).await?;
+    Ok(found.filter(|interaction| {
+        let request = &interaction.state.request;
+        !request.prompt.none && request.saml.as_ref().is_none_or(|s| s.org_id == org_id)
+    }))
+}
+
 /// Start an upstream OIDC brokered sign-in: creates single-use CSRF `state`,
 /// OIDC `nonce`, and PKCE `S256` challenge, checks the upstream
 /// `authorization_endpoint` against SSRF rules, and redirects the browser.
@@ -148,7 +164,10 @@ pub async fn broker_login(
     // If linked to an OAuth interaction, ensure it is open and bound to this browser.
     let interaction_id = match query.interaction {
         Some(id) => {
-            if interaction::load(&state, id, &headers).await?.is_none() {
+            if interaction_for(&state, id, &headers, org_id)
+                .await?
+                .is_none()
+            {
                 return Err(ApiError::new(
                     StatusCode::BAD_REQUEST,
                     "the authorization interaction is invalid or expired",
@@ -586,7 +605,7 @@ pub async fn broker_callback(
     // browser's before a session starts.
     let interaction = match broker_state.interaction_id {
         Some(id) => Some(
-            interaction::load(&state, id, &headers)
+            interaction_for(&state, id, &headers, org_id)
                 .await?
                 .ok_or_else(|| {
                     ApiError::new(
