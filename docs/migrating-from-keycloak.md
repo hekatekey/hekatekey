@@ -156,7 +156,9 @@ import rows of the
 - Protocol mappers with no effect in Hekatekey (scripts, pairwise subject,
   parameterized scopes, providers of your own), mappers that write a claim the
   server relies on (`sub`, `iss`, `exp`, `scope`, `client_id`, `org_id`,
-  `role`, …), and client scopes of other protocols.
+  `role`, …), mappers past the limits (a claim path of 16 segments and 256
+  bytes, 1024 bytes for a configuration value, 64 mappers for a scope or a
+  client), and client scopes of other protocols.
 - Identity providers, user federation, custom authentication flows, SMTP
   settings (SMTP lives in `hekatekey.toml`), user required actions and linked
   identity-provider accounts.
@@ -175,6 +177,30 @@ import rows of the
   organization, its password, MFA and profile are left untouched.
 - A client secret is registered for `client_secret_basic`; Keycloak also
   accepted `client_secret_post`.
+
+## Realms made before protocol mappers
+
+A realm that already had client scopes gets their built-in mappers the first
+time a token is issued in it or its scopes are read, and its clients with a
+service account get the `service_account` scope. Three things are for its
+administrator:
+
+- **`groups`** is no longer in every token. Add a group membership mapper
+  (`oidc-group-membership-mapper`, `claim.name` `groups`, `full.path` `true`) to
+  the clients that read it, or to a default client scope.
+- **Roles for sign-ins consented to earlier.** The `roles` scope is on the
+  consent page. A sign-in that began before, to a client that asks for consent,
+  did not grant it: its tokens have no roles until the user signs in again.
+- **A token issued before** does not say which client scopes it has beyond
+  those in its `scope`: UserInfo and introspection answer with those alone until
+  it is refreshed.
+
+What a set of mappers says is cut to what fits in a token (8 KiB with its
+signature): a claim that does not fit is left out and logged as a warning.
+
+Changing what tokens say, through mappers, the client scopes of a client or
+`fullScopeAllowed`, takes `manage-realm` besides `manage-clients`. Keycloak asks
+for it on mappers only.
 
 ## Re-running
 

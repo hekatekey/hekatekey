@@ -94,14 +94,15 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         | "/default-default-client-scopes/{id}"
         | "/default-optional-client-scopes"
         | "/default-optional-client-scopes/{id}" => either(&[READ_CLIENTS], &[&[ManageRealm]]),
+        // Changing what tokens say takes the realm's administration too
+        // (`ProtocolMappersResource.requireManageProtocolMappers`;
+        // `Admin::check_token_settings`).
         "/clients/{id}/default-client-scopes"
         | "/clients/{id}/default-client-scopes/{scope}"
         | "/clients/{id}/optional-client-scopes"
         | "/clients/{id}/optional-client-scopes/{scope}" => {
-            either(&[READ_CLIENTS], &[&[ManageClients]])
+            either(&[READ_CLIENTS], &[&[ManageClients], &[ManageRealm]])
         }
-        // Changing what tokens say takes the realm's administration too
-        // (`ProtocolMappersResource.requireManageProtocolMappers`).
         _ if route.starts_with("/clients/{id}/protocol-mappers/")
             || route.starts_with("/client-scopes/{id}/protocol-mappers/") =>
         {
@@ -261,11 +262,22 @@ impl Admin {
         }
     }
 
-    /// Refuse to change protocol mappers `from` into `to` to a caller who
-    /// does not administer the realm: they decide what every reader of a
-    /// token believes. Keycloak's allowlist for such callers
+    /// Refuse to change what tokens say to a caller who does not administer
+    /// the realm: every reader of a token believes it. That is protocol
+    /// mappers, the client scopes of a client and whether it has the full
+    /// scope; every route that writes one asks here. Keycloak's allowlist of
+    /// mappers for such callers
     /// (`ALLOWED_PROTOCOL_MAPPER_TYPES_FOR_CLIENT_ADMINISTRATORS`) is empty
     /// unless set, and is not kept here.
+    pub(super) fn check_token_settings(&self, changed: bool) -> KcResult<()> {
+        if changed && !self.holds(&[ManageRealm]) {
+            return Err(KcError::forbidden());
+        }
+        Ok(())
+    }
+
+    /// [`Self::check_token_settings`] for protocol mappers `from` that
+    /// become `to`.
     pub(super) fn check_mappers(
         &self,
         from: &[ProtocolMapper],
@@ -280,11 +292,7 @@ impl Admin {
                     .any(|other| ProtocolMapper { id: m.id, ..other } == m)
             })
         };
-        if self.holds(&[ManageRealm]) || (within(from, to) && within(to, from)) {
-            Ok(())
-        } else {
-            Err(KcError::forbidden())
-        }
+        self.check_token_settings(!(within(from, to) && within(to, from)))
     }
 
     /// Refuse membership roles that manage the organization to a caller who

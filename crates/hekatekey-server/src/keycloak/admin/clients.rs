@@ -220,6 +220,17 @@ async fn given_scopes(
     Ok(given.then_some(links))
 }
 
+/// Whether two lists of scope assignments are the same.
+fn same_links(a: &[(Uuid, bool)], b: &[(Uuid, bool)]) -> bool {
+    a.len() == b.len() && a.iter().all(|link| b.contains(link))
+}
+
+/// `fullScopeAllowed` of a client's representation or stored extras: on
+/// unless switched off.
+fn full_scope_allowed(client: &Map<String, Value>) -> bool {
+    !matches!(client.get("fullScopeAllowed"), Some(Value::Bool(false)))
+}
+
 /// Store the scopes and protocol mappers a representation gives. A client
 /// that just got its service account gets the scope of that name too
 /// (`ClientManager.enableServiceAccount`).
@@ -777,6 +788,11 @@ pub(super) async fn create(
     let protocol_mappers = mappers::given(&body)?;
     admin.check_mappers(&[], protocol_mappers.as_deref().unwrap_or_default())?;
     let client_scopes = given_scopes(&state, &realm, &body).await?;
+    if let Some(wanted) = &client_scopes {
+        let defaults = state.keycloak().realm_default_scopes(realm.org_id).await?;
+        admin.check_token_settings(!same_links(&defaults, wanted))?;
+    }
+    admin.check_token_settings(!full_scope_allowed(&body))?;
     let settings = state.org_settings(realm.org_id).await?;
     let Parts {
         metadata: wanted,
@@ -929,7 +945,15 @@ pub(super) async fn update(
         admin.check_mappers(&current, wanted)?;
     }
     let client_scopes = given_scopes(&state, &realm, &body).await?;
+    if let Some(wanted) = &client_scopes {
+        let current = state
+            .keycloak()
+            .client_scope_links(realm.org_id, &client.client_id)
+            .await?;
+        admin.check_token_settings(!same_links(&current, wanted))?;
+    }
     let current_policy = policy(&state, &client.client_id).await?;
+    let current_extras = extras(&state, &client.client_id).await?;
     let Parts {
         metadata: wanted,
         extras,
@@ -938,10 +962,12 @@ pub(super) async fn update(
         &body,
         Parts {
             metadata: client.metadata.to_json(),
-            extras: extras(&state, &client.client_id).await?,
+            extras: current_extras.clone(),
             policy: current_policy.clone(),
         },
     )?;
+    admin
+        .check_token_settings(full_scope_allowed(&current_extras) != full_scope_allowed(&extras))?;
     let mut settings = (*state.org_settings(realm.org_id).await?).clone();
     settings.fapi_profile = fapi_profile(&settings, &current_policy);
     check_policy(

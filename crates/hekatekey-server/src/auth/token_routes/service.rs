@@ -295,7 +295,8 @@ impl TokenService {
             claims.aud = audience;
         }
         if let Some(realm) = crate::keycloak::current() {
-            crate::keycloak::claims::enrich_access_token(&realm, &mut claims, extras.realm).await?;
+            crate::keycloak::claims::enrich_access_token(&realm, &mut claims, alg, extras.realm)
+                .await?;
         }
         // The token names the client as the client knows itself; the claims
         // returned keep Hekatekey's id, as `verify` gives them back.

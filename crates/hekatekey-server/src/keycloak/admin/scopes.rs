@@ -174,6 +174,13 @@ pub(super) async fn update(
     let realm = admin.realm(&state, &realm).await?;
     let current = find(&state, &realm, &id).await?;
     let (name, representation, mappers) = parse(body)?;
+    if let Some(wanted) = &mappers {
+        let present = state
+            .keycloak()
+            .protocol_mappers(realm.org_id, &MapperContainer::Scope(current.scope_id))
+            .await?;
+        admin.check_mappers(&present, wanted)?;
+    }
     let scope = ClientScopeRow {
         scope_id: current.scope_id,
         name,
@@ -253,6 +260,7 @@ async fn set_realm_default(
     optional: bool,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(state, realm).await?;
+    admin.check_token_settings(true)?;
     let scope = find_or_404(state, &realm, id).await?;
     settle_clients(state, &realm).await?;
     state
@@ -270,6 +278,7 @@ async fn remove_realm_default(
     optional: bool,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(state, realm).await?;
+    admin.check_token_settings(true)?;
     let scope = find_or_404(state, &realm, id).await?;
     settle_clients(state, &realm).await?;
     state
@@ -382,6 +391,7 @@ async fn link(
     optional: bool,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(state, &realm).await?;
+    admin.check_token_settings(true)?;
     let client = client_by_uuid(state, &realm, &client).await?;
     let scope = find_or_404(state, &realm, &scope).await?;
     // The client's current scopes (the realm's, the first time).

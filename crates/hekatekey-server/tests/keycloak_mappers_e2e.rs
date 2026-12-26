@@ -350,6 +350,9 @@ async fn protocol_mappers_are_managed_as_in_keycloak() {
             "act.sub",
             "acr",
             "amr",
+            "events",
+            "sub_id.sub",
+            "client_scopes",
             "realm_access.roles",
             "resource_access.web.roles",
         ]
@@ -369,6 +372,8 @@ async fn protocol_mappers_are_managed_as_in_keycloak() {
                 json!({ "claim.name": "a" }),
             ),
             json!({ "protocol": "openid-connect", "protocolMapper": "oidc-acr-mapper" }),
+            hardcoded(&["a"; 17].join(".")),
+            hardcoded(&"c".repeat(257)),
         ]);
         for body in refused {
             let answer = api.post(&models, body.clone()).await;
@@ -824,8 +829,299 @@ async fn a_mapped_role_does_not_administer() {
     assert_eq!(limited.put(&path, as_is).await.status, 204);
     let without = limited.put(&path, json!({ "protocolMappers": [] })).await;
     assert_eq!(without.status, 403);
+    // Nor the other things that decide what tokens say, on any path.
+    let phone = api.scope_id("phone").await;
+    let email = api.scope_id("email").await;
+    let scope_path = format!("/client-scopes/{scope}");
+    let stored = json!({ "name": "s", "protocolMappers": [attribute("a", "a", "a", "String")] });
+    assert_eq!(api.put(&scope_path, stored.clone()).await.status, 204);
+    let before = (api.get(&path).await, api.get(&scope_path).await);
+    let mapped = before.1["protocolMappers"][0]["id"].as_str().unwrap();
+    let hardcoded_here = || json!([hardcoded.clone()]);
+    let refused = [
+        (
+            "PUT",
+            scope_path.clone(),
+            json!({ "name": "s", "protocolMappers": hardcoded_here() }),
+        ),
+        (
+            "PUT",
+            scope_path.clone(),
+            json!({ "name": "s", "protocolMappers": [] }),
+        ),
+        (
+            "POST",
+            format!("{scope_path}/protocol-mappers/add-models"),
+            hardcoded_here(),
+        ),
+        (
+            "PUT",
+            format!("{scope_path}/protocol-mappers/models/{mapped}"),
+            hardcoded.clone(),
+        ),
+        (
+            "DELETE",
+            format!("{scope_path}/protocol-mappers/models/{mapped}"),
+            json!(null),
+        ),
+        (
+            "POST",
+            format!("{path}/protocol-mappers/add-models"),
+            hardcoded_here(),
+        ),
+        (
+            "PUT",
+            format!("{path}/default-client-scopes/{scope}"),
+            json!({}),
+        ),
+        (
+            "DELETE",
+            format!("{path}/default-client-scopes/{email}"),
+            json!(null),
+        ),
+        (
+            "PUT",
+            format!("{path}/optional-client-scopes/{scope}"),
+            json!({}),
+        ),
+        (
+            "DELETE",
+            format!("{path}/optional-client-scopes/{phone}"),
+            json!(null),
+        ),
+        (
+            "PUT",
+            format!("/default-default-client-scopes/{scope}"),
+            json!({}),
+        ),
+        (
+            "DELETE",
+            format!("/default-default-client-scopes/{email}"),
+            json!(null),
+        ),
+        (
+            "PUT",
+            format!("/default-optional-client-scopes/{scope}"),
+            json!({}),
+        ),
+        (
+            "DELETE",
+            format!("/default-optional-client-scopes/{phone}"),
+            json!(null),
+        ),
+        ("PUT", path.clone(), json!({ "defaultClientScopes": ["s"] })),
+        ("PUT", path.clone(), json!({ "optionalClientScopes": [] })),
+        ("PUT", path.clone(), json!({ "fullScopeAllowed": false })),
+        (
+            "POST",
+            "/clients".into(),
+            json!({ "clientId": "y", "defaultClientScopes": ["s"] }),
+        ),
+        (
+            "POST",
+            "/clients".into(),
+            json!({ "clientId": "y", "fullScopeAllowed": false }),
+        ),
+    ];
+    for (method, path, body) in refused {
+        let answer = match method {
+            "POST" => limited.post(&path, body.clone()).await,
+            "PUT" => limited.put(&path, body.clone()).await,
+            _ => limited.delete(&path).await,
+        };
+        assert_eq!(
+            answer.status, 403,
+            "{method} {path} {body}: {}",
+            answer.text
+        );
+    }
+    assert_eq!(before, (api.get(&path).await, api.get(&scope_path).await));
+    let same = limited.put(&scope_path, before.1.clone()).await;
+    assert_eq!(same.status, 204, "{}", same.text);
     grant("manage-realm").await;
     assert_eq!(limited.post(&models[1], hardcoded).await.status, 201);
+    db.cleanup().await;
+}
+
+/// UserInfo, introspection and an exchanged token answer for the token they
+/// are given, not for the sign-in it came from.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_narrower_token_shows_only_what_it_carries() {
+    let (app, db, _) = setup!("kc_mappers_narrow");
+    let api = acme(&app).await;
+    let user = ada(&api, json!({})).await;
+    let other = api.web("api", json!({})).await;
+    let hidden = |name: &str, claim: &str| {
+        json!({
+            "name": name, "attributes": { "include.in.token.scope": "false" },
+            "protocolMappers": [mapper(name, "oidc-hardcoded-claim-mapper",
+                json!({ "claim.name": claim, "claim.value": "yes", "jsonType.label": "String",
+                        "access.token.claim": "true", "introspection.token.claim": "true",
+                        "userinfo.token.claim": "true" }))]
+        })
+    };
+    api.create("/client-scopes", hidden("vault", "vault")).await;
+    let web = api
+        .web(
+            "web",
+            json!({ "defaultClientScopes": ["basic", "roles", "email"],
+                    "optionalClientScopes": ["vault", "phone"],
+                    "attributes": { "standard.token.exchange.enabled": "true" } }),
+        )
+        .await;
+    api.create("/roles", json!({ "name": "auditor" })).await;
+    let auditor = api.get("/roles/auditor").await;
+    let to_user = format!("/users/{user}/role-mappings/realm");
+    assert_eq!(api.post(&to_user, json!([auditor])).await.status, 204);
+    let call = format!("/clients/{other}/roles");
+    api.create(&call, json!({ "name": "call" })).await;
+    let call = api.get(&format!("{call}/call")).await;
+    let to_user = format!("/users/{user}/role-mappings/clients/{other}");
+    assert_eq!(api.post(&to_user, json!([call])).await.status, 204);
+
+    let whole = sign_in(&app, "web", "openid vault").await;
+    assert_eq!(whole.access["vault"], "yes");
+    assert_eq!(whole.introspection["vault"], "yes");
+    assert_eq!(whole.userinfo["vault"], "yes");
+    assert_eq!(
+        whole.access["client_scopes"],
+        json!(["basic", "roles", "vault"])
+    );
+
+    // A default scope the client gets later is not the token's.
+    let late = api.create("/client-scopes", hidden("late", "late")).await;
+    let link = format!("/clients/{web}/default-client-scopes/{late}");
+    assert_eq!(api.put(&link, json!({})).await.status, 204);
+    let raw_token = whole.raw["access_token"].as_str().unwrap();
+    assert!(introspect(&app, "web", raw_token)
+        .await
+        .get("late")
+        .is_none());
+    assert!(userinfo(&app, raw_token).await.get("late").is_none());
+
+    let exchange = |token: String, scope: Option<&'static str>| {
+        let app = &app;
+        async move {
+            let mut form = vec![
+                (
+                    "grant_type",
+                    "urn:ietf:params:oauth:grant-type:token-exchange",
+                ),
+                ("subject_token", token.as_str()),
+                (
+                    "subject_token_type",
+                    "urn:ietf:params:oauth:token-type:access_token",
+                ),
+            ];
+            form.extend(scope.map(|scope| ("scope", scope)));
+            let answer = token_request(app, "web", &form).await;
+            assert_eq!(answer.status, 200, "{}", answer.text);
+            answer.body["access_token"].as_str().unwrap().to_string()
+        }
+    };
+    for (scope, has_email) in [(None, true), (Some("email"), true)] {
+        let raw = exchange(raw_token.to_string(), scope).await;
+        let claims = verify_with_jwks(&app, &raw).await;
+        let answer = introspect(&app, "web", &raw).await;
+        for seen in [&claims, &answer] {
+            let realm = strings(&seen["realm_access"]["roles"]);
+            assert!(realm.contains(&"auditor"), "{seen}");
+            assert_eq!(
+                seen["resource_access"]["api"]["roles"],
+                json!(["call"]),
+                "{seen}"
+            );
+            assert_eq!(seen["vault"], "yes", "{seen}");
+            assert_eq!(seen.get("email").is_some(), has_email, "{seen}");
+            assert!(seen.get("late").is_none(), "{seen}");
+        }
+        assert_eq!(claims["realm_access"], answer["realm_access"]);
+        assert_eq!(claims["resource_access"], answer["resource_access"]);
+    }
+
+    // A refresh for less: `vault` is not asked for again.
+    let refreshed = token_request(
+        &app,
+        "web",
+        &[
+            ("grant_type", "refresh_token"),
+            (
+                "refresh_token",
+                whole.raw["refresh_token"].as_str().unwrap(),
+            ),
+            ("scope", "openid"),
+        ],
+    )
+    .await;
+    assert_eq!(refreshed.status, 200, "{}", refreshed.text);
+    let narrow = see(&app, "web", refreshed.body).await;
+    for claims in [&narrow.access, &narrow.introspection, &narrow.userinfo] {
+        assert!(claims.get("vault").is_none(), "{claims}");
+    }
+    let raw = exchange(
+        narrow.raw["access_token"].as_str().unwrap().to_string(),
+        None,
+    )
+    .await;
+    assert!(introspect(&app, "web", &raw).await.get("vault").is_none());
+    db.cleanup().await;
+}
+
+/// However much a client's mappers say, its tokens stay ones this server
+/// accepts.
+#[tokio::test(flavor = "multi_thread")]
+async fn mappers_never_make_a_token_the_server_refuses() {
+    let (app, db, _) = setup!("kc_mappers_size");
+    let api = acme(&app).await;
+    ada(&api, json!({})).await;
+    let many: Vec<Value> = (0..64)
+        .map(|i| {
+            mapper(
+                &format!("m{i}"),
+                "oidc-hardcoded-claim-mapper",
+                json!({ "claim.name": format!("c{i}"), "claim.value": "v".repeat(1000),
+                        "jsonType.label": "String", "access.token.claim": "true",
+                        "id.token.claim": "true" }),
+            )
+        })
+        .collect();
+    let client = api.web("web", json!({ "protocolMappers": many })).await;
+    let seen = sign_in(&app, "web", "openid").await;
+    assert!(seen.raw["access_token"].as_str().unwrap().len() <= 8192);
+    assert!(seen.raw["id_token"].as_str().unwrap().len() <= 8192);
+    assert_eq!(seen.userinfo["sub"], seen.access["sub"]);
+    assert_eq!(seen.introspection["active"], true);
+    let models = format!("/clients/{client}/protocol-mappers/models");
+    let more = api.post(&models, attribute("x", "x", "x", "String")).await;
+    assert_eq!(more.status, 400, "{}", more.text);
+    db.cleanup().await;
+}
+
+/// A realm that got its client scopes before they had mappers.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_realm_gets_its_mappers_and_service_account_scope() {
+    let (app, db, pool) = setup!("kc_mappers_upgrade");
+    let api = acme(&app).await;
+    let robot = api
+        .web("robot", json!({ "serviceAccountsEnabled": true }))
+        .await;
+    let web = api.web("web", json!({})).await;
+    for statement in [
+        "DELETE FROM hekatekey_keycloak_protocol_mappers",
+        "DELETE FROM hekatekey_keycloak_client_scope_links l \
+         USING hekatekey_keycloak_client_scopes s \
+         WHERE s.scope_id = l.scope_id AND s.name = 'service_account'",
+        "UPDATE hekatekey_keycloak_client_scopes_seeded SET mappers = FALSE",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    let has = |client: &Value| strings(&client["defaultClientScopes"]).contains(&"service_account");
+    let answer = token_request(&app, "robot", &[("grant_type", "client_credentials")]).await;
+    let token = answer.body["access_token"].as_str().unwrap();
+    let claims = verify_with_jwks(&app, token).await;
+    assert_eq!(claims["clientHost"], "127.0.0.1");
+    assert!(has(&api.get(&format!("/clients/{robot}")).await));
+    assert!(!has(&api.get(&format!("/clients/{web}")).await));
     db.cleanup().await;
 }
 

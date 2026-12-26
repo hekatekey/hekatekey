@@ -25,6 +25,7 @@
 //! | `aud` | ID, signed UserInfo, logout token, JARM response | the client, by Keycloak `clientId`; in an ID token, what audience mappers add too |
 //! | `aud` | access | the resource the token is for (the realm by default), then the client by Keycloak `clientId`, then `account` when the token may manage the user's account, then what audience mappers add — nothing to a token asked for one resource or handed to another party, and never the audiences this server itself accepts |
 //! | `scope` | access | the requested scopes and the client's default ones, without those whose `include.in.token.scope` is off |
+//! | `client_scopes` | access | the client scopes the token was issued with that `scope` leaves out ([`APPLIED_SCOPES`]); absent when none |
 //! | `jti` | ID | a fresh id |
 //! | `sid` | access, ID, refresh | the sign-in; in an access token Hekatekey's refresh family (an id of its own, also good for revocation), in an ID token the browser session |
 //!
@@ -37,15 +38,16 @@ use std::sync::Arc;
 
 use hekatekey_core::Error;
 use hekatekey_identity::keycloak_storage::{
-    service_account_username, RoleClaims, TokenConfiguration,
+    service_account_username, RoleClaims, TokenConfiguration, TokenScope,
 };
 use hekatekey_identity::oidc::{IdTokenClaims, ORGANIZATIONS};
 use hekatekey_identity::protocol_mapper::{
-    evaluate, Mapped, ProtocolMapper, SignIn, Subject, Target, TokenClient,
+    evaluate, Mapped, ProtocolMapper, SignIn, Subject, Target, TokenClient, APPLIED_SCOPES,
 };
 use hekatekey_identity::role::Role;
+use hekatekey_identity::signing_key::SigningAlgorithm;
 use hekatekey_identity::token::{
-    AccessTokenClaims, Audience, TokenSubjectKind, FIRST_PARTY_CLIENT_ID,
+    claim_budget, AccessTokenClaims, Audience, TokenSubjectKind, FIRST_PARTY_CLIENT_ID,
 };
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -175,6 +177,20 @@ pub(crate) struct Scopes<'a> {
     pub requested: &'a [String],
     /// What the user granted; `None` for a client's own token.
     pub granted: Option<&'a [String]>,
+    /// The client scopes of a token issued before, by name: they apply and
+    /// no others, whatever the client has got since.
+    pub issued: Option<&'a [String]>,
+}
+
+impl<'a> Scopes<'a> {
+    /// Those of a token issued before.
+    fn issued(names: &'a [String]) -> Self {
+        Scopes {
+            requested: names,
+            granted: None,
+            issued: Some(names),
+        }
+    }
 }
 
 impl Source {
@@ -205,38 +221,32 @@ impl Source {
         })
     }
 
-    /// The client scopes `token` was issued with: those it names, and of
-    /// `granted`, the scopes of its sign-in, those its `scope` leaves out.
-    fn scopes_of(&self, token: &AccessTokenClaims, granted: Option<&[String]>) -> Vec<String> {
-        let mut all = names(&token.scope);
-        all.extend(
-            granted
-                .unwrap_or_default()
-                .iter()
-                .filter(|name| {
-                    self.configuration
-                        .scopes
-                        .iter()
-                        .any(|s| s.name == **name && (s.api || !s.in_token_scope()))
-                })
-                .cloned(),
-        );
-        all
+    /// The client scopes that apply.
+    fn applied<'a>(&'a self, scopes: Scopes<'a>) -> Vec<&'a TokenScope> {
+        match scopes.issued {
+            Some(issued) => self.configuration.named(issued).collect(),
+            None => self
+                .configuration
+                .applied(scopes.requested, scopes.granted)
+                .collect(),
+        }
     }
 
-    /// Run the mappers of the client and of the scopes that apply.
+    /// Run the mappers of the client and of the scopes that apply, for
+    /// `target` and at most so many bytes of claims.
     fn mapped(
         &self,
         realm: &Realm,
-        target: Target,
+        (target, budget): (Target, usize),
         scopes: Scopes<'_>,
         sign_in: &SignIn,
         role: Option<Role>,
         allows_account: bool,
     ) -> Mapped {
         let configuration = &self.configuration;
-        let mappers: Vec<ProtocolMapper> = configuration
-            .applied(scopes.requested, scopes.granted)
+        let mappers: Vec<ProtocolMapper> = self
+            .applied(scopes)
+            .into_iter()
             .flat_map(|scope| &scope.mappers)
             .chain(&configuration.mappers)
             .cloned()
@@ -250,7 +260,15 @@ impl Source {
             realm: realm_roles(&realm.name, role.map(|r| r.as_str()), &self.held.realm),
             clients: client_roles(&self.held.clients, allows_account),
         };
-        evaluate(&mappers, target, &client, &self.subject, sign_in, &roles)
+        evaluate(
+            &mappers,
+            target,
+            &client,
+            &self.subject,
+            sign_in,
+            &roles,
+            budget,
+        )
     }
 }
 
@@ -259,6 +277,7 @@ impl Source {
 pub(crate) async fn enrich_access_token(
     realm: &Realm,
     claims: &mut AccessTokenClaims,
+    alg: SigningAlgorithm,
     context: RealmContext,
 ) -> Result<(), Error> {
     let source = match context.source {
@@ -271,6 +290,7 @@ pub(crate) async fn enrich_access_token(
     let scopes = Scopes {
         requested: &requested,
         granted: (claims.kind == TokenSubjectKind::User).then_some(&granted),
+        issued: context.issued.as_deref(),
     };
     let is_delegated = claims.act.is_some() || claims.agent_id.is_some();
     let is_handoff = claims.may_act.is_some();
@@ -288,17 +308,8 @@ pub(crate) async fn enrich_access_token(
         amr: claims.amr.take(),
         ..context.sign_in
     };
-    let mapped = source.mapped(
-        realm,
-        Target::Access,
-        scopes,
-        &sign_in,
-        claims.role,
-        allows_account,
-    );
-    claims.scope = source
-        .configuration
-        .scope_claim(scopes.requested, scopes.granted);
+    let applied = source.applied(scopes);
+    claims.scope = source.configuration.scope_claim(scopes.requested, &applied);
     // Keycloak clients (keycloak-connect, Spring's audience validators)
     // expect their own client id in `aud`: added after the resource the
     // token is for, which stays first. Only direct interactive user tokens
@@ -313,6 +324,27 @@ pub(crate) async fn enrich_access_token(
     if allows_account && !audiences.iter().any(|a| a == "account") {
         audiences.push("account".to_string());
     }
+    // Keycloak `TokenManager.initToken`: `azp` is the client's `clientId`.
+    claims.extra.insert("typ".into(), json!("Bearer"));
+    claims.extra.insert("azp".into(), json!(client));
+    let said = names(&claims.scope);
+    let unsaid: Vec<String> = applied
+        .iter()
+        .map(|scope| scope.name.clone())
+        .filter(|name| !said.contains(name))
+        .collect();
+    if !unsaid.is_empty() {
+        claims.extra.insert(APPLIED_SCOPES.into(), json!(unsaid));
+    }
+    claims.aud = Audience::Many(audiences.clone());
+    let mapped = source.mapped(
+        realm,
+        (Target::Access, claim_budget(alg, claims)?),
+        scopes,
+        &sign_in,
+        claims.role,
+        allows_account,
+    );
     // A token asked for one resource, or handed to another party, is for
     // that alone. The audiences this server accepts at its own endpoints
     // are never a mapper's to give.
@@ -335,9 +367,6 @@ pub(crate) async fn enrich_access_token(
     claims.amr = mapped.remove("amr").and(sign_in.amr);
     // Hekatekey's own, always there.
     mapped.remove("client_id");
-    // Keycloak `TokenManager.initToken`: `azp` is the client's `clientId`.
-    claims.extra.insert("typ".into(), json!("Bearer"));
-    claims.extra.insert("azp".into(), json!(client));
     for (name, value) in mapped {
         claims.extra.entry(name).or_insert(value);
     }
@@ -353,8 +382,74 @@ pub(crate) struct RealmContext {
     pub requested: Option<Vec<String>>,
     /// The scopes the user granted; else those requested.
     pub granted: Option<Vec<String>>,
+    /// For a token exchanged from another: the client scopes of that one.
+    pub issued: Option<Vec<String>>,
     /// The sign-in, but for what the claims say of it themselves.
     pub sign_in: SignIn,
+}
+
+/// The client scopes `token` was issued with: those its `scope` names and
+/// those it leaves out.
+fn applied_scopes(token: &AccessTokenClaims) -> Vec<String> {
+    let mut all = names(&token.scope);
+    all.extend(unsaid_scopes(token));
+    all
+}
+
+/// The client scopes a token has, for one exchanged from it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ClientScopes {
+    /// Those its `scope` names.
+    pub said: Vec<String>,
+    /// Those it leaves out.
+    pub unsaid: Vec<String>,
+}
+
+impl ClientScopes {
+    /// The client scopes of the access token `token`.
+    pub(crate) async fn of_token(token: &AccessTokenClaims) -> Result<Self, Error> {
+        let Some(realm) = super::current() else {
+            return Ok(Self::default());
+        };
+        let configuration = configuration(&realm, &token.client_id).await?;
+        Ok(Self {
+            said: configuration
+                .named(&names(&token.scope))
+                .filter(|scope| !scope.api)
+                .map(|scope| scope.name.clone())
+                .collect(),
+            unsaid: unsaid_scopes(token),
+        })
+    }
+
+    /// Those of the access tokens of a sign-in to `client_id` that granted
+    /// `scopes`.
+    pub(crate) async fn of_grant(client_id: &str, scopes: &[String]) -> Result<Self, Error> {
+        let Some(realm) = super::current() else {
+            return Ok(Self::default());
+        };
+        let configuration = configuration(&realm, client_id).await?;
+        let (said, unsaid): (Vec<&TokenScope>, Vec<&TokenScope>) = configuration
+            .applied(scopes, Some(scopes))
+            .partition(|scope| scope.in_token_scope() && !scope.api);
+        let names = |scopes: Vec<&TokenScope>| scopes.iter().map(|s| s.name.clone()).collect();
+        Ok(Self {
+            said: names(said),
+            unsaid: names(unsaid),
+        })
+    }
+}
+
+/// The client scopes `token` was issued with that its `scope` leaves out.
+fn unsaid_scopes(token: &AccessTokenClaims) -> Vec<String> {
+    token
+        .extra
+        .get(APPLIED_SCOPES)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|name| name.as_str().map(str::to_string))
+        .collect()
 }
 
 /// The names in a `scope`.
@@ -432,17 +527,18 @@ pub(crate) fn service_account_notes(
 /// mappers say.
 pub(crate) fn enrich_id_token(
     realm: &Realm,
-    source: &Source,
-    scopes: Scopes<'_>,
+    (source, scopes): (&Source, Scopes<'_>),
     role: Option<Role>,
     mut sign_in: SignIn,
     asked: &dyn Fn(&str) -> bool,
     claims: &mut IdTokenClaims,
-) {
+    alg: SigningAlgorithm,
+) -> Result<(), Error> {
     sign_in.auth_time = claims.auth_time;
     sign_in.acr = claims.acr.clone();
     sign_in.amr = claims.amr.clone();
-    let mapped = source.mapped(realm, Target::Id, scopes, &sign_in, role, false);
+    let budget = claim_budget(alg, claims)?;
+    let mapped = source.mapped(realm, (Target::Id, budget), scopes, &sign_in, role, false);
     let kept = |name: &str| mapped.claims.contains_key(name) || asked(name);
     if !kept("auth_time") {
         claims.auth_time = None;
@@ -476,26 +572,23 @@ pub(crate) fn enrich_id_token(
             claims.extra.entry(name).or_insert(value);
         }
     }
+    Ok(())
 }
 
-/// The claims a realm's UserInfo answers with for the token `claims`, whose
-/// user granted `granted`.
+/// The claims a realm's UserInfo answers with for the token `claims`, of
+/// the scopes it was issued with.
 pub(crate) async fn userinfo_claims(
     realm: &Realm,
     claims: &AccessTokenClaims,
-    granted: Option<&[String]>,
     sign_in: SignIn,
 ) -> Result<Map<String, Value>, Error> {
     let source = Source::load(realm, &claims.client_id, claims.subject_uuid()).await?;
-    let requested = source.scopes_of(claims, granted);
-    let scopes = Scopes {
-        requested: &requested,
-        granted: (claims.kind == TokenSubjectKind::User).then_some(&requested),
-    };
+    let issued = applied_scopes(claims);
+    let scopes = Scopes::issued(&issued);
     Ok(source
         .mapped(
             realm,
-            Target::UserInfo,
+            (Target::UserInfo, usize::MAX),
             scopes,
             &sign_in,
             claims.role,
@@ -505,18 +598,14 @@ pub(crate) async fn userinfo_claims(
 }
 
 /// The claims a realm's introspection adds for the live access token
-/// `token`, whose user granted `granted`, and its subject's username.
+/// `token`, of the scopes it was issued with, and its subject's username.
 pub(crate) async fn introspection_claims(
     realm: &Realm,
     token: &AccessTokenClaims,
-    granted: Option<&[String]>,
 ) -> Result<Map<String, Value>, Error> {
     let source = Source::load(realm, &token.client_id, token.subject_uuid()).await?;
-    let requested = source.scopes_of(token, granted);
-    let scopes = Scopes {
-        requested: &requested,
-        granted: (token.kind == TokenSubjectKind::User).then_some(&requested),
-    };
+    let issued = applied_scopes(token);
+    let scopes = Scopes::issued(&issued);
     // The notes of a client's own sign-in are in its token alone.
     let notes = ["clientHost", "clientAddress"]
         .into_iter()
@@ -551,11 +640,13 @@ pub(crate) async fn introspection_claims(
     let mut claims = source
         .mapped(
             realm,
-            Target::Introspection,
+            (Target::Introspection, usize::MAX),
             scopes,
             &sign_in,
             token.role,
-            token.aud.contains("account"),
+            // As when it was issued: an exchanged token keeps the audience
+            // and not the roles.
+            token.aud.contains("account") && names(&token.scope).iter().any(|s| s == "openid"),
         )
         .claims;
     claims.remove("client_id");

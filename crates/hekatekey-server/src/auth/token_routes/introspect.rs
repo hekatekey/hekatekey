@@ -235,8 +235,6 @@ async fn published(client_id: &str) -> Result<String, OAuthError> {
 #[derive(Clone, Debug)]
 pub(crate) struct Introspected {
     pub(crate) claims: Arc<AccessTokenClaims>,
-    /// The scopes of its sign-in, when it came from one.
-    pub(crate) granted: Option<Vec<String>>,
 }
 
 /// Scope introspection to the caller's organization and authority (RFC 7662 §4):
@@ -341,7 +339,7 @@ pub(super) async fn introspect_token(
     }
     // Everything the middleware checks, so introspection and this server
     // agree on whether a token is live — for tokens of every audience.
-    let Ok(ResolvedToken { claims, family, .. }) =
+    let Ok(ResolvedToken { claims, .. }) =
         resolve_access_token(auth, token, AudienceRule::Any).await
     else {
         return Ok(inactive());
@@ -395,9 +393,6 @@ pub(super) async fn introspect_token(
     };
     let introspected = Introspected {
         claims: Arc::new(claims),
-        granted: family
-            .and_then(|family| family.context)
-            .map(|context| context.scopes),
     };
     Ok((answer, Some(introspected)))
 }

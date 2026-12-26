@@ -147,6 +147,11 @@ impl TokenConfiguration {
         })
     }
 
+    /// The scopes of these names, default or not.
+    pub fn named<'a>(&'a self, names: &'a [String]) -> impl Iterator<Item = &'a TokenScope> {
+        self.scopes.iter().filter(|s| names.contains(&s.name))
+    }
+
     /// `requested` with the default scopes that belong in the token's
     /// `scope` or on the consent page, sorted.
     pub fn with_defaults(&self, requested: &[String]) -> Vec<String> {
@@ -164,14 +169,15 @@ impl TokenConfiguration {
 
     /// The token's `scope`: what was requested, less the client scopes kept
     /// out of it, and the applied scopes that belong in it.
-    pub fn scope_claim(&self, requested: &[String], granted: Option<&[String]>) -> String {
+    pub fn scope_claim(&self, requested: &[String], applied: &[&TokenScope]) -> String {
         let mut names: Vec<&str> = requested
             .iter()
             .map(String::as_str)
             .filter(|name| !self.scopes.iter().any(|s| s.name == *name && !s.api))
             .collect();
         names.extend(
-            self.applied(requested, granted)
+            applied
+                .iter()
                 .filter(|s| s.in_token_scope() && !s.api)
                 .map(|s| s.name.as_str()),
         );

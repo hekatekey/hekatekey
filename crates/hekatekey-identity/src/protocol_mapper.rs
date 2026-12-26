@@ -160,6 +160,24 @@ impl Kind {
     }
 }
 
+/// The claim naming the client scopes a realm's token was issued with that
+/// its `scope` leaves out, so that UserInfo, introspection and an exchange
+/// answer for that token and not for its sign-in.
+pub const APPLIED_SCOPES: &str = "client_scopes";
+
+/// How many mappers one client scope or one client may have.
+pub const MAX_MAPPERS: usize = 64;
+/// How deep a claim path may go, and the JSON value at its end.
+const MAX_CLAIM_DEPTH: usize = 16;
+/// The longest `claim.name`.
+const MAX_CLAIM_NAME: usize = 256;
+/// The longest claim path once a `clientId` is put in it.
+const MAX_CLAIM_PATH: usize = 1024;
+/// The longest name, and the longest value of a configuration entry (a
+/// hardcoded claim's above all).
+const MAX_VALUE: usize = 1024;
+const MAX_CONFIG_ENTRIES: usize = 64;
+
 /// Claims this server reads back or that make up the protocol. `aud` has the
 /// audience mappers; `acr`, `amr` and `auth_time` say how the user signed in
 /// and have theirs.
@@ -193,6 +211,11 @@ const RESERVED_CLAIMS: &[&str] = &[
     "acr",
     "amr",
     "auth_time",
+    // Of security event tokens and logout tokens.
+    "events",
+    "sub_id",
+    // The client scopes a realm's token was issued with.
+    APPLIED_SCOPES,
     // Members of an introspection response.
     "active",
     "token_type",
@@ -231,6 +254,14 @@ pub fn claim_path(name: &str) -> Vec<String> {
 /// can edit must not become a role.
 fn may_write(kind: Kind, mapper: &ProtocolMapper, path: &[String]) -> Result<(), String> {
     let first = path.first().map(String::as_str).unwrap_or_default();
+    if path.len() > MAX_CLAIM_DEPTH {
+        return Err(format!(
+            "claim.name has more than {MAX_CLAIM_DEPTH} segments"
+        ));
+    }
+    if path.iter().map(String::len).sum::<usize>() > MAX_CLAIM_PATH {
+        return Err(format!("claim.name is longer than {MAX_CLAIM_PATH} bytes"));
+    }
     if path.iter().any(String::is_empty) {
         return Err("claim.name has an empty segment".into());
     }
@@ -289,12 +320,53 @@ const PROPERTIES: &[&str] = &[
 
 const JSON_TYPES: &[&str] = &["String", "long", "int", "boolean", "JSON"];
 
+/// Whether the parts of `mapper` are of a size a token can carry.
+fn within_limits(mapper: &ProtocolMapper) -> Result<(), String> {
+    if mapper.name.len() > MAX_VALUE {
+        return Err(format!("the name is longer than {MAX_VALUE} bytes"));
+    }
+    if mapper.config.len() > MAX_CONFIG_ENTRIES {
+        return Err(format!("config has more than {MAX_CONFIG_ENTRIES} entries"));
+    }
+    if mapper
+        .config
+        .get(CLAIM_NAME)
+        .is_some_and(|name| name.len() > MAX_CLAIM_NAME)
+    {
+        return Err(format!(
+            "{CLAIM_NAME} is longer than {MAX_CLAIM_NAME} bytes"
+        ));
+    }
+    match mapper
+        .config
+        .iter()
+        .find(|(key, value)| key.len() > MAX_VALUE || value.len() > MAX_VALUE)
+    {
+        Some((key, _)) => {
+            let key: String = key.chars().take(64).collect();
+            Err(format!("{key} is longer than {MAX_VALUE} bytes"))
+        }
+        None => Ok(()),
+    }
+}
+
+/// Whether one client scope or client may have `count` mappers.
+pub fn check_count(count: usize) -> Result<(), String> {
+    if count > MAX_MAPPERS {
+        return Err(format!(
+            "a client scope or client has at most {MAX_MAPPERS} protocol mappers"
+        ));
+    }
+    Ok(())
+}
+
 /// Check a mapper before it is stored. The error says what is wrong, for
 /// the administrator.
 pub fn validate(mapper: &ProtocolMapper) -> Result<(), String> {
     if mapper.name.trim().is_empty() {
         return Err("a protocol mapper needs a name".into());
     }
+    within_limits(mapper)?;
     if mapper.protocol != OPENID_CONNECT {
         return Err(format!(
             "protocol {:?} is not supported: only {OPENID_CONNECT} mappers have an effect",
@@ -622,7 +694,9 @@ pub fn client_audiences(mappers: &[ProtocolMapper]) -> Vec<String> {
 }
 
 /// Run `mappers` for `target`. `roles` are the ones the token may carry;
-/// hardcoded and renamed roles change them for this token only.
+/// hardcoded and renamed roles change them for this token only. What is
+/// written takes at most `budget` bytes: a claim that does not fit is left
+/// out, and so is what a mapper past the limits of [`validate`] says.
 pub fn evaluate(
     mappers: &[ProtocolMapper],
     target: Target,
@@ -630,10 +704,18 @@ pub fn evaluate(
     subject: &Subject,
     sign_in: &SignIn,
     roles: &RoleClaims,
+    budget: usize,
 ) -> Mapped {
     let mut ordered: Vec<(Kind, &ProtocolMapper)> = mappers
         .iter()
         .filter(|m| m.protocol == OPENID_CONNECT)
+        .filter(|m| match within_limits(m) {
+            Ok(()) => true,
+            Err(why) => {
+                skipped(m, &why);
+                false
+            }
+        })
         .filter_map(|m| Some((Kind::of(&m.protocol_mapper)?, m)))
         .collect();
     ordered.sort_by_key(|(kind, _)| kind.priority());
@@ -643,6 +725,7 @@ pub fn evaluate(
         sign_in,
         roles: roles.clone(),
         out: Mapped::default(),
+        budget,
     };
     for (kind, mapper) in ordered {
         match kind {
@@ -658,15 +741,76 @@ pub fn evaluate(
     run.out
 }
 
+fn skipped(mapper: &ProtocolMapper, why: &str) {
+    tracing::warn!(mapper = %mapper.id, why, "a protocol mapper was skipped");
+}
+
+/// The length of `value` as JSON.
+fn json_len(value: &Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    match serde_json::to_writer(&mut count, value) {
+        Ok(()) => count.0,
+        Err(_) => usize::MAX,
+    }
+}
+
+/// Whether `value` nests at most `levels` lists and objects.
+fn shallow(value: &Value, levels: usize) -> bool {
+    match value {
+        Value::Array(items) => levels > 0 && items.iter().all(|v| shallow(v, levels - 1)),
+        Value::Object(members) => levels > 0 && members.values().all(|v| shallow(v, levels - 1)),
+        _ => true,
+    }
+}
+
 struct Run<'a> {
     client: &'a TokenClient,
     subject: &'a Subject,
     sign_in: &'a SignIn,
     roles: RoleClaims,
     out: Mapped,
+    /// The bytes still free for claims and audiences.
+    budget: usize,
 }
 
 impl Run<'_> {
+    /// Take the room of `value` at a path of `names`; `false` when there is
+    /// not enough left.
+    fn fits(&mut self, mapper: &ProtocolMapper, names: &[String], value: &Value) -> bool {
+        // Quotes, colon, braces and comma of each name.
+        let path: usize = names.iter().map(|n| json_len(&json!(n)) + 4).sum();
+        match self
+            .budget
+            .checked_sub(path.saturating_add(json_len(value)))
+        {
+            Some(left) => {
+                self.budget = left;
+                true
+            }
+            None => {
+                skipped(mapper, "its claim does not fit in the token");
+                false
+            }
+        }
+    }
+
+    /// Write a claim of a fixed name.
+    fn set(&mut self, mapper: &ProtocolMapper, name: &str, value: Value) {
+        if self.fits(mapper, &[name.to_string()], &value) {
+            self.out.claims.insert(name.into(), value);
+        }
+    }
+
     fn apply(&mut self, kind: Kind, mapper: &ProtocolMapper) {
         let subject = self.subject;
         match kind {
@@ -694,7 +838,7 @@ impl Run<'_> {
                     parts.join(" ")
                 };
                 if !name.is_empty() {
-                    self.out.claims.insert("name".into(), name.into());
+                    self.set(mapper, "name", name.into());
                 }
             }
             Kind::Address => self.address(mapper),
@@ -733,7 +877,7 @@ impl Run<'_> {
                     None => mapper.config(CUSTOM_AUDIENCE),
                 };
                 if let Some(audience) = audience {
-                    self.audience(audience.to_string());
+                    self.audience(mapper, audience.to_string());
                 }
             }
             Kind::AudienceResolve => {
@@ -747,14 +891,16 @@ impl Run<'_> {
                     .map(|(client, _)| client.clone())
                     .collect();
                 for client in clients {
-                    self.audience(client);
+                    self.audience(mapper, client);
                 }
             }
             Kind::AllowedOrigins => {
                 if !self.client.allowed_origins.is_empty() {
-                    self.out
-                        .claims
-                        .insert("allowed-origins".into(), json!(self.client.allowed_origins));
+                    self.set(
+                        mapper,
+                        "allowed-origins",
+                        json!(self.client.allowed_origins),
+                    );
                 }
             }
             Kind::Acr => self.server_claim("acr", self.sign_in.acr.as_ref().map(|v| json!(v))),
@@ -785,8 +931,8 @@ impl Run<'_> {
         }
     }
 
-    fn audience(&mut self, audience: String) {
-        if !self.out.audiences.contains(&audience) {
+    fn audience(&mut self, mapper: &ProtocolMapper, audience: String) {
+        if !self.out.audiences.contains(&audience) && self.fits(mapper, &[], &json!(audience)) {
             self.out.audiences.push(audience);
         }
     }
@@ -828,8 +974,14 @@ impl Run<'_> {
             None => name.to_string(),
         };
         let path = claim_path(&name);
-        if may_write(kind, mapper, &path).is_ok() {
-            insert_at(&mut self.out.claims, &path, value);
+        self.put_at(kind, mapper, &path, value);
+    }
+
+    fn put_at(&mut self, kind: Kind, mapper: &ProtocolMapper, path: &[String], value: Value) {
+        if let Err(why) = may_write(kind, mapper, path) {
+            skipped(mapper, &why);
+        } else if self.fits(mapper, path, &value) {
+            insert_at(&mut self.out.claims, path, value);
         }
     }
 
@@ -852,7 +1004,7 @@ impl Run<'_> {
             }
         }
         if !address.is_empty() {
-            self.out.claims.insert("address".into(), address.into());
+            self.set(mapper, "address", address.into());
         }
     }
 
@@ -940,9 +1092,7 @@ impl Run<'_> {
             json!([alias])
         };
         let path = claim_path(mapper.config(CLAIM_NAME).unwrap_or("organization"));
-        if may_write(Kind::Organization, mapper, &path).is_ok() {
-            insert_at(&mut self.out.claims, &path, value);
-        }
+        self.put_at(Kind::Organization, mapper, &path, value);
     }
 
     /// An essential claim the client asked for with a value
@@ -983,7 +1133,9 @@ fn convert(json_type: Option<&str>, raw: &str) -> Option<Value> {
         Some("boolean") => Some(Value::Bool(raw.eq_ignore_ascii_case("true"))),
         Some("long") => raw.trim().parse::<i64>().ok().map(Value::from),
         Some("int") => raw.trim().parse::<i32>().ok().map(Value::from),
-        Some("JSON") => serde_json::from_str(raw).ok(),
+        Some("JSON") => serde_json::from_str(raw)
+            .ok()
+            .filter(|value| shallow(value, MAX_CLAIM_DEPTH)),
         _ => Some(raw.into()),
     }
 }
@@ -1365,6 +1517,7 @@ mod tests {
                 subject,
                 &SignIn::default(),
                 &RoleClaims::default(),
+                usize::MAX,
             )
             .claims,
         )
@@ -1390,7 +1543,67 @@ mod tests {
             &Subject::default(),
             &SignIn::default(),
             &roles,
+            usize::MAX,
         )
+    }
+
+    #[test]
+    fn a_mapper_past_the_limits_is_refused_and_skipped_when_stored() {
+        let hardcoded = |claim: &str, value: &str, json_type: &str| {
+            access(
+                "oidc-hardcoded-claim-mapper",
+                &[
+                    (CLAIM_NAME, claim),
+                    (CLAIM_VALUE, value),
+                    (JSON_TYPE, json_type),
+                ],
+            )
+        };
+        let deep = |levels: usize| "[".repeat(levels) + &"]".repeat(levels);
+        let path = |segments: usize| vec!["a"; segments].join(".");
+        let long = "v".repeat(MAX_VALUE + 1);
+        for (mapper, allowed) in [
+            (hardcoded(&path(16), "v", "String"), true),
+            (hardcoded(&path(17), "v", "String"), false),
+            (hardcoded(&path(100_000), "v", "String"), false),
+            (hardcoded(&"c".repeat(256), "v", "String"), true),
+            (hardcoded(&"c".repeat(257), "v", "String"), false),
+            (hardcoded("c", &long[1..], "String"), true),
+            (hardcoded("c", &long, "String"), false),
+            (hardcoded("c", &deep(16), "JSON"), true),
+            (hardcoded("c", &deep(17), "JSON"), false),
+            (hardcoded("c", &deep(400), "JSON"), false),
+        ] {
+            let name = mapper.config(CLAIM_NAME).unwrap().len();
+            assert_eq!(validate(&mapper).is_ok(), allowed, "{name}");
+            let claims = run(&[mapper], Target::Access, &Subject::default());
+            assert_eq!(claims != json!({}), allowed, "{name}");
+        }
+        // A user's own value is held to the same depth.
+        let of_user = attribute("c", "JSON", &[]);
+        let subject = user(json!({ "a": [deep(17)] }));
+        assert_eq!(run(&[of_user], Target::Access, &subject), json!({}));
+        assert!(check_count(MAX_MAPPERS).is_ok());
+        assert!(check_count(MAX_MAPPERS + 1).is_err());
+    }
+
+    #[test]
+    fn claims_take_no_more_than_their_budget() {
+        let subject = user(json!({ "a": ["x".repeat(500)] }));
+        let mappers: Vec<ProtocolMapper> = (0..10)
+            .map(|i| attribute(&format!("c{i}"), "String", &[]))
+            .collect();
+        let mapped = evaluate(
+            &mappers,
+            Target::Access,
+            &TokenClient::default(),
+            &subject,
+            &SignIn::default(),
+            &RoleClaims::default(),
+            1200,
+        );
+        assert_eq!(mapped.claims.len(), 2);
+        assert!(json_len(&Value::Object(mapped.claims)) <= 1200);
     }
 
     #[test]
@@ -1730,6 +1943,7 @@ mod tests {
             &Subject::default(),
             &sign_in,
             &RoleClaims::default(),
+            usize::MAX,
         );
         assert_eq!(
             Value::Object(mapped.claims),
