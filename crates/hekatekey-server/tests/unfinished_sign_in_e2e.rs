@@ -7,6 +7,7 @@ use hekatekey_identity::password_reset::{
     generate_password_reset_token, hash_password_reset_token,
 };
 use hekatekey_identity::role::{MemberStatus, Role};
+use hekatekey_identity::webauthn::{CoseAlgorithm, NewWebAuthnCredential};
 use hekatekey_server::testing;
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -357,6 +358,16 @@ async fn a_session_that_proves_no_more_leads_to_no_other() {
     assert_eq!(refused.status, 403, "{}", refused.text);
     assert_eq!(refused.body["code"], "sign_in_again");
     assert_eq!(ann.world.number(organizations).await, before);
+    // An invitation for somebody else says so: signing in again as the same
+    // person would not help.
+    let invite = json!({ "email": "bob@example.com", "role": "member" });
+    let url = ann.world.app.url("/organizations/current/invitations");
+    let invited = send(ann.world.owner.api.post(url).json(&invite)).await;
+    let token = invited.body["token"].as_str().unwrap();
+    let accept = format!("/invitations/{token}/accept");
+    let refused = ann.post(&accept, json!({})).await;
+    assert_eq!(refused.status, 403, "{}", refused.text);
+    assert!(refused.body["code"].is_null(), "{}", refused.text);
     let acme = json!({ "organizationId": ann.world.owner.org });
     let refused = ann.post("/auth/switch-organization", acme.clone()).await;
     assert_eq!(refused.status, 403, "{}", refused.text);
@@ -367,6 +378,142 @@ async fn a_session_that_proves_no_more_leads_to_no_other() {
     let again = signed_in(&ann.world).await;
     let url = ann.world.app.url("/auth/switch-organization");
     assert_eq!(send(again.post(url).json(&acme)).await.status, 200);
+    ann.world.done().await;
+}
+
+/// The page of `action`, or whatever is shown instead.
+async fn action(world: &World, browser: &Browser, action: &str) -> Page {
+    let request = Authorize::new("web", REDIRECT)
+        .set("scope", "openid")
+        .set("kc_action", action);
+    let url = request
+        .url(&world.app.url("/realms/acme"))
+        .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+    browser.open(&url).await.page()
+}
+
+/// Once something ended the account's sign-ins, a session changes nothing of
+/// how the account signs in: not on a page already open, not on another, and
+/// not by finishing what was begun before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_proves_no_more_changes_no_credential() {
+    let Some(ann) = ann("unfinished_actions").await else {
+        return;
+    };
+    let world = &ann.world;
+    let storage = world.app.state.storage();
+    let user = ann.id.parse().unwrap();
+    let passkey = storage.webauthn.create_credential(NewWebAuthnCredential {
+        account_id: user,
+        credential_id: b"one".to_vec(),
+        public_key_cose: Vec::new(),
+        algorithm: CoseAlgorithm::Es256,
+        sign_count: 0,
+        transports: Vec::new(),
+        label: "one".into(),
+        backup_eligible: false,
+        backup_state: false,
+    });
+    let passkey = passkey.await.unwrap().id;
+    let actions = [
+        "UPDATE_PASSWORD",
+        "CONFIGURE_TOTP",
+        "UPDATE_PROFILE",
+        "delete_account",
+    ];
+    let (browser, consent) = ann.at_consent(PASSWORD).await;
+    browser.approve(&consent).await;
+    let mut open = Vec::new();
+    for name in actions {
+        let page = action(world, &browser, name).await;
+        let shown = page.attr("#kc-action", "data-action");
+        assert_eq!(shown.as_deref(), Some(name), "{}", page.body);
+        open.push(page);
+    }
+    let secret = open[1].text("#totp-secret").unwrap();
+    let password = storage.credentials.get_password_hash(user).await.unwrap();
+
+    let removed = storage.webauthn.delete_credential(user, passkey).await;
+    assert!(removed.unwrap());
+
+    let code = generate_current_totp_code(secret.trim(), Utc::now()).unwrap();
+    let fields: [&[(&str, &str)]; 4] = [
+        &[("password-new", NEW), ("password-confirm", NEW)],
+        &[("totp", &code)],
+        &[
+            ("email", "eve@example.com"),
+            ("firstName", "Eve"),
+            ("lastName", "E"),
+        ],
+        &[],
+    ];
+    for ((name, page), fields) in actions.iter().zip(&open).zip(fields) {
+        let answer = browser.submit(page, fields, None).await.page();
+        assert!(
+            answer.has("input[name=password]"),
+            "{name}: {}",
+            answer.body
+        );
+        let answer = action(world, &browser, name).await;
+        assert!(
+            answer.has("input[name=password]"),
+            "{name}: {}",
+            answer.body
+        );
+    }
+    let confirm = json!({ "code": code });
+    let refused = ann.post("/auth/mfa/confirm", confirm).await;
+    assert_eq!(refused.status, 404, "{}", refused.text);
+    assert!(!storage.mfa.is_totp_enabled(user).await.unwrap());
+    let now = storage.credentials.get_password_hash(user).await.unwrap();
+    assert_eq!(now, password);
+    let account = storage.orgs.get_user(user).await.unwrap();
+    assert_eq!(account.email.as_deref(), Some(EMAIL));
+
+    // Signing in again leads to the action.
+    let login = action(world, &browser, "UPDATE_PASSWORD").await;
+    let page = browser.login(&login, EMAIL, PASSWORD).await.page();
+    let shown = page.attr("#kc-action", "data-action");
+    assert_eq!(shown.as_deref(), Some("UPDATE_PASSWORD"), "{}", page.body);
+    let fields = [("password-new", NEW), ("password-confirm", NEW)];
+    let done = browser.submit(&page, &fields, None).await;
+    let status = done.param("kc_action_status");
+    assert_eq!(status.as_deref(), Some("success"));
+    ann.world.done().await;
+}
+
+/// A sign-in that ends while its organization is being created leaves none
+/// behind, so that doing it again makes one and not two.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_organization_nobody_could_enter_is_not_kept() {
+    let Some(ann) = ann("unfinished_new_org").await else {
+        return;
+    };
+    let globex = json!({ "name": "Globex" });
+    let mut event = ann.world.pool.begin().await.unwrap();
+    sqlx::query("UPDATE hekatekey_users SET sign_ins_since = clock_timestamp() WHERE user_id = $1")
+        .bind(ann.id.parse::<uuid::Uuid>().unwrap())
+        .execute(&mut *event)
+        .await
+        .unwrap();
+    let creating = ann.post("/organizations", globex.clone());
+    let ending = async {
+        let blocked = "SELECT count(*) FROM pg_stat_activity \
+                       WHERE datname = current_database() AND wait_event_type = 'Lock'";
+        while ann.world.number(blocked).await == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        event.commit().await.unwrap();
+    };
+    let (refused, ()) = tokio::join!(creating, ending);
+    assert_eq!(refused.status, 403, "{}", refused.text);
+    assert_eq!(refused.body["code"], "sign_in_again");
+    let named = "SELECT count(*) FROM hekatekey_organizations WHERE name = 'Globex'";
+    assert_eq!(ann.world.number(named).await, 0);
+    let again = signed_in(&ann.world).await;
+    let url = ann.world.app.url("/organizations");
+    assert_eq!(send(again.post(url).json(&globex)).await.status, 201);
+    assert_eq!(ann.world.number(named).await, 1);
     ann.world.done().await;
 }
 

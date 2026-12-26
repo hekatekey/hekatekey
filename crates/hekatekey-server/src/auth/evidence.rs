@@ -13,8 +13,9 @@
 use chrono::{DateTime, Utc};
 use hekatekey_identity::admin::AccessState;
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::mfa_challenge::MfaChallenge;
 use hekatekey_identity::password_reset::PasswordReset;
-use hekatekey_identity::session::{PasswordSeen, Proof, SignInsEnded};
+use hekatekey_identity::session::{PasswordSeen, Proof, Session, SignInsEnded};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -44,6 +45,48 @@ struct Provider {
     org_id: Uuid,
     provider_id: Uuid,
     protocol: Protocol,
+}
+
+/// What a session may start on: a [`Proof`] that held when it was asked, and
+/// with it the identity provider behind it. The storage checks the proof once
+/// more as it creates the session, but knows nothing of providers. Made here
+/// alone, so that no way in leaves the question out.
+#[derive(Clone, Copy, Debug)]
+pub struct Held(Proof);
+
+impl Held {
+    /// Of an open session: its provider was asked about when it started.
+    pub(crate) fn by_session(session: &Session) -> Self {
+        Held(Proof::by_session(session))
+    }
+
+    /// Of a sign-in that waits for its second factor, which none that came
+    /// through a provider does. `None` if it has ended.
+    pub(crate) async fn by_challenge(
+        state: &HekatekeyState,
+        challenge: &MfaChallenge,
+    ) -> Result<Option<Self>, ApiError> {
+        let held = Held(challenge.proof());
+        let (user_id, org_id) = (challenge.user_id, Some(challenge.org_id));
+        let holds = held.holds(state, user_id, org_id).await?;
+        Ok(holds.then_some(held))
+    }
+
+    pub(crate) fn proof(&self) -> Proof {
+        self.0
+    }
+
+    /// Whether it still does, in `org_id` once it is known.
+    pub(crate) async fn holds(
+        &self,
+        state: &HekatekeyState,
+        user_id: Uuid,
+        org_id: Option<Uuid>,
+    ) -> Result<bool, ApiError> {
+        let access = access(state, user_id, org_id).await?;
+        let password_set_at = password_set_at(state, user_id).await?;
+        Ok(self.0.holds(&access, password_set_at))
+    }
 }
 
 async fn password_set_at(
@@ -76,22 +119,43 @@ impl Evidence {
     }
 
     /// Of a sign-in that [`begin`] was called for before it was known whose
-    /// it is, and that checked no password kept here.
+    /// it is, and that checked no password kept here. `None` if one was set
+    /// since, which ended it.
     pub(crate) async fn since(
         state: &HekatekeyState,
         user_id: Uuid,
         began_at: DateTime<Utc>,
-    ) -> Result<Self, ApiError> {
+    ) -> Result<Option<Self>, ApiError> {
         let password_set_at = password_set_at(state, user_id).await?;
-        if password_set_at.is_some_and(|set_at| began_at <= set_at) {
-            return Err(ended());
-        }
-        Ok(Self {
+        let ended = password_set_at.is_some_and(|set_at| began_at <= set_at);
+        Ok((!ended).then_some(Self {
             began_at,
             password_set_at,
             provider: None,
             own_event_at: None,
-        })
+        }))
+    }
+
+    /// What the open session `session_id` of `user_id` still proves; `None`
+    /// once something ended the sign-ins its own is one of. The session goes
+    /// on, but how the account signs in is not changed from it.
+    pub(crate) async fn by_session(
+        state: &HekatekeyState,
+        user_id: Uuid,
+        session_id: Uuid,
+    ) -> Result<Option<Self>, ApiError> {
+        let session = state.sessions.get_session(session_id).await;
+        let session = session.map_err(|e| internal_error("reading the session", e))?;
+        // Read first: one set after that is an event the check below finds.
+        let password_set_at = password_set_at(state, user_id).await?;
+        let proof = Proof::by_session(&session);
+        let access = access(state, user_id, Some(session.org_id)).await?;
+        Ok(proof.holds(&access, password_set_at).then_some(Self {
+            began_at: proof.began_at,
+            password_set_at,
+            provider: None,
+            own_event_at: None,
+        }))
     }
 
     /// What a reset link stands for.
@@ -116,7 +180,11 @@ impl Evidence {
         }
     }
 
-    pub(crate) fn proof(&self) -> Proof {
+    pub(crate) fn began_at(&self) -> DateTime<Utc> {
+        self.began_at
+    }
+
+    fn proof(&self) -> Proof {
         Proof {
             began_at: self.began_at,
             password: Some(self.password()),
@@ -167,6 +235,25 @@ impl Evidence {
         Ok(self.after_own(ended).filter(|_| held))
     }
 
+    /// What a session may start on, in `org_id` once it is known; `None` if
+    /// the sign-in has ended.
+    pub(crate) async fn check(
+        &self,
+        state: &HekatekeyState,
+        user_id: Uuid,
+        org_id: Option<Uuid>,
+    ) -> Result<Option<Held>, ApiError> {
+        let held = Held(self.proof());
+        if !held.holds(state, user_id, org_id).await? {
+            return Ok(None);
+        }
+        let vouched = match self.provider {
+            Some(provider) => still_vouches(state, user_id, provider).await?,
+            None => true,
+        };
+        Ok(vouched.then_some(held))
+    }
+
     /// Whether the sign-in may go on, in `org_id` once it is known.
     pub(crate) async fn holds(
         &self,
@@ -174,13 +261,7 @@ impl Evidence {
         user_id: Uuid,
         org_id: Option<Uuid>,
     ) -> Result<bool, ApiError> {
-        if !holds(state, user_id, org_id, &self.proof()).await? {
-            return Ok(false);
-        }
-        match self.provider {
-            Some(provider) => still_vouches(state, user_id, provider).await,
-            None => Ok(true),
-        }
+        Ok(self.check(state, user_id, org_id).await?.is_some())
     }
 }
 
@@ -221,16 +302,28 @@ pub(crate) async fn begin(state: &HekatekeyState) -> Result<DateTime<Utc>, ApiEr
     Ok(access.read_at)
 }
 
-/// Whether `proof` still lets `user_id` in, in `org_id` once it is known.
-pub(crate) async fn holds(
+/// The evidence of a sign-in to `org_id` whose user is known by now, and what
+/// a session may start on: `before`, or that of one begun at `began_at` when
+/// nobody knew whose it was. `None` if it has ended, which is recorded.
+pub(crate) async fn settle(
     state: &HekatekeyState,
+    client: &ClientContext,
     user_id: Uuid,
-    org_id: Option<Uuid>,
-    proof: &Proof,
-) -> Result<bool, ApiError> {
-    let access = access(state, user_id, org_id).await?;
-    let password_set_at = password_set_at(state, user_id).await?;
-    Ok(proof.holds(&access, password_set_at))
+    org_id: Uuid,
+    before: Option<Evidence>,
+    began_at: DateTime<Utc>,
+) -> Result<Option<(Evidence, Held)>, ApiError> {
+    let evidence = match before {
+        Some(evidence) => Some(evidence),
+        None => Evidence::since(state, user_id, began_at).await?,
+    };
+    if let Some(evidence) = evidence {
+        if let Some(held) = evidence.check(state, user_id, Some(org_id)).await? {
+            return Ok(Some((evidence, held)));
+        }
+    }
+    record_ended(state, client, user_id, Some(org_id)).await;
+    Ok(None)
 }
 
 /// Whether `org_id` accepts no sign-in at all until later: its `notBefore`

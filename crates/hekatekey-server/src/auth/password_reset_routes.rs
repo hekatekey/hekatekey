@@ -399,7 +399,12 @@ pub async fn reset_password(
                 tracing::warn!(error = %e, "a password reset link that changed nothing is spent");
             }
         }
-        return Err(not_set.into());
+        let refused = ApiError::from(not_set);
+        // Another password came first: the link was for the one before it.
+        return Err(match refused.code {
+            Some(crate::SIGN_IN_AGAIN) => invalid_link(),
+            _ => refused,
+        });
     }
     // The password has changed; failing to end the old sessions is a 500,
     // not a silent success, because a stolen session might still be alive.

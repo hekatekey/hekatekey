@@ -60,9 +60,10 @@ fn db_err(e: sqlx::Error) -> Error {
 
 /// Sign-ins begun up to then may not be finished: `AccessState::has_ended`.
 pub(crate) const SIGN_IN_MIGRATIONS: &str = "\
--- All at once, and what refers to an account before the account, as a sign-in
--- takes them.
-LOCK TABLE hekatekey_sessions, hekatekey_mfa_challenges, hekatekey_password_resets,
+-- Before any of them changes, one by one in this order: what refers to an
+-- account before the account, as a sign-in takes them.
+LOCK TABLE hekatekey_sessions, hekatekey_mfa_challenges, hekatekey_mfa,
+    hekatekey_password_resets,
     hekatekey_memberships, hekatekey_organizations, hekatekey_users
     IN ACCESS EXCLUSIVE MODE;
 ALTER TABLE hekatekey_users ADD COLUMN IF NOT EXISTS sign_ins_since TIMESTAMPTZ;
@@ -75,6 +76,8 @@ CREATE TABLE IF NOT EXISTS hekatekey_former_members (
     removed_at TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (org_id, user_id)
 );
+-- That of the account when a second factor's enrollment began.
+ALTER TABLE hekatekey_mfa ADD COLUMN IF NOT EXISTS sign_ins_since TIMESTAMPTZ;
 -- What a session proves. One from before that proves it from its start.
 ALTER TABLE hekatekey_sessions ADD COLUMN IF NOT EXISTS proved_at TIMESTAMPTZ;
 -- What a first factor proved. Those waiting from before start again.

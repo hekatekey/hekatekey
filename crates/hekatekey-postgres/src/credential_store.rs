@@ -103,8 +103,8 @@ pub(crate) async fn replace_password(
     .execute(&mut **tx)
     .await?;
     sqlx::query(&format!(
-        "INSERT INTO hekatekey_credentials (user_id, password_hash) \
-         VALUES ($1, $2) \
+        "INSERT INTO hekatekey_credentials (user_id, password_hash, updated_at) \
+         VALUES ($1, $2, clock_timestamp()) \
          ON CONFLICT (user_id) DO UPDATE \
             SET password_hash = EXCLUDED.password_hash, updated_at = {NEXT_PASSWORD}"
     ))

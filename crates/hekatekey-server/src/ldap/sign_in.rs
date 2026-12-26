@@ -82,7 +82,7 @@ pub(crate) async fn check(
         let user =
             login_hardening::check_password(state, name, known, org, password, client).await?;
         return match user {
-            Some(user) => verified(state, before, user, None, false).await,
+            Some(user) => verified(state, client, before, user, None, false).await,
             None => Ok(Checked::Wrong),
         };
     };
@@ -109,8 +109,10 @@ struct Before {
     known: Option<(Uuid, Evidence)>,
 }
 
+/// `Wrong` for a password that was replaced while it was being checked.
 async fn verified(
     state: &HekatekeyState,
+    client: &ClientContext,
     before: Before,
     user: User,
     federated_org: Option<Uuid>,
@@ -119,7 +121,13 @@ async fn verified(
     let known = before.known.filter(|(known, _)| *known == user.user_id);
     let evidence = match known {
         Some((_, evidence)) => evidence,
-        None => Evidence::since(state, user.user_id, before.began_at).await?,
+        None => match Evidence::since(state, user.user_id, before.began_at).await? {
+            Some(evidence) => evidence,
+            None => {
+                evidence::record_ended(state, client, user.user_id, federated_org).await;
+                return Ok(Checked::Wrong);
+            }
+        },
     };
     Ok(Checked::Verified(Box::new(Verified {
         user,
@@ -199,7 +207,7 @@ impl Attempt<'_> {
         let right = authenticate_password(&state.credentials, account, password).await;
         if let (Some(user), false) = (right, locked) {
             let federated_org = link.map(|_| self.org);
-            return verified(state, before, user, federated_org, false).await;
+            return verified(state, client, before, user, federated_org, false).await;
         }
         let ours = (kept_here && (member || replaced)) || (foreign && member);
         if ours && !locked {
@@ -245,7 +253,8 @@ impl Attempt<'_> {
                 drop(turn);
                 let refused = match self.member(directory, entry, read_at).await? {
                     Ok(user) => {
-                        return verified(state, before, user, Some(self.org), must_change).await
+                        let org = Some(self.org);
+                        return verified(state, client, before, user, org, must_change).await;
                     }
                     Err(refused) => refused,
                 };

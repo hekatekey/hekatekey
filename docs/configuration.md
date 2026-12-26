@@ -422,10 +422,15 @@ second factor added or removed, a passkey removed, new backup codes, signing
 out of the other devices. The browser it was done in stays signed in, and its
 applications go on. Before that session can lead to another one, its user signs
 in once more: to switch to or create an organization, accept an invitation, or
-approve a device or a decoupled request (CIBA).
+approve a device or a decoupled request (CIBA). The same before it changes how
+the account signs in: a password, an authenticator or a passkey from the page an
+application opens (`kc_action`), a passkey, or the email of the account. An
+authenticator that was being added when it happened is added again.
 
 - On the hosted pages the sign-in page appears, and what was asked for is there
   after it. A change made in the middle of a sign-in does not interrupt it.
+- The page of a `kc_action` also wants a sign-in of the last five minutes when it
+  opens; how long the user then takes at it does not matter.
 - The JSON routes answer 403 with `"code": "sign_in_again"`, always the same.
   The request is accepted after a new sign-in; an invitation stays open. A
   session older than the other organization allows gets the same answer, and one
@@ -433,7 +438,7 @@ approve a device or a decoupled request (CIBA).
 
 ### Upgrading: sign-ins in progress
 
-Stop every instance of the earlier version before migration `0028_sign_ins`:
+Stop every instance of the earlier version before migration `0029_sign_ins`:
 beside the new one, it writes sessions and second factor challenges without
 what a sign-in now has to prove. The migration forgets the challenges that wait
 for a code and the reset links that are open, so whoever is at one of these
@@ -837,7 +842,7 @@ by platform operators at `GET|PUT /admin/oauth-clients/{client_id}/policy`:
 | `allOrganizations` | `false` | Members of any organization may authorize the client (they choose, or the `organization` parameter names, which one). Otherwise only members of the client's own organization. |
 | `headlessLoginUri` | `null` | First-party clients only: sign-in is sent here to the client's own UI, which drives the headless interaction API (see [integration.md](integration.md#headless-sign-in)). |
 | `headlessOrigins` | `[]` | Origins allowed to call the headless API from a browser (CORS). |
-| `webOrigins` | `[]` | Origins (`https://host[:port]`, `http` only on loopback) a browser-based client may call the token, PAR, UserInfo, introspection and revocation endpoints from (CORS), besides the origins of its `http(s)` redirect URIs. |
+| `webOrigins` | `[]` | Origins (`https://host[:port]`, `http` only on loopback) a browser-based client may call the token, PAR, UserInfo, introspection and revocation endpoints and Keycloak's Account and Admin APIs from (CORS), besides the origins of its `http(s)` redirect URIs. |
 | `fapiProfile` | `null` | Hold this client to a FAPI 2.0 profile (`fapi2-security` or `fapi2-message-signing`, see [FAPI 2.0](#fapi-20)) whatever its organization's. It can raise the client's profile, never lower the organization's or deployment's. |
 
 Resources (RFC 8707 resource indicators, which become the access token's

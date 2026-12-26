@@ -30,8 +30,9 @@
 //! `delete_account` application-initiated action
 //! (`crate::ui::required_action`).
 
-use axum::body::to_bytes;
+use axum::body::{to_bytes, Body};
 use axum::extract::{FromRequestParts, Request};
+use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -47,8 +48,10 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::Realm;
+use crate::auth::evidence::{self, Evidence};
 use crate::auth::login_hardening::ClientContext;
 use crate::auth::Principal;
+use crate::cors::TokenClient;
 use crate::scim::auth::{Actor, Caller};
 use crate::scim::render::Base;
 use crate::scim::service::{self, Ctx};
@@ -62,6 +65,8 @@ struct AccountUser {
     user_id: Uuid,
     session_id: Uuid,
     roles: Vec<String>,
+    /// Whom the token was issued to.
+    client_id: String,
 }
 
 impl AccountUser {
@@ -79,7 +84,7 @@ pub(crate) async fn handle(
     tail: &str,
     request: Request,
 ) -> Response {
-    let (mut parts, body) = request.into_parts();
+    let (parts, body) = request.into_parts();
     if !wants_json(&parts.headers) {
         return error(StatusCode::NOT_FOUND, "no account console under the realm");
     }
@@ -87,6 +92,27 @@ pub(crate) async fn handle(
         Ok(user) => user,
         Err(response) => return response,
     };
+    let response = answer(state, realm, tail, &user, parts, body).await;
+    to_client(response, &user.client_id)
+}
+
+/// `response`, readable by the pages of the client a verified token is for.
+fn to_client(mut response: Response, client_id: &str) -> Response {
+    response.extensions_mut().insert(TokenClient {
+        realm: None,
+        client_id: client_id.to_string(),
+    });
+    response
+}
+
+async fn answer(
+    state: &HekatekeyState,
+    realm: &Realm,
+    tail: &str,
+    user: &AccountUser,
+    mut parts: Parts,
+    body: Body,
+) -> Response {
     let client = match ClientContext::from_request_parts(&mut parts, state).await {
         Ok(client) => client,
         Err(e) => return e.into_response(),
@@ -109,14 +135,17 @@ pub(crate) async fn handle(
         return error(StatusCode::FORBIDDEN, "Insufficient account role");
     }
     let result = match (&parts.method, path) {
-        (&Method::GET, "") => account(state, realm, &user, &query).await,
+        (&Method::GET, "") => account(state, realm, user, &query).await,
         (&Method::POST, "") => {
             let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
                 return error(StatusCode::PAYLOAD_TOO_LARGE, "body too large");
             };
             match serde_json::from_slice::<Value>(&bytes) {
                 Ok(Value::Object(body)) => {
-                    match update_profile(state, realm.org_id, user.user_id, client, &body).await {
+                    let session = Some(user.session_id);
+                    let updated =
+                        update_profile(state, realm.org_id, user.user_id, session, client, &body);
+                    match updated.await {
                         Ok(Ok(())) => Ok(StatusCode::NO_CONTENT.into_response()),
                         Ok(Err(errors)) => Ok(
                             (StatusCode::BAD_REQUEST, Json(errors_body(errors))).into_response()
@@ -127,19 +156,19 @@ pub(crate) async fn handle(
                 _ => return error(StatusCode::BAD_REQUEST, "a UserRepresentation is expected"),
             }
         }
-        (&Method::GET, "/credentials") => credentials(state, &user).await,
-        (&Method::GET, "/sessions") => sessions(state, realm, &user).await,
-        (&Method::GET, "/sessions/devices") => devices(state, realm, &user).await,
+        (&Method::GET, "/credentials") => credentials(state, user).await,
+        (&Method::GET, "/sessions") => sessions(state, realm, user).await,
+        (&Method::GET, "/sessions/devices") => devices(state, realm, user).await,
         (&Method::DELETE, "/sessions") => {
             let all = form_urlencoded::parse(query.as_bytes())
                 .any(|(name, value)| name == "current" && value == "true");
-            sign_out_sessions(state, realm, &user, None, all).await
+            sign_out_sessions(state, realm, user, None, all).await
         }
         (&Method::DELETE, rest) if rest.starts_with("/sessions/") => {
             let id = rest.trim_start_matches("/sessions/");
-            sign_out_sessions(state, realm, &user, Some(id), false).await
+            sign_out_sessions(state, realm, user, Some(id), false).await
         }
-        (&Method::GET, "/applications") => applications(state, realm, &user).await,
+        (&Method::GET, "/applications") => applications(state, realm, user).await,
         (&Method::GET, "/linked-accounts") => Ok(Json(json!([])).into_response()),
         _ => return error(StatusCode::NOT_FOUND, "no such account resource"),
     };
@@ -199,19 +228,21 @@ async fn authenticate(
     state: &HekatekeyState,
     realm: &Realm,
     tail: &str,
-    parts: &axum::http::request::Parts,
+    parts: &Parts,
 ) -> Result<AccountUser, Response> {
     let signed_in = signed_in(state, realm, &format!("/account{tail}"), parts).await?;
     if !signed_in.claims.aud.contains("account") {
-        return Err(error(
+        let refusal = error(
             StatusCode::FORBIDDEN,
             "Token is not authorized for the account service",
-        ));
+        );
+        return Err(to_client(refusal, &signed_in.claims.client_id));
     }
     Ok(AccountUser {
         user_id: signed_in.user_id,
         session_id: signed_in.session_id,
         roles: client_roles(&signed_in.claims, "account"),
+        client_id: signed_in.claims.client_id,
     })
 }
 
@@ -228,7 +259,7 @@ pub(super) async fn signed_in(
     state: &HekatekeyState,
     realm: &Realm,
     path: &str,
-    parts: &axum::http::request::Parts,
+    parts: &Parts,
 ) -> Result<SignedIn, Response> {
     let Some((scheme, token)) = parts
         .headers
@@ -284,10 +315,11 @@ pub(super) async fn signed_in(
         || resolved.claims.agent_id.is_some()
         || resolved.claims.may_act.is_some()
     {
-        return Err(error(
+        let refusal = error(
             StatusCode::FORBIDDEN,
             "Delegated or agent tokens are not allowed to access this service",
-        ));
+        );
+        return Err(to_client(refusal, &resolved.claims.client_id));
     }
     Ok(SignedIn {
         user_id,
@@ -476,11 +508,13 @@ async fn is_directorys(
 /// Keycloak's default user profile validates them (all three required, the
 /// email well-formed); the user name is read-only (it follows the email with
 /// `registrationEmailAsUsername`) and other attributes are unmanaged, so both
-/// are ignored. `Ok(Err(…))` is a validation failure.
+/// are ignored. `Ok(Err(…))` is a validation failure. The account's email is
+/// not changed from a `session_id` whose sign-in something ended.
 pub(crate) async fn update_profile(
     state: &HekatekeyState,
     org_id: Uuid,
     user_id: Uuid,
+    session_id: Option<Uuid>,
     client: ClientContext,
     body: &Map<String, Value>,
 ) -> Result<Result<(), Vec<FieldError>>, ApiError> {
@@ -545,6 +579,11 @@ pub(crate) async fn update_profile(
         return Ok(Ok(()));
     }
     if renames {
+        // Links to reset the password go to the account's email.
+        if let Some(session_id) = session_id {
+            let evidence = Evidence::by_session(state, user_id, session_id).await?;
+            evidence.ok_or_else(evidence::ended)?;
+        }
         operations.push(replace("userName", Value::String(email.clone())));
     } else if record.provisioned.is_none() {
         operations.push(replace("userName", Value::String(record.user_name())));
@@ -901,6 +940,7 @@ mod tests {
             user_id: Uuid::nil(),
             session_id: Uuid::nil(),
             roles: vec!["view-profile".to_string()],
+            client_id: String::new(),
         };
         assert!(viewer.has_any_role(&["manage-account", "view-profile"]));
         assert!(!viewer.has_any_role(&["manage-account"]));
@@ -909,6 +949,7 @@ mod tests {
             user_id: Uuid::nil(),
             session_id: Uuid::nil(),
             roles: Vec::new(),
+            client_id: String::new(),
         };
         assert!(!empty.has_any_role(&["manage-account", "view-profile"]));
     }

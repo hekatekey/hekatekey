@@ -252,6 +252,12 @@ impl At {
         requested(&self.interaction.state.request) == Some(self.action)
     }
 
+    /// The session the user came with, if they did not sign in for this.
+    fn reused_session(&self) -> Option<Uuid> {
+        let signed_in = self.interaction.state.authenticated.is_some();
+        self.session_id.filter(|_| !signed_in)
+    }
+
     /// Whether there is no sign-in without it.
     fn is_enforced(&self) -> bool {
         self.demanded || self.interaction.state.must_change_password
@@ -292,6 +298,16 @@ async fn at_action(
         session_id,
     };
     Ok((at, cookies))
+}
+
+/// The page is shown: who came with a session may take their time at it.
+async fn opened(state: &HekatekeyState, at: &mut At) -> Result<(), ApiError> {
+    let opened = at.reused_session().map(|session| (at.action, session));
+    if opened.is_none() || at.interaction.state.action_opened == opened {
+        return Ok(());
+    }
+    at.interaction.state.action_opened = opened;
+    interaction::save(state, &at.interaction).await
 }
 
 /// The user did the action.
@@ -370,10 +386,13 @@ pub async fn action_page(
         Ok(interaction) => interaction,
         Err(response) => return response,
     };
-    let (at, cookies) = match at_action(&state, &headers, &client_ctx, interaction).await {
+    let (mut at, cookies) = match at_action(&state, &headers, &client_ctx, interaction).await {
         Ok(found) => found,
         Err(response) => return response,
     };
+    if let Err(e) = opened(&state, &mut at).await {
+        return e.into_response();
+    }
     let response = match at.action {
         RequiredAction::VerifyEmail => email_page(&state, &headers, &client_ctx, at).await,
         RequiredAction::ConfigureTotp => totp_page(&state, &headers, &client_ctx, at).await,
@@ -469,6 +488,15 @@ async fn totp_page(
         Ok(enrollment) => enrollment,
         Err(e) => return crate::internal_error("starting MFA enrollment", e).into_response(),
     };
+    // The secret is for the sign-in that began it: none is shown to one that
+    // has ended by now.
+    match evidence_of(state, &at.interaction, at.user_id, at.session_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return authorize::run_interaction(state, headers, client_ctx, at.interaction).await
+        }
+        Err(e) => return e.into_response(),
+    }
     let label = match account_label(state, at.org_id, at.user_id).await {
         Ok((_, label)) => label,
         Err(e) => return e.into_response(),
@@ -633,9 +661,15 @@ pub async fn action_submit(
                 for name in ["email", "firstName", "lastName"] {
                     body.insert(name.into(), Value::String(field(name)));
                 }
-                match account::update_profile(&state, org_id, user_id, client_ctx.clone(), &body)
-                    .await
-                {
+                let updated = account::update_profile(
+                    &state,
+                    org_id,
+                    user_id,
+                    at.reused_session(),
+                    client_ctx.clone(),
+                    &body,
+                );
+                match updated.await {
                     Ok(Ok(())) => Ok(Done::Success),
                     Ok(Err(errors)) if errors.iter().any(|e| e.field == "email") => {
                         Ok(Done::Again("action.error.email"))
@@ -647,9 +681,9 @@ pub async fn action_submit(
                 configure_totp(
                     &state,
                     &client_ctx,
-                    &mut interaction,
-                    user_id,
-                    org_id,
+                    &mut at.interaction,
+                    (user_id, org_id),
+                    at.session_id,
                     &field("totp"),
                 )
                 .await
@@ -731,8 +765,8 @@ async fn configure_totp(
     state: &HekatekeyState,
     client_ctx: &ClientContext,
     interaction: &mut Interaction,
-    user_id: Uuid,
-    org_id: Uuid,
+    (user_id, org_id): (Uuid, Uuid),
+    session_id: Option<Uuid>,
     typed: &str,
 ) -> Result<Done, ApiError> {
     let SecondFactorCode::Totp(code) = &SecondFactorCode::classify(typed) else {
@@ -758,20 +792,25 @@ async fn configure_totp(
         Err(e) => return Err(crate::internal_error("confirming MFA enrollment", e)),
     }
     crate::auth::mfa_routes::enrolled(state, client_ctx, user_id, org_id, 0).await;
-    second_factor_added(state, interaction, user_id).await
+    second_factor_added(state, interaction, user_id, session_id).await
 }
 
-/// What this interaction proves: without a sign-in of its own it uses the
-/// browser's session.
+/// What this interaction proves, or without a sign-in of its own the session
+/// it runs in; `None` if that has ended.
 async fn evidence_of(
     state: &HekatekeyState,
     interaction: &Interaction,
     user_id: Uuid,
-) -> Result<Evidence, crate::ApiError> {
+    session_id: Option<Uuid>,
+) -> Result<Option<Evidence>, crate::ApiError> {
     let done = interaction.state.authenticated.as_ref();
-    match done.and_then(|done| done.evidence) {
-        Some(evidence) => Ok(evidence),
-        None => Evidence::of(state, user_id).await,
+    match (done.and_then(|done| done.evidence), session_id) {
+        (Some(evidence), _) => {
+            let holds = evidence.holds(state, user_id, None).await?;
+            Ok(Some(evidence).filter(|_| holds))
+        }
+        (None, Some(session_id)) => Evidence::by_session(state, user_id, session_id).await,
+        (None, None) => Ok(None),
     }
 }
 
@@ -793,8 +832,11 @@ async fn second_factor_added(
     state: &HekatekeyState,
     interaction: &mut Interaction,
     user_id: Uuid,
+    session_id: Option<Uuid>,
 ) -> Result<Done, crate::ApiError> {
-    let evidence = evidence_of(state, interaction, user_id).await?;
+    let Some(evidence) = evidence_of(state, interaction, user_id, session_id).await? else {
+        return Ok(Done::Ended);
+    };
     let renewed = evidence.end_others(state, user_id).await?;
     renew(state, interaction, renewed).await?;
     Ok(Done::Success)
@@ -802,7 +844,7 @@ async fn second_factor_added(
 
 /// `UpdatePassword.processAction`: the two fields must match, the password
 /// pass the policy; "sign out from other devices" (checked by default)
-/// ends every session of the user but `keep`.
+/// ends every session of the user but `session_id`, this one.
 #[allow(clippy::too_many_arguments)]
 async fn update_password(
     state: &HekatekeyState,
@@ -810,7 +852,7 @@ async fn update_password(
     interaction: &mut Interaction,
     user_id: Uuid,
     org_id: Uuid,
-    keep: Option<Uuid>,
+    session_id: Option<Uuid>,
     new: &str,
     confirm: &str,
     logout_sessions: bool,
@@ -831,7 +873,9 @@ async fn update_password(
         }
         Err(e) => return Err(e),
     }
-    let evidence = evidence_of(state, interaction, user_id).await?;
+    let Some(evidence) = evidence_of(state, interaction, user_id, session_id).await? else {
+        return Ok(Done::Ended);
+    };
     let renewed = match password::set(state, user_id, new.to_string(), evidence).await {
         Ok(renewed) => renewed,
         Err(e)
@@ -871,7 +915,7 @@ async fn update_password(
         state
             .tokens
             .refresh
-            .revoke_families_for_user(user_id, keep)
+            .revoke_families_for_user(user_id, session_id)
             .await
             .map_err(|e| crate::internal_error("revoking refresh tokens", e))?;
         let sessions = state
@@ -879,7 +923,8 @@ async fn update_password(
             .list_active_sessions_for_user(user_id)
             .await
             .map_err(|e| crate::internal_error("listing sessions", e))?;
-        for session in sessions.iter().filter(|s| Some(s.session_id) != keep) {
+        let others = sessions.iter().filter(|s| Some(s.session_id) != session_id);
+        for session in others {
             if state
                 .sessions
                 .revoke_session(session.session_id)

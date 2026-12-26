@@ -89,13 +89,16 @@ impl MfaStore for PgMfaStore {
         // disable_totp first.
         let row = sqlx::query(
             "INSERT INTO hekatekey_mfa \
-                (user_id, org_id, secret_base32, confirmed_at, last_accepted_counter) \
-             VALUES ($1, $2, $3, NULL, NULL) \
+                (user_id, org_id, secret_base32, confirmed_at, last_accepted_counter, \
+                 sign_ins_since) \
+             VALUES ($1, $2, $3, NULL, NULL, \
+                     (SELECT sign_ins_since FROM hekatekey_users WHERE user_id = $1)) \
              ON CONFLICT (user_id) DO UPDATE \
                 SET org_id = EXCLUDED.org_id, \
                     secret_base32 = EXCLUDED.secret_base32, \
                     confirmed_at = NULL, \
                     last_accepted_counter = NULL, \
+                    sign_ins_since = EXCLUDED.sign_ins_since, \
                     updated_at = now() \
                 WHERE hekatekey_mfa.confirmed_at IS NULL \
              RETURNING user_id",
@@ -120,12 +123,22 @@ impl MfaStore for PgMfaStore {
 
     #[tracing::instrument(skip(self, code), fields(%user_id))]
     async fn confirm_totp_enrollment(&self, user_id: Uuid, code: &str) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // An event that ends sign-ins is before this or after it.
+        sqlx::query("SELECT 1 FROM hekatekey_users WHERE user_id = $1 FOR KEY SHARE")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        // Begun by a sign-in that has not ended since.
         let row = sqlx::query(
-            "SELECT secret_base32 FROM hekatekey_mfa \
-             WHERE user_id = $1 AND confirmed_at IS NULL",
+            "SELECT m.secret_base32 FROM hekatekey_mfa m \
+             JOIN hekatekey_users u ON u.user_id = m.user_id \
+                AND u.sign_ins_since IS NOT DISTINCT FROM m.sign_ins_since \
+             WHERE m.user_id = $1 AND m.confirmed_at IS NULL FOR UPDATE OF m",
         )
         .bind(user_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?
         .ok_or_else(|| Error::not_found("Mfa", user_id.to_string()))?;
@@ -136,25 +149,17 @@ impl MfaStore for PgMfaStore {
         let matched_counter = check_totp_code(&secret_base32, code, Utc::now())?
             .ok_or_else(|| Error::Forbidden("invalid TOTP code".to_string()))?;
 
-        // Same "still pending" guard as the SELECT above, re-checked
-        // atomically at write time so a concurrent confirm/disable call in
-        // between the SELECT and this UPDATE can't leave the row in an
-        // inconsistent state.
-        let result = sqlx::query(
+        sqlx::query(
             "UPDATE hekatekey_mfa \
              SET confirmed_at = now(), last_accepted_counter = $2, updated_at = now() \
              WHERE user_id = $1 AND confirmed_at IS NULL",
         )
         .bind(user_id)
         .bind(matched_counter as i64)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-
-        if result.rows_affected() == 0 {
-            return Err(Error::not_found("Mfa", user_id.to_string()));
-        }
-        Ok(())
+        tx.commit().await.map_err(db_err)
     }
 
     #[tracing::instrument(skip(self, code), fields(%user_id))]
@@ -188,16 +193,28 @@ impl MfaStore for PgMfaStore {
         // after an older code inside the skew window moved the counter
         // back (RFC 6238 §5.2: a code is accepted once). The single
         // statement also stops two concurrent requests replaying the same
-        // code from both returning `Ok(true)`.
+        // code from both returning `Ok(true)`. The seed is still the one the
+        // code was checked against, and one stored as it came is sealed now
+        // if this process has the key.
+        let sealed = match TotpSeedKeeper::is_sealed(&stored) {
+            true => stored.clone(),
+            false => self
+                .seeds
+                .seal(user_id, &stored)
+                .unwrap_or_else(|_| stored.clone()),
+        };
         let result = sqlx::query(
             "UPDATE hekatekey_mfa \
-             SET last_accepted_counter = $2, updated_at = now() \
+             SET last_accepted_counter = $2, secret_base32 = $4, updated_at = now() \
              WHERE user_id = $1 \
                AND confirmed_at IS NOT NULL \
+               AND secret_base32 = $3 \
                AND (last_accepted_counter IS NULL OR last_accepted_counter < $2)",
         )
         .bind(user_id)
         .bind(matched_counter as i64)
+        .bind(&stored)
+        .bind(&sealed)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;

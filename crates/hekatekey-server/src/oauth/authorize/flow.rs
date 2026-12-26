@@ -296,7 +296,7 @@ pub(super) struct Identity {
     fresh: bool,
     /// The only organization a federated sign-in holds in.
     federated_org: Option<Uuid>,
-    proof: Proof,
+    proof: Held,
 }
 
 pub(super) fn error(flow: &Flow, error: &'static str, description: &str) -> Rejection {
@@ -331,6 +331,7 @@ pub(super) async fn needs_fresh_login(
     state: &HekatekeyState,
     client: &OAuthClient,
     request: &AuthorizationRequest,
+    interaction: Option<&Interaction>,
     session: &BrowserSession,
 ) -> Result<bool, ApiError> {
     // `max_age=0` is `prompt=login` (OpenID Connect Core §3.1.2.1); any
@@ -342,10 +343,9 @@ pub(super) async fn needs_fresh_login(
     if client.needs_reauthentication(session.auth_time, request.max_age, Utc::now()) {
         return Ok(true);
     }
-    // Keycloak's `maxAuthAge` of an application-initiated action
-    // (`RequiredActionProvider.getMaxAuthAge`, 300 s by default).
-    if let Some(action) = required_action::requested(request) {
-        if required_action::needs_login(state, action, session.org_id, session.auth_time).await? {
+    let done = interaction.is_some_and(|i| i.state.kc_action_status.is_some());
+    if let Some(action) = required_action::requested(request).filter(|_| !done) {
+        if !may_run(state, action, session.org_id, interaction, session).await? {
             return Ok(true);
         }
     }
@@ -389,6 +389,27 @@ pub(super) async fn needs_fresh_login(
     Ok(false)
 }
 
+/// Whether the user of `session` may run `action` without signing in again:
+/// they did a short while ago (Keycloak's `maxAuthAge` of an action,
+/// `RequiredActionProvider.getMaxAuthAge`, 300 s by default) when its page was
+/// opened, and nothing ended their sign-ins since.
+async fn may_run(
+    state: &HekatekeyState,
+    action: RequiredAction,
+    org_id: Uuid,
+    interaction: Option<&Interaction>,
+    session: &BrowserSession,
+) -> Result<bool, ApiError> {
+    let opened = interaction.and_then(|i| i.state.action_opened);
+    if opened != Some((action, session.session_id))
+        && required_action::needs_login(state, action, org_id, session.auth_time).await?
+    {
+        return Ok(false);
+    }
+    let evidence = Evidence::by_session(state, session.user_id, session.session_id);
+    Ok(evidence.await?.is_some())
+}
+
 /// Decide the next step, doing everything that needs no user input on the
 /// way (establishing the session, reading consent, issuing the code).
 pub(crate) async fn advance(
@@ -413,18 +434,18 @@ pub(crate) async fn advance(
     }
 
     // 1. Who.
-    if forget_ended_sign_in(state, client_ctx, flow, None).await? {
-        return Ok(Step::Login);
-    }
+    let held = match forget_ended_sign_in(state, client_ctx, flow, None).await? {
+        InProgress::Ended => return Ok(Step::Login),
+        InProgress::Nothing => None,
+        InProgress::Held(held) => Some(held),
+    };
     let from_interaction = flow
         .interaction
         .as_ref()
         .and_then(|i| i.state.authenticated.clone());
-    let identity = if let Some((done, evidence)) =
-        from_interaction.and_then(|done| done.evidence.map(|evidence| (done, evidence)))
-    {
+    let identity = if let Some((done, proof)) = from_interaction.zip(held) {
         Identity {
-            proof: evidence.proof(),
+            proof,
             user_id: done.user_id,
             auth_time: done.auth_time,
             amr: done.amr,
@@ -443,7 +464,16 @@ pub(crate) async fn advance(
             .as_ref()
             .is_some_and(|i| i.state.signs_in_again);
         let usable = match flow.browser.as_ref().filter(|_| !again) {
-            Some(session) if !needs_fresh_login(state, &flow.client, &request, session).await? => {
+            Some(session)
+                if !needs_fresh_login(
+                    state,
+                    &flow.client,
+                    &request,
+                    flow.interaction.as_ref(),
+                    session,
+                )
+                .await? =>
+            {
                 Some(session.clone())
             }
             _ => None,
@@ -569,7 +599,8 @@ pub(crate) async fn advance(
     if crate::auth::evidence::not_yet(state, org_id).await? {
         return Err(page("access_denied", "error.sign_in_not_yet"));
     }
-    if forget_ended_sign_in(state, client_ctx, flow, Some(org_id)).await? {
+    let in_progress = forget_ended_sign_in(state, client_ctx, flow, Some(org_id)).await?;
+    if matches!(in_progress, InProgress::Ended) {
         return Ok(Step::Login);
     }
 
@@ -625,7 +656,12 @@ pub(crate) async fn advance(
         && crate::auth::new_password::expired(state, org_id, identity.user_id).await?;
     if expired && !identity.fresh {
         let change = RequiredAction::UpdatePassword;
-        if required_action::needs_login(state, change, org_id, identity.auth_time).await? {
+        let interaction = flow.interaction.as_ref();
+        let may = match &flow.browser {
+            Some(session) => may_run(state, change, org_id, interaction, session).await?,
+            None => false,
+        };
+        if !may {
             if prompt_none {
                 return Err(error(
                     flow,
@@ -913,10 +949,15 @@ async fn demand(
             return Ok(Step::Login);
         }
         // Set only by who has just signed in.
-        if !identity.fresh
-            && required_action::needs_login(state, action, org_id, identity.auth_time).await?
-        {
-            return Ok(Step::Login);
+        if !identity.fresh {
+            let interaction = flow.interaction.as_ref();
+            let may = match &flow.browser {
+                Some(session) => may_run(state, action, org_id, interaction, session).await?,
+                None => false,
+            };
+            if !may {
+                return Ok(Step::Login);
+            }
         }
     }
     // The headless API has no page for it: the browser runs it on resume.
@@ -972,17 +1013,24 @@ pub(crate) async fn organizations_claim(
     ))
 }
 
+/// The sign-in an interaction is in the middle of.
+enum InProgress {
+    Nothing,
+    Ended,
+    Held(Held),
+}
+
 /// Undo the sign-in of this interaction when it may no longer be finished
 /// ([`crate::auth::evidence`]), in `org_id` once it is known, or when the
-/// session it started was ended. Whether it did.
+/// session it started was ended.
 async fn forget_ended_sign_in(
     state: &HekatekeyState,
     client_ctx: &ClientContext,
     flow: &mut Flow,
     org_id: Option<Uuid>,
-) -> Result<bool, Rejection> {
+) -> Result<InProgress, Rejection> {
     let Some(interaction) = flow.interaction.as_ref() else {
-        return Ok(false);
+        return Ok(InProgress::Nothing);
     };
     let progress = &interaction.state;
     let authenticated = progress.authenticated.as_ref();
@@ -991,22 +1039,24 @@ async fn forget_ended_sign_in(
         .map(|done| (done.user_id, done.evidence))
         .or_else(|| pending.map(|pending| (pending.user_id, pending.evidence)))
     else {
-        return Ok(false);
+        return Ok(InProgress::Nothing);
     };
-    let mut holds = match evidence {
-        Some(evidence) => evidence.holds(state, user_id, org_id).await?,
-        None => false,
+    let mut held = match evidence {
+        Some(evidence) => evidence.check(state, user_id, org_id).await?,
+        None => None,
     };
-    if let Some(session_id) = progress.session_id.filter(|_| holds) {
+    if let Some(session_id) = progress.session_id.filter(|_| held.is_some()) {
         let session = super::super::interaction::session_by_id(state, session_id);
-        holds = session.await?.is_some();
+        if session.await?.is_none() {
+            held = None;
+        }
     }
-    if holds {
-        return Ok(false);
+    if let Some(held) = held {
+        return Ok(InProgress::Held(held));
     }
     crate::auth::evidence::record_ended(state, client_ctx, user_id, org_id).await;
     sign_in_again(state, flow).await?;
-    Ok(true)
+    Ok(InProgress::Ended)
 }
 
 /// Start the sign-in of this interaction over: the session it started ends,

@@ -62,6 +62,8 @@ use crate::session_lifetimes::{
 };
 use crate::signing_key::KeyEncryptionKey;
 use crate::slug::{is_valid_slug, SLUG_RULE};
+use crate::totp_seed::TotpSeedKeeper;
+use zeroize::Zeroizing;
 
 // ── applying a plan ──────────────────────────────────────────────────────
 
@@ -122,8 +124,21 @@ impl std::fmt::Debug for GeneratedSecret {
     }
 }
 
-/// How [`KeycloakImporter::import`] runs.
-#[derive(Clone, Debug, Default)]
+/// What becomes of the TOTP seeds of an import.
+#[derive(Clone, Debug)]
+pub enum TotpSeeds {
+    /// Sealed with this before they are stored, and those an earlier import
+    /// left too. What a running server passes.
+    Sealed(Arc<TotpSeedKeeper>),
+    /// Stored as they came, until a server is unsealed
+    /// ([`crate::mfa::MfaStore::seal_stored_seeds`]) or the user's next code
+    /// is accepted: only for the command line without the unseal passphrase.
+    AsTheyCame,
+}
+
+/// How [`KeycloakImporter::import`] runs. Nothing is assumed about the TOTP
+/// seeds: every run says.
+#[derive(Clone, Debug)]
 pub struct ImportRun {
     /// Roll back at the end.
     pub dry_run: bool,
@@ -133,6 +148,19 @@ pub struct ImportRun {
     /// What the realm's SAML signing key is sealed with. Without it the key
     /// is reported and left out.
     pub kek: Option<Arc<KeyEncryptionKey>>,
+    pub totp_seeds: TotpSeeds,
+}
+
+impl ImportRun {
+    /// A run that writes the realm and nothing deployment-wide.
+    pub fn new(totp_seeds: TotpSeeds) -> Self {
+        ImportRun {
+            dry_run: false,
+            apply_global_settings: false,
+            kek: None,
+            totp_seeds,
+        }
+    }
 }
 
 /// A random secret for clients whose export masked theirs.
@@ -536,7 +564,7 @@ pub struct PlannedUser {
     /// A PHC string [`crate::credential::verify_password`] accepts.
     pub password_hash: Option<String>,
     /// The TOTP secret, base32 (Hekatekey's `hekatekey_mfa` form).
-    pub totp_secret_base32: Option<String>,
+    pub totp_secret_base32: Option<Zeroizing<String>>,
     /// The directory entry the user comes from.
     pub directory: Option<PlannedLink>,
     /// What the user must do before signing in, when the import makes them a
@@ -2340,7 +2368,9 @@ struct OtpCredentialData {
 /// A Keycloak `otp` credential's secret as base32. Keycloak keys the HMAC
 /// with the secret string's bytes (its QR code shows their base32), so the
 /// same authenticator app keeps working.
-pub fn totp_secret_from_keycloak(credential: &CredentialExport) -> Result<String, String> {
+pub fn totp_secret_from_keycloak(
+    credential: &CredentialExport,
+) -> Result<Zeroizing<String>, String> {
     let secret: SecretData = serde_json::from_str(credential.secret_data.as_deref().unwrap_or(""))
         .map_err(|_| "unreadable secretData".to_string())?;
     let data: OtpCredentialData =
@@ -2359,7 +2389,8 @@ pub fn totp_secret_from_keycloak(credential: &CredentialExport) -> Result<String
     if bytes.len() < 16 {
         return Err("the secret is shorter than 128 bits".to_string());
     }
-    Ok(totp_rs::Secret::new(bytes.into_boxed_slice()).to_base32())
+    let secret = totp_rs::Secret::new(bytes.into_boxed_slice()).to_base32();
+    Ok(Zeroizing::new(secret))
 }
 
 #[cfg(test)]

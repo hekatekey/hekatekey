@@ -17,16 +17,17 @@ use std::sync::Arc;
 use hekatekey_identity::credential::{
     hash_password, password_needs_rehash, Authenticator, CredentialStore, PasswordAuthenticator,
 };
-use hekatekey_identity::keycloak_import::ImportRun;
 use hekatekey_identity::keycloak_import::{
     parse_realm_export, plan_import, Finding, ImportOptions, ImportPlan, Severity,
 };
+use hekatekey_identity::keycloak_import::{ImportRun, TotpSeeds};
 use hekatekey_identity::oauth_client::{RegistrationPolicy, GRANT_PASSWORD};
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::password_reset::PasswordResetStore;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::scim::store::{AccountEmail, UserWrite};
 use hekatekey_identity::session::{SessionLimits, SessionStore};
+use hekatekey_identity::totp_seed::TotpSeedKeeper;
 use hekatekey_postgres::keycloak_import::import;
 use hekatekey_postgres::keycloak_store::{hekatekey_client_id, role_claims};
 use hekatekey_postgres::{
@@ -130,7 +131,13 @@ async fn the_fixture_with_a_wildcard_redirect_is_refused_by_default() {
     let Some((pool, db)) = isolated_pool("blocked").await else {
         return;
     };
-    let err = import(&pool, &plan, &administrator_policy(), &ImportRun::default()).await;
+    let err = import(
+        &pool,
+        &plan,
+        &administrator_policy(),
+        &ImportRun::new(TotpSeeds::AsTheyCame),
+    )
+    .await;
     assert!(err.is_err());
     assert_eq!(
         count(&pool, "SELECT count(*) FROM hekatekey_organizations").await,
@@ -147,9 +154,14 @@ async fn keycloak_users_sign_in_with_their_original_passwords_and_are_rehashed()
     };
     let plan = plan(options());
     assert!(!plan.is_blocked(), "{:#?}", plan.findings);
-    let summary = import(&pool, &plan, &administrator_policy(), &ImportRun::default())
-        .await
-        .expect("import");
+    let summary = import(
+        &pool,
+        &plan,
+        &administrator_policy(),
+        &ImportRun::new(TotpSeeds::AsTheyCame),
+    )
+    .await
+    .expect("import");
     assert!(summary.organization_created);
     assert_eq!(summary.clients_created, 2);
     assert_eq!(
@@ -449,9 +461,14 @@ async fn re_import_is_idempotent_and_keeps_changed_passwords() {
     };
     let plan = plan(options());
     let policy = administrator_policy();
-    let first = import(&pool, &plan, &policy, &ImportRun::default())
-        .await
-        .unwrap();
+    let first = import(
+        &pool,
+        &plan,
+        &policy,
+        &ImportRun::new(TotpSeeds::AsTheyCame),
+    )
+    .await
+    .unwrap();
 
     // Bob signs in (rehash); carol changes her password in Hekatekey.
     let orgs = Arc::new(PgOrganizationStore::new(pool.clone()));
@@ -490,9 +507,14 @@ async fn re_import_is_idempotent_and_keeps_changed_passwords() {
     for t in tables {
         before.push(count(&pool, &format!("SELECT count(*) FROM {t}")).await);
     }
-    let second = import(&pool, &plan, &policy, &ImportRun::default())
-        .await
-        .unwrap();
+    let second = import(
+        &pool,
+        &plan,
+        &policy,
+        &ImportRun::new(TotpSeeds::AsTheyCame),
+    )
+    .await
+    .unwrap();
     let mut after = Vec::new();
     for t in tables {
         after.push(count(&pool, &format!("SELECT count(*) FROM {t}")).await);
@@ -530,7 +552,13 @@ async fn nobody_waits_for_an_import_to_sign_in() {
     };
     let mut plan = plan(options());
     let policy = administrator_policy();
-    let first = import(&pool, &plan, &policy, &ImportRun::default()).await;
+    let first = import(
+        &pool,
+        &plan,
+        &policy,
+        &ImportRun::new(TotpSeeds::AsTheyCame),
+    )
+    .await;
     let org_id = first.unwrap().org_id;
     plan.display_name = "Renamed".into();
 
@@ -547,7 +575,7 @@ async fn nobody_waits_for_an_import_to_sign_in() {
     let importing = tokio::spawn(async move {
         let run = ImportRun {
             dry_run: true,
-            ..ImportRun::default()
+            ..ImportRun::new(TotpSeeds::AsTheyCame)
         };
         import(&importer, &plan, &policy, &run).await
     });
@@ -582,21 +610,45 @@ async fn an_import_ends_the_sign_ins_of_whom_it_disables() {
     };
     let mut plan = plan(options());
     let policy = administrator_policy();
-    let summary = import(&pool, &plan, &policy, &ImportRun::default()).await;
+    let summary = import(
+        &pool,
+        &plan,
+        &policy,
+        &ImportRun::new(TotpSeeds::AsTheyCame),
+    )
+    .await;
     let org_id = summary.unwrap().org_id;
     let orgs = PgOrganizationStore::new(pool.clone());
     let id = async |email: &str| orgs.get_user_by_email(email).await.unwrap().user_id;
     let alice = id("alice@acme.example.test").await;
     let bob = id("bob@acme.example.test").await;
     let admin = hekatekey_postgres::storage(pool.clone()).admin;
-    let began = admin.access_state(Some(alice), org_id).await.unwrap();
 
     for user in &mut plan.users {
         user.enabled &= user.username != "alice";
     }
-    import(&pool, &plan, &policy, &ImportRun::default())
+    // A sign-in made while the import is still writing saw her enabled, so
+    // the event is after it: when the import ends.
+    let mut gate = pool.begin().await.unwrap();
+    let last = plan.users.iter().rev().find_map(|user| user.email.clone());
+    sqlx::query("SELECT 1 FROM hekatekey_users WHERE email = $1 FOR UPDATE")
+        .bind(last.unwrap())
+        .execute(&mut *gate)
         .await
         .unwrap();
+    let importer = pool.clone();
+    let importing = tokio::spawn(async move {
+        let run = ImportRun::new(TotpSeeds::AsTheyCame);
+        import(&importer, &plan, &policy, &run).await
+    });
+    let blocked = "SELECT count(*) FROM pg_stat_activity \
+                   WHERE datname = current_database() AND wait_event_type = 'Lock'";
+    while count(&pool, blocked).await == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let began = admin.access_state(Some(alice), org_id).await.unwrap();
+    gate.rollback().await.unwrap();
+    importing.await.unwrap().unwrap();
     admin.set_user_disabled(alice, false).await.unwrap();
     for (user, ended) in [(alice, true), (bob, false)] {
         let now = admin.access_state(Some(user), org_id).await.unwrap();
@@ -616,7 +668,7 @@ async fn a_re_import_never_takes_the_last_owner() {
     let policy = administrator_policy();
     let mut owned = options();
     owned.role_map.insert("app-admin".into(), Role::Owner);
-    let run = ImportRun::default();
+    let run = ImportRun::new(TotpSeeds::AsTheyCame);
     let first = import(&pool, &plan(owned.clone()), &policy, &run).await;
     let org_id = first.unwrap().org_id;
     let owners = "SELECT count(*) FROM hekatekey_memberships WHERE role = 'owner'";
@@ -692,6 +744,94 @@ async fn a_re_import_never_takes_the_last_owner() {
 }
 
 #[tokio::test]
+async fn imported_totp_seeds_are_sealed_with_the_key_of_the_run() {
+    let Some((pool, db)) = isolated_pool("seeds").await else {
+        return;
+    };
+    let plan = plan(options());
+    let policy = administrator_policy();
+    let stored = || async {
+        sqlx::query_as::<_, (Uuid, String)>("SELECT user_id, secret_base32 FROM hekatekey_mfa")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let without = ImportRun::new(TotpSeeds::AsTheyCame);
+    import(&pool, &plan, &policy, &without).await.unwrap();
+    let (user, seed) = stored().await;
+    assert!(!TotpSeedKeeper::is_sealed(&seed));
+
+    // One an import left as it came is sealed by the next too, and none is
+    // ever written as it came.
+    let seeds = Arc::new(TotpSeedKeeper::default());
+    seeds.install_key(&[7; 32]);
+    let with = ImportRun::new(TotpSeeds::Sealed(seeds.clone()));
+    import(&pool, &plan, &policy, &with).await.unwrap();
+    let (_, sealed) = stored().await;
+    assert!(TotpSeedKeeper::is_sealed(&sealed));
+    assert_eq!(seeds.open(user, &sealed).unwrap().as_str(), seed);
+
+    sqlx::raw_sql(
+        "DELETE FROM hekatekey_mfa; \
+         ALTER TABLE hekatekey_mfa ADD CHECK (starts_with(secret_base32, 'v1.'))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let rehearsed = ImportRun {
+        dry_run: true,
+        ..with.clone()
+    };
+    for run in [&rehearsed, &with] {
+        let summary = import(&pool, &plan, &policy, run).await.unwrap();
+        assert_eq!(summary.totp_imported, 1);
+    }
+    let (user, sealed) = stored().await;
+    assert_eq!(seeds.open(user, &sealed).unwrap().as_str(), seed);
+
+    // A sealed one is left alone, so whoever signs in with it does not wait.
+    let mut signing_in = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM hekatekey_mfa FOR UPDATE")
+        .execute(&mut *signing_in)
+        .await
+        .unwrap();
+    let again = import(&pool, &plan, &policy, &with);
+    let again = tokio::time::timeout(std::time::Duration::from_secs(20), again).await;
+    again.expect("nothing to wait for").unwrap();
+    signing_in.rollback().await.unwrap();
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_organization_deleted_meanwhile_is_not_found() {
+    let Some((pool, db)) = isolated_pool("gone").await else {
+        return;
+    };
+    let policy = administrator_policy();
+    let run = ImportRun::new(TotpSeeds::AsTheyCame);
+    import(&pool, &plan(options()), &policy, &run)
+        .await
+        .unwrap();
+    let mut deleting = pool.begin().await.unwrap();
+    sqlx::query("DELETE FROM hekatekey_organizations")
+        .execute(&mut *deleting)
+        .await
+        .unwrap();
+    let importing = tokio::spawn({
+        let pool = pool.clone();
+        async move { import(&pool, &plan(options()), &policy, &run).await }
+    });
+    let waits = "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'";
+    while count(&pool, waits).await == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    deleting.commit().await.unwrap();
+    assert!(importing.await.unwrap().unwrap_err().is_not_found());
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn dry_run_reports_real_counts_and_writes_nothing() {
     let Some((pool, db)) = isolated_pool("dryrun").await else {
         return;
@@ -703,7 +843,7 @@ async fn dry_run_reports_real_counts_and_writes_nothing() {
         &administrator_policy(),
         &ImportRun {
             dry_run: true,
-            ..ImportRun::default()
+            ..ImportRun::new(TotpSeeds::AsTheyCame)
         },
     )
     .await
@@ -754,7 +894,7 @@ async fn an_existing_account_joins_without_its_password_being_replaced() {
         &pool,
         &plan(options()),
         &administrator_policy(),
-        &ImportRun::default(),
+        &ImportRun::new(TotpSeeds::AsTheyCame),
     )
     .await
     .unwrap();
@@ -798,15 +938,25 @@ async fn a_partial_export_with_masked_secrets_gets_a_fresh_secret_once() {
     let plan = plan_import(&export, &options(), &mut || {
         "fresh-secret-value".to_string()
     });
-    let summary = import(&pool, &plan, &administrator_policy(), &ImportRun::default())
-        .await
-        .unwrap();
+    let summary = import(
+        &pool,
+        &plan,
+        &administrator_policy(),
+        &ImportRun::new(TotpSeeds::AsTheyCame),
+    )
+    .await
+    .unwrap();
     assert_eq!(summary.users_created, 0);
     assert_eq!(summary.generated_secrets.len(), 1);
     assert_eq!(summary.generated_secrets[0].keycloak_client_id, "webapp");
-    let again = import(&pool, &plan, &administrator_policy(), &ImportRun::default())
-        .await
-        .unwrap();
+    let again = import(
+        &pool,
+        &plan,
+        &administrator_policy(),
+        &ImportRun::new(TotpSeeds::AsTheyCame),
+    )
+    .await
+    .unwrap();
     assert!(
         again.generated_secrets.is_empty(),
         "the secret is not rotated by a re-run"
@@ -919,9 +1069,14 @@ async fn saml_clients_come_with_their_roles_ids_and_signing_key() {
 
     let policy = administrator_policy();
     let kek = Arc::new(KeyEncryptionKey::from_bytes(&[7; 32]).unwrap());
-    let without = import(&pool, &plan, &policy, &ImportRun::default())
-        .await
-        .unwrap();
+    let without = import(
+        &pool,
+        &plan,
+        &policy,
+        &ImportRun::new(TotpSeeds::AsTheyCame),
+    )
+    .await
+    .unwrap();
     assert_eq!(without.clients_created, 4);
     assert!(told(&without.findings, "realm.keys").contains("--unseal-passphrase-file"));
     assert!(told(&without.findings, "client:third").contains("\"portal\""));
@@ -931,7 +1086,7 @@ async fn saml_clients_come_with_their_roles_ids_and_signing_key() {
 
     let run = ImportRun {
         kek: Some(kek),
-        ..ImportRun::default()
+        ..ImportRun::new(TotpSeeds::AsTheyCame)
     };
     let again = import(&pool, &plan, &policy, &run).await.unwrap();
     assert_eq!((again.clients_created, again.clients_updated), (0, 4));
@@ -1000,9 +1155,14 @@ async fn an_import_never_takes_a_name_or_an_account_it_does_not_own() {
     }
     let parsed = parse_realm_export(export.to_string().as_bytes()).unwrap();
     let plan = plan_import(&parsed, &options(), &mut || "s".to_string());
-    let summary = import(&pool, &plan, &policy, &ImportRun::default())
-        .await
-        .unwrap();
+    let summary = import(
+        &pool,
+        &plan,
+        &policy,
+        &ImportRun::new(TotpSeeds::AsTheyCame),
+    )
+    .await
+    .unwrap();
     assert_eq!(summary.users_created, 5);
     assert!(summary
         .findings
@@ -1029,7 +1189,10 @@ async fn an_import_leaves_a_member_who_only_has_the_same_name() {
     let Some((pool, db)) = isolated_pool("same_name").await else {
         return;
     };
-    let (policy, run) = (administrator_policy(), ImportRun::default());
+    let (policy, run) = (
+        administrator_policy(),
+        ImportRun::new(TotpSeeds::AsTheyCame),
+    );
     let plan = plan(options());
     let mut empty = plan.clone();
     empty.users.clear();
@@ -1091,7 +1254,10 @@ async fn a_re_import_never_removes_an_email() {
     let Some((pool, db)) = isolated_pool("keeps_email").await else {
         return;
     };
-    let (policy, run) = (administrator_policy(), ImportRun::default());
+    let (policy, run) = (
+        administrator_policy(),
+        ImportRun::new(TotpSeeds::AsTheyCame),
+    );
     import(&pool, &plan(options()), &policy, &run)
         .await
         .unwrap();

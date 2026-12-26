@@ -169,17 +169,17 @@ pub(crate) async fn password_grant(
         return Err(refused("password_expired", error).await);
     }
     // The password may have been replaced while it was being checked.
-    let holds = evidence.holds(state, user.user_id, Some(org_id)).await;
-    if !holds.map_err(failed)? {
+    let held = evidence.check(state, user.user_id, Some(org_id)).await;
+    let Some(held) = held.map_err(failed)? else {
         return Err(refused("signed_out", wrong_credentials()).await);
-    }
+    };
     let asked = required_actions::outstanding(state, org_id, user.user_id).await;
     if !asked.map_err(failed)?.is_empty() {
         let error = OAuthError::invalid_grant(required_actions::NOT_SET_UP);
         return Err(refused("required_actions", error).await);
     }
 
-    let mut authentication = SignedIn::by_password(method, evidence.proof());
+    let mut authentication = SignedIn::by_password(method, held);
     if federated_org.is_some() {
         authentication.amr = vouched_by_directory(authentication.amr);
     }

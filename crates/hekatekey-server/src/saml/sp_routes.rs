@@ -405,7 +405,22 @@ async fn accept(
         return Err(bad_request("SAML assertion has already been consumed"));
     }
 
-    // 4. Find, link or provision the account, and check its standing.
+    // 4. The application's request the sign-in is for must still be open. The
+    //    browser's cookie does not come with a form another site posts, but
+    //    this is the browser that request was checked against.
+    let mut interaction = match request.as_ref().and_then(|r| r.interaction_id) {
+        Some(id) => Some(
+            interaction::load_bound(state, id, None)
+                .await?
+                .filter(|interaction| account::can_continue(interaction, org_id))
+                .ok_or_else(|| {
+                    bad_request("the sign-in request has expired: start again from the application")
+                })?,
+        ),
+        None => None,
+    };
+
+    // 5. Find, link or provision the account, and check its standing.
     let began_at = evidence::begin(state).await?;
     let identity = upstream_identity(&assertion);
     let resolved = account::resolve(
@@ -449,32 +464,26 @@ async fn accept(
             .map_err(|e| internal_error("storing a provisioned user's profile", e))?;
     }
 
-    // 5. The application's request the sign-in is for must still be open. The
-    //    browser's cookie does not come with a form another site posts, but
-    //    this is the browser that request was checked against.
-    let mut interaction = match request.as_ref().and_then(|r| r.interaction_id) {
-        Some(id) => Some(
-            interaction::load_bound(state, id, None)
-                .await?
-                .filter(|interaction| account::can_continue(interaction, org_id))
-                .ok_or_else(|| {
-                    bad_request("the sign-in request has expired: start again from the application")
-                })?,
-        ),
-        None => None,
-    };
-
     // 6. The groups the provider decides about.
     group_sync::apply(state, ctx, provider, user_id, &assertion.groups).await?;
 
     // 7. Start the session and go on by a navigation, which carries cookies.
-    let evidence = Evidence::since(state, user_id, began_at).await?;
-    let evidence = evidence.by_provider(org_id, provider.id, Protocol::Saml);
+    let by_provider = Evidence::since(state, user_id, began_at)
+        .await?
+        .map(|evidence| evidence.by_provider(org_id, provider.id, Protocol::Saml));
+    let held = match by_provider {
+        Some(evidence) => evidence.check(state, user_id, Some(org_id)).await?,
+        None => None,
+    };
+    let (Some(evidence), Some(held)) = (by_provider, held) else {
+        evidence::record_ended(state, ctx, user_id, Some(org_id)).await;
+        return Err(evidence::ended());
+    };
     let mut signed_in = SignedIn {
         auth_time: now,
         amr: vec![AMR_FEDERATED.to_string(), "saml".to_string()],
         remember_me: interaction.as_ref().is_some_and(|i| i.state.remember_me),
-        proof: evidence.proof(),
+        proof: held,
     };
     let waiting = interaction.as_ref();
     let started = account::start_session(state, ctx, org_id, user_id, &signed_in, waiting);

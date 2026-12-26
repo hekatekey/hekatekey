@@ -453,6 +453,45 @@ async fn a_sign_in_waiting_at_a_page_ends_with_its_provider() {
     corp.realm.finish().await;
 }
 
+/// The provider is disabled while its answer is being read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_disabled_meanwhile_signs_nobody_in() {
+    let Some(corp) = Corp::new("saml_idp_meanwhile").await else {
+        return;
+    };
+    corp.sign_in(user("ada@acme.test")).await;
+    let request = application(&corp.realm).await;
+    let url = authorize_url(&corp.realm, &request, AUTHORIZE[1]);
+    let browser = Browser::new(&corp.realm.app);
+    let page = browser.open(&url).await.page();
+    let href = page.attr("a#idp-corp", "href").unwrap();
+    let started = browser.get(&href).await;
+
+    let mut held = corp.realm.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM hekatekey_saml_auth_requests FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let answered = corp.answer(&browser, &started, user("ada@acme.test"));
+    let disabled = async {
+        let blocked = "SELECT count(*) FROM pg_stat_activity \
+                       WHERE datname = current_database() AND wait_event_type = 'Lock'";
+        while sqlx::query_scalar::<_, i64>(blocked)
+            .fetch_one(&corp.realm.pool)
+            .await
+            .unwrap()
+            == 0
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        corp.configure(json!({ "enabled": false })).await;
+        held.rollback().await.unwrap();
+    };
+    let (_, ()) = tokio::join!(answered, disabled);
+    assert!(signed_in_as(&browser).await.is_null());
+    corp.realm.finish().await;
+}
+
 /// `name=value` of the cookies `page` sets, and whether each is `Lax`.
 fn set_cookies(page: &Page) -> Vec<(String, bool)> {
     page.headers
@@ -680,6 +719,54 @@ async fn another_browser_neither_starts_nor_finishes_the_sign_in() {
     assert_eq!(late.status, 400, "{}", late.body);
     assert_eq!(theirs.get("/auth/me").await.status, 401);
 
+    corp.realm.finish().await;
+}
+
+/// Neither an account nor a link, of somebody new or of a member the
+/// provider's email would link.
+#[tokio::test]
+async fn a_refused_sign_in_leaves_nothing() {
+    let Some(corp) = Corp::new("saml_idp_nothing").await else {
+        return;
+    };
+    corp.configure(json!({ "linkByEmail": true })).await;
+    let (app, owner) = (&corp.realm.app, &corp.realm.owner.api);
+    add_member(app, owner, "member@acme.test", "member").await;
+    let request = application(&corp.realm).await;
+    let left = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT (SELECT count(*) FROM hekatekey_users) \
+                  + (SELECT count(*) FROM hekatekey_saml_federated_identities)",
+        )
+        .fetch_one(&corp.realm.pool)
+        .await
+        .unwrap()
+    };
+    let before = left().await;
+    for email in ["ada@acme.test", "member@acme.test"] {
+        for old in [false, true] {
+            let request = match old {
+                true => request.clone().set("prompt", "login"),
+                false => request.clone(),
+            };
+            let browser = Browser::new(&corp.realm.app);
+            let page = browser.open(&request.url(&corp.realm.app.base)).await;
+            let href = page.page().attr("a#idp-corp", "href").unwrap();
+            let started = browser.get(&href).await;
+            let mut says = user(email);
+            if old {
+                says = says.ago(Duration::minutes(10));
+            } else {
+                sqlx::query("DELETE FROM hekatekey_interactions")
+                    .execute(&corp.realm.pool)
+                    .await
+                    .unwrap();
+            }
+            let answered = corp.answer(&browser, &started, says).await;
+            assert_eq!(answered.status, 400, "{email}, {old}: {}", answered.body);
+            assert_eq!(left().await, before, "{email}, {old}");
+        }
+    }
     corp.realm.finish().await;
 }
 

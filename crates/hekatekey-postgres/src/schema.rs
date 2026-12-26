@@ -1105,13 +1105,13 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         sql: crate::broker_store::SETTINGS_MIGRATIONS,
     },
     Migration {
-        version: "0028_sign_ins",
+        version: "0029_sign_ins",
         description:
             "When sign-ins in progress ended, and whom a password reset link was mailed to",
         sql: crate::session_store::SIGN_IN_MIGRATIONS,
     },
     Migration {
-        version: "0029_required_actions",
+        version: "0030_required_actions",
         description: "What members must do before signing in, and the actions each realm uses",
         sql: crate::required_action_store::MIGRATIONS,
     },

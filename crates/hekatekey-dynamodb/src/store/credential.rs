@@ -71,8 +71,9 @@ impl CredentialStore for DynamoCredentialStore {
             let mut tx = Tx::new();
             let user = tx.check(&self.table, user_key(user_id), Expr::exists());
             let unchanged = match &current {
-                Some(item) => Expr::new("password_hash = :current")
-                    .value(":current", item.str("password_hash")?),
+                Some(item) => Expr::new("password_hash = :current AND set_at = :set_at")
+                    .value(":current", item.str("password_hash")?)
+                    .value(":set_at", set_at(item)?),
                 None => Expr::absent(),
             };
             let item = credential_item(user_id, password_hash, found.0);

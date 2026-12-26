@@ -142,11 +142,12 @@ async fn approver(
                 && progress.session_id == Some(session.session_id)
         })
         .and_then(|progress| progress.authenticated);
-    Ok(match done.and_then(|done| done.evidence) {
-        Some(evidence) => SignedIn {
-            proof: evidence.proof(),
-            ..signed_in
-        },
+    let held = match done.and_then(|done| done.evidence) {
+        Some(evidence) => evidence.check(state, session.user_id, None).await?,
+        None => None,
+    };
+    Ok(match held {
+        Some(proof) => SignedIn { proof, ..signed_in },
         None => signed_in,
     })
 }
@@ -415,6 +416,8 @@ pub async fn approve_submit(
         Ok(Decided::Approved) => outcome(&state, &request, locale, "approved").await,
         Ok(Decided::Denied) => outcome(&state, &request, locale, "denied").await,
         Ok(Decided::Closed) => outcome(&state, &request, locale, "expired").await,
+        // The sign-in ended since it was looked at.
+        Err(e) if e.code == Some(crate::SIGN_IN_AGAIN) => again,
         Err(e) => e.into_response(),
     }
 }
