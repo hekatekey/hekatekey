@@ -108,7 +108,7 @@ impl OAuthClients {
             replay: storage.jwt_replay.clone(),
             federation: storage.federated_identities.clone(),
             salts: storage.subject_salt.clone(),
-            fetcher: Arc::new(SafeFetcher::new()),
+            fetcher: Arc::new(SafeFetcher::new(Arc::default())),
             documents: cimd::CimdResolver::default(),
             remote_keys: RemoteKeySets::default(),
             subject: tokio::sync::OnceCell::new(),

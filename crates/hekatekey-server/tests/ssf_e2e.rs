@@ -28,7 +28,7 @@ use hekatekey_identity::ssf::set::{single_event, verify_set};
 use hekatekey_identity::ssf::{SSF_STREAM_UPDATED, SSF_VERIFICATION};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use serde_json::{json, Map, Value};
-use testing::{isolated_pool, oidc, spawn, App};
+use testing::{isolated_pool, oidc, spawn, spawn_with_outbound, App};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
@@ -215,7 +215,7 @@ struct Pushed {
 
 struct PushReceiver {
     port: u16,
-    ca_pem: String,
+    ca_der: Vec<u8>,
     received: Arc<Mutex<Vec<Pushed>>>,
     /// Statuses to answer, in order; 202 once empty.
     answers: Arc<Mutex<VecDeque<(u16, String)>>>,
@@ -319,7 +319,7 @@ impl PushReceiver {
         });
         PushReceiver {
             port,
-            ca_pem: ca.pem(),
+            ca_der: ca.der().to_vec(),
             received,
             answers,
         }
@@ -1048,13 +1048,10 @@ async fn push_delivers_with_the_receivers_header_retries_and_verifies_tls() {
     };
     let trusted = PushReceiver::start().await;
     let untrusted = PushReceiver::start().await;
-    let app = spawn(
+    let app = spawn_with_outbound(
         &pool,
-        settings(json!({ "push": {
-            "timeoutMs": 5000,
-            "trustedCertificates": [trusted.ca_pem],
-            "allowedPrivateHosts": ["localhost"],
-        } })),
+        settings(json!({ "push": { "timeoutMs": 5000 } })),
+        testing::tls::outbound(&trusted.ca_der, &["localhost"]),
     )
     .await;
     let (owner, _) = signup(&app, "ada@a.test", "A").await;
@@ -1168,9 +1165,10 @@ async fn push_never_reaches_private_addresses_unless_the_operator_allows_the_hos
         return;
     };
     let target = PushReceiver::start().await;
-    let app = spawn(
+    let app = spawn_with_outbound(
         &pool,
-        settings(json!({ "push": { "trustedCertificates": [target.ca_pem] } })),
+        settings(json!({})),
+        testing::tls::outbound(&target.ca_der, &[]),
     )
     .await;
     let (owner, _) = signup(&app, "ada@a.test", "A").await;
@@ -1200,7 +1198,7 @@ async fn push_never_reaches_private_addresses_unless_the_operator_allows_the_hos
             .unwrap();
     assert_eq!(errors.len(), 2);
     for error in errors {
-        assert!(error.contains("does not send to"), "{error}");
+        assert!(error.contains("not one this server connects to"), "{error}");
     }
     db.cleanup().await;
 }

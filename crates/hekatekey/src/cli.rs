@@ -4,10 +4,12 @@ use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use hekatekey_server::outbound::Outbound;
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_http::{
     Bytes, HttpClient, HttpError, Request as OtelRequest, Response as OtelResponse,
@@ -74,8 +76,8 @@ pub struct DatabaseArgs {
     /// Postgres connection URL. Overrides the configuration file.
     #[arg(long)]
     pub database_url: Option<String>,
-    /// The configuration file (`database_url` and optional `[smtp]` and
-    /// `[telemetry]`).
+    /// The configuration file (`database_url` and optional `[smtp]`,
+    /// `[outbound]` and `[telemetry]`).
     /// Default: ./hekatekey.toml when it exists.
     #[arg(long)]
     pub config: Option<PathBuf>,
@@ -174,19 +176,7 @@ pub struct OpenapiArgs {
 
 pub async fn run(cli: Cli) -> ExitCode {
     let result = match cli.command {
-        Command::Serve(args) => match config::load(args.database.config.as_deref()) {
-            Ok((config_path, cfg)) => {
-                match init_logging(&cli.log_level, cli.log_format, cfg.telemetry.as_ref()) {
-                    Ok(guard) => {
-                        let res = crate::serve::serve_loaded(args, config_path, cfg).await;
-                        guard.shutdown();
-                        res
-                    }
-                    Err(e) => Err(e),
-                }
-            }
-            Err(e) => Err(e),
-        },
+        Command::Serve(args) => serve(args, &cli.log_level, cli.log_format).await,
         Command::Init(args) => {
             let _guard = init_logging(&cli.log_level, cli.log_format, None);
             crate::init::init(args).await
@@ -207,6 +197,22 @@ pub async fn run(cli: Cli) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+async fn serve(args: ServeArgs, level: &str, format: LogFormat) -> Result<ExitCode, String> {
+    let (config_path, config) = config::load(args.database.config.as_deref())?;
+    let outbound = Arc::new(config.outbound.build(config_path.as_deref())?);
+    let guard = init_logging(
+        level,
+        format,
+        config
+            .telemetry
+            .as_ref()
+            .map(|telemetry| (telemetry, &outbound)),
+    )?;
+    let result = crate::serve::serve_loaded(args, config_path, config, outbound).await;
+    guard.shutdown();
+    result
 }
 
 /// Flushes and shuts down the OpenTelemetry tracer provider on graceful exit.
@@ -232,45 +238,33 @@ impl Drop for TelemetryGuard {
     }
 }
 
-/// OTLP/HTTP transport backed by the workspace `reqwest::Client` (rustls over
-/// AWS-LC with post-quantum hybrid TLS 1.3; zero `ring` or `native-tls`).
+/// OTLP/HTTP transport over the process's outbound connections: the
+/// operator's certificate authorities and proxies apply to the collector.
 /// Runs requests on a captured Tokio runtime handle so it works cleanly from
 /// `BatchSpanProcessor`'s dedicated background thread.
 #[derive(Debug)]
-struct ReqwestOtlpClient {
-    client: reqwest::Client,
+struct OtlpClient {
+    outbound: Arc<Outbound>,
     handle: tokio::runtime::Handle,
 }
 
-impl ReqwestOtlpClient {
-    fn new() -> Result<Self, String> {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(10))
-            .user_agent(concat!("hekatekey/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| format!("building OTLP HTTP client: {e}"))?;
-        Ok(Self {
-            client,
-            handle: tokio::runtime::Handle::current(),
-        })
-    }
-}
-
 #[async_trait]
-impl HttpClient for ReqwestOtlpClient {
+impl HttpClient for OtlpClient {
     async fn send_bytes(
         &self,
         request: OtelRequest<Bytes>,
     ) -> Result<OtelResponse<Bytes>, HttpError> {
-        let client = self.client.clone();
+        let outbound = self.outbound.clone();
         let (parts, body) = request.into_parts();
         let handle = self.handle.clone();
         handle
             .spawn(async move {
                 let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())?;
-                let mut builder = client.request(method, parts.uri.to_string()).body(body);
+                let url = url::Url::parse(&parts.uri.to_string())?;
+                let mut builder = outbound
+                    .operator_request(method, url)
+                    .timeout(Duration::from_secs(10))
+                    .body(body);
                 for (name, value) in &parts.headers {
                     builder = builder.header(name.as_str(), value.as_bytes());
                 }
@@ -293,9 +287,13 @@ impl HttpClient for ReqwestOtlpClient {
     }
 }
 
-fn build_tracer_provider(
-    telemetry: Option<&TelemetrySection>,
-) -> Result<SdkTracerProvider, String> {
+/// The `[telemetry]` section, and the connections its collector is reached
+/// through.
+type Telemetry<'a> = Option<(&'a TelemetrySection, &'a Arc<Outbound>)>;
+
+fn build_tracer_provider(telemetry: Telemetry<'_>) -> Result<SdkTracerProvider, String> {
+    let outbound = telemetry.map(|(_, outbound)| outbound);
+    let telemetry = telemetry.map(|(section, _)| section);
     let service_name = telemetry
         .map(TelemetrySection::service_name)
         .unwrap_or(DEFAULT_SERVICE_NAME)
@@ -314,8 +312,12 @@ fn build_tracer_provider(
         .with_resource(resource)
         .with_sampler(sampler);
 
-    if let Some(endpoint) = telemetry.and_then(|t| t.otlp_endpoint.as_deref()) {
-        let http_client = ReqwestOtlpClient::new()?;
+    let endpoint = telemetry.and_then(|t| t.otlp_endpoint.as_deref());
+    if let (Some(endpoint), Some(outbound)) = (endpoint, outbound) {
+        let http_client = OtlpClient {
+            outbound: outbound.clone(),
+            handle: tokio::runtime::Handle::current(),
+        };
         let exporter = opentelemetry_otlp::SpanExporter::builder()
             .with_http()
             .with_http_client(http_client)
@@ -332,7 +334,7 @@ fn build_tracer_provider(
 fn init_logging(
     level: &str,
     format: LogFormat,
-    telemetry: Option<&TelemetrySection>,
+    telemetry: Telemetry<'_>,
 ) -> Result<TelemetryGuard, String> {
     // Always install the W3C TraceContext propagator so `traceparent` /
     // `tracestate` extraction & injection work with or without an OTLP collector.

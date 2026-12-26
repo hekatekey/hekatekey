@@ -26,7 +26,9 @@ use super::templates::{self, overridable_template, Overrides, Page};
 use super::theme::ThemeSettings;
 use crate::auth::login_hardening::{record_action, ClientContext};
 use crate::auth::{CurrentUser, HekatekeyState};
-use crate::settings::{parse_global, parse_organization};
+use crate::settings::{
+    load_stored, parse_global, parse_organization, GlobalSettings, OrganizationSettings,
+};
 use crate::{internal_error, ApiError, ErrorResponse};
 
 /// Resolve the `{scope}` path segment and check the caller may manage it.
@@ -196,12 +198,20 @@ pub async fn put_theme(
         Some(org) => SettingsScope::Organization(org),
         None => SettingsScope::Global,
     };
-    let mut document = store
+    let stored = store
         .get(settings_scope)
         .await
         .map_err(storage)?
         .map(|row| row.document)
         .unwrap_or_else(|| serde_json::json!({}));
+    // Only the theme was submitted: what else is stored is read as such.
+    let mut document = match org {
+        Some(_) => load_stored::<OrganizationSettings>(&stored)
+            .and_then(|(settings, _)| serde_json::to_value(settings)),
+        None => load_stored::<GlobalSettings>(&stored)
+            .and_then(|(settings, _)| serde_json::to_value(settings)),
+    }
+    .map_err(|e| internal_error("the stored settings do not parse", e))?;
     document["theme"] = theme;
     let validated = match org {
         Some(_) => parse_organization(&document).and_then(|parsed| {
