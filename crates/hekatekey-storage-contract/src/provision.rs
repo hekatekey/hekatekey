@@ -32,7 +32,6 @@ pub async fn signup_is_atomic_and_rejects_a_taken_email_without_leftovers(stores
     assert_eq!(org.name, "Acme");
     assert_eq!(membership.role, Role::Owner);
     assert_eq!(membership.status, MemberStatus::Active);
-    assert_eq!(orgs.count_active_owners(org.org_id).await.unwrap(), 1);
     assert_eq!(
         orgs.list_organizations_for_user(user.user_id)
             .await

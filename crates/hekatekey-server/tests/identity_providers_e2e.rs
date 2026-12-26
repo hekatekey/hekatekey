@@ -1015,24 +1015,43 @@ impl Net {
     }
 }
 
-/// The account is made, and the application's request is gone.
+const MADE: &str = "SELECT count(*) FROM hekatekey_users WHERE email = 'ada@acme.test'";
+
+impl Net {
+    /// With a provider whose tokens the users it creates may read.
+    async fn granting(label: &str) -> Option<Self> {
+        let net = Net::new(label).await?;
+        let settings =
+            json!({"storeTokens": true, "grantReadToken": true, "tokenReaders": ["web"]});
+        net.create("generic_oidc", json!({ "settings": settings }))
+            .await;
+        Some(net)
+    }
+
+    async fn run(&self, sql: &str) {
+        let done = sqlx::raw_sql(sql).execute(&self.world.pool).await;
+        done.unwrap();
+    }
+
+    /// Ada signs in to the application, which reads her token.
+    async fn ada_reads(&self) {
+        let issued = json!({"access_token": "upstream-2", "token_type": "Bearer"});
+        let ada = json!({"sub": "ada", "email": "ada@acme.test"});
+        let token = self.application_token(ada, issued).await;
+        let stored = self.stored(&token).await;
+        assert_eq!(stored.status, 200, "{}", stored.text);
+    }
+}
+
+/// Nothing to read, so no role: and no account that would never get it.
 #[tokio::test]
-async fn an_interrupted_first_sign_in_still_gives_the_role() {
-    let Some(net) = Net::new("idp_interrupted").await else {
+async fn a_first_sign_in_whose_token_is_not_kept_starts_over() {
+    let Some(net) = Net::granting("idp_not_kept").await else {
         return;
     };
-    let settings = json!({"storeTokens": true, "grantReadToken": true, "tokenReaders": ["web"]});
-    net.create("generic_oidc", json!({ "settings": settings }))
-        .await;
     let ada = json!({"sub": "ada", "email": "ada@acme.test"});
-    let made = "SELECT count(*) FROM hekatekey_users WHERE email = 'ada@acme.test'";
-    let run = async |sql: &str| {
-        let done = sqlx::raw_sql(sql).execute(&net.world.pool).await;
-        done.unwrap();
-    };
-    // Nothing is kept, so there is nothing to read, and no account yet.
     for (instead, status) in [("RETURN NULL", 409), ("RAISE EXCEPTION 'no'", 500)] {
-        run(&format!(
+        net.run(&format!(
             "CREATE FUNCTION not_kept() RETURNS trigger LANGUAGE plpgsql AS \
              $$ BEGIN {instead}; END $$; \
              CREATE TRIGGER not_kept BEFORE INSERT ON hekatekey_broker_tokens \
@@ -1041,29 +1060,46 @@ async fn an_interrupted_first_sign_in_still_gives_the_role() {
         .await;
         let (browser, page) = net.with_claims(ada.clone()).await;
         refused(&browser, &page, status).await;
-        assert_eq!(net.world.number(made).await, 0, "{instead}");
-        run("DROP FUNCTION not_kept CASCADE").await;
+        assert_eq!(net.world.number(MADE).await, 0, "{instead}");
+        net.run("DROP FUNCTION not_kept CASCADE").await;
     }
-    run("UPDATE hekatekey_organizations SET suspended_at = now()").await;
-    let (browser, page) = net.with_claims(ada.clone()).await;
-    refused(&browser, &page, 403).await;
-    assert_eq!(net.world.number(made).await, 0);
-    run("UPDATE hekatekey_organizations SET suspended_at = NULL").await;
+    net.ada_reads().await;
+    net.done().await;
+}
 
+#[tokio::test]
+async fn a_suspended_organization_gets_no_new_account() {
+    let Some(net) = Net::granting("idp_suspended").await else {
+        return;
+    };
+    net.run("UPDATE hekatekey_organizations SET suspended_at = now()")
+        .await;
+    let ada = json!({"sub": "ada", "email": "ada@acme.test"});
+    let (browser, page) = net.with_claims(ada).await;
+    refused(&browser, &page, 403).await;
+    assert_eq!(net.world.number(MADE).await, 0);
+    net.run("UPDATE hekatekey_organizations SET suspended_at = NULL")
+        .await;
+    net.ada_reads().await;
+    net.done().await;
+}
+
+/// The account is made, and the application's request is gone.
+#[tokio::test]
+async fn an_interrupted_first_sign_in_still_gives_the_role() {
+    let Some(net) = Net::granting("idp_interrupted").await else {
+        return;
+    };
     let browser = Browser::new(&net.world.app);
     let (login, _) = net.world.authorize(&browser, "openid").await;
     let href = login.page().attr("a#idp-up", "href").unwrap();
     let asked = asked(&browser.get(&href).await);
-    let id_token = net.id_token(&asked, ada.clone());
+    let id_token = net.id_token(&asked, json!({"sub": "ada", "email": "ada@acme.test"}));
     net.issues(json!({ "access_token": "upstream-1", "id_token": id_token }));
-    run("DELETE FROM hekatekey_interactions").await;
+    net.run("DELETE FROM hekatekey_interactions").await;
     refused(&browser, &net.answer(&browser, &asked).await, 400).await;
-    assert_eq!(net.world.number(made).await, 1);
-
-    let issued = json!({"access_token": "upstream-2", "token_type": "Bearer"});
-    let token = net.application_token(ada, issued).await;
-    let stored = net.stored(&token).await;
-    assert_eq!(stored.status, 200, "{}", stored.text);
+    assert_eq!(net.world.number(MADE).await, 1);
+    net.ada_reads().await;
     net.done().await;
 }
 

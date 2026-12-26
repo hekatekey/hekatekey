@@ -1223,10 +1223,6 @@ async fn a_narrow_role_does_not_lead_to_the_rest() {
             idp.put(&shut, closed(json!({ "linkOnly": false }))).await,
         ),
         (
-            "let anyone in by leaving it out",
-            idp.put(&shut, closed(json!({ "linkOnly": null }))).await,
-        ),
-        (
             "turn it on",
             idp.put(&shut, closed(json!({ "enabled": true }))).await,
         ),
@@ -1251,6 +1247,10 @@ async fn a_narrow_role_does_not_lead_to_the_rest() {
     assert_eq!(idp.get(&corp).await.body["displayName"], "Corporate");
 
     // Less is not more.
+    let mut unsaid = closed(json!({}));
+    unsaid.as_object_mut().unwrap().remove("linkOnly");
+    assert_eq!(idp.put(&shut, unsaid).await.status, 204);
+    assert_eq!(idp.get(&shut).await.body["linkOnly"], true);
     let open = closed(json!({ "linkOnly": false, "enabled": true }));
     assert_eq!(acme.put(&shut, open).await.status, 204);
     let fewer = idp.put(&shut, closed(json!({}))).await;
