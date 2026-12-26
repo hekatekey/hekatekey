@@ -264,29 +264,46 @@ async fn acme(app: &App) -> (User, String) {
 /// and the headers.
 async fn from_page(
     app: &App,
-    (method, path): (&str, &str),
+    request: (&str, &str),
     origin: &str,
     token: &str,
     body: Value,
 ) -> (u16, HeaderMap) {
-    let response = reqwest::Client::new()
+    from_page_accepting(app, request, origin, token, body, true).await
+}
+
+async fn from_page_accepting(
+    app: &App,
+    (method, path): (&str, &str),
+    origin: &str,
+    token: &str,
+    body: Value,
+    accepts_json: bool,
+) -> (u16, HeaderMap) {
+    let mut request = reqwest::Client::new()
         .request(method.parse().unwrap(), app.url(path))
         .header("origin", origin)
-        .header("accept", "application/json")
-        .bearer_auth(token)
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
+        .bearer_auth(token);
+    if method == "GET" {
+        assert_eq!(body, json!({}), "a GET has no body");
+    } else {
+        request = request.json(&body);
+    }
+    if accepts_json {
+        request = request.header("accept", "application/json");
+    }
+    let response = request.send().await.unwrap();
+    let varies = response.headers().get_all("vary");
+    assert!(varies.iter().any(|v| v == "Origin"), "{method} {path}");
     (response.status().as_u16(), response.headers().clone())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_account_api_answers_the_origins_of_the_tokens_client() {
-    let Some((pool, db)) = isolated_pool("cors_kc_account").await else {
+    let Some(db) = database("cors_kc_account").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let (owner, _) = acme(&app).await;
     let (client_id, secret) = register(&app, &owner, web_client(REDIRECT)).await;
 
@@ -340,7 +357,6 @@ async fn the_account_api_answers_the_origins_of_the_tokens_client() {
     assert_eq!(headers["access-control-allow-credentials"], "true");
     let (status, headers) = from_page(&app, profile, EVIL, token, json!({})).await;
     assert_eq!((status, allowed(&headers)), (200, None));
-    assert!(headers.get_all("vary").iter().any(|v| v == "Origin"));
     // The page can read why it was refused, but not with a token that is not
     // good.
     let unknown = ("GET", "/realms/acme/account/nothing");
@@ -349,6 +365,16 @@ async fn the_account_api_answers_the_origins_of_the_tokens_client() {
     let forged = format!("{}.AAAA", token.rsplit_once('.').unwrap().0);
     let (status, headers) = from_page(&app, profile, APP, &forged, json!({})).await;
     assert_eq!((status, allowed(&headers)), (401, None));
+    // Nor one that nobody looked at.
+    for token in [token, &forged] {
+        let asked = from_page_accepting(&app, profile, APP, token, json!({}), false).await;
+        assert_eq!((asked.0, allowed(&asked.1)), (404, None));
+        for realm in ["nowhere", "Not_A_Realm"] {
+            let path = format!("/realms/{realm}/account");
+            let (status, headers) = from_page(&app, ("GET", &path), APP, token, json!({})).await;
+            assert_eq!((status, allowed(&headers)), (404, None), "{realm}");
+        }
+    }
     db.cleanup().await;
 }
 
@@ -356,10 +382,10 @@ async fn the_account_api_answers_the_origins_of_the_tokens_client() {
 async fn the_keycloak_admin_api_answers_the_origins_of_the_tokens_client() {
     const SECRET: &str = "robot-secret-0123456789abcdef0123456789ab";
     const REALM: &str = "/admin/realms/acme";
-    let Some((pool, db)) = isolated_pool("cors_kc_admin").await else {
+    let Some(db) = database("cors_kc_admin").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let (owner, session) = acme(&app).await;
     let get = |path: String| {
         let (app, session) = (&app, &session);
@@ -439,6 +465,15 @@ async fn the_keycloak_admin_api_answers_the_origins_of_the_tokens_client() {
     let forged = format!("{}.AAAA", token.rsplit_once('.').unwrap().0);
     let (status, headers) = from_page(&app, ("GET", &users), SPA, &forged, json!({})).await;
     assert_eq!((status, allowed(&headers)), (401, None));
+    let missing = format!("{users}/00000000-0000-4000-8000-000000000000");
+    let (status, headers) = from_page(&app, ("GET", &missing), SPA, token, json!({})).await;
+    assert_eq!((status, allowed(&headers).as_deref()), (404, Some(SPA)));
+    // No route, so nobody looked at the token.
+    let nothing = format!("{REALM}/does-not-exist");
+    for token in [token, &forged] {
+        let (status, headers) = from_page(&app, ("GET", &nothing), SPA, token, json!({})).await;
+        assert_eq!((status, allowed(&headers)), (404, None));
+    }
 
     // A request with the session cookie alone is no client's.
     let with_cookie = owner

@@ -156,17 +156,24 @@ async fn dispatch(State(realms): State<Realms>, request: Request, next: Next) ->
             Err(never) => match never {},
         };
     }
-    if !hekatekey_identity::slug::is_valid_slug(name) {
-        return no_realm();
-    }
+    let account = is_account_api(&tail);
     // Before the realm is looked up: the same answer whether it exists.
-    if *request.method() == Method::OPTIONS && is_account_api(&tail) {
+    if account && crate::cors::is_preflight(&request) {
         return crate::cors::account_preflight(request.headers());
+    }
+    let refused = |mut response: Response| {
+        if account {
+            crate::cors::vary_origin(response.headers_mut());
+        }
+        response
+    };
+    if !hekatekey_identity::slug::is_valid_slug(name) {
+        return refused(no_realm());
     }
     let (realm, issuer) = match realm_named(&realms.state, name).await {
         Ok(Some(found)) => found,
-        Ok(None) => return no_realm(),
-        Err(e) => return e.into_response(),
+        Ok(None) => return refused(no_realm()),
+        Err(e) => return refused(e.into_response()),
     };
     let headers = realm.security_headers.everywhere();
     let mut response = serve(&realms, realm, issuer, tail, request).await;

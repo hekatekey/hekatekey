@@ -34,8 +34,9 @@
 //! Both answer the origins of the client their access token was issued to.
 //! The preflight carries no token, so it is approved for any origin, as in
 //! Keycloak (`DefaultCors.java:163`), and says nothing of what exists: the
-//! answer to the request itself decides. A refused token (401) gets no CORS
-//! headers.
+//! answer to the request itself decides, by the client whoever verified the
+//! token puts on it ([`TokenClient`]). Without one, as when the token was
+//! refused or nobody looked at it, there are no CORS headers.
 //!
 //! The Admin API also takes the console's session cookie. It therefore never
 //! sends `Access-Control-Allow-Credentials`, which Keycloak does: a browser
@@ -49,7 +50,8 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 
-use crate::keycloak::oidc::{is_admin_api, issuing_realm};
+use crate::keycloak::oidc::is_admin_api;
+use crate::keycloak::Realm;
 use crate::oauth::params::Params;
 use crate::state::HekatekeyState;
 
@@ -205,7 +207,7 @@ fn insert(headers: &mut HeaderMap, name: header::HeaderName, value: &str) {
     }
 }
 
-fn vary_origin(headers: &mut HeaderMap) {
+pub(crate) fn vary_origin(headers: &mut HeaderMap) {
     headers.append(header::VARY, HeaderValue::from_static("Origin"));
 }
 
@@ -293,27 +295,34 @@ fn api_preflight(request: &HeaderMap) -> Response {
     response
 }
 
-/// The access token `request` presents.
-fn presented_token(request: &HeaderMap) -> Option<&str> {
-    let (scheme, token) = header_text(request, header::AUTHORIZATION)?.split_once(' ')?;
-    (scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("dpop"))
-        .then(|| token.trim())
+/// On the answer to a request whose access token was verified: the client it
+/// was issued to. Nothing else names a client to [`allow_api`].
+#[derive(Clone)]
+pub(crate) struct TokenClient {
+    /// The realm whose name for the client this is, when it is not the
+    /// current one ([`crate::keycloak::current`]).
+    pub realm: Option<Realm>,
+    pub client_id: String,
 }
 
-/// Let the page that sent `request` read `response`, unless its token was
-/// refused or is for a client that does not allow the page's origin. Whether
-/// it may.
+/// Let the page that sent `request` read `response` when the token it sent
+/// was verified and is for a client that allows the page's origin. Whether it
+/// may.
 async fn allow_api(state: &HekatekeyState, request: &HeaderMap, response: &mut Response) -> bool {
     vary_origin(response.headers_mut());
+    let client = response.extensions_mut().remove::<TokenClient>();
+    let origin = header_text(request, header::ORIGIN).and_then(canonical_origin);
+    let (Some(client), Some(origin)) = (client, origin) else {
+        return false;
+    };
     if response.status() == StatusCode::UNAUTHORIZED {
         return false;
     }
-    let origin = header_text(request, header::ORIGIN).and_then(canonical_origin);
-    let client = presented_token(request).and_then(|token| jwt_claim(token, "client_id"));
-    let (Some(origin), Some(client)) = (origin, client) else {
-        return false;
+    let decision = origin_allowed_for(state, &client.client_id, &origin);
+    let allowed = match client.realm {
+        Some(realm) => crate::keycloak::scoped(realm, decision).await,
+        None => decision.await,
     };
-    let allowed = origin_allowed_for(state, &client, &origin).await;
     if allowed {
         let headers = response.headers_mut();
         insert(headers, header::ACCESS_CONTROL_ALLOW_ORIGIN, &origin);
@@ -347,31 +356,18 @@ pub(crate) async fn allow_account(
     }
 }
 
-/// Keycloak's Admin API. A token of a realm names its client as that realm
-/// does.
-async fn admin(state: &HekatekeyState, path: &str, request: Request, next: Next) -> Response {
+/// Keycloak's Admin API.
+async fn admin(state: &HekatekeyState, request: Request, next: Next) -> Response {
     if is_preflight(&request) {
         return api_preflight(request.headers());
     }
     let sent = request.headers().clone();
     let mut response = next.run(request).await;
-    let realm = match presented_token(&sent) {
-        Some(token) if sent.contains_key(header::ORIGIN) => issuing_realm(state, path, token).await,
-        _ => Ok(None),
-    };
-    match realm {
-        Ok(Some(realm)) => {
-            crate::keycloak::scoped(realm, allow_api(state, &sent, &mut response)).await;
-        }
-        Ok(None) => {
-            allow_api(state, &sent, &mut response).await;
-        }
-        Err(_) => vary_origin(response.headers_mut()),
-    }
+    allow_api(state, &sent, &mut response).await;
     response
 }
 
-fn is_preflight(request: &Request) -> bool {
+pub(crate) fn is_preflight(request: &Request) -> bool {
     request.method() == Method::OPTIONS
         && request
             .headers()
@@ -387,7 +383,7 @@ pub async fn middleware(
 ) -> Response {
     let path = request.uri().path().to_string();
     if is_admin_api(&path) {
-        return admin(&state, &path, request, next).await;
+        return admin(&state, request, next).await;
     }
     let Some(kind) = kind(&path) else {
         return next.run(request).await;
