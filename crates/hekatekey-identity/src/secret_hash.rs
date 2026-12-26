@@ -176,18 +176,12 @@ fn record_native_verify(elapsed: Duration) {
         .unwrap_or(u64::MAX)
         .max(1);
     let _ = &*DUMMY_HASH;
-    let _ = NATIVE_VERIFY_US.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
-        if prev == 0 {
-            Some(sample)
-        } else {
-            // Clamp outliers (e.g. OS scheduling pauses) to [prev/4, prev*4]
-            // so a single hiccup does not distort the target window.
-            let low = (prev / 4).max(1);
-            let high = prev.saturating_mul(4);
-            let clamped = sample.clamp(low, high);
-            Some(prev.saturating_mul(7).saturating_add(clamped) / 8)
-        }
-    });
+    // Two at once may lose a sample, which a moving average can spare.
+    let prev = NATIVE_VERIFY_US.load(Ordering::Relaxed);
+    // Outliers (a paused thread) count as at most four times off.
+    let clamped = sample.clamp((prev / 4).max(1), prev.saturating_mul(4).max(1));
+    let next = prev.saturating_mul(7).saturating_add(clamped) / 8;
+    NATIVE_VERIFY_US.store(next.max(1), Ordering::Relaxed);
 }
 
 pub(crate) fn dummy_hash() -> &'static str {
