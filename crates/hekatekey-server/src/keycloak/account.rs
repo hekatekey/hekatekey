@@ -50,7 +50,7 @@ use uuid::Uuid;
 use super::Realm;
 use crate::auth::login_hardening::ClientContext;
 use crate::auth::Principal;
-use crate::cors::TokenClient;
+use crate::cors::VerifiedClient;
 use crate::scim::auth::{Actor, Caller};
 use crate::scim::render::Base;
 use crate::scim::service::{self, Ctx};
@@ -96,8 +96,8 @@ pub(crate) async fn handle(
 }
 
 /// `response`, readable by the pages of the client a verified token is for.
-fn to_client(mut response: Response, client_id: &str) -> Response {
-    response.extensions_mut().insert(TokenClient {
+pub(super) fn to_client(mut response: Response, client_id: &str) -> Response {
+    response.extensions_mut().insert(VerifiedClient {
         realm: None,
         client_id: client_id.to_string(),
     });

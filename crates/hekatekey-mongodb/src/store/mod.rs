@@ -3,8 +3,10 @@
 mod agent;
 mod audit;
 mod authorization;
+pub(crate) mod broker;
 mod client;
 mod credential;
+mod federated;
 mod grant;
 mod group;
 mod install;
@@ -39,8 +41,13 @@ use crate::value::{date, uuid, Fields};
 pub use agent::MongoAgentStore;
 pub use audit::MongoAuditStore;
 pub use authorization::MongoAuthorizationStore;
+pub use broker::{
+    MongoBrokerIdentityStore, MongoBrokerStateStore, MongoBrokerTokenStore,
+    MongoIdentityProviderStore,
+};
 pub use client::MongoClientStore;
 pub use credential::MongoCredentialStore;
+pub use federated::MongoFederatedIdentityStore;
 pub use grant::{MongoBackchannelStore, MongoDeviceAuthorizationStore};
 pub use group::MongoGroupStore;
 pub use install::{MongoInstaller, MongoSealStore};
@@ -149,6 +156,11 @@ pub(crate) const SAML_ASSERTIONS: &str = "saml_assertions";
 pub(crate) const SAML_SIGNING_KEYS: &str = "saml_signing_keys";
 pub(crate) const SAML_REALM_KEYS: &str = "saml_realm_keys";
 pub(crate) const USER_ATTRIBUTES: &str = "user_attributes";
+pub(crate) const IDENTITY_PROVIDERS: &str = "identity_providers";
+pub(crate) const BROKER_STATES: &str = "broker_auth_states";
+pub(crate) const BROKER_LINKS: &str = "broker_federated_identities";
+pub(crate) const SAML_LINKS: &str = "saml_federated_identities";
+pub(crate) const FEDERATED_IDENTITIES: &str = "federated_identities";
 
 /// How long a code or a request is kept after it expired: one presented late is
 /// then still answered as expired, denied or used, and not as unknown.
@@ -221,6 +233,19 @@ pub(crate) async fn read_live(
     live(db, db.authorizing_read(collection, id).await?).await
 }
 
+/// Whether the organization and account named by `document`, when it names
+/// them, are still there in `tx`.
+pub(crate) async fn is_live_in(tx: &mut Tx, document: &Document) -> Result<bool, TxError> {
+    for (parents, parent) in [(ORGANIZATIONS, "org_id"), (USERS, "user_id")] {
+        if let Some(id) = document.opt_uuid(parent)? {
+            if tx.find(parents, doc! { "_id": uuid(id) }).await?.is_none() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// As [`read_live`], in a transaction. It allows something only if the
 /// transaction also writes: the write needs a majority.
 pub(crate) async fn find_live(
@@ -231,12 +256,5 @@ pub(crate) async fn find_live(
     let Some(found) = tx.find(collection, doc! { "_id": id }).await? else {
         return Ok(None);
     };
-    for (parents, parent) in [(ORGANIZATIONS, "org_id"), (USERS, "user_id")] {
-        if let Some(id) = found.opt_uuid(parent)? {
-            if tx.find(parents, doc! { "_id": uuid(id) }).await?.is_none() {
-                return Ok(None);
-            }
-        }
-    }
-    Ok(Some(found))
+    Ok(is_live_in(tx, &found).await?.then_some(found))
 }

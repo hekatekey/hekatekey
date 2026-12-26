@@ -147,6 +147,9 @@ certificate-bound tokens are refused. The RFC 9728 metadata advertises
 - **Replay detection is per process by default** (`MemoryReplayCache`).
   Behind a load balancer, give every instance the same `ReplayCache`
   (`with_replay_cache`) and, if you use nonces, the same `NonceIssuer` key.
+  The default remembers 100,000 proofs for about a minute, at most 10,000 of
+  one key; past that it refuses the key's next proofs, not those of others.
+  For clients that send more, give it a larger `MemoryReplayCache::new`.
 - **The JWKS is refetched once for an unknown `kid`**, at most every 10
   seconds; otherwise it is cached for its `Cache-Control: max-age`, bounded
   to 30 s – 1 h.

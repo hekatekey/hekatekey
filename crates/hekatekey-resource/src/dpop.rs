@@ -427,19 +427,56 @@ impl NonceIssuer {
 /// process.
 #[async_trait]
 pub trait ReplayCache: Send + Sync {
-    /// Remember `key` until `expires_at` (unix seconds). `Ok(true)` if it
-    /// was not already remembered, `Ok(false)` if it was (a replay). An
-    /// error refuses the proof: replay detection fails closed.
-    async fn insert_if_absent(&self, key: &str, expires_at: i64) -> Result<bool, String>;
+    /// Remember the proof `key` until `expires_at` (unix seconds).
+    /// `Ok(true)` if it was not already remembered, `Ok(false)` if it was (a
+    /// replay). An error refuses the proof: replay detection fails closed.
+    ///
+    /// `key` alone tells proofs apart. `jkt` is the thumbprint of the key
+    /// that signed it, for a cache with a size bound to share out.
+    async fn insert_if_absent(&self, jkt: &str, key: &str, expires_at: i64)
+        -> Result<bool, String>;
 }
 
-/// An in-process [`ReplayCache`] with a size bound. When full even after
-/// dropping expired entries it refuses new proofs rather than forgetting
-/// live ones.
+/// How many keys it takes, at the least, to fill a [`MemoryReplayCache`].
+const KEYS_TO_FILL: usize = 10;
+
+/// An in-process [`ReplayCache`] with a size bound, of which the proofs of
+/// one key take at most a tenth. Where there is no room even after dropping
+/// expired entries it refuses new proofs rather than forgetting live ones.
 pub struct MemoryReplayCache {
-    seen: Mutex<HashMap<String, i64>>,
+    seen: Mutex<Seen>,
     capacity: usize,
+    per_key: usize,
     clock: fn() -> i64,
+}
+
+/// Live proofs and until when, by the thumbprint of their key.
+#[derive(Default)]
+struct Seen {
+    by_jkt: HashMap<String, HashMap<String, i64>>,
+    proofs: usize,
+}
+
+impl Seen {
+    fn drop_expired(&mut self, now: i64) {
+        self.by_jkt.retain(|_, proofs| {
+            proofs.retain(|_, until| *until > now);
+            !proofs.is_empty()
+        });
+        self.proofs = self.by_jkt.values().map(HashMap::len).sum();
+    }
+
+    fn drop_expired_of(&mut self, jkt: &str, now: i64) {
+        if let Some(proofs) = self.by_jkt.get_mut(jkt) {
+            let before = proofs.len();
+            proofs.retain(|_, until| *until > now);
+            self.proofs -= before - proofs.len();
+        }
+    }
+
+    fn of(&self, jkt: &str) -> usize {
+        self.by_jkt.get(jkt).map_or(0, HashMap::len)
+    }
 }
 
 fn unix_now() -> i64 {
@@ -450,10 +487,12 @@ fn unix_now() -> i64 {
 }
 
 impl MemoryReplayCache {
+    /// A cache of `capacity` proofs, a tenth of them for any one key.
     pub fn new(capacity: usize) -> Self {
         MemoryReplayCache {
-            seen: Mutex::new(HashMap::new()),
+            seen: Mutex::default(),
             capacity: capacity.max(1),
+            per_key: (capacity / KEYS_TO_FILL).max(1),
             clock: unix_now,
         }
     }
@@ -467,21 +506,34 @@ impl Default for MemoryReplayCache {
 
 #[async_trait]
 impl ReplayCache for MemoryReplayCache {
-    async fn insert_if_absent(&self, key: &str, expires_at: i64) -> Result<bool, String> {
+    async fn insert_if_absent(
+        &self,
+        jkt: &str,
+        key: &str,
+        expires_at: i64,
+    ) -> Result<bool, String> {
         let now = (self.clock)();
         let mut seen = self.seen.lock().map_err(|_| "poisoned".to_string())?;
-        if let Some(until) = seen.get(key) {
-            if *until > now {
-                return Ok(false);
+        let until = seen.by_jkt.get(jkt).and_then(|proofs| proofs.get(key));
+        if until.is_some_and(|until| *until > now) {
+            return Ok(false);
+        }
+        if seen.of(jkt) >= self.per_key {
+            seen.drop_expired_of(jkt, now);
+            if seen.of(jkt) >= self.per_key {
+                return Err("the key's share of the replay cache is full".to_string());
             }
         }
-        if seen.len() >= self.capacity {
-            seen.retain(|_, until| *until > now);
-            if seen.len() >= self.capacity {
+        if seen.proofs >= self.capacity {
+            seen.drop_expired(now);
+            if seen.proofs >= self.capacity {
                 return Err("replay cache full".to_string());
             }
         }
-        seen.insert(key.to_string(), expires_at);
+        let proofs = seen.by_jkt.entry(jkt.to_string()).or_default();
+        if proofs.insert(key.to_string(), expires_at).is_none() {
+            seen.proofs += 1;
+        }
         Ok(true)
     }
 }
@@ -529,7 +581,10 @@ impl DpopVerifier {
         let verified = verify_proof(proof, request, &self.policy, self.nonces.as_ref(), now)?;
         let key = sha256_b64(format!("{}:{}", verified.jkt, verified.jti).as_bytes());
         let expires_at = verified.iat.max(now) + self.policy.max_age_seconds + 1;
-        match self.replay.insert_if_absent(&key, expires_at).await {
+        let remembered = self
+            .replay
+            .insert_if_absent(&verified.jkt, &key, expires_at);
+        match remembered.await {
             Ok(true) => Ok(verified),
             Ok(false) => Err(DpopError::Replayed),
             Err(e) => {
@@ -1116,9 +1171,44 @@ mod tests {
     async fn a_full_replay_cache_fails_closed() {
         let cache = MemoryReplayCache::new(1);
         let far = unix_now() + 1000;
-        assert_eq!(cache.insert_if_absent("a", far).await, Ok(true));
-        assert!(cache.insert_if_absent("b", far).await.is_err());
-        assert_eq!(cache.insert_if_absent("a", far).await, Ok(false));
+        assert_eq!(cache.insert_if_absent("k", "a", far).await, Ok(true));
+        assert!(cache.insert_if_absent("l", "b", far).await.is_err());
+        assert_eq!(cache.insert_if_absent("k", "a", far).await, Ok(false));
+    }
+
+    #[tokio::test]
+    async fn a_key_at_its_share_of_the_replay_cache_leaves_room_for_others() {
+        let cache = MemoryReplayCache::new(20);
+        let far = unix_now() + 1000;
+        for proof in ["a", "b"] {
+            assert_eq!(cache.insert_if_absent("busy", proof, far).await, Ok(true));
+        }
+        for proof in 0..20 {
+            let proof = proof.to_string();
+            assert!(cache.insert_if_absent("busy", &proof, far).await.is_err());
+        }
+        // What it holds is still remembered, and another key has its place.
+        assert_eq!(cache.insert_if_absent("busy", "a", far).await, Ok(false));
+        assert_eq!(cache.insert_if_absent("other", "c", far).await, Ok(true));
+    }
+
+    #[tokio::test]
+    async fn expired_proofs_make_room_in_the_replay_cache() {
+        let (past, far) = (unix_now() - 1, unix_now() + 1000);
+        // In a key's share, the proof itself included.
+        let cache = MemoryReplayCache::new(20);
+        for proof in ["a", "b", "a", "c"] {
+            assert_eq!(cache.insert_if_absent("k", proof, past).await, Ok(true));
+        }
+        // In the whole.
+        let cache = MemoryReplayCache::new(2);
+        for jkt in ["k", "l", "m", "n"] {
+            assert_eq!(cache.insert_if_absent(jkt, "a", past).await, Ok(true));
+        }
+        for jkt in ["o", "p"] {
+            assert_eq!(cache.insert_if_absent(jkt, "a", far).await, Ok(true));
+        }
+        assert!(cache.insert_if_absent("q", "a", far).await.is_err());
     }
 
     // req: rfc9449-10-b
