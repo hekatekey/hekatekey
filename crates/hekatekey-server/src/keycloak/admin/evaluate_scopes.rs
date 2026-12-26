@@ -7,6 +7,7 @@ use axum::extract::{Path, Query, State};
 use axum::Json;
 use chrono::Utc;
 use hekatekey_identity::client::ScopeSet;
+use hekatekey_identity::keycloak_representation::client::client_uuid;
 use hekatekey_identity::oauth_client::OAuthClient;
 use hekatekey_identity::oidc::{IdTokenClaims, IdTokenGrant, ACR_ONE_FACTOR};
 use hekatekey_identity::protocol_mapper::SignIn;
@@ -17,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use super::clients::{any_client_by_uuid, client_by_uuid, client_uuid, org_clients, ClientIds};
+use super::clients::{any_client_by_uuid, client_by_uuid, org_clients, ClientIds};
 use super::roles::{brief, container_roles, membership_role, render, AnyRole, Container};
 use super::service_accounts::{account, Account};
 use super::{Admin, KcError, KcResult, Realm};

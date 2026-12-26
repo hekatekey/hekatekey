@@ -10,6 +10,7 @@ use axum::response::Response;
 use axum::Json;
 use hekatekey_identity::admin::session_ref;
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::keycloak_representation::{string, user};
 use hekatekey_identity::keycloak_storage::RoleHolder;
 use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::scim::store::ScimUserRecord;
@@ -366,28 +367,6 @@ pub(super) async fn get(
 
 // ── writing ──────────────────────────────────────────────────────────────
 
-/// The password among a representation's `credentials`.
-fn password(body: &Map<String, Value>) -> KcResult<Option<String>> {
-    let Some(credentials) = body.get("credentials").and_then(Value::as_array) else {
-        return Ok(None);
-    };
-    for credential in credentials {
-        let kind = credential
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("password");
-        if kind != "password" {
-            return Err(KcError::not_implemented(format!(
-                "credentials of type {kind:?} are not supported: only password"
-            )));
-        }
-        if let Some(value) = credential.get("value").and_then(Value::as_str) {
-            return Ok(Some(value.to_string()));
-        }
-    }
-    Ok(None)
-}
-
 fn conflict(e: KcError) -> KcError {
     if e.status() == StatusCode::CONFLICT {
         KcError::conflict("User exists with same username or email")
@@ -410,32 +389,6 @@ async fn set_email_verified(state: &HekatekeyState, user_id: Uuid, verified: boo
     Ok(())
 }
 
-/// `attributes` as they are kept: names to lists of strings.
-pub(super) fn normalized_attributes(attributes: &Value) -> KcResult<Value> {
-    let Value::Object(map) = attributes else {
-        return Err(KcError::bad_request(
-            "attributes is an object of attribute names to lists of values",
-        ));
-    };
-    let mut normalized = Map::new();
-    for (name, value) in map {
-        let values = match value {
-            Value::Array(items) => items
-                .iter()
-                .map(|v| match v {
-                    Value::String(s) => Value::String(s.clone()),
-                    other => Value::String(other.to_string()),
-                })
-                .collect(),
-            Value::String(s) => vec![Value::String(s.clone())],
-            Value::Null => continue,
-            other => vec![Value::String(other.to_string())],
-        };
-        normalized.insert(name.clone(), Value::Array(values));
-    }
-    Ok(Value::Object(normalized))
-}
-
 /// What a representation sets beyond the SCIM attributes.
 async fn apply_extras(
     state: &HekatekeyState,
@@ -449,21 +402,11 @@ async fn apply_extras(
     if let Some(attributes) = body.get("attributes").filter(|v| !v.is_null()) {
         state
             .keycloak()
-            .set_user_attributes(realm.org_id, user_id, &normalized_attributes(attributes)?)
+            .set_user_attributes(realm.org_id, user_id, &user::attributes(attributes)?)
             .await
             .map_err(db("storing user attributes"))?;
     }
     Ok(())
-}
-
-/// An email the account can keep. Any other would be shown and never used.
-fn checked_email(email: &str) -> KcResult<String> {
-    crate::auth::routes::normalize_email(email)
-        .map_err(|_| KcError::bad_request("Invalid email address."))
-}
-
-fn string_field<'a>(body: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
-    body.get(name).and_then(Value::as_str)
 }
 
 /// The groups a new user's `groups` names by path, each one the caller may
@@ -500,7 +443,7 @@ pub(super) async fn create(
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
     let body = object(body)?;
-    let email = string_field(&body, "email")
+    let email = string(&body, "email")
         .map(str::trim)
         .filter(|e| !e.is_empty());
     // `UsersResource.java:154`: the realm's setting makes the email the name.
@@ -508,13 +451,13 @@ pub(super) async fn create(
     let username = if settings.registration_email_as_username {
         email
     } else {
-        string_field(&body, "username")
+        string(&body, "username")
     };
     let username = username
         .map(|u| u.trim().to_lowercase())
         .filter(|u| !u.is_empty())
         .ok_or_else(|| KcError::bad_request("User name is missing"))?;
-    if string_field(&body, "serviceAccountClientId").is_some() {
+    if string(&body, "serviceAccountClientId").is_some() {
         return Err(KcError::bad_request(
             "a service account is made by its client: set serviceAccountsEnabled on the client",
         ));
@@ -523,23 +466,22 @@ pub(super) async fn create(
     let groups = groups_named(&state, &admin, &realm, &body).await?;
     let mut scim = json!({ "schemas": [USER_SCHEMA], "userName": username });
     let mut name = Map::new();
-    if let Some(first) = string_field(&body, "firstName") {
+    if let Some(first) = string(&body, "firstName") {
         name.insert("givenName".into(), first.into());
     }
-    if let Some(last) = string_field(&body, "lastName") {
+    if let Some(last) = string(&body, "lastName") {
         name.insert("familyName".into(), last.into());
     }
     if !name.is_empty() {
         scim["name"] = Value::Object(name);
     }
     if let Some(email) = email {
-        scim["emails"] =
-            json!([{ "value": checked_email(email)?, "primary": true, "type": "work" }]);
+        scim["emails"] = json!([{ "value": user::email(email)?, "primary": true, "type": "work" }]);
     }
     if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
         scim["active"] = Value::Bool(enabled);
     }
-    if let Some(password) = password(&body)? {
+    if let Some(password) = user::password(&body)? {
         scim["password"] = Value::String(password);
     }
     let ctx = admin.scim(&state, &realm, client).await?;
@@ -613,9 +555,9 @@ pub(super) async fn update(
     };
     let mut operations = Vec::new();
     // An empty email removes it; a missing one leaves it as it is.
-    let email = match string_field(&body, "email").map(str::trim) {
+    let email = match string(&body, "email").map(str::trim) {
         Some("") => Some(None),
-        Some(email) => Some(Some(checked_email(email)?)),
+        Some(email) => Some(Some(user::email(email)?)),
         None => None,
     };
     // What the account's own email must become, not just this realm's view of
@@ -640,7 +582,7 @@ pub(super) async fn update(
             _ => {}
         }
     } else {
-        let username = string_field(&body, "username").map(|u| u.trim().to_lowercase());
+        let username = string(&body, "username").map(|u| u.trim().to_lowercase());
         if let Some(username) = username {
             if !username.is_empty() && username != current.user_name() {
                 service_accounts::check_username(&state, &realm, &username).await?;
@@ -651,10 +593,10 @@ pub(super) async fn update(
             account_email = Some(None);
         }
     }
-    if let Some(first) = string_field(&body, "firstName") {
+    if let Some(first) = string(&body, "firstName") {
         operations.push(replace("name.givenName", first.into()));
     }
-    if let Some(last) = string_field(&body, "lastName") {
+    if let Some(last) = string(&body, "lastName") {
         operations.push(replace("name.familyName", last.into()));
     }
     match &email {
@@ -668,7 +610,7 @@ pub(super) async fn update(
     if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
         operations.push(replace("active", Value::Bool(enabled)));
     }
-    if let Some(password) = password(&body)? {
+    if let Some(password) = user::password(&body)? {
         operations.push(replace("password", Value::String(password)));
     }
     let ctx = admin.scim(&state, &realm, client).await?;

@@ -40,10 +40,13 @@ use uuid::Uuid;
 
 use crate::browser_headers::BrowserHeaders;
 use crate::brute_force::{self, BruteForce};
-use crate::client_scope;
 use crate::credential::MAX_PBKDF2_ITERATIONS;
 use crate::keycloak_admin_roles::{AdminRole, REALM_MANAGEMENT};
 use crate::keycloak_realm;
+use crate::keycloak_representation::scope;
+use crate::keycloak_representation::scope_mapping::{
+    by_owner, RoleScope, ScopeMapping, ScopeOwner,
+};
 use crate::languages::{self, Languages};
 use crate::ldap::component::STORAGE_PROVIDER;
 use crate::ldap::import::{self, PlannedDirectory, PlannedLink};
@@ -172,9 +175,9 @@ pub struct RealmExport {
     pub client_scopes: Vec<Value>,
     pub default_default_client_scopes: Option<Vec<String>>,
     pub default_optional_client_scopes: Option<Vec<String>>,
-    pub scope_mappings: Vec<ScopeMappingExport>,
+    pub scope_mappings: Vec<ScopeMapping>,
     /// By the `clientId` whose roles they map.
-    pub client_scope_mappings: BTreeMap<String, Vec<ScopeMappingExport>>,
+    pub client_scope_mappings: BTreeMap<String, Vec<ScopeMapping>>,
     pub users: Vec<UserExport>,
     pub identity_providers: Vec<Value>,
     pub smtp_server: BTreeMap<String, Value>,
@@ -183,15 +186,6 @@ pub struct RealmExport {
     /// Everything else, by its Keycloak name.
     #[serde(flatten)]
     pub rest: Map<String, Value>,
-}
-
-/// Roles in the scope of a client or of a client scope.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ScopeMappingExport {
-    pub client: Option<String>,
-    pub client_scope: Option<String>,
-    pub roles: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -445,20 +439,10 @@ pub struct PlannedClient {
     pub full_scope: bool,
 }
 
-/// What roles are mapped to the scope of.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ScopeOwner {
-    /// By Keycloak `clientId`.
-    Client(String),
-    ClientScope(String),
-}
-
 /// The roles in the scope of a client or of a client scope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlannedScopeMapping {
-    pub owner: ScopeOwner,
-    pub realm_roles: Vec<String>,
-    pub client_roles: BTreeMap<String, Vec<String>>,
+    pub scope: RoleScope,
     /// The membership roles its realm roles became ([`ImportOptions::role_map`]).
     pub membership: Vec<Role>,
 }
@@ -474,7 +458,7 @@ pub struct ScopeNames {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlannedClientScope {
     pub name: String,
-    /// As [`crate::client_scope::parse`] keeps it.
+    /// As [`scope::parse`] keeps it.
     pub representation: Value,
     pub mappers: Vec<ProtocolMapper>,
 }
@@ -774,47 +758,20 @@ pub fn plan_import(
 /// The roles in the scope of each client and client scope. Those Keycloak
 /// ships are left out: everyone holds them, or they are of its own clients.
 fn plan_scope_mappings(export: &RealmExport, options: &ImportOptions) -> Vec<PlannedScopeMapping> {
-    let of_realm = export.scope_mappings.iter().map(|m| (None, m));
-    let of_clients = export
-        .client_scope_mappings
-        .iter()
-        .flat_map(|(client, all)| all.iter().map(move |m| (Some(client), m)));
-    let mut planned: Vec<PlannedScopeMapping> = Vec::new();
-    for (client, mapping) in of_realm.chain(of_clients) {
-        let owner = match (&mapping.client, &mapping.client_scope) {
-            (Some(client), _) if BUILT_IN_CLIENTS.contains(&client.as_str()) => continue,
-            (Some(client), _) => ScopeOwner::Client(client.clone()),
-            (None, Some(scope)) => ScopeOwner::ClientScope(scope.clone()),
-            (None, None) => continue,
-        };
-        let index = planned.iter().position(|p| p.owner == owner);
-        let index = index.unwrap_or_else(|| {
-            planned.push(PlannedScopeMapping {
-                owner,
-                realm_roles: Vec::new(),
-                client_roles: BTreeMap::new(),
-                membership: Vec::new(),
-            });
-            planned.len() - 1
-        });
-        let into = &mut planned[index];
-        match client {
-            Some(client) => into
-                .client_roles
-                .entry(client.clone())
-                .or_default()
-                .extend(mapping.roles.iter().cloned()),
-            None => {
-                for role in &mapping.roles {
-                    into.membership.extend(options.role_map.get(role));
-                    if !is_built_in_realm_role(&export.realm, role) {
-                        into.realm_roles.push(role.clone());
-                    }
-                }
-            }
-        }
-    }
-    planned
+    let all = by_owner(&export.scope_mappings, &export.client_scope_mappings);
+    let kept = all.into_iter().filter(|scope| {
+        !matches!(&scope.owner, ScopeOwner::Client(id) if BUILT_IN_CLIENTS.contains(&id.as_str()))
+    });
+    kept.map(|mut scope| {
+        let roles = scope.realm_roles.iter();
+        let membership = roles.filter_map(|role| options.role_map.get(role).copied());
+        let membership = membership.collect();
+        scope
+            .realm_roles
+            .retain(|role| !is_built_in_realm_role(&export.realm, role));
+        PlannedScopeMapping { scope, membership }
+    })
+    .collect()
 }
 
 /// The mappers of `subject` the server honours; the others are reported.
@@ -868,13 +825,13 @@ fn plan_client_scopes(export: &RealmExport, report: &mut Report) -> Vec<PlannedC
             Some(Value::Array(mappers)) => mappers,
             _ => Vec::new(),
         };
-        match client_scope::parse(scope) {
-            Ok((name, representation)) => planned.push(PlannedClientScope {
+        match scope::parse(scope) {
+            Ok((name, representation, _)) => planned.push(PlannedClientScope {
                 name,
                 representation,
                 mappers: plan_mappers(&mappers, &subject, report),
             }),
-            Err(why) => report.push(Severity::Skipped, subject, why),
+            Err(why) => report.push(Severity::Skipped, subject, why.message()),
         }
     }
     if saml > 0 {

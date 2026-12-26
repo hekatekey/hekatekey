@@ -16,13 +16,13 @@ use axum::response::Response;
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::client_scope;
+use hekatekey_identity::keycloak_representation::scope::{parse, representation, summary};
 use hekatekey_identity::keycloak_storage::{ClientScopeRow, KeycloakStore, MapperContainer};
-use hekatekey_identity::protocol_mapper::ProtocolMapper;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::clients::{client_by_uuid, org_clients};
-use super::{created, mappers, object, Admin, KcError, KcResult, Realm};
+use super::{created, object, Admin, KcError, KcResult, Realm};
 use crate::HekatekeyState;
 
 /// Give the realm its built-in scopes and mappers, the first time.
@@ -55,48 +55,6 @@ pub(super) async fn find(
         .ok_or_else(not_found)
 }
 
-/// A full ClientScopeRepresentation.
-fn representation(scope: &ClientScopeRow, protocol_mappers: &[ProtocolMapper]) -> Value {
-    let mut value = match &scope.representation {
-        Value::Object(map) => map.clone(),
-        _ => Map::new(),
-    };
-    value.insert("id".into(), json!(scope.scope_id));
-    value.insert("name".into(), json!(scope.name));
-    let mut value = Value::Object(value);
-    mappers::show(&mut value, protocol_mappers);
-    value
-}
-
-/// The summary Keycloak lists among a realm's or client's scopes.
-fn summary(scope: &ClientScopeRow, with_description: bool) -> Value {
-    let mut value = json!({ "id": scope.scope_id, "name": scope.name });
-    if let Some(protocol) = scope.representation.get("protocol") {
-        value["protocol"] = protocol.clone();
-    }
-    if with_description {
-        if let Some(description) = scope.representation.get("description") {
-            value["description"] = description.clone();
-        }
-        let parameterized = scope
-            .representation
-            .pointer("/attributes/is.parameterized.scope")
-            .and_then(Value::as_str)
-            == Some("true");
-        value["attributes"] = json!({ "is.parameterized.scope": parameterized.to_string() });
-    }
-    value
-}
-
-/// The stored part of a representation, its name and the mappers it gives.
-fn parse(body: Value) -> KcResult<(String, Value, Option<Vec<ProtocolMapper>>)> {
-    let mut body = object(body)?;
-    let given = mappers::given(&body)?;
-    body.remove("protocolMappers");
-    let (name, representation) = client_scope::parse(body).map_err(KcError::bad_request)?;
-    Ok((name, representation, given))
-}
-
 pub(super) async fn list(
     State(state): State<HekatekeyState>,
     admin: Admin,
@@ -123,7 +81,7 @@ pub(super) async fn create(
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
-    let (name, representation, mappers) = parse(body)?;
+    let (name, representation, mappers) = parse(object(body)?)?;
     let mappers = mappers.unwrap_or_default();
     admin.check_mappers(&[], &mappers)?;
     all(&state, &realm).await?;
@@ -183,7 +141,7 @@ pub(super) async fn update(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     let current = find(&state, &realm, &id).await?;
-    let (name, representation, mappers) = parse(body)?;
+    let (name, representation, mappers) = parse(object(body)?)?;
     if let Some(wanted) = &mappers {
         let present = state
             .keycloak()

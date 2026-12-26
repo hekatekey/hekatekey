@@ -15,10 +15,11 @@ use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Days, NaiveDate, TimeZone, Utc};
 use hekatekey_identity::audit::{AuditEvent, AuditEventType, AuditQuery, MAX_AUDIT_PAGE_SIZE};
+use hekatekey_identity::keycloak_representation::client::client_uuid;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use super::clients::{client_uuid, ClientIds};
+use super::clients::ClientIds;
 use super::{object, Admin, KcError, KcResult, Realm};
 use crate::HekatekeyState;
 

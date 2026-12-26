@@ -1,10 +1,8 @@
-//! Keycloak's client scopes: the ones every realm starts with, and what the
-//! server accepts of one's representation.
+//! Keycloak's client scopes: the ones every realm starts with.
 
 use serde_json::{json, Map, Value};
 
 use crate::keycloak_storage::BuiltinScope;
-use crate::oidc::ORGANIZATIONS;
 use crate::protocol_mapper::{builtin_mappers, OPENID_CONNECT};
 
 fn builtin(
@@ -129,82 +127,4 @@ pub fn builtins() -> Vec<BuiltinScope> {
             Some(true),
         ),
     ]
-}
-
-/// `ClientScopeResource.scopeNamePattern`: printable ASCII except space,
-/// `"` and `\\`.
-fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| (0x21..=0x7e).contains(&b) && b != b'"' && b != b'\\')
-}
-
-/// The name of a ClientScopeRepresentation and the part of it that is
-/// stored, without the id and the name. `Err` says why it is refused.
-pub fn parse(mut scope: Map<String, Value>) -> Result<(String, Value), String> {
-    let Some(Value::String(name)) = scope.remove("name") else {
-        return Err("name is required".into());
-    };
-    if !valid_name(&name) {
-        return Err(format!("Unexpected name \"{name}\" for ClientScope"));
-    }
-    // The server answers for these itself.
-    if name == "openid" || name == ORGANIZATIONS {
-        return Err(format!("the scope {name:?} is the server's own"));
-    }
-    match scope.get("protocol").and_then(Value::as_str) {
-        None => {
-            scope.insert("protocol".into(), OPENID_CONNECT.into());
-        }
-        Some(OPENID_CONNECT) => {}
-        Some(other) => {
-            return Err(format!(
-                "protocol {other:?} is not supported: only {OPENID_CONNECT} scopes have an effect"
-            ))
-        }
-    }
-    let parameterized = scope
-        .get("attributes")
-        .and_then(|attributes| attributes.get("is.parameterized.scope"))
-        .is_some_and(|v| v == "true" || v == true);
-    if parameterized {
-        return Err("parameterized scopes (is.parameterized.scope) are not supported".into());
-    }
-    scope.remove("id");
-    Ok((name, Value::Object(scope)))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn parse_json(scope: Value) -> Result<(String, Value), String> {
-        parse(scope.as_object().unwrap().clone())
-    }
-
-    #[test]
-    fn a_scope_keeps_all_but_its_id_and_name() {
-        let (name, stored) =
-            parse_json(json!({"id": "x", "name": "Billing/v1", "description": "d"})).unwrap();
-        assert_eq!(name, "Billing/v1");
-        assert_eq!(
-            stored,
-            json!({"description": "d", "protocol": "openid-connect"})
-        );
-    }
-
-    #[test]
-    fn scopes_without_effect_or_of_the_server_are_refused() {
-        for scope in [
-            json!({}),
-            json!({"name": "a b"}),
-            json!({"name": "openid"}),
-            json!({"name": "organizations"}),
-            json!({"name": "a", "protocol": "saml"}),
-            json!({"name": "a", "attributes": {"is.parameterized.scope": "true"}}),
-        ] {
-            assert!(parse_json(scope.clone()).is_err(), "{scope}");
-        }
-    }
 }

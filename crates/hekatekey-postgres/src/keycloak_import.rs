@@ -28,8 +28,9 @@ use hekatekey_identity::client_scope;
 use hekatekey_identity::keycloak_admin_roles::{realm_management_client_id, REALM_MANAGEMENT};
 use hekatekey_identity::keycloak_import::{
     Finding, GeneratedSecret, ImportPlan, ImportRun, ImportSummary, PlannedClient,
-    PlannedSamlClient, PlannedServiceAccount, PlannedUser, ScopeNames, ScopeOwner, Severity,
+    PlannedSamlClient, PlannedServiceAccount, PlannedUser, ScopeNames, Severity,
 };
+use hekatekey_identity::keycloak_representation::scope_mapping::ScopeOwner;
 use hekatekey_identity::keycloak_storage::{
     service_account_username, MapperContainer, ScopeMappings, ServiceAccount,
 };
@@ -523,9 +524,9 @@ async fn write_scope_mappings(
             },
         };
         let mut mappings = ScopeMappings::default();
-        if let Some(planned) = plan.scope_mappings.iter().find(|m| m.owner == owner) {
+        if let Some(planned) = plan.scope_mappings.iter().find(|m| m.scope.owner == owner) {
             let mut missing = Vec::new();
-            for name in &planned.realm_roles {
+            for name in &planned.scope.realm_roles {
                 match roles.get(None, name) {
                     Some(id) => mappings.roles.push(id),
                     // `--map-role admin=admin`: the membership role is all
@@ -534,7 +535,7 @@ async fn write_scope_mappings(
                     None => missing.push(format!("{name:?}")),
                 }
             }
-            for (client, names) in &planned.client_roles {
+            for (client, names) in &planned.scope.client_roles {
                 let id = clients.get(client.as_str());
                 for name in names {
                     match id.and_then(|id| roles.get(Some(id), name)) {

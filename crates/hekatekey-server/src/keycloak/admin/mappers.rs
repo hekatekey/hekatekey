@@ -1,7 +1,6 @@
 //! `…/clients/{id}/protocol-mappers` and
 //! `…/client-scopes/{id}/protocol-mappers`: the mappers that decide what
-//! tokens say (`ProtocolMappersResource.java`), and the `protocolMappers`
-//! of a client's or scope's representation.
+//! tokens say (`ProtocolMappersResource.java`).
 //!
 //! A mapper is checked before it is stored
 //! ([`ProtocolMapper::parse`]): one that would have
@@ -12,65 +11,21 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::keycloak_representation::{client::client_uuid, mapper};
 use hekatekey_identity::keycloak_storage::{MapperContainer, MapperWrite};
 use hekatekey_identity::protocol_mapper::{check_count, ProtocolMapper};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::clients::{client_by_uuid, client_to_change, client_uuid};
+use super::clients::{client_by_uuid, client_to_change};
 use super::{created, scopes, Admin, KcError, KcResult, Realm};
 use crate::HekatekeyState;
 
 /// What an audit event says of a client or scope whose mappers changed.
 const MAPPERS: &str = "protocolMappers";
 
-/// The ProtocolMapperRepresentation of `mapper`.
-pub(super) fn representation(mapper: &ProtocolMapper) -> Value {
-    json!(mapper.effective())
-}
-
 fn taken() -> KcError {
-    KcError::conflict("Protocol mapper exists with same name")
-}
-
-/// The mappers of a list of representations, no two of one name.
-fn parse_all(body: &Value) -> KcResult<Vec<ProtocolMapper>> {
-    let items = body
-        .as_array()
-        .ok_or_else(|| KcError::bad_request("the protocol mappers must be a list"))?;
-    check_count(items.len()).map_err(KcError::bad_request)?;
-    let mut mappers: Vec<ProtocolMapper> = Vec::new();
-    for item in items {
-        let mapper = ProtocolMapper::parse(item).map_err(KcError::bad_request)?;
-        if mappers
-            .iter()
-            .any(|m| m.name == mapper.name && m.protocol == mapper.protocol)
-        {
-            return Err(taken());
-        }
-        mappers.push(mapper);
-    }
-    Ok(mappers)
-}
-
-/// The `protocolMappers` a client's or scope's representation gives.
-pub(super) fn given(body: &Map<String, Value>) -> KcResult<Option<Vec<ProtocolMapper>>> {
-    match body.get("protocolMappers") {
-        None | Some(Value::Null) => Ok(None),
-        Some(mappers) => parse_all(mappers).map(Some),
-    }
-}
-
-/// Put `mappers` in a representation, which leaves them out when there are
-/// none (`ModelToRepresentation`).
-pub(super) fn show(representation: &mut Value, mappers: &[ProtocolMapper]) {
-    if let Some(object) = representation.as_object_mut() {
-        object.remove("protocolMappers");
-        if !mappers.is_empty() {
-            let all = mappers.iter().map(self::representation).collect();
-            object.insert("protocolMappers".into(), Value::Array(all));
-        }
-    }
+    mapper::taken().into()
 }
 
 /// Which of the two paths a request came by.
@@ -171,7 +126,9 @@ fn model_not_found() -> KcError {
 }
 
 fn list(mappers: &[ProtocolMapper]) -> Json<Value> {
-    Json(Value::Array(mappers.iter().map(representation).collect()))
+    Json(Value::Array(
+        mappers.iter().map(mapper::representation).collect(),
+    ))
 }
 
 async fn models(
@@ -225,7 +182,7 @@ async fn create_all(
     body: Value,
 ) -> KcResult<StatusCode> {
     let target = target(&state, &admin, on, true, &realm, &id).await?;
-    target.add(&state, &parse_all(&body)?).await?;
+    target.add(&state, &mapper::parse_all(&body)?).await?;
     target.audit(&state, &admin, MAPPERS).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -237,7 +194,9 @@ async fn get(
     (realm, id, mapper): (String, String, String),
 ) -> KcResult<Json<Value>> {
     let target = target(&state, &admin, on, false, &realm, &id).await?;
-    Ok(Json(representation(&target.mapper(&state, &mapper).await?)))
+    Ok(Json(mapper::representation(
+        &target.mapper(&state, &mapper).await?,
+    )))
 }
 
 async fn update(
