@@ -10,7 +10,7 @@
 //! is named by its Hekatekey id: its roles belong to that, and its
 //! representation id is derived from it.
 
-use axum::extract::{Multipart, Path, State};
+use axum::extract::{FromRequest, Multipart, Path, Request, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
@@ -329,11 +329,15 @@ pub(super) async fn upload_certificate(
     admin: Admin,
     context: ClientContext,
     Path((realm, id, attribute)): CertificatePath,
-    mut form: Multipart,
+    request: Request,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
     let sp = certified(&state, &realm, &id, &attribute).await?;
     admin.check_client(&state, &realm, &as_client(&sp)).await?;
+    // Read only for a caller who may send it.
+    let mut form = Multipart::from_request(request, &state)
+        .await
+        .map_err(|e| KcError::bad_request(e.body_text()))?;
     let unreadable = |_| KcError::bad_request("the form could not be read");
     let (mut format, mut file) = (None, None);
     while let Some(field) = form.next_field().await.map_err(unreadable)? {
@@ -359,10 +363,13 @@ pub(super) async fn upload_certificate(
 }
 
 /// `POST …/download` and `…/generate-and-download`: there are no keystores.
-pub(super) async fn keystore(admin: Admin, Path((realm, ..)): CertificatePath) -> KcError {
-    let _ = (admin, realm);
-    KcError::new(
-        StatusCode::NOT_IMPLEMENTED,
+pub(super) async fn keystore(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, ..)): CertificatePath,
+) -> KcResult<StatusCode> {
+    admin.realm(&state, &realm).await?;
+    Err(KcError::not_implemented(
         "keystores are not supported: use the PEM certificate",
-    )
+    ))
 }
