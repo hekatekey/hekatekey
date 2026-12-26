@@ -115,6 +115,26 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             delete(sessions::delete),
         )
         .only(&format!("{r}/logout-all"), post(sessions::logout_all))
+        .at(
+            &format!("{r}/client-session-stats"),
+            get(sessions::client_stats),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/session-count"),
+            get(sessions::client_count),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/user-sessions"),
+            get(sessions::of_client),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/offline-session-count"),
+            get(sessions::client_offline_count),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/offline-sessions"),
+            get(sessions::offline_of_client),
+        )
         .only(
             &format!("{r}/push-revocation"),
             post(sessions::push_revocation),
@@ -216,7 +236,14 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             &format!("{r}/users/{{id}}/send-verify-email"),
             put(users::send_verify_email),
         )
-        .at(&format!("{r}/users/{{id}}/sessions"), get(users::sessions))
+        .at(
+            &format!("{r}/users/{{id}}/sessions"),
+            get(sessions::of_user),
+        )
+        .at(
+            &format!("{r}/users/{{id}}/offline-sessions/{{client}}"),
+            get(sessions::offline_of_user),
+        )
         .at(&format!("{r}/users/{{id}}/logout"), post(users::logout))
         .at(&format!("{r}/users/{{id}}/groups"), get(users::groups))
         .at(

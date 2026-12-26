@@ -7,15 +7,20 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::keycloak_storage::{
-    BuiltinScope, ClientScopeRow, CredentialDates, KeycloakRealm, KeycloakRole, KeycloakStore,
-    RealmMailServer, RoleClaims, RoleHolder, ServiceAccount,
+    BuiltinScope, ClientRefreshPolicy, ClientScopeRow, CredentialDates, KeycloakRealm,
+    KeycloakRole, KeycloakSession, KeycloakStore, RealmMailServer, RoleClaims, RoleHolder,
+    ServiceAccount, SessionPage, SessionQuery,
 };
 use hekatekey_identity::saml::name_id::persistent_attribute;
+use hekatekey_identity::session::SessionRule;
+use hekatekey_identity::session_lifetimes::ClientLifetimes;
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::{keycloak_admin_store, keycloak_service_account_store, keycloak_store};
+use crate::{
+    keycloak_admin_store, keycloak_service_account_store, keycloak_session_store, keycloak_store,
+};
 
 /// The Keycloak-compatible surface's storage.
 #[derive(Clone)]
@@ -771,5 +776,46 @@ impl KeycloakStore for PgKeycloakStore {
         member: bool,
     ) -> Result<(), Error> {
         keycloak_service_account_store::set_group(&self.pool, user_id, group_id, member).await
+    }
+
+    async fn online_sessions(
+        &self,
+        query: &SessionQuery<'_>,
+        rule: &SessionRule,
+        page: SessionPage,
+    ) -> Result<Vec<KeycloakSession>, Error> {
+        keycloak_session_store::online_sessions(&self.pool, query, rule, page).await
+    }
+
+    async fn online_session_counts(
+        &self,
+        query: &SessionQuery<'_>,
+        rule: &SessionRule,
+    ) -> Result<HashMap<String, u64>, Error> {
+        keycloak_session_store::online_session_counts(&self.pool, query, rule).await
+    }
+
+    async fn offline_clients(
+        &self,
+        query: &SessionQuery<'_>,
+    ) -> Result<Vec<(String, ClientLifetimes)>, Error> {
+        keycloak_session_store::offline_clients(&self.pool, query).await
+    }
+
+    async fn offline_sessions(
+        &self,
+        query: &SessionQuery<'_>,
+        policies: &[ClientRefreshPolicy],
+        page: SessionPage,
+    ) -> Result<Vec<KeycloakSession>, Error> {
+        keycloak_session_store::offline_sessions(&self.pool, query, policies, page).await
+    }
+
+    async fn offline_session_counts(
+        &self,
+        query: &SessionQuery<'_>,
+        policies: &[ClientRefreshPolicy],
+    ) -> Result<HashMap<String, u64>, Error> {
+        keycloak_session_store::offline_session_counts(&self.pool, query, policies).await
     }
 }

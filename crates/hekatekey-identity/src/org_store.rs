@@ -229,14 +229,11 @@ pub trait OrganizationStore: Send + Sync {
 
     /// Add `user_id` to `org_id` at `role`/`status`.
     ///
-    /// A host must never call this with `role == `[`Role::SuperAdmin`] —
-    /// that's a platform-operator role, not an organization membership;
-    /// persisting it here would let a `SuperAdmin` be counted (or removed)
-    /// as if it were an ordinary org member, which the `rules.rs` guards
-    /// are not designed to reason about. Implementations are encouraged
-    /// (though not required by the trait signature, since rejecting it
-    /// cleanly needs a `Error` at the call site rather than a
-    /// panic) to reject that role explicitly.
+    /// [`Role::SuperAdmin`] is refused with [`Error::Validation`]: that's a
+    /// platform-operator role, not an organization membership; persisting it
+    /// here would let a `SuperAdmin` be counted (or removed) as if it were an
+    /// ordinary org member, which the `rules.rs` guards are not designed to
+    /// reason about.
     ///
     /// An account without an email that belongs to another organization is
     /// refused ([`one_organization_only`]).
@@ -254,7 +251,8 @@ pub trait OrganizationStore: Send + Sync {
     /// organization's last usable owner is refused (see the trait).
     async fn remove_member(&self, org_id: Uuid, user_id: Uuid) -> Result<(), Error>;
 
-    /// Refuses to demote the last usable owner (see the trait).
+    /// Refuses to demote the last usable owner (see the trait), and
+    /// [`Role::SuperAdmin`] as [`Self::add_member`] does.
     async fn change_member_role(
         &self,
         org_id: Uuid,
