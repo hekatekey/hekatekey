@@ -158,28 +158,6 @@ impl TokenService {
         open_private_key(self.keks()?.as_ref(), label, sealed)
     }
 
-    /// Active signing key's `(kid, created_at, pkcs8_der)` for `alg` (used by
-    /// SAML 2.0 XMLDSig and self-signed X.509 metadata generation), bootstrapping
-    /// the key on demand. Fails while sealed.
-    pub(crate) async fn saml_signing_material(
-        &self,
-        alg: SigningAlgorithm,
-    ) -> Result<(String, DateTime<Utc>, zeroize::Zeroizing<Vec<u8>>), Error> {
-        let keks = self.keks()?;
-        let (key, sealed) = match self.keys.active_key_material(alg).await? {
-            Some(material) => material,
-            None => {
-                let candidate = keks.current_key_generate(alg)?;
-                self.keys.ensure_active(candidate).await?;
-                self.keys.active_key_material(alg).await?.ok_or_else(|| {
-                    Error::Internal("no active signing key after bootstrap".to_string())
-                })?
-            }
-        };
-        let pkcs8 = open_private_key(&keks, &key.kid, &sealed)?;
-        Ok((key.kid, key.created_at, pkcs8))
-    }
-
     /// The signer for new tokens under `alg`, bootstrapping that
     /// algorithm's first key on a fresh deployment. Fails while sealed.
     pub(crate) async fn signer(
@@ -499,7 +477,7 @@ pub(super) fn sealed() -> ApiError {
 
 /// The global configuration, 404 when tokens are not configured. Works
 /// while sealed.
-pub(super) async fn configured(auth: &HekatekeyState) -> Result<TokenConfig, ApiError> {
+pub(crate) async fn configured(auth: &HekatekeyState) -> Result<TokenConfig, ApiError> {
     token_config(auth, None).await?.ok_or_else(not_configured)
 }
 

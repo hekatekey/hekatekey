@@ -881,7 +881,20 @@ pub fn generate_signing_key_for(
     alg: SigningAlgorithm,
     kek: &KeyEncryptionKey,
 ) -> Result<NewSigningKey, Error> {
-    let (jwk, private) = match alg {
+    let (jwk, private) = generate_key_pair(alg)?;
+    let sealed_private = seal_private_key(kek, &jwk.kid, &private)?;
+    Ok(NewSigningKey {
+        kid: jwk.kid.clone(),
+        alg,
+        public_jwk: jwk,
+        sealed_private,
+    })
+}
+
+/// A new key for `alg`: its public half, and its private half in the form
+/// that is sealed.
+pub(crate) fn generate_key_pair(alg: SigningAlgorithm) -> Result<(Jwk, Zeroizing<Vec<u8>>), Error> {
+    Ok(match alg {
         SigningAlgorithm::Es256 => {
             use aws_lc_rs::signature::KeyPair as _;
             let rng = aws_lc_rs::rand::SystemRandom::new();
@@ -928,13 +941,6 @@ pub fn generate_signing_key_for(
             let jwk = ml_dsa_public_jwk(alg, &pub_bytes);
             (jwk, Zeroizing::new(seed.as_slice().to_vec()))
         }
-    };
-    let sealed_private = seal_private_key(kek, &jwk.kid, &private)?;
-    Ok(NewSigningKey {
-        kid: jwk.kid.clone(),
-        alg,
-        public_jwk: jwk,
-        sealed_private,
     })
 }
 

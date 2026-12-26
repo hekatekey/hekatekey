@@ -197,10 +197,16 @@ pub enum AuditEventType {
     SamlLoginFailed,
     /// HekateKey (as SAML 2.0 IdP) issued a signed assertion to an SP.
     SamlAssertionIssued,
+    /// An operator published the next SAML signing key.
+    SamlSigningKeyPrepared,
+    /// An operator made the next SAML signing key the one that signs.
+    SamlSigningKeyActivated,
+    /// An operator took a SAML signing key out of the metadata.
+    SamlSigningKeyRetired,
 }
 
 impl AuditEventType {
-    pub const ALL: [AuditEventType; 60] = [
+    pub const ALL: [AuditEventType; 63] = [
         AuditEventType::LoginSucceeded,
         AuditEventType::LoginFailed,
         AuditEventType::LockedOut,
@@ -261,6 +267,9 @@ impl AuditEventType {
         AuditEventType::SamlLoginSucceeded,
         AuditEventType::SamlLoginFailed,
         AuditEventType::SamlAssertionIssued,
+        AuditEventType::SamlSigningKeyPrepared,
+        AuditEventType::SamlSigningKeyActivated,
+        AuditEventType::SamlSigningKeyRetired,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -325,6 +334,9 @@ impl AuditEventType {
             AuditEventType::SamlLoginSucceeded => "saml_login_succeeded",
             AuditEventType::SamlLoginFailed => "saml_login_failed",
             AuditEventType::SamlAssertionIssued => "saml_assertion_issued",
+            AuditEventType::SamlSigningKeyPrepared => "saml_signing_key_prepared",
+            AuditEventType::SamlSigningKeyActivated => "saml_signing_key_activated",
+            AuditEventType::SamlSigningKeyRetired => "saml_signing_key_retired",
         }
     }
 

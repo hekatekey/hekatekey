@@ -2,7 +2,9 @@ use super::*;
 
 // ── signing keys ─────────────────────────────────────────────────────────
 
-pub(super) async fn require_key_admin(
+/// Who may manage the deployment's signing keys: a platform operator, or an
+/// owner of the organization designated for it.
+pub(crate) async fn require_key_admin(
     auth: &HekatekeyState,
     config: &TokenConfig,
     user: &CurrentUser,

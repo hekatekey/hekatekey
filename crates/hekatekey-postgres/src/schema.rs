@@ -1033,6 +1033,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "OAuth clients that can be disabled",
         sql: crate::oauth_client_store::MIGRATIONS,
     },
+    Migration {
+        version: "0014_saml_signing_keys",
+        description: "SAML signing keys and several certificates per SAML identity provider",
+        sql: crate::saml_store::SIGNING_KEY_MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.
