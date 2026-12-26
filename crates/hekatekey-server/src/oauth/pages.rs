@@ -274,6 +274,11 @@ pub(crate) async fn pick_organization(
     let Ok(org) = Uuid::parse_str(organization_id) else {
         return Ok(Outcome::Refused("organization.error.not_member"));
     };
+    // Consent is given for one organization, with the scopes of the role there.
+    if interaction.state.organization_id != Some(org) {
+        interaction.state.consented = false;
+        interaction.state.offered_scopes = None;
+    }
     interaction.state.organization_id = Some(org);
     // The request's own organization hint has been answered by a choice.
     interaction.state.request.organization = None;

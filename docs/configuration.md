@@ -738,14 +738,18 @@ a session ended through any instance is noticed within two seconds.
 | Field | Type | Default | Scope | Meaning |
 |---|---|---|---|---|
 | `scopeCatalog` | list of scope names | `[]` | global | The scopes API keys may be minted with, and what the metadata document lists as `scopes_supported`. Empty: no key can carry any scope. |
-| `roleScopes` | map role → list of scope names | `{}` | global | Scopes a signed-in member holds by role (`owner`, `admin`, `member`, `viewer`); every name must be in `scopeCatalog`. A role without an entry holds none. It limits every token issued for a member, those of applications included (see below). Changing it applies to every session on its next request and to every token at its next issue or refresh; this server's own API and introspection of a session's token apply it at once. |
+| `roleScopes` | map role → list of scope names | `{}` | global | Scopes a signed-in member holds by role (`owner`, `admin`, `member`, `viewer`); every name must be in `scopeCatalog`. A role without an entry holds none. It limits every token issued for a member, those of applications included (see below). Changing it applies to every session on its next request and to every token at its next issue or refresh; this server's own API and introspection apply it to live tokens at once. |
 
 An application gets a member's token with a scope of the catalog only while
-the member's role holds it, whatever the grant (authorization code, device,
-CIBA, password, JWT bearer, token exchange). As in Keycloak, a scope the
-member lacks is left out, not refused: the consent page does not offer it, and
+the member's role holds it, whatever the grant. With the authorization code,
+device, CIBA and password grants a scope the member lacks is left out, not
+refused, as in Keycloak: the consent and approval pages do not offer it, and
 the `scope` of the token response names what was issued. The grant keeps what
 the member approved, and each refresh applies the role the member has by then.
+The JWT bearer and token exchange grants issue what the member holds when no
+`scope` is asked for, and refuse one the member lacks with `invalid_scope`.
+Introspection answers with the scopes a token has now, in the signed answer
+too.
 The OpenID scopes (`openid`, `profile`, `email`, `address`, `phone`,
 `offline_access`, `organizations`) need no entry, and neither do the scopes of
 API keys and `client_credentials` clients, which are their own.

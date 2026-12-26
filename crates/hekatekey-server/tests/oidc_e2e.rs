@@ -3940,3 +3940,128 @@ async fn a_grants_api_scopes_are_those_the_members_role_holds_now() {
     assert_eq!(issued_scope(&tokens), all);
     db.cleanup().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn introspecting_a_grants_tokens_shows_the_scopes_the_role_holds_now() {
+    let Some((pool, db)) = isolated_pool("oidc_introspect_role").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let user = signup(&app, "ada@example.com", "Acme").await;
+    let mut metadata = web_client(REDIRECT);
+    metadata["scope"] = json!("openid email reports:read reports:write");
+    let (client_id, secret) = register(&app, &user, metadata).await;
+    let secret = secret.unwrap();
+    let all = "email openid reports:read reports:write";
+    let request = Authorize::new(&client_id, REDIRECT).set("scope", all);
+    let code = code_for(&app, &Browser::new(&app), &user, &request).await;
+    let verifier = request.verifier.as_deref();
+    let (status, _, tokens) = exchange(
+        &app,
+        &client_id,
+        Some(&secret),
+        &code,
+        REDIRECT,
+        verifier,
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "{tokens}");
+    for (role, scope) in [("owner", all), ("viewer", "email openid reports:read")] {
+        set_role(&pool, &user, role).await;
+        for kind in ["access_token", "refresh_token"] {
+            let token = tokens[kind].as_str().unwrap();
+            let info = testing::oauth::introspect(&app, &client_id, &secret, token).await;
+            assert_eq!(info["active"], true, "{info}");
+            let mut held: Vec<&str> = info["scope"].as_str().unwrap().split(' ').collect();
+            held.sort_unstable();
+            assert_eq!(held.join(" "), scope, "{role} {kind}");
+        }
+    }
+    db.cleanup().await;
+}
+
+/// The step a headless client's interaction is at after posting `body`.
+async fn headless(app: &App, id: &str, step: &str, body: Value) -> Value {
+    let response = reqwest::Client::new()
+        .post(app.url(&format!("/interaction/{id}/{step}")))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    response.json().await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_headless_consent_is_for_what_was_shown_in_the_organization_picked() {
+    let Some((pool, db)) = isolated_pool("oidc_headless_scopes").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let user = signup(&app, "ada@example.com", "Acme").await;
+    let mut metadata = web_client(REDIRECT);
+    metadata["scope"] = json!("openid reports:read reports:write");
+    let (client_id, secret) = register(&app, &user, metadata).await;
+    make_operator(&app, &user).await;
+    let policy = json!({ "firstParty": true, "allOrganizations": true,
+        "headlessLoginUri": "https://app.example.test/login",
+        "headlessOrigins": ["https://app.example.test"] });
+    set_policy(&app, &user, &client_id, policy).await;
+    let created = user.api.post(app.url("/organizations"));
+    let created = created.json(&json!({ "name": "Beta" })).send().await;
+    let beta: Value = created.unwrap().json().await.unwrap();
+    let beta = beta["organization"]["organizationId"].as_str().unwrap();
+
+    let request = Authorize::new(&client_id, REDIRECT)
+        .set("scope", "openid reports:read reports:write")
+        .set("prompt", "consent");
+    let browser = Browser::new(&app);
+    let (_, params) = browser.open(&request.url(&app.base)).await.client();
+    let id = &params.iter().find(|(k, _)| k == "interaction").unwrap().1;
+    let state = reqwest::get(app.url(&format!("/interaction/{id}"))).await;
+    let state: Value = state.unwrap().json().await.unwrap();
+    let csrf = state["csrf"].as_str().unwrap();
+    let login = json!({ "csrf": csrf, "email": user.email, "password": PASSWORD });
+    let at = headless(&app, id, "login", login).await;
+    assert_eq!(at["step"], "organization", "{at}");
+    let pick = async |org: &str| {
+        let body = json!({ "csrf": csrf, "organizationId": org });
+        headless(&app, id, "organization", body).await
+    };
+    let approve = json!({ "csrf": csrf, "decision": "approve" });
+
+    // Approved in one organization, asked again in the other.
+    let at = pick(&user.org).await;
+    assert_eq!(at["step"], "consent", "{at}");
+    let at = headless(&app, id, "consent", approve.clone()).await;
+    assert_eq!(at["step"], "complete", "{at}");
+    set_role(&pool, &user, "viewer").await;
+    let at = pick(beta).await;
+    assert_eq!(at["step"], "consent", "{at}");
+    let shown = at["scopes"].to_string();
+    assert!(shown.contains("reports:read"), "{shown}");
+    assert!(!shown.contains("reports:write"), "{shown}");
+
+    // A role that grew since the question does not add to the answer.
+    set_role(&pool, &user, "owner").await;
+    let at = headless(&app, id, "consent", approve).await;
+    assert_eq!(at["step"], "complete", "{at}");
+    let landing = browser.open(at["redirectTo"].as_str().unwrap()).await;
+    let code = landing.param("code").expect("a code");
+    let verifier = request.verifier.as_deref();
+    let (status, _, tokens) = exchange(
+        &app,
+        &client_id,
+        secret.as_deref(),
+        &code,
+        REDIRECT,
+        verifier,
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "{tokens}");
+    assert_eq!(issued_scope(&tokens), "openid reports:read");
+    let (_, claims) = decode_jwt(tokens["access_token"].as_str().unwrap());
+    assert_eq!(claims["org_id"], beta);
+    db.cleanup().await;
+}

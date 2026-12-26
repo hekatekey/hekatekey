@@ -797,15 +797,9 @@ pub(crate) async fn refresh_grant_with(
         .org_settings(status.family.org_id)
         .await
         .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?;
-    let membership = match auth
-        .orgs
-        .get_membership(status.family.org_id, status.family.user_id)
+    let role = member_in_good_standing(auth, status.family.org_id, status.family.user_id)
         .await
-    {
-        Ok(membership) => Some(membership).filter(|m| m.status == MemberStatus::Active),
-        Err(e) if e.is_not_found() => None,
-        Err(e) => return Err(OAuthError::server("reading a membership", e)),
-    };
+        .map_err(|_| OAuthError::server("checking access", "access check failed"))?;
     let next = generate_refresh_token();
     let outcome = service
         .refresh
@@ -852,7 +846,7 @@ pub(crate) async fn refresh_grant_with(
     used.record(auth).await;
     // Whether the user may still act in the organization is checked at every
     // refresh, not frozen at sign-in.
-    let Some(membership) = membership else {
+    let Some(role) = role else {
         let _ = service
             .refresh
             .revoke_family(family.family_id, FamilyRevocationReason::MembershipEnded)
@@ -873,9 +867,7 @@ pub(crate) async fn refresh_grant_with(
             "the user is no longer a member of this organization",
         ));
     };
-    let scopes = family
-        .scopes
-        .intersect(&settings.scopes_for_role(membership.role));
+    let scopes = family.scopes.intersect(&settings.scopes_for_role(role));
     let (access_token, claims) = service
         .mint_with(
             config.access_token_alg(),
@@ -883,7 +875,7 @@ pub(crate) async fn refresh_grant_with(
                 family.user_id,
                 family.org_id,
                 scopes,
-                membership.role,
+                role,
                 family.family_id,
                 used.ends_at(&family),
             ),
