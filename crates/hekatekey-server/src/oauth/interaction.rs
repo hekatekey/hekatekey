@@ -141,15 +141,39 @@ pub struct EmailCode {
 }
 
 impl InteractionState {
-    /// Nobody is signed in any more: what depended on who it was goes too.
+    /// Nobody has signed in yet.
+    fn new(request: AuthorizationRequest, csrf: String) -> Self {
+        InteractionState {
+            request,
+            csrf,
+            locale: None,
+            authenticated: None,
+            pending_second_factor: None,
+            signs_in_again: false,
+            must_change_password: false,
+            organization_id: None,
+            session_id: None,
+            consented: false,
+            denied: false,
+            login_name: None,
+            remember_me: false,
+            flash: None,
+            kc_action_status: None,
+            email_code: None,
+        }
+    }
+
+    /// Nobody is signed in any more, or somebody else will be: only what does
+    /// not depend on who it was stays.
     pub(crate) fn forget_sign_in(&mut self) {
-        self.authenticated = None;
-        self.pending_second_factor = None;
-        self.organization_id = None;
-        self.session_id = None;
-        self.consented = false;
-        self.must_change_password = false;
-        self.signs_in_again = false;
+        let old = self.clone();
+        *self = InteractionState {
+            locale: old.locale,
+            login_name: old.login_name,
+            remember_me: old.remember_me,
+            flash: old.flash,
+            ..InteractionState::new(old.request, old.csrf)
+        };
     }
 }
 
@@ -189,24 +213,7 @@ pub(crate) async fn create(
     ttl: chrono::Duration,
 ) -> Result<Interaction, ApiError> {
     let id = Uuid::new_v4();
-    let interaction_state = InteractionState {
-        request,
-        csrf: random_token(),
-        locale: None,
-        authenticated: None,
-        pending_second_factor: None,
-        signs_in_again: false,
-        must_change_password: false,
-        organization_id: None,
-        session_id: None,
-        consented: false,
-        denied: false,
-        login_name: None,
-        remember_me: false,
-        flash: None,
-        kc_action_status: None,
-        email_code: None,
-    };
+    let interaction_state = InteractionState::new(request, random_token());
     let expires_at = Utc::now() + ttl;
     let document = serde_json::to_value(&interaction_state)
         .map_err(|e| crate::internal_error("storing an interaction", e))?;

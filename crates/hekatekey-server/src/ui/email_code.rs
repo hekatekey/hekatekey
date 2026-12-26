@@ -68,7 +68,7 @@ pub(crate) fn is_waiting(interaction: &Interaction, address: &str) -> bool {
     code.is_some_and(|code| code.address == address && code.expires_at > Utc::now())
 }
 
-fn an_hour(max_requests: u32) -> RateLimitPolicy {
+pub(crate) fn an_hour(max_requests: u32) -> RateLimitPolicy {
     RateLimitPolicy {
         max_requests,
         window: Duration::hours(1),

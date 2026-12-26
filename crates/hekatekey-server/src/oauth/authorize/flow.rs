@@ -636,7 +636,6 @@ pub(crate) async fn advance(
         }
     }
     if identity.fresh
-        && identity.federated_org.is_none()
         && flow
             .interaction
             .as_ref()
