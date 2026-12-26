@@ -72,7 +72,7 @@ use hekatekey_identity::client_assertion::{
 use hekatekey_identity::jose::{JwsError, TimeRules, VerificationKeys};
 use hekatekey_identity::oauth_client::{
     client_subject_uuid, OAuthClient, TokenEndpointAuthMethod, GRANT_AUTHORIZATION_CODE,
-    GRANT_CLIENT_CREDENTIALS, GRANT_JWT_BEARER, GRANT_REFRESH_TOKEN,
+    GRANT_CLIENT_CREDENTIALS, GRANT_JWT_BEARER, GRANT_PASSWORD, GRANT_REFRESH_TOKEN,
 };
 use hekatekey_identity::refresh::{
     family_absolute_expiry, generate_refresh_token, hash_refresh_token, next_idle_expiry,
@@ -172,6 +172,8 @@ pub(crate) async fn oauth_client_grant(
         | GRANT_JWT_BEARER
         | GRANT_REFRESH_TOKEN => {}
         g if g == device || g == ciba => {}
+        // Whether the client may is `password_grant`'s to say.
+        GRANT_PASSWORD if crate::keycloak::current().is_some() => {}
         _ => {
             return Err(OAuthError::new(
                 StatusCode::BAD_REQUEST,
@@ -186,7 +188,8 @@ pub(crate) async fn oauth_client_grant(
         && crate::auth::agent_routes::agent_for_client(state, &client.client)
             .await?
             .is_some();
-    if !client.client.allows_grant(grant_type) && !agent_polls {
+    let says_itself = grant_type == GRANT_PASSWORD || agent_polls;
+    if !client.client.allows_grant(grant_type) && !says_itself {
         return Err(unauthorized_client(format!(
             "this client is not registered for the {grant_type} grant"
         )));
@@ -238,6 +241,10 @@ pub(crate) async fn oauth_client_grant(
         }
         (GRANT_CLIENT_CREDENTIALS, None) => {
             client_credentials(state, client_ctx, &client, request, proof).await
+        }
+        (GRANT_PASSWORD, None) => {
+            crate::oauth::password_grant::password_grant(state, client_ctx, &client, request, proof)
+                .await
         }
         // The authorization-code grant and refresh tokens bound to this
         // client belong to the OpenID Provider (`crate::oauth::code_grant`).

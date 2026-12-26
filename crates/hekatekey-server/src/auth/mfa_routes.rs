@@ -34,8 +34,10 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use hekatekey_identity::lockout::FailedFactor;
+
 use super::login_hardening::{
-    enforce_rate_limit, is_account_locked, record, record_credential_failure, record_sign_in,
+    enforce_rate_limit, is_account_locked, record, record_credential_failure, record_sign_in, turn,
     ClientContext,
 };
 use super::routes::{
@@ -174,7 +176,8 @@ async fn require_step_up(
     client: &ClientContext,
     allow_code: bool,
 ) -> Result<(), ApiError> {
-    if is_account_locked(auth, user.user_id).await? {
+    let _turn = turn(auth, user.user_id).await;
+    if is_account_locked(auth, user.user_id, Some(user.org_id)).await? {
         return Err(too_many_attempts());
     }
     let password = body.password.as_deref().filter(|p| !p.is_empty());
@@ -225,7 +228,11 @@ async fn require_step_up(
     if passed {
         return Ok(());
     }
-    record_credential_failure(auth, user.user_id, Some(user.org_id), client).await;
+    let factor = match password {
+        Some(_) => FailedFactor::Password,
+        None => FailedFactor::Second,
+    };
+    record_credential_failure(auth, user.user_id, Some(user.org_id), factor, client).await;
     Err(unauthorized(if password.is_some() {
         "wrong password"
     } else {
@@ -327,7 +334,8 @@ pub async fn verify_mfa(
     };
     let user_id = challenge.user_id;
 
-    if is_account_locked(auth, user_id).await? {
+    let _turn = turn(auth, user_id).await;
+    if is_account_locked(auth, user_id, Some(challenge.org_id)).await? {
         // Burn it: a locked account's pending sign-in must not survive
         // until the lock lifts.
         let _ = challenges
@@ -343,7 +351,14 @@ pub async fn verify_mfa(
         {
             tracing::warn!(error = %e, "could not count a wrong MFA code");
         }
-        record_credential_failure(auth, user_id, Some(challenge.org_id), &client).await;
+        record_credential_failure(
+            auth,
+            user_id,
+            Some(challenge.org_id),
+            FailedFactor::Second,
+            &client,
+        )
+        .await;
         record(
             auth,
             client

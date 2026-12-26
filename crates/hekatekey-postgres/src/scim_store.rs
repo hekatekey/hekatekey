@@ -18,7 +18,7 @@ use hekatekey_identity::scim::precis::user_name_key;
 use hekatekey_identity::scim::store::{
     AccountEmail, CreatedUser, DeletedUser, GroupMember, GroupWrite, ProvisionedUser,
     ScimGroupRecord, ScimStore, ScimStoreError, ScimTokenStore, ScimUserRecord, UserUpdate,
-    UserWrite,
+    UserWrite, PASSWORD_NOT_PROVISIONED,
 };
 use hekatekey_identity::scim::token::{NewScimToken, ScimToken};
 use serde_json::{Map, Value};
@@ -26,6 +26,7 @@ use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+use crate::credential_store::replace_password;
 use crate::member_names;
 
 pub struct PgScimStore {
@@ -458,6 +459,20 @@ impl ScimStore for PgScimStore {
         .map_err(db_err)
     }
 
+    async fn may_set_password(&self, org_id: Uuid, user_id: Uuid) -> Result<bool, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let owns: Option<bool> = sqlx::query_scalar(
+            "SELECT owns_account FROM hekatekey_scim_users WHERE org_id = $1 AND user_id = $2",
+        )
+        .bind(org_id)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        Ok(owns == Some(true)
+            && !member_names::relied_on_elsewhere(&mut tx, org_id, user_id).await?)
+    }
+
     async fn member_named(
         &self,
         org_id: Uuid,
@@ -660,11 +675,7 @@ impl ScimStore for PgScimStore {
             ));
         }
         if write.password_hash.is_some() && !exclusive {
-            return Err(ScimStoreError::Mutability(
-                "the password can only be set for an account this organization provisioned and \
-                 that nothing outside it relies on"
-                    .into(),
-            ));
+            return Err(ScimStoreError::Mutability(PASSWORD_NOT_PROVISIONED.into()));
         }
         sqlx::query(
             "INSERT INTO hekatekey_scim_users \
@@ -691,16 +702,9 @@ impl ScimStore for PgScimStore {
         })?;
         let mut outcome = apply_membership_changes(&mut tx, org_id, user_id, role, write).await?;
         if let Some(hash) = &write.password_hash {
-            sqlx::query(
-                "INSERT INTO hekatekey_credentials (user_id, password_hash) VALUES ($1, $2) \
-                 ON CONFLICT (user_id) DO UPDATE SET password_hash = EXCLUDED.password_hash, \
-                 updated_at = now()",
-            )
-            .bind(user_id)
-            .bind(hash)
-            .execute(&mut *tx)
-            .await
-            .map_err(store_err)?;
+            replace_password(&mut tx, user_id, hash, write.keep_passwords)
+                .await
+                .map_err(store_err)?;
             outcome.password_changed = true;
         }
         if changes_email && exclusive {

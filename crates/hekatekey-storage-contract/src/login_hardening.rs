@@ -2,7 +2,9 @@
 
 use chrono::{Duration, TimeZone, Utc};
 use hekatekey_identity::audit::{AuditEventType, AuditQuery, NewAuditEvent};
-use hekatekey_identity::lockout::{is_locked, LockoutPolicy};
+use hekatekey_identity::lockout::{
+    is_locked, Cleared, FailedFactor, GrowthStrategy, LockoutGrowth, LockoutKey, LockoutPolicy,
+};
 use hekatekey_identity::mfa::generate_current_totp_code;
 use hekatekey_identity::mfa_challenge::{
     generate_challenge_token, hash_challenge_token, MAX_MFA_CHALLENGE_ATTEMPTS,
@@ -26,49 +28,170 @@ async fn user_in_org(stores: &Stores, email: &str) -> (Uuid, Uuid) {
 pub async fn lockout_counts_locks_and_clears(stores: &Stores) {
     let (user_id, _) = user_in_org(stores, "lock@acme.test").await;
     let store = stores.lockouts.clone();
+    let key = LockoutKey::deployment(user_id);
     let policy = LockoutPolicy::default();
     let now = Utc.with_ymd_and_hms(2026, 3, 21, 10, 0, 0).unwrap();
 
     // An unknown user reads as "no failures", never an error.
-    let unknown = store.get_lockout_state(Uuid::now_v7()).await.unwrap();
+    let unknown = store
+        .get_lockout_state(LockoutKey::deployment(Uuid::now_v7()))
+        .await
+        .unwrap();
     assert_eq!(unknown.failed_attempts, 0);
 
     for attempt in 1..=4 {
         let outcome = store
-            .record_failed_attempt(user_id, &policy, now)
+            .record_failed_attempt(key, &policy, FailedFactor::Password, now)
             .await
             .unwrap();
         assert_eq!(outcome.state.failed_attempts, attempt);
         assert!(!outcome.newly_locked);
     }
     let fifth = store
-        .record_failed_attempt(user_id, &policy, now)
+        .record_failed_attempt(key, &policy, FailedFactor::Password, now)
         .await
         .unwrap();
     assert!(fifth.newly_locked);
-    let stored = store.get_lockout_state(user_id).await.unwrap();
+    let stored = store.get_lockout_state(key).await.unwrap();
     assert!(is_locked(&stored, now));
     assert_eq!(stored.locked_until, Some(now + Duration::minutes(15)));
 
     // Failing while locked does not extend the lock.
     let during = store
-        .record_failed_attempt(user_id, &policy, now + Duration::minutes(10))
+        .record_failed_attempt(
+            key,
+            &policy,
+            FailedFactor::Password,
+            now + Duration::minutes(10),
+        )
         .await
         .unwrap();
     assert!(!during.newly_locked);
     assert_eq!(during.state.locked_until, stored.locked_until);
 
-    store.clear(user_id).await.unwrap();
-    let cleared = store.get_lockout_state(user_id).await.unwrap();
+    store.clear(key, Cleared::Everything).await.unwrap();
+    let cleared = store.get_lockout_state(key).await.unwrap();
     assert_eq!(cleared.failed_attempts, 0);
     assert!(!is_locked(&cleared, now));
     // Idempotent.
-    store.clear(user_id).await.unwrap();
+    store.clear(key, Cleared::Everything).await.unwrap();
+}
+
+pub async fn a_permanent_lock_ends_only_when_cleared(stores: &Stores) {
+    let (user_id, _) = user_in_org(stores, "forever@acme.test").await;
+    let store = stores.lockouts.clone();
+    let key = LockoutKey::deployment(user_id);
+    let policy = LockoutPolicy {
+        max_failed_attempts: 2,
+        growth: Some(LockoutGrowth {
+            strategy: GrowthStrategy::Multiple,
+            longest: Duration::minutes(15),
+            quick_window: Duration::zero(),
+            quick_lock: Duration::zero(),
+            permanent: true,
+            temporary_lockouts: 1,
+            second_factor_failures: 0,
+        }),
+        ..LockoutPolicy::default()
+    };
+    let mut now = Utc.with_ymd_and_hms(2026, 3, 21, 10, 0, 0).unwrap();
+    for factor in [FailedFactor::Password, FailedFactor::Second] {
+        let failure = store.record_failed_attempt(key, &policy, factor, now);
+        failure.await.unwrap();
+    }
+    let stored = store.get_lockout_state(key).await.unwrap();
+    assert_eq!(stored.temporary_lockouts, 1);
+    assert_eq!(stored.second_factor_failures, 1);
+    assert!(!stored.permanent && is_locked(&stored, now));
+
+    now += Duration::minutes(16);
+    let last = store.record_failed_attempt(key, &policy, FailedFactor::Password, now);
+    assert!(last.await.unwrap().newly_locked);
+    let stored = store.get_lockout_state(key).await.unwrap();
+    assert!(is_locked(&stored, now + Duration::days(3650)));
+
+    store.clear(key, Cleared::Everything).await.unwrap();
+    let cleared = store.get_lockout_state(key).await.unwrap();
+    assert_eq!(cleared, Default::default());
+}
+
+pub async fn an_organizations_count_is_apart_from_the_deployments(stores: &Stores) {
+    let (user_id, org_id) = user_in_org(stores, "apart@acme.test").await;
+    let store = stores.lockouts.clone();
+    let policy = LockoutPolicy {
+        max_failed_attempts: 2,
+        ..LockoutPolicy::default()
+    };
+    let now = Utc::now();
+    let other = stores.orgs.create_organization("Other").await.unwrap();
+    let keys = [
+        LockoutKey::organization(user_id, org_id),
+        LockoutKey::organization(user_id, other.org_id),
+        LockoutKey::deployment(user_id),
+    ];
+    let counts = || async {
+        let mut counts = Vec::new();
+        for key in keys {
+            let state = store.get_lockout_state(key).await.unwrap();
+            counts.push((state.failed_attempts, state.second_factor_failures));
+        }
+        counts
+    };
+    let fail = |key, factor| {
+        let store = store.clone();
+        async move {
+            let failure = store.record_failed_attempt(key, &policy, factor, now);
+            failure.await.unwrap()
+        }
+    };
+    assert!(!fail(keys[0], FailedFactor::Second).await.newly_locked);
+    assert!(fail(keys[0], FailedFactor::Password).await.newly_locked);
+    fail(keys[2], FailedFactor::Password).await;
+    assert_eq!(counts().await, [(2, 1), (0, 0), (1, 0)]);
+
+    // A password proven forgets the failures, not the wrong second factors.
+    store.clear(keys[0], Cleared::Password).await.unwrap();
+    let state = store.get_lockout_state(keys[0]).await.unwrap();
+    assert!(!is_locked(&state, now));
+    assert_eq!(counts().await, [(0, 1), (0, 0), (1, 0)]);
+    fail(keys[1], FailedFactor::Second).await;
+    store.clear(keys[2], Cleared::Everything).await.unwrap();
+    assert_eq!(counts().await, [(0, 1), (1, 1), (0, 0)]);
+
+    // A new password does so everywhere, but for a permanent lock.
+    let forever = LockoutPolicy {
+        growth: Some(LockoutGrowth {
+            strategy: GrowthStrategy::Multiple,
+            longest: Duration::minutes(15),
+            quick_window: Duration::zero(),
+            quick_lock: Duration::zero(),
+            permanent: true,
+            temporary_lockouts: 0,
+            second_factor_failures: 0,
+        }),
+        max_failed_attempts: 1,
+        ..policy
+    };
+    let locked = store.record_failed_attempt(keys[2], &forever, FailedFactor::Password, now);
+    assert!(locked.await.unwrap().state.permanent);
+    store.clear_password_failures(user_id).await.unwrap();
+    assert_eq!(counts().await, [(0, 1), (0, 1), (1, 0)]);
+    let state = store.get_lockout_state(keys[2]).await.unwrap();
+    assert!(state.permanent);
+    store.clear(keys[2], Cleared::Password).await.unwrap();
+    let kept = store.get_lockout_state(keys[2]).await.unwrap();
+    assert_eq!(kept, state);
+    // Nothing to clear is no error.
+    let unknown = Uuid::now_v7();
+    store.clear_password_failures(unknown).await.unwrap();
+    let unknown = LockoutKey::deployment(unknown);
+    store.clear(unknown, Cleared::Password).await.unwrap();
 }
 
 pub async fn concurrent_failures_are_all_counted(stores: &Stores) {
     let (user_id, _) = user_in_org(stores, "race@acme.test").await;
     let store = stores.lockouts.clone();
+    let key = LockoutKey::deployment(user_id);
     let policy = LockoutPolicy {
         max_failed_attempts: 1_000,
         ..LockoutPolicy::default()
@@ -77,18 +200,18 @@ pub async fn concurrent_failures_are_all_counted(stores: &Stores) {
     let tasks: Vec<_> = (0..12)
         .map(|_| {
             let store = store.clone();
-            tokio::spawn(async move { store.record_failed_attempt(user_id, &policy, now).await })
+            tokio::spawn(async move {
+                store
+                    .record_failed_attempt(key, &policy, FailedFactor::Password, now)
+                    .await
+            })
         })
         .collect();
     for task in tasks {
         task.await.unwrap().unwrap();
     }
     assert_eq!(
-        store
-            .get_lockout_state(user_id)
-            .await
-            .unwrap()
-            .failed_attempts,
+        store.get_lockout_state(key).await.unwrap().failed_attempts,
         12,
         "a lost update would let an attacker exceed the limit"
     );

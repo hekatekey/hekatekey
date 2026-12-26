@@ -1,0 +1,152 @@
+//! A Keycloak realm for the end-to-end tests of what its settings do.
+
+use reqwest::Method;
+use serde_json::{json, Value};
+
+use super::oidc::*;
+use super::scim::{bearer, send, Resp};
+use super::{isolated_pool, spawn, App, TestDb};
+
+pub const REDIRECT: &str = "https://app.example.test/callback";
+
+/// The realm `acme`: its owner, who also operates the platform, and a
+/// confidential client without a consent page.
+pub struct World {
+    pub app: App,
+    pub pool: sqlx::PgPool,
+    pub db: TestDb,
+    pub owner: User,
+    /// The client's representation id.
+    pub client: String,
+}
+
+pub async fn world(label: &str) -> Option<World> {
+    world_with(label, json!({})).await
+}
+
+/// [`world`] in a deployment with `settings`.
+pub async fn world_with(label: &str, settings: Value) -> Option<World> {
+    let Some((pool, db)) = isolated_pool(label).await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return None;
+    };
+    let app = spawn(&pool, settings).await;
+    let owner = signup(&app, "owner@example.com", "Acme").await;
+    let slug = owner
+        .api
+        .put(app.url("/organizations/current/slug"))
+        .json(&json!({ "slug": "acme" }));
+    assert_eq!(send(slug).await.status, 200);
+    make_operator(&app, &owner).await;
+    let mut world = World {
+        app,
+        pool,
+        db,
+        owner,
+        client: String::new(),
+    };
+    let created = world
+        .admin(
+            Method::POST,
+            "/clients",
+            json!({
+                "clientId": "web", "secret": "web-secret", "redirectUris": [REDIRECT],
+                "attributes": { "acme.owner": "ops" }
+            }),
+        )
+        .await;
+    assert_eq!(created.status, 201, "{}", created.text);
+    assert_eq!(created.header("hekatekey-without-effect"), None);
+    let location = created.header("location").unwrap();
+    world.client = location.rsplit('/').next().unwrap().to_string();
+    Some(world)
+}
+
+impl World {
+    pub async fn admin(&self, method: Method, path: &str, body: Value) -> Resp {
+        let token = send(self.owner.api.post(self.app.url("/auth/token"))).await;
+        let api = bearer(token.body["access_token"].as_str().unwrap());
+        let url = self.app.url(&format!("/admin/realms/acme{path}"));
+        send(api.request(method, url).json(&body)).await
+    }
+
+    pub async fn realm(&self) -> Value {
+        self.admin(Method::GET, "", Value::Null).await.body
+    }
+
+    pub async fn set(&self, settings: Value) -> Resp {
+        let done = self.admin(Method::PUT, "", settings).await;
+        assert_eq!(done.status, 204, "{}", done.text);
+        done
+    }
+
+    pub async fn set_client(&self, body: Value) -> Resp {
+        let path = format!("/clients/{}", self.client);
+        self.admin(Method::PUT, &path, body).await
+    }
+
+    pub async fn authorize(&self, browser: &Browser, scope: &str) -> (Landing, Authorize) {
+        let request = Authorize::new("web", REDIRECT).set("scope", scope);
+        let url = request
+            .url(&self.app.url("/realms/acme"))
+            .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+        (browser.open(&url).await, request)
+    }
+
+    pub async fn token(&self, form: &[(&str, &str)]) -> Resp {
+        self.token_as(Some(("web", "web-secret")), form).await
+    }
+
+    /// The token endpoint, as `client` or with no HTTP authentication.
+    pub async fn token_as(&self, client: Option<(&str, &str)>, form: &[(&str, &str)]) -> Resp {
+        let url = self.app.url("/realms/acme/protocol/openid-connect/token");
+        let mut request = reqwest::Client::new().post(url);
+        if let Some((id, secret)) = client {
+            request = request.basic_auth(id, Some(secret));
+        }
+        send(request.form(form)).await
+    }
+
+    pub async fn redeem(&self, landing: &Landing, request: &Authorize) -> Value {
+        let code = landing.param("code").expect("a code");
+        let tokens = self
+            .token(&[
+                ("grant_type", "authorization_code"),
+                ("code", code.as_str()),
+                ("redirect_uri", REDIRECT),
+                ("code_verifier", request.verifier.as_deref().unwrap()),
+            ])
+            .await;
+        assert_eq!(tokens.status, 200, "{}", tokens.text);
+        tokens.body
+    }
+
+    /// Sign in with `browser`; the token response.
+    pub async fn sign_in(&self, browser: &Browser, scope: &str) -> Value {
+        let (login, request) = self.authorize(browser, scope).await;
+        let landing = browser
+            .login(&login.page(), "owner@example.com", PASSWORD)
+            .await;
+        self.redeem(&landing, &request).await
+    }
+
+    pub async fn refresh(&self, tokens: &Value) -> Resp {
+        let token = tokens["refresh_token"].as_str().unwrap();
+        self.token(&[("grant_type", "refresh_token"), ("refresh_token", token)])
+            .await
+    }
+
+    /// Run `sql`: tests move time by editing what is stored.
+    pub async fn sql(&self, sql: impl AsRef<str>) {
+        sqlx::query(sql.as_ref()).execute(&self.pool).await.unwrap();
+    }
+
+    pub async fn number(&self, sql: &str) -> i64 {
+        sqlx::query_scalar(sql).fetch_one(&self.pool).await.unwrap()
+    }
+
+    pub async fn done(self) {
+        self.pool.close().await;
+        self.db.cleanup().await;
+    }
+}

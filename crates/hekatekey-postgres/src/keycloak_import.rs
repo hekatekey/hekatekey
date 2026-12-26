@@ -795,10 +795,12 @@ async fn write_user(
                 Some(current) => last_hash.as_deref() == Some(fingerprint(current).as_str()),
             };
             if replace {
+                // The same one again is not a password set today.
                 sqlx::query(
                     "INSERT INTO hekatekey_credentials (user_id, password_hash) VALUES ($1, $2) \
                      ON CONFLICT (user_id) DO UPDATE SET password_hash = EXCLUDED.password_hash, \
-                         updated_at = now()",
+                         updated_at = now() \
+                     WHERE hekatekey_credentials.password_hash <> EXCLUDED.password_hash",
                 )
                 .bind(user_id)
                 .bind(hash)

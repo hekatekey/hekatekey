@@ -4484,7 +4484,17 @@
             }
           },
           "429": {
-            "description": "Too many failed attempts; try again later",
+            "description": "Too many failed attempts, or requests from this address; try again later",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The rate limiter is unavailable; nothing was checked",
             "content": {
               "application/json": {
                 "schema": {
@@ -4603,6 +4613,26 @@
           },
           "403": {
             "description": "Cross-site request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests from this address, or tries with this link; see Retry-After",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The rate limiter is unavailable; nothing was checked",
             "content": {
               "application/json": {
                 "schema": {
@@ -12461,6 +12491,18 @@
               "windowSeconds": 60
             }
           },
+          "passwordGrantRateLimit": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PasswordGrantRateLimitSettings",
+                "description": "Limit of a confidential client on the password grant."
+              }
+            ],
+            "default": {
+              "maxRequests": 600,
+              "windowSeconds": 60
+            }
+          },
           "passwordPolicy": {
             "oneOf": [
               {
@@ -13853,6 +13895,13 @@
             "description": "Authorization details types (RFC 9396) this organization accepts\nbesides the global ones; a type named in both uses this one.",
             "default": null
           },
+          "bruteForce": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The account lockout of this organization's members, instead of the\ndeployment's `lockout`: `protected`, `failureFactor`, `strategy`\n(`MULTIPLE` or `LINEAR`), `waitIncrementSeconds`,\n`maxFailureWaitSeconds`, `maxDeltaTimeSeconds`,\n`quickLoginCheckMilliseconds`, `minimumQuickLoginWaitSeconds`,\n`permanentLockout`, `maxTemporaryLockouts` and\n`maxSecondaryAuthFailures` (see docs/configuration.md)."
+          },
           "customDomain": {
             "type": [
               "string",
@@ -13948,6 +13997,14 @@
             ],
             "format": "int64",
             "description": "Second-factor wait for sign-ins into this organization (30 to 1800\nseconds).",
+            "default": null
+          },
+          "passwordPolicy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Password rules of this organization, on top of the deployment's\n`passwordPolicy`, in Keycloak's syntax: `length(12) and digits(1)`\n(see docs/configuration.md).",
             "default": null
           },
           "registrationEmailAsUsername": {
@@ -14348,6 +14405,26 @@
             }
           }
         }
+      },
+      "PasswordGrantRateLimitSettings": {
+        "type": "object",
+        "description": "Password grants per confidential client per window, on top of the limit\neach user name has (`rateLimit`).",
+        "properties": {
+          "maxRequests": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Requests allowed per window (1 to 1000000).",
+            "default": 600,
+            "minimum": 0
+          },
+          "windowSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Window length (1 to 86400 seconds).",
+            "default": 60
+          }
+        },
+        "additionalProperties": false
       },
       "PasswordPolicySettings": {
         "type": "object",
@@ -16009,6 +16086,19 @@
             ],
             "description": "`refresh_token`, `client_credentials` or\n`urn:ietf:params:oauth:grant-type:token-exchange`."
           },
+          "otp": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The same; read first."
+          },
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "redirect_uri": {
             "type": [
               "string",
@@ -16055,6 +16145,20 @@
               "string",
               "null"
             ]
+          },
+          "totp": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The one-time code of a user who has a second factor."
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `grant_type=password`, at a realm's token endpoint: the user's\nname or email, and their password."
           }
         }
       },

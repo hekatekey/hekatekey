@@ -114,7 +114,8 @@ ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "pkcs
 shake = { version = "0.1", default-features = false }
 ml-kem = { version = "0.3", default-features = false, features = ["getrandom", "zeroize"] }
 url = "2"
-# Host patterns of the outbound proxy mappings (linear-time matching).
+# Host patterns of the outbound proxy mappings and the `regexPattern` of a
+# realm's password policy (linear-time matching).
 regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
 # SCIM: Unicode normalization for user-name and filter comparisons (RFC 7644 §5, §7.8).
 unicode-normalization = "0.1"
@@ -122,6 +123,7 @@ unicode-normalization = "0.1"
 # subjectAltName) and chain validation for tls_client_auth (the same
 # webpki rustls uses); native TLS termination in `hekatekey serve`.
 x509-cert = { version = "0.2", default-features = false, features = ["std"] }
+# Linear-time matching: an administrator's password pattern cannot stall a request.
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["aws-lc-rs", "alloc", "std"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 hyper = { version = "1", features = ["server", "http1", "http2"] }

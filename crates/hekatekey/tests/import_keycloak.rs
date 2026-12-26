@@ -206,7 +206,7 @@ issuer = "http://127.0.0.1:{port}"
     let findings = report["findings"].to_string();
     assert!(findings.contains("--unseal-passphrase-file"), "{findings}");
 
-    // The import, with the realm's brute-force detection as lockout.
+    // The import, with the realm's deployment-wide settings.
     let mut real = import.to_vec();
     real.extend(["--unseal-passphrase-file", "passphrase"]);
     real.push("--apply-global-settings");

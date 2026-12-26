@@ -1,12 +1,14 @@
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
-use hekatekey_identity::credential::CredentialStore;
+use hekatekey_identity::credential::{CredentialStore, PreviousPassword};
+use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{user_key, user_pk};
-use crate::item::Item;
+use super::{lost_race, user_key, user_pk, MAX_RACES};
+use crate::item::{Item, REVISION};
 use crate::key::Key;
-use crate::tx::{Expr, Tx};
+use crate::tx::{backoff, Expr, Tx, TxError};
 
 store! {
     /// Password hashes, in an item of their own.
@@ -18,19 +20,80 @@ fn credential_key(user_id: Uuid) -> Key {
 }
 
 pub(crate) fn credential_item(user_id: Uuid, password_hash: &str) -> Item {
-    Item::new(credential_key(user_id), "credential").with("password_hash", password_hash)
+    Item::new(credential_key(user_id), "credential")
+        .with("password_hash", password_hash)
+        .with("set_at", Utc::now())
+}
+
+/// When a password was set; the epoch for an item from before that was kept.
+fn set_at(credential: &Item) -> Result<DateTime<Utc>, Error> {
+    Ok(credential
+        .opt_time("set_at")?
+        .unwrap_or(DateTime::UNIX_EPOCH))
+}
+
+fn previous_key(user_id: Uuid) -> Key {
+    Key::new(user_pk(user_id), "PREVIOUS_PASSWORDS")
+}
+
+/// The stored list, the most recently retired first.
+fn previous(item: Option<&Item>) -> Result<Vec<Value>, Error> {
+    let list = item.map(|item| item.opt_json("passwords")).transpose()?;
+    match list.flatten() {
+        Some(Value::Array(list)) => Ok(list),
+        _ => Ok(Vec::new()),
+    }
 }
 
 #[async_trait]
 impl CredentialStore for DynamoCredentialStore {
-    async fn set_password_hash(&self, user_id: Uuid, password_hash: &str) -> Result<(), Error> {
-        let mut tx = Tx::new();
-        tx.check(&self.table, user_key(user_id), Expr::exists());
-        tx.put(&self.table, credential_item(user_id, password_hash), None);
-        self.table
-            .commit(tx)
-            .await
-            .map_err(|e| e.unexpected("the user does not exist"))
+    async fn set_password_hash(
+        &self,
+        user_id: Uuid,
+        password_hash: &str,
+        keep: usize,
+    ) -> Result<(), Error> {
+        for attempt in 0..MAX_RACES {
+            let current = self.table.get(credential_key(user_id)).await?;
+            let stored = self.table.get(previous_key(user_id)).await?;
+            let mut tx = Tx::new();
+            let user = tx.check(&self.table, user_key(user_id), Expr::exists());
+            let unchanged = match &current {
+                Some(item) => Expr::new("password_hash = :current")
+                    .value(":current", item.str("password_hash")?),
+                None => Expr::absent(),
+            };
+            let item = credential_item(user_id, password_hash);
+            tx.put(&self.table, item, Some(unchanged));
+
+            let mut passwords = previous(stored.as_ref())?;
+            if let Some(current) = &current {
+                let retired = json!({
+                    "hash": current.str("password_hash")?, "setAt": set_at(current)?,
+                });
+                passwords.insert(0, retired);
+            }
+            passwords.truncate(keep);
+            if stored.is_some() || !passwords.is_empty() {
+                let (condition, revision) = match &stored {
+                    Some(item) => (Expr::at_revision(item.revision()?), item.revision()? + 1),
+                    None => (Expr::absent(), 1),
+                };
+                let item = Item::new(previous_key(user_id), "previous_passwords")
+                    .with(REVISION, revision)
+                    .with("passwords", &Value::Array(passwords));
+                tx.put(&self.table, item, Some(condition));
+            }
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(()),
+                Err(e) if e.failed_at(user) => {
+                    return Err(e.unexpected("the user does not exist"));
+                }
+                Err(TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("setting a password")),
+            }
+        }
+        Err(lost_race("password"))
     }
 
     async fn rehash_password(
@@ -55,5 +118,23 @@ impl CredentialStore for DynamoCredentialStore {
 
     async fn delete_password_hash(&self, user_id: Uuid) -> Result<(), Error> {
         self.table.delete_many(&[credential_key(user_id)]).await
+    }
+
+    async fn password_set_at(&self, user_id: Uuid) -> Result<Option<DateTime<Utc>>, Error> {
+        let found = self.table.get(credential_key(user_id)).await?;
+        found.as_ref().map(set_at).transpose()
+    }
+
+    async fn previous_passwords(&self, user_id: Uuid) -> Result<Vec<PreviousPassword>, Error> {
+        let bad = || Error::Database("a previous password is not readable".to_string());
+        previous(self.table.get(previous_key(user_id)).await?.as_ref())?
+            .into_iter()
+            .map(|stored| {
+                Ok(PreviousPassword {
+                    password_hash: stored["hash"].as_str().ok_or_else(bad)?.to_string(),
+                    set_at: serde_json::from_value(stored["setAt"].clone()).map_err(|_| bad())?,
+                })
+            })
+            .collect()
     }
 }

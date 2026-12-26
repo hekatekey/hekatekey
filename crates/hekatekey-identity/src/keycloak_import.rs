@@ -38,14 +38,16 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::brute_force::{self, BruteForce};
 use crate::credential::MAX_PBKDF2_ITERATIONS;
 use crate::keycloak_admin_roles::{AdminRole, REALM_MANAGEMENT};
 use crate::keycloak_realm;
 use crate::oauth_client::{
     ClientMetadata, RegistrationPolicy, CLIENT_ID_PREFIX, GRANT_AUTHORIZATION_CODE,
-    GRANT_CLIENT_CREDENTIALS, GRANT_REFRESH_TOKEN,
+    GRANT_CLIENT_CREDENTIALS, GRANT_PASSWORD, GRANT_REFRESH_TOKEN,
 };
 use crate::org_store::usable_email;
+use crate::password_rules::PasswordRules;
 use crate::role::Role;
 use crate::saml::keycloak as saml_client;
 use crate::saml::keycloak_key::{active_key, ExportedKey, KEY_PROVIDER};
@@ -118,7 +120,7 @@ impl std::fmt::Debug for GeneratedSecret {
 pub struct ImportRun {
     /// Roll back at the end.
     pub dry_run: bool,
-    /// Also write the deployment-wide settings (lockout, signup, secure
+    /// Also write the deployment-wide settings (signup, secure
     /// cookies), which affect every organization.
     pub apply_global_settings: bool,
     /// What the realm's SAML signing key is sealed with. Without it the key
@@ -150,12 +152,6 @@ pub struct RealmExport {
     pub login_with_email_allowed: Option<bool>,
     pub duplicate_emails_allowed: Option<bool>,
     pub password_policy: Option<String>,
-    pub brute_force_protected: Option<bool>,
-    pub permanent_lockout: Option<bool>,
-    pub failure_factor: Option<i64>,
-    pub max_failure_wait_seconds: Option<i64>,
-    pub wait_increment_seconds: Option<i64>,
-    pub max_delta_time_seconds: Option<i64>,
     pub otp_policy_type: Option<String>,
     pub otp_policy_algorithm: Option<String>,
     pub otp_policy_digits: Option<i64>,
@@ -375,6 +371,10 @@ pub struct OrganizationSettingsPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access_token_ttl_seconds: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub password_policy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brute_force: Option<BruteForce>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub signing_algorithm: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub login_with_email_allowed: Option<bool>,
@@ -388,23 +388,12 @@ pub struct OrganizationSettingsPatch {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GlobalSettingsPatch {
-    /// `lockout`: `{maxFailures, windowSeconds, lockSeconds}`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lockout: Option<LockoutPatch>,
     /// `signup`: `open` or `invite-only`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signup: Option<String>,
     /// `secureCookies`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secure_cookies: Option<bool>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LockoutPatch {
-    pub max_failures: u32,
-    pub window_seconds: i64,
-    pub lock_seconds: i64,
 }
 
 /// A client to create (or update on a re-run).
@@ -779,6 +768,73 @@ fn plan_lifetimes(export: &RealmExport, org: &mut OrganizationSettingsPatch, rep
     }
 }
 
+/// The realm's brute-force detection. A realm without it follows the
+/// deployment's lockout: an import never turns protection off.
+fn plan_brute_force(export: &RealmExport, report: &mut Report) -> Option<BruteForce> {
+    match export.rest.get("bruteForceProtected") {
+        Some(Value::Bool(true)) => {}
+        Some(Value::Bool(false)) => {
+            report.push(
+                Severity::Changed,
+                "realm.bruteForceProtected",
+                "off in the realm; the organization follows the deployment's lockout until its \
+                 `bruteForce.protected` is set to false",
+            );
+            return None;
+        }
+        _ => return None,
+    }
+    let mut own = BruteForce::default();
+    for (field, value) in &export.rest {
+        let one = Map::from_iter([(field.clone(), value.clone())]);
+        if brute_force::is_brute_force(field) {
+            match own.with(&one) {
+                Ok(with) => own = with,
+                Err(problem) => {
+                    report.push(Severity::Changed, format!("realm.{field}"), problem);
+                }
+            }
+        }
+    }
+    Some(own)
+}
+
+/// The realm's password policy, without the rules that cannot be read.
+fn plan_password_policy(export: &RealmExport, report: &mut Report) -> Option<String> {
+    let policy = export.password_policy.as_deref()?.trim();
+    let mut kept = Vec::new();
+    for rule in policy.split(" and ").map(str::trim) {
+        if rule.is_empty() {
+            continue;
+        }
+        let name = rule.split('(').next().unwrap_or(rule);
+        let subject = format!("realm.passwordPolicy.{name}");
+        match PasswordRules::parse(rule) {
+            Err(problem) => {
+                let message = format!("password policy rule `{rule}` not carried over: {problem}");
+                report.push(Severity::Unmapped, subject, message);
+            }
+            Ok(rules) => {
+                if !rules.inert().is_empty() {
+                    let message = match name {
+                        "hashAlgorithm" | "hashIterations" => {
+                            "Hekatekey hashes new passwords with Argon2id; imported hashes are \
+                             verified as they are and rehashed at the first sign-in"
+                        }
+                        "passwordBlacklist" => {
+                            "the built-in list of common passwords applies, not Keycloak's file"
+                        }
+                        _ => "kept without effect",
+                    };
+                    report.push(Severity::Unmapped, subject, message);
+                }
+                kept.push(rule);
+            }
+        }
+    }
+    (!kept.is_empty()).then(|| kept.join(" and "))
+}
+
 fn plan_settings(
     export: &RealmExport,
     report: &mut Report,
@@ -829,72 +885,8 @@ fn plan_settings(
     if let Some(allowed) = export.registration_allowed {
         global.signup = Some(if allowed { "open" } else { "invite-only" }.to_string());
     }
-    if export.brute_force_protected == Some(true) {
-        let max_failures = export.failure_factor.unwrap_or(30).clamp(1, 100) as u32;
-        let lock_seconds = export
-            .max_failure_wait_seconds
-            .or(export.wait_increment_seconds)
-            .unwrap_or(900)
-            .clamp(60, 86_400);
-        let window_seconds = export
-            .max_delta_time_seconds
-            .unwrap_or(43_200)
-            .clamp(60, 86_400);
-        global.lockout = Some(LockoutPatch {
-            max_failures,
-            window_seconds,
-            lock_seconds,
-        });
-        report.push(
-            Severity::Info,
-            "realm.bruteForceProtected",
-            format!(
-                "maps to lockout: {max_failures} failures within {window_seconds} s lock for \
-                 {lock_seconds} s (Keycloak's growing wait increments become one fixed lock)"
-            ),
-        );
-        if export.permanent_lockout == Some(true) {
-            report.push(
-                Severity::Unmapped,
-                "realm.permanentLockout",
-                "Hekatekey locks for a fixed time, never permanently",
-            );
-        }
-    }
-    if let Some(policy) = export
-        .password_policy
-        .as_deref()
-        .filter(|p| !p.trim().is_empty())
-    {
-        for rule in policy
-            .split(" and ")
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-        {
-            let name = rule.split('(').next().unwrap_or(rule);
-            let message = match name {
-                "hashAlgorithm" | "hashIterations" => {
-                    "Hekatekey hashes new passwords with Argon2id; imported hashes are verified \
-                     as they are and rehashed at the first sign-in"
-                        .to_string()
-                }
-                "length" => {
-                    "set the setting `passwordPolicy.minLength`, for every realm of the deployment"
-                        .to_string()
-                }
-                "maxLength" => {
-                    "set the setting `passwordPolicy.maxLength`, for every realm of the deployment"
-                        .to_string()
-                }
-                _ => format!("password policy rule `{rule}` has no Hekatekey equivalent"),
-            };
-            report.push(
-                Severity::Unmapped,
-                format!("realm.passwordPolicy.{name}"),
-                message,
-            );
-        }
-    }
+    org.brute_force = plan_brute_force(export, report);
+    org.password_policy = plan_password_policy(export, report);
     let otp_default = export.otp_policy_type.as_deref().unwrap_or("totp") == "totp"
         && export.otp_policy_algorithm.as_deref().unwrap_or("HmacSHA1") == "HmacSHA1"
         && export.otp_policy_digits.unwrap_or(6) == 6
@@ -1458,11 +1450,11 @@ fn plan_client(
         );
     }
     if client.direct_access_grants_enabled {
-        report.push(
-            Severity::Unmapped,
-            subject.clone(),
-            "direct access grants (resource owner password) not enabled: OAuth 2.1 removed them",
-        );
+        grants.push(GRANT_PASSWORD.to_string());
+        let refresh = GRANT_REFRESH_TOKEN.to_string();
+        if client.attribute("use.refresh.tokens") != Some("false") && !grants.contains(&refresh) {
+            grants.push(refresh);
+        }
     }
     if client.attribute("oauth2.device.authorization.grant.enabled") == Some("true") {
         report.push(
@@ -2209,7 +2201,7 @@ mod tests {
     }
 
     #[test]
-    fn grants_follow_keycloak_flags_and_removed_grants_are_reported() {
+    fn grants_follow_keycloak_flags_and_the_implicit_flow_is_reported() {
         let e = export(serde_json::json!({
             "realm": "test",
             "clients": [{"clientId": "web", "secret": "s", "serviceAccountsEnabled": true,
@@ -2220,7 +2212,12 @@ mod tests {
         let c = &plan.clients[0];
         assert_eq!(
             c.metadata.grant_types.as_deref().unwrap(),
-            ["authorization_code", "refresh_token", "client_credentials"]
+            [
+                "authorization_code",
+                "refresh_token",
+                "client_credentials",
+                "password"
+            ]
         );
         assert_eq!(c.secret.as_deref(), Some("s"));
         assert_eq!(c.web_origins, vec!["https://other.test"]);
@@ -2234,9 +2231,6 @@ mod tests {
             .map(|f| f.message.as_str())
             .collect();
         assert!(unmapped.iter().any(|m| m.contains("implicit")));
-        assert!(unmapped
-            .iter()
-            .any(|m| m.contains("resource owner password")));
     }
 
     #[test]
@@ -2289,9 +2283,9 @@ mod tests {
             "ssoSessionIdleTimeout": 1800, "rememberMe": true, "accessCodeLifespan": 900,
             "offlineSessionMaxLifespan": -1, "refreshTokenMaxReuse": 2,
             "defaultSignatureAlgorithm": "RS256",
-            "bruteForceProtected": true, "failureFactor": 5, "maxFailureWaitSeconds": 900,
+            "bruteForceProtected": true, "failureFactor": 5, "maxFailureWaitSeconds": 600,
             "registrationAllowed": true, "sslRequired": "external",
-            "passwordPolicy": "length(12) and digits(1)"
+            "passwordPolicy": "length(12) and digits(1) and regexPattern((?=x)) and hashIterations(9)"
         }));
         let plan = plan_import(&e, &ImportOptions::default(), &mut || "x".to_string());
         assert_eq!(
@@ -2315,21 +2309,34 @@ mod tests {
             plan.organization_settings.signing_algorithm.as_deref(),
             Some("RS256")
         );
-        let lockout = plan.global_settings.lockout.as_ref().unwrap();
-        assert_eq!((lockout.max_failures, lockout.lock_seconds), (5, 900));
+        let expected = BruteForce {
+            failure_factor: 5,
+            max_failure_wait_seconds: 600,
+            ..BruteForce::default()
+        };
+        assert_eq!(plan.organization_settings.brute_force, Some(expected));
+        assert_eq!(
+            plan.organization_settings.password_policy.as_deref(),
+            Some("length(12) and digits(1) and hashIterations(9)")
+        );
         assert_eq!(plan.global_settings.signup.as_deref(), Some("open"));
-        assert!(plan
-            .findings
-            .iter()
-            .any(|f| f.subject == "realm.passwordPolicy.digits"));
+        for rule in ["regexPattern", "hashIterations"] {
+            let subject = format!("realm.passwordPolicy.{rule}");
+            assert!(plan.findings.iter().any(|f| f.subject == subject));
+        }
 
         let unsupported = export(serde_json::json!({
-            "realm": "test", "defaultSignatureAlgorithm": "RS512"
+            "realm": "test", "defaultSignatureAlgorithm": "RS512", "bruteForceProtected": false
         }));
         let plan = plan_import(&unsupported, &ImportOptions::default(), &mut || {
             "x".to_string()
         });
         assert_eq!(plan.organization_settings.signing_algorithm, None);
+        assert_eq!(plan.organization_settings.brute_force, None);
+        assert!(plan
+            .findings
+            .iter()
+            .any(|f| f.subject == "realm.bruteForceProtected"));
         assert!(plan.findings.iter().any(|f| {
             f.severity == Severity::Unmapped && f.subject == "realm.defaultSignatureAlgorithm"
         }));

@@ -212,9 +212,17 @@ pub async fn token_endpoint(
         // silently falling back to the body.
         if let Some(query) = uri.query() {
             let query = crate::oauth::params::Params::parse(query.as_bytes());
-            if ["client_secret", "code", "refresh_token", "client_assertion"]
-                .iter()
-                .any(|name| !query.all(name).is_empty())
+            if [
+                "client_secret",
+                "client_assertion",
+                "code",
+                "refresh_token",
+                "password",
+                "otp",
+                "totp",
+            ]
+            .iter()
+            .any(|name| !query.all(name).is_empty())
             {
                 return Err(OAuthError::invalid_request(
                     "credentials must be sent in the request body, never in the URL",
@@ -446,6 +454,10 @@ pub(super) async fn token_grant(
             )
             .await
         }
+        // Only the realm's clients have it, and this is none of them.
+        "password" if crate::keycloak::current().is_some() => Err(OAuthError::invalid_client(
+            headers.contains_key(header::AUTHORIZATION),
+        )),
         _ => Err(OAuthError::new(
             StatusCode::BAD_REQUEST,
             "unsupported_grant_type",
@@ -922,7 +934,7 @@ pub(crate) async fn operator_password_grant(
     let known = crate::auth::sign_in_name::resolve(auth, None, username)
         .await
         .map_err(TokenRouteError::Api)?;
-    let Some(user) = login_hardening::check_password(auth, known, password, client)
+    let Some(user) = login_hardening::check_password(auth, username, known, None, password, client)
         .await
         .map_err(TokenRouteError::Api)?
     else {
