@@ -163,7 +163,7 @@ pub async fn keycloak_client_ids<'e>(
 
 /// Record (or move) the Keycloak `clientId` of Hekatekey client `client_id`.
 /// `Ok(false)`: another client of the organization, a SAML one included,
-/// already has it.
+/// already has it. A client of another organization is not found.
 pub async fn set_keycloak_client_id(
     tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
@@ -171,6 +171,7 @@ pub async fn set_keycloak_client_id(
     client_id: &str,
 ) -> Result<bool, Error> {
     lock_client_names(tx, org_id).await?;
+    own_client(&mut **tx, org_id, client_id).await?;
     let written = sqlx::query(
         "INSERT INTO hekatekey_keycloak_clients (org_id, keycloak_client_id, client_id) \
          SELECT $1, $2, $3 WHERE NOT EXISTS ( \
@@ -186,6 +187,26 @@ pub async fn set_keycloak_client_id(
     .map_err(db_err)?
     .rows_affected();
     Ok(written == 1)
+}
+
+/// Not found unless `client_id` is an OAuth client of the organization.
+pub(crate) async fn own_client<'e>(
+    executor: impl PgExecutor<'e>,
+    org_id: Uuid,
+    client_id: &str,
+) -> Result<(), Error> {
+    let own: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM hekatekey_oauth_clients WHERE org_id = $1 AND client_id = $2)",
+    )
+    .bind(org_id)
+    .bind(client_id)
+    .fetch_one(executor)
+    .await
+    .map_err(db_err)?;
+    match own {
+        true => Ok(()),
+        false => Err(Error::not_found("Client", client_id)),
+    }
 }
 
 /// Serialize the writes that name an organization's clients: an OAuth client

@@ -16,9 +16,8 @@
 //! revocation endpoints answer an origin **allowed for the client the
 //! request is from**: the origins of its registered `http(s)` redirect
 //! URIs, and the `webOrigins` of its provider policy. The client is the
-//! one the request names — `client_id`, HTTP Basic, a client assertion's
-//! `sub`, or for UserInfo the access token's `client_id` — and the
-//! endpoint itself authenticates it as always; the CORS decision only
+//! one the request names — `client_id`, HTTP Basic or a client assertion's
+//! `sub` — and the endpoint itself authenticates it as always; the CORS decision only
 //! decides whether the page may read the answer. The allowed origin is
 //! echoed (`Vary: Origin`) with `Access-Control-Expose-Headers` for
 //! `DPoP-Nonce` and `WWW-Authenticate`. No cookies are involved, so
@@ -28,6 +27,28 @@
 //! some client's (a redirect URI's origin or a policy's `webOrigins`),
 //! allowing `Authorization`, `Content-Type` and `DPoP`; the actual request
 //! is then held to its own client's origins.
+//!
+//! # UserInfo
+//!
+//! It answers the origins of the client the access token was issued to, which
+//! whoever verified the token puts on the answer ([`VerifiedClient`]). Before
+//! that there is only an error, the same for every page, which any origin may
+//! read, as in Keycloak (`UserInfoEndpoint.java:178`): a page learns there
+//! that its token has ended.
+//!
+//! # Keycloak's Account and Admin APIs
+//!
+//! Both answer the origins of the client their access token was issued to.
+//! The preflight carries no token, so it is approved for any origin, as in
+//! Keycloak (`DefaultCors.java:163`), and says nothing of what exists: the
+//! answer to the request itself decides, by the client whoever verified the
+//! token puts on it ([`VerifiedClient`]). Without one, as when the token was
+//! refused or nobody looked at it, there are no CORS headers.
+//!
+//! The Admin API also takes the console's session cookie. It therefore never
+//! sends `Access-Control-Allow-Credentials`, which Keycloak does: a browser
+//! sends no cookie there for a page of another origin. The Account API takes
+//! no cookie, and sends it.
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
@@ -36,8 +57,16 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 
+use crate::keycloak::oidc::is_admin_api;
+use crate::keycloak::Realm;
 use crate::oauth::params::Params;
 use crate::state::HekatekeyState;
+
+/// The headers a page may send.
+const ALLOW_HEADERS: &str = "authorization, content-type, dpop";
+
+/// The methods of Keycloak's Account and Admin APIs.
+const API_METHODS: &str = "GET, POST, PUT, DELETE, OPTIONS";
 
 /// How long a browser may cache a preflight.
 const PREFLIGHT_MAX_AGE: &str = "600";
@@ -52,6 +81,8 @@ enum Kind {
     Public,
     /// The origins of the client the request is from.
     Client { methods: &'static str },
+    /// The origins of the client the access token was issued to.
+    Token { methods: &'static str },
 }
 
 fn kind(path: &str) -> Option<Kind> {
@@ -64,7 +95,7 @@ fn kind(path: &str) -> Option<Kind> {
             })
         }
         "/oauth/userinfo" => {
-            return Some(Kind::Client {
+            return Some(Kind::Token {
                 methods: "GET, POST, OPTIONS",
             })
         }
@@ -145,23 +176,12 @@ fn jwt_claim(token: &str, claim: &str) -> Option<String> {
 }
 
 /// The client a client-endpoint request is from, as it names itself.
-fn named_client(path: &str, headers: &HeaderMap, body: &[u8]) -> Option<String> {
+fn named_client(headers: &HeaderMap, body: &[u8]) -> Option<String> {
     let form = Params::parse(body);
     let authorization = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split_once(' '));
-    if path.trim_end_matches('/') == "/oauth/userinfo" {
-        let token = match authorization {
-            Some((scheme, token))
-                if scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("dpop") =>
-            {
-                Some(token.trim().to_string())
-            }
-            _ => form.get("access_token").ok().flatten().map(str::to_string),
-        }?;
-        return jwt_claim(&token, "client_id");
-    }
     if let Some((scheme, encoded)) = authorization {
         if scheme.eq_ignore_ascii_case("basic") {
             let decoded = base64::engine::general_purpose::STANDARD
@@ -185,7 +205,7 @@ fn insert(headers: &mut HeaderMap, name: header::HeaderName, value: &str) {
     }
 }
 
-fn vary_origin(headers: &mut HeaderMap) {
+pub(crate) fn vary_origin(headers: &mut HeaderMap) {
     headers.append(header::VARY, HeaderValue::from_static("Origin"));
 }
 
@@ -201,11 +221,7 @@ async fn client_preflight(state: &HekatekeyState, origin: &str, methods: &'stati
     if registered.unwrap_or(false) {
         insert(headers, header::ACCESS_CONTROL_ALLOW_ORIGIN, &origin);
         insert(headers, header::ACCESS_CONTROL_ALLOW_METHODS, methods);
-        insert(
-            headers,
-            header::ACCESS_CONTROL_ALLOW_HEADERS,
-            "authorization, content-type, dpop",
-        );
+        insert(headers, header::ACCESS_CONTROL_ALLOW_HEADERS, ALLOW_HEADERS);
         insert(headers, header::ACCESS_CONTROL_MAX_AGE, PREFLIGHT_MAX_AGE);
         keycloak_credentials(headers);
     }
@@ -226,13 +242,31 @@ async fn allow_client(
         return;
     };
     if origin_allowed_for(state, &client, &origin).await {
-        insert(headers, header::ACCESS_CONTROL_ALLOW_ORIGIN, &origin);
-        insert(
-            headers,
-            header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            "DPoP-Nonce, WWW-Authenticate",
-        );
-        keycloak_credentials(headers);
+        readable_by(headers, &origin);
+    }
+}
+
+fn readable_by(headers: &mut HeaderMap, origin: &str) {
+    insert(headers, header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    insert(
+        headers,
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        "DPoP-Nonce, WWW-Authenticate",
+    );
+    keycloak_credentials(headers);
+}
+
+/// Let a page of `origin` read UserInfo's `response`.
+async fn allow_userinfo(state: &HekatekeyState, response: &mut Response, origin: &str) {
+    match response.extensions_mut().remove::<VerifiedClient>() {
+        Some(client) => allow_client(state, response, origin, Some(client.client_id)).await,
+        None => {
+            let headers = response.headers_mut();
+            vary_origin(headers);
+            if let Some(origin) = canonical_origin(origin) {
+                readable_by(headers, &origin);
+            }
+        }
     }
 }
 
@@ -248,7 +282,7 @@ pub(crate) async fn bearer_preflight(state: &HekatekeyState, headers: &HeaderMap
 }
 
 /// Let the page that sent `request` read `response`, by the client its access
-/// token is for.
+/// token was issued to ([`VerifiedClient`]).
 pub(crate) async fn allow_bearer(
     state: &HekatekeyState,
     request: &HeaderMap,
@@ -257,9 +291,103 @@ pub(crate) async fn allow_bearer(
     let Some(origin) = header_text(request, header::ORIGIN) else {
         return;
     };
-    let token = header_text(request, header::AUTHORIZATION).and_then(|v| v.split_once(' '));
-    let client = token.and_then(|(_, token)| jwt_claim(token.trim(), "client_id"));
+    let client = response.extensions_mut().remove::<VerifiedClient>();
+    let client = client.map(|client| client.client_id);
     allow_client(state, response, origin, client).await;
+}
+
+/// The answer to a preflight for Keycloak's Account or Admin API, the same for
+/// every origin and address.
+fn api_preflight(request: &HeaderMap) -> Response {
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    let headers = response.headers_mut();
+    vary_origin(headers);
+    if let Some(origin) = header_text(request, header::ORIGIN).and_then(canonical_origin) {
+        insert(headers, header::ACCESS_CONTROL_ALLOW_ORIGIN, &origin);
+        insert(headers, header::ACCESS_CONTROL_ALLOW_METHODS, API_METHODS);
+        insert(headers, header::ACCESS_CONTROL_ALLOW_HEADERS, ALLOW_HEADERS);
+        insert(headers, header::ACCESS_CONTROL_MAX_AGE, PREFLIGHT_MAX_AGE);
+    }
+    response
+}
+
+/// On the answer to a request whose access token was verified: the client it
+/// was issued to. Nothing else names the client of a token here.
+#[derive(Clone)]
+pub(crate) struct VerifiedClient {
+    /// The realm whose name for the client this is, when it is not the
+    /// current one ([`crate::keycloak::current`]).
+    pub realm: Option<Realm>,
+    pub client_id: String,
+}
+
+/// Let the page that sent `request` read `response` when the token it sent
+/// was verified and is for a client that allows the page's origin. Whether it
+/// may.
+async fn allow_api(state: &HekatekeyState, request: &HeaderMap, response: &mut Response) -> bool {
+    vary_origin(response.headers_mut());
+    let client = response.extensions_mut().remove::<VerifiedClient>();
+    let origin = header_text(request, header::ORIGIN).and_then(canonical_origin);
+    let (Some(client), Some(origin)) = (client, origin) else {
+        return false;
+    };
+    if response.status() == StatusCode::UNAUTHORIZED {
+        return false;
+    }
+    let decision = origin_allowed_for(state, &client.client_id, &origin);
+    let allowed = match client.realm {
+        Some(realm) => crate::keycloak::scoped(realm, decision).await,
+        None => decision.await,
+    };
+    if allowed {
+        let headers = response.headers_mut();
+        insert(headers, header::ACCESS_CONTROL_ALLOW_ORIGIN, &origin);
+        insert(
+            headers,
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            "Location, DPoP-Nonce, WWW-Authenticate",
+        );
+    }
+    allowed
+}
+
+/// The preflight of the Account API of any realm.
+pub(crate) fn account_preflight(request: &HeaderMap) -> Response {
+    let mut response = api_preflight(request);
+    let headers = response.headers_mut();
+    if headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN) {
+        insert(headers, header::ACCESS_CONTROL_ALLOW_CREDENTIALS, "true");
+    }
+    response
+}
+
+/// CORS for `response`, the current realm's Account API's to `request`.
+pub(crate) async fn allow_account(
+    state: &HekatekeyState,
+    request: &HeaderMap,
+    response: &mut Response,
+) {
+    if allow_api(state, request, response).await {
+        keycloak_credentials(response.headers_mut());
+    }
+}
+
+/// Keycloak's Admin API.
+async fn admin(state: &HekatekeyState, request: Request, next: Next) -> Response {
+    if is_preflight(&request) {
+        return api_preflight(request.headers());
+    }
+    let sent = request.headers().clone();
+    let mut response = next.run(request).await;
+    allow_api(state, &sent, &mut response).await;
+    response
+}
+
+pub(crate) fn is_preflight(request: &Request) -> bool {
+    request.method() == Method::OPTIONS
+        && request
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD)
 }
 
 /// The middleware (see the module doc comment); every other path passes
@@ -270,6 +398,9 @@ pub async fn middleware(
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_string();
+    if is_admin_api(&path) {
+        return admin(&state, request, next).await;
+    }
     let Some(kind) = kind(&path) else {
         return next.run(request).await;
     };
@@ -281,10 +412,7 @@ pub async fn middleware(
     let Some(origin) = origin else {
         return next.run(request).await;
     };
-    let preflight = request.method() == Method::OPTIONS
-        && request
-            .headers()
-            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    let preflight = is_preflight(&request);
     match (kind, preflight) {
         (Kind::Public, true) => {
             let mut response = StatusCode::NO_CONTENT.into_response();
@@ -307,14 +435,21 @@ pub async fn middleware(
             );
             response
         }
-        (Kind::Client { methods }, true) => client_preflight(&state, &origin, methods).await,
+        (Kind::Client { methods } | Kind::Token { methods }, true) => {
+            client_preflight(&state, &origin, methods).await
+        }
+        (Kind::Token { .. }, false) => {
+            let mut response = next.run(request).await;
+            allow_userinfo(&state, &mut response, &origin).await;
+            response
+        }
         (Kind::Client { .. }, false) => {
             let (parts, body) = request.into_parts();
             let bytes: Bytes = match axum::body::to_bytes(body, MAX_BODY).await {
                 Ok(bytes) => bytes,
                 Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
             };
-            let client = named_client(&path, &parts.headers, &bytes);
+            let client = named_client(&parts.headers, &bytes);
             let request = Request::from_parts(parts, Body::from(bytes));
             let mut response = next.run(request).await;
             allow_client(&state, &mut response, &origin, client).await;
@@ -350,8 +485,17 @@ mod tests {
         ] {
             assert!(matches!(kind(path), Some(Kind::Client { .. })), "{path}");
         }
-        assert!(matches!(kind("/oauth/userinfo"), Some(Kind::Client { .. })));
+        assert!(matches!(kind("/oauth/userinfo"), Some(Kind::Token { .. })));
         for path in [
+            "/admin/serverinfo",
+            "/admin/realms",
+            "/admin/realms/a/users/",
+        ] {
+            assert!(is_admin_api(path), "{path}");
+        }
+        for path in [
+            "/admin/organizations",
+            "/admin/realms-of-another-kind",
             "/oauth/authorize",
             "/login",
             "/consent",
@@ -359,6 +503,7 @@ mod tests {
             "/oauth/register",
         ] {
             assert_eq!(kind(path), None, "{path}");
+            assert!(!is_admin_api(path), "{path}");
         }
     }
 

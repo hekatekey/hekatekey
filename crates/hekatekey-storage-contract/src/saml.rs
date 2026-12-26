@@ -1,5 +1,6 @@
 //! SAML: signing keys, Service Providers, who is signed in to them and how
-//! they know a user. Run with [`crate::saml_contract!`].
+//! they know a user. Run with [`crate::saml_contract!`],
+//! [`crate::saml_keycloak_contract!`] and [`crate::saml_session_contract!`].
 
 use std::sync::Arc;
 
@@ -8,6 +9,7 @@ use hekatekey_identity::broker::{
     FederatedIdentityStore, IdentityProviderStore, NewIdentityProvider, ProviderPreset,
     ProviderSettings, ProviderVersion,
 };
+use hekatekey_identity::keycloak_storage::KeycloakRole;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::saml::keys::{generate_saml_signing_key, NewSamlSigningKey};
 use hekatekey_identity::saml::models::{
@@ -15,7 +17,9 @@ use hekatekey_identity::saml::models::{
     SamlAuthRequestRecord, SamlClientSettings, SamlIdentityProvider, SamlProviderSettings,
     SamlServiceProvider, UpdateSamlIdentityProvider, UpdateSamlServiceProvider,
 };
-use hekatekey_identity::saml::store::{KeyStepOutcome, NewSamlParticipant, SamlStorage};
+use hekatekey_identity::saml::store::{
+    KeyStepOutcome, NewSamlParticipant, SamlConfigurationStorage, SamlStorage,
+};
 use hekatekey_identity::saml::{NAMEID_FORMAT_PERSISTENT, NAMEID_FORMAT_TRANSIENT};
 use hekatekey_identity::session::SessionLimits;
 use hekatekey_identity::signing_key::{
@@ -42,14 +46,14 @@ fn candidate(now: DateTime<Utc>) -> NewSamlSigningKey {
 }
 
 /// Every key's id and state, newest first.
-async fn states(saml: &Arc<dyn SamlStorage>) -> Vec<(String, SigningKeyState)> {
+async fn states(saml: &Arc<dyn SamlConfigurationStorage>) -> Vec<(String, SigningKeyState)> {
     let keys = saml.list_saml_keys().await.unwrap();
     keys.into_iter().map(|key| (key.kid, key.state)).collect()
 }
 
 /// The SAML stores and the others of the same backend.
 pub struct SamlStores {
-    pub saml: Arc<dyn SamlStorage>,
+    pub saml: Arc<dyn SamlConfigurationStorage>,
     pub identity_providers: Arc<dyn IdentityProviderStore>,
     /// Accounts linked to SAML providers.
     pub links: Arc<dyn FederatedIdentityStore>,
@@ -62,6 +66,21 @@ impl From<Storage> for SamlStores {
             saml: storage.saml.clone(),
             identity_providers: storage.identity_providers.clone(),
             links: storage.saml_identities.clone(),
+            stores: storage.into(),
+        }
+    }
+}
+
+/// The SAML stores with who is signed in, and the others of the same backend.
+pub struct SamlSessionStores {
+    pub saml: Arc<dyn SamlStorage>,
+    pub stores: Stores,
+}
+
+impl From<Storage> for SamlSessionStores {
+    fn from(storage: Storage) -> Self {
+        SamlSessionStores {
+            saml: storage.saml.clone(),
             stores: storage.into(),
         }
     }
@@ -303,7 +322,7 @@ fn participant(sp: &SamlServiceProvider, user_id: Uuid, session_id: Uuid) -> New
 }
 
 pub async fn an_ended_session_leaves_its_service_providers_to_be_told(
-    SamlStores { saml, stores, .. }: &SamlStores,
+    SamlSessionStores { saml, stores }: &SamlSessionStores,
 ) {
     let (hour, none) = (Duration::hours(1), Duration::zero());
     let acme = org(stores, "Acme").await;
@@ -419,7 +438,9 @@ pub async fn an_ended_session_leaves_its_service_providers_to_be_told(
     );
 }
 
-pub async fn a_replaced_session_is_no_logout(SamlStores { saml, stores, .. }: &SamlStores) {
+pub async fn a_replaced_session_is_no_logout(
+    SamlSessionStores { saml, stores }: &SamlSessionStores,
+) {
     let hour = Duration::hours(1);
     let acme = org(stores, "Acme").await;
     let user = member(stores, acme, "a@acme.test").await;
@@ -521,6 +542,32 @@ pub async fn a_client_name_is_one_clients(SamlStores { saml, stores, .. }: &Saml
         );
         assert_ne!(created.is_ok(), set.unwrap(), "{name}");
     }
+}
+
+/// A SAML client's roles are of its own realm.
+pub async fn a_saml_clients_roles_are_of_its_realm(SamlStores { saml, stores, .. }: &SamlStores) {
+    let keycloak = stores.keycloak.clone();
+    let keycloak = keycloak.expect("a backend with SAML has a KeycloakStore");
+    let (acme, other) = (org(stores, "Acme").await, org(stores, "Other").await);
+    let portal = saml
+        .create_service_provider(&new_sp(acme, "portal", None))
+        .await
+        .unwrap();
+    let role = |client_id: String| KeycloakRole {
+        role_id: Uuid::now_v7(),
+        client_id: Some(client_id),
+        name: "reader".into(),
+        description: None,
+        attributes: serde_json::json!({}),
+    };
+    let reader = role(format!("saml:{}", portal.id));
+    let refused = keycloak.create_role(other, &reader).await.unwrap_err();
+    assert!(refused.is_not_found());
+    let nobodys = role(format!("saml:{}", Uuid::now_v7()));
+    let refused = keycloak.create_role(acme, &nobodys).await.unwrap_err();
+    assert!(refused.is_not_found());
+    assert!(keycloak.create_role(acme, &reader).await.unwrap());
+    assert!(!keycloak.create_role(acme, &reader).await.unwrap());
 }
 
 pub async fn a_persistent_name_id_is_given_once(SamlStores { saml, stores, .. }: &SamlStores) {

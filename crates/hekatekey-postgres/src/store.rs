@@ -235,10 +235,13 @@ impl OrganizationStore for PgOrganizationStore {
     #[tracing::instrument(skip(self), fields(%org_id))]
     async fn delete_organization(&self, org_id: Uuid) -> Result<(), Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // Nobody joins meanwhile, and the accounts that may go are locked
+        // before the memberships, as whoever removes one member does.
+        member_names::lock_org(&mut tx, org_id).await?;
         let unreachable: Vec<Uuid> = sqlx::query_scalar(
             "SELECT u.user_id FROM hekatekey_memberships m \
              JOIN hekatekey_users u ON u.user_id = m.user_id \
-             WHERE m.org_id = $1 AND u.email IS NULL",
+             WHERE m.org_id = $1 AND u.email IS NULL ORDER BY u.user_id FOR UPDATE OF u",
         )
         .bind(org_id)
         .fetch_all(&mut *tx)
@@ -428,6 +431,11 @@ impl OrganizationStore for PgOrganizationStore {
         user_id: Uuid,
         new_role: Role,
     ) -> Result<Membership, Error> {
+        if new_role == Role::SuperAdmin {
+            return Err(Error::bad_request(
+                "SuperAdmin cannot be persisted as an organization member",
+            ));
+        }
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let change = |now| {
             Some(MemberStanding {

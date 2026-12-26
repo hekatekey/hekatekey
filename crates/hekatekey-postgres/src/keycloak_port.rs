@@ -7,15 +7,20 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::keycloak_storage::{
-    BuiltinScope, ClientScopeRow, CredentialDates, KeycloakRealm, KeycloakRole, KeycloakStore,
-    RealmMailServer, RoleClaims, RoleHolder, ServiceAccount,
+    BuiltinScope, ClientRefreshPolicy, ClientScopeRow, CredentialDates, KeycloakRealm,
+    KeycloakRole, KeycloakSession, KeycloakStore, RealmMailServer, RoleClaims, RoleHolder,
+    ServiceAccount, SessionPage, SessionQuery,
 };
 use hekatekey_identity::saml::name_id::persistent_attribute;
+use hekatekey_identity::session::SessionRule;
+use hekatekey_identity::session_lifetimes::ClientLifetimes;
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::{keycloak_admin_store, keycloak_service_account_store, keycloak_store};
+use crate::{
+    keycloak_admin_store, keycloak_service_account_store, keycloak_session_store, keycloak_store,
+};
 
 /// The Keycloak-compatible surface's storage.
 #[derive(Clone)]
@@ -277,9 +282,15 @@ impl KeycloakStore for PgKeycloakStore {
     }
 
     async fn create_role(&self, org_id: Uuid, role: &KeycloakRole) -> Result<bool, Error> {
+        // The realm's, or of one of its clients: an OAuth or a SAML one.
         let result = sqlx::query(
             "INSERT INTO hekatekey_keycloak_roles (role_id, org_id, client_id, name, description, attributes) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
+             SELECT $1::uuid, $2::uuid, $3::text, $4::text, $5::text, $6::jsonb \
+             WHERE $3 IS NULL \
+                OR EXISTS (SELECT 1 FROM hekatekey_oauth_clients \
+                           WHERE org_id = $2 AND client_id = $3) \
+                OR EXISTS (SELECT 1 FROM hekatekey_saml_service_providers \
+                           WHERE org_id = $2 AND 'saml:' || id::text = $3)",
         )
         .bind(role.role_id)
         .bind(org_id)
@@ -289,7 +300,12 @@ impl KeycloakStore for PgKeycloakStore {
         .bind(&role.attributes)
         .execute(&self.pool)
         .await;
-        written(result)
+        match (&result, &role.client_id) {
+            (Ok(done), Some(client_id)) if done.rows_affected() == 0 => {
+                Err(Error::not_found("Client", client_id))
+            }
+            _ => written(result),
+        }
     }
 
     async fn update_role(&self, org_id: Uuid, role: &KeycloakRole) -> Result<bool, Error> {
@@ -352,16 +368,27 @@ impl KeycloakStore for PgKeycloakStore {
     }
 
     async fn add_composite(&self, parent: Uuid, child: Uuid) -> Result<(), Error> {
-        sqlx::query(
-            "INSERT INTO hekatekey_keycloak_role_composites (parent_id, child_id) VALUES ($1, $2) \
-             ON CONFLICT DO NOTHING",
+        // Both of one organization.
+        let found: bool = sqlx::query_scalar(
+            "WITH pair AS ( \
+                 SELECT p.role_id AS parent_id, c.role_id AS child_id \
+                 FROM hekatekey_keycloak_roles p \
+                 JOIN hekatekey_keycloak_roles c ON c.org_id = p.org_id \
+                 WHERE p.role_id = $1 AND c.role_id = $2 \
+             ), added AS ( \
+                 INSERT INTO hekatekey_keycloak_role_composites (parent_id, child_id) \
+                 SELECT parent_id, child_id FROM pair ON CONFLICT DO NOTHING \
+             ) SELECT EXISTS (SELECT 1 FROM pair)",
         )
         .bind(parent)
         .bind(child)
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await
         .map_err(db_err)?;
-        Ok(())
+        match found {
+            true => Ok(()),
+            false => Err(Error::not_found("Role", format!("{parent}/{child}"))),
+        }
     }
 
     async fn remove_composite(&self, parent: Uuid, child: Uuid) -> Result<(), Error> {
@@ -407,53 +434,75 @@ impl KeycloakStore for PgKeycloakStore {
         role_id: Uuid,
         mapped: bool,
     ) -> Result<(), Error> {
-        let (query, id) = match (holder, mapped) {
-            (RoleHolder::User(id), true) => (
-                "INSERT INTO hekatekey_keycloak_user_roles (org_id, user_id, role_id) \
-                 VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        // Both ends are the organization's, or there is nothing to change.
+        let (table, column, holders, id) = match holder {
+            RoleHolder::User(id) => (
+                "hekatekey_keycloak_user_roles",
+                "user_id",
+                "hekatekey_memberships",
                 id,
             ),
-            (RoleHolder::User(id), false) => (
-                "DELETE FROM hekatekey_keycloak_user_roles \
-                 WHERE org_id = $1 AND user_id = $2 AND role_id = $3",
+            RoleHolder::ServiceAccount(id) => (
+                "hekatekey_keycloak_service_account_roles",
+                "user_id",
+                "hekatekey_keycloak_service_accounts",
                 id,
             ),
-            (RoleHolder::ServiceAccount(id), true) => (
-                "INSERT INTO hekatekey_keycloak_service_account_roles (user_id, role_id) \
-                 SELECT $2, $3 WHERE $1::uuid IS NOT NULL ON CONFLICT DO NOTHING",
-                id,
-            ),
-            (RoleHolder::ServiceAccount(id), false) => (
-                "DELETE FROM hekatekey_keycloak_service_account_roles \
-                 WHERE $1::uuid IS NOT NULL AND user_id = $2 AND role_id = $3",
-                id,
-            ),
-            (RoleHolder::Group(id), true) => (
-                "INSERT INTO hekatekey_keycloak_group_roles (group_id, role_id) \
-                 SELECT $2, $3 WHERE $1::uuid IS NOT NULL ON CONFLICT DO NOTHING",
-                id,
-            ),
-            (RoleHolder::Group(id), false) => (
-                "DELETE FROM hekatekey_keycloak_group_roles \
-                 WHERE $1::uuid IS NOT NULL AND group_id = $2 AND role_id = $3",
+            RoleHolder::Group(id) => (
+                "hekatekey_keycloak_group_roles",
+                "group_id",
+                "hekatekey_groups",
                 id,
             ),
         };
-        sqlx::query(query)
-            .bind(org_id)
-            .bind(id)
-            .bind(role_id)
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
-        Ok(())
+        let change = match (holder, mapped) {
+            (RoleHolder::User(_), true) => {
+                "INSERT INTO hekatekey_keycloak_user_roles (org_id, user_id, role_id) \
+                 SELECT org_id, user_id, role_id FROM pair ON CONFLICT DO NOTHING"
+                    .to_string()
+            }
+            (_, true) => format!(
+                "INSERT INTO {table} ({column}, role_id) \
+                 SELECT {column}, role_id FROM pair ON CONFLICT DO NOTHING"
+            ),
+            (RoleHolder::User(_), false) => {
+                "DELETE FROM hekatekey_keycloak_user_roles m USING pair \
+                 WHERE m.org_id = pair.org_id AND m.user_id = pair.user_id \
+                   AND m.role_id = pair.role_id"
+                    .to_string()
+            }
+            (_, false) => format!(
+                "DELETE FROM {table} m USING pair \
+                 WHERE m.{column} = pair.{column} AND m.role_id = pair.role_id"
+            ),
+        };
+        let found: bool = sqlx::query_scalar(&format!(
+            "WITH pair AS ( \
+                 SELECT r.org_id, h.{column}, r.role_id \
+                 FROM hekatekey_keycloak_roles r JOIN {holders} h ON h.org_id = r.org_id \
+                 WHERE r.org_id = $1 AND h.{column} = $2 AND r.role_id = $3 \
+             ), changed AS ({change}) \
+             SELECT EXISTS (SELECT 1 FROM pair)"
+        ))
+        .bind(org_id)
+        .bind(id)
+        .bind(role_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        match found || !mapped {
+            true => Ok(()),
+            false => Err(Error::not_found("RoleMapping", format!("{id}/{role_id}"))),
+        }
     }
 
     async fn role_members(&self, org_id: Uuid, role_id: Uuid) -> Result<Vec<Uuid>, Error> {
         sqlx::query_scalar(
             "SELECT user_id FROM hekatekey_keycloak_user_roles WHERE org_id = $1 AND role_id = $2 \
              UNION \
-             SELECT user_id FROM hekatekey_keycloak_service_account_roles WHERE role_id = $2",
+             SELECT m.user_id FROM hekatekey_keycloak_service_account_roles m \
+             JOIN hekatekey_keycloak_service_accounts a ON a.user_id = m.user_id \
+             WHERE a.org_id = $1 AND m.role_id = $2",
         )
         .bind(org_id)
         .bind(role_id)
@@ -603,8 +652,9 @@ impl KeycloakStore for PgKeycloakStore {
             .map_err(db_err)?;
         sqlx::query(
             "UPDATE hekatekey_scim_groups SET revision = revision + 1, updated_at = now() \
-             WHERE group_id = $1",
+             WHERE org_id = $1 AND group_id = $2",
         )
+        .bind(org_id)
         .bind(group_id)
         .execute(&mut *tx)
         .await
@@ -694,5 +744,46 @@ impl KeycloakStore for PgKeycloakStore {
         member: bool,
     ) -> Result<(), Error> {
         keycloak_service_account_store::set_group(&self.pool, user_id, group_id, member).await
+    }
+
+    async fn online_sessions(
+        &self,
+        query: &SessionQuery<'_>,
+        rule: &SessionRule,
+        page: SessionPage,
+    ) -> Result<Vec<KeycloakSession>, Error> {
+        keycloak_session_store::online_sessions(&self.pool, query, rule, page).await
+    }
+
+    async fn online_session_counts(
+        &self,
+        query: &SessionQuery<'_>,
+        rule: &SessionRule,
+    ) -> Result<HashMap<String, u64>, Error> {
+        keycloak_session_store::online_session_counts(&self.pool, query, rule).await
+    }
+
+    async fn offline_clients(
+        &self,
+        query: &SessionQuery<'_>,
+    ) -> Result<Vec<(String, ClientLifetimes)>, Error> {
+        keycloak_session_store::offline_clients(&self.pool, query).await
+    }
+
+    async fn offline_sessions(
+        &self,
+        query: &SessionQuery<'_>,
+        policies: &[ClientRefreshPolicy],
+        page: SessionPage,
+    ) -> Result<Vec<KeycloakSession>, Error> {
+        keycloak_session_store::offline_sessions(&self.pool, query, policies, page).await
+    }
+
+    async fn offline_session_counts(
+        &self,
+        query: &SessionQuery<'_>,
+        policies: &[ClientRefreshPolicy],
+    ) -> Result<HashMap<String, u64>, Error> {
+        keycloak_session_store::offline_session_counts(&self.pool, query, policies).await
     }
 }

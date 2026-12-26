@@ -12,7 +12,56 @@ use hekatekey_core::Error;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::refresh::RefreshPolicy;
+use crate::session::SessionRule;
+use crate::session_lifetimes::ClientLifetimes;
 use crate::signing_key::SealedPrivateKey;
+
+/// Which sessions of an organization to list or count, as of `now`.
+#[derive(Clone, Copy, Debug)]
+pub struct SessionQuery<'a> {
+    pub org_id: Uuid,
+    /// Only this user's.
+    pub user_id: Option<Uuid>,
+    /// Only the one with this [`crate::admin::session_ref`].
+    pub reference: Option<Uuid>,
+    /// Only those this client signed in with.
+    pub client_id: Option<&'a str>,
+    pub now: DateTime<Utc>,
+}
+
+/// Part of a list of sessions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionPage {
+    pub first: u32,
+    /// `None`: all the rest.
+    pub max: Option<u32>,
+}
+
+/// What is in force now for the offline access of one client.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientRefreshPolicy {
+    pub client_id: String,
+    pub policy: RefreshPolicy,
+}
+
+/// A session as Keycloak lists it: a user's sign-in, or the offline access
+/// given in one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeycloakSession {
+    /// A bearer credential: show [`crate::admin::session_ref`] instead.
+    pub session_id: Uuid,
+    pub user_id: Uuid,
+    /// The user's name in the organization.
+    pub username: String,
+    pub ip_address: Option<String>,
+    pub started_at: DateTime<Utc>,
+    /// Of offline access, by the client asked for when one was.
+    pub last_access_at: DateTime<Utc>,
+    pub remember_me: bool,
+    /// The ids of the clients signed in to, in order.
+    pub clients: Vec<String>,
+}
 
 /// The custom Keycloak roles a member holds, directly, through a group or
 /// one of its parent groups, and through composites, expanded.
@@ -132,7 +181,7 @@ pub trait KeycloakStore: Send + Sync {
 
     /// Record (or move) the Keycloak `clientId` of Hekatekey client `client_id`.
     /// `Ok(false)`: another client of the organization, a SAML one included,
-    /// already has it.
+    /// already has it. A client of another organization is not found.
     async fn set_keycloak_client_id(
         &self,
         org_id: Uuid,
@@ -245,7 +294,8 @@ pub trait KeycloakStore: Send + Sync {
         client_id: &str,
     ) -> Result<Vec<(Uuid, bool)>, Error>;
 
-    /// Give the client the scope as a default or optional one.
+    /// Give the client the scope, one of its organization's, as a default or
+    /// optional one. Any other is not found.
     async fn set_client_scope_link(
         &self,
         client_id: &str,
@@ -277,7 +327,8 @@ pub trait KeycloakStore: Send + Sync {
     /// Every stored role of the realm and its clients.
     async fn all_roles(&self, org_id: Uuid) -> Result<Vec<KeycloakRole>, Error>;
 
-    /// Create a role; `false` when its container has one by that name.
+    /// Create a role; `false` when its container has one by that name. A
+    /// client, OAuth or SAML, that is not the organization's is not found.
     async fn create_role(&self, org_id: Uuid, role: &KeycloakRole) -> Result<bool, Error>;
 
     /// Replace a role's name, description and attributes; `false` when the
@@ -296,7 +347,8 @@ pub trait KeycloakStore: Send + Sync {
     /// Every `(parent, child)` of the realm's composites.
     async fn composite_edges(&self, org_id: Uuid) -> Result<Vec<(Uuid, Uuid)>, Error>;
 
-    /// Put `child` in `parent`. The caller has ruled out cycles.
+    /// Put `child` in `parent`, both of one organization (not found
+    /// otherwise). The caller has ruled out cycles.
     async fn add_composite(&self, parent: Uuid, child: Uuid) -> Result<(), Error>;
 
     /// Take `child` out of `parent`.
@@ -310,7 +362,8 @@ pub trait KeycloakStore: Send + Sync {
     ) -> Result<Vec<KeycloakRole>, Error>;
 
     /// Map (`mapped`) a role to `holder`, or remove the mapping. Repeating
-    /// either changes nothing.
+    /// either changes nothing. Role and holder are of the organization: one
+    /// that is not is not found, and has no mapping to remove.
     async fn set_role_mapping(
         &self,
         org_id: Uuid,
@@ -397,7 +450,7 @@ pub trait KeycloakStore: Send + Sync {
     /// Give a client its service account; one it already has stays as it
     /// is. `false` when another service account has the username. It goes
     /// with the client, and when the client loses the `client_credentials`
-    /// grant.
+    /// grant. A client of another organization is not found.
     async fn create_service_account(
         &self,
         org_id: Uuid,
@@ -420,4 +473,47 @@ pub trait KeycloakStore: Send + Sync {
         group_id: Uuid,
         member: bool,
     ) -> Result<(), Error>;
+
+    /// The sessions `rule` still allows
+    /// ([`crate::session::SessionLife::is_active`]), newest first.
+    async fn online_sessions(
+        &self,
+        query: &SessionQuery<'_>,
+        rule: &SessionRule,
+        page: SessionPage,
+    ) -> Result<Vec<KeycloakSession>, Error>;
+
+    /// How many of [`Self::online_sessions`] each client has; a client
+    /// without any is absent.
+    async fn online_session_counts(
+        &self,
+        query: &SessionQuery<'_>,
+        rule: &SessionRule,
+    ) -> Result<HashMap<String, u64>, Error>;
+
+    /// The clients with offline access `query` may ask for, by id, and the
+    /// lifetimes each has of its own: what the policies the two methods below
+    /// take come from.
+    async fn offline_clients(
+        &self,
+        query: &SessionQuery<'_>,
+    ) -> Result<Vec<(String, ClientLifetimes)>, Error>;
+
+    /// The sessions some client of `policies` has usable offline access from
+    /// ([`crate::refresh::is_refresh_token_active`]), newest first, whether
+    /// or not the session itself still runs.
+    async fn offline_sessions(
+        &self,
+        query: &SessionQuery<'_>,
+        policies: &[ClientRefreshPolicy],
+        page: SessionPage,
+    ) -> Result<Vec<KeycloakSession>, Error>;
+
+    /// How many of [`Self::offline_sessions`] each client has; a client
+    /// without any is absent.
+    async fn offline_session_counts(
+        &self,
+        query: &SessionQuery<'_>,
+        policies: &[ClientRefreshPolicy],
+    ) -> Result<HashMap<String, u64>, Error>;
 }
