@@ -374,6 +374,10 @@ pub trait KeycloakStore: Send + Sync {
     /// ([`crate::keycloak_admin_roles`]). Repeating it changes nothing.
     async fn seed_realm_management(&self, org_id: Uuid) -> Result<(), Error>;
 
+    /// Give the realm its `broker` client, unless it has one of that name,
+    /// and that client the `read-token` role. Returns the role's id.
+    async fn seed_broker(&self, org_id: Uuid) -> Result<Uuid, Error>;
+
     /// The realm's service accounts, by username.
     async fn service_accounts(&self, org_id: Uuid) -> Result<Vec<ServiceAccount>, Error>;
 

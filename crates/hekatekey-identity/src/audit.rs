@@ -177,6 +177,13 @@ pub enum AuditEventType {
     BrokerLoginFailed,
     /// An upstream external subject was linked to an existing local account.
     BrokerIdentityLinked,
+    /// The link of an account got the name by which this server now knows its
+    /// user at the provider, or went because another link had it
+    /// (`linkRemoved`).
+    BrokerIdentityRenamed,
+    /// An application read the tokens an upstream Identity Provider issued
+    /// for its user. `metadata`: `alias`, `providerId`, `clientId`.
+    BrokerTokenRead,
     /// A new local user was JIT-provisioned from an upstream Identity Provider.
     BrokerUserProvisioned,
     /// A member was imported from an LDAP directory.
@@ -339,7 +346,7 @@ pub enum AuditEventType {
 }
 
 impl AuditEventType {
-    pub const ALL: [AuditEventType; 122] = [
+    pub const ALL: [AuditEventType; 124] = [
         AuditEventType::LoginSucceeded,
         AuditEventType::LoginFailed,
         AuditEventType::LockedOut,
@@ -390,6 +397,8 @@ impl AuditEventType {
         AuditEventType::BrokerLoginSucceeded,
         AuditEventType::BrokerLoginFailed,
         AuditEventType::BrokerIdentityLinked,
+        AuditEventType::BrokerIdentityRenamed,
+        AuditEventType::BrokerTokenRead,
         AuditEventType::BrokerUserProvisioned,
         AuditEventType::DirectoryUserImported,
         AuditEventType::DirectoryUserSuspended,
@@ -516,6 +525,8 @@ impl AuditEventType {
             AuditEventType::BrokerLoginSucceeded => "broker_login_succeeded",
             AuditEventType::BrokerLoginFailed => "broker_login_failed",
             AuditEventType::BrokerIdentityLinked => "broker_identity_linked",
+            AuditEventType::BrokerIdentityRenamed => "broker_identity_renamed",
+            AuditEventType::BrokerTokenRead => "broker_token_read",
             AuditEventType::BrokerUserProvisioned => "broker_user_provisioned",
             AuditEventType::DirectoryUserImported => "directory_user_imported",
             AuditEventType::DirectoryUserSuspended => "directory_user_suspended",

@@ -1,0 +1,402 @@
+//! The upstream providers known by name: their endpoints, scopes and what
+//! sets each apart.
+
+use serde::{Deserialize, Serialize};
+
+use super::client_auth::ClientAuthMethod;
+use super::settings::ProviderSettings;
+
+/// Built-in upstream provider preset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderPreset {
+    Google,
+    Github,
+    Microsoft,
+    Apple,
+    Facebook,
+    Linkedin,
+    Gitlab,
+    X,
+    Bitbucket,
+    Paypal,
+    Openshift,
+    StackOverflow,
+    /// Any OpenID Provider.
+    GenericOidc,
+    /// Any OAuth 2.0 server with an endpoint that describes the user.
+    GenericOauth2,
+}
+
+/// Where a provider is, as far as its preset and settings tell.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Endpoints {
+    pub issuer: Option<String>,
+    pub authorization: Option<String>,
+    pub token: Option<String>,
+    pub jwks: Option<String>,
+    pub userinfo: Option<String>,
+}
+
+fn endpoints(issuer: &str, authorization: &str, token: &str) -> Endpoints {
+    Endpoints {
+        issuer: Some(issuer.into()),
+        authorization: Some(authorization.into()),
+        token: Some(token.into()),
+        ..Endpoints::default()
+    }
+}
+
+impl Endpoints {
+    fn jwks(mut self, url: &str) -> Self {
+        self.jwks = Some(url.into());
+        self
+    }
+
+    fn userinfo(mut self, url: &str) -> Self {
+        self.userinfo = Some(url.into());
+        self
+    }
+}
+
+/// The tenant part of Microsoft's URLs when none is configured: personal,
+/// work and school accounts.
+const MICROSOFT_ANY_TENANT: &str = "common";
+
+impl ProviderPreset {
+    pub const ALL: [ProviderPreset; 14] = [
+        ProviderPreset::Google,
+        ProviderPreset::Github,
+        ProviderPreset::Microsoft,
+        ProviderPreset::Apple,
+        ProviderPreset::Facebook,
+        ProviderPreset::Linkedin,
+        ProviderPreset::Gitlab,
+        ProviderPreset::X,
+        ProviderPreset::Bitbucket,
+        ProviderPreset::Paypal,
+        ProviderPreset::Openshift,
+        ProviderPreset::StackOverflow,
+        ProviderPreset::GenericOidc,
+        ProviderPreset::GenericOauth2,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProviderPreset::Google => "google",
+            ProviderPreset::Github => "github",
+            ProviderPreset::Microsoft => "microsoft",
+            ProviderPreset::Apple => "apple",
+            ProviderPreset::Facebook => "facebook",
+            ProviderPreset::Linkedin => "linkedin",
+            ProviderPreset::Gitlab => "gitlab",
+            ProviderPreset::X => "x",
+            ProviderPreset::Bitbucket => "bitbucket",
+            ProviderPreset::Paypal => "paypal",
+            ProviderPreset::Openshift => "openshift",
+            ProviderPreset::StackOverflow => "stack_overflow",
+            ProviderPreset::GenericOidc => "generic_oidc",
+            ProviderPreset::GenericOauth2 => "generic_oauth2",
+        }
+    }
+
+    /// The preset `raw` names, by this server's name or Keycloak's.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim().to_ascii_lowercase();
+        match raw.as_str() {
+            "entra" | "azure" => Some(ProviderPreset::Microsoft),
+            "oidc" | "keycloak-oidc" => Some(ProviderPreset::GenericOidc),
+            _ => Self::ALL
+                .into_iter()
+                .find(|p| p.as_str() == raw || p.keycloak_id() == raw),
+        }
+    }
+
+    /// Keycloak's `providerId`.
+    pub fn keycloak_id(self) -> &'static str {
+        match self {
+            ProviderPreset::Linkedin => "linkedin-openid-connect",
+            ProviderPreset::X => "twitter",
+            ProviderPreset::Openshift => "openshift-v4",
+            ProviderPreset::StackOverflow => "stackoverflow",
+            ProviderPreset::GenericOidc => "oidc",
+            ProviderPreset::GenericOauth2 => "oauth2",
+            other => other.as_str(),
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            ProviderPreset::Google => "Google",
+            ProviderPreset::Github => "GitHub",
+            ProviderPreset::Microsoft => "Microsoft",
+            ProviderPreset::Apple => "Apple",
+            ProviderPreset::Facebook => "Facebook",
+            ProviderPreset::Linkedin => "LinkedIn",
+            ProviderPreset::Gitlab => "GitLab",
+            ProviderPreset::X => "X",
+            ProviderPreset::Bitbucket => "Bitbucket",
+            ProviderPreset::Paypal => "PayPal",
+            ProviderPreset::Openshift => "OpenShift",
+            ProviderPreset::StackOverflow => "Stack Overflow",
+            ProviderPreset::GenericOidc => "OpenID Connect",
+            ProviderPreset::GenericOauth2 => "OAuth 2.0",
+        }
+    }
+
+    pub fn default_scopes(self) -> &'static [&'static str] {
+        match self {
+            ProviderPreset::Google
+            | ProviderPreset::Microsoft
+            | ProviderPreset::Linkedin
+            | ProviderPreset::Paypal
+            | ProviderPreset::GenericOidc => &["openid", "email", "profile"],
+            ProviderPreset::Github => &["user:email"],
+            ProviderPreset::Apple => &["openid", "email", "name"],
+            ProviderPreset::Facebook => &["email"],
+            ProviderPreset::Gitlab => &["read_user"],
+            ProviderPreset::X => &["users.read", "tweet.read", "users.email"],
+            ProviderPreset::Bitbucket => &["account", "email"],
+            ProviderPreset::Openshift => &["user:info"],
+            ProviderPreset::StackOverflow | ProviderPreset::GenericOauth2 => &[],
+        }
+    }
+
+    /// Whether the user is known by a signed ID token (`true`), or by asking
+    /// the provider with the access token.
+    pub fn signs_id_tokens(self) -> bool {
+        matches!(
+            self,
+            ProviderPreset::Google
+                | ProviderPreset::Microsoft
+                | ProviderPreset::Apple
+                | ProviderPreset::Linkedin
+                | ProviderPreset::GenericOidc
+        )
+    }
+
+    /// Whether the ID token must repeat the `nonce`. LinkedIn's does not
+    /// carry one; another that comes with it is still refused.
+    pub fn requires_nonce(self) -> bool {
+        self != ProviderPreset::Linkedin
+    }
+
+    /// Whether the provider documents PKCE. The others are not sent what they
+    /// do not know: some refuse the request.
+    pub fn uses_pkce(self) -> bool {
+        !matches!(
+            self,
+            ProviderPreset::Apple
+                | ProviderPreset::Facebook
+                | ProviderPreset::Linkedin
+                | ProviderPreset::Bitbucket
+                | ProviderPreset::Paypal
+                | ProviderPreset::StackOverflow
+        )
+    }
+
+    /// Whether a user may have no email there that this server is told of.
+    pub fn may_lack_email(self) -> bool {
+        matches!(
+            self,
+            ProviderPreset::Facebook
+                | ProviderPreset::X
+                | ProviderPreset::Openshift
+                | ProviderPreset::StackOverflow
+        )
+    }
+
+    /// How this server authenticates there unless its settings say otherwise.
+    pub fn default_client_auth(self) -> ClientAuthMethod {
+        match self {
+            ProviderPreset::X => ClientAuthMethod::ClientSecretBasic,
+            _ => ClientAuthMethod::ClientSecretPost,
+        }
+    }
+
+    /// The provider's endpoints under `settings`.
+    pub fn endpoints(self, settings: &ProviderSettings) -> Endpoints {
+        let base = |default: &str| {
+            let url = settings.base_url.as_deref().unwrap_or(default);
+            url.trim_end_matches('/').to_string()
+        };
+        match self {
+            ProviderPreset::Google => endpoints(
+                "https://accounts.google.com",
+                "https://accounts.google.com/o/oauth2/v2/auth",
+                "https://oauth2.googleapis.com/token",
+            )
+            .jwks("https://www.googleapis.com/oauth2/v3/certs")
+            .userinfo("https://openidconnect.googleapis.com/v1/userinfo"),
+            ProviderPreset::Github => {
+                let base = base("https://github.com");
+                let api = settings.api_url.as_deref();
+                let api = api
+                    .unwrap_or("https://api.github.com")
+                    .trim_end_matches('/');
+                endpoints(
+                    &base,
+                    &format!("{base}/login/oauth/authorize"),
+                    &format!("{base}/login/oauth/access_token"),
+                )
+                .userinfo(&format!("{api}/user"))
+            }
+            ProviderPreset::Microsoft => {
+                let tenant = settings.tenant_id.as_deref();
+                let tenant = tenant.unwrap_or(MICROSOFT_ANY_TENANT);
+                let base = format!("https://login.microsoftonline.com/{tenant}");
+                endpoints(
+                    &format!("{base}/v2.0"),
+                    &format!("{base}/oauth2/v2.0/authorize"),
+                    &format!("{base}/oauth2/v2.0/token"),
+                )
+                .jwks(&format!("{base}/discovery/v2.0/keys"))
+                .userinfo("https://graph.microsoft.com/oidc/userinfo")
+            }
+            ProviderPreset::Apple => endpoints(
+                "https://appleid.apple.com",
+                "https://appleid.apple.com/auth/authorize",
+                "https://appleid.apple.com/auth/token",
+            )
+            .jwks("https://appleid.apple.com/auth/keys"),
+            ProviderPreset::Facebook => endpoints(
+                "https://www.facebook.com",
+                "https://graph.facebook.com/oauth/authorize",
+                "https://graph.facebook.com/oauth/access_token",
+            )
+            .userinfo("https://graph.facebook.com/me"),
+            ProviderPreset::Linkedin => endpoints(
+                "https://www.linkedin.com/oauth",
+                "https://www.linkedin.com/oauth/v2/authorization",
+                "https://www.linkedin.com/oauth/v2/accessToken",
+            )
+            .jwks("https://www.linkedin.com/oauth/openid/jwks")
+            .userinfo("https://api.linkedin.com/v2/userinfo"),
+            ProviderPreset::Gitlab => {
+                let base = base("https://gitlab.com");
+                endpoints(
+                    &base,
+                    &format!("{base}/oauth/authorize"),
+                    &format!("{base}/oauth/token"),
+                )
+                .userinfo(&format!("{base}/api/v4/user"))
+            }
+            ProviderPreset::X => endpoints(
+                "https://x.com",
+                "https://x.com/i/oauth2/authorize",
+                "https://api.x.com/2/oauth2/token",
+            )
+            .userinfo("https://api.x.com/2/users/me"),
+            ProviderPreset::Bitbucket => endpoints(
+                "https://bitbucket.org",
+                "https://bitbucket.org/site/oauth2/authorize",
+                "https://bitbucket.org/site/oauth2/access_token",
+            )
+            .userinfo("https://api.bitbucket.org/2.0/user"),
+            ProviderPreset::Paypal => {
+                let sandbox = if settings.sandbox { ".sandbox" } else { "" };
+                let site = format!("https://www{sandbox}.paypal.com");
+                let api = format!("https://api{sandbox}.paypal.com/v1");
+                endpoints(
+                    &site,
+                    &format!("{site}/signin/authorize"),
+                    &format!("{api}/identity/openidconnect/tokenservice"),
+                )
+                .userinfo(&format!("{api}/oauth2/token/userinfo?schema=openid"))
+            }
+            // Its sign-in server has a host of its own, which it tells
+            // (`authorization_server_metadata_url`).
+            ProviderPreset::Openshift => match &settings.base_url {
+                Some(_) => {
+                    let base = base("");
+                    Endpoints {
+                        issuer: Some(base.clone()),
+                        ..Endpoints::default()
+                    }
+                    .userinfo(&format!("{base}/apis/user.openshift.io/v1/users/~"))
+                }
+                None => Endpoints::default(),
+            },
+            ProviderPreset::StackOverflow => endpoints(
+                "https://stackoverflow.com",
+                "https://stackoverflow.com/oauth",
+                "https://stackoverflow.com/oauth/access_token/json",
+            )
+            .userinfo(
+                "https://api.stackexchange.com/2.3/me?order=desc&sort=name&site=stackoverflow",
+            ),
+            ProviderPreset::GenericOidc | ProviderPreset::GenericOauth2 => Endpoints::default(),
+        }
+    }
+
+    /// Where the provider describes its endpoints (RFC 8414) when nothing
+    /// else tells them.
+    pub fn authorization_server_metadata_url(self, settings: &ProviderSettings) -> Option<String> {
+        let base = settings.base_url.as_deref()?.trim_end_matches('/');
+        (self == ProviderPreset::Openshift)
+            .then(|| format!("{base}/.well-known/oauth-authorization-server"))
+    }
+}
+
+impl std::fmt::Display for ProviderPreset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_round_trip() {
+        for preset in ProviderPreset::ALL {
+            assert_eq!(ProviderPreset::parse(preset.as_str()), Some(preset));
+            assert_eq!(ProviderPreset::parse(preset.keycloak_id()), Some(preset));
+            assert_eq!(serde_json::json!(preset), preset.as_str());
+        }
+        assert_eq!(
+            ProviderPreset::parse("oidc"),
+            Some(ProviderPreset::GenericOidc)
+        );
+        for unknown in ["unknown", "instagram", ""] {
+            assert_eq!(ProviderPreset::parse(unknown), None);
+        }
+    }
+
+    #[test]
+    fn endpoints_follow_the_settings() {
+        let tenant = ProviderSettings {
+            tenant_id: Some("organizations".into()),
+            ..ProviderSettings::default()
+        };
+        let microsoft = ProviderPreset::Microsoft.endpoints(&tenant);
+        assert_eq!(
+            microsoft.token.as_deref(),
+            Some("https://login.microsoftonline.com/organizations/oauth2/v2.0/token")
+        );
+        let own = ProviderSettings {
+            base_url: Some("https://git.example.com/".into()),
+            api_url: Some("https://git.example.com/api/v3/".into()),
+            ..ProviderSettings::default()
+        };
+        let github = ProviderPreset::Github.endpoints(&own);
+        assert_eq!(
+            github.authorization.as_deref(),
+            Some("https://git.example.com/login/oauth/authorize")
+        );
+        assert_eq!(
+            github.userinfo.as_deref(),
+            Some("https://git.example.com/api/v3/user")
+        );
+        let sandbox = ProviderSettings {
+            sandbox: true,
+            ..ProviderSettings::default()
+        };
+        let paypal = ProviderPreset::Paypal.endpoints(&sandbox);
+        assert_eq!(
+            paypal.token.as_deref(),
+            Some("https://api.sandbox.paypal.com/v1/identity/openidconnect/tokenservice")
+        );
+    }
+}

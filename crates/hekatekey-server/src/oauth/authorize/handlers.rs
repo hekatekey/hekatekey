@@ -102,10 +102,7 @@ pub(super) async fn start(
         Ok(settings) => settings.oauth.interaction_ttl,
         Err(e) => return e.into_response(),
     };
-    let hint = flow
-        .request
-        .idp_hint
-        .take_if(|_| matches!(step, Step::Login));
+    let hint = matches!(step, Step::Login).then(|| take_hint(&mut flow.request));
     let created = match interaction::create(state, &secret, flow.request.clone(), ttl).await {
         Ok(created) => created,
         Err(e) => return e.into_response(),
@@ -114,7 +111,7 @@ pub(super) async fn start(
     cookies.extend(binding_cookie);
 
     if let Some(hint) = hint {
-        if let Some(url) = hinted_provider(state, &flow, &hint, created.id).await {
+        if let Some(url) = provider_to_go_to(state, &flow, hint.as_deref(), created.id).await {
             return interaction::with_cookies(super::super::see_other(&url), cookies);
         }
     }
@@ -126,13 +123,22 @@ pub(super) async fn start(
     interaction::with_cookies(super::super::see_other(&location), cookies)
 }
 
+/// The hint that asks for the sign-in page (Keycloak's empty `kc_idp_hint`).
+const NO_PROVIDER: &str = "";
+
+/// The request's identity provider hint. It counts once, and so does the
+/// default provider: whoever comes back without having signed in there gets
+/// the page.
+fn take_hint(request: &mut AuthorizationRequest) -> Option<String> {
+    request.idp_hint.replace(NO_PROVIDER.to_string())
+}
+
 /// Where to sign in with the identity provider `hint` (`kc_idp_hint`) names,
-/// if the organization the request is for offers it. A hint counts once:
-/// whoever comes back without having signed in there gets the page.
-async fn hinted_provider(
+/// or without one the default, if the organization the request is for has it.
+async fn provider_to_go_to(
     state: &HekatekeyState,
     flow: &Flow,
-    hint: &str,
+    hint: Option<&str>,
     interaction: Uuid,
 ) -> Option<String> {
     let org_id = flow
@@ -142,7 +148,10 @@ async fn hinted_provider(
         .and_then(|o| o.org_id)
         .or(flow.client.org_id)?;
     let offered = crate::broker::offered(state, org_id).await.ok()?;
-    let mut named = offered.iter().filter(|p| p.alias == hint);
+    let mut named = offered.iter().filter(|p| match hint {
+        Some(hint) => p.alias == hint,
+        None => p.is_default,
+    });
     // Two from before an alias was one provider's: the page says so.
     let (Some(provider), None) = (named.next(), named.next()) else {
         return None;
@@ -280,15 +289,15 @@ pub(crate) async fn run_interaction(
     let id = flow.interaction.as_ref().map(|i| i.id).unwrap_or_default();
     match advance(state, headers, client_ctx, &mut flow).await {
         Ok(Step::Done(response)) => response,
-        Ok(Step::Login) if flow.request.idp_hint.is_some() => {
-            let hint = flow.request.idp_hint.take().unwrap_or_default();
+        Ok(Step::Login) if flow.request.idp_hint.as_deref() != Some(NO_PROVIDER) => {
+            let hint = take_hint(&mut flow.request);
             if let Some(interaction) = &mut flow.interaction {
-                interaction.state.request.idp_hint = None;
+                interaction.state.request.idp_hint = flow.request.idp_hint.clone();
                 if let Err(e) = interaction::save(state, interaction).await {
                     return e.into_response();
                 }
             }
-            let location = match hinted_provider(state, &flow, &hint, id).await {
+            let location = match provider_to_go_to(state, &flow, hint.as_deref(), id).await {
                 Some(url) => Some(url),
                 None => step_url(&flow.config, &flow.policy, &Step::Login, id),
             };

@@ -13,7 +13,7 @@ use base64::Engine as _;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::broker::{
-    validate_return_to, AccountResolutionPolicy, VerifiedUpstreamIdentity,
+    validate_return_to, AccountResolutionPolicy, ProviderVersion, VerifiedUpstreamIdentity,
 };
 use hekatekey_identity::oidc::UserProfile;
 use hekatekey_identity::saml::idp::{post_binding_csp, render_post_binding_html};
@@ -409,13 +409,17 @@ async fn accept(
         ctx,
         &Voucher {
             org_id,
-            provider_id: provider.id,
+            provider: ProviderVersion {
+                id: provider.id,
+                updated_at: provider.updated_at,
+            },
             alias: &provider.alias,
             issuer: &provider.entity_id,
             protocol: Protocol::Saml,
             policy: AccountResolutionPolicy {
                 jit_provisioning: provider.jit_provisioning,
                 link_by_verified_email: provider.settings.link_by_email,
+                without_email: false,
             },
         },
         &identity,
@@ -552,9 +556,11 @@ fn upstream_identity(assertion: &ValidatedSamlAssertion) -> VerifiedUpstreamIden
     });
     VerifiedUpstreamIdentity {
         subject: assertion.name_id.clone(),
+        former_subject: None,
         email,
         email_verified: true,
         display_name,
+        username: None,
         raw_claims: serde_json::Map::new(),
     }
 }

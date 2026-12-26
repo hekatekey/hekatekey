@@ -29,6 +29,7 @@ use axum::{Json, Router};
 use chrono::Utc;
 use hekatekey_identity::authorization::s256_challenge;
 use hekatekey_identity::jose::{JwsAlgorithm, JwsSigningKey};
+use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::seal::RootKey;
 use hekatekey_server::outbound::Outbound;
 use hekatekey_server::testing::{merged_settings, store_settings};
@@ -1517,6 +1518,7 @@ async fn github_signs_in_with_the_verified_primary_email() {
             "userinfoEndpoint": format!("{base}/user"),
             "discover": false,
             "linkByVerifiedEmail": true,
+            "settings": { "confirmsEmails": true },
         }),
     )
     .await;
@@ -1692,7 +1694,7 @@ async fn the_keycloak_admin_api_manages_identity_providers() {
         owner
             .put(&one)
             .json(&json!({ "trustEmail": false, "config": {
-                "clientSecret": "another", "jitProvisioning": true, "linkByVerifiedEmail": "?" } })),
+                "clientSecret": "another", "jitProvisioning": true, "linkByVerifiedEmail": "" } })),
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
@@ -1854,4 +1856,95 @@ async fn a_providers_word_has_limits() {
     assert_eq!(left, 0);
 
     server.db.cleanup().await;
+}
+
+/// A provider and a link of before the settings go on as they were.
+#[tokio::test]
+async fn a_provider_of_an_earlier_version_keeps_its_links() {
+    let Some((pool, db)) = isolated_pool("broker_migrate").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let sql = hekatekey_postgres::broker_store::SETTINGS_MIGRATIONS;
+    let all = hekatekey_postgres::schema::ALL_MIGRATIONS;
+    let version = all.iter().find(|m| m.sql == sql).unwrap().version;
+    sqlx::raw_sql(
+        "DROP TABLE hekatekey_broker_tokens; \
+         ALTER TABLE hekatekey_identity_providers DROP COLUMN settings CASCADE",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let storage = hekatekey_postgres::storage(pool.clone());
+    let org = storage
+        .orgs
+        .create_organization("Acme")
+        .await
+        .unwrap()
+        .org_id;
+    let (user, provider) = (Uuid::now_v7(), Uuid::now_v7());
+    let email = Some("ada@acme.test");
+    storage.orgs.upsert_user(user, email, None).await.unwrap();
+    let (role, active) = (Role::Member, MemberStatus::Active);
+    let joined = storage.orgs.add_member(org, user, role, active).await;
+    joined.unwrap();
+    sqlx::query(
+        "INSERT INTO hekatekey_identity_providers \
+             (id, org_id, alias, display_name, provider_preset, issuer_url, \
+              authorization_endpoint, token_endpoint, jwks_uri, client_id, scopes) \
+         VALUES ($1, $2, 'up', 'Up', 'generic_oidc', 'https://up.test', 'https://up.test/a', \
+                 'https://up.test/t', 'https://up.test/k', 'app', '{openid}')",
+    )
+    .bind(provider)
+    .bind(org)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO hekatekey_broker_federated_identities \
+             (id, account_id, org_id, provider_id, external_subject) \
+         VALUES ($1, $2, $3, $4, 'ada')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(user)
+    .bind(org)
+    .bind(provider)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    for _ in 0..2 {
+        sqlx::query("DELETE FROM hekatekey_schema_migrations WHERE version = $1")
+            .bind(version)
+            .execute(&pool)
+            .await
+            .unwrap();
+        hekatekey_postgres::schema::migrate(&pool).await.unwrap();
+    }
+    let providers = &storage.identity_providers;
+    let read = providers.get_by_alias(org, "up").await.unwrap().unwrap();
+    assert_eq!(read.settings, Default::default());
+    let mut update = hekatekey_identity::broker::UpdateIdentityProvider {
+        display_name: "Upstream".into(),
+        provider_preset: read.provider_preset,
+        issuer_url: read.issuer_url.clone(),
+        authorization_endpoint: read.authorization_endpoint.clone(),
+        token_endpoint: read.token_endpoint.clone(),
+        jwks_uri: read.jwks_uri.clone(),
+        userinfo_endpoint: read.userinfo_endpoint.clone(),
+        client_id: read.client_id.clone(),
+        encrypted_client_secret: None,
+        scopes: read.scopes.clone(),
+        enabled: true,
+        jit_provisioning: read.jit_provisioning,
+        link_by_verified_email: read.link_by_verified_email,
+        settings: read.settings.clone(),
+    };
+    update.settings.store_tokens = true;
+    let updated = providers.update(org, "up", update).await.unwrap();
+    assert_eq!(updated.links_dropped, 0);
+    let links = &storage.broker_identities;
+    let link = links.find_by_subject(provider, "ada").await.unwrap();
+    assert_eq!(link.unwrap().account_id, user);
+    db.cleanup().await;
 }

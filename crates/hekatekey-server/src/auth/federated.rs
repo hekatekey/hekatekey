@@ -91,6 +91,8 @@ pub(crate) async fn is_operator(
 pub(crate) enum FederatedFlow {
     /// The answer is a top-level `GET`, which carries `SameSite=Lax` cookies.
     Oidc,
+    /// The same, for a provider that answers as SAML's do (Apple).
+    OidcPost,
     /// The answer is a cross-site `POST`, which carries only `SameSite=None`
     /// cookies.
     Saml,
@@ -105,7 +107,7 @@ fn binding_name(flow: FederatedFlow, request: &str, secure: bool) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     match flow {
-        FederatedFlow::Oidc => format!("{prefix}hekatekey_oidc_{digest}"),
+        FederatedFlow::Oidc | FederatedFlow::OidcPost => format!("{prefix}hekatekey_oidc_{digest}"),
         FederatedFlow::Saml => format!("{prefix}hekatekey_saml_{digest}"),
     }
 }
@@ -117,8 +119,8 @@ fn set_cookie(flow: FederatedFlow, request: &str, max_age: i64, secure: bool) ->
     let attributes = match (flow, secure) {
         (FederatedFlow::Oidc, true) => "; SameSite=Lax; Secure",
         (FederatedFlow::Oidc, false) => "; SameSite=Lax",
-        (FederatedFlow::Saml, true) => "; SameSite=None; Secure",
-        (FederatedFlow::Saml, false) => "",
+        (FederatedFlow::Saml | FederatedFlow::OidcPost, true) => "; SameSite=None; Secure",
+        (FederatedFlow::Saml | FederatedFlow::OidcPost, false) => "",
     };
     HeaderValue::from_str(&format!(
         "{}=1; Path=/; HttpOnly; Max-Age={max_age}{attributes}",
@@ -197,7 +199,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_saml_binding_crosses_sites_and_only_when_secure() {
+    fn only_the_binding_of_a_post_crosses_sites_and_only_when_secure() {
         let ttl = chrono::Duration::minutes(10);
         let text = |flow, secure| {
             binding_cookie(flow, "r", ttl, secure)
@@ -205,8 +207,10 @@ mod tests {
                 .unwrap()
                 .to_string()
         };
-        assert!(text(FederatedFlow::Saml, true).ends_with("SameSite=None; Secure"));
-        assert!(!text(FederatedFlow::Saml, false).contains("SameSite"));
+        for flow in [FederatedFlow::Saml, FederatedFlow::OidcPost] {
+            assert!(text(flow, true).ends_with("SameSite=None; Secure"));
+            assert!(!text(flow, false).contains("SameSite"));
+        }
         assert!(text(FederatedFlow::Oidc, true).ends_with("SameSite=Lax; Secure"));
         assert!(text(FederatedFlow::Oidc, false).contains("HttpOnly; Max-Age=600"));
         assert!(text(FederatedFlow::Oidc, true).starts_with("__Host-"));

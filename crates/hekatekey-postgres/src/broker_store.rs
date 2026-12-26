@@ -8,16 +8,20 @@
 //!   atomically via `UPDATE ... WHERE consumed_at IS NULL AND expires_at > $2`.
 //! - [`PgBrokerFederatedIdentityStore`] — links between local accounts and
 //!   upstream external subjects (`hekatekey_broker_federated_identities`).
+//! - [`PgBrokerTokenStore`] — the tokens kept for those links
+//!   (`hekatekey_broker_tokens`), sealed.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::broker::{
-    BrokerAuthState, BrokerStateStore, FederatedIdentityLink, FederatedIdentityStore,
-    IdentityProvider, IdentityProviderStore, NewBrokerAuthState, NewIdentityProvider,
-    ProviderPreset, UpdateIdentityProvider,
+    BrokerAuthState, BrokerStateStore, BrokerTokenStore, FederatedIdentityLink,
+    FederatedIdentityStore, IdentityProvider, IdentityProviderStore, NewBrokerAuthState,
+    NewIdentityProvider, ProviderPreset, ProviderSettings, ProviderVersion, RenamedLink,
+    StoredBrokerToken, UpdateIdentityProvider, UpdatedIdentityProvider,
 };
 use hekatekey_identity::signing_key::SealedPrivateKey;
+use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
@@ -88,8 +92,41 @@ CREATE INDEX IF NOT EXISTS hekatekey_broker_federated_identities_account_idx
     ON hekatekey_broker_federated_identities (org_id, account_id);
 "#;
 
+/// What the other providers need, and the tokens kept.
+pub const SETTINGS_MIGRATIONS: &str = r#"
+ALTER TABLE hekatekey_identity_providers
+    ADD COLUMN IF NOT EXISTS settings JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+CREATE UNIQUE INDEX IF NOT EXISTS hekatekey_identity_providers_default_idx
+    ON hekatekey_identity_providers (org_id)
+    WHERE settings ->> 'defaultProvider' = 'true';
+
+-- The answer of an upstream token endpoint, sealed, for the applications the
+-- user allows to read it.
+CREATE TABLE IF NOT EXISTS hekatekey_broker_tokens (
+    link_id      UUID        PRIMARY KEY
+                 REFERENCES hekatekey_broker_federated_identities (id) ON DELETE CASCADE,
+    revision     UUID        NOT NULL,
+    -- Until when one request alone refreshes it.
+    refreshing_until TIMESTAMPTZ,
+    -- A refresh failed: until when nobody tries again.
+    refresh_failed_until TIMESTAMPTZ,
+    kek_id       TEXT        NOT NULL,
+    wrapped_dek  BYTEA       NOT NULL,
+    dek_nonce    BYTEA       NOT NULL,
+    ciphertext   BYTEA       NOT NULL,
+    nonce        BYTEA       NOT NULL,
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+"#;
+
 fn db_err(e: sqlx::Error) -> Error {
     if let sqlx::Error::Database(ref db) = e {
+        if db.constraint() == Some("hekatekey_identity_providers_default_idx") {
+            return Error::bad_request(
+                "another identity provider is the default one of this organization",
+            );
+        }
         if db.code().as_deref() == Some("23505") {
             return Error::invalid(
                 "alias",
@@ -104,7 +141,7 @@ const PROVIDER_COLUMNS: &str = "id, org_id, alias, display_name, provider_preset
     issuer_url, authorization_endpoint, token_endpoint, jwks_uri, userinfo_endpoint, \
     client_id, secret_kek_id, secret_wrapped_dek, secret_dek_nonce, secret_ciphertext, \
     secret_nonce, scopes, enabled, jit_provisioning, link_by_verified_email, \
-    created_at, updated_at";
+    settings, created_at, updated_at";
 
 fn provider_from_row(row: &sqlx::postgres::PgRow) -> Result<IdentityProvider, Error> {
     let preset_raw: String = row.try_get("provider_preset").map_err(db_err)?;
@@ -153,6 +190,10 @@ fn provider_from_row(row: &sqlx::postgres::PgRow) -> Result<IdentityProvider, Er
         enabled: row.try_get("enabled").map_err(db_err)?,
         jit_provisioning: row.try_get("jit_provisioning").map_err(db_err)?,
         link_by_verified_email: row.try_get("link_by_verified_email").map_err(db_err)?,
+        settings: row
+            .try_get::<Json<ProviderSettings>, _>("settings")
+            .map_err(db_err)?
+            .0,
         created_at: row.try_get("created_at").map_err(db_err)?,
         updated_at: row.try_get("updated_at").map_err(db_err)?,
     })
@@ -246,10 +287,10 @@ impl IdentityProviderStore for PgIdentityProviderStore {
                  authorization_endpoint, token_endpoint, jwks_uri, userinfo_endpoint, \
                  client_id, secret_kek_id, secret_wrapped_dek, secret_dek_nonce, \
                  secret_ciphertext, secret_nonce, scopes, enabled, jit_provisioning, \
-                 link_by_verified_email \
+                 link_by_verified_email, settings \
              ) VALUES ( \
                  $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, \
-                 $11, $12, $13, $14, $15, $16, $17, $18, $19, $20 \
+                 $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21 \
              ) RETURNING {PROVIDER_COLUMNS}"
         );
         let mut tx = self.pool.begin().await.map_err(db_err)?;
@@ -275,6 +316,7 @@ impl IdentityProviderStore for PgIdentityProviderStore {
             .bind(provider.enabled)
             .bind(provider.jit_provisioning)
             .bind(provider.link_by_verified_email)
+            .bind(Json(&provider.settings))
             .fetch_one(&mut *tx)
             .await
             .map_err(db_err)?;
@@ -342,7 +384,7 @@ impl IdentityProviderStore for PgIdentityProviderStore {
         org_id: Uuid,
         alias: &str,
         update: UpdateIdentityProvider,
-    ) -> Result<IdentityProvider, Error> {
+    ) -> Result<UpdatedIdentityProvider, Error> {
         let (kek_id, wrapped_dek, dek_nonce, ciphertext, nonce) =
             secret_columns(update.encrypted_client_secret.as_ref());
         let sql = format!(
@@ -364,10 +406,23 @@ impl IdentityProviderStore for PgIdentityProviderStore {
                  enabled = $17, \
                  jit_provisioning = $18, \
                  link_by_verified_email = $19, \
-                 updated_at = now() \
+                 settings = $20, \
+                 updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond') \
              WHERE org_id = $1 AND lower(alias) = lower($2) \
              RETURNING {PROVIDER_COLUMNS}"
         );
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let before = sqlx::query(&format!(
+            "SELECT {PROVIDER_COLUMNS} FROM hekatekey_identity_providers \
+             WHERE org_id = $1 AND lower(alias) = lower($2) FOR UPDATE"
+        ))
+        .bind(org_id)
+        .bind(alias)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| Error::not_found("identity_provider", alias))?;
+        let before = provider_from_row(&before)?;
         let row = sqlx::query(&sql)
             .bind(org_id)
             .bind(alias)
@@ -388,11 +443,28 @@ impl IdentityProviderStore for PgIdentityProviderStore {
             .bind(update.enabled)
             .bind(update.jit_provisioning)
             .bind(update.link_by_verified_email)
-            .fetch_optional(&self.pool)
+            .bind(Json(&update.settings))
+            .fetch_one(&mut *tx)
             .await
-            .map_err(db_err)?
-            .ok_or_else(|| Error::not_found("identity_provider", alias))?;
-        provider_from_row(&row)
+            .map_err(db_err)?;
+        let gone = |sql: &'static str| sqlx::query(sql).bind(before.id);
+        let mut links_dropped = 0;
+        if !before.keeps_subjects(&update) {
+            let links = "DELETE FROM hekatekey_broker_federated_identities WHERE provider_id = $1";
+            let dropped = gone(links).execute(&mut *tx).await.map_err(db_err)?;
+            links_dropped = dropped.rows_affected();
+        }
+        if !before.keeps_tokens(&update) {
+            let tokens = "DELETE FROM hekatekey_broker_tokens t \
+                           USING hekatekey_broker_federated_identities l \
+                           WHERE l.id = t.link_id AND l.provider_id = $1";
+            gone(tokens).execute(&mut *tx).await.map_err(db_err)?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(UpdatedIdentityProvider {
+            provider: provider_from_row(&row)?,
+            links_dropped,
+        })
     }
 
     async fn delete(&self, org_id: Uuid, alias: &str) -> Result<bool, Error> {
@@ -504,6 +576,8 @@ impl BrokerStateStore for PgBrokerStateStore {
 pub struct PgBrokerFederatedIdentityStore {
     pool: PgPool,
     table: &'static str,
+    /// The table of the providers the links are to.
+    providers: &'static str,
 }
 
 impl PgBrokerFederatedIdentityStore {
@@ -512,6 +586,7 @@ impl PgBrokerFederatedIdentityStore {
         Self {
             pool,
             table: "hekatekey_broker_federated_identities",
+            providers: "hekatekey_identity_providers",
         }
     }
 
@@ -520,6 +595,7 @@ impl PgBrokerFederatedIdentityStore {
         Self {
             pool,
             table: "hekatekey_saml_federated_identities",
+            providers: "hekatekey_saml_identity_providers",
         }
     }
 }
@@ -583,16 +659,18 @@ impl FederatedIdentityStore for PgBrokerFederatedIdentityStore {
         &self,
         account_id: Uuid,
         org_id: Uuid,
-        provider_id: Uuid,
+        provider: ProviderVersion,
         external_subject: &str,
         external_email: Option<&str>,
-    ) -> Result<FederatedIdentityLink, Error> {
+    ) -> Result<Option<FederatedIdentityLink>, Error> {
         let id = Uuid::now_v7();
-        let table = self.table;
+        let (table, providers) = (self.table, self.providers);
+        // The lock waits for a change of the provider under way.
         let sql = format!(
             "INSERT INTO {table} AS links \
                  (id, account_id, org_id, provider_id, external_subject, external_email) \
-             VALUES ($1, $2, $3, $4, $5, $6) \
+             SELECT $1, $2, $3, provider.id, $5, $6 FROM {providers} provider \
+              WHERE provider.id = $4 AND provider.updated_at = $7 FOR SHARE OF provider \
              ON CONFLICT (provider_id, external_subject) \
              DO UPDATE SET external_email = COALESCE(EXCLUDED.external_email, links.external_email) \
              RETURNING {LINK_COLUMNS}"
@@ -601,13 +679,66 @@ impl FederatedIdentityStore for PgBrokerFederatedIdentityStore {
             .bind(id)
             .bind(account_id)
             .bind(org_id)
-            .bind(provider_id)
+            .bind(provider.id)
             .bind(external_subject)
             .bind(external_email)
-            .fetch_one(&self.pool)
+            .bind(provider.updated_at)
+            .fetch_optional(&self.pool)
             .await
             .map_err(|e| memberships::required(e, account_id))?;
-        link_from_row(&row)
+        row.as_ref().map(link_from_row).transpose()
+    }
+
+    async fn rename_subject(
+        &self,
+        provider_id: Uuid,
+        from: &str,
+        to: &str,
+    ) -> Result<Option<RenamedLink>, Error> {
+        let table = self.table;
+        let sql = format!(
+            "UPDATE {table} SET external_subject = $3 \
+             WHERE provider_id = $1 AND external_subject = $2 \
+               AND NOT EXISTS (SELECT 1 FROM {table} \
+                               WHERE provider_id = $1 AND external_subject = $3) \
+             RETURNING account_id"
+        );
+        let renamed = sqlx::query_scalar(&sql)
+            .bind(provider_id)
+            .bind(from)
+            .bind(to)
+            .fetch_optional(&self.pool)
+            .await;
+        let renamed = match renamed {
+            Ok(renamed) => renamed,
+            // The subject was linked meanwhile.
+            Err(sqlx::Error::Database(db)) if db.is_unique_violation() => None,
+            Err(e) => return Err(db_err(e)),
+        };
+        if let Some(account_id) = renamed {
+            return Ok(Some(RenamedLink {
+                account_id,
+                removed: false,
+            }));
+        }
+        let sql = format!(
+            "DELETE FROM {table} \
+             WHERE provider_id = $1 AND external_subject = $2 \
+               AND EXISTS (SELECT 1 FROM {table} \
+                           WHERE provider_id = $1 AND external_subject = $3) \
+             RETURNING account_id"
+        );
+        let removed = sqlx::query_scalar(&sql)
+            .bind(provider_id)
+            .bind(from)
+            .bind(to)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(removed.map(|account_id| RenamedLink {
+            account_id,
+            removed: true,
+        }))
     }
 
     async fn unlink(
@@ -628,5 +759,176 @@ impl FederatedIdentityStore for PgBrokerFederatedIdentityStore {
             .await
             .map_err(db_err)?;
         Ok(res.rows_affected() > 0)
+    }
+}
+
+// ── PgBrokerTokenStore ───────────────────────────────────────────────────
+
+#[derive(Clone)]
+pub struct PgBrokerTokenStore {
+    pool: PgPool,
+}
+
+impl PgBrokerTokenStore {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl BrokerTokenStore for PgBrokerTokenStore {
+    async fn put(
+        &self,
+        provider: ProviderVersion,
+        link_id: Uuid,
+        sealed: &SealedPrivateKey,
+    ) -> Result<bool, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // The provider before its link, as an update that drops links.
+        let keeps = sqlx::query(
+            "SELECT 1 FROM hekatekey_identity_providers provider \
+               JOIN hekatekey_broker_federated_identities link \
+                 ON link.provider_id = provider.id \
+              WHERE link.id = $1 AND provider.id = $2 AND provider.updated_at = $3 \
+                AND provider.settings ->> 'storeTokens' = 'true' \
+                FOR SHARE OF provider",
+        )
+        .bind(link_id)
+        .bind(provider.id)
+        .bind(provider.updated_at)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if keeps.is_none() {
+            return Ok(false);
+        }
+        let written = sqlx::query(
+            "INSERT INTO hekatekey_broker_tokens \
+                 (link_id, revision, kek_id, wrapped_dek, dek_nonce, ciphertext, nonce) \
+             SELECT id, gen_random_uuid(), $2, $3, $4, $5, $6 \
+               FROM hekatekey_broker_federated_identities WHERE id = $1 FOR KEY SHARE \
+             ON CONFLICT (link_id) DO UPDATE SET \
+                 revision = EXCLUDED.revision, refreshing_until = NULL, \
+                 refresh_failed_until = NULL, \
+                 kek_id = EXCLUDED.kek_id, \
+                 wrapped_dek = EXCLUDED.wrapped_dek, dek_nonce = EXCLUDED.dek_nonce, \
+                 ciphertext = EXCLUDED.ciphertext, nonce = EXCLUDED.nonce, updated_at = now()",
+        )
+        .bind(link_id)
+        .bind(&sealed.kek_id)
+        .bind(&sealed.wrapped_dek)
+        .bind(&sealed.dek_nonce)
+        .bind(&sealed.ciphertext)
+        .bind(&sealed.nonce)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(written.rows_affected() > 0)
+    }
+
+    async fn get(
+        &self,
+        org_id: Uuid,
+        account_id: Uuid,
+        provider_id: Uuid,
+    ) -> Result<Option<StoredBrokerToken>, Error> {
+        let row = sqlx::query(
+            "SELECT t.link_id, t.revision, t.refresh_failed_until, t.kek_id, t.wrapped_dek, t.dek_nonce, \
+                    t.ciphertext, t.nonce \
+               FROM hekatekey_broker_tokens t \
+               JOIN hekatekey_broker_federated_identities l ON l.id = t.link_id \
+              WHERE l.org_id = $1 AND l.account_id = $2 AND l.provider_id = $3 \
+              ORDER BY t.updated_at DESC, t.link_id LIMIT 1",
+        )
+        .bind(org_id)
+        .bind(account_id)
+        .bind(provider_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = row else { return Ok(None) };
+        Ok(Some(StoredBrokerToken {
+            link_id: row.try_get("link_id").map_err(db_err)?,
+            revision: row.try_get("revision").map_err(db_err)?,
+            refresh_failed_until: row.try_get("refresh_failed_until").map_err(db_err)?,
+            sealed: SealedPrivateKey {
+                kek_id: row.try_get("kek_id").map_err(db_err)?,
+                wrapped_dek: row.try_get("wrapped_dek").map_err(db_err)?,
+                dek_nonce: row.try_get("dek_nonce").map_err(db_err)?,
+                ciphertext: row.try_get("ciphertext").map_err(db_err)?,
+                nonce: row.try_get("nonce").map_err(db_err)?,
+            },
+        }))
+    }
+
+    async fn replace(
+        &self,
+        link_id: Uuid,
+        revision: Uuid,
+        sealed: &SealedPrivateKey,
+    ) -> Result<bool, Error> {
+        let written = sqlx::query(
+            "UPDATE hekatekey_broker_tokens SET \
+                 revision = gen_random_uuid(), refreshing_until = NULL, \
+                 refresh_failed_until = NULL, \
+                 kek_id = $3, wrapped_dek = $4, dek_nonce = $5, \
+                 ciphertext = $6, nonce = $7, updated_at = now() \
+             WHERE link_id = $1 AND revision = $2",
+        )
+        .bind(link_id)
+        .bind(revision)
+        .bind(&sealed.kek_id)
+        .bind(&sealed.wrapped_dek)
+        .bind(&sealed.dek_nonce)
+        .bind(&sealed.ciphertext)
+        .bind(&sealed.nonce)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(written.rows_affected() > 0)
+    }
+
+    async fn claim_refresh(
+        &self,
+        link_id: Uuid,
+        revision: Uuid,
+        now: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<bool, Error> {
+        let claimed = sqlx::query(
+            "UPDATE hekatekey_broker_tokens SET refreshing_until = $4 \
+             WHERE link_id = $1 AND revision = $2 \
+               AND (refreshing_until IS NULL OR refreshing_until <= $3) \
+               AND (refresh_failed_until IS NULL OR refresh_failed_until <= $3)",
+        )
+        .bind(link_id)
+        .bind(revision)
+        .bind(now)
+        .bind(until)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(claimed.rows_affected() > 0)
+    }
+
+    async fn fail_refresh(
+        &self,
+        link_id: Uuid,
+        revision: Uuid,
+        until: DateTime<Utc>,
+    ) -> Result<(), Error> {
+        sqlx::query(
+            "UPDATE hekatekey_broker_tokens \
+                SET refreshing_until = NULL, refresh_failed_until = $3 \
+              WHERE link_id = $1 AND revision = $2",
+        )
+        .bind(link_id)
+        .bind(revision)
+        .bind(until)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(db_err)
     }
 }

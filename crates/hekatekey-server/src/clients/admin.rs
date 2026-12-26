@@ -24,6 +24,9 @@ use axum::Json;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::admin::{authorize_admin_read, effective_admin_role};
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::keycloak_admin_roles::{
+    broker_client_id, realm_management_client_id, BROKER, REALM_MANAGEMENT,
+};
 use hekatekey_identity::oauth_client::{
     generate_client_id, ClientSource, NewOAuthClient, OAuthClient, TokenEndpointAuthMethod,
 };
@@ -172,17 +175,21 @@ async fn load(
         })
 }
 
-/// [`load`] to change it: not the realm's built-in `realm-management`
-/// client, which only holds the Keycloak Admin API's roles.
+/// [`load`] to change it: not one of the realm's built-in clients, which
+/// only hold roles.
 async fn load_to_change(
     state: &HekatekeyState,
     org_id: Uuid,
     client_id: &str,
 ) -> Result<OAuthClient, ApiError> {
-    if client_id == hekatekey_identity::keycloak_admin_roles::realm_management_client_id(org_id) {
+    let built_in = [
+        (REALM_MANAGEMENT, realm_management_client_id(org_id)),
+        (BROKER, broker_client_id(org_id)),
+    ];
+    if let Some((name, _)) = built_in.iter().find(|(_, id)| id == client_id) {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "realm-management is built in and cannot be changed",
+            format!("{name} is built in and cannot be changed"),
         ));
     }
     load(state, org_id, client_id).await
