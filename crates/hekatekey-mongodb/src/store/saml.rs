@@ -123,7 +123,7 @@ impl MongoSamlStore {
         provider: &SamlIdentityProvider,
         fields: Document,
     ) -> Result<Option<SamlIdentityProvider>, Error> {
-        let own = doc! { "_id": uuid(provider.id) };
+        let own = doc! { "_id": uuid(provider.id), "org_id": uuid(provider.org_id) };
         let epoch = Uuid::new_v4();
         let changed = transaction!(&self.db, |tx| {
             let Some(mut found) = tx.find(SAML_IDENTITY_PROVIDERS, own.clone()).await? else {

@@ -253,8 +253,9 @@ impl Pending {
             }
             transaction!(db, |tx| {
                 self.require(tx).await?;
-                let mut target = filter.clone();
-                target.insert("_id", doc! { "$in": ids.clone() });
+                let target = doc! {
+                    "$and": [filter.clone(), doc! { "_id": { "$in": ids.clone() } }]
+                };
                 tx.delete(collection, target).await
             })?;
         }
