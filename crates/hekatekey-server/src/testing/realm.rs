@@ -2,15 +2,18 @@
 
 use std::sync::Arc;
 
+use chrono::{Duration, Utc};
+use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::mailer::Mailer;
 use hekatekey_identity::seal::RootKey;
+use hekatekey_identity::session::Session;
 use reqwest::Method;
 use serde_json::{json, Value};
 
 use super::oidc::*;
 use super::scim::{bearer, send, Resp};
 use super::tls::TestHttps;
-use super::{isolated_pool, spawn_with, spawn_with_outbound, App, TestDb};
+use super::{database, spawn_with, spawn_with_outbound, App, Stored as _, TestDb};
 
 pub const REDIRECT: &str = "https://app.example.test/callback";
 
@@ -18,6 +21,7 @@ pub const REDIRECT: &str = "https://app.example.test/callback";
 /// confidential client without a consent page.
 pub struct World {
     pub app: App,
+    /// For the test files that still use SQL.
     pub pool: sqlx::PgPool,
     pub db: TestDb,
     pub owner: User,
@@ -40,9 +44,9 @@ pub async fn world_mailing(
     settings: Value,
     mailer: Option<Arc<dyn Mailer>>,
 ) -> Option<World> {
-    let (pool, db) = database(label).await?;
-    let app = spawn_with(&pool, settings, mailer, Some(RootKey::generate())).await;
-    Some(world_on(app, pool, db).await)
+    let db = database(label).await?;
+    let app = spawn_with(&db, settings, mailer, Some(RootKey::generate())).await;
+    Some(world_on(app, db.pool(), db).await)
 }
 
 /// [`world_with`] in a deployment that connects to `server`, if any.
@@ -54,17 +58,9 @@ pub async fn world_reaching(
     let Some(server) = server else {
         return world_with(label, settings).await;
     };
-    let (pool, db) = database(label).await?;
-    let app = spawn_with_outbound(&pool, settings, server.outbound()).await;
-    Some(world_on(app, pool, db).await)
-}
-
-async fn database(label: &str) -> Option<(sqlx::PgPool, TestDb)> {
-    let database = isolated_pool(label).await;
-    if database.is_none() {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
-    }
-    database
+    let db = database(label).await?;
+    let app = spawn_with_outbound(&db, settings, server.outbound()).await;
+    Some(world_on(app, db.pool(), db).await)
 }
 
 /// The same on a server of the test's own.
@@ -114,12 +110,30 @@ impl World {
 
     /// What the audit log says the last update of an organization changed.
     pub async fn last_changes(&self) -> Value {
-        let last = "SELECT metadata -> 'changes' FROM hekatekey_audit_events \
-                    WHERE event_type = 'organization_updated' ORDER BY event_id DESC LIMIT 1";
-        sqlx::query_scalar(last)
-            .fetch_one(&self.pool)
+        let updated = Some(AuditEventType::OrganizationUpdated);
+        self.db.audited(updated).await[0].metadata["changes"].clone()
+    }
+
+    /// The owner's sessions that are still open.
+    pub async fn sessions(&self) -> Vec<Session> {
+        let owner = self.owner.user_id.parse().unwrap();
+        let sessions = self.db.storage().sessions;
+        sessions.list_active_sessions_for_user(owner).await.unwrap()
+    }
+
+    pub async fn newest_session(&self) -> Session {
+        let open = self.sessions().await.into_iter();
+        open.max_by_key(|open| open.created_at).unwrap()
+    }
+
+    /// Make the sign-in of `session` that long ago.
+    pub async fn signed_in_ago(&self, session: &Session, ago: Duration) {
+        let (id, oidc) = (session.session_id, self.db.storage().oidc);
+        let amr = oidc.session_authentication(id).await.unwrap().unwrap().amr;
+        let then = Utc::now() - ago;
+        oidc.set_session_authentication(id, then, &amr)
             .await
-            .unwrap()
+            .unwrap();
     }
 
     pub async fn set(&self, settings: Value) -> Resp {
@@ -194,7 +208,6 @@ impl World {
     }
 
     pub async fn done(self) {
-        self.pool.close().await;
         self.db.cleanup().await;
     }
 }

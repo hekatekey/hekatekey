@@ -55,6 +55,7 @@ pub enum JwsAlgorithm {
     Ps512,
     Es256,
     Es384,
+    Es512,
     EdDsa,
     MlDsa65,
     MlDsa87,
@@ -64,7 +65,7 @@ pub enum JwsAlgorithm {
 }
 
 impl JwsAlgorithm {
-    pub const ALL: [JwsAlgorithm; 14] = [
+    pub const ALL: [JwsAlgorithm; 15] = [
         JwsAlgorithm::Rs256,
         JwsAlgorithm::Rs384,
         JwsAlgorithm::Rs512,
@@ -73,6 +74,7 @@ impl JwsAlgorithm {
         JwsAlgorithm::Ps512,
         JwsAlgorithm::Es256,
         JwsAlgorithm::Es384,
+        JwsAlgorithm::Es512,
         JwsAlgorithm::EdDsa,
         JwsAlgorithm::MlDsa65,
         JwsAlgorithm::MlDsa87,
@@ -82,7 +84,7 @@ impl JwsAlgorithm {
     ];
 
     /// Every public-key algorithm, in the order metadata lists them.
-    pub const ASYMMETRIC: [JwsAlgorithm; 11] = [
+    pub const ASYMMETRIC: [JwsAlgorithm; 12] = [
         JwsAlgorithm::Rs256,
         JwsAlgorithm::Rs384,
         JwsAlgorithm::Rs512,
@@ -91,6 +93,7 @@ impl JwsAlgorithm {
         JwsAlgorithm::Ps512,
         JwsAlgorithm::Es256,
         JwsAlgorithm::Es384,
+        JwsAlgorithm::Es512,
         JwsAlgorithm::EdDsa,
         JwsAlgorithm::MlDsa65,
         JwsAlgorithm::MlDsa87,
@@ -113,6 +116,7 @@ impl JwsAlgorithm {
             JwsAlgorithm::Ps512 => "PS512",
             JwsAlgorithm::Es256 => "ES256",
             JwsAlgorithm::Es384 => "ES384",
+            JwsAlgorithm::Es512 => "ES512",
             JwsAlgorithm::EdDsa => "EdDSA",
             JwsAlgorithm::MlDsa65 => "ML-DSA-65",
             JwsAlgorithm::MlDsa87 => "ML-DSA-87",
@@ -141,7 +145,7 @@ impl JwsAlgorithm {
             | JwsAlgorithm::Ps256
             | JwsAlgorithm::Ps384
             | JwsAlgorithm::Ps512 => "RSA",
-            JwsAlgorithm::Es256 | JwsAlgorithm::Es384 => "EC",
+            JwsAlgorithm::Es256 | JwsAlgorithm::Es384 | JwsAlgorithm::Es512 => "EC",
             JwsAlgorithm::EdDsa => "OKP",
             JwsAlgorithm::MlDsa65 | JwsAlgorithm::MlDsa87 => "AKP",
             JwsAlgorithm::Hs256 | JwsAlgorithm::Hs384 | JwsAlgorithm::Hs512 => "oct",
@@ -153,6 +157,7 @@ impl JwsAlgorithm {
         match self {
             JwsAlgorithm::Es256 => Some("P-256"),
             JwsAlgorithm::Es384 => Some("P-384"),
+            JwsAlgorithm::Es512 => Some("P-521"),
             JwsAlgorithm::EdDsa => Some("Ed25519"),
             _ => None,
         }
@@ -263,11 +268,11 @@ impl Jwk {
             JwsAlgorithm::Ps256 => rsa(&signature::RSA_PSS_2048_8192_SHA256),
             JwsAlgorithm::Ps384 => rsa(&signature::RSA_PSS_2048_8192_SHA384),
             JwsAlgorithm::Ps512 => rsa(&signature::RSA_PSS_2048_8192_SHA512),
-            JwsAlgorithm::Es256 | JwsAlgorithm::Es384 => {
-                let params = if alg == JwsAlgorithm::Es256 {
-                    &signature::ECDSA_P256_SHA256_FIXED
-                } else {
-                    &signature::ECDSA_P384_SHA384_FIXED
+            JwsAlgorithm::Es256 | JwsAlgorithm::Es384 | JwsAlgorithm::Es512 => {
+                let params = match alg {
+                    JwsAlgorithm::Es256 => &signature::ECDSA_P256_SHA256_FIXED,
+                    JwsAlgorithm::Es384 => &signature::ECDSA_P384_SHA384_FIXED,
+                    _ => &signature::ECDSA_P521_SHA512_FIXED,
                 };
                 let mut point = Vec::with_capacity(1 + self.x.len() + self.y.len());
                 point.push(0x04);
@@ -886,11 +891,12 @@ impl JwsSigningKey {
         }
     }
 
-    /// A fresh P-256 (`ES256`) or P-384 (`ES384`) key.
+    /// A fresh P-256 (`ES256`), P-384 (`ES384`) or P-521 (`ES512`) key.
     pub fn generate_ec(alg: JwsAlgorithm) -> Result<Self, hekatekey_core::Error> {
         let params = match alg {
             JwsAlgorithm::Es256 => &signature::ECDSA_P256_SHA256_FIXED_SIGNING,
             JwsAlgorithm::Es384 => &signature::ECDSA_P384_SHA384_FIXED_SIGNING,
+            JwsAlgorithm::Es512 => &signature::ECDSA_P521_SHA512_FIXED_SIGNING,
             other => return Err(signing_error(format!("{other} is not an EC algorithm"))),
         };
         let rng = SystemRandom::new();
@@ -900,12 +906,13 @@ impl JwsSigningKey {
         Ok(JwsSigningKey::Ecdsa { alg, pair })
     }
 
-    /// A P-256 (`ES256`) or P-384 (`ES384`) key from PKCS#8 DER: a
-    /// service's `private_key_jwt` key loaded from a file.
+    /// A P-256 (`ES256`), P-384 (`ES384`) or P-521 (`ES512`) key from
+    /// PKCS#8 DER: a service's `private_key_jwt` key loaded from a file.
     pub fn ec_from_pkcs8(alg: JwsAlgorithm, der: &[u8]) -> Result<Self, hekatekey_core::Error> {
         let params = match alg {
             JwsAlgorithm::Es256 => &signature::ECDSA_P256_SHA256_FIXED_SIGNING,
             JwsAlgorithm::Es384 => &signature::ECDSA_P384_SHA384_FIXED_SIGNING,
+            JwsAlgorithm::Es512 => &signature::ECDSA_P521_SHA512_FIXED_SIGNING,
             other => return Err(signing_error(format!("{other} is not an EC algorithm"))),
         };
         let pair = signature::EcdsaKeyPair::from_pkcs8(params, der).map_err(signing_error)?;
@@ -1147,6 +1154,7 @@ mod tests {
             rsa(JwsAlgorithm::Ps512),
             JwsSigningKey::generate_ec(JwsAlgorithm::Es256).unwrap(),
             JwsSigningKey::generate_ec(JwsAlgorithm::Es384).unwrap(),
+            JwsSigningKey::generate_ec(JwsAlgorithm::Es512).unwrap(),
             JwsSigningKey::generate_ed25519().unwrap(),
         ];
         for key in &keys {
@@ -1170,6 +1178,25 @@ mod tests {
                 Err(JwsError::AlgorithmNotAllowed(_))
             ));
         }
+    }
+
+    #[test]
+    fn the_es512_example_of_rfc_7515_verifies() {
+        // RFC 7515 appendix A.4.
+        let key = json!({
+            "kty": "EC",
+            "crv": "P-521",
+            "x": "AekpBQ8ST8a8VcfVOTNl353vSrDCLLJXmPk06wTjxrrjcBpXp5EOnYG_NjFZ6OvLFV1jSfS9tsz4qUxcWceqwQGk",
+            "y": "ADSmRA43Z1DSNx_RvcLI87cdL07l6jQyyBXMoxVg_l2Th-x3S1WDhjDly79ajL4Kkd0AZMaZmh9ubmf63e3kyMj2",
+        });
+        let set = parse_public_jwk_set(&json!({ "keys": [key] })).unwrap();
+        let signed = "eyJhbGciOiJFUzUxMiJ9.UGF5bG9hZA.AdwMgeerwtHoh-l192l60hp9wAHZFVJbLfD_UxMi70cwnZOYaRI1bKPWROc-mZZqwqT2SI-KGDKB34XO0aw_7XdtAG8GaSwFKdCAPZgoXD2YBJZCPEX3xKpRwcdOO8KpEHwJjyqOgzDO7iKvU8vcnwNrmxYbSW9ERBXukOXolLzeO_Jn";
+        let verify = |signed: &str| {
+            let jws = CompactJws::parse(signed).unwrap();
+            jws.verify(VerificationKeys::Public(&set), &JwsAlgorithm::ASYMMETRIC)
+        };
+        assert_eq!(verify(signed), Ok(JwsAlgorithm::Es512));
+        assert!(verify(&signed.replace("UGF5bG9hZA", "cGF5bG9hZA")).is_err());
     }
 
     #[test]

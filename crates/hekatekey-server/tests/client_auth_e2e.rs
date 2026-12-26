@@ -134,9 +134,16 @@ async fn private_key_jwt_authenticates_with_registered_keys() {
     let owner = owner(&app, "ada@example.com").await;
     let rsa = JwsSigningKey::rsa_from_pkcs8(JwsAlgorithm::Rs256, &test_rsa_pkcs8()).unwrap();
     let mut metadata = service("private_key_jwt");
-    metadata["jwks"] = json!({"keys": [rsa.public_jwk("rsa-1").unwrap()]});
+    let ec = JwsSigningKey::generate_ec(JwsAlgorithm::Es512).unwrap();
+    metadata["jwks"] = json!({
+        "keys": [rsa.public_jwk("rsa-1").unwrap(), ec.public_jwk("ec-1").unwrap()]
+    });
     let (id, secret) = create_client(&app, &owner, metadata).await;
     assert!(secret.is_none(), "no secret for private_key_jwt");
+    let claims = assertion_claims(&id, json!(ISSUER));
+    let jwt = ec.sign(&json!({"kid": "ec-1"}), &claims).unwrap();
+    let (status, body) = token_with_assertion(&app, &jwt).await;
+    assert_eq!(status, 200, "{body}");
 
     for aud in [
         json!(TOKEN_ENDPOINT),
