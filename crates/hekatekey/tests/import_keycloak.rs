@@ -375,10 +375,7 @@ issuer = "http://127.0.0.1:{port}"
         .unwrap(),
     );
     assert_eq!(claims["iss"], format!("{base}/realms/acme"), "{claims}");
-    assert!(
-        claims["client_id"].as_str().unwrap().starts_with("wsc_"),
-        "{claims}"
-    );
+    assert_eq!(claims["client_id"], "webapp", "{claims}");
     let basic = reqwest::Client::new()
         .post(&token_url)
         .basic_auth("webapp", Some("webapp-test-secret-not-real"))

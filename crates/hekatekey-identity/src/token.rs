@@ -496,6 +496,8 @@ pub enum TokenError {
     Expired,
     #[error("token not yet valid")]
     NotYetValid,
+    #[error("issued to a client that no longer exists")]
+    UnknownClient,
 }
 
 /// What a verifier expects of a token.

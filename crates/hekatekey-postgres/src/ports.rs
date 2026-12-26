@@ -221,8 +221,10 @@ impl LogoutStore for PgLogoutStore {
         client_id: &str,
         user_id: Uuid,
         org_id: Uuid,
+        realm: Option<&str>,
     ) -> Result<(), Error> {
-        PgLogoutStore::record_session_client(self, session_id, client_id, user_id, org_id).await
+        PgLogoutStore::record_session_client(self, session_id, client_id, user_id, org_id, realm)
+            .await
     }
 
     async fn clients_of_session(&self, session_id: Uuid) -> Result<Vec<String>, Error> {

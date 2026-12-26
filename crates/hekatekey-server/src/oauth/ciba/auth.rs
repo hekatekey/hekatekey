@@ -137,9 +137,12 @@ pub(super) async fn verify_signed_request(
         Ok(auds) if auds.iter().any(|aud| aud == &config.issuer) => {}
         _ => return Err(invalid("aud must be this issuer".into())),
     }
-    match string_claim(&claims, "iss") {
-        Ok(iss) if iss == client.client_id => {}
-        _ => return Err(invalid("iss must be the client_id".into())),
+    let iss = string_claim(&claims, "iss").ok();
+    let name = crate::keycloak::client_ids::named_in(&client.client_id, iss)
+        .await
+        .map_err(|e| OAuthError::server("client lookup", e))?;
+    if iss != Some(name.as_str()) {
+        return Err(invalid("iss must be the client_id".into()));
     }
     for required in ["exp", "iat", "nbf", "jti"] {
         if !claims.contains_key(required) {
@@ -239,7 +242,10 @@ pub(super) async fn resolve_user(
             let claims = verify_id_token_hint(token, &jwks, &config.issuer).map_err(|_| {
                 OAuthError::invalid_request("id_token_hint is not an ID token this server issued")
             })?;
-            if !claims.aud.contains(&client.client_id) {
+            let audience = crate::keycloak::client_ids::published(&client.client_id)
+                .await
+                .map_err(|e| OAuthError::server("client lookup", e))?;
+            if !claims.aud.contains(&audience) {
                 return Err(OAuthError::invalid_request(
                     "id_token_hint was not issued to this client",
                 ));

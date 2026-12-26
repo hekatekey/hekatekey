@@ -1034,7 +1034,12 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         sql: crate::oauth_client_store::MIGRATIONS,
     },
     Migration {
-        version: "0014_not_before",
+        version: "0014_logout_realm",
+        description: "The Keycloak realm a session signed in under, for its Logout Tokens",
+        sql: crate::logout_store::REALM_MIGRATIONS,
+    },
+    Migration {
+        version: "0015_not_before",
         description: "Tokens and sessions of an organization refused by age",
         sql: "ALTER TABLE hekatekey_organizations \
               ADD COLUMN IF NOT EXISTS tokens_not_before TIMESTAMPTZ",

@@ -770,11 +770,14 @@ pub(crate) async fn id_token_with(
         .subject_resolver()
         .await
         .map_err(|e| crate::internal_error("subject identifiers", e))?;
+    let client_id = crate::keycloak::client_ids::published(&client.client_id)
+        .await
+        .map_err(|e| crate::internal_error("client lookup", e))?;
     let claims = IdTokenClaims::new(
         IdTokenGrant {
             issuer: config.issuer.clone(),
             subject: subjects.subject_for(client, family.user_id),
-            client_id: client.client_id.clone(),
+            client_id,
             auth_time: context.auth_time.unwrap_or(family.created_at),
             nonce,
             acr: context.acr.clone(),

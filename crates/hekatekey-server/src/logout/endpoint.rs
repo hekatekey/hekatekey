@@ -179,7 +179,10 @@ pub(crate) async fn parse_request(
     let client_param = get("client_id");
     let client_id = match (&client_param, &hint_audience) {
         (Some(id), Some(audience)) => {
-            if audience.contains(id) {
+            let name = crate::keycloak::client_ids::published(id)
+                .await
+                .map_err(|e| crate::internal_error("client lookup", e).into_response())?;
+            if audience.contains(&name) {
                 Some(id.clone())
             } else {
                 request.fail("logout.problem.client_mismatch");

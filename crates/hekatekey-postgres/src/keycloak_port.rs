@@ -106,8 +106,12 @@ impl KeycloakStore for PgKeycloakStore {
         keycloak_store::role_claims(&self.pool, org_id, user_id).await
     }
 
-    async fn keycloak_client_id(&self, client_id: &str) -> Result<Option<String>, Error> {
-        keycloak_store::keycloak_client_id(&self.pool, client_id).await
+    async fn keycloak_client_id(
+        &self,
+        org_id: Uuid,
+        client_id: &str,
+    ) -> Result<Option<String>, Error> {
+        keycloak_store::keycloak_client_id(&self.pool, org_id, client_id).await
     }
 
     async fn username(&self, org_id: Uuid, user_id: Uuid) -> Result<Option<String>, Error> {

@@ -104,9 +104,14 @@ pub trait KeycloakStore: Send + Sync {
     /// The roles `user_id` holds in organization `org_id` ([`RoleClaims`]).
     async fn role_claims(&self, org_id: Uuid, user_id: Uuid) -> Result<RoleClaims, Error>;
 
-    /// The Keycloak `clientId` of Hekatekey client `client_id`, when it has one
-    /// (imported or created through the Admin REST API).
-    async fn keycloak_client_id(&self, client_id: &str) -> Result<Option<String>, Error>;
+    /// The Keycloak `clientId` Hekatekey client `client_id` has in organization
+    /// (realm) `org_id`, if any (imported or created through the Admin REST
+    /// API).
+    async fn keycloak_client_id(
+        &self,
+        org_id: Uuid,
+        client_id: &str,
+    ) -> Result<Option<String>, Error>;
 
     /// The Keycloak username an import gave `user_id` in organization `org_id`.
     async fn username(&self, org_id: Uuid, user_id: Uuid) -> Result<Option<String>, Error>;
