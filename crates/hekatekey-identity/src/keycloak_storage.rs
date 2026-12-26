@@ -60,6 +60,8 @@ pub enum MapperWrite {
     Written,
     /// The container has another mapper of that name.
     NameTaken,
+    /// The container would have more than [`MAX_MAPPERS`].
+    TooMany,
     Missing,
 }
 
@@ -88,6 +90,17 @@ impl RoleClaims {
             Some(client) => self.clients.get(client),
         };
         names.is_some_and(|names| names.contains(&role.name))
+    }
+
+    /// Those that are also among `others`.
+    pub fn common_with(mut self, others: &RoleClaims) -> Self {
+        self.realm.retain(|name| others.realm.contains(name));
+        self.clients.retain(|client, names| {
+            let same = others.clients.get(client);
+            names.retain(|name| same.is_some_and(|same| same.contains(name)));
+            !names.is_empty()
+        });
+        self
     }
 
     /// Those that are among `allowed`.
@@ -524,13 +537,14 @@ pub trait KeycloakStore: Send + Sync {
         container: &MapperContainer,
     ) -> Result<Vec<ProtocolMapper>, Error>;
 
-    /// Add mappers: all of them, or none and `false` when a name is taken.
+    /// Add mappers: all of them or none. Of additions at the same time to one
+    /// container, those past [`MAX_MAPPERS`] are refused.
     async fn add_protocol_mappers(
         &self,
         org_id: Uuid,
         container: &MapperContainer,
         mappers: &[ProtocolMapper],
-    ) -> Result<bool, Error>;
+    ) -> Result<MapperWrite, Error>;
 
     /// Replace the mapper with `mapper`'s id.
     async fn update_protocol_mapper(

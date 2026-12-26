@@ -545,11 +545,17 @@ fn grant_for(
     }
 }
 
-/// What a realm's exchanged token is made from: the client scopes the
-/// subject token has.
+/// What a realm's exchanged token is made from: the client scopes and the
+/// roles the subject token has.
 fn realm_context(subject: &TokenFacts) -> RealmContext {
-    let ClientScopes { said, unsaid } = subject.client_scopes.clone();
+    let ClientScopes {
+        said,
+        unsaid,
+        roles,
+        ..
+    } = subject.client_scopes.clone();
     RealmContext {
+        roles,
         issued: Some(said.into_iter().chain(unsaid).collect()),
         ..RealmContext::default()
     }
@@ -874,6 +880,8 @@ async fn access_token_facts(auth: &HekatekeyState, token: &str) -> Result<TokenF
         }
     };
     let client_scopes = ClientScopes::of_token(&claims).await.map_err(|_| ())?;
+    // The member's role now, and no more than the token says.
+    let role = role.and_then(|now| Some(now.lesser(client_scopes.role?)));
     Ok(TokenFacts {
         kind: claims.kind,
         sub: claims.subject_uuid().ok_or(())?,
@@ -982,6 +990,7 @@ async fn family_facts(
     let client_scopes = ClientScopes::of_grant(&family.client_id, &granted, family.user_id, role)
         .await
         .map_err(|e| OAuthError::server("the client's scopes", e))?;
+    let role = client_scopes.role;
     Ok(TokenFacts {
         kind: TokenSubjectKind::User,
         sub: family.user_id,
@@ -998,7 +1007,7 @@ async fn family_facts(
         family_id: Some(family.family_id),
         jti: None,
         exp,
-        role: Some(role),
+        role,
     })
 }
 

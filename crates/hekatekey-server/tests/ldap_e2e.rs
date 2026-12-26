@@ -217,7 +217,13 @@ impl World {
             .get(&format!("/clients?clientId={}", self.client.0))
             .await;
         let path = format!("/clients/{}", found[0]["id"].as_str().unwrap());
-        let on = json!({ "directAccessGrantsEnabled": true, "consentRequired": false });
+        let on = json!({
+            "directAccessGrantsEnabled": true, "consentRequired": false,
+            "protocolMappers": [{
+                "name": "amr", "protocol": "openid-connect", "protocolMapper": "oidc-amr-mapper",
+                "config": { "id.token.claim": "true" }
+            }]
+        });
         let set = self.admin(Method::PUT, &path, on).await;
         assert_eq!(set.status, 204, "{}", set.text);
     }

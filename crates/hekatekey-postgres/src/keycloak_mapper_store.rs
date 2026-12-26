@@ -11,7 +11,7 @@ use hekatekey_identity::keycloak_storage::{
 };
 use hekatekey_identity::oauth_client::looks_like_client_id;
 use hekatekey_identity::oidc::UserProfile;
-use hekatekey_identity::protocol_mapper::{ProtocolMapper, Subject};
+use hekatekey_identity::protocol_mapper::{check_count, ProtocolMapper, Subject};
 use serde::Deserialize;
 use sqlx::postgres::PgRow;
 use sqlx::types::Json;
@@ -157,19 +157,49 @@ pub(crate) async fn insert(
     Ok(result.rows_affected())
 }
 
+/// Let the additions to and replacements of a container's mappers take turns,
+/// so that each counts the others'.
+async fn lock(connection: &mut PgConnection, container: &MapperContainer) -> Result<(), Error> {
+    let (scope_id, client_id) = columns(container);
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended( \
+             'hekatekey_keycloak_protocol_mappers:' || coalesce($1::text, $2), 0))",
+    )
+    .bind(scope_id)
+    .bind(client_id)
+    .execute(connection)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
 pub async fn add(
     pool: &PgPool,
     org_id: Uuid,
     container: &MapperContainer,
     mappers: &[ProtocolMapper],
-) -> Result<bool, Error> {
+) -> Result<MapperWrite, Error> {
+    let (scope_id, client_id) = columns(container);
     let mut tx = pool.begin().await.map_err(db_err)?;
+    lock(&mut tx, container).await?;
+    let (present,): (i64,) = sqlx::query_as(&format!(
+        "SELECT count(*) FROM hekatekey_keycloak_protocol_mappers WHERE {IN_CONTAINER}"
+    ))
+    .bind(org_id)
+    .bind(scope_id)
+    .bind(client_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    if check_count(present as usize + mappers.len()).is_err() {
+        return Ok(MapperWrite::TooMany);
+    }
     let added = insert(&mut tx, org_id, container, mappers).await?;
     if added != mappers.len() as u64 {
-        return Ok(false);
+        return Ok(MapperWrite::NameTaken);
     }
     tx.commit().await.map_err(db_err)?;
-    Ok(true)
+    Ok(MapperWrite::Written)
 }
 
 pub async fn update(
@@ -229,6 +259,7 @@ pub async fn replace(
     mappers: &[ProtocolMapper],
 ) -> Result<(), Error> {
     let mut tx = pool.begin().await.map_err(db_err)?;
+    lock(&mut tx, container).await?;
     replace_in(&mut tx, org_id, container, mappers).await?;
     tx.commit().await.map_err(db_err)
 }

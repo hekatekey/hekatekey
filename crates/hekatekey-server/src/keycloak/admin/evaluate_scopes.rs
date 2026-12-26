@@ -27,6 +27,7 @@ use crate::keycloak::claims::{
     self, enrich_access_token, enrich_id_token, extend_userinfo, RealmContext, Scopes, Source,
 };
 use crate::keycloak::client_ids;
+use crate::oauth::code_grant::id_token_algorithm;
 use crate::HekatekeyState;
 
 #[derive(Debug, Default, Deserialize)]
@@ -186,6 +187,7 @@ struct Example {
     requested: Vec<String>,
     role: Option<Role>,
     claims: AccessTokenClaims,
+    id_token_alg: SigningAlgorithm,
 }
 
 impl Example {
@@ -243,12 +245,20 @@ impl Example {
             ..RealmContext::default()
         };
         enrich_access_token(&tokens, &mut claims, config.access_token_alg(), context).await?;
+        let id_token_alg = id_token_algorithm(
+            crate::fapi::profile_for(state, &client)
+                .await
+                .map_err(|e| KcError::internal("the client's profile", e.message()))?,
+            &client,
+            config.settings.response_signing_algorithm,
+        );
         let mut example = Self {
             realm: tokens,
             source,
             requested,
             role,
             claims,
+            id_token_alg,
         };
         example.narrow(state, &realm, &query.audience).await?;
         Ok(example)
@@ -340,7 +350,7 @@ pub(super) async fn id_token(
             sid: Some(Uuid::new_v4().to_string()),
             access_token: None,
             code: None,
-            alg: SigningAlgorithm::Rs256,
+            alg: example.id_token_alg,
             ttl: settings.oauth.id_token_ttl,
             extra,
         },
@@ -360,7 +370,7 @@ pub(super) async fn id_token(
         example.sign_in(),
         &|_| false,
         &mut claims,
-        SigningAlgorithm::Rs256,
+        example.id_token_alg,
     )?;
     Ok(Json(json!(claims)))
 }

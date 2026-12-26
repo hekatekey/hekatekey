@@ -21,7 +21,9 @@ use hekatekey_identity::keycloak_storage::{ClientScopeRow, KeycloakStore, Mapper
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::clients::{client_by_uuid, org_clients};
+use super::clients::{client_by_uuid, client_to_change, org_clients};
+use super::roles::closure;
+use super::scope_mappings::directly_mapped;
 use super::{created, object, Admin, KcError, KcResult, Realm};
 use crate::HekatekeyState;
 
@@ -154,6 +156,9 @@ pub(super) async fn update(
         name,
         representation,
     };
+    if scope != current {
+        check_change(&state, &admin, &realm, &current).await?;
+    }
     if !state
         .keycloak()
         .update_client_scope(realm.org_id, &scope)
@@ -187,6 +192,33 @@ pub(super) async fn update(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Refuse to change or delete `scope` when what tokens say hangs on it: a
+/// client or the realm's defaults have it, or it has mappers or roles. Those
+/// take what adding them takes ([`Admin::check_token_settings`],
+/// [`Admin::check_grants`]).
+async fn check_change(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &Realm,
+    scope: &ClientScopeRow,
+) -> KcResult<()> {
+    let store = state.keycloak();
+    let (org_id, id) = (realm.org_id, scope.scope_id);
+    let container = MapperContainer::Scope(id);
+    let roles = directly_mapped(state, org_id, &container).await?;
+    let ids: Vec<Uuid> = roles.into_iter().collect();
+    admin.check_grants(realm, &closure(state, org_id, &ids).await?)?;
+    let matters = !ids.is_empty()
+        || store.client_scope_in_use(id).await?
+        || !store.protocol_mappers(org_id, &container).await?.is_empty()
+        || store
+            .realm_default_scopes(org_id)
+            .await?
+            .iter()
+            .any(|(default, _)| *default == id);
+    admin.check_token_settings(matters)
+}
+
 /// Delete a client scope: refused while a client has it (Keycloak's
 /// `ModelException` from `RealmModel.removeClientScope`) and for the realm's
 /// last one (`ClientScopeResource.java:195-211`).
@@ -208,6 +240,7 @@ pub(super) async fn delete(
             "Cannot remove client scope, it is currently in use",
         ));
     }
+    check_change(&state, &admin, &realm, &scope).await?;
     state
         .keycloak()
         .delete_client_scope(realm.org_id, scope.scope_id)
@@ -396,7 +429,7 @@ async fn link(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(state, &realm).await?;
     admin.check_token_settings(true)?;
-    let client = client_by_uuid(state, &realm, &client).await?;
+    let client = client_to_change(state, admin, &realm, &client).await?;
     let scope = find_or_404(state, &realm, &scope).await?;
     // The client's current scopes (the realm's, the first time).
     state

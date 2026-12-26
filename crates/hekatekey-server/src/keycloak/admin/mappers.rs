@@ -13,7 +13,7 @@ use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_representation::{client::client_uuid, mapper};
 use hekatekey_identity::keycloak_storage::{MapperContainer, MapperWrite};
-use hekatekey_identity::protocol_mapper::{check_count, ProtocolMapper};
+use hekatekey_identity::protocol_mapper::{too_many, ProtocolMapper};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -94,13 +94,11 @@ impl Target {
     }
 
     async fn add(&self, state: &HekatekeyState, mappers: &[ProtocolMapper]) -> KcResult<()> {
-        let present = self.mappers(state).await?.len();
-        check_count(present + mappers.len()).map_err(KcError::bad_request)?;
         let added = state
             .keycloak()
             .add_protocol_mappers(self.realm.org_id, &self.container, mappers)
             .await?;
-        added.then_some(()).ok_or_else(taken)
+        written(added)
     }
 
     /// Record that `changed`, a part of the client or scope, was written.
@@ -118,6 +116,15 @@ impl Target {
         admin
             .audit(state, self.realm.org_id, event, None, metadata)
             .await;
+    }
+}
+
+fn written(outcome: MapperWrite) -> KcResult<()> {
+    match outcome {
+        MapperWrite::Written => Ok(()),
+        MapperWrite::NameTaken => Err(taken()),
+        MapperWrite::TooMany => Err(KcError::bad_request(too_many())),
+        MapperWrite::Missing => Err(model_not_found()),
     }
 }
 
@@ -219,18 +226,13 @@ async fn update(
         id: current.id,
         ..ProtocolMapper::parse(&body).map_err(KcError::bad_request)?
     };
-    match state
+    let updated = state
         .keycloak()
         .update_protocol_mapper(target.realm.org_id, &target.container, &wanted)
-        .await?
-    {
-        MapperWrite::Written => {
-            target.audit(&state, &admin, MAPPERS).await;
-            Ok(StatusCode::NO_CONTENT)
-        }
-        MapperWrite::NameTaken => Err(taken()),
-        MapperWrite::Missing => Err(model_not_found()),
-    }
+        .await?;
+    written(updated)?;
+    target.audit(&state, &admin, MAPPERS).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn delete(

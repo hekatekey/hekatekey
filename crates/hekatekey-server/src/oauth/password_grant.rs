@@ -211,7 +211,10 @@ pub(crate) async fn password_grant(
     let issued = issue_user_grant(state, client_ctx, authenticated, grant, request, proof).await;
     // No browser holds this session: with nothing issued, or only what
     // outlives it, it has no use.
-    if offline || issued.is_err() {
+    if issued
+        .as_ref()
+        .map_or(true, |(_, _, issued)| issued.offline)
+    {
         if let Err(e) = state.sessions.revoke_session(session.session_id).await {
             tracing::warn!(error = %e, "could not end the session of a password grant");
         }

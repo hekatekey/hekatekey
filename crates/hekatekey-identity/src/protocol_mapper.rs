@@ -165,6 +165,10 @@ impl Kind {
 /// answer for that token and not for its sign-in.
 pub const APPLIED_SCOPES: &str = "client_scopes";
 
+/// The claim of a realm's token exchanged from another: its roles are bound
+/// by those of the one it came from, which are the ones it says.
+pub const EXCHANGED: &str = "exchanged";
+
 /// How many mappers one client scope or one client may have.
 pub const MAX_MAPPERS: usize = 64;
 /// How deep a claim path may go, and the JSON value at its end.
@@ -216,6 +220,7 @@ const RESERVED_CLAIMS: &[&str] = &[
     "sub_id",
     // The client scopes a realm's token was issued with.
     APPLIED_SCOPES,
+    EXCHANGED,
     // Members of an introspection response.
     "active",
     "token_type",
@@ -353,11 +358,14 @@ fn within_limits(mapper: &ProtocolMapper) -> Result<(), String> {
 /// Whether one client scope or client may have `count` mappers.
 pub fn check_count(count: usize) -> Result<(), String> {
     if count > MAX_MAPPERS {
-        return Err(format!(
-            "a client scope or client has at most {MAX_MAPPERS} protocol mappers"
-        ));
+        return Err(too_many());
     }
     Ok(())
+}
+
+/// What the administrator who gives more is told.
+pub fn too_many() -> String {
+    format!("a client scope or client has at most {MAX_MAPPERS} protocol mappers")
 }
 
 /// Check a mapper before it is stored. The error says what is wrong, for
@@ -903,15 +911,22 @@ impl Run<'_> {
                     );
                 }
             }
-            Kind::Acr => self.server_claim("acr", self.sign_in.acr.as_ref().map(|v| json!(v))),
-            Kind::Amr => self.server_claim("amr", self.sign_in.amr.as_ref().map(|v| json!(v))),
-            Kind::SessionState => self.server_claim(
+            Kind::Acr => {
+                self.sign_in_claim(mapper, "acr", self.sign_in.acr.as_ref().map(|v| json!(v)))
+            }
+            Kind::Amr => {
+                self.sign_in_claim(mapper, "amr", self.sign_in.amr.as_ref().map(|v| json!(v)))
+            }
+            Kind::SessionState => self.sign_in_claim(
+                mapper,
                 "session_state",
                 self.sign_in.session_id.as_ref().map(|v| json!(v)),
             ),
-            Kind::Nonce => {
-                self.server_claim("nonce", self.sign_in.nonce.as_ref().map(|v| json!(v)))
-            }
+            Kind::Nonce => self.sign_in_claim(
+                mapper,
+                "nonce",
+                self.sign_in.nonce.as_ref().map(|v| json!(v)),
+            ),
             Kind::RealmRoles => {
                 let roles = self.roles.realm.clone();
                 let prefix = mapper.config(REALM_ROLE_PREFIX).unwrap_or_default();
@@ -925,9 +940,9 @@ impl Run<'_> {
     }
 
     /// A claim of a sign-in, from the server's own record of it.
-    fn server_claim(&mut self, name: &str, value: Option<Value>) {
+    fn sign_in_claim(&mut self, mapper: &ProtocolMapper, name: &str, value: Option<Value>) {
         if let Some(value) = value {
-            self.out.claims.insert(name.into(), value);
+            self.set(mapper, name, value);
         }
     }
 

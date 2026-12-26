@@ -10,7 +10,7 @@ use hekatekey_identity::keycloak_storage::{
 use hekatekey_identity::oauth_client::{
     generate_client_id, ClientMetadata, ClientSource, NewOAuthClient,
 };
-use hekatekey_identity::protocol_mapper::ProtocolMapper;
+use hekatekey_identity::protocol_mapper::{ProtocolMapper, MAX_MAPPERS};
 use hekatekey_identity::role::{MemberStatus, Role};
 use serde_json::json;
 use uuid::Uuid;
@@ -103,12 +103,10 @@ pub async fn protocol_mappers_are_kept_per_container(stores: &Stores) {
 
     // A name taken in the container: none of them goes in.
     let more = [mapper("a", "two"), mapper("b", "three")];
-    assert!(!store
-        .add_protocol_mappers(acme, &scope, &more)
-        .await
-        .unwrap());
+    let add = |container, mappers| store.add_protocol_mappers(acme, container, mappers);
+    assert_eq!(add(&scope, &more).await.unwrap(), MapperWrite::NameTaken);
     assert_eq!(store.protocol_mappers(acme, &scope).await.unwrap(), first);
-    assert!(store.add_protocol_mappers(acme, &web, &more).await.unwrap());
+    assert_eq!(add(&web, &more).await.unwrap(), MapperWrite::Written);
     assert_eq!(store.protocol_mappers(acme, &web).await.unwrap(), more);
     assert_eq!(store.protocol_mappers(other, &web).await.unwrap(), []);
     let all = store.all_protocol_mappers(acme).await.unwrap();
@@ -130,6 +128,19 @@ pub async fn protocol_mappers_are_kept_per_container(stores: &Stores) {
     assert_eq!(update(&web, &changed).await.unwrap(), MapperWrite::Written);
     let found = store.protocol_mappers(acme, &web).await.unwrap();
     assert_eq!(found, [more[1].clone(), changed.clone()]);
+
+    // As many as a container takes, however many are added at once.
+    let many = |prefix: &str| -> Vec<ProtocolMapper> {
+        let names = 0..MAX_MAPPERS / 2;
+        names
+            .map(|i| mapper(&format!("{prefix}{i}"), "x"))
+            .collect()
+    };
+    let (left, right) = (many("l"), many("r"));
+    let (left, right) = tokio::join!(add(&scope, &left), add(&scope, &right));
+    let mut outcomes = [left.unwrap(), right.unwrap()];
+    outcomes.sort_by_key(|outcome| *outcome != MapperWrite::Written);
+    assert_eq!(outcomes, [MapperWrite::Written, MapperWrite::TooMany]);
 
     let wanted = [mapper("c", "four"), mapper("d", "five")];
     let replaced = store.replace_protocol_mappers(acme, &web, &wanted).await;
@@ -187,10 +198,8 @@ pub async fn a_clients_tokens_are_made_from_its_scopes(stores: &Stores) {
     assert_eq!(links, [(spare, true)]);
     let own = [audience("known", "api"), audience("unknown", "nobody")];
     let container = MapperContainer::Client(web.clone());
-    assert!(store
-        .add_protocol_mappers(acme, &container, &own)
-        .await
-        .unwrap());
+    let added = store.add_protocol_mappers(acme, &container, &own).await;
+    assert_eq!(added.unwrap(), MapperWrite::Written);
     let found = read().await.unwrap();
     let scopes: Vec<_> = found
         .scopes

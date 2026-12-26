@@ -274,7 +274,7 @@ impl KeycloakStore for PgKeycloakStore {
         org_id: Uuid,
         container: &MapperContainer,
         mappers: &[ProtocolMapper],
-    ) -> Result<bool, Error> {
+    ) -> Result<MapperWrite, Error> {
         keycloak_mapper_store::add(&self.pool, org_id, container, mappers).await
     }
 

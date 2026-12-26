@@ -211,12 +211,15 @@ import never takes an email away.
 
 A realm that already had client scopes gets their built-in mappers the first
 time a token is issued in it or its scopes are read, and its clients with a
-service account get the `service_account` scope. Four things are for its
+service account get the `service_account` scope. Five things are for its
 administrator:
 
 - **`groups`** is no longer in every token. Add a group membership mapper
   (`oidc-group-membership-mapper`, `claim.name` `groups`, `full.path` `true`) to
   the clients that read it, or to a default client scope.
+- **`amr`** is in a token when a mapper says so, as in Keycloak: add an
+  Authentication Method Reference mapper (`oidc-amr-mapper`) to the clients
+  that read it.
 - **Roles for sign-ins consented to earlier.** The `roles` scope is on the
   consent page. A sign-in that began before, to a client that asks for consent,
   did not grant it: its tokens have no roles until the user signs in again.
@@ -233,7 +236,13 @@ signature): a claim that does not fit is left out and logged as a warning.
 
 Changing what tokens say, through mappers, the client scopes of a client or
 `fullScopeAllowed`, takes `manage-realm` besides `manage-clients`. Keycloak asks
-for it on mappers only.
+for it on mappers only. Renaming or deleting a client scope that is in use, or
+that has mappers or roles, takes the same.
+
+A token exchanged from another never has a role that one did not say, whatever
+the scope of the client it is for. Offline access granted to a user the
+`offline_access` scope is not for (roles mapped to it that they do not hold)
+ends with the session.
 
 A user's token issued to an application administers nothing, unless it has the
 `realm-admin` scope. `realm-management` roles mapped to the scope of its client

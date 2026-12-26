@@ -10,6 +10,9 @@ use hekatekey_identity::keycloak_import::{
 };
 use hekatekey_identity::oauth_client::RegistrationPolicy;
 use hekatekey_postgres::keycloak_import::import;
+use hekatekey_server::testing::oauth::{
+    create_agent, DpopKey, ACCESS_TOKEN_TYPE, JWT_BEARER, TOKEN_EXCHANGE,
+};
 use hekatekey_server::testing::oidc::{verify_with_jwks, Authorize, Browser, Landing};
 use hekatekey_server::testing::scim::{bearer, send, signup, Resp, PASSWORD};
 use hekatekey_server::testing::{isolated_pool, spawn, App};
@@ -853,6 +856,18 @@ async fn a_mapped_role_does_not_administer() {
             scope_path.clone(),
             json!({ "name": "s", "protocolMappers": [] }),
         ),
+        ("PUT", scope_path.clone(), json!({ "name": "renamed" })),
+        (
+            "PUT",
+            scope_path.clone(),
+            json!({ "name": "s", "attributes": { "include.in.token.scope": "false" } }),
+        ),
+        ("DELETE", scope_path.clone(), json!(null)),
+        (
+            "PUT",
+            format!("/client-scopes/{email}"),
+            json!({ "name": "mail" }),
+        ),
         (
             "POST",
             format!("{scope_path}/protocol-mappers/add-models"),
@@ -972,8 +987,52 @@ async fn a_mapped_role_does_not_administer() {
     assert_eq!(before, (api.get(&path).await, api.get(&scope_path).await));
     let same = limited.put(&scope_path, before.1.clone()).await;
     assert_eq!(same.status, 204, "{}", same.text);
+    // A scope nothing hangs on yet is a client manager's to change.
+    let empty = json!({ "name": "empty" });
+    let empty = limited.create("/client-scopes", empty).await;
+    let empty = format!("/client-scopes/{empty}");
+    let renamed = limited.put(&empty, json!({ "name": "bare" })).await;
+    assert_eq!(renamed.status, 204, "{}", renamed.text);
+    assert_eq!(limited.delete(&empty).await.status, 204);
+
     grant("manage-realm").await;
     assert_eq!(limited.post(&models[1], hardcoded).await.status, 201);
+    // The scopes of a client that can do more than the caller, or that is
+    // built in, are not theirs to change.
+    let strong = api
+        .web("strong", json!({ "serviceAccountsEnabled": true }))
+        .await;
+    let account = api
+        .get(&format!("/clients/{strong}/service-account-user"))
+        .await;
+    let viewer = api
+        .get(&format!("/clients/{management}/roles/view-events"))
+        .await;
+    let to_strong = format!(
+        "/users/{}/role-mappings/clients/{management}",
+        account["id"].as_str().unwrap()
+    );
+    assert_eq!(
+        api.post(&to_strong, json!([viewer.clone()])).await.status,
+        204
+    );
+    for (client, status) in [(&strong, 403), (&management, 400), (&plain, 204)] {
+        let link = format!("/clients/{client}/optional-client-scopes/{scope}");
+        let linked = limited.put(&link, json!({})).await;
+        assert_eq!(linked.status, status, "{}", linked.text);
+        let gone = limited.delete(&link).await;
+        assert_eq!(gone.status, status, "{}", gone.text);
+    }
+    // Nor is a scope for admin roles the caller does not hold.
+    let events = api
+        .create("/client-scopes", json!({ "name": "events" }))
+        .await;
+    let events = format!("/client-scopes/{events}");
+    let of_events = format!("{events}/scope-mappings/clients/{management}");
+    assert_eq!(api.post(&of_events, json!([viewer])).await.status, 204);
+    let renamed = limited.put(&events, json!({ "name": "other" })).await;
+    assert_eq!(renamed.status, 403, "{}", renamed.text);
+    assert_eq!(limited.delete(&events).await.status, 403);
     // Of the admin roles, only its own go in a client's scope.
     let admin_scope = format!("{path}/scope-mappings/clients/{management}");
     let mut found = Vec::new();
@@ -2081,5 +2140,216 @@ async fn changes_to_mappers_and_scope_mappings_are_audited() {
         expected.extend(["scopeMappings"; 2]);
         assert_eq!(changed, expected, "{event}");
     }
+    db.cleanup().await;
+}
+
+/// Ada signs in to `client` with `scope` and one parameter more.
+async fn sign_in_with(app: &App, client: &str, scope: &str, more: (&str, &str)) -> Seen {
+    let request = Authorize::new(client, REDIRECT)
+        .set("scope", scope)
+        .set(more.0, more.1);
+    let url = request
+        .url(&app.url("/realms/acme"))
+        .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+    let browser = Browser::new(app);
+    let page = browser.open(&url).await;
+    let landing = browser.login(&page.page(), EMAIL, PASSWORD).await;
+    let raw = redeem(app, client, &landing, &request).await;
+    see(app, client, raw).await
+}
+
+/// `max_age` asks for `auth_time`, which is in the ID token whether or not a
+/// mapper writes it; and no mapper gives an ID token an audience of this
+/// server's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_id_token_has_the_auth_time_asked_for_and_no_audience_of_the_server() {
+    let (app, db, _) = setup!("kc_mappers_auth_time");
+    let api = acme(&app).await;
+    ada(&api, json!({})).await;
+    let audience = |name: &str| {
+        mapper(
+            name,
+            "oidc-audience-mapper",
+            json!({ "included.custom.audience": name, "id.token.claim": "true",
+                    "access.token.claim": "true" }),
+        )
+    };
+    let bare = json!({
+        "defaultClientScopes": ["profile"],
+        "protocolMappers": [audience("account"), audience("ledger")]
+    });
+    api.web("web", bare).await;
+    let plain = sign_in(&app, "web", "openid").await;
+    assert!(plain.id.get("auth_time").is_none(), "{}", plain.id);
+    assert_eq!(plain.id["aud"], json!(["web", "ledger"]));
+    let asked = sign_in_with(&app, "web", "openid", ("max_age", "3600")).await;
+    assert!(asked.id["auth_time"].is_i64(), "{}", asked.id);
+    let refresh = asked.raw["refresh_token"].as_str().unwrap();
+    let form = [("grant_type", "refresh_token"), ("refresh_token", refresh)];
+    let again = token_request(&app, "web", &form).await;
+    let again = see(&app, "web", again.body).await;
+    assert_eq!(again.id["auth_time"], asked.id["auth_time"]);
+    db.cleanup().await;
+}
+
+/// Offline access that is for some roles is not for who holds none of them:
+/// their refresh token ends with the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_access_for_some_roles_is_theirs_alone() {
+    let (app, db, pool) = setup!("kc_mappers_offline");
+    let api = acme(&app).await;
+    let user = ada(&api, json!({})).await;
+    api.web("web", json!({ "directAccessGrantsEnabled": true }))
+        .await;
+    api.create("/roles", json!({ "name": "traveller" })).await;
+    let role = json!([api.get("/roles/traveller").await]);
+    let scope = api.scope_id("offline_access").await;
+    let to_scope = format!("/client-scopes/{scope}/scope-mappings/realm");
+    assert_eq!(api.post(&to_scope, role.clone()).await.status, 204);
+
+    let password = [
+        ("grant_type", "password"),
+        ("username", EMAIL),
+        ("password", PASSWORD),
+        ("scope", "openid offline_access"),
+    ];
+    let offline = || async {
+        let found: Vec<bool> = sqlx::query_scalar(
+            "SELECT offline FROM hekatekey_refresh_families ORDER BY created_at DESC LIMIT 2",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        found
+    };
+    for holds in [false, true] {
+        if holds {
+            let to_user = format!("/users/{user}/role-mappings/realm");
+            assert_eq!(api.post(&to_user, role.clone()).await.status, 204);
+        }
+        let by_code = sign_in(&app, "web", "openid offline_access").await;
+        let by_password = token_request(&app, "web", &password).await;
+        assert_eq!(by_password.status, 200, "{}", by_password.text);
+        assert_eq!(offline().await, [holds, holds]);
+        for raw in [&by_code.raw, &by_password.body] {
+            let scope = raw["scope"].as_str().unwrap();
+            assert_eq!(scope.contains("offline_access"), holds, "{scope}");
+            // Either way it refreshes: the session is there while it matters.
+            let refresh = raw["refresh_token"].as_str().unwrap();
+            let form = [("grant_type", "refresh_token"), ("refresh_token", refresh)];
+            let again = token_request(&app, "web", &form).await;
+            assert_eq!(again.status, 200, "{}", again.text);
+        }
+    }
+    db.cleanup().await;
+}
+
+/// A token exchanged from another has no role that one did not have, however
+/// wide the scope of the client it is issued to.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exchange_never_adds_a_role() {
+    let (app, db, pool) = setup!("kc_mappers_exchange_roles");
+    let (owner, me) = signup(&app, "owner@example.com", "Acme").await;
+    let owner_id = me["user"]["userId"].as_str().unwrap().parse().unwrap();
+    let admin = app.state.storage().admin.clone();
+    admin.grant_platform_admin(owner_id).await.unwrap();
+    let named = sqlx::query("UPDATE hekatekey_organizations SET slug = 'acme'");
+    named.execute(&pool).await.unwrap();
+    let token = send(
+        Client::new()
+            .post(app.url("/realms/master/protocol/openid-connect/token"))
+            .form(&[
+                ("grant_type", "password"),
+                ("client_id", "admin-cli"),
+                ("username", "owner@example.com"),
+                ("password", PASSWORD),
+            ]),
+    )
+    .await;
+    let api = Api {
+        app: &app,
+        http: bearer(token.body["access_token"].as_str().unwrap()),
+    };
+    let user = ada(&api, json!({})).await;
+    api.create("/roles", json!({ "name": "auditor" })).await;
+    let auditor = api.get("/roles/auditor").await;
+    let to_user = format!("/users/{user}/role-mappings/realm");
+    assert_eq!(api.post(&to_user, json!([auditor])).await.status, 204);
+    api.web("wide", json!({})).await;
+    let narrow = api
+        .web(
+            "narrow",
+            json!({ "fullScopeAllowed": false,
+ "attributes": { "standard.token.exchange.enabled": "true" } }),
+        )
+        .await;
+
+    let key = DpopKey::generate();
+    let agent = create_agent(
+        &app,
+        &owner,
+        &key,
+        json!({ "mayActFor": "members", "scopes": ["reports:read"] }),
+    )
+    .await;
+    let agent = agent["clientId"].as_str().unwrap();
+    let url = app.url("/realms/acme/protocol/openid-connect/token");
+    let discovered =
+        send(Client::new().get(app.url("/realms/acme/.well-known/openid-configuration")));
+    let discovered = discovered.await.body;
+    let issuer = discovered["issuer"].as_str().unwrap();
+    let endpoint = discovered["token_endpoint"].as_str().unwrap();
+    let delegate = |subject: String| {
+        let (key, url) = (&key, &url);
+        async move {
+            let assertion = key.assertion(agent, issuer);
+            let request = Client::new()
+                .post(url)
+                .header("DPoP", key.proof("POST", endpoint, None, None))
+                .form(&[
+                    ("grant_type", TOKEN_EXCHANGE),
+                    ("subject_token", subject.as_str()),
+                    ("subject_token_type", ACCESS_TOKEN_TYPE),
+                    ("audience", issuer),
+                    ("client_assertion_type", JWT_BEARER),
+                    ("client_assertion", assertion.as_str()),
+                ]);
+            let answer = send(request).await;
+            assert_eq!(answer.status, 200, "{}", answer.text);
+            answer.body["access_token"].as_str().unwrap().to_string()
+        }
+    };
+    for (client, roles) in [("wide", true), ("narrow", false)] {
+        let seen = sign_in(&app, client, "openid").await;
+        assert_eq!(seen.access.get("role").is_some(), roles, "{}", seen.access);
+        let raw = delegate(seen.raw["access_token"].as_str().unwrap().into()).await;
+        let claims = verify_with_jwks(&app, &raw).await;
+        let answer = introspect(&app, "wide", &raw).await;
+        assert_eq!(claims["exchanged"], true);
+        assert_eq!(claims.get("role").is_some(), roles, "{claims}");
+        for seen in [&claims, &answer] {
+            let held = seen["realm_access"]["roles"].as_array();
+            let has = held.is_some_and(|held| held.contains(&json!("auditor")));
+            assert_eq!(has, roles, "{seen}");
+            assert_eq!(held.is_some(), roles, "{seen}");
+        }
+    }
+
+    // Nor does its own client widening since then give it one.
+    let seen = sign_in(&app, "narrow", "openid").await;
+    let widened = json!({ "fullScopeAllowed": true });
+    let widened = api.put(&format!("/clients/{narrow}"), widened).await;
+    assert_eq!(widened.status, 204, "{}", widened.text);
+    let form = [
+        ("grant_type", TOKEN_EXCHANGE),
+        ("subject_token", seen.raw["access_token"].as_str().unwrap()),
+        ("subject_token_type", ACCESS_TOKEN_TYPE),
+    ];
+    let answer = token_request(&app, "narrow", &form).await;
+    assert_eq!(answer.status, 200, "{}", answer.text);
+    let raw = answer.body["access_token"].as_str().unwrap();
+    let claims = verify_with_jwks(&app, raw).await;
+    assert!(claims.get("realm_access").is_none(), "{claims}");
+    assert!(claims.get("role").is_none(), "{claims}");
     db.cleanup().await;
 }

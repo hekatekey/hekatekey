@@ -64,7 +64,9 @@ use crate::auth::token_routes::{
 };
 use crate::auth::HekatekeyState;
 use crate::clients::authenticator::AuthenticatedClient;
-use crate::keycloak::claims::{enrich_id_token, RealmContext, Scopes, Source};
+use crate::keycloak::claims::{
+    enrich_id_token, permits_offline_access, RealmContext, Scopes, Source,
+};
 use crate::ApiError;
 use hekatekey_identity::signing_key::SigningAlgorithm;
 use hekatekey_resource::dpop::VerifiedProof;
@@ -270,6 +272,8 @@ pub(crate) struct UserGrant {
     pub nonce: Option<String>,
     pub claims: Option<Value>,
     pub openid: bool,
+    /// Whether offline access was granted: the tokens have it while it is for
+    /// one with the user's roles.
     pub offline_access: bool,
     /// RFC 9396, as granted (enriched).
     pub authorization_details: Option<Value>,
@@ -380,13 +384,18 @@ pub(crate) async fn issue_user_grant(
     };
     let details = narrow_authorization_details(grant.authorization_details.as_ref(), request)?;
 
+    let offline = grant.offline_access
+        && permits_offline_access(&client.client_id, grant.user_id, role)
+            .await
+            .map_err(|e| OAuthError::server("the client's scopes and the user", e))?;
+
     let now = Utc::now();
-    let policy = config.settings.sessions.refresh(
-        grant.offline_access,
-        session.remember_me,
-        &authenticated.lifetimes,
-    );
-    let absolute = if grant.offline_access {
+    let policy =
+        config
+            .settings
+            .sessions
+            .refresh(offline, session.remember_me, &authenticated.lifetimes);
+    let absolute = if offline {
         now + policy.absolute_lifetime
     } else {
         family_absolute_expiry(now, policy, session.expires_at)
@@ -416,7 +425,7 @@ pub(crate) async fn issue_user_grant(
                 scopes: ScopeSet::from_stored(&grant.scopes),
                 absolute_expires_at: absolute,
                 client_id: client.client_id.clone(),
-                offline: grant.offline_access,
+                offline,
                 context: Some(context.clone()),
             },
             &hash_refresh_token(&refresh_token),
@@ -564,6 +573,8 @@ pub(crate) struct Issued {
     pub access_token: String,
     pub claims: AccessTokenClaims,
     pub id_token: Option<String>,
+    /// Whether its refresh tokens outlive the session.
+    pub offline: bool,
 }
 
 /// The `scope` of a token response: what was granted; in a realm the access
@@ -678,6 +689,7 @@ async fn issue(
         requested: Some(scopes.to_vec()),
         granted: Some(context.scopes.clone()),
         issued: None,
+        roles: None,
         sign_in: sign_in(context, nonce.clone()),
     };
     let (access_token, claims) = auth
@@ -721,6 +733,7 @@ async fn issue(
         access_token,
         claims,
         id_token,
+        offline: family.offline,
     })
 }
 
@@ -729,7 +742,7 @@ async fn issue(
 /// `tokens.responseSigningAlgorithm` (`default`, ML-DSA-65 unless changed)
 /// or, under a FAPI profile, PS256 or ES256 (FAPI 2.0 §5.4.1 allows neither
 /// RS256 nor ML-DSA).
-fn id_token_algorithm(
+pub(crate) fn id_token_algorithm(
     profile: crate::fapi::FapiProfile,
     client: &OAuthClient,
     default: SigningAlgorithm,
@@ -859,7 +872,10 @@ async fn id_token_with(
             ),
             Some(role),
             sign_in(context, nonce),
-            &|name| requested.id_token.contains_key(name),
+            &|name| {
+                requested.id_token.contains_key(name)
+                    || (name == "auth_time" && client.requires_auth_time())
+            },
             &mut claims,
             alg,
         )

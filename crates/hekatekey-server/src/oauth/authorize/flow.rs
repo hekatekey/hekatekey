@@ -1037,7 +1037,10 @@ pub(super) async fn issue_code(
             auth_time: identity.auth_time,
             acr: Some(acr),
             amr: identity.amr.clone(),
-            claims: request.claims.clone(),
+            claims: match request.max_age {
+                Some(_) => Some(asking_for_auth_time(request.claims.clone())),
+                None => request.claims.clone(),
+            },
             openid: request.openid,
             offline_access: offline,
             dpop_jkt: request.dpop_jkt.clone(),

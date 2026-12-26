@@ -93,7 +93,7 @@ impl Mapped {
 }
 
 /// The ids of the roles mapped directly to `container`'s scope.
-async fn directly_mapped(
+pub(super) async fn directly_mapped(
     state: &HekatekeyState,
     org_id: Uuid,
     container: &MapperContainer,

@@ -75,7 +75,8 @@ mod tests {
         let mut shown = json!({ "name": "s" });
         show(&mut shown, &one);
         assert_eq!(shown["protocolMappers"][0]["name"], "plan");
-        assert_eq!(parse_all(&shown["protocolMappers"]), Ok(one));
+        let again = parse_all(&shown["protocolMappers"]).unwrap();
+        assert_eq!(again[0].effective().config, one[0].effective().config);
         show(&mut shown, &[]);
         assert_eq!(shown, json!({ "name": "s" }));
         assert_eq!(parse_all(&json!([mapper, mapper])), Err(taken()));
