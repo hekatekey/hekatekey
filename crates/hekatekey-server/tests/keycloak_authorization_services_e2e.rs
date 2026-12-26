@@ -1019,7 +1019,31 @@ async fn only_the_authorization_roles_open_it_and_changes_are_recorded() {
         http: manager.http.clone(),
         realm: "other",
     };
-    assert_ne!(outside.get(&list).await.status, 200);
+    assert_eq!(outside.get(&list).await.status, 404);
+    // Nor through its own realm, by the id of the other realm's client.
+    let other = Api {
+        app: &app,
+        http: acme.http.clone(),
+        realm: "other",
+    };
+    let foreign = other.resource_server("library", json!({})).await;
+    let scope = format!("{foreign}/scope");
+    assert_eq!(outside.get(&scope).await.status, 404);
+    assert_eq!(outside.post(&scope, new("lend")).await.status, 404);
+    assert_eq!(manager.get(&scope).await.status, 404);
+    assert_eq!(manager.post(&scope, new("lend")).await.status, 404);
+    assert_eq!(other.get(&scope).await.body, json!([]));
+    // Settings that come with a client take what its own routes take.
+    let client = json!({ "clientId": "late", "secret": SECRET, "standardFlowEnabled": false,
+                         "authorizationServicesEnabled": true,
+                         "authorizationSettings": { "scopes": [{ "name": "x" }] } });
+    for who in [&viewer, &manager, &users, &stranger] {
+        assert_eq!(who.post("/clients", client.clone()).await.status, 403);
+        let path = server.strip_suffix("/authz/resource-server").unwrap();
+        let off = json!({ "authorizationServicesEnabled": false });
+        assert_eq!(who.put(path, off).await.status, 403);
+    }
+    assert_eq!(clients.post("/clients", client).await.status, 201);
 
     let user = json!({ "name": "ana", "users": ["ana"] });
     let made = manager.add(&format!("{server}/policy/user"), user).await;
@@ -1030,5 +1054,91 @@ async fn only_the_authorization_roles_open_it_and_changes_are_recorded() {
     assert_eq!(event["operationType"], "CREATE");
     let path = format!("{server}/policy/{}", made["id"].as_str().unwrap());
     assert_eq!(event["resourcePath"], path.trim_start_matches('/'));
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_role_group_client_or_user_does_not_inherit_a_deleted_one() {
+    let (app, db) = setup!("kc_authz_deleted");
+    let acme = acme(&app).await;
+    let server = acme
+        .resource_server("vault", json!({ "resources": [{ "name": "Gold" }] }))
+        .await;
+    let id = acme.user("ana").await;
+    let asked = |user: &str, client: &str| json!({ "userId": user, "clientId": client, "resources": [{ "name": "Gold" }] });
+
+    acme.create("/roles", json!({ "name": "keeper" })).await;
+    let group = acme.create("/groups", json!({ "name": "guards" })).await;
+    acme.robot("robot").await;
+    let robot = acme.client_id("robot").await;
+    let join = |group: String, id: String| async move { format!("/users/{id}/groups/{group}") };
+    let hold = async |id: &str| {
+        let role = acme.get("/roles/keeper").await.body;
+        let path = format!("/users/{id}/role-mappings/realm");
+        assert_eq!(acme.post(&path, json!([role])).await.status, 204);
+    };
+    hold(&id).await;
+    let path = join(group.clone(), id.clone()).await;
+    assert_eq!(acme.put(&path, json!({})).await.status, 204);
+
+    let mut permissions = Vec::new();
+    for (kind, body) in [
+        ("role", json!({ "roles": [{ "id": "keeper" }] })),
+        ("group", json!({ "groups": [{ "path": "/guards" }] })),
+        ("client", json!({ "clients": ["robot"] })),
+        ("user", json!({ "users": ["ana"] })),
+    ] {
+        for logic in ["POSITIVE", "NEGATIVE"] {
+            let mut body = body.clone();
+            body["name"] = json!(format!("{kind} {logic}"));
+            body["logic"] = json!(logic);
+            let made = acme.add(&format!("{server}/policy/{kind}"), body).await;
+            permissions.push((kind, logic, made["id"].clone()));
+        }
+    }
+    let permission = acme
+        .add(
+            &format!("{server}/permission/resource"),
+            json!({ "name": "gold", "resources": ["Gold"], "policies": ["role POSITIVE"] }),
+        )
+        .await;
+    let permission = format!(
+        "{server}/permission/resource/{}",
+        permission["id"].as_str().unwrap()
+    );
+    let decide = async |policy: &Value, user: &str, client: &str| {
+        let body = json!({ "name": "gold", "resources": ["Gold"], "policies": [policy] });
+        assert_eq!(acme.put(&permission, body).await.status, 201);
+        acme.evaluate(&server, asked(user, client)).await.0
+    };
+    for (kind, logic, policy) in &permissions {
+        let expected = if *logic == "POSITIVE" {
+            "PERMIT"
+        } else {
+            "DENY"
+        };
+        assert_eq!(
+            decide(policy, &id, &robot).await,
+            expected,
+            "{kind} {logic}"
+        );
+    }
+
+    // All gone, and new ones of the same names, held in the same way.
+    assert_eq!(acme.delete("/roles/keeper").await.status, 204);
+    assert_eq!(acme.delete(&format!("/groups/{group}")).await.status, 204);
+    assert_eq!(acme.delete(&format!("/clients/{robot}")).await.status, 204);
+    assert_eq!(acme.delete(&format!("/users/{id}")).await.status, 204);
+    let id = acme.user("ana").await;
+    acme.create("/roles", json!({ "name": "keeper" })).await;
+    let group = acme.create("/groups", json!({ "name": "guards" })).await;
+    acme.robot("robot").await;
+    let robot = acme.client_id("robot").await;
+    hold(&id).await;
+    let path = join(group, id.clone()).await;
+    assert_eq!(acme.put(&path, json!({})).await.status, 204);
+    for (kind, logic, policy) in &permissions {
+        assert_eq!(decide(policy, &id, &robot).await, "DENY", "{kind} {logic}");
+    }
     db.cleanup().await;
 }

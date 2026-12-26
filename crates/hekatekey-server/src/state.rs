@@ -7,6 +7,7 @@ use hekatekey_identity::agent::AgentStore;
 use hekatekey_identity::client::ClientStore;
 use hekatekey_identity::credential::CredentialStore;
 use hekatekey_identity::invitation::InvitationStore;
+use hekatekey_identity::ldap::client::DirectoryClient;
 use hekatekey_identity::mailer::Mailer;
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::password_reset::PasswordResetStore;
@@ -25,6 +26,7 @@ use crate::auth::login_hardening::LoginHardening;
 use crate::auth::token_routes::TokenService;
 use crate::clients::fetch::{Fetcher, SafeFetcher};
 use crate::clients::OAuthClients;
+use crate::ldap::client::LdapClient;
 use crate::oauth::OAuthService;
 use crate::outbound::Outbound;
 use crate::settings::{EffectiveSettings, SettingsCache, SettingsSnapshot};
@@ -60,6 +62,8 @@ pub struct HekatekeyState {
     pub(crate) provider: Arc<OAuthService>,
     /// Connections to other servers (see [`crate::outbound`]).
     pub(crate) outbound: Arc<Outbound>,
+    /// LDAP directories (see [`crate::ldap`]).
+    pub(crate) ldap: Arc<dyn DirectoryClient>,
     /// OAuth / OpenID Connect clients (see [`crate::clients`]).
     pub(crate) oauth: Arc<OAuthClients>,
     /// The Shared Signals transmitter (see [`crate::ssf`]).
@@ -128,6 +132,7 @@ impl HekatekeyState {
                 OAuthClients::with_storage(&storage)
                     .with_fetcher(Arc::new(SafeFetcher::new(outbound.clone()))),
             ),
+            ldap: Arc::new(LdapClient::new(outbound.clone())),
             outbound,
             ssf: Arc::new(crate::ssf::SsfService::with_storage(&storage)),
             logout: Arc::new(crate::logout::LogoutService::with_storage(&storage)),
@@ -182,6 +187,7 @@ impl HekatekeyState {
     /// relay is the mailer's own ([`Self::with_mailer`]).
     pub fn with_outbound(mut self, outbound: Arc<Outbound>) -> Self {
         self.outbound = outbound.clone();
+        self.ldap = Arc::new(LdapClient::new(outbound.clone()));
         self.with_fetcher(Arc::new(SafeFetcher::new(outbound)))
     }
 
@@ -286,6 +292,18 @@ impl HekatekeyState {
         &self,
     ) -> Result<Vec<hekatekey_identity::signing_key::SigningKey>, hekatekey_core::Error> {
         crate::auth::token_routes::rotation::run_once(self).await
+    }
+
+    /// Start the task that keeps members of LDAP directories up to date (see
+    /// [`crate::ldap::sync`]). `hekatekey serve` starts one per process.
+    pub fn spawn_directory_worker(&self) -> tokio::task::JoinHandle<()> {
+        crate::ldap::sync::spawn(self.clone())
+    }
+
+    /// One pass of that task, now: how many directories it synchronized.
+    /// For tests and tools that do not run [`Self::spawn_directory_worker`].
+    pub async fn run_directory_worker_once(&self) -> Result<usize, hekatekey_core::Error> {
+        crate::ldap::sync::run_once(self).await
     }
 
     /// Start the back-channel logout worker on the current runtime (see

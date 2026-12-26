@@ -50,6 +50,7 @@ use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::new_password::{self, Holder};
 use crate::auth::HekatekeyState;
 use crate::keycloak::account;
+use crate::ldap::password::{self, Keeper};
 use crate::oauth::authorize::{self, AuthorizationRequest, Flow, InteractionQuery, Step};
 use crate::oauth::interaction::{self, Interaction};
 use crate::oauth::pages;
@@ -202,13 +203,22 @@ fn initiated(interaction: &Interaction, action: RequiredAction) -> bool {
 
 /// Answer a requested credential change with `error` instead of showing its
 /// page: the sign-in is an identity provider's word, which holds in one
-/// organization, and the account's credentials open all of them.
+/// organization, and the account's credentials open all of them. Except the
+/// password of `directory_user`, signed in with it: that one opens no other.
 pub(crate) async fn refuse_credential_change(
     state: &HekatekeyState,
     flow: &mut Flow,
+    directory_user: Option<Uuid>,
 ) -> Result<(), crate::ApiError> {
     if !RequiredAction::requested(&flow.request).is_some_and(RequiredAction::changes_credentials) {
         return Ok(());
+    }
+    if let (Some(RequiredAction::UpdatePassword), Some(user_id)) =
+        (RequiredAction::requested(&flow.request), directory_user)
+    {
+        if !matches!(password::keeper(state, user_id).await?, Keeper::ReadOnly) {
+            return Ok(());
+        }
     }
     if let Some(interaction) = flow.interaction.as_mut() {
         if interaction.state.kc_action_status.is_none() {
@@ -282,8 +292,14 @@ async fn finish(
     action: RequiredAction,
     status: &str,
 ) -> Response {
-    if initiated(&interaction, action) {
+    // The client is told about the action it asked for, not about one the
+    // user's directory or the password's age did.
+    let demanded = std::mem::take(&mut interaction.state.must_change_password);
+    let asked = initiated(&interaction, action);
+    if asked {
         interaction.state.kc_action_status = Some(status.to_string());
+    }
+    if asked || demanded {
         if let Err(e) = interaction::save(state, &interaction).await {
             return e.into_response();
         }
@@ -537,7 +553,9 @@ pub async fn action_submit(
             .to_string()
     };
     let present = |name: &str| params.get(name).ok().flatten().is_some();
-    let response = if action != RequiredAction::TermsAndConditions && present("cancel-aia") {
+    let demanded = interaction.state.must_change_password;
+    let cancelled = action != RequiredAction::TermsAndConditions && present("cancel-aia");
+    let response = if cancelled && !demanded {
         finish(
             &state,
             &headers,
@@ -549,6 +567,8 @@ pub async fn action_submit(
         .await
     } else {
         let outcome = match action {
+            // No sign-in without it.
+            _ if cancelled => Ok(Done::Declined),
             RequiredAction::UpdatePassword => {
                 update_password(
                     &state,
@@ -701,10 +721,14 @@ async fn update_password(
         }
         Err(e) => return Err(e),
     }
-    let hash = crate::auth::argon2_pool::hash_password(new.to_string())
-        .await
-        .map_err(|e| crate::internal_error("hashing a password", e))?;
-    new_password::store(state, user_id, &hash).await?;
+    match password::set(state, user_id, new.to_string()).await {
+        Ok(()) => {}
+        // The directory's own policy.
+        Err(e) if e.error.status() == StatusCode::BAD_REQUEST => {
+            return Ok(Done::Again("action.error.password_refused"))
+        }
+        Err(e) => return Err(e.into()),
+    }
     login_hardening::record(
         state,
         client_ctx

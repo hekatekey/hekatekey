@@ -48,6 +48,10 @@ backend implements them as its last step (section 13); until then its Keycloak
 routes are not mounted, and `hekatekey import-keycloak` refuses a DynamoDB
 target with an explicit error. Everything else in the API is served.
 
+`DirectoryStore` (LDAP directories and the members imported from them) is
+optional too, and only PostgreSQL provides it: elsewhere, `components` are
+empty and creating one is refused.
+
 ## 2. Table layout
 
 **Decision: one table, two sparse GSIs.** Transactions and conditional writes

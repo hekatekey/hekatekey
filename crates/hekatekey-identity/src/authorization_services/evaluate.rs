@@ -359,9 +359,6 @@ impl<'a> Evaluator<'a> {
                 .filter_map(|value| self.group_named(value))
                 .collect()
         };
-        if policy.references.iter().all(|r| r.target.is_none()) {
-            return Effect::Failed;
-        }
         let holds = policy.references.iter().any(|reference| {
             let Some(Target::Group(group)) = &reference.target else {
                 return false;
@@ -369,11 +366,7 @@ impl<'a> Evaluator<'a> {
             held.contains(group)
                 || (reference.flag && held.iter().any(|held| self.is_below(*held, *group)))
         });
-        if holds {
-            Effect::Permit
-        } else {
-            Effect::Deny
-        }
+        found(policy, holds)
     }
 
     /// The group a claim names, by path or, for a top-level one, by name.
@@ -436,16 +429,23 @@ fn combine(strategy: Strategy, effects: &[Effect]) -> Effect {
     }
 }
 
-/// Whether the caller has one of the things named.
-fn any(policy: &Policy, has: impl Fn(&Target) -> bool) -> Effect {
-    let mut named = policy.references.iter().filter_map(|r| r.target.as_ref());
-    if policy.references.iter().all(|r| r.target.is_none()) {
-        Effect::Failed
-    } else if named.any(has) {
+/// The answer of a policy that has one of the things it names or not. Not to
+/// have it is unknown when one of them no longer exists: a policy for
+/// everyone else does not open to those who had it.
+fn found(policy: &Policy, has: bool) -> Effect {
+    if has {
         Effect::Permit
+    } else if policy.references.is_empty() || policy.references.iter().any(|r| r.target.is_none()) {
+        Effect::Failed
     } else {
         Effect::Deny
     }
+}
+
+/// Whether the caller has one of the things named.
+fn any(policy: &Policy, has: impl Fn(&Target) -> bool) -> Effect {
+    let mut named = policy.references.iter().filter_map(|r| r.target.as_ref());
+    found(policy, named.any(has))
 }
 
 /// [`any`], and all of those that are required.
@@ -887,6 +887,7 @@ mod tests {
             (&[(role(32), false)], Effect::Deny),
             // Deleted: not a denial that `NEGATIVE` would invert.
             (&[(None, false)], Effect::Failed),
+            (&[(role(39), false), (None, false)], Effect::Failed),
             (&[(role(31), false), (None, true)], Effect::Failed),
             (&[(role(31), false), (None, false)], Effect::Permit),
             (&[], Effect::Failed),

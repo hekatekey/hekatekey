@@ -21,6 +21,7 @@
 
 use std::collections::BTreeMap;
 
+use chrono::Utc;
 use hekatekey_core::Error;
 use hekatekey_identity::client::{hash_client_secret, verify_client_secret_hash};
 use hekatekey_identity::keycloak_admin_roles::{realm_management_client_id, REALM_MANAGEMENT};
@@ -29,6 +30,7 @@ use hekatekey_identity::keycloak_import::{
     PlannedSamlClient, PlannedServiceAccount, PlannedUser, Severity,
 };
 use hekatekey_identity::keycloak_storage::{service_account_username, ServiceAccount};
+use hekatekey_identity::ldap::store::Link;
 use hekatekey_identity::oauth_client::{
     client_subject_uuid, validate_metadata, ClientSource, NewOAuthClient, RegistrationPolicy,
     GRANT_CLIENT_CREDENTIALS,
@@ -45,6 +47,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::authorization_services_import;
+use crate::directory_store;
 use crate::keycloak_service_account_store;
 use crate::keycloak_store;
 use crate::member_names;
@@ -174,6 +177,21 @@ pub async fn import(
     )
     .await?;
     let group_ids = write_groups(&mut tx, org_id, plan, &roles, &clients, &mut summary).await?;
+    for directory in &plan.directories {
+        if directory_store::import_directory(&mut tx, org_id, directory)
+            .await
+            .map_err(db_err)?
+        {
+            summary.directories_created += 1;
+        } else {
+            finding(
+                &mut summary,
+                Severity::Info,
+                format!("userFederation:{}", directory.component.name),
+                "the organization has this directory already: it was left as it is".to_string(),
+            );
+        }
+    }
     for user in &plan.users {
         write_user(
             &mut tx,
@@ -707,7 +725,8 @@ async fn write_user(
         }
     }
     // The name and the email must be free, or this user's already.
-    let account = known.as_ref().map(|(id, ..)| *id).or(by_email);
+    let known_member = known.as_ref().map(|(id, ..)| *id);
+    let account = known_member.or(by_email);
     let email_key = user.email.as_deref().and_then(user_name_key);
     for value in [Some(&key), email_key.as_ref()].into_iter().flatten() {
         if member_names::taken(tx, org_id, value, account).await? {
@@ -720,6 +739,9 @@ async fn write_user(
             return Ok(());
         }
     }
+    // What a directory says of an email holds in the organization, not for
+    // the account.
+    let account_email = user.email.as_ref().filter(|_| user.directory.is_none());
     let (user_id, owned, last_hash): (Uuid, bool, Option<String>) = match known {
         Some((user_id, owns_account, imported, last_hash)) => {
             summary.users_updated += 1;
@@ -772,7 +794,7 @@ async fn write_user(
                     "INSERT INTO hekatekey_users (user_id, email, display_name) VALUES ($1, $2, $3)",
                 )
                 .bind(id)
-                .bind(&user.email)
+                .bind(account_email)
                 .bind(&user.display_name)
                 .execute(&mut **tx)
                 .await
@@ -783,6 +805,7 @@ async fn write_user(
         },
     };
 
+    let created = owned && known_member.is_none();
     let mut new_fingerprint = last_hash.clone();
     if owned {
         sqlx::query(
@@ -793,7 +816,7 @@ async fn write_user(
              WHERE user_id = $1",
         )
         .bind(user_id)
-        .bind(&user.email)
+        .bind(account_email)
         .bind(&user.display_name)
         .bind(user.enabled)
         .bind(user.email_verified)
@@ -922,6 +945,39 @@ async fn write_user(
     .execute(&mut **tx)
     .await
     .map_err(db_err)?;
+    // Only an account made for it now: a directory never gets one that was
+    // there before.
+    let Some(entry) = user.directory.as_ref().filter(|_| created) else {
+        return Ok(());
+    };
+    let groups = entry.groups.iter();
+    let link = Link {
+        org_id,
+        component_id: entry.component_id.clone(),
+        external_id: entry.external_id.clone(),
+        user_id,
+        dn: entry.dn.clone(),
+        suspended: false,
+        gone_since: None,
+        groups: groups
+            .filter_map(|path| group_ids.get(path.as_str()).copied())
+            .collect(),
+        roles: roles.mapped(&entry.realm_roles, &entry.client_roles, clients),
+        checked_at: Utc::now(),
+        refreshed_at: Utc::now(),
+        sign_out_due: false,
+    };
+    if !directory_store::insert_link(&mut **tx, &link)
+        .await
+        .map_err(db_err)?
+    {
+        finding(
+            summary,
+            Severity::Changed,
+            format!("user:{}", user.username),
+            "another user comes from the same directory entry: imported without a password".into(),
+        );
+    }
     Ok(())
 }
 

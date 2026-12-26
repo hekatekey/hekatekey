@@ -42,6 +42,8 @@ use crate::brute_force::{self, BruteForce};
 use crate::credential::MAX_PBKDF2_ITERATIONS;
 use crate::keycloak_admin_roles::{AdminRole, REALM_MANAGEMENT};
 use crate::keycloak_realm;
+use crate::ldap::component::STORAGE_PROVIDER;
+use crate::ldap::import::{self, PlannedDirectory, PlannedLink};
 use crate::oauth_client::{
     ClientMetadata, RegistrationPolicy, CLIENT_ID_PREFIX, GRANT_AUTHORIZATION_CODE,
     GRANT_CLIENT_CREDENTIALS, GRANT_PASSWORD, GRANT_REFRESH_TOKEN,
@@ -90,6 +92,7 @@ pub struct ImportSummary {
     pub passwords_kept: usize,
     pub totp_imported: usize,
     pub service_accounts: usize,
+    pub directories_created: usize,
     pub groups: usize,
     pub roles: usize,
     /// Secrets generated for clients the export masked. Shown once.
@@ -485,6 +488,8 @@ pub struct PlannedUser {
     pub password_hash: Option<String>,
     /// The TOTP secret, base32 (Hekatekey's `hekatekey_mfa` form).
     pub totp_secret_base32: Option<String>,
+    /// The directory entry the user comes from.
+    pub directory: Option<PlannedLink>,
 }
 
 impl std::fmt::Debug for PlannedUser {
@@ -528,6 +533,7 @@ pub struct ImportPlan {
     pub roles: Vec<PlannedRole>,
     pub groups: Vec<PlannedGroup>,
     pub clients: Vec<PlannedClient>,
+    pub directories: Vec<PlannedDirectory>,
     pub saml_clients: Vec<PlannedSamlClient>,
     /// The key the realm signs SAML with, when it has SAML clients.
     pub saml_key: Option<ExportedKey>,
@@ -680,7 +686,8 @@ pub fn plan_import(
             &mut report,
         );
     }
-    let users = plan_users(export, options, &groups, &mut report);
+    let directories = plan_directories(export, &mut report);
+    let users = plan_users(export, options, &groups, &directories, &mut report);
     let service_accounts = plan_service_accounts(export, &groups, &mut report);
     ImportPlan {
         realm,
@@ -691,6 +698,7 @@ pub fn plan_import(
         roles,
         groups,
         clients,
+        directories,
         saml_clients,
         saml_key,
         users,
@@ -960,18 +968,6 @@ fn plan_settings(
                 "{} identity provider(s) not imported: brokering is configured separately",
                 export.identity_providers.len()
             ),
-        );
-    }
-    if export
-        .components
-        .get("org.keycloak.storage.UserStorageProvider")
-        .is_some_and(|c| !c.is_empty())
-    {
-        report.push(
-            Severity::Unmapped,
-            "realm.userFederation",
-            "user federation (LDAP/Kerberos) is not imported; federated users' passwords stay in \
-             the directory",
         );
     }
     if !export.smtp_server.is_empty() {
@@ -1795,10 +1791,25 @@ fn plan_service_accounts(
     accounts
 }
 
+fn plan_directories(export: &RealmExport, report: &mut Report) -> Vec<PlannedDirectory> {
+    let providers = export.components.get(STORAGE_PROVIDER);
+    let (directories, notes) = import::plan(providers.map_or(&[], Vec::as_slice));
+    for note in notes {
+        let severity = if note.left_out {
+            Severity::Skipped
+        } else {
+            Severity::Changed
+        };
+        report.push(severity, note.subject, note.message);
+    }
+    directories
+}
+
 fn plan_users(
     export: &RealmExport,
     options: &ImportOptions,
     groups: &[PlannedGroup],
+    directories: &[PlannedDirectory],
     report: &mut Report,
 ) -> Vec<PlannedUser> {
     let mut users: Vec<PlannedUser> = Vec::new();
@@ -1854,19 +1865,34 @@ fn plan_users(
                 "linked identity-provider accounts are not imported",
             );
         }
+        let user_groups = known_groups(user, &subject, &group_paths, report);
+        let realm_roles = mapped_realm_roles(export, user);
+        let federated = user.federation_link.as_deref();
+        let directory = federated.and_then(|id| directories.iter().find(|d| d.component.id == id));
+        let link = directory.and_then(|directory| {
+            directory.link(
+                &user.attributes,
+                &user_groups,
+                &realm_roles,
+                &user.client_roles,
+            )
+        });
         let mut password_hash = None;
         let mut totp_secret_base32 = None;
-        if user.federation_link.is_some() {
+        if federated.is_some() && link.is_none() {
             report.push(
                 Severity::Skipped,
                 subject.clone(),
-                "password lives in a federated user store; not imported",
+                "password lives in a federated user store that is not imported, or the export \
+                 does not say which of its entries the user is: imported without a password",
             );
         } else {
+            // Under any other mode only the directory's password counts.
+            let own_password = directory.is_none_or(|directory| directory.unsynced);
             let mut passwords: Vec<&CredentialExport> = user
                 .credentials
                 .iter()
-                .filter(|c| c.kind == "password")
+                .filter(|c| c.kind == "password" && own_password)
                 .collect();
             passwords.sort_by_key(|c| c.priority.unwrap_or(0));
             if let Some(credential) = passwords.first() {
@@ -1921,7 +1947,18 @@ fn plan_users(
                 }
             }
         }
-        let user_groups = known_groups(user, &subject, &group_paths, report);
+        if link.is_some() && role.can_manage() {
+            report.push(
+                Severity::Skipped,
+                subject.clone(),
+                format!(
+                    "the role map gives {} to a user of a directory: whoever answers for the \
+                     directory could sign in with it, so the user is imported as a member",
+                    role.as_str()
+                ),
+            );
+            role = Role::Member;
+        }
         report_admin_roles(&subject, &user.client_roles, report);
         let display_name = match (&user.first_name, &user.last_name) {
             (Some(f), Some(l)) => Some(format!("{f} {l}")),
@@ -1938,12 +1975,13 @@ fn plan_users(
             last_name: user.last_name.clone(),
             display_name,
             attributes: user.attributes.clone(),
-            realm_roles: mapped_realm_roles(export, user),
+            realm_roles,
             client_roles: user.client_roles.clone(),
             groups: user_groups,
             role,
             password_hash,
             totp_secret_base32,
+            directory: link,
         });
     }
     users
@@ -2296,6 +2334,48 @@ mod tests {
             &mut || "x".to_string(),
         );
         assert!(plan.is_blocked());
+    }
+
+    #[test]
+    fn a_role_map_gives_no_administration_to_a_directorys_users() {
+        let user = |name: &str, link: Option<&str>| {
+            serde_json::json!({
+                "username": name, "realmRoles": ["ops"], "federationLink": link,
+                "attributes": { "LDAP_ID": [name], "LDAP_ENTRY_DN": ["uid=x,dc=test"] },
+            })
+        };
+        let e = export(serde_json::json!({
+            "realm": "test",
+            "roles": {"realm": [{"name": "ops"}]},
+            "users": [user("a", Some("corp")), user("b", Some("corp")), user("c", None)],
+            "components": { "org.keycloak.storage.UserStorageProvider": [{
+                "id": "corp", "name": "corp", "providerId": "ldap", "config": {
+                    "connectionUrl": ["ldaps://ldap.test"], "usersDn": ["dc=test"],
+                    "authType": ["none"], "editMode": ["READ_ONLY"], "trustEmail": ["true"],
+                },
+            }]},
+        }));
+        let role_map = BTreeMap::from([("ops".to_string(), Role::Admin)]);
+        let options = ImportOptions {
+            role_map,
+            ..ImportOptions::default()
+        };
+        let plan = plan_import(&e, &options, &mut || "x".to_string());
+        let roles: Vec<Role> = plan.users.iter().map(|user| user.role).collect();
+        assert_eq!(
+            roles,
+            [Role::Member, Role::Member, Role::Admin],
+            "{:?}",
+            plan.findings
+        );
+        let said = |what: &str| {
+            let findings = plan.findings.iter();
+            findings.filter(|f| f.message.contains(what)).count()
+        };
+        assert_eq!(said("to a user of a directory"), 2, "each");
+        assert_eq!(plan.directories.len(), 1);
+        assert!(!plan.directories[0].component.flag("trustEmail"));
+        assert!(said("trustEmail") > 0);
     }
 
     #[test]

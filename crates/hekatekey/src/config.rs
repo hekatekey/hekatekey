@@ -84,6 +84,9 @@ pub struct OutboundSection {
     /// `<host pattern>;<proxy URL>` or `<host pattern>;NO_PROXY`; the first
     /// match wins. Empty: every connection is direct.
     pub proxy_mappings: Vec<String>,
+    /// Let LDAP directories be used without TLS. Passwords of the people
+    /// who sign in then cross the network in the clear.
+    pub allow_plaintext_ldap: bool,
 }
 
 impl std::fmt::Debug for OutboundSection {
@@ -93,6 +96,7 @@ impl std::fmt::Debug for OutboundSection {
             .field("trusted_ca_paths", &self.trusted_ca_paths)
             .field("allowed_private_hosts", &self.allowed_private_hosts)
             .field("proxy_mappings", &self.proxy_mappings.len())
+            .field("allow_plaintext_ldap", &self.allow_plaintext_ldap)
             .finish()
     }
 }
@@ -113,6 +117,7 @@ impl OutboundSection {
                 .map_err(|e| format!("`outbound.allowed_private_hosts`: {e}"))?,
             proxies: ProxyMappings::parse(&self.proxy_mappings)
                 .map_err(|e| format!("`outbound.proxy_mappings`: {e}"))?,
+            allow_plaintext_ldap: self.allow_plaintext_ldap,
         })
         .map_err(|e| format!("`[outbound]`: {e}"))
     }

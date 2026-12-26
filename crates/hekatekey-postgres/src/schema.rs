@@ -967,7 +967,7 @@ pub struct AppliedMigration {
     pub applied_at: DateTime<Utc>,
 }
 
-const AUTHORIZATION_SERVICES: &str = "0022_authorization_services";
+const AUTHORIZATION_SERVICES: &str = "0023_authorization_services";
 
 /// Ordered registry of every schema migration bundle owned by this crate.
 pub const ALL_MIGRATIONS: &[Migration] = &[
@@ -1077,6 +1077,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         version: "0021_realm_policies",
         description: "Previous passwords, and permanent account locks",
         sql: crate::credential_store::REALM_POLICY_MIGRATIONS,
+    },
+    Migration {
+        version: "0022_ldap",
+        description: "LDAP directories, the members imported from them and their synchronization",
+        sql: crate::directory_store::MIGRATIONS,
     },
     Migration {
         version: AUTHORIZATION_SERVICES,

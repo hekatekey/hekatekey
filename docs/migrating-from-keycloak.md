@@ -63,7 +63,8 @@ errors, nothing was written), `1` any other failure.
 | `standardFlowEnabled` | `authorization_code` (+ `refresh_token` unless `use.refresh.tokens` is `false`), `response_types: [code]`. |
 | `serviceAccountsEnabled` | `client_credentials`, and a service account: a user of the realm that is no account of a person (it cannot sign in and is in no member list). |
 | Service-account user (`serviceAccountClientId`) | The client's service account, with the same id (its tokens' `sub`), its attributes, groups, realm and client roles, and `enabled`. |
-| `realm-management` roles of users, groups, roles and service accounts | The same roles in Hekatekey's `realm-management` client. The ones Hekatekey does not have (`create-client`, `impersonation`, `*-authorization`, `*-organizations`) are reported and left out. Manage-identity-providers edits and deletes a provider, but adding one, changing its endpoints, keys or client id, or linking by email takes realm-admin. |
+| `realm-management` roles of users, groups, roles and service accounts | The same roles in Hekatekey's `realm-management` client. The ones Hekatekey does not have (`create-client`, `impersonation`, `*-organizations`) are reported and left out. Manage-identity-providers edits and deletes a provider, but adding one, changing its endpoints, keys or client id, or linking by email takes realm-admin. |
+| `authorizationServicesEnabled`, `authorizationSettings` | A resource server with its resources, scopes, policies and permissions, or none of them: see below. An administrator reads, edits and evaluates them; the `uma-ticket` grant and the Protection API do not exist yet, so no token carries what they decide. |
 | SAML client (`protocol: saml`) | A service provider of the organization, with the client's attributes: signatures, certificate, NameID format, assertion consumer and logout URLs, IdP-initiated sign-in. Its `clientId` is the entity id it sends. An attribute without effect is in the report. |
 | User attributes `saml.persistent.name.id.for.*` | The persistent NameID the user already has at a service provider. |
 | Active RS256 key of a realm with SAML clients | The key that realm signs SAML with, with its certificate, given `--unseal-passphrase-file`. Every other realm keeps the deployment's key. |
@@ -113,8 +114,8 @@ second realm gets a client of the same name. Point the application at
 ## Refused, skipped and unmapped
 
 Every item below appears in the report with its severity. The report does not
-yet mention everything it leaves out, such as organizations, authorization
-settings, event settings, client descriptions and role attributes: see the
+yet mention everything it leaves out, such as organizations,
+event settings, client descriptions and role attributes: see the
 import rows of the
 [parity matrix](keycloak-parity/admin-api.md) before relying on it.
 
@@ -144,7 +145,8 @@ import rows of the
 - A user whose username a member already has whom no import wrote, unless the
   email is the same too: they may be two people, so nothing of the member
   changes. Rename one of them, or give the member the email first.
-- Passwords of federated (LDAP/Kerberos) users, password hashes with an
+- Passwords of users of a federation provider that is not imported
+  (Kerberos, custom ones), password hashes with an
   unsupported algorithm or more than 1,000,000 PBKDF2 iterations (the user
   resets), HOTP and non-default TOTP devices (the user enrolls again), WebAuthn
   and other credential types.
@@ -156,6 +158,12 @@ import never takes an email away.
 **Unmapped (no Hekatekey equivalent; reported)**
 
 - Implicit flow: OAuth 2.1 removed it.
+- All the authorization settings of a client when any of them cannot be decided
+  as Keycloak would: a JavaScript policy (the `Default Policy` older releases
+  created is one: replace it before exporting), or a policy that names a role,
+  group, client, client scope or user the import does not have, or a realm role
+  called like a membership role. Without the policy, what the others grant
+  would not be what Keycloak granted.
 - Every other realm or client field and attribute that asks for something
   Hekatekey does not do, by name (`without effect in Hekatekey: …`). The Admin
   API keeps such a field and names it in the `Hekatekey-Without-Effect` header
@@ -170,7 +178,7 @@ import never takes an email away.
   `microprofile-jwt`, `organization`, `service_account`) and protocol mappers,
   those of SAML clients included
   (there is no way to add custom claims to tokens yet).
-- Identity providers, user federation, custom authentication flows, SMTP
+- Identity providers, custom authentication flows, SMTP
   settings (SMTP lives in `hekatekey.toml`), user required actions and linked
   identity-provider accounts.
 - Deployment-wide settings, unless `--apply-global-settings`.
@@ -194,6 +202,33 @@ import never takes an email away.
   export does not have it.
 - A client secret is registered for `client_secret_basic`; Keycloak also
   accepted `client_secret_post`.
+
+## LDAP directories
+
+A realm's LDAP directories are imported with their mappers, and their users
+stay linked to their entries and keep their ids. A directory is imported
+**disabled and without its bind password**, whatever the export has: the
+importer runs beside a sealed server and cannot encrypt it. To let its users
+sign in:
+
+1. Allow the connection in `hekatekey.toml` if the server is on a private
+   address or its certificate is from a private authority (see
+   [ldap.md](ldap.md#the-connection)).
+2. `GET` the component, set `bindCredential` to the password and `enabled` to
+   `true`, and `PUT` it back.
+
+Settings and mappers without behaviour in Hekatekey (Kerberos,
+`syncRegistrations`, `LDAP_ONLY` memberships, certificate mappers) are
+adjusted or left out, and reported. The groups and roles a `READ_ONLY` group
+or role mapper decides about are taken as the directory's: one that was given
+by hand in Keycloak, or that administers the realm, goes away when the user is
+next read. A directory the organization already has is left as it is by a later
+import.
+
+Whoever answers for a directory can sign in as its users, so two things differ
+for them, and are reported: `--role-map` gives them no role that manages the
+organization, and `trustEmail` is off, which leaves their email in the
+organization and not on the account (see [ldap.md](ldap.md#emails)).
 
 ## Re-running
 
