@@ -47,6 +47,8 @@ hekatekey_storage_contract::contract_tests! { open;
     identity::ownership_goes_from_an_owner_to_an_active_member,
     identity::create_group_hierarchy_and_list_members,
     identity::group_parent_must_belong_to_the_same_org,
+    identity::groups_end_with_the_membership,
+    identity::the_last_owner_keeps_their_groups,
     identity::an_account_without_an_email_belongs_to_one_organization,
     identity::an_empty_email_is_refused,
     identity::deleting_an_organization_deletes_its_accounts_without_an_email,

@@ -1094,6 +1094,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
             "SAML identity providers: settings, metadata URL, and the sign-in they are for",
         sql: saml_store::PROVIDER_MIGRATIONS,
     },
+    Migration {
+        version: "0026_memberships",
+        description: "Group memberships and provider links that end with the membership",
+        sql: crate::memberships::MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.

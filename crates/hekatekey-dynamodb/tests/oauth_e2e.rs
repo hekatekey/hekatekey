@@ -19,6 +19,7 @@ use hekatekey_identity::refresh::{
     FamilyRevocationReason, NewRefreshFamily, RefreshExchange, RefreshPolicy, RefreshRejection,
     RefreshRule,
 };
+use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::session::{SessionLimits, SessionRule};
 use hekatekey_identity::signing_key::{generate_signing_key, KeyEncryptionKey, SigningKeyState};
 use hekatekey_storage_contract::Stores;
@@ -345,6 +346,9 @@ async fn a_deleted_organization_leaves_no_client_behind() {
         .initial_access_tokens
         .create(org, "initial", Utc::now() + DAY, None, None);
     token.await.unwrap();
+    let member = (Role::Member, MemberStatus::Active);
+    let join = stores.orgs.add_member(org, user, member.0, member.1);
+    join.await.unwrap();
     let links = &stores.federated_identities;
     links.link(org, "https://idp", "s", user).await.unwrap();
     let authorization = &stores.authorization;

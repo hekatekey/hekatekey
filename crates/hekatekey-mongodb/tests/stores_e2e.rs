@@ -59,24 +59,6 @@ async fn count(db: &Db, collection: &str) -> u64 {
 }
 
 #[tokio::test]
-async fn group_memberships_end_with_the_membership() {
-    let Some(w) = world().await else { return };
-    let (org, ada) = (w.org().await, w.user(Some("ada@acme.test")).await);
-    w.join(org, ada).await;
-    let admins = w.groups.create_group(org, "Admins", None).await.unwrap();
-    let group = admins.group_id;
-    w.groups.add_group_member(org, group, ada).await.unwrap();
-
-    w.orgs.remove_member(org, ada).await.unwrap();
-    w.join(org, ada).await;
-    let groups = w.groups.list_groups_for_user(org, ada).await.unwrap();
-    assert!(groups.is_empty());
-    let members = w.groups.list_group_members(org, group).await.unwrap();
-    assert!(members.is_empty());
-    w.test.drop().await;
-}
-
-#[tokio::test]
 async fn one_of_several_accounts_gets_an_email() {
     let Some(w) = world().await else { return };
     let claims = (0..6).map(|_| {

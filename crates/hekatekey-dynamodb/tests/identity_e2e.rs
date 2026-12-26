@@ -182,9 +182,15 @@ async fn work_that_fails_does_not_hold_up_the_rest() {
     let (ada, acme) = (user(&stores, "ada@example.com").await, org(&stores).await);
     let session = sign_in(&stores, ada, acme).await;
     let gate = Expr::new("SET session_epoch = :one").value(":one", 1);
-    let key = Key::meta(format!("USER#{ada}"));
-    table.update(key, gate, None).await.unwrap().unwrap();
-    left_over(&table, "from a newer version", None, None).await;
+    let user = Key::meta(format!("USER#{ada}"));
+    table.update(user, gate, None).await.unwrap().unwrap();
+    // First in line, and only one is taken at a time.
+    let key = Key::meta("WORK#newer");
+    let newer = Item::new(key.clone(), "work")
+        .with("wpk", "CASCADE")
+        .with("wsk", "00000000000000000000")
+        .with("job", "from a newer version");
+    table.put(newer, None).await.unwrap();
     left_over(&table, "revoke_user", None, Some(ada)).await;
 
     let stamped = || async {
@@ -192,15 +198,18 @@ async fn work_that_fails_does_not_hold_up_the_rest() {
         let item = item.unwrap().unwrap();
         item.opt_time("revoked_at").unwrap().is_some()
     };
+    let mut failures = 0;
     for _ in 0..50 {
-        let _ = work::finish_pending(&table, 10).await;
+        failures += usize::from(work::finish_pending(&table, 1).await.is_err());
         if stamped().await {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     assert!(stamped().await);
-    assert!(work::finish_pending(&table, 10).await.is_err());
+    // It failed, and is kept for later.
+    assert!(failures > 0);
+    assert!(table.get(key).await.unwrap().is_some());
     drop_table(table).await;
 }
 
@@ -615,6 +624,23 @@ impl Intercept for Pause {
     }
 }
 
+type Paused = (Stores, mpsc::Receiver<()>, mpsc::Sender<()>);
+
+/// Stores of another instance, whose first transaction waits.
+fn paused(table: &Table) -> Paused {
+    let ((reached, is_reached), (go, go_on)) = (mpsc::channel(), mpsc::channel());
+    let pause = Pause(Mutex::new(Some((reached, go_on))));
+    let config = table.client().config().to_builder().interceptor(pause);
+    let slow = Table::new(Client::from_conf(config.build()), table.name());
+    (stores(&slow), is_reached, go)
+}
+
+async fn own(stores: &Stores, org: Uuid, user: Uuid) {
+    let (role, active) = (Role::Owner, MemberStatus::Active);
+    let added = stores.orgs.add_member(org, user, role, active).await;
+    added.unwrap();
+}
+
 /// An owner with a disabled account is being suspended. Before it is
 /// written, the account is enabled and the only other owner leaves.
 #[tokio::test(flavor = "multi_thread")]
@@ -622,32 +648,60 @@ async fn a_disabled_owner_enabled_meanwhile_is_not_suspended_as_the_last() {
     let Some(table) = test_table().await else {
         return;
     };
-    let stores_now = stores(&table);
-    let org = org(&stores_now).await;
-    let (back, other) = (person(&stores_now, 0).await, person(&stores_now, 1).await);
-    for owner in [back, other] {
-        let (role, active) = (Role::Owner, MemberStatus::Active);
-        let added = stores_now.orgs.add_member(org, owner, role, active);
-        added.await.unwrap();
-    }
-    let disable = |on| stores_now.admin.set_user_disabled(back, on);
+    let stores = stores(&table);
+    let org = org(&stores).await;
+    let (back, other) = (person(&stores, 0).await, person(&stores, 1).await);
+    own(&stores, org, back).await;
+    own(&stores, org, other).await;
+    let disable = |on| stores.admin.set_user_disabled(back, on);
     disable(true).await.unwrap();
 
-    let ((reached, is_reached), (go, go_on)) = (mpsc::channel(), mpsc::channel());
-    let pause = Pause(Mutex::new(Some((reached, go_on))));
-    let config = table.client().config().to_builder().interceptor(pause);
-    let slow = Table::new(Client::from_conf(config.build()), table.name());
-    let slow = stores(&slow).admin;
-    let suspended = tokio::spawn(async move { slow.set_member_suspended(org, back, true).await });
-    tokio::task::block_in_place(|| is_reached.recv()).unwrap();
+    let (slow, reached, go) = paused(&table);
+    let suspended =
+        tokio::spawn(async move { slow.admin.set_member_suspended(org, back, true).await });
+    tokio::task::block_in_place(|| reached.recv()).unwrap();
     disable(false).await.unwrap();
-    stores_now.orgs.remove_member(org, other).await.unwrap();
+    stores.orgs.remove_member(org, other).await.unwrap();
     go.send(()).unwrap();
 
     let refused = suspended.await.unwrap().unwrap_err();
     let last = Some(OrgRuleViolation::LastActiveOwner);
     assert_eq!(OrgRuleViolation::of(&refused), last);
-    let kept = stores_now.admin.get_member_record(org, back).await.unwrap();
+    let kept = stores.admin.get_member_record(org, back).await.unwrap();
+    assert!(kept.standing().is_usable_owner());
+    drop_table(table).await;
+}
+
+/// The removal of an owner takes more than one transaction. After the rule
+/// was checked and before the first of them, the other owner leaves.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_who_became_the_last_during_the_removal_stays() {
+    let Some(table) = test_table().await else {
+        return;
+    };
+    let stores = stores(&table);
+    let org = org(&stores).await;
+    let (going, other) = (person(&stores, 0).await, person(&stores, 1).await);
+    own(&stores, org, going).await;
+    own(&stores, org, other).await;
+    for n in 0..60 {
+        let name = format!("G{n}");
+        let group = stores.groups.create_group(org, &name, None);
+        let group = group.await.unwrap().group_id;
+        let added = stores.groups.add_group_member(org, group, going);
+        added.await.unwrap();
+    }
+
+    let (slow, reached, go) = paused(&table);
+    let removed = tokio::spawn(async move { slow.orgs.remove_member(org, going).await });
+    tokio::task::block_in_place(|| reached.recv()).unwrap();
+    stores.orgs.remove_member(org, other).await.unwrap();
+    go.send(()).unwrap();
+
+    let refused = removed.await.unwrap().unwrap_err();
+    let last = Some(OrgRuleViolation::LastActiveOwner);
+    assert_eq!(OrgRuleViolation::of(&refused), last);
+    let kept = stores.admin.get_member_record(org, going).await.unwrap();
     assert!(kept.standing().is_usable_owner());
     drop_table(table).await;
 }

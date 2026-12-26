@@ -614,22 +614,32 @@ impl RefreshTokenStorage for DynamoRefreshTokenStore {
             self.table.update(key(), all, Some(Expr::exists())).await?;
             return Ok(());
         };
-        // The session the last revocation kept as well: what stayed stays.
-        let same = Expr::new("families_kept_session = :kept").value(":kept", session);
-        if self
-            .table
-            .update(key(), moved(""), Some(same))
-            .await?
-            .is_none()
-        {
+        for attempt in 0..MAX_RACES {
+            // The session the last revocation kept as well: what stayed stays.
+            let same = Expr::new("families_kept_session = :kept").value(":kept", session);
+            let update = self.table.update(key(), moved(""), Some(same));
+            if update.await?.is_some() {
+                return Ok(());
+            }
             let kept = moved(
                 ", families_kept_session = :kept, \
                  families_kept_from = if_not_exists(family_epoch, :zero)",
             )
             .value(":kept", session);
-            self.table.update(key(), kept, Some(Expr::exists())).await?;
+            // Unless another call has kept it since: from here on would lose
+            // what it kept.
+            let other = Expr::exists().and(
+                "attribute_not_exists(families_kept_session) OR families_kept_session <> :kept",
+            );
+            if self.table.update(key(), kept, Some(other)).await?.is_some() {
+                return Ok(());
+            }
+            if self.table.get(key()).await?.is_none() {
+                return Ok(());
+            }
+            backoff(attempt).await;
         }
-        Ok(())
+        Err(lost_race("refresh families"))
     }
 
     /// Moves the epoch of the organization, or of the member in it.
