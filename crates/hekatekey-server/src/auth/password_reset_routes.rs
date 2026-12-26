@@ -43,7 +43,7 @@ use hekatekey_identity::password_reset::{
     generate_password_reset_token, hash_password_reset_token, is_well_formed_password_reset_token,
     may_request_password_reset, password_reset_path, password_reset_state,
     password_reset_token_matches, PasswordResetState, DEFAULT_MAX_PASSWORD_RESETS_PER_WINDOW,
-    DEFAULT_PASSWORD_RESET_TTL_MINUTES, PASSWORD_RESET_WINDOW_MINUTES,
+    PASSWORD_RESET_WINDOW_MINUTES,
 };
 use hekatekey_identity::scim::precis::user_name_key;
 use serde::{Deserialize, Serialize};
@@ -153,7 +153,11 @@ pub async fn forgot_password(
         if let Ok(Some(user)) =
             super::sign_in_name::resolve(&auth, body.organization_id, &name).await
         {
-            match issue_password_reset(&auth, &user).await {
+            let sent = match link_ttl(&auth, body.organization_id, user.user_id).await {
+                Ok(ttl) => issue_password_reset(&auth, &user, ttl).await,
+                Err(e) => Err(e),
+            };
+            match sent {
                 Ok(true) => {
                     record(
                         &auth,
@@ -179,12 +183,35 @@ pub async fn forgot_password(
         .into_response())
 }
 
+/// How long a reset link `user_id` asks for is good: `org_id`'s own, or the
+/// shortest among the account's organizations when none is named.
+async fn link_ttl(
+    auth: &HekatekeyState,
+    org_id: Option<Uuid>,
+    user_id: Uuid,
+) -> Result<Duration, ApiError> {
+    if let Some(org_id) = org_id {
+        return Ok(auth.org_settings(org_id).await?.user_link_ttl);
+    }
+    let mut shortest: Option<Duration> = None;
+    for organization in super::routes::active_organizations(auth, user_id).await? {
+        let settings = auth.org_settings(organization.organization_id).await?;
+        let ttl = settings.user_link_ttl;
+        shortest = Some(shortest.map_or(ttl, |shortest| shortest.min(ttl)));
+    }
+    match shortest {
+        Some(ttl) => Ok(ttl),
+        None => Ok(auth.global_settings().await?.user_link_ttl),
+    }
+}
+
 /// Everything `forgot` does after answering: whether a link was sent. Each
 /// early `Ok(false)` is a case the requester must not be able to
 /// tell apart from a sent link.
 pub(crate) async fn issue_password_reset(
     auth: &HekatekeyState,
     user: &User,
+    lasting: Duration,
 ) -> Result<bool, ApiError> {
     let email = match &user.email {
         Some(email) => Some(email.clone()),
@@ -230,16 +257,12 @@ pub(crate) async fn issue_password_reset(
 
     let token = generate_password_reset_token();
     auth.password_resets
-        .create_password_reset(
-            user.user_id,
-            &hash_password_reset_token(&token),
-            Duration::minutes(DEFAULT_PASSWORD_RESET_TTL_MINUTES),
-        )
+        .create_password_reset(user.user_id, &hash_password_reset_token(&token), lasting)
         .await
         .map_err(|e| internal_error("password reset: creating the token", e))?;
 
     let link = public_link(base_url, &password_reset_path(&token));
-    let message = password_reset_email(email, &link, DEFAULT_PASSWORD_RESET_TTL_MINUTES);
+    let message = password_reset_email(email, &link, lasting.num_minutes());
     auth.mailer(&settings)
         .send(&message)
         .await

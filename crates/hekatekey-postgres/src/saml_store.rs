@@ -1058,7 +1058,8 @@ impl SamlSessionStore for PgSamlStore {
             "SELECT EXISTS (SELECT 1 FROM hekatekey_saml_session_participants p \
              JOIN hekatekey_sessions s ON s.session_id = p.session_id \
              WHERE p.org_id = $1 AND p.sp_id = $2 AND p.name_id = $3 AND p.finished_at IS NULL \
-               AND s.revoked_at IS NULL AND s.expires_at > now())",
+               AND s.revoked_at IS NULL AND s.expires_at > now() \
+               AND (s.idle_expires_at IS NULL OR s.idle_expires_at > now()))",
         )
         .bind(org_id)
         .bind(sp_id)

@@ -367,7 +367,7 @@ async fn keycloak_users_sign_in_with_their_original_passwords_and_are_rehashed()
             .await
             .unwrap();
     assert_eq!(settings["accessTokenTtlSeconds"], 600);
-    assert_eq!(settings["sessionTtlHours"], 10);
+    assert_eq!(settings["sessions"]["maxSeconds"], 36_000);
     assert_eq!(settings["signingAlgorithm"], "RS256");
     assert_eq!(settings["loginWithEmailAllowed"], true);
     assert_eq!(settings["registrationEmailAsUsername"], false);

@@ -194,6 +194,33 @@ impl World {
         self.sync(directory, "triggerFullSync").await
     }
 
+    /// Lifetimes of the realm: remembered or not, sessions differ.
+    async fn lifetimes(&self) {
+        let limits = json!({
+            "rememberMe": true, "ssoSessionIdleTimeout": 1800, "ssoSessionMaxLifespan": 3600,
+            "ssoSessionIdleTimeoutRememberMe": 7200, "ssoSessionMaxLifespanRememberMe": 86400,
+        });
+        let set = self.admin(Method::PUT, "", limits).await;
+        assert_eq!(set.status, 204, "{}", set.text);
+    }
+
+    /// Whether each session of a user is remembered, and its hours at most.
+    async fn sessions_of(&self, name: &str) -> Vec<(bool, i64)> {
+        let sql = "SELECT remember_me, \
+                   round(extract(epoch FROM expires_at - created_at) / 3600)::bigint \
+                   FROM hekatekey_sessions WHERE user_id = $1::uuid ORDER BY created_at";
+        let id = self.id_of(name).await;
+        let sessions = sqlx::query_as(sql).bind(id).fetch_all(&self.pool).await;
+        sessions.unwrap()
+    }
+
+    /// Fill in the sign-in page and ask to be remembered.
+    async fn remembered(&self, browser: &Browser, name: &str) -> Landing {
+        let (login, _) = self.login_page(browser).await;
+        let fields = [("email", name), ("password", SECRET), ("rememberMe", "on")];
+        browser.submit(&login, &fields, None).await
+    }
+
     async fn login_page(&self, browser: &Browser) -> (Page, Authorize) {
         let request = Authorize::new(&self.client.0, REDIRECT)
             .set("scope", "openid profile email offline_access");
@@ -427,6 +454,21 @@ async fn a_directorys_user_signs_in_and_is_imported_once() {
     world.ldap.set(&moved, "userPassword", &["another one"]);
     world.is_refused("ana.souza", SECRET).await;
     assert_eq!(world.try_in("ana.souza", "another one").await, Signed::In);
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directorys_session_lasts_as_the_realm_says() {
+    let Some(world) = world("ldap_lifetimes").await else {
+        return;
+    };
+    world.lifetimes().await;
+    world.ldap.add_person("ana", SECRET);
+    world.connect(&[]).await;
+    assert_eq!(world.try_in("ana", SECRET).await, Signed::In);
+    let browser = Browser::new(&world.app);
+    world.remembered(&browser, "ana").await;
+    assert_eq!(world.sessions_of("ana").await, [(false, 1), (true, 24)]);
     world.done().await;
 }
 
@@ -1063,9 +1105,9 @@ async fn active_directory_makes_a_user_choose_a_new_password() {
     assert_eq!(changed.status, 204, "{}", changed.text);
 
     world.is_refused("ana", "wrong password").await;
+    world.lifetimes().await;
     let browser = Browser::new(&world.app);
-    let (login, _) = world.login_page(&browser).await;
-    let form = browser.login(&login, "ana", SECRET).await.page();
+    let form = world.remembered(&browser, "ana").await.page();
     assert!(form.has("input[name=password-new]"), "{}", form.body);
     // No session before that.
     let me = browser.get(&world.app.url("/auth/me")).await;
@@ -1084,6 +1126,7 @@ async fn active_directory_makes_a_user_choose_a_new_password() {
     let landing = browser.approve(&consent).await;
     assert!(landing.param("code").is_some());
     assert_eq!(landing.param("kc_action_status"), None);
+    assert_eq!(world.sessions_of("ana").await, [(true, 24)]);
 
     let ana = dn("ana");
     let kept = |name: &str| world.ldap.values(&ana, name);

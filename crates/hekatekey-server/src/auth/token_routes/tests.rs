@@ -19,7 +19,11 @@ fn settings_default_sensibly_and_are_clamped_when_used() {
     let defaults = config();
     assert_eq!(defaults.audience(), "https://id.example.test");
     assert_eq!(defaults.access_token_ttl(), Duration::minutes(10));
-    assert_eq!(defaults.refresh_policy(), RefreshPolicy::default());
+    let refresh = defaults
+        .settings
+        .sessions
+        .refresh(false, false, &ClientLifetimes::default());
+    assert_eq!(refresh, RefreshPolicy::default());
     assert_eq!(defaults.clock_leeway(), Duration::seconds(30));
     assert_eq!(defaults.settings.key_admin_org, None);
 

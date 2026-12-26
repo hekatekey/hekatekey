@@ -398,7 +398,7 @@ async fn present(
         // The POSTed request is used up either way.
         let _ = state.logout.store.complete_request(id, Utc::now()).await;
     }
-    let browser = match interaction::browser_session(state, headers).await {
+    let browser = match interaction::browser_session_to_end(state, headers).await {
         Ok(browser) => browser,
         Err(e) => return e.into_response(),
     };
@@ -576,7 +576,7 @@ pub async fn logout_confirm(
     }
     let locale = render::locale_for(&headers, &request.ui_locales, None);
     let client = client_of(&state, &request).await;
-    let browser = match interaction::browser_session(&state, &headers).await {
+    let browser = match interaction::browser_session_to_end(&state, &headers).await {
         Ok(browser) => browser,
         Err(e) => return e.into_response(),
     };

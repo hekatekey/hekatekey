@@ -79,6 +79,7 @@ use hekatekey_identity::refresh::{
     NewRefreshFamily,
 };
 use hekatekey_identity::role::MemberStatus;
+use hekatekey_identity::session::{SessionLimits, SessionToken};
 use hekatekey_identity::token::{parse_scope_string, AccessTokenGrant, TokenSubjectKind};
 
 use super::authenticator::{
@@ -86,8 +87,8 @@ use super::authenticator::{
 };
 use super::settings::{IssuerKeys, TrustedAssertionIssuer};
 use crate::auth::token_routes::{
-    org_config, role_scopes, token_response, token_type_of, ClaimExtras, OAuthError, TokenRequest,
-    TokenResponse,
+    org_config, role_scopes, token_response, token_type_of, ClaimExtras, OAuthError, TokenConfig,
+    TokenRequest, TokenResponse,
 };
 use crate::state::HekatekeyState;
 use hekatekey_resource::dpop::VerifiedProof;
@@ -355,7 +356,7 @@ async fn client_credentials(
                 client_id: client.client.client_id.clone(),
                 role: None,
                 family_id: None,
-                ttl: config.access_token_ttl(),
+                ttl: config.access_token_ttl_for(&client.lifetimes),
                 more_audiences: Vec::new(),
                 auth_time: None,
                 acr: None,
@@ -609,22 +610,30 @@ async fn jwt_bearer(
         }
     };
 
-    // A session and family behind the token, as long as the token.
-    let ttl = config.access_token_ttl();
+    // A session and family behind the token, as long as the token, which a
+    // session of the organization must be able to last. Nobody uses this one.
+    let limits = config.settings.sessions.session(false);
+    let ttl = config
+        .access_token_ttl_for(&client.lifetimes)
+        .min(limits.idle.unwrap_or(limits.max))
+        .min(limits.max);
     let session = state
         .sessions
         .create_session(
             // Nobody holds the token: this session has no browser.
-            hekatekey_identity::session::SessionToken::generate().session_id(),
+            SessionToken::generate().session_id(),
             user_id,
             org_id,
-            ttl,
+            SessionLimits::lasting(ttl),
             None,
             Some("jwt-bearer grant"),
         )
         .await
         .map_err(|e| OAuthError::server("starting a session", e))?;
-    let policy = config.refresh_policy();
+    let policy = config
+        .settings
+        .sessions
+        .refresh(false, false, &client.lifetimes);
     let absolute = family_absolute_expiry(now, policy, session.expires_at);
     let unreturned = generate_refresh_token();
     let family = state
@@ -668,7 +677,7 @@ async fn jwt_bearer(
                 client_id: client.client.client_id.clone(),
                 role: Some(membership.role),
                 family_id: Some(family.family_id),
-                ttl,
+                ttl: TokenConfig::within(ttl, absolute),
                 more_audiences: Vec::new(),
                 auth_time: None,
                 acr: None,

@@ -22,7 +22,7 @@ pub(super) async fn sign_in_for(
     client_ctx: &ClientContext,
     request: &BackchannelRequest,
 ) -> Response {
-    let settings = match state.global_settings().await {
+    let settings = match state.org_settings(request.org_id).await {
         Ok(settings) => settings,
         Err(e) => return e.into_response(),
     };

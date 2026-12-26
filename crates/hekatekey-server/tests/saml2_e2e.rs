@@ -27,7 +27,9 @@ use hekatekey_identity::signing_key::{
     generate_signing_key_for, open_private_key, KeyEncryptionKey, KeyEncryptionKeyRing,
     SigningAlgorithm,
 };
-use hekatekey_server::testing::oidc::{signup, Browser, Page, User};
+use hekatekey_server::testing::oidc::{
+    make_operator, set_organization, signup, Browser, Page, User,
+};
 use hekatekey_server::testing::scim::provision;
 use hekatekey_server::testing::{isolated_pool, spawn, App};
 use hekatekey_server::{router, HekatekeyState};
@@ -814,6 +816,29 @@ async fn a_signed_out_browser_signs_in_and_returns_to_the_service_provider() {
     let again = browser.login(&login, &acme.owner.email, PASSWORD).await;
     assert_eq!(again.page().status, 400);
 
+    pool.close().await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_sign_in_takes_as_long_as_its_organization_allows() {
+    let Some((pool, db)) = isolated_pool("saml_sign_in_time").await else {
+        return;
+    };
+    let acme = Acme::new(&pool).await;
+    make_operator(&acme.app, &acme.owner).await;
+    let settings = json!({ "interactionTtlSeconds": 120 });
+    set_organization(&acme.app, &acme.owner, settings).await;
+    let (_, login) = acme.open(&Browser::new(&acme.app), &[]).await;
+    assert!(login.has("input[name=password]"), "{}", login.url);
+    let allowed: i64 = sqlx::query_scalar(
+        "SELECT round(extract(epoch FROM expires_at - created_at))::bigint \
+         FROM hekatekey_interactions",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(allowed, 120);
     pool.close().await;
     db.cleanup().await;
 }

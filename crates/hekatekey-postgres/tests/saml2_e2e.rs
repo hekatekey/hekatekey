@@ -20,7 +20,7 @@ use hekatekey_identity::saml::{
     SamlServiceProviderStore, SamlSigningAlgorithm, SamlXmlSigner, UpdateSamlIdentityProvider,
     UpdateSamlServiceProvider, DEFAULT_SAML_CLOCK_SKEW_SECONDS, NAMEID_FORMAT_EMAIL,
 };
-use hekatekey_identity::session::SessionStore;
+use hekatekey_identity::session::{SessionLimits, SessionStore};
 use hekatekey_identity::signing_key::{
     generate_signing_key_for, open_private_key, KeyEncryptionKey, KeyEncryptionKeyRing,
     SigningAlgorithm,
@@ -412,7 +412,7 @@ async fn saml2_sp_initiated_login_acs_session_and_replay_rejection() {
             Uuid::new_v4(),
             user.user_id,
             org.org_id,
-            Duration::hours(1),
+            SessionLimits::lasting(Duration::hours(1)),
             None,
             None,
         )

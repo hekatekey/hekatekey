@@ -61,6 +61,7 @@ pub(crate) async fn login(
     interaction: &mut Interaction,
     name: &str,
     password: &str,
+    remember_me: bool,
 ) -> Result<Outcome, ApiError> {
     if login_hardening::enforce_rate_limit(state, "login", client_ctx)
         .await
@@ -70,6 +71,7 @@ pub(crate) async fn login(
     }
     let name = name.trim().to_lowercase();
     interaction.state.login_name = Some(name.clone()).filter(|name| name.len() <= 320);
+    interaction.state.remember_me = remember_me;
     let client = authorize::client_of(state, &interaction.state.request).await?;
     let org = sign_in_name::organization_of(state, &client).await?;
     let known = sign_in_name::resolve(state, org, &name).await?;
@@ -575,6 +577,14 @@ pub async fn login_page(
         Ok(Some(session)) => sign_in_name_of(&state, sign_in_org, Some(session.user_id)).await,
         _ => None,
     };
+    // Offered where the session is known to be one organization's.
+    let remember_me = match sign_in_org {
+        Some(org) => match state.org_settings(org).await {
+            Ok(settings) => settings.tokens.sessions.remember_me == Some(true),
+            Err(e) => return e.into_response(),
+        },
+        None => false,
+    };
     let org = theme_org(&state, &interaction, client.as_ref()).await;
     let base = render::base_path(&state).await;
     let identity_providers: Vec<Value> = match org {
@@ -622,6 +632,8 @@ pub async fn login_page(
                         .or(signed_in),
                 },
                 "sign_in_with": asked_for,
+                "remember_me": remember_me,
+                "remembered": interaction.state.remember_me,
                 "identity_providers": identity_providers,
             })
         },
@@ -753,7 +765,16 @@ pub async fn login_submit(
         .flatten()
         .unwrap_or_default()
         .to_string();
-    match login(&state, &client_ctx, &mut interaction, &email, &password).await {
+    let remember_me = params.get("rememberMe").ok().flatten().is_some();
+    let signed_in = login(
+        &state,
+        &client_ctx,
+        &mut interaction,
+        &email,
+        &password,
+        remember_me,
+    );
+    match signed_in.await {
         Ok(Outcome::Advanced) => {
             authorize::run_interaction(&state, &headers, &client_ctx, interaction).await
         }

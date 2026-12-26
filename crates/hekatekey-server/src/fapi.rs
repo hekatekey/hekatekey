@@ -68,6 +68,7 @@
 
 use hekatekey_identity::jose::JwsAlgorithm;
 use hekatekey_identity::oauth_client::{OAuthClient, TokenEndpointAuthMethod};
+use hekatekey_identity::session_lifetimes::ClientLifetimes;
 use hekatekey_identity::signing_key::SigningAlgorithm;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -180,14 +181,23 @@ pub(crate) async fn profile_for(
     state: &HekatekeyState,
     client: &OAuthClient,
 ) -> Result<FapiProfile, ApiError> {
+    Ok(profile_and_lifetimes(state, client).await?.0)
+}
+
+/// [`profile_for`], with the client's own lifetimes.
+pub(crate) async fn profile_and_lifetimes(
+    state: &HekatekeyState,
+    client: &OAuthClient,
+) -> Result<(FapiProfile, ClientLifetimes), ApiError> {
     let settings = match client.org_id {
         Some(org) => state.org_settings(org).await?,
         None => state.global_settings().await?,
     };
     let policy = crate::oauth::resources::client_policy(state, client).await?;
-    Ok(settings
+    let profile = settings
         .fapi_profile
-        .max(policy.fapi_profile.unwrap_or_default()))
+        .max(policy.fapi_profile.unwrap_or_default());
+    Ok((profile, policy.lifetimes))
 }
 
 #[cfg(test)]

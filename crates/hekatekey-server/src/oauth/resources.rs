@@ -11,6 +11,8 @@
 //!   never the client itself — so dynamic registration can never set it.
 //!   Platform operators only (`/admin/oauth-clients/{client_id}/policy`).
 
+use std::sync::Arc;
+
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -20,13 +22,16 @@ use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::authorization::{validate_resource_indicator, ResourceServer};
 use hekatekey_identity::oauth_client::{validate_redirect_uri, ApplicationType, OAuthClient};
 use hekatekey_identity::role::Role;
+use hekatekey_identity::session_lifetimes::ClientLifetimes;
 use hekatekey_identity::storage::StoredClientPolicy;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::auth::login_hardening::{record_action, ClientContext};
+use crate::auth::token_routes::TokenSettings;
 use crate::auth::{CurrentUser, HekatekeyState};
+use crate::settings::EffectiveSettings;
 use crate::{internal_error, ApiError, ErrorResponse};
 
 // ── client policies ──────────────────────────────────────────────────────
@@ -69,6 +74,13 @@ pub struct ClientPolicy {
     /// the client's redirect URIs.
     #[serde(default)]
     pub web_origins: Vec<String>,
+    /// Token and session lifetimes of the client's own, in seconds:
+    /// `accessTokenSeconds` (60 to the deployment's), `sessionIdleSeconds`,
+    /// `sessionMaxSeconds`, `offlineSessionIdleSeconds` and
+    /// `offlineSessionMaxSeconds`. What is absent follows the organization.
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub lifetimes: ClientLifetimes,
 }
 
 fn yes() -> bool {
@@ -93,6 +105,7 @@ impl From<StoredClientPolicy> for ClientPolicy {
                 .fapi_profile
                 .and_then(|raw| serde_json::from_value(serde_json::Value::String(raw)).ok()),
             web_origins: stored.web_origins,
+            lifetimes: stored.lifetimes,
         }
     }
 }
@@ -109,12 +122,19 @@ impl ClientPolicy {
                 .fapi_profile
                 .map(|profile| profile.as_str().to_string()),
             web_origins: self.web_origins.clone(),
+            lifetimes: self.lifetimes.clone(),
         }
     }
 
-    /// Every problem with this policy.
-    pub fn problems(&self) -> Vec<String> {
-        let mut problems = Vec::new();
+    /// Every problem with this policy, and with the lifetimes it changes
+    /// from `before`, for a client of an organization with `tokens`.
+    pub fn problems(&self, before: &ClientLifetimes, tokens: &TokenSettings) -> Vec<String> {
+        let mut problems: Vec<String> = self
+            .lifetimes
+            .problems(before, tokens.longest_access_token_ttl, &tokens.sessions)
+            .into_iter()
+            .map(|problem| format!("lifetimes.{problem}"))
+            .collect();
         if let Some(uri) = &self.headless_login_uri {
             if !self.first_party {
                 problems.push(
@@ -199,7 +219,34 @@ pub async fn get_client_policy(
 ) -> Result<Json<ClientPolicy>, ApiError> {
     crate::auth::settings_routes::require_operator(&state, &user).await?;
     let client = existing_client(&state, &client_id).await?;
-    Ok(Json(client_policy(&state, &client).await?))
+    Ok(Json(shown_policy(&state, &client).await?))
+}
+
+/// The settings for a client of `org_id`, or the deployment's for a client
+/// of none.
+pub(crate) async fn settings_of(
+    state: &HekatekeyState,
+    org_id: Option<Uuid>,
+) -> Result<Arc<EffectiveSettings>, ApiError> {
+    match org_id {
+        Some(org_id) => state.org_settings(org_id).await,
+        None => state.global_settings().await,
+    }
+}
+
+/// The policy as it is in force: one stored when the deployment's access
+/// tokens lasted longer is capped by it.
+async fn shown_policy(
+    state: &HekatekeyState,
+    client: &OAuthClient,
+) -> Result<ClientPolicy, ApiError> {
+    let mut policy = client_policy(state, client).await?;
+    let longest = settings_of(state, client.org_id)
+        .await?
+        .tokens
+        .longest_access_token_ttl;
+    policy.lifetimes = policy.lifetimes.in_force(longest);
+    Ok(policy)
 }
 
 /// Replace a client's provider policy (platform operators only).
@@ -218,7 +265,9 @@ pub async fn put_client_policy(
 ) -> Result<Json<ClientPolicy>, ApiError> {
     crate::auth::settings_routes::require_operator(&state, &user).await?;
     let client = existing_client(&state, &client_id).await?;
-    let problems = policy.problems();
+    let before = client_policy(&state, &client).await?;
+    let settings = settings_of(&state, client.org_id).await?;
+    let problems = policy.problems(&before.lifetimes, &settings.tokens);
     if !problems.is_empty() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, problems.join("; ")));
     }
@@ -238,7 +287,7 @@ pub async fn put_client_policy(
         serde_json::json!({ "clientId": client.client_id }),
     )
     .await;
-    Ok(Json(client_policy(&state, &client).await?))
+    Ok(Json(shown_policy(&state, &client).await?))
 }
 
 /// What deleting a client ends: its refresh families (and with them every
@@ -649,7 +698,9 @@ mod tests {
             headless_origins: vec!["https://app.example/".into(), "http://evil.example".into()],
             ..ClientPolicy::default()
         };
-        let problems = bad.problems().join("; ");
+        let problems = bad
+            .problems(&ClientLifetimes::default(), &TokenSettings::default())
+            .join("; ");
         assert!(problems.contains("only first-party"));
         assert!(problems.contains("https URL"));
         assert!(problems.contains("https://app.example/"));
@@ -660,6 +711,8 @@ mod tests {
             headless_origins: vec!["https://app.example".into(), "http://localhost:3000".into()],
             ..ClientPolicy::default()
         };
-        assert!(good.problems().is_empty());
+        assert!(good
+            .problems(&ClientLifetimes::default(), &TokenSettings::default())
+            .is_empty());
     }
 }

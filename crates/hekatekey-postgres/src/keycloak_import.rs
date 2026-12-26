@@ -491,6 +491,7 @@ async fn write_client(
             first_party: client.first_party,
             require_pkce: client.require_pkce,
             web_origins: client.web_origins.clone(),
+            lifetimes: client.lifetimes.clone(),
             ..StoredClientPolicy::default()
         },
         None,

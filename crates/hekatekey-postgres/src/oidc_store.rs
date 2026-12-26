@@ -12,6 +12,7 @@
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::oidc::{Address, UserProfile};
+use hekatekey_identity::session_lifetimes::ClientLifetimes;
 pub use hekatekey_identity::storage::{InteractionRow, SessionAuthentication, StoredClientPolicy};
 use sqlx::types::Json;
 use sqlx::{PgPool, Row};
@@ -269,7 +270,7 @@ impl PgOidcStore {
     pub async fn client_policy(&self, client_id: &str) -> Result<StoredClientPolicy, Error> {
         let Some(row) = sqlx::query(
             "SELECT first_party, require_pkce, all_organizations, headless_login_uri, \
-                    headless_origins, fapi_profile, web_origins \
+                    headless_origins, fapi_profile, web_origins, lifetimes \
              FROM hekatekey_oauth_client_policies WHERE client_id = $1",
         )
         .bind(client_id)
@@ -287,6 +288,11 @@ impl PgOidcStore {
             headless_origins: row.try_get("headless_origins").map_err(db_err)?,
             fapi_profile: row.try_get("fapi_profile").map_err(db_err)?,
             web_origins: row.try_get("web_origins").map_err(db_err)?,
+            lifetimes: row
+                .try_get::<Option<Json<ClientLifetimes>>, _>("lifetimes")
+                .map_err(db_err)?
+                .map(|Json(lifetimes)| lifetimes)
+                .unwrap_or_default(),
         })
     }
 
@@ -468,11 +474,12 @@ where
     sqlx::query(
         "INSERT INTO hekatekey_oauth_client_policies \
                 (client_id, first_party, require_pkce, all_organizations, headless_login_uri, \
-                 headless_origins, updated_by, fapi_profile, web_origins) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+                 headless_origins, updated_by, fapi_profile, web_origins, lifetimes) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
              ON CONFLICT (client_id) DO UPDATE SET first_party = $2, require_pkce = $3, \
                  all_organizations = $4, headless_login_uri = $5, headless_origins = $6, \
-                 updated_by = $7, fapi_profile = $8, web_origins = $9, updated_at = now()",
+                 updated_by = $7, fapi_profile = $8, web_origins = $9, lifetimes = $10, \
+                 updated_at = now()",
     )
     .bind(client_id)
     .bind(policy.first_party)
@@ -483,6 +490,7 @@ where
     .bind(updated_by)
     .bind(&policy.fapi_profile)
     .bind(&policy.web_origins)
+    .bind(Json(&policy.lifetimes))
     .execute(executor)
     .await
     .map_err(db_err)?;

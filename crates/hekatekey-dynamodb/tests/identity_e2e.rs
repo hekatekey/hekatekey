@@ -13,6 +13,7 @@ use hekatekey_dynamodb::{work, Item, Key, Table};
 use hekatekey_identity::audit::{AuditEventType, AuditQuery, NewAuditEvent};
 use hekatekey_identity::mfa::generate_current_totp_code;
 use hekatekey_identity::role::{MemberStatus, Role};
+use hekatekey_identity::session::SessionLimits;
 use hekatekey_storage_contract::Stores;
 use support::{drop_table, stores, test_table};
 use uuid::Uuid;
@@ -63,9 +64,14 @@ async fn join(stores: &Stores, org: Uuid, user: Uuid) {
 }
 
 async fn sign_in(stores: &Stores, user: Uuid, org: Uuid) -> Uuid {
-    let session = stores
-        .sessions
-        .create_session(Uuid::new_v4(), user, org, HOUR, None, None);
+    let session = stores.sessions.create_session(
+        Uuid::new_v4(),
+        user,
+        org,
+        SessionLimits::lasting(HOUR),
+        None,
+        None,
+    );
     session.await.unwrap().session_id
 }
 
@@ -559,7 +565,14 @@ async fn many_people_sign_in_to_one_organization_at_once() {
     for user in users {
         let sessions = stores.sessions.clone();
         tasks.push(tokio::spawn(async move {
-            let session = sessions.create_session(Uuid::new_v4(), user, acme, HOUR, None, None);
+            let session = sessions.create_session(
+                Uuid::new_v4(),
+                user,
+                acme,
+                SessionLimits::lasting(HOUR),
+                None,
+                None,
+            );
             session.await.unwrap();
         }));
     }

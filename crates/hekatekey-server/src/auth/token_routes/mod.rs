@@ -97,9 +97,12 @@ use hekatekey_identity::mtls::{thumbprints_match, ClientCertificate};
 use hekatekey_identity::refresh::{
     family_absolute_expiry, generate_refresh_token, hash_refresh_token, is_family_live,
     is_refresh_token_active, looks_like_refresh_token, next_idle_expiry, FamilyRevocationReason,
-    NewRefreshFamily, RefreshExchange, RefreshFamily, RefreshPolicy, RefreshRejection,
+    FamilyStatus, NewRefreshFamily, RefreshExchange, RefreshFamily, RefreshPolicy,
+    RefreshRejection, RefreshRule, RefreshTokenRecord,
 };
 use hekatekey_identity::role::{MemberStatus, Role};
+use hekatekey_identity::session::SessionLife;
+use hekatekey_identity::session_lifetimes::{ClientLifetimes, SessionLifetimes};
 use hekatekey_identity::signing_key::{
     activation_delay, generate_signing_key_for, is_due, open_private_key, open_signer,
     publishable_jwks, retirement_delay, rotate_signing_key_for, seal_private_key, Jwks,
@@ -159,11 +162,13 @@ pub struct TokenSettings {
     /// Access-token lifetime. Default 10 minutes; clamped to 1 minute ..=
     /// 1 hour when used.
     pub access_token_ttl: Duration,
-    /// A refresh token unused this long expires. Default 14 days.
-    pub refresh_idle_timeout: Duration,
-    /// A refresh family expires this long after sign-in however often it
-    /// is refreshed — and never after its session. Default 30 days.
-    pub refresh_absolute_lifetime: Duration,
+    /// The deployment's `access_token_ttl`: signing keys retire on its
+    /// schedule, so no organization or client gets a longer token.
+    pub longest_access_token_ttl: Duration,
+    /// How long sessions, and the refresh tokens in them, last. By default
+    /// a session lasts a week, and a refresh token 14 days without use and
+    /// 30 in all, never past its session.
+    pub sessions: SessionLifetimes,
     /// The JWS algorithm of access tokens. Default ML-DSA-65 (FIPS 204);
     /// ES256, RS256, PS256 and ML-DSA-87 also implemented.
     pub signing_algorithm: SigningAlgorithm,
@@ -258,8 +263,8 @@ impl Default for TokenSettings {
         TokenSettings {
             audience: None,
             access_token_ttl: Duration::minutes(10),
-            refresh_idle_timeout: refresh.idle_timeout,
-            refresh_absolute_lifetime: refresh.absolute_lifetime,
+            longest_access_token_ttl: Duration::minutes(10),
+            sessions: SessionLifetimes::new(Duration::hours(168), None, refresh),
             signing_algorithm: SigningAlgorithm::MlDsa65,
             response_signing_algorithm: SigningAlgorithm::MlDsa65,
             max_response_jwt_ttl: Duration::hours(1),
@@ -324,11 +329,18 @@ impl TokenConfig {
         )
     }
 
-    pub fn refresh_policy(&self) -> RefreshPolicy {
-        RefreshPolicy {
-            idle_timeout: self.settings.refresh_idle_timeout,
-            absolute_lifetime: self.settings.refresh_absolute_lifetime,
-        }
+    /// The access-token lifetime of a client with `own` lifetimes.
+    pub fn access_token_ttl_for(&self, own: &ClientLifetimes) -> Duration {
+        own.access_token(
+            self.access_token_ttl(),
+            self.settings.longest_access_token_ttl,
+        )
+    }
+
+    /// `ttl`, or until `ends_at` when that is sooner: the tokens of a grant
+    /// do not outlive it.
+    pub(crate) fn within(ttl: Duration, ends_at: DateTime<Utc>) -> Duration {
+        ttl.min(ends_at - Utc::now()).max(Duration::seconds(1))
     }
 
     /// How long a new key is published before it signs: every key set an

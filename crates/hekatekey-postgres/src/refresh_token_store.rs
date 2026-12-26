@@ -16,15 +16,16 @@
 //! commit (and are flushed) together.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::audit::NewAuditEvent;
 use hekatekey_identity::client::ScopeSet;
 use hekatekey_identity::refresh::{
     evaluate_refresh, AccessTokenDenylist, FamilyRevocationReason, FamilyStatus, GrantContext,
-    NewRefreshFamily, RefreshDecision, RefreshExchange, RefreshFamily, RefreshTokenRecord,
-    RefreshTokenStore,
+    NewRefreshFamily, RefreshDecision, RefreshExchange, RefreshFamily, RefreshRule,
+    RefreshTokenRecord, RefreshTokenStore,
 };
+use hekatekey_identity::session::SessionLife;
 pub use hekatekey_identity::storage::InspectedRefreshToken;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
@@ -128,7 +129,9 @@ fn db_err(e: sqlx::Error) -> Error {
 const FAMILY_COLUMNS: &str = "f.family_id, f.org_id, f.user_id, f.session_id, f.scopes, \
      f.created_at, f.absolute_expires_at, f.revoked_at, f.revoked_reason, \
      f.client_id, f.offline, f.context, \
-     s.revoked_at AS session_revoked_at, s.expires_at AS session_expires_at";
+     s.created_at AS session_created_at, s.last_seen_at AS session_last_seen_at, \
+     s.revoked_at AS session_revoked_at, s.expires_at AS session_expires_at, \
+     s.idle_expires_at AS session_idle_expires_at, s.remember_me AS session_remember_me";
 
 const FAMILY_FROM: &str = "hekatekey_refresh_families f \
      LEFT JOIN hekatekey_sessions s ON s.session_id = f.session_id";
@@ -137,11 +140,13 @@ const FAMILY_FROM: &str = "hekatekey_refresh_families f \
 /// one round trip. The token's own columns carry a `token_` prefix where
 /// they would collide with the family's.
 const TOKEN_WITH_FAMILY: &str = "SELECT t.generation, t.created_at AS token_created_at, \
-     t.idle_expires_at, t.used_at, \
+     t.idle_expires_at, t.used_at, t.renewed_at, \
      f.family_id, f.org_id, f.user_id, f.session_id, f.scopes, \
      f.created_at, f.absolute_expires_at, f.revoked_at, f.revoked_reason, \
      f.client_id, f.offline, f.context, f.dpop_jkt, f.tls_x5t_s256, \
-     s.revoked_at AS session_revoked_at, s.expires_at AS session_expires_at \
+     s.created_at AS session_created_at, s.last_seen_at AS session_last_seen_at, \
+     s.revoked_at AS session_revoked_at, s.expires_at AS session_expires_at, \
+     s.idle_expires_at AS session_idle_expires_at, s.remember_me AS session_remember_me \
      FROM hekatekey_refresh_tokens t \
      JOIN hekatekey_refresh_families f ON f.family_id = t.family_id \
      LEFT JOIN hekatekey_sessions s ON s.session_id = f.session_id \
@@ -168,21 +173,32 @@ fn family_from_row(row: &sqlx::postgres::PgRow) -> Result<RefreshFamily, Error> 
     })
 }
 
-/// The same rule as `hekatekey_identity::session::is_session_active`,
-/// applied to the two session columns the family query joins in (a
-/// missing session — deleted — is not active).
-fn session_active_from_row(row: &sqlx::postgres::PgRow, now: DateTime<Utc>) -> Result<bool, Error> {
-    let revoked: Option<DateTime<Utc>> = row.try_get("session_revoked_at").map_err(db_err)?;
-    let expires: Option<DateTime<Utc>> = row.try_get("session_expires_at").map_err(db_err)?;
-    Ok(revoked.is_none() && expires.is_some_and(|at| at > now))
+/// The session columns the family query joins in; `None` when the session
+/// was deleted.
+fn session_from_row(row: &sqlx::postgres::PgRow) -> Result<Option<SessionLife>, Error> {
+    let created_at: Option<DateTime<Utc>> = row.try_get("session_created_at").map_err(db_err)?;
+    let Some(created_at) = created_at else {
+        return Ok(None);
+    };
+    Ok(Some(SessionLife {
+        created_at,
+        last_seen_at: row.try_get("session_last_seen_at").map_err(db_err)?,
+        expires_at: row.try_get("session_expires_at").map_err(db_err)?,
+        idle_expires_at: row.try_get("session_idle_expires_at").map_err(db_err)?,
+        revoked_at: row.try_get("session_revoked_at").map_err(db_err)?,
+        remember_me: row.try_get("session_remember_me").map_err(db_err)?,
+    }))
 }
 
 /// The token of a [`TOKEN_WITH_FAMILY`] row.
 fn token_from_row(row: &sqlx::postgres::PgRow) -> Result<RefreshTokenRecord, Error> {
+    let created_at = row.try_get("token_created_at").map_err(db_err)?;
+    let renewed_at: Option<DateTime<Utc>> = row.try_get("renewed_at").map_err(db_err)?;
     Ok(RefreshTokenRecord {
         family_id: row.try_get("family_id").map_err(db_err)?,
         generation: row.try_get("generation").map_err(db_err)?,
-        created_at: row.try_get("token_created_at").map_err(db_err)?,
+        created_at,
+        renewed_at: renewed_at.unwrap_or(created_at),
         idle_expires_at: row.try_get("idle_expires_at").map_err(db_err)?,
         used_at: row.try_get("used_at").map_err(db_err)?,
     })
@@ -229,7 +245,7 @@ impl PgRefreshTokenStore {
         Ok(Some(InspectedRefreshToken {
             status: FamilyStatus {
                 family: family_from_row(&row)?,
-                session_active: session_active_from_row(&row, Utc::now())?,
+                session: session_from_row(&row)?,
             },
             token: token_from_row(&row)?,
             dpop_jkt: row.try_get("dpop_jkt").map_err(db_err)?,
@@ -246,10 +262,10 @@ impl PgRefreshTokenStore {
         &self,
         presented_hash: &str,
         next_hash: &str,
-        idle_timeout: Duration,
+        rule: &RefreshRule,
         audit: Option<NewAuditEvent>,
     ) -> Result<RefreshExchange, Error> {
-        self.use_token(presented_hash, Some(next_hash), idle_timeout, audit)
+        self.use_token(presented_hash, Some(next_hash), rule, audit)
             .await
     }
 
@@ -259,11 +275,10 @@ impl PgRefreshTokenStore {
     pub async fn renew_recording(
         &self,
         presented_hash: &str,
-        idle_timeout: Duration,
+        rule: &RefreshRule,
         audit: Option<NewAuditEvent>,
     ) -> Result<RefreshExchange, Error> {
-        self.use_token(presented_hash, None, idle_timeout, audit)
-            .await
+        self.use_token(presented_hash, None, rule, audit).await
     }
 
     /// [`RefreshTokenStore::exchange`] (with `next_hash`) or
@@ -273,7 +288,7 @@ impl PgRefreshTokenStore {
         &self,
         presented_hash: &str,
         next_hash: Option<&str>,
-        idle_timeout: Duration,
+        rule: &RefreshRule,
         audit: Option<NewAuditEvent>,
     ) -> Result<RefreshExchange, Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
@@ -293,9 +308,9 @@ impl PgRefreshTokenStore {
         let token = token_from_row(&row)?;
         let now = Utc::now();
         let mut family = family_from_row(&row)?;
-        let session_active = session_active_from_row(&row, now)?;
+        let session = session_from_row(&row)?;
 
-        match evaluate_refresh(&family, &token, session_active, now, idle_timeout) {
+        match evaluate_refresh(&family, &token, session.as_ref(), rule, now) {
             RefreshDecision::Rotate {
                 next_idle_expires_at,
             } => {
@@ -304,11 +319,13 @@ impl PgRefreshTokenStore {
                     // its idle expiry moved forward.
                     None => {
                         sqlx::query(
-                            "UPDATE hekatekey_refresh_tokens SET idle_expires_at = $2 \
+                            "UPDATE hekatekey_refresh_tokens \
+                             SET idle_expires_at = $2, renewed_at = $3 \
                              WHERE token_hash = $1",
                         )
                         .bind(presented_hash)
                         .bind(next_idle_expires_at)
+                        .bind(now)
                         .execute(&mut *tx)
                         .await
                         .map_err(db_err)?;
@@ -427,9 +444,9 @@ impl RefreshTokenStore for PgRefreshTokenStore {
         &self,
         presented_hash: &str,
         next_hash: &str,
-        idle_timeout: Duration,
+        rule: &RefreshRule,
     ) -> Result<RefreshExchange, Error> {
-        self.use_token(presented_hash, Some(next_hash), idle_timeout, None)
+        self.use_token(presented_hash, Some(next_hash), rule, None)
             .await
     }
 
@@ -437,10 +454,9 @@ impl RefreshTokenStore for PgRefreshTokenStore {
     async fn renew(
         &self,
         presented_hash: &str,
-        idle_timeout: Duration,
+        rule: &RefreshRule,
     ) -> Result<RefreshExchange, Error> {
-        self.use_token(presented_hash, None, idle_timeout, None)
-            .await
+        self.use_token(presented_hash, None, rule, None).await
     }
 
     #[tracing::instrument(skip_all)]
@@ -468,7 +484,7 @@ impl RefreshTokenStore for PgRefreshTokenStore {
         };
         Ok(Some(FamilyStatus {
             family: family_from_row(&row)?,
-            session_active: session_active_from_row(&row, Utc::now())?,
+            session: session_from_row(&row)?,
         }))
     }
 

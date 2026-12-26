@@ -241,6 +241,9 @@ pub(crate) struct Flow {
     pub config: TokenConfig,
     pub interaction: Option<Interaction>,
     pub browser: Option<BrowserSession>,
+    /// The browser's session when it is past its limits: a new sign-in takes
+    /// its place.
+    pub left: Option<BrowserSession>,
     /// `Set-Cookie` values for the response.
     pub cookies: Vec<HeaderValue>,
     /// Whether this request can set cookies in the user's browser (a
@@ -568,6 +571,26 @@ pub(crate) async fn advance(
             org_id,
         });
     }
+    // Another organization's session enters this one only while the sign-in
+    // behind it is recent enough for a session here.
+    if !identity.fresh {
+        let elsewhere = flow.browser.as_ref().filter(|b| b.org_id != org_id);
+        if let Some(session) = elsewhere {
+            let lifetimes = &state.org_settings(org_id).await?.tokens.sessions;
+            let remember_me = lifetimes.remembers(session.remember_me);
+            let limits = lifetimes.session_since(remember_me, session.auth_time, Utc::now());
+            if limits.is_none() {
+                if prompt_none {
+                    return Err(error(
+                        flow,
+                        "login_required",
+                        "the user signed in too long ago for this organization",
+                    ));
+                }
+                return Ok(Step::Login);
+            }
+        }
+    }
 
     // 3. The session this authorization belongs to (`None` on the headless
     // API, which cannot set the cookie: the browser establishes it when it
@@ -692,6 +715,7 @@ pub(crate) async fn advance(
                 auth_time: identity.auth_time,
                 amr: identity.amr.clone(),
                 acr: achieved,
+                remember_me: flow.browser.as_ref().is_some_and(|b| b.remember_me),
             },
             org_id,
         )
@@ -786,6 +810,13 @@ pub(super) async fn establish_session(
     if !flow.in_browser {
         return Ok(None);
     }
+    // A session that only changes organization stays remembered.
+    let remember_me = if identity.fresh {
+        let interaction = flow.interaction.as_ref();
+        interaction.is_some_and(|i| i.state.remember_me)
+    } else {
+        flow.browser.as_ref().is_some_and(|b| b.remember_me)
+    };
     let new = crate::auth::routes::start_oidc_session(
         state,
         identity.user_id,
@@ -793,9 +824,10 @@ pub(super) async fn establish_session(
         client_ctx,
         identity.auth_time,
         &identity.amr,
+        remember_me,
     )
     .await?;
-    if let Some(previous) = &flow.browser {
+    if let Some(previous) = flow.browser.as_ref().or(flow.left.as_ref()) {
         if previous.session_id != new.session_id {
             let next = crate::saml::logout::Replacement {
                 user_id: identity.user_id,
@@ -1001,15 +1033,19 @@ pub(super) async fn issue_code(
         if let Some(session_state) = session_state {
             params.push(("session_state", session_state));
         }
+        let remembered = flow.browser.as_ref().is_some_and(|b| b.remember_me);
+        let lasting = settings.tokens.sessions.cookie(remembered);
         flow.cookies
             .extend(crate::logout::session::browser_state_cookie(
                 &settings.auth,
                 session_id,
+                lasting,
             ));
         flow.cookies
             .extend(crate::keycloak::login_status::session_cookie(
                 &settings.auth,
                 session_id,
+                lasting,
             ));
     }
     params.extend(crate::ui::required_action::response_params(flow));

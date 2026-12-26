@@ -32,10 +32,13 @@
 //!
 //! Two bounds, both enforced by [`evaluate_refresh`]:
 //! - **idle timeout** — each token expires `idle_timeout` after it was
-//!   issued, so a family nobody refreshed for that long dies;
+//!   issued or last renewed, so a family nobody refreshed for that long dies;
 //! - **absolute lifetime** — the family expires at `absolute_expires_at`
 //!   however often it is refreshed, and never later than the session it
 //!   came from ([`family_absolute_expiry`]).
+//!
+//! Both are stored with the token, and judged again by what is in force when
+//! it is used ([`RefreshRule`]): whichever ends it first.
 //!
 //! A family is also dead the moment its session is (revoked by sign-out,
 //! "sign out everywhere", a password change, or expired): the store
@@ -62,6 +65,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::client::ScopeSet;
+use crate::session::{SessionLife, SessionRule};
 
 /// Every refresh token starts with this and an underscore.
 pub const REFRESH_TOKEN_PREFIX: &str = "wsr";
@@ -188,6 +192,8 @@ pub struct RefreshTokenRecord {
     /// 1 for the token issued with the family, +1 per rotation.
     pub generation: i32,
     pub created_at: DateTime<Utc>,
+    /// When it was last renewed without rotation; else `created_at`.
+    pub renewed_at: DateTime<Utc>,
     pub idle_expires_at: DateTime<Utc>,
     pub used_at: Option<DateTime<Utc>>,
 }
@@ -206,6 +212,34 @@ impl Default for RefreshPolicy {
             idle_timeout: Duration::days(14),
             absolute_lifetime: Duration::days(30),
         }
+    }
+}
+
+/// What is in force now for the refresh tokens of a client in an
+/// organization, and for the sessions they are in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefreshRule {
+    pub policy: RefreshPolicy,
+    pub session: SessionRule,
+}
+
+impl RefreshRule {
+    /// When `family` ends, however much it is refreshed.
+    pub fn family_ends_at(&self, family: &RefreshFamily) -> DateTime<Utc> {
+        let longest = family.created_at + self.policy.absolute_lifetime;
+        family.absolute_expires_at.min(longest)
+    }
+
+    /// When `token` stops being usable for lack of use.
+    pub fn token_ends_at(
+        &self,
+        family: &RefreshFamily,
+        token: &RefreshTokenRecord,
+    ) -> DateTime<Utc> {
+        token
+            .idle_expires_at
+            .min(token.renewed_at + self.policy.idle_timeout)
+            .min(self.family_ends_at(family))
     }
 }
 
@@ -281,9 +315,9 @@ pub enum RefreshDecision {
 pub fn evaluate_refresh(
     family: &RefreshFamily,
     token: &RefreshTokenRecord,
-    session_active: bool,
+    session: Option<&SessionLife>,
+    rule: &RefreshRule,
     now: DateTime<Utc>,
-    idle_timeout: Duration,
 ) -> RefreshDecision {
     if family.revoked_at.is_some() {
         return RefreshDecision::Reject(RefreshRejection::FamilyRevoked);
@@ -291,18 +325,23 @@ pub fn evaluate_refresh(
     if token.used_at.is_some() {
         return RefreshDecision::Reject(RefreshRejection::ReuseDetected);
     }
-    if !session_active && !family.offline {
+    if !family.offline && !session_lasts(session, &rule.session, now) {
         return RefreshDecision::Reject(RefreshRejection::SessionEnded);
     }
-    if now >= family.absolute_expires_at {
+    let ends_at = rule.family_ends_at(family);
+    if now >= ends_at {
         return RefreshDecision::Reject(RefreshRejection::FamilyExpired);
     }
-    if now >= token.idle_expires_at {
+    if now >= rule.token_ends_at(family, token) {
         return RefreshDecision::Reject(RefreshRejection::IdleExpired);
     }
     RefreshDecision::Rotate {
-        next_idle_expires_at: next_idle_expiry(now, idle_timeout, family.absolute_expires_at),
+        next_idle_expires_at: next_idle_expiry(now, rule.policy.idle_timeout, ends_at),
     }
+}
+
+fn session_lasts(session: Option<&SessionLife>, rule: &SessionRule, now: DateTime<Utc>) -> bool {
+    session.is_some_and(|session| session.is_active(rule, now))
 }
 
 /// Whether a stored token would currently be accepted — what an
@@ -311,21 +350,25 @@ pub fn evaluate_refresh(
 pub fn is_refresh_token_active(
     family: &RefreshFamily,
     token: &RefreshTokenRecord,
-    session_active: bool,
+    session: Option<&SessionLife>,
+    rule: &RefreshRule,
     now: DateTime<Utc>,
 ) -> bool {
     matches!(
-        evaluate_refresh(family, token, session_active, now, Duration::zero()),
+        evaluate_refresh(family, token, session, rule, now),
         RefreshDecision::Rotate { .. }
     )
 }
 
 /// Whether access tokens carrying this family's id as `sid` are still
-/// honored by the issuer: the family is not revoked, not past its absolute
-/// expiry, and its session is active.
-pub fn is_family_live(family: &RefreshFamily, session_active: bool, now: DateTime<Utc>) -> bool {
+/// honored by the issuer: the family is not revoked, not past the absolute
+/// expiry it was given, and its session is active. A shorter lifetime set
+/// since for offline access applies when it is next refreshed; until then an
+/// access token has its own, short, expiry.
+pub fn is_family_live(status: &FamilyStatus, rule: &SessionRule, now: DateTime<Utc>) -> bool {
+    let family = &status.family;
     family.revoked_at.is_none()
-        && (session_active || family.offline)
+        && (family.offline || session_lasts(status.session.as_ref(), rule, now))
         && now < family.absolute_expires_at
 }
 
@@ -363,12 +406,13 @@ pub enum RefreshExchange {
     },
 }
 
-/// A family and whether its session is still active — what the issuer
-/// needs to decide whether to keep honoring an access token of it.
+/// A family and its session — what the issuer needs to decide whether to
+/// keep honoring an access token of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FamilyStatus {
     pub family: RefreshFamily,
-    pub session_active: bool,
+    /// `None`: the session is gone.
+    pub session: Option<SessionLife>,
 }
 
 /// What a host implements to keep refresh-token families in its own
@@ -386,9 +430,8 @@ pub trait RefreshTokenStore: Send + Sync {
 
     /// The refresh grant, atomically: find the token by
     /// `presented_hash`, lock it, evaluate [`evaluate_refresh`] (with the
-    /// family's session judged by the same rule as
-    /// [`crate::session::is_session_active`], read in the same
-    /// transaction), and either mark it used and insert
+    /// family's session read in the same transaction, and judged with the
+    /// token by `rule`), and either mark it used and insert
     /// `next_hash` as the next generation, or apply the rejection —
     /// revoking the whole family when [`RefreshRejection::revokes_family`]
     /// says to. Two concurrent exchanges of the same token must serialize:
@@ -397,7 +440,7 @@ pub trait RefreshTokenStore: Send + Sync {
         &self,
         presented_hash: &str,
         next_hash: &str,
-        idle_timeout: Duration,
+        rule: &RefreshRule,
     ) -> Result<RefreshExchange, Error>;
 
     /// [`Self::exchange`] without rotation (FAPI 2.0 §5.3.2.1-9 forbids
@@ -409,17 +452,16 @@ pub trait RefreshTokenStore: Send + Sync {
     async fn renew(
         &self,
         presented_hash: &str,
-        idle_timeout: Duration,
+        rule: &RefreshRule,
     ) -> Result<RefreshExchange, Error>;
 
-    /// A token's family and record, and whether the session is active —
-    /// for introspection. `None` when no token has that hash.
+    /// A token's family and record, and the session — for introspection. `None` when no token has that hash.
     async fn inspect(
         &self,
         token_hash: &str,
     ) -> Result<Option<(FamilyStatus, RefreshTokenRecord)>, Error>;
 
-    /// A family and its session's liveness. `None` when unknown.
+    /// A family and its session. `None` when unknown.
     async fn family_status(&self, family_id: Uuid) -> Result<Option<FamilyStatus>, Error>;
 
     /// Revoke a family (idempotent: an already-revoked family keeps its
@@ -499,12 +541,87 @@ mod tests {
             family_id: Uuid::nil(),
             generation: 1,
             created_at: now,
+            renewed_at: now,
             idle_expires_at: now + Duration::days(14),
             used_at: None,
         }
     }
 
     const IDLE: Duration = Duration::days(14);
+
+    fn rule() -> RefreshRule {
+        RefreshRule {
+            policy: RefreshPolicy {
+                idle_timeout: IDLE,
+                absolute_lifetime: Duration::days(30),
+            },
+            session: SessionRule::every(crate::session::SessionLimits::lasting(Duration::days(90))),
+        }
+    }
+
+    fn evaluate_refresh(
+        family: &RefreshFamily,
+        token: &RefreshTokenRecord,
+        session_active: bool,
+        now: DateTime<Utc>,
+        _idle: Duration,
+    ) -> RefreshDecision {
+        let session = session(session_active, now);
+        super::evaluate_refresh(family, token, session.as_ref(), &rule(), now)
+    }
+
+    fn session(active: bool, now: DateTime<Utc>) -> Option<SessionLife> {
+        active.then_some(SessionLife {
+            created_at: now,
+            last_seen_at: now,
+            expires_at: now + Duration::days(90),
+            idle_expires_at: None,
+            revoked_at: None,
+            remember_me: false,
+        })
+    }
+
+    fn is_family_live(family: &RefreshFamily, session_active: bool, now: DateTime<Utc>) -> bool {
+        let status = FamilyStatus {
+            family: family.clone(),
+            session: session(session_active, family.created_at),
+        };
+        super::is_family_live(&status, &rule().session, now)
+    }
+
+    #[test]
+    fn a_limit_shortened_since_applies_to_what_was_issued_before() {
+        let now = Utc::now();
+        let day = Duration::days(1);
+        let (mut old, mut record) = (family(now - day * 5), token(now - day * 5));
+        old.offline = true;
+        let judged = |fam: &RefreshFamily, token: &RefreshTokenRecord, idle, max| {
+            let mut rule = rule();
+            rule.policy.idle_timeout = day * idle;
+            rule.policy.absolute_lifetime = day * max;
+            super::evaluate_refresh(fam, token, None, &rule, now)
+        };
+        let rejected = RefreshDecision::Reject;
+        assert_eq!(
+            judged(&old, &record, 14, 6),
+            RefreshDecision::Rotate {
+                next_idle_expires_at: old.created_at + day * 6
+            }
+        );
+        let expired = rejected(RefreshRejection::FamilyExpired);
+        assert_eq!(judged(&old, &record, 14, 5), expired);
+        let idle = rejected(RefreshRejection::IdleExpired);
+        assert_eq!(judged(&old, &record, 5, 30), idle);
+        // A renewed token counts from its renewal.
+        record.renewed_at = now - day;
+        assert!(matches!(
+            judged(&old, &record, 5, 30),
+            RefreshDecision::Rotate { .. }
+        ));
+        // A longer one does not bring anything back.
+        old.absolute_expires_at = now;
+        assert_eq!(judged(&old, &record, 14, 3000), expired);
+    }
 
     #[test]
     fn a_fresh_token_rotates_with_an_idle_expiry_capped_by_the_family() {
@@ -646,7 +763,14 @@ mod tests {
         let mut revoked = fam.clone();
         revoked.revoked_at = Some(now);
         assert!(!is_family_live(&revoked, true, now));
-        assert!(is_refresh_token_active(&fam, &token(now), true, now));
+        let session = session(true, now);
+        assert!(is_refresh_token_active(
+            &fam,
+            &token(now),
+            session.as_ref(),
+            &rule(),
+            now
+        ));
     }
 
     // req: oauth-2.1-4.3-e, rfc6749-10.4-g

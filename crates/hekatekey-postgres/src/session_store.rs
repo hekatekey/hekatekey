@@ -11,9 +11,36 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::admin::session_ref;
-use hekatekey_identity::session::{Session, SessionStore};
+use hekatekey_identity::session::{Session, SessionLimits, SessionStore};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
+
+/// The idle limit and remember-me of a session, when a refresh token was
+/// renewed, and the lifetimes a client has of its own (`null`: its
+/// organization's). An organization's `sessionTtlHours` becomes its
+/// `sessions.maxSeconds`.
+pub(crate) const LIFETIME_MIGRATIONS: &str = r#"
+ALTER TABLE hekatekey_sessions
+    ADD COLUMN IF NOT EXISTS idle_expires_at TIMESTAMPTZ;
+ALTER TABLE hekatekey_sessions
+    ADD COLUMN IF NOT EXISTS remember_me BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE hekatekey_refresh_tokens
+    ADD COLUMN IF NOT EXISTS renewed_at TIMESTAMPTZ;
+ALTER TABLE hekatekey_oauth_client_policies
+    ADD COLUMN IF NOT EXISTS lifetimes JSONB;
+UPDATE hekatekey_settings SET
+    document = (CASE
+        WHEN jsonb_typeof(document -> 'sessionTtlHours') = 'number'
+             AND jsonb_typeof(document #> '{sessions,maxSeconds}') IS DISTINCT FROM 'number'
+        THEN document || jsonb_build_object('sessions',
+            (CASE WHEN jsonb_typeof(document -> 'sessions') = 'object'
+                  THEN document -> 'sessions' ELSE '{}'::jsonb END)
+            || jsonb_build_object('maxSeconds', (document ->> 'sessionTtlHours')::numeric * 3600))
+        ELSE document END) - 'sessionTtlHours',
+    version = version + 1,
+    updated_at = now()
+WHERE org_id IS NOT NULL AND document ? 'sessionTtlHours'
+"#;
 
 pub struct PgSessionStore {
     pool: PgPool,
@@ -40,6 +67,8 @@ fn session_from_row(row: &sqlx::postgres::PgRow) -> Result<Session, Error> {
         revoked_at: row.try_get("revoked_at").map_err(db_err)?,
         ip_address: row.try_get("ip_address").map_err(db_err)?,
         user_agent: row.try_get("user_agent").map_err(db_err)?,
+        idle_expires_at: row.try_get("idle_expires_at").map_err(db_err)?,
+        remember_me: row.try_get("remember_me").map_err(db_err)?,
     })
 }
 
@@ -51,17 +80,19 @@ impl SessionStore for PgSessionStore {
         session_id: Uuid,
         user_id: Uuid,
         org_id: Uuid,
-        ttl: Duration,
+        limits: SessionLimits,
         ip_address: Option<&str>,
         user_agent: Option<&str>,
     ) -> Result<Session, Error> {
-        let expires_at: DateTime<Utc> = Utc::now() + ttl;
+        let now = Utc::now();
+        let expires_at: DateTime<Utc> = now + limits.max;
         let row = sqlx::query(
             "INSERT INTO hekatekey_sessions \
-                (session_id, user_id, org_id, expires_at, ip_address, user_agent) \
-             VALUES ($1, $2, $3, $4, $5, $6) \
+                (session_id, user_id, org_id, expires_at, ip_address, user_agent, \
+                 idle_expires_at, remember_me) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
              RETURNING session_id, user_id, org_id, created_at, last_seen_at, expires_at, \
-                       revoked_at, ip_address, user_agent",
+                       revoked_at, ip_address, user_agent, idle_expires_at, remember_me",
         )
         .bind(session_id)
         .bind(user_id)
@@ -69,6 +100,8 @@ impl SessionStore for PgSessionStore {
         .bind(expires_at)
         .bind(ip_address)
         .bind(user_agent)
+        .bind(limits.idle.map(|idle| now + idle))
+        .bind(limits.remember_me)
         .fetch_one(&self.pool)
         .await
         .map_err(db_err)?;
@@ -80,7 +113,7 @@ impl SessionStore for PgSessionStore {
     async fn get_session(&self, session_id: Uuid) -> Result<Session, Error> {
         let row = sqlx::query(
             "SELECT session_id, user_id, org_id, created_at, last_seen_at, expires_at, \
-                    revoked_at, ip_address, user_agent \
+                    revoked_at, ip_address, user_agent, idle_expires_at, remember_me \
              FROM hekatekey_sessions WHERE session_id = $1",
         )
         .bind(session_id)
@@ -93,13 +126,18 @@ impl SessionStore for PgSessionStore {
     }
 
     #[tracing::instrument(skip(self, session_id))]
-    async fn touch_session(&self, session_id: Uuid) -> Result<(), Error> {
-        let result =
-            sqlx::query("UPDATE hekatekey_sessions SET last_seen_at = now() WHERE session_id = $1")
-                .bind(session_id)
-                .execute(&self.pool)
-                .await
-                .map_err(db_err)?;
+    async fn touch_session(&self, session_id: Uuid, idle: Option<Duration>) -> Result<(), Error> {
+        let result = sqlx::query(
+            "UPDATE hekatekey_sessions SET last_seen_at = now(), \
+                    idle_expires_at = CASE WHEN idle_expires_at <= now() \
+                                           THEN idle_expires_at ELSE $2 END \
+             WHERE session_id = $1",
+        )
+        .bind(session_id)
+        .bind(idle.map(|idle| Utc::now() + idle))
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
         if result.rows_affected() == 0 {
             return Err(Error::not_found(
                 "Session",
@@ -149,9 +187,10 @@ impl SessionStore for PgSessionStore {
     async fn list_active_sessions_for_user(&self, user_id: Uuid) -> Result<Vec<Session>, Error> {
         let rows = sqlx::query(
             "SELECT session_id, user_id, org_id, created_at, last_seen_at, expires_at, \
-                    revoked_at, ip_address, user_agent \
+                    revoked_at, ip_address, user_agent, idle_expires_at, remember_me \
              FROM hekatekey_sessions \
              WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now() \
+               AND (idle_expires_at IS NULL OR idle_expires_at > now()) \
              ORDER BY created_at DESC",
         )
         .bind(user_id)

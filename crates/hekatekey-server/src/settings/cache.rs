@@ -9,8 +9,11 @@ use hekatekey_core::Error;
 use hekatekey_identity::client::{ScopeCatalog, ScopeSet};
 use hekatekey_identity::lockout::LockoutPolicy;
 use hekatekey_identity::password_policy::PasswordPolicy;
+use hekatekey_identity::password_reset::DEFAULT_PASSWORD_RESET_TTL_MINUTES;
 use hekatekey_identity::rate_limit::RateLimitPolicy;
+use hekatekey_identity::refresh::RefreshPolicy;
 use hekatekey_identity::role::Role;
+use hekatekey_identity::session_lifetimes::SessionLifetimes;
 use hekatekey_identity::signing_key::SigningAlgorithm;
 use hekatekey_identity::storage::SettingsScope;
 use hekatekey_identity::storage::{SettingsStore, Storage};
@@ -77,6 +80,8 @@ impl GlobalSettings {
                 &self.authorization_details,
             ),
             fapi_profile: self.fapi_profile,
+            user_link_ttl: Duration::minutes(DEFAULT_PASSWORD_RESET_TTL_MINUTES),
+            admin_link_ttl: Duration::minutes(DEFAULT_PASSWORD_RESET_TTL_MINUTES),
             login_with_email_allowed: true,
             registration_email_as_username: false,
             logout: self.logout.to_effective(),
@@ -106,7 +111,6 @@ impl GlobalSettings {
     fn to_auth_config(&self) -> AuthConfig {
         let defaults = AuthConfig::default();
         AuthConfig {
-            session_ttl: Duration::hours(self.session_ttl_hours),
             secure_cookies: self.secure_cookies,
             signup: SignupPolicy::parse(&self.signup).unwrap_or(defaults.signup),
             public_url: self.public_url.as_deref().and_then(parse_public_url),
@@ -144,9 +148,16 @@ impl GlobalSettings {
                 .clone()
                 .filter(|audience| valid_audience(audience)),
             access_token_ttl: Duration::seconds(self.tokens.access_token_ttl_seconds),
-            refresh_idle_timeout: Duration::seconds(self.tokens.refresh_idle_timeout_seconds),
-            refresh_absolute_lifetime: Duration::seconds(
-                self.tokens.refresh_absolute_lifetime_seconds,
+            longest_access_token_ttl: Duration::seconds(self.tokens.access_token_ttl_seconds),
+            sessions: SessionLifetimes::new(
+                Duration::hours(self.session_ttl_hours),
+                self.session_idle_timeout_seconds.map(Duration::seconds),
+                RefreshPolicy {
+                    idle_timeout: Duration::seconds(self.tokens.refresh_idle_timeout_seconds),
+                    absolute_lifetime: Duration::seconds(
+                        self.tokens.refresh_absolute_lifetime_seconds,
+                    ),
+                },
             ),
             signing_algorithm: SigningAlgorithm::parse(&self.tokens.signing_algorithm)
                 .unwrap_or(SigningAlgorithm::MlDsa65),
@@ -206,8 +217,29 @@ impl OrganizationSettings {
     /// `global` with these overrides applied.
     pub fn apply(&self, global: &EffectiveSettings) -> EffectiveSettings {
         let mut effective = global.clone();
-        if let Some(hours) = self.session_ttl_hours {
-            effective.auth.session_ttl = Duration::hours(hours);
+        if let Some(own) = &self.sessions {
+            effective.tokens.sessions = own.apply(&global.tokens.sessions);
+        }
+        let code = self.authorization_code_ttl_seconds;
+        for (value, own) in [
+            (&mut effective.oauth.code_ttl, code),
+            (
+                &mut effective.oauth.interaction_ttl,
+                self.interaction_ttl_seconds,
+            ),
+            (
+                &mut effective.grants.device_code_ttl,
+                self.device_code_ttl_seconds,
+            ),
+            (&mut effective.user_link_ttl, self.user_link_ttl_seconds),
+            (&mut effective.admin_link_ttl, self.admin_link_ttl_seconds),
+        ] {
+            if let Some(seconds) = own {
+                *value = Duration::seconds(seconds);
+            }
+        }
+        if let Some(seconds) = self.device_interval_seconds {
+            effective.grants.device_interval = seconds;
         }
         if let Some(seconds) = self.mfa_challenge_ttl_seconds {
             effective.hardening.mfa_challenge_ttl = Duration::seconds(seconds);
@@ -311,6 +343,10 @@ pub struct EffectiveSettings {
     /// The FAPI 2.0 profile (for an organization: the stricter of its own
     /// and the deployment's).
     pub fapi_profile: crate::fapi::FapiProfile,
+    /// How long a link in an email is good: one the user asked for, and one
+    /// an administrator sent.
+    pub user_link_ttl: Duration,
+    pub admin_link_ttl: Duration,
     /// Whether an organization's members sign in to it with their email, and
     /// whether that is their user name (per organization only).
     pub login_with_email_allowed: bool,

@@ -22,7 +22,6 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::authorization::constant_time_eq;
 use hekatekey_identity::role::MemberStatus;
-use hekatekey_identity::session::is_session_active;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -104,6 +103,9 @@ pub struct InteractionState {
     /// What was typed as the sign-in name last (to re-fill it after an error).
     #[serde(default)]
     pub login_name: Option<String>,
+    /// The user asked to be remembered.
+    #[serde(default)]
+    pub remember_me: bool,
     /// A string key of the error to show on the next render.
     #[serde(default)]
     pub flash: Option<String>,
@@ -161,6 +163,7 @@ pub(crate) async fn create(
         consented: false,
         denied: false,
         login_name: None,
+        remember_me: false,
         flash: None,
         kc_action_status: None,
     };
@@ -256,6 +259,7 @@ pub struct BrowserSession {
     pub auth_time: DateTime<Utc>,
     pub amr: Vec<String>,
     pub expires_at: DateTime<Utc>,
+    pub remember_me: bool,
 }
 
 pub(crate) async fn browser_session(
@@ -268,15 +272,49 @@ pub(crate) async fn browser_session(
     session_by_id(state, session_id).await
 }
 
-/// [`browser_session`] for a known session id.
+/// [`session_to_end`] for the browser's session.
+pub(crate) async fn browser_session_to_end(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+) -> Result<Option<BrowserSession>, ApiError> {
+    let Some(session_id) = cookie_session_id(headers) else {
+        return Ok(None);
+    };
+    session_to_end(state, session_id).await
+}
+
+/// [`browser_session`] for a known session id. Reading it uses it: its idle
+/// limit starts over.
 pub(crate) async fn session_by_id(
     state: &HekatekeyState,
     session_id: Uuid,
 ) -> Result<Option<BrowserSession>, ApiError> {
+    find_session(state, session_id, false).await
+}
+
+/// [`session_by_id`], also of a session past its limits: whoever signed the
+/// user in through it was not told, and is when the user signs out.
+pub(crate) async fn session_to_end(
+    state: &HekatekeyState,
+    session_id: Uuid,
+) -> Result<Option<BrowserSession>, ApiError> {
+    find_session(state, session_id, true).await
+}
+
+async fn find_session(
+    state: &HekatekeyState,
+    session_id: Uuid,
+    past_its_limits: bool,
+) -> Result<Option<BrowserSession>, ApiError> {
     let Ok(session) = state.sessions.get_session(session_id).await else {
         return Ok(None);
     };
-    if !is_session_active(&session, Utc::now()) {
+    let now = Utc::now();
+    let settings = state.org_settings(session.org_id).await?;
+    let rule = settings.tokens.sessions.rule();
+    let life = session.life();
+    let active = life.is_active(&rule, now);
+    if !active && (!past_its_limits || life.revoked_at.is_some()) {
         return Ok(None);
     }
     let active_member = state
@@ -286,6 +324,9 @@ pub(crate) async fn session_by_id(
         .is_ok_and(|membership| membership.status == MemberStatus::Active);
     if !active_member || crate::auth::admin_routes::session_blocked(state, &session).await? {
         return Ok(None);
+    }
+    if active {
+        crate::auth::session_used(state, session_id, &life, &rule, now).await;
     }
     let authentication = state
         .provider
@@ -302,7 +343,8 @@ pub(crate) async fn session_by_id(
         org_id: session.org_id,
         auth_time,
         amr,
-        expires_at: session.expires_at,
+        expires_at: life.ends_at(&rule),
+        remember_me: session.remember_me,
     }))
 }
 
