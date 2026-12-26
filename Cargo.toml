@@ -117,6 +117,9 @@ url = "2"
 # Host patterns of the outbound proxy mappings and the `regexPattern` of a
 # realm's password policy (linear-time matching).
 regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
+# The regex policies of Authorization Services: `regex` itself, with the size of
+# a compiled pattern and its scratch space in the open.
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "meta", "nfa", "hybrid", "perf"] }
 # SCIM: Unicode normalization for user-name and filter comparisons (RFC 7644 §5, §7.8).
 unicode-normalization = "0.1"
 # Mutual TLS (RFC 8705): X.509 parsing of client certificates (subject DN,

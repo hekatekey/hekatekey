@@ -164,8 +164,8 @@ pub async fn a_client_of_the_realm_becomes_a_resource_server_once(
     let album = resource("album", &[&view]);
     let changes = [Change::AddScope(view), Change::AddResource(album)];
     assert_eq!(apply(stores, &api, &changes).await, Applied::Done);
-    assert!(store.disable(&api).await.unwrap());
-    assert!(!store.disable(&api).await.unwrap());
+    assert!(store.disable(&api, None).await.unwrap());
+    assert!(!store.disable(&api, None).await.unwrap());
     assert_eq!(store.settings(&api).await.unwrap(), None);
     let applied = apply(stores, &api, &changes).await;
     assert_eq!(applied, Applied::Missing);
@@ -684,11 +684,20 @@ pub async fn a_resource_server_and_a_public_client_exclude_each_other(
     }
     clients.update_metadata(&api, &fits).await.unwrap();
     assert_eq!(clients.get(&api).await.unwrap().unwrap().metadata, fits);
-    assert!(store.disable(&api).await.unwrap());
+    assert!(store.disable(&api, None).await.unwrap());
     clients.update_metadata(&api, &public).await.unwrap();
     let new = ResourceServer::new(&api);
     assert!(refused(store.enable(acme, &new).await.map(|_| ())));
     assert_eq!(store.settings(&api).await.unwrap(), None);
+
+    // Turned off with the metadata that allows, or neither.
+    let api = server(stores, acme).await;
+    assert!(store.disable(&api, Some(&public)).await.unwrap());
+    assert_eq!(store.settings(&api).await.unwrap(), None);
+    assert_eq!(clients.get(&api).await.unwrap().unwrap().metadata, public);
+    assert!(!store.disable(&api, Some(&fits)).await.unwrap());
+    assert_eq!(clients.get(&api).await.unwrap().unwrap().metadata, fits);
+    assert!(store.disable("nobody", Some(&fits)).await.is_err());
 
     // Both at once: one of them, never both.
     for _ in 0..20 {
@@ -747,6 +756,47 @@ pub async fn a_change_is_made_to_what_was_read(stores: &AuthorizationServicesSto
     assert_eq!(read(stores, &api).await, settings);
 }
 
+/// A deletion waits for a change, or the change for it: neither fails.
+pub async fn a_change_and_a_deletion_of_what_it_is_about_both_end(
+    stores: &AuthorizationServicesStores,
+) {
+    let store = &stores.authorization_services;
+    let acme = org(&stores.stores, "Acme").await;
+    for round in 0..20 {
+        let api = server(stores, acme).await;
+        let member = member(&stores.stores, acme).await;
+        let who = naming("who", PolicyKind::User, Target::User(member));
+        let named = [Change::AddPolicy(who.clone())];
+        assert_eq!(apply(stores, &api, &named).await, Applied::Done);
+        let revision = read(stores, &api).await.revision;
+        // What names the member first, and then the member.
+        let too = Policy {
+            id: Uuid::new_v4(),
+            name: "too".into(),
+            ..who.clone()
+        };
+        let changes = [Change::SetPolicy(who), Change::AddPolicy(too)];
+        let changed = store.apply(&api, revision, &changes);
+        let changed = if round % 2 == 0 {
+            let (changed, removed) =
+                tokio::join!(changed, stores.stores.orgs.remove_member(acme, member));
+            removed.unwrap();
+            let policies = read(stores, &api).await.policies;
+            let named = policies.iter().flat_map(|policy| &policy.references);
+            assert!(named.into_iter().all(|named| named.target.is_none()));
+            changed
+        } else {
+            let (changed, deleted) =
+                tokio::join!(changed, stores.stores.oauth_clients.delete(&api));
+            assert!(deleted.unwrap());
+            assert_eq!(store.settings(&api).await.unwrap(), None);
+            changed
+        };
+        let changed = changed.unwrap();
+        assert!(matches!(changed, Applied::Done | Applied::Missing));
+    }
+}
+
 pub async fn settings_and_resources_are_read_at_one_moment(stores: &AuthorizationServicesStores) {
     let store = &stores.authorization_services;
     let acme = org(&stores.stores, "Acme").await;
@@ -778,6 +828,29 @@ pub async fn settings_and_resources_are_read_at_one_moment(stores: &Authorizatio
     assert_eq!(settings, read(stores, &api).await);
     assert!(found.len() == 1 && found[0][0].name == "r7");
     assert_eq!(store.read("nobody", &[named("r7")]).await.unwrap(), None);
+    // Without what is only shown.
+    let full = Resource {
+        kind: Some("album".into()),
+        uris: vec!["/a".into()],
+        attributes: BTreeMap::from([("a".into(), vec!["b".into()])]),
+        display_name: Some("Full".into()),
+        icon_uri: Some("/i".into()),
+        ..resource("full", &[&settings.scopes[0]])
+    };
+    let added = [Change::AddResource(full.clone())];
+    assert_eq!(apply(stores, &api, &added).await, Applied::Done);
+    let brief = ResourceQuery {
+        brief: true,
+        ..named("full")
+    };
+    let short = Resource {
+        uris: Vec::new(),
+        attributes: BTreeMap::new(),
+        display_name: None,
+        icon_uri: None,
+        ..full
+    };
+    assert_eq!(resources(stores, &api, &brief).await, [short]);
 }
 
 pub async fn a_permission_goes_with_the_last_resource_it_was_about(

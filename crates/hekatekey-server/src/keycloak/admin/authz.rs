@@ -14,16 +14,16 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::authorization_services::evaluate::{local_time, GroupNode};
+use hekatekey_identity::authorization_services::evaluate::{local_time, GroupNode, TooMuch};
 use hekatekey_identity::authorization_services::representation::{
     export, mentioned_resources, mentioned_users, policy_json, resource_json, scope_json,
     server_json, Directory, Draft, Form, NamedClient, NamedRole, Refusal,
 };
 use hekatekey_identity::authorization_services::{
     uri, Applied, AuthorizationServicesStore, Owner, Policy, PolicyKind, Resource, ResourceQuery,
-    ResourceServer, Settings, Target, MAX_WORK,
+    ResourceServer, Settings, Target, MAX_RESOURCES,
 };
-use hekatekey_identity::oauth_client::OAuthClient;
+use hekatekey_identity::oauth_client::{ClientMetadata, OAuthClient};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -280,6 +280,26 @@ impl Server {
         Err(KcError::conflict(CHANGED))
     }
 
+    /// What matches `query` for an evaluation, which reads only so many: what
+    /// `left` says, less those found.
+    async fn some(
+        &self,
+        state: &HekatekeyState,
+        query: ResourceQuery,
+        left: &mut usize,
+    ) -> KcResult<Vec<Resource>> {
+        let query = ResourceQuery {
+            brief: true,
+            // The same whatever is left, so that an attempt finds what the one
+            // before it read.
+            max: Some(MAX_RESOURCES as i64 + 1),
+            ..query
+        };
+        let found = self.find(state, &query).await?;
+        *left = (left.checked_sub(found.len())).ok_or_else(|| evaluation::too_much(TooMuch))?;
+        Ok(found)
+    }
+
     /// The resources, and the resource server's own that share a type with
     /// one of somebody else.
     async fn with_types(
@@ -511,35 +531,36 @@ pub(super) async fn is_enabled(state: &HekatekeyState, client_id: &str) -> KcRes
     Ok(settings.map_err(db("reading a resource server"))?.is_some())
 }
 
-/// Turn `client` into a resource server with `settings`, or into one no
-/// more.
-pub(super) async fn set_enabled(
+/// Make `client` a resource server no more, and give it the metadata that
+/// this allows it: both, or neither.
+pub(super) async fn turn_off(
     state: &HekatekeyState,
     admin: &Admin,
     realm: &Realm,
     client: &OAuthClient,
-    enabled: bool,
+    metadata: &ClientMetadata,
+) -> KcResult<()> {
+    let id = client_uuid(&client.client_id).to_string();
+    let server = load(state, admin, &realm.name, &id, &Moment::default()).await?;
+    store(state)?
+        .disable(&client.client_id, Some(metadata))
+        .await
+        .map_err(db("removing a resource server"))?;
+    let path = String::new();
+    log(state, admin, &server, "DELETE", "resource-server", path).await;
+    Ok(())
+}
+
+/// Turn `client` into a resource server with `settings`.
+pub(super) async fn turn_on(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &Realm,
+    client: &OAuthClient,
     settings: Option<&Value>,
 ) -> KcResult<()> {
     let store = store(state)?;
     let id = client_uuid(&client.client_id).to_string();
-    if !enabled {
-        let server = load(state, admin, &realm.name, &id, &Moment::default()).await?;
-        store
-            .disable(&client.client_id)
-            .await
-            .map_err(db("removing a resource server"))?;
-        log(
-            state,
-            admin,
-            &server,
-            "DELETE",
-            "resource-server",
-            String::new(),
-        )
-        .await;
-        return Ok(());
-    }
     store
         .enable(realm.org_id, &ResourceServer::new(&client.client_id))
         .await?;
@@ -936,9 +957,10 @@ pub(super) async fn of_resource(
             return Ok(Json(json!(resource.attributes)));
         }
         let all = server.with_types(&state, vec![resource.clone()]).await?;
-        let typed: Vec<&Resource> = all.iter().filter(|other| other.id != resource.id).collect();
-        let mut scopes: Vec<Uuid> = resource.scopes.clone();
-        scopes.extend(typed.iter().flat_map(|other| other.scopes.iter().copied()));
+        let resources: HashSet<Uuid> = all.iter().map(|resource| resource.id).collect();
+        let scopes: HashSet<Uuid> = (all.iter())
+            .flat_map(|resource| resource.scopes.iter().copied())
+            .collect();
         if what == "scopes" {
             return Ok(Json(
                 (server.settings.scopes.iter())
@@ -952,8 +974,7 @@ pub(super) async fn of_resource(
         }
         let about = |policy: &&Policy| {
             policy.kind.is_permission()
-                && (policy.resources.contains(&resource.id)
-                    || (typed.iter()).any(|other| policy.resources.contains(&other.id))
+                && (policy.resources.iter().any(|id| resources.contains(id))
                     || (resource.kind.is_some() && policy.resource_type == resource.kind)
                     || (policy.kind == PolicyKind::Scope
                         && policy.resources.is_empty()

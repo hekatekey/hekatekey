@@ -17,7 +17,7 @@ use super::pattern::whole_match;
 use super::uri::invalid_template;
 use super::{
     Change, Enforcement, Logic, Owner, Policy, PolicyKind, Reference, Resource, ResourceServer,
-    Scope, Settings, Strategy, Target, MAX_DEPTH,
+    Scope, Settings, Strategy, Target, MAX_DEPTH, MAX_PER_RESOURCE, MAX_SETTING, MAX_TEXT,
 };
 
 /// A role by the names it is written with.
@@ -217,6 +217,17 @@ fn strings(values: &[Value], name: &str) -> Result<Vec<String>, Refusal> {
         }
     }
     Ok(out)
+}
+
+/// Texts that fit the columns of Keycloak's database.
+fn short<'t>(texts: impl IntoIterator<Item = &'t String>) -> Result<(), Refusal> {
+    for text in texts {
+        if text.chars().count() > MAX_TEXT {
+            let start: String = text.chars().take(20).collect();
+            return invalid(format!("[{start}...] is longer than {MAX_TEXT} characters"));
+        }
+    }
+    Ok(())
 }
 
 fn object<'v>(value: &'v Value, what: &str) -> Result<&'v Body, Refusal> {
@@ -620,6 +631,8 @@ impl<'a> Draft<'a> {
             display_name: text(body, "displayName")?,
             icon_uri: text(body, "iconUri")?,
         };
+        short([&scope.name].into_iter().chain(&scope.display_name))?;
+        short(&scope.icon_uri)?;
         let id = scope.id;
         let scopes = &mut self.settings.scopes;
         let before = self
@@ -753,6 +766,23 @@ impl<'a> Draft<'a> {
             attributes,
             scopes,
         };
+        let texts = [&resource.name].into_iter().chain(&resource.uris);
+        short(texts.chain(&resource.display_name))?;
+        short(resource.kind.iter().chain(&resource.icon_uri))?;
+        short(resource.attributes.keys())?;
+        short(resource.attributes.values().flatten())?;
+        let attributes = resource.attributes.values().map(|values| 1 + values.len());
+        for (count, what) in [
+            (resource.uris.len(), "URIs"),
+            (resource.scopes.len(), "scopes"),
+            (attributes.sum(), "attributes and their values"),
+        ] {
+            if count > MAX_PER_RESOURCE {
+                return invalid(format!(
+                    "A resource can have at most {MAX_PER_RESOURCE} {what}"
+                ));
+            }
+        }
         let before = existing.map(|r| r.name);
         let name = (owner, resource.name.as_str());
         let length = self.resources.len();
@@ -961,6 +991,13 @@ impl<'a> Draft<'a> {
             .map(|reference| reference.id.as_str())
             .collect();
         self.details(body, config, form, &gone, &mut policy)?;
+        short([&policy.name].into_iter().chain(&policy.description))?;
+        short(&policy.resource_type)?;
+        for (name, value) in &policy.settings {
+            if value.chars().count() > MAX_SETTING {
+                return invalid(format!("{name} is longer than {MAX_SETTING} characters"));
+            }
+        }
         self.check(&policy)?;
 
         let id = policy.id;
@@ -1939,6 +1976,10 @@ mod tests {
             ("[script-x.js]", json!({ "type": "script-x.js" })),
             ("must have a type", json!({})),
             (
+                "targetClaim is longer than 1000",
+                json!({ "type": "regex", "config": { "targetClaim": "c".repeat(1_001), "pattern": "a" } }),
+            ),
+            (
                 "Role [nobody]",
                 json!({ "type": "role", "config": { "roles": "[{\"id\":\"nobody\"}]" } }),
             ),
@@ -2068,6 +2109,31 @@ mod tests {
             ("must have a name", json!({ "uris": ["/a"] })),
             ("not a UUID", json!({ "name": "r", "_id": "x" })),
             ("Unrecognized field", json!({ "name": "r", "url": "/a" })),
+            ("longer than 255", json!({ "name": "\u{e9}".repeat(256) })),
+            (
+                "longer than 255",
+                json!({ "name": "r", "type": "t".repeat(256) }),
+            ),
+            (
+                "longer than 255",
+                json!({ "name": "r", "uris": [format!("/{}", "u".repeat(255))] }),
+            ),
+            (
+                "longer than 255",
+                json!({ "name": "r", "attributes": { "a": ["v".repeat(256)] } }),
+            ),
+            (
+                "at most 500 URIs",
+                json!({ "name": "r", "uris": (0..501).map(|i| format!("/{i}")).collect::<Vec<_>>() }),
+            ),
+            (
+                "at most 500 attributes",
+                json!({ "name": "r", "attributes": { "a": vec!["v"; 500] } }),
+            ),
+            (
+                "at most 500 scopes",
+                json!({ "name": "r", "scopes": (0..501).map(|i| i.to_string()).collect::<Vec<_>>() }),
+            ),
         ] {
             let mut draft = Draft::new(empty(), Vec::new(), &directory);
             let refusal = draft.create_resource(&body(resource)).unwrap_err();

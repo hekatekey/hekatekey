@@ -327,6 +327,7 @@ macro_rules! authorization_services_contract {
             authorization_services::a_permission_goes_with_the_last_resource_it_was_about,
             authorization_services::a_change_is_made_to_what_was_read,
             authorization_services::settings_and_resources_are_read_at_one_moment,
+            authorization_services::a_change_and_a_deletion_of_what_it_is_about_both_end,
             authorization_services::a_resource_server_and_a_public_client_exclude_each_other,
         }
     };

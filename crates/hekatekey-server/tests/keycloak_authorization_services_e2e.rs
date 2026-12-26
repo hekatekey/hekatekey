@@ -7,7 +7,7 @@
 use hekatekey_server::testing::scim::{send, signup, Resp, PASSWORD};
 use hekatekey_server::testing::{isolated_pool, spawn, App};
 use reqwest::Client;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 const SECRET: &str = "robot-secret-0123456789abcdef0123456789ab";
 const MASTER_TOKEN: &str = "/realms/master/protocol/openid-connect/token";
@@ -1480,7 +1480,7 @@ async fn a_resource_server_has_only_so_many_policies_and_levels() {
     assert_eq!(applied.as_array().unwrap().len(), 2_000);
     // Too long an answer, then too much to read at all, also as `{}`.
     for (count, said) in [
-        (49, "longer than 16 MiB"),
+        (45, "longer than 16 MiB"),
         (50, "Too much"),
         (0, "Too much"),
     ] {
@@ -1490,6 +1490,40 @@ async fn a_resource_server_has_only_so_many_policies_and_levels() {
     }
     let answer = evaluate(1_001).await;
     assert!(answer.status == 400 && answer.text.contains("at most 1000"));
+
+    // Scopes and what is said of the request are bounded too, and scopes
+    // that no resource has cost nothing.
+    let named = |count: usize| -> Vec<String> { (0..count).map(|i| format!("s{i}")).collect() };
+    let fourth = acme.resource_server("scopes", json!({})).await;
+    let all = json!({
+        "scopes": named(2_000).iter().map(|name| json!({ "name": name })).collect::<Vec<_>>(),
+        "resources": (0..2_000)
+            .map(|i| json!({ "name": format!("r{i}"), "type": "album" }))
+            .collect::<Vec<_>>(),
+    });
+    let done = acme.post(&format!("{fourth}/import"), all).await;
+    assert_eq!(done.status, 204, "{}", done.text);
+    let path = format!("{fourth}/policy/evaluate");
+    let every = json!({ "type": "album", "scopes": named(2_000) });
+    let started = std::time::Instant::now();
+    let answer = acme.post(&path, json!({ "resources": [every] })).await;
+    assert_eq!(answer.status, 200, "{}", answer.text);
+    assert_eq!(answer.body["results"].as_array().unwrap().len(), 2_000);
+    assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+    let one = json!({ "name": "r0", "scopes": named(2_000) });
+    let attributes = |count: usize, length: usize| {
+        let one = |i| (format!("a{i}"), json!("x".repeat(length)));
+        json!({ "context": { "attributes": (0..count).map(one).collect::<Map<_, _>>() } })
+    };
+    for (body, said) in [
+        (json!({ "resources": vec![one; 6] }), "at most 10000 scopes"),
+        (attributes(101, 1), "at most 100 attributes"),
+        (attributes(2, 40_000), "65536 bytes"),
+    ] {
+        let answer = acme.post(&path, body).await;
+        assert_eq!(answer.status, 400);
+        assert!(answer.text.contains(said), "{}", answer.text);
+    }
     db.cleanup().await;
 }
 
@@ -1555,6 +1589,30 @@ async fn a_resource_server_stays_confidential_by_every_way_in() {
     }
     let on = json!({ "authorizationServicesEnabled": true });
     assert_eq!(native.put(&path, on).await.status, 204);
+
+    // Turned off with metadata that cannot be written: nothing is gone.
+    let kept = json!({ "name": "kept" });
+    let server = format!("{path}/authz/resource-server");
+    assert_eq!(
+        native.post(&format!("{server}/scope"), kept).await.status,
+        201
+    );
+    for sql in [
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'refused'; END $$",
+        "CREATE TRIGGER refuse BEFORE UPDATE OF metadata ON hekatekey_oauth_clients \
+         FOR EACH ROW EXECUTE FUNCTION refuse()",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    let off = json!({ "authorizationServicesEnabled": false });
+    assert_eq!(native.put(&path, off).await.status, 500);
+    let scopes = native.get(&format!("{server}/scope")).await;
+    assert_eq!(scopes.body[0]["name"], "kept", "{}", scopes.text);
+    sqlx::query("DROP FUNCTION refuse() CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
 
     let itself = bearer(made.body["registration_access_token"].as_str().unwrap());
     let own = app.url(&format!("/oauth/register/{client}"));

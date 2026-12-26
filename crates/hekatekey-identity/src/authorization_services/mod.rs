@@ -16,6 +16,7 @@
 //! and that never makes a grant. The same holds for what the caller brings:
 //! a group nobody knows or a claim that cannot be read is not a "no".
 
+mod budget;
 pub mod evaluate;
 mod pattern;
 pub mod representation;
@@ -27,6 +28,7 @@ use async_trait::async_trait;
 use hekatekey_core::Error;
 use uuid::Uuid;
 
+use crate::oauth_client::ClientMetadata;
 use crate::role::Role;
 
 /// How many policies and permissions a resource server has at most. Every
@@ -44,9 +46,22 @@ pub const MAX_DEPTH: usize = 32;
 /// compiled before it is matched.
 pub const MAX_PATTERNS: usize = 200;
 
-/// How much one evaluation reads at most: every request, its scopes, the
-/// permissions about it, and their scopes and policies count for one each.
+/// How many steps one evaluation takes at most: see [`evaluate`].
 pub const MAX_WORK: usize = 100_000;
+
+/// How many resources one evaluation reads at most.
+pub const MAX_RESOURCES: usize = 10_000;
+
+/// The longest name, type, URI, description or attribute, in characters, as
+/// the columns of Keycloak's database.
+pub const MAX_TEXT: usize = 255;
+
+/// The longest setting of a policy, in characters. In Keycloak it has none.
+pub const MAX_SETTING: usize = 1_000;
+
+/// How many URIs, scopes and values of attributes a resource has at most.
+/// Keycloak has no limit.
+pub const MAX_PER_RESOURCE: usize = 500;
 
 /// What a client without a decision gets (`PolicyEnforcementMode`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -367,6 +382,8 @@ pub struct ResourceQuery {
     pub any_scope: Option<Vec<Uuid>>,
     /// Having at least one URI.
     pub with_uris: bool,
+    /// Leave out the URIs, the attributes and what is only shown.
+    pub brief: bool,
     pub first: i64,
     pub max: Option<i64>,
 }
@@ -417,8 +434,14 @@ pub trait AuthorizationServicesStore: Send + Sync {
     /// same time.
     async fn enable(&self, org_id: Uuid, server: &ResourceServer) -> Result<bool, Error>;
 
-    /// Stop `client_id` being a resource server, with everything it kept.
-    async fn disable(&self, client_id: &str) -> Result<bool, Error>;
+    /// Stop `client_id` being a resource server, with everything it kept,
+    /// and give the client the metadata that this allows it, if any: both, or
+    /// neither. `false`: it was none.
+    async fn disable(
+        &self,
+        client_id: &str,
+        metadata: Option<&ClientMetadata>,
+    ) -> Result<bool, Error>;
 
     /// `None`: `client_id` is not a resource server.
     async fn settings(&self, client_id: &str) -> Result<Option<Settings>, Error>;

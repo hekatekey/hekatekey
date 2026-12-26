@@ -22,6 +22,8 @@ use sqlx::types::Json;
 use sqlx::{Acquire, PgConnection, PgPool, Postgres, QueryBuilder, Row, Transaction};
 use uuid::Uuid;
 
+use crate::oauth_client_store::write_metadata;
+
 /// The schema (idempotent; run by [`crate::schema::migrate`]).
 pub const MIGRATIONS: &str = r#"
 -- What tells one state of a resource server from every other, also from
@@ -216,12 +218,22 @@ impl AuthorizationServicesStore for PgAuthorizationServicesStore {
         enable(&mut conn, org_id, server).await
     }
 
-    async fn disable(&self, client_id: &str) -> Result<bool, Error> {
+    async fn disable(
+        &self,
+        client_id: &str,
+        metadata: Option<&ClientMetadata>,
+    ) -> Result<bool, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        lock_client(&mut tx, client_id).await.map_err(db_err)?;
         let result = sqlx::query("DELETE FROM hekatekey_authz_servers WHERE client_id = $1")
             .bind(client_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+        if let Some(metadata) = metadata {
+            write_metadata(&mut tx, client_id, metadata).await?;
+        }
+        tx.commit().await.map_err(db_err)?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -272,8 +284,36 @@ impl AuthorizationServicesStore for PgAuthorizationServicesStore {
         changes: &[Change],
     ) -> Result<Applied, Error> {
         let mut conn = self.pool.acquire().await.map_err(db_err)?;
+        for _ in 1..ATTEMPTS {
+            match changed(&mut conn, client_id, revision, changes, true).await {
+                Err(e) if gave_way(&e) => {}
+                done => return done.map_err(db_err),
+            }
+        }
         apply(&mut conn, client_id, revision, changes).await
     }
+}
+
+/// How often a change is tried while something that it names is being
+/// deleted. A deletion takes the thing and then what names it, a change the
+/// other way round, so the two could wait for each other. The change is what
+/// can be made again: it waits less than a deadlock takes to be noticed.
+const ATTEMPTS: usize = 8;
+
+fn gave_way(e: &sqlx::Error) -> bool {
+    let code = e.as_database_error().and_then(|e| e.code());
+    // lock_not_available, deadlock_detected
+    matches!(code.as_deref(), Some("55P03" | "40P01"))
+}
+
+/// Take the client's row before anything of its resource server, as its
+/// deletion does.
+async fn lock_client(conn: &mut PgConnection, client_id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT 1 FROM hekatekey_oauth_clients WHERE client_id = $1 FOR NO KEY UPDATE")
+        .bind(client_id)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 pub(crate) async fn enable(
@@ -500,8 +540,13 @@ pub(crate) async fn resources(
     client_id: &str,
     query: &ResourceQuery,
 ) -> Result<Vec<Resource>, Error> {
-    let mut sql: QueryBuilder<Postgres> =
-        QueryBuilder::new("SELECT r.* FROM hekatekey_authz_resources r WHERE r.client_id = ");
+    let mut sql: QueryBuilder<Postgres> = QueryBuilder::new(if query.brief {
+        "SELECT r.resource_id, r.name, NULL::text AS display_name, r.kind, '{}'::text[] AS uris, \
+         NULL::text AS icon_uri, r.owner_user, r.owner_account, r.owner_managed_access, \
+         '{}'::jsonb AS attributes FROM hekatekey_authz_resources r WHERE r.client_id = "
+    } else {
+        "SELECT r.* FROM hekatekey_authz_resources r WHERE r.client_id = "
+    });
     sql.push_bind(client_id);
     if let Some(ids) = &query.ids {
         sql.push(" AND r.resource_id = ANY(")
@@ -605,20 +650,36 @@ pub(crate) async fn apply(
     revision: i64,
     changes: &[Change],
 ) -> Result<Applied, Error> {
-    let mut tx = conn.begin().await.map_err(db_err)?;
+    (changed(conn, client_id, revision, changes, false).await).map_err(db_err)
+}
+
+async fn changed(
+    conn: &mut PgConnection,
+    client_id: &str,
+    revision: i64,
+    changes: &[Change],
+    gives_way: bool,
+) -> Result<Applied, sqlx::Error> {
+    let mut tx = conn.begin().await?;
+    lock_client(&mut tx, client_id).await?;
     // One writer at a time, so that what a change refers to stays.
     let server: Option<(Uuid, i64)> = sqlx::query_as(
         "SELECT org_id, revision FROM hekatekey_authz_servers WHERE client_id = $1 FOR UPDATE",
     )
     .bind(client_id)
     .fetch_optional(&mut *tx)
-    .await
-    .map_err(db_err)?;
+    .await?;
     let Some((org_id, current)) = server else {
         return Ok(Applied::Missing);
     };
     if current != revision {
         return Ok(Applied::Stale);
+    }
+    if gives_way {
+        // Only from here on: before, it waits for its turn.
+        sqlx::query("SET LOCAL lock_timeout = '400ms'")
+            .execute(&mut *tx)
+            .await?;
     }
     forget_orphans(&mut tx, client_id).await?;
     for change in changes {
@@ -631,27 +692,25 @@ pub(crate) async fn apply(
             Err(sqlx::Error::Database(e)) if e.is_foreign_key_violation() => {
                 return Ok(Applied::Missing)
             }
-            Err(e) => return Err(db_err(e)),
+            Err(e) => return Err(e),
         }
     }
     forget_orphans(&mut tx, client_id).await?;
     sqlx::query("UPDATE hekatekey_authz_servers SET revision = nextval('hekatekey_authz_revisions') WHERE client_id = $1")
         .bind(client_id)
         .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-    tx.commit().await.map_err(db_err)?;
+        .await?;
+    tx.commit().await?;
     Ok(Applied::Done)
 }
 
-async fn forget_orphans(conn: &mut PgConnection, client_id: &str) -> Result<(), Error> {
+async fn forget_orphans(conn: &mut PgConnection, client_id: &str) -> Result<(), sqlx::Error> {
     sqlx::query(&format!(
         "DELETE FROM hekatekey_authz_policies p WHERE p.client_id = $1 AND {ORPHANED}"
     ))
     .bind(client_id)
     .execute(conn)
-    .await
-    .map_err(db_err)?;
+    .await?;
     Ok(())
 }
 
