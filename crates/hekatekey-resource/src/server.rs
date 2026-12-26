@@ -55,7 +55,7 @@ use crate::metadata::{
 use crate::token::{verify_jwt, AccessToken, TokenError, TokenValidation};
 
 /// How tokens are verified.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum VerificationMode {
     /// Offline, as RFC 9068 JWTs against the issuer's JWKS. Revocation
     /// takes effect at `exp` at the latest.
@@ -69,6 +69,23 @@ pub enum VerificationMode {
         /// Cache answers this long at most (never past a token's `exp`).
         cache_seconds: i64,
     },
+}
+
+impl std::fmt::Debug for VerificationMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VerificationMode::Jwt => f.write_str("Jwt"),
+            VerificationMode::Introspection {
+                client_id,
+                cache_seconds,
+                ..
+            } => f
+                .debug_struct("Introspection")
+                .field("client_id", client_id)
+                .field("cache_seconds", cache_seconds)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 /// What this resource does with DPoP.
@@ -306,7 +323,8 @@ impl ResourceServer {
                     client_secret.clone(),
                     http.clone(),
                 )
-                .with_cache_seconds(*cache_seconds),
+                .with_cache_seconds(*cache_seconds)
+                .with_leeway_seconds(config.leeway_seconds),
             ),
         };
         let mut dpop = DpopVerifier::new(
@@ -360,7 +378,8 @@ impl ResourceServer {
                     client_secret.clone(),
                     self.http.clone(),
                 )
-                .with_cache_seconds(*cache_seconds),
+                .with_cache_seconds(*cache_seconds)
+                .with_leeway_seconds(self.config.leeway_seconds),
             );
         }
         self
@@ -933,6 +952,19 @@ mod tests {
         let printed = format!("{authenticated:?}");
         assert!(printed.contains("\"s\""));
         assert!(!printed.contains("secret-jti-value"));
+    }
+
+    #[test]
+    fn introspection_configuration_never_prints_its_client_secret() {
+        let mut config = ResourceServerConfig::new("https://api.example.com", "https://id");
+        config.verification = VerificationMode::Introspection {
+            client_id: "rs-client".into(),
+            client_secret: "rs-super-secret-value".into(),
+            cache_seconds: 30,
+        };
+        let printed = format!("{config:?}");
+        assert!(printed.contains("rs-client"));
+        assert!(!printed.contains("rs-super-secret-value"));
     }
 
     #[test]
