@@ -1,4 +1,4 @@
-//! Collections, created in numbered steps.
+//! Collections and indexes, created in numbered steps.
 //!
 //! They are created before anything is written, because creating one inside of
 //! a transaction conflicts with every other transaction that does.
@@ -7,25 +7,90 @@ use std::time::Duration;
 
 use chrono::Utc;
 use hekatekey_core::Error;
-use mongodb::bson::{doc, Document};
+use mongodb::bson::{doc, Bson, Document};
 use mongodb::error::ErrorKind;
+use mongodb::options::IndexOptions;
+use mongodb::IndexModel;
 
 use crate::db::{db_error, Db};
 use crate::lease::{Lease, LEASES};
+use crate::store::{
+    AUDIT_EVENTS, GROUPS, GROUP_MEMBERS, LOCKOUTS, MEMBERSHIPS, ORGANIZATIONS, RATE_LIMITS, USERS,
+};
 use crate::tx::LOCKS;
 use crate::unique::UNIQUE;
+use crate::work::WORK;
 
 const SCHEMA: &str = "schema";
 const LEASE: &str = "migrate";
-const LEASE_DURATION: Duration = Duration::from_secs(120);
 
-/// How long to wait for another instance that is migrating: longer than its
-/// lease, in case it died.
-const PATIENCE: Duration = Duration::from_secs(150);
+/// Longer than creating one index takes, which on Firestore is about a minute.
+const LEASE_DURATION: Duration = Duration::from_secs(300);
 
-/// What each version adds. A step is only ever appended, and must be safe to
-/// run twice.
-const STEPS: &[&[&str]] = &[&[UNIQUE, LOCKS, LEASES]];
+/// What one version adds.
+struct Step {
+    collections: &'static [&'static str],
+    indexes: &'static [Index],
+}
+
+struct Index {
+    collection: &'static str,
+    /// Fields, each ascending (1) or descending (-1).
+    keys: &'static [(&'static str, i32)],
+}
+
+const fn index(collection: &'static str, keys: &'static [(&'static str, i32)]) -> Index {
+    Index { collection, keys }
+}
+
+/// The field a document expires by. An index on it alone deletes the document
+/// some time after that date.
+const TTL: &str = "ttl";
+
+/// A step is only ever appended, and must be safe to run twice.
+const STEPS: &[Step] = &[
+    Step {
+        collections: &[UNIQUE, LOCKS, LEASES],
+        indexes: &[],
+    },
+    Step {
+        collections: &[
+            WORK,
+            ORGANIZATIONS,
+            USERS,
+            MEMBERSHIPS,
+            GROUPS,
+            GROUP_MEMBERS,
+            LOCKOUTS,
+            RATE_LIMITS,
+            AUDIT_EVENTS,
+        ],
+        indexes: &[
+            index(WORK, &[("due", 1)]),
+            index(MEMBERSHIPS, &[("org_id", 1), ("role", 1)]),
+            index(MEMBERSHIPS, &[("user_id", 1)]),
+            index(GROUPS, &[("org_id", 1)]),
+            index(GROUP_MEMBERS, &[("group_id", 1)]),
+            index(GROUP_MEMBERS, &[("user_id", 1), ("org_id", 1)]),
+            index(LOCKOUTS, &[("user_id", 1)]),
+            index(LOCKOUTS, &[("org_id", 1)]),
+            index(RATE_LIMITS, &[(TTL, 1)]),
+            index(AUDIT_EVENTS, &[("created_at", -1), ("_id", -1)]),
+            index(
+                AUDIT_EVENTS,
+                &[("org_id", 1), ("created_at", -1), ("_id", -1)],
+            ),
+            index(
+                AUDIT_EVENTS,
+                &[("actor_user_id", 1), ("created_at", -1), ("_id", -1)],
+            ),
+            index(
+                AUDIT_EVENTS,
+                &[("target_user_id", 1), ("created_at", -1), ("_id", -1)],
+            ),
+        ],
+    },
+];
 
 /// The version this binary brings a database to.
 pub const VERSION: i64 = STEPS.len() as i64;
@@ -44,18 +109,14 @@ pub async fn version(db: &Db) -> Result<i64, Error> {
 /// several processes at once. A database that a newer binary migrated is
 /// refused.
 pub async fn migrate(db: &Db) -> Result<(), Error> {
-    let started = tokio::time::Instant::now();
     while !is_current(version(db).await?)? {
         if let Some(lease) = Lease::acquire(db, LEASE, LEASE_DURATION, Utc::now()).await? {
             let result = run(db, &lease).await;
             lease.release().await?;
             return result;
         }
-        if started.elapsed() > PATIENCE {
-            return Err(Error::Database(
-                "another instance has been migrating the database for too long".into(),
-            ));
-        }
+        // Another instance is migrating. It keeps the lease only while it makes
+        // progress, so this ends.
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     Ok(())
@@ -75,17 +136,17 @@ async fn run(db: &Db, lease: &Lease) -> Result<(), Error> {
     // Another instance may have finished before this one had the lease.
     let stored = version(db).await?;
     is_current(stored)?;
-    for (next, collections) in (1_i64..).zip(STEPS) {
+    for (next, step) in (1_i64..).zip(STEPS) {
         if next <= stored {
             continue;
         }
-        if !lease.renew(Utc::now()).await? {
-            return Err(Error::Database(
-                "the migration took longer than its lease and another instance took over".into(),
-            ));
-        }
-        for collection in *collections {
+        keep(lease).await?;
+        for collection in step.collections {
             create(db, collection).await?;
+        }
+        for index in step.indexes {
+            create_index(db, index).await?;
+            keep(lease).await?;
         }
         // `$max`: a slow instance never takes the version back.
         db.collection::<Document>(SCHEMA)
@@ -95,6 +156,33 @@ async fn run(db: &Db, lease: &Lease) -> Result<(), Error> {
             .map_err(db_error)?;
         tracing::info!(version = next, "applied schema step");
     }
+    Ok(())
+}
+
+async fn keep(lease: &Lease) -> Result<(), Error> {
+    if lease.renew(Utc::now()).await? {
+        return Ok(());
+    }
+    Err(Error::Database(
+        "the migration took longer than its lease and another instance took over".into(),
+    ))
+}
+
+async fn create_index(db: &Db, index: &Index) -> Result<(), Error> {
+    let keys: Document = index
+        .keys
+        .iter()
+        .map(|(field, order)| (field.to_string(), Bson::Int32(*order)))
+        .collect();
+    let expires = matches!(index.keys, [(TTL, _)]);
+    let options = IndexOptions::builder()
+        .expire_after(expires.then_some(Duration::ZERO))
+        .build();
+    let model = IndexModel::builder().keys(keys).options(options).build();
+    db.collection::<Document>(index.collection)
+        .create_index(model)
+        .await
+        .map_err(db_error)?;
     Ok(())
 }
 
