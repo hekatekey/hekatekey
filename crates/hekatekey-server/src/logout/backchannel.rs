@@ -328,11 +328,9 @@ pub async fn run_once(state: &HekatekeyState) -> Result<PassReport, Error> {
     report.ended = ended;
     report.queued = queued;
 
-    let Some(issuer) = settings.issuer.clone() else {
-        return Ok(report);
-    };
-    if !state.tokens.is_sealed() {
-        let logout_settings = settings.logout.clone();
+    let logout_settings = settings.logout.clone();
+    let sealed = state.is_sealed();
+    if let Some(issuer) = settings.issuer.clone().filter(|_| !sealed) {
         let client = Arc::new(BackchannelClient::new(
             state.outbound.clone(),
             logout_settings.backchannel_timeout,
@@ -371,6 +369,13 @@ pub async fn run_once(state: &HekatekeyState) -> Result<PassReport, Error> {
                 break;
             }
         }
+    }
+    if !sealed {
+        // Its assertions named their own issuer.
+        let client = Arc::new(BackchannelClient::new(
+            state.outbound.clone(),
+            logout_settings.backchannel_timeout,
+        ));
         let (delivered, failures) =
             crate::saml::logout::deliver_ended(state, &client, &logout_settings).await?;
         report.delivered += delivered;

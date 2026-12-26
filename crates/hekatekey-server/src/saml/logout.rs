@@ -6,8 +6,8 @@
 //! did ([`start`]), takes the browser to each Service Provider that wants to
 //! be told that way, one after the other. Each stop is a stored, single-use
 //! [`Step`]: its id is the `LogoutRequest`'s, so the `LogoutResponse` that
-//! names it ([`answered`]) brings the browser to the next one. The last step
-//! ends where the logout began.
+//! names it ([`answered`]) brings the browser to the next one, and only then
+//! is that Service Provider done. The last step ends where the logout began.
 //!
 //! **From server to server.** The back-channel worker tells everyone else
 //! ([`deliver_ended`]): Service Providers without front-channel logout, those
@@ -25,14 +25,14 @@ use hekatekey_core::Error;
 use hekatekey_identity::logout::{origin_of, BackchannelOutcome};
 use hekatekey_identity::saml::logout::{
     build_logout_request, build_logout_response, check_issue_instant, parse_logout_request_xml,
-    parse_logout_response_xml, parse_soap_logout_response, LogoutRequestParams, SamlMessage,
-    REPLAY_WINDOW,
+    parse_logout_response_xml, parse_soap_logout_response, LogoutRequestParams, LogoutStatus,
+    SamlMessage, REPLAY_WINDOW,
 };
 use hekatekey_identity::saml::models::{
     BackchannelLogoutUrl, ParsedLogoutRequest, SamlBinding, SamlServiceProvider,
 };
 use hekatekey_identity::saml::store::SamlParticipant;
-use hekatekey_identity::saml::xmldsig::extract_public_key_from_pem;
+use hekatekey_identity::saml::xmldsig::{extract_public_key_from_pem, SamlXmlSigner};
 use hekatekey_identity::saml::{generate_saml_id, SamlError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -40,7 +40,7 @@ use uuid::Uuid;
 
 use super::effective_base_url;
 use super::idp_routes::{invalid, issuer, refused, IdentityProvider, Message};
-use super::sign_in::{self, post_to, session_index};
+use super::sign_in::{self, post_to};
 use crate::auth::cookie_session_id;
 use crate::auth::login_hardening::ClientContext;
 use crate::logout::backchannel::BackchannelClient;
@@ -51,8 +51,8 @@ use crate::state::HekatekeyState;
 use crate::ui::render;
 use crate::{internal_error, ApiError, ErrorResponse};
 
-/// How long the browser has to reach every Service Provider before the
-/// worker tells those left.
+/// How long the browser has for each step before the worker tells those
+/// left.
 const BROWSER_TIME: Duration = Duration::minutes(5);
 /// How long a `LogoutRequest` of this server's can be used.
 const REQUEST_TTL: Duration = Duration::minutes(5);
@@ -113,8 +113,7 @@ struct Step {
     /// Who was sent a `LogoutRequest` with this step's id.
     asked: Option<Stop>,
     left: Vec<Stop>,
-    /// Somebody did not confirm its logout.
-    partial: bool,
+    status: LogoutStatus,
 }
 
 /// What is stored while the browser is away.
@@ -128,17 +127,24 @@ enum Stored {
     Request {
         org_id: Uuid,
         asker: Asker,
-        name_id: String,
-        session_indexes: Vec<String>,
-        signed: bool,
+        named: Named,
     },
+}
+
+/// The sessions a `LogoutRequest` is about.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Named {
+    name_id: String,
+    session_indexes: Vec<String>,
+    /// By the Service Provider, for certain.
+    signed: bool,
 }
 
 async fn store(state: &HekatekeyState, id: Uuid, stored: &Stored) -> Result<(), ApiError> {
     let failed = |e: Error| internal_error("storing a SAML logout", e);
     let document =
         serde_json::to_value(stored).map_err(|e| internal_error("storing a SAML logout", e))?;
-    let expires = Utc::now() + state.global_settings().await?.logout.request_ttl;
+    let expires = Utc::now() + BROWSER_TIME;
     let logouts = &state.logout.store;
     logouts
         .create_request(id, Some(STEP_MARK), &document, expires)
@@ -212,54 +218,127 @@ pub(crate) async fn stops_of(
             stops.push(Stop::from(participant));
         }
     }
-    let ids: Vec<Uuid> = stops.iter().map(|stop| stop.participant_id).collect();
-    if !ids.is_empty() {
-        store.defer_participants(&ids, BROWSER_TIME).await?;
+    if !stops.is_empty() {
+        let waiting = store.defer_participants(&ids(&stops), BROWSER_TIME).await?;
+        stops.retain(|stop| waiting.contains(&stop.participant_id));
     }
     Ok(stops)
 }
 
-/// Take the browser through `stops`, then to `end`. With `frames` (the
-/// OpenID Connect front-channel logout URLs), their page comes first.
+fn ids(stops: &[Stop]) -> Vec<Uuid> {
+    stops.iter().map(|stop| stop.participant_id).collect()
+}
+
+/// A session that takes the place of another in the same browser.
+pub(crate) struct Replacement {
+    pub user_id: Uuid,
+    pub org_id: Uuid,
+    /// `None` while it has not started.
+    pub session_id: Option<Uuid>,
+}
+
+/// Session `previous` is about to end because `next` takes its place. The
+/// same user is still signed in to the same Service Providers; somebody else
+/// is not, and they are told. In another organization it is another realm's
+/// sign-in: no logout, so nobody is told.
+pub(crate) async fn replaced(
+    state: &HekatekeyState,
+    (previous, user_id, org_id): (Uuid, Uuid, Uuid),
+    next: Replacement,
+) {
+    let store = &state.saml.store;
+    let done = match next.session_id {
+        _ if next.org_id != org_id => store.forget_participants(previous).await,
+        Some(session_id) if next.user_id == user_id => {
+            store.move_participants(previous, session_id).await
+        }
+        _ => Ok(()),
+    };
+    if let Err(e) = done {
+        tracing::error!(error = %e, "keeping the SAML Service Providers of a replaced session");
+    }
+}
+
+impl Step {
+    fn new(org_id: Uuid, left: Vec<Stop>, end: End, status: LogoutStatus) -> Self {
+        Step {
+            org_id,
+            end,
+            asked: None,
+            left,
+            status,
+        }
+    }
+
+    fn oidc(org_id: Uuid, left: Vec<Stop>, request: LogoutRequest) -> Self {
+        Self::new(
+            org_id,
+            left,
+            End::Oidc(Box::new(request)),
+            LogoutStatus::Success,
+        )
+    }
+}
+
+/// Take the browser through `stops`, then to the page or redirect `request`
+/// ends with.
 pub(crate) async fn start(
     state: &HekatekeyState,
     org_id: Uuid,
     stops: Vec<Stop>,
-    end: End,
+    request: LogoutRequest,
 ) -> Result<Response, ApiError> {
-    let step = Step {
-        org_id,
-        end,
-        asked: None,
-        left: stops,
-        partial: false,
-    };
-    advance(state, step).await
+    advance(state, Step::oidc(org_id, stops, request)).await
 }
 
-/// Store the way through `stops` to `end` for later, and return the URL that
-/// takes the browser on it.
-pub(crate) async fn start_later(
+/// The URL that takes the browser on that way later.
+pub(crate) async fn later(
     state: &HekatekeyState,
     org_id: Uuid,
     stops: Vec<Stop>,
-    end: End,
+    request: LogoutRequest,
 ) -> Result<String, ApiError> {
-    let id = Uuid::new_v4();
-    let step = Step {
-        org_id,
-        end,
-        asked: None,
-        left: stops,
-        partial: false,
-    };
+    start_later(state, Step::oidc(org_id, stops, request)).await
+}
+
+async fn start_later(state: &HekatekeyState, step: Step) -> Result<String, ApiError> {
+    let (id, org_id) = (Uuid::new_v4(), step.org_id);
     store(state, id, &Stored::Step(step)).await?;
     continue_url(state, org_id, id).await
 }
 
 /// Go to the next Service Provider, or to the end.
 async fn advance(state: &HekatekeyState, mut step: Step) -> Result<Response, ApiError> {
+    let participants = &state.saml.store;
+    let failed = |e: Error| internal_error("ending a SAML session", e);
     while !step.left.is_empty() {
+        // Before anyone is counted as told.
+        let signer = match state.saml.signer(state, step.org_id).await {
+            Ok(signer) => signer,
+            Err(e) if matches!(step.end, End::Oidc(_)) => {
+                // The user leaves all the same; the worker tells the rest
+                // when it can.
+                tracing::warn!(error = %e.message(), "a SAML logout goes on without the browser");
+                let ids = ids(&step.left);
+                participants
+                    .defer_participants(&ids, Duration::zero())
+                    .await
+                    .map_err(failed)?;
+                break;
+            }
+            Err(e) => return Err(e),
+        };
+        // The worker may have been faster with some; the others now have
+        // this step's time.
+        let waiting = participants
+            .defer_participants(&ids(&step.left), BROWSER_TIME)
+            .await
+            .map_err(failed)?;
+        step.left
+            .retain(|stop| waiting.contains(&stop.participant_id));
+        if step.left.is_empty() {
+            break;
+        }
         let stop = step.left.remove(0);
         let Some(sp) = service_provider(state, step.org_id, stop.sp_id).await? else {
             continue;
@@ -267,22 +346,13 @@ async fn advance(state: &HekatekeyState, mut step: Step) -> Result<Response, Api
         let Some((url, binding)) = sp.logout_destination(true) else {
             continue;
         };
-        // The worker may have been faster.
-        let first = state
-            .saml
-            .store
-            .finish_participant(stop.participant_id)
-            .await;
-        if !first.map_err(|e| internal_error("ending a SAML session", e))? {
-            continue;
-        }
         let id = Uuid::new_v4();
         let message = request_to(&stop, url, &format!("_{}", id.simple()));
         let next = destinations(state, &step).await?;
         step.asked = Some(stop);
-        let org_id = step.org_id;
+        let answer = send(&signer, &message, (url, binding), None, &next)?;
         store(state, id, &Stored::Step(step)).await?;
-        return send(state, org_id, &message, (url, binding), None, &next).await;
+        return Ok(answer);
     }
     finish(state, step).await
 }
@@ -323,21 +393,17 @@ async fn destinations(state: &HekatekeyState, step: &Step) -> Result<Vec<String>
     Ok(urls)
 }
 
-async fn send(
-    state: &HekatekeyState,
-    org_id: Uuid,
+fn send(
+    signer: &SamlXmlSigner,
     message: &SamlMessage,
     (url, binding): (&str, SamlBinding),
     relay_state: Option<&str>,
     next: &[String],
 ) -> Result<Response, ApiError> {
-    let signer = state.saml.signer(state, org_id).await?;
     let failed = |e: SamlError| internal_error("signing a SAML logout message", e);
     Ok(match binding {
         SamlBinding::HttpRedirect => {
-            let to = message
-                .redirect(url, relay_state, &signer)
-                .map_err(failed)?;
+            let to = message.redirect(url, relay_state, signer).map_err(failed)?;
             let mut response = see_other(&to);
             no_store(&mut response);
             response
@@ -345,7 +411,7 @@ async fn send(
         SamlBinding::HttpPost => post_to(
             url,
             message.parameter(),
-            &message.post(&signer).map_err(failed)?,
+            &message.post(signer).map_err(failed)?,
             relay_state,
             next,
         ),
@@ -355,24 +421,32 @@ async fn send(
 async fn finish(state: &HekatekeyState, step: Step) -> Result<Response, ApiError> {
     match step.end {
         End::Oidc(request) => endpoint::signed_out(state, &request, step.org_id).await,
-        End::Saml(asker) => {
-            let sp = service_provider(state, step.org_id, asker.sp_id)
-                .await?
-                .ok_or_else(expired)?;
-            let to = sp
-                .logout_destination(asker.redirect)
-                .ok_or_else(no_logout_url)?;
-            let message = build_logout_response(
-                &asker.idp_entity_id,
-                to.0,
-                &asker.request_id,
-                step.partial,
-                Utc::now(),
-            );
-            let relay_state = asker.relay_state.as_deref();
-            send(state, step.org_id, &message, to, relay_state, &[]).await
-        }
+        End::Saml(asker) => answer(state, step.org_id, &asker, step.status).await,
     }
+}
+
+/// The `LogoutResponse` `asker` waits for.
+async fn answer(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    asker: &Asker,
+    status: LogoutStatus,
+) -> Result<Response, ApiError> {
+    let sp = service_provider(state, org_id, asker.sp_id)
+        .await?
+        .ok_or_else(expired)?;
+    let to = sp
+        .logout_destination(asker.redirect)
+        .ok_or_else(no_logout_url)?;
+    let message = build_logout_response(
+        &asker.idp_entity_id,
+        to.0,
+        &asker.request_id,
+        status,
+        Utc::now(),
+    );
+    let signer = state.saml.signer(state, org_id).await?;
+    send(&signer, &message, to, asker.relay_state.as_deref(), &[])
 }
 
 fn no_logout_url() -> ApiError {
@@ -407,9 +481,26 @@ pub(super) async fn answered(
         .ok_or_else(|| refused("the LogoutResponse is another Service Provider's"))?;
     message.verify(&sp, &idp.slo_url, response.destination.as_deref())?;
     check_issue_instant(response.issue_instant, Utc::now()).map_err(invalid)?;
+    if matches!(step.end, End::Saml(_)) {
+        // The answer needs it: until then, this can be sent again.
+        state.saml.signer(state, step.org_id).await?;
+    }
     complete(state, id).await?;
-    step.partial |= !response.success;
+    finish_participant(state, asked.participant_id).await?;
+    if !response.success {
+        step.status = LogoutStatus::Partial;
+    }
     advance(state, step).await
+}
+
+async fn finish_participant(state: &HekatekeyState, id: Uuid) -> Result<(), ApiError> {
+    state
+        .saml
+        .store
+        .finish_participant(id)
+        .await
+        .map_err(|e| internal_error("ending a SAML session", e))?;
+    Ok(())
 }
 
 /// A Service Provider's `LogoutRequest`. It ends sessions it signed the user
@@ -429,6 +520,8 @@ pub(super) async fn requested(
     if sp.logout_destination(message.is_redirect()).is_none() {
         return Err(no_logout_url());
     }
+    // Nothing ends that cannot be answered.
+    state.saml.signer(state, sp.org_id).await?;
     check_first_use(state, &sp, &request).await?;
     let asker = Asker {
         sp_id: sp.id,
@@ -437,30 +530,87 @@ pub(super) async fn requested(
         relay_state: message.relay_state.clone(),
         redirect: message.is_redirect(),
     };
-    let signed = sp.requires_signature();
-    let mut sessions = Vec::new();
-    if signed {
-        for index in &request.session_indexes {
-            sessions.extend(session_named(state, &sp, index).await?);
+    let named = Named {
+        name_id: request.name_id,
+        session_indexes: request.session_indexes,
+        signed: sp.requires_signature(),
+    };
+    if !message.is_redirect() && cookie_session_id(headers).is_none() {
+        let found = named_sessions(state, &sp, &named).await?;
+        if !named.signed || found.is_empty() {
+            let id = Uuid::new_v4();
+            let pending = Stored::Request {
+                org_id: sp.org_id,
+                asker,
+                named,
+            };
+            store(state, id, &pending).await?;
+            return Ok(see_other(&continue_url(state, sp.org_id, id).await?));
         }
     }
-    if sessions.is_empty() && cookie_session_id(headers).is_none() && !message.is_redirect() {
-        let id = Uuid::new_v4();
-        let pending = Stored::Request {
-            org_id: sp.org_id,
-            asker,
-            name_id: request.name_id,
-            session_indexes: request.session_indexes,
-            signed,
-        };
-        store(state, id, &pending).await?;
-        return Ok(see_other(&continue_url(state, sp.org_id, id).await?));
+    conclude(state, ctx, headers, &sp, &named, asker).await
+}
+
+/// End what a request of `sp` may end, and answer it.
+async fn conclude(
+    state: &HekatekeyState,
+    ctx: &ClientContext,
+    headers: &HeaderMap,
+    sp: &SamlServiceProvider,
+    named: &Named,
+    asker: Asker,
+) -> Result<Response, ApiError> {
+    let mut sessions = named_sessions(state, sp, named).await?;
+    // Whether one it is about stays open.
+    let mut open = false;
+    if !named.signed {
+        open = !sessions.is_empty();
+        sessions.clear();
     }
     if sessions.is_empty() {
-        let (name_id, indexes) = (&request.name_id, &request.session_indexes);
-        sessions.extend(session_here(state, &sp, headers, name_id, indexes, signed).await?);
+        match session_here(state, sp, headers, named).await? {
+            Here::Ends(session) => {
+                open = named_sessions(state, sp, named)
+                    .await?
+                    .iter()
+                    .any(|other| other.session_id != session.session_id);
+                sessions.push(session);
+            }
+            Here::Stays => open = true,
+            // Without an index only the name says whose sessions. Who did
+            // not sign learns nothing about them.
+            Here::Nobody if named.session_indexes.is_empty() => {
+                open = !named.signed || is_signed_in(state, sp, &named.name_id).await?;
+            }
+            Here::Nobody => {}
+        }
     }
-    leave(state, ctx, headers, &sp, sessions, asker).await
+    if sessions.is_empty() {
+        let status = if open {
+            LogoutStatus::Denied
+        } else {
+            LogoutStatus::Success
+        };
+        return answer(state, sp.org_id, &asker, status).await;
+    }
+    let status = if open {
+        LogoutStatus::Partial
+    } else {
+        LogoutStatus::Success
+    };
+    leave(state, ctx, headers, sp, sessions, asker, status).await
+}
+
+async fn is_signed_in(
+    state: &HekatekeyState,
+    sp: &SamlServiceProvider,
+    name_id: &str,
+) -> Result<bool, ApiError> {
+    let store = &state.saml.store;
+    store
+        .is_signed_in(sp.org_id, sp.id, name_id)
+        .await
+        .map_err(|e| internal_error("looking up a SAML session", e))
 }
 
 async fn check_first_use(
@@ -483,35 +633,47 @@ async fn check_first_use(
         .ok_or_else(|| refused("this LogoutRequest was already used"))
 }
 
-/// The open session `sp` knows as `index`.
-async fn session_named(
+/// The open sessions `sp` names by an index it knows.
+async fn named_sessions(
     state: &HekatekeyState,
     sp: &SamlServiceProvider,
-    index: &str,
-) -> Result<Option<BrowserSession>, ApiError> {
-    let found = state
-        .saml
-        .store
-        .participant_by_index(sp.org_id, sp.id, index)
-        .await
-        .map_err(|e| internal_error("looking up a SAML session", e))?;
-    match found {
-        Some(found) => interaction::session_by_id(state, found.participant.session_id).await,
-        None => Ok(None),
+    named: &Named,
+) -> Result<Vec<BrowserSession>, ApiError> {
+    let mut sessions: Vec<BrowserSession> = Vec::new();
+    for index in &named.session_indexes {
+        let found = state
+            .saml
+            .store
+            .participant_by_index(sp.org_id, sp.id, index)
+            .await
+            .map_err(|e| internal_error("looking up a SAML session", e))?;
+        if let Some(found) = found {
+            let id = found.participant.session_id;
+            sessions.extend(interaction::session_by_id(state, id).await?);
+        }
     }
+    Ok(sessions)
 }
 
-/// The browser's own session, if a request of `sp` may end it.
+/// The browser's own session, to a request.
+enum Here {
+    /// The request may end it.
+    Ends(BrowserSession),
+    /// It may not.
+    Stays,
+    /// There is none in the organization.
+    Nobody,
+}
+
 async fn session_here(
     state: &HekatekeyState,
     sp: &SamlServiceProvider,
     headers: &HeaderMap,
-    name_id: &str,
-    indexes: &[String],
-    signed: bool,
-) -> Result<Option<BrowserSession>, ApiError> {
-    let Some(session) = interaction::browser_session(state, headers).await? else {
-        return Ok(None);
+    named: &Named,
+) -> Result<Here, ApiError> {
+    let session = interaction::browser_session(state, headers).await?;
+    let Some(session) = session.filter(|session| session.org_id == sp.org_id) else {
+        return Ok(Here::Nobody);
     };
     let participants = state
         .saml
@@ -519,17 +681,24 @@ async fn session_here(
         .participants_of_session(session.session_id)
         .await
         .map_err(|e| internal_error("looking up a SAML session", e))?;
-    let known_as = participants
-        .iter()
-        .find(|p| p.participant.sp_id == sp.id && p.participant.org_id == sp.org_id);
     // Only who signed the user in knows the index; without one, it takes a
     // signature and the user's own identifier.
-    let may = match known_as {
-        None => false,
-        Some(_) if indexes.contains(&session_index(session.session_id)) => true,
-        Some(p) => indexes.is_empty() && signed && p.participant.name_id == name_id,
-    };
-    Ok(may.then_some(session))
+    let may = participants
+        .iter()
+        .map(|found| &found.participant)
+        .find(|known| known.sp_id == sp.id)
+        .is_some_and(|known| {
+            if named.session_indexes.is_empty() {
+                named.signed && known.name_id == named.name_id
+            } else {
+                named.session_indexes.contains(&known.session_index)
+            }
+        });
+    Ok(if may {
+        Here::Ends(session)
+    } else {
+        Here::Stays
+    })
 }
 
 /// End `sessions` at the request of `sp`, everywhere, and answer it.
@@ -540,27 +709,29 @@ async fn leave(
     sp: &SamlServiceProvider,
     sessions: Vec<BrowserSession>,
     asker: Asker,
+    status: LogoutStatus,
 ) -> Result<Response, ApiError> {
     let settings = state.global_settings().await?;
     let (mut stops, mut frames, mut cookies) = (Vec::new(), Vec::new(), Vec::new());
     for session in &sessions {
-        // The one that asks has ended its own session.
-        let participants = state
+        // The one that asks has ended its own session: it is done as soon as
+        // this one is over.
+        let own: Vec<Uuid> = state
             .saml
             .store
             .participants_of_session(session.session_id)
             .await
-            .map_err(|e| internal_error("looking up a SAML session", e))?;
-        for participant in participants {
-            if participant.participant.sp_id == sp.id {
-                state
-                    .saml
-                    .store
-                    .finish_participant(participant.id)
-                    .await
-                    .map_err(|e| internal_error("ending a SAML session", e))?;
-            }
-        }
+            .map_err(|e| internal_error("looking up a SAML session", e))?
+            .into_iter()
+            .filter(|found| found.participant.sp_id == sp.id)
+            .map(|found| found.id)
+            .collect();
+        state
+            .saml
+            .store
+            .defer_participants(&own, BROWSER_TIME)
+            .await
+            .map_err(|e| internal_error("ending a SAML session", e))?;
         let mut ended = endpoint::end_session(
             state,
             ctx,
@@ -568,7 +739,11 @@ async fn leave(
             Some(&sign_in::client_id(sp.id)),
             settings.logout.revoke_offline_tokens,
         )
-        .await;
+        .await?;
+        for id in own {
+            finish_participant(state, id).await?;
+        }
+        ended.saml.retain(|stop| stop.sp_id != sp.id);
         stops.append(&mut ended.saml);
         frames.extend(frontchannel(state, &ended).await?);
         if cookie_session_id(headers) == Some(session.session_id) {
@@ -577,9 +752,10 @@ async fn leave(
     }
     let end = End::Saml(asker);
     let response = if frames.is_empty() {
-        start(state, sp.org_id, stops, end).await?
+        advance(state, Step::new(sp.org_id, stops, end, status)).await?
     } else {
-        let next = start_later(state, sp.org_id, stops, end).await?;
+        let step = Step::new(sp.org_id, stops, end, status);
+        let next = start_later(state, step).await?;
         let origins: Vec<String> = frames.iter().filter_map(|frame| origin_of(frame)).collect();
         let page = json!({
             "cancelled": false,
@@ -639,81 +815,74 @@ pub async fn continue_logout(
         Stored::Request {
             org_id,
             asker,
-            name_id,
-            session_indexes,
-            signed,
+            named,
         } => {
+            state.saml.signer(&state, org_id).await?;
             complete(&state, query.step).await?;
             let sp = service_provider(&state, org_id, asker.sp_id)
                 .await?
                 .filter(|sp| sp.enabled)
                 .ok_or_else(expired)?;
-            let here =
-                session_here(&state, &sp, &headers, &name_id, &session_indexes, signed).await?;
-            leave(
-                &state,
-                &ctx,
-                &headers,
-                &sp,
-                here.into_iter().collect(),
-                asker,
-            )
-            .await
+            conclude(&state, &ctx, &headers, &sp, &named, asker).await
         }
     }
 }
 
 // ── from server to server ────────────────────────────────────────────────
 
-/// Tell one Service Provider that a session of its has ended.
+/// Tell one Service Provider that a session of its has ended. `None`: it has
+/// no logout URL.
 async fn deliver(
     state: &HekatekeyState,
     client: &BackchannelClient,
     participant: &SamlParticipant,
-) -> Result<BackchannelOutcome, ApiError> {
+) -> Result<Option<BackchannelOutcome>, ApiError> {
     let known = &participant.participant;
     let sp = service_provider(state, known.org_id, known.sp_id).await?;
-    let Some((sp, url)) = sp
-        .as_ref()
-        .and_then(|sp| sp.backchannel_logout().map(|url| (sp, url)))
+    let Some(sp) =
+        sp.filter(|sp| sp.logout_destination(true).is_some() || sp.backchannel_logout().is_some())
     else {
-        // Nowhere to tell it.
-        return Ok(BackchannelOutcome::Delivered);
+        return Ok(None);
+    };
+    let Some(url) = sp.backchannel_logout() else {
+        return Ok(Some(BackchannelOutcome::Rejected {
+            reason: "it has only a redirect logout URL, which takes a browser".into(),
+        }));
     };
     let signer = state.saml.signer(state, known.org_id).await?;
     let failed = |e: SamlError| internal_error("signing a SAML logout message", e);
     let stop = Stop::from(participant.clone());
     let id = generate_saml_id();
-    match url {
+    Ok(Some(match url {
         BackchannelLogoutUrl::Post(url) => {
             let field = request_to(&stop, url, &id).post(&signer).map_err(failed)?;
             let answer = client.post_form(url, "SAMLRequest", &field).await;
             // It answers for a browser: with a page, or a redirect.
-            Ok(match answer {
+            match answer {
                 Ok((200..=399, _)) => BackchannelOutcome::Delivered,
                 Ok((status, _)) => {
                     hekatekey_identity::logout::classify_backchannel_response(status)
                 }
                 Err(outcome) => outcome,
-            })
+            }
         }
         BackchannelLogoutUrl::Soap(url) => {
             let envelope = request_to(&stop, url, &id).soap(&signer).map_err(failed)?;
             let (status, body) = match client.post_soap(url, envelope).await {
                 Ok(answer) => answer,
-                Err(outcome) => return Ok(outcome),
+                Err(outcome) => return Ok(Some(outcome)),
             };
             if status != 200 {
-                return Ok(hekatekey_identity::logout::classify_backchannel_response(
-                    status,
+                return Ok(Some(
+                    hekatekey_identity::logout::classify_backchannel_response(status),
                 ));
             }
-            Ok(match soap_answer(sp, &id, &body) {
+            match soap_answer(&sp, &id, &body) {
                 Ok(()) => BackchannelOutcome::Delivered,
                 Err(reason) => BackchannelOutcome::Rejected { reason },
-            })
+            }
         }
-    }
+    }))
 }
 
 /// Whether `body` is `sp` confirming the logout request `id`.
@@ -765,25 +934,36 @@ pub(crate) async fn deliver_ended(
                 tracing::error!("a SAML logout task failed");
                 continue;
             };
-            let outcome = outcome.unwrap_or_else(|_| BackchannelOutcome::Retry {
-                reason: "the logout request could not be made".into(),
+            let outcome = outcome.unwrap_or_else(|_| {
+                Some(BackchannelOutcome::Retry {
+                    reason: "the logout request could not be made".into(),
+                })
             });
             let attempt = u32::try_from(participant.attempts).unwrap_or(0) + 1;
             let store = &state.saml.store;
             let (reason, again) = match outcome {
-                BackchannelOutcome::Delivered => {
+                None => {
+                    store.finish_participant(participant.id).await?;
+                    continue;
+                }
+                Some(BackchannelOutcome::Delivered) => {
                     store.finish_participant(participant.id).await?;
                     delivered += 1;
                     continue;
                 }
-                BackchannelOutcome::Retry { reason } => {
+                Some(BackchannelOutcome::Retry { reason }) => {
                     (reason, attempt < settings.backchannel_max_attempts)
                 }
-                BackchannelOutcome::Rejected { reason } => (reason, false),
+                Some(BackchannelOutcome::Rejected { reason }) => (reason, false),
             };
             failures += 1;
-            tracing::info!(sp_id = %participant.participant.sp_id, attempt, again, %reason,
-                "SAML logout request failed");
+            let sp_id = participant.participant.sp_id;
+            if again {
+                tracing::info!(%sp_id, attempt, %reason, "a SAML logout request failed; will retry");
+            } else {
+                tracing::warn!(%sp_id, attempt, %reason,
+                    "a SAML Service Provider was not told of a logout");
+            }
             let retry_in = again.then(|| {
                 hekatekey_identity::ssf::delivery::retry_delay(
                     attempt,

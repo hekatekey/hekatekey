@@ -120,7 +120,8 @@ pub trait KeycloakStore: Send + Sync {
     async fn keycloak_client_ids(&self, org_id: Uuid) -> Result<HashMap<String, String>, Error>;
 
     /// Record (or move) the Keycloak `clientId` of Hekatekey client `client_id`.
-    /// `Ok(false)`: another client of the organization already has it.
+    /// `Ok(false)`: another client of the organization, a SAML one included,
+    /// already has it.
     async fn set_keycloak_client_id(
         &self,
         org_id: Uuid,
@@ -324,7 +325,9 @@ pub trait KeycloakStore: Send + Sync {
         user_ids: &[Uuid],
     ) -> Result<HashMap<Uuid, Value>, Error>;
 
-    /// Replace a user's free-form attributes.
+    /// Replace a user's free-form attributes. The persistent `NameID`s
+    /// (`saml.persistent.name.id.for.*`) that `attributes` does not name stay:
+    /// Service Providers know the user by them.
     async fn set_user_attributes(
         &self,
         org_id: Uuid,

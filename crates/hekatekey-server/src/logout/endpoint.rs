@@ -73,7 +73,7 @@ use crate::auth::token_routes::{token_config, TokenConfig};
 use crate::auth::{clear_session_cookie, cookie_value, HekatekeyState};
 use crate::oauth::interaction::{self, random_token, sha256_hex, BrowserSession, BROWSER_COOKIE};
 use crate::oauth::params::Params;
-use crate::saml::logout::{self as saml_logout, End, Stop};
+use crate::saml::logout::{self as saml_logout, Stop};
 use crate::ui::i18n::Locale;
 use crate::ui::render;
 use crate::ui::templates::Page;
@@ -418,6 +418,10 @@ async fn present(
             settings.logout.revoke_offline_tokens,
         )
         .await;
+        let ended = match ended {
+            Ok(ended) => ended,
+            Err(e) => return e.into_response(),
+        };
         return finish(
             state,
             config,
@@ -597,16 +601,18 @@ pub async fn logout_confirm(
         Err(e) => return e.into_response(),
     };
     let ended = match &browser {
-        Some(session) => Some(
-            end_session(
-                &state,
-                &client_ctx,
-                session,
-                request.client_id.as_deref(),
-                settings.logout.revoke_offline_tokens,
-            )
-            .await,
-        ),
+        Some(session) => match end_session(
+            &state,
+            &client_ctx,
+            session,
+            request.client_id.as_deref(),
+            settings.logout.revoke_offline_tokens,
+        )
+        .await
+        {
+            Ok(ended) => Some(ended),
+            Err(e) => return e.into_response(),
+        },
         None => None,
     };
     finish(&state, &config, &request, client.as_ref(), ended, locale).await
@@ -622,15 +628,15 @@ pub(crate) struct EndedSession {
     pub saml: Vec<Stop>,
 }
 
-/// End `session` (see the module doc comment). Failures after the session
-/// row is revoked are logged, never returned: the user is signed out.
+/// End `session` (see the module doc comment). Fails when it stays open;
+/// failures after that are logged, never returned: the user is signed out.
 pub(crate) async fn end_session(
     state: &HekatekeyState,
     client_ctx: &ClientContext,
     session: &BrowserSession,
     initiating_client: Option<&str>,
     revoke_offline: bool,
-) -> EndedSession {
+) -> Result<EndedSession, crate::ApiError> {
     let clients = state
         .logout
         .store
@@ -647,8 +653,11 @@ pub(crate) async fn end_session(
             tracing::error!(error = %e, "listing the session's SAML Service Providers");
             Vec::new()
         });
-    if let Err(e) = state.sessions.revoke_session(session.session_id).await {
-        tracing::error!(error = %e, "ending the session at the end-session endpoint");
+    match state.sessions.revoke_session(session.session_id).await {
+        Err(e) if !e.is_not_found() => {
+            return Err(crate::internal_error("ending a session", e));
+        }
+        _ => {}
     }
     // Back-Channel Logout §2.7: the session's refresh tokens die with it
     // (they are bound to it; this makes it explicit), offline ones only by
@@ -694,12 +703,12 @@ pub(crate) async fn end_session(
     )
     .await;
     super::wake(state);
-    EndedSession {
+    Ok(EndedSession {
         session_id: session.session_id,
         org_id: session.org_id,
         clients,
         saml,
-    }
+    })
 }
 
 /// `Set-Cookie`s that end the session in the browser.
@@ -771,12 +780,11 @@ async fn finish(
     let org = Some(ended.org_id);
     let frames = frontchannel_urls(state, config, &ended).await;
     let stops = std::mem::take(&mut ended.saml);
-    let end = || End::Oidc(Box::new(request.clone()));
     let response = if !frames.is_empty() {
         let next = if stops.is_empty() {
             Ok(request.redirect_target())
         } else {
-            saml_logout::start_later(state, ended.org_id, stops, end())
+            saml_logout::later(state, ended.org_id, stops, request.clone())
                 .await
                 .map(Some)
         };
@@ -801,7 +809,7 @@ async fn finish(
             Err(e) => e.into_response(),
         }
     } else if !stops.is_empty() {
-        saml_logout::start(state, ended.org_id, stops, end())
+        saml_logout::start(state, ended.org_id, stops, request.clone())
             .await
             .unwrap_or_else(IntoResponse::into_response)
     } else {

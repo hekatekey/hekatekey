@@ -13,7 +13,6 @@ use std::collections::BTreeSet;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
-use hekatekey_identity::admin::session_ref;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::oauth_client::{ClientMetadata, ClientSource, OAuthClient};
 use hekatekey_identity::org_store::User;
@@ -375,7 +374,7 @@ async fn assertion(
     let Some(name_id) = name_id(state, sp, &sign_in.name_id_format, &user).await? else {
         return refuse(state, ctx, sign_in, Refusal::NoNameId).await;
     };
-    let session_index = session_index(session_id);
+    let session_index = session_index(session_id, sp.id);
     let signer = state.saml.signer(state, org_id).await?;
     let settings = &sp.settings;
     let mut params = SamlResponseBuildParams {
@@ -545,10 +544,12 @@ pub(crate) async fn refuse(
     ))
 }
 
-/// The `SessionIndex` a Service Provider sees: a one-way reference, since the
-/// session id itself is what the session cookie holds.
-pub(super) fn session_index(session_id: Uuid) -> String {
-    format!("_{}", session_ref(session_id).simple())
+/// The `SessionIndex` Service Provider `sp_id` gets: a one-way reference,
+/// since the session id itself is what the session cookie holds, and nobody
+/// else's, since knowing it is what ends the session.
+fn session_index(session_id: Uuid, sp_id: Uuid) -> String {
+    let digest = sha256_hex(&format!("saml-session-index:{session_id}:{sp_id}"));
+    format!("_{}", &digest[..32])
 }
 
 fn post_response(url: &str, saml_response: &str, relay_state: Option<&str>) -> Response {

@@ -6,6 +6,9 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use chrono::{Duration, Utc};
+use hekatekey_identity::keycloak_import::{
+    parse_realm_export, plan_import, ImportOptions, ImportRun,
+};
 use hekatekey_identity::saml::xmldsig::cert_pem_to_base64_body;
 use hekatekey_identity::saml::{
     encode_post_binding, encode_redirect_binding, NAMEID_FORMAT_EMAIL, NAMEID_FORMAT_PERSISTENT,
@@ -234,6 +237,7 @@ async fn a_saml_client_has_a_certificate_and_roles() {
     // A new pair: the private key is in the answer only.
     let generate = format!("{certificate}/generate");
     let made = realm.call("POST", &generate, json!({})).await;
+    assert_eq!(made.header("cache-control").as_deref(), Some("no-store"));
     assert_eq!(made.status, 200, "{}", made.text);
     let private = made.body["privateKey"].as_str().unwrap();
     assert!(STANDARD.decode(private).unwrap().len() > 1000);
@@ -289,6 +293,71 @@ async fn a_saml_client_has_a_certificate_and_roles() {
     realm.finish().await;
 }
 
+/// The two APIs manage the same clients, under one set of names.
+#[tokio::test]
+async fn a_native_client_keeps_its_rules_and_its_name() {
+    let realm = realm!("saml_admin_native");
+    let app = &realm.app;
+    let sp = Sp::new("sp");
+    let clients = app.url("/organizations/current/saml/clients");
+    let native = |entity_id: &str, certificate: Option<&str>| {
+        json!({
+            "entityId": entity_id, "acsUrl": sp.acs(), "signResponse": true,
+            "signAssertion": true, "enabled": true, "spX509CertPem": certificate,
+        })
+    };
+    let create = async |entity_id: &str| {
+        send(
+            realm
+                .owner
+                .api
+                .post(&clients)
+                .json(&native(entity_id, None)),
+        )
+        .await
+    };
+    let created = create(&sp.entity_id).await;
+    assert_eq!(created.status, 201, "{}", created.text);
+
+    // Read, sent back unchanged, and then given a certificate.
+    let shown = realm
+        .call(
+            "GET",
+            &format!("{CLIENTS}?clientId={}", sp.entity_id),
+            json!({}),
+        )
+        .await
+        .body[0]
+        .clone();
+    assert_eq!(shown["attributes"]["saml.client.signature"], "false");
+    let path = format!("{CLIENTS}/{}", shown["id"].as_str().unwrap());
+    realm.put(&path, shown).await;
+    let update = format!("{clients}/{}", created.body["id"].as_str().unwrap());
+    let certified = native(&sp.entity_id, Some(sp.key.cert_pem()));
+    let updated = send(realm.owner.api.put(update).json(&certified)).await;
+    assert_eq!(updated.status, 200, "{}", updated.text);
+    let (_, xml) = sp.authn(app, Utc::now(), NAMEID_FORMAT_UNSPECIFIED);
+    let unsigned = encode_redirect_binding(&app.url(ENDPOINT), &xml, None).unwrap();
+    let browser = Browser::new(app);
+    assert_eq!(browser.get(&unsigned).await.status, 400);
+
+    // A name is one client's, whatever its protocol, and `*` is nobody's.
+    let web = json!({ "clientId": "web", "redirectUris": ["https://web.test/cb"] });
+    assert_eq!(realm.call("POST", CLIENTS, web).await.status, 201);
+    for taken in ["web", "realm-management", "*"] {
+        let refused = create(taken).await;
+        assert_eq!(refused.status, 400, "{taken}: {}", refused.text);
+    }
+    let mut any = sp.client(json!({}));
+    any["clientId"] = "*".into();
+    assert_eq!(realm.call("POST", CLIENTS, any).await.status, 400);
+    assert_eq!(create("portal").await.status, 201);
+    let same = json!({ "clientId": "portal", "redirectUris": ["https://web.test/cb"] });
+    let refused = realm.call("POST", CLIENTS, same).await;
+    assert_eq!(refused.status, 409, "{}", refused.text);
+    realm.finish().await;
+}
+
 #[tokio::test]
 async fn a_narrow_administrator_gets_no_private_key() {
     let realm = realm!("saml_admin_narrow");
@@ -326,6 +395,20 @@ async fn a_narrow_administrator_gets_no_private_key() {
         (
             "POST",
             format!("{certificate}/generate"),
+            json!({}),
+            403,
+            403,
+        ),
+        (
+            "POST",
+            format!("{certificate}/download"),
+            json!({}),
+            403,
+            403,
+        ),
+        (
+            "POST",
+            format!("{certificate}/generate-and-download"),
             json!({}),
             403,
             403,
@@ -428,6 +511,73 @@ async fn a_member_without_an_email_is_known_by_user_name() {
     let answer = posted(&page, "SAMLResponse");
     assert!(answer.contains("status:InvalidNameIDPolicy"), "{answer}");
     assert!(!answer.contains("Assertion"), "{answer}");
+    realm.finish().await;
+}
+
+/// The name is the one the member has now, wherever it was given.
+#[tokio::test]
+async fn a_name_id_is_the_members_present_user_name() {
+    let realm = realm!("saml_user_names");
+    let sp = Sp::new("sp");
+    let path = realm.client(sp.client(json!({}))).await;
+    let users = "/admin/realms/acme/users";
+    let ada = json!({
+        "username": "ada", "email": "ada@acme.test", "enabled": true, "emailVerified": true,
+    });
+    assert_eq!(realm.call("POST", users, ada).await.status, 201);
+    let export = json!({
+        "realm": "acme",
+        "users": [{
+            "username": "bob", "email": "bob@acme.test", "enabled": true, "emailVerified": true,
+        }],
+    });
+    let export = parse_realm_export(export.to_string().as_bytes()).unwrap();
+    let plan = plan_import(&export, &ImportOptions::default(), &mut || "s".to_string());
+    let (policy, run) = (
+        hekatekey_identity::oauth_client::RegistrationPolicy::default(),
+        ImportRun::default(),
+    );
+    hekatekey_postgres::keycloak_import::import(&realm.pool, &plan, &policy, &run)
+        .await
+        .unwrap();
+
+    let persistent = format!("saml.persistent.name.id.for.{}", sp.entity_id);
+    for (name, renamed) in [("ada", "countess"), ("bob", "robert")] {
+        let found = realm
+            .call(
+                "GET",
+                &format!("{users}?username={name}&exact=true"),
+                json!({}),
+            )
+            .await;
+        let user = format!("{users}/{}", found.body[0]["id"].as_str().unwrap());
+        let password = json!({ "type": "password", "value": PASSWORD, "temporary": false });
+        realm.put(&format!("{user}/reset-password"), password).await;
+        let name_id = async |email: &str, format: &str| {
+            let browser = Browser::new(&realm.app);
+            let (id, xml) = sp.authn(&realm.app, Utc::now(), format);
+            let login = browser.open(&sp.redirect(&realm.app, &xml, None)).await;
+            let page = browser.login(&login.page(), email, PASSWORD).await.page();
+            realm.assertion(&page, &sp, Some(&id)).await.name_id
+        };
+        let email = format!("{name}@acme.test");
+        assert_eq!(name_id(&email, NAMEID_FORMAT_UNSPECIFIED).await, name);
+        realm.put(&user, json!({ "username": renamed })).await;
+        assert_eq!(name_id(&email, NAMEID_FORMAT_UNSPECIFIED).await, renamed);
+
+        // An update that says nothing of the persistent one keeps it.
+        let known = name_id(&email, NAMEID_FORMAT_PERSISTENT).await;
+        let attributes = json!({ "attributes": { "team": ["blue"] } });
+        realm.put(&user, attributes).await;
+        let shown = realm.call("GET", &user, json!({})).await.body;
+        assert_eq!(shown["attributes"]["team"], json!(["blue"]));
+        assert_eq!(shown["attributes"][&persistent], json!([known]));
+        assert_eq!(name_id(&email, NAMEID_FORMAT_PERSISTENT).await, known);
+        let given = json!({ "attributes": { &persistent: ["G-given"] } });
+        realm.put(&user, given).await;
+        assert_eq!(name_id(&email, NAMEID_FORMAT_PERSISTENT).await, "G-given");
+    }
+    assert_eq!(realm.call("DELETE", &path, json!({})).await.status, 204);
     realm.finish().await;
 }
 
@@ -547,6 +697,23 @@ async fn the_endpoint_refuses_a_request_it_cannot_trust() {
     let sha1 = url.replace("ecdsa-sha256", "ecdsa-sha1");
     assert_ne!(sha1, url);
     get("SHA-1", sha1, 400).await;
+    // The signature covers the algorithm's name, so these are good but for
+    // that name.
+    let encode = |raw: &str| form_urlencoded::byte_serialize(raw.as_bytes()).collect::<String>();
+    let named = |algorithm: &str| {
+        let unsigned = encode_redirect_binding(&here, &fresh().1, None).unwrap();
+        let signed = format!("{unsigned}&SigAlg={}", encode(algorithm));
+        let query = signed.split_once('?').unwrap().1;
+        let signature = STANDARD.encode(sp.key.sign_bytes(query.as_bytes()).unwrap());
+        format!("{signed}&Signature={}", encode(&signature))
+    };
+    get("SHA-256", named(sp.key.algorithm().uri()), 200).await;
+    for algorithm in [
+        "http://www.w3.org/2000/09/xmldsig#rsa-sha1",
+        "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha1",
+    ] {
+        get(algorithm, named(algorithm), 400).await;
+    }
     let (_, second) = fresh();
     let second = encode_redirect_binding(&here, &second, None).unwrap();
     let (_, second) = second.split_once('?').unwrap();

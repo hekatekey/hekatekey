@@ -484,13 +484,8 @@ async fn write_client(
         .execute(&mut **tx)
         .await
         .map_err(db_err)?;
-    if !keycloak_store::set_keycloak_client_id(
-        &mut **tx,
-        org_id,
-        &client.keycloak_client_id,
-        &client_id,
-    )
-    .await?
+    if !keycloak_store::set_keycloak_client_id(tx, org_id, &client.keycloak_client_id, &client_id)
+        .await?
     {
         return Err(Error::Validation {
             field: String::new(),
@@ -549,14 +544,14 @@ async fn write_saml_client(
     }
     let id = match known {
         Some(id) => {
-            replace_service_provider(&mut **tx, org_id, id, &wanted).await?;
+            replace_service_provider(tx, org_id, id, &wanted).await?;
             summary.clients_updated += 1;
             id
         }
         None => {
             summary.clients_created += 1;
             insert_service_provider(
-                &mut **tx,
+                tx,
                 &NewSamlServiceProvider {
                     org_id,
                     entity_id: wanted.entity_id,

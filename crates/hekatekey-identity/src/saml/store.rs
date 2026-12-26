@@ -49,6 +49,8 @@ pub trait SamlProviderStore: Send + Sync {
 /// Organization-scoped storage for downstream SAML 2.0 Service Providers (IdP clients).
 #[async_trait]
 pub trait SamlServiceProviderStore: Send + Sync {
+    /// Fails with a 400 when the organization has a client called
+    /// `entity_id`, an OAuth one included; so does the update.
     async fn create_service_provider(
         &self,
         input: &NewSamlServiceProvider,
@@ -206,7 +208,7 @@ pub struct SamlParticipant {
 #[async_trait]
 pub trait SamlSessionStore: Send + Sync {
     /// Record a sign-in. The latest one to a Service Provider in a session
-    /// counts.
+    /// counts, and is still to be told whatever became of the one before.
     async fn record_participant(&self, participant: &NewSamlParticipant) -> Result<(), Error>;
 
     /// The participants of `session_id` whose logout is not over, oldest
@@ -224,12 +226,22 @@ pub trait SamlSessionStore: Send + Sync {
         session_index: &str,
     ) -> Result<Option<SamlParticipant>, Error>;
 
-    /// Keep the worker away from `ids` for `by`, on the database clock: the
-    /// browser is about to go to them.
-    async fn defer_participants(&self, ids: &[Uuid], by: Duration) -> Result<(), Error>;
+    /// Whether `sp_id` knows someone with an open session as `name_id`.
+    async fn is_signed_in(&self, org_id: Uuid, sp_id: Uuid, name_id: &str) -> Result<bool, Error>;
 
-    /// The logout of `id` is over, or somebody else is about to finish it.
-    /// `false` when it already was.
+    /// Session `to` takes the place of `from`: its participants are now
+    /// `to`'s, and keep the index they know.
+    async fn move_participants(&self, from: Uuid, to: Uuid) -> Result<(), Error>;
+
+    /// Nobody is to be told that `session_id` ends.
+    async fn forget_participants(&self, session_id: Uuid) -> Result<(), Error>;
+
+    /// Keep the worker away from `ids` for `by`, on the database clock: the
+    /// browser is about to go to them. Returns those that wait: the others
+    /// are finished, or the worker is telling them now.
+    async fn defer_participants(&self, ids: &[Uuid], by: Duration) -> Result<Vec<Uuid>, Error>;
+
+    /// The logout of `id` is over. `false` when it already was.
     async fn finish_participant(&self, id: Uuid) -> Result<bool, Error>;
 
     /// Lease up to `limit` due participants whose session was revoked or

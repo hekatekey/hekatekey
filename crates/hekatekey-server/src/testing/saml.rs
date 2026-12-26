@@ -7,7 +7,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::saml::logout::{
-    build_logout_request, build_logout_response, LogoutRequestParams, SamlMessage,
+    build_logout_request, build_logout_response, LogoutRequestParams, LogoutStatus, SamlMessage,
 };
 use hekatekey_identity::saml::xmldsig::{cert_pem_to_base64_body, sign_enveloped_xml};
 use hekatekey_identity::saml::{
@@ -144,7 +144,12 @@ impl Sp {
     /// Its answer to the logout request `id`.
     pub fn logout_response(&self, app: &App, id: &str, partial: bool) -> SamlMessage {
         let to = app.url(ENDPOINT);
-        build_logout_response(&self.entity_id, &to, id, partial, Utc::now())
+        let status = if partial {
+            LogoutStatus::Partial
+        } else {
+            LogoutStatus::Success
+        };
+        build_logout_response(&self.entity_id, &to, id, status, Utc::now())
     }
 }
 

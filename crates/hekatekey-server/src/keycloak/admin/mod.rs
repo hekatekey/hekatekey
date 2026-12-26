@@ -391,6 +391,13 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
                 .delete(identity_providers::delete),
         )
         .0
+        // Many of the answers have a secret in them.
+        .layer(axum::middleware::map_response(
+            |mut response: Response| async {
+                crate::oauth::no_store(&mut response);
+                response
+            },
+        ))
 }
 
 /// Routes registered with and without a trailing slash (the admin

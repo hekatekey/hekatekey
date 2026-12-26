@@ -92,11 +92,8 @@ pub struct SamlServiceProvider {
 impl SamlServiceProvider {
     /// Whether every message of the Service Provider must be signed.
     pub fn requires_signature(&self) -> bool {
-        match self.settings.signed_messages {
-            SignedMessages::WithCertificate => self.sp_x509_cert_pem.is_some(),
-            SignedMessages::Always => true,
-            SignedMessages::Never => false,
-        }
+        let certificate = self.sp_x509_cert_pem.is_some();
+        self.settings.signed_messages.required(certificate)
     }
 
     /// Whether `url` is a registered assertion consumer service. Exact: an
@@ -167,6 +164,18 @@ pub enum SignedMessages {
     /// All of them: without a certificate, every one is refused.
     Always,
     Never,
+}
+
+impl SignedMessages {
+    /// Whether messages must be signed, given that there is a certificate or
+    /// not.
+    pub fn required(self, certificate: bool) -> bool {
+        match self {
+            SignedMessages::WithCertificate => certificate,
+            SignedMessages::Always => true,
+            SignedMessages::Never => false,
+        }
+    }
 }
 
 /// What an assertion says about the user besides the `NameID`.
@@ -428,6 +437,10 @@ pub fn validate_entity_id(raw: &str) -> Result<String, SamlError> {
         return Err(SamlError::Validation(
             "entity_id must be between 1 and 1024 characters".into(),
         ));
+    }
+    // It stands for every client in a user's persistent identifiers.
+    if trimmed == "*" {
+        return Err(SamlError::Validation("entity_id cannot be *".into()));
     }
     Ok(trimmed.to_string())
 }

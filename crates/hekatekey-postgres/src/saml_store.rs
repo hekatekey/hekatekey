@@ -5,6 +5,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
+use hekatekey_identity::keycloak_admin_roles::REALM_MANAGEMENT;
 use hekatekey_identity::saml::keys::{
     activation_step, retirement_step, KeyStep, NewSamlSigningKey, RealmSamlKey, SamlSigningKey,
 };
@@ -21,6 +22,8 @@ use hekatekey_identity::saml::store::{
 use hekatekey_identity::signing_key::{SealedPrivateKey, SigningKeyState};
 use sqlx::{PgExecutor, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
+
+use crate::keycloak_store::lock_client_names;
 
 /// SAML 2.0 schema migrations. Run idempotently by `schema::migrate`.
 pub const MIGRATIONS: &str = r#"
@@ -414,12 +417,41 @@ impl SamlProviderStore for PgSamlStore {
     }
 }
 
+/// Refuse the name of an OAuth client, now or until the transaction ends.
+async fn check_client_name(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    entity_id: &str,
+) -> Result<(), Error> {
+    lock_client_names(tx, org_id).await?;
+    // The built-in client may not have been needed yet.
+    let taken = entity_id == REALM_MANAGEMENT
+        || sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM hekatekey_keycloak_clients \
+                            WHERE org_id = $1 AND keycloak_client_id = $2) \
+                 OR EXISTS (SELECT 1 FROM hekatekey_oauth_clients \
+                            WHERE org_id = $1 AND client_id = $2)",
+        )
+        .bind(org_id)
+        .bind(entity_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_err)?;
+    if taken {
+        return Err(Error::bad_request(format!(
+            "already exists: a client called {entity_id}"
+        )));
+    }
+    Ok(())
+}
+
 /// [`SamlServiceProviderStore::create_service_provider`], in the caller's
 /// transaction.
-pub(crate) async fn insert_service_provider<'e>(
-    executor: impl PgExecutor<'e>,
+pub(crate) async fn insert_service_provider(
+    tx: &mut Transaction<'_, Postgres>,
     input: &NewSamlServiceProvider,
 ) -> Result<SamlServiceProvider, Error> {
+    check_client_name(tx, input.org_id, &input.entity_id).await?;
     let id = Uuid::now_v7();
     let now = Utc::now();
     let row = sqlx::query(
@@ -442,7 +474,7 @@ pub(crate) async fn insert_service_provider<'e>(
     .bind(input.enabled)
     .bind(now)
     .bind(settings_json(&input.settings)?)
-    .fetch_one(executor)
+    .fetch_one(&mut **tx)
     .await
     .map_err(db_err)?;
     sp_from_row(&row)
@@ -450,12 +482,13 @@ pub(crate) async fn insert_service_provider<'e>(
 
 /// [`SamlServiceProviderStore::update_service_provider`], in the caller's
 /// transaction.
-pub(crate) async fn replace_service_provider<'e>(
-    executor: impl PgExecutor<'e>,
+pub(crate) async fn replace_service_provider(
+    tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
     client_id: Uuid,
     input: &UpdateSamlServiceProvider,
 ) -> Result<Option<SamlServiceProvider>, Error> {
+    check_client_name(tx, org_id, &input.entity_id).await?;
     let now = Utc::now();
     let row = sqlx::query(
         "UPDATE hekatekey_saml_service_providers \
@@ -477,7 +510,7 @@ pub(crate) async fn replace_service_provider<'e>(
     .bind(input.enabled)
     .bind(now)
     .bind(settings_json(&input.settings)?)
-    .fetch_optional(executor)
+    .fetch_optional(&mut **tx)
     .await
     .map_err(db_err)?;
     row.as_ref().map(sp_from_row).transpose()
@@ -489,7 +522,10 @@ impl SamlServiceProviderStore for PgSamlStore {
         &self,
         input: &NewSamlServiceProvider,
     ) -> Result<SamlServiceProvider, Error> {
-        insert_service_provider(&self.pool, input).await
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let created = insert_service_provider(&mut tx, input).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(created)
     }
 
     async fn get_service_provider(
@@ -561,7 +597,10 @@ impl SamlServiceProviderStore for PgSamlStore {
         client_id: Uuid,
         input: &UpdateSamlServiceProvider,
     ) -> Result<Option<SamlServiceProvider>, Error> {
-        replace_service_provider(&self.pool, org_id, client_id, input).await
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let updated = replace_service_provider(&mut tx, org_id, client_id, input).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(updated)
     }
 
     async fn delete_service_provider(&self, org_id: Uuid, client_id: Uuid) -> Result<bool, Error> {
@@ -961,7 +1000,9 @@ impl SamlSessionStore for PgSamlStore {
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
              ON CONFLICT (session_id, sp_id) DO UPDATE SET \
                 idp_entity_id = EXCLUDED.idp_entity_id, session_index = EXCLUDED.session_index, \
-                name_id = EXCLUDED.name_id, name_id_format = EXCLUDED.name_id_format",
+                name_id = EXCLUDED.name_id, name_id_format = EXCLUDED.name_id_format, \
+                finished_at = NULL, attempts = 0, next_attempt_at = now(), \
+                lease_until = NULL, last_error = NULL",
         )
         .bind(Uuid::new_v4())
         .bind(participant.session_id)
@@ -1012,18 +1053,58 @@ impl SamlSessionStore for PgSamlStore {
         row.as_ref().map(participant_from_row).transpose()
     }
 
-    async fn defer_participants(&self, ids: &[Uuid], by: Duration) -> Result<(), Error> {
-        sqlx::query(
-            "UPDATE hekatekey_saml_session_participants \
-             SET next_attempt_at = clock_timestamp() + make_interval(secs => $2) \
-             WHERE participant_id = ANY($1)",
+    async fn is_signed_in(&self, org_id: Uuid, sp_id: Uuid, name_id: &str) -> Result<bool, Error> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM hekatekey_saml_session_participants p \
+             JOIN hekatekey_sessions s ON s.session_id = p.session_id \
+             WHERE p.org_id = $1 AND p.sp_id = $2 AND p.name_id = $3 AND p.finished_at IS NULL \
+               AND s.revoked_at IS NULL AND s.expires_at > now())",
         )
-        .bind(ids)
-        .bind(by.num_milliseconds() as f64 / 1000.0)
+        .bind(org_id)
+        .bind(sp_id)
+        .bind(name_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)
+    }
+
+    async fn move_participants(&self, from: Uuid, to: Uuid) -> Result<(), Error> {
+        sqlx::query(
+            "UPDATE hekatekey_saml_session_participants p SET session_id = $2 \
+             WHERE p.session_id = $1 AND p.finished_at IS NULL AND NOT EXISTS ( \
+                SELECT 1 FROM hekatekey_saml_session_participants other \
+                WHERE other.session_id = $2 AND other.sp_id = p.sp_id)",
+        )
+        .bind(from)
+        .bind(to)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
         Ok(())
+    }
+
+    async fn forget_participants(&self, session_id: Uuid) -> Result<(), Error> {
+        sqlx::query("DELETE FROM hekatekey_saml_session_participants WHERE session_id = $1")
+            .bind(session_id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn defer_participants(&self, ids: &[Uuid], by: Duration) -> Result<Vec<Uuid>, Error> {
+        sqlx::query_scalar(
+            "UPDATE hekatekey_saml_session_participants \
+             SET next_attempt_at = clock_timestamp() + make_interval(secs => $2) \
+             WHERE participant_id = ANY($1) AND finished_at IS NULL \
+               AND (lease_until IS NULL OR lease_until < clock_timestamp()) \
+             RETURNING participant_id",
+        )
+        .bind(ids)
+        .bind(by.num_milliseconds() as f64 / 1000.0)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)
     }
 
     async fn finish_participant(&self, id: Uuid) -> Result<bool, Error> {

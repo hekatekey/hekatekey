@@ -15,6 +15,7 @@ use hekatekey_identity::signing_key::{
     open_private_key, seal_private_key, KeyEncryptionKey, KeyEncryptionKeyRing, SigningKeyState,
 };
 use hekatekey_identity::storage::Storage;
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::Stores;
@@ -337,7 +338,8 @@ pub async fn an_ended_session_leaves_its_service_providers_to_be_told(
         .unwrap()
         .is_empty());
     let [first, second, third] = [recorded[0].id, recorded[1].id, recorded[2].id];
-    saml.defer_participants(&[first], hour).await.unwrap();
+    let waiting = saml.defer_participants(&[first], hour).await.unwrap();
+    assert_eq!(waiting, [first]);
     stores.sessions.revoke_session(ended).await.unwrap();
 
     // The browser is on its way to the first; the others are leased once.
@@ -352,6 +354,11 @@ pub async fn an_ended_session_leaves_its_service_providers_to_be_told(
         .await
         .unwrap()
         .is_empty());
+
+    // Those the worker is telling are not the browser's any more.
+    let all = [first, second, third];
+    let waiting = saml.defer_participants(&all, hour).await.unwrap();
+    assert_eq!(waiting, [first]);
 
     // One attempt may come again, the other was the last.
     saml.participant_failed(second, Some(none), "503")
@@ -374,11 +381,117 @@ pub async fn an_ended_session_leaves_its_service_providers_to_be_told(
         .is_empty());
     assert!(index(&sps[0], &again.session_index).await.is_none());
 
-    // A session deleted with its account has ended too.
-    assert_eq!(saml.participants_of_session(open).await.unwrap().len(), 3);
     let later = Utc::now() + Duration::minutes(1);
     assert_eq!(saml.prune_participants(later).await.unwrap(), 3);
-    assert_eq!(saml.participants_of_session(open).await.unwrap().len(), 3);
+    let left = saml.participants_of_session(open).await.unwrap();
+    assert_eq!(left.len(), 3);
+
+    // Signed in to again, one that was given up on is to be told anew.
+    saml.participant_failed(left[0].id, None, "400")
+        .await
+        .unwrap();
+    assert_eq!(saml.participants_of_session(open).await.unwrap().len(), 2);
+    let once_more = participant(&sps[0], user, open);
+    saml.record_participant(&once_more).await.unwrap();
+    let recorded = saml.participants_of_session(open).await.unwrap();
+    assert_eq!(recorded.len(), 3);
+    assert!(recorded.iter().all(|p| p.attempts == 0));
+    stores.sessions.revoke_session(open).await.unwrap();
+    assert_eq!(
+        saml.claim_ended_participants(9, hour).await.unwrap().len(),
+        3
+    );
+}
+
+pub async fn a_replaced_session_is_no_logout(SamlStores { saml, stores }: &SamlStores) {
+    let hour = Duration::hours(1);
+    let acme = org(stores, "Acme").await;
+    let user = member(stores, acme, "a@acme.test").await;
+    let one = saml
+        .create_service_provider(&new_sp(acme, "one.test", None))
+        .await
+        .unwrap();
+    let two = saml
+        .create_service_provider(&new_sp(acme, "two.test", None))
+        .await
+        .unwrap();
+    let signed_in = async |sp: &SamlServiceProvider, name: &str| {
+        saml.is_signed_in(acme, sp.id, name).await.unwrap()
+    };
+    let old = session(stores, acme, user).await;
+    for sp in [&one, &two] {
+        let first = participant(sp, user, old);
+        saml.record_participant(&first).await.unwrap();
+    }
+    assert!(signed_in(&one, "G-1").await);
+    assert!(!signed_in(&one, "G-2").await);
+
+    // The new session has them, under the index they know; the one that
+    // signed in to it already stays as it is.
+    let new = session(stores, acme, user).await;
+    saml.record_participant(&participant(&two, user, new))
+        .await
+        .unwrap();
+    saml.move_participants(old, new).await.unwrap();
+    let index = participant(&one, user, old).session_index;
+    let moved = saml.participant_by_index(acme, one.id, &index).await;
+    assert_eq!(moved.unwrap().unwrap().participant.session_id, new);
+    let kept = saml.participants_of_session(new).await.unwrap();
+    assert_eq!(kept.len(), 2);
+    let left = saml.participants_of_session(old).await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].participant.sp_id, two.id);
+
+    // Forgotten, nobody is told.
+    saml.forget_participants(old).await.unwrap();
+    stores.sessions.revoke_session(old).await.unwrap();
+    let due = saml.claim_ended_participants(9, hour).await.unwrap();
+    assert!(due.is_empty());
+    assert!(signed_in(&one, "G-1").await);
+    stores.sessions.revoke_session(new).await.unwrap();
+    assert!(!signed_in(&one, "G-1").await);
+    let due = saml.claim_ended_participants(9, hour).await.unwrap();
+    assert_eq!(due.len(), 2);
+}
+
+/// An OAuth client and a SAML one never have the same name in an
+/// organization, whoever comes first.
+pub async fn a_client_name_is_one_clients(SamlStores { saml, stores }: &SamlStores) {
+    let keycloak = stores.keycloak.clone();
+    let keycloak = keycloak.expect("a backend with SAML has a KeycloakStore");
+    let (acme, other) = (org(stores, "Acme").await, org(stores, "Other").await);
+    let client = crate::keycloak::client(stores, acme).await;
+    let set = keycloak.set_keycloak_client_id(acme, "web", &client).await;
+    assert!(set.unwrap());
+
+    let taken = saml
+        .create_service_provider(&new_sp(acme, "web", None))
+        .await;
+    assert_eq!(taken.unwrap_err().status_code(), 400);
+    let elsewhere = new_sp(other, "web", None);
+    saml.create_service_provider(&elsewhere).await.unwrap();
+    let portal = saml
+        .create_service_provider(&new_sp(acme, "portal", None))
+        .await
+        .unwrap();
+    let mut renamed = update_of(&portal);
+    renamed.entity_id = "web".into();
+    let renamed = saml.update_service_provider(acme, portal.id, &renamed);
+    assert_eq!(renamed.await.unwrap_err().status_code(), 400);
+    let set = keycloak.set_keycloak_client_id(acme, "portal", &client);
+    assert!(!set.await.unwrap());
+
+    // At the same time, one of the two gets it.
+    for n in 0..8 {
+        let name = format!("race-{n}");
+        let client = crate::keycloak::client(stores, acme).await;
+        let sp = new_sp(acme, &name, None);
+        let (created, set) = tokio::join!(
+            saml.create_service_provider(&sp),
+            keycloak.set_keycloak_client_id(acme, &name, &client),
+        );
+        assert_ne!(created.is_ok(), set.unwrap(), "{name}");
+    }
 }
 
 pub async fn a_persistent_name_id_is_given_once(SamlStores { saml, stores }: &SamlStores) {
@@ -413,6 +526,30 @@ pub async fn a_persistent_name_id_is_given_once(SamlStores { saml, stores }: &Sa
         .persistent_name_id(acme, user, "one.test", "G-new")
         .await;
     assert_eq!(again.unwrap(), answers[0]);
+
+    // Other attributes come and go around it, and it changes when named.
+    let keycloak = stores.keycloak.clone();
+    let keycloak = keycloak.expect("a backend with SAML has a KeycloakStore");
+    let known = async || {
+        let asked = saml.persistent_name_id(acme, user, "one.test", "G-new");
+        asked.await.unwrap()
+    };
+    for team in ["blue", "red"] {
+        let attributes = json!({ "team": [team] });
+        let set = keycloak.set_user_attributes(acme, user, &attributes);
+        set.await.unwrap();
+        assert_eq!(known().await, answers[0]);
+    }
+    let stored = keycloak.user_attributes(acme, &[user]).await.unwrap();
+    assert_eq!(stored[&user]["team"], json!(["red"]));
+    let named = json!({ "saml.persistent.name.id.for.one.test": ["G-given"] });
+    keycloak
+        .set_user_attributes(acme, user, &named)
+        .await
+        .unwrap();
+    assert_eq!(known().await, "G-given");
+    let stored = keycloak.user_attributes(acme, &[user]).await.unwrap();
+    assert!(stored[&user].get("team").is_none());
 }
 
 pub async fn a_realm_may_have_its_own_saml_key(SamlStores { saml, stores }: &SamlStores) {

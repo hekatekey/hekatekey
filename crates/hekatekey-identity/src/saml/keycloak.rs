@@ -150,6 +150,11 @@ fn text(body: &Map<String, Value>, name: &str) -> Option<Option<String>> {
     })
 }
 
+/// Whether an attribute's value is `true`, as a string or not.
+fn is_on(value: &Value) -> bool {
+    value.as_bool().unwrap_or(false) || value.as_str().is_some_and(|s| s.trim() == "true")
+}
+
 /// The client a representation asks for, over `current` on an update, which
 /// changes only what is given. `Err`: it is invalid.
 pub fn apply(
@@ -163,6 +168,10 @@ pub fn apply(
             .ok_or("clientId is required")?,
     };
     let mut unsupported = Vec::new();
+    let signatures = body
+        .get("attributes")
+        .and_then(|attributes| attributes.get(CLIENT_SIGNATURE))
+        .map(is_on);
     let mut client = match current {
         Some(sp) => UpdateSamlServiceProvider {
             entity_id,
@@ -174,6 +183,19 @@ pub fn apply(
     apply_attributes(body, &mut client, &mut unsupported)?;
     apply_mappings(body, &mut client, &mut unsupported);
     settle_urls(&mut client)?;
+    // A value that changes nothing is a representation sent back: what the
+    // client was set to stays.
+    if let Some(on) = signatures {
+        let settings = &mut client.settings;
+        let certificate = client.sp_x509_cert_pem.is_some();
+        if settings.signed_messages.required(certificate) != on {
+            settings.signed_messages = if on {
+                SignedMessages::Always
+            } else {
+                SignedMessages::Never
+            };
+        }
+    }
     if !client.sign_response && !client.sign_assertion {
         unsupported.push(format!(
             "{SERVER_SIGNATURE} and {ASSERTION_SIGNATURE} are both false: a response is always \
@@ -295,13 +317,8 @@ fn apply_attributes(
         match name.as_str() {
             SERVER_SIGNATURE => client.sign_response = on,
             ASSERTION_SIGNATURE => client.sign_assertion = on,
-            CLIENT_SIGNATURE => {
-                settings.signed_messages = if on {
-                    SignedMessages::Always
-                } else {
-                    SignedMessages::Never
-                }
-            }
+            // Settled once the certificate is known.
+            CLIENT_SIGNATURE => {}
             SIGNING_CERTIFICATE => {
                 client.sp_x509_cert_pem = value
                     .as_deref()
@@ -596,6 +613,27 @@ mod tests {
         assert_eq!(shown["attributes"][CLIENT_SIGNATURE], "true");
         assert_eq!(shown["attributes"][NAME_ID_FORMAT], "username");
         assert_eq!(shown["attributes"].get(ACS_POST), None);
+    }
+
+    #[test]
+    fn sending_a_client_back_keeps_what_must_be_signed() {
+        let key = generate_saml_signing_key(Utc::now()).unwrap();
+        let mut native = stored(blank("sp".into()));
+        native.settings = SamlClientSettings::default();
+        native.acs_url = "https://sp.test/acs".into();
+        let shown = representation(&native);
+        assert_eq!(shown["attributes"][CLIENT_SIGNATURE], "false");
+        let mut back = stored(apply(&shown, Some(&native)).unwrap().client);
+        assert!(!back.requires_signature());
+        back.sp_x509_cert_pem = Some(key.certificate_pem.clone());
+        assert!(back.requires_signature(), "a certificate still asks for it");
+
+        // Said, it is what was said, whatever else changes with it.
+        let set = |body: Value| stored(apply(&object(body), Some(&back)).unwrap().client);
+        let off = set(json!({ "attributes": { CLIENT_SIGNATURE: "false" } }));
+        assert!(!off.requires_signature());
+        let bare = json!({ "attributes": { CLIENT_SIGNATURE: "true", SIGNING_CERTIFICATE: "" } });
+        assert!(set(bare).requires_signature());
     }
 
     #[test]

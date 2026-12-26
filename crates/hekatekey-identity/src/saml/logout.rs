@@ -6,6 +6,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use roxmltree::Node;
+use serde::{Deserialize, Serialize};
 use url::form_urlencoded;
 
 use super::c14n::{element_text, parse_protocol_message, validate_unique_ids, xml_escape};
@@ -13,7 +14,10 @@ use super::idp::{verify_signed_element, ReceivedRequest};
 use super::models::{ParsedLogoutRequest, ParsedLogoutResponse};
 use super::sp::{deflate_base64, generate_saml_id, parse_saml_instant};
 use super::xmldsig::{sign_enveloped_xml, SamlXmlSigner, X509PublicKey};
-use super::{SamlError, NS_SAML, NS_SAMLP, STATUS_PARTIAL_LOGOUT, STATUS_SUCCESS};
+use super::{
+    SamlError, NS_SAML, NS_SAMLP, STATUS_PARTIAL_LOGOUT, STATUS_REQUEST_DENIED, STATUS_RESPONDER,
+    STATUS_SUCCESS,
+};
 
 const NS_SOAP: &str = "http://schemas.xmlsoap.org/soap/envelope/";
 
@@ -23,6 +27,8 @@ const MAX_CLOCK_SKEW: Duration = Duration::minutes(5);
 const MAX_MESSAGE_AGE: Duration = Duration::minutes(10);
 /// Until when a message's id is remembered: it is too old after that.
 pub const REPLAY_WINDOW: Duration = Duration::minutes(15);
+/// How many sessions one `LogoutRequest` may name.
+const MAX_SESSION_INDEXES: usize = 32;
 
 /// Whether a message issued at `issued` arrives in time. Every message says
 /// when it was issued (SAML Core §3.2.1).
@@ -146,24 +152,36 @@ pub fn build_logout_request(params: &LogoutRequestParams<'_>) -> SamlMessage {
     }
 }
 
-/// The answer to a Service Provider's `LogoutRequest`. `partial`: another
-/// participant did not confirm its own logout.
+/// How a logout went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LogoutStatus {
+    Success,
+    /// Another participant did not confirm its own logout, or another
+    /// session stays open.
+    Partial,
+    /// A session stays open, and nothing was ended.
+    Denied,
+}
+
+/// The answer to a Service Provider's `LogoutRequest`.
 pub fn build_logout_response(
     idp_entity_id: &str,
     destination: &str,
     in_response_to: &str,
-    partial: bool,
+    status: LogoutStatus,
     now: DateTime<Utc>,
 ) -> SamlMessage {
     let id = generate_saml_id();
-    let status = if partial {
-        format!(
-            "<samlp:StatusCode Value=\"{STATUS_SUCCESS}\">\
-             <samlp:StatusCode Value=\"{STATUS_PARTIAL_LOGOUT}\"/></samlp:StatusCode>"
-        )
-    } else {
-        format!("<samlp:StatusCode Value=\"{STATUS_SUCCESS}\"/>")
+    let (code, detail) = match status {
+        LogoutStatus::Success => (STATUS_SUCCESS, None),
+        LogoutStatus::Partial => (STATUS_SUCCESS, Some(STATUS_PARTIAL_LOGOUT)),
+        LogoutStatus::Denied => (STATUS_RESPONDER, Some(STATUS_REQUEST_DENIED)),
     };
+    let detail = detail
+        .map(|detail| format!("<samlp:StatusCode Value=\"{detail}\"/>"))
+        .unwrap_or_default();
+    let status = format!("<samlp:StatusCode Value=\"{code}\">{detail}</samlp:StatusCode>");
     SamlMessage {
         xml: format!(
             "<samlp:LogoutResponse xmlns:samlp=\"{NS_SAMLP}\" xmlns:saml=\"{NS_SAML}\" \
@@ -243,6 +261,26 @@ pub fn parse_logout_request_xml(xml: &str) -> Result<ParsedLogoutRequest, SamlEr
     let root = doc.root_element();
     check_message(root, "LogoutRequest")?;
     let missing = |what: &str| SamlError::InvalidRequest(format!("LogoutRequest missing {what}"));
+    let mut session_indexes: Vec<String> = Vec::new();
+    for index in root
+        .children()
+        .filter(|c| {
+            c.is_element()
+                && c.tag_name().namespace() == Some(NS_SAMLP)
+                && c.tag_name().name() == "SessionIndex"
+        })
+        .filter_map(text)
+    {
+        if session_indexes.contains(&index) {
+            continue;
+        }
+        if session_indexes.len() == MAX_SESSION_INDEXES {
+            return Err(SamlError::InvalidRequest(format!(
+                "LogoutRequest names more than {MAX_SESSION_INDEXES} sessions"
+            )));
+        }
+        session_indexes.push(index);
+    }
     Ok(ParsedLogoutRequest {
         id: attribute(root, "ID").ok_or_else(|| missing("ID"))?,
         issuer: child(root, NS_SAML, "Issuer")
@@ -251,15 +289,7 @@ pub fn parse_logout_request_xml(xml: &str) -> Result<ParsedLogoutRequest, SamlEr
         name_id: child(root, NS_SAML, "NameID")
             .and_then(text)
             .ok_or_else(|| missing("saml:NameID"))?,
-        session_indexes: root
-            .children()
-            .filter(|c| {
-                c.is_element()
-                    && c.tag_name().namespace() == Some(NS_SAMLP)
-                    && c.tag_name().name() == "SessionIndex"
-            })
-            .filter_map(text)
-            .collect(),
+        session_indexes,
         destination: attribute(root, "Destination"),
         issue_instant: instant(root, "IssueInstant")?,
         not_on_or_after: instant(root, "NotOnOrAfter")?,
@@ -415,40 +445,58 @@ mod tests {
     }
 
     #[test]
+    fn a_logout_request_names_each_session_once_and_not_too_many() {
+        let naming = |indexes: Vec<String>| {
+            let all: String = indexes
+                .iter()
+                .map(|i| format!("<samlp:SessionIndex>{i}</samlp:SessionIndex>"))
+                .collect();
+            let one = "<samlp:SessionIndex>_s1</samlp:SessionIndex>";
+            parse_logout_request_xml(&request(Utc::now()).xml.replace(one, &all))
+        };
+        let repeated = naming(vec!["_a".into(), "_b".into(), "_a".into()]).unwrap();
+        assert_eq!(repeated.session_indexes, ["_a", "_b"]);
+        let same = naming(vec!["_a".into(); 100]).unwrap();
+        assert_eq!(same.session_indexes, ["_a"]);
+        let named = |n: usize| naming((0..n).map(|i| format!("_{i}")).collect());
+        assert!(named(MAX_SESSION_INDEXES).is_ok());
+        assert!(named(MAX_SESSION_INDEXES + 1).is_err());
+    }
+
+    #[test]
     fn a_soap_answer_is_read_from_the_element_that_was_signed() {
         let (signer, key) = signer();
-        let answer = |partial| {
+        let answer = |status| {
             build_logout_response(
                 "https://sp.test",
                 "https://idp.test",
                 "_r1",
-                partial,
+                status,
                 Utc::now(),
             )
         };
-        let soap = answer(false).soap(&signer).unwrap();
+        let soap = answer(LogoutStatus::Success).soap(&signer).unwrap();
         let parsed = parse_soap_logout_response(&soap, Some(&key)).unwrap();
         assert_eq!(
             (parsed.in_response_to.as_str(), parsed.success),
             ("_r1", true)
         );
-        let partial = answer(true).soap(&signer).unwrap();
-        assert!(
-            !parse_soap_logout_response(&partial, Some(&key))
-                .unwrap()
-                .success
-        );
+        for status in [LogoutStatus::Partial, LogoutStatus::Denied] {
+            let answer = answer(status).soap(&signer).unwrap();
+            let parsed = parse_soap_logout_response(&answer, Some(&key)).unwrap();
+            assert!(!parsed.success, "{status:?}");
+        }
 
         // Changed after signing, unsigned, or with a second message beside it.
         let changed = soap.replace("InResponseTo=\"_r1\"", "InResponseTo=\"_r2\"");
         assert!(parse_soap_logout_response(&changed, Some(&key)).is_err());
         let bare = format!(
             "<soap:Envelope xmlns:soap=\"{NS_SOAP}\"><soap:Body>{}</soap:Body></soap:Envelope>",
-            answer(false).xml
+            answer(LogoutStatus::Success).xml
         );
         assert!(parse_soap_logout_response(&bare, Some(&key)).is_err());
         assert!(parse_soap_logout_response(&bare, None).is_ok());
-        let second = answer(false).xml;
+        let second = answer(LogoutStatus::Success).xml;
         let wrapped = soap.replace("<soap:Body>", &format!("<soap:Body>{second}"));
         assert!(parse_soap_logout_response(&wrapped, Some(&key)).is_err());
     }
