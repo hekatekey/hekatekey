@@ -16,8 +16,9 @@ use hekatekey_core::Error;
 use hekatekey_identity::role::{normalize_role, MemberStatus, Role};
 use hekatekey_identity::scim::precis::user_name_key;
 use hekatekey_identity::scim::store::{
-    CreatedUser, DeletedUser, GroupMember, GroupWrite, ProvisionedUser, ScimGroupRecord, ScimStore,
-    ScimStoreError, ScimTokenStore, ScimUserRecord, UserUpdate, UserWrite,
+    AccountEmail, CreatedUser, DeletedUser, GroupMember, GroupWrite, ProvisionedUser,
+    ScimGroupRecord, ScimStore, ScimStoreError, ScimTokenStore, ScimUserRecord, UserUpdate,
+    UserWrite,
 };
 use hekatekey_identity::scim::token::{NewScimToken, ScimToken};
 use serde_json::{Map, Value};
@@ -261,7 +262,7 @@ async fn email_free(
     };
     if member_names::taken(tx, org_id, &key, account).await? {
         return Err(ScimStoreError::Uniqueness(
-            "the email is already in use in this organization".into(),
+            "the email is already in use".into(),
         ));
     }
     Ok(())
@@ -489,11 +490,11 @@ impl ScimStore for PgScimStore {
     ) -> Result<CreatedUser, ScimStoreError> {
         let mut tx = self.pool.begin().await.map_err(store_err)?;
         member_names::lock_org(&mut tx, org_id).await?;
-        let email = write.account_email.as_deref();
+        let email = write.account_email.address();
         // Without an email there is no account to link: `email` is NULL and
         // equals nothing.
         let account: Option<Uuid> = sqlx::query_scalar(
-            "SELECT user_id FROM hekatekey_users WHERE lower(email) = lower($1)",
+            "SELECT user_id FROM hekatekey_users WHERE lower(email) = lower($1) FOR UPDATE",
         )
         .bind(email)
         .fetch_optional(&mut *tx)
@@ -609,6 +610,7 @@ impl ScimStore for PgScimStore {
     ) -> Result<UserUpdate, ScimStoreError> {
         let mut tx = self.pool.begin().await.map_err(store_err)?;
         member_names::lock_org(&mut tx, org_id).await?;
+        let email = member_names::lock_account(&mut tx, user_id).await?;
         let role: Option<String> = sqlx::query_scalar(
             "SELECT role FROM hekatekey_memberships WHERE org_id = $1 AND user_id = $2 FOR UPDATE",
         )
@@ -618,8 +620,8 @@ impl ScimStore for PgScimStore {
         .await
         .map_err(store_err)?;
         let role = normalize_role(&role.ok_or(ScimStoreError::NotFound)?);
-        let provisioned: Option<(i64, bool)> = sqlx::query_as(
-            "SELECT revision, owns_account FROM hekatekey_scim_users \
+        let provisioned: Option<(i64, bool, String)> = sqlx::query_as(
+            "SELECT revision, owns_account, user_name_key FROM hekatekey_scim_users \
              WHERE org_id = $1 AND user_id = $2 FOR UPDATE",
         )
         .bind(org_id)
@@ -627,18 +629,36 @@ impl ScimStore for PgScimStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(store_err)?;
-        let (revision, owns_account) = provisioned.unwrap_or((0, false));
+        let email = email.flatten();
+        // A member without a row goes by the email.
+        let by_email = || (0, false, email.as_deref().and_then(user_name_key));
+        let (revision, owns_account, name_key) =
+            provisioned.map_or_else(by_email, |(r, owns, key)| (r, owns, Some(key)));
         if revision != expected_revision {
             return Err(ScimStoreError::RevisionMismatch);
         }
         guard_owner(Some(role), write)?;
-        if member_names::taken(&mut tx, org_id, &write.user_name_key, Some(user_id)).await? {
+        let exclusive =
+            owns_account && !member_names::member_elsewhere(&mut tx, org_id, user_id).await?;
+        let changes_email = write.account_email != AccountEmail::Keep
+            && write.account_email.address().map(str::to_lowercase)
+                != email.as_deref().map(str::to_lowercase);
+        if changes_email && !exclusive && matches!(write.account_email, AccountEmail::Require(_)) {
+            return Err(ScimStoreError::Mutability(
+                "the account's email can only be changed where the account was created and while \
+                 it belongs to no other organization"
+                    .into(),
+            ));
+        }
+        // Only a value that changes is checked: a member whose name collided
+        // before it was forbidden can still be edited and deactivated.
+        if name_key.as_ref() != Some(&write.user_name_key)
+            && member_names::taken(&mut tx, org_id, &write.user_name_key, Some(user_id)).await?
+        {
             return Err(ScimStoreError::Uniqueness(
                 "userName is already in use in this organization".into(),
             ));
         }
-        let exclusive =
-            owns_account && !member_names::member_elsewhere(&mut tx, org_id, user_id).await?;
         if write.password_hash.is_some() && !exclusive {
             return Err(ScimStoreError::Mutability(
                 "the password can only be set for an account this organization provisioned and \
@@ -683,13 +703,12 @@ impl ScimStore for PgScimStore {
             .map_err(store_err)?;
             outcome.password_changed = true;
         }
-        if exclusive {
-            let email = write.account_email.as_deref();
+        if changes_email && exclusive {
+            let email = write.account_email.address();
             email_free(&mut tx, org_id, email, Some(user_id)).await?;
             sqlx::query(
                 "UPDATE hekatekey_users \
-                 SET email = $2, email_verified = false, updated_at = now() \
-                 WHERE user_id = $1 AND email IS DISTINCT FROM $2",
+                 SET email = $2, email_verified = false, updated_at = now() WHERE user_id = $1",
             )
             .bind(user_id)
             .bind(email)
@@ -702,6 +721,8 @@ impl ScimStore for PgScimStore {
                     "an account with this email already exists",
                 )
             })?;
+        }
+        if exclusive {
             sqlx::query(
                 "UPDATE hekatekey_users SET display_name = $2, updated_at = now() \
                  WHERE user_id = $1 AND display_name IS DISTINCT FROM $2",
@@ -733,6 +754,7 @@ impl ScimStore for PgScimStore {
     ) -> Result<DeletedUser, ScimStoreError> {
         let mut tx = self.pool.begin().await.map_err(store_err)?;
         member_names::lock_org(&mut tx, org_id).await?;
+        member_names::lock_account(&mut tx, user_id).await?;
         let found: Option<(String, Option<bool>)> = sqlx::query_as(
             "SELECT m.role, s.owns_account FROM hekatekey_memberships m \
              LEFT JOIN hekatekey_scim_users s ON s.org_id = m.org_id AND s.user_id = m.user_id \

@@ -131,12 +131,18 @@ import rows of the
   2.1 grant or no exact redirect URI, and clients the registration policy
   refuses.
 - A second user with an email already used in the realm, and a user whose
-  username is another member's email. A user without an email is imported: the
-  account belongs to this organization only and signs in by username.
+  username is the email of another account.
+- A user whose username a member already has whom no import wrote, unless the
+  email is the same too: they may be two people, so nothing of the member
+  changes. Rename one of them, or give the member the email first.
 - Passwords of federated (LDAP/Kerberos) users, password hashes with an
   unsupported algorithm or more than 1,000,000 PBKDF2 iterations (the user
   resets), HOTP and non-default TOTP devices (the user enrolls again), WebAuthn
   and other credential types.
+
+A user without an email, or with one that cannot be used, is imported: the
+account belongs to this organization only and signs in by username. A later
+import never takes an email away.
 
 **Unmapped (no Hekatekey equivalent; reported)**
 

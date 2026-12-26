@@ -488,8 +488,10 @@ async fn write_user(
     let subject = format!("user:{}", user.username);
     let key = user_name_key(&user.username)
         .ok_or_else(|| Error::bad_request(format!("{subject}: blank username")))?;
-    let known: Option<(Uuid, bool, Option<String>)> = sqlx::query_as(
-        "SELECT user_id, owns_account AND imported_at IS NOT NULL, imported_hash_sha256 \
+    // Who has the name: the account, whether this organization created it,
+    // whether an earlier import wrote the member, and with what password.
+    let known: Option<(Uuid, bool, bool, Option<String>)> = sqlx::query_as(
+        "SELECT user_id, owns_account, imported_at IS NOT NULL, imported_hash_sha256 \
          FROM hekatekey_scim_users WHERE org_id = $1 AND user_name_key = $2",
     )
     .bind(org_id)
@@ -497,12 +499,30 @@ async fn write_user(
     .fetch_optional(&mut **tx)
     .await
     .map_err(db_err)?;
-    let by_email: Option<Uuid> =
-        sqlx::query_scalar("SELECT user_id FROM hekatekey_users WHERE lower(email) = lower($1)")
-            .bind(&user.email)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(db_err)?;
+    let by_email: Option<Uuid> = sqlx::query_scalar(
+        "SELECT user_id FROM hekatekey_users WHERE lower(email) = lower($1) FOR UPDATE",
+    )
+    .bind(&user.email)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    let kept_email = match &known {
+        Some((id, ..)) => member_names::lock_account(tx, *id).await?.flatten(),
+        None => None,
+    };
+    if let Some((id, _, false, _)) = &known {
+        if by_email != Some(*id) {
+            finding(
+                summary,
+                Severity::Skipped,
+                subject,
+                "a member the import did not create has this user name and not this email: they \
+                 may be two people, so nothing of the member was changed"
+                    .into(),
+            );
+            return Ok(());
+        }
+    }
     // The name and the email must be free, or this user's already.
     let account = known.as_ref().map(|(id, ..)| *id).or(by_email);
     let email_key = user.email.as_deref().and_then(user_name_key);
@@ -518,11 +538,22 @@ async fn write_user(
         }
     }
     let (user_id, owned, last_hash): (Uuid, bool, Option<String>) = match known {
-        Some((user_id, imported, last_hash)) => {
+        Some((user_id, owns_account, imported, last_hash)) => {
             summary.users_updated += 1;
             // As with SCIM: an account other organizations share is not this
             // realm's to change.
-            let owned = imported && !member_names::member_elsewhere(tx, org_id, user_id).await?;
+            let owned = owns_account
+                && imported
+                && !member_names::member_elsewhere(tx, org_id, user_id).await?;
+            if owned && user.email.is_none() && kept_email.is_some() {
+                finding(
+                    summary,
+                    Severity::Changed,
+                    subject.clone(),
+                    "the export has no email for this user: the account keeps the one it has"
+                        .into(),
+                );
+            }
             (user_id, owned, last_hash)
         }
         None => match by_email {
@@ -572,7 +603,8 @@ async fn write_user(
     let mut new_fingerprint = last_hash.clone();
     if owned {
         sqlx::query(
-            "UPDATE hekatekey_users SET email = $2, display_name = $3, email_verified = $5, \
+            "UPDATE hekatekey_users SET email = coalesce($2, email), display_name = $3, \
+                 email_verified = CASE WHEN $2 IS NULL THEN email_verified ELSE $5 END, \
                  updated_at = now(), \
                  disabled_at = CASE WHEN $4 THEN NULL ELSE coalesce(disabled_at, now()) END \
              WHERE user_id = $1",

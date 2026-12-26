@@ -2,7 +2,7 @@
 
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::scim::precis::user_name_key;
-use hekatekey_identity::scim::store::{ScimStoreError, UserWrite};
+use hekatekey_identity::scim::store::{AccountEmail, ScimStoreError, UserWrite};
 use uuid::Uuid;
 
 use crate::MemberNameStores as Stores;
@@ -17,7 +17,7 @@ fn named(user_name: &str, email: Option<&str>) -> UserWrite {
         role: None,
         active: None,
         password_hash: None,
-        account_email: email.map(str::to_string),
+        account_email: AccountEmail::Set(email.map(str::to_string)),
         account_display_name: None,
     }
 }
@@ -116,4 +116,56 @@ pub async fn a_user_without_an_email_goes_with_the_membership(stores: &Stores) {
     // The name is free again.
     let next = create(stores, acme, "ada", None).await;
     assert_eq!(find(stores, acme, "ada", true).await, Some(next));
+}
+
+pub async fn an_account_shared_with_another_organization_keeps_its_email(stores: &Stores) {
+    let acme = organization(stores, "Acme").await;
+    let globex = organization(stores, "Globex").await;
+    let ada = create(stores, acme, "ada", Some("ada@acme.test")).await;
+    create(stores, globex, "bob", Some("bob@globex.test")).await;
+    let email = async || stores.orgs.get_user(ada).await.unwrap().email;
+    let revision = async || {
+        let record = stores.scim.get_user(acme, "default", ada).await;
+        record.unwrap().unwrap().revision
+    };
+    let update = async |user_name: &str, email: AccountEmail| {
+        let mut write = named(user_name, None);
+        write.account_email = email;
+        let at = revision().await;
+        stores.scim.update_user(acme, ada, at, &write).await
+    };
+    let new = || Some("new@acme.test".to_string());
+
+    // An address is only ever its owner's name, wherever the owner is.
+    let refused = update("bob@globex.test", AccountEmail::Keep).await;
+    assert!(
+        matches!(refused, Err(ScimStoreError::Uniqueness(_))),
+        "{refused:?}"
+    );
+
+    let join = stores
+        .orgs
+        .add_member(globex, ada, Role::Member, MemberStatus::Active);
+    join.await.unwrap();
+    for wanted in [new(), None] {
+        let refused = update("renamed", AccountEmail::Require(wanted.clone())).await;
+        assert!(
+            matches!(refused, Err(ScimStoreError::Mutability(_))),
+            "{refused:?}"
+        );
+        let name = stores.scim.user_name(acme, ada).await.unwrap();
+        assert_eq!(name.as_deref(), Some("ada"), "nothing was changed");
+        update("ada", AccountEmail::Set(wanted)).await.unwrap();
+        assert_eq!(email().await.as_deref(), Some("ada@acme.test"));
+    }
+    // The email it already has is no change.
+    let same = AccountEmail::Require(Some("Ada@acme.test".into()));
+    update("ada", same).await.unwrap();
+
+    stores.orgs.remove_member(globex, ada).await.unwrap();
+    update("ada", AccountEmail::Require(new())).await.unwrap();
+    update("ada", AccountEmail::Keep).await.unwrap();
+    assert_eq!(email().await, new());
+    update("ada", AccountEmail::Require(None)).await.unwrap();
+    assert_eq!(email().await, None);
 }

@@ -444,60 +444,65 @@ pub async fn account_enabled(
     sponsor_restored(state, user_id, &orgs).await;
 }
 
-/// The account is gone from `org_id` (removed, or left). Emitted after
-/// the membership is deleted, so the organization is named explicitly.
-pub async fn account_purged(
-    state: &HekatekeyState,
+/// A member about to be removed, read before the removal: that deletes an
+/// account left without an email and an organization, and its agents.
+pub struct LeavingMember {
     user_id: Uuid,
     org_id: Uuid,
-    initiator: InitiatingEntity,
-    reason: &str,
-) {
-    about_account(
-        state,
-        user_id,
-        Audience::Organization(org_id),
-        SecurityEventKind::AccountPurged,
-        initiator,
-        reason,
-    )
-    .await;
-    sponsor_stopped(state, user_id, &[org_id], initiator).await;
+    subject: Option<EventSubject>,
+    agents: Vec<Agent>,
 }
 
-/// [`account_purged`] for an account that no longer exists (deleted with
-/// its last membership): the caller names it, and the agents deleted with
-/// it ([`sponsored_agents`]), read before the deletion.
-pub async fn deleted_account_purged(
-    state: &HekatekeyState,
-    user_id: Uuid,
-    email: Option<&str>,
-    agents: &[Agent],
-    org_id: Uuid,
-    initiator: InitiatingEntity,
-    reason: &str,
-) {
-    state
-        .emit_security_event(
-            SecurityEvent::new(
-                SecurityEventKind::AccountPurged,
-                EventSubject::user(user_id, email).in_org(org_id),
-                vec![org_id],
-            )
-            .initiated_by(initiator)
-            .reason_admin("en", reason),
-        )
-        .await;
-    for agent in agents {
-        agent_stopped(
-            state,
-            agent.agent_id,
+impl LeavingMember {
+    pub async fn read(state: &HekatekeyState, user_id: Uuid, org_id: Uuid) -> Self {
+        Self {
+            user_id,
             org_id,
-            true,
-            initiator,
-            "The agent's sponsor was deleted",
-        )
-        .await;
+            subject: account(state, user_id).await,
+            agents: sponsored_agents(state, user_id, org_id).await,
+        }
+    }
+
+    /// Announce that the member was removed (or left), and their sessions in
+    /// the organization with them.
+    pub async fn removed(self, state: &HekatekeyState, initiator: InitiatingEntity, reason: &str) {
+        crate::logout::wake(state);
+        let Some(subject) = self.subject else { return };
+        for kind in [
+            SecurityEventKind::SessionRevoked,
+            SecurityEventKind::AccountPurged,
+        ] {
+            state
+                .emit_security_event(
+                    SecurityEvent::new(
+                        kind,
+                        subject.clone().in_org(self.org_id),
+                        vec![self.org_id],
+                    )
+                    .initiated_by(initiator)
+                    .reason_admin("en", reason),
+                )
+                .await;
+        }
+        let deleted = matches!(
+            state.orgs.get_user(self.user_id).await,
+            Err(e) if e.is_not_found()
+        );
+        for agent in self.agents {
+            agent_stopped(
+                state,
+                agent.agent_id,
+                self.org_id,
+                deleted,
+                initiator,
+                if deleted {
+                    "The agent's sponsor was deleted"
+                } else {
+                    "The agent's sponsor is no longer an active member"
+                },
+            )
+            .await;
+        }
     }
 }
 

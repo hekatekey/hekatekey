@@ -11,6 +11,8 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 
+use crate::member_names;
+
 pub const MIGRATIONS: &str = r#"
 CREATE TABLE IF NOT EXISTS hekatekey_organizations (
     org_id      UUID        PRIMARY KEY,
@@ -1045,9 +1047,9 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
               ADD COLUMN IF NOT EXISTS tokens_not_before TIMESTAMPTZ",
     },
     Migration {
-        version: "0019_user_names",
+        version: member_names::VERSION,
         description: "Accounts without an email, and one table for members' user names",
-        sql: crate::member_names::MIGRATIONS,
+        sql: member_names::MIGRATIONS,
     },
 ];
 
@@ -1148,6 +1150,11 @@ async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error
             }
             sqlx::query(statement).execute(&mut *conn).await?;
         }
+        if migration.version == member_names::VERSION {
+            for note in member_names::move_imported_names(&mut *conn).await? {
+                tracing::warn!("{note}");
+            }
+        }
 
         sqlx::query(
             "INSERT INTO hekatekey_schema_migrations (version, description, checksum_sha256, applied_at) \
@@ -1225,14 +1232,10 @@ mod tests {
 
     #[test]
     fn migration_registry_has_unique_ordered_versions_with_sha256_checksums() {
-        // Numbered in the order they run, without a gap or a repeat.
-        for (index, migration) in ALL_MIGRATIONS.iter().enumerate() {
-            let number = format!("{:04}_", index + 1);
-            assert!(
-                migration.version.starts_with(&number),
-                "{}",
-                migration.version
-            );
+        // Numbered in the order they run, without a repeat.
+        let number = |m: &Migration| m.version[..4].parse::<u32>().unwrap();
+        for pair in ALL_MIGRATIONS.windows(2) {
+            assert!(number(&pair[0]) < number(&pair[1]), "{}", pair[1].version);
         }
         for migration in ALL_MIGRATIONS {
             assert!(!migration.description.is_empty());

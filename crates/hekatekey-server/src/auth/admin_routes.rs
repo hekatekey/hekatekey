@@ -756,6 +756,7 @@ pub async fn remove_org_member(
     )
     .map_err(|violation| ApiError::new(StatusCode::BAD_REQUEST, violation.to_string()))?;
     guard_owner_loss(auth, org_id, &target).await?;
+    let leaving = crate::ssf::events::LeavingMember::read(auth, user_id, org_id).await;
     auth.orgs
         .remove_member(org_id, user_id)
         .await
@@ -768,22 +769,13 @@ pub async fn remove_org_member(
     )
     .await
     .map_err(|e| internal_error("signing a member out", e))?;
-    crate::ssf::events::sessions_revoked(
-        auth,
-        user_id,
-        crate::ssf::events::Audience::Organization(org_id),
-        InitiatingEntity::Admin,
-        "Removed from the organization",
-    )
-    .await;
-    crate::ssf::events::account_purged(
-        auth,
-        user_id,
-        org_id,
-        InitiatingEntity::Admin,
-        "Removed from the organization",
-    )
-    .await;
+    leaving
+        .removed(
+            auth,
+            InitiatingEntity::Admin,
+            "Removed from the organization",
+        )
+        .await;
     record_action(
         auth,
         &client,

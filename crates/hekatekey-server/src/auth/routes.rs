@@ -26,7 +26,7 @@ use hekatekey_identity::invitation::{
     Invitation, InvitationState, DEFAULT_INVITATION_TTL_DAYS,
 };
 use hekatekey_identity::oidc::amr_for;
-use hekatekey_identity::org_store::Membership;
+use hekatekey_identity::org_store::{usable_email, Membership};
 use hekatekey_identity::password_policy::{
     hibp_k_anonymity_prefix_and_suffix, hibp_response_contains_suffix, PasswordPolicy,
     PasswordPolicyViolation,
@@ -315,17 +315,7 @@ pub(crate) fn parse_role(raw: &str) -> Result<Role, ApiError> {
 }
 
 pub(crate) fn normalize_email(raw: &str) -> Result<String, ApiError> {
-    let email = raw.trim().to_ascii_lowercase();
-    let valid = email.len() <= 254
-        && !email.chars().any(char::is_whitespace)
-        && email
-            .split_once('@')
-            .is_some_and(|(local, domain)| !local.is_empty() && domain.contains('.'));
-    if valid {
-        Ok(email)
-    } else {
-        Err(bad_request("enter a valid email address"))
-    }
+    usable_email(raw).ok_or_else(|| bad_request("enter a valid email address"))
 }
 
 pub(crate) fn validate_password(password: &str) -> Result<(), ApiError> {
@@ -1434,6 +1424,7 @@ pub async fn remove_member(
     let owners = active_owner_count(auth, user.org_id).await?;
     rules::validate_member_removal(target.role, target.status, owners)
         .map_err(|violation| bad_request(violation.to_string()))?;
+    let leaving = crate::ssf::events::LeavingMember::read(auth, user_id, user.org_id).await;
     auth.orgs
         .remove_member(user.org_id, user_id)
         .await
@@ -1456,22 +1447,13 @@ pub async fn remove_member(
         serde_json::json!({}),
     )
     .await;
-    crate::ssf::events::sessions_revoked(
-        auth,
-        user_id,
-        crate::ssf::events::Audience::Organization(user.org_id),
-        InitiatingEntity::Admin,
-        "Removed from the organization",
-    )
-    .await;
-    crate::ssf::events::account_purged(
-        auth,
-        user_id,
-        user.org_id,
-        InitiatingEntity::Admin,
-        "Removed from the organization",
-    )
-    .await;
+    leaving
+        .removed(
+            auth,
+            InitiatingEntity::Admin,
+            "Removed from the organization",
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1500,6 +1482,7 @@ pub async fn leave_organization(
     let owners = active_owner_count(auth, user.org_id).await?;
     rules::validate_leave(membership.role, membership.status, owners)
         .map_err(|violation| bad_request(violation.to_string()))?;
+    let leaving = crate::ssf::events::LeavingMember::read(auth, user.user_id, user.org_id).await;
     auth.orgs
         .remove_member(user.org_id, user.user_id)
         .await
@@ -1522,22 +1505,9 @@ pub async fn leave_organization(
         serde_json::json!({}),
     )
     .await;
-    crate::ssf::events::sessions_revoked(
-        auth,
-        user.user_id,
-        crate::ssf::events::Audience::Organization(user.org_id),
-        InitiatingEntity::User,
-        "Left the organization",
-    )
-    .await;
-    crate::ssf::events::account_purged(
-        auth,
-        user.user_id,
-        user.org_id,
-        InitiatingEntity::User,
-        "Left the organization",
-    )
-    .await;
+    leaving
+        .removed(auth, InitiatingEntity::User, "Left the organization")
+        .await;
     // A federated session ends with the membership it was for.
     let remaining = if federated {
         Vec::new()
@@ -2138,6 +2108,8 @@ mod tests {
             "ada@localhost",
             "a da@example.com",
             "@example.com",
+            "ada@.example",
+            "ada@example.",
         ] {
             assert!(normalize_email(bad).is_err(), "{bad}");
         }

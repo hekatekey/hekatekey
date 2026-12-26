@@ -267,7 +267,12 @@ pub(crate) async fn enrich_id_token(
         .entry("jti")
         .or_insert_with(|| json!(Uuid::new_v4().to_string()));
     for (name, value) in claims {
-        extra.entry(name).or_insert(value);
+        if name == "preferred_username" {
+            // Never another name than the access token's.
+            extra.insert(name, value);
+        } else {
+            extra.entry(name).or_insert(value);
+        }
     }
     Ok(())
 }

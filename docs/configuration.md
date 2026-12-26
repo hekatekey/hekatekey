@@ -91,7 +91,7 @@ normalized: trimmed, without a trailing slash.
 | `secureCookies` | bool | `false` | global | Add `Secure` to the session cookie. Turn on whenever the server is reached over HTTPS. |
 | `sessionTtlHours` | integer 1–8760 | `168` | global, **organization** | Lifetime of a sign-in session in that organization. |
 | `loginWithEmailAllowed` | bool | `true` | **organization** only | Whether members may sign in to this organization with their email besides their user name. `false`: the user name only (a member who was never given one keeps signing in with the email, which is then the user name). Only where the organization is known: its realm endpoints and its own clients. Also changed by the realm's Admin API. |
-| `registrationEmailAsUsername` | bool | `false` | **organization** only | The realm Admin and Account APIs take the email as the user name: a `username` sent is not used, and a user without an email is refused. |
+| `registrationEmailAsUsername` | bool | `false` | **organization** only | The realm Admin and Account APIs take the email as the user name: a `username` sent is not used, and a user without an email is refused. The name changes only together with the email of the account itself, so not for an account the organization did not create or shares with another one. |
 
 A sign-in that names no organization (`POST /auth/login`, passkeys, a client
 of every organization outside a realm) takes the email only: user names belong

@@ -23,6 +23,7 @@ use hekatekey_identity::keycloak_import::{
 use hekatekey_identity::oauth_client::RegistrationPolicy;
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::role::Role;
+use hekatekey_identity::scim::store::{AccountEmail, UserWrite};
 use hekatekey_postgres::keycloak_import::{import, ImportRun};
 use hekatekey_postgres::keycloak_store::{hekatekey_client_id, role_claims};
 use hekatekey_postgres::{PgCredentialStore, PgOrganizationStore};
@@ -612,6 +613,96 @@ async fn an_import_never_takes_a_name_or_an_account_it_does_not_own() {
     db.cleanup().await;
 }
 
+/// Someone who only shares a user name with an imported user is not that
+/// user: nothing the export says is about them.
+#[tokio::test]
+async fn an_import_leaves_a_member_who_only_has_the_same_name() {
+    let Some((pool, db)) = isolated_pool("same_name").await else {
+        return;
+    };
+    let (policy, run) = (RegistrationPolicy::default(), ImportRun::default());
+    let plan = plan(options());
+    let mut empty = plan.clone();
+    empty.users.clear();
+    let first = import(&pool, &empty, &policy, &run);
+    let org = first.await.unwrap().org_id;
+    let scim = hekatekey_postgres::storage(pool.clone()).scim;
+    let member = |name: &str, email: &str| UserWrite {
+        user_name: name.into(),
+        user_name_key: name.into(),
+        document: serde_json::Map::new(),
+        domain: "default".into(),
+        external_id: None,
+        role: None,
+        active: None,
+        password_hash: None,
+        account_email: AccountEmail::Set(Some(email.into())),
+        account_display_name: None,
+    };
+    let alice = member("alice", "someone@else.test");
+    let alice = scim.create_user(org, &alice).await.unwrap().user_id;
+    let before = scim.get_user(org, "default", alice).await.unwrap();
+
+    let summary = import(&pool, &plan, &policy, &run);
+    let summary = summary.await.unwrap();
+    assert!(summary
+        .findings
+        .iter()
+        .any(|f| f.subject == "user:alice" && f.severity == Severity::Skipped));
+    let after = scim.get_user(org, "default", alice).await.unwrap();
+    assert_eq!(after, before);
+    for table in [
+        "hekatekey_group_members",
+        "hekatekey_keycloak_user_roles",
+        "hekatekey_keycloak_user_attributes",
+    ] {
+        let sql = format!("SELECT count(*) FROM {table} WHERE user_id = '{alice}'");
+        assert_eq!(count(&pool, &sql).await, 0, "{table}");
+    }
+    let orgs = PgOrganizationStore::new(pool.clone());
+    let missing = orgs.get_user_by_email("alice@acme.example.test").await;
+    assert!(missing.is_err(), "nor was another account made");
+    // The rest of the realm is imported.
+    assert_eq!(summary.users_created, 5);
+
+    // With the same email it is the same person, now and in later imports.
+    let sql = "UPDATE hekatekey_users SET email = 'alice@acme.example.test' WHERE user_id = $1";
+    sqlx::query(sql).bind(alice).execute(&pool).await.unwrap();
+    let again = import(&pool, &plan, &policy, &run);
+    assert_eq!(again.await.unwrap().users_updated, 6);
+    db.cleanup().await;
+}
+
+/// An address the export leaves out, or spells in a way no mail reaches, is
+/// not a reason to take the account's away.
+#[tokio::test]
+async fn a_re_import_never_removes_an_email() {
+    let Some((pool, db)) = isolated_pool("keeps_email").await else {
+        return;
+    };
+    let (policy, run) = (RegistrationPolicy::default(), ImportRun::default());
+    import(&pool, &plan(options()), &policy, &run)
+        .await
+        .unwrap();
+    let mut export: serde_json::Value = serde_json::from_slice(FIXTURE).unwrap();
+    for user in export["users"].as_array_mut().unwrap() {
+        if user["username"] == "alice" {
+            user["email"] = serde_json::json!("alice@localhost");
+        }
+    }
+    let parsed = parse_realm_export(export.to_string().as_bytes()).unwrap();
+    let plan = plan_import(&parsed, &options(), &mut || "s".to_string());
+    let summary = import(&pool, &plan, &policy, &run);
+    let findings = summary.await.unwrap().findings;
+    assert!(findings
+        .iter()
+        .any(|f| f.subject == "user:alice" && f.message.contains("keeps the one it has")));
+    let orgs = PgOrganizationStore::new(pool.clone());
+    let kept = orgs.get_user_by_email("alice@acme.example.test").await;
+    assert!(kept.is_ok());
+    db.cleanup().await;
+}
+
 /// 0019 moves the names an earlier import kept in a table of their own.
 #[tokio::test]
 async fn the_user_names_of_an_earlier_import_move_to_the_members() {
@@ -659,10 +750,10 @@ async fn the_user_names_of_an_earlier_import_move_to_the_members() {
         .await
         .unwrap();
     }
-    let new = hekatekey_postgres::schema::ALL_MIGRATIONS;
-    let new = new.iter().find(|m| m.version == "0019_user_names").unwrap();
     for _ in 0..2 {
-        sqlx::raw_sql(new.sql).execute(&pool).await.unwrap();
+        let applied = "DELETE FROM hekatekey_schema_migrations WHERE version = '0019_user_names'";
+        sqlx::raw_sql(applied).execute(&pool).await.unwrap();
+        hekatekey_postgres::schema::migrate(&pool).await.unwrap();
     }
 
     let scim = hekatekey_postgres::storage(pool.clone()).scim;

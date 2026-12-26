@@ -39,6 +39,7 @@ use crate::oauth_client::{
     ClientMetadata, CLIENT_ID_PREFIX, GRANT_AUTHORIZATION_CODE, GRANT_CLIENT_CREDENTIALS,
     GRANT_REFRESH_TOKEN,
 };
+use crate::org_store::usable_email;
 use crate::role::Role;
 
 // ── the export ───────────────────────────────────────────────────────────
@@ -1343,7 +1344,7 @@ fn plan_users(
             .map(str::trim)
             .filter(|e| !e.is_empty())
             .map(str::to_string);
-        if let Some(raw) = email.take_if(|e| !e.contains('@')) {
+        if let Some(raw) = email.take_if(|e| usable_email(e).is_none()) {
             report.push(
                 Severity::Changed,
                 subject.clone(),

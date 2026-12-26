@@ -87,7 +87,12 @@ pub(super) async fn member_profile(
     let Some(mut profile) = profile.map_err(|e| internal_error("loading the profile", e))? else {
         return Ok(None);
     };
-    if let Some(name) = crate::auth::sign_in_name::user_name(state, org_id, user_id).await? {
+    if let Some(realm) = crate::keycloak::current() {
+        // As in the realm's access tokens, also for a member without a name
+        // of their own.
+        let name = crate::keycloak::claims::username(&realm, user_id).await;
+        profile.preferred_username = name.map_err(|e| internal_error("reading a user name", e))?;
+    } else if let Some(name) = crate::auth::sign_in_name::user_name(state, org_id, user_id).await? {
         profile.preferred_username = Some(name);
     }
     Ok(Some(profile))

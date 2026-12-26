@@ -37,8 +37,10 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::admin::session_ref;
+use hekatekey_identity::org_store::usable_email;
 use hekatekey_identity::scim::store::ScimUserRecord;
 use hekatekey_identity::scim::token::DEFAULT_PROVISIONING_DOMAIN;
+use hekatekey_identity::scim::ScimType;
 use hekatekey_identity::session::Session;
 use hekatekey_identity::token::{looks_like_jwt, AccessTokenClaims};
 use serde_json::{json, Map, Value};
@@ -457,7 +459,7 @@ pub(crate) async fn update_profile(
             field: "email",
             message: "error-user-attribute-required",
         }),
-        Some(e) if !is_email(e) => errors.push(FieldError {
+        Some(e) if usable_email(e).is_none() => errors.push(FieldError {
             field: "email",
             message: "error-invalid-email",
         }),
@@ -486,8 +488,14 @@ pub(crate) async fn update_profile(
         |path: &str, value: Value| json!({ "op": "replace", "path": path, "value": value });
     let mut operations = Vec::new();
     let settings = state.org_settings(org_id).await?;
-    if settings.registration_email_as_username {
-        operations.push(replace("userName", Value::String(email.to_lowercase())));
+    // The user name is the account's email, so it changes with it or not at
+    // all (`DefaultAttributes.java:446`). Keycloak keeps both silently where
+    // the user may not change them; here the change is refused.
+    let email = email.to_ascii_lowercase();
+    let renames =
+        settings.registration_email_as_username && record.email.as_deref() != Some(email.as_str());
+    if renames {
+        operations.push(replace("userName", Value::String(email.clone())));
     } else if record.provisioned.is_none() {
         operations.push(replace("userName", Value::String(record.user_name())));
     }
@@ -495,29 +503,28 @@ pub(crate) async fn update_profile(
     operations.push(replace("name.familyName", Value::String(last)));
     operations.push(replace(
         "emails",
-        json!([{ "value": email, "primary": true, "type": "work" }]),
+        json!([{ "value": &email, "primary": true, "type": "work" }]),
     ));
     let ctx = self_service(state, org_id, user_id, client).await?;
     let patch = json!({
         "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
         "Operations": operations,
     });
-    service::patch_user(&ctx, &user_id.to_string(), &patch, None)
-        .await
-        .map_err(scim_error)?;
-    Ok(Ok(()))
-}
-
-fn is_email(value: &str) -> bool {
-    match value.split_once('@') {
-        Some((local, domain)) => {
-            !local.is_empty()
-                && !domain.is_empty()
-                && !domain.starts_with('.')
-                && !domain.ends_with('.')
-                && !value.chars().any(char::is_whitespace)
-        }
-        None => false,
+    let id = user_id.to_string();
+    if !renames {
+        service::patch_user(&ctx, &id, &patch, None)
+            .await
+            .map_err(scim_error)?;
+        return Ok(Ok(()));
+    }
+    match service::patch_user_and_email(&ctx, &id, &patch, Some(&email)).await {
+        Ok(_) => Ok(Ok(())),
+        // `ImmutableAttributeValidator.java`'s message.
+        Err(e) if e.scim_type == Some(ScimType::Mutability) => Ok(Err(vec![FieldError {
+            field: "email",
+            message: "error-user-attribute-read-only",
+        }])),
+        Err(e) => Err(scim_error(e)),
     }
 }
 
@@ -819,8 +826,6 @@ mod tests {
         }]);
         assert_eq!(body["field"], "email");
         assert_eq!(body["errors"][0]["errorMessage"], "error-invalid-email");
-        assert!(is_email("a@b.test"));
-        assert!(!is_email("a@"));
     }
 
     #[test]

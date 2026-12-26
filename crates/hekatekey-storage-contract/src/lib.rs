@@ -210,6 +210,7 @@ macro_rules! member_name_contract {
             member_names::a_member_without_a_user_name_goes_by_the_email,
             member_names::a_name_and_an_email_never_name_two_members,
             member_names::a_user_without_an_email_goes_with_the_membership,
+            member_names::an_account_shared_with_another_organization_keeps_its_email,
         }
     };
 }

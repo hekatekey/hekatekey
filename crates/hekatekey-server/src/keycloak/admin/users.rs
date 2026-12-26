@@ -500,14 +500,26 @@ fn replace(path: &str, value: Value) -> Value {
     json!({ "op": "replace", "path": path, "value": value })
 }
 
-async fn patch(ctx: &service::Ctx, id: Uuid, operations: Vec<Value>) -> KcResult<()> {
+/// `email`: what the account's own email must become (`Some(None)`: none),
+/// see [`service::patch_user_and_email`].
+async fn patch(
+    ctx: &service::Ctx,
+    id: Uuid,
+    operations: Vec<Value>,
+    email: Option<Option<&str>>,
+) -> KcResult<()> {
     if operations.is_empty() {
         return Ok(());
     }
-    let body = json!({ "schemas": [PATCH_OP], "Operations": operations });
-    service::patch_user(ctx, &id.to_string(), &body, None)
-        .await
-        .map_err(|e| conflict(e.into()))?;
+    let (id, body) = (
+        id.to_string(),
+        json!({ "schemas": [PATCH_OP], "Operations": operations }),
+    );
+    match email {
+        Some(email) => service::patch_user_and_email(ctx, &id, &body, email).await,
+        None => service::patch_user(ctx, &id, &body, None).await,
+    }
+    .map_err(|e| conflict(e.into()))?;
     Ok(())
 }
 
@@ -524,34 +536,40 @@ pub(super) async fn update(
     let body = object(body)?;
     let mut operations = Vec::new();
     // An empty email removes it; a missing one leaves it as it is.
-    let email = string_field(&body, "email").map(str::trim);
-    let settings = state.org_settings(realm.org_id).await?;
-    let username = if settings.registration_email_as_username {
-        if email == Some("") {
-            return Err(KcError::bad_request(
-                "email: it is the user name in this realm (registrationEmailAsUsername), so it \
-                 cannot be removed",
-            ));
-        }
-        email
-    } else {
-        string_field(&body, "username")
+    let email = match string_field(&body, "email").map(str::trim) {
+        Some("") => Some(None),
+        Some(email) => Some(Some(checked_email(email)?)),
+        None => None,
     };
-    // The realm keeps its own view of an account it does not own, but the
-    // email people sign in with would stay: say so instead of answering 204.
-    if email == Some("") && current.email.is_some() {
-        let owned = current.provisioned.as_ref().is_some_and(|p| p.owns_account);
-        let orgs = state.orgs.list_organizations_for_user(current.user_id);
-        if !owned || orgs.await?.len() > 1 {
-            return Err(KcError::bad_request(
-                "email: it can be removed only from an account this realm created and that no \
-                 other organization shares",
-            ));
+    // What the account's own email must become, not just this realm's view of
+    // the user: said instead of being read back from the view, which may show
+    // another address or none.
+    let mut account_email = None;
+    let settings = state.org_settings(realm.org_id).await?;
+    if settings.registration_email_as_username {
+        match &email {
+            Some(None) => {
+                return Err(KcError::bad_request(
+                    "email: it is the user name in this realm (registrationEmailAsUsername), so \
+                     it cannot be removed",
+                ))
+            }
+            // The name is the account's email, so it only changes with it.
+            Some(Some(email)) if current.email.as_ref() != Some(email) => {
+                operations.push(replace("userName", Value::String(email.clone())));
+                account_email = Some(Some(email.as_str()));
+            }
+            _ => {}
         }
-    }
-    if let Some(username) = username.map(|u| u.trim().to_lowercase()) {
-        if !username.is_empty() && username != current.user_name() {
-            operations.push(replace("userName", Value::String(username)));
+    } else {
+        let username = string_field(&body, "username").map(|u| u.trim().to_lowercase());
+        if let Some(username) = username {
+            if !username.is_empty() && username != current.user_name() {
+                operations.push(replace("userName", Value::String(username)));
+            }
+        }
+        if email == Some(None) {
+            account_email = Some(None);
         }
     }
     if let Some(first) = string_field(&body, "firstName") {
@@ -560,11 +578,11 @@ pub(super) async fn update(
     if let Some(last) = string_field(&body, "lastName") {
         operations.push(replace("name.familyName", last.into()));
     }
-    match email {
-        Some("") => operations.push(json!({ "op": "remove", "path": "emails" })),
-        Some(email) => operations.push(replace(
+    match &email {
+        Some(None) => operations.push(json!({ "op": "remove", "path": "emails" })),
+        Some(Some(email)) => operations.push(replace(
             "emails",
-            json!([{ "value": checked_email(email)?, "primary": true, "type": "work" }]),
+            json!([{ "value": email, "primary": true, "type": "work" }]),
         )),
         None => {}
     }
@@ -580,7 +598,7 @@ pub(super) async fn update(
         // from the account (its email as the userName).
         operations.insert(0, replace("userName", Value::String(current.user_name())));
     }
-    patch(&ctx, current.user_id, operations).await?;
+    patch(&ctx, current.user_id, operations, account_email).await?;
     apply_extras(&state, &realm, current.user_id, &body).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -628,7 +646,7 @@ pub(super) async fn reset_password(
     if current.provisioned.is_none() {
         operations.insert(0, replace("userName", Value::String(current.user_name())));
     }
-    patch(&ctx, current.user_id, operations).await?;
+    patch(&ctx, current.user_id, operations, None).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
