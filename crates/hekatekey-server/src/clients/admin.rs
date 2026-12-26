@@ -171,6 +171,22 @@ async fn load(
         })
 }
 
+/// [`load`] to change it: not the realm's built-in `realm-management`
+/// client, which only holds the Keycloak Admin API's roles.
+async fn load_to_change(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    client_id: &str,
+) -> Result<OAuthClient, ApiError> {
+    if client_id == hekatekey_identity::keycloak_admin_roles::realm_management_client_id(org_id) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "realm-management is built in and cannot be changed",
+        ));
+    }
+    load(state, org_id, client_id).await
+}
+
 /// Either an `ApiError` or a registration-style error response.
 pub enum AdminError {
     Api(ApiError),
@@ -354,7 +370,7 @@ pub async fn update_client(
     Json(body): Json<Value>,
 ) -> Result<Json<OAuthClientView>, AdminError> {
     require_client_admin(&state, &user, org_id).await?;
-    let client = load(&state, org_id, &client_id).await?;
+    let client = load_to_change(&state, org_id, &client_id).await?;
     let body = body_object(body)?;
     let settings = state.org_settings(org_id).await?;
     let metadata = prepare_metadata(&state, &settings, &body)
@@ -405,7 +421,7 @@ pub async fn delete_client(
     Path((org_id, client_id)): Path<(Uuid, String)>,
 ) -> Result<StatusCode, ApiError> {
     require_client_admin(&state, &user, org_id).await?;
-    let client = load(&state, org_id, &client_id).await?;
+    let client = load_to_change(&state, org_id, &client_id).await?;
     // Deleting an agent's client deletes the agent: its receivers hear of it.
     let agent = {
         state
@@ -470,7 +486,7 @@ pub async fn rotate_client_secret(
     Path((org_id, client_id)): Path<(Uuid, String)>,
 ) -> Result<Json<OAuthClientView>, AdminError> {
     require_client_admin(&state, &user, org_id).await?;
-    let client = load(&state, org_id, &client_id).await?;
+    let client = load_to_change(&state, org_id, &client_id).await?;
     if !client.auth_method().uses_secret() {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,

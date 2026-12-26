@@ -8,13 +8,13 @@ use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::keycloak_storage::{
     BuiltinScope, ClientScopeRow, CredentialDates, KeycloakRealm, KeycloakRole, KeycloakStore,
-    RoleClaims, RoleHolder,
+    RoleClaims, RoleHolder, ServiceAccount,
 };
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::{keycloak_admin_store, keycloak_store};
+use crate::{keycloak_admin_store, keycloak_service_account_store, keycloak_store};
 
 /// The Keycloak-compatible surface's storage.
 #[derive(Clone)]
@@ -97,6 +97,10 @@ impl KeycloakStore for PgKeycloakStore {
 
     async fn role_claims(&self, org_id: Uuid, user_id: Uuid) -> Result<RoleClaims, Error> {
         keycloak_store::role_claims(&self.pool, org_id, user_id).await
+    }
+
+    async fn effective_roles(&self, org_id: Uuid, user_id: Uuid) -> Result<HashSet<Uuid>, Error> {
+        keycloak_store::effective_roles(&self.pool, org_id, user_id).await
     }
 
     async fn keycloak_client_id(
@@ -359,6 +363,9 @@ impl KeycloakStore for PgKeycloakStore {
     ) -> Result<Vec<KeycloakRole>, Error> {
         let (table, column, id) = match holder {
             RoleHolder::User(id) => ("hekatekey_keycloak_user_roles", "user_id", id),
+            RoleHolder::ServiceAccount(id) => {
+                ("hekatekey_keycloak_service_account_roles", "user_id", id)
+            }
             RoleHolder::Group(id) => ("hekatekey_keycloak_group_roles", "group_id", id),
         };
         sqlx::query_as::<_, RoleTuple>(&format!(
@@ -391,6 +398,16 @@ impl KeycloakStore for PgKeycloakStore {
                  WHERE org_id = $1 AND user_id = $2 AND role_id = $3",
                 id,
             ),
+            (RoleHolder::ServiceAccount(id), true) => (
+                "INSERT INTO hekatekey_keycloak_service_account_roles (user_id, role_id) \
+                 SELECT $2, $3 WHERE $1::uuid IS NOT NULL ON CONFLICT DO NOTHING",
+                id,
+            ),
+            (RoleHolder::ServiceAccount(id), false) => (
+                "DELETE FROM hekatekey_keycloak_service_account_roles \
+                 WHERE $1::uuid IS NOT NULL AND user_id = $2 AND role_id = $3",
+                id,
+            ),
             (RoleHolder::Group(id), true) => (
                 "INSERT INTO hekatekey_keycloak_group_roles (group_id, role_id) \
                  SELECT $2, $3 WHERE $1::uuid IS NOT NULL ON CONFLICT DO NOTHING",
@@ -414,7 +431,9 @@ impl KeycloakStore for PgKeycloakStore {
 
     async fn role_members(&self, org_id: Uuid, role_id: Uuid) -> Result<Vec<Uuid>, Error> {
         sqlx::query_scalar(
-            "SELECT user_id FROM hekatekey_keycloak_user_roles WHERE org_id = $1 AND role_id = $2",
+            "SELECT user_id FROM hekatekey_keycloak_user_roles WHERE org_id = $1 AND role_id = $2 \
+             UNION \
+             SELECT user_id FROM hekatekey_keycloak_service_account_roles WHERE role_id = $2",
         )
         .bind(org_id)
         .bind(role_id)
@@ -588,5 +607,59 @@ impl KeycloakStore for PgKeycloakStore {
         .await
         .map_err(db_err)?;
         Ok(())
+    }
+
+    async fn seed_realm_management(&self, org_id: Uuid) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        keycloak_service_account_store::seed_realm_management(&mut tx, org_id).await?;
+        tx.commit().await.map_err(db_err)
+    }
+
+    async fn service_accounts(&self, org_id: Uuid) -> Result<Vec<ServiceAccount>, Error> {
+        keycloak_service_account_store::list(&self.pool, org_id).await
+    }
+
+    async fn service_account(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Option<ServiceAccount>, Error> {
+        keycloak_service_account_store::get(&self.pool, org_id, user_id).await
+    }
+
+    async fn client_service_account(
+        &self,
+        client_id: &str,
+    ) -> Result<Option<ServiceAccount>, Error> {
+        keycloak_service_account_store::of_client(&self.pool, client_id).await
+    }
+
+    async fn create_service_account(
+        &self,
+        org_id: Uuid,
+        account: &ServiceAccount,
+    ) -> Result<bool, Error> {
+        keycloak_service_account_store::create(&self.pool, org_id, account).await
+    }
+
+    async fn update_service_account(&self, account: &ServiceAccount) -> Result<(), Error> {
+        keycloak_service_account_store::update(&self.pool, account).await
+    }
+
+    async fn delete_service_account(&self, org_id: Uuid, user_id: Uuid) -> Result<(), Error> {
+        keycloak_service_account_store::delete(&self.pool, org_id, user_id).await
+    }
+
+    async fn service_account_groups(&self, user_id: Uuid) -> Result<Vec<Uuid>, Error> {
+        keycloak_service_account_store::groups(&self.pool, user_id).await
+    }
+
+    async fn set_service_account_group(
+        &self,
+        user_id: Uuid,
+        group_id: Uuid,
+        member: bool,
+    ) -> Result<(), Error> {
+        keycloak_service_account_store::set_group(&self.pool, user_id, group_id, member).await
     }
 }

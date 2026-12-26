@@ -350,7 +350,14 @@ pub(super) async fn list(
         realms.push(master());
     }
     for org in rows.into_iter().filter(|org| admin.lists(org.org_id)) {
-        realms.push(representation(&state, &org).await?);
+        realms.push(if admin.sees_realm() {
+            representation(&state, &org).await?
+        } else {
+            json!({ "realm": realm_name(org.org_id, org.slug) })
+        });
+    }
+    if realms.is_empty() {
+        return Err(KcError::forbidden());
     }
     Ok(Json(Value::Array(realms)))
 }
@@ -370,6 +377,16 @@ pub(super) async fn get(
         };
     }
     let realm = admin.realm(&state, &realm).await?;
+    if !admin.sees_realm() {
+        // What `RealmAdminResource.getRealm` shows any other administrator.
+        let org = load(&state, realm.org_id).await?;
+        return Ok(Json(json!({
+            "id": org.org_id,
+            "realm": realm.name,
+            "displayName": org.name,
+            "enabled": !org.suspended
+        })));
+    }
     Ok(Json(
         representation(&state, &load(&state, realm.org_id).await?).await?,
     ))

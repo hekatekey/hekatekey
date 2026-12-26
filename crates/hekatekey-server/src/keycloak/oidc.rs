@@ -81,6 +81,62 @@ fn no_realm() -> Response {
     )
 }
 
+/// The realm `name` and its issuer, when an organization has that slug and
+/// tokens are configured.
+async fn realm_named(
+    state: &HekatekeyState,
+    name: &str,
+) -> Result<Option<(Realm, String)>, crate::ApiError> {
+    let Some(org_id) = state
+        .provider
+        .oidc
+        .organization_by_slug(name)
+        .await
+        .map_err(|e| crate::internal_error("realm lookup", e))?
+    else {
+        return Ok(None);
+    };
+    Realm::load(state, name, org_id).await
+}
+
+/// The realm that says it issued `token`, when `path` is the Keycloak Admin
+/// API's: the one place outside a realm that takes a realm's token
+/// (Keycloak `AdminRoot.authenticateRealmAdminRequest`). Nothing is
+/// verified here; the caller does, in that realm.
+pub(crate) async fn issuing_realm(
+    state: &HekatekeyState,
+    path: &str,
+    token: &str,
+) -> Result<Option<Realm>, crate::ApiError> {
+    let path = path.trim_end_matches('/');
+    let admin = path == "/admin/serverinfo"
+        || path == "/admin/realms"
+        || path.starts_with("/admin/realms/");
+    if !admin || state.storage.keycloak.is_none() {
+        return Ok(None);
+    }
+    let Some(claims) = hekatekey_identity::token::looks_like_jwt(token)
+        .then(|| payload(token))
+        .flatten()
+    else {
+        return Ok(None);
+    };
+    let issuer = claims
+        .get("iss")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let Some((_, name)) = issuer.rsplit_once("/realms/") else {
+        return Ok(None);
+    };
+    if !crate::oauth::resources::is_valid_slug(name) {
+        return Ok(None);
+    }
+    Ok(realm_named(state, name)
+        .await?
+        .filter(|(_, realm_issuer)| realm_issuer == issuer)
+        .map(|(realm, _)| realm))
+}
+
 async fn dispatch(State(realms): State<Realms>, request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
     let rest = match path.strip_prefix("/realms/") {
@@ -103,12 +159,7 @@ async fn dispatch(State(realms): State<Realms>, request: Request, next: Next) ->
     if !crate::oauth::resources::is_valid_slug(name) {
         return no_realm();
     }
-    let org_id = match realms.state.provider.oidc.organization_by_slug(name).await {
-        Ok(Some(org_id)) => org_id,
-        Ok(None) => return no_realm(),
-        Err(e) => return crate::internal_error("realm lookup", e).into_response(),
-    };
-    let (realm, issuer) = match Realm::load(&realms.state, name, org_id).await {
+    let (realm, issuer) = match realm_named(&realms.state, name).await {
         Ok(Some(found)) => found,
         Ok(None) => return no_realm(),
         Err(e) => return e.into_response(),

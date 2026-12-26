@@ -15,6 +15,7 @@ use hekatekey_identity::credential::CredentialStore;
 use hekatekey_identity::device::DeviceAuthorizationStore;
 use hekatekey_identity::group::GroupStore;
 use hekatekey_identity::invitation::InvitationStore;
+use hekatekey_identity::keycloak_storage::KeycloakStore;
 use hekatekey_identity::lockout::LockoutStore;
 use hekatekey_identity::mfa::MfaStore;
 use hekatekey_identity::org_store::OrganizationStore;
@@ -33,6 +34,7 @@ pub mod administration;
 pub mod clients;
 pub mod grants;
 pub mod identity;
+pub mod keycloak;
 pub mod login_hardening;
 pub mod password_reset;
 pub mod provision;
@@ -68,6 +70,8 @@ pub struct Stores {
     pub jwt_replay: Arc<dyn JwtReplayStore>,
     pub federated_identities: Arc<dyn FederatedIdentityStore>,
     pub subject_salt: Arc<dyn SubjectSaltStore>,
+    /// `None` for a backend without Keycloak's realms.
+    pub keycloak: Option<Arc<dyn KeycloakStore>>,
 }
 
 impl From<Storage> for Stores {
@@ -101,6 +105,7 @@ impl From<Storage> for Stores {
             jwt_replay: s.jwt_replay,
             federated_identities: s.federated_identities,
             subject_salt: s.subject_salt,
+            keycloak: s.keycloak,
         }
     }
 }
@@ -181,6 +186,19 @@ macro_rules! identity_contract {
             tokens::revoking_a_token_revokes_all_exchanged_from_it,
             tokens::signing_keys_rotate_and_retire,
             tokens::a_signing_key_is_published_before_it_signs,
+        }
+    };
+}
+
+/// [`identity_contract!`] for a backend that has a `KeycloakStore`.
+#[macro_export]
+macro_rules! keycloak_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            keycloak::a_service_account_is_stored_in_its_realm,
+            keycloak::a_service_account_goes_with_its_client_and_the_grant,
+            keycloak::a_service_account_holds_roles_and_groups,
+            keycloak::a_realm_gets_its_admin_roles_once,
         }
     };
 }

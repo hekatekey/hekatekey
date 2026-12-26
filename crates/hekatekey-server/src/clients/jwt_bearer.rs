@@ -10,8 +10,13 @@
 //!   otherwise);
 //! - `client_credentials`: a confidential client gets an access token for
 //!   its organization, with the scopes it registered (or the subset it
-//!   asks for). `sub` is a UUID derived from the client id
-//!   ([`super::client_subject_uuid`]); `client_id` is the client id.
+//!   asks for), as its service account
+//!   ([`crate::keycloak::admin::service_accounts`]), whose id is `sub`: a
+//!   UUID derived from the client id
+//!   ([`hekatekey_identity::oauth_client::client_subject_uuid`]) unless an
+//!   import brought one. A disabled service account gets no token.
+//!   `client_id` is the client id. With `openid` in the request's `scope`
+//!   an ID token comes too; a refresh token never does (RFC 6749 §4.4.3).
 //! - `refresh_token`: delegated to the existing refresh grant.
 //! - An agent's client (`crate::auth::agent_routes`) gets the agent's own
 //!   token from `client_credentials` instead, within the agent's ceilings,
@@ -66,8 +71,8 @@ use hekatekey_identity::client_assertion::{
 };
 use hekatekey_identity::jose::{JwsError, TimeRules, VerificationKeys};
 use hekatekey_identity::oauth_client::{
-    OAuthClient, TokenEndpointAuthMethod, GRANT_AUTHORIZATION_CODE, GRANT_CLIENT_CREDENTIALS,
-    GRANT_JWT_BEARER, GRANT_REFRESH_TOKEN,
+    client_subject_uuid, OAuthClient, TokenEndpointAuthMethod, GRANT_AUTHORIZATION_CODE,
+    GRANT_CLIENT_CREDENTIALS, GRANT_JWT_BEARER, GRANT_REFRESH_TOKEN,
 };
 use hekatekey_identity::refresh::{
     family_absolute_expiry, generate_refresh_token, hash_refresh_token, next_idle_expiry,
@@ -231,7 +236,7 @@ pub(crate) async fn oauth_client_grant(
             .await
         }
         (GRANT_CLIENT_CREDENTIALS, None) => {
-            client_credentials(state, &client, request, proof).await
+            client_credentials(state, client_ctx, &client, request, proof).await
         }
         // The authorization-code grant and refresh tokens bound to this
         // client belong to the OpenID Provider (`crate::oauth::code_grant`).
@@ -254,8 +259,13 @@ pub(crate) async fn oauth_client_grant(
     }
 }
 
+/// The OpenID Connect scopes a client may ask for its own token, without
+/// registering them: they release nothing but its service account's name.
+const SERVICE_ACCOUNT_SCOPES: [&str; 3] = ["openid", "profile", "email"];
+
 async fn client_credentials(
     state: &HekatekeyState,
+    client_ctx: &crate::auth::login_hardening::ClientContext,
     client: &AuthenticatedClient,
     request: &TokenRequest,
     proof: Option<&VerifiedProof>,
@@ -284,7 +294,14 @@ async fn client_credentials(
             let requested = parse_scope_string(raw)
                 .filter(|scopes| !scopes.is_empty())
                 .ok_or_else(|| OAuthError::invalid_scope("malformed or empty scope"))?;
-            if !requested.is_subset_of(&granted) {
+            let mut allowed = granted;
+            for scope in requested
+                .iter()
+                .filter(|s| SERVICE_ACCOUNT_SCOPES.contains(&s.as_str()))
+            {
+                allowed.insert(scope.clone());
+            }
+            if !requested.is_subset_of(&allowed) {
                 return Err(OAuthError::invalid_scope(
                     "the requested scope exceeds what this client is registered for",
                 ));
@@ -292,6 +309,31 @@ async fn client_credentials(
             requested
         }
     };
+    let account = crate::keycloak::admin::service_accounts::ensure(state, &client.client)
+        .await
+        .map_err(|e| OAuthError::server("the client's service account", e))?;
+    if let Some(account) = account.as_ref().filter(|a| !a.enabled) {
+        // Keycloak's answer (`ClientCredentialsGrantType.java`).
+        return Err(OAuthError::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid_request",
+            format!("User '{}' disabled", account.username),
+        ));
+    }
+    let subject = account.map_or_else(
+        || client_subject_uuid(&client.client.client_id),
+        |account| account.user_id,
+    );
+    let realm_claims = match crate::keycloak::current() {
+        Some(_) => crate::keycloak::claims::service_account_claims(
+            &client.client.client_id,
+            client_ctx.ip_string(),
+        )
+        .await
+        .map_err(|e| OAuthError::server("the service account's claims", e))?,
+        None => serde_json::Map::new(),
+    };
+    let openid = scopes.allows("openid");
     let audience = crate::auth::token_routes::requested_audience(
         state,
         &config,
@@ -307,7 +349,7 @@ async fn client_credentials(
                 issuer: config.issuer.clone(),
                 audience: config.audience(),
                 kind: TokenSubjectKind::Client,
-                subject: super::client_subject_uuid(&client.client.client_id),
+                subject,
                 org_id,
                 scopes,
                 client_id: client.client.client_id.clone(),
@@ -323,11 +365,26 @@ async fn client_credentials(
                 cnf_jkt: proof.map(|p| p.jkt.clone()),
                 cnf_x5t: client.certificate_binding_with(proof.is_some()),
                 audience: Some(audience),
+                realm_claims,
                 ..ClaimExtras::default()
             },
         )
         .await
         .map_err(|e| OAuthError::server("minting an access token", e))?;
+    let id_token = if openid {
+        Some(
+            crate::oauth::code_grant::service_account_id_token(
+                state,
+                client,
+                &config,
+                &claims,
+                &access_token,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     Ok(token_response(TokenResponse {
         access_token,
         token_type: token_type_of(&claims),
@@ -335,7 +392,7 @@ async fn client_credentials(
         refresh_token: None,
         scope: claims.scope,
         issued_token_type: None,
-        id_token: None,
+        id_token,
     }))
 }
 

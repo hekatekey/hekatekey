@@ -370,14 +370,3 @@ async fn lookup(
     }
     Err(ClientLookupError::Unknown)
 }
-
-/// A stable UUID standing for an OAuth client in UUID-typed places (the
-/// `sub` of a client-credentials access token): UUIDv8 from the SHA-256 of
-/// the client id.
-pub fn client_subject_uuid(client_id: &str) -> Uuid {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(format!("hekatekey-oauth-client:{client_id}").as_bytes());
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    uuid::Builder::from_custom_bytes(bytes).into_uuid()
-}

@@ -54,3 +54,4 @@ async fn open() -> Option<(Stores, TestDb)> {
 }
 
 hekatekey_storage_contract::identity_contract!(open);
+hekatekey_storage_contract::keycloak_contract!(open);

@@ -1,4 +1,5 @@
 use super::*;
+use hekatekey_identity::oauth_client::{client_subject_uuid, GRANT_CLIENT_CREDENTIALS};
 
 // ── the service ──────────────────────────────────────────────────────────
 
@@ -294,6 +295,7 @@ impl TokenService {
             claims.aud = audience;
         }
         if let Some(realm) = crate::keycloak::current() {
+            claims.extra.extend(extras.realm_claims);
             crate::keycloak::claims::enrich_access_token(&realm, &mut claims).await?;
         }
         // The token names the client as the client knows itself; the claims
@@ -594,7 +596,43 @@ pub(crate) async fn principal_from_presented_token(
     certificate: &PresentedCertificate,
 ) -> Result<ResolvedToken, ApiError> {
     let resolved = resolve_access_token(auth, token, AudienceRule::Default).await?;
-    let claims = &resolved.claims;
+    check_binding(auth, &resolved.claims, token, dpop, certificate).await?;
+    Ok(resolved)
+}
+
+/// [`principal_from_presented_token`] for a client's own token issued under
+/// `realm` (`{issuer}/realms/{realm}`) and presented outside it: at the
+/// Keycloak Admin API, whose clients get their token from their realm. A
+/// user's token stays inside the realm that issued it.
+pub(crate) async fn client_from_realm_token(
+    auth: &HekatekeyState,
+    realm: crate::keycloak::Realm,
+    token: &str,
+    dpop: Option<(&str, &str, &HeaderMap)>,
+    certificate: &PresentedCertificate,
+) -> Result<ResolvedToken, ApiError> {
+    let org_id = realm.org_id;
+    let resolved = crate::keycloak::scoped(
+        realm,
+        resolve_access_token(auth, token, AudienceRule::Default),
+    )
+    .await?;
+    if resolved.claims.kind != TokenSubjectKind::Client || resolved.claims.org_id != org_id {
+        return Err(ApiError::invalid_token());
+    }
+    check_binding(auth, &resolved.claims, token, dpop, certificate).await?;
+    Ok(resolved)
+}
+
+/// The proof of possession a bound token needs (the TLS client certificate
+/// or the DPoP key it names), and that an unbound one came with none.
+async fn check_binding(
+    auth: &HekatekeyState,
+    claims: &AccessTokenClaims,
+    token: &str,
+    dpop: Option<(&str, &str, &HeaderMap)>,
+    certificate: &PresentedCertificate,
+) -> Result<(), ApiError> {
     if let Some(x5t) = claims.bound_x5t() {
         if !certificate
             .thumbprint()
@@ -616,7 +654,7 @@ pub(crate) async fn principal_from_presented_token(
                 "this access token is DPoP-bound: present it with the DPoP scheme and a proof",
             ));
         }
-        return Ok(resolved);
+        return Ok(());
     };
     let Some(bound) = bound else {
         return Err(ApiError::dpop_challenge(
@@ -652,8 +690,7 @@ pub(crate) async fn principal_from_presented_token(
             "invalid_token",
             "the DPoP proof is not signed by the key this token is bound to",
         )
-    })?;
-    Ok(resolved)
+    })
 }
 
 /// For a user token issued to an OAuth client rather than to the user's own
@@ -848,8 +885,8 @@ pub(super) async fn live_principal(
             if hekatekey_identity::oauth_client::looks_like_client_id(&claims.client_id) =>
         {
             // A client-credentials token of an OAuth client: the client
-            // must still exist in the token's organization, and never
-            // holds more than it is registered for.
+            // must still exist in the token's organization, enabled and with
+            // the grant, and never holds more than it is registered for.
             let client = match auth
                 .oauth
                 .store
@@ -860,7 +897,24 @@ pub(super) async fn live_principal(
                 Err(e) if e.is_not_found() => return Err(ApiError::invalid_token()),
                 Err(e) => return Err(internal_error("token client lookup", e)),
             };
-            if subject != crate::clients::client_subject_uuid(&client.client_id) {
+            if !client.enabled || !client.allows_grant(GRANT_CLIENT_CREDENTIALS) {
+                return Err(ApiError::invalid_token());
+            }
+            let expected = match auth.storage.keycloak.as_deref() {
+                None => client_subject_uuid(&client.client_id),
+                // Disabling the service account ends its tokens at once,
+                // and one made anew is not the one an older token is of.
+                Some(store) => {
+                    store
+                        .client_service_account(&client.client_id)
+                        .await
+                        .map_err(|e| internal_error("reading a service account", e))?
+                        .filter(|a| a.enabled && a.created_at.timestamp() <= claims.iat)
+                        .ok_or_else(ApiError::invalid_token)?
+                        .user_id
+                }
+            };
+            if subject != expected {
                 return Err(ApiError::invalid_token());
             }
             Ok((
