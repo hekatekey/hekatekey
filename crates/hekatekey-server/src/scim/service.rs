@@ -16,7 +16,8 @@ use hekatekey_identity::scim::projection::Projection;
 use hekatekey_identity::scim::resource::{check_schemas, normalize};
 use hekatekey_identity::scim::schema::ResourceKind;
 use hekatekey_identity::scim::store::{
-    GroupWrite, ScimGroupRecord, ScimStoreError, ScimUserRecord, UserUpdate, UserWrite,
+    AccountEmail, GroupWrite, ScimGroupRecord, ScimStoreError, ScimUserRecord, UserUpdate,
+    UserWrite,
 };
 use hekatekey_identity::scim::{ScimError, ENTERPRISE_USER_SCHEMA};
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
@@ -204,37 +205,65 @@ fn user_input(mut document: Map<String, Value>) -> Result<UserInput, ScimError> 
     })
 }
 
-/// The email an account is created with (and, while the organization owns
-/// it, kept at): the primary email, else the first work email, else the
-/// first email, else (`user_name_is_email`) an email-shaped `userName`.
-fn account_email(input: &UserInput, user_name_is_email: bool) -> Option<String> {
-    let emails: Vec<&Value> = input
-        .document
-        .get("emails")
-        .and_then(Value::as_array)
-        .map(|items| items.iter().collect())
-        .unwrap_or_default();
-    let value = |e: &&Value| e.get("value").and_then(Value::as_str).map(str::to_string);
-    let mut candidates: Vec<String> = Vec::new();
-    candidates.extend(
-        emails
-            .iter()
-            .filter(|e| e.get("primary") == Some(&Value::Bool(true)))
-            .filter_map(value),
-    );
-    candidates.extend(
-        emails
-            .iter()
-            .filter(|e| e.get("type").and_then(Value::as_str) == Some("work"))
-            .filter_map(value),
-    );
-    candidates.extend(emails.iter().filter_map(value));
-    if user_name_is_email {
-        candidates.push(input.user_name.clone());
+/// The email a User asks its account to have: the primary email, else the
+/// first work email, else the first email, else (`user_name_is_email`) an
+/// email-shaped `userName`. An email that cannot be used is an error, never
+/// "no email": that would take the account's away.
+fn account_email(input: &UserInput, user_name_is_email: bool) -> Result<Option<String>, ScimError> {
+    let usable = |attribute: &str, value: Option<&str>| {
+        value
+            .and_then(|value| normalize_email(value).ok())
+            .ok_or_else(|| {
+                ScimError::invalid_value(format!("{attribute}: not a valid email address"))
+            })
+    };
+    let mut emails: Vec<(&Value, String)> = Vec::new();
+    let entries = input.document.get("emails").and_then(Value::as_array);
+    for entry in entries.into_iter().flatten() {
+        let value = entry.get("value").and_then(Value::as_str);
+        emails.push((entry, usable("emails", value)?));
     }
-    candidates
-        .into_iter()
-        .find_map(|candidate| normalize_email(&candidate).ok())
+    let primary = |e: &Value| e.get("primary") == Some(&Value::Bool(true));
+    let work = |e: &Value| e.get("type").and_then(Value::as_str) == Some("work");
+    let chosen = emails
+        .iter()
+        .find(|(entry, _)| primary(entry))
+        .or_else(|| emails.iter().find(|(entry, _)| work(entry)))
+        .or_else(|| emails.first());
+    if let Some((_, email)) = chosen {
+        return Ok(Some(email.clone()));
+    }
+    if user_name_is_email && input.user_name.contains('@') {
+        return usable("userName", Some(&input.user_name)).map(Some);
+    }
+    Ok(None)
+}
+
+/// What a change of a User from `now` to `next` asks of the account's email:
+/// nothing unless what the email is read from changed.
+fn account_email_change(
+    now: &UserInput,
+    next: &UserInput,
+    user_name_is_email: bool,
+) -> Result<AccountEmail, ScimError> {
+    let emails = |input: &UserInput| {
+        let emails = input.document.get("emails").and_then(Value::as_array);
+        emails.cloned().unwrap_or_default()
+    };
+    let same_emails = emails(now) == emails(next);
+    if same_emails && (now.user_name == next.user_name || !emails(next).is_empty()) {
+        return Ok(AccountEmail::Keep);
+    }
+    let email = account_email(next, user_name_is_email)?;
+    // Stored before emails were checked, `now` may have none that is usable.
+    let unchanged = matches!(account_email(now, user_name_is_email), Ok(was) if was == email);
+    // Only `emails` going away takes the email away; a new `userName` that is
+    // not one does not.
+    Ok(if unchanged || (same_emails && email.is_none()) {
+        AccountEmail::Keep
+    } else {
+        AccountEmail::Set(email)
+    })
 }
 
 fn account_display_name(input: &UserInput) -> Option<String> {
@@ -287,7 +316,7 @@ impl UserInput {
         &self,
         caller: &Caller,
         password_hash: Option<String>,
-        account_email: Option<String>,
+        account_email: AccountEmail,
     ) -> UserWrite {
         UserWrite {
             user_name: self.user_name.clone(),
@@ -327,50 +356,31 @@ pub(crate) async fn get_user(ctx: &Ctx, raw_id: &str) -> Result<Outcome, ScimErr
     ))
 }
 
-/// End a member's access to the organization: refresh-token families of
-/// their sessions there, then the sessions (their access tokens stop
-/// verifying with them, and the suspension or removal already blocks them).
-pub(crate) async fn end_member_access(ctx: &Ctx, user_id: Uuid) {
-    let admin = &ctx.state.storage.admin;
-    let org_id = ctx.caller.org_id;
-    match admin
-        .list_active_sessions_for_org(org_id, Some(user_id))
+/// End a member's access to the organization: their sessions and their
+/// refresh-token families there, offline ones included, and the access
+/// tokens of both.
+async fn end_member_access(ctx: &Ctx, user_id: Uuid) -> Result<(), ScimError> {
+    let reason = FamilyRevocationReason::MembershipEnded;
+    crate::auth::admin_routes::sign_out_in_org(&ctx.state, ctx.caller.org_id, user_id, reason)
         .await
-    {
-        Ok(sessions) => {
-            for session in sessions {
-                if let Err(e) = ctx
-                    .state
-                    .tokens
-                    .refresh
-                    .revoke_families_for_session(
-                        session.session_id,
-                        FamilyRevocationReason::MembershipEnded,
-                    )
-                    .await
-                {
-                    tracing::error!(error = %e, "scim: revoking refresh tokens");
-                }
-            }
-        }
-        Err(e) => tracing::error!(error = %e, "scim: listing sessions"),
-    }
-    if let Err(e) = admin.revoke_sessions_for_user_in_org(org_id, user_id).await {
-        tracing::error!(error = %e, "scim: revoking sessions");
-    }
+        .map_err(|e| internal("signing a member out", e))?;
+    Ok(())
 }
 
 /// After a password was set for someone: sign them out everywhere, as a
 /// password reset does.
-async fn end_all_sessions(ctx: &Ctx, user_id: Uuid) {
-    let sessions = &ctx.state.sessions;
-    let refresh = &ctx.state.tokens.refresh;
-    if let Err(e) = refresh.revoke_families_for_user(user_id, None).await {
-        tracing::error!(error = %e, "scim: revoking refresh tokens");
-    }
-    if let Err(e) = sessions.revoke_all_sessions_for_user(user_id).await {
-        tracing::error!(error = %e, "scim: revoking sessions");
-    }
+async fn end_all_sessions(ctx: &Ctx, user_id: Uuid) -> Result<(), ScimError> {
+    ctx.state
+        .sessions
+        .revoke_all_sessions_for_user(user_id)
+        .await
+        .map_err(|e| internal("revoking sessions", e))?;
+    ctx.state
+        .tokens
+        .refresh
+        .revoke_families_for_user(user_id, None)
+        .await
+        .map_err(|e| internal("revoking refresh tokens", e))
 }
 
 /// What SCIM changes mean to receivers of security events (see
@@ -378,6 +388,8 @@ async fn end_all_sessions(ctx: &Ctx, user_id: Uuid) {
 /// organization's side (`initiating_entity: admin`).
 const SCIM_REASON: &str = "Changed by the organization's identity provider (SCIM)";
 
+/// Fails when a sign-out the change calls for did; the events and the audit
+/// entry of the change, which is stored by then, are recorded all the same.
 async fn after_user_update(
     ctx: &Ctx,
     user_id: Uuid,
@@ -385,12 +397,13 @@ async fn after_user_update(
     attributes: bool,
     before: &ScimUserRecord,
     after: &ScimUserRecord,
-) {
+) -> Result<(), ScimError> {
     use crate::ssf::events::{self, Audience};
     let org_id = ctx.caller.org_id;
     let state = &ctx.state;
+    let mut signed_out = Ok(());
     if update.deactivated {
-        end_member_access(ctx, user_id).await;
+        signed_out = end_member_access(ctx, user_id).await;
         events::account_disabled(state, user_id, Audience::Organization(org_id), SCIM_REASON).await;
         events::sessions_revoked(
             state,
@@ -408,7 +421,7 @@ async fn after_user_update(
         events::role_changed(state, user_id, org_id, after.role, InitiatingEntity::Admin).await;
     }
     if update.password_changed {
-        end_all_sessions(ctx, user_id).await;
+        signed_out = signed_out.and(end_all_sessions(ctx, user_id).await);
         events::credential_changed(
             state,
             user_id,
@@ -458,6 +471,7 @@ async fn after_user_update(
         serde_json::json!({ "changes": changes }),
     )
     .await;
+    signed_out
 }
 
 /// POST /Users.
@@ -468,7 +482,7 @@ pub(crate) async fn create_user(ctx: &Ctx, body: &Value) -> Result<Outcome, Scim
         .ok_or_else(|| ScimError::invalid_syntax("a User is a JSON object"))?;
     check_schemas(ResourceKind::User, object)?;
     let input = user_input(normalize(ResourceKind::User, body)?)?;
-    let email = account_email(&input, ctx.user_name_is_email);
+    let email = account_email(&input, ctx.user_name_is_email)?;
     let holder = Holder::Member {
         org_id: ctx.caller.org_id,
         user_name: Some(&input.user_name),
@@ -478,16 +492,17 @@ pub(crate) async fn create_user(ctx: &Ctx, body: &Value) -> Result<Outcome, Scim
         Some(password) => Some(hash_new_password(ctx, holder, password).await?),
         None => None,
     };
-    let write = input.write(&ctx.caller, password_hash, email);
+    let write = input.write(&ctx.caller, password_hash, AccountEmail::Set(email));
     let created = ctx
         .store()
         .create_user(ctx.caller.org_id, &write)
         .await
         .map_err(store_error)?;
     let record = load_user(ctx, created.user_id).await?;
+    let mut signed_out = Ok(());
     if !created.account_created && record.suspended_at.is_some() && write.active == Some(false) {
         // Linking an existing member as inactive suspends them.
-        end_member_access(ctx, created.user_id).await;
+        signed_out = end_member_access(ctx, created.user_id).await;
     }
     ctx.audit(
         AuditEventType::ScimUserCreated,
@@ -495,6 +510,7 @@ pub(crate) async fn create_user(ctx: &Ctx, body: &Value) -> Result<Outcome, Scim
         serde_json::json!({ "accountCreated": created.account_created }),
     )
     .await;
+    signed_out?;
     Ok(Outcome::new(
         StatusCode::CREATED,
         render::user(&ctx.base, &record),
@@ -514,11 +530,13 @@ enum Semantics {
 
 /// Shared by PUT and PATCH: read, check `If-Match`, compute the new state
 /// with `change`, write it if it differs, retry if the resource moved.
+/// `required_email`: see [`patch_user_and_email`].
 async fn update_user(
     ctx: &Ctx,
     raw_id: &str,
     if_match: Option<&str>,
     semantics: Semantics,
+    required_email: Option<Option<&str>>,
     change: &(dyn Fn(&Value) -> Result<Value, ScimError> + Send + Sync),
 ) -> Result<Outcome, ScimError> {
     ctx.caller.require_write()?;
@@ -557,13 +575,22 @@ async fn update_user(
             }
         }
         let current_active = Some(record.suspended_at.is_none());
+        let email = match required_email {
+            Some(email) => AccountEmail::Require(email.map(str::to_string)),
+            None => account_email_change(&now, &next, ctx.user_name_is_email)?,
+        };
         let unchanged = next.password.is_none()
+            && required_email.is_none_or(|email| email == record.email.as_deref())
             && next.user_name == now.user_name
             && next.document == now.document
             && next.external_id == now.external_id
             && next.role == now.role
             && next.active == current_active;
         if unchanged {
+            // Deactivating again finishes a sign-out that failed before.
+            if next.active == Some(false) {
+                end_member_access(ctx, id).await?;
+            }
             return Ok(Outcome::new(
                 StatusCode::OK,
                 (current, etag),
@@ -587,14 +614,6 @@ async fn update_user(
         let attributes_changed = next.user_name != now.user_name
             || next.document != now.document
             || next.external_id != now.external_id;
-        // Another attribute's change leaves the account's email as it is,
-        // even one this view of the user does not show.
-        let email = account_email(&next, ctx.user_name_is_email);
-        let email = if email == account_email(&now, ctx.user_name_is_email) {
-            record.email.clone()
-        } else {
-            email
-        };
         let write = next.write(&ctx.caller, password_hash, email);
         match ctx
             .store()
@@ -603,7 +622,7 @@ async fn update_user(
         {
             Ok(update) => {
                 let updated = load_user(ctx, id).await?;
-                after_user_update(ctx, id, update, attributes_changed, &record, &updated).await;
+                after_user_update(ctx, id, update, attributes_changed, &record, &updated).await?;
                 return Ok(Outcome::new(
                     StatusCode::OK,
                     render::user(&ctx.base, &updated),
@@ -634,7 +653,7 @@ pub(crate) async fn replace_user(
     // types), so a bad PUT fails the same whether or not the id exists.
     normalize(ResourceKind::User, body)?;
     let body = body.clone();
-    update_user(ctx, raw_id, if_match, Semantics::Put, &move |_| {
+    update_user(ctx, raw_id, if_match, Semantics::Put, None, &move |_| {
         Ok(body.clone())
     })
     .await
@@ -647,12 +666,42 @@ pub(crate) async fn patch_user(
     body: &Value,
     if_match: Option<&str>,
 ) -> Result<Outcome, ScimError> {
+    patch_with(ctx, raw_id, body, if_match, None).await
+}
+
+/// [`patch_user`] that also gives the account itself `email` (`None`:
+/// removes the one it has), whatever `body` does to the attributes. Nothing
+/// is changed when this organization cannot change the account's email.
+pub(crate) async fn patch_user_and_email(
+    ctx: &Ctx,
+    raw_id: &str,
+    body: &Value,
+    email: Option<&str>,
+) -> Result<Outcome, ScimError> {
+    patch_with(ctx, raw_id, body, None, Some(email)).await
+}
+
+async fn patch_with(
+    ctx: &Ctx,
+    raw_id: &str,
+    body: &Value,
+    if_match: Option<&str>,
+    required_email: Option<Option<&str>>,
+) -> Result<Outcome, ScimError> {
     let operations = patch::parse_request(body)?;
-    update_user(ctx, raw_id, if_match, Semantics::Patch, &move |current| {
+    let change = move |current: &Value| {
         let mut next = current.clone();
         patch::apply(ResourceKind::User, &mut next, &operations)?;
         Ok(next)
-    })
+    };
+    update_user(
+        ctx,
+        raw_id,
+        if_match,
+        Semantics::Patch,
+        required_email,
+        &change,
+    )
     .await
 }
 
@@ -667,14 +716,15 @@ pub(crate) async fn delete_user(
     let record = load_user(ctx, id).await?;
     let (_, etag) = render::user(&ctx.base, &record);
     precondition(if_match, &etag)?;
-    let agents = crate::ssf::events::sponsored_agents(&ctx.state, id, ctx.caller.org_id).await;
+    let leaving = crate::ssf::events::LeavingMember::read(&ctx.state, id, ctx.caller.org_id).await;
     let deleted = ctx
         .store()
         .delete_user(ctx.caller.org_id, id)
         .await
         .map_err(store_error)?;
+    let mut signed_out = Ok(());
     if !deleted.account_deleted {
-        end_member_access(ctx, id).await;
+        signed_out = end_member_access(ctx, id).await;
     }
     ctx.audit(
         AuditEventType::ScimUserDeleted,
@@ -682,36 +732,15 @@ pub(crate) async fn delete_user(
         serde_json::json!({ "accountDeleted": deleted.account_deleted }),
     )
     .await;
-    if deleted.account_deleted {
-        crate::ssf::events::deleted_account_purged(
-            &ctx.state,
-            id,
-            record.email.as_deref(),
-            &agents,
-            ctx.caller.org_id,
-            InitiatingEntity::Admin,
-            "Deleted by the organization's identity provider (SCIM)",
-        )
-        .await;
+    let reason = if deleted.account_deleted {
+        "Deleted by the organization's identity provider (SCIM)"
     } else {
-        crate::ssf::events::sessions_revoked(
-            &ctx.state,
-            id,
-            crate::ssf::events::Audience::Organization(ctx.caller.org_id),
-            InitiatingEntity::Admin,
-            "Removed by the organization's identity provider (SCIM)",
-        )
+        "Removed by the organization's identity provider (SCIM)"
+    };
+    leaving
+        .removed(&ctx.state, InitiatingEntity::Admin, reason)
         .await;
-        crate::ssf::events::account_purged(
-            &ctx.state,
-            id,
-            ctx.caller.org_id,
-            InitiatingEntity::Admin,
-            "Removed by the organization's identity provider (SCIM)",
-        )
-        .await;
-    }
-    Ok(())
+    signed_out
 }
 
 /// Every User of the organization, rendered.
@@ -1065,7 +1094,7 @@ mod tests {
             { "value": "main@x.org", "primary": true }
         ] });
         assert_eq!(
-            account_email(&input(emails, "u"), true).as_deref(),
+            account_email(&input(emails, "u"), true).unwrap().as_deref(),
             Some("main@x.org")
         );
         let emails = json!({ "emails": [
@@ -1073,16 +1102,26 @@ mod tests {
             { "value": "work@x.org", "type": "work" }
         ] });
         assert_eq!(
-            account_email(&input(emails, "u"), true).as_deref(),
+            account_email(&input(emails, "u"), true).unwrap().as_deref(),
             Some("work@x.org")
         );
         assert_eq!(
-            account_email(&input(json!({}), "Bob@Example.org"), true).as_deref(),
+            account_email(&input(json!({}), "Bob@Example.org"), true)
+                .unwrap()
+                .as_deref(),
             Some("bob@example.org")
         );
-        assert_eq!(account_email(&input(json!({}), "bob"), true), None);
+        assert_eq!(account_email(&input(json!({}), "bob"), true).unwrap(), None);
         let named = input(json!({}), "Bob@Example.org");
-        assert_eq!(account_email(&named, false), None, "only a name");
+        assert_eq!(account_email(&named, false).unwrap(), None, "only a name");
+
+        // Never "no email", which would remove the account's.
+        for unusable in ["", "ada", "ada@localhost", "ada@x."] {
+            let emails = json!({ "emails": [{ "value": unusable }] });
+            let refused = account_email(&input(emails, "u"), true).unwrap_err();
+            assert_eq!(refused.status, 400, "{unusable:?}");
+        }
+        assert!(account_email(&input(json!({}), "ada@localhost"), true).is_err());
     }
 
     #[test]

@@ -4,9 +4,10 @@
 use chrono::{Duration, Utc};
 use hekatekey_identity::saml::{
     build_authn_request, build_self_signed_cert, build_signed_saml_response, encode_post_binding,
-    encode_redirect_binding, parse_authn_request_post, parse_authn_request_redirect,
-    AuthnRequestParams, SamlResponseBuildParams, SamlSigningAlgorithm, SamlXmlSigner,
-    AUTHN_CONTEXT_PASSWORD_PROTECTED, NAMEID_FORMAT_EMAIL, NAMEID_FORMAT_PERSISTENT,
+    encode_redirect_binding, generate_idp_metadata, parse_authn_request_post,
+    parse_authn_request_redirect, AuthnRequestParams, SamlResponseBuildParams,
+    SamlSigningAlgorithm, SamlXmlSigner, AUTHN_CONTEXT_PASSWORD_PROTECTED, NAMEID_FORMAT_EMAIL,
+    NAMEID_FORMAT_PERSISTENT,
 };
 use hekatekey_identity::signing_key::{
     generate_signing_key_for, open_private_key, KeyEncryptionKey, KeyEncryptionKeyRing,
@@ -135,7 +136,7 @@ async fn owners_manage_identity_providers() {
         "displayName": "Corp",
         "entityId": IDP,
         "ssoUrl": format!("{IDP}/sso"),
-        "x509CertPem": certificate.cert_pem(),
+        "x509CertsPem": [certificate.cert_pem()],
         "nameIdFormat": NAMEID_FORMAT_PERSISTENT,
     });
     let invalid = [
@@ -144,9 +145,11 @@ async fn owners_manage_identity_providers() {
         json!({ "alias": "other", "displayName": "x".repeat(121) }),
         json!({ "alias": "other", "entityId": null }),
         json!({ "alias": "other", "ssoUrl": null }),
-        json!({ "alias": "other", "x509CertPem": null }),
+        json!({ "alias": "other", "x509CertsPem": null }),
         json!({ "alias": "other", "ssoUrl": "javascript:alert(1)" }),
-        json!({ "alias": "other", "x509CertPem": "not a certificate" }),
+        json!({ "alias": "other", "x509CertsPem": ["not a certificate"] }),
+        json!({ "alias": "other", "x509CertsPem": [] }),
+        json!({ "alias": "other", "x509CertsPem": [format!("{0}\n{0}", certificate.cert_pem())] }),
         json!({ "alias": "other", "metadataXml": "<not-metadata/>" }),
     ];
     crud(
@@ -290,7 +293,7 @@ impl Corp {
             "displayName": "Corp",
             "entityId": IDP,
             "ssoUrl": format!("{IDP}/sso"),
-            "x509CertPem": self.signer.cert_pem(),
+            "x509CertsPem": [self.signer.cert_pem()],
             "enabled": enabled,
             "jitProvisioning": jit,
         })
@@ -443,6 +446,55 @@ async fn a_sign_in_provisions_links_and_syncs_groups() {
     corp.configure(true, false).await;
     let (_, page) = corp.sign_in(&Says::email("bob@acme.test")).await;
     assert_eq!(page.status, 303);
+
+    pool.close().await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn an_identity_provider_changing_keys_signs_with_either() {
+    let Some((pool, db)) = isolated_pool("saml_acs_two_certs").await else {
+        return;
+    };
+    let corp = Corp::new(&pool).await;
+    let (next, stranger) = (signer("next"), signer("stranger"));
+    let metadata = |certificates: &[&str]| {
+        generate_idp_metadata(IDP, &format!("{IDP}/sso"), None, certificates).unwrap()
+    };
+    let import = |xml: String| {
+        let one = corp.app.url(&format!("{PROVIDERS}/{}", corp.provider));
+        let body = json!({ "displayName": "Corp", "metadataXml": xml });
+        let request = corp.owner.api.put(one).json(&body);
+        async move {
+            let (status, _, provider) = call(request).await;
+            assert_eq!(status, 200, "{provider}");
+            provider["x509CertsPem"].as_array().unwrap().len()
+        }
+    };
+    let sign_in = |signer| {
+        let corp = &corp;
+        async move {
+            let browser = Browser::new(&corp.app);
+            let request = corp.start(&browser).await;
+            let ada = Says::email("ada@acme.test");
+            // Each response carries its own certificate, which counts for nothing.
+            let response = corp.signed_by(signer, Some(&request), &ada);
+            corp.post(&browser, response, "/").await.status
+        }
+    };
+    assert_eq!(sign_in(&next).await, 400, "the next key is unknown yet");
+
+    // Both at once, one of them not saying what it is for.
+    let both = metadata(&[corp.signer.cert_pem(), next.cert_pem()]);
+    let both = both.replacen(" use=\"signing\"", "", 1);
+    assert_eq!(import(both).await, 2);
+    assert_eq!(sign_in(&corp.signer).await, 303);
+    assert_eq!(sign_in(&next).await, 303);
+    assert_eq!(sign_in(&stranger).await, 400);
+
+    assert_eq!(import(metadata(&[next.cert_pem()])).await, 1);
+    assert_eq!(sign_in(&corp.signer).await, 400);
+    assert_eq!(sign_in(&next).await, 303);
 
     pool.close().await;
     db.cleanup().await;

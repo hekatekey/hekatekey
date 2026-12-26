@@ -7,8 +7,9 @@
 //! | `typ` | access / ID / refresh | `Bearer` / `ID` / `Refresh` (`Offline` for an `offline_access` refresh token: [`refresh_token_typ`]) |
 //! | `azp` | access | the client the token was issued to, by Keycloak `clientId` (the Hekatekey id for a client without one) |
 //! | `preferred_username` | access, ID, UserInfo | the member's user name in the realm (what the Admin API, SCIM and an import set), else the user's email; `service-account-{clientId}` (lowercase) for a client's own token |
+//! | `clientId`, `clientHost`, `clientAddress` | access, ID | in a client's own token: its Keycloak `clientId` and the address it asked from (Keycloak's service account mappers, which call the first one `client_id` or, in older realms, `clientId`: a token has both) |
 //! | `allowed-origins` | access | the client's web origins: its redirect URIs' origins and its policy's `webOrigins` (Keycloak's `web-origins` scope, `+` included); absent when none |
-//! | `groups` | access | the full paths of the groups the user is a direct member of (what Keycloak's group membership mapper adds, `full.path` on); absent when none |
+//! | `groups` | access | the full paths of the groups the user (or the client's service account) is a direct member of (what Keycloak's group membership mapper adds, `full.path` on); absent when none |
 //! | `email`, `email_verified`, `name`, … | access, ID | the standard claims the `email` / `profile` scopes release (as in UserInfo) |
 //! | `realm_access.roles` | access | the member's Hekatekey role in the organization (`owner`, `admin`, `member`, `viewer`, `super_admin`), then the realm roles they hold (directly, through a group or a parent group, and through composites), then Keycloak's default composite `default-roles-{realm}` and its members `offline_access` and `uma_authorization` |
 //! | `resource_access.{clientId}.roles` | access | the client roles they hold the same way, by Keycloak `clientId`; and `account`: `manage-account`, `manage-account-links`, `view-profile` — what every Keycloak user holds on the built-in `account` client; a member manages their own account here too |
@@ -25,7 +26,7 @@
 use std::collections::BTreeMap;
 
 use hekatekey_core::Error;
-use hekatekey_identity::keycloak_storage::RoleClaims;
+use hekatekey_identity::keycloak_storage::{service_account_username, RoleClaims};
 use hekatekey_identity::oidc::claims_for;
 use hekatekey_identity::token::{AccessTokenClaims, Audience, TokenSubjectKind};
 use serde_json::{json, Map, Value};
@@ -176,15 +177,30 @@ pub(crate) async fn enrich_access_token(
                 }
             }
         }
+        // A client's token has the roles and groups of its service account;
+        // an agent's or an API key's subject is none, and holds nothing.
         _ => {
-            extra.insert(
-                "preferred_username".into(),
-                json!(format!("service-account-{}", client.to_lowercase())),
-            );
+            let subject = claims.subject_uuid().unwrap_or_default();
+            let store = realm.keycloak();
+            let username = store
+                .service_account(realm.org_id, subject)
+                .await?
+                .map(|account| account.username)
+                .unwrap_or_else(|| service_account_username(&client));
+            extra.insert("preferred_username".into(), json!(username));
+            let held = store.role_claims(realm.org_id, subject).await?;
             extra.insert(
                 "realm_access".into(),
-                json!({ "roles": realm_roles(&realm.name, None, &[]) }),
+                json!({ "roles": realm_roles(&realm.name, None, &held.realm) }),
             );
+            let access = resource_access_for(&held.clients, false);
+            if !access.as_object().is_none_or(Map::is_empty) {
+                extra.insert("resource_access".into(), access);
+            }
+            let groups = store.group_paths(realm.org_id, subject).await?;
+            if !groups.is_empty() {
+                extra.insert("groups".into(), json!(groups));
+            }
         }
     }
     // Keycloak clients (keycloak-connect, Spring's audience validators)
@@ -209,16 +225,19 @@ pub(crate) async fn enrich_access_token(
     Ok(())
 }
 
-/// The `typ` of a Keycloak refresh token with scope `scope`: `Offline`
-/// when it carries `offline_access`, else `Refresh` (Keycloak
-/// `TokenUtil.TOKEN_TYPE_OFFLINE` / `TOKEN_TYPE_REFRESH`).
-pub fn refresh_token_typ(scope: &str) -> &'static str {
-    if scope.split(' ').any(|s| s == "offline_access") {
-        "Offline"
+/// The `typ` of a Keycloak refresh token: `Offline` when it outlives its
+/// session, else `Refresh` (Keycloak `TokenUtil.TOKEN_TYPE_OFFLINE` /
+/// `TOKEN_TYPE_REFRESH`).
+pub fn refresh_token_typ(offline: bool) -> &'static str {
+    if offline {
+        OFFLINE_TYP
     } else {
-        "Refresh"
+        REFRESH_TYP
     }
 }
+
+pub(crate) const REFRESH_TYP: &str = "Refresh";
+pub(crate) const OFFLINE_TYP: &str = "Offline";
 
 /// The origin (`scheme://host[:port]`, lowercase) of an `http(s)` URI.
 fn origin_of(uri: &str) -> Option<String> {
@@ -247,6 +266,22 @@ async fn allowed_origins(realm: &Realm, client_id: &str) -> Result<Vec<String>, 
     Ok(origins)
 }
 
+/// What Keycloak's service account mappers add to a client's own token
+/// (`ServiceAccountConstants`): who asked, and from where.
+pub(crate) async fn service_account_claims(
+    client_id: &str,
+    address: Option<String>,
+) -> Result<Map<String, Value>, Error> {
+    let name = super::client_ids::published(client_id).await?;
+    let mut claims = Map::new();
+    claims.insert("clientId".into(), json!(name));
+    if let Some(address) = address {
+        claims.insert("clientHost".into(), json!(address));
+        claims.insert("clientAddress".into(), json!(address));
+    }
+    Ok(claims)
+}
+
 /// Add Keycloak's claims to an ID token's `extra` claims: `typ`, and the
 /// profile claims `scopes` release (Keycloak puts them in the ID token as
 /// well as in UserInfo).
@@ -264,7 +299,12 @@ pub(crate) async fn enrich_id_token(
         .entry("jti")
         .or_insert_with(|| json!(Uuid::new_v4().to_string()));
     for (name, value) in claims {
-        extra.entry(name).or_insert(value);
+        if name == "preferred_username" {
+            // Never another name than the access token's.
+            extra.insert(name, value);
+        } else {
+            extra.entry(name).or_insert(value);
+        }
     }
     Ok(())
 }
@@ -293,8 +333,8 @@ mod tests {
 
     #[test]
     fn offline_access_refresh_tokens_are_typ_offline() {
-        assert_eq!(refresh_token_typ("openid offline_access"), "Offline");
-        assert_eq!(refresh_token_typ("openid profile"), "Refresh");
+        assert_eq!(refresh_token_typ(true), "Offline");
+        assert_eq!(refresh_token_typ(false), "Refresh");
     }
 
     #[test]

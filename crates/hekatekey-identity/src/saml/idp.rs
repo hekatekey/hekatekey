@@ -70,7 +70,9 @@ pub fn verify_request_signature(
                     && c.tag_name().name() == "Signature"
             });
             match (signatures.next(), signatures.next()) {
-                (Some(signature), None) => verify_enveloped_signature(root, signature, key),
+                (Some(signature), None) => {
+                    verify_enveloped_signature(root, signature, std::slice::from_ref(key))
+                }
                 _ => Err(SamlError::InvalidSignature(
                     "the request must carry exactly one signature".into(),
                 )),

@@ -50,11 +50,38 @@ pub struct KeycloakRole {
     pub attributes: Value,
 }
 
-/// Who holds a role: a member or a group.
+/// Who holds a role: a member, a client's service account or a group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoleHolder {
     User(Uuid),
+    ServiceAccount(Uuid),
     Group(Uuid),
+}
+
+/// The user a client acts as with `client_credentials` (Keycloak
+/// `ClientManager.enableServiceAccount`). It is not an account: it has no
+/// row among the users or members, so there is nothing to sign in with, to
+/// invite, to email or to count.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServiceAccount {
+    /// The `sub` of the client's tokens.
+    pub user_id: Uuid,
+    /// The Hekatekey id of its client.
+    pub client_id: String,
+    pub username: String,
+    pub enabled: bool,
+    pub first_name: Option<String>,
+    pub last_name: Option<String>,
+    /// Attribute names to lists of values.
+    pub attributes: Value,
+    pub created_at: DateTime<Utc>,
+}
+
+/// The username of the service account of the client whose Keycloak
+/// `clientId` is `client` (`ServiceAccountConstants.java`; usernames are
+/// lowercase).
+pub fn service_account_username(client: &str) -> String {
+    format!("service-account-{}", client.to_lowercase())
 }
 
 /// An organization as a realm.
@@ -64,6 +91,8 @@ pub struct KeycloakRealm {
     pub name: String,
     pub slug: Option<String>,
     pub suspended: bool,
+    /// See `AccessState::tokens_not_before`.
+    pub tokens_not_before: Option<DateTime<Utc>>,
 }
 
 /// What a user's credential representations are built from.
@@ -99,8 +128,12 @@ pub trait KeycloakStore: Send + Sync {
         client_id: &str,
     ) -> Result<bool, Error>;
 
-    /// The roles `user_id` holds in organization `org_id` ([`RoleClaims`]).
+    /// The roles `user_id`, a member or a service account, holds in
+    /// organization `org_id` ([`RoleClaims`]).
     async fn role_claims(&self, org_id: Uuid, user_id: Uuid) -> Result<RoleClaims, Error>;
+
+    /// The ids of the roles [`Self::role_claims`] names.
+    async fn effective_roles(&self, org_id: Uuid, user_id: Uuid) -> Result<HashSet<Uuid>, Error>;
 
     /// The Keycloak `clientId` Hekatekey client `client_id` has in organization
     /// (realm) `org_id`, if any (imported or created through the Admin REST
@@ -262,7 +295,7 @@ pub trait KeycloakStore: Send + Sync {
         mapped: bool,
     ) -> Result<(), Error>;
 
-    /// The members a role is mapped to directly.
+    /// The members and service accounts a role is mapped to directly.
     async fn role_members(&self, org_id: Uuid, role_id: Uuid) -> Result<Vec<Uuid>, Error>;
 
     /// The organization `org_id` as a realm.
@@ -310,4 +343,51 @@ pub trait KeycloakStore: Send + Sync {
 
     /// Replace a client's extras.
     async fn set_client_extras(&self, client_id: &str, extras: &Value) -> Result<(), Error>;
+
+    /// Give the realm its `realm-management` client and roles
+    /// ([`crate::keycloak_admin_roles`]). Repeating it changes nothing.
+    async fn seed_realm_management(&self, org_id: Uuid) -> Result<(), Error>;
+
+    /// The realm's service accounts, by username.
+    async fn service_accounts(&self, org_id: Uuid) -> Result<Vec<ServiceAccount>, Error>;
+
+    /// The service account whose id is `user_id`.
+    async fn service_account(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Option<ServiceAccount>, Error>;
+
+    /// The service account of Hekatekey client `client_id`.
+    async fn client_service_account(
+        &self,
+        client_id: &str,
+    ) -> Result<Option<ServiceAccount>, Error>;
+
+    /// Give a client its service account; one it already has stays as it
+    /// is. `false` when another service account has the username. It goes
+    /// with the client, and when the client loses the `client_credentials`
+    /// grant.
+    async fn create_service_account(
+        &self,
+        org_id: Uuid,
+        account: &ServiceAccount,
+    ) -> Result<bool, Error>;
+
+    /// Replace a service account's `enabled`, names and attributes.
+    async fn update_service_account(&self, account: &ServiceAccount) -> Result<(), Error>;
+
+    /// Delete a service account, with its role mappings and groups.
+    async fn delete_service_account(&self, org_id: Uuid, user_id: Uuid) -> Result<(), Error>;
+
+    /// The groups a service account is a direct member of.
+    async fn service_account_groups(&self, user_id: Uuid) -> Result<Vec<Uuid>, Error>;
+
+    /// Put (`member`) a service account in a group, or take it out.
+    async fn set_service_account_group(
+        &self,
+        user_id: Uuid,
+        group_id: Uuid,
+        member: bool,
+    ) -> Result<(), Error>;
 }

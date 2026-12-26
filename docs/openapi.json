@@ -1799,7 +1799,7 @@
         "tags": [
           "admin"
         ],
-        "summary": "End every session a member has in this organization.",
+        "summary": "End every session and refresh token a member has in this organization,\noffline access included.",
         "operationId": "sign_out_member",
         "parameters": [
           {
@@ -4676,6 +4676,225 @@
           },
           "400": {
             "description": "Invalid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/saml-signing-keys": {
+      "get": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Every SAML signing key, its state and its certificate. Never private\nmaterial. Empty until SAML is first used.",
+        "operationId": "list_saml_signing_keys",
+        "responses": {
+          "200": {
+            "description": "Keys, newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SamlSigningKeyView"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not a signing-key administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Access tokens are not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/saml-signing-keys/prepare": {
+      "post": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Publish the next SAML signing key: its certificate joins the identity\nprovider metadata, and it signs nothing until it is activated. With a next\nkey already there, returns that one.",
+        "operationId": "prepare_saml_signing_key",
+        "responses": {
+          "200": {
+            "description": "The next key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SamlSigningKeyView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not a signing-key administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Access tokens are not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The server is sealed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/saml-signing-keys/{kid}/activate": {
+      "post": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Sign with the prepared key `kid` from now on. The previous key signs nothing\nmore, its private half is destroyed, and its certificate stays in the\nmetadata until it is retired. A Service Provider that does not trust the new\ncertificate yet refuses sign-ins from this moment.",
+        "operationId": "activate_saml_signing_key",
+        "parameters": [
+          {
+            "name": "kid",
+            "in": "path",
+            "description": "The prepared key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The key that signs; unchanged if it already did",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SamlSigningKeyView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not a signing-key administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such key, or access tokens are not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The key is not a prepared one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/saml-signing-keys/{kid}/retire": {
+      "post": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Take key `kid` out of the metadata for good: the previous key once every\nService Provider trusts the new one, or a prepared key that will not be\nused. The key that signs cannot be retired.",
+        "operationId": "retire_saml_signing_key",
+        "parameters": [
+          {
+            "name": "kid",
+            "in": "path",
+            "description": "The key to retire",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The retired key; unchanged if it already was",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SamlSigningKeyView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not a signing-key administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such key, or access tokens are not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The key is the one that signs",
             "content": {
               "application/json": {
                 "schema": {
@@ -8681,7 +8900,7 @@
         "tags": [
           "saml"
         ],
-        "summary": "Publish SAML 2.0 Identity Provider metadata XML for an organization.",
+        "summary": "Publish SAML 2.0 Identity Provider metadata XML for an organization. It has\na signing `KeyDescriptor` for every SAML signing key that is not retired,\nthe one that signs first.",
         "operationId": "idp_metadata",
         "parameters": [
           {
@@ -11186,7 +11405,7 @@
       },
       "CreateSamlProviderRequest": {
         "type": "object",
-        "description": "Request to register an upstream SAML 2.0 Identity Provider.\nSupply either `metadataXml` (auto-populating `entityId`, `ssoUrl`, `x509CertPem`,\n`nameIdFormat`) or explicit manual fields.",
+        "description": "Request to register an upstream SAML 2.0 Identity Provider.\nSupply either `metadataXml` (auto-populating `entityId`, `ssoUrl`, `x509CertsPem`\nwith every signing certificate, `nameIdFormat`) or explicit manual fields.",
         "required": [
           "alias",
           "displayName"
@@ -11231,11 +11450,15 @@
           "wantAssertionsSigned": {
             "type": "boolean"
           },
-          "x509CertPem": {
+          "x509CertsPem": {
             "type": [
-              "string",
+              "array",
               "null"
-            ]
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The certificates it may sign with, one PEM per entry: several while it\nchanges keys. At most 10."
           }
         },
         "additionalProperties": false
@@ -14527,7 +14750,7 @@
           "displayName",
           "entityId",
           "ssoUrl",
-          "x509CertPem",
+          "x509CertsPem",
           "nameIdFormat",
           "wantAssertionsSigned",
           "enabled",
@@ -14576,8 +14799,52 @@
           "wantAssertionsSigned": {
             "type": "boolean"
           },
-          "x509CertPem": {
+          "x509CertsPem": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The certificates it may sign with. A signature by any is accepted."
+          }
+        }
+      },
+      "SamlSigningKeyView": {
+        "type": "object",
+        "required": [
+          "kid",
+          "state",
+          "certificatePem",
+          "createdAt"
+        ],
+        "properties": {
+          "activatedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "certificatePem": {
+            "type": "string",
+            "description": "The certificate Service Providers trust."
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "kid": {
             "type": "string"
+          },
+          "retiredAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "state": {
+            "type": "string",
+            "description": "`next` (published, signs nothing), `active` (signs), `retiring`\n(published, signs nothing any more) or `retired`."
           }
         }
       },
@@ -15927,11 +16194,15 @@
           "wantAssertionsSigned": {
             "type": "boolean"
           },
-          "x509CertPem": {
+          "x509CertsPem": {
             "type": [
-              "string",
+              "array",
               "null"
-            ]
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The certificates it may sign with, one PEM per entry: several while it\nchanges keys. At most 10."
           }
         },
         "additionalProperties": false

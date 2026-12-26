@@ -28,7 +28,7 @@ use hekatekey_identity::ssf::set::{single_event, verify_set};
 use hekatekey_identity::ssf::{SSF_STREAM_UPDATED, SSF_VERIFICATION};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use serde_json::{json, Map, Value};
-use testing::{isolated_pool, spawn, App};
+use testing::{isolated_pool, oidc, spawn, App};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
@@ -1583,6 +1583,86 @@ async fn every_event_comes_from_its_trigger_to_the_right_organization() {
     assert_eq!(reuse.len(), 1);
     assert_eq!(reuse[0].1["initiating_entity"], "policy");
 
+    // The same for a refresh token issued to an OAuth client.
+    let owner = oidc::User {
+        email: "ada@a.test".into(),
+        user_id: user_id(&ada_me),
+        org: org_a.clone(),
+        api: ada.clone(),
+    };
+    let redirect = "https://app.example.test/callback";
+    let (client_id, secret) = oidc::register(&app, &owner, oidc::web_client(redirect)).await;
+    let request = oidc::Authorize::new(&client_id, redirect);
+    let mut web = oidc::Browser::new(&app);
+    web.alias = Some(ISSUER.into());
+    let page = web.open(&request.url(&app.base)).await.page();
+    let consent = web.login(&page, "ada@a.test", PASSWORD).await.page();
+    let code = web.approve(&consent).await.param("code").unwrap();
+    let (status, _, tokens) = oidc::exchange(
+        &app,
+        &client_id,
+        secret.as_deref(),
+        &code,
+        redirect,
+        request.verifier.as_deref(),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "{tokens}");
+    drain(&app, &rx_a, &stream_a).await;
+    let refresh = tokens["refresh_token"].as_str().unwrap();
+    for expected in [200, 400] {
+        let (status, _, body) = call(
+            reqwest::Client::new()
+                .post(app.url("/oauth/token"))
+                .basic_auth(&client_id, secret.as_deref())
+                .form(&[("grant_type", "refresh_token"), ("refresh_token", refresh)]),
+        )
+        .await;
+        assert_eq!(status, expected, "{body}");
+    }
+    let events = drain(&app, &rx_a, &stream_a).await;
+    let reuse = of_type(&events, CAEP_SESSION_REVOKED);
+    assert_eq!(reuse.len(), 1, "{events:?}");
+    assert_eq!(reuse[0].1["initiating_entity"], "policy");
+
+    // Signing a member out through the Keycloak Admin API, as an owner; and
+    // everyone.
+    let (status, _, cy) = call(
+        ada.post(app.url("/organizations/current/invitations"))
+            .json(&json!({"email": "cy@a.test", "role": "member"})),
+    )
+    .await;
+    assert_eq!(status, 201, "{cy}");
+    let (status, _, cy) = call(
+        browser()
+            .post(app.url(&format!(
+                "/invitations/{}/accept",
+                cy["token"].as_str().unwrap()
+            )))
+            .json(&json!({"password": PASSWORD})),
+    )
+    .await;
+    assert_eq!(status, 200, "{cy}");
+    let cy = user_id(&cy);
+    let (status, _, pair) = call(ada.post(app.url("/auth/token"))).await;
+    assert_eq!(status, 200, "{pair}");
+    let keycloak = bearer(pair["access_token"].as_str().unwrap());
+    drain(&app, &rx_a, &stream_a).await;
+    let logout = app.url(&format!("/admin/realms/{org_a}/users/{cy}/logout"));
+    assert_eq!(call(keycloak.post(logout)).await.0, 204);
+    let events = drain(&app, &rx_a, &stream_a).await;
+    let signed_out = of_type(&events, CAEP_SESSION_REVOKED);
+    assert_eq!(signed_out.len(), 1, "{events:?}");
+    assert_eq!(signed_out[0].1["initiating_entity"], "admin");
+    assert_eq!(signed_out[0].2["sub_id"]["sub"], cy.as_str());
+    let logout_all = app.url(&format!("/admin/realms/{org_a}/logout-all"));
+    assert_eq!(call(keycloak.post(logout_all)).await.0, 200);
+    let events = drain(&app, &rx_a, &stream_a).await;
+    let everyone = of_type(&events, CAEP_SESSION_REVOKED);
+    assert_eq!(everyone.len(), 1, "{events:?}");
+    assert_eq!(everyone[0].2["sub_id"]["tenant"]["id"], org_a.as_str());
+
     // A platform operator disables and re-enables Ada (member of A only),
     // and suspends A.
     let (ops, ops_me) = signup(&app, "ops@ops.test", "Ops").await;
@@ -1734,6 +1814,7 @@ async fn scim_provisioning_changes_become_security_events() {
             CAEP_CREDENTIAL_CHANGE,
             CAEP_SESSION_REVOKED,
             RISC_IDENTIFIER_CHANGED,
+            CAEP_SESSION_REVOKED,
             RISC_ACCOUNT_PURGED,
         ],
         "{events:?}"
@@ -1751,7 +1832,7 @@ async fn scim_provisioning_changes_become_security_events() {
     assert_eq!(changed.1["new-value"], "barbara@example.com");
     // The account was deleted with its last membership: the purge still
     // names it.
-    assert_eq!(events[7].2["sub_id"]["iss"], ISSUER);
+    assert_eq!(events[8].2["sub_id"]["iss"], ISSUER);
     db.cleanup().await;
 }
 
@@ -1902,6 +1983,72 @@ async fn agents_are_announced_when_their_sponsor_stops_and_returns() {
         about_agents(drain(app, &rx, &stream).await),
         expected(&[CAEP_SESSION_REVOKED, RISC_ACCOUNT_PURGED])
     );
+    db.cleanup().await;
+}
+
+/// An account without an email goes with its only membership, however that
+/// ends; receivers hear of the account, its sessions and its agents.
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_member_whose_account_goes_too_is_announced() {
+    use testing::oauth::{create_agent, DpopKey};
+    let Some((scim, db)) = testing::scim::setup_with("ssf_removed", settings(json!({}))).await
+    else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = &scim.app;
+    let (rx, _) = receiver(app, &scim.owner).await;
+    let stream = create_stream(app, &rx, json!({"events_requested": EMITTED_EVENT_TYPES})).await
+        ["stream_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for way in ["remove", "admin", "leave"] {
+        let email = format!("{way}@example.com");
+        let user = json!({
+            "userName": way, "password": PASSWORD, "emails": [{ "value": email }]
+        });
+        let user = scim.create_user(user).await;
+        let id = user["id"].as_str().unwrap().to_string();
+        let member = login(app, &email).await;
+        let sponsored = json!({ "sponsorUserId": id });
+        let agent = create_agent(app, &scim.owner, &DpopKey::generate(), sponsored).await;
+        // Signed in, and then left without the email.
+        let removed = json!([{ "op": "remove", "path": "emails" }]);
+        let removed = scim.patch(&format!("/Users/{id}"), removed).await;
+        assert_eq!(removed.status, 200, "{}", removed.text);
+        drain(app, &rx, &stream).await;
+
+        let request = match way {
+            "remove" => scim
+                .owner
+                .delete(app.url(&format!("/organizations/current/members/{id}"))),
+            "admin" => scim
+                .owner
+                .delete(app.url(&format!("/admin/organizations/{}/users/{id}", scim.org))),
+            _ => member.post(app.url("/organizations/current/leave")),
+        };
+        let (status, _, body) = call(request).await;
+        assert_eq!(status, 204, "{way}: {body}");
+        let found = app.state.storage().orgs.get_user(id.parse().unwrap()).await;
+        assert!(found.is_err(), "{way}: the account is gone");
+        let events = drain(app, &rx, &stream).await;
+        let said: Vec<(&str, &str)> = events
+            .iter()
+            .map(|(kind, _, claims)| (kind.as_str(), claims["sub_id"]["sub"].as_str().unwrap()))
+            .collect();
+        let agent = agent["agentId"].as_str().unwrap();
+        assert_eq!(
+            said,
+            [
+                (CAEP_SESSION_REVOKED, id.as_str()),
+                (RISC_ACCOUNT_PURGED, id.as_str()),
+                (CAEP_SESSION_REVOKED, agent),
+                (RISC_ACCOUNT_PURGED, agent),
+            ],
+            "{way}"
+        );
+    }
     db.cleanup().await;
 }
 

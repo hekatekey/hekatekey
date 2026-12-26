@@ -1,0 +1,302 @@
+//! Service accounts: the user a client acts as with `client_credentials`,
+//! and the `realm-management` client whose roles let one administer the
+//! realm.
+//!
+//! Service accounts have their own tables rather than rows among the
+//! accounts and members: what signs in, resets a password, invites, emails,
+//! provisions (SCIM) or counts members reads those, and never finds one.
+//! They share the roles and groups, which [`crate::keycloak_store`] expands
+//! for both.
+
+use std::collections::BTreeMap;
+
+use hekatekey_core::Error;
+use hekatekey_identity::keycloak_admin_roles::{
+    realm_management_client_id, AdminRole, REALM_MANAGEMENT,
+};
+use hekatekey_identity::keycloak_storage::ServiceAccount;
+use hekatekey_identity::oauth_client::ClientMetadata;
+use serde_json::json;
+use sqlx::types::Json;
+use sqlx::{PgConnection, PgExecutor, Row};
+use uuid::Uuid;
+
+/// The schema (idempotent; run by [`crate::schema::migrate`]).
+pub const MIGRATIONS: &str = r#"
+-- The user a client acts as with client_credentials; gone with the client.
+CREATE TABLE IF NOT EXISTS hekatekey_keycloak_service_accounts (
+    user_id     UUID        PRIMARY KEY,
+    org_id      UUID        NOT NULL REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
+    client_id   TEXT        NOT NULL UNIQUE REFERENCES hekatekey_oauth_clients (client_id) ON DELETE CASCADE,
+    username    TEXT        NOT NULL,
+    enabled     BOOLEAN     NOT NULL DEFAULT TRUE,
+    first_name  TEXT,
+    last_name   TEXT,
+    attributes  JSONB       NOT NULL DEFAULT '{}'::jsonb,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (org_id, username)
+);
+
+-- Roles a service account holds directly.
+CREATE TABLE IF NOT EXISTS hekatekey_keycloak_service_account_roles (
+    user_id  UUID NOT NULL REFERENCES hekatekey_keycloak_service_accounts (user_id) ON DELETE CASCADE,
+    role_id  UUID NOT NULL REFERENCES hekatekey_keycloak_roles (role_id) ON DELETE CASCADE,
+    PRIMARY KEY (user_id, role_id)
+);
+
+CREATE INDEX IF NOT EXISTS hekatekey_keycloak_service_account_roles_role_idx
+    ON hekatekey_keycloak_service_account_roles (role_id);
+
+-- Groups a service account is a direct member of.
+CREATE TABLE IF NOT EXISTS hekatekey_keycloak_service_account_groups (
+    user_id   UUID NOT NULL REFERENCES hekatekey_keycloak_service_accounts (user_id) ON DELETE CASCADE,
+    group_id  UUID NOT NULL REFERENCES hekatekey_groups (group_id) ON DELETE CASCADE,
+    PRIMARY KEY (user_id, group_id)
+);
+
+CREATE INDEX IF NOT EXISTS hekatekey_keycloak_service_account_groups_group_idx
+    ON hekatekey_keycloak_service_account_groups (group_id);
+"#;
+
+fn db_err(e: sqlx::Error) -> Error {
+    Error::Database(e.to_string())
+}
+
+const COLUMNS: &str =
+    "user_id, client_id, username, enabled, first_name, last_name, attributes, created_at";
+
+fn from_row(row: &sqlx::postgres::PgRow) -> Result<ServiceAccount, Error> {
+    Ok(ServiceAccount {
+        user_id: row.try_get("user_id").map_err(db_err)?,
+        client_id: row.try_get("client_id").map_err(db_err)?,
+        username: row.try_get("username").map_err(db_err)?,
+        enabled: row.try_get("enabled").map_err(db_err)?,
+        first_name: row.try_get("first_name").map_err(db_err)?,
+        last_name: row.try_get("last_name").map_err(db_err)?,
+        attributes: row.try_get("attributes").map_err(db_err)?,
+        created_at: row.try_get("created_at").map_err(db_err)?,
+    })
+}
+
+pub(crate) async fn list<'e>(
+    executor: impl PgExecutor<'e>,
+    org_id: Uuid,
+) -> Result<Vec<ServiceAccount>, Error> {
+    sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM hekatekey_keycloak_service_accounts WHERE org_id = $1 ORDER BY username"
+    ))
+    .bind(org_id)
+    .fetch_all(executor)
+    .await
+    .map_err(db_err)?
+    .iter()
+    .map(from_row)
+    .collect()
+}
+
+pub(crate) async fn get<'e>(
+    executor: impl PgExecutor<'e>,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<Option<ServiceAccount>, Error> {
+    sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM hekatekey_keycloak_service_accounts WHERE org_id = $1 AND user_id = $2"
+    ))
+    .bind(org_id)
+    .bind(user_id)
+    .fetch_optional(executor)
+    .await
+    .map_err(db_err)?
+    .as_ref()
+    .map(from_row)
+    .transpose()
+}
+
+pub(crate) async fn of_client<'e>(
+    executor: impl PgExecutor<'e>,
+    client_id: &str,
+) -> Result<Option<ServiceAccount>, Error> {
+    sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM hekatekey_keycloak_service_accounts WHERE client_id = $1"
+    ))
+    .bind(client_id)
+    .fetch_optional(executor)
+    .await
+    .map_err(db_err)?
+    .as_ref()
+    .map(from_row)
+    .transpose()
+}
+
+/// `false`: another service account of the realm has the username.
+pub(crate) async fn create<'e>(
+    executor: impl PgExecutor<'e>,
+    org_id: Uuid,
+    account: &ServiceAccount,
+) -> Result<bool, Error> {
+    let result = sqlx::query(
+        "INSERT INTO hekatekey_keycloak_service_accounts \
+             (user_id, org_id, client_id, username, enabled, first_name, last_name, attributes, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (client_id) DO NOTHING",
+    )
+    .bind(account.user_id)
+    .bind(org_id)
+    .bind(&account.client_id)
+    .bind(&account.username)
+    .bind(account.enabled)
+    .bind(&account.first_name)
+    .bind(&account.last_name)
+    .bind(&account.attributes)
+    .bind(account.created_at)
+    .execute(executor)
+    .await;
+    match result {
+        Ok(_) => Ok(true),
+        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => Ok(false),
+        Err(e) => Err(db_err(e)),
+    }
+}
+
+pub(crate) async fn update<'e>(
+    executor: impl PgExecutor<'e>,
+    account: &ServiceAccount,
+) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE hekatekey_keycloak_service_accounts \
+         SET enabled = $2, first_name = $3, last_name = $4, attributes = $5 WHERE user_id = $1",
+    )
+    .bind(account.user_id)
+    .bind(account.enabled)
+    .bind(&account.first_name)
+    .bind(&account.last_name)
+    .bind(&account.attributes)
+    .execute(executor)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+pub(crate) async fn delete<'e>(
+    executor: impl PgExecutor<'e>,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), Error> {
+    sqlx::query(
+        "DELETE FROM hekatekey_keycloak_service_accounts WHERE org_id = $1 AND user_id = $2",
+    )
+    .bind(org_id)
+    .bind(user_id)
+    .execute(executor)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+pub(crate) async fn groups<'e>(
+    executor: impl PgExecutor<'e>,
+    user_id: Uuid,
+) -> Result<Vec<Uuid>, Error> {
+    sqlx::query_scalar(
+        "SELECT group_id FROM hekatekey_keycloak_service_account_groups WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_all(executor)
+    .await
+    .map_err(db_err)
+}
+
+pub(crate) async fn set_group<'e>(
+    executor: impl PgExecutor<'e>,
+    user_id: Uuid,
+    group_id: Uuid,
+    member: bool,
+) -> Result<(), Error> {
+    sqlx::query(if member {
+        "INSERT INTO hekatekey_keycloak_service_account_groups (user_id, group_id) \
+         VALUES ($1, $2) ON CONFLICT DO NOTHING"
+    } else {
+        "DELETE FROM hekatekey_keycloak_service_account_groups WHERE user_id = $1 AND group_id = $2"
+    })
+    .bind(user_id)
+    .bind(group_id)
+    .execute(executor)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+/// Give the realm its `realm-management` client, the roles and their
+/// composites, whatever part of them is missing. The client has no grant
+/// and no secret: it only holds the roles, as Keycloak's bearer-only one.
+/// Returns the roles' ids by name.
+pub(crate) async fn seed_realm_management(
+    connection: &mut PgConnection,
+    org_id: Uuid,
+) -> Result<BTreeMap<&'static str, Uuid>, Error> {
+    let client_id = realm_management_client_id(org_id);
+    let metadata = ClientMetadata::from_json(&json!({
+        "client_name": "${client_realm-management}",
+        "grant_types": [],
+        "response_types": [],
+        "token_endpoint_auth_method": "client_secret_basic"
+    }))
+    .map_err(|e| Error::Internal(format!("the realm-management client: {}", e.description)))?;
+    sqlx::query(
+        "INSERT INTO hekatekey_oauth_clients (client_id, org_id, source, metadata) \
+         VALUES ($1, $2, 'admin', $3) ON CONFLICT DO NOTHING",
+    )
+    .bind(&client_id)
+    .bind(org_id)
+    .bind(Json(&metadata))
+    .execute(&mut *connection)
+    .await
+    .map_err(db_err)?;
+    sqlx::query(
+        "INSERT INTO hekatekey_keycloak_clients (org_id, keycloak_client_id, client_id) \
+         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+    )
+    .bind(org_id)
+    .bind(REALM_MANAGEMENT)
+    .bind(&client_id)
+    .execute(&mut *connection)
+    .await
+    .map_err(db_err)?;
+    let mut ids = BTreeMap::new();
+    let (mut role_ids, mut names, mut descriptions) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut parents, mut children) = (Vec::new(), Vec::new());
+    for role in AdminRole::ALL {
+        let id = role.id(org_id);
+        ids.insert(role.name(), id);
+        role_ids.push(id);
+        names.push(role.name());
+        descriptions.push(format!("${{role_{}}}", role.name()));
+        for child in role.composites() {
+            parents.push(id);
+            children.push(child.id(org_id));
+        }
+    }
+    sqlx::query(
+        "INSERT INTO hekatekey_keycloak_roles (role_id, org_id, client_id, name, description) \
+         SELECT r.id, $1, $2, r.name, r.description \
+         FROM unnest($3::uuid[], $4::text[], $5::text[]) AS r (id, name, description) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(org_id)
+    .bind(&client_id)
+    .bind(&role_ids)
+    .bind(&names)
+    .bind(&descriptions)
+    .execute(&mut *connection)
+    .await
+    .map_err(db_err)?;
+    sqlx::query(
+        "INSERT INTO hekatekey_keycloak_role_composites (parent_id, child_id) \
+         SELECT * FROM unnest($1::uuid[], $2::uuid[]) ON CONFLICT DO NOTHING",
+    )
+    .bind(&parents)
+    .bind(&children)
+    .execute(&mut *connection)
+    .await
+    .map_err(db_err)?;
+    Ok(ids)
+}

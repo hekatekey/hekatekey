@@ -78,6 +78,30 @@ impl PgRefreshTokenStore {
         Ok(())
     }
 
+    /// Revoke every live family in `org_id`, or only those of `user_id`
+    /// there.
+    #[tracing::instrument(skip(self, reason), fields(%org_id, ?user_id))]
+    pub async fn revoke_families_in_org(
+        &self,
+        org_id: Uuid,
+        user_id: Option<Uuid>,
+        reason: FamilyRevocationReason,
+    ) -> Result<(), Error> {
+        sqlx::query(
+            "UPDATE hekatekey_refresh_families \
+             SET revoked_at = now(), revoked_reason = $3 \
+             WHERE org_id = $1 AND ($2::uuid IS NULL OR user_id = $2) \
+               AND revoked_at IS NULL",
+        )
+        .bind(org_id)
+        .bind(user_id)
+        .bind(reason.as_str())
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     /// The organization a client (service account) belongs to, or `None`
     /// if no client has this id. What an OAuth token endpoint needs before
     /// it can call the org-scoped

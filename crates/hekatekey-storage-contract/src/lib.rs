@@ -15,6 +15,7 @@ use hekatekey_identity::credential::CredentialStore;
 use hekatekey_identity::device::DeviceAuthorizationStore;
 use hekatekey_identity::group::GroupStore;
 use hekatekey_identity::invitation::InvitationStore;
+use hekatekey_identity::keycloak_storage::KeycloakStore;
 use hekatekey_identity::lockout::LockoutStore;
 use hekatekey_identity::mfa::MfaStore;
 use hekatekey_identity::org_store::OrganizationStore;
@@ -34,10 +35,12 @@ pub mod administration;
 pub mod clients;
 pub mod grants;
 pub mod identity;
+pub mod keycloak;
 pub mod login_hardening;
 pub mod member_names;
 pub mod password_reset;
 pub mod provision;
+pub mod saml;
 pub mod tokens;
 
 /// The stores the scenarios use, all of one backend.
@@ -70,6 +73,8 @@ pub struct Stores {
     pub jwt_replay: Arc<dyn JwtReplayStore>,
     pub federated_identities: Arc<dyn FederatedIdentityStore>,
     pub subject_salt: Arc<dyn SubjectSaltStore>,
+    /// `None` for a backend without Keycloak's realms.
+    pub keycloak: Option<Arc<dyn KeycloakStore>>,
 }
 
 impl From<Storage> for Stores {
@@ -103,6 +108,7 @@ impl From<Storage> for Stores {
             jwt_replay: s.jwt_replay,
             federated_identities: s.federated_identities,
             subject_salt: s.subject_salt,
+            keycloak: s.keycloak,
         }
     }
 }
@@ -139,6 +145,7 @@ macro_rules! identity_contract {
             identity::deleting_an_organization_deletes_its_accounts_without_an_email,
             administration::member_directory_searches_filters_pages_and_reports_activity,
             administration::suspension_disable_and_org_suspension_drive_access_state_and_owner_count,
+            administration::tokens_are_refused_by_age,
             administration::platform_admin_registry_grants_and_revokes_idempotently,
             administration::session_administration_never_crosses_the_organization_boundary,
             login_hardening::lockout_counts_locks_and_clears,
@@ -184,6 +191,7 @@ macro_rules! identity_contract {
             tokens::ending_a_session_ends_its_families,
             tokens::a_clients_families_are_revoked_together,
             tokens::a_users_families_are_revoked_together,
+            tokens::an_organizations_families_are_revoked_together,
             tokens::a_family_goes_with_its_organization,
             tokens::a_family_is_bound_to_one_key_and_certificate,
             tokens::revoking_a_token_revokes_all_exchanged_from_it,
@@ -211,6 +219,32 @@ macro_rules! member_name_contract {
             member_names::a_member_without_a_user_name_goes_by_the_email,
             member_names::a_name_and_an_email_never_name_two_members,
             member_names::a_user_without_an_email_goes_with_the_membership,
+            member_names::an_account_shared_with_another_organization_keeps_its_email,
+        }
+    };
+}
+
+/// [`identity_contract!`] for a backend that has a `KeycloakStore`.
+#[macro_export]
+macro_rules! keycloak_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            keycloak::a_service_account_is_stored_in_its_realm,
+            keycloak::a_service_account_goes_with_its_client_and_the_grant,
+            keycloak::a_service_account_holds_roles_and_groups,
+            keycloak::a_realm_gets_its_admin_roles_once,
+        }
+    };
+}
+
+/// The same for SAML, which a backend may not have yet: `$open` returns
+/// `Option<(Arc<dyn SamlStorage>, Guard)>`.
+#[macro_export]
+macro_rules! saml_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            saml::a_saml_key_is_rolled_over_one_step_at_a_time,
+            saml::instances_agree_on_one_saml_key,
         }
     };
 }

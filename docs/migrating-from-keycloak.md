@@ -60,7 +60,9 @@ errors, nothing was written), `1` any other failure.
 | Confidential client, `client-jwt` | `private_key_jwt` with the client's `jwks.url` or `jwks.string`. |
 | `publicClient: true` | `token_endpoint_auth_method: none`; PKCE S256 required. |
 | `standardFlowEnabled` | `authorization_code` (+ `refresh_token` unless `use.refresh.tokens` is `false`), `response_types: [code]`. |
-| `serviceAccountsEnabled` | `client_credentials`. |
+| `serviceAccountsEnabled` | `client_credentials`, and a service account: a user of the realm that is no account of a person (it cannot sign in and is in no member list). |
+| Service-account user (`serviceAccountClientId`) | The client's service account, with the same id (its tokens' `sub`), its attributes, groups, realm and client roles, and `enabled`. |
+| `realm-management` roles of users, groups, roles and service accounts | The same roles in Hekatekey's `realm-management` client. The ones Hekatekey does not have (`create-client`, `impersonation`, `*-authorization`, `*-organizations`) are reported and left out. Manage-identity-providers edits and deletes a provider, but adding one, changing its endpoints, keys or client id, or linking by email takes realm-admin. |
 | `redirectUris` | Exact `redirect_uris`; relative ones are resolved against an absolute `rootUrl`. |
 | `webOrigins` | The client's CORS `web_origins` policy (`+` is implicit: Hekatekey always allows the redirect URIs' origins). |
 | `pkce.code.challenge.method: S256` | PKCE required (`require_pkce`); public clients always require it. |
@@ -78,7 +80,7 @@ errors, nothing was written), `1` any other failure.
 | Realm membership | An active membership, role `member` unless `--map-role` says otherwise. |
 | `password` credential: `pbkdf2` (SHA-1), `pbkdf2-sha256`, `pbkdf2-sha512`, `argon2` | The same hash as a PHC string (`$pbkdf2-sha256$i=27500$…`, `$argon2id$v=19$m=7168,t=5,p=1$…`), verified in constant time and **rehashed to Hekatekey's Argon2id at the first successful sign-in**. |
 | `otp` credential (TOTP, SHA-1, 6 digits, 30 s) | Confirmed TOTP enrollment with the same secret: the user's authenticator app keeps working. |
-| Realm roles, client roles, composites | `hekatekey_keycloak_roles` and `hekatekey_keycloak_role_composites`, the same model the Admin REST API manages; a holder of a composite holds what it contains. A realm role named `owner`, `admin`, `member` or `viewer` is skipped (map it with `--map-role`); Keycloak's built-in clients' roles are left out. |
+| Realm roles, client roles, composites | `hekatekey_keycloak_roles` and `hekatekey_keycloak_role_composites`, the same model the Admin REST API manages; a holder of a composite holds what it contains. A realm role named `owner`, `admin`, `member` or `viewer` is skipped (map it with `--map-role`); The roles of Keycloak's built-in clients are left out, except `realm-management`'s. |
 | Groups and sub-groups | Hekatekey groups with the same hierarchy; membership by path. Group attributes in `hekatekey_keycloak_group_attributes`, role mappings in `hekatekey_keycloak_group_roles` (members of sub-groups hold them too). |
 
 ## Client ids
@@ -125,9 +127,8 @@ import rows of the
 **Skipped (the item is not imported)**
 
 - Keycloak's built-in clients (`account`, `account-console`, `admin-cli`,
-  `broker`, `realm-management`, `security-admin-console`) and service-account
-  users (`service-account-*`): Hekatekey clients use `client_credentials`
-  directly.
+  `broker`, `realm-management`, `security-admin-console`). Every realm has its
+  own `realm-management`, so roles mapped from it are kept.
 - Bearer-only clients (register the API as a resource server), SAML clients,
   `client-secret-jwt` and `client-x509` clients (register them
   in Hekatekey: `client_secret_jwt` needs a secret sealed under the root key, and
@@ -135,12 +136,18 @@ import rows of the
   2.1 grant or no exact redirect URI, and clients the registration policy
   refuses.
 - A second user with an email already used in the realm, and a user whose
-  username is another member's email. A user without an email is imported: the
-  account belongs to this organization only and signs in by username.
+  username is the email of another account.
+- A user whose username a member already has whom no import wrote, unless the
+  email is the same too: they may be two people, so nothing of the member
+  changes. Rename one of them, or give the member the email first.
 - Passwords of federated (LDAP/Kerberos) users, password hashes with an
   unsupported algorithm or more than 1,000,000 PBKDF2 iterations (the user
   resets), HOTP and non-default TOTP devices (the user enrolls again), WebAuthn
   and other credential types.
+
+A user without an email, or with one that cannot be used, is imported: the
+account belongs to this organization only and signs in by username. A later
+import never takes an email away.
 
 **Unmapped (no Hekatekey equivalent; reported)**
 

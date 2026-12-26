@@ -87,6 +87,11 @@ impl OAuthError {
         Self::new(StatusCode::BAD_REQUEST, "invalid_grant", description)
     }
 
+    /// The organization refuses tokens from as long ago as this one.
+    pub(crate) fn stale_refresh_token() -> Self {
+        Self::invalid_grant("the refresh token is older than its organization accepts")
+    }
+
     pub(crate) fn invalid_scope(description: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "invalid_scope", description)
     }

@@ -11,6 +11,8 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 
+use crate::member_names;
+
 pub const MIGRATIONS: &str = r#"
 CREATE TABLE IF NOT EXISTS hekatekey_organizations (
     org_id      UUID        PRIMARY KEY,
@@ -1039,9 +1041,25 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         sql: crate::logout_store::REALM_MIGRATIONS,
     },
     Migration {
-        version: "0015_user_names",
+        version: "0015_not_before",
+        description: "Tokens and sessions of an organization refused by age",
+        sql: "ALTER TABLE hekatekey_organizations \
+              ADD COLUMN IF NOT EXISTS tokens_not_before TIMESTAMPTZ",
+    },
+    Migration {
+        version: "0016_saml_signing_keys",
+        description: "SAML signing keys and several certificates per SAML identity provider",
+        sql: crate::saml_store::SIGNING_KEY_MIGRATIONS,
+    },
+    Migration {
+        version: "0017_keycloak_service_accounts",
+        description: "Keycloak service accounts, their roles and groups",
+        sql: crate::keycloak_service_account_store::MIGRATIONS,
+    },
+    Migration {
+        version: member_names::VERSION,
         description: "Accounts without an email, and one table for members' user names",
-        sql: crate::member_names::MIGRATIONS,
+        sql: member_names::MIGRATIONS,
     },
     Migration {
         version: "0021_session_lifetimes",
@@ -1152,6 +1170,11 @@ async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error
             }
             sqlx::query(statement).execute(&mut *conn).await?;
         }
+        if migration.version == member_names::VERSION {
+            for note in member_names::move_imported_names(&mut *conn).await? {
+                tracing::warn!("{note}");
+            }
+        }
 
         sqlx::query(
             "INSERT INTO hekatekey_schema_migrations (version, description, checksum_sha256, applied_at) \
@@ -1230,11 +1253,10 @@ mod tests {
     #[test]
     fn migration_registry_has_unique_ordered_versions_with_sha256_checksums() {
         // Numbered in the order they run, without a repeat.
-        let numbers: Vec<u32> = ALL_MIGRATIONS
-            .iter()
-            .map(|migration| migration.version[..4].parse().expect(migration.version))
-            .collect();
-        assert!(numbers.windows(2).all(|pair| pair[0] < pair[1]));
+        let number = |m: &Migration| m.version[..4].parse::<u32>().unwrap();
+        for pair in ALL_MIGRATIONS.windows(2) {
+            assert!(number(&pair[0]) < number(&pair[1]), "{}", pair[1].version);
+        }
         for migration in ALL_MIGRATIONS {
             assert!(!migration.description.is_empty());
             assert!(!migration.sql.trim().is_empty());

@@ -10,7 +10,7 @@ use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::scim::precis::user_name_key;
 use hekatekey_identity::scim::store::{
-    GroupWrite, ScimStore, ScimStoreError, ScimTokenStore, UserWrite,
+    AccountEmail, GroupWrite, ScimStore, ScimStoreError, ScimTokenStore, UserWrite,
 };
 use hekatekey_identity::scim::token::{hash_scim_token, NewScimToken};
 use hekatekey_postgres::{PgOrganizationStore, PgScimStore};
@@ -79,7 +79,7 @@ fn write(user_name: &str, email: &str) -> UserWrite {
         role: None,
         active: None,
         password_hash: None,
-        account_email: Some(email.into()),
+        account_email: AccountEmail::Set(Some(email.into())),
         account_display_name: None,
     }
 }
@@ -342,5 +342,132 @@ async fn tokens_are_found_by_hash_and_revoked_per_organization() {
         .unwrap();
     assert!(found.revoked_at.is_some());
     store.touch_token(token.token_id).await.unwrap();
+    db.cleanup().await;
+}
+
+/// Data from before a name and an email were checked together: the member
+/// can still be edited and deactivated, and only a new value is checked.
+#[tokio::test]
+async fn an_old_collision_does_not_block_other_changes() {
+    let Some((pool, db)) = isolated_pool("collision").await else {
+        return;
+    };
+    let orgs = PgOrganizationStore::new(pool.clone());
+    let store = PgScimStore::new(pool.clone());
+    let acme = orgs.create_organization("Acme").await.unwrap().org_id;
+    let ann = write("ann", "ann@example.com");
+    let ann = store.create_user(acme, &ann).await.unwrap().user_id;
+    let bob = write("bob", "bob@example.com");
+    let bob = store.create_user(acme, &bob).await.unwrap().user_id;
+    for key in ["user_name", "user_name_key"] {
+        let sql = format!("UPDATE hekatekey_scim_users SET {key} = $1 WHERE user_id = $2");
+        let stored = sqlx::query(&sql).bind("bob@example.com").bind(ann);
+        stored.execute(&pool).await.unwrap();
+    }
+
+    // Ann is called what Bob's email is.
+    let mut next = write("bob@example.com", "ann@example.com");
+    next.active = Some(false);
+    let updated = store.update_user(acme, ann, 1, &next).await.unwrap();
+    assert!(updated.deactivated);
+    let mut next = write("bob", "bob@example.com");
+    next.active = Some(false);
+    let updated = store.update_user(acme, bob, 1, &next).await.unwrap();
+    assert!(updated.deactivated);
+    // A new collision is refused all the same.
+    for next in [
+        write("bob", "ann@example.com"),
+        write("ann@example.com", "bob@example.com"),
+    ] {
+        let refused = store.update_user(acme, bob, 2, &next).await;
+        assert!(
+            matches!(refused, Err(ScimStoreError::Uniqueness(_))),
+            "{refused:?}"
+        );
+    }
+    db.cleanup().await;
+}
+
+/// An account loses its email while it joins another organization: whoever is
+/// second sees what the first did, so it never has two organizations and no
+/// email.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_cannot_lose_its_email_while_it_joins_an_organization() {
+    let Some((pool, db)) = isolated_pool("race").await else {
+        return;
+    };
+    let orgs = std::sync::Arc::new(PgOrganizationStore::new(pool.clone()));
+    let store = std::sync::Arc::new(PgScimStore::new(pool.clone()));
+    let acme = orgs.create_organization("Acme").await.unwrap().org_id;
+    let globex = orgs.create_organization("Globex").await.unwrap().org_id;
+    let waiting = async |wanted: i64| loop {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if blocked == wanted {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    for removal_first in [true, false] {
+        let email = format!("ann-{removal_first}@example.com");
+        let ann = store.create_user(acme, &write(&email, &email)).await;
+        let ann = ann.unwrap().user_id;
+        // Both queue behind this lock, in the order they came.
+        let mut gate = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM hekatekey_users WHERE user_id = $1 FOR UPDATE")
+            .bind(ann)
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+        let mut remove = write("ann", &email);
+        remove.account_email = AccountEmail::Require(None);
+        remove.user_name = format!("ann-{removal_first}");
+        remove.user_name_key = user_name_key(&remove.user_name).unwrap();
+        let (one, two) = (store.clone(), orgs.clone());
+        let removal = async move { one.update_user(acme, ann, 1, &remove).await };
+        let join = async move {
+            two.add_member(globex, ann, Role::Member, MemberStatus::Active)
+                .await
+        };
+        let (removal, join) = if removal_first {
+            let removal = tokio::spawn(removal);
+            waiting(1).await;
+            let join = tokio::spawn(join);
+            waiting(2).await;
+            (removal, join)
+        } else {
+            let join = tokio::spawn(join);
+            waiting(1).await;
+            let removal = tokio::spawn(removal);
+            waiting(2).await;
+            (removal, join)
+        };
+        gate.commit().await.unwrap();
+        let removed = removal.await.unwrap();
+        let joined = join.await.unwrap();
+        if removal_first {
+            removed.unwrap();
+            assert!(joined.is_err(), "{joined:?}");
+        } else {
+            joined.unwrap();
+            assert!(
+                matches!(removed, Err(ScimStoreError::Mutability(_))),
+                "{removed:?}"
+            );
+        }
+    }
+    let lost: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM hekatekey_users u WHERE email IS NULL AND 1 < \
+         (SELECT count(*) FROM hekatekey_memberships m WHERE m.user_id = u.user_id)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(lost, 0);
     db.cleanup().await;
 }

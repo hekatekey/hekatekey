@@ -18,6 +18,7 @@ use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::oauth_client::{
     ClientMetadata, ClientSource, NewOAuthClient, OAuthClient, OAuthClientStore,
+    GRANT_CLIENT_CREDENTIALS,
 };
 use hekatekey_identity::signing_key::SealedPrivateKey;
 pub use hekatekey_identity::storage::InitialAccessToken;
@@ -244,17 +245,32 @@ impl OAuthClientStore for PgOAuthClientStore {
         client_id: &str,
         metadata: &ClientMetadata,
     ) -> Result<OAuthClient, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         let updated = sqlx::query(
             "UPDATE hekatekey_oauth_clients SET metadata = $2, updated_at = now() WHERE client_id = $1",
         )
         .bind(client_id)
         .bind(Json(metadata))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
         if updated.rows_affected() == 0 {
             return Err(Error::not_found("OAuth client", client_id));
         }
+        // Without the grant there is no service account: its roles must not
+        // come back with the grant (`ClientManager.disableServiceAccount`).
+        if !metadata
+            .grant_types()
+            .iter()
+            .any(|g| g == GRANT_CLIENT_CREDENTIALS)
+        {
+            sqlx::query("DELETE FROM hekatekey_keycloak_service_accounts WHERE client_id = $1")
+                .bind(client_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        }
+        tx.commit().await.map_err(db_err)?;
         self.get(client_id)
             .await?
             .ok_or_else(|| Error::not_found("OAuth client", client_id))

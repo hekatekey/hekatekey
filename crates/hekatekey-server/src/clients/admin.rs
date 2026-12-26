@@ -33,8 +33,9 @@ use serde_json::{Map, Value};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::administrator_policy;
 use super::registration::{audit, issue_secret, prepare_metadata, reconcile_secret, Reply};
-use crate::auth::login_hardening::ClientContext;
+use crate::auth::login_hardening::{record_action, ClientContext};
 use crate::auth::CurrentUser;
 use crate::state::HekatekeyState;
 use crate::{internal_error, ApiError, ErrorResponse};
@@ -171,6 +172,22 @@ async fn load(
         })
 }
 
+/// [`load`] to change it: not the realm's built-in `realm-management`
+/// client, which only holds the Keycloak Admin API's roles.
+async fn load_to_change(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    client_id: &str,
+) -> Result<OAuthClient, ApiError> {
+    if client_id == hekatekey_identity::keycloak_admin_roles::realm_management_client_id(org_id) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "realm-management is built in and cannot be changed",
+        ));
+    }
+    load(state, org_id, client_id).await
+}
+
 /// Either an `ApiError` or a registration-style error response.
 pub enum AdminError {
     Api(ApiError),
@@ -257,14 +274,9 @@ pub async fn create_client(
     require_client_admin(&state, &user, org_id).await?;
     let body = body_object(body)?;
     let settings = state.org_settings(org_id).await?;
-    let metadata = prepare_metadata(
-        &state,
-        &settings,
-        &body,
-        &crate::clients::administrator_policy(&settings),
-    )
-    .await
-    .map_err(AdminError::Response)?;
+    let metadata = prepare_metadata(&state, &settings, &administrator_policy(&settings), &body)
+        .await
+        .map_err(AdminError::Response)?;
     let client_id = generate_client_id();
     let secret = if metadata.auth_method().uses_secret() {
         let seal = metadata.auth_method() == TokenEndpointAuthMethod::ClientSecretJwt;
@@ -359,17 +371,12 @@ pub async fn update_client(
     Json(body): Json<Value>,
 ) -> Result<Json<OAuthClientView>, AdminError> {
     require_client_admin(&state, &user, org_id).await?;
-    let client = load(&state, org_id, &client_id).await?;
+    let client = load_to_change(&state, org_id, &client_id).await?;
     let body = body_object(body)?;
     let settings = state.org_settings(org_id).await?;
-    let metadata = prepare_metadata(
-        &state,
-        &settings,
-        &body,
-        &crate::clients::administrator_policy(&settings),
-    )
-    .await
-    .map_err(AdminError::Response)?;
+    let metadata = prepare_metadata(&state, &settings, &administrator_policy(&settings), &body)
+        .await
+        .map_err(AdminError::Response)?;
     let secret = reconcile_secret(&state, &client, &metadata, settings.clients.secret_ttl)
         .await
         .map_err(AdminError::Response)?;
@@ -415,7 +422,7 @@ pub async fn delete_client(
     Path((org_id, client_id)): Path<(Uuid, String)>,
 ) -> Result<StatusCode, ApiError> {
     require_client_admin(&state, &user, org_id).await?;
-    let client = load(&state, org_id, &client_id).await?;
+    let client = load_to_change(&state, org_id, &client_id).await?;
     // Deleting an agent's client deletes the agent: its receivers hear of it.
     let agent = {
         state
@@ -480,7 +487,7 @@ pub async fn rotate_client_secret(
     Path((org_id, client_id)): Path<(Uuid, String)>,
 ) -> Result<Json<OAuthClientView>, AdminError> {
     require_client_admin(&state, &user, org_id).await?;
-    let client = load(&state, org_id, &client_id).await?;
+    let client = load_to_change(&state, org_id, &client_id).await?;
     if !client.auth_method().uses_secret() {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -566,6 +573,7 @@ pub async fn list_initial_access_tokens(
 )]
 pub async fn create_initial_access_token(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path(org_id): Path<Uuid>,
     Json(body): Json<NewInitialAccessToken>,
@@ -607,6 +615,16 @@ pub async fn create_initial_access_token(
         )
         .await
         .map_err(|e| internal_error("minting an initial access token", e))?;
+    record_action(
+        &state,
+        &client,
+        &user,
+        AuditEventType::InitialAccessTokenCreated,
+        Some(org_id),
+        None,
+        serde_json::json!({ "credentialId": stored.token_id }),
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(token_view(stored, Some(token)))))
 }
 
@@ -627,6 +645,7 @@ pub async fn create_initial_access_token(
 )]
 pub async fn revoke_initial_access_token(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path((org_id, token_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
@@ -638,6 +657,16 @@ pub async fn revoke_initial_access_token(
         .await
         .map_err(|e| internal_error("revoking an initial access token", e))?;
     if revoked {
+        record_action(
+            &state,
+            &client,
+            &user,
+            AuditEventType::InitialAccessTokenRevoked,
+            Some(org_id),
+            None,
+            serde_json::json!({ "credentialId": token_id }),
+        )
+        .await;
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::new(StatusCode::NOT_FOUND, "no such token"))

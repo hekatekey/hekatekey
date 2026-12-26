@@ -70,7 +70,7 @@ use uuid::Uuid;
 
 use super::authenticator::secret_label;
 use super::fetch::{get_json, FetchLimits};
-use super::registration_policy;
+use super::self_registration_policy;
 use super::settings::RegistrationPolicy;
 use crate::auth::login_hardening::{rate_limit_bucket, record, ClientContext};
 use crate::auth::token_routes::token_config;
@@ -263,13 +263,13 @@ fn json_body(headers: &HeaderMap, body: &Bytes) -> Result<Map<String, Value>, Re
 
 // ── shared steps ─────────────────────────────────────────────────────────
 
-/// Validate a metadata body under `settings`: software statement,
+/// Validate a metadata body under `settings` and `policy`: software statement,
 /// metadata rules, sector identifier.
 pub(crate) async fn prepare_metadata(
     state: &HekatekeyState,
     settings: &EffectiveSettings,
-    body: &Map<String, Value>,
     policy: &hekatekey_identity::oauth_client::RegistrationPolicy,
+    body: &Map<String, Value>,
 ) -> Result<ClientMetadata, Reply> {
     let merged = match body.get("software_statement") {
         Some(Value::String(raw)) => {
@@ -696,8 +696,8 @@ async fn register(
     let body = json_body(headers, body)?;
     let (org_id, with_token) = registration_org(state, headers, &global).await?;
     let settings = state.org_settings(org_id).await.map_err(Reply::from)?;
-    let metadata =
-        prepare_metadata(state, &settings, &body, &registration_policy(&settings)).await?;
+    let policy = self_registration_policy(&settings, None);
+    let metadata = prepare_metadata(state, &settings, &policy, &body).await?;
     if !with_token {
         check_open_registration_grants(&metadata, None)?;
     }
@@ -931,8 +931,8 @@ async fn update(
         .org_id
         .ok_or_else(|| server_error("updating a client", "client without organization"))?;
     let settings = state.org_settings(org_id).await.map_err(Reply::from)?;
-    let metadata =
-        prepare_metadata(state, &settings, &body, &registration_policy(&settings)).await?;
+    let policy = self_registration_policy(&settings, Some(&client.metadata));
+    let metadata = prepare_metadata(state, &settings, &policy, &body).await?;
     check_open_registration_grants(&metadata, Some(&client.metadata))?;
     let new_secret =
         reconcile_secret(state, &client, &metadata, settings.clients.secret_ttl).await?;

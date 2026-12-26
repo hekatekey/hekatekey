@@ -19,7 +19,8 @@ use hekatekey_identity::lockout::{effective_failed_attempts, is_locked};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::users::{all_records, record};
+use super::service_accounts::account;
+use super::users::all_records;
 use super::{millis, Admin, KcError, KcResult};
 use crate::auth::login_hardening::lockout_policy;
 use crate::HekatekeyState;
@@ -39,13 +40,9 @@ pub(super) async fn user_status(
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
-    let user = record(&state, realm.org_id, &id).await?;
-    let lockout = state
-        .hardening
-        .lockouts
-        .get_lockout_state(user.user_id)
-        .await?;
-    let Some(policy) = lockout_policy(&state, user.user_id).await? else {
+    let user = account(&state, realm.org_id, &id).await?.user_id();
+    let lockout = state.hardening.lockouts.get_lockout_state(user).await?;
+    let Some(policy) = lockout_policy(&state, user).await? else {
         return Ok(Json(json!({
             "disabled": false,
             "numFailures": 0,
@@ -59,14 +56,14 @@ pub(super) async fn user_status(
     let now = Utc::now();
     let failures = effective_failed_attempts(&lockout, &policy, now);
     let locked = is_locked(&lockout, now);
-    let shared = is_shared_account(&state, user.user_id).await?;
+    let shared = is_shared_account(&state, user).await?;
     let last_ip = if shared && !admin.operator {
         state
             .hardening
             .audit
             .list(&AuditQuery {
                 org_id: Some(realm.org_id),
-                user_id: Some(user.user_id),
+                user_id: Some(user),
                 event_type: Some(AuditEventType::LoginFailed),
                 limit: Some(1),
                 ..Default::default()
@@ -81,7 +78,7 @@ pub(super) async fn user_status(
             .hardening
             .audit
             .list(&AuditQuery {
-                user_id: Some(user.user_id),
+                user_id: Some(user),
                 event_type: Some(AuditEventType::LoginFailed),
                 limit: Some(10),
                 ..Default::default()
@@ -120,15 +117,24 @@ pub(super) async fn clear_user(
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
-    let user = record(&state, realm.org_id, &id).await?;
-    if !admin.operator && is_shared_account(&state, user.user_id).await? {
+    let user = account(&state, realm.org_id, &id).await?.user_id();
+    if !admin.operator && is_shared_account(&state, user).await? {
         return Err(KcError::new(
             StatusCode::FORBIDDEN,
             "the account belongs to another organization as well: only a platform operator \
              may clear its lockout",
         ));
     }
-    state.hardening.lockouts.clear(user.user_id).await?;
+    state.hardening.lockouts.clear(user).await?;
+    admin
+        .audit(
+            &state,
+            realm.org_id,
+            AuditEventType::LockoutCleared,
+            Some(user),
+            json!({}),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -145,5 +151,14 @@ pub(super) async fn clear_all(
         }
         state.hardening.lockouts.clear(user.user_id).await?;
     }
+    admin
+        .audit(
+            &state,
+            realm.org_id,
+            AuditEventType::LockoutCleared,
+            None,
+            json!({}),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
