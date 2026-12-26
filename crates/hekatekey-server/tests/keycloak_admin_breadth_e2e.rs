@@ -194,7 +194,7 @@ async fn a_realm_representation_round_trips() {
         &app,
         &api,
         "/admin/realms/acme",
-        json!({ "ssoSessionIdleTimeout": 0 }),
+        json!({ "ssoSessionIdleTimeout": 1_000_000_000 }),
     )
     .await;
     assert_eq!(idle.status, 400, "{}", idle.text);
