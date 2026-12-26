@@ -7,7 +7,7 @@ use hekatekey_server::testing;
 
 use serde_json::{json, Value};
 use testing::oidc::*;
-use testing::{isolated_pool, spawn};
+use testing::{isolated_pool, spawn, App};
 
 const REDIRECT: &str = "https://app.example.test/callback";
 const PNG: &[u8] =
@@ -281,6 +281,13 @@ async fn a_custom_domain_selects_its_organization() {
         .await
         .unwrap();
     assert_eq!(taken.status().as_u16(), 400, "one organization per domain");
+    let taken: serde_json::Value = taken.json().await.unwrap();
+    assert!(
+        taken
+            .to_string()
+            .contains("another organization already uses this domain"),
+        "{taken}"
+    );
     let browser = Browser::new(&app);
     let url = Authorize::new(&client_id, REDIRECT).url(&app.base);
     let page = browser
@@ -296,5 +303,86 @@ async fn a_custom_domain_selects_its_organization() {
         login.body.contains("Acme Login"),
         "the domain's organization theme"
     );
+    let (elsewhere, _) = register(&app, &other, web_client(REDIRECT)).await;
+    assert!(is_somebodys(&app, &elsewhere, "login.acme.test").await);
+    assert!(is_somebodys(&app, &elsewhere, "Login.acme.test.:443").await);
+    assert!(!is_somebodys(&app, &elsewhere, "login.other.test").await);
     db.cleanup().await;
+}
+
+/// Organizations that shared a domain before the storage refused it: it is
+/// nobody's until one is left, and their other settings can still change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_domain_two_organizations_had_is_nobodys_until_one_is_left() {
+    let Some((pool, db)) = isolated_pool("ui_shared_domain").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let owner = signup(&app, "ada@example.com", "Acme").await;
+    make_operator(&app, &owner).await;
+    let other = signup(&app, "bob@example.com", "Bobs").await;
+    let third = signup(&app, "eve@example.com", "Cleo").await;
+    let (client_id, _) = register(&app, &third, web_client(REDIRECT)).await;
+    let taken = async || is_somebodys(&app, &client_id, "Login.acme.test:443").await;
+    let set = async |org: &str, settings: Value| {
+        let url = app.url(&format!("/admin/organizations/{org}/settings"));
+        let answer = owner.api.put(url).json(&settings).send().await.unwrap();
+        answer.status().as_u16()
+    };
+    let named =
+        |name: &str| json!({ "customDomain": "login.acme.test", "theme": { "displayName": name } });
+    for (org, name) in [(&owner.org, "Acme Login"), (&other.org, "Bobs Login")] {
+        let mut settings = named(name);
+        settings["customDomain"] = Value::Null;
+        assert_eq!(set(org, settings).await, 200);
+    }
+    sqlx::query(
+        "UPDATE hekatekey_settings SET custom_domain_shared = true, \
+             document = document || '{\"customDomain\": \"login.acme.test\"}' \
+         WHERE org_id IS NOT NULL",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    app.state.reload_settings().await.unwrap();
+    assert!(!taken().await);
+
+    // Another setting, by either API.
+    assert_eq!(set(&other.org, named("Bobs Sign-in")).await, 200);
+    let token: Value = owner
+        .api
+        .post(app.url("/auth/token"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let realm = reqwest::Client::new()
+        .put(app.url(&format!("/admin/realms/{}", owner.org)))
+        .bearer_auth(token["access_token"].as_str().unwrap())
+        .json(&json!({ "accessCodeLifespan": 120 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(realm.status().as_u16(), 204);
+    assert!(!taken().await);
+
+    assert_eq!(set(&other.org, json!({})).await, 200);
+    assert!(taken().await);
+    assert_eq!(set(&other.org, named("Bobs Login")).await, 400);
+    db.cleanup().await;
+}
+
+/// Whether `host` is an organization's domain other than the client's, which
+/// the client cannot serve.
+async fn is_somebodys(app: &App, client_id: &str, host: &str) -> bool {
+    let browser = Browser::new(app);
+    let url = Authorize::new(client_id, REDIRECT).url(&app.base);
+    let request = browser.http.get(&url).header("host", host);
+    let answer = request.send().await.unwrap();
+    let location = answer.headers()["location"].to_str().unwrap();
+    let refused = location.starts_with(REDIRECT);
+    assert_eq!(refused, location.contains("error=invalid_request"));
+    refused
 }

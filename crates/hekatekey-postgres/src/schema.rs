@@ -1086,6 +1086,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "The sealed password of a realm's mail server",
         sql: crate::keycloak_admin_store::MAIL_MIGRATIONS,
     },
+    Migration {
+        version: crate::settings_store::DOMAIN_VERSION,
+        description: "One organization for each custom domain",
+        sql: crate::settings_store::DOMAIN_MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.
@@ -1192,6 +1197,11 @@ async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error
         }
         if migration.version == crate::keycloak_admin_store::MAIL_VERSION {
             for note in crate::keycloak_admin_store::settle_realm_documents(&mut *conn).await? {
+                tracing::warn!("{note}");
+            }
+        }
+        if migration.version == crate::settings_store::DOMAIN_VERSION {
+            for note in crate::settings_store::mark_shared_domains(&mut *conn).await? {
                 tracing::warn!("{note}");
             }
         }

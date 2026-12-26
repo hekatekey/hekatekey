@@ -300,6 +300,8 @@ macro_rules! configuration_contract {
         $crate::contract_tests! { $open;
             configuration::a_client_policy_keeps_the_clients_lifetimes,
             configuration::settings_are_replaced_only_at_the_version_that_was_read,
+            configuration::a_custom_domain_is_of_one_organization,
+            configuration::of_writes_at_once_one_has_the_custom_domain,
         }
     };
 }
