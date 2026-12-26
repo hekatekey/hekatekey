@@ -659,8 +659,14 @@ fn plan_settings(
                      as they are and rehashed at the first sign-in"
                         .to_string()
                 }
-                "length" => "Hekatekey enforces its own minimum of 8 characters on new passwords"
-                    .to_string(),
+                "length" => {
+                    "set the setting `passwordPolicy.minLength`, for every realm of the deployment"
+                        .to_string()
+                }
+                "maxLength" => {
+                    "set the setting `passwordPolicy.maxLength`, for every realm of the deployment"
+                        .to_string()
+                }
                 _ => format!("password policy rule `{rule}` has no Hekatekey equivalent"),
             };
             report.push(
