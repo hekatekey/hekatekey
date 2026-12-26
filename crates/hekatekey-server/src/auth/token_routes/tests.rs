@@ -95,7 +95,7 @@ async fn a_new_service_is_sealed_until_keys_are_installed() {
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://localhost/unused")
         .unwrap();
-    let service = TokenService::new(pool);
+    let service = TokenService::with_storage(&hekatekey_postgres::storage(pool));
     assert!(service.is_sealed());
     assert!(service.keks().is_err());
     service.install_keys(KeyEncryptionKeyRing::new(

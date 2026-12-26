@@ -3,8 +3,8 @@
 //! console's partial export, which has no users and masks secrets) and
 //! turns it into an [`ImportPlan`]: what Hekatekey creates, and a
 //! [`Finding`] for every Keycloak setting, client, user or credential that
-//! is not carried over unchanged. `hekatekey-postgres`'s `keycloak_import`
-//! applies a plan in one transaction. Zero I/O here.
+//! is not carried over unchanged. A backend's [`KeycloakImporter`] applies
+//! a plan in one transaction. Zero I/O here.
 //!
 //! # Rules this module keeps
 //!
@@ -28,22 +28,98 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use async_trait::async_trait;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::Engine;
+use hekatekey_core::Error;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::credential::MAX_PBKDF2_ITERATIONS;
 use crate::keycloak_admin_roles::{AdminRole, REALM_MANAGEMENT};
 use crate::keycloak_realm;
 use crate::oauth_client::{
-    ClientMetadata, CLIENT_ID_PREFIX, GRANT_AUTHORIZATION_CODE, GRANT_CLIENT_CREDENTIALS,
-    GRANT_REFRESH_TOKEN,
+    ClientMetadata, RegistrationPolicy, CLIENT_ID_PREFIX, GRANT_AUTHORIZATION_CODE,
+    GRANT_CLIENT_CREDENTIALS, GRANT_REFRESH_TOKEN,
 };
 use crate::org_store::usable_email;
 use crate::role::Role;
 use crate::session_lifetimes::{ClientLifetimes, LifetimeOverrides};
+
+// ── applying a plan ──────────────────────────────────────────────────────
+
+/// Writes an [`ImportPlan`] to a backend.
+#[async_trait]
+pub trait KeycloakImporter: Send + Sync {
+    /// Apply `plan`, all of it or nothing. Clients are validated with
+    /// `policy` (the deployment's registration policy, as the admin API
+    /// validates them). Refuses a blocked plan. Running it again updates in
+    /// place.
+    async fn import(
+        &self,
+        plan: &ImportPlan,
+        policy: &RegistrationPolicy,
+        run: &ImportRun,
+    ) -> Result<ImportSummary, Error>;
+}
+
+/// What [`KeycloakImporter::import`] did (or, in a dry run, would do).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ImportSummary {
+    pub org_id: Uuid,
+    pub organization_created: bool,
+    pub clients_created: usize,
+    pub clients_updated: usize,
+    pub users_created: usize,
+    pub users_updated: usize,
+    /// Accounts that existed (same email) and only joined.
+    pub users_linked: usize,
+    pub passwords_imported: usize,
+    /// Passwords left alone because they changed since the last import.
+    pub passwords_kept: usize,
+    pub totp_imported: usize,
+    pub service_accounts: usize,
+    pub groups: usize,
+    pub roles: usize,
+    /// Secrets generated for clients the export masked. Shown once.
+    #[serde(skip)]
+    pub generated_secrets: Vec<GeneratedSecret>,
+    /// Findings only the database could tell (validation, existing data).
+    pub findings: Vec<Finding>,
+    pub dry_run: bool,
+}
+
+#[derive(Clone)]
+pub struct GeneratedSecret {
+    pub keycloak_client_id: String,
+    pub client_id: String,
+    pub secret: String,
+}
+
+impl std::fmt::Debug for GeneratedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeneratedSecret")
+            .field("client_id", &self.client_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How [`KeycloakImporter::import`] runs.
+#[derive(Clone, Debug, Default)]
+pub struct ImportRun {
+    /// Roll back at the end.
+    pub dry_run: bool,
+    /// Also write the deployment-wide settings (lockout, signup, secure
+    /// cookies), which affect every organization.
+    pub apply_global_settings: bool,
+}
+
+/// A random secret for clients whose export masked theirs.
+pub fn generate_secret() -> String {
+    crate::oauth_client::generate_client_secret()
+}
 
 // ── the export ───────────────────────────────────────────────────────────
 

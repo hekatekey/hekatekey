@@ -8,7 +8,6 @@ use hekatekey_server::testing;
 
 use std::sync::Arc;
 
-use base64::Engine as _;
 use hekatekey_server::oauth::ciba::SafeNotificationSender;
 use serde_json::{json, Value};
 use testing::grants::{
@@ -36,13 +35,16 @@ async fn world(label: &str, patch: Value, receiver: Option<&TestHttps>) -> Optio
     for (k, v) in patch.as_object().unwrap() {
         settings[k] = v.clone();
     }
-    let ca = receiver.map(|r| r.ca_der.clone());
-    let app = spawn_custom(&pool, settings, mailer.clone(), move |state| match ca {
-        Some(ca) => {
-            state.with_ciba_notification_sender(Arc::new(SafeNotificationSender::for_tests(&ca)))
-        }
-        None => state,
-    })
+    let outbound = receiver.map(TestHttps::outbound);
+    let app = spawn_custom(
+        &pool,
+        settings,
+        mailer.clone(),
+        move |state| match outbound {
+            Some(outbound) => state.with_outbound(outbound),
+            None => state,
+        },
+    )
     .await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     Some(World {
@@ -1002,7 +1004,7 @@ async fn an_agent_asks_its_sponsor_to_approve_a_payment() {
 #[tokio::test]
 async fn the_sender_only_calls_https_public_endpoints() {
     use hekatekey_server::oauth::ciba::{ClientNotificationSender, NotificationSendError};
-    let sender = SafeNotificationSender::new();
+    let sender = SafeNotificationSender::new(Arc::default());
     let timeout = std::time::Duration::from_secs(2);
     for endpoint in [
         "http://client.example.com/cb",
@@ -1231,35 +1233,18 @@ async fn an_agent_limited_to_resources_names_one() {
 }
 
 /// The default sender reaches a private client only when its host is
-/// allowed and its certificate authority trusted, by the settings.
+/// allowed and its certificate authority trusted by the operator.
 #[tokio::test]
-async fn private_notification_endpoints_need_the_settings() {
+async fn private_notification_endpoints_need_the_operator() {
     let receiver = TestHttps::start().await;
     receiver.set("/cb", Route::text("", "text/plain").status(204));
-    let pem = format!(
-        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
-        base64::engine::general_purpose::STANDARD
-            .encode(&receiver.ca_der)
-            .as_bytes()
-            .chunks(64)
-            .map(|line| std::str::from_utf8(line).unwrap())
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
     for allowed in [false, true] {
-        let patch = if allowed {
-            json!({"ciba": {"enabled": true, "notification": {
-                "allowedPrivateHosts": ["localhost"], "trustedCertificates": [pem.clone()]
-            }}})
+        let (label, reaching) = if allowed {
+            ("ciba_private_ok", Some(&receiver))
         } else {
-            json!({})
+            ("ciba_private_no", None)
         };
-        let label = if allowed {
-            "ciba_private_ok"
-        } else {
-            "ciba_private_no"
-        };
-        let Some(world) = world(label, patch, None).await else {
+        let Some(world) = world(label, json!({}), reaching).await else {
             return;
         };
         let client = ciba_client(

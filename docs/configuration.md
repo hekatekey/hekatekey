@@ -7,8 +7,9 @@ database are:
 
 | Input | How | Notes |
 |---|---|---|
-| Database connection | `--database-url <url>` or `database_url` in `hekatekey.toml` | `--config <path>` points at another file. The flag wins over the file. |
+| Database connection | `--database-url <url>` or `database_url` in `hekatekey.toml` | `--config <path>` points at another file. The flag wins over the file. The scheme of the URL chooses the storage backend; PostgreSQL (`postgres://`) is the only one so far. |
 | SMTP mailer | `[smtp]` in `hekatekey.toml` | Optional built-in SMTP mailer (STARTTLS, implicit TLS via `aws-lc-rs`, or plain local relay). |
+| Connections to other servers | `[outbound]` in `hekatekey.toml` | Optional: private certificate authorities, private hosts and proxies. See [Outbound connections](#outbound-connections). |
 | Listen address | `hekatekey serve --bind <addr:port>` | Default `127.0.0.1:8080`. |
 | TLS | `hekatekey serve --tls-cert <pem> --tls-key <pem> [--tls-client-ca <pem>]` | Terminate TLS 1.3 (AWS-LC with post-quantum hybrid `X25519MLKEM768` key exchange) in hekatekey itself, requesting (never requiring) client certificates for mutual TLS; `--tls-client-ca` adds CAs for `tls_client_auth`. Without these flags hekatekey speaks HTTP to a TLS-terminating proxy. See [mtls.md](mtls.md). |
 | Unseal passphrase | `--unseal-passphrase-file <path>`, or `POST /admin/unseal` | See [Sealing](#sealing). |
@@ -19,7 +20,8 @@ database are:
 
 `hekatekey.toml` (in the working directory, or `--config <path>`) holds only
 what cannot live in the database: how to reach PostgreSQL, the optional
-SMTP relay and the optional telemetry export. Any other key is refused, and so is an unknown key inside a
+SMTP relay, how connections to other servers are made, and optional
+telemetry. Any other key is refused, and so is an unknown key inside a
 section.
 
 ```toml
@@ -38,9 +40,94 @@ otlp_endpoint = "https://otel.example.com/v1/traces"  # OTLP/HTTP; without it, n
 service_name = "hekatekey"             # default
 sample_ratio = 1.0                     # default; 0.0 to 1.0
 metrics_enabled = true                 # default; serves GET /metrics
+
+[outbound]                             # optional; see "Outbound connections"
+trusted_ca_paths = ["corporate-ca.pem", "ca.d"]           # relative to this file
+allowed_private_hosts = ["idp.corp.example", "10.20.0.0/16"]
+proxy_mappings = ['.*\.corp\.example;NO_PROXY', '.*;http://proxy.corp.example:3128']
 ```
 
 The binary also clears libpq's `PG*` variables (`PGHOST`, `PGPASSWORD`, …) at start, so the driver cannot fill in what the URL leaves out: put host, user, password, database and `sslmode` in the URL.
+
+## Outbound connections
+
+Hekatekey connects to other servers for client metadata documents,
+`jwks_uri`, `request_uri`, `sector_identifier_uri`, trusted issuers'
+`jwksUri`, identity providers, Shared Signals push, CIBA notifications and
+back-channel logout, and also for email, the breached-password check, the
+telemetry collector and PostgreSQL. The `[outbound]` section says how. It is
+read when the process starts, on every instance; it is not a setting, so no
+API can show or change it, and no administrator of a realm or an
+organization can widen it.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `trusted_ca_paths` | `[]` | PEM files, or directories searched with their subdirectories for `.pem`, `.crt` and `.cer` files, holding certificate authorities trusted **besides** the public Web PKI roots. A relative path is relative to `hekatekey.toml`. A path without a certificate stops the start. PKCS#12 and JKS files are not read. |
+| `allowed_private_hosts` | `[]` | Host names (exact, no wildcard), IP addresses and networks in CIDR notation that URLs chosen by other parties may reach although they are not public. |
+| `proxy_mappings` | `[]` | `<host pattern>;<proxy URL>` or `<host pattern>;NO_PROXY`, as Keycloak's `spi-connections-http-client-default-proxy-mappings`. The pattern is a regular expression matched against the whole host name, ignoring case; the first match wins, and a host no pattern matches is reached directly. The proxy URL is `http://` or `https://`, with `user:password@` (percent-encoded) when the proxy asks for it. |
+
+The certificate and the host name are always checked; no key turns that
+off. The proxy variables of the environment (`HTTP_PROXY`, `HTTPS_PROXY`,
+`ALL_PROXY`, `NO_PROXY`) are ignored.
+
+What applies to which connection:
+
+| Connection | `trusted_ca_paths` | `proxy_mappings` | Private addresses |
+|---|---|---|---|
+| URLs chosen by other parties (all those listed first above) | yes | yes | refused unless in `allowed_private_hosts`; `https` only, no redirects |
+| Breached-password check, telemetry collector | yes | yes | allowed: the operator chose the URL |
+| SMTP relay | yes | no | allowed |
+| PostgreSQL | yes, added to the URL's own `sslrootcert`; the URL's `sslmode` decides whether the certificate is checked (`verify-ca`, `verify-full`) | no | allowed |
+
+### Upgrading: the fields that moved here
+
+Six settings were replaced by this section. Their stored values are **not**
+carried over: they are ignored, with a warning in the log that names the
+key to use, and can still be read in the `hekatekey_settings` table until
+the settings are next saved.
+
+| Stored setting, no longer used | Key in `[outbound]` |
+|---|---|
+| `ssf.push.trustedCertificates`, `logout.backchannel.trustedCertificates`, `ciba.notification.trustedCertificates` | `trusted_ca_paths`: write the PEM certificates to files |
+| `ssf.push.allowedPrivateHosts`, `logout.backchannel.allowedPrivateHosts`, `ciba.notification.allowedPrivateHosts` | `allowed_private_hosts` |
+
+**The new keys reach further than the old settings.** A host that was
+allowed for one feature, say back-channel logout, is now open to every URL
+an organization or a client chooses: identity providers, `jwks_uri`,
+`request_uri`, push receivers and the rest. Before you copy a host over,
+check that it is safe to be reached by all of them, and prefer one exact
+host name to a network. The same goes for a certificate authority: it is
+trusted on every connection.
+
+### Private addresses
+
+A direct connection to a URL another party chose resolves the name once,
+checks **every** address it gives, and connects to one of the addresses
+checked. Loopback, private, link-local and every other special-use address,
+IPv4 and IPv6, is refused unless `allowed_private_hosts` has the host name,
+the address, or a network that contains it.
+
+Link-local addresses, the metadata addresses of the cloud providers, and
+unspecified, multicast and reserved addresses are stricter: only an entry
+that is that very address opens them. A host name that resolves to one, or a
+network that contains one (`0.0.0.0/0`, `169.254.0.0/16`), does not.
+
+### Through a proxy
+
+With a proxy, it is the proxy that resolves the name and connects, so
+Hekatekey cannot check the address that is reached. It refuses what it can
+before asking the proxy:
+
+- an IP address in the URL is checked as above;
+- a name that resolves on this machine is checked as above;
+- a name that does not resolve here goes to the proxy, unless it can only be
+  private (a single label, or under `.localhost`, `.local`, `.internal` or
+  `.home.arpa`) and `allowed_private_hosts` does not name it.
+
+The rest is up to the proxy: **a proxy that serves Hekatekey should itself
+refuse private and metadata destinations.** The proxy's own address needs no
+entry in `allowed_private_hosts`, and having one mapped does not let a URL
+reach it.
 
 ## How settings are stored
 
@@ -57,9 +144,12 @@ The binary also clears libpq's `PG*` variables (`PGHOST`, `PGPASSWORD`, …) at 
 - Every server keeps the parsed settings in memory and re-reads them at most
   every **10 seconds**, and immediately after a write it handled itself. A
   change made through one instance reaches the others within that interval.
-- A stored document that no longer parses is an error, never a silent
-  fallback to defaults: requests needing settings answer 500 and
-  `hekatekey serve` refuses to start.
+- A **stored** document may come from another version of Hekatekey. A field
+  this version does not know is ignored, and the log warns once with its
+  path (never its value) until the server restarts; the next time that
+  document is saved, the field is gone. A field it does know with an
+  invalid value is an error, never a silent fallback to defaults: requests
+  needing settings answer 500 and `hekatekey serve` refuses to start.
 
 ## API
 
@@ -335,8 +425,6 @@ agent asking a person to approve a payment with the three together.
 | `ciba.intervalSeconds` | integer 1–60 | `5` | global | `interval` for poll and ping clients. |
 | `ciba.notifyByEmail` | bool | `true` | global | Email the user a link to the approval page (through the mailer, like password resets). A host plugs in other notifiers — a push to its own app — with `HekatekeyState::with_approval_notifier`; the inbox API works either way. |
 | `ciba.notification.timeoutMs` | integer 100–30000 | `5000` | global | Timeout of a ping or push callback to a client. Callbacks go only to the `https` endpoint the client registered, with its certificate verified, never follow redirects and never reach a private or special-use address unless its host is allowed below. |
-| `ciba.notification.allowedPrivateHosts` | list of host names | `[]` | global | Notification endpoint hosts (exact, lower case) allowed to resolve to private, loopback or other special-use addresses — clients inside the deployment's own network. Empty: none. |
-| `ciba.notification.trustedCertificates` | list of PEM certificates | `[]` | global | Certificate authorities notification endpoints may chain to besides the public Web PKI. |
 | `authorizationDetails.types` | list | `[]` | global | The `authorization_details` types every organization accepts (see below). Advertised as `authorization_details_types_supported`. |
 
 Organizations add their own types with `authorizationDetailsTypes` in their
@@ -409,11 +497,10 @@ Global only.
 | `logout.backchannel.timeoutMs` | integer 100–60000 | `5000` | Timeout of one back-channel logout request, response included. |
 | `logout.backchannel.maxAttempts` | integer 1–50 | `5` | Attempts per logout (exponential backoff from 2 s) when the RP does not answer, or answers 5xx or 429. A 400, or any other status, is final. |
 | `logout.backchannel.tokenTtlSeconds` | integer 30–600 | `120` | Lifetime of a Logout Token (signed anew at each attempt). |
-| `logout.backchannel.trustedCertificates` | list of PEM certificates | `[]` | Certificate authorities RPs' logout endpoints may chain to, besides the public Web PKI. The certificate is always verified. |
-| `logout.backchannel.allowedPrivateHosts` | list of host names | `[]` | Logout endpoint hosts (exact, lower case) allowed to resolve to private, loopback, link-local or other special-use addresses. Empty: none is. |
 
-Back-channel logout requests are sent over `https` only, never through a
-proxy, never following redirects. Every instance runs the delivery worker;
+Back-channel logout requests are sent over `https` only, never following
+redirects, to the hosts [Outbound connections](#outbound-connections)
+allows. Every instance runs the delivery worker;
 a session ended through any instance is noticed within two seconds.
 
 ### Scopes
@@ -491,11 +578,9 @@ ask for. A pairwise poll or ping CIBA client without redirect URIs needs a
 
 Every URL a client supplies (metadata documents, `jwks_uri`, `request_uri`,
 `sector_identifier_uri`, trusted issuers' `jwksUri`) is fetched over `https`
-only, never through a proxy, never following redirects, and never to a
-special-use address (loopback, private, link-local and cloud-metadata
-addresses, IPv4 and IPv6): the name is resolved once, every address checked,
-and the connection made to a checked address. There is no setting that
-relaxes this.
+only, never following redirects, and never to a loopback, private,
+link-local or cloud-metadata address unless the operator allows it in
+`hekatekey.toml`: see [Outbound connections](#outbound-connections).
 
 ### SCIM provisioning
 
@@ -528,8 +613,6 @@ overrides.
 | `ssf.maxStreamsPerReceiver` | integer 1–100 | `5` | Streams one receiver credential may hold; one more answers 409. |
 | `ssf.push.timeoutMs` | integer 100–60000 | `10000` | Timeout of one push attempt, response included. |
 | `ssf.push.maxAttempts` | integer 1–100 | `10` | Attempts per SET (exponential backoff from 2 s, up to 10 min between attempts) before it is given up. |
-| `ssf.push.trustedCertificates` | list of PEM certificates | `[]` | Certificate authorities push receivers' certificates may chain to, besides the public Web PKI. The certificate is always verified; this only adds trust anchors. |
-| `ssf.push.allowedPrivateHosts` | list of host names | `[]` | Push endpoint hosts (exact, lower case) allowed to resolve to private, loopback, link-local or other special-use addresses. Empty: none is — a receiver cannot point the transmitter at this deployment's own network. |
 | `ssf.poll.maxEvents` | integer 1–1000 | `100` | Most SETs one poll returns, whatever `maxEvents` asks. |
 | `ssf.poll.maxWaitSeconds` | integer 0–60 | `20` | How long a poll with `"returnImmediately": false` waits for a SET before answering empty. |
 

@@ -112,7 +112,10 @@ pub async fn spawn_custom(
         settings[key] = value.clone();
     }
     super::store_settings(pool, &settings).await;
-    let state = customize(crate::HekatekeyState::new(pool.clone()).with_mailer(mailer));
+    let state = customize(
+        crate::HekatekeyState::with_storage(hekatekey_postgres::storage(pool.clone()))
+            .with_mailer(mailer),
+    );
     state.install_root_key(&hekatekey_identity::seal::RootKey::generate());
     super::serve(state, listener, base)
 }

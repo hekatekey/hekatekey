@@ -17,6 +17,7 @@ use std::sync::Arc;
 use hekatekey_identity::credential::{
     hash_password, password_needs_rehash, Authenticator, CredentialStore, PasswordAuthenticator,
 };
+use hekatekey_identity::keycloak_import::ImportRun;
 use hekatekey_identity::keycloak_import::{
     parse_realm_export, plan_import, ImportOptions, ImportPlan, Severity,
 };
@@ -24,7 +25,7 @@ use hekatekey_identity::oauth_client::RegistrationPolicy;
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::scim::store::{AccountEmail, UserWrite};
-use hekatekey_postgres::keycloak_import::{import, ImportRun};
+use hekatekey_postgres::keycloak_import::import;
 use hekatekey_postgres::keycloak_store::{hekatekey_client_id, role_claims};
 use hekatekey_postgres::{PgCredentialStore, PgOrganizationStore};
 use sqlx::postgres::PgConnectOptions;
@@ -724,7 +725,7 @@ async fn a_re_import_never_removes_an_email() {
     db.cleanup().await;
 }
 
-/// 0019 moves the names an earlier import kept in a table of their own.
+/// 0018 moves the names an earlier import kept in a table of their own.
 #[tokio::test]
 async fn the_user_names_of_an_earlier_import_move_to_the_members() {
     let Some((pool, db)) = isolated_pool("migrate").await else {
@@ -746,7 +747,7 @@ async fn the_user_names_of_an_earlier_import_move_to_the_members() {
         .unwrap();
         ids.push(id);
     }
-    // As before 0019: the table of its own, and an account whose email is
+    // As before 0018: the table of its own, and an account whose email is
     // the empty string.
     let old = hekatekey_postgres::schema::ALL_MIGRATIONS;
     let old = old.iter().find(|m| m.version == "0008_keycloak").unwrap();
@@ -772,7 +773,7 @@ async fn the_user_names_of_an_earlier_import_move_to_the_members() {
         .unwrap();
     }
     for _ in 0..2 {
-        let applied = "DELETE FROM hekatekey_schema_migrations WHERE version = '0019_user_names'";
+        let applied = "DELETE FROM hekatekey_schema_migrations WHERE version = '0018_user_names'";
         sqlx::raw_sql(applied).execute(&pool).await.unwrap();
         hekatekey_postgres::schema::migrate(&pool).await.unwrap();
     }

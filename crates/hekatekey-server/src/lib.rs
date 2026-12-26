@@ -34,6 +34,7 @@ pub mod keycloak;
 pub mod logout;
 pub mod mtls;
 pub mod oauth;
+pub mod outbound;
 pub mod saml;
 pub mod scim;
 pub mod settings;
@@ -529,11 +530,6 @@ pub fn router_with(state: HekatekeyState, extra: OpenApiRouter<HekatekeyState>) 
     }
 }
 
-/// Run the schema migrations (idempotent).
-pub async fn migrate(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
-    hekatekey_postgres::schema::migrate(pool).await
-}
-
 // ── error envelope ───────────────────────────────────────────────────────
 
 /// The JSON body of every error response (OAuth endpoints use RFC 6749's
@@ -684,10 +680,4 @@ pub(crate) fn internal_error(context: &str, e: impl std::fmt::Display) -> ApiErr
         StatusCode::INTERNAL_SERVER_ERROR,
         format!("internal error: {context}"),
     )
-}
-
-impl From<sqlx::Error> for ApiError {
-    fn from(e: sqlx::Error) -> Self {
-        internal_error("database error", e)
-    }
 }
