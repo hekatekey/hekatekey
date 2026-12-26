@@ -743,12 +743,16 @@ pub(super) async fn apply(
     let org_id = directory.org_id;
     let ids = [user.external_id.clone()];
     let known = store.links(org_id, &directory.id, &ids).await?.pop();
+    // A check asks only whether they may come in: once one has looked, the
+    // rest of an entry read before it is still news, but not that.
+    let mut is_checked = false;
     if let Some(link) = &known {
-        if link.checked_at > read_at {
+        if link.refreshed_at > read_at {
             return Ok((Change::None, link.clone()));
         }
+        is_checked = link.checked_at > read_at;
         // Whatever else the entry says, or fails to.
-        if !user.enabled && (!link.suspended || stands(state, link).await?) {
+        if !user.enabled && !is_checked && (!link.suspended || stands(state, link).await?) {
             let mut link = link.clone();
             suspend(state, &link, false).await?;
             link.suspended = true;
@@ -785,7 +789,7 @@ pub(super) async fn apply(
     link.refreshed_at = read_at;
     let regrouped = grant(state, &mut link, granted).await?;
     store.update_link(&link).await?;
-    if user.enabled && link.suspended {
+    if user.enabled && link.suspended && !is_checked {
         restore(state, &link).await?;
         link.suspended = false;
         change = Change::Updated;

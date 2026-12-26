@@ -577,7 +577,7 @@ impl Run<'_> {
                 // would be asked for for ever.
                 let ids = [link.external_id.clone()];
                 store
-                    .mark_seen(org_id, &id, Seen::Refreshed, &ids, Utc::now())
+                    .mark_seen(org_id, &id, Seen::Refreshed, &ids, read_at)
                     .await?;
             }
         }
