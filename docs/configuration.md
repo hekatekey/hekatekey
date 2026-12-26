@@ -976,7 +976,7 @@ overrides.
 | `ssf.push.timeoutMs` | integer 100–60000 | `10000` | Timeout of one push attempt, response included. |
 | `ssf.push.maxAttempts` | integer 1–100 | `10` | Attempts per SET (exponential backoff from 2 s, up to 10 min between attempts) before it is given up. |
 | `ssf.poll.maxEvents` | integer 1–1000 | `100` | Most SETs one poll returns, whatever `maxEvents` asks. |
-| `ssf.poll.maxWaitSeconds` | integer 0–60 | `20` | How long a poll with `"returnImmediately": false` waits for a SET before answering empty. |
+| `ssf.poll.maxWaitSeconds` | integer 0–25 | `20` | How long a poll with `"returnImmediately": false` waits for a SET before answering empty. |
 
 Receivers authenticate with a client of their organization holding the
 `ssf.manage` or `ssf.read` scope: add both to `scopeCatalog` so API keys

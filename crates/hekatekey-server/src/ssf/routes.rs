@@ -839,13 +839,7 @@ pub async fn poll(
     let errors: Vec<(String, String)> = request
         .set_errs
         .iter()
-        .map(|(jti, error)| {
-            let text = match &error.description {
-                Some(description) => format!("receiver: {}: {description}", error.err),
-                None => format!("receiver: {}", error.err),
-            };
-            (jti.clone(), text)
-        })
+        .map(|(jti, error)| (jti.clone(), format!("receiver: {}", error.summary())))
         .collect();
     if !errors.is_empty() {
         tracing::warn!(stream_id = %stream.stream_id, refused = errors.len(),
