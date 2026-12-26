@@ -592,6 +592,12 @@ pub trait TokenBindingStore: Send + Sync {
 }
 
 /// Settings documents. Untyped here: the server validates before writing.
+///
+/// One field is the store's to look at: no two organizations have the same
+/// `customDomain`, compared by [`host_name`](crate::custom_domain::host_name).
+/// The transaction that writes the second one fails with
+/// [`taken`](crate::custom_domain::taken) and changes nothing, however many
+/// write at once.
 #[async_trait]
 pub trait SettingsStore: Send + Sync {
     /// The document for `scope`, if one was ever written.

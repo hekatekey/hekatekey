@@ -2033,6 +2033,48 @@ async fn what_cannot_be_read_of_a_member_is_not_their_leaving() {
     world.done().await;
 }
 
+/// A check and a refresh go on at the same time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_does_not_keep_a_refresh_from_what_it_read() {
+    let world = world!("ldap_check_and_refresh");
+    world.ldap.add_person("ana", SECRET);
+    let ana = dn("ana");
+    world.ldap.add_group("sales", &[&ana]);
+    let directory = world.connect(&[]).await;
+    let config = [("groups.dn", GROUPS), ("mode", "READ_ONLY")];
+    world.mapper(&directory, "group-ldap-mapper", &config).await;
+    assert_eq!(world.try_in("ana", SECRET).await, Signed::In);
+
+    world.ldap.set(&format!("cn=sales,{GROUPS}"), "member", &[]);
+    world.ldap.add_group("support", &[&ana]);
+    world.an_hour_later().await;
+    // As if a check had looked at them after the refresh read their entry.
+    let checked = async |suspended: bool| {
+        let sql = "UPDATE hekatekey_directory_users \
+                   SET checked_at = now() + interval '1 hour', suspended = $1";
+        let sql = sqlx::query(sql).bind(suspended);
+        sql.execute(&world.pool).await.unwrap();
+    };
+    checked(false).await;
+    assert_eq!(world.worker().await, 2);
+    assert_eq!(world.groups_of("ana").await, ["/support"]);
+
+    // Whether they may come in is what the later one found.
+    world.an_hour_later().await;
+    checked(true).await;
+    world.ldap.set(&ana, "sn", &["Souza"]);
+    assert_eq!(world.worker().await, 2);
+    let user = world.user("ana").await.unwrap();
+    assert_eq!(user["lastName"], "Souza");
+    let link = "SELECT suspended AND checked_at > now() + interval '30 minutes' \
+                FROM hekatekey_directory_users";
+    let link = sqlx::query_scalar::<_, bool>(link);
+    assert!(link.fetch_one(&world.pool).await.unwrap());
+    // Nor by signing in, until the directory is asked again.
+    world.is_refused("ana", SECRET).await;
+    world.done().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn groups_follow_the_directory_without_a_sign_in() {
     let world = world!("ldap_group_check");

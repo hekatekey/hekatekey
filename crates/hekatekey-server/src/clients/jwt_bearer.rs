@@ -52,13 +52,16 @@
 //! 3. Account linking: the `(issuer, sub)` pair already linked to a user
 //!    of the organization, else — when the issuer allows it — the active
 //!    member whose email equals the assertion's `email` with
-//!    `email_verified: true`, which links the pair for next time.
+//!    `email_verified: true`, which links the pair for next time. Never a
+//!    platform operator: an organization's issuer cannot vouch for one.
 //! 4. The user must be an active, unblocked member. The token carries
 //!    what the member's role grants (narrowed by the client's registered
 //!    `scope`, and by the request's `scope`, which must be a subset).
 //! 5. The access token is backed by a server-side session and refresh
 //!    family (so every revocation path applies), lasting as long as the
-//!    access token; no refresh token is returned.
+//!    access token; no refresh token is returned. Like every session an
+//!    identity provider vouched for, it holds in this organization only
+//!    (`crate::auth::federated`).
 //!
 //! Any problem with the assertion is `invalid_grant` (RFC 7523 §3.1).
 
@@ -81,11 +84,13 @@ use hekatekey_identity::refresh::{
 use hekatekey_identity::role::MemberStatus;
 use hekatekey_identity::session::{SessionLimits, SessionToken};
 use hekatekey_identity::token::{parse_scope_string, AccessTokenGrant, TokenSubjectKind};
+use uuid::Uuid;
 
 use super::authenticator::{
     authenticate, AuthEndpoint, AuthenticatedClient, ClientAuthError, PresentedCredentials,
 };
 use super::settings::{IssuerKeys, TrustedAssertionIssuer};
+use crate::auth::federated::AMR_FEDERATED;
 use crate::auth::required_actions;
 use crate::auth::token_routes::{
     org_config, role_scopes, token_response, token_type_of, ClaimExtras, OAuthError, TokenConfig,
@@ -563,6 +568,7 @@ async fn jwt_bearer(
                         "no member of this organization has the assertion's email",
                     )
                 })?;
+            refuse_operator(state, user_id).await?;
             federation
                 .link(org_id, &grant.issuer, &grant.subject, user_id)
                 .await
@@ -576,6 +582,8 @@ async fn jwt_bearer(
         .ok()
         .filter(|m| m.status == MemberStatus::Active)
         .ok_or_else(|| OAuthError::invalid_grant("the user is not an active member"))?;
+    // A linked account may have become an operator since.
+    refuse_operator(state, user_id).await?;
     if crate::auth::admin_routes::access_blocked(state, Some(user_id), org_id)
         .await
         .map_err(|_| OAuthError::server("checking access", "access check failed"))?
@@ -644,6 +652,12 @@ async fn jwt_bearer(
         )
         .await
         .map_err(|e| OAuthError::server("starting a session", e))?;
+    state
+        .provider
+        .oidc
+        .set_session_authentication(session.session_id, now, &[AMR_FEDERATED.to_string()])
+        .await
+        .map_err(|e| OAuthError::server("recording the session's authentication", e))?;
     let policy = config
         .settings
         .sessions
@@ -715,4 +729,21 @@ async fn jwt_bearer(
         issued_token_type: None,
         id_token: None,
     }))
+}
+
+/// Operators run the deployment: an organization's issuer never speaks for
+/// one.
+async fn refuse_operator(state: &HekatekeyState, user_id: Uuid) -> Result<(), OAuthError> {
+    let operator = state
+        .storage
+        .admin
+        .is_platform_admin(user_id)
+        .await
+        .map_err(|e| OAuthError::server("checking platform operator", e))?;
+    if operator {
+        return Err(OAuthError::invalid_grant(
+            "a platform operator signs in directly",
+        ));
+    }
+    Ok(())
 }

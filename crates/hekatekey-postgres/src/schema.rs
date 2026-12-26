@@ -1087,7 +1087,12 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         sql: crate::keycloak_admin_store::MAIL_MIGRATIONS,
     },
     Migration {
-        version: "0024_required_actions",
+        version: crate::settings_store::DOMAIN_VERSION,
+        description: "One organization for each custom domain",
+        sql: crate::settings_store::DOMAIN_MIGRATIONS,
+    },
+    Migration {
+        version: "0025_required_actions",
         description: "What members must do before signing in, and the actions each realm uses",
         sql: crate::required_action_store::MIGRATIONS,
     },
@@ -1197,6 +1202,11 @@ async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error
         }
         if migration.version == crate::keycloak_admin_store::MAIL_VERSION {
             for note in crate::keycloak_admin_store::settle_realm_documents(&mut *conn).await? {
+                tracing::warn!("{note}");
+            }
+        }
+        if migration.version == crate::settings_store::DOMAIN_VERSION {
+            for note in crate::settings_store::mark_shared_domains(&mut *conn).await? {
                 tracing::warn!("{note}");
             }
         }

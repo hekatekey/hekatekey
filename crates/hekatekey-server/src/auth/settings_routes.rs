@@ -261,7 +261,7 @@ pub async fn get_organization_settings(
     request_body = OrganizationSettings,
     responses(
         (status = 200, description = "Saved", body = OrganizationSettingsView),
-        (status = 400, description = "Invalid overrides", body = ErrorResponse),
+        (status = 400, description = "Invalid overrides, or the custom domain of another organization", body = ErrorResponse),
         (status = 403, description = "Not a platform operator", body = ErrorResponse),
         (status = 404, description = "No such organization", body = ErrorResponse),
     )
@@ -280,16 +280,6 @@ pub async fn put_organization_settings(
         .get_organization(org_id)
         .await
         .map_err(|e| platform("loading the organization", e))?;
-    // One organization per custom domain.
-    if let Some(domain) = &parsed.custom_domain {
-        let owner = state.settings().await?.org_for_host(domain);
-        if owner.is_some_and(|owner| owner != org_id) {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "customDomain: another organization already uses this domain",
-            ));
-        }
-    }
     let document =
         serde_json::to_value(&parsed).map_err(|e| internal_error("serializing settings", e))?;
     state
