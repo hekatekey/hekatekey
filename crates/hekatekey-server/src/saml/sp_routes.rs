@@ -477,7 +477,7 @@ async fn accept(
     };
     let (Some(evidence), Some(held)) = (by_provider, held) else {
         evidence::record_ended(state, ctx, user_id, Some(org_id)).await;
-        return Err(evidence::ended());
+        return Err(evidence::ended().into());
     };
     let mut signed_in = SignedIn {
         auth_time: now,

@@ -807,7 +807,7 @@ async fn evidence_of(
     match (done.and_then(|done| done.evidence), session_id) {
         (Some(evidence), _) => {
             let holds = evidence.holds(state, user_id, None).await?;
-            Ok(Some(evidence).filter(|_| holds))
+            Ok(holds.then_some(evidence))
         }
         (None, Some(session_id)) => Evidence::by_session(state, user_id, session_id).await,
         (None, None) => Ok(None),

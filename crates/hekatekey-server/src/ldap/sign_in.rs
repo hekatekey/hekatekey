@@ -207,7 +207,7 @@ impl Attempt<'_> {
         let right = authenticate_password(&state.credentials, account, password).await;
         if let (Some(user), false) = (right, locked) {
             let federated_org = link.map(|_| self.org);
-            return verified(state, client, before, user, federated_org, false).await;
+            return verified(state, self.client, before, user, federated_org, false).await;
         }
         let ours = (kept_here && (member || replaced)) || (foreign && member);
         if ours && !locked {
@@ -254,7 +254,7 @@ impl Attempt<'_> {
                 let refused = match self.member(directory, entry, read_at).await? {
                     Ok(user) => {
                         let org = Some(self.org);
-                        return verified(state, client, before, user, org, must_change).await;
+                        return verified(state, self.client, before, user, org, must_change).await;
                     }
                     Err(refused) => refused,
                 };
