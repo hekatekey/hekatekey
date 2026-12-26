@@ -8,6 +8,7 @@ use hekatekey_identity::broker::{
     FederatedIdentityStore, IdentityProviderStore, NewIdentityProvider, ProviderPreset,
     ProviderSettings, ProviderVersion,
 };
+use hekatekey_identity::keycloak_storage::KeycloakRole;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::saml::keys::{generate_saml_signing_key, NewSamlSigningKey};
 use hekatekey_identity::saml::models::{
@@ -529,6 +530,32 @@ pub async fn a_client_name_is_one_clients(SamlStores { saml, stores, .. }: &Saml
         );
         assert_ne!(created.is_ok(), set.unwrap(), "{name}");
     }
+}
+
+/// A SAML client's roles are of its own realm.
+pub async fn a_saml_clients_roles_are_of_its_realm(SamlStores { saml, stores, .. }: &SamlStores) {
+    let keycloak = stores.keycloak.clone();
+    let keycloak = keycloak.expect("a backend with SAML has a KeycloakStore");
+    let (acme, other) = (org(stores, "Acme").await, org(stores, "Other").await);
+    let portal = saml
+        .create_service_provider(&new_sp(acme, "portal", None))
+        .await
+        .unwrap();
+    let role = |client_id: String| KeycloakRole {
+        role_id: Uuid::now_v7(),
+        client_id: Some(client_id),
+        name: "reader".into(),
+        description: None,
+        attributes: serde_json::json!({}),
+    };
+    let reader = role(format!("saml:{}", portal.id));
+    let refused = keycloak.create_role(other, &reader).await.unwrap_err();
+    assert!(refused.is_not_found());
+    let nobodys = role(format!("saml:{}", Uuid::now_v7()));
+    let refused = keycloak.create_role(acme, &nobodys).await.unwrap_err();
+    assert!(refused.is_not_found());
+    assert!(keycloak.create_role(acme, &reader).await.unwrap());
+    assert!(!keycloak.create_role(acme, &reader).await.unwrap());
 }
 
 pub async fn a_persistent_name_id_is_given_once(SamlStores { saml, stores, .. }: &SamlStores) {

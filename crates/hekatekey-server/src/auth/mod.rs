@@ -292,6 +292,7 @@ pub async fn middleware(
             Err(rejection) => return rejection.into_response(),
         };
     request.extensions_mut().insert(certificate.clone());
+    let mut token_client = None;
     match resolve_principal(
         &state,
         request.method(),
@@ -307,6 +308,10 @@ pub async fn middleware(
                 request.extensions_mut().insert(delegated);
             }
             if let Some(claims) = resolved.claims {
+                token_client = Some(crate::cors::TokenClient {
+                    realm: resolved.realm,
+                    client_id: claims.client_id.clone(),
+                });
                 request
                     .extensions_mut()
                     .insert(VerifiedToken(Arc::new(claims)));
@@ -323,7 +328,11 @@ pub async fn middleware(
             return rejection.into_response();
         }
     }
-    next.run(request).await
+    let mut response = next.run(request).await;
+    if let Some(client) = token_client {
+        response.extensions_mut().insert(client);
+    }
+    response
 }
 
 /// Set on a request authenticated by a user's access token that was issued
@@ -368,6 +377,8 @@ pub(crate) struct Resolved {
     delegated: Option<DelegatedToken>,
     /// The verified claims, when the credential was an access token.
     claims: Option<AccessTokenClaims>,
+    /// The Keycloak realm that issued it.
+    realm: Option<crate::keycloak::Realm>,
 }
 
 impl Resolved {
@@ -380,12 +391,17 @@ impl Resolved {
             })
     }
 
-    fn from_token(principal: Principal, claims: AccessTokenClaims) -> Self {
+    fn from_token(
+        principal: Principal,
+        claims: AccessTokenClaims,
+        realm: Option<crate::keycloak::Realm>,
+    ) -> Self {
         let delegated = token_routes::delegated_client(&principal, &claims);
         Resolved {
             principal,
             delegated: delegated.map(DelegatedToken),
             claims: Some(claims),
+            realm,
         }
     }
 
@@ -394,6 +410,7 @@ impl Resolved {
             principal,
             delegated: None,
             claims: None,
+            realm: None,
         }
     }
 }
@@ -417,7 +434,7 @@ async fn resolve_principal(
             ));
         }
         let proof = Some((method.as_str(), path, headers));
-        return match realm {
+        return match realm.clone() {
             Some(realm) => {
                 token_routes::client_from_realm_token(auth, realm, token, proof, certificate).await
             }
@@ -425,7 +442,13 @@ async fn resolve_principal(
                 token_routes::principal_from_presented_token(auth, token, proof, certificate).await
             }
         }
-        .map(|resolved| Some(Resolved::from_token(resolved.principal, resolved.claims)));
+        .map(|resolved| {
+            Some(Resolved::from_token(
+                resolved.principal,
+                resolved.claims,
+                realm,
+            ))
+        });
     }
     if let Some(token) = bearer_token(headers) {
         // Registration access tokens (RFC 7592) and initial access tokens
@@ -435,7 +458,7 @@ async fn resolve_principal(
             return Ok(None);
         }
         if hekatekey_identity::token::looks_like_jwt(token) {
-            return match realm {
+            return match realm.clone() {
                 Some(realm) => {
                     token_routes::client_from_realm_token(auth, realm, token, None, certificate)
                         .await
@@ -445,7 +468,13 @@ async fn resolve_principal(
                         .await
                 }
             }
-            .map(|resolved| Some(Resolved::from_token(resolved.principal, resolved.claims)));
+            .map(|resolved| {
+                Some(Resolved::from_token(
+                    resolved.principal,
+                    resolved.claims,
+                    realm,
+                ))
+            });
         }
         let Some((org_id, client_id, secret)) = parse_api_key(token) else {
             return Err(ApiError::invalid_token());

@@ -20,7 +20,7 @@ use hekatekey_identity::languages::{self, Languages};
 use hekatekey_identity::signing_key::SealedPrivateKey;
 use hekatekey_identity::smtp_server::SmtpServer;
 use serde_json::{json, Map, Value};
-use sqlx::postgres::PgRow;
+use sqlx::postgres::{PgQueryResult, PgRow};
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
@@ -484,6 +484,15 @@ pub async fn realm_default_scopes(pool: &PgPool, org_id: Uuid) -> Result<Vec<(Uu
     .map_err(db_err)
 }
 
+/// Whether the scope was there to be linked with: one of another
+/// organization is not.
+fn found(linked: PgQueryResult, scope_id: Uuid) -> Result<(), Error> {
+    match linked.rows_affected() {
+        0 => Err(Error::not_found("ClientScope", scope_id.to_string())),
+        _ => Ok(()),
+    }
+}
+
 /// Make the scope one of the realm's default or optional scopes.
 pub async fn set_realm_default_scope(
     pool: &PgPool,
@@ -491,9 +500,11 @@ pub async fn set_realm_default_scope(
     scope_id: Uuid,
     optional: bool,
 ) -> Result<(), Error> {
-    sqlx::query(
+    let set = sqlx::query(
         "INSERT INTO hekatekey_keycloak_realm_default_scopes (org_id, scope_id, optional) \
-         VALUES ($1, $2, $3) ON CONFLICT (org_id, scope_id) DO UPDATE SET optional = EXCLUDED.optional",
+         SELECT org_id, scope_id, $3 FROM hekatekey_keycloak_client_scopes \
+         WHERE org_id = $1 AND scope_id = $2 \
+         ON CONFLICT (org_id, scope_id) DO UPDATE SET optional = EXCLUDED.optional",
     )
     .bind(org_id)
     .bind(scope_id)
@@ -501,7 +512,7 @@ pub async fn set_realm_default_scope(
     .execute(pool)
     .await
     .map_err(db_err)?;
-    Ok(())
+    found(set, scope_id)
 }
 
 /// Take the scope off the realm's default (or optional) scopes.
@@ -534,9 +545,11 @@ pub async fn client_scope_links(
 ) -> Result<Vec<(Uuid, bool)>, Error> {
     let mut tx = pool.begin().await.map_err(db_err)?;
     let first = sqlx::query(
-        "INSERT INTO hekatekey_keycloak_client_scopes_initialized (client_id) VALUES ($1) \
+        "INSERT INTO hekatekey_keycloak_client_scopes_initialized (client_id) \
+         SELECT client_id FROM hekatekey_oauth_clients WHERE org_id = $1 AND client_id = $2 \
          ON CONFLICT DO NOTHING",
     )
+    .bind(org_id)
     .bind(client_id)
     .execute(&mut *tx)
     .await
@@ -556,8 +569,11 @@ pub async fn client_scope_links(
         .map_err(db_err)?;
     }
     let links = sqlx::query_as(
-        "SELECT scope_id, optional FROM hekatekey_keycloak_client_scope_links WHERE client_id = $1",
+        "SELECT l.scope_id, l.optional FROM hekatekey_keycloak_client_scope_links l \
+         JOIN hekatekey_oauth_clients c ON c.client_id = l.client_id \
+         WHERE c.org_id = $1 AND l.client_id = $2",
     )
+    .bind(org_id)
     .bind(client_id)
     .fetch_all(&mut *tx)
     .await
@@ -566,16 +582,20 @@ pub async fn client_scope_links(
     Ok(links)
 }
 
-/// Give the client the scope as a default or optional one.
+/// Give the client the scope, one of its organization's, as a default or
+/// optional one.
 pub async fn set_client_scope_link(
     pool: &PgPool,
     client_id: &str,
     scope_id: Uuid,
     optional: bool,
 ) -> Result<(), Error> {
-    sqlx::query(
+    let set = sqlx::query(
         "INSERT INTO hekatekey_keycloak_client_scope_links (client_id, scope_id, optional) \
-         VALUES ($1, $2, $3) ON CONFLICT (client_id, scope_id) DO UPDATE SET optional = EXCLUDED.optional",
+         SELECT c.client_id, s.scope_id, $3 FROM hekatekey_oauth_clients c \
+         JOIN hekatekey_keycloak_client_scopes s ON s.org_id = c.org_id \
+         WHERE c.client_id = $1 AND s.scope_id = $2 \
+         ON CONFLICT (client_id, scope_id) DO UPDATE SET optional = EXCLUDED.optional",
     )
     .bind(client_id)
     .bind(scope_id)
@@ -583,7 +603,19 @@ pub async fn set_client_scope_link(
     .execute(pool)
     .await
     .map_err(db_err)?;
-    Ok(())
+    if set.rows_affected() == 0 {
+        let known: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM hekatekey_oauth_clients WHERE client_id = $1)",
+        )
+        .bind(client_id)
+        .fetch_one(pool)
+        .await
+        .map_err(db_err)?;
+        if !known {
+            return Err(Error::not_found("Client", client_id));
+        }
+    }
+    found(set, scope_id)
 }
 
 /// Take the scope off the client's default (or optional) scopes.

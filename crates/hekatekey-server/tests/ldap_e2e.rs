@@ -1729,7 +1729,9 @@ async fn scim_does_not_change_what_the_directory_keeps() {
 /// A realm's directory comes with it, and its users stay who they were.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_imported_realm_keeps_its_directorys_users() {
-    use hekatekey_identity::keycloak_import::{parse_realm_export, plan_import, ImportRun};
+    use hekatekey_identity::keycloak_import::{
+        parse_realm_export, plan_import, ImportRun, TotpSeeds,
+    };
 
     const DIRECTORY: &str = "5f0c6d7e-52f5-4a3c-8a39-0f6bd6a7c0de";
     let world = world!("ldap_import");
@@ -1768,7 +1770,7 @@ async fn an_imported_realm_keeps_its_directorys_users() {
     let export = parse_realm_export(export.to_string().as_bytes()).unwrap();
     let plan = plan_import(&export, &Default::default(), &mut String::new);
     let importer = world.app.state.storage().keycloak_importer.clone().unwrap();
-    let (policy, run) = (Default::default(), ImportRun::default());
+    let (policy, run) = (Default::default(), ImportRun::new(TotpSeeds::AsTheyCame));
     let import = || importer.import(&plan, &policy, &run);
     let summary = import().await.unwrap();
     assert_eq!((summary.directories_created, summary.users_linked), (1, 1));
