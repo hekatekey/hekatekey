@@ -4,10 +4,12 @@
 //! - SAML 2.0 Metadata XML parsing and generation ([`metadata`])
 //! - Phase 1 — Service Provider (SP / Enterprise SSO Broker) ([`sp`])
 //! - Phase 2 — Identity Provider (IdP) ([`idp`])
+//! - The signing keys and how they are rolled over ([`keys`])
 //! - Domain models & storage port traits ([`models`], [`store`])
 
 pub mod c14n;
 pub mod idp;
+pub mod keys;
 pub mod metadata;
 pub mod models;
 pub mod sp;
@@ -26,18 +28,21 @@ pub use idp::{
 };
 pub use metadata::{generate_idp_metadata, generate_sp_metadata, parse_idp_metadata};
 pub use models::{
-    validate_alias, validate_entity_id, validate_http_url, validate_x509_cert_pem,
-    NewSamlIdentityProvider, NewSamlServiceProvider, ParsedAuthnRequest, ParsedIdpMetadata,
-    ParsedLogoutRequest, SamlAuthRequestRecord, SamlBinding, SamlIdentityProvider,
-    SamlServiceProvider, UpdateSamlIdentityProvider, UpdateSamlServiceProvider,
-    ValidatedSamlAssertion,
+    validate_alias, validate_entity_id, validate_http_url, validate_signing_certs,
+    validate_x509_cert_pem, NewSamlIdentityProvider, NewSamlServiceProvider, ParsedAuthnRequest,
+    ParsedIdpMetadata, ParsedLogoutRequest, SamlAuthRequestRecord, SamlBinding,
+    SamlIdentityProvider, SamlServiceProvider, UpdateSamlIdentityProvider,
+    UpdateSamlServiceProvider, ValidatedSamlAssertion,
 };
 pub use sp::{
     build_authn_request, encode_post_binding, encode_redirect_binding, generate_saml_id,
     validate_saml_response, validate_saml_response_xml, AuthnRequestParams,
     SamlResponseValidationParams, DEFAULT_SAML_CLOCK_SKEW_SECONDS,
 };
-pub use store::{SamlProviderStore, SamlRequestStore, SamlServiceProviderStore, SamlStorage};
+pub use store::{
+    KeyStepOutcome, SamlProviderStore, SamlRequestStore, SamlServiceProviderStore,
+    SamlSigningKeyStore, SamlStorage,
+};
 pub use xmldsig::{
     build_self_signed_cert, cert_pem_to_base64_body, der_to_pem, extract_public_key_from_der,
     extract_public_key_from_pem, parse_x509_cert_der, sign_enveloped_xml,
@@ -273,7 +278,7 @@ mod tests {
                 &built.base64,
                 &SamlResponseValidationParams {
                     idp_entity_id: "https://idp.example.com",
-                    idp_x509_cert_pem: signer.cert_pem(),
+                    idp_x509_certs_pem: &[signer.cert_pem().to_string()],
                     sp_entity_id: "https://sp.example.com/saml/acme/metadata",
                     acs_url: "https://sp.example.com/saml/acme/okta/acs",
                     expected_in_response_to: Some("_req_123"),
@@ -346,7 +351,7 @@ mod tests {
             &wrapped,
             &SamlResponseValidationParams {
                 idp_entity_id: "https://idp.example.com",
-                idp_x509_cert_pem: signer.cert_pem(),
+                idp_x509_certs_pem: &[signer.cert_pem().to_string()],
                 sp_entity_id: "https://sp.example.com/metadata",
                 acs_url: "https://sp.example.com/acs",
                 expected_in_response_to: Some("_req_xsw"),
@@ -402,7 +407,7 @@ mod tests {
             &with_dup,
             &SamlResponseValidationParams {
                 idp_entity_id: "https://idp.example.com",
-                idp_x509_cert_pem: signer.cert_pem(),
+                idp_x509_certs_pem: &[signer.cert_pem().to_string()],
                 sp_entity_id: "https://sp.example.com/metadata",
                 acs_url: "https://sp.example.com/acs",
                 expected_in_response_to: Some("_req_dup"),
@@ -453,7 +458,7 @@ mod tests {
             &tampered,
             &SamlResponseValidationParams {
                 idp_entity_id: "https://idp.example.com",
-                idp_x509_cert_pem: signer.cert_pem(),
+                idp_x509_certs_pem: &[signer.cert_pem().to_string()],
                 sp_entity_id: "https://sp.example.com/metadata",
                 acs_url: "https://sp.example.com/acs",
                 expected_in_response_to: Some("_req_tamper"),
@@ -502,7 +507,7 @@ mod tests {
 
         let base_params = SamlResponseValidationParams {
             idp_entity_id: "https://idp.example.com",
-            idp_x509_cert_pem: signer.cert_pem(),
+            idp_x509_certs_pem: &[signer.cert_pem().to_string()],
             sp_entity_id: "https://sp.example.com/metadata",
             acs_url: "https://sp.example.com/acs",
             expected_in_response_to: Some("_req_1"),
@@ -546,7 +551,8 @@ mod tests {
 
         // 5. Untrusted signing cert (even though valid cert is embedded in XML KeyInfo!)
         let mut wrong_cert = base_params.clone();
-        wrong_cert.idp_x509_cert_pem = other_signer.cert_pem();
+        let untrusted = [other_signer.cert_pem().to_string()];
+        wrong_cert.idp_x509_certs_pem = &untrusted;
         assert!(matches!(
             validate_saml_response_xml(&built.xml, &wrong_cert).unwrap_err(),
             SamlError::InvalidSignature(_)
@@ -560,7 +566,7 @@ mod tests {
             "https://idp.example.com/saml/acme/idp",
             "https://idp.example.com/saml/acme/idp/sso",
             Some("https://idp.example.com/saml/acme/idp/slo"),
-            signer.cert_pem(),
+            &[signer.cert_pem()],
         )
         .unwrap();
         let parsed = parse_idp_metadata(&idp_xml).unwrap();
@@ -618,6 +624,67 @@ mod tests {
     }
 
     #[test]
+    fn metadata_import_keeps_every_signing_certificate() {
+        let [first, second, encryption] = ["one", "two", "three"].map(|cn| {
+            test_signer(SigningAlgorithm::Rs256, cn)
+                .cert_pem()
+                .to_string()
+        });
+        let metadata = |certs: &[&str]| {
+            generate_idp_metadata("https://idp.test", "https://idp.test/sso", None, certs).unwrap()
+        };
+        let trusted = |xml: &str| parse_idp_metadata(xml).map(|idp| idp.x509_certs_pem);
+        let clean = |certs: &[&str]| -> Vec<String> {
+            certs.iter().map(|cert| cert.trim().to_string()).collect()
+        };
+
+        let both = metadata(&[&first, &second]);
+        assert_eq!(
+            both.matches("<md:KeyDescriptor use=\"signing\">").count(),
+            2
+        );
+        let expected = clean(&[&first, &second]);
+        assert_eq!(der_of(&trusted(&both).unwrap()), der_of(&expected));
+
+        // Without `use` a certificate signs too, beside one that says so.
+        let unmarked = both.replacen(" use=\"signing\"", "", 1);
+        assert_eq!(der_of(&trusted(&unmarked).unwrap()), der_of(&expected));
+
+        // One for encryption never signs; one published twice counts once.
+        let mixed = metadata(&[&encryption, &first, &first]).replacen(
+            "use=\"signing\"",
+            "use=\"encryption\"",
+            1,
+        );
+        assert_eq!(der_of(&trusted(&mixed).unwrap()), der_of(&clean(&[&first])));
+        let only_encryption =
+            metadata(&[&encryption]).replacen("use=\"signing\"", "use=\"encryption\"", 1);
+        assert!(trusted(&only_encryption).is_err());
+    }
+
+    fn der_of(certs: &[String]) -> Vec<Vec<u8>> {
+        certs
+            .iter()
+            .map(|cert| parse_x509_cert_der(cert).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_list_of_certificates_is_bounded_and_one_per_entry() {
+        let certs: Vec<String> = (0..=models::MAX_SIGNING_CERTS)
+            .map(|n| {
+                test_signer(SigningAlgorithm::Es256, &n.to_string())
+                    .cert_pem()
+                    .to_string()
+            })
+            .collect();
+        assert!(validate_signing_certs(&certs[1..]).is_ok());
+        assert!(validate_signing_certs(&certs).is_err());
+        assert!(validate_signing_certs::<String>(&[]).is_err());
+        assert!(validate_signing_certs(&[certs[..2].join("\n")]).is_err());
+    }
+
+    #[test]
     fn xsw_assertion_hidden_in_extensions_and_sha1_rejected() {
         let now = Utc::now();
         let signer = test_signer(SigningAlgorithm::Rs256, "https://idp.example.com");
@@ -655,7 +722,7 @@ mod tests {
             &moved,
             &SamlResponseValidationParams {
                 idp_entity_id: "https://idp.example.com",
-                idp_x509_cert_pem: signer.cert_pem(),
+                idp_x509_certs_pem: &[signer.cert_pem().to_string()],
                 sp_entity_id: "https://sp.example.com/metadata",
                 acs_url: "https://sp.example.com/acs",
                 expected_in_response_to: Some("_req_ext"),
@@ -679,7 +746,7 @@ mod tests {
             &sha1_downgraded,
             &SamlResponseValidationParams {
                 idp_entity_id: "https://idp.example.com",
-                idp_x509_cert_pem: signer.cert_pem(),
+                idp_x509_certs_pem: &[signer.cert_pem().to_string()],
                 sp_entity_id: "https://sp.example.com/metadata",
                 acs_url: "https://sp.example.com/acs",
                 expected_in_response_to: Some("_req_ext"),
@@ -727,7 +794,7 @@ mod tests {
 
         let mut params = SamlResponseValidationParams {
             idp_entity_id: "https://idp.example.com",
-            idp_x509_cert_pem: signer.cert_pem(),
+            idp_x509_certs_pem: &[signer.cert_pem().to_string()],
             sp_entity_id: "https://sp.example.com/metadata",
             acs_url: "https://sp.example.com/acs",
             expected_in_response_to: Some("_req_resp_only"),
@@ -801,6 +868,6 @@ mod tests {
             .find(|c| c.is_element() && c.tag_name().name() == "Signature")
             .unwrap();
         let key = extract_public_key_from_pem(signer.cert_pem()).unwrap();
-        verify_enveloped_signature(root, sig, &key).expect("logout response signature verifies");
+        verify_enveloped_signature(root, sig, &[key]).expect("logout response signature verifies");
     }
 }

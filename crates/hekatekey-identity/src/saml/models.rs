@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
-use super::xmldsig::extract_public_key_from_pem;
+use super::xmldsig::{extract_public_key_from_pem, parse_x509_cert_der};
 use super::{SamlError, NAMEID_FORMAT_EMAIL};
 
 /// SAML 2.0 transport binding.
@@ -30,7 +30,8 @@ pub struct SamlIdentityProvider {
     pub display_name: String,
     pub entity_id: String,
     pub sso_url: String,
-    pub x509_cert_pem: String,
+    /// The certificates it may sign with: several while it changes keys.
+    pub x509_certs_pem: Vec<String>,
     pub name_id_format: String,
     pub want_assertions_signed: bool,
     pub enabled: bool,
@@ -47,7 +48,8 @@ pub struct NewSamlIdentityProvider {
     pub display_name: String,
     pub entity_id: String,
     pub sso_url: String,
-    pub x509_cert_pem: String,
+    /// The certificates it may sign with: several while it changes keys.
+    pub x509_certs_pem: Vec<String>,
     pub name_id_format: String,
     pub want_assertions_signed: bool,
     pub enabled: bool,
@@ -60,7 +62,8 @@ pub struct UpdateSamlIdentityProvider {
     pub display_name: String,
     pub entity_id: String,
     pub sso_url: String,
-    pub x509_cert_pem: String,
+    /// The certificates it may sign with: several while it changes keys.
+    pub x509_certs_pem: Vec<String>,
     pub name_id_format: String,
     pub want_assertions_signed: bool,
     pub enabled: bool,
@@ -130,7 +133,8 @@ pub struct ParsedIdpMetadata {
     pub entity_id: String,
     pub sso_redirect_url: Option<String>,
     pub sso_post_url: Option<String>,
-    pub x509_cert_pem: String,
+    /// The certificates it may sign with: several while it changes keys.
+    pub x509_certs_pem: Vec<String>,
     pub name_id_formats: Vec<String>,
 }
 
@@ -246,7 +250,38 @@ pub fn validate_entity_id(raw: &str) -> Result<String, SamlError> {
 }
 
 /// Validate that a PEM certificate parses cleanly and contains an RSA or P-256 public key.
+/// Only the first of several would ever be used, so more than one is refused.
 pub fn validate_x509_cert_pem(raw: &str) -> Result<String, SamlError> {
+    if raw.matches("-----BEGIN CERTIFICATE-----").count() > 1 {
+        return Err(SamlError::Validation(
+            "expected one certificate, found several".into(),
+        ));
+    }
     extract_public_key_from_pem(raw)?;
     Ok(raw.trim().to_string())
+}
+
+/// More certificates than an identity provider changing keys has; every one
+/// may be tried on every response.
+pub const MAX_SIGNING_CERTS: usize = 10;
+
+/// Validate the certificates an identity provider may sign with: each like
+/// [`validate_x509_cert_pem`], repeated ones kept once, in order.
+pub fn validate_signing_certs<S: AsRef<str>>(raw: &[S]) -> Result<Vec<String>, SamlError> {
+    let mut seen = Vec::new();
+    let mut certs = Vec::new();
+    for cert in raw {
+        let cert = validate_x509_cert_pem(cert.as_ref())?;
+        let der = parse_x509_cert_der(&cert)?;
+        if !seen.contains(&der) {
+            seen.push(der);
+            certs.push(cert);
+        }
+    }
+    if certs.is_empty() || certs.len() > MAX_SIGNING_CERTS {
+        return Err(SamlError::Validation(format!(
+            "between 1 and {MAX_SIGNING_CERTS} signing certificates are required"
+        )));
+    }
+    Ok(certs)
 }
