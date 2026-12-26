@@ -376,8 +376,8 @@ issuer = "http://127.0.0.1:{port}"
     assert_eq!(
         count(
             &pool,
-            "SELECT count(*) FROM hekatekey_users WHERE email = 'erin@acme.example.test' \
-             AND disabled_at IS NOT NULL"
+            "SELECT count(*) FROM hekatekey_users u JOIN hekatekey_memberships m USING (user_id) \
+             WHERE u.email = 'erin@acme.example.test' AND m.suspended_at IS NOT NULL"
         )
         .await,
         1

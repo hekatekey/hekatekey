@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value};
 
-use super::Refusal;
+use super::{user, Refusal};
 
 pub fn name(body: &Map<String, Value>) -> Result<String, Refusal> {
     body.get("name")
@@ -11,4 +11,10 @@ pub fn name(body: &Map<String, Value>) -> Result<String, Refusal> {
         .filter(|n| !n.is_empty())
         .map(str::to_string)
         .ok_or_else(|| Refusal::invalid("Group name is missing"))
+}
+
+/// The attributes it sets, all of them; `None` where it says nothing.
+pub fn attributes(body: &Map<String, Value>) -> Result<Option<Value>, Refusal> {
+    let given = body.get("attributes").filter(|value| !value.is_null());
+    given.map(user::attributes).transpose()
 }

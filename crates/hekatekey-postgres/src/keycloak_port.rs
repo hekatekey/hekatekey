@@ -612,6 +612,38 @@ impl KeycloakStore for PgKeycloakStore {
         tx.commit().await.map_err(db_err)
     }
 
+    async fn group_attributes(&self, org_id: Uuid) -> Result<HashMap<Uuid, Value>, Error> {
+        let rows: Vec<(Uuid, Value)> = sqlx::query_as(
+            "SELECT group_id, a.attributes FROM hekatekey_keycloak_group_attributes a \
+             JOIN hekatekey_groups USING (group_id) WHERE org_id = $1",
+        )
+        .bind(org_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(rows.into_iter().collect())
+    }
+
+    async fn set_group_attributes(
+        &self,
+        org_id: Uuid,
+        group_id: Uuid,
+        attributes: &Value,
+    ) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO hekatekey_keycloak_group_attributes (group_id, attributes) \
+             SELECT group_id, $3 FROM hekatekey_groups WHERE org_id = $1 AND group_id = $2 \
+             ON CONFLICT (group_id) DO UPDATE SET attributes = EXCLUDED.attributes",
+        )
+        .bind(org_id)
+        .bind(group_id)
+        .bind(attributes)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     async fn client_extras(&self, client_id: &str) -> Result<Option<Value>, Error> {
         sqlx::query_scalar(
             "SELECT extras FROM hekatekey_keycloak_client_extras WHERE client_id = $1",

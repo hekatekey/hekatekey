@@ -281,7 +281,8 @@ async fn keycloak_users_sign_in_with_their_original_passwords_and_are_rehashed()
     assert_eq!(backend_members, 1, "bob is in /engineering/backend");
     let erin_disabled = count(
         &pool,
-        "SELECT count(*) FROM hekatekey_users WHERE email = 'erin@acme.example.test' AND disabled_at IS NOT NULL",
+        "SELECT count(*) FROM hekatekey_users u JOIN hekatekey_memberships m USING (user_id) \
+         WHERE u.email = 'erin@acme.example.test' AND m.suspended_at IS NOT NULL",
     )
     .await;
     assert_eq!(erin_disabled, 1);
@@ -581,6 +582,36 @@ async fn a_partial_export_with_masked_secrets_gets_a_fresh_secret_once() {
         again.generated_secrets.is_empty(),
         "the secret is not rotated by a re-run"
     );
+    db.cleanup().await;
+}
+
+/// What the Admin API shows of a role and of a client is there.
+#[tokio::test]
+async fn a_role_keeps_its_attributes_and_a_client_its_notes() {
+    let Some((pool, db)) = isolated_pool("notes").await else {
+        return;
+    };
+    let mut realm: serde_json::Value = serde_json::from_slice(FIXTURE).unwrap();
+    let roles = realm["roles"]["realm"].as_array_mut().unwrap();
+    let role = roles.iter_mut().find(|role| role["name"] == "app-admin");
+    role.unwrap()["attributes"] = serde_json::json!({ "shift": ["night"] });
+    let clients = realm["clients"].as_array_mut().unwrap();
+    let webapp = clients.iter_mut().find(|c| c["clientId"] == "webapp");
+    let webapp = webapp.unwrap();
+    webapp["description"] = "The front".into();
+    webapp["attributes"]["acme.owner"] = "ops".into();
+    let export = parse_realm_export(realm.to_string().as_bytes()).unwrap();
+    let plan = plan_import(&export, &options(), &mut || "generated".to_string());
+    import(&pool, &plan, &administrator_policy(), &ImportRun::default())
+        .await
+        .unwrap();
+    let kept = "SELECT count(*) FROM hekatekey_keycloak_client_extras \
+                WHERE extras ->> 'description' = 'The front' \
+                AND extras -> 'attributes' ->> 'acme.owner' = 'ops'";
+    assert_eq!(count(&pool, kept).await, 1);
+    let kept = "SELECT count(*) FROM hekatekey_keycloak_roles \
+                WHERE name = 'app-admin' AND attributes = '{\"shift\": [\"night\"]}'";
+    assert_eq!(count(&pool, kept).await, 1);
     db.cleanup().await;
 }
 

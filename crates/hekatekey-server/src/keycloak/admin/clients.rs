@@ -219,7 +219,7 @@ fn fapi_profile(
 
 /// Whether `admin` may change a client's policy from `current` to `wanted`,
 /// and whether that policy holds together.
-fn check_policy(
+pub(super) fn check_policy(
     admin: &Admin,
     current: &StoredClientPolicy,
     wanted: &StoredClientPolicy,

@@ -364,6 +364,18 @@ pub trait KeycloakStore: Send + Sync {
     /// Rename a group; SCIM readers see a new version of it.
     async fn rename_group(&self, org_id: Uuid, group_id: Uuid, name: &str) -> Result<(), Error>;
 
+    /// The attributes of the organization's groups that have any stored.
+    async fn group_attributes(&self, org_id: Uuid) -> Result<HashMap<Uuid, Value>, Error>;
+
+    /// Replace the attributes of a group of the organization; nothing
+    /// happens to another's.
+    async fn set_group_attributes(
+        &self,
+        org_id: Uuid,
+        group_id: Uuid,
+        attributes: &Value,
+    ) -> Result<(), Error>;
+
     /// The parts of a client's representation its metadata has no field for.
     async fn client_extras(&self, client_id: &str) -> Result<Option<Value>, Error>;
 

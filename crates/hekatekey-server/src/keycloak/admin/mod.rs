@@ -40,6 +40,7 @@
 mod attack;
 mod clients;
 mod components;
+mod contents;
 mod credentials;
 mod events;
 mod groups;

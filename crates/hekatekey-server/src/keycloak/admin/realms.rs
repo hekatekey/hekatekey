@@ -6,11 +6,12 @@
 //! written (`hekatekey_identity::keycloak_storage`) and read back, as
 //! Terraform and the admin client expect. A kept field that asks for what
 //! this server does not do is named in the answer's `Hekatekey-Without-Effect`
-//! header (`hekatekey_identity::keycloak_realm`). Embedded collections (`users`, `clients`,
-//! `roles`, `groups`, ...) are managed through their own endpoints, as in
-//! Keycloak's `RealmAdminResource.updateRealm`, and are not kept.
+//! header (`hekatekey_identity::keycloak_realm`). What the representation of a
+//! new realm holds (`users`, `clients`, `roles`, `groups`, ...) is created
+//! with it ([`super::contents`]); later it is managed through its own
+//! endpoints, as in Keycloak's `RealmAdminResource.updateRealm`.
 
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -18,6 +19,7 @@ use chrono::{DateTime, Utc};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::browser_headers::BrowserHeaders;
 use hekatekey_identity::brute_force::{is_brute_force, BruteForce};
+use hekatekey_identity::keycloak_import::{ImportPlan, NewRealm};
 use hekatekey_identity::keycloak_realm::{self, REALM_COLLECTIONS};
 use hekatekey_identity::keycloak_storage::KeycloakRealm;
 use hekatekey_identity::languages;
@@ -28,9 +30,10 @@ use hekatekey_identity::storage::SettingsScope;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
+use super::clients::actor;
 use super::{
-    created, db, find_realm, log_without_effect, object, realm_name, without_effect, Admin,
-    KcError, KcResult, Realm, MASTER_REALM,
+    contents, created, db, find_realm, log_without_effect, object, realm_name, without_effect,
+    Admin, KcError, KcResult, Realm, MASTER_REALM,
 };
 use crate::auth::admin_routes::sign_out_organization;
 use crate::keycloak::mail;
@@ -383,9 +386,43 @@ async fn try_settings(
         .map_err(|e| KcError::internal("reading settings", e))?
         .global();
     let (before, version) = own_settings(state, org_id).await?;
-    let in_force = before.apply(&deployment);
+    let settings = changed_settings(admin, &before, &deployment, body)?;
+    if settings == before {
+        return Ok(true);
+    }
+    if !admin.operator {
+        return Err(KcError::forbidden());
+    }
+    let document = serde_json::to_value(&settings)
+        .map_err(|e| KcError::internal("writing organization settings", e))?;
+    let by = actor(admin);
+    let scope = SettingsScope::Organization(org_id);
+    let store = &state.settings.store;
+    if store
+        .replace(scope, &document, version, by)
+        .await?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    state
+        .settings
+        .reload()
+        .await
+        .map_err(|e| KcError::internal("reloading settings", e))?;
+    Ok(true)
+}
+
+/// `before`, an organization's own settings, with what `body` changes.
+fn changed_settings(
+    admin: &Admin,
+    before: &OrganizationSettings,
+    deployment: &EffectiveSettings,
+    body: &Map<String, Value>,
+) -> KcResult<OrganizationSettings> {
+    let in_force = before.apply(deployment);
     let mut settings = before.clone();
-    set_lifetimes(body, &mut settings, &in_force, &deployment)?;
+    set_lifetimes(body, &mut settings, &in_force, deployment)?;
     set_policies(body, &mut settings, &in_force)?;
     set_pages(body, &mut settings, &in_force)?;
     let algorithm = body
@@ -424,36 +461,10 @@ async fn try_settings(
     ) {
         settings.registration_email_as_username = Some(email);
     }
-    if settings == before {
-        return Ok(true);
-    }
-    if !admin.operator {
-        return Err(KcError::forbidden());
-    }
     settings
         .validate()
         .map_err(|e| KcError::bad_request(format!("{:?}", e.0)))?;
-    let document = serde_json::to_value(&settings)
-        .map_err(|e| KcError::internal("writing organization settings", e))?;
-    let by = match &admin.principal {
-        Principal::User { user_id, .. } => Some(*user_id),
-        _ => None,
-    };
-    let scope = SettingsScope::Organization(org_id);
-    let store = &state.settings.store;
-    if store
-        .replace(scope, &document, version, by)
-        .await?
-        .is_none()
-    {
-        return Ok(false);
-    }
-    state
-        .settings
-        .reload()
-        .await
-        .map_err(|e| KcError::internal("reloading settings", e))?;
-    Ok(true)
+    Ok(settings)
 }
 
 struct SignInSwitches {
@@ -506,7 +517,17 @@ async fn keep_fields(
     org_id: Uuid,
     body: &Map<String, Value>,
 ) -> KcResult<()> {
-    let mut document = state.keycloak().realm_document(org_id).await?;
+    let kept = state.keycloak().realm_document(org_id).await?;
+    let document = kept_document(kept, body);
+    state
+        .keycloak()
+        .set_realm_document(org_id, &document)
+        .await?;
+    Ok(())
+}
+
+/// `document` with the fields of `body` to keep, see [`keep_fields`].
+fn kept_document(mut document: Value, body: &Map<String, Value>) -> Value {
     if let Some(obj) = document.as_object_mut() {
         obj.retain(|key, _| !is_setting(key));
     }
@@ -521,11 +542,7 @@ async fn keep_fields(
         }
         document[key] = value.clone();
     }
-    state
-        .keycloak()
-        .set_realm_document(org_id, &document)
-        .await?;
-    Ok(())
+    document
 }
 
 /// Whether `field` has a place of its own: the mail server, or a setting of
@@ -684,16 +701,27 @@ fn check_fields(body: &Map<String, Value>) -> KcResult<()> {
     }
 }
 
-/// Create a realm: a new organization with that slug. Platform operators
+/// The largest representation of a new realm: larger than any other body,
+/// since it has the realm's users and clients in it.
+const MAX_REALM_BYTES: usize = 8 * 1024 * 1024;
+
+/// Create a realm: a new organization with that slug and all that the
+/// representation holds ([`contents`]), or none of it. Platform operators
 /// only (a realm is a tenant of the platform).
 pub(super) async fn create(
     State(state): State<HekatekeyState>,
     admin: Admin,
-    Json(body): Json<Value>,
+    request: Request,
 ) -> KcResult<Response> {
+    // Before a body of that size is read.
     if !admin.operator {
         return Err(KcError::forbidden());
     }
+    let mut request = request;
+    DefaultBodyLimit::max(MAX_REALM_BYTES).apply(&mut request);
+    let Json(body) = Json::<Value>::from_request(request, &state)
+        .await
+        .map_err(|rejection| KcError::raw(rejection.into_response()))?;
     let body = object(body)?;
     check_fields(&body)?;
     let name = body
@@ -705,70 +733,79 @@ pub(super) async fn create(
     if find_realm(&state, &name).await?.is_some() {
         return Err(KcError::conflict("Conflict detected. See logs for details"));
     }
-    let display = body
+    let display_name = body
         .get("displayName")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&name)
         .to_string();
-    // Before anything is created.
-    sign_in_switches(&body)?;
-    let mail = mail::change(&body, None).map_err(KcError::bad_request)?;
-    let org = state.orgs.create_organization(&display).await?;
-    if let Err(e) = state
-        .storage
-        .oidc
-        .set_organization_slug(org.org_id, Some(&name))
+    let deployment = state
+        .settings
+        .reload()
         .await
-    {
-        let _ = state.orgs.delete_organization(org.org_id).await;
-        return Err(match e.status_code() {
-            400 => KcError::conflict("Conflict detected. See logs for details"),
-            _ => KcError::internal("setting a realm name", e),
-        });
-    }
-    admin
-        .audit(
-            &state,
-            org.org_id,
-            AuditEventType::OrganizationCreated,
-            None,
-            json!({ "name": display }),
-        )
-        .await;
-    if let Some(at) = not_before {
-        state
-            .storage
-            .admin
-            .set_tokens_not_before(org.org_id, at)
-            .await?;
-    }
-    if body.get("enabled") == Some(&Value::Bool(false)) {
-        set_enabled(&state, &admin, org.org_id, false).await?;
-    }
-    let applied = async {
-        let mail = mail.map(|mail| mail.seal(&state, org.org_id)).transpose()?;
-        apply_settings(&state, &admin, org.org_id, &body).await?;
-        if let Some(Some(server)) = &mail {
-            let store = state.keycloak();
-            store
-                .set_realm_mail_server(org.org_id, Some(server))
-                .await?;
-        }
-        Ok(())
+        .map_err(|e| KcError::internal("reading settings", e))?
+        .global();
+    let own = OrganizationSettings::default();
+    let settings = changed_settings(&admin, &own, &deployment, &body)?;
+    let in_force = settings.apply(&deployment);
+    let (plan, left_out) = contents::plan(&state, &admin, &name, &in_force, &body).await?;
+
+    let org_id = Uuid::now_v7();
+    let mail = mail::change(&body, None).map_err(KcError::bad_request)?;
+    let mail = mail.map(|mail| mail.seal(&state, org_id)).transpose()?;
+    let settings = if settings == own {
+        json!({})
+    } else {
+        serde_json::to_value(&settings)
+            .map_err(|e| KcError::internal("writing organization settings", e))?
     };
-    if let Err(e) = applied.await {
-        let _ = state.orgs.delete_organization(org.org_id).await;
-        return Err(e);
+    let enabled = body.get("enabled") != Some(&Value::Bool(false));
+    let plan = ImportPlan {
+        display_name: display_name.clone(),
+        ..plan
+    };
+    let new_realm = NewRealm {
+        org_id,
+        created_by: actor(&admin),
+        settings,
+        mail_server: mail.flatten(),
+        tokens_not_before: not_before.flatten(),
+        enabled,
+        document: kept_document(json!({}), &body),
+    };
+    let summary = contents::write(&state, &in_force, &plan, new_realm).await?;
+    state
+        .settings
+        .reload()
+        .await
+        .map_err(|e| KcError::internal("reloading settings", e))?;
+
+    let created_event = AuditEventType::OrganizationCreated;
+    // The answer has no place for what was left out: the log has.
+    let told = json!({
+        "name": display_name,
+        "clients": summary.clients_created,
+        "roles": summary.roles,
+        "groups": summary.groups,
+        "users": summary.users_created,
+        "leftOut": left_out,
+    });
+    admin.audit(&state, org_id, created_event, None, told).await;
+    if !enabled {
+        let event = AuditEventType::OrganizationSuspended;
+        admin.audit(&state, org_id, event, None, json!({})).await;
     }
-    keep_fields(&state, org.org_id, &body).await?;
-    tracing::info!(org_id = %org.org_id, actor = %admin.principal.audit_id(), "keycloak admin: realm created");
-    // Keycloak would create what the realm holds; here it has its own
-    // endpoints, and `hekatekey import`.
+    tracing::info!(%org_id, actor = %admin.principal.audit_id(), "keycloak admin: realm created");
+    if !left_out.is_empty() {
+        tracing::warn!(
+            realm = name,
+            ?left_out,
+            "keycloak admin: not in the new realm"
+        );
+    }
     let mut inert = keycloak_realm::realm_without_effect(&body);
-    inert.extend(keycloak_realm::realm_contents(&body));
-    inert.extend(idle_framing(&state, org.org_id, &body).await?);
-    inert.extend(contradictions(&state, org.org_id, &body).await?);
+    inert.extend(idle_framing(&state, org_id, &body).await?);
+    inert.extend(contradictions(&state, org_id, &body).await?);
     log_without_effect("realm", &name, &inert);
     let response = created(&state, &format!("/admin/realms/{name}")).await;
     Ok(without_effect(response, &inert))
