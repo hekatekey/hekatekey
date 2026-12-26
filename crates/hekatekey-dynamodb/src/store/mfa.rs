@@ -206,10 +206,16 @@ impl MfaStore for DynamoMfaStore {
         let codes: Vec<String> = (0..count)
             .map(|_| generate_backup_code_plaintext())
             .collect();
-        let hashes = codes
-            .iter()
-            .map(|code| hash_backup_code(code))
-            .collect::<Result<Vec<_>, _>>()?;
+        // Argon2id is slow on purpose: off the async threads.
+        let to_hash = codes.clone();
+        let hashes = tokio::task::spawn_blocking(move || {
+            to_hash
+                .iter()
+                .map(|code| hash_backup_code(code))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .await
+        .map_err(|e| Error::Internal(e.to_string()))??;
         let mut tx = Tx::new();
         let active = Expr::new("attribute_exists(confirmed_at)");
         let active = tx.check(&self.table, mfa_key(user_id), active);
@@ -228,7 +234,14 @@ impl MfaStore for DynamoMfaStore {
                 return Ok(false);
             };
             let hashes = item.strings("code_hashes")?;
-            let matching = hashes.iter().position(|h| verify_backup_code_hash(code, h));
+            let (code, stored) = (code.to_string(), hashes.clone());
+            let matching = tokio::task::spawn_blocking(move || {
+                stored
+                    .iter()
+                    .position(|hash| verify_backup_code_hash(&code, hash))
+            })
+            .await
+            .map_err(|e| Error::Internal(e.to_string()))?;
             let Some(index) = matching else {
                 return Ok(false);
             };

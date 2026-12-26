@@ -230,3 +230,32 @@ async fn only_authenticated_callers_get_one_in_their_algorithm() {
         .is_none());
     db.cleanup().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_signed_response_has_the_scopes_the_members_role_holds_now() {
+    let Some((pool, db)) = isolated_pool("introspection_jwt_role").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let user = signup(&app, "ada@example.com", "Acme").await;
+    let (key_id, key) = create_api_key(&app, &user.api, json!(["reports:read"])).await;
+    let (_, _, pair) = call(user.api.post(app.url("/auth/token"))).await;
+    let access = pair["access_token"].as_str().unwrap();
+    for (role, scope) in [
+        ("owner", "reports:read reports:write"),
+        ("viewer", "reports:read"),
+    ] {
+        sqlx::query("UPDATE hekatekey_memberships SET role = $1")
+            .bind(role)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let basic = Some((key_id.as_str(), secret_of(&key)));
+        let basic = basic.as_ref().map(|(id, secret)| (*id, secret.as_str()));
+        let (status, _, body) = introspect_jwt(&app, basic, access).await;
+        assert_eq!(status, 200, "{body}");
+        let claims = verify_with_jwks(&app, &body).await;
+        assert_eq!(claims["token_introspection"]["scope"], scope, "{role}");
+    }
+    db.cleanup().await;
+}

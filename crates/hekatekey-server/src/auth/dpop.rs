@@ -84,11 +84,12 @@ pub struct DpopService {
 
 /// Where a proof is being verified.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProofSite {
+pub(crate) enum ProofSite<'a> {
     /// The token endpoint or `POST /auth/token`: server nonces apply.
     TokenEndpoint,
-    /// This server's own API, as a protected resource.
-    Resource,
+    /// This server's own API, as a protected resource, with an access token
+    /// bound to the key of this thumbprint.
+    Resource { bound_to: &'a str },
 }
 
 impl DpopService {
@@ -118,7 +119,7 @@ impl DpopService {
             .map(|key| NonceIssuer::new(**key, dpop.nonce_rotation.num_seconds()))
     }
 
-    fn verifier(&self, config: &TokenConfig, site: ProofSite) -> DpopVerifier {
+    fn verifier(&self, config: &TokenConfig, site: ProofSite<'_>) -> DpopVerifier {
         let dpop = &config.settings.dpop;
         let policy = DpopPolicy {
             algorithms: dpop.algorithms.clone(),
@@ -150,7 +151,7 @@ impl DpopService {
         method: &str,
         path: &str,
         access_token: Option<&str>,
-        site: ProofSite,
+        site: ProofSite<'_>,
     ) -> Result<Option<VerifiedProof>, DpopError> {
         let Some(proof) = proof_from_headers(headers)? else {
             return Ok(None);
@@ -160,6 +161,10 @@ impl DpopService {
             method,
             url: &url,
             access_token,
+            bound_to: match site {
+                ProofSite::TokenEndpoint => None,
+                ProofSite::Resource { bound_to } => Some(bound_to),
+            },
         };
         let verified = self
             .verifier(config, site)
