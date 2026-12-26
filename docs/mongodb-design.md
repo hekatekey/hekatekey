@@ -40,7 +40,9 @@ One collection per PostgreSQL table, with the same name without the
 is unbounded (group members, sessions, tokens) is never an array.
 
 Tables that only extend one row are merged into it when they are always read
-with it: an OAuth client holds its policy, a SCIM user its external ids.
+with it: a SCIM user holds its external ids, and an account's password the
+previous ones the policy keeps, newest first. The policy of an OAuth client
+stays apart: a client known by its metadata document has one and is not stored.
 Password hashes, TOTP secrets and client secrets keep collections of their own,
 so no profile query can return them.
 
@@ -70,23 +72,61 @@ account that has none, simply has no document, so no partial index is needed.
 | Area | Unique value |
 |---|---|
 | Accounts | email, across the deployment |
-| Organizations | slug; custom domain; the settings document of an organization |
-| Members | user name per organization, for SCIM and for Keycloak; SCIM group name per organization |
+| Organizations | slug; custom domain |
+| Members | user name per organization, one for SCIM and Keycloak |
+| Client names | per organization, one kind for OAuth client ids, Keycloak client ids and SAML entity ids |
+| Provider aliases | per organization, one kind for OpenID Connect and SAML |
 | Credentials found by hash | invitation, password reset, MFA challenge, WebAuthn challenge, SCIM token, initial access token, registration token |
 | WebAuthn | credential id |
-| Pending work | one password reset per account |
 | Grants | device user code; CIBA approval id |
 | Agents | one per client |
 | Resource servers | organization, or none, and URI |
-| Identity providers | alias per organization; provider and external subject |
-| SAML | alias and entity id of a provider, each per organization |
+| Federated accounts | provider and external subject, for each protocol |
+| SAML clients | name in the URL of an IdP-initiated sign-in, per organization |
 | Signing keys | one active and one next: per algorithm for tokens, one pair for SAML; one active for security events |
 | Shared signals | event id; delivery `jti`; stream and event |
 | Hosted pages | one active template per scope and page; one active stylesheet per scope |
-| Keycloak | client; role name per organization and client; client scope name per organization; service account per client, and its user name per organization |
+| Keycloak | role name per organization and client; client scope name per organization; service account per client, and its user name per organization |
 
-The custom domain is compared as `custom_domain::host_name` normalizes it, as
-on PostgreSQL. The transaction that writes the settings takes it.
+Names that span two tables on PostgreSQL, where a lock and a query keep them
+apart, are one kind here. A client whose ids are the same string takes it once.
+PostgreSQL also lets the Keycloak id of one client be the OAuth id of another;
+here the second one is refused. The name of the built-in client is refused
+before.
+
+These are composite primary keys instead: a lockout, by account and organization
+or none; a participant of a SAML session, by session and client; the settings
+of an organization. A registration token has its client as primary key, so that
+a rotation replaces it. A password reset has no unique value for "one pending":
+the transaction that creates one increments `rev` on the account and ends the
+others.
+
+Values are normalized as the code compares them today:
+
+| Value | Normalized by |
+|---|---|
+| Email | lowercase |
+| User name | `user_name_key` |
+| Slug, provider alias | lowercase |
+| Custom domain | `custom_domain::host_name` |
+| Device user code | `normalize_user_code` |
+| Anything else | nothing: compared exactly |
+
+The name of a group is not unique: two parents may each have a child of the same
+name, and only SCIM refuses a second one. Section 4 has the lock for it.
+
+### Finding by a unique value
+
+`linearizable` holds only for a read by `_id`, and most credentials are found by
+something else. So every such lookup has two steps:
+
+1. Read the `unique` document by its `_id`, for the owner.
+2. Read the owner by its `_id`, with `linearizable`, and check that it still has
+   the value.
+
+The second step decides, so the first needs no more than `majority`. If it was
+out of date, the lookup finds nothing, and never something revoked. One function
+does both, and the stores have no other way to look up by such a value.
 
 A store added later brings its unique values into this table, and a contract
 scenario that writes each of them twice.
@@ -96,9 +136,11 @@ scenario that writes each of them twice.
 A user name may not be the email of another account of the deployment. Names
 and emails are different kinds above, so neither insertion would notice the
 other. Both transactions therefore also increment `rev` on one document per
-string, `login:<hash of the normalized string>`, before checking. Taking a name
-and taking the same string as an email then conflict, whichever organizations
-they are in.
+string, `login:<hash>`, before checking. The string is normalized with
+`user_name_key` for both, or two spellings of one letter would not meet; an
+email that cannot be a user name needs no such document. Taking a name and
+taking the same string as an email then conflict, whichever organizations they
+are in.
 
 An account without an email belongs to one organization. The transaction that
 adds a member checks this after locking the account (section 4).
@@ -107,8 +149,8 @@ adds a member checks this after locking the account (section 4).
 
 Transactions run with read concern `snapshot` and write concern `majority`.
 Snapshot isolation allows *write skew*: two transactions read the same set,
-each changes a different document, and both commit. Two owners could leave an
-organization at the same time this way.
+each changes a different document, and both commit. A group could be deleted
+because it has no children while a child is added to it.
 
 **Rule: a transaction that decides from what it read must write to it.** When
 the decision depends on one document, the transaction updates that document,
@@ -121,13 +163,21 @@ again and sees the first one's result.
 | Row lock on a device, CIBA request or consent | one conditional `findOneAndUpdate`, or `rev` when the rule is in Rust |
 | Row locks on a refresh token and its family | `rev` of the family |
 | Row lock on a lockout | `rev` of the lockout |
-| Row lock on an account or membership | `rev` of the account, or of the organization for the last-owner rule |
+| Row lock on an account (password reset, joining an organization, a sign-in linked to a directory) | `rev` of the account |
+| Row lock on a membership | `rev` of the membership, also when the transaction leaves it as it was |
+| Row lock on a password | `rev` of the password document |
+| Advisory lock on an organization's client names, provider aliases | none: one kind in `unique` |
+| Advisory lock on an organization's group names | `rev` of a lock document of that organization, taken by every write that creates, renames, moves or deletes a group |
 | Advisory lock per organization (SCIM, user names) | `rev` of the organization's lock document |
 | Advisory lock for the installation, token signing keys, SAML keys, security event keys, a template | `rev` of a lock document of that name |
 | Advisory lock per slug (Keycloak import) | `rev` of a lock document of that slug |
 | Advisory lock per receiver (limit of its event streams) | `rev` of a lock document of that receiver |
 | Advisory lock for migrations and pruning | a lease with an owner and an expiry |
 | `FOR UPDATE SKIP LOCKED` (outbox, deliveries, logouts) | a lease taken with `findOneAndUpdate` |
+
+The rule of the last owner is not in the table. The server counts the owners and
+then changes one, in two calls, on every backend. It moves into the storage
+contract first; here it will be `rev` of the organization.
 
 A lease does not stop a slow owner whose lease ran out, so migrations are
 idempotent, pruning only deletes what is expired, and a delivery may be sent
@@ -151,6 +201,11 @@ twice. PostgreSQL also sends again after a crash; receivers deduplicate by
   again and finds it. Otherwise the second of two simultaneous wrong passwords
   would be an error, or would not be counted. Each such write is marked in the
   code; the default is not to retry.
+- `ON CONFLICT DO NOTHING` has no equivalent inside a transaction: a duplicate
+  key ends it. Default client scopes, the built-in client's roles, the subject
+  salt, the first settings and memberships that may exist are read first, and
+  inserted as missing. `SettingsStore::replace` for a first version is the
+  exception: there the duplicate is the answer.
 - A failed condition is an answer, never retried.
 
 Random values (tokens, ids) are generated before the first attempt, so a
@@ -171,28 +226,51 @@ by `_id`, with a time limit. If no majority answers in time, the request fails.
 
 | Read | Read concern |
 |---|---|
-| Session, refresh family, denied access token | `linearizable` |
-| Any account signing in or acting: enabled, password hash, second factor, passkeys | `linearizable` |
+| Session, all of it: also how and when it signed in | `linearizable` |
+| Refresh family, with its key and certificate; denied access token | `linearizable` |
+| Any account signing in or acting: enabled, password hash, second factor, passkeys, required actions, and when its sign-ins in progress ended | `linearizable` |
+| Lockout | `linearizable` |
 | Membership, organization, and its `tokens_not_before` | `linearizable` |
 | Agent, and its sponsor's account and membership | `linearizable` |
-| Client: enabled, and the hashes of its secrets | `linearizable` |
+| Client: enabled, its secrets, token settings and policy | `linearizable` |
+| Consent | `linearizable` |
 | API key, SCIM token, initial access token, registration token | `linearizable` |
-| Roles that allow administration: platform administrators, realm and client roles, groups, service accounts | `linearizable` |
-| Identity provider, SAML provider: enabled | `linearizable` |
+| Roles that allow administration: platform administrators, realm and client roles, groups, service accounts | below |
+| Identity provider and SAML client: enabled, addresses, certificates | `linearizable` |
+| Account linked to an external subject | `linearizable` |
+| Event stream, before each poll or delivery | `linearizable` |
 | Code, refresh token, challenge, pushed request | none of its own: the write that consumes it needs a majority |
 | Resource server, settings, signing keys, hosted pages | `majority`: most are cached by the server, see below |
 | Lists for administration | `majority` |
 
-`linearizable` promises this only for a read of one document by a unique value.
-So the roles of a caller are not decided from a query over many documents
-alone. Every change of roles, groups or their members increments `authz_rev` on
-the organization, in the same transaction. A reader reads it with
-`linearizable` before and after collecting the roles, and starts again if it
-moved. Platform administrators are one document per account.
-
 `linearizable` costs a round trip to the other members on each of these reads.
-The benchmark reports it separately. `linearizable` is not available inside a
-transaction, so a transaction that only reads never authorizes anything.
+The benchmark reports it separately. It is not available inside a transaction,
+so a transaction that only reads never authorizes anything by itself.
+
+### Roles
+
+The roles of a caller come from many documents: groups and their parents,
+composite roles, service accounts. `linearizable` promises nothing about a
+query over them. Instead, the organization has an `authz_rev`:
+
+1. One transaction reads `authz_rev` and everything the roles come from, and
+   commits. All of it is from one moment.
+2. `authz_rev` is read again, with `linearizable`. If it is the same, nothing
+   changed since, and the roles are current. If not, start again, at most 5
+   times; then the request fails.
+
+`authz_rev` is a new random value at every change, not a counter: a change that
+was lost in a failover and another one after it cannot look the same.
+
+It changes in the transaction of every write to a role, a composite, a mapping
+of roles to a member, group or service account, a group's parent or members, a
+service account or a membership. This includes deletions that remove any of
+these, the import, and an OAuth client that loses the `client_credentials`
+grant. `add_composite`, `remove_composite` and `set_service_account_group` are
+not given the organization, and read it first. A write in bulk, such as a SCIM
+request with many members, changes it once.
+
+Platform administrators are one document per account, read with `linearizable`.
 
 ### Caches in the server
 
@@ -213,8 +291,17 @@ sign-in at the same moment could be missed by it. So creating a session
 increments nothing, but copies the revocation counter of its account and
 organization, and revoking increments that counter: a session with an old
 counter is revoked. The reasoning and the list of counters are those of
-dynamodb-design.md, section 5. Disabling an agent is one write, however many
-tokens it has.
+dynamodb-design.md, section 5, and one more: `offline_family_epoch` on the
+session, for `revoke_offline_families`. Disabling an agent is one write, however
+many tokens it has.
+
+A session revoked only by its counter has no `revoked_at`, and the logout of its
+clients would never be sent. So every such revocation also leaves a `work`
+document, and the pruner marks what the first pass missed ten minutes later, as
+in section 6. Whatever marks or deletes a session also marks its OpenID Connect
+and SAML clients as ended, in the same transaction. The workers that send the
+logouts then find them in one collection, without joining the sessions, and
+lease each with `findOneAndUpdate`.
 
 ## 6. Deletes and expiry
 
@@ -234,7 +321,10 @@ pruner deletes the children once more ten minutes later, which is longer than
 any transaction can last. Until then such a child grants nothing.
 
 Children with documents in `unique` (a client, an identity provider, a role, a
-token) release them in the transaction that deletes their batch.
+token) release them in the transaction that deletes their batch. A service
+account is also deleted when its client loses the `client_credentials` grant,
+and must release its client and its user name then too, or the grant could not
+be given back.
 
 ### Clocks
 
@@ -294,7 +384,9 @@ The Firestore spike (#138) comes after step 1, before the stores are written.
 
 ## 10. Limitations
 
-- LDAP: `directories` is `None` until step 5.
+- LDAP: `directories` is `None` until step 5, which first adds its locks, unique
+  values and reads to the sections above. The list of an organization's
+  directories decides who signs in, and is read like roles are.
 - Two backends hold no data in common. There is no migration from PostgreSQL.
 - Emails are lowercased by Rust, not by the database's `lower()`. For some
   non-ASCII addresses the two differ.
