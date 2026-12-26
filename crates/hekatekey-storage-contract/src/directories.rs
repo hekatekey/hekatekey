@@ -320,10 +320,9 @@ pub async fn a_member_goes_by_the_email_of_the_document(stores: &Stores) {
     assert_eq!(named(globex, true).await.unwrap(), None);
     let again = import(acme, "2", "ada2").await;
     assert_eq!(named(acme, true).await.unwrap(), None, "two have it");
-    store
-        .suspend_linked(&link_to(store, acme, ada).await, true)
-        .await
-        .unwrap();
+    let first = link_to(store, acme, ada).await;
+    let suspended = store.suspend_linked(&first, true, first.checked_at);
+    assert_eq!(suspended.await.unwrap(), Some(true));
     assert_eq!(named(acme, true).await.unwrap(), Some(again));
     // An account's own comes first.
     let owner = Uuid::now_v7();
@@ -350,11 +349,18 @@ pub async fn a_suspension_has_its_reasons(stores: &Stores) {
         let member = stores.admin.get_member_record(acme, id).await.unwrap();
         member.suspended_at.is_none()
     };
+    let suspend = |gone| {
+        let done = store.suspend_linked(&ada, gone, ada.checked_at);
+        async { done.await.unwrap() }
+    };
     let by_hand = |suspended| stores.admin.set_member_suspended(acme, id, suspended);
 
-    assert!(!store.restore_linked(&ada).await.unwrap(), "not suspended");
-    assert!(store.suspend_linked(&ada, true).await.unwrap());
-    assert!(!store.suspend_linked(&ada, true).await.unwrap(), "already");
+    assert!(
+        !store.restore_linked(&ada, ada.checked_at).await.unwrap(),
+        "not suspended"
+    );
+    assert_eq!(suspend(true).await, Some(true));
+    assert_eq!(suspend(true).await, Some(false), "already");
     assert!(!standing().await);
     let link = known().await;
     assert!(link.suspended && link.sign_out_due);
@@ -365,9 +371,9 @@ pub async fn a_suspension_has_its_reasons(stores: &Stores) {
     assert_eq!(gone(since).await.unwrap(), 1);
     assert_eq!(gone(since + Duration::seconds(1)).await.unwrap(), 0);
     // There again, but disabled.
-    store.suspend_linked(&ada, false).await.unwrap();
+    suspend(false).await;
     assert_eq!(known().await.gone_since, None);
-    assert!(store.restore_linked(&ada).await.unwrap());
+    assert!(store.restore_linked(&ada, ada.checked_at).await.unwrap());
     assert!(standing().await);
     assert!(!known().await.suspended);
 
@@ -376,26 +382,69 @@ pub async fn a_suspension_has_its_reasons(stores: &Stores) {
         if first {
             by_hand(true).await.unwrap();
         }
-        assert_eq!(store.suspend_linked(&ada, false).await.unwrap(), !first);
+        assert_eq!(suspend(false).await, Some(!first));
         assert_eq!(known().await.sign_out_due, !first);
         if !first {
             by_hand(true).await.unwrap();
         }
-        assert!(!store.restore_linked(&ada).await.unwrap());
+        assert!(!store.restore_linked(&ada, ada.checked_at).await.unwrap());
         assert!(!standing().await, "{first}");
         assert!(!known().await.suspended);
         by_hand(false).await.unwrap();
         assert!(standing().await);
     }
     // Let in by hand, she is suspended again when the directory is asked.
-    store.suspend_linked(&ada, true).await.unwrap();
+    suspend(true).await;
     by_hand(false).await.unwrap();
-    assert!(store.suspend_linked(&ada, true).await.unwrap());
-    assert!(store.restore_linked(&ada).await.unwrap());
+    assert_eq!(suspend(true).await, Some(true));
+    assert!(store.restore_linked(&ada, ada.checked_at).await.unwrap());
 
     stores.orgs.remove_member(acme, id).await.unwrap();
-    assert!(!store.suspend_linked(&ada, true).await.unwrap());
-    assert!(!store.restore_linked(&ada).await.unwrap());
+    assert_eq!(suspend(true).await, None);
+    assert!(!store.restore_linked(&ada, ada.checked_at).await.unwrap());
+}
+
+/// Two runs ask a directory at once: what it said last counts, whichever run
+/// comes to write it down first.
+pub async fn the_later_answer_about_a_member_stands(stores: &Stores) {
+    let store = &stores.directories;
+    let acme = with_directory(stores, "Acme").await;
+    let ada = link(acme, "1");
+    let id = store.import_user(&ada, &user("ada", None)).await.unwrap();
+    let at = |minutes| ada.checked_at + Duration::minutes(minutes);
+    let suspend = |minutes| store.suspend_linked(&ada, false, at(minutes));
+    let restore = |minutes| store.restore_linked(&ada, at(minutes));
+    let now = || async {
+        let member = stores.admin.get_member_record(acme, id).await.unwrap();
+        let link = store.link_of(acme, id).await.unwrap().unwrap();
+        assert_eq!(member.suspended_at.is_some(), link.suspended);
+        (link.suspended, link.checked_at)
+    };
+    // Disabled at 2, enabled at 1.
+    assert_eq!(suspend(2).await.unwrap(), Some(true));
+    assert!(!restore(1).await.unwrap());
+    assert_eq!(now().await, (true, at(2)));
+    // Enabled at 4, disabled at 3.
+    assert!(restore(4).await.unwrap());
+    assert_eq!(suspend(3).await.unwrap(), None);
+    assert_eq!(now().await, (false, at(4)));
+    // In the order they were read, both count.
+    assert_eq!(suspend(5).await.unwrap(), Some(true));
+    assert!(restore(6).await.unwrap());
+    assert_eq!(now().await, (false, at(6)));
+
+    // The rest of an older answer is written, and says how the member is; the
+    // time does not go back.
+    assert_eq!(suspend(8).await.unwrap(), Some(true));
+    let mut older = ada.clone();
+    older.dn = "uid=1,ou=staff".into();
+    older.checked_at = at(7);
+    let link = store.update_link(&older).await.unwrap().unwrap();
+    assert_eq!(link.dn, older.dn);
+    assert!(link.suspended);
+    assert_eq!(now().await, (true, at(8)));
+    older.external_id = "9".into();
+    assert_eq!(store.update_link(&older).await.unwrap(), None);
 }
 
 pub async fn a_mappers_group_is_created_once(stores: &Stores) {
