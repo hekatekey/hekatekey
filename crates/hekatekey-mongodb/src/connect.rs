@@ -68,6 +68,7 @@ pub async fn options(url: &str, max_connections: u32) -> Result<ClientOptions, E
         return conflict("readPreference", "the primary");
     }
 
+    let journal = options.write_concern.and_then(|concern| concern.journal);
     options.retry_writes = Some(false);
     options.read_concern = Some(ReadConcern::majority());
     options.selection_criteria = Some(ReadPreference::Primary.into());
@@ -75,6 +76,7 @@ pub async fn options(url: &str, max_connections: u32) -> Result<ClientOptions, E
         WriteConcern::builder()
             .w(Acknowledgment::Majority)
             .w_timeout(WRITE_TIMEOUT)
+            .journal(journal)
             .build(),
     );
     options.max_pool_size = Some(max_connections);
