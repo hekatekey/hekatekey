@@ -15,6 +15,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::keycloak_representation::scope;
 use hekatekey_identity::keycloak_storage::{BuiltinScope, ClientScopeRow};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -198,31 +199,6 @@ fn summary(scope: &ClientScopeRow, with_description: bool) -> Value {
     value
 }
 
-/// `ClientScopeResource.scopeNamePattern`: printable ASCII except space,
-/// `"` and `\`.
-fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| (0x21..=0x7e).contains(&b) && b != b'"' && b != b'\\')
-}
-
-/// The stored part of a representation, and its name.
-fn parse(body: Value) -> KcResult<(String, Value)> {
-    let mut body = object(body)?;
-    let name = match body.remove("name") {
-        Some(Value::String(name)) => name,
-        _ => return Err(KcError::bad_request("name is required")),
-    };
-    if !valid_name(&name) {
-        return Err(KcError::bad_request(format!(
-            "Unexpected name \"{name}\" for ClientScope"
-        )));
-    }
-    body.remove("id");
-    Ok((name, Value::Object(body)))
-}
-
 pub(super) async fn list(
     State(state): State<HekatekeyState>,
     admin: Admin,
@@ -245,7 +221,7 @@ pub(super) async fn create(
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
-    let (name, representation) = parse(body)?;
+    let (name, representation) = scope::parse(object(body)?)?;
     all(&state, &realm).await?;
     let scope = ClientScopeRow {
         scope_id: Uuid::now_v7(),
@@ -298,7 +274,7 @@ pub(super) async fn update(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     let current = find(&state, &realm, &id).await?;
-    let (name, representation) = parse(body)?;
+    let (name, representation) = scope::parse(object(body)?)?;
     let scope = ClientScopeRow {
         scope_id: current.scope_id,
         name,
