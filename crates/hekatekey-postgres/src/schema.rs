@@ -1033,6 +1033,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "OAuth clients that can be disabled",
         sql: crate::oauth_client_store::MIGRATIONS,
     },
+    Migration {
+        version: "0014_logout_realm",
+        description: "The Keycloak realm a session signed in under, for its Logout Tokens",
+        sql: crate::logout_store::REALM_MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.

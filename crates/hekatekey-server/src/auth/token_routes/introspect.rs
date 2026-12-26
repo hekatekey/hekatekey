@@ -181,7 +181,7 @@ pub async fn introspect(
         .as_deref()
         .filter(|t| !t.is_empty())
         .ok_or_else(|| OAuthError::invalid_request("token is required"))?;
-    let audience = caller.client_id.clone();
+    let audience = published(&caller.client_id).await?;
     let signing_alg = caller.signing_alg;
     let caller_org_id = caller.org_id;
     let body = introspect_token(auth, &config, caller, token).await?;
@@ -218,6 +218,13 @@ pub async fn introspect(
     };
     no_store(&mut response);
     Ok(response)
+}
+
+/// [`crate::keycloak::client_ids::published`], for an answer.
+async fn published(client_id: &str) -> Result<String, OAuthError> {
+    crate::keycloak::client_ids::published(client_id)
+        .await
+        .map_err(|e| OAuthError::server("client lookup", e))
 }
 
 /// Scope introspection to the caller's organization and authority (RFC 7662 §4):
@@ -299,7 +306,7 @@ pub(super) async fn introspect_token(
         return Ok(IntrospectionResponse {
             active: true,
             scope: Some(scope_string(&family.scopes)),
-            client_id: Some(family.client_id.clone()),
+            client_id: Some(published(&family.client_id).await?),
             exp: Some(
                 record
                     .idle_expires_at
@@ -330,16 +337,18 @@ pub(super) async fn introspect_token(
         return Ok(inactive());
     }
     let general = claims.aud.contains(&config.audience());
+    let caller_name = published(&caller.client_id).await?;
+    let names_caller = claims.aud.contains(&caller.client_id) || claims.aud.contains(&caller_name);
     let authorized_caller = if let Some(resource) = &caller_resource {
         claims.aud.contains(resource)
     } else if !general {
-        claims.aud.contains(&caller.client_id)
+        names_caller
     } else if caller.api_key.is_some()
         || caller.oauth_source == Some(hekatekey_identity::oauth_client::ClientSource::Admin)
     {
         true
     } else {
-        claims.client_id == caller.client_id || claims.aud.contains(&caller.client_id)
+        claims.client_id == caller.client_id || names_caller
     };
     if !authorized_caller {
         return Ok(inactive());
@@ -347,7 +356,7 @@ pub(super) async fn introspect_token(
     Ok(IntrospectionResponse {
         active: true,
         scope: Some(claims.scope.clone()),
-        client_id: Some(claims.client_id.clone()),
+        client_id: Some(published(&claims.client_id).await?),
         token_type: Some(token_type_of(&claims)),
         exp: Some(claims.exp),
         iat: Some(claims.iat),

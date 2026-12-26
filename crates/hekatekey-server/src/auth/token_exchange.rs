@@ -974,9 +974,12 @@ async fn id_token_facts(
         Utc::now().timestamp(),
     )
     .map_err(invalid_subject)?;
+    let audience = crate::keycloak::client_ids::published(client_id)
+        .await
+        .map_err(|e| OAuthError::server("client lookup", e))?;
     let audience_ok = match claims.get("aud") {
-        Some(Value::String(one)) => one == client_id,
-        Some(Value::Array(many)) => many.iter().any(|a| a.as_str() == Some(client_id)),
+        Some(Value::String(one)) => *one == audience,
+        Some(Value::Array(many)) => many.iter().any(|a| a.as_str() == Some(audience.as_str())),
         _ => false,
     };
     if !audience_ok {

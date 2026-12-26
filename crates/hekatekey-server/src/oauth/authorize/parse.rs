@@ -678,8 +678,11 @@ async fn verify_id_token_hint_param(
         .jwks()
         .await
         .map_err(|e| Rejection::Server(crate::internal_error("loading the key set", e)))?;
+    let audience = crate::keycloak::client_ids::published(&client.client_id)
+        .await
+        .map_err(|e| Rejection::Server(crate::internal_error("client lookup", e)))?;
     match verify_id_token_hint(&hint, &jwks, &config.issuer) {
-        Ok(claims) if claims.aud.contains(&client.client_id) => Ok(Some(claims.sub)),
+        Ok(claims) if claims.aud.contains(&audience) => Ok(Some(claims.sub)),
         _ => Err(target.error(
             "invalid_request",
             "id_token_hint is not an ID token this server issued to this client",

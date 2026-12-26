@@ -23,6 +23,9 @@
 //!   rotation), or for an HMAC algorithm its client secret; in its
 //!   registered `request_object_signing_alg` when it has one. Failure is
 //!   `invalid_request_object`.
+//! - Under a Keycloak realm the object may name the client by its `clientId`
+//!   ([`crate::keycloak::client_ids`]); the parameters returned carry the
+//!   Hekatekey id.
 //! - Replay: a `jti` already seen for the client is refused
 //!   (`clients.requestObjects.rejectReplayedJti`), remembered until `exp`
 //!   (or one hour when there is none).
@@ -173,9 +176,17 @@ pub async fn verify_authorization_request_under(
         allowed_algs.retain(|alg| crate::fapi::is_fapi_algorithm(*alg));
     }
     let leeway = config.clock_leeway().num_seconds();
+    // `client_id` and `iss` must both be this one id of the client.
+    let claimed = single_jwt(raw.trim())
+        .ok()
+        .and_then(|jws| jws.unverified_claims().ok())
+        .and_then(|claims| claims.get("client_id")?.as_str().map(str::to_string));
+    let name = crate::keycloak::client_ids::named_in(&client.client_id, claimed.as_deref())
+        .await
+        .map_err(server)?;
     let rules = RequestObjectRules {
         issuer: config.issuer.clone(),
-        client_id: client.client_id.clone(),
+        client_id: name,
         allowed_algs,
         time: TimeRules {
             now,
@@ -194,7 +205,7 @@ pub async fn verify_authorization_request_under(
         .ok()
         .and_then(|jws| jws.algorithm())
         .is_some_and(JwsAlgorithm::is_symmetric);
-    let parameters = if symmetric {
+    let mut parameters = if symmetric {
         let sealed = state
             .oauth
             .store
@@ -229,6 +240,10 @@ pub async fn verify_authorization_request_under(
         }
         result?
     };
+    // Verified: from here on the request names the client by Hekatekey's id.
+    parameters
+        .parameters
+        .insert("client_id".into(), client.client_id.clone().into());
     if clients.reject_replayed_request_objects {
         if let Some(jti) = &parameters.jti {
             let until = parameters

@@ -265,13 +265,14 @@ impl TokenService {
         token: &str,
     ) -> Result<AccessTokenClaims, TokenVerifyError> {
         let jwks = self.jwks().await?;
-        match verify_access_token(token, &jwks, &config.verify_options()) {
+        let claims = match verify_access_token(token, &jwks, &config.verify_options()) {
             Err(TokenError::UnknownKey(_)) => {
                 let (jwks, _) = self.load_jwks(true).await?;
-                Ok(verify_access_token(token, &jwks, &config.verify_options())?)
+                verify_access_token(token, &jwks, &config.verify_options())?
             }
-            other => Ok(other?),
-        }
+            other => other?,
+        };
+        with_hekatekey_client_id(claims).await
     }
 
     /// Mint a token for `grant`, signed under `alg`, with the claims of
@@ -295,7 +296,14 @@ impl TokenService {
         if let Some(realm) = crate::keycloak::current() {
             crate::keycloak::claims::enrich_access_token(&realm, &mut claims).await?;
         }
-        let token = mint_access_token(signer.as_ref(), &claims).await?;
+        // The token names the client as the client knows itself; the claims
+        // returned keep Hekatekey's id, as `verify` gives them back.
+        let client_id = crate::keycloak::client_ids::claim(&claims.client_id).await?;
+        let signed = AccessTokenClaims {
+            client_id,
+            ..claims.clone()
+        };
+        let token = mint_access_token(signer.as_ref(), &signed).await?;
         Ok((token, claims))
     }
 
@@ -348,7 +356,7 @@ impl TokenService {
             let mut options = config.verify_options();
             options.audience = audience;
             if let Ok(claims) = verify_access_token(token, &jwks, &options) {
-                return Ok(claims);
+                return with_hekatekey_client_id(claims).await;
             }
         }
         Err(TokenVerifyError::Token(TokenError::WrongAudience))
@@ -357,6 +365,17 @@ impl TokenService {
     pub(crate) fn refresh_store(&self) -> &dyn RefreshTokenStorage {
         self.refresh.as_ref()
     }
+}
+
+/// The claims of a verified token with `client_id` as Hekatekey's own id (a
+/// token of a Keycloak realm carries the `clientId`).
+async fn with_hekatekey_client_id(
+    mut claims: AccessTokenClaims,
+) -> Result<AccessTokenClaims, TokenVerifyError> {
+    claims.client_id = crate::keycloak::client_ids::from_claim(&claims.client_id)
+        .await?
+        .ok_or(TokenError::UnknownClient)?;
+    Ok(claims)
 }
 
 /// Key generation through the ring's current key-encryption key.

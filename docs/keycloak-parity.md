@@ -34,7 +34,7 @@ client scopes) has a row in each. Open means partial or missing.
 
 1. **An application keeps working.** Settings take effect and tokens carry what
    the application reads: [#103](https://github.com/hekatekey/hekatekey/issues/103) client settings, [#104](https://github.com/hekatekey/hekatekey/issues/104) service accounts,
-   [#3](https://github.com/hekatekey/hekatekey/issues/3), [#2](https://github.com/hekatekey/hekatekey/issues/2), [#105](https://github.com/hekatekey/hekatekey/issues/105) client ids, [#39](https://github.com/hekatekey/hekatekey/issues/39), [#40](https://github.com/hekatekey/hekatekey/issues/40) client scopes and mappers, [#120](https://github.com/hekatekey/hekatekey/issues/120)
+   [#39](https://github.com/hekatekey/hekatekey/issues/39), [#40](https://github.com/hekatekey/hekatekey/issues/40) client scopes and mappers, [#120](https://github.com/hekatekey/hekatekey/issues/120)
    outbound trust, [#32](https://github.com/hekatekey/hekatekey/issues/32) signing algorithm per realm, [#34](https://github.com/hekatekey/hekatekey/issues/34) password grant.
 2. **A person signs in and looks after the account.** [#106](https://github.com/hekatekey/hekatekey/issues/106) username,
    [#107](https://github.com/hekatekey/hekatekey/issues/107) registration, password reset and verification, [#42](https://github.com/hekatekey/hekatekey/issues/42) required
