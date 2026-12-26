@@ -15,12 +15,13 @@ use mongodb::bson::{doc, Document};
 use mongodb::options::ReturnDocument;
 use uuid::Uuid;
 
+use super::signing_key::{sealed_document, sealed_from};
 use super::{in_live_org, require_org, AGENTS, OAUTH_CLIENTS, OAUTH_CLIENT_SECRETS};
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
 use crate::tx::{Tx, TxError};
 use crate::unique::Unique;
-use crate::value::{bytes, now, uuid, Fields};
+use crate::value::{json, now, uuid, Fields};
 use crate::work::Pending;
 
 const DYNAMIC: &str = "dynamic";
@@ -39,8 +40,7 @@ fn client_from(document: &Document) -> Result<OAuthClient, Error> {
     Ok(OAuthClient {
         client_id: document.text("_id")?,
         org_id: Some(document.uuid("org_id")?),
-        metadata: serde_json::from_str(&document.text("metadata")?)
-            .map_err(|_| Error::Database("the metadata of an OAuth client".into()))?,
+        metadata: document.json("metadata")?,
         source: match document.text("source")?.as_str() {
             DYNAMIC => ClientSource::Dynamic,
             "metadata_document" => ClientSource::MetadataDocument,
@@ -55,33 +55,9 @@ fn client_from(document: &Document) -> Result<OAuthClient, Error> {
     })
 }
 
-/// As text: a member of the metadata may have any name, and `$` and `.` mean
-/// something in the name of a field.
-fn metadata_text(metadata: &ClientMetadata) -> Result<String, Error> {
-    serde_json::to_string(metadata).map_err(|e| Error::Internal(format!("client metadata: {e}")))
-}
-
 fn secret_document(client_id: &str, hash: &str, sealed: Option<&SealedPrivateKey>) -> Document {
-    let sealed = sealed.map(|sealed| {
-        doc! {
-            "kek_id": &sealed.kek_id,
-            "wrapped_dek": bytes(&sealed.wrapped_dek),
-            "dek_nonce": bytes(&sealed.dek_nonce),
-            "ciphertext": bytes(&sealed.ciphertext),
-            "nonce": bytes(&sealed.nonce),
-        }
-    });
+    let sealed = sealed.map(sealed_document);
     doc! { "_id": client_id, "secret_hash": hash, "sealed": sealed }
-}
-
-fn sealed_from(document: &Document) -> Result<SealedPrivateKey, Error> {
-    Ok(SealedPrivateKey {
-        kek_id: document.text("kek_id")?,
-        wrapped_dek: document.bytes("wrapped_dek")?,
-        dek_nonce: document.bytes("dek_nonce")?,
-        ciphertext: document.bytes("ciphertext")?,
-        nonce: document.bytes("nonce")?,
-    })
 }
 
 pub(crate) fn no_client(client_id: &str) -> Error {
@@ -190,7 +166,13 @@ impl MongoOAuthClientStore {
             self.db.authorizing_read(OAUTH_CLIENT_SECRETS, client_id),
         )
         .await?;
-        Ok(client.map(|client| (client, secret)))
+        let Some(client) = client else {
+            return Ok(None);
+        };
+        // The secret may have been removed between the two reads.
+        let has_secret = client.flag("has_secret")?;
+        let secret = secret.filter(|_| has_secret);
+        Ok(Some((client, secret)))
     }
 
     async fn secret(&self, client_id: &str) -> Result<Option<Document>, Error> {
@@ -226,7 +208,7 @@ impl OAuthClientStore for MongoOAuthClientStore {
         let document = doc! {
             "_id": client_id,
             "org_id": uuid(new.org_id),
-            "metadata": metadata_text(&new.metadata)?,
+            "metadata": json(&new.metadata)?,
             "source": match new.source {
                 ClientSource::Admin => "admin",
                 ClientSource::Dynamic => DYNAMIC,
@@ -297,7 +279,7 @@ impl OAuthClientStore for MongoOAuthClientStore {
         client_id: &str,
         metadata: &ClientMetadata,
     ) -> Result<OAuthClient, Error> {
-        let changed = doc! { "metadata": metadata_text(metadata)? };
+        let changed = doc! { "metadata": json(metadata)? };
         self.set(client_id, changed).await
     }
 

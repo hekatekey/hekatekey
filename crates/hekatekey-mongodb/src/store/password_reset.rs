@@ -4,13 +4,13 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::password_reset::{PasswordReset, PasswordResetStore};
-use mongodb::bson::{self, doc, Document};
+use mongodb::bson::{doc, Document};
 use uuid::Uuid;
 
 use super::{org::no_user, PASSWORD_RESETS, USERS};
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
-use crate::value::{now, uuid, Fields};
+use crate::value::{date, now, uuid, Fields};
 
 /// How long an expired reset still counts against the limit of requests.
 const COUNTED: Duration = Duration::days(1);
@@ -66,7 +66,7 @@ impl PasswordResetStore for MongoPasswordResetStore {
             "used_at": null,
             "superseded_at": null,
             "newest": true,
-            "ttl": bson::DateTime::from_millis(deleted_at.timestamp_millis()),
+            "ttl": date(deleted_at),
         };
         let reset = reset_from(&document)?;
         let older = doc! { "user_id": uuid(user_id), "newest": true };

@@ -15,9 +15,11 @@ use mongodb::IndexModel;
 use crate::db::{db_error, Db};
 use crate::lease::{Lease, LEASES};
 use crate::store::{
-    AGENTS, AUDIT_EVENTS, CLIENTS, CREDENTIALS, GROUPS, GROUP_MEMBERS, INITIAL_ACCESS_TOKENS,
-    INVITATIONS, LOCKOUTS, MEMBERSHIPS, MFA, MFA_CHALLENGES, OAUTH_CLIENTS, OAUTH_CLIENT_SECRETS,
-    ORGANIZATIONS, PASSWORD_RESETS, RATE_LIMITS, USERS,
+    AGENTS, AUDIT_EVENTS, AUTHORIZATION_CODES, BACKCHANNEL_REQUESTS, CLIENTS, CONSENTS,
+    CREDENTIALS, DEVICE_AUTHORIZATIONS, GROUPS, GROUP_MEMBERS, INITIAL_ACCESS_TOKENS, INVITATIONS,
+    LOCKOUTS, MEMBERSHIPS, MFA, MFA_CHALLENGES, OAUTH_CLIENTS, OAUTH_CLIENT_SECRETS, ORGANIZATIONS,
+    PASSWORD_RESETS, PUSHED_REQUESTS, RATE_LIMITS, RESOURCES, SIGNING_KEYS, SIGNING_KEY_SECRETS,
+    USERS,
 };
 use crate::tx::LOCKS;
 use crate::unique::UNIQUE;
@@ -131,6 +133,40 @@ const STEPS: &[Step] = &[
             index(AGENTS, &[("sponsor_user_id", 1)]),
             index(INITIAL_ACCESS_TOKENS, &[("token_id", 1)]),
             index(INITIAL_ACCESS_TOKENS, &[("org_id", 1)]),
+        ],
+    },
+    Step {
+        collections: &[
+            SIGNING_KEYS,
+            SIGNING_KEY_SECRETS,
+            AUTHORIZATION_CODES,
+            CONSENTS,
+            RESOURCES,
+            PUSHED_REQUESTS,
+            DEVICE_AUTHORIZATIONS,
+            BACKCHANNEL_REQUESTS,
+        ],
+        indexes: &[
+            index(UNIQUE, &[(TTL, 1)]),
+            index(AUTHORIZATION_CODES, &[("org_id", 1)]),
+            index(AUTHORIZATION_CODES, &[("user_id", 1)]),
+            index(AUTHORIZATION_CODES, &[(TTL, 1)]),
+            index(CONSENTS, &[("org_id", 1)]),
+            index(CONSENTS, &[("user_id", 1)]),
+            index(RESOURCES, &[("org_id", 1)]),
+            index(PUSHED_REQUESTS, &[(TTL, 1)]),
+            index(DEVICE_AUTHORIZATIONS, &[("org_id", 1)]),
+            index(DEVICE_AUTHORIZATIONS, &[(TTL, 1)]),
+            index(BACKCHANNEL_REQUESTS, &[("org_id", 1)]),
+            index(
+                BACKCHANNEL_REQUESTS,
+                &[("user_id", 1), ("created_at", -1), ("approval_id", -1)],
+            ),
+            index(
+                BACKCHANNEL_REQUESTS,
+                &[("delivery_status", 1), ("delivery_next_attempt_at", 1)],
+            ),
+            index(BACKCHANNEL_REQUESTS, &[(TTL, 1)]),
         ],
     },
 ];

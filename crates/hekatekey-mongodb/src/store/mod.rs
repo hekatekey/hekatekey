@@ -2,8 +2,10 @@
 
 mod agent;
 mod audit;
+mod authorization;
 mod client;
 mod credential;
+mod grant;
 mod group;
 mod invitation;
 mod lockout;
@@ -12,23 +14,29 @@ mod mfa_challenge;
 pub(crate) mod oauth_client;
 pub(crate) mod org;
 mod owners;
+mod par;
 mod password_reset;
 mod provision;
 mod rate_limit;
 mod registration;
+pub(crate) mod signing_key;
 
+use chrono::{DateTime, Duration, Utc};
+use futures_util::future::try_join;
 use hekatekey_core::Error;
 use mongodb::bson::{doc, Document};
 use uuid::Uuid;
 
-use crate::db::Db;
+use crate::db::{db_error, Db};
 use crate::tx::{Tx, TxError};
-use crate::value::{uuid, Fields};
+use crate::value::{date, uuid, Fields};
 
 pub use agent::MongoAgentStore;
 pub use audit::MongoAuditStore;
+pub use authorization::MongoAuthorizationStore;
 pub use client::MongoClientStore;
 pub use credential::MongoCredentialStore;
+pub use grant::{MongoBackchannelStore, MongoDeviceAuthorizationStore};
 pub use group::MongoGroupStore;
 pub use invitation::MongoInvitationStore;
 pub use lockout::MongoLockoutStore;
@@ -36,10 +44,12 @@ pub use mfa::MongoMfaStore;
 pub use mfa_challenge::MongoMfaChallengeStore;
 pub use oauth_client::MongoOAuthClientStore;
 pub use org::MongoOrganizationStore;
+pub use par::MongoPushedRequestStore;
 pub use password_reset::MongoPasswordResetStore;
 pub use provision::MongoProvisioner;
 pub use rate_limit::MongoRateLimitStore;
 pub use registration::MongoInitialAccessTokenStore;
+pub use signing_key::MongoSigningKeyStore;
 
 /// Read what decides who may do what in an organization, with a block like that
 /// of [`transaction!`](crate::transaction). All of it is from one moment, and
@@ -107,6 +117,26 @@ pub(crate) const OAUTH_CLIENTS: &str = "oauth_clients";
 pub(crate) const OAUTH_CLIENT_SECRETS: &str = "oauth_client_secrets";
 pub(crate) const AGENTS: &str = "agents";
 pub(crate) const INITIAL_ACCESS_TOKENS: &str = "initial_access_tokens";
+pub(crate) const SIGNING_KEYS: &str = "signing_keys";
+pub(crate) const SIGNING_KEY_SECRETS: &str = "signing_key_secrets";
+pub(crate) const AUTHORIZATION_CODES: &str = "authorization_codes";
+pub(crate) const CONSENTS: &str = "consents";
+pub(crate) const RESOURCES: &str = "resources";
+pub(crate) const PUSHED_REQUESTS: &str = "pushed_requests";
+pub(crate) const DEVICE_AUTHORIZATIONS: &str = "device_authorizations";
+pub(crate) const BACKCHANNEL_REQUESTS: &str = "backchannel_requests";
+
+/// How long a code or a request is kept after it expired: one presented late is
+/// then still answered as expired, denied or used, and not as unknown.
+pub(crate) const KEPT: Duration = Duration::days(1);
+
+/// Delete what is only [`KEPT`] and expired before `before`.
+pub(crate) async fn purge(db: &Db, collection: &str, before: DateTime<Utc>) -> Result<u64, Error> {
+    let expired = doc! { "ttl": { "$lt": date(before + KEPT) } };
+    let documents = db.collection::<Document>(collection);
+    let deleted = documents.delete_many(expired).await.map_err(db_error)?;
+    Ok(deleted.deleted_count)
+}
 
 /// What was read, if its organization is still there: it goes after it.
 pub(crate) async fn in_live_org(
@@ -126,4 +156,63 @@ pub(crate) async fn require_org(tx: &mut Tx, org_id: Uuid) -> Result<(), TxError
         Some(_) => Ok(()),
         None => Err(org::no_org(org_id).into()),
     }
+}
+
+/// Fails when there is no such organization or account, as [`require_org`].
+pub(crate) async fn require_account(
+    tx: &mut Tx,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), TxError> {
+    require_org(tx, org_id).await?;
+    match tx.find(USERS, doc! { "_id": uuid(user_id) }).await? {
+        Some(_) => Ok(()),
+        None => Err(org::no_user(user_id).into()),
+    }
+}
+
+/// What was read, if the organization and the account it names, when it names
+/// them, are still there: it goes after them.
+pub(crate) async fn live(db: &Db, found: Option<Document>) -> Result<Option<Document>, Error> {
+    let Some(found) = found else { return Ok(None) };
+    let is_there = |collection, id: Option<Uuid>| async move {
+        let Some(id) = id else { return Ok(true) };
+        let parent: Option<Document> = db.authorizing_read(collection, uuid(id)).await?;
+        Ok::<_, Error>(parent.is_some())
+    };
+    let (org, user) = try_join(
+        is_there(ORGANIZATIONS, found.opt_uuid("org_id")?),
+        is_there(USERS, found.opt_uuid("user_id")?),
+    )
+    .await?;
+    Ok((org && user).then_some(found))
+}
+
+/// The document `id`, if it is [`live`].
+pub(crate) async fn read_live(
+    db: &Db,
+    collection: &str,
+    id: &str,
+) -> Result<Option<Document>, Error> {
+    live(db, db.authorizing_read(collection, id).await?).await
+}
+
+/// As [`read_live`], in a transaction. It allows something only if the
+/// transaction also writes: the write needs a majority.
+pub(crate) async fn find_live(
+    tx: &mut Tx,
+    collection: &str,
+    id: &str,
+) -> Result<Option<Document>, TxError> {
+    let Some(found) = tx.find(collection, doc! { "_id": id }).await? else {
+        return Ok(None);
+    };
+    for (parents, parent) in [(ORGANIZATIONS, "org_id"), (USERS, "user_id")] {
+        if let Some(id) = found.opt_uuid(parent)? {
+            if tx.find(parents, doc! { "_id": uuid(id) }).await?.is_none() {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(found))
 }
