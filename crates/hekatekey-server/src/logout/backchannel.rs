@@ -172,8 +172,26 @@ pub async fn notice_ended_sessions(state: &HekatekeyState) -> Result<(u32, u32),
 }
 
 /// Sign the Logout Token for `logout` (each attempt signs anew; the `jti`
-/// stays the logout's id). `Ok(None)` when the RP no longer exists.
+/// stays the logout's id), with the issuer and the client id of the ID token
+/// the RP got: those of the realm it signed in under, if any. `Ok(None)` when
+/// the RP no longer exists.
 pub async fn logout_token(
+    state: &HekatekeyState,
+    settings: &LogoutSettings,
+    issuer: &str,
+    logout: &BackchannelLogout,
+) -> Result<Option<String>, Error> {
+    let Some(name) = &logout.realm else {
+        return signed_logout_token(state, settings, issuer, logout).await;
+    };
+    let (realm, issuer) = crate::keycloak::Realm::load(state, name, logout.org_id)
+        .await
+        .map_err(|e| Error::Internal(format!("settings: {e:?}")))?
+        .ok_or_else(|| Error::Internal("the realm has no issuer".into()))?;
+    crate::keycloak::scoped(realm, signed_logout_token(state, settings, &issuer, logout)).await
+}
+
+async fn signed_logout_token(
     state: &HekatekeyState,
     settings: &LogoutSettings,
     issuer: &str,
@@ -211,10 +229,10 @@ pub async fn logout_token(
             }
         }
     };
-    let claims = LogoutTokenClaims::new(
+    let mut claims = LogoutTokenClaims::new(
         &LogoutSubject {
             issuer: issuer.to_string(),
-            client_id: client.client_id.clone(),
+            client_id: crate::keycloak::client_ids::published(&client.client_id).await?,
             subject: subjects.subject_for(&client, logout.user_id),
             sid: session_ref(logout.session_id).to_string(),
             jti: logout.logout_id,
@@ -222,6 +240,9 @@ pub async fn logout_token(
         Utc::now(),
         settings.logout_token_ttl,
     );
+    if crate::keycloak::current().is_some() {
+        claims.typ = Some("Logout".into());
+    }
     state
         .tokens
         .sign(alg, Some(LOGOUT_TOKEN_TYP), &claims)

@@ -271,6 +271,8 @@ pub enum ClientLookupError {
 
 /// The client `client_id` names:
 ///
+/// - under a Keycloak realm, the `clientId` of one of the realm's clients
+///   ([`crate::keycloak::client_ids`]);
 /// - `wsc_...` — a registered client; with `org_id`, only one of that
 ///   organization (another organization's reads as unknown);
 /// - `https://...` — a client ID metadata document, fetched and cached, under
@@ -329,6 +331,10 @@ async fn lookup(
         None => state.global_settings().await,
     }
     .map_err(|e| ClientLookupError::Server(e.message().to_string()))?;
+    let resolved = crate::keycloak::client_ids::resolve(client_id)
+        .await
+        .map_err(|e| ClientLookupError::Server(e.to_string()))?;
+    let client_id = resolved.as_deref().unwrap_or(client_id);
     if looks_like_client_id(client_id) {
         let store = &state.oauth.store;
         let found = if with_secret_hash {

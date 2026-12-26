@@ -577,6 +577,18 @@ pub(super) async fn check_refresh_binding(
             "the refresh token was issued to another client",
         ));
     }
+    // A used token goes on, to be recognized as reused.
+    if inspected.token.used_at.is_none()
+        && auth
+            .storage
+            .admin
+            .access_state(None, status.family.org_id)
+            .await
+            .map_err(|e| OAuthError::server("checking account access", e))?
+            .is_stale(inspected.token.created_at)
+    {
+        return Err(OAuthError::stale_refresh_token());
+    }
     if let Some(raw) = scope {
         // Narrowing a user token is not offered: this server resolves a
         // user token's permissions from the member's role, so a narrower

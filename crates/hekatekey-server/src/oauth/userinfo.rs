@@ -370,8 +370,12 @@ async fn respond(
     }
     let mut response = match signed {
         Some(alg) => {
+            let audience = match crate::keycloak::client_ids::published(&client.client_id).await {
+                Ok(audience) => audience,
+                Err(e) => return crate::internal_error("client lookup", e).into_response(),
+            };
             body.insert("iss".into(), json!(config.issuer));
-            body.insert("aud".into(), json!(client.client_id));
+            body.insert("aud".into(), json!(audience));
             match state.tokens.sign(alg, None, &Value::Object(body)).await {
                 Ok(jwt) => {
                     let mut response = jwt.into_response();

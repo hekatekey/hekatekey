@@ -1799,7 +1799,7 @@
         "tags": [
           "admin"
         ],
-        "summary": "End every session a member has in this organization.",
+        "summary": "End every session and refresh token a member has in this organization,\noffline access included.",
         "operationId": "sign_out_member",
         "parameters": [
           {

@@ -51,7 +51,7 @@ errors, nothing was written), `1` any other failure.
 | `bruteForceProtected`, `failureFactor`, `maxFailureWaitSeconds`, `maxDeltaTimeSeconds` | `lockout` (`maxFailures`, `lockSeconds`, `windowSeconds`) — deployment-wide, with `--apply-global-settings`. Keycloak's growing wait becomes one fixed lock. |
 | `registrationAllowed` | `signup`: `open` / `invite-only` — deployment-wide, with `--apply-global-settings`. |
 | `sslRequired` (`external`, `all`) | `secureCookies: true` — deployment-wide, with `--apply-global-settings`. |
-| Client `clientId` | A Hekatekey client id `wsc_…` derived from realm and `clientId` (stable across runs). The mapping is kept in `hekatekey_keycloak_clients` so a Keycloak-compatible endpoint can resolve the original `client_id` (`hekatekey_postgres::keycloak_store::hekatekey_client_id`); clients created through the Admin REST API get the same treatment. |
+| Client `clientId` | A Hekatekey client id `wsc_…` derived from realm and `clientId` (stable across runs). The application keeps using its `clientId` under `/realms/{realm}`, see [Client ids](#client-ids). Clients created through the Admin REST API get the same treatment. |
 | Confidential client, `client-secret` | `client_secret_basic`, **same secret** (stored as an Argon2id hash). |
 | Confidential client, `client-jwt` | `private_key_jwt` with the client's `jwks.url` or `jwks.string`. |
 | `publicClient: true` | `token_endpoint_auth_method: none`; PKCE S256 required. |
@@ -75,6 +75,29 @@ errors, nothing was written), `1` any other failure.
 | `otp` credential (TOTP, SHA-1, 6 digits, 30 s) | Confirmed TOTP enrollment with the same secret: the user's authenticator app keeps working. |
 | Realm roles, client roles, composites | `hekatekey_keycloak_roles` and `hekatekey_keycloak_role_composites`, the same model the Admin REST API manages; a holder of a composite holds what it contains. A realm role named `owner`, `admin`, `member` or `viewer` is skipped (map it with `--map-role`); Keycloak's built-in clients' roles are left out. |
 | Groups and sub-groups | Hekatekey groups with the same hierarchy; membership by path. Group attributes in `hekatekey_keycloak_group_attributes`, role mappings in `hekatekey_keycloak_group_roles` (members of sub-groups hold them too). |
+
+## Client ids
+
+Under `/realms/{realm}` a client is known by its Keycloak `clientId`:
+
+- it sends it in every form (`auth`, `token`, `token/introspect`, `revoke`,
+  `logout`, `ext/par/request`, `auth/device`, `ext/ciba/auth`), in HTTP Basic, as
+  `iss` and `sub` of its client assertions, and as `client_id` and `iss` of its
+  request objects;
+- it gets it in `aud` and `azp` of ID tokens, in `azp` and `client_id` of access
+  tokens and introspection answers, and in `aud` of logout tokens, signed UserInfo
+  and authorization response JWTs.
+
+The `wsc_…` id works there as well. An access token of a client whose `clientId`
+is itself a UUID, or has the form of one of Hekatekey's own ids, keeps the `wsc_…`
+id in `client_id`; `azp` is what Keycloak's libraries read.
+
+**The endpoints outside a realm (`/oauth/token` and the others) take the `wsc_…`
+id only.** A `clientId` is unique in its realm, not in the deployment, and a
+request there does not say which realm it means, so a `clientId` is answered
+`invalid_client` even when one realm alone has it: that would change the day a
+second realm gets a client of the same name. Point the application at
+`https://<host>/realms/<realm>`, as it was with Keycloak.
 
 ## Refused, skipped and unmapped
 

@@ -12,13 +12,15 @@
 //! | `email`, `email_verified`, `name`, … | access, ID | the standard claims the `email` / `profile` scopes release (as in UserInfo) |
 //! | `realm_access.roles` | access | the member's Hekatekey role in the organization (`owner`, `admin`, `member`, `viewer`, `super_admin`), then the realm roles they hold (directly, through a group or a parent group, and through composites), then Keycloak's default composite `default-roles-{realm}` and its members `offline_access` and `uma_authorization` |
 //! | `resource_access.{clientId}.roles` | access | the client roles they hold the same way, by Keycloak `clientId`; and `account`: `manage-account`, `manage-account-links`, `view-profile` — what every Keycloak user holds on the built-in `account` client; a member manages their own account here too |
+//! | `client_id` | access | the same as `azp`, except for a `clientId` in the form of one of Hekatekey's own ids ([`super::client_ids`]) |
+//! | `aud` | ID, signed UserInfo, logout token, JARM response | the client, by Keycloak `clientId` |
 //! | `aud` | access | the resource the token is for (the realm by default), then the client by Keycloak `clientId` (what an audience mapper adds in Keycloak), then `account` (Keycloak's audience resolve mapper: every token carries the `account` client roles) |
 //! | `jti` | ID | a fresh id |
 //! | `sid` | access, ID, refresh | the sign-in; in an access token Hekatekey's refresh family (an id of its own, also good for revocation), in an ID token the browser session |
 //!
 //! Roles come from `hekatekey_identity::keycloak_storage` (created through
-//! the Admin REST API or imported). Scopes stay in `scope`, Hekatekey's own claims (`org_id`, `role`, `kind`,
-//! `client_id`) stay too.
+//! the Admin REST API or imported). Scopes stay in `scope`, Hekatekey's own claims (`org_id`, `role`,
+//! `kind`) stay too.
 
 use std::collections::BTreeMap;
 
@@ -84,6 +86,16 @@ fn resource_access_for(held: &BTreeMap<String, Vec<String>>, include_account: bo
     Value::Object(access)
 }
 
+/// The Keycloak username of `user_id`: the one an import brought, else their
+/// email.
+pub(crate) async fn username(realm: &Realm, user_id: Uuid) -> Result<Option<String>, Error> {
+    if let Some(username) = realm.keycloak().username(realm.org_id, user_id).await? {
+        return Ok(Some(username));
+    }
+    let profile = realm.storage.oidc.user_profile(user_id).await?;
+    Ok(profile.and_then(|profile| profile.email))
+}
+
 /// The standard claims of `user_id`'s profile that `scopes` release
 /// (`profile`, `email`, …, as UserInfo does), with `preferred_username`
 /// defaulting to the email.
@@ -127,11 +139,7 @@ pub(crate) async fn enrich_access_token(
     realm: &Realm,
     claims: &mut AccessTokenClaims,
 ) -> Result<(), Error> {
-    let client = realm
-        .keycloak()
-        .keycloak_client_id(&claims.client_id)
-        .await?
-        .unwrap_or_else(|| claims.client_id.clone());
+    let client = super::client_ids::published(&claims.client_id).await?;
     let mut extra = Map::new();
     extra.insert("typ".into(), json!("Bearer"));
     // Keycloak `TokenManager.initToken`: `azp` is the client's `clientId`.
@@ -206,16 +214,19 @@ pub(crate) async fn enrich_access_token(
     Ok(())
 }
 
-/// The `typ` of a Keycloak refresh token with scope `scope`: `Offline`
-/// when it carries `offline_access`, else `Refresh` (Keycloak
-/// `TokenUtil.TOKEN_TYPE_OFFLINE` / `TOKEN_TYPE_REFRESH`).
-pub fn refresh_token_typ(scope: &str) -> &'static str {
-    if scope.split(' ').any(|s| s == "offline_access") {
-        "Offline"
+/// The `typ` of a Keycloak refresh token: `Offline` when it outlives its
+/// session, else `Refresh` (Keycloak `TokenUtil.TOKEN_TYPE_OFFLINE` /
+/// `TOKEN_TYPE_REFRESH`).
+pub fn refresh_token_typ(offline: bool) -> &'static str {
+    if offline {
+        OFFLINE_TYP
     } else {
-        "Refresh"
+        REFRESH_TYP
     }
 }
+
+pub(crate) const REFRESH_TYP: &str = "Refresh";
+pub(crate) const OFFLINE_TYP: &str = "Offline";
 
 /// The origin (`scheme://host[:port]`, lowercase) of an `http(s)` URI.
 fn origin_of(uri: &str) -> Option<String> {
@@ -290,8 +301,8 @@ mod tests {
 
     #[test]
     fn offline_access_refresh_tokens_are_typ_offline() {
-        assert_eq!(refresh_token_typ("openid offline_access"), "Offline");
-        assert_eq!(refresh_token_typ("openid profile"), "Refresh");
+        assert_eq!(refresh_token_typ(true), "Offline");
+        assert_eq!(refresh_token_typ(false), "Refresh");
     }
 
     #[test]

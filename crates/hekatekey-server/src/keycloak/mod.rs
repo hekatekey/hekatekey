@@ -4,7 +4,7 @@
 //! A Keycloak **realm** is a Hekatekey **organization**, named by its slug
 //! (`PUT /organizations/current/slug`). Everything under
 //! `/realms/{realm}` is served by the same handlers as the plain routes, in
-//! a *realm scope* ([`current`]) that changes three things and nothing
+//! a *realm scope* ([`current`]) that changes four things and nothing
 //! else:
 //!
 //! - the issuer is `{issuer}/realms/{realm}` (so `iss`, the discovery
@@ -17,7 +17,9 @@
 //!   ([`other_realm`]), and an authorization request signs in to the realm's
 //!   organization;
 //! - the standard endpoints have Keycloak's paths ([`public_path`]), and
-//!   tokens carry Keycloak's claim shapes ([`claims`]).
+//!   tokens carry Keycloak's claim shapes ([`claims`]);
+//! - a client is named by its Keycloak `clientId`, in what it sends and in
+//!   what it gets ([`client_ids`]).
 //!
 //! Keycloak's paths map to Hekatekey's routes like this:
 //!
@@ -44,6 +46,7 @@
 pub mod account;
 pub mod admin;
 pub mod claims;
+pub(crate) mod client_ids;
 pub mod login_status;
 pub mod oidc;
 
@@ -80,6 +83,30 @@ pub struct Realm {
 impl Realm {
     pub(crate) fn keycloak(&self) -> &dyn KeycloakStore {
         stores(&self.storage)
+    }
+
+    /// The realm named `name`, organization `org_id`'s, and its issuer;
+    /// `None` while the organization has no issuer.
+    pub(crate) async fn load(
+        state: &crate::HekatekeyState,
+        name: &str,
+        org_id: Uuid,
+    ) -> Result<Option<(Realm, String)>, ApiError> {
+        let settings = state.org_settings(org_id).await?;
+        let Some(issuer) = settings.issuer.as_deref() else {
+            return Ok(None);
+        };
+        let mut realm = Realm {
+            name: name.to_string(),
+            org_id,
+            default_audience: String::new(),
+            storage: state.storage.clone(),
+        };
+        let issuer = realm.issuer_under(issuer);
+        realm.default_audience = crate::auth::token_routes::TokenConfig::new(&issuer)
+            .with_settings(settings.tokens.clone())
+            .audience();
+        Ok(Some((realm, issuer)))
     }
 
     /// The realm's issuer under the deployment's `issuer`.

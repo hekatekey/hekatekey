@@ -191,6 +191,10 @@ certificate, or the metadata they read, for days, and only an operator can know
 when all of them have a new one. The certificate is valid for ten years and is
 stored as it was made, so it never changes by itself.
 
+A deployment that signed SAML responses before it had this key signed them with
+its RS256 token key. Its certificate changes once, with the upgrade: give every
+Service Provider the new one, from the metadata.
+
 The same administrators as for the token keys replace it in three steps:
 
 1. `POST /auth/saml-signing-keys/prepare` makes the next key. The identity

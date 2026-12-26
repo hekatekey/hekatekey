@@ -67,7 +67,7 @@
 
 use axum::http::HeaderMap;
 use axum::response::Response;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::agent::Agent;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::client::ScopeSet;
@@ -94,9 +94,9 @@ use uuid::Uuid;
 
 use super::login_hardening::{record, ClientContext};
 use super::token_routes::{
-    audience_of, authenticate_token_client, live_agent, member_in_good_standing, org_config,
-    resolve_access_token, role_scopes, token_type_of, AudienceRule, ClaimExtras, OAuthError,
-    TokenClient, TokenConfig, TokenRequest, TokenResponse,
+    audience_of, authenticate_token_client, issued_at, live_agent, member_in_good_standing,
+    member_standing, org_config, resolve_access_token, role_scopes, token_type_of, AudienceRule,
+    ClaimExtras, OAuthError, TokenClient, TokenConfig, TokenRequest, TokenResponse,
 };
 use super::{HekatekeyState, Principal};
 
@@ -880,7 +880,7 @@ async fn refresh_token_facts(
         return Err(invalid_subject("the refresh token is not active"));
     }
     let expires = record.idle_expires_at.min(family.absolute_expires_at);
-    family_facts(auth, config, family, expires.timestamp()).await
+    family_facts(auth, config, family, record.created_at, expires.timestamp()).await
 }
 
 /// What a grant allows: never more than the user consented to and their role
@@ -890,11 +890,19 @@ async fn family_facts(
     auth: &HekatekeyState,
     config: &TokenConfig,
     family: RefreshFamily,
+    issued_at: DateTime<Utc>,
     exp: i64,
 ) -> Result<TokenFacts, OAuthError> {
-    let role = member_in_good_standing(auth, family.org_id, family.user_id)
+    let standing = member_standing(auth, family.org_id, family.user_id)
         .await
-        .map_err(|_| OAuthError::server("checking membership", "membership check failed"))?
+        .map_err(|_| OAuthError::server("checking membership", "membership check failed"))?;
+    if standing.is_stale(issued_at) {
+        return Err(invalid_subject(
+            "the token is older than its organization accepts",
+        ));
+    }
+    let role = standing
+        .role
         .ok_or_else(|| invalid_subject("the user is not a member in good standing"))?;
     let scopes = family.scopes.intersect(
         &role_scopes(auth, family.org_id, role)
@@ -974,9 +982,12 @@ async fn id_token_facts(
         Utc::now().timestamp(),
     )
     .map_err(invalid_subject)?;
+    let audience = crate::keycloak::client_ids::published(client_id)
+        .await
+        .map_err(|e| OAuthError::server("client lookup", e))?;
     let audience_ok = match claims.get("aud") {
-        Some(Value::String(one)) => one == client_id,
-        Some(Value::Array(many)) => many.iter().any(|a| a.as_str() == Some(client_id)),
+        Some(Value::String(one)) => *one == audience,
+        Some(Value::Array(many)) => many.iter().any(|a| a.as_str() == Some(audience.as_str())),
         _ => false,
     };
     if !audience_ok {
@@ -1001,8 +1012,9 @@ async fn id_token_facts(
     {
         return Err(invalid_subject("the grant it came from has ended"));
     }
-    let exp = claims.get("exp").and_then(Value::as_i64).unwrap_or(0);
-    family_facts(auth, config, status.family, exp).await
+    let time = |name| claims.get(name).and_then(Value::as_i64).unwrap_or(0);
+    let issued = issued_at(time("iat"));
+    family_facts(auth, config, status.family, issued, time("exp")).await
 }
 
 /// Verify a JWT this deployment signed that is NOT an access token (an ID

@@ -471,6 +471,7 @@ pub async fn action_submit(
             RequiredAction::UpdatePassword => {
                 update_password(
                     &state,
+                    &client_ctx,
                     &interaction,
                     user_id,
                     org_id,
@@ -584,8 +585,10 @@ fn current_session(interaction: &Interaction) -> Option<Uuid> {
 /// `UpdatePassword.processAction`: the two fields must match, the password
 /// pass the policy; "sign out from other devices" (checked by default)
 /// ends every other session of the user.
+#[allow(clippy::too_many_arguments)]
 async fn update_password(
     state: &HekatekeyState,
+    client_ctx: &ClientContext,
     interaction: &Interaction,
     user_id: Uuid,
     org_id: Uuid,
@@ -616,6 +619,16 @@ async fn update_password(
         .set_password_hash(user_id, &hash)
         .await
         .map_err(|e| crate::internal_error("changing the password", e))?;
+    crate::auth::login_hardening::record(
+        state,
+        client_ctx
+            .event(AuditEventType::PasswordChanged)
+            .org(org_id)
+            .actor_user(user_id)
+            .target_user(user_id)
+            .metadata(json!({ "method": "kc_action" })),
+    )
+    .await;
     crate::ssf::events::credential_changed(
         state,
         user_id,
