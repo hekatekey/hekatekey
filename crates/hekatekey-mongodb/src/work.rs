@@ -14,8 +14,9 @@ use uuid::Uuid;
 
 use crate::db::{db_error, micros, Db};
 use crate::store::{
-    oauth_client, org, AGENTS, CLIENTS, CREDENTIALS, GROUPS, GROUP_MEMBERS, INITIAL_ACCESS_TOKENS,
-    INVITATIONS, LOCKOUTS, MEMBERSHIPS, MFA, MFA_CHALLENGES, PASSWORD_RESETS,
+    oauth_client, org, AGENTS, AUTHORIZATION_CODES, BACKCHANNEL_REQUESTS, CLIENTS, CONSENTS,
+    CREDENTIALS, DEVICE_AUTHORIZATIONS, GROUPS, GROUP_MEMBERS, INITIAL_ACCESS_TOKENS, INVITATIONS,
+    LOCKOUTS, MEMBERSHIPS, MFA, MFA_CHALLENGES, PASSWORD_RESETS, RESOURCES,
 };
 use crate::transaction;
 use crate::tx::{Tx, TxError};
@@ -151,6 +152,11 @@ impl Pending {
                     CLIENTS,
                     AGENTS,
                     INITIAL_ACCESS_TOKENS,
+                    AUTHORIZATION_CODES,
+                    CONSENTS,
+                    RESOURCES,
+                    DEVICE_AUTHORIZATIONS,
+                    BACKCHANNEL_REQUESTS,
                 ] {
                     self.delete_all(db, collection, &of_org).await?;
                 }
@@ -163,6 +169,9 @@ impl Pending {
                     LOCKOUTS,
                     PASSWORD_RESETS,
                     MFA_CHALLENGES,
+                    AUTHORIZATION_CODES,
+                    CONSENTS,
+                    BACKCHANNEL_REQUESTS,
                 ] {
                     self.delete_all(db, collection, &of_user).await?;
                 }

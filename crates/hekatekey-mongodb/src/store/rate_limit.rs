@@ -4,12 +4,13 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::rate_limit::RateLimitStore;
-use mongodb::bson::{self, doc, Document};
+use mongodb::bson::{doc, Document};
 use mongodb::options::{ReturnDocument, WriteConcern};
 
 use super::RATE_LIMITS;
 use crate::db::{db_error, is_duplicate, micros, Db};
 use crate::unique::hashed;
+use crate::value::date;
 use crate::value::Fields;
 
 /// How often a counter that another request creates at the same time is tried.
@@ -40,7 +41,7 @@ impl RateLimitStore for MongoRateLimitStore {
         window_end: DateTime<Utc>,
     ) -> Result<u32, Error> {
         let id = format!("{}:{}", hashed(&[key]), micros(window_start));
-        let ttl = bson::DateTime::from_millis(window_end.timestamp_millis());
+        let ttl = date(window_end);
         let mut races = 0;
         loop {
             let counted = self
@@ -66,7 +67,7 @@ impl RateLimitStore for MongoRateLimitStore {
 
     #[tracing::instrument(skip(self))]
     async fn purge_expired(&self, before: DateTime<Utc>) -> Result<u64, Error> {
-        let before = bson::DateTime::from_millis(before.timestamp_millis());
+        let before = date(before);
         let deleted = self
             .db
             .collection::<Document>(RATE_LIMITS)

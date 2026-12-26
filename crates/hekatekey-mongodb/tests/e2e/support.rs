@@ -4,8 +4,6 @@
 //! `--replSet` and never initiated becomes a set of one member. It needs
 //! `--setParameter enableTestCommands=1`.
 
-#![allow(dead_code)]
-
 use std::sync::{Arc, Mutex};
 
 use hekatekey_mongodb::bson::{doc, Document};
