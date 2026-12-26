@@ -153,6 +153,18 @@ impl Tx {
         Ok(updated.session(&mut self.session).await?.matched_count == 1)
     }
 
+    /// Update every document with `filter`. Returns how many there were.
+    pub(crate) async fn update_all(
+        &mut self,
+        collection: &str,
+        filter: Document,
+        update: Document,
+    ) -> Result<u64, TxError> {
+        let documents = self.db.collection::<Document>(collection);
+        let updated = documents.update_many(filter, update);
+        Ok(updated.session(&mut self.session).await?.matched_count)
+    }
+
     /// Delete every document with `filter`. Returns how many there were.
     pub(crate) async fn delete(
         &mut self,
