@@ -1,4 +1,7 @@
 {{- if .Values.autoscaling.enabled -}}
+{{- if and (not .Values.unsealSecretName) (not .Values.autoscaling.allowManualUnseal) -}}
+{{- fail "autoscaling.enabled requires unsealSecretName (or autoscaling.allowManualUnseal: true)" -}}
+{{- end -}}
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
