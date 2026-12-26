@@ -490,3 +490,25 @@ async fn a_fapi_client_has_no_password_grant() {
     );
     world.done().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn its_api_scopes_are_those_the_members_role_holds() {
+    let settings = json!({ "roleScopes": { "owner": ["reports:read"] } });
+    let Some(world) = world_with("pg_role_scopes", settings).await else {
+        return;
+    };
+    enable(&world, true).await;
+    let scope = "openid reports:read reports:write";
+    world
+        .sql(format!(
+            "UPDATE hekatekey_oauth_clients \
+             SET metadata = metadata || '{{\"scope\": \"{scope}\"}}'"
+        ))
+        .await;
+    let tokens = grant(&world, EMAIL, PASSWORD, &[("scope", scope)]).await;
+    assert_eq!(tokens.status, 200, "{}", tokens.text);
+    assert_eq!(tokens.body["scope"], "openid reports:read");
+    let (_, access) = decode_jwt(tokens.body["access_token"].as_str().unwrap());
+    assert_eq!(access["scope"], "openid reports:read");
+    world.done().await;
+}

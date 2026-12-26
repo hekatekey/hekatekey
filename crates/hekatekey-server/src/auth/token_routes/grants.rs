@@ -610,7 +610,17 @@ pub(super) async fn check_refresh_binding(
         // `scope` claim would describe less than the token can do here.
         // (Token exchange is the way to a narrower token.) A wider one is
         // never granted (RFC 6749 §6, RFC 9700 §4.14.2).
-        if parse_scope_string(raw).as_ref() != Some(&status.family.scopes) {
+        // What the role no longer holds may be left out, as in the last
+        // response's `scope`.
+        let family = &status.family;
+        let held = held_scopes(auth, family)
+            .await
+            .map_err(|_| OAuthError::server("checking access", "access check failed"))?;
+        let repeats = parse_scope_string(raw).is_some_and(|requested| {
+            requested.is_subset_of(&family.scopes)
+                && family.scopes.intersect(&held).is_subset_of(&requested)
+        });
+        if !repeats {
             return Err(OAuthError::invalid_scope(
                 "a refresh may only repeat the originally granted scope",
             ));
@@ -641,6 +651,14 @@ pub(super) async fn check_refresh_binding(
         }
     }
     Ok((inspected.status, bound_certificate))
+}
+
+/// What the role of `family`'s user holds now.
+async fn held_scopes(auth: &HekatekeyState, family: &RefreshFamily) -> Result<ScopeSet, ApiError> {
+    match member_in_good_standing(auth, family.org_id, family.user_id).await? {
+        Some(role) => role_scopes(auth, family.org_id, role).await,
+        None => Ok(ScopeSet::empty()),
+    }
 }
 
 /// What the refresh tokens of one family are judged by, and the session
@@ -896,7 +914,7 @@ pub(crate) async fn refresh_grant_with(
         token_type: token_type_of(&claims),
         expires_in: claims.exp - claims.iat,
         refresh_token: Some(next),
-        scope: scope_string(&family.scopes),
+        scope: claims.scope,
         issued_token_type: None,
         id_token: None,
     }))

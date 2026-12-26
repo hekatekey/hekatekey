@@ -713,11 +713,27 @@ pub(crate) async fn advance(
     // 4. Consent. Authorization details are a per-transaction question, and
     // a device is always confirmed (RFC 8628 §5.4): neither is covered by an
     // earlier grant, nor skipped for a first-party client.
-    let scopes = request.scopes.clone();
     let per_request = request.authorization_details.is_some() || request.device.is_some();
     let consented_here = flow.interaction.as_ref().is_some_and(|i| i.state.consented);
     let skip_consent =
         consented_here || (flow.policy.first_party && !request.prompt.consent && !per_request);
+    // The user is asked for, and approves, only what their role holds here.
+    // With nothing to approve, the grant is the request, and each token gets
+    // what the role holds then.
+    let mut scopes = request.scopes.clone();
+    if consented_here || !skip_consent {
+        let role = member_in_good_standing(state, org_id, identity.user_id).await?;
+        scopes = within_role(state, org_id, role, &request.scopes).await?;
+    }
+    if let Some(offered) = flow
+        .interaction
+        .as_ref()
+        .filter(|_| consented_here)
+        .and_then(|i| i.state.offered_scopes.as_ref())
+    {
+        scopes.retain(|scope| offered.contains(scope));
+    }
+    flow.request.scopes = scopes.clone();
     // Under a FAPI profile every authorization is its own decision: the
     // user consents each time (FAPI 2.0 §5.3.2.2-13, an informed decision
     // per request), never on a remembered grant.

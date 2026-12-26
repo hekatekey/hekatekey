@@ -1686,3 +1686,34 @@ async fn a_member_without_an_email_is_asked_by_user_name() {
     assert_eq!(id["sub"], bob.as_str());
     world.db.cleanup().await;
 }
+
+#[tokio::test]
+async fn an_approvals_api_scopes_are_those_the_users_role_holds() {
+    let patch = json!({ "roleScopes": { "owner": ["reports:read"] } });
+    let Some(world) = world("ciba_role_scopes", patch, None).await else {
+        return;
+    };
+    let extra = json!({ "scope": "openid reports:read reports:write" });
+    let client = ciba_client(&world, "poll", extra).await;
+    let ask = [
+        ("scope", "openid reports:read reports:write"),
+        ("login_hint", "ada@example.com"),
+    ];
+    let (status, started) = bc_authorize(&world, &client, &ask).await;
+    assert_eq!(status, 200, "{started}");
+    let asked = pending(&world).await.remove(0);
+    assert_eq!(asked["scopes"], json!(["openid", "reports:read"]));
+    inbox_decide(&world, asked["id"].as_str().unwrap(), "approve").await;
+    // What was approved, less what the role lost since.
+    sqlx::query("UPDATE hekatekey_memberships SET role = 'viewer'")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let id = started["auth_req_id"].as_str().unwrap();
+    let (status, tokens) = poll(&world, &client, id).await;
+    assert_eq!(status, 200, "{tokens}");
+    assert_eq!(tokens["scope"], "openid");
+    let (_, access) = decode_jwt(tokens["access_token"].as_str().unwrap());
+    assert_eq!(access["scope"], "openid");
+    world.db.cleanup().await;
+}

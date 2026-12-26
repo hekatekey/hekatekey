@@ -3844,3 +3844,99 @@ async fn a_token_given_to_an_application_administers_only_with_the_scope_for_it(
     );
     db.cleanup().await;
 }
+
+/// Give `user` the role `role` in their organization.
+async fn set_role(pool: &sqlx::PgPool, user: &User, role: &str) {
+    sqlx::query("UPDATE hekatekey_memberships SET role = $1 WHERE user_id = $2::uuid")
+        .bind(role)
+        .bind(&user.user_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// What a token response says it issued, which is what the token carries.
+fn issued_scope(tokens: &Value) -> &str {
+    let (_, access) = decode_jwt(tokens["access_token"].as_str().expect("an access token"));
+    assert_eq!(access["scope"], tokens["scope"], "the response says so");
+    tokens["scope"].as_str().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grants_api_scopes_are_those_the_members_role_holds_now() {
+    let Some((pool, db)) = isolated_pool("oidc_role_scopes").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let user = signup(&app, "ada@example.com", "Acme").await;
+    let mut metadata = web_client(REDIRECT);
+    metadata["scope"] = json!("openid email reports:read reports:write");
+    let (client_id, secret) = register(&app, &user, metadata).await;
+    let secret = secret.unwrap();
+    let browser = Browser::new(&app);
+    let all = "email openid reports:read reports:write";
+    let request = Authorize::new(&client_id, REDIRECT).set("scope", all);
+    let renew = async |tokens: &Value, scope: &[(&str, &str)]| {
+        let token = tokens["refresh_token"].as_str().unwrap();
+        let (status, body) = refresh(&app, &client_id, Some(&secret), token, scope).await;
+        assert_eq!(status, 200, "{body}");
+        body
+    };
+    let redeem = async |code: &str| {
+        let verifier = request.verifier.as_deref();
+        let (status, _, tokens) = exchange(
+            &app,
+            &client_id,
+            Some(&secret),
+            code,
+            REDIRECT,
+            verifier,
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200, "{tokens}");
+        tokens
+    };
+
+    // Approved with a role that holds both, redeemed with one that holds one.
+    let code = code_for(&app, &browser, &user, &request).await;
+    set_role(&pool, &user, "viewer").await;
+    let tokens = redeem(&code).await;
+    assert_eq!(issued_scope(&tokens), "email openid reports:read");
+    // The grant keeps what was approved: a promotion gives it back, and a
+    // demotion takes it at the next refresh.
+    set_role(&pool, &user, "owner").await;
+    let tokens = renew(&tokens, &[]).await;
+    assert_eq!(issued_scope(&tokens), all);
+    set_role(&pool, &user, "viewer").await;
+    let tokens = renew(&tokens, &[]).await;
+    assert_eq!(issued_scope(&tokens), "email openid reports:read");
+    let tokens = renew(&tokens, &[("scope", "openid reports:write")]).await;
+    assert_eq!(issued_scope(&tokens), "openid");
+
+    // The consent page asks only for what the role holds, and only that is
+    // approved: a later promotion does not add to it.
+    let asked = request.clone().set("prompt", "consent");
+    let consent = browser.open(&asked.url(&app.base)).await.page();
+    assert!(consent.body.contains("reports:read"), "{}", consent.body);
+    assert!(!consent.body.contains("reports:write"), "{}", consent.body);
+    // Not even one between the page and its answer.
+    set_role(&pool, &user, "owner").await;
+    let code = browser.approve(&consent).await.param("code").unwrap();
+    let tokens = redeem(&code).await;
+    assert_eq!(issued_scope(&tokens), "email openid reports:read");
+    let tokens = renew(&tokens, &[]).await;
+    assert_eq!(issued_scope(&tokens), "email openid reports:read");
+
+    // A first-party client is not asked for: the grant is the request.
+    make_operator(&app, &user).await;
+    set_policy(&app, &user, &client_id, json!({ "firstParty": true })).await;
+    set_role(&pool, &user, "viewer").await;
+    let landing = browser.open(&request.url(&app.base)).await;
+    let tokens = redeem(&landing.param("code").unwrap()).await;
+    assert_eq!(issued_scope(&tokens), "email openid reports:read");
+    set_role(&pool, &user, "owner").await;
+    let tokens = renew(&tokens, &[]).await;
+    assert_eq!(issued_scope(&tokens), all);
+    db.cleanup().await;
+}

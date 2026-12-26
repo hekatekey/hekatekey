@@ -1,5 +1,6 @@
 use super::*;
 use hekatekey_identity::oauth_client::{client_subject_uuid, GRANT_CLIENT_CREDENTIALS};
+use hekatekey_identity::oidc::OPENID_SCOPES;
 
 // ── the service ──────────────────────────────────────────────────────────
 
@@ -547,6 +548,28 @@ pub(crate) async fn role_scopes(
     role: Role,
 ) -> Result<ScopeSet, ApiError> {
     Ok(auth.org_settings(org_id).await?.scopes_for_role(role))
+}
+
+/// `scopes` without the API scopes `role` does not hold in `org_id`: the
+/// OpenID Connect ones say what a client learns about the user, and any
+/// member may release them. What the role lacks is left out rather than
+/// refused, as Keycloak does with a client scope whose roles the user lacks
+/// (`DefaultClientSessionContext.isClientScopePermittedForUser`).
+pub(crate) async fn within_role(
+    auth: &HekatekeyState,
+    org_id: Uuid,
+    role: Option<Role>,
+    scopes: &[String],
+) -> Result<Vec<String>, ApiError> {
+    let held = match role {
+        Some(role) => role_scopes(auth, org_id, role).await?,
+        None => ScopeSet::empty(),
+    };
+    Ok(scopes
+        .iter()
+        .filter(|scope| OPENID_SCOPES.contains(&scope.as_str()) || held.allows(scope))
+        .cloned()
+        .collect())
 }
 
 // ── resolving a bearer access token (called by the middleware) ───────────
