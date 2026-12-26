@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 
 /// What a sealed seed starts with. Base32 has no `.`, so a seed stored
 /// before seeds were sealed cannot be mistaken for one.
-const PREFIX: &str = "v1.";
+pub const SEALED_PREFIX: &str = "v1.";
 const NONCE_LEN: usize = 12;
 
 /// Seals and opens the TOTP seeds of a store.
@@ -47,7 +47,7 @@ impl TotpSeedKeeper {
     /// Whether `stored` is a sealed seed, and not one stored before seeds
     /// were sealed or imported from another server.
     pub fn is_sealed(stored: &str) -> bool {
-        stored.starts_with(PREFIX)
+        stored.starts_with(SEALED_PREFIX)
     }
 
     pub fn install_key(&self, key: &[u8; 32]) {
@@ -75,13 +75,13 @@ impl TotpSeedKeeper {
             .map_err(|e| Error::Internal(format!("sealing a TOTP seed: {e}")))?;
         let mut sealed = nonce.to_vec();
         sealed.extend(ciphertext);
-        Ok(format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(sealed)))
+        Ok(format!("{SEALED_PREFIX}{}", URL_SAFE_NO_PAD.encode(sealed)))
     }
 
     /// The base32 seed in `stored`. One that is not sealed yet is returned
     /// as it is.
     pub fn open(&self, user_id: Uuid, stored: &str) -> Result<Zeroizing<String>, Error> {
-        let Some(sealed) = stored.strip_prefix(PREFIX) else {
+        let Some(sealed) = stored.strip_prefix(SEALED_PREFIX) else {
             return Ok(Zeroizing::new(stored.to_string()));
         };
         let cipher = self.cipher()?;

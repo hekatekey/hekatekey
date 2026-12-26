@@ -40,8 +40,12 @@ fn metadata(grants: &[&str]) -> ClientMetadata {
 }
 
 pub(crate) async fn client(stores: &Stores, org_id: Uuid) -> String {
+    client_with_id(stores, org_id, generate_client_id()).await
+}
+
+async fn client_with_id(stores: &Stores, org_id: Uuid, client_id: String) -> String {
     let new = NewOAuthClient {
-        client_id: generate_client_id(),
+        client_id,
         org_id,
         metadata: metadata(&["authorization_code", "client_credentials"]),
         source: ClientSource::Admin,
@@ -268,6 +272,56 @@ pub async fn what_a_realm_links_is_all_its_own(stores: &Stores) {
     };
     let not_found = |result: Result<(), Error>| assert!(result.unwrap_err().is_not_found());
 
+    // A client's name, roles and service account are of its own realm.
+    let named = "portal";
+    not_found(
+        store
+            .set_keycloak_client_id(acme.org, named, &other.client)
+            .await
+            .map(drop),
+    );
+    let taken = store.hekatekey_client_id(acme.org, named).await.unwrap();
+    assert_eq!(taken, None);
+    for _ in 0..2 {
+        let set = store.set_keycloak_client_id(other.org, named, &other.client);
+        assert!(set.await.unwrap());
+    }
+    let third = org(stores, "third").await;
+    for id in [realm_management_client_id(third), broker_client_id(third)] {
+        client_with_id(stores, other.org, id).await;
+    }
+    not_found(store.seed_realm_management(third).await);
+    not_found(store.seed_broker(third).await.map(drop));
+    assert!(store.all_roles(third).await.unwrap().is_empty());
+    let client_role = KeycloakRole {
+        role_id: Uuid::now_v7(),
+        client_id: Some(other.client.clone()),
+        name: "run".into(),
+        description: None,
+        attributes: json!({}),
+    };
+    not_found(store.create_role(acme.org, &client_role).await.map(drop));
+    let roles = store.roles(acme.org, Some(&other.client)).await.unwrap();
+    assert!(roles.is_empty());
+    assert!(store.create_role(other.org, &client_role).await.unwrap());
+    assert!(!store.create_role(other.org, &client_role).await.unwrap());
+    let unused = self::client(stores, other.org).await;
+    let robot = account(&unused, "service-account-unused");
+    not_found(
+        store
+            .create_service_account(acme.org, &robot)
+            .await
+            .map(drop),
+    );
+    let made = store.client_service_account(&unused).await.unwrap();
+    assert!(made.is_none());
+    for _ in 0..2 {
+        assert!(store
+            .create_service_account(other.org, &robot)
+            .await
+            .unwrap());
+    }
+
     for (own, foreign) in acme.holders.into_iter().zip(other.holders) {
         for (org, holder, role) in [
             (acme.org, own, other.role),
@@ -345,6 +399,11 @@ pub async fn what_a_realm_links_is_all_its_own(stores: &Stores) {
     // Asked about in another realm, a client gets none of its scopes.
     let links = store.client_scope_links(acme.org, &other.client).await;
     assert!(links.unwrap().is_empty());
+    // Asking so did not count as its first time.
+    let set = store.set_realm_default_scope(other.org, other.scope, true);
+    set.await.unwrap();
+    let links = store.client_scope_links(other.org, &other.client).await;
+    assert_eq!(links.unwrap(), [(other.scope, true)]);
     let links = store.client_scope_links(acme.org, &acme.client).await;
     assert_eq!(links.unwrap(), [(acme.scope, false)]);
     let links = store.client_scope_links(other.org, &acme.client).await;
@@ -354,6 +413,15 @@ pub async fn what_a_realm_links_is_all_its_own(stores: &Stores) {
             .set_client_scope_link(&acme.client, other.scope, true)
             .await,
     );
+    let nobody = store.set_client_scope_link("nobody", acme.scope, true);
+    let missing = nobody.await.unwrap_err();
+    assert!(matches!(
+        missing,
+        Error::NotFound {
+            entity: "Client",
+            ..
+        }
+    ));
     let set = store.set_client_scope_link(&acme.client, acme.scope, true);
     set.await.unwrap();
     let links = store.client_scope_links(acme.org, &acme.client).await;

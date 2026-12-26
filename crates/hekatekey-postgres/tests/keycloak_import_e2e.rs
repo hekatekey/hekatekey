@@ -566,7 +566,8 @@ async fn imported_totp_seeds_are_sealed_with_the_key_of_the_run() {
     let (user, seed) = stored().await;
     assert!(!TotpSeedKeeper::is_sealed(&seed));
 
-    // One an import left as it came is sealed by the next too.
+    // One an import left as it came is sealed by the next too, and none is
+    // ever written as it came.
     let seeds = Arc::new(TotpSeedKeeper::default());
     seeds.install_key(&[7; 32]);
     let with = ImportRun {
@@ -578,12 +579,63 @@ async fn imported_totp_seeds_are_sealed_with_the_key_of_the_run() {
     assert!(TotpSeedKeeper::is_sealed(&sealed));
     assert_eq!(seeds.open(user, &sealed).unwrap().as_str(), seed);
 
-    sqlx::query("DELETE FROM hekatekey_mfa")
-        .execute(&pool)
+    sqlx::raw_sql(
+        "DELETE FROM hekatekey_mfa; \
+         ALTER TABLE hekatekey_mfa ADD CHECK (starts_with(secret_base32, 'v1.'))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let rehearsed = ImportRun {
+        dry_run: true,
+        ..with.clone()
+    };
+    for run in [&rehearsed, &with] {
+        let summary = import(&pool, &plan, &policy, run).await.unwrap();
+        assert_eq!(summary.totp_imported, 1);
+    }
+    let (user, sealed) = stored().await;
+    assert_eq!(seeds.open(user, &sealed).unwrap().as_str(), seed);
+
+    // A sealed one is left alone, so whoever signs in with it does not wait.
+    let mut signing_in = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM hekatekey_mfa FOR UPDATE")
+        .execute(&mut *signing_in)
         .await
         .unwrap();
-    import(&pool, &plan, &policy, &with).await.unwrap();
-    assert!(TotpSeedKeeper::is_sealed(&stored().await.1));
+    let again = import(&pool, &plan, &policy, &with);
+    let again = tokio::time::timeout(std::time::Duration::from_secs(20), again).await;
+    again.expect("nothing to wait for").unwrap();
+    signing_in.rollback().await.unwrap();
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_organization_deleted_meanwhile_is_not_found() {
+    let Some((pool, db)) = isolated_pool("gone").await else {
+        return;
+    };
+    let policy = administrator_policy();
+    let run = ImportRun::default();
+    import(&pool, &plan(options()), &policy, &run)
+        .await
+        .unwrap();
+    let mut deleting = pool.begin().await.unwrap();
+    sqlx::query("DELETE FROM hekatekey_organizations")
+        .execute(&mut *deleting)
+        .await
+        .unwrap();
+    let importing = tokio::spawn({
+        let pool = pool.clone();
+        async move { import(&pool, &plan(options()), &policy, &run).await }
+    });
+    let waits = "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'";
+    while count(&pool, waits).await == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    deleting.commit().await.unwrap();
+    assert!(importing.await.unwrap().unwrap_err().is_not_found());
     db.cleanup().await;
 }
 

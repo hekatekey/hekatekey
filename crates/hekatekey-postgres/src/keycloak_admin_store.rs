@@ -603,6 +603,18 @@ pub async fn set_client_scope_link(
     .execute(pool)
     .await
     .map_err(db_err)?;
+    if set.rows_affected() == 0 {
+        let known: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM hekatekey_oauth_clients WHERE client_id = $1)",
+        )
+        .bind(client_id)
+        .fetch_one(pool)
+        .await
+        .map_err(db_err)?;
+        if !known {
+            return Err(Error::not_found("Client", client_id));
+        }
+    }
     found(set, scope_id)
 }
 

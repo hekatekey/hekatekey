@@ -132,7 +132,7 @@ pub trait KeycloakStore: Send + Sync {
 
     /// Record (or move) the Keycloak `clientId` of Hekatekey client `client_id`.
     /// `Ok(false)`: another client of the organization, a SAML one included,
-    /// already has it.
+    /// already has it. A client of another organization is not found.
     async fn set_keycloak_client_id(
         &self,
         org_id: Uuid,
@@ -278,7 +278,8 @@ pub trait KeycloakStore: Send + Sync {
     /// Every stored role of the realm and its clients.
     async fn all_roles(&self, org_id: Uuid) -> Result<Vec<KeycloakRole>, Error>;
 
-    /// Create a role; `false` when its container has one by that name.
+    /// Create a role; `false` when its container has one by that name. A
+    /// client, OAuth or SAML, that is not the organization's is not found.
     async fn create_role(&self, org_id: Uuid, role: &KeycloakRole) -> Result<bool, Error>;
 
     /// Replace a role's name, description and attributes; `false` when the
@@ -400,7 +401,7 @@ pub trait KeycloakStore: Send + Sync {
     /// Give a client its service account; one it already has stays as it
     /// is. `false` when another service account has the username. It goes
     /// with the client, and when the client loses the `client_credentials`
-    /// grant.
+    /// grant. A client of another organization is not found.
     async fn create_service_account(
         &self,
         org_id: Uuid,

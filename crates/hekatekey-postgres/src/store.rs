@@ -241,7 +241,7 @@ impl OrganizationStore for PgOrganizationStore {
         let unreachable: Vec<Uuid> = sqlx::query_scalar(
             "SELECT u.user_id FROM hekatekey_memberships m \
              JOIN hekatekey_users u ON u.user_id = m.user_id \
-             WHERE m.org_id = $1 AND u.email IS NULL FOR UPDATE OF u",
+             WHERE m.org_id = $1 AND u.email IS NULL ORDER BY u.user_id FOR UPDATE OF u",
         )
         .bind(org_id)
         .fetch_all(&mut *tx)

@@ -277,9 +277,15 @@ impl KeycloakStore for PgKeycloakStore {
     }
 
     async fn create_role(&self, org_id: Uuid, role: &KeycloakRole) -> Result<bool, Error> {
+        // The realm's, or of one of its clients: an OAuth or a SAML one.
         let result = sqlx::query(
             "INSERT INTO hekatekey_keycloak_roles (role_id, org_id, client_id, name, description, attributes) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
+             SELECT $1::uuid, $2::uuid, $3::text, $4::text, $5::text, $6::jsonb \
+             WHERE $3 IS NULL \
+                OR EXISTS (SELECT 1 FROM hekatekey_oauth_clients \
+                           WHERE org_id = $2 AND client_id = $3) \
+                OR EXISTS (SELECT 1 FROM hekatekey_saml_service_providers \
+                           WHERE org_id = $2 AND 'saml:' || id::text = $3)",
         )
         .bind(role.role_id)
         .bind(org_id)
@@ -289,7 +295,12 @@ impl KeycloakStore for PgKeycloakStore {
         .bind(&role.attributes)
         .execute(&self.pool)
         .await;
-        written(result)
+        match (&result, &role.client_id) {
+            (Ok(done), Some(client_id)) if done.rows_affected() == 0 => {
+                Err(Error::not_found("Client", client_id))
+            }
+            _ => written(result),
+        }
     }
 
     async fn update_role(&self, org_id: Uuid, role: &KeycloakRole) -> Result<bool, Error> {

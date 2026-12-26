@@ -40,7 +40,7 @@ use hekatekey_identity::saml::keys::{seal_label, NewSamlSigningKey};
 use hekatekey_identity::saml::NewSamlServiceProvider;
 use hekatekey_identity::scim::precis::user_name_key;
 use hekatekey_identity::signing_key::seal_private_key;
-use hekatekey_identity::totp_seed::TotpSeedKeeper;
+use hekatekey_identity::totp_seed::{TotpSeedKeeper, SEALED_PREFIX};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use sqlx::types::Json;
@@ -113,6 +113,14 @@ pub async fn import(
         Some(org_id) => {
             // Before its row, as whoever deletes it.
             member_names::lock_org(&mut tx, org_id).await?;
+            sqlx::query(
+                "SELECT 1 FROM hekatekey_organizations WHERE org_id = $1 FOR NO KEY UPDATE",
+            )
+            .bind(org_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| Error::not_found("Organization", org_id.to_string()))?;
             sqlx::query(
                 "UPDATE hekatekey_organizations SET name = $2, updated_at = now() WHERE org_id = $1",
             )
@@ -203,6 +211,7 @@ pub async fn import(
             &group_ids,
             &roles,
             &clients,
+            run.totp_seeds.as_deref(),
             &mut summary,
         )
         .await?;
@@ -699,32 +708,34 @@ async fn write_saml_key(
     Ok(())
 }
 
-/// Seal the TOTP seeds of the organization that are stored as they came.
+/// Seal the TOTP seeds an earlier import stored as they came.
 async fn seal_seeds(
     tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
     seeds: &TotpSeedKeeper,
 ) -> Result<(), Error> {
     let stored: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT user_id, secret_base32 FROM hekatekey_mfa WHERE org_id = $1 FOR UPDATE",
+        "SELECT user_id, secret_base32 FROM hekatekey_mfa \
+         WHERE org_id = $1 AND NOT starts_with(secret_base32, $2) \
+         ORDER BY user_id FOR NO KEY UPDATE",
     )
     .bind(org_id)
+    .bind(SEALED_PREFIX)
     .fetch_all(&mut **tx)
     .await
     .map_err(db_err)?;
     for (user_id, seed) in stored {
-        if !TotpSeedKeeper::is_sealed(&seed) {
-            sqlx::query("UPDATE hekatekey_mfa SET secret_base32 = $2 WHERE user_id = $1")
-                .bind(user_id)
-                .bind(seeds.seal(user_id, &seed)?)
-                .execute(&mut **tx)
-                .await
-                .map_err(db_err)?;
-        }
+        sqlx::query("UPDATE hekatekey_mfa SET secret_base32 = $2 WHERE user_id = $1")
+            .bind(user_id)
+            .bind(seeds.seal(user_id, &seed)?)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write_user(
     tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
@@ -732,6 +743,7 @@ async fn write_user(
     group_ids: &BTreeMap<&str, Uuid>,
     roles: &RoleIds,
     clients: &BTreeMap<&str, String>,
+    seeds: Option<&TotpSeedKeeper>,
     summary: &mut ImportSummary,
 ) -> Result<(), Error> {
     let subject = format!("user:{}", user.username);
@@ -905,13 +917,17 @@ async fn write_user(
             }
         }
         if let Some(secret) = &user.totp_secret_base32 {
+            let stored = match seeds {
+                Some(seeds) => seeds.seal(user_id, secret)?,
+                None => secret.clone(),
+            };
             let inserted = sqlx::query(
                 "INSERT INTO hekatekey_mfa (user_id, org_id, secret_base32, confirmed_at) \
                  VALUES ($1, $2, $3, now()) ON CONFLICT (user_id) DO NOTHING",
             )
             .bind(user_id)
             .bind(org_id)
-            .bind(secret)
+            .bind(stored)
             .execute(&mut **tx)
             .await
             .map_err(db_err)?
