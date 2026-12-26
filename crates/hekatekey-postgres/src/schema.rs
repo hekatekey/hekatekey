@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 
-use crate::{keycloak_service_account_store, member_names};
+use crate::{keycloak_service_account_store, member_names, saml_store};
 
 pub const MIGRATIONS: &str = r#"
 CREATE TABLE IF NOT EXISTS hekatekey_organizations (
@@ -967,7 +967,7 @@ pub struct AppliedMigration {
     pub applied_at: DateTime<Utc>,
 }
 
-const AUTHORIZATION_SERVICES: &str = "0025_authorization_services";
+const AUTHORIZATION_SERVICES: &str = "0026_authorization_services";
 
 /// Ordered registry of every schema migration bundle owned by this crate.
 pub const ALL_MIGRATIONS: &[Migration] = &[
@@ -1030,7 +1030,7 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
     Migration {
         version: "0012_saml",
         description: "SAML 2.0 Web SSO Service Provider and Identity Provider tables",
-        sql: crate::saml_store::MIGRATIONS,
+        sql: saml_store::MIGRATIONS,
     },
     Migration {
         version: "0013_client_enabled",
@@ -1051,7 +1051,7 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
     Migration {
         version: "0016_saml_signing_keys",
         description: "SAML signing keys and several certificates per SAML identity provider",
-        sql: crate::saml_store::SIGNING_KEY_MIGRATIONS,
+        sql: saml_store::SIGNING_KEY_MIGRATIONS,
     },
     Migration {
         version: "0017_keycloak_service_accounts",
@@ -1066,7 +1066,7 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
     Migration {
         version: "0019_saml_clients",
         description: "Keycloak's SAML clients: settings, roles, sessions and a realm's own key",
-        sql: crate::saml_store::CLIENT_MIGRATIONS,
+        sql: saml_store::CLIENT_MIGRATIONS,
     },
     Migration {
         version: "0020_session_lifetimes",
@@ -1092,6 +1092,12 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         version: crate::settings_store::DOMAIN_VERSION,
         description: "One organization for each custom domain",
         sql: crate::settings_store::DOMAIN_MIGRATIONS,
+    },
+    Migration {
+        version: saml_store::PROVIDER_VERSION,
+        description:
+            "SAML identity providers: settings, metadata URL, and the sign-in they are for",
+        sql: saml_store::PROVIDER_MIGRATIONS,
     },
     Migration {
         version: AUTHORIZATION_SERVICES,
@@ -1196,6 +1202,28 @@ async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error
                 continue;
             }
             sqlx::query(statement).execute(&mut *conn).await?;
+        }
+        if migration.version == saml_store::PROVIDER_VERSION {
+            if !recorded.contains_key(migration.version) {
+                for (org, issuer) in saml_store::ambiguous_links(&mut *conn).await? {
+                    tracing::warn!(
+                        %org,
+                        issuer,
+                        "a SAML identity provider and a trusted JWT grant issuer have the same \
+                         name: their linked accounts stay with the SAML provider, and the issuer \
+                         links its subjects again"
+                    );
+                }
+                saml_store::separate_links(&mut *conn).await?;
+            }
+            for (org, alias) in crate::broker_store::duplicated_aliases(&mut *conn).await? {
+                tracing::warn!(
+                    %org,
+                    alias,
+                    "an OpenID Connect and a SAML identity provider have the same alias: \
+                     neither can be used on the sign-in page until one is disabled or deleted"
+                );
+            }
         }
         if migration.version == member_names::VERSION {
             for note in member_names::move_imported_names(&mut *conn).await? {

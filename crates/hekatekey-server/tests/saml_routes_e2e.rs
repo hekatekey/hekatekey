@@ -375,13 +375,13 @@ impl Corp {
 }
 
 #[tokio::test]
-async fn a_sign_in_provisions_links_and_syncs_groups() {
+async fn a_sign_in_provisions_and_links() {
     let Some((pool, db)) = isolated_pool("saml_acs").await else {
         return;
     };
     let corp = Corp::new(&pool).await;
 
-    // A new user, named by the assertion, in groups that do not exist yet.
+    // A new user, named by the assertion. Its groups are nobody's here.
     let groups = ["Engineering".to_string()];
     let ada = Says {
         name_id: "ada",
@@ -396,8 +396,7 @@ async fn a_sign_in_provisions_links_and_syncs_groups() {
     assert_eq!(me["user"]["email"], "ada@acme.test");
     assert_eq!(me["user"]["displayName"], "Ada Lovelace");
 
-    // Known by name from then on, whatever the email; the group is reused.
-    let groups = ["engineering".to_string()];
+    // Known by name from then on, whatever the email.
     let again = Says {
         name_id: "ada",
         email: None,
@@ -412,7 +411,7 @@ async fn a_sign_in_provisions_links_and_syncs_groups() {
         .fetch_all(&pool)
         .await
         .unwrap();
-    assert_eq!(groups, ["Engineering"]);
+    assert!(groups.is_empty(), "{groups:?}");
 
     // Either half of a name is a name.
     for (email, given_name, surname, name) in [
@@ -442,8 +441,18 @@ async fn a_sign_in_provisions_links_and_syncs_groups() {
     assert_eq!(page.status, 409, "{}", page.body);
     assert_eq!(browser.get("/auth/me").await.status, 401);
 
-    // A member who existed before is linked, with provisioning off too.
+    // A member who existed before is linked only once that is turned on, with
+    // provisioning off too.
     add_member(&corp.app, &corp.owner.api, "bob@acme.test", "member").await;
+    let (_, page) = corp.sign_in(&Says::email("bob@acme.test")).await;
+    assert_eq!(page.status, 403);
+    let linking = with(&corp.settings(true, false), json!({ "linkByEmail": true }));
+    let one = corp.app.url(&format!("{PROVIDERS}/{}", corp.provider));
+    let (status, _, view) = call(corp.owner.api.put(one).json(&linking)).await;
+    assert_eq!((status, &view["linkByEmail"]), (200, &json!(true)));
+    let (_, page) = corp.sign_in(&Says::email("bob@acme.test")).await;
+    assert_eq!(page.status, 303);
+    // The link stays once made.
     corp.configure(true, false).await;
     let (_, page) = corp.sign_in(&Says::email("bob@acme.test")).await;
     assert_eq!(page.status, 303);
@@ -557,7 +566,7 @@ async fn the_assertion_consumer_service_refuses() {
         email: None,
         ..Says::email("")
     };
-    assert_eq!(corp.sign_in(&nameless).await.1.status, 403);
+    assert_eq!(corp.sign_in(&nameless).await.1.status, 400);
     corp.configure(true, false).await;
     let unknown = Says::email("unknown@acme.test");
     assert_eq!(corp.sign_in(&unknown).await.1.status, 403);

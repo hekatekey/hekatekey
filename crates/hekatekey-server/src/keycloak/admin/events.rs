@@ -176,6 +176,9 @@ fn user_event_type(event: &AuditEvent) -> Option<(&'static str, Option<&'static 
             Some("refresh_token") => ("REFRESH_TOKEN", None),
             Some("client_credentials") => ("CLIENT_LOGIN", None),
             Some("password") => ("LOGIN", None),
+            Some("urn:ietf:params:oauth:grant-type:jwt-bearer") => {
+                ("JWT_AUTHORIZATION_GRANT", None)
+            }
             Some("urn:openid:params:grant-type:ciba") => ("AUTHREQID_TO_TOKEN", None),
             Some("urn:ietf:params:oauth:grant-type:device_code") => {
                 ("OAUTH2_DEVICE_CODE_TO_TOKEN", None)

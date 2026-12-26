@@ -9,6 +9,7 @@
 use hekatekey_server::testing;
 
 use chrono::Utc;
+use hekatekey_identity::audit::{AuditEventType, AuditQuery};
 use hekatekey_identity::jose::{test_rsa_pkcs8, JwsAlgorithm, JwsSigningKey};
 use hekatekey_identity::request_object::JarError;
 use hekatekey_identity::role::{MemberStatus, Role};
@@ -990,6 +991,76 @@ async fn a_trusted_assertion_becomes_a_user_token() {
     db.cleanup().await;
 }
 
+/// The links of SAML providers left those of the JWT grant issuers: an issuer
+/// that has a provider's name starts again, under its own rules.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_issuer_named_like_a_saml_provider_links_again() {
+    let Some((pool, db)) = isolated_pool("jwt_same_name").await else {
+        return;
+    };
+    let app = spawn(&pool, issuer_patch()).await;
+    let ada = owner(&app, "ada@example.com").await;
+    let bob = owner(&app, "bob@example.com").await;
+    let (org, ada_id): (Uuid, Uuid) = (ada.org.parse().unwrap(), ada.user_id.parse().unwrap());
+    let bob_id: Uuid = bob.user_id.parse().unwrap();
+    let storage = app.state.storage();
+    storage
+        .orgs
+        .add_member(org, bob_id, Role::Member, MemberStatus::Active)
+        .await
+        .unwrap();
+    let idp = JwsSigningKey::generate_ec(JwsAlgorithm::Es256).unwrap();
+    let issuer = json!({"issuer": "https://idp.example",
+                        "jwks": {"keys": [idp.public_jwk("idp").unwrap()]}});
+    trust_issuer(&pool, &app, &ada.org, issuer).await;
+    let metadata = json!({"grant_types": [JWT_BEARER], "response_types": []});
+    let (id, secret) = create_client(&app, &ada, metadata).await;
+    let secret = secret.unwrap();
+
+    // As before the migration: `user-1` is Ada's.
+    sqlx::query(
+        "INSERT INTO hekatekey_saml_identity_providers \
+            (id, org_id, alias, display_name, entity_id, sso_url, x509_certs_pem) \
+         VALUES ($1, $2, 'corp', 'Corp', 'https://idp.example', 'https://idp.example/sso', '{one}')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(org)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let links = &storage.federated_identities;
+    links
+        .link(org, "https://idp.example", "user-1", ada_id)
+        .await
+        .unwrap();
+    sqlx::query(
+        "DELETE FROM hekatekey_schema_migrations WHERE version LIKE '%\\_saml\\_providers'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    hekatekey_postgres::schema::migrate(&pool).await.unwrap();
+
+    let present = async |email| {
+        let assertion = idp
+            .sign(&json!({"kid": "idp"}), &grant_claims("user-1", email))
+            .unwrap();
+        jwt_grant(&app, &id, &secret, &assertion).await
+    };
+    // The subject alone names nobody, not Ada either.
+    let (status, body) = present(None).await;
+    assert_eq!((status, &body["error"]), (400, &json!("invalid_grant")));
+    // The account whose verified email it presents, now and from then on.
+    for email in [Some("bob@example.com"), None] {
+        let (status, body) = present(email).await;
+        assert_eq!(status, 200, "{body}");
+        let token = body["access_token"].as_str().unwrap();
+        let (_, _, who) = call(bearer(token).get(app.url("/whoami"))).await;
+        assert_eq!(who["userId"], bob.user_id.as_str());
+    }
+    db.cleanup().await;
+}
+
 /// An organization whose clients present its own issuer's assertions.
 struct Grants<'a> {
     app: &'a App,
@@ -1126,6 +1197,91 @@ async fn an_issuers_word_operates_nothing() {
     assert_eq!(realms().await, 1);
     let why = grants.refused("bob", None).await;
     assert!(why.contains("operator"), "{why}");
+    db.cleanup().await;
+}
+
+/// The accounts that this organization's audit log says `event` happened to,
+/// with the details that say why.
+async fn audited(app: &App, org: &str, event: AuditEventType) -> Vec<(Option<Uuid>, Value)> {
+    let query = AuditQuery {
+        org_id: Some(org.parse().unwrap()),
+        user_id: None,
+        event_type: Some(event),
+        since: None,
+        until: None,
+        limit: None,
+        cursor: None,
+    };
+    let page = app.state.storage().audit.list(&query).await.unwrap();
+    let events = page.events.into_iter();
+    events.map(|e| (e.actor_user_id, e.metadata)).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_assertion_leaves_a_trace() {
+    let Some((pool, db)) = isolated_pool("jwt_audit").await else {
+        return;
+    };
+    let app = spawn(&pool, issuer_patch()).await;
+    let acme = owner(&app, "ada@example.com").await;
+    let grants = Grants::trusted(&app, &pool, &acme).await;
+    let bob = colleague(&app, &acme.org, "bob@example.com").await;
+    let of_grant = json!({"issuer": "https://idp.example", "subject": "bob",
+                          "clientId": grants.client.0});
+    for email in [Some("bob@example.com"), None] {
+        let (status, body) = grants.present(&grant_claims("bob", email)).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let links = audited(&app, &acme.org, AuditEventType::BrokerIdentityLinked).await;
+    assert_eq!(links, [(Some(bob), of_grant.clone())]);
+    let mut tokens = audited(&app, &acme.org, AuditEventType::TokenIssued).await;
+    tokens.retain(|(_, details)| details["grant"] == JWT_BEARER);
+    assert_eq!(tokens.len(), 2);
+    for (user, details) in tokens {
+        assert_eq!(user, Some(bob));
+        for name in ["issuer", "subject", "clientId"] {
+            assert_eq!(details[name], of_grant[name], "{name}");
+        }
+    }
+
+    // As Keycloak names them.
+    let slug = acme.client.put(app.url("/organizations/current/slug"));
+    let (status, _, body) = call(slug.json(&json!({ "slug": "acme" }))).await;
+    assert_eq!(status, 200, "{body}");
+    for (name, count) in [
+        ("IDENTITY_PROVIDER_LINK_ACCOUNT", 1),
+        ("JWT_AUTHORIZATION_GRANT", 2),
+    ] {
+        let events = app.url(&format!("/admin/realms/acme/events?type={name}"));
+        let (status, _, events) = call(acme.client.get(events)).await;
+        assert_eq!(status, 200, "{events}");
+        let events = events.as_array().unwrap();
+        assert_eq!(events.len(), count, "{name}");
+        assert!(events.iter().all(|e| e["userId"] == json!(bob)));
+    }
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_assertion_does_not_get_a_locked_account_in() {
+    let Some((pool, db)) = isolated_pool("jwt_locked").await else {
+        return;
+    };
+    let lockout = json!({"maxFailures": 2, "lockSeconds": 3600, "windowSeconds": 3600});
+    let app = spawn(&pool, json!({"issuer": ISSUER, "lockout": lockout})).await;
+    let acme = owner(&app, "ada@example.com").await;
+    let grants = Grants::trusted(&app, &pool, &acme).await;
+    colleague(&app, &acme.org, "bob@example.com").await;
+    let claims = || grant_claims("bob", Some("bob@example.com"));
+    assert_eq!(grants.present(&claims()).await.0, 200);
+
+    let wrong = json!({"email": "bob@example.com", "password": "wrong"});
+    for _ in 0..2 {
+        let login = reqwest::Client::new().post(app.url("/auth/login"));
+        assert_eq!(call(login.json(&wrong)).await.0, 401);
+    }
+    let why = grants.refused("bob", None).await;
+    assert!(why.contains("locked"), "{why}");
     db.cleanup().await;
 }
 

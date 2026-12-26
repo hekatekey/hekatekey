@@ -10,13 +10,17 @@ use axum::response::{IntoResponse, Response};
 use axum::Form;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::broker::{
+    validate_return_to, AccountResolutionPolicy, VerifiedUpstreamIdentity,
+};
 use hekatekey_identity::oidc::UserProfile;
-use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::saml::idp::{post_binding_csp, render_post_binding_html};
 use hekatekey_identity::saml::metadata::generate_sp_metadata;
-use hekatekey_identity::saml::models::SamlAuthRequestRecord;
+use hekatekey_identity::saml::models::{
+    SamlAuthRequestRecord, SamlIdentityProvider, ValidatedSamlAssertion,
+};
 use hekatekey_identity::saml::sp::{
     build_authn_request, encode_post_binding, encode_redirect_binding, generate_saml_id,
     validate_saml_response, AuthnRequestParams, SamlResponseValidationParams,
@@ -28,16 +32,19 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{audit_saml, effective_base_url, resolve_org};
-use crate::auth::admin_routes::access_blocked;
+use super::{audit_saml, effective_base_url, group_sync, provider_metadata, resolve_org};
 use crate::auth::federated::{self, FederatedFlow, AMR_FEDERATED};
 use crate::auth::login_hardening::ClientContext;
-use crate::auth::sign_in_name;
-use crate::oauth::no_store;
+use crate::broker::account::{self, Protocol, Refusal, Voucher};
+use crate::oauth::{interaction, no_store};
 use crate::state::HekatekeyState;
 use crate::{internal_error, ApiError, ErrorResponse};
 
 const AUTHN_REQUEST_TTL_MINUTES: i64 = 10;
+
+/// How much longer than it is accepted an assertion's id is remembered: for
+/// the time a request takes, and between the clocks of two instances.
+const REPLAY_MARGIN: Duration = Duration::minutes(5);
 
 #[derive(Deserialize)]
 pub struct SpMetadataQuery {
@@ -57,6 +64,18 @@ pub struct AcsForm {
     pub saml_response: String,
     #[serde(rename = "RelayState")]
     pub relay_state: Option<String>,
+}
+
+/// The entity id and the ACS URL a provider knows the organization by: always
+/// with the organization's id, whichever name the request had. A slug may be
+/// given, changed or taken away after the provider was told.
+fn names(base: &str, org_id: Uuid, alias: Option<&str>) -> (String, String) {
+    let base = format!("{base}/saml/{org_id}");
+    let acs = match alias {
+        Some(alias) => format!("{base}/{alias}/acs"),
+        None => format!("{base}/acs"),
+    };
+    (format!("{base}/metadata"), acs)
 }
 
 /// Publish SAML 2.0 Service Provider metadata XML for an organization.
@@ -79,18 +98,13 @@ pub async fn sp_metadata(
     Path(org): Path<String>,
     Query(query): Query<SpMetadataQuery>,
 ) -> Result<Response, ApiError> {
-    let (org_id, org_ref) = resolve_org(&state, &org).await?;
+    let (org_id, _) = resolve_org(&state, &org).await?;
     let base = effective_base_url(&state, org_id).await?;
-    let entity_id = format!("{base}/saml/{org_ref}/metadata");
-    let acs_url = match query
+    let alias = query
         .alias
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(alias) => format!("{base}/saml/{org_ref}/{alias}/acs"),
-        None => format!("{base}/saml/{org_ref}/acs"),
-    };
+        .map(|alias| alias.trim().to_ascii_lowercase())
+        .filter(|alias| !alias.is_empty());
+    let (entity_id, acs_url) = names(&base, org_id, alias.as_deref());
     let xml = generate_sp_metadata(&entity_id, &acs_url, NAMEID_FORMAT_EMAIL, None);
     let mut response = (StatusCode::OK, xml).into_response();
     response.headers_mut().insert(
@@ -116,35 +130,71 @@ pub async fn sp_metadata(
         (status = 303, description = "Redirect to upstream IdP with deflated SAMLRequest"),
         (status = 200, description = "Auto-submitting HTTP-POST form (when binding=post)"),
         (status = 404, description = "Organization or SAML IdP not found", body = ErrorResponse),
+        (status = 503, description = "The IdP's metadata has expired", body = ErrorResponse),
     )
 )]
 pub async fn sp_login(
     State(state): State<HekatekeyState>,
+    ctx: ClientContext,
     Path((org, alias)): Path<(String, String)>,
     Query(query): Query<SpLoginQuery>,
 ) -> Result<Response, ApiError> {
-    let (org_id, org_ref) = resolve_org(&state, &org).await?;
-    let provider = state
-        .saml
-        .store
-        .get_provider_by_alias(org_id, &alias)
-        .await
-        .map_err(|e| internal_error("loading SAML provider", e))?
-        .filter(|p| p.enabled)
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "SAML identity provider not found"))?;
+    let (org_id, _) = resolve_org(&state, &org).await?;
+    let provider = provider(&state, org_id, &alias).await?;
+    let relay_state = query.relay_state.as_deref().and_then(validate_return_to);
+    let start_with = Start {
+        target: relay_state.clone(),
+        interaction_id: None,
+        authenticated_since: None,
+        relay_state,
+        post: query
+            .binding
+            .as_deref()
+            .is_some_and(|b| b.eq_ignore_ascii_case("post")),
+    };
+    start(&state, &ctx, provider, start_with).await
+}
 
-    let base = effective_base_url(&state, org_id).await?;
-    let sp_entity_id = format!("{base}/saml/{org_ref}/metadata");
-    let acs_url = format!("{base}/saml/{org_ref}/{alias}/acs");
+async fn provider(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    alias: &str,
+) -> Result<SamlIdentityProvider, ApiError> {
+    crate::broker::saml_provider(state, org_id, alias)
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "SAML identity provider not found"))
+}
+
+/// The sign-in to start with a provider.
+pub(crate) struct Start {
+    /// Where the browser goes once signed in: a path of this server.
+    pub target: Option<String>,
+    /// The application's request the sign-in is for. The caller checked that
+    /// it is this browser's and can be continued.
+    pub interaction_id: Option<Uuid>,
+    /// The user must have been authenticated since then: the provider is
+    /// asked to do it again, whatever session it has.
+    pub authenticated_since: Option<DateTime<Utc>>,
+    /// Sent to the provider. Its answer's is not read.
+    pub relay_state: Option<String>,
+    /// By the HTTP-POST binding.
+    pub post: bool,
+}
+
+/// Send the browser to `provider` with an `AuthnRequest`.
+pub(crate) async fn start(
+    state: &HekatekeyState,
+    ctx: &ClientContext,
+    provider: SamlIdentityProvider,
+    start: Start,
+) -> Result<Response, ApiError> {
+    let org_id = provider.org_id;
+    let provider = provider_metadata::up_to_date(state, ctx, provider).await?;
+    let base = effective_base_url(state, org_id).await?;
+    let (sp_entity_id, acs_url) = names(&base, org_id, Some(&provider.alias));
 
     let now = Utc::now();
     let request_id = generate_saml_id();
-    let safe_relay = query
-        .relay_state
-        .as_deref()
-        .and_then(sanitize_relay_state)
-        .map(str::to_string);
-
     state
         .saml
         .store
@@ -152,7 +202,9 @@ pub async fn sp_login(
             request_id: request_id.clone(),
             org_id,
             provider_id: provider.id,
-            relay_state: safe_relay.clone(),
+            relay_state: start.target,
+            interaction_id: start.interaction_id,
+            authenticated_since: start.authenticated_since,
             created_at: now,
             expires_at: now + Duration::minutes(AUTHN_REQUEST_TTL_MINUTES),
             consumed_at: None,
@@ -166,7 +218,7 @@ pub async fn sp_login(
         Duration::minutes(AUTHN_REQUEST_TTL_MINUTES),
         state.org_settings(org_id).await?.auth.secure_cookies,
     );
-
+    let relay_state = start.relay_state.as_deref();
     let authn_xml = build_authn_request(&AuthnRequestParams {
         id: &request_id,
         issue_instant: now,
@@ -174,21 +226,17 @@ pub async fn sp_login(
         acs_url: &acs_url,
         sp_entity_id: &sp_entity_id,
         name_id_format: &provider.name_id_format,
-        force_authn: false,
+        force_authn: start.authenticated_since.is_some(),
     });
 
-    if query
-        .binding
-        .as_deref()
-        .is_some_and(|b| b.eq_ignore_ascii_case("post"))
-    {
+    if start.post {
         let payload = encode_post_binding(&authn_xml);
         let nonce = random_nonce();
         let html = render_post_binding_html(
             &provider.sso_url,
             "SAMLRequest",
             &payload,
-            safe_relay.as_deref(),
+            relay_state,
             &nonce,
         );
         let csp = post_binding_csp(&[&provider.sso_url], &nonce);
@@ -208,9 +256,8 @@ pub async fn sp_login(
         return Ok(resp);
     }
 
-    let redirect_url =
-        encode_redirect_binding(&provider.sso_url, &authn_xml, safe_relay.as_deref())
-            .map_err(|e| internal_error("encoding SAML redirect binding", e))?;
+    let redirect_url = encode_redirect_binding(&provider.sso_url, &authn_xml, relay_state)
+        .map_err(|e| internal_error("encoding SAML redirect binding", e))?;
     let mut resp = StatusCode::SEE_OTHER.into_response();
     let loc = HeaderValue::from_str(&redirect_url)
         .map_err(|e| internal_error("building SAML redirect Location header", e))?;
@@ -222,7 +269,8 @@ pub async fn sp_login(
 
 /// Assertion Consumer Service (ACS): receive and validate an HTTP-POST `SAMLResponse`,
 /// enforce single-use `InResponseTo` & assertion ID replay protection, link or JIT-provision
-/// the user, issue an `HttpOnly SameSite=Lax` session cookie, and record an audit event.
+/// the user, issue an `HttpOnly SameSite=Lax` session cookie, and record an audit event. A
+/// response to no request is refused unless the provider has `allowIdpInitiated`.
 #[utoipa::path(
     post,
     path = "/saml/{org}/{alias}/acs",
@@ -237,6 +285,7 @@ pub async fn sp_login(
         (status = 400, description = "Invalid, tampered, replayed, or expired SAMLResponse", body = ErrorResponse),
         (status = 403, description = "User not provisioned or account suspended", body = ErrorResponse),
         (status = 404, description = "Organization or SAML IdP not found", body = ErrorResponse),
+        (status = 503, description = "The IdP's metadata has expired", body = ErrorResponse),
     )
 )]
 pub async fn sp_acs(
@@ -246,23 +295,41 @@ pub async fn sp_acs(
     headers: HeaderMap,
     Form(form): Form<AcsForm>,
 ) -> Result<Response, ApiError> {
-    let (org_id, org_ref) = resolve_org(&state, &org).await?;
-    let provider = state
-        .saml
-        .store
-        .get_provider_by_alias(org_id, &alias)
-        .await
-        .map_err(|e| internal_error("loading SAML provider", e))?
-        .filter(|p| p.enabled)
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "SAML identity provider not found"))?;
+    let (org_id, _) = resolve_org(&state, &org).await?;
+    let provider = provider(&state, org_id, &alias).await?;
+    let provider = provider_metadata::up_to_date(&state, &ctx, provider).await?;
+    match accept(&state, &ctx, &headers, &provider, &form).await {
+        Ok(response) => Ok(response),
+        Err(refusal) => {
+            let details = json!({
+                "providerId": provider.id,
+                "alias": provider.alias,
+                "reason": refusal.reason,
+            });
+            let event = AuditEventType::SamlLoginFailed;
+            audit_saml(&state, event, org_id, None, None, &ctx, details).await;
+            Err(refusal.error)
+        }
+    }
+}
 
-    let base = effective_base_url(&state, org_id).await?;
-    let sp_entity_id = format!("{base}/saml/{org_ref}/metadata");
-    let acs_url = format!("{base}/saml/{org_ref}/{alias}/acs");
+/// Validate the response and sign its user in.
+async fn accept(
+    state: &HekatekeyState,
+    ctx: &ClientContext,
+    headers: &HeaderMap,
+    provider: &SamlIdentityProvider,
+    form: &AcsForm,
+) -> Result<Response, Refusal> {
+    let org_id = provider.org_id;
+    let base = effective_base_url(state, org_id).await?;
+    let (sp_entity_id, acs_url) = names(&base, org_id, Some(&provider.alias));
     let now = Utc::now();
+    let bad_request =
+        |reason: &'static str| Refusal::new(reason, ApiError::new(StatusCode::BAD_REQUEST, reason));
 
     // 1. Validate XML signature, XXE, XSW, Issuer, Destination, Recipient, Audience, lifetime.
-    let assertion = match validate_saml_response(
+    let assertion = validate_saml_response(
         &form.saml_response,
         &SamlResponseValidationParams {
             idp_entity_id: &provider.entity_id,
@@ -270,87 +337,59 @@ pub async fn sp_acs(
             sp_entity_id: &sp_entity_id,
             acs_url: &acs_url,
             expected_in_response_to: None,
-            require_in_response_to: true,
+            require_in_response_to: !provider.settings.allow_idp_initiated,
             want_assertions_signed: provider.want_assertions_signed,
             now,
             clock_skew_seconds: DEFAULT_SAML_CLOCK_SKEW_SECONDS,
         },
-    ) {
-        Ok(a) => a,
-        Err(err) => {
-            audit_saml(
-                &state,
-                AuditEventType::SamlLoginFailed,
-                org_id,
-                None,
-                None,
-                &ctx,
-                json!({
-                    "providerId": provider.id,
-                    "alias": provider.alias,
-                    "reason": err.to_string(),
-                }),
-            )
-            .await;
-            return Err(ApiError::new(StatusCode::BAD_REQUEST, err.to_string()));
+    )
+    .map_err(|e| {
+        Refusal::new(
+            e.to_string(),
+            ApiError::new(StatusCode::BAD_REQUEST, e.to_string()),
+        )
+    })?;
+
+    // 2. The answer to a request is taken once, in the browser that made it.
+    let secure = state.org_settings(org_id).await?.auth.secure_cookies;
+    let request = match assertion.in_response_to.as_deref() {
+        Some(id) => {
+            if !federated::started_here(headers, FederatedFlow::Saml, id, secure) {
+                return Err(bad_request(
+                    "this sign-in was not started in this browser; start it again",
+                ));
+            }
+            let consumed = state
+                .saml
+                .store
+                .consume_auth_request(org_id, provider.id, id, now)
+                .await
+                .map_err(|e| internal_error("consuming SAML AuthnRequest", e))?;
+            Some(consumed.ok_or_else(|| {
+                bad_request("SAML InResponseTo is unknown, expired, or already used")
+            })?)
         }
+        // Validated above: the provider may sign in without being asked.
+        None => None,
     };
 
-    // 2. Enforce single-use InResponseTo request consumption (replay protection).
-    let in_response_to = assertion
-        .in_response_to
-        .as_deref()
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "missing InResponseTo"))?;
-    let secure = state.org_settings(org_id).await?.auth.secure_cookies;
-    if !federated::started_here(&headers, FederatedFlow::Saml, in_response_to, secure) {
-        audit_saml(
-            &state,
-            AuditEventType::SamlLoginFailed,
-            org_id,
-            None,
-            None,
-            &ctx,
-            json!({
-                "providerId": provider.id,
-                "alias": provider.alias,
-                "reason": "the sign-in was not started in this browser",
-            }),
-        )
-        .await;
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "this sign-in was not started in this browser; start it again",
+    // The Web SSO profile requires it (section 4.1.4.2), and without it nobody
+    // knows how old the sign-in is.
+    let authn_instant = assertion.authn_instant.ok_or_else(|| {
+        bad_request("the SAML assertion does not say when the user was authenticated")
+    })?;
+    let since = request.as_ref().and_then(|r| r.authenticated_since);
+    let skew = Duration::seconds(DEFAULT_SAML_CLOCK_SKEW_SECONDS);
+    if since.is_some_and(|since| authn_instant + skew < since) {
+        return Err(bad_request(
+            "the application asked for a new sign-in and the identity provider answered with an \
+             earlier one",
         ));
     }
-    let consumed = state
-        .saml
-        .store
-        .consume_auth_request(org_id, provider.id, in_response_to, now)
-        .await
-        .map_err(|e| internal_error("consuming SAML AuthnRequest", e))?;
-    let Some(req_record) = consumed else {
-        audit_saml(
-            &state,
-            AuditEventType::SamlLoginFailed,
-            org_id,
-            None,
-            None,
-            &ctx,
-            json!({
-                "providerId": provider.id,
-                "alias": provider.alias,
-                "reason": "unknown, expired, or replayed InResponseTo",
-            }),
-        )
-        .await;
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "SAML InResponseTo is unknown, expired, or already used",
-        ));
-    };
 
-    // 3. Secondary replay protection on the assertion ID itself.
-    let replay_until = assertion.not_on_or_after.max(now + Duration::minutes(10));
+    // 3. An assertion is taken once, whatever it answers: its id is kept for
+    //    longer than it is valid.
+    let replay_until = assertion.accepted_until + REPLAY_MARGIN;
     let first_use = state
         .saml
         .store
@@ -358,292 +397,163 @@ pub async fn sp_acs(
         .await
         .map_err(|e| internal_error("recording SAML assertion replay guard", e))?;
     if !first_use {
-        audit_saml(
-            &state,
-            AuditEventType::SamlLoginFailed,
+        return Err(bad_request("SAML assertion has already been consumed"));
+    }
+
+    // 4. Find, link or provision the account, and check its standing.
+    let identity = upstream_identity(&assertion);
+    let resolved = account::resolve(
+        state,
+        ctx,
+        &Voucher {
             org_id,
-            None,
-            None,
-            &ctx,
-            json!({
-                "providerId": provider.id,
-                "alias": provider.alias,
-                "reason": "replayed assertion ID",
-            }),
-        )
-        .await;
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "SAML assertion has already been consumed",
-        ));
-    }
-
-    // 4. Resolve federated identity or JIT-provision the user & membership.
-    let email = assertion
-        .email
-        .as_deref()
-        .or_else(|| {
-            assertion
-                .name_id
-                .contains('@')
-                .then_some(assertion.name_id.as_str())
-        })
-        .map(|s| s.trim().to_ascii_lowercase());
-
-    let display_name = assertion.display_name.clone().or_else(|| {
-        match (&assertion.given_name, &assertion.surname) {
-            (Some(g), Some(s)) => Some(format!("{g} {s}")),
-            (Some(g), None) => Some(g.clone()),
-            (None, Some(s)) => Some(s.clone()),
-            (None, None) => None,
-        }
-    });
-
-    let mut user_id = state
-        .storage
-        .federated_identities
-        .find(org_id, &provider.entity_id, &assertion.name_id)
-        .await
-        .map_err(|e| internal_error("looking up federated SAML identity", e))?;
-
-    if user_id.is_none() {
-        if let Some(ref email_addr) = email {
-            if let Some(existing_member) = state
-                .storage
-                .federated_identities
-                .member_by_email(org_id, email_addr)
-                .await
-                .map_err(|e| internal_error("looking up member by email", e))?
-            {
-                let linked = state
-                    .storage
-                    .federated_identities
-                    .link(
-                        org_id,
-                        &provider.entity_id,
-                        &assertion.name_id,
-                        existing_member,
-                    )
-                    .await
-                    .map_err(|e| internal_error("linking federated SAML identity", e))?;
-                user_id = Some(linked);
-            } else if provider.jit_provisioning {
-                // An account that exists outside this organization joins by
-                // accepting an invitation, never on this provider's word.
-                match state.orgs.get_user_by_email(email_addr).await {
-                    Ok(_) => {
-                        audit_saml(
-                            &state,
-                            AuditEventType::SamlLoginFailed,
-                            org_id,
-                            None,
-                            None,
-                            &ctx,
-                            json!({
-                                "providerId": provider.id,
-                                "alias": provider.alias,
-                                "reason": "the account exists outside this organization",
-                            }),
-                        )
-                        .await;
-                        return Err(ApiError::new(
-                            StatusCode::FORBIDDEN,
-                            "no matching user in this organization; ask for an invitation",
-                        ));
-                    }
-                    Err(e) if e.is_not_found() => {}
-                    Err(e) => return Err(internal_error("looking up user by email", e)),
-                }
-                if sign_in_name::taken_by_a_member(&state, org_id, email_addr).await? {
-                    return Err(ApiError::new(
-                        StatusCode::CONFLICT,
-                        "this email is another member's user name in this organization",
-                    ));
-                }
-                let created = state
-                    .orgs
-                    .upsert_user(Uuid::now_v7(), Some(email_addr), display_name.as_deref())
-                    .await
-                    .map_err(|e| internal_error("JIT provisioning SAML user", e))?
-                    .user_id;
-                state
-                    .orgs
-                    .add_member(org_id, created, Role::Member, MemberStatus::Active)
-                    .await
-                    .map_err(|e| internal_error("JIT adding SAML member", e))?;
-                let linked = state
-                    .storage
-                    .federated_identities
-                    .link(org_id, &provider.entity_id, &assertion.name_id, created)
-                    .await
-                    .map_err(|e| internal_error("linking JIT SAML user", e))?;
-                if assertion.given_name.is_some()
-                    || assertion.surname.is_some()
-                    || display_name.is_some()
-                {
-                    let profile = UserProfile {
-                        name: display_name.clone(),
-                        given_name: assertion.given_name.clone(),
-                        family_name: assertion.surname.clone(),
-                        ..UserProfile::default()
-                    };
-                    let _ = state.provider.oidc.set_user_profile(linked, &profile).await;
-                }
-                user_id = Some(linked);
-            }
-        }
-    }
-
-    let Some(user_id) = user_id else {
-        audit_saml(
-            &state,
-            AuditEventType::SamlLoginFailed,
-            org_id,
-            None,
-            None,
-            &ctx,
-            json!({
-                "providerId": provider.id,
-                "alias": provider.alias,
-                "reason": "user not found and JIT provisioning is disabled or email missing",
-            }),
-        )
-        .await;
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "no matching user in this organization and JIT provisioning is not available",
-        ));
-    };
-
-    // 5. Verify membership is active and not disabled/suspended.
-    let membership = state
-        .orgs
-        .get_membership(org_id, user_id)
-        .await
-        .map_err(|_| {
-            ApiError::new(
-                StatusCode::FORBIDDEN,
-                "user is not a member of this organization",
-            )
-        })?;
-    if membership.status != MemberStatus::Active
-        || access_blocked(&state, Some(user_id), org_id).await?
-    {
-        audit_saml(
-            &state,
-            AuditEventType::SamlLoginFailed,
-            org_id,
-            None,
-            Some(user_id),
-            &ctx,
-            json!({
-                "providerId": provider.id,
-                "alias": provider.alias,
-                "reason": "account or organization access is suspended or disabled",
-            }),
-        )
-        .await;
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "account or organization access is suspended",
-        ));
-    }
-
-    // 6. Optional JIT group sync: match or create org groups named in assertion.groups.
-    if provider.jit_provisioning && !assertion.groups.is_empty() {
-        if let Ok(existing_groups) = state.storage.groups.list_groups_for_org(org_id).await {
-            for group_name in &assertion.groups {
-                let target_group_id = match existing_groups
-                    .iter()
-                    .find(|g| g.name.eq_ignore_ascii_case(group_name))
-                {
-                    Some(g) => Some(g.group_id),
-                    None => state
-                        .storage
-                        .groups
-                        .create_group(org_id, group_name, None)
-                        .await
-                        .ok()
-                        .map(|g| g.group_id),
-                };
-                if let Some(gid) = target_group_id {
-                    let _ = state
-                        .storage
-                        .groups
-                        .add_group_member(org_id, gid, user_id)
-                        .await;
-                }
-            }
-        }
-    }
-
-    // 7. Create session, record authentication AMR, emit audit event, and set HttpOnly SameSite=Lax cookie.
-    let session = crate::auth::routes::start_oidc_session(
-        &state,
-        user_id,
-        org_id,
-        &ctx,
-        now,
-        &[AMR_FEDERATED.to_string(), "saml".to_string()],
-        false,
+            provider_id: provider.id,
+            alias: &provider.alias,
+            issuer: &provider.entity_id,
+            protocol: Protocol::Saml,
+            policy: AccountResolutionPolicy {
+                jit_provisioning: provider.jit_provisioning,
+                link_by_verified_email: provider.settings.link_by_email,
+            },
+        },
+        &identity,
     )
     .await?;
+    let user_id = resolved.user_id;
+    if resolved.provisioned
+        && (identity.display_name.is_some()
+            || assertion.given_name.is_some()
+            || assertion.surname.is_some())
+    {
+        let profile = UserProfile {
+            name: identity.display_name.clone(),
+            given_name: assertion.given_name.clone(),
+            family_name: assertion.surname.clone(),
+            ..UserProfile::default()
+        };
+        state
+            .provider
+            .oidc
+            .set_user_profile(user_id, &profile)
+            .await
+            .map_err(|e| internal_error("storing a provisioned user's profile", e))?;
+    }
 
+    // 5. The application's request the sign-in is for must still be open. The
+    //    browser's cookie does not come with a form another site posts, but
+    //    this is the browser that request was checked against.
+    let mut interaction = match request.as_ref().and_then(|r| r.interaction_id) {
+        Some(id) => Some(
+            interaction::load_bound(state, id, None)
+                .await?
+                .filter(|interaction| account::can_continue(interaction, org_id))
+                .ok_or_else(|| {
+                    bad_request("the sign-in request has expired: start again from the application")
+                })?,
+        ),
+        None => None,
+    };
+
+    // 6. The groups the provider decides about.
+    group_sync::apply(state, ctx, provider, user_id, &assertion.groups).await?;
+
+    // 7. Start the session and go on by a navigation, which carries cookies.
+    let amr = vec![AMR_FEDERATED.to_string(), "saml".to_string()];
+    let session = crate::auth::routes::start_oidc_session(
+        state,
+        user_id,
+        org_id,
+        ctx,
+        now,
+        &amr,
+        interaction.as_ref().is_some_and(|i| i.state.remember_me),
+    )
+    .await?;
+    // The session lasts from now on, but the user may have signed in to the
+    // provider long before.
+    let auth_time = authn_instant.min(now);
+    state
+        .provider
+        .oidc
+        .set_session_authentication(session.session_id, auth_time, &amr)
+        .await
+        .map_err(|e| internal_error("recording the session's authentication", e))?;
+    if let Some(interaction) = &mut interaction {
+        account::authenticate(
+            state,
+            interaction,
+            org_id,
+            user_id,
+            session.session_id,
+            auth_time,
+            amr,
+        )
+        .await?;
+    }
     audit_saml(
-        &state,
+        state,
         AuditEventType::SamlLoginSucceeded,
         org_id,
         Some(user_id),
         Some(user_id),
-        &ctx,
+        ctx,
         json!({
             "providerId": provider.id,
             "alias": provider.alias,
             "entityId": provider.entity_id,
             "assertionId": assertion.assertion_id,
+            "resolution": resolved.how,
+            "idpInitiated": request.is_none(),
         }),
     )
     .await;
+    crate::ssf::events::session_established(state, user_id, org_id, session.session_id, None).await;
 
-    let redirect_target = form
-        .relay_state
-        .as_deref()
-        .and_then(sanitize_relay_state)
-        .or_else(|| {
-            req_record
-                .relay_state
-                .as_deref()
-                .and_then(sanitize_relay_state)
-        })
-        .unwrap_or("/");
-
-    let mut response = StatusCode::SEE_OTHER.into_response();
-    response
-        .headers_mut()
-        .append(header::SET_COOKIE, session.cookie);
-    response.headers_mut().append(
-        header::SET_COOKIE,
-        federated::clear_binding_cookie(FederatedFlow::Saml, in_response_to, secure),
-    );
-    if let Ok(loc) = HeaderValue::from_str(redirect_target) {
-        response.headers_mut().insert(header::LOCATION, loc);
+    // Where this server meant to go, for a request of its own.
+    let target = match &request {
+        Some(request) => request.relay_state.clone(),
+        None => form.relay_state.as_deref().and_then(validate_return_to),
+    };
+    let mut cookies = vec![session.cookie];
+    if let Some(request) = &request {
+        cookies.push(federated::clear_binding_cookie(
+            FederatedFlow::Saml,
+            &request.request_id,
+            secure,
+        ));
     }
+    let response = crate::oauth::see_other(target.as_deref().unwrap_or("/"));
+    let mut response = interaction::with_cookies(response, cookies);
     no_store(&mut response);
     Ok(response)
 }
 
-/// Only accept safe relative path RelayState values (starting with `/` and not `//` or `/\`)
-/// to prevent open-redirect attacks after ACS sign-in.
-fn sanitize_relay_state(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with('/')
-        && !trimmed.starts_with("//")
-        && !trimmed.starts_with("/\\")
-        && !trimmed.chars().any(|c| c.is_control())
-    {
-        Some(trimmed)
-    } else {
-        None
+/// The user the assertion names. Its email is an attribute, or the NameID
+/// when its format says it is one; what merely looks like one is not. SAML
+/// has no word for a verified email: whether the provider's is taken is the
+/// administrator's decision (`linkByEmail`).
+fn upstream_identity(assertion: &ValidatedSamlAssertion) -> VerifiedUpstreamIdentity {
+    let email = assertion
+        .email
+        .as_deref()
+        .or_else(|| {
+            let named = assertion.name_id_format.as_deref() == Some(NAMEID_FORMAT_EMAIL)
+                && assertion.name_id.contains('@');
+            named.then_some(assertion.name_id.as_str())
+        })
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let display_name = assertion.display_name.clone().or_else(|| {
+        let names = [&assertion.given_name, &assertion.surname];
+        let names: Vec<&str> = names.into_iter().flatten().map(String::as_str).collect();
+        (!names.is_empty()).then(|| names.join(" "))
+    });
+    VerifiedUpstreamIdentity {
+        subject: assertion.name_id.clone(),
+        email,
+        email_verified: true,
+        display_name,
+        raw_claims: serde_json::Map::new(),
     }
 }
 
