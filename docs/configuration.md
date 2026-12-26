@@ -438,7 +438,7 @@ authenticator that was being added when it happened is added again.
 
 ### Upgrading: sign-ins in progress
 
-Stop every instance of the earlier version before migration `0028_sign_ins`:
+Stop every instance of the earlier version before migration `0029_sign_ins`:
 beside the new one, it writes sessions and second factor challenges without
 what a sign-in now has to prove. The migration forgets the challenges that wait
 for a code and the reset links that are open, so whoever is at one of these
