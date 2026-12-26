@@ -120,6 +120,11 @@ pub async fn serve(
     let _ssf_worker = state.spawn_ssf_worker();
     // Sends back-channel logouts for sessions that ended, however they ended.
     let _logout_worker = state.spawn_logout_worker();
+    // Delivers queued CIBA ping/push callbacks with durable retries.
+    let mut ciba_shutdown = shutdown.clone();
+    let ciba_worker = state.spawn_ciba_worker_with_shutdown(async move {
+        ciba_shutdown.wait().await;
+    });
     // Periodically prunes expired ephemeral rows; exits cleanly on shutdown.
     let prune_worker = spawn_prune_worker(state.clone(), shutdown.clone());
 
@@ -144,8 +149,10 @@ pub async fn serve(
     let serve_result = listen(listener, app, tls, shutdown).await;
     if serve_result.is_err() {
         prune_worker.abort();
+        ciba_worker.abort();
     }
     let _ = prune_worker.await;
+    let _ = ciba_worker.await;
     serve_result?;
     Ok(ExitCode::SUCCESS)
 }

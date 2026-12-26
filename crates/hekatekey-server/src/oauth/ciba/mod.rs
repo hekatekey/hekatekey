@@ -346,6 +346,9 @@ pub struct Notifiers {
     client: RwLock<Option<Arc<dyn ClientNotificationSender>>>,
     /// The default sender, rebuilt when its settings change.
     configured: std::sync::Mutex<Option<ConfiguredSender>>,
+    /// Wakes the background ping/push delivery worker immediately after a
+    /// decision is stored.
+    pub(super) wake: tokio::sync::Notify,
 }
 
 impl Notifiers {

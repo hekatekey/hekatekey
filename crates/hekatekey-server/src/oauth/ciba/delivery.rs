@@ -1,5 +1,32 @@
 use super::*;
+use chrono::DateTime;
+use hekatekey_identity::backchannel::BackchannelDelivery;
+use hekatekey_identity::refresh::FamilyRevocationReason;
 use tracing::Instrument;
+
+/// Maximum interval between background CIBA delivery passes.
+pub const CIBA_DELIVERY_TICK: StdDuration = StdDuration::from_secs(2);
+/// Maximum due ping/push deliveries claimed per batch.
+const CIBA_DELIVERY_BATCH: u32 = 100;
+/// Maximum attempts before a transient delivery failure is marked failed.
+const CIBA_MAX_DELIVERY_ATTEMPTS: u32 = 8;
+/// Initial exponential backoff delay (seconds) after a transient failure.
+const CIBA_BASE_BACKOFF_SECS: i64 = 2;
+/// Maximum exponential backoff delay (seconds) between retries.
+const CIBA_MAX_BACKOFF_SECS: i64 = 60;
+/// Extra safety margin (seconds) added to the HTTP timeout for worker leases.
+const CIBA_LEASE_MARGIN_SECS: i64 = 30;
+
+/// What one pass of the CIBA notification delivery worker did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CibaDeliveryReport {
+    /// Callbacks accepted by the client (`2xx`).
+    pub delivered: u32,
+    /// Callbacks that hit a transient error and were scheduled for retry.
+    pub retried: u32,
+    /// Callbacks permanently refused, expired, or out of retry attempts.
+    pub failed: u32,
+}
 
 // ── deciding ─────────────────────────────────────────────────────────────
 
@@ -120,7 +147,7 @@ pub(super) async fn decide(
                 })),
         )
         .await;
-        deliver(state, request, client.as_ref(), None).await;
+        deliver_now(state, request, client_ctx.clone());
         return Ok(Decided::Denied);
     }
     let settings = state.org_settings(request.org_id).await?;
@@ -181,88 +208,140 @@ pub(super) async fn decide(
             .metadata(metadata("approved")),
     )
     .await;
-    deliver(state, request, client.as_ref(), Some(client_ctx.clone())).await;
+    deliver_now(state, request, client_ctx.clone());
     Ok(Decided::Approved)
 }
 
-/// Tell the client, by its delivery mode (§10): nothing for poll; a ping;
-/// or the pushed tokens (`approved` carries the context to mint them) or
-/// error.
-pub(super) async fn deliver(
+// ── durable ping/push delivery ───────────────────────────────────────────
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DeliveryClassification {
+    Delivered,
+    Retry(String),
+    Permanent(String),
+}
+
+fn is_permanent_send_error(err: &str) -> bool {
+    err.contains("does not parse")
+        || err.contains("not https")
+        || err.contains("special-use address")
+}
+
+fn classify_send_result(result: Result<u16, String>) -> DeliveryClassification {
+    match result {
+        Ok(status) if (200..300).contains(&status) => DeliveryClassification::Delivered,
+        Ok(status) if status == 408 || status == 429 || status >= 500 => {
+            DeliveryClassification::Retry(format!("client returned HTTP {status}"))
+        }
+        Ok(status) => {
+            DeliveryClassification::Permanent(format!("client refused with HTTP {status}"))
+        }
+        Err(err) if is_permanent_send_error(&err) => DeliveryClassification::Permanent(err),
+        Err(err) => DeliveryClassification::Retry(err),
+    }
+}
+
+fn backoff_delay(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(6);
+    let secs = CIBA_BASE_BACKOFF_SECS
+        .saturating_mul(1_i64 << shift)
+        .min(CIBA_MAX_BACKOFF_SECS);
+    Duration::seconds(secs)
+}
+
+async fn delivery_lease(state: &HekatekeyState, org_id: Option<Uuid>) -> Duration {
+    let timeout = match org_id {
+        Some(org_id) => state
+            .org_settings(org_id)
+            .await
+            .map(|s| s.grants.ciba_notification_timeout)
+            .unwrap_or(StdDuration::from_secs(10)),
+        None => state
+            .global_settings()
+            .await
+            .map(|s| s.grants.ciba_notification_timeout)
+            .unwrap_or(StdDuration::from_secs(10)),
+    };
+    Duration::from_std(timeout).unwrap_or(Duration::seconds(10))
+        + Duration::seconds(CIBA_LEASE_MARGIN_SECS)
+}
+
+/// Wake the delivery worker and attempt one immediate leased delivery for
+/// `request` so callbacks are not delayed until the next tick. Because the
+/// immediate attempt claims the same durable lease as the background worker,
+/// concurrent passes never deliver twice.
+pub(super) fn deliver_now(
     state: &HekatekeyState,
     request: &BackchannelRequest,
-    client: Option<&OAuthClient>,
-    approved: Option<ClientContext>,
+    client_ctx: ClientContext,
 ) {
-    if request.delivery_mode == DeliveryMode::Poll {
+    if !request.delivery_mode.notifies() {
         return;
     }
-    let (Some(endpoint), Some(secrets), Some(client)) = (
-        request.notification_endpoint.clone(),
-        open_callback(state, request),
-        client,
-    ) else {
-        tracing::warn!(approval_id = %request.approval_id, "a ping or push could not be prepared");
-        return;
-    };
-    let Ok(settings) = state.org_settings(request.org_id).await else {
-        tracing::warn!(approval_id = %request.approval_id, "a ping or push could not be prepared");
-        return;
-    };
-    let timeout = settings.grants.ciba_notification_timeout;
-    let body = match (request.delivery_mode, approved) {
-        (DeliveryMode::Push, Some(client_ctx)) => {
-            match push_tokens(state, request, client, &secrets.auth_req_id, &client_ctx).await {
-                Ok(body) => body,
-                Err(e) => {
-                    tracing::warn!(error = %e.description, "pushing tokens failed");
-                    json!({
-                        "error": "transaction_failed",
-                        "error_description": "the tokens could not be issued",
-                        "auth_req_id": secrets.auth_req_id,
-                    })
-                }
-            }
-        }
-        (DeliveryMode::Push, None) => json!({
-            "error": "access_denied",
-            "error_description": "the user declined the request",
-            "auth_req_id": secrets.auth_req_id,
-        }),
-        _ => json!({ "auth_req_id": secrets.auth_req_id }),
-    };
-    let sender = state.provider.notifiers.client_sender(&settings.grants);
+    state.provider.notifiers.wake.notify_one();
+    let state = state.clone();
+    let approval_id = request.approval_id;
+    let org_id = request.org_id;
     let callback_span = tracing::info_span!(
         "ciba.deliver_callback",
-        approval_id = %request.approval_id,
+        %approval_id,
     );
     tokio::spawn(
         async move {
-            match sender.send(&endpoint, &secrets.token, &body, timeout).await {
-                Ok(status) if (200..300).contains(&status) => {}
-                Ok(status) => tracing::warn!(status, "a CIBA notification was refused"),
-                Err(e) => tracing::warn!(error = %e, "a CIBA notification could not be delivered"),
+            let lease = delivery_lease(&state, Some(org_id)).await;
+            match state
+                .provider
+                .backchannel
+                .claim_pending_deliveries(1, Utc::now(), lease, Some(approval_id))
+                .await
+            {
+                Ok(items) => {
+                    for item in items {
+                        if let Err(e) = deliver_one(&state, item, &client_ctx).await {
+                            tracing::warn!(
+                                %approval_id,
+                                error = %e,
+                                "CIBA immediate delivery bookkeeping failed"
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        %approval_id,
+                        error = %e,
+                        "CIBA immediate delivery claim failed; worker will retry"
+                    );
+                }
             }
         }
         .instrument(callback_span),
     );
 }
 
-/// §10.3.1: mint the tokens for a push client now.
-pub(super) async fn push_tokens(
+enum DeliveryOutcome {
+    Delivered,
+    Retried,
+    Failed,
+}
+
+struct MintedPush {
+    body: Value,
+    family_id: Uuid,
+    access_token_jti: Option<Uuid>,
+    access_token_expires_at: Option<DateTime<Utc>>,
+}
+
+/// §10.3.1: mint the tokens for a push client without consuming the grant yet;
+/// consumption happens atomically only once the client acknowledges receipt.
+async fn mint_push_payload(
     state: &HekatekeyState,
     request: &BackchannelRequest,
     client: &OAuthClient,
+    grant: ApprovedGrant,
     auth_req_id: &str,
     client_ctx: &ClientContext,
-) -> Result<Value, OAuthError> {
-    let grant = state
-        .provider
-        .backchannel
-        .consume(&request.auth_req_id_hash, Utc::now())
-        .await
-        .map_err(|e| OAuthError::server("consuming a request", e))?
-        .ok_or_else(|| OAuthError::invalid_grant("the request is no longer approved"))?;
+) -> Result<MintedPush, OAuthError> {
     let profile = crate::fapi::profile_for(state, client)
         .await
         .map_err(|e| OAuthError::server("loading the client's profile", e.message()))?;
@@ -272,7 +351,7 @@ pub(super) async fn push_tokens(
         certificate: None,
         profile,
     };
-    let (response, _, _) = issue(
+    let (response, family_id, issued) = issue(
         state,
         client_ctx,
         CibaIssueInput {
@@ -291,8 +370,344 @@ pub(super) async fn push_tokens(
     let mut body: Value =
         serde_json::from_slice(&bytes).map_err(|e| OAuthError::server("token response", e))?;
     body["auth_req_id"] = Value::String(auth_req_id.to_string());
-    state.metrics.record_token_issued(GRANT_CIBA);
-    Ok(body)
+    Ok(MintedPush {
+        body,
+        family_id,
+        access_token_jti: Uuid::parse_str(&issued.claims.jti).ok(),
+        access_token_expires_at: issued.claims.expires_at(),
+    })
+}
+
+async fn revoke_undelivered_push(state: &HekatekeyState, org_id: Uuid, minted: &MintedPush) {
+    let store = state.tokens.refresh_store();
+    if let Err(e) = store
+        .revoke_family(minted.family_id, FamilyRevocationReason::Revoked)
+        .await
+    {
+        tracing::warn!(
+            family_id = %minted.family_id,
+            error = %e,
+            "could not revoke unsent CIBA push refresh family"
+        );
+    }
+    if let (Some(jti), Some(expires_at)) = (minted.access_token_jti, minted.access_token_expires_at)
+    {
+        if let Err(e) = store.deny(jti, org_id, expires_at).await {
+            tracing::warn!(
+                %jti,
+                error = %e,
+                "could not deny unsent CIBA push access token"
+            );
+        }
+    }
+}
+
+async fn record_retry_or_fail(
+    state: &HekatekeyState,
+    request: &BackchannelRequest,
+    attempt: u32,
+    now: DateTime<Utc>,
+    reason: &str,
+) -> Result<DeliveryOutcome, hekatekey_core::Error> {
+    let next_at = now + backoff_delay(attempt);
+    if attempt >= CIBA_MAX_DELIVERY_ATTEMPTS || next_at >= request.expires_at {
+        state
+            .provider
+            .backchannel
+            .fail_delivery(&request.auth_req_id_hash, attempt, reason)
+            .await?;
+        Ok(DeliveryOutcome::Failed)
+    } else {
+        state
+            .provider
+            .backchannel
+            .retry_delivery(&request.auth_req_id_hash, attempt, next_at, reason)
+            .await?;
+        Ok(DeliveryOutcome::Retried)
+    }
+}
+
+async fn deliver_one(
+    state: &HekatekeyState,
+    item: BackchannelDelivery,
+    client_ctx: &ClientContext,
+) -> Result<DeliveryOutcome, hekatekey_core::Error> {
+    let request = &item.request;
+    let now = Utc::now();
+    if request.is_expired(now) {
+        state
+            .provider
+            .backchannel
+            .fail_delivery(&request.auth_req_id_hash, item.attempts, "request expired")
+            .await?;
+        return Ok(DeliveryOutcome::Failed);
+    }
+    if state.is_sealed() {
+        state
+            .provider
+            .backchannel
+            .retry_delivery(
+                &request.auth_req_id_hash,
+                item.attempts,
+                now + Duration::seconds(5),
+                "server is sealed",
+            )
+            .await?;
+        return Ok(DeliveryOutcome::Retried);
+    }
+    let Some(endpoint) = request.notification_endpoint.clone() else {
+        state
+            .provider
+            .backchannel
+            .fail_delivery(
+                &request.auth_req_id_hash,
+                item.attempts + 1,
+                "missing notification endpoint",
+            )
+            .await?;
+        return Ok(DeliveryOutcome::Failed);
+    };
+    let Some(secrets) = open_callback(state, request) else {
+        state
+            .provider
+            .backchannel
+            .fail_delivery(
+                &request.auth_req_id_hash,
+                item.attempts + 1,
+                "callback secrets could not be opened",
+            )
+            .await?;
+        return Ok(DeliveryOutcome::Failed);
+    };
+    let Ok(client) = crate::clients::lookup_client(state, &request.client_id, None).await else {
+        state
+            .provider
+            .backchannel
+            .fail_delivery(
+                &request.auth_req_id_hash,
+                item.attempts + 1,
+                "client no longer exists",
+            )
+            .await?;
+        return Ok(DeliveryOutcome::Failed);
+    };
+    let Ok(settings) = state.org_settings(request.org_id).await else {
+        let next_attempt = item.attempts + 1;
+        return record_retry_or_fail(
+            state,
+            request,
+            next_attempt,
+            now,
+            "organization settings unavailable",
+        )
+        .await;
+    };
+    let timeout = settings.grants.ciba_notification_timeout;
+
+    let mut minted: Option<MintedPush> = None;
+    let mut should_consume = false;
+    let body = match (request.delivery_mode, request.status) {
+        (DeliveryMode::Push, BackchannelStatus::Approved) => {
+            let user_ok = member_in_good_standing(state, request.org_id, request.user_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+            let agent_ok = match request.agent_id {
+                Some(agent_id) => {
+                    crate::auth::token_routes::live_agent(state, request.org_id, agent_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|a| a.may_act_for_user(request.user_id, true))
+                }
+                None => true,
+            };
+            if !user_ok || !agent_ok {
+                json!({
+                    "error": "access_denied",
+                    "error_description": "the authorization is no longer valid",
+                    "auth_req_id": secrets.auth_req_id,
+                })
+            } else if let Some(grant) = request.grant.clone() {
+                match mint_push_payload(
+                    state,
+                    request,
+                    &client,
+                    grant,
+                    &secrets.auth_req_id,
+                    client_ctx,
+                )
+                .await
+                {
+                    Ok(payload) => {
+                        let body = payload.body.clone();
+                        minted = Some(payload);
+                        should_consume = true;
+                        body
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            approval_id = %request.approval_id,
+                            error = %e.description,
+                            "pushing tokens failed"
+                        );
+                        json!({
+                            "error": "transaction_failed",
+                            "error_description": "the tokens could not be issued",
+                            "auth_req_id": secrets.auth_req_id,
+                        })
+                    }
+                }
+            } else {
+                json!({
+                    "error": "transaction_failed",
+                    "error_description": "the approved grant is missing",
+                    "auth_req_id": secrets.auth_req_id,
+                })
+            }
+        }
+        (DeliveryMode::Push, BackchannelStatus::Denied) => json!({
+            "error": "access_denied",
+            "error_description": "the user declined the request",
+            "auth_req_id": secrets.auth_req_id,
+        }),
+        (DeliveryMode::Ping, _) => json!({ "auth_req_id": secrets.auth_req_id }),
+        _ => {
+            state
+                .provider
+                .backchannel
+                .complete_delivery(&request.auth_req_id_hash, now, false)
+                .await?;
+            return Ok(DeliveryOutcome::Delivered);
+        }
+    };
+
+    let sender = state.provider.notifiers.client_sender(&settings.grants);
+    let send_result = sender.send(&endpoint, &secrets.token, &body, timeout).await;
+    match classify_send_result(send_result) {
+        DeliveryClassification::Delivered => {
+            state
+                .provider
+                .backchannel
+                .complete_delivery(&request.auth_req_id_hash, Utc::now(), should_consume)
+                .await?;
+            if should_consume {
+                state.metrics.record_token_issued(GRANT_CIBA);
+            }
+            Ok(DeliveryOutcome::Delivered)
+        }
+        DeliveryClassification::Retry(reason) => {
+            if let Some(payload) = &minted {
+                revoke_undelivered_push(state, request.org_id, payload).await;
+            }
+            let next_attempt = item.attempts + 1;
+            tracing::warn!(
+                approval_id = %request.approval_id,
+                attempt = next_attempt,
+                error = %reason,
+                "a CIBA notification could not be delivered; scheduling retry"
+            );
+            record_retry_or_fail(state, request, next_attempt, Utc::now(), &reason).await
+        }
+        DeliveryClassification::Permanent(reason) => {
+            if let Some(payload) = &minted {
+                revoke_undelivered_push(state, request.org_id, payload).await;
+            }
+            let next_attempt = item.attempts + 1;
+            tracing::warn!(
+                approval_id = %request.approval_id,
+                attempt = next_attempt,
+                error = %reason,
+                "a CIBA notification was refused"
+            );
+            state
+                .provider
+                .backchannel
+                .fail_delivery(&request.auth_req_id_hash, next_attempt, &reason)
+                .await?;
+            Ok(DeliveryOutcome::Failed)
+        }
+    }
+}
+
+/// Run one pass of the CIBA notification delivery worker, claiming and
+/// delivering due ping/push callbacks across active-active replicas.
+pub async fn run_once(state: &HekatekeyState) -> Result<CibaDeliveryReport, hekatekey_core::Error> {
+    let mut report = CibaDeliveryReport::default();
+    if state.is_sealed() {
+        return Ok(report);
+    }
+    let lease = delivery_lease(state, None).await;
+    let background_ctx = ClientContext {
+        ip: None,
+        user_agent: None,
+    };
+    loop {
+        let claimed = state
+            .provider
+            .backchannel
+            .claim_pending_deliveries(CIBA_DELIVERY_BATCH, Utc::now(), lease, None)
+            .await?;
+        let count = claimed.len();
+        if count == 0 {
+            break;
+        }
+        let mut tasks = tokio::task::JoinSet::new();
+        for item in claimed {
+            let state = state.clone();
+            let ctx = background_ctx.clone();
+            let approval_id = item.request.approval_id;
+            let span = tracing::info_span!("ciba.deliver_callback", %approval_id);
+            tasks.spawn(async move { deliver_one(&state, item, &ctx).await }.instrument(span));
+        }
+        while let Some(result) = tasks.join_next().await {
+            match result {
+                Ok(Ok(DeliveryOutcome::Delivered)) => report.delivered += 1,
+                Ok(Ok(DeliveryOutcome::Retried)) => report.retried += 1,
+                Ok(Ok(DeliveryOutcome::Failed)) => report.failed += 1,
+                Ok(Err(e)) => {
+                    tracing::error!(error = %e, "CIBA delivery bookkeeping failed");
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "CIBA delivery task panicked");
+                }
+            }
+        }
+        if count < CIBA_DELIVERY_BATCH as usize {
+            break;
+        }
+    }
+    Ok(report)
+}
+
+/// Run CIBA ping/push delivery passes continuously until the runtime exits.
+pub fn spawn(state: HekatekeyState) -> tokio::task::JoinHandle<()> {
+    spawn_with_shutdown(state, std::future::pending())
+}
+
+/// Run CIBA ping/push delivery passes until `shutdown` resolves.
+pub fn spawn_with_shutdown<F>(state: HekatekeyState, shutdown: F) -> tokio::task::JoinHandle<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let state = Arc::new(state);
+    tokio::spawn(async move {
+        tokio::pin!(shutdown);
+        loop {
+            if let Err(e) = run_once(&state).await {
+                tracing::error!(error = %e, "CIBA delivery pass failed");
+            }
+            tokio::select! {
+                _ = &mut shutdown => {
+                    tracing::info!("CIBA delivery worker shutting down");
+                    break;
+                }
+                _ = state.provider.notifiers.wake.notified() => {}
+                _ = tokio::time::sleep(CIBA_DELIVERY_TICK) => {}
+            }
+        }
+    })
 }
 
 pub(super) struct CibaIssueInput<'a> {
@@ -447,4 +862,72 @@ pub(crate) async fn ciba_grant(
     )
     .await?;
     Ok(response)
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+
+    #[test]
+    fn classify_send_result_distinguishes_success_retry_and_permanent() {
+        assert_eq!(
+            classify_send_result(Ok(200)),
+            DeliveryClassification::Delivered
+        );
+        assert_eq!(
+            classify_send_result(Ok(204)),
+            DeliveryClassification::Delivered
+        );
+        assert!(matches!(
+            classify_send_result(Ok(408)),
+            DeliveryClassification::Retry(_)
+        ));
+        assert!(matches!(
+            classify_send_result(Ok(429)),
+            DeliveryClassification::Retry(_)
+        ));
+        assert!(matches!(
+            classify_send_result(Ok(503)),
+            DeliveryClassification::Retry(_)
+        ));
+        assert!(matches!(
+            classify_send_result(Ok(302)),
+            DeliveryClassification::Permanent(_)
+        ));
+        assert!(matches!(
+            classify_send_result(Ok(400)),
+            DeliveryClassification::Permanent(_)
+        ));
+        assert!(matches!(
+            classify_send_result(Ok(404)),
+            DeliveryClassification::Permanent(_)
+        ));
+        assert!(matches!(
+            classify_send_result(Err("timed out".into())),
+            DeliveryClassification::Retry(_)
+        ));
+        assert!(matches!(
+            classify_send_result(Err("could not connect".into())),
+            DeliveryClassification::Retry(_)
+        ));
+        assert!(matches!(
+            classify_send_result(Err("the endpoint is not https".into())),
+            DeliveryClassification::Permanent(_)
+        ));
+        assert!(matches!(
+            classify_send_result(Err("the endpoint is a special-use address".into())),
+            DeliveryClassification::Permanent(_)
+        ));
+    }
+
+    #[test]
+    fn backoff_delay_grows_exponentially_and_caps() {
+        assert_eq!(backoff_delay(1), Duration::seconds(2));
+        assert_eq!(backoff_delay(2), Duration::seconds(4));
+        assert_eq!(backoff_delay(3), Duration::seconds(8));
+        assert_eq!(backoff_delay(4), Duration::seconds(16));
+        assert_eq!(backoff_delay(5), Duration::seconds(32));
+        assert_eq!(backoff_delay(6), Duration::seconds(60));
+        assert_eq!(backoff_delay(10), Duration::seconds(60));
+    }
 }

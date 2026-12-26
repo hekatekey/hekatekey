@@ -1469,3 +1469,131 @@ async fn under_fapi_ciba_is_poll_or_ping_signed_and_sender_constrained() {
     );
     world.db.cleanup().await;
 }
+
+// req: oidc-ciba-10.3.1-a
+#[tokio::test]
+async fn push_mode_retries_transient_failures_without_consuming_the_grant() {
+    let receiver = TestHttps::start().await;
+    let Some(world) = world("ciba_push_retry", json!({}), Some(&receiver)).await else {
+        return;
+    };
+    receiver.set(
+        "/push",
+        Route::text("unavailable", "text/plain").status(503),
+    );
+    let client = ciba_client(
+        &world,
+        "push",
+        json!({
+            "grant_types": [CIBA_GRANT, "refresh_token"],
+            "backchannel_client_notification_endpoint": receiver.url("/push"),
+        }),
+    )
+    .await;
+    let (status, started) = bc_authorize(
+        &world,
+        &client,
+        &[
+            ("scope", "openid"),
+            ("login_hint", "ada@example.com"),
+            ("client_notification_token", "push-retry-token"),
+        ],
+    )
+    .await;
+    assert_eq!(status, 200, "{started}");
+    let auth_req_id = started["auth_req_id"].as_str().unwrap();
+    let approval_id = pending(&world).await[0]["id"].as_str().unwrap().to_string();
+    let approval_uuid: Uuid = approval_id.parse().unwrap();
+
+    // Approve while the client's callback endpoint returns 503.
+    let (status, decided) = inbox_decide(&world, &approval_id, "approve").await;
+    assert_eq!(
+        (status, decided["status"].as_str()),
+        (200, Some("approved"))
+    );
+
+    // Wait for the immediate attempt to hit the receiver and record its retry.
+    for _ in 0..100 {
+        let (_, _, attempts): (String, Option<String>, i32) = sqlx::query_as(
+            "SELECT status, delivery_status, delivery_attempts \
+             FROM hekatekey_backchannel_requests WHERE approval_id = $1",
+        )
+        .bind(approval_uuid)
+        .fetch_one(&world.pool)
+        .await
+        .unwrap();
+        if attempts >= 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(receiver.requests("/push").len(), 1);
+    let (grant_status, delivery_status, attempts): (String, Option<String>, i32) = sqlx::query_as(
+        "SELECT status, delivery_status, delivery_attempts \
+         FROM hekatekey_backchannel_requests WHERE approval_id = $1",
+    )
+    .bind(approval_uuid)
+    .fetch_one(&world.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        grant_status, "approved",
+        "failed push must not consume grant"
+    );
+    assert_eq!(delivery_status.as_deref(), Some("pending"));
+    assert_eq!(attempts, 1);
+
+    // Recover the client endpoint and make the retry immediately due.
+    receiver.set("/push", Route::text("{}", "application/json"));
+    sqlx::query(
+        "UPDATE hekatekey_backchannel_requests \
+         SET delivery_next_attempt_at = now() - interval '1 second' \
+         WHERE approval_id = $1",
+    )
+    .bind(approval_uuid)
+    .execute(&world.pool)
+    .await
+    .unwrap();
+
+    let report = world
+        .app
+        .state
+        .run_ciba_worker_once()
+        .await
+        .expect("worker retry pass");
+    assert_eq!(report.delivered, 1);
+    assert_eq!(report.retried, 0);
+    assert_eq!(report.failed, 0);
+
+    let requests = receiver.requests("/push");
+    assert_eq!(requests.len(), 2);
+    let (_, second_body) = &requests[1];
+    let body: Value = serde_json::from_slice(second_body).unwrap();
+    assert_eq!(body["auth_req_id"], auth_req_id);
+    assert!(body["access_token"].is_string());
+    assert!(body["id_token"].is_string());
+    assert!(body["refresh_token"].is_string());
+
+    let (grant_status, delivery_status): (String, Option<String>) = sqlx::query_as(
+        "SELECT status, delivery_status \
+         FROM hekatekey_backchannel_requests WHERE approval_id = $1",
+    )
+    .bind(approval_uuid)
+    .fetch_one(&world.pool)
+    .await
+    .unwrap();
+    assert_eq!(grant_status, "consumed");
+    assert_eq!(delivery_status.as_deref(), Some("delivered"));
+
+    // Subsequent worker passes are idempotent and never redeliver.
+    let again = world
+        .app
+        .state
+        .run_ciba_worker_once()
+        .await
+        .expect("idempotent pass");
+    assert_eq!(again.delivered, 0);
+    assert_eq!(receiver.requests("/push").len(), 2);
+
+    world.db.cleanup().await;
+}
