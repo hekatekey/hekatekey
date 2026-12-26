@@ -9,11 +9,12 @@ use hekatekey_identity::keycloak_admin_roles::{
     realm_management_client_id, AdminRole, REALM_MANAGEMENT,
 };
 use hekatekey_identity::keycloak_storage::{
-    KeycloakRole, KeycloakStore, RoleHolder, ServiceAccount,
+    KeycloakRole, KeycloakStore, RealmMailServer, RoleHolder, ServiceAccount,
 };
 use hekatekey_identity::oauth_client::{
     client_subject_uuid, generate_client_id, ClientMetadata, ClientSource, NewOAuthClient,
 };
+use hekatekey_identity::signing_key::SealedPrivateKey;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -235,4 +236,69 @@ pub async fn a_realm_gets_its_admin_roles_once(stores: &Stores) {
     granted.await.unwrap();
     let held = store.effective_roles(acme, wanted.user_id).await.unwrap();
     assert_eq!(held, ids(acme), "realm-admin contains the others");
+}
+
+/// The mail server of a realm is the realm's own, and comes back as it was
+/// written, always with the password written with it.
+pub async fn a_realm_keeps_its_mail_server_and_password_together(stores: &Stores) {
+    let store = keycloak(stores);
+    let (acme, other) = (org(stores, "Acme").await, org(stores, "Other").await);
+    let server = |byte: u8, sealed: bool| {
+        let fields = json!({ "host": format!("mail{byte}.test"), "password": "**********" });
+        RealmMailServer {
+            fields: fields.as_object().unwrap().clone(),
+            password: sealed.then(|| SealedPrivateKey {
+                kek_id: "kek-1".to_string(),
+                wrapped_dek: vec![byte; 32],
+                dek_nonce: vec![byte + 1; 12],
+                ciphertext: vec![byte + 2, 0, 255],
+                nonce: vec![byte + 3; 12],
+            }),
+        }
+    };
+    let same = |found: &RealmMailServer, wanted: &RealmMailServer| {
+        assert_eq!(found.fields, wanted.fields);
+        let parts = |server: &RealmMailServer| {
+            let sealed = server.password.clone()?;
+            Some((
+                sealed.kek_id,
+                sealed.wrapped_dek,
+                sealed.dek_nonce,
+                sealed.ciphertext,
+                sealed.nonce,
+            ))
+        };
+        assert_eq!(parts(found), parts(wanted));
+    };
+    let read = |org| store.realm_mail_server(org);
+    assert!(read(acme).await.unwrap().is_none());
+    // The last one leaves no password of the ones before.
+    for (byte, sealed) in [(1, true), (9, true), (20, false)] {
+        let wanted = server(byte, sealed);
+        let set = store.set_realm_mail_server(acme, Some(&wanted));
+        set.await.unwrap();
+        same(&read(acme).await.unwrap().unwrap(), &wanted);
+    }
+    let (last, one, two) = (server(20, false), server(30, true), server(40, true));
+    for _ in 0..10 {
+        let (a, b, seen) = tokio::join!(
+            store.set_realm_mail_server(acme, Some(&one)),
+            store.set_realm_mail_server(acme, Some(&two)),
+            read(acme),
+        );
+        a.unwrap();
+        b.unwrap();
+        for found in [seen, read(acme).await] {
+            let found = found.unwrap().unwrap();
+            let whole = [&one, &two, &last]
+                .into_iter()
+                .find(|written| written.fields == found.fields);
+            same(&found, whole.expect("one that was written"));
+        }
+    }
+    assert!(read(other).await.unwrap().is_none());
+    for _ in 0..2 {
+        store.set_realm_mail_server(acme, None).await.unwrap();
+        assert!(read(acme).await.unwrap().is_none());
+    }
 }

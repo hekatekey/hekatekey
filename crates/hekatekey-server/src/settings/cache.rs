@@ -6,9 +6,11 @@ use std::time::{Duration as StdDuration, Instant};
 
 use chrono::Duration;
 use hekatekey_core::Error;
+use hekatekey_identity::browser_headers::BrowserHeaders;
 use hekatekey_identity::brute_force::BruteForce;
 use hekatekey_identity::client::{ScopeCatalog, ScopeSet};
 use hekatekey_identity::custom_domain::{host_name, CUSTOM_DOMAIN};
+use hekatekey_identity::languages::Languages;
 use hekatekey_identity::lockout::LockoutPolicy;
 use hekatekey_identity::password_policy::PasswordPolicy;
 use hekatekey_identity::password_reset::DEFAULT_PASSWORD_RESET_TTL_MINUTES;
@@ -92,6 +94,8 @@ impl GlobalSettings {
             admin_link_ttl: Duration::minutes(DEFAULT_PASSWORD_RESET_TTL_MINUTES),
             login_with_email_allowed: true,
             password_rules: PasswordRules::default(),
+            security_headers: BrowserHeaders::default(),
+            languages: Languages::default(),
             brute_force: None,
             registration_email_as_username: false,
             logout: self.logout.to_effective(),
@@ -231,6 +235,12 @@ impl OrganizationSettings {
         if let Some(own) = &self.sessions {
             effective.tokens.sessions = own.apply(&global.tokens.sessions);
         }
+        if let Some(own) = &self.security_headers {
+            effective.security_headers = own.clone();
+        }
+        if let Some(own) = &self.languages {
+            effective.languages = own.clone();
+        }
         effective.brute_force = self.brute_force.clone();
         if let Some(policy) = &self.password_policy {
             // Checked when it was written: one that another version wrote and
@@ -336,6 +346,10 @@ pub struct EffectiveSettings {
     /// An organization's own password rules (none for the deployment, whose
     /// policy applies anyway).
     pub password_rules: PasswordRules,
+    /// The security headers of pages, and their languages (per organization
+    /// only).
+    pub security_headers: BrowserHeaders,
+    pub languages: Languages,
     /// An organization's own lockout, which counts at itself; the
     /// deployment's is `hardening.lockout`.
     pub brute_force: Option<BruteForce>,

@@ -22,7 +22,7 @@ contract: changing one breaks certification runs and the Rust browser tests.
 
 Rules the pages follow:
 - Server-rendered HTML, no JavaScript required to complete any flow.
-- Strict CSP (`default-src 'self'`), `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`. The front-channel logout page alone adds `frame-src` for exactly the origins it frames, and runs one nonce'd script.
+- Strict CSP (`default-src 'self'`), `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`. The front-channel logout page alone adds `frame-src` for exactly the origins it frames. It and the `form_post` page run one nonce'd script; the latter also has a button that does the same.
 - CSRF token on every POST form, bound to the interaction.
 - `prompt=none` never renders a page: it answers the client directly with `login_required`, `consent_required` or `interaction_required`.
 - Locales: `pt-BR` and `en`, chosen from `ui_locales`, then `Accept-Language`.
