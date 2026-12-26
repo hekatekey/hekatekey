@@ -19,8 +19,9 @@ use crate::store::{
     CREDENTIALS, DEVICE_AUTHORIZATIONS, GROUPS, GROUP_MEMBERS, INITIAL_ACCESS_TOKENS, INSTALLATION,
     INVITATIONS, LOCKOUTS, MEMBERSHIPS, MFA, MFA_CHALLENGES, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES,
     OAUTH_CLIENT_SECRETS, ORGANIZATIONS, PASSWORD_RESETS, PLATFORM_ADMINS, PUSHED_REQUESTS,
-    RATE_LIMITS, RESOURCES, SEAL, SETTINGS, SIGNING_KEYS, SIGNING_KEY_SECRETS, UI_ASSETS,
-    UI_CUSTOMIZATIONS, UI_VERSIONS, USERS,
+    RATE_LIMITS, RESOURCES, SAML_ASSERTIONS, SAML_IDENTITY_PROVIDERS, SAML_REALM_KEYS,
+    SAML_REQUESTS, SAML_SERVICE_PROVIDERS, SAML_SIGNING_KEYS, SEAL, SETTINGS, SIGNING_KEYS,
+    SIGNING_KEY_SECRETS, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USERS, USER_ATTRIBUTES,
 };
 use crate::tx::LOCKS;
 use crate::unique::UNIQUE;
@@ -186,6 +187,25 @@ const STEPS: &[Step] = &[
             index(UI_CUSTOMIZATIONS, &[("scope", 1)]),
             index(UI_VERSIONS, &[("customization", 1)]),
             index(UI_VERSIONS, &[("scope", 1)]),
+        ],
+    },
+    Step {
+        collections: &[
+            SAML_IDENTITY_PROVIDERS,
+            SAML_SERVICE_PROVIDERS,
+            SAML_REQUESTS,
+            SAML_ASSERTIONS,
+            SAML_SIGNING_KEYS,
+            SAML_REALM_KEYS,
+            USER_ATTRIBUTES,
+        ],
+        indexes: &[
+            index(SAML_IDENTITY_PROVIDERS, &[("org_id", 1)]),
+            index(SAML_SERVICE_PROVIDERS, &[("org_id", 1)]),
+            index(SAML_REQUESTS, &[(TTL, 1)]),
+            index(SAML_ASSERTIONS, &[(TTL, 1)]),
+            index(USER_ATTRIBUTES, &[("org_id", 1)]),
+            index(USER_ATTRIBUTES, &[("user_id", 1)]),
         ],
     },
 ];

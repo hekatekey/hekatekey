@@ -19,7 +19,9 @@ use mongodb::bson::{doc, Document};
 use mongodb::options::ReturnDocument;
 use uuid::Uuid;
 
-use super::{of_one_moment, owners, GROUP_MEMBERS, MEMBERSHIPS, ORGANIZATIONS, USERS};
+use super::{
+    of_one_moment, owners, GROUP_MEMBERS, MEMBERSHIPS, ORGANIZATIONS, USERS, USER_ATTRIBUTES,
+};
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
 use crate::tx::{Tx, TxError};
@@ -70,7 +72,7 @@ pub(super) fn membership_from(document: &Document) -> Result<Membership, Error> 
     })
 }
 
-fn member_id(org_id: Uuid, user_id: Uuid) -> String {
+pub(super) fn member_id(org_id: Uuid, user_id: Uuid) -> String {
     format!("{org_id}:{user_id}")
 }
 
@@ -314,7 +316,8 @@ async fn end_membership(
         return Err(no_member(org_id, user_id).into());
     }
     // Group memberships follow the membership.
-    tx.delete(GROUP_MEMBERS, of_member).await?;
+    tx.delete(GROUP_MEMBERS, of_member.clone()).await?;
+    tx.delete(USER_ATTRIBUTES, of_member).await?;
     let user = tx.find(USERS, doc! { "_id": uuid(user_id) }).await?;
     let Some(user) = user else { return Ok(None) };
     let elsewhere = doc! { "user_id": uuid(user_id) };
