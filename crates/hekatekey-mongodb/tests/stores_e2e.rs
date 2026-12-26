@@ -434,6 +434,11 @@ async fn an_agent_never_outlives_its_client_or_sponsor() {
         assert_eq!(count(&w.test.db, "agents").await, 0);
     }
 
+    // Nor is it an agent of an organization that is not its client's.
+    w.client(org, "elsewhere").await;
+    let refused = w.agent(other, ada, "elsewhere").await;
+    assert!(refused.unwrap_err().is_not_found());
+
     // An account without an email goes with its only membership.
     let bob = w.user(None).await;
     w.join(other, bob).await;

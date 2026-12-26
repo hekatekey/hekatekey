@@ -3,6 +3,7 @@
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use mongodb::bson::{doc, Bson, Document};
 use sha2::{Digest, Sha256};
@@ -10,7 +11,7 @@ use uuid::Uuid;
 
 use crate::db::Db;
 use crate::tx::{Tx, TxError};
-use crate::value::{uuid, Fields};
+use crate::value::{date, uuid, Fields};
 
 pub(crate) const UNIQUE: &str = "unique";
 
@@ -48,6 +49,19 @@ impl Unique<'_> {
         taken: impl FnOnce() -> Error,
     ) -> Result<(), TxError> {
         let document = doc! { "_id": self.id(), "owner": owner };
+        tx.insert_new(UNIQUE, document, taken).await
+    }
+
+    /// As [`Self::claim`], for an owner that is deleted by its `ttl`: so is the
+    /// claim. Nothing releases it before.
+    pub(crate) async fn claim_until(
+        &self,
+        tx: &mut Tx,
+        owner: &str,
+        ttl: DateTime<Utc>,
+        taken: impl FnOnce() -> Error,
+    ) -> Result<(), TxError> {
+        let document = doc! { "_id": self.id(), "owner": owner, "ttl": date(ttl) };
         tx.insert_new(UNIQUE, document, taken).await
     }
 

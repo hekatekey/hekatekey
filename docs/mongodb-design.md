@@ -107,10 +107,9 @@ account that has none, simply has no document, so no partial index is needed.
 | Credentials found by hash | WebAuthn challenge, SCIM token, registration token |
 | WebAuthn | credential id |
 | Grants | device user code; CIBA approval id |
-| Resource servers | organization, or none, and URI |
 | Federated accounts | provider and external subject, for each protocol |
 | SAML clients | name in the URL of an IdP-initiated sign-in, per organization |
-| Signing keys | one active and one next: per algorithm for tokens, one pair for SAML; one active for security events |
+| Signing keys | one active and one next for SAML; one active for security events |
 | Shared signals | event id; delivery `jti`; stream and event |
 | Hosted pages | one active template per scope and page; one active stylesheet per scope |
 | Keycloak | role name per organization and client; client scope name per organization; service account per client, and its user name per organization |
@@ -123,12 +122,20 @@ before.
 
 These are composite primary keys instead: a lockout, by account and organization
 or none; a participant of a SAML session, by session and client; the settings
-of an organization; an agent, by its client. A registration token is a field of
+of an organization; an agent, by its client; a consent, by account, organization
+and client; a resource server, by organization or none and URI; the private half
+of a token signing key, by algorithm and whether it is the active or the next
+one. A registration token is a field of
 its client, so that a rotation replaces it. An invitation, a password reset, an
-MFA challenge and an initial access token have the hash of their token, which
+MFA challenge, an initial access token, an authorization code, a pushed request,
+a device authorization and a CIBA request have the hash of their token, which
 never changes, so one read finds them. A password reset has no unique value for
 "one pending": the transaction that creates one increments `rev` on the account
 and ends the others.
+
+The `unique` document of a user code or an approval id has the `ttl` of its
+owner, and no one releases it before. A code that expired is therefore taken a
+little longer, and the caller draws another one.
 
 Values are normalized as the code compares them today:
 
@@ -189,7 +196,7 @@ again and sees the first one's result.
 
 | PostgreSQL | Here |
 |---|---|
-| Row lock on a device, CIBA request or consent | one conditional `findOneAndUpdate`, or `rev` when the rule is in Rust |
+| Row lock on a code, device, CIBA request or consent | a transaction that reads it and writes to it, if only `rev` |
 | Row locks on a refresh token and its family | `rev` of the family |
 | Row lock on a lockout | `rev` of the lockout |
 | Row lock on an account (password reset, joining an organization, a sign-in linked to a directory) | `rev` of the account |
@@ -262,13 +269,13 @@ by `_id`, with a time limit. If no majority answers in time, the request fails.
 | Membership, organization, and its `tokens_not_before` | `linearizable` |
 | Agent, and its sponsor's account and membership | `linearizable` |
 | Client: enabled, its secrets, token settings and policy | `linearizable` |
-| Consent | `linearizable` |
+| Consent; device or CIBA request shown or looked up | `linearizable` |
 | API key, SCIM token, initial access token, registration token | `linearizable` |
 | Roles that allow administration: platform administrators, realm and client roles, groups, service accounts | below |
 | Identity provider and SAML client: enabled, addresses, certificates | `linearizable` |
 | Account linked to an external subject | `linearizable` |
 | Event stream, before each poll or delivery | `linearizable` |
-| Code, refresh token, challenge, pushed request | none of its own: the write that consumes it needs a majority |
+| Code, refresh token, challenge, pushed request; a poll, a decision and the use of a device or CIBA request | none of its own: the write that consumes it needs a majority |
 | Resource server, settings, signing keys, hosted pages | `majority`: most are cached by the server, see below |
 | Lists for administration | `majority` |
 
@@ -416,7 +423,9 @@ Each is one pull request and leaves the main branch working.
    passwords and their resets, invitations, sign-up, TOTP and its challenges.
 3. OAuth clients, codes, refresh tokens, agents, CIBA, devices, signing keys;
    `initialize`, which writes accounts and clients. Done so far: API keys,
-   OAuth clients with their credentials, initial access tokens, agents.
+   OAuth clients with their credentials, initial access tokens, agents, token
+   signing keys, authorization codes, consent, resource servers, pushed requests,
+   devices, CIBA.
 4. OpenID Connect, logout, settings, hosted pages, SAML, SCIM, shared signals.
 5. Keycloak API and import. `hekatekey init` and `serve` accept the URL from
    step 4 on, without the Keycloak routes until this one.
