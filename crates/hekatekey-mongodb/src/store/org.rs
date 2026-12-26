@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use super::{
     of_one_moment, owners, BROKER_LINKS, FEDERATED_IDENTITIES, GROUP_MEMBERS, MEMBERSHIPS,
-    ORGANIZATIONS, SAML_LINKS, USERS, USER_ATTRIBUTES,
+    ORGANIZATIONS, SAML_LINKS, SCIM_USERS, USERS, USER_ATTRIBUTES,
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
@@ -90,11 +90,11 @@ pub(super) fn no_member(org_id: Uuid, user_id: Uuid) -> Error {
 }
 
 /// How emails are compared.
-fn normalized(email: &str) -> String {
+pub(super) fn normalized(email: &str) -> String {
     email.to_lowercase()
 }
 
-fn email_value<'a>(normalized: &'a [&'a str]) -> Unique<'a> {
+pub(super) fn email_value<'a>(normalized: &'a [&'a str]) -> Unique<'a> {
     Unique {
         kind: "email",
         value: normalized,
@@ -113,7 +113,7 @@ pub(super) async fn find_user_by_email(db: &Db, email: &str) -> Result<Option<Do
 }
 
 /// The name of a member in an organization, by its [`user_name_key`].
-fn user_name_value<'a>(org_and_key: &'a [&'a str]) -> Unique<'a> {
+pub(super) fn user_name_value<'a>(org_and_key: &'a [&'a str]) -> Unique<'a> {
     Unique {
         kind: "user_name",
         value: org_and_key,
@@ -122,7 +122,7 @@ fn user_name_value<'a>(org_and_key: &'a [&'a str]) -> Unique<'a> {
 
 /// Conflict with every transaction that takes the same string, as an email or
 /// as a user name, in any organization: one may not be the other's.
-async fn lock_login(tx: &mut Tx, login: &str) -> Result<(), TxError> {
+pub(super) async fn lock_login(tx: &mut Tx, login: &str) -> Result<(), TxError> {
     match user_name_key(login) {
         Some(key) => tx.lock(&format!("login:{}", hashed(&[&key]))).await,
         // It cannot be a user name.
@@ -327,9 +327,17 @@ async fn end_membership(
     if tx.delete(MEMBERSHIPS, of_member.clone()).await? == 0 {
         return Err(no_member(org_id, user_id).into());
     }
-    // Group memberships follow the membership.
+    // Group memberships and SCIM member data follow the membership.
     tx.delete(GROUP_MEMBERS, of_member.clone()).await?;
     let own = doc! { "_id": member_id(org_id, user_id) };
+    if let Some(scim) = tx.find(SCIM_USERS, own.clone()).await? {
+        let org = org_id.to_string();
+        let key = scim.text("user_name_key")?;
+        user_name_value(&[&org, &key])
+            .release(tx, &user_id.to_string())
+            .await?;
+        tx.delete(SCIM_USERS, own.clone()).await?;
+    }
     tx.delete(USER_ATTRIBUTES, own).await?;
     for collection in [FEDERATED_IDENTITIES, BROKER_LINKS, SAML_LINKS] {
         tx.delete(collection, of_member.clone()).await?;

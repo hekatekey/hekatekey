@@ -15,11 +15,11 @@ use uuid::Uuid;
 
 use crate::db::{db_error, micros, Db};
 use crate::store::{
-    broker, oauth_client, org, saml, settings, webauthn, AGENTS, AUTHORIZATION_CODES,
+    broker, oauth_client, org, saml, scim, settings, webauthn, AGENTS, AUTHORIZATION_CODES,
     BACKCHANNEL_REQUESTS, BROKER_LINKS, BROKER_STATES, CLIENTS, CONSENTS, CREDENTIALS,
     DEVICE_AUTHORIZATIONS, FEDERATED_IDENTITIES, GROUPS, GROUP_MEMBERS, INITIAL_ACCESS_TOKENS,
     INVITATIONS, LOCKOUTS, MEMBERSHIPS, MFA, MFA_CHALLENGES, PASSWORD_RESETS, PLATFORM_ADMINS,
-    RESOURCES, SAML_LINKS, SAML_REALM_KEYS, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS,
+    RESOURCES, SAML_LINKS, SAML_REALM_KEYS, SCIM_TOKENS, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS,
     USER_ATTRIBUTES, WEBAUTHN_CHALLENGES,
 };
 use crate::transaction;
@@ -155,6 +155,7 @@ impl Pending {
             Job::Organization(org_id) => {
                 let of_org = doc! { "org_id": uuid(*org_id) };
                 org::delete_memberships(db, *org_id, self).await?;
+                scim::delete_org_scim(db, *org_id, self).await?;
                 oauth_client::delete_clients(db, *org_id, self).await?;
                 settings::delete_settings(db, *org_id, self).await?;
                 saml::delete_saml(db, *org_id, self).await?;
@@ -184,6 +185,7 @@ impl Pending {
                     BROKER_LINKS,
                     SAML_LINKS,
                     FEDERATED_IDENTITIES,
+                    SCIM_TOKENS,
                     DEVICE_AUTHORIZATIONS,
                     BACKCHANNEL_REQUESTS,
                 ] {
@@ -192,6 +194,7 @@ impl Pending {
             }
             Job::Account(user_id) => {
                 webauthn::delete_passkeys(db, *user_id, self).await?;
+                scim::delete_account_scim(db, *user_id, self).await?;
                 let of_user = doc! { "user_id": uuid(*user_id) };
                 for collection in [
                     MEMBERSHIPS,

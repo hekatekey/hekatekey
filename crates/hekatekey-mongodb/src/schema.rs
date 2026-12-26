@@ -21,9 +21,9 @@ use crate::store::{
     MEMBERSHIPS, MFA, MFA_CHALLENGES, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES, OAUTH_CLIENT_SECRETS,
     ORGANIZATIONS, PASSWORD_RESETS, PLATFORM_ADMINS, PUSHED_REQUESTS, RATE_LIMITS, RESOURCES,
     SAML_ASSERTIONS, SAML_IDENTITY_PROVIDERS, SAML_LINKS, SAML_REALM_KEYS, SAML_REQUESTS,
-    SAML_SERVICE_PROVIDERS, SAML_SIGNING_KEYS, SEAL, SETTINGS, SIGNING_KEYS, SIGNING_KEY_SECRETS,
-    UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USERS, USER_ATTRIBUTES, WEBAUTHN_CHALLENGES,
-    WEBAUTHN_CREDENTIALS,
+    SAML_SERVICE_PROVIDERS, SAML_SIGNING_KEYS, SCIM_TOKENS, SCIM_USERS, SEAL, SETTINGS,
+    SIGNING_KEYS, SIGNING_KEY_SECRETS, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USERS,
+    USER_ATTRIBUTES, WEBAUTHN_CHALLENGES, WEBAUTHN_CREDENTIALS,
 };
 use crate::tx::LOCKS;
 use crate::unique::UNIQUE;
@@ -242,6 +242,16 @@ const STEPS: &[Step] = &[
             index(WEBAUTHN_CHALLENGES, &[("id", 1)]),
             index(WEBAUTHN_CHALLENGES, &[("org_id", 1)]),
             index(WEBAUTHN_CHALLENGES, &[("user_id", 1)]),
+        ],
+    },
+    Step {
+        collections: &[SCIM_USERS, SCIM_TOKENS],
+        indexes: &[
+            index(SCIM_USERS, &[("org_id", 1), ("user_name_key", 1)]),
+            index(SCIM_USERS, &[("org_id", 1), ("doc_email_lower", 1)]),
+            index(SCIM_USERS, &[("user_id", 1)]),
+            index(SCIM_TOKENS, &[("org_id", 1), ("token_id", 1)]),
+            index(SCIM_TOKENS, &[("token_id", 1)]),
         ],
     },
 ];

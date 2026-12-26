@@ -6,6 +6,7 @@ mod contract;
 mod foundation;
 mod grants;
 mod saml;
+mod scim;
 mod setup;
 mod stores;
 mod support;

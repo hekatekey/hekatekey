@@ -24,6 +24,7 @@ mod rate_limit;
 mod registration;
 pub(crate) mod saml;
 mod saml_key;
+pub(crate) mod scim;
 pub(crate) mod settings;
 pub(crate) mod signing_key;
 mod ui;
@@ -64,6 +65,7 @@ pub use provision::MongoProvisioner;
 pub use rate_limit::MongoRateLimitStore;
 pub use registration::MongoInitialAccessTokenStore;
 pub use saml::MongoSamlStore;
+pub use scim::MongoScimStore;
 pub use settings::MongoSettingsStore;
 pub use signing_key::MongoSigningKeyStore;
 pub use ui::MongoUiStore;
@@ -165,6 +167,8 @@ pub(crate) const SAML_LINKS: &str = "saml_federated_identities";
 pub(crate) const FEDERATED_IDENTITIES: &str = "federated_identities";
 pub(crate) const WEBAUTHN_CREDENTIALS: &str = "webauthn_credentials";
 pub(crate) const WEBAUTHN_CHALLENGES: &str = "webauthn_challenges";
+pub(crate) const SCIM_USERS: &str = "scim_users";
+pub(crate) const SCIM_TOKENS: &str = "scim_tokens";
 
 /// How long a code or a request is kept after it expired: one presented late is
 /// then still answered as expired, denied or used, and not as unknown.
