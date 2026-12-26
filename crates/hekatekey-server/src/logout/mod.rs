@@ -107,10 +107,11 @@ pub async fn record_grant(
     user_id: Uuid,
     org_id: Uuid,
 ) {
+    let realm = crate::keycloak::current().map(|realm| realm.name);
     if let Err(e) = state
         .logout
         .store
-        .record_session_client(session_id, client_id, user_id, org_id)
+        .record_session_client(session_id, client_id, user_id, org_id, realm.as_deref())
         .await
     {
         tracing::error!(error = %e, %client_id, "could not record the session's client");

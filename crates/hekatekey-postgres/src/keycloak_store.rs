@@ -219,15 +219,18 @@ pub async fn role_claims(pool: &PgPool, org_id: Uuid, user_id: Uuid) -> Result<R
     Ok(claims)
 }
 
-/// The Keycloak `clientId` of Hekatekey client `client_id`, when it has one
-/// (imported or created through the Admin REST API).
+/// The Keycloak `clientId` Hekatekey client `client_id` has in organization
+/// (realm) `org_id`, if any (imported or created through the Admin REST API).
 pub async fn keycloak_client_id<'e>(
     executor: impl PgExecutor<'e>,
+    org_id: Uuid,
     client_id: &str,
 ) -> Result<Option<String>, Error> {
     sqlx::query_scalar(
-        "SELECT keycloak_client_id FROM hekatekey_keycloak_clients WHERE client_id = $1",
+        "SELECT keycloak_client_id FROM hekatekey_keycloak_clients \
+         WHERE org_id = $1 AND client_id = $2",
     )
+    .bind(org_id)
     .bind(client_id)
     .fetch_optional(executor)
     .await

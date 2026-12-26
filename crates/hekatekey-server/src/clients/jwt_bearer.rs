@@ -398,7 +398,15 @@ async fn jwt_bearer(
         require_jti: false,
         audience_as_string: false,
     };
-    let presenting = Some(client.client.client_id.as_str());
+    let claimed = jws
+        .unverified_claims()
+        .ok()
+        .and_then(|claims| claims.get("client_id")?.as_str().map(str::to_string));
+    let presenting =
+        crate::keycloak::client_ids::named_in(&client.client.client_id, claimed.as_deref())
+            .await
+            .map_err(|e| OAuthError::server("client lookup", e))?;
+    let presenting = Some(presenting.as_str());
     let grant = match &issuer.keys {
         IssuerKeys::Inline(keys) => verify_authorization_grant(
             &jws,

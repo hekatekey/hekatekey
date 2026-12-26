@@ -9,13 +9,13 @@ a row updates it and the counts here.
 
 | Area | Rows | Implemented | Different | Partial | Missing | Open P0 | Open P1 | Open P2 |
 |---|---|---|---|---|---|---|---|---|
-| [OAuth 2.0, OpenID Connect, tokens and client policies](keycloak-parity/oidc.md) | 221 | 27 | 31 | 71 | 92 | 19 | 53 | 91 |
+| [OAuth 2.0, OpenID Connect, tokens and client policies](keycloak-parity/oidc.md) | 222 | 33 | 30 | 69 | 90 | 16 | 52 | 91 |
 | [Admin REST API, representations and realm import](keycloak-parity/admin-api.md) | 222 | 15 | 7 | 103 | 97 | 38 | 91 | 71 |
 | [Sign-in, account, credentials, pages and languages](keycloak-parity/authentication.md) | 177 | 6 | 17 | 48 | 106 | 40 | 79 | 35 |
 | [SAML, identity brokering, LDAP, organizations and SCIM](keycloak-parity/federation.md) | 184 | 9 | 17 | 42 | 116 | 45 | 52 | 61 |
 | [Authorization Services, admin permissions, workflows, events and sessions](keycloak-parity/authorization.md) | 123 | 10 | 12 | 18 | 83 | 25 | 46 | 30 |
 | [Configuration, CLI, clustering, Kubernetes, console and extensions](keycloak-parity/operations.md) | 190 | 11 | 38 | 67 | 74 | 5 | 83 | 53 |
-| **Total** | 1117 | 78 | 122 | 349 | 568 | 172 | 404 | 341 |
+| **Total** | 1118 | 84 | 121 | 347 | 566 | 169 | 403 | 341 |
 
 A row is a feature or a tight group of them, so the counts measure work and not
 a percentage of Keycloak. A feature that two areas touch (service accounts,
@@ -34,7 +34,7 @@ client scopes) has a row in each. Open means partial or missing.
 
 1. **An application keeps working.** Settings take effect and tokens carry what
    the application reads: [#103](https://github.com/hekatekey/hekatekey/issues/103) client settings, [#104](https://github.com/hekatekey/hekatekey/issues/104) service accounts,
-   [#3](https://github.com/hekatekey/hekatekey/issues/3), [#2](https://github.com/hekatekey/hekatekey/issues/2), [#105](https://github.com/hekatekey/hekatekey/issues/105) client ids, [#39](https://github.com/hekatekey/hekatekey/issues/39), [#40](https://github.com/hekatekey/hekatekey/issues/40) client scopes and mappers, [#120](https://github.com/hekatekey/hekatekey/issues/120)
+   [#39](https://github.com/hekatekey/hekatekey/issues/39), [#40](https://github.com/hekatekey/hekatekey/issues/40) client scopes and mappers, [#120](https://github.com/hekatekey/hekatekey/issues/120)
    outbound trust, [#32](https://github.com/hekatekey/hekatekey/issues/32) signing algorithm per realm, [#34](https://github.com/hekatekey/hekatekey/issues/34) password grant.
 2. **A person signs in and looks after the account.** [#106](https://github.com/hekatekey/hekatekey/issues/106) username,
    [#107](https://github.com/hekatekey/hekatekey/issues/107) registration, password reset and verification, [#42](https://github.com/hekatekey/hekatekey/issues/42) required

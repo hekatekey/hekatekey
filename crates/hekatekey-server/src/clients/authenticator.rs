@@ -25,7 +25,8 @@
 //!   (throttled) once when the `kid` is unknown or the signature fails, so
 //!   a client can rotate keys.
 //! - For both JWT methods, RFC 7523 §3 (see
-//!   `hekatekey_identity::client_assertion`): `iss` = `sub` = client id, an
+//!   `hekatekey_identity::client_assertion`): `iss` = `sub` = client id
+//!   (under a Keycloak realm, or the client's `clientId`), an
 //!   audience of this server's issuer identifier, token endpoint URL or
 //!   pushed authorization request endpoint URL (RFC 9126 §2; or their mTLS
 //!   aliases, RFC 8705 §5), `exp` within
@@ -578,6 +579,17 @@ async fn verify_assertion(
         .as_deref()
         .ok_or_else(|| ClientAuthError::InvalidRequest("client_assertion is missing".into()))?;
     let jws = single_jwt(raw).map_err(|e| invalid(e.to_string()))?;
+    let foreign = crate::keycloak::current()
+        .is_some_and(|realm| client.org_id.is_some_and(|org_id| org_id != realm.org_id));
+    if foreign {
+        return Err(invalid("this client belongs to another realm".into()));
+    }
+    let name = crate::keycloak::client_ids::named_in(
+        &client.client_id,
+        claimed_client_id(&jws).as_deref(),
+    )
+    .await
+    .map_err(|e| ClientAuthError::server("client lookup", e))?;
     let config = token_config(state, client.org_id)
         .await
         .map_err(|e| ClientAuthError::server("loading settings", e.message().to_string()))?
@@ -616,7 +628,7 @@ async fn verify_assertion(
     // CIBA Core §7.1: at the backchannel authentication endpoint, its own
     // URL is an acceptable audience too.
     if endpoint == AuthEndpoint::BackchannelAuthentication {
-        audiences.push(format!("{}/oauth/bc-authorize", config.issuer));
+        audiences.push(config.endpoint("/oauth/bc-authorize"));
         if let Some(alias) = &config.settings.mtls.base_url {
             audiences.push(format!("{alias}/oauth/bc-authorize"));
         }
@@ -666,12 +678,7 @@ async fn verify_assertion(
                     ClientAuthError::server("opening a client secret", e)
                 }
             })?;
-        verify_client_assertion(
-            &jws,
-            &client.client_id,
-            VerificationKeys::Secret(&secret),
-            &rules,
-        )
+        verify_client_assertion(&jws, &name, VerificationKeys::Secret(&secret), &rules)
     } else {
         let mut result = Err(AssertionError::Jws(JwsError::NoMatchingKey));
         for force in [false, true] {
@@ -681,12 +688,7 @@ async fn verify_assertion(
                 .await
                 .map_err(|e| invalid(format!("the client's keys: {e}")))?
                 .ok_or_else(|| invalid("the client has no registered keys".into()))?;
-            result = verify_client_assertion(
-                &jws,
-                &client.client_id,
-                VerificationKeys::Public(&keys),
-                &rules,
-            );
+            result = verify_client_assertion(&jws, &name, VerificationKeys::Public(&keys), &rules);
             let retry = matches!(
                 result,
                 Err(AssertionError::Jws(

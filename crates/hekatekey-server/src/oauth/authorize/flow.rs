@@ -36,10 +36,13 @@ pub(super) async fn jarm_response(
                 .response_signing_algorithm,
         )
     };
+    let audience = crate::keycloak::client_ids::published(&client.client_id)
+        .await
+        .map_err(|e| crate::internal_error("client lookup", e))?;
     let now = Utc::now().timestamp();
     let mut claims = serde_json::Map::new();
     claims.insert("iss".into(), Value::String(issuer.to_string()));
-    claims.insert("aud".into(), Value::String(client_id.to_string()));
+    claims.insert("aud".into(), Value::String(audience));
     claims.insert("iat".into(), Value::from(now));
     claims.insert("exp".into(), Value::from(now + JARM_TTL_SECONDS));
     for (name, value) in params {

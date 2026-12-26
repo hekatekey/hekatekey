@@ -1028,6 +1028,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "SAML 2.0 Web SSO Service Provider and Identity Provider tables",
         sql: crate::saml_store::MIGRATIONS,
     },
+    Migration {
+        version: "0013_logout_realm",
+        description: "The Keycloak realm a session signed in under, for its Logout Tokens",
+        sql: crate::logout_store::REALM_MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.
@@ -1203,8 +1208,8 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
-    fn migration_registry_has_12_unique_ordered_versions_with_sha256_checksums() {
-        assert_eq!(ALL_MIGRATIONS.len(), 12);
+    fn migration_registry_has_13_unique_ordered_versions_with_sha256_checksums() {
+        assert_eq!(ALL_MIGRATIONS.len(), 13);
         let versions: Vec<&str> = ALL_MIGRATIONS.iter().map(|m| m.version).collect();
         assert_eq!(
             versions,
@@ -1221,6 +1226,7 @@ mod tests {
                 "0010_webauthn",
                 "0011_broker",
                 "0012_saml",
+                "0013_logout_realm",
             ]
         );
         for migration in ALL_MIGRATIONS {
