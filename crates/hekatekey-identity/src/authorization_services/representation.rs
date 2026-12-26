@@ -16,9 +16,9 @@ use super::evaluate::{claim_path, parse_date, GroupNode, TIME_PARTS};
 use super::pattern::whole_match;
 use super::uri::invalid_template;
 use super::{
-    Change, Enforcement, Logic, Owner, Policy, PolicyKind, Reference, Resource, ResourceServer,
-    Scope, Settings, Strategy, Target, MAX_DEPTH, MAX_PER_RESOURCE, MAX_SCOPES, MAX_SETTING,
-    MAX_TEXT,
+    Change, Enforcement, Logic, Owner, Policy, PolicyKind, Reference, Resource, ResourceQuery,
+    ResourceServer, Scope, Settings, Strategy, Target, MAX_DEPTH, MAX_PER_RESOURCE, MAX_SCOPES,
+    MAX_SETTING, MAX_TEXT,
 };
 
 /// A role by the names it is written with.

@@ -1592,7 +1592,8 @@ async fn an_evaluation_reads_only_so_many_scopes_of_resources() {
     }
     let ask = json!({ "resources": [{ "type": "album", "scopes": [{ "name": "0" }] }] });
     let evaluate = format!("{server}/policy/evaluate");
-    acme.refused(&evaluate, ask.clone(), 400, "100000").await;
+    acme.refused(&evaluate, ask.clone(), 400, "Too much to evaluate")
+        .await;
     let one = "DELETE FROM hekatekey_authz_resources WHERE name = '1'";
     sqlx::query(one).execute(&pool).await.unwrap();
     assert_eq!(acme.evaluate(&server, ask).await.0, "DENY");

@@ -152,7 +152,7 @@ pub(super) async fn place(org_id: Uuid) -> KcResult<Place> {
     let taken = async {
         // Its own share first: what waits for that is in nobody else's way.
         let own = share_of(org_id).acquire_owned().await?;
-        Ok(Place(Arc::new([own, FREE.clone().acquire_owned().await?])))
+        Ok::<_, AcquireError>(Place(Arc::new([own, FREE.clone().acquire_owned().await?])))
     };
     match tokio::time::timeout(MAX_WAIT, taken).await {
         Ok(place) => {
