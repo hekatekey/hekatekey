@@ -601,7 +601,8 @@ pub(crate) async fn advance(
         if let Some(session) = elsewhere {
             let lifetimes = &state.org_settings(org_id).await?.tokens.sessions;
             let remember_me = lifetimes.remembers(session.remember_me);
-            let limits = lifetimes.session_since(remember_me, session.auth_time, Utc::now());
+            let limits =
+                lifetimes.session_since(remember_me, session.signed_in().since(), Utc::now());
             if limits.is_none() {
                 if prompt_none {
                     return Err(error(

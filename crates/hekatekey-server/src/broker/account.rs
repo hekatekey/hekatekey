@@ -22,6 +22,7 @@ use crate::auth::evidence::Evidence;
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::routes::SignedIn;
 use crate::auth::sign_in_name;
+use crate::oauth::authorize::AuthorizationRequest;
 use crate::oauth::interaction::{self, Authenticated, Interaction};
 use crate::ui::required_action::RequiredAction;
 use crate::{internal_error, ApiError, HekatekeyState};
@@ -451,14 +452,13 @@ pub(crate) fn can_continue(interaction: &Interaction, org_id: Uuid) -> bool {
     !request.prompt.none && request.saml.as_ref().is_none_or(|s| s.org_id == org_id)
 }
 
-/// Since when the user must have been authenticated for `interaction`, if its
-/// request does not take any earlier sign-in: `prompt=login`, `max_age`, a
+/// Since when the user must have been authenticated for `request`, if it
+/// does not take any earlier sign-in: `prompt=login`, `max_age`, a
 /// service provider's `ForceAuthn`, or an action that wants a recent one.
 pub(crate) fn authenticated_since(
-    interaction: &Interaction,
+    request: &AuthorizationRequest,
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
-    let request = &interaction.state.request;
     if request.prompt.login || RequiredAction::requested(request).is_some() {
         return Some(now);
     }

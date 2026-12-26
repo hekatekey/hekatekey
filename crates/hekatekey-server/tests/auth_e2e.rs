@@ -1101,6 +1101,14 @@ async fn invitations_are_accepted_by_new_and_existing_accounts_once_and_can_be_r
         404
     );
 
+    // Whoever invites has the token too: accepting verified no address.
+    let verified: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM hekatekey_users WHERE email_verified")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(verified, 0);
+
     test_db.cleanup().await;
 }
 

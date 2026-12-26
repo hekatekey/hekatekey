@@ -388,6 +388,32 @@ async fn an_agent_does_not_administer_the_realm_for_its_sponsor() {
     world.db.cleanup().await;
 }
 
+/// The FAPI profile sender-constrains exchanged tokens too, whatever the
+/// client registered.
+#[tokio::test]
+async fn under_a_fapi_profile_an_exchange_needs_a_proof() {
+    let patch = json!({ "fapiProfile": "fapi2-security" });
+    let Some(world) = setup("tx_fapi", patch).await else {
+        return;
+    };
+    let key = DpopKey::generate();
+    let unbound = json!({ "dpopBoundAccessTokens": false });
+    let agent = create_agent(&world.app, &world.owner, &key, unbound).await;
+    let agent = (agent["clientId"].as_str().unwrap(), &key);
+    let user = user_access_token(&world).await;
+    let form = [
+        ("subject_token", user.as_str()),
+        ("subject_token_type", ACCESS_TOKEN_TYPE),
+    ];
+    let (status, body) = exchange(&world.app, &form, Some(agent), None).await;
+    assert_eq!((status, &body["error"]), (400, &json!("invalid_request")));
+    let (status, body) = exchange(&world.app, &form, Some(agent), Some(&key)).await;
+    assert_eq!(status, 200, "{body}");
+    let claims = claims_of(body["access_token"].as_str().unwrap());
+    assert_eq!(claims["cnf"]["jkt"], key.thumbprint());
+    world.db.cleanup().await;
+}
+
 #[tokio::test]
 async fn delegation_nests_actors_user_to_agent_to_sub_agent() {
     let Some(world) = setup("tx_chain", json!({})).await else {

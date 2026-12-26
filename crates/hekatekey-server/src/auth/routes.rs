@@ -496,6 +496,12 @@ impl SignedIn {
         })
     }
 
+    /// When the user signed in here. At an identity provider it may have been
+    /// long before, which `auth_time` tells and no session's end counts from.
+    pub(crate) fn since(&self) -> DateTime<Utc> {
+        self.auth_time.max(self.proof.began_at)
+    }
+
     /// Whether it can still start a session in `org_id`.
     pub(crate) async fn is_usable(
         &self,
@@ -505,7 +511,7 @@ impl SignedIn {
     ) -> Result<bool, ApiError> {
         let lifetimes = &auth.org_settings(org_id).await?.tokens.sessions;
         let remember_me = lifetimes.remembers(self.remember_me);
-        let limits = lifetimes.session_since(remember_me, self.auth_time, Utc::now());
+        let limits = lifetimes.session_since(remember_me, self.since(), Utc::now());
         Ok(limits.is_some() && evidence::holds(auth, user_id, Some(org_id), &self.proof).await?)
     }
 
@@ -521,7 +527,7 @@ impl SignedIn {
     ) -> Result<(), ApiError> {
         let remember_me = lifetimes.remembers(self.remember_me);
         lifetimes
-            .session_since(remember_me, self.auth_time, Utc::now())
+            .session_since(remember_me, self.since(), Utc::now())
             .ok_or_else(sign_in_again)?;
         if evidence::holds(auth, user_id, org_id, &self.proof).await? {
             return Ok(());
@@ -624,7 +630,7 @@ pub(crate) async fn try_start_session(
     let lifetimes = &settings.tokens.sessions;
     let remember_me = lifetimes.remembers(signed_in.remember_me);
     let limits = lifetimes
-        .session_since(remember_me, signed_in.auth_time, Utc::now())
+        .session_since(remember_me, signed_in.since(), Utc::now())
         .ok_or_else(sign_in_again)?;
     // The address comes from `ClientContext`, which only believes a
     // forwarded-for header when the TCP peer is a trusted proxy — see
@@ -1724,7 +1730,8 @@ pub async fn list_invitations(
     ))
 }
 
-/// Invite someone by email. The response carries the redemption token.
+/// Invite someone by email. The response carries the redemption token, for
+/// whoever invites to hand over when this server sends no email.
 #[utoipa::path(
     post,
     path = "/organizations/current/invitations",
@@ -1890,18 +1897,12 @@ async fn joined(
 const INVITED_SIGN_IN_AGAIN: &str = "your sign-in is too old to accept \
      this invitation, which is still valid: sign in again and it can be accepted";
 
-/// Opening an invitation's link proved that its address receives mail.
-async fn email_proved(auth: &HekatekeyState, user_id: Uuid, invitation: &Invitation) {
-    let oidc = &auth.provider.oidc;
-    if let Err(e) = oidc.verify_email(user_id, &invitation.email).await {
-        tracing::warn!(error = %e, "could not mark the email verified");
-    }
-}
-
 /// Accept an invitation and sign in to its organization: as the signed-in
 /// user (whose email must match), with the existing account's password, or
 /// by creating the account with a new password. An existing account with MFA
 /// joins and is answered 202 with a challenge, as `POST /auth/login` does.
+/// Accepting does not verify the email: whoever invites also gets the token,
+/// so it says nothing about who reads that address.
 #[utoipa::path(
     post,
     path = "/invitations/{token}/accept",
@@ -2007,7 +2008,6 @@ pub async fn accept_invitation(
                 &before,
             );
             if let Some(challenge) = challenge.await? {
-                email_proved(auth, account_id, &invitation).await;
                 return Ok(challenge);
             }
             login_hardening::clear_failures(auth, account_id, org_id, Cleared::Password).await;
@@ -2045,7 +2045,6 @@ pub async fn accept_invitation(
     };
 
     let org_id = invitation.org_id;
-    email_proved(auth, user_id, &invitation).await;
     // Asked again now that they are a member: a sign-in that ended meanwhile
     // starts no session, and they sign in again to the organization joined.
     let session = start_session(auth, user_id, org_id, &client, &signed_in_by).await?;

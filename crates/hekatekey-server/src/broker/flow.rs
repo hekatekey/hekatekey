@@ -31,7 +31,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::account::{self, Protocol, Voucher};
-use super::{client, resolve_org_id, token};
+use super::{client, freshness, resolve_org_id, token};
 use crate::auth::evidence::{self, Evidence};
 use crate::auth::federated::{self, FederatedFlow, AMR_FEDERATED};
 use crate::auth::login_hardening::{self, ClientContext};
@@ -218,7 +218,7 @@ pub async fn broker_login(
             nonce: generated.nonce.clone(),
             code_verifier: generated.code_verifier.clone(),
             redirect_uri: redirect_uri.clone(),
-            interaction_id: interaction.map(|i| i.id),
+            interaction_id: interaction.as_ref().map(|i| i.id),
             return_to,
             expires_at: generated.expires_at,
         })
@@ -232,6 +232,7 @@ pub async fn broker_login(
         query.login_hint.as_deref(),
     )
     .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let authorize_url = freshness::ask(authorize_url, &provider, interaction.as_ref(), now)?;
 
     let secure = state.global_settings().await?.auth.secure_cookies;
     Ok(interaction::with_cookies(
@@ -271,7 +272,7 @@ async fn sign_in_with_saml(
         interaction_id: interaction.as_ref().map(|i| i.id),
         authenticated_since: interaction
             .as_ref()
-            .and_then(|i| account::authenticated_since(i, Utc::now())),
+            .and_then(|i| account::authenticated_since(&i.state.request, Utc::now())),
         relay_state: None,
         post: false,
     };
@@ -561,19 +562,43 @@ async fn complete(
         ));
     }
 
+    let now = Utc::now();
+    let started = broker_state.expires_at - Duration::seconds(DEFAULT_BROKER_STATE_TTL_SECONDS);
+    let since = freshness::since(interaction.as_ref(), started, now);
+    let auth_time = match freshness::auth_time(
+        provider.provider_preset.sign_in_age(),
+        &verified.raw_claims,
+        since,
+        now,
+    ) {
+        Ok(auth_time) => auth_time,
+        Err(error) => {
+            failed("sign_in_not_recent").await;
+            return Err(error);
+        }
+    };
     let evidence = Evidence::since(state, user_id, began_at).await?;
     let evidence = evidence.by_provider(org_id, provider.id, Protocol::Oidc);
     if !evidence.holds(state, user_id, Some(org_id)).await? {
         failed("sign_in_ended").await;
         return Err(evidence::ended());
     }
-    let signed_in = SignedIn {
-        auth_time: Utc::now(),
+    let mut signed_in = SignedIn {
+        auth_time: now,
         amr: vec![AMR_FEDERATED.to_string()],
         remember_me: interaction.as_ref().is_some_and(|i| i.state.remember_me),
         proof: evidence.proof(),
     };
     let session = start_session(state, user_id, org_id, client_ctx, &signed_in).await?;
+    // The session lasts from now on, but the user may have signed in to the
+    // provider long before.
+    signed_in.auth_time = auth_time;
+    state
+        .provider
+        .oidc
+        .set_session_authentication(session.session_id, signed_in.auth_time, &signed_in.amr)
+        .await
+        .map_err(|e| internal_error("recording the session's authentication", e))?;
 
     login_hardening::record(
         state,

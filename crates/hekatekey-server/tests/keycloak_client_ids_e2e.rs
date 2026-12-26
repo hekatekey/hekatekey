@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use testing::grants::{settings, CIBA_GRANT, DEVICE_GRANT};
 use testing::oauth::{call, now, DpopKey, JWT_BEARER};
 use testing::oidc::*;
-use testing::{isolated_pool, spawn, App};
+use testing::{database, spawn, App};
 use uuid::Uuid;
 
 const REDIRECT: &str = "https://app.example.test/callback";
@@ -102,10 +102,10 @@ async fn through_the_pages(browser: &Browser, user: &User, mut landing: Landing)
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_that_signs_everything_uses_its_client_id_throughout() {
-    let Some((pool, db)) = isolated_pool("kc_ids_signed").await else {
+    let Some(db) = database("kc_ids_signed").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let user = realm(&app, "ada@example.com", "acme").await;
     let key = DpopKey::generate();
     let (internal, _) = client(
@@ -324,10 +324,10 @@ async fn a_client_that_signs_everything_uses_its_client_id_throughout() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn forms_name_the_client_by_its_client_id() {
-    let Some((pool, db)) = isolated_pool("kc_ids_forms").await else {
+    let Some(db) = database("kc_ids_forms").await else {
         return;
     };
-    let app = spawn(&pool, settings(true)).await;
+    let app = spawn(&db, settings(true)).await;
     let user = realm(&app, "ada@example.com", "acme").await;
     let oidc = oidc(&app, "acme");
     let (_, secret) = client(&app, &user, CLIENT, web_client(REDIRECT)).await;
@@ -445,10 +445,10 @@ async fn forms_name_the_client_by_its_client_id() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_backchannel_request_names_the_client_by_its_client_id() {
-    let Some((pool, db)) = isolated_pool("kc_ids_ciba").await else {
+    let Some(db) = database("kc_ids_ciba").await else {
         return;
     };
-    let app = spawn(&pool, settings(true)).await;
+    let app = spawn(&db, settings(true)).await;
     let user = realm(&app, "ada@example.com", "acme").await;
     let base = app.url("/realms/acme");
     let oidc = oidc(&app, "acme");
@@ -546,10 +546,10 @@ async fn a_backchannel_request_names_the_client_by_its_client_id() {
 /// Hekatekey id in another realm, where its `clientId` is someone else's.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shared_client_does_not_take_a_client_id_of_another_realm() {
-    let Some((pool, db)) = isolated_pool("kc_ids_shared").await else {
+    let Some(db) = database("kc_ids_shared").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let ada = realm(&app, "ada@example.com", "acme").await;
     let bob = realm(&app, "bob@example.com", "globex").await;
     let (shared, secret) = client(&app, &ada, CLIENT, web_client(REDIRECT)).await;
@@ -591,10 +591,10 @@ async fn a_shared_client_does_not_take_a_client_id_of_another_realm() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_id_names_the_client_of_its_own_realm_only() {
-    let Some((pool, db)) = isolated_pool("kc_ids_realms").await else {
+    let Some(db) = database("kc_ids_realms").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let ada = realm(&app, "ada@example.com", "acme").await;
     let bob = realm(&app, "bob@example.com", "globex").await;
     let service = json!({

@@ -946,6 +946,7 @@ async fn signed_authentication_requests() {
         claims(json!({"jti": null})),
         claims(json!({"exp": now() - 60})),
         claims(json!({"nbf": now() - 70 * 60})),
+        claims(json!({"nbf": i64::MIN})),
         claims(json!({"exp": now() + 70 * 60})),
         claims(json!({"nbf": now() + 10 * 60})),
     ] {

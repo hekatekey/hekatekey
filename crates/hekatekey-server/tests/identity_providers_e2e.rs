@@ -946,6 +946,200 @@ async fn an_error_at_the_provider_returns_to_the_sign_in_page() {
     net.done().await;
 }
 
+/// A new or recent sign-in is asked of each provider in the way it has, and
+/// is one that the provider dates.
+#[tokio::test]
+async fn a_new_sign_in_is_one_the_provider_dates() {
+    let Some(net) = Net::new("idp_age").await else {
+        return;
+    };
+    let (_, request) = net
+        .world
+        .authorize(&Browser::new(&net.world.app), "openid")
+        .await;
+    let url = request.url(&net.world.app.url("/realms/acme"));
+    let url = url.replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+    let of = |params: &HashMap<String, String>| {
+        ["prompt", "max_age", "claims"].map(|name| params.get(name).cloned().unwrap_or_default())
+    };
+    let essential = r#"{"id_token":{"auth_time":{"essential":true}}}"#;
+    let tenant = json!({ "tid": CONTOSO, "oid": CONTOSO,
+                         "iss": format!("https://login.microsoftonline.com/{CONTOSO}/v2.0") });
+
+    for (preset, login, max_age) in [
+        ("generic_oidc", ["login", "0", ""], ["", "3600", ""]),
+        ("microsoft", ["login", "0", ""], ["", "3600", ""]),
+        ("google", ["", "", essential], ["", "", essential]),
+        ("apple", ["", "", ""], ["", "", ""]),
+    ] {
+        let microsoft = preset == "microsoft";
+        let patch = if microsoft {
+            json!({ "issuerUrl": "https://login.microsoftonline.com/common/v2.0" })
+        } else {
+            json!({})
+        };
+        net.create(preset, patch).await;
+        for (wanted, sent, ago, accepted) in [
+            ("", ["", "", ""], None, true),
+            ("&prompt=login", login, Some(0), true),
+            ("&prompt=login", login, Some(600), false),
+            ("&prompt=login", login, None, false),
+            ("&max_age=3600", max_age, Some(600), true),
+            ("&max_age=3600", max_age, Some(4_000), false),
+            ("&max_age=3600", max_age, None, false),
+        ] {
+            let case = format!("{preset}, {wanted}, {ago:?}");
+            let browser = Browser::new(&net.world.app);
+            let landing = browser.open(&format!("{url}&kc_idp_hint=up{wanted}")).await;
+            let Landing::Client { params, .. } = landing else {
+                panic!("{case}: not sent to the provider");
+            };
+            let asked: HashMap<String, String> = params.into_iter().collect();
+            assert_eq!(of(&asked), sent, "{case}");
+            let mut claims = json!({
+                "sub": preset, "email": format!("{preset}@acme.test"), "email_verified": true,
+                "auth_time": ago.map(|ago| now() - ago),
+            });
+            if microsoft {
+                claims = merge(claims, tenant.clone());
+            }
+            let id_token = net.id_token(&asked, claims);
+            net.issues(json!({ "access_token": "at", "id_token": id_token }));
+            let page = if preset == "apple" {
+                let form = [
+                    ("code".to_string(), "c0de".to_string()),
+                    ("state".to_string(), asked["state"].clone()),
+                ];
+                browser.post_form(&asked["redirect_uri"], &form).await
+            } else {
+                net.answer(&browser, &asked).await
+            };
+            let status = if accepted { 303 } else { 400 };
+            assert_eq!(page.status, status, "{case}: {}", page.body);
+            let me = browser.get("/auth/me").await.status;
+            assert_eq!(me, if accepted { 200 } else { 401 }, "{case}");
+        }
+        net.delete().await;
+    }
+
+    // Those that do not say are not asked. As the default one, they leave
+    // such a request to the sign-in page.
+    for preset in [
+        "linkedin",
+        "github",
+        "gitlab",
+        "bitbucket",
+        "x",
+        "paypal",
+        "facebook",
+        "openshift",
+        "stack_overflow",
+        "generic_oauth2",
+    ] {
+        let mut settings = json!({ "defaultProvider": true });
+        match preset {
+            "stack_overflow" => settings["requestKey"] = json!("K"),
+            "generic_oauth2" => settings["claims"] = json!({ "subject": "id" }),
+            _ => {}
+        }
+        let userinfo = net.up.url("/user");
+        net.create(
+            preset,
+            json!({ "settings": settings, "userinfoEndpoint": userinfo }),
+        )
+        .await;
+        let browser = Browser::new(&net.world.app);
+        for hint in ["", "&kc_idp_hint=up"] {
+            let landing = browser.open(&format!("{url}{hint}")).await;
+            assert!(matches!(landing, Landing::Client { .. }), "{preset}{hint}");
+        }
+        for wanted in ["&prompt=login", "&max_age=3600"] {
+            let page = browser.open(&format!("{url}{wanted}")).await.page();
+            assert!(page.has("input[name=email]"), "{preset}: {}", page.body);
+            let page = browser
+                .open(&format!("{url}&kc_idp_hint=up{wanted}"))
+                .await
+                .page();
+            assert_eq!(page.status, 400, "{preset}, {wanted}");
+            assert!(page.body.contains("auth_time"), "{}", page.body);
+        }
+        net.delete().await;
+    }
+
+    // An `auth_time` in the description of a user is no ID token's.
+    net.up.set(
+        "/user",
+        Route::json(&json!({ "id": 7, "email": "seven@acme.test", "auth_time": "never" })),
+    );
+    let settings = json!({ "claims": { "subject": "id", "username": "id" } });
+    let userinfo = net.up.url("/user");
+    let patch = json!({ "settings": settings, "userinfoEndpoint": userinfo });
+    net.create("generic_oauth2", patch).await;
+    let (_, page) = net.with_profile().await;
+    signed_in(&page);
+    net.done().await;
+}
+
+/// Whoever signed in to the provider long ago has a session that lasts from
+/// now on and approves a device, and is asked again where that has to be
+/// recent.
+#[tokio::test]
+async fn an_old_sign_in_at_the_provider_starts_a_whole_session() {
+    let Some(net) = Net::new("idp_old").await else {
+        return;
+    };
+    let world = &net.world;
+    net.create("generic_oidc", json!({})).await;
+    let days = 40 * 24 * 3600;
+    let ada = json!({
+        "sub": "ada", "email": "ada@acme.test", "email_verified": true, "auth_time": now() - days,
+    });
+    let (browser, page) = net.with_claims(ada).await;
+    signed_in(&page);
+    let told = "SELECT EXTRACT(EPOCH FROM now() - auth_time)::bigint FROM hekatekey_sessions \
+                ORDER BY created_at DESC LIMIT 1";
+    assert!(world.number(told).await >= days);
+    let rest = "SELECT EXTRACT(EPOCH FROM expires_at - now())::bigint FROM hekatekey_sessions \
+                ORDER BY created_at DESC LIMIT 1";
+    let owners = "SELECT EXTRACT(EPOCH FROM expires_at - now())::bigint FROM hekatekey_sessions \
+                  ORDER BY created_at LIMIT 1";
+    let (rest, whole) = (world.number(rest).await, world.number(owners).await);
+    assert!((whole - 60..=whole + 60).contains(&rest), "{rest}, {whole}");
+    assert_eq!(browser.get("/auth/me").await.status, 200);
+    let (landing, request) = world.authorize(&browser, "openid").await;
+    assert!(landing.param("code").is_some());
+
+    let url = request.url(&world.app.url("/realms/acme"));
+    let url = url.replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+    for recent in ["max_age=3600", "kc_action=UPDATE_PROFILE"] {
+        let page = browser.open(&format!("{url}&{recent}")).await.page();
+        assert!(page.has("input[name=password]"), "{recent}: {}", page.body);
+        assert_eq!(browser.get("/auth/me").await.status, 200);
+    }
+
+    let device = json!({ "attributes": { "oauth2.device.authorization.grant.enabled": "true" } });
+    let done = world.set_client(device).await;
+    assert_eq!(done.status, 204, "{}", done.text);
+    let started = reqwest::Client::new()
+        .post(
+            world
+                .app
+                .url("/realms/acme/protocol/openid-connect/auth/device"),
+        )
+        .basic_auth("web", Some("web-secret"))
+        .form(&[("scope", "openid")]);
+    let started = send(started).await;
+    assert_eq!(started.status, 200, "{}", started.text);
+    let link = started.body["verification_uri_complete"].as_str().unwrap();
+    let code = browser.open(link).await.page();
+    let typed = [("user_code", started.body["user_code"].as_str().unwrap())];
+    let consent = browser.submit(&code, &typed, None).await.page();
+    let done = browser.approve(&consent).await.page();
+    let outcome = done.attr("#result", "data-outcome");
+    assert_eq!(outcome.as_deref(), Some("approved"), "{}", done.body);
+    net.done().await;
+}
+
 #[tokio::test]
 async fn sign_in_goes_straight_to_the_default_provider_once() {
     let Some(net) = Net::new("idp_default").await else {
