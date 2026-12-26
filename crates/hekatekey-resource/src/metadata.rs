@@ -58,12 +58,33 @@ pub enum MetadataError {
 }
 
 fn is_loopback_host(authority: &str) -> bool {
-    let host = if let Some(rest) = authority.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((host, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty() {
+            let Some(port) = tail.strip_prefix(':') else {
+                return false;
+            };
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+        }
+        return host
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
     };
-    host.eq_ignore_ascii_case("localhost") || host == "::1" || host.starts_with("127.")
+    if port.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return false;
+    }
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// `(scheme, authority, path-and-query)` of an absolute http(s) URL whose
@@ -185,7 +206,10 @@ mod tests {
             is_valid_resource("http://127.0.0.1:8080/mcp"),
             "loopback, for development"
         );
+        assert!(is_valid_resource("http://[::1]:8080/mcp"));
         assert!(is_valid_resource("http://localhost/mcp"));
+        assert!(!is_valid_resource("http://127.example.com/mcp"));
+        assert!(!is_valid_resource("http://[::1/mcp"));
         assert!(!is_valid_resource("http://api.example.com/mcp"));
         assert!(!is_valid_resource("https://api.example.com/mcp#frag"));
         assert!(!is_valid_resource("api.example.com/mcp"));
