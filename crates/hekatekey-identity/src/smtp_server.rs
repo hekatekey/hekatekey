@@ -11,6 +11,10 @@ pub const MASKED: &str = "**********";
 /// The one that authenticates; never read back.
 pub const PASSWORD: &str = "password";
 
+/// How long a send may take, from connecting to the server's last answer,
+/// unless told otherwise.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How the connection is protected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SmtpSecurity {
@@ -40,6 +44,7 @@ pub struct SmtpServer {
     pub envelope_from: Option<Option<String>>,
     /// The user to authenticate as; `None` when `auth` is off.
     pub user: Option<String>,
+    /// For the whole send.
     pub timeout: Duration,
 }
 
@@ -81,13 +86,24 @@ pub fn without_effect(fields: &Map<String, Value>) -> Vec<&str> {
         .collect()
 }
 
-/// `fields` as they are kept: text, without the empty members and without
-/// the secret of a token that is not used. The password is still in clear.
+/// `fields` as they are kept: text, without the empty members, the secret
+/// of a token that is not used, and a login that `auth` turns off. The
+/// password is still in clear.
 pub fn kept(fields: &Map<String, Value>) -> Map<String, Value> {
+    let signs_in = fields.get("auth").and_then(text).as_deref() == Some("true");
+    let dropped = |name: &str| match name {
+        "authTokenClientSecret" => true,
+        "user" | PASSWORD => !signs_in,
+        _ => false,
+    };
     fields
         .iter()
-        .filter(|(name, _)| *name != "authTokenClientSecret")
-        .filter_map(|(name, value)| Some((name, text(value)?)))
+        .filter(|(name, _)| !dropped(name))
+        .filter_map(|(name, value)| match (name.as_str(), value) {
+            // To the letter: a space can be part of it.
+            (PASSWORD, Value::String(password)) => Some((name, password.clone())),
+            _ => Some((name, text(value)?)),
+        })
         .filter(|(_, value)| !value.is_empty())
         .map(|(name, value)| (name.clone(), Value::String(value)))
         .collect()
@@ -181,7 +197,7 @@ impl SmtpServer {
             (true, user) => user,
         };
         let timeout = match get("timeout") {
-            None => 10_000,
+            None => DEFAULT_TIMEOUT.as_millis() as u64,
             Some(timeout) => match timeout.parse::<u64>() {
                 Ok(ms) if (1..=60_000).contains(&ms) => ms,
                 _ => return wrong("timeout", "from 1 to 60000 milliseconds"),
@@ -239,6 +255,7 @@ mod tests {
         let least = json!({ "host": "mail.test", "from": "id@acme.test", "ssl": "true" });
         let least = parse(least).unwrap().unwrap();
         assert_eq!((least.port, least.user), (465, None));
+        assert_eq!(least.timeout, DEFAULT_TIMEOUT);
         assert_eq!(parse(json!({})), Ok(None));
         let form = json!({ "host": "", "from": null, "ssl": "false", "auth": false });
         assert_eq!(parse(form), Ok(None));
@@ -306,6 +323,21 @@ mod tests {
         ] {
             assert!(!same_login(&before, &of(changed.clone())), "{changed}");
         }
+    }
+
+    #[test]
+    fn a_login_is_kept_to_the_letter_and_only_while_it_is_used() {
+        let of = |auth: &str| {
+            let fields = json!({
+                "host": " m ", "auth": auth, "user": "u", "password": " pass word "
+            });
+            Value::Object(kept(fields.as_object().unwrap()))
+        };
+        assert_eq!(
+            of("true"),
+            json!({ "host": "m", "auth": "true", "user": "u", "password": " pass word " })
+        );
+        assert_eq!(of("false"), json!({ "host": "m", "auth": "false" }));
     }
 
     #[test]

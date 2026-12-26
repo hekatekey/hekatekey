@@ -49,13 +49,25 @@ pub fn locale_for(headers: &HeaderMap, ui_locales: &[String], explicit: Option<&
     let accept = headers
         .get(header::ACCEPT_LANGUAGE)
         .and_then(|value| value.to_str().ok());
-    i18n::negotiate(&offered, ui_locales, accept).unwrap_or_else(|| {
-        let otherwise = crate::keycloak::current().and_then(|realm| {
-            let tag = realm.languages.otherwise()?;
-            Locale::from_tag(tag)
-        });
-        otherwise.unwrap_or(Locale::En)
-    })
+    i18n::negotiate(&offered, ui_locales, accept).unwrap_or_else(otherwise)
+}
+
+/// The language of a page for a browser that asks for none it comes in.
+fn otherwise() -> Locale {
+    let own = crate::keycloak::current().and_then(|realm| {
+        let tag = realm.languages.otherwise()?;
+        Locale::from_tag(tag)
+    });
+    own.unwrap_or(Locale::En)
+}
+
+/// The languages pages come in, asked for or not.
+pub fn page_locales() -> Vec<Locale> {
+    let offered = offered_locales();
+    match offered.is_empty() {
+        true => vec![otherwise()],
+        false => offered,
+    }
 }
 
 /// The languages a page can be asked for in: the current realm's, or all.
@@ -285,7 +297,7 @@ fn secure_page(
          font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'"
     );
     let headers = response.headers_mut();
-    for (name, value) in own.page(&policy, frame_origins) {
+    for (name, value) in own.page(&policy, frame_origins, script_nonce) {
         // Checked when they were written.
         if let Ok(value) = HeaderValue::from_str(&value) {
             headers.append(HeaderName::from_static(name), value);

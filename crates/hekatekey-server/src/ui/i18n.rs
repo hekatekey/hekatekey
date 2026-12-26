@@ -229,9 +229,9 @@ pub const KEYS: &[(&str, &str, &str)] = &[
     ("form_post.title", "Continue", "Continuar"),
     ("form_post.continue", "Continue", "Continuar"),
     (
-        "form_post.noscript",
-        "JavaScript is off: select Continue to go back to the application.",
-        "O JavaScript está desativado: selecione Continuar para voltar ao aplicativo.",
+        "form_post.help",
+        "If the application does not open by itself, select Continue.",
+        "Se o aplicativo não abrir sozinho, selecione Continuar.",
     ),
     ("device.title", "Connect a device", "Conectar um dispositivo"),
     ("device.heading", "Connect a device", "Conectar um dispositivo"),

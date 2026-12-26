@@ -10,6 +10,7 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use axum::Router;
 use hekatekey_identity::seal::PassphraseKeyProvider;
+use hekatekey_identity::smtp_server::DEFAULT_TIMEOUT;
 use hekatekey_server::outbound::Outbound;
 use hekatekey_server::setup::{self, NotReady};
 use hekatekey_server::HekatekeyState;
@@ -84,14 +85,16 @@ pub async fn serve(
         let mailer = hekatekey_server::smtp::SmtpMailer::new(hekatekey_server::smtp::SmtpConfig {
             host: smtp.host.clone(),
             port: smtp.port.unwrap_or_else(|| tls_mode.default_port()),
-            address: None,
+            addresses: None,
             from: hekatekey_server::smtp::parse_sender(&smtp.from)?,
             reply_to: None,
             envelope_from: None,
             username: smtp.username.clone(),
             password,
             tls: tls_mode,
-            timeout: Duration::from_secs(smtp.timeout_seconds.unwrap_or(10)),
+            timeout: smtp
+                .timeout_seconds
+                .map_or(DEFAULT_TIMEOUT, Duration::from_secs),
             trusted_cas: outbound.trusted_cas().to_vec(),
         })?;
         tracing::info!(host = %smtp.host, from = %smtp.from, "SMTP mailer configured");

@@ -33,7 +33,7 @@ const HEADERS: [(&str, &str, &str, Field); 7] = [
     (
         "contentSecurityPolicy",
         "content-security-policy",
-        "frame-ancestors 'none'",
+        NO_FRAMING,
         |own| &mut own.content_security_policy,
     ),
     (
@@ -72,6 +72,8 @@ const EVERYWHERE: [&str; 4] = [
 
 const POLICY: &str = "content-security-policy";
 const LONGEST: usize = 4096;
+/// The deployment's policy, as far as an organization can change it.
+const NO_FRAMING: &str = "frame-ancestors 'none'";
 
 impl BrowserHeaders {
     /// Each header with the value in force.
@@ -113,19 +115,18 @@ impl BrowserHeaders {
             .collect()
     }
 
-    /// The headers `fields` asks for, all of them, as in Keycloak: one left
-    /// out or equal to the deployment's follows the deployment.
-    pub fn from_fields(fields: &Map<String, Value>) -> Result<BrowserHeaders, String> {
-        let mut own = BrowserHeaders::default();
+    /// These with the headers `fields` has, as Keycloak's
+    /// `setBrowserSecurityHeaders`: one left out stays as it is. One equal
+    /// to the deployment's follows the deployment.
+    pub fn with(&self, fields: &Map<String, Value>) -> Result<BrowserHeaders, String> {
+        let mut own = self.clone();
         for (field, _, deployment, setting) in HEADERS {
             let value = match fields.get(field) {
                 None | Some(Value::Null) => continue,
                 Some(Value::String(value)) => value.trim(),
                 Some(_) => return Err(format!("{field}: a string")),
             };
-            if value != deployment {
-                *setting(&mut own) = Some(value.to_string());
-            }
+            *setting(&mut own) = Some(value.to_string()).filter(|value| value != deployment);
         }
         Ok(own)
     }
@@ -137,6 +138,20 @@ impl BrowserHeaders {
             .map(String::as_str)
             .filter(|name| !HEADERS.iter().any(|(field, ..)| field == name))
             .collect()
+    }
+
+    /// Whether `x_frame_options` asks for more than the policy allows: a
+    /// browser that knows `frame-ancestors` looks at nothing else.
+    pub fn framing_is_idle(&self) -> bool {
+        let policy = self.content_security_policy.as_deref();
+        let policy = policy.unwrap_or(NO_FRAMING);
+        let mut ancestors = directives(policy).filter(|d| named(d, "frame-ancestors"));
+        let nobody = ancestors.next().is_some_and(|directive| {
+            let mut who = directive.split_ascii_whitespace().skip(1);
+            who.all(|who| who.eq_ignore_ascii_case("'none'"))
+        });
+        let own = self.x_frame_options.as_deref().unwrap_or("DENY").trim();
+        nobody && !own.eq_ignore_ascii_case("DENY")
     }
 
     /// The headers of an answer that is not a page, as far as the
@@ -152,11 +167,17 @@ impl BrowserHeaders {
     }
 
     /// The headers of a page: `policy` is what it may load and run, `frames`
-    /// the origins it shows in frames.
-    pub fn page(&self, policy: &str, frames: &[String]) -> Vec<(&'static str, String)> {
+    /// the origins it shows in frames, `nonce` that of its script. The
+    /// organization's policy does not stop the page's own frames and script.
+    pub fn page(
+        &self,
+        policy: &str,
+        frames: &[String],
+        nonce: Option<&str>,
+    ) -> Vec<(&'static str, String)> {
         let own = self.content_security_policy.as_deref();
         let ancestors = match own {
-            None => Some("frame-ancestors 'none'"),
+            None => Some(NO_FRAMING),
             Some(own) => directives(own).find(|directive| named(directive, "frame-ancestors")),
         };
         let mut first = policy.to_string();
@@ -169,14 +190,15 @@ impl BrowserHeaders {
         }
         let mut headers = vec![(POLICY, first)];
         if let Some(own) = own {
-            let rest: Vec<String> = directives(own)
+            let mut rest: Vec<String> = directives(own)
                 .filter(|directive| !named(directive, "frame-ancestors"))
-                .map(|directive| match named(directive, "frame-src") {
-                    // As Keycloak's `allowFrameSrc`: the page's own frames.
-                    true if !frames.is_empty() => with_origins(directive, frames),
-                    _ => directive.to_string(),
-                })
+                .map(str::to_string)
                 .collect();
+            let deciding = ["frame-src", "child-src", "default-src"];
+            allow(&mut rest, &deciding, "frame-src", frames);
+            let nonce: Vec<String> = nonce.iter().map(|n| format!("'nonce-{n}'")).collect();
+            let deciding = ["script-src-elem", "script-src", "default-src"];
+            allow(&mut rest, &deciding, "script-src", &nonce);
             if !rest.is_empty() {
                 headers.push((POLICY, rest.join("; ")));
             }
@@ -200,14 +222,29 @@ fn named(directive: &str, name: &str) -> bool {
     first.is_some_and(|first| first.eq_ignore_ascii_case(name))
 }
 
-/// `directive` with `origins` allowed too; `'none'` allows nothing else.
-fn with_origins(directive: &str, origins: &[String]) -> String {
-    let mut words: Vec<&str> = directive
-        .split_ascii_whitespace()
-        .filter(|word| !word.eq_ignore_ascii_case("'none'"))
-        .collect();
-    words.extend(origins.iter().map(String::as_str));
-    words.join(" ")
+/// Let `policy` allow `sources` too. The first of `names` it has decides:
+/// up to `own` it is changed, and one after that, which decides on more,
+/// stays, with an `own` made of it.
+fn allow(policy: &mut Vec<String>, names: &[&str], own: &str, sources: &[String]) {
+    if sources.is_empty() {
+        return;
+    }
+    for name in names {
+        let Some(at) = policy.iter().position(|directive| named(directive, name)) else {
+            continue;
+        };
+        // `'none'` allows nothing else.
+        let before = policy[at].split_ascii_whitespace().skip(1);
+        let before = before.filter(|word| !word.eq_ignore_ascii_case("'none'"));
+        let words = before.chain(sources.iter().map(String::as_str));
+        let sources = words.collect::<Vec<_>>().join(" ");
+        let place = |name: &str| names.iter().position(|other| *other == name);
+        match place(name) <= place(own) {
+            true => policy[at] = format!("{name} {sources}"),
+            false => policy.push(format!("{own} {sources}")),
+        }
+        return;
+    }
 }
 
 #[cfg(test)]
@@ -216,21 +253,85 @@ mod tests {
     use serde_json::json;
 
     fn of(fields: Value) -> BrowserHeaders {
-        BrowserHeaders::from_fields(fields.as_object().unwrap()).unwrap()
+        BrowserHeaders::default()
+            .with(fields.as_object().unwrap())
+            .unwrap()
     }
 
     #[test]
     fn what_is_in_force_written_back_changes_nothing() {
         let own = BrowserHeaders::default();
-        assert_eq!(BrowserHeaders::from_fields(&own.fields()), Ok(own));
+        assert_eq!(own.with(&own.fields()), Ok(own.clone()));
         let own = of(json!({ "xFrameOptions": "SAMEORIGIN", "referrerPolicy": "" }));
         assert_eq!(own.x_frame_options.as_deref(), Some("SAMEORIGIN"));
-        assert_eq!(BrowserHeaders::from_fields(&own.fields()), Ok(own));
+        assert_eq!(own.with(&own.fields()), Ok(own.clone()));
+    }
+
+    #[test]
+    fn a_header_left_out_stays_as_it_is() {
+        let own = of(json!({ "xRobotsTag": "none", "referrerPolicy": "same-origin" }));
+        let changed = json!({ "referrerPolicy": "no-referrer", "xRobotsTag": null });
+        let own = own.with(changed.as_object().unwrap()).unwrap();
+        assert_eq!(own, of(json!({ "xRobotsTag": "none" })));
+    }
+
+    /// The organization's policy as it is sent with the page's own frames and
+    /// script.
+    #[test]
+    fn a_policy_does_not_stop_the_pages_own_frames_and_script() {
+        for (own, frames, script) in [
+            (
+                "default-src 'self'",
+                "default-src 'self'; frame-src 'self' https://rp.test",
+                "default-src 'self'; script-src 'self' 'nonce-n'",
+            ),
+            (
+                "default-src 'none'; child-src 'none'; script-src 'self'",
+                "default-src 'none'; child-src 'none'; script-src 'self'; frame-src https://rp.test",
+                "default-src 'none'; child-src 'none'; script-src 'self' 'nonce-n'",
+            ),
+            (
+                "script-src 'self'; script-src-elem 'none'; frame-src 'none'",
+                "script-src 'self'; script-src-elem 'none'; frame-src https://rp.test",
+                "script-src 'self'; script-src-elem 'nonce-n'; frame-src 'none'",
+            ),
+            ("object-src 'none'", "object-src 'none'", "object-src 'none'"),
+        ] {
+            let headers = of(json!({ "contentSecurityPolicy": own }));
+            let page = headers.page("", &["https://rp.test".to_string()], None);
+            assert_eq!(page[1].1, frames, "{own}");
+            assert_eq!(headers.page("", &[], Some("n"))[1].1, script, "{own}");
+            assert_eq!(headers.page("", &[], None)[1].1, own);
+        }
+    }
+
+    #[test]
+    fn framing_the_policy_does_not_allow_is_told() {
+        for (fields, idle) in [
+            (json!({}), false),
+            (json!({ "xFrameOptions": "SAMEORIGIN" }), true),
+            (json!({ "xFrameOptions": "" }), true),
+            (
+                json!({ "contentSecurityPolicy": "frame-ancestors 'self'" }),
+                false,
+            ),
+            (
+                json!({ "xFrameOptions": "SAMEORIGIN", "contentSecurityPolicy": "frame-ancestors 'self'" }),
+                false,
+            ),
+            // Then the older header is all there is.
+            (
+                json!({ "xFrameOptions": "SAMEORIGIN", "contentSecurityPolicy": "object-src 'none'" }),
+                false,
+            ),
+        ] {
+            assert_eq!(of(fields.clone()).framing_is_idle(), idle, "{fields}");
+        }
     }
 
     #[test]
     fn a_page_keeps_its_policy_and_takes_who_may_frame_it() {
-        let page = BrowserHeaders::default().page("default-src 'self'", &[]);
+        let page = BrowserHeaders::default().page("default-src 'self'", &[], None);
         assert_eq!(page[0].1, "default-src 'self'; frame-ancestors 'none'");
         assert!(page.contains(&("x-frame-options", "DENY".to_string())));
         assert!(!page.iter().any(|(name, _)| *name == "x-robots-tag"));
@@ -240,7 +341,7 @@ mod tests {
                 "frame-src 'self'; Frame-Ancestors 'self' https://app.test; object-src 'none';",
             "xFrameOptions": "", "xRobotsTag": "none"
         }));
-        let page = own.page("default-src 'self'", &["https://rp.test".to_string()]);
+        let page = own.page("default-src 'self'", &["https://rp.test".to_string()], None);
         assert_eq!(
             page[0].1,
             "default-src 'self'; frame-src https://rp.test; \
@@ -265,9 +366,9 @@ mod tests {
             assert_eq!(problems.len(), 1, "{field}");
             assert_eq!(problems[0].0, field);
         }
-        assert!(
-            BrowserHeaders::from_fields(json!({ "xRobotsTag": 1 }).as_object().unwrap()).is_err()
-        );
+        assert!(BrowserHeaders::default()
+            .with(json!({ "xRobotsTag": 1 }).as_object().unwrap())
+            .is_err());
         let old = json!({ "xXSSProtection": "1", "xRobotsTag": "none" });
         assert_eq!(
             BrowserHeaders::unknown(old.as_object().unwrap()),

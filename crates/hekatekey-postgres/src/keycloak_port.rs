@@ -8,10 +8,9 @@ use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::keycloak_storage::{
     BuiltinScope, ClientScopeRow, CredentialDates, KeycloakRealm, KeycloakRole, KeycloakStore,
-    RoleClaims, RoleHolder, ServiceAccount,
+    RealmMailServer, RoleClaims, RoleHolder, ServiceAccount,
 };
 use hekatekey_identity::saml::name_id::persistent_attribute;
-use hekatekey_identity::signing_key::SealedPrivateKey;
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -143,16 +142,16 @@ impl KeycloakStore for PgKeycloakStore {
         keycloak_admin_store::set_realm_document(&self.pool, org_id, document).await
     }
 
-    async fn realm_mail_password(&self, org_id: Uuid) -> Result<Option<SealedPrivateKey>, Error> {
-        keycloak_admin_store::realm_mail_password(&self.pool, org_id).await
+    async fn realm_mail_server(&self, org_id: Uuid) -> Result<Option<RealmMailServer>, Error> {
+        keycloak_admin_store::realm_mail_server(&self.pool, org_id).await
     }
 
-    async fn set_realm_mail_password(
+    async fn set_realm_mail_server(
         &self,
         org_id: Uuid,
-        password: Option<&SealedPrivateKey>,
+        server: Option<&RealmMailServer>,
     ) -> Result<(), Error> {
-        keycloak_admin_store::set_realm_mail_password(&self.pool, org_id, password).await
+        keycloak_admin_store::set_realm_mail_server(&self.pool, org_id, server).await
     }
 
     async fn seed_client_scopes(

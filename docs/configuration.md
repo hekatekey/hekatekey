@@ -34,6 +34,7 @@ from = "Hekatekey <auth@example.com>"
 tls = "starttls"                       # "starttls" | "tls" | "none"
 username = "smtp-user"
 password_file = "smtp-password"        # relative to this file
+timeout_seconds = 30                   # default; for a whole send, not only for connecting
 
 [telemetry]                            # optional
 otlp_endpoint = "https://otel.example.com/v1/traces"  # OTLP/HTTP; without it, no trace is exported
@@ -316,8 +317,8 @@ another organization that has members in common are stored, and reported in the
 
 `securityHeaders` in the organization settings replaces headers of the
 organization's hosted pages. It is Keycloak's `browserSecurityHeaders`, which
-the Admin API reads and writes. A header left out is the deployment's; an
-empty one is not sent.
+the Admin API reads and writes; there, a header left out stays as it is. In
+the settings, a header left out is the deployment's. An empty one is not sent.
 
 | Field | Header | Deployment's |
 |---|---|---|
@@ -332,8 +333,12 @@ empty one is not sent.
 `contentSecurityPolicy` decides with `frame-ancestors` who may put a page in a
 frame. Its other directives are sent as a second policy next to the page's own
 (`default-src 'self'; script-src 'none'; …`), so they can forbid more, never
-allow more. To let another origin frame the sign-in page, name it in
-`frame-ancestors` and empty `xFrameOptions`.
+allow more. They do not stop a page's own script or frames: the pages that
+answer an application with a form or sign out of applications in frames get
+these added to the policy. To let another origin frame the sign-in page, name
+it in `frame-ancestors` and empty `xFrameOptions`. `xFrameOptions` alone lets
+nobody in, because browsers follow `frame-ancestors`; the
+`Hekatekey-Without-Effect` header then names it.
 
 `xContentTypeOptions`, `xRobotsTag`, `strictTransportSecurity` and
 `referrerPolicy` are also on every other answer under the organization's
@@ -363,11 +368,11 @@ without one, through the deployment's (`[smtp]` or `mailer`).
 |---|---|
 | `host`, `port` | The server. Without `port`: 465 with `ssl`, else 25. |
 | `ssl`, `starttls` | TLS from the first byte, or required before anything is sent. Neither: in clear. |
-| `auth`, `user`, `password` | Sign in with a user name and a password. |
+| `auth`, `user`, `password` | Sign in with a user name and a password. Without `auth: true` the other two are not kept. |
 | `from`, `fromDisplayName` | The sender (`from` is required). |
 | `replyTo`, `replyToDisplayName` | Where answers go. |
 | `envelopeFrom` | The return path, when it is not `from`; `<>` for none. |
-| `timeout` | Milliseconds, 1 to 60000 (default 10000), for connecting and for each answer. |
+| `timeout` | Milliseconds, 1 to 60000 (default 30000), for the whole send: finding the server, connecting, and its answer to the message. |
 
 - The password is sealed (see [Sealing](#sealing)) and reads as `**********`.
   Written back, that keeps it, unless `host`, `port`, `user`, `ssl` or
@@ -378,8 +383,28 @@ without one, through the deployment's (`[smtp]` or `mailer`).
   has to be in `allowed_private_hosts`. A server that cannot be used is an
   error in the log; the mail is not sent through the deployment's instead.
 - A password reset link opens the account in every organization it belongs to.
-  For an account of several organizations it goes through the deployment's
-  server, never through one of theirs.
+  For an account of several organizations, or of a platform operator, it goes
+  through the deployment's server, never through one of theirs.
+- A new password is written to the audit log as the change
+  `smtpServer.password`, without its value.
+
+### Upgrading: the mail server, headers and languages of a realm
+
+Before migration `0023_realm_mail` a realm kept its `smtpServer`,
+`browserSecurityHeaders`, `internationalizationEnabled`, `supportedLocales`
+and `defaultLocale` without acting on them. The migration settles what is
+there, with a warning in the log for each realm:
+
+- **`smtpServer` is forgotten**, because until then every administrator of the
+  realm could write it. A platform operator writes it again. If it had a
+  password, change that password at the mail server too: it was stored in clear,
+  and backups of the database still have it.
+- **Headers and languages take effect**: they become `securityHeaders` and
+  `languages` in the organization's settings, unless it has these already.
+  Read the warnings: they say which values are in force from now on. Values a
+  write would refuse are left out, and named.
+- `internationalizationEnabled: false` alone is not carried over: a realm that
+  was read and written back had it without anyone asking for it.
 
 ### Passkeys (WebAuthn)
 

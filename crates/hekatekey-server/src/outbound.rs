@@ -14,7 +14,7 @@
 //! - **Chosen by the operator** ([`Outbound::operator_request`]): the
 //!   telemetry collector, the breached-password service. Any address.
 //!
-//! The mail server of an organization ([`Outbound::smtp_address`]) is under
+//! The mail server of an organization ([`Outbound::smtp_addresses`]) is under
 //! the rules of the first kind, without the proxies.
 //!
 //! The certificate is always checked against the host name (RFC 6125, by
@@ -435,35 +435,27 @@ impl Outbound {
     }
 
     /// Where to connect for the mail server `host`, which an organization's
-    /// settings name: the first of its addresses that answers on `port`,
-    /// none unless all are permitted. Mail never goes through a proxy.
-    pub async fn smtp_address(
+    /// settings name: its addresses, none unless all are permitted. Mail
+    /// never goes through a proxy.
+    pub async fn smtp_addresses(
         &self,
         host: &str,
-        port: u16,
         timeout: Duration,
-    ) -> Result<IpAddr, OutboundError> {
-        let connect = async {
-            let addresses: Vec<IpAddr> = match host.parse() {
-                Ok(literal) => vec![literal],
-                Err(_) => {
-                    let found = lookup(host).await.ok_or(OutboundError::Resolve)?;
-                    found.iter().map(SocketAddr::ip).collect()
-                }
-            };
-            let allowed = &self.config.private_hosts;
-            if !addresses.iter().all(|ip| allowed.permits(host, *ip)) {
-                return Err(OutboundError::ForbiddenAddress);
+    ) -> Result<Vec<IpAddr>, OutboundError> {
+        let addresses = match host.parse() {
+            Ok(literal) => vec![literal],
+            Err(_) => {
+                let found = tokio::time::timeout(timeout, lookup(host)).await;
+                let found = found.map_err(|_| OutboundError::Timeout)?;
+                let found = found.ok_or(OutboundError::Resolve)?;
+                found.iter().map(SocketAddr::ip).collect()
             }
-            for ip in addresses {
-                if tokio::net::TcpStream::connect((ip, port)).await.is_ok() {
-                    return Ok(ip);
-                }
-            }
-            Err(OutboundError::Connect)
         };
-        let answered = tokio::time::timeout(timeout, connect).await;
-        answered.unwrap_or(Err(OutboundError::Timeout))
+        let allowed = &self.config.private_hosts;
+        match addresses.iter().all(|ip| allowed.permits(host, *ip)) {
+            true => Ok(addresses),
+            false => Err(OutboundError::ForbiddenAddress),
+        }
     }
 
     /// A request to a URL the operator chose: any scheme and address.
@@ -498,6 +490,39 @@ impl std::fmt::Debug for Outbound {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_mail_server_is_reached_only_where_it_may_be() {
+        let outbound = |private: &[&str]| {
+            Outbound::new(OutboundConfig {
+                private_hosts: PrivateHosts::parse(private).unwrap(),
+                ..OutboundConfig::default()
+            })
+            .unwrap()
+        };
+        let limit = Duration::from_secs(10);
+        for host in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "169.254.169.254",
+            "::1",
+            "localhost",
+        ] {
+            let refused = outbound(&[]).smtp_addresses(host, limit).await;
+            assert!(
+                matches!(refused, Err(OutboundError::ForbiddenAddress)),
+                "{host}: {refused:?}"
+            );
+        }
+        let literal = "192.0.2.1".parse::<IpAddr>().unwrap();
+        for (allowed, host, expected) in [
+            ("127.0.0.1", "127.0.0.1", vec!["127.0.0.1".parse().unwrap()]),
+            ("192.0.2.0/24", "192.0.2.1", vec![literal]),
+        ] {
+            let found = outbound(&[allowed]).smtp_addresses(host, limit).await;
+            assert_eq!(found.unwrap(), expected);
+        }
+    }
 
     #[test]
     fn the_first_matching_mapping_decides() {

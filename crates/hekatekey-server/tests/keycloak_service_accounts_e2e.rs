@@ -1248,7 +1248,9 @@ async fn a_narrow_role_does_not_lead_to_the_rest() {
     let org = org.as_str().unwrap().parse().unwrap();
     let store = app.state.storage().keycloak.clone().unwrap();
     let stored = store.realm_document(org).await.unwrap();
-    assert_eq!(stored["smtpServer"]["password"], "**********");
-    assert!(store.realm_mail_password(org).await.unwrap().is_some());
+    assert_eq!(stored.get("smtpServer"), None);
+    let server = store.realm_mail_server(org).await.unwrap().unwrap();
+    assert_eq!(server.fields["password"], "**********");
+    assert!(server.password.is_some());
     db.cleanup().await;
 }

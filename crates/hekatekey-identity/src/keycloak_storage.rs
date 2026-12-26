@@ -106,6 +106,15 @@ pub struct CredentialDates {
     pub totp_confirmed_at: Option<DateTime<Utc>>,
 }
 
+/// The mail server of a realm.
+#[derive(Clone, Debug)]
+pub struct RealmMailServer {
+    /// `smtpServer` as [`crate::smtp_server::kept`] has it, the password
+    /// masked.
+    pub fields: serde_json::Map<String, Value>,
+    pub password: Option<SealedPrivateKey>,
+}
+
 /// The storage behind the Keycloak-compatible routes.
 #[async_trait]
 pub trait KeycloakStore: Send + Sync {
@@ -165,15 +174,16 @@ pub trait KeycloakStore: Send + Sync {
     /// Replace the stored fields of a realm's representation.
     async fn set_realm_document(&self, org_id: Uuid, document: &Value) -> Result<(), Error>;
 
-    /// The password of the realm's mail server, sealed.
-    async fn realm_mail_password(&self, org_id: Uuid) -> Result<Option<SealedPrivateKey>, Error>;
+    /// The realm's mail server.
+    async fn realm_mail_server(&self, org_id: Uuid) -> Result<Option<RealmMailServer>, Error>;
 
-    /// Replace, or with `None` forget, the password of the realm's mail
-    /// server.
-    async fn set_realm_mail_password(
+    /// Replace, or with `None` forget, the realm's mail server: where it is
+    /// and its password in one write, so that no password is ever read with
+    /// another server than its own.
+    async fn set_realm_mail_server(
         &self,
         org_id: Uuid,
-        password: Option<&SealedPrivateKey>,
+        server: Option<&RealmMailServer>,
     ) -> Result<(), Error>;
 
     /// Give the realm its built-in client scopes, the first time only.

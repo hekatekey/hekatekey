@@ -829,10 +829,17 @@ fn plan_password_policy(export: &RealmExport, report: &mut Report) -> Option<Str
 fn plan_security_headers(export: &RealmExport, report: &mut Report) -> Option<BrowserHeaders> {
     const FIELD: &str = "browserSecurityHeaders";
     let given = export.rest.get(FIELD)?.as_object()?;
-    let problem = match BrowserHeaders::from_fields(given) {
+    let problem = match BrowserHeaders::default().with(given) {
         Err(problem) => problem,
         Ok(own) => match own.problems().first() {
-            None => return Some(own).filter(|own| *own != BrowserHeaders::default()),
+            None => {
+                if own.framing_is_idle() {
+                    let message = "has no effect while the policy's `frame-ancestors` is `'none'`";
+                    let subject = format!("realm.{FIELD}.xFrameOptions");
+                    report.push(Severity::Changed, subject, message);
+                }
+                return Some(own).filter(|own| *own != BrowserHeaders::default());
+            }
             Some((field, message)) => format!("{field}: {message}"),
         },
     };

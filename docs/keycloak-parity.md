@@ -14,8 +14,8 @@ a row updates it and the counts here.
 | [Sign-in, account, credentials, pages and languages](keycloak-parity/authentication.md) | 177 | 17 | 16 | 51 | 93 | 36 | 75 | 33 |
 | [SAML, identity brokering, LDAP, organizations and SCIM](keycloak-parity/federation.md) | 184 | 14 | 17 | 46 | 107 | 38 | 52 | 63 |
 | [Authorization Services, admin permissions, workflows, events and sessions](keycloak-parity/authorization.md) | 123 | 12 | 12 | 20 | 79 | 25 | 43 | 31 |
-| [Configuration, CLI, clustering, Kubernetes, console and extensions](keycloak-parity/operations.md) | 191 | 14 | 38 | 69 | 70 | 3 | 81 | 55 |
-| **Total** | 1119 | 122 | 119 | 351 | 527 | 148 | 388 | 342 |
+| [Configuration, CLI, clustering, Kubernetes, console and extensions](keycloak-parity/operations.md) | 191 | 13 | 38 | 70 | 70 | 3 | 82 | 55 |
+| **Total** | 1119 | 121 | 119 | 352 | 527 | 148 | 389 | 342 |
 
 A row is a feature or a tight group of them, so the counts measure work and not
 a percentage of Keycloak. A feature that two areas touch (service accounts,

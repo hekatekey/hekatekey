@@ -279,7 +279,7 @@ pub fn discovery_document(
         claims_parameter_supported: true,
         request_parameter_supported: clients.request_by_value,
         request_uri_parameter_supported: clients.request_by_reference,
-        ui_locales_supported: crate::ui::render::offered_locales()
+        ui_locales_supported: crate::ui::render::page_locales()
             .iter()
             .map(|locale| locale.tag().to_string())
             .collect(),

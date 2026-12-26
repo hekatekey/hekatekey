@@ -19,7 +19,7 @@ use hekatekey_server::settings::GlobalSettings;
 use hekatekey_server::smtp::{parse_sender, SmtpConfig, SmtpMailer, SmtpTls};
 use serde_json::{json, Value};
 use testing::oidc::{make_operator, signup};
-use testing::smtp::SmtpRelay;
+use testing::smtp::{Relay, SmtpRelay};
 use testing::tls::{outbound, Route, TestHttps, TestProxy};
 use testing::{isolated_pool, spawn, spawn_with_outbound};
 
@@ -374,7 +374,7 @@ async fn email_goes_to_a_relay_with_a_private_ca_once_it_is_trusted() {
     let mailer = |trusted_cas| {
         SmtpMailer::new(SmtpConfig {
             host: "localhost".into(),
-            address: None,
+            addresses: None,
             port: relay.port,
             from: parse_sender("no-reply@example.com").unwrap(),
             reply_to: None,
@@ -402,4 +402,44 @@ async fn email_goes_to_a_relay_with_a_private_ca_once_it_is_trusted() {
     let kept = relay.messages();
     assert_eq!(kept.len(), 1);
     assert!(kept[0].contains("from the relay test"), "{}", kept[0]);
+}
+
+/// A server that accepts the connection and then says nothing does not keep
+/// a send, or its connection, waiting.
+#[tokio::test]
+async fn a_silent_relay_is_given_up_on() {
+    for tls in [SmtpTls::None, SmtpTls::StartTls, SmtpTls::Wrapper] {
+        let relay = SmtpRelay::start_as(Relay::Silent, &["localhost"]).await;
+        let mailer = SmtpMailer::new(SmtpConfig {
+            host: "localhost".into(),
+            addresses: None,
+            port: relay.port,
+            from: parse_sender("no-reply@example.com").unwrap(),
+            reply_to: None,
+            envelope_from: None,
+            username: None,
+            password: None,
+            tls,
+            timeout: Duration::from_millis(300),
+            trusted_cas: vec![relay.ca_der.clone().into()],
+        })
+        .unwrap();
+        let message = EmailMessage {
+            to: "ada@example.com".into(),
+            subject: "Hello".into(),
+            text_body: "hello".into(),
+            html_body: None,
+        };
+        let sent = tokio::time::timeout(Duration::from_secs(60), mailer.send(&message));
+        let refused = sent.await.expect("an end").unwrap_err();
+        assert!(refused.to_string().contains("not done within"), "{refused}");
+        // The connection is closed with it.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while relay.connections() != (1, 1) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("no connection left");
+    }
 }

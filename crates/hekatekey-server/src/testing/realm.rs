@@ -79,6 +79,16 @@ impl World {
         self.admin(Method::GET, "", Value::Null).await.body
     }
 
+    /// What the audit log says the last update of an organization changed.
+    pub async fn last_changes(&self) -> Value {
+        let last = "SELECT metadata -> 'changes' FROM hekatekey_audit_events \
+                    WHERE event_type = 'organization_updated' ORDER BY event_id DESC LIMIT 1";
+        sqlx::query_scalar(last)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
     pub async fn set(&self, settings: Value) -> Resp {
         let done = self.admin(Method::PUT, "", settings).await;
         assert_eq!(done.status, 204, "{}", done.text);

@@ -5,7 +5,7 @@
 //! (implicit TLS / SMTPS, port 465), and `none` (unencrypted local relay
 //! such as Mailpit/MailHog for development, port 1025).
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -13,15 +13,19 @@ use hekatekey_core::Error;
 use hekatekey_identity::mailer::{EmailMessage, Mailer};
 use lettre::address::Envelope;
 use lettre::message::{header::ContentType, Mailbox, MultiPart};
-use lettre::transport::smtp::authentication::Credentials;
-use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};
-use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use lettre::transport::smtp::authentication::{Credentials, DEFAULT_MECHANISMS};
+use lettre::transport::smtp::client::{AsyncSmtpConnection, Certificate, TlsParameters};
+use lettre::transport::smtp::extension::ClientId;
+use lettre::{Address, Message};
 use rustls::pki_types::CertificateDer;
+
+/// How long to wait for the goodbye of a server that has the message.
+const GOODBYE: Duration = Duration::from_secs(1);
 
 /// Transport security mode for [`SmtpMailer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SmtpTls {
-    /// Opportunistic/required STARTTLS upgrade (default; typically port 587).
+    /// Required STARTTLS upgrade (default; typically port 587).
     #[default]
     StartTls,
     /// Implicit TLS from byte 0 (SMTPS; typically port 465).
@@ -55,9 +59,9 @@ impl SmtpTls {
 #[derive(Clone)]
 pub struct SmtpConfig {
     pub host: String,
-    /// Connect here instead of resolving `host`, which the certificate must
-    /// still name.
-    pub address: Option<IpAddr>,
+    /// Connect to the first of these that answers instead of resolving
+    /// `host`, which the certificate must still name.
+    pub addresses: Option<Vec<IpAddr>>,
     pub port: u16,
     pub from: Mailbox,
     pub reply_to: Option<Mailbox>,
@@ -66,6 +70,8 @@ pub struct SmtpConfig {
     pub username: Option<String>,
     pub password: Option<String>,
     pub tls: SmtpTls,
+    /// For a whole send, from finding the server to its answer to the
+    /// message.
     pub timeout: Duration,
     /// Certificate authorities trusted besides the public Web PKI roots
     /// (see `crate::outbound`).
@@ -109,11 +115,17 @@ pub struct SmtpMailer {
     reply_to: Option<Mailbox>,
     /// See [`SmtpConfig::envelope_from`].
     envelope_from: Option<Option<Address>>,
-    transport: AsyncSmtpTransport<Tokio1Executor>,
+    host: String,
+    addresses: Option<Vec<IpAddr>>,
+    port: u16,
+    tls: SmtpTls,
+    tls_parameters: TlsParameters,
+    credentials: Option<Credentials>,
+    timeout: Duration,
 }
 
 impl SmtpMailer {
-    /// Validate `config` and construct an [`AsyncSmtpTransport`].
+    /// Validate `config` and construct the mailer.
     pub fn new(config: SmtpConfig) -> Result<Self, String> {
         if config.host.trim().is_empty() {
             return Err("SMTP host must not be empty".to_string());
@@ -128,48 +140,76 @@ impl SmtpMailer {
             }
         };
 
-        let tls_parameters = || {
-            let mut parameters = TlsParameters::builder(config.host.clone());
-            for certificate in &config.trusted_cas {
-                let certificate = Certificate::from_der(certificate.to_vec())
-                    .map_err(|e| format!("SMTP certificate authority: {e}"))?;
-                parameters = parameters.add_root_certificate(certificate);
-            }
-            parameters
-                .build()
-                .map_err(|e| format!("SMTP TLS parameters: {e}"))
-        };
-        let tls = match config.tls {
-            SmtpTls::StartTls => Tls::Required(tls_parameters()?),
-            SmtpTls::Wrapper => Tls::Wrapper(tls_parameters()?),
-            SmtpTls::None => Tls::None,
-        };
-
-        let server = match config.address {
-            Some(address) => address.to_string(),
-            None => config.host.clone(),
-        };
-        let mut builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(server)
-            .port(config.port)
-            .tls(tls)
-            .timeout(Some(config.timeout));
-
-        match (config.username, config.password) {
-            (Some(user), Some(pass)) => {
-                builder = builder.credentials(Credentials::new(user, pass));
-            }
-            (Some(_), None) | (None, Some(_)) => {
-                return Err("SMTP username and password must be provided together".to_string());
-            }
-            (None, None) => {}
+        let mut parameters = TlsParameters::builder(config.host.clone());
+        for certificate in &config.trusted_cas {
+            let certificate = Certificate::from_der(certificate.to_vec())
+                .map_err(|e| format!("SMTP certificate authority: {e}"))?;
+            parameters = parameters.add_root_certificate(certificate);
         }
-
+        let tls_parameters = parameters
+            .build()
+            .map_err(|e| format!("SMTP TLS parameters: {e}"))?;
+        let credentials = match (config.username, config.password) {
+            (Some(user), Some(pass)) => Some(Credentials::new(user, pass)),
+            (None, None) => None,
+            _ => return Err("SMTP username and password must be provided together".to_string()),
+        };
         Ok(Self {
             from: config.from,
             reply_to: config.reply_to,
             envelope_from,
-            transport: builder.build(),
+            host: config.host,
+            addresses: config.addresses,
+            port: config.port,
+            tls: config.tls,
+            tls_parameters,
+            credentials,
+            timeout: config.timeout,
         })
+    }
+
+    /// Hand `message` to the server; the connection it was accepted on.
+    async fn deliver(
+        &self,
+        envelope: &Envelope,
+        message: &[u8],
+    ) -> Result<AsyncSmtpConnection, String> {
+        let servers: Vec<SocketAddr> = match &self.addresses {
+            Some(addresses) => addresses
+                .iter()
+                .map(|address| SocketAddr::new(*address, self.port))
+                .collect(),
+            None => tokio::net::lookup_host((self.host.as_str(), self.port))
+                .await
+                .map_err(|e| e.to_string())?
+                .collect(),
+        };
+        // One address that does not answer leaves time for the others.
+        let each = self.timeout / u32::try_from(servers.len()).unwrap_or(u32::MAX).max(1);
+        let wrapper = (self.tls == SmtpTls::Wrapper).then(|| self.tls_parameters.clone());
+        let hello = ClientId::default();
+        let deliver = async {
+            let mut server = AsyncSmtpConnection::connect_tokio1(
+                servers.as_slice(),
+                Some(each),
+                &hello,
+                wrapper,
+                None,
+            )
+            .await?;
+            if self.tls == SmtpTls::StartTls {
+                let parameters = self.tls_parameters.clone();
+                server.starttls(parameters, &hello).await?;
+            }
+            if let Some(credentials) = &self.credentials {
+                server.auth(DEFAULT_MECHANISMS, credentials).await?;
+            }
+            server.send(envelope, message).await?;
+            Ok(server)
+        };
+        deliver
+            .await
+            .map_err(|e: lettre::transport::smtp::Error| e.to_string())
     }
 }
 
@@ -210,11 +250,17 @@ impl Mailer for SmtpMailer {
         };
         let envelope = Envelope::new(sender, vec![recipient])
             .map_err(|e| Error::Internal(format!("building email: {e}")))?;
-        self.transport
-            .send_raw(&envelope, &email.formatted())
+        // The library limits the connection only, not a server that says
+        // nothing after it.
+        let failed = |why: String| Error::Internal(format!("SMTP send failed: {why}"));
+        let message = email.formatted();
+        let delivered = tokio::time::timeout(self.timeout, self.deliver(&envelope, &message));
+        let mut server = delivered
             .await
-            .map(|_| ())
-            .map_err(|e| Error::Internal(format!("SMTP send failed: {e}")))
+            .map_err(|_| failed(format!("not done within {:?}", self.timeout)))?
+            .map_err(failed)?;
+        let _ = tokio::time::timeout(GOODBYE, server.quit()).await;
+        Ok(())
     }
 }
 
@@ -238,7 +284,7 @@ mod tests {
     fn validates_smtp_config_upfront() {
         let config = SmtpConfig {
             host: "localhost".into(),
-            address: None,
+            addresses: None,
             port: 1025,
             from: parse_sender("Hekatekey <no-reply@example.com>").unwrap(),
             reply_to: None,

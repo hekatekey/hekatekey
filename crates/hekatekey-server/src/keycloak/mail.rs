@@ -1,15 +1,17 @@
 //! The mail server of a realm (its `smtpServer`): keeping it, and sending
 //! through it.
 //!
-//! The fields are kept in the realm's document, the password apart and
-//! sealed; in the document stands the mask it reads as. The host is an
-//! address someone else than the operator of this process chose, so it is
-//! reached under the rules of [`crate::outbound`].
+//! Its fields are kept with the password, which is sealed and reads as the
+//! mask. The host is an address someone else than the operator of this
+//! process chose, so it is reached under the rules of [`crate::outbound`].
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use hekatekey_core::Error;
+use hekatekey_identity::keycloak_storage::RealmMailServer;
 use hekatekey_identity::mailer::Mailer;
+use hekatekey_identity::signing_key::SealedPrivateKey;
 use hekatekey_identity::smtp_server::{
     kept, same_login, Sender, SmtpSecurity, SmtpServer, MASKED, PASSWORD,
 };
@@ -28,9 +30,9 @@ fn label(org_id: Uuid) -> String {
 }
 
 enum Password {
-    Keep,
+    None,
+    Keep(SealedPrivateKey),
     Set(String),
-    Remove,
 }
 
 /// A mail server to keep instead of the one there is.
@@ -39,79 +41,87 @@ pub(crate) struct Change {
     password: Password,
 }
 
-/// What `body` changes about the mail server of the realm kept as
-/// `document`; `None` when it repeats it or says nothing.
+/// What `body` changes about the mail server the realm has; `None` when it
+/// repeats it or says nothing.
 pub(crate) fn change(
     body: &Map<String, Value>,
-    document: &Value,
+    current: Option<RealmMailServer>,
 ) -> Result<Option<Change>, String> {
     let given = match body.get(FIELD) {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::Object(given)) => given,
         Some(_) => return Err(format!("{FIELD}: an object")),
     };
-    let before = document.get(FIELD).and_then(Value::as_object).cloned();
-    let before = before.unwrap_or_default();
-    let server = SmtpServer::parse(given)?;
-    let mut fields = match server {
-        Some(_) => kept(given),
-        None => Map::new(),
+    let (before, sealed) = current
+        .map(|current| (current.fields, current.password))
+        .unwrap_or_default();
+    let Some(server) = SmtpServer::parse(given)? else {
+        let none = Change {
+            fields: Map::new(),
+            password: Password::None,
+        };
+        return Ok((!before.is_empty()).then_some(none));
     };
-    let password = match fields.get(PASSWORD).and_then(Value::as_str) {
-        None => Password::Remove,
-        Some(MASKED) if !before.contains_key(PASSWORD) => {
+    let mut fields = kept(given);
+    let given = fields.get(PASSWORD).and_then(Value::as_str);
+    let password = match (given, sealed) {
+        _ if server.user.is_none() => Password::None,
+        (None, _) => return Err(format!("{FIELD}.{PASSWORD}: required with `auth`")),
+        (Some(MASKED), None) => {
             return Err(format!(
                 "{FIELD}.{PASSWORD}: `{MASKED}` stands for the one kept, and there is none"
             ));
         }
-        Some(MASKED) if !same_login(&fields, &before) => {
+        (Some(MASKED), Some(_)) if !same_login(&fields, &before) => {
             return Err(format!(
                 "{FIELD}.{PASSWORD}: write it again, because the server, the user or the \
                  encryption changes"
             ));
         }
-        Some(MASKED) => Password::Keep,
-        Some(password) => Password::Set(password.to_string()),
+        (Some(MASKED), Some(sealed)) => Password::Keep(sealed),
+        (Some(password), _) => Password::Set(password.to_string()),
     };
-    let signs_in = server.is_some_and(|server| server.user.is_some());
-    match password {
-        Password::Remove if signs_in => {
-            return Err(format!("{FIELD}.{PASSWORD}: required with `auth`"));
-        }
-        Password::Set(_) => {
-            fields.insert(PASSWORD.to_string(), Value::from(MASKED));
-        }
-        _ if fields == before => return Ok(None),
-        _ => {}
+    if let Password::Set(_) = password {
+        fields.insert(PASSWORD.to_string(), Value::from(MASKED));
+    } else if fields == before {
+        return Ok(None);
     }
     Ok(Some(Change { fields, password }))
 }
 
-/// Keep `change`.
-pub(crate) async fn keep(
-    state: &HekatekeyState,
-    org_id: Uuid,
-    change: Change,
-) -> Result<(), Error> {
-    let store = state.keycloak();
-    let mut document = store.realm_document(org_id).await?;
-    match change.password {
-        Password::Keep => {}
-        Password::Remove => store.set_realm_mail_password(org_id, None).await?,
-        Password::Set(password) => {
-            let sealed = state
-                .tokens
-                .seal_secret(&label(org_id), password.as_bytes())?;
-            store.set_realm_mail_password(org_id, Some(&sealed)).await?;
+impl Change {
+    /// What the audit log says changed. Never the password itself.
+    pub(crate) fn told(&self) -> Vec<String> {
+        let mut told = vec![FIELD.to_string()];
+        if let Password::Set(_) = self.password {
+            told.push(format!("{FIELD}.{PASSWORD}"));
         }
+        told
     }
-    if let Some(document) = document.as_object_mut() {
-        document.remove(FIELD);
-        if !change.fields.is_empty() {
-            document.insert(FIELD.to_string(), Value::Object(change.fields));
+
+    /// The server to keep for `org_id`, `None` for no server. Fails while
+    /// this process is sealed, if there is a new password.
+    pub(crate) fn seal(
+        self,
+        state: &HekatekeyState,
+        org_id: Uuid,
+    ) -> Result<Option<RealmMailServer>, Error> {
+        if self.fields.is_empty() {
+            return Ok(None);
         }
+        let password = match self.password {
+            Password::None => None,
+            Password::Keep(sealed) => Some(sealed),
+            Password::Set(password) => {
+                let password = password.as_bytes();
+                Some(state.tokens.seal_secret(&label(org_id), password)?)
+            }
+        };
+        Ok(Some(RealmMailServer {
+            fields: self.fields,
+            password,
+        }))
     }
-    store.set_realm_document(org_id, &document).await
 }
 
 /// The mailer of `org_id`'s own server, if it has one.
@@ -120,31 +130,31 @@ async fn own(state: &HekatekeyState, org_id: Uuid) -> Result<Option<SmtpMailer>,
         return Ok(None);
     };
     let failed = |why: String| Error::Internal(format!("the realm's mail server: {why}"));
-    let document = store.realm_document(org_id).await?;
-    let Some(fields) = document.get(FIELD).and_then(Value::as_object) else {
+    let Some(kept) = store.realm_mail_server(org_id).await? else {
         return Ok(None);
     };
-    let Some(server) = SmtpServer::parse(fields).map_err(failed)? else {
+    let Some(server) = SmtpServer::parse(&kept.fields).map_err(failed)? else {
         return Ok(None);
     };
     let password = match &server.user {
         None => None,
         Some(_) => {
-            let sealed = store.realm_mail_password(org_id).await?;
+            let sealed = kept.password;
             let sealed = sealed.ok_or_else(|| failed("its password is missing".to_string()))?;
             let password = state.tokens.open_secret(&label(org_id), &sealed)?;
             Some(String::from_utf8_lossy(&password).into_owned())
         }
     };
-    let address = state
+    let started = Instant::now();
+    let addresses = state
         .outbound
-        .smtp_address(&server.host, server.port, server.timeout)
+        .smtp_addresses(&server.host, server.timeout)
         .await
         .map_err(|e| failed(e.to_string()))?;
     let mailbox = |sender: Sender| crate::smtp::mailbox(sender.name, &sender.address);
     SmtpMailer::new(SmtpConfig {
         host: server.host,
-        address: Some(address),
+        addresses: Some(addresses),
         port: server.port,
         from: mailbox(server.from).map_err(failed)?,
         reply_to: server.reply_to.map(mailbox).transpose().map_err(failed)?,
@@ -156,7 +166,8 @@ async fn own(state: &HekatekeyState, org_id: Uuid) -> Result<Option<SmtpMailer>,
             SmtpSecurity::StartTls => SmtpTls::StartTls,
             SmtpSecurity::None => SmtpTls::None,
         },
-        timeout: server.timeout,
+        // Finding the server is part of the send.
+        timeout: server.timeout.saturating_sub(started.elapsed()),
         trusted_cas: state.outbound.trusted_cas().to_vec(),
     })
     .map(Some)
@@ -177,14 +188,18 @@ pub(crate) async fn mailer_of(
     })
 }
 
-/// Who delivers mail about `user_id`'s account, which is not one
-/// organization's when several share it: a link that changes the password
-/// opens the account in all of them, so none of their servers may see it.
+/// Who delivers mail about `user_id`'s account, which is not always one
+/// organization's: a link that changes the password opens the account in all
+/// of its organizations, and the whole platform when it is an operator's.
+/// Then none of their servers may see it.
 pub(crate) async fn mailer_of_account(
     state: &HekatekeyState,
     user_id: Uuid,
     settings: &EffectiveSettings,
 ) -> Result<Arc<dyn Mailer>, Error> {
+    if state.storage.admin.is_platform_admin(user_id).await? {
+        return Ok(state.mailer(settings));
+    }
     let organizations = state.orgs.list_organizations_for_user(user_id).await?;
     match organizations.as_slice() {
         [only] => mailer_of(state, only.org_id, settings).await,
@@ -197,9 +212,19 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn of(smtp: Value, before: Value) -> Result<Option<Change>, String> {
-        let body = json!({ FIELD: smtp });
-        change(body.as_object().unwrap(), &json!({ FIELD: before }))
+    fn of(smtp: Value, before: &Value) -> Result<Option<Change>, String> {
+        let sealed = before.get(PASSWORD).map(|_| SealedPrivateKey {
+            kek_id: String::new(),
+            wrapped_dek: Vec::new(),
+            dek_nonce: Vec::new(),
+            ciphertext: Vec::new(),
+            nonce: Vec::new(),
+        });
+        let current = before.as_object().map(|fields| RealmMailServer {
+            fields: fields.clone(),
+            password: sealed,
+        });
+        change(json!({ FIELD: smtp }).as_object().unwrap(), current)
     }
 
     #[test]
@@ -207,7 +232,7 @@ mod tests {
         let kept = json!({
             "host": "m", "from": "a@b.test", "auth": "true", "user": "u", "password": MASKED
         });
-        assert!(of(kept.clone(), kept.clone()).unwrap().is_none());
+        assert!(of(kept.clone(), &kept).unwrap().is_none());
         for (name, value, accepted) in [
             ("from", "c@d.test", true),
             ("password", "new", true),
@@ -217,22 +242,41 @@ mod tests {
         ] {
             let mut smtp = kept.clone();
             smtp[name] = json!(value);
-            let change = of(smtp.clone(), kept.clone());
+            let change = of(smtp.clone(), &kept);
             assert_eq!(change.is_ok(), accepted, "{name}");
             if let Ok(change) = change {
-                let fields = Value::Object(change.unwrap().fields);
-                assert!(!fields.to_string().contains("new"));
+                let change = change.unwrap();
+                let told = change.told().join(" ");
+                assert_eq!(told.contains(PASSWORD), name == PASSWORD);
+                let fields = Value::Object(change.fields).to_string();
+                assert!(!fields.contains("new") && !told.contains("new"));
             }
             // With the password, any change is.
             if name != "password" {
                 smtp["password"] = json!("again");
-                assert!(of(smtp, kept.clone()).unwrap().is_some());
+                assert!(of(smtp, &kept).unwrap().is_some());
             }
         }
-        assert!(of(kept.clone(), json!({})).is_err(), "there is none kept");
-        let removed = of(json!({}), kept).unwrap().unwrap();
+        assert!(
+            of(kept.clone(), &Value::Null).is_err(),
+            "there is none kept"
+        );
+        let removed = of(json!({}), &kept).unwrap().unwrap();
         assert!(removed.fields.is_empty());
-        assert!(of(json!({}), json!({})).unwrap().is_none());
-        assert!(of(json!("m"), json!({})).is_err());
+        assert!(of(json!({}), &Value::Null).unwrap().is_none());
+        assert!(of(json!("m"), &Value::Null).is_err());
+    }
+
+    #[test]
+    fn a_login_turned_off_is_forgotten() {
+        let kept = json!({
+            "host": "m", "from": "a@b.test", "auth": "true", "user": "u", "password": MASKED
+        });
+        let mut off = kept.clone();
+        off["auth"] = json!("false");
+        let change = of(off, &kept).unwrap().unwrap();
+        assert!(matches!(change.password, Password::None));
+        let left = json!({ "host": "m", "from": "a@b.test", "auth": "false" });
+        assert_eq!(Value::Object(change.fields), left);
     }
 }
