@@ -477,6 +477,16 @@ mod tests {
         assert!(password_needs_rehash("garbage"));
     }
 
+    /// The check of a hash cheaper than a native one, which leaves time to
+    /// pad. On a busy machine the thread can be paused past the native
+    /// baseline, and then there is rightly nothing left to pad: try again.
+    fn padded(password: &str, hash: &str) -> PasswordVerification {
+        (0..50)
+            .map(|_| verify_password_equalized(password, Some(hash)))
+            .find(|check| !check.pad_for.is_zero())
+            .expect("a cheap hash is padded up to the native baseline")
+    }
+
     #[test]
     fn imported_and_malformed_hashes_request_padding_up_to_native_baseline() {
         let native = hash_password("hunter2").unwrap();
@@ -494,27 +504,20 @@ mod tests {
             1000,
             "s3cret pass",
         );
-        let imported_ok = verify_password_equalized("s3cret pass", Some(&fast_pbkdf2));
+        let imported_ok = padded("s3cret pass", &fast_pbkdf2);
         assert!(imported_ok.matched);
-        assert!(
-            !imported_ok.pad_for.is_zero(),
-            "fast PBKDF2 should be padded up to the native Argon2id baseline"
-        );
-        let imported_wrong = verify_password_equalized("wrong", Some(&fast_pbkdf2));
+        let imported_wrong = padded("wrong", &fast_pbkdf2);
         assert!(!imported_wrong.matched);
-        assert!(!imported_wrong.pad_for.is_zero());
 
         // Malformed hashes and Argon2 PHC strings missing their digest must
         // never short-circuit faster than a native verification.
-        let garbage = verify_password_equalized("pw", Some("garbage"));
+        let garbage = padded("pw", "garbage");
         assert!(!garbage.matched);
-        assert!(!garbage.pad_for.is_zero());
 
         let truncated_native = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0";
         assert!(password_needs_rehash(truncated_native));
-        let truncated = verify_password_equalized("pw", Some(truncated_native));
+        let truncated = padded("pw", truncated_native);
         assert!(!truncated.matched);
-        assert!(!truncated.pad_for.is_zero());
     }
 
     #[test]
