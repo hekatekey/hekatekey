@@ -50,9 +50,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        if: runner.os != 'Linux'
         with:
           targets: ${{ matrix.target }}
+      - name: Build and verify release binary (Linux, glibc <= 2.34)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: ./tools/release/build-linux.sh "${TARGET}"
       - name: Build release binary
+        if: runner.os != 'Linux'
         run: cargo build --locked --release --target ${{ matrix.target }} -p hekatekey --bin hekatekey
       - name: Package release archive (Unix)
         if: matrix.archive == 'tar.gz'

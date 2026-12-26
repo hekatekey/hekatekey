@@ -52,6 +52,7 @@ hekatekey_storage_contract::contract_tests! { open;
     identity::group_parent_must_belong_to_the_same_org,
     identity::authenticate_with_correct_wrong_and_unknown_credentials,
     identity::previous_passwords_are_kept_newest_first,
+    identity::groups_end_with_the_membership,
     identity::an_account_without_an_email_belongs_to_one_organization,
     identity::an_empty_email_is_refused,
     identity::deleting_an_organization_deletes_its_accounts_without_an_email,
