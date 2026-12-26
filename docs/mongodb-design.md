@@ -104,10 +104,9 @@ account that has none, simply has no document, so no partial index is needed.
 | Members | user name per organization, one for SCIM and Keycloak |
 | Client names | per organization, one kind for OAuth client ids, Keycloak client ids and SAML entity ids |
 | Provider aliases | per organization, one kind for OpenID Connect and SAML |
-| Credentials found by hash | WebAuthn challenge, SCIM token, initial access token, registration token |
+| Credentials found by hash | WebAuthn challenge, SCIM token, registration token |
 | WebAuthn | credential id |
 | Grants | device user code; CIBA approval id |
-| Agents | one per client |
 | Resource servers | organization, or none, and URI |
 | Federated accounts | provider and external subject, for each protocol |
 | SAML clients | name in the URL of an IdP-initiated sign-in, per organization |
@@ -124,11 +123,12 @@ before.
 
 These are composite primary keys instead: a lockout, by account and organization
 or none; a participant of a SAML session, by session and client; the settings
-of an organization. A registration token has its client as primary key, so that
-a rotation replaces it. An invitation, a password reset and an MFA challenge
-have the hash of their token, which never changes, so one read finds them. A password reset has
-no unique value for "one pending": the transaction that creates one increments
-`rev` on the account and ends the others.
+of an organization; an agent, by its client. A registration token is a field of
+its client, so that a rotation replaces it. An invitation, a password reset, an
+MFA challenge and an initial access token have the hash of their token, which
+never changes, so one read finds them. A password reset has no unique value for
+"one pending": the transaction that creates one increments `rev` on the account
+and ends the others.
 
 Values are normalized as the code compares them today:
 
@@ -415,7 +415,8 @@ Each is one pull request and leaves the main branch working.
    Done so far: accounts, organizations, groups, lockout, rate limits, audit,
    passwords and their resets, invitations, sign-up, TOTP and its challenges.
 3. OAuth clients, codes, refresh tokens, agents, CIBA, devices, signing keys;
-   `initialize`, which writes accounts and clients.
+   `initialize`, which writes accounts and clients. Done so far: API keys,
+   OAuth clients with their credentials, initial access tokens, agents.
 4. OpenID Connect, logout, settings, hosted pages, SAML, SCIM, shared signals.
 5. Keycloak API and import. `hekatekey init` and `serve` accept the URL from
    step 4 on, without the Keycloak routes until this one.

@@ -15,6 +15,13 @@ pub(crate) fn uuid(id: Uuid) -> Bson {
     })
 }
 
+pub(crate) fn bytes(bytes: &[u8]) -> Bson {
+    Bson::Binary(Binary {
+        subtype: BinarySubtype::Generic,
+        bytes: bytes.to_vec(),
+    })
+}
+
 pub(crate) fn uuids(ids: impl IntoIterator<Item = Uuid>) -> Vec<Bson> {
     ids.into_iter().map(uuid).collect()
 }
@@ -49,6 +56,24 @@ pub(crate) trait Fields {
 
     fn text(&self, name: &str) -> Result<String, Error> {
         self.opt_text(name)?.ok_or_else(|| invalid(name))
+    }
+
+    fn texts(&self, name: &str) -> Result<Vec<String>, Error> {
+        self.opt(name, |value| {
+            let texts = value.as_array()?.iter();
+            texts
+                .map(|text| text.as_str().map(str::to_string))
+                .collect()
+        })?
+        .ok_or_else(|| invalid(name))
+    }
+
+    fn bytes(&self, name: &str) -> Result<Vec<u8>, Error> {
+        self.opt(name, |value| match value {
+            Bson::Binary(binary) => Some(binary.bytes.clone()),
+            _ => None,
+        })?
+        .ok_or_else(|| invalid(name))
     }
 
     fn opt_at(&self, name: &str) -> Result<Option<DateTime<Utc>>, Error> {

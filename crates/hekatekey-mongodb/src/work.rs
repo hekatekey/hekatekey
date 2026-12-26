@@ -14,8 +14,8 @@ use uuid::Uuid;
 
 use crate::db::{db_error, micros, Db};
 use crate::store::{
-    org, CREDENTIALS, GROUPS, GROUP_MEMBERS, INVITATIONS, LOCKOUTS, MEMBERSHIPS, MFA,
-    MFA_CHALLENGES, PASSWORD_RESETS,
+    oauth_client, org, AGENTS, CLIENTS, CREDENTIALS, GROUPS, GROUP_MEMBERS, INITIAL_ACCESS_TOKENS,
+    INVITATIONS, LOCKOUTS, MEMBERSHIPS, MFA, MFA_CHALLENGES, PASSWORD_RESETS,
 };
 use crate::transaction;
 use crate::tx::{Tx, TxError};
@@ -140,6 +140,7 @@ impl Pending {
             Job::Organization(org_id) => {
                 let of_org = doc! { "org_id": uuid(*org_id) };
                 org::delete_memberships(db, *org_id, self).await?;
+                oauth_client::delete_clients(db, *org_id, self).await?;
                 for collection in [
                     GROUP_MEMBERS,
                     GROUPS,
@@ -147,6 +148,9 @@ impl Pending {
                     INVITATIONS,
                     MFA,
                     MFA_CHALLENGES,
+                    CLIENTS,
+                    AGENTS,
+                    INITIAL_ACCESS_TOKENS,
                 ] {
                     self.delete_all(db, collection, &of_org).await?;
                 }
@@ -168,6 +172,8 @@ impl Pending {
                 }
                 let sent = doc! { "invited_by": uuid(*user_id) };
                 self.delete_all(db, INVITATIONS, &sent).await?;
+                let sponsored = doc! { "sponsor_user_id": uuid(*user_id) };
+                self.delete_all(db, AGENTS, &sponsored).await?;
             }
             Job::Groups(groups) => {
                 for groups in groups.chunks(BATCH as usize) {

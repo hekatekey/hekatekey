@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use chrono::Utc;
+use futures_util::future::try_join;
 use hekatekey_core::Error;
 use hekatekey_identity::mfa::{
     check_totp_code, generate_backup_code_plaintext, generate_totp_enrollment, hash_backup_code,
@@ -13,7 +14,7 @@ use mongodb::bson::{doc, Bson, Document};
 use uuid::Uuid;
 
 use super::org::{no_org, no_user};
-use super::{MFA, ORGANIZATIONS, USERS};
+use super::{in_live_org, MFA, ORGANIZATIONS, USERS};
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
 use crate::value::{now, uuid, Fields};
@@ -54,6 +55,13 @@ fn codes(enrollment: &Document) -> Result<Vec<String>, Error> {
     Ok(codes.unwrap_or_default())
 }
 
+/// Run `work`, which hashes with Argon2id and is slow on purpose, off the async
+/// threads.
+async fn slow<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, Error> {
+    let done = tokio::task::spawn_blocking(work).await;
+    done.map_err(|e| Error::Internal(e.to_string()))
+}
+
 impl MongoMfaStore {
     pub fn new(db: Db) -> Self {
         Self {
@@ -62,14 +70,15 @@ impl MongoMfaStore {
         }
     }
 
-    /// The account's enrollment. It goes after the organization it was made
-    /// in, so both have to be there.
+    /// The account's enrollment. It goes after the account and the
+    /// organization it was made in, so all three have to be there.
     async fn current(&self, user_id: Uuid) -> Result<Option<Document>, Error> {
-        let found: Option<Document> = self.db.authorizing_read(MFA, uuid(user_id)).await?;
-        let Some(found) = found else { return Ok(None) };
-        let org = uuid(found.uuid("org_id")?);
-        let org: Option<Document> = self.db.authorizing_read(ORGANIZATIONS, org).await?;
-        Ok(org.map(|_| found))
+        let (found, user) = try_join(
+            self.db.authorizing_read(MFA, uuid(user_id)),
+            self.db.authorizing_read::<Document>(USERS, uuid(user_id)),
+        )
+        .await?;
+        in_live_org(&self.db, found.filter(|_| user.is_some())).await
     }
 
     /// The enrollment, if there is one and it is `confirmed` (or not).
@@ -207,10 +216,13 @@ impl MfaStore for MongoMfaStore {
         let codes: Vec<String> = (0..count)
             .map(|_| generate_backup_code_plaintext())
             .collect();
-        let hashes = codes
-            .iter()
-            .map(|code| hash_backup_code(code).map(Bson::from))
-            .collect::<Result<Vec<_>, _>>()?;
+        let plain = codes.clone();
+        let hashed = move || {
+            let hashes = plain.iter().map(|code| hash_backup_code(code));
+            hashes.map(|hash| hash.map(Bson::from)).collect()
+        };
+        let hashes: Result<Vec<_>, Error> = slow(hashed).await?;
+        let hashes = hashes?;
         // The enrollment they were asked for, not a later one.
         let same = doc! {
             "_id": uuid(user_id), "confirmed_at": { "$ne": null }, "secret_base32": secret,
@@ -228,10 +240,12 @@ impl MfaStore for MongoMfaStore {
         let Some(found) = self.current(user_id).await? else {
             return Ok(false);
         };
-        let matching = codes(&found)?
-            .into_iter()
-            .find(|hash| verify_backup_code_hash(code, hash));
-        let Some(hash) = matching else {
+        let (hashes, code) = (codes(&found)?, code.to_string());
+        let matching = move || {
+            let mut hashes = hashes.into_iter();
+            hashes.find(|hash| verify_backup_code_hash(&code, hash))
+        };
+        let Some(hash) = slow(matching).await? else {
             return Ok(false);
         };
         // Each hash has its own salt: only one use of this code finds it.
