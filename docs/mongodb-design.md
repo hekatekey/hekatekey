@@ -1,6 +1,6 @@
 # MongoDB storage backend: design
 
-Status: being built. Step 1 of section 9 is implemented. Issues: #137 (MongoDB),
+Status: being built. Section 9 says what is implemented. Issues: #137 (MongoDB),
 #138 (Firestore through its MongoDB compatibility).
 
 `crates/hekatekey-mongodb` builds a `hekatekey_identity::storage::Storage`, as
@@ -56,7 +56,9 @@ Two of these matter to the design:
   each step, and an instance that waits does so for as long as the lease is
   being renewed.
 
-Not tried: signing in with the service account of the runtime, and a failover.
+Not tried: signing in with the service account of the runtime, a failover, and a
+write concern with `j: true`, which this backend has set since and Firestore does
+not document.
 
 ## 2. Documents
 
@@ -192,7 +194,7 @@ again and sees the first one's result.
 | Row lock on a lockout | `rev` of the lockout |
 | Row lock on an account (password reset, joining an organization, a sign-in linked to a directory) | `rev` of the account |
 | Row lock on a membership | `rev` of the membership, also when the transaction leaves it as it was |
-| Row lock on a password | `rev` of the password document |
+| Row lock on a password | `rev` of the account |
 | Advisory lock on an organization's client names, provider aliases | none: one kind in `unique` |
 | Advisory lock on an organization's group names; advisory lock per organization (SCIM, user names) | `authz_rev` of the organization, which every write to a membership, a group or a member of a group changes (section 5) |
 | Advisory lock for the installation, token signing keys, SAML keys, security event keys, a template | `rev` of a lock document of that name |
