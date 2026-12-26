@@ -80,6 +80,7 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         "/push-revocation" => Need::Each(&[&[ManageRealm]]),
         // The handlers ask for the whole realm (`Admin::check_everything`).
         "/partialImport" | "/partial-export" => Need::Each(&[&[ManageRealm]]),
+        "/client-session-stats" => Need::Each(&[READ_REALM]),
         "/sessions/{session}" | "/logout-all" => Need::Each(&[&[ManageUsers]]),
         "/attack-detection/brute-force/users" | "/attack-detection/brute-force/users/{id}" => {
             either(&[READ_USERS], &[&[ManageUsers]])
@@ -130,6 +131,10 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
             &[&[ViewClients, ManageClients, QueryClients]],
             &[&[ManageClients]],
         ),
+        "/clients/{id}/session-count"
+        | "/clients/{id}/user-sessions"
+        | "/clients/{id}/offline-session-count"
+        | "/clients/{id}/offline-sessions" => Need::Each(&[READ_CLIENTS]),
         "/clients/{id}/client-secret" => Need::Each(&[&[ManageClients]]),
         "/clients/{id}/roles/{name}/users" => Need::Each(&[READ_CLIENTS, SEARCH_USERS]),
         // These answer with a private key.

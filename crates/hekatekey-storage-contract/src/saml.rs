@@ -1,5 +1,6 @@
 //! SAML: signing keys, Service Providers, who is signed in to them and how
-//! they know a user. Run with [`crate::saml_contract!`].
+//! they know a user. Run with [`crate::saml_contract!`],
+//! [`crate::saml_keycloak_contract!`] and [`crate::saml_session_contract!`].
 
 use std::sync::Arc;
 
@@ -16,7 +17,9 @@ use hekatekey_identity::saml::models::{
     SamlAuthRequestRecord, SamlClientSettings, SamlIdentityProvider, SamlProviderSettings,
     SamlServiceProvider, UpdateSamlIdentityProvider, UpdateSamlServiceProvider,
 };
-use hekatekey_identity::saml::store::{KeyStepOutcome, NewSamlParticipant, SamlStorage};
+use hekatekey_identity::saml::store::{
+    KeyStepOutcome, NewSamlParticipant, SamlConfigurationStorage, SamlStorage,
+};
 use hekatekey_identity::saml::{NAMEID_FORMAT_PERSISTENT, NAMEID_FORMAT_TRANSIENT};
 use hekatekey_identity::session::SessionLimits;
 use hekatekey_identity::signing_key::{
@@ -43,14 +46,14 @@ fn candidate(now: DateTime<Utc>) -> NewSamlSigningKey {
 }
 
 /// Every key's id and state, newest first.
-async fn states(saml: &Arc<dyn SamlStorage>) -> Vec<(String, SigningKeyState)> {
+async fn states(saml: &Arc<dyn SamlConfigurationStorage>) -> Vec<(String, SigningKeyState)> {
     let keys = saml.list_saml_keys().await.unwrap();
     keys.into_iter().map(|key| (key.kid, key.state)).collect()
 }
 
 /// The SAML stores and the others of the same backend.
 pub struct SamlStores {
-    pub saml: Arc<dyn SamlStorage>,
+    pub saml: Arc<dyn SamlConfigurationStorage>,
     pub identity_providers: Arc<dyn IdentityProviderStore>,
     /// Accounts linked to SAML providers.
     pub links: Arc<dyn FederatedIdentityStore>,
@@ -63,6 +66,21 @@ impl From<Storage> for SamlStores {
             saml: storage.saml.clone(),
             identity_providers: storage.identity_providers.clone(),
             links: storage.saml_identities.clone(),
+            stores: storage.into(),
+        }
+    }
+}
+
+/// The SAML stores with who is signed in, and the others of the same backend.
+pub struct SamlSessionStores {
+    pub saml: Arc<dyn SamlStorage>,
+    pub stores: Stores,
+}
+
+impl From<Storage> for SamlSessionStores {
+    fn from(storage: Storage) -> Self {
+        SamlSessionStores {
+            saml: storage.saml.clone(),
             stores: storage.into(),
         }
     }
@@ -304,7 +322,7 @@ fn participant(sp: &SamlServiceProvider, user_id: Uuid, session_id: Uuid) -> New
 }
 
 pub async fn an_ended_session_leaves_its_service_providers_to_be_told(
-    SamlStores { saml, stores, .. }: &SamlStores,
+    SamlSessionStores { saml, stores }: &SamlSessionStores,
 ) {
     let (hour, none) = (Duration::hours(1), Duration::zero());
     let acme = org(stores, "Acme").await;
@@ -420,7 +438,9 @@ pub async fn an_ended_session_leaves_its_service_providers_to_be_told(
     );
 }
 
-pub async fn a_replaced_session_is_no_logout(SamlStores { saml, stores, .. }: &SamlStores) {
+pub async fn a_replaced_session_is_no_logout(
+    SamlSessionStores { saml, stores }: &SamlSessionStores,
+) {
     let hour = Duration::hours(1);
     let acme = org(stores, "Acme").await;
     let user = member(stores, acme, "a@acme.test").await;

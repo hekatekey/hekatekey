@@ -66,7 +66,13 @@ struct StoredReplayCache(Arc<dyn TokenBindingStore>);
 
 #[async_trait]
 impl ReplayCache for StoredReplayCache {
-    async fn insert_if_absent(&self, key: &str, expires_at: i64) -> Result<bool, String> {
+    /// The tables have no size bound to share out between keys.
+    async fn insert_if_absent(
+        &self,
+        _jkt: &str,
+        key: &str,
+        expires_at: i64,
+    ) -> Result<bool, String> {
         let expires_at = DateTime::from_timestamp(expires_at, 0).ok_or("bad expiry")?;
         self.0
             .insert_seen(&format!("dpop:{key}"), expires_at)
