@@ -9090,7 +9090,7 @@
             "description": "Transferred"
           },
           "400": {
-            "description": "The target is not an active member",
+            "description": "The target is not another active member who can act",
             "content": {
               "application/json": {
                 "schema": {

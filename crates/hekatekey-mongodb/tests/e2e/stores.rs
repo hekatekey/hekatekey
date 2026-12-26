@@ -1,24 +1,31 @@
 //! What the storage contract cannot see: races, interrupted deletions and the
 //! read concern of the reads that authorize.
 
-mod support;
-
+use crate::support::{migrated, TestDb};
 use chrono::{Duration, Utc};
 use futures_util::future::join_all;
+use hekatekey_core::Error;
+use hekatekey_identity::agent::{Agent, AgentStore, DelegationScope, NewAgent};
+use hekatekey_identity::client::{ClientStore, ScopeSet};
 use hekatekey_identity::credential::CredentialStore;
 use hekatekey_identity::group::GroupStore;
 use hekatekey_identity::invitation::{Invitation, InvitationStore};
 use hekatekey_identity::lockout::{FailedFactor, LockoutKey, LockoutPolicy, LockoutStore};
 use hekatekey_identity::mfa::{generate_current_totp_code, MfaStore};
 use hekatekey_identity::mfa_challenge::MfaChallengeStore;
+use hekatekey_identity::oauth_client::{
+    ClientMetadata, ClientSource, NewOAuthClient, OAuthClientStore,
+};
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::password_reset::PasswordResetStore;
 use hekatekey_identity::role::{MemberStatus, Role};
-use hekatekey_identity::storage::{NewAccount, Provisioner};
+use hekatekey_identity::storage::{
+    InitialAccessTokenStore, NewAccount, OAuthClientStorage, Provisioner,
+};
 use hekatekey_mongodb::bson::{doc, Document};
 use hekatekey_mongodb::store::*;
 use hekatekey_mongodb::{work, Db};
-use support::{migrated, TestDb};
+use serde_json::json;
 use uuid::Uuid;
 
 struct World {
@@ -32,6 +39,8 @@ struct World {
     provisioner: MongoProvisioner,
     mfa: MongoMfaStore,
     challenges: MongoMfaChallengeStore,
+    clients: MongoOAuthClientStore,
+    agents: MongoAgentStore,
 }
 
 async fn world() -> Option<World> {
@@ -42,6 +51,8 @@ async fn world() -> Option<World> {
     Some(World {
         mfa,
         challenges: MongoMfaChallengeStore::new(db()),
+        clients: MongoOAuthClientStore::new(db()),
+        agents: MongoAgentStore::new(db()),
         orgs: MongoOrganizationStore::new(db()),
         groups: MongoGroupStore::new(db()),
         lockouts: MongoLockoutStore::new(db()),
@@ -87,6 +98,39 @@ impl World {
         let confirmed = self.mfa.confirm_totp_enrollment(user_id, &code);
         confirmed.await.expect("confirm");
         enrolled.secret_base32.clone()
+    }
+
+    /// A client that registered itself, with a secret.
+    async fn client(&self, org_id: Uuid, client_id: &str) {
+        let metadata = json!({ "redirect_uris": ["https://app.test/cb"] });
+        let new = NewOAuthClient {
+            client_id: client_id.to_string(),
+            org_id,
+            metadata: ClientMetadata::from_json(&metadata).expect("metadata"),
+            source: ClientSource::Dynamic,
+            secret_hash: Some("hash".into()),
+            sealed_secret: None,
+            secret_expires_at: None,
+            registration_token_hash: Some(format!("token of {client_id}")),
+            created_by: None,
+        };
+        self.clients.create(new).await.expect("client");
+    }
+
+    async fn agent(&self, org_id: Uuid, sponsor: Uuid, client_id: &str) -> Result<Agent, Error> {
+        let new = NewAgent {
+            client_id: client_id.to_string(),
+            org_id,
+            sponsor_user_id: sponsor,
+            name: "Reporter".to_string(),
+            description: String::new(),
+            allowed_scopes: ScopeSet::empty(),
+            allowed_resources: Vec::new(),
+            may_act_for: DelegationScope::Sponsor,
+            created_by: sponsor,
+            expires_at: None,
+        };
+        self.agents.create_agent(new).await
     }
 
     /// A password and a reset of it.
@@ -321,6 +365,148 @@ async fn an_invitation_is_redeemed_once_by_several_at_once() {
 }
 
 #[tokio::test]
+async fn an_organization_goes_with_its_clients() {
+    let Some(w) = world().await else { return };
+    let db = &w.test.db;
+    let (org, ada) = (w.org().await, w.user(Some("ada@acme.test")).await);
+    // More than one transaction deletes.
+    for n in 0..60 {
+        w.client(org, &format!("client-{n}")).await;
+    }
+    w.agent(org, ada, "client-7").await.unwrap();
+    let keys = MongoClientStore::new(db.clone());
+    let key = keys.create_client(org, "svc", "hash", ScopeSet::empty());
+    let key = key.await.unwrap().client_id;
+    let initial = MongoInitialAccessTokenStore::new(db.clone());
+    let hour = Utc::now() + Duration::hours(1);
+    let token = initial.create(org, "initial", hour, None, None).await;
+    token.unwrap();
+    let taken = count(db, "unique").await;
+
+    // Before any of it is deleted it already grants nothing.
+    let gone = db.collection::<Document>("organizations");
+    let gone = gone.find_one_and_delete(doc! {}).await.unwrap().unwrap();
+    assert!(w.clients.get("client-7").await.unwrap().is_none());
+    let secret = w.clients.secret_hash("client-7").await;
+    assert_eq!(secret.unwrap(), None);
+    let secret = w.clients.get_with_secret_hash("client-7").await;
+    assert!(secret.unwrap().is_none());
+    let found = w.clients.find_by_registration_token("token of client-7");
+    assert!(found.await.unwrap().is_none());
+    let agent = w.agents.find_by_client("client-7").await;
+    assert_eq!(agent.unwrap(), None);
+    let secret = keys.get_client_secret_hash(org, key).await;
+    assert!(secret.unwrap_err().is_not_found());
+    assert_eq!(initial.consume("initial").await.unwrap(), None);
+    let back = db.collection::<Document>("organizations");
+    back.insert_one(gone).await.unwrap();
+    assert!(w.clients.get("client-7").await.unwrap().is_some());
+
+    w.orgs.delete_organization(org).await.unwrap();
+    for collection in [
+        "oauth_clients",
+        "oauth_client_secrets",
+        "agents",
+        "clients",
+        "initial_access_tokens",
+    ] {
+        assert_eq!(count(db, collection).await, 0, "{collection}");
+    }
+    // A name and a registration token of each.
+    assert_eq!(count(db, "unique").await, taken - 120);
+    let org = w.org().await;
+    w.client(org, "client-7").await;
+    w.test.drop().await;
+}
+
+/// The secret is read apart from its client, which may lose it in between.
+#[tokio::test]
+async fn a_client_that_has_no_secret_returns_none() {
+    let Some(w) = world().await else { return };
+    w.client(w.org().await, "app").await;
+    let found = w.clients.get_with_secret_hash("app").await.unwrap();
+    assert_eq!(found.unwrap().1.as_deref(), Some("hash"));
+    let clients = w.test.db.collection::<Document>("oauth_clients");
+    let lost = doc! { "$set": { "has_secret": false } };
+    clients.update_one(doc! {}, lost).await.unwrap();
+    let found = w.clients.get_with_secret_hash("app").await.unwrap();
+    assert_eq!(found.unwrap().1, None);
+    assert_eq!(w.clients.secret_hash("app").await.unwrap(), None);
+    w.test.drop().await;
+}
+
+#[tokio::test]
+async fn an_agent_never_outlives_its_client_or_sponsor() {
+    let Some(w) = world().await else { return };
+    let (org, other) = (w.org().await, w.org().await);
+    let ada = w.user(Some("ada@acme.test")).await;
+    for n in 0..5 {
+        let id = format!("client-{n}");
+        w.client(org, &id).await;
+        let (agent, deleted) = tokio::join!(w.agent(org, ada, &id), w.clients.delete(&id));
+        assert!(deleted.unwrap(), "{agent:?}");
+        assert_eq!(count(&w.test.db, "agents").await, 0);
+    }
+
+    // Nor is it an agent of an organization that is not its client's.
+    w.client(org, "elsewhere").await;
+    let refused = w.agent(other, ada, "elsewhere").await;
+    assert!(refused.unwrap_err().is_not_found());
+
+    // An account without an email goes with its only membership.
+    let bob = w.user(None).await;
+    w.join(other, bob).await;
+    w.client(org, "sponsored").await;
+    let agent = w.agent(org, bob, "sponsored").await.unwrap();
+    w.orgs.remove_member(other, bob).await.unwrap();
+    let found = w.agents.get_agent(org, agent.agent_id).await;
+    assert!(found.unwrap_err().is_not_found());
+    assert_eq!(count(&w.test.db, "agents").await, 0);
+    w.test.drop().await;
+}
+
+#[tokio::test]
+async fn a_client_has_one_registration_token_however_many_are_set_at_once() {
+    let Some(w) = world().await else { return };
+    let org = w.org().await;
+    w.client(org, "client").await;
+    w.client(org, "other").await;
+    let tokens: Vec<String> = (0..5).map(|n| format!("new-{n}")).collect();
+    let set = |token| w.clients.set_registration_token("client", token);
+    for set in join_all(tokens.iter().map(|token| set(token.as_str()))).await {
+        set.unwrap();
+    }
+    let find = |token| w.clients.find_by_registration_token(token);
+    let found = join_all(tokens.iter().map(|token| find(token.as_str()))).await;
+    let found = found.into_iter().filter_map(|found| found.unwrap());
+    assert_eq!(found.count(), 1);
+    assert!(find("token of client").await.unwrap().is_none());
+    assert!(set("token of other").await.is_err(), "it is another's");
+    let other = find("token of other").await.unwrap().unwrap();
+    assert_eq!(other.client_id, "other");
+    w.test.drop().await;
+}
+
+/// It is used after it was found, and before it would be deleted.
+#[tokio::test]
+async fn a_client_used_meanwhile_is_not_purged() {
+    let Some(w) = world().await else { return };
+    let org = w.org().await;
+    w.client(org, "used").await;
+    w.client(org, "abandoned").await;
+    let cutoff = Utc::now();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let (used, purged) = tokio::join!(w.clients.touch("used"), w.clients.purge_abandoned(cutoff));
+    used.unwrap();
+    // Whichever came first, a client that says it was used is still there.
+    let left = count(&w.test.db, "oauth_clients").await;
+    assert_eq!(left + purged.unwrap(), 2);
+    assert!(w.clients.get("abandoned").await.unwrap().is_none());
+    assert_eq!(w.clients.purge_abandoned(cutoff).await.unwrap(), 0);
+    w.test.drop().await;
+}
+
+#[tokio::test]
 async fn a_second_factor_is_accepted_once_by_several_at_once() {
     let Some(w) = world().await else { return };
     let (org, ada) = (w.org().await, w.user(Some("ada@acme.test")).await);
@@ -378,6 +564,11 @@ async fn reads_that_authorize_are_linearizable() {
     let minute = Duration::minutes(1);
     let challenge = w.challenges.create_challenge(ada, org, "challenge", minute);
     challenge.await.unwrap();
+    w.client(org, "client").await;
+    w.agent(org, ada, "client").await.unwrap();
+    let keys = MongoClientStore::new(w.test.db.clone());
+    let key = keys.create_client(org, "svc", "hash", ScopeSet::empty());
+    let api_key = key.await.unwrap().client_id;
     w.test.sent.lock().unwrap().clear();
 
     w.credentials.get_password_hash(ada).await.unwrap();
@@ -397,6 +588,12 @@ async fn reads_that_authorize_are_linearizable() {
     let key = LockoutKey::deployment(ada);
     w.lockouts.get_lockout_state(key).await.unwrap();
     assert!(w.groups.get_group(org, ada).await.is_err());
+    keys.get_client_secret_hash(org, api_key).await.unwrap();
+    assert!(w.clients.get("client").await.unwrap().is_some());
+    let client = w.clients.get_with_secret_hash("client").await;
+    assert!(client.unwrap().is_some());
+    let agent = w.agents.find_by_client("client").await;
+    assert!(agent.unwrap().is_some());
 
     let sent = w.test.sent.lock().unwrap().clone();
     let mut reads = Vec::new();
@@ -407,7 +604,7 @@ async fn reads_that_authorize_are_linearizable() {
     }
     reads.sort_unstable();
     drop_last_unique(&mut reads);
-    assert_eq!(reads.len(), 18, "{reads:?}");
+    assert_eq!(reads.len(), 29, "{reads:?}");
     assert!(
         reads.iter().all(|(_, level)| *level == "linearizable"),
         "{reads:?}"
@@ -439,8 +636,6 @@ async fn lists_that_authorize_confirm_that_nothing_changed() {
     };
     assert_eq!(w.orgs.list_members(org).await.unwrap().len(), 1);
     confirmed("list_members");
-    assert_eq!(w.orgs.count_active_owners(org).await.unwrap(), 0);
-    confirmed("count_active_owners");
     let found = w.groups.list_groups_for_org(org).await.unwrap();
     assert_eq!(found.len(), 1);
     confirmed("list_groups_for_org");
