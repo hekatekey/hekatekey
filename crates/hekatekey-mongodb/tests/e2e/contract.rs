@@ -1,14 +1,12 @@
 //! The scenarios of the storage contract whose stores exist here. It becomes
 //! `identity_contract!` with the last one.
 
-mod support;
-
 use std::sync::Arc;
 
+use crate::support::{migrated, TestDb};
 use hekatekey_identity::mfa::MfaStore;
 use hekatekey_mongodb::store::*;
 use hekatekey_storage_contract::Stores;
-use support::{migrated, TestDb};
 
 struct Guard(TestDb);
 
@@ -44,6 +42,11 @@ async fn open() -> Option<(Stores, Guard)> {
         oauth_clients: Arc::new(MongoOAuthClientStore::new(db())),
         agents: Arc::new(MongoAgentStore::new(db())),
         initial_access_tokens: Arc::new(MongoInitialAccessTokenStore::new(db())),
+        signing_keys: Arc::new(MongoSigningKeyStore::new(db())),
+        authorization: Arc::new(MongoAuthorizationStore::new(db())),
+        pushed_requests: Arc::new(MongoPushedRequestStore::new(db())),
+        device: Arc::new(MongoDeviceAuthorizationStore::new(db())),
+        backchannel: Arc::new(MongoBackchannelStore::new(db())),
         ..hekatekey_postgres::storage(nowhere).into()
     };
     Some((stores, Guard(test)))
@@ -99,4 +102,15 @@ hekatekey_storage_contract::contract_tests! { open;
     clients::abandoned_registrations_are_swept,
     clients::initial_access_tokens_are_counted_atomically,
     clients::agents_are_disabled_once_and_go_with_their_client,
+    tokens::signing_keys_rotate_and_retire,
+    tokens::a_signing_key_is_published_before_it_signs,
+    grants::a_pushed_request_is_used_once,
+    grants::an_authorization_code_is_redeemed_once,
+    grants::a_code_and_its_replay_never_miss_each_other,
+    grants::consent_accumulates_scopes_until_it_is_revoked,
+    grants::an_organizations_resource_wins_over_a_global_one,
+    grants::a_device_is_approved_and_its_grant_used_once,
+    grants::polling_a_device_too_fast_slows_it_down,
+    grants::a_backchannel_request_is_decided_by_its_user,
+    grants::backchannel_deliveries_are_leased_retried_and_completed,
 }
