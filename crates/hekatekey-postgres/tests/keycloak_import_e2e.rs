@@ -772,7 +772,7 @@ async fn the_user_names_of_an_earlier_import_move_to_the_members() {
         .unwrap();
     }
     for _ in 0..2 {
-        let applied = "DELETE FROM hekatekey_schema_migrations WHERE version = '0019_user_names'";
+        let applied = "DELETE FROM hekatekey_schema_migrations WHERE version = '0018_user_names'";
         sqlx::raw_sql(applied).execute(&pool).await.unwrap();
         hekatekey_postgres::schema::migrate(&pool).await.unwrap();
     }

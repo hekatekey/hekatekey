@@ -27,6 +27,7 @@ use super::{
 };
 use crate::auth::admin_routes::sign_out_organization;
 use crate::oauth::resources::is_valid_slug;
+use crate::settings::{load_stored, OrganizationSettings};
 use crate::{HekatekeyState, Principal};
 
 /// The members of `smtpServer` that are never read back.
@@ -85,7 +86,7 @@ async fn org_signing_algorithm_override(
     else {
         return Ok(None);
     };
-    let settings: crate::settings::OrganizationSettings = serde_json::from_value(row.document)
+    let (settings, _) = load_stored::<OrganizationSettings>(&row.document)
         .map_err(|e| KcError::internal("reading organization settings", e))?;
     Ok(settings
         .signing_algorithm
@@ -254,14 +255,17 @@ async fn apply_settings(
     if !admin.operator {
         return Err(KcError::forbidden());
     }
-    let mut settings: crate::settings::OrganizationSettings = match state
+    let mut settings: OrganizationSettings = match state
         .settings
         .store
         .get(SettingsScope::Organization(org_id))
         .await?
     {
-        Some(row) => serde_json::from_value(row.document)
-            .map_err(|e| KcError::internal("reading organization settings", e))?,
+        Some(row) => {
+            load_stored(&row.document)
+                .map_err(|e| KcError::internal("reading organization settings", e))?
+                .0
+        }
         None => Default::default(),
     };
     if access_token_ttl.is_some() {
