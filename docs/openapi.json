@@ -13416,6 +13416,13 @@
             "description": "Authorization details types (RFC 9396) this organization accepts\nbesides the global ones; a type named in both uses this one.",
             "default": null
           },
+          "bruteForce": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The account lockout of this organization's members, instead of the\ndeployment's `lockout`: `protected`, `failureFactor`, `strategy`\n(`MULTIPLE` or `LINEAR`), `waitIncrementSeconds`,\n`maxFailureWaitSeconds`, `maxDeltaTimeSeconds`,\n`quickLoginCheckMilliseconds`, `minimumQuickLoginWaitSeconds`,\n`permanentLockout`, `maxTemporaryLockouts` and\n`maxSecondaryAuthFailures` (see docs/configuration.md)."
+          },
           "customDomain": {
             "type": [
               "string",
@@ -13511,6 +13518,14 @@
             ],
             "format": "int64",
             "description": "Second-factor wait for sign-ins into this organization (30 to 1800\nseconds).",
+            "default": null
+          },
+          "passwordPolicy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Password rules of this organization, on top of the deployment's\n`passwordPolicy`, in Keycloak's syntax: `length(12) and digits(1)`\n(see docs/configuration.md).",
             "default": null
           },
           "registrationEmailAsUsername": {
@@ -15468,6 +15483,19 @@
             ],
             "description": "`refresh_token`, `client_credentials` or\n`urn:ietf:params:oauth:grant-type:token-exchange`."
           },
+          "otp": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The same; read first."
+          },
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "redirect_uri": {
             "type": [
               "string",
@@ -15514,6 +15542,20 @@
               "string",
               "null"
             ]
+          },
+          "totp": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The one-time code of a user who has a second factor."
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `grant_type=password`, at a realm's token endpoint: the user's\nname or email, and their password."
           }
         }
       },

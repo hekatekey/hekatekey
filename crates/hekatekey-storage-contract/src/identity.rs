@@ -606,6 +606,41 @@ pub async fn authenticate_with_correct_wrong_and_unknown_credentials(stores: &St
     assert_eq!(rehash("first", "third").await, "second");
 }
 
+pub async fn previous_passwords_are_kept_newest_first(stores: &Stores) {
+    let store = stores.credentials.clone();
+    let user = stores
+        .orgs
+        .upsert_user(Uuid::now_v7(), Some("previous@acme.test"), None)
+        .await
+        .unwrap();
+    let id = user.user_id;
+    let kept = || async {
+        let kept = store.previous_passwords(id).await.unwrap();
+        let hashes: Vec<String> = kept.into_iter().map(|p| p.password_hash).collect();
+        hashes
+    };
+
+    // Nothing to keep yet.
+    assert_eq!(store.password_set_at(id).await.unwrap(), None);
+    store.retire_password(id, 3).await.unwrap();
+    assert!(kept().await.is_empty());
+
+    for hash in ["one", "two", "three", "four"] {
+        store.retire_password(id, 2).await.unwrap();
+        store.set_password_hash(id, hash).await.unwrap();
+    }
+    assert_eq!(kept().await, ["three", "two"]);
+
+    // Hashing it again is not setting it.
+    let set_at = store.password_set_at(id).await.unwrap();
+    assert!(set_at.is_some());
+    store.rehash_password(id, "four", "4").await.unwrap();
+    assert_eq!(store.password_set_at(id).await.unwrap(), set_at);
+
+    store.retire_password(id, 0).await.unwrap();
+    assert!(kept().await.is_empty());
+}
+
 /// A session, once created, is active; once revoked, `get_session` still
 /// returns the row (see `SessionStore::get_session`'s doc comment) but
 /// `is_session_active` now says no — and a second revoke call is a

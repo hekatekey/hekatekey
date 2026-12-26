@@ -338,10 +338,13 @@ pub(super) async fn needs_fresh_login(
     }
     // Keycloak's `maxAuthAge` of an application-initiated action
     // (`RequiredActionProvider.getMaxAuthAge`, 300 s by default).
-    if crate::ui::required_action::RequiredAction::requested(request)
-        .is_some_and(|action| action.needs_recent_login(session.auth_time, Utc::now()))
-    {
-        return Ok(true);
+    if let Some(action) = crate::ui::required_action::RequiredAction::requested(request) {
+        if action
+            .needs_login(state, session.org_id, session.auth_time)
+            .await?
+        {
+            return Ok(true);
+        }
     }
     // A Service Provider serves one organization: whoever is signed in
     // without belonging to it can still sign in as someone who does.
@@ -552,6 +555,28 @@ pub(crate) async fn advance(
     // API, which cannot set the cookie: the browser establishes it when it
     // resumes, after consent).
     let session_id = establish_session(state, client_ctx, flow, &identity, org_id).await?;
+
+    // An expired password is changed before anything is granted. Someone an
+    // identity provider signed in did not use it.
+    if identity.federated_org.is_none() {
+        let expired = crate::ui::required_action::password_expired(
+            state,
+            flow,
+            identity.user_id,
+            org_id,
+            session_id,
+        );
+        if let Some(step) = expired.await? {
+            if prompt_none {
+                return Err(error(
+                    flow,
+                    "interaction_required",
+                    "the user must change their password",
+                ));
+            }
+            return Ok(step);
+        }
+    }
 
     // A sign-in for a backchannel approval ends here: the approval page
     // (which asks the question itself) takes over, now signed in.

@@ -177,7 +177,7 @@ issuer = "http://127.0.0.1:{port}"
         0
     );
 
-    // The import, with the realm's brute-force detection as lockout.
+    // The import, with the realm's deployment-wide settings.
     let mut real = import.to_vec();
     real.push("--apply-global-settings");
     let (code, text) = run(&real, &dir);

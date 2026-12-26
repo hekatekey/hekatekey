@@ -192,6 +192,7 @@ pub(crate) async fn second_factor(
             state,
             pending.user_id,
             Some(challenge.org_id),
+            hekatekey_identity::lockout::FailedFactor::Second,
             client_ctx,
         )
         .await;

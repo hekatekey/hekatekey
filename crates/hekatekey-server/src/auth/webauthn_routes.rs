@@ -43,6 +43,8 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use hekatekey_identity::lockout::FailedFactor;
+
 use super::login_hardening::{
     enforce_rate_limit, is_account_locked, record, record_credential_failure, record_sign_in,
     ClientContext,
@@ -717,7 +719,7 @@ pub async fn login_passkey_finish(
                     })),
             )
             .await;
-            record_credential_failure(auth, user_id, None, &client).await;
+            record_credential_failure(auth, user_id, None, FailedFactor::Password, &client).await;
             record(
                 auth,
                 client
@@ -732,7 +734,7 @@ pub async fn login_passkey_finish(
             return Err(unauthorized("invalid passkey assertion"));
         }
         Err(_) => {
-            record_credential_failure(auth, user_id, None, &client).await;
+            record_credential_failure(auth, user_id, None, FailedFactor::Password, &client).await;
             record(
                 auth,
                 client

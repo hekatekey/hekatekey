@@ -49,6 +49,7 @@
 //! module's own doc comment is the one that predates it.)
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -299,6 +300,25 @@ pub trait CredentialStore: Send + Sync {
     /// this defensively ("make sure this user can't password-login anymore")
     /// without first checking whether a password was ever set.
     async fn delete_password_hash(&self, user_id: Uuid) -> Result<(), Error>;
+
+    /// When the password was last set. Storing the same one hashed again
+    /// ([`CredentialStore::rehash_password`]) does not count.
+    async fn password_set_at(&self, user_id: Uuid) -> Result<Option<DateTime<Utc>>, Error>;
+
+    /// Keep the current hash, if there is one, among the previous passwords,
+    /// before it is replaced: the newest `keep` stay, the rest is forgotten.
+    async fn retire_password(&self, user_id: Uuid, keep: usize) -> Result<(), Error>;
+
+    /// The previous passwords, the most recently retired first. The same
+    /// trust boundary as [`CredentialStore::get_password_hash`].
+    async fn previous_passwords(&self, user_id: Uuid) -> Result<Vec<PreviousPassword>, Error>;
+}
+
+/// A password an account used before.
+#[derive(Clone)]
+pub struct PreviousPassword {
+    pub password_hash: String,
+    pub set_at: DateTime<Utc>,
 }
 
 /// Resolves `(email, password)` to an authenticated [`User`] — the

@@ -92,8 +92,8 @@ impl std::fmt::Debug for GeneratedSecret {
 pub struct ImportRun {
     /// Roll back at the end.
     pub dry_run: bool,
-    /// Also write the deployment-wide settings (lockout, signup, secure
-    /// cookies), which affect every organization.
+    /// Also write the deployment-wide settings (signup, secure cookies),
+    /// which affect every organization.
     pub apply_global_settings: bool,
 }
 

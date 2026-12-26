@@ -66,6 +66,7 @@ const EXTRA_KEYS: &[&str] = &[
 ];
 
 const GRANT_CODE: &str = "authorization_code";
+const GRANT_PASSWORD: &str = "password";
 const GRANT_REFRESH: &str = "refresh_token";
 const GRANT_CLIENT_CREDENTIALS: &str = "client_credentials";
 
@@ -283,7 +284,7 @@ pub(super) fn representation(
         "webOrigins": web_origins,
         "standardFlowEnabled": grants.iter().any(|g| g == GRANT_CODE),
         "implicitFlowEnabled": false,
-        "directAccessGrantsEnabled": false,
+        "directAccessGrantsEnabled": grants.iter().any(|g| g == GRANT_PASSWORD),
         "serviceAccountsEnabled": grants.iter().any(|g| g == GRANT_CLIENT_CREDENTIALS),
         "consentRequired": !policy.first_party,
         "frontchannelLogout": frontchannel_logout(&metadata, extras),
@@ -406,12 +407,6 @@ fn apply(body: &Map<String, Value>, base: Parts) -> KcResult<Parts> {
             "the implicit flow is not supported (OAuth 2.1 removes it)",
         ));
     }
-    if flag(body, "directAccessGrantsEnabled") == Some(true) {
-        return Err(KcError::bad_request(
-            "direct access grants (the password grant) are not offered to clients: OAuth 2.1 \
-             removes them",
-        ));
-    }
     if flag(body, "bearerOnly") == Some(true) {
         return Err(KcError::not_implemented(
             "bearer-only clients are not supported: register the API as a resource instead",
@@ -430,14 +425,18 @@ fn apply(body: &Map<String, Value>, base: Parts) -> KcResult<Parts> {
         .unwrap_or_else(|| vec![GRANT_CODE.to_string(), GRANT_REFRESH.to_string()]);
     let standard = flag(body, "standardFlowEnabled")
         .unwrap_or_else(|| current_grants.iter().any(|g| g == GRANT_CODE));
+    let direct = flag(body, "directAccessGrantsEnabled")
+        .unwrap_or_else(|| current_grants.iter().any(|g| g == GRANT_PASSWORD));
     let service = flag(body, "serviceAccountsEnabled")
         .unwrap_or_else(|| current_grants.iter().any(|g| g == GRANT_CLIENT_CREDENTIALS));
     if standard != current_grants.iter().any(|g| g == GRANT_CODE)
+        || direct != current_grants.iter().any(|g| g == GRANT_PASSWORD)
         || !metadata.contains_key("grant_types")
     {
         metadata.insert("grant_types".into(), json!(current_grants));
         set_grant(&mut metadata, GRANT_CODE, standard);
-        set_grant(&mut metadata, GRANT_REFRESH, standard);
+        set_grant(&mut metadata, GRANT_PASSWORD, direct);
+        set_grant(&mut metadata, GRANT_REFRESH, standard || direct);
     }
     set_grant(&mut metadata, GRANT_CLIENT_CREDENTIALS, service);
     if !standard {
@@ -516,7 +515,8 @@ fn apply(body: &Map<String, Value>, base: Parts) -> KcResult<Parts> {
         .map_err(KcError::bad_request)?;
     if metadata.get("grant_types") == Some(&json!([])) {
         return Err(KcError::bad_request(
-            "a client needs a flow: the standard flow, service accounts, device or CIBA",
+            "a client needs a flow: the standard flow, direct access grants, service accounts, \
+             device or CIBA",
         ));
     }
 
@@ -676,9 +676,14 @@ pub(super) async fn create(
         )?;
         parts
     };
-    let metadata = prepare_metadata(&state, &settings, &wanted)
-        .await
-        .map_err(|reply| KcError::raw(reply.into_response()))?;
+    let metadata = prepare_metadata(
+        &state,
+        &settings,
+        &wanted,
+        &crate::clients::administrator_policy(&settings),
+    )
+    .await
+    .map_err(|reply| KcError::raw(reply.into_response()))?;
     let secret = if metadata.auth_method().uses_secret() {
         let plaintext = body
             .get("secret")
@@ -827,9 +832,14 @@ pub(super) async fn update(
             }
         }
     }
-    let metadata = prepare_metadata(&state, &settings, &wanted)
-        .await
-        .map_err(|reply| KcError::raw(reply.into_response()))?;
+    let metadata = prepare_metadata(
+        &state,
+        &settings,
+        &wanted,
+        &crate::clients::administrator_policy(&settings),
+    )
+    .await
+    .map_err(|reply| KcError::raw(reply.into_response()))?;
     let wants_secret = metadata.auth_method().uses_secret();
     let given = body
         .get("secret")

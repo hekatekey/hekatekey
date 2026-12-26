@@ -269,6 +269,7 @@ pub(crate) async fn prepare_metadata(
     state: &HekatekeyState,
     settings: &EffectiveSettings,
     body: &Map<String, Value>,
+    policy: &hekatekey_identity::oauth_client::RegistrationPolicy,
 ) -> Result<ClientMetadata, Reply> {
     let merged = match body.get("software_statement") {
         Some(Value::String(raw)) => {
@@ -297,8 +298,7 @@ pub(crate) async fn prepare_metadata(
         None => body.clone(),
     };
     let metadata = ClientMetadata::from_json(&Value::Object(merged)).map_err(registration_error)?;
-    let metadata =
-        validate_metadata(metadata, &registration_policy(settings)).map_err(registration_error)?;
+    let metadata = validate_metadata(metadata, policy).map_err(registration_error)?;
     if let Some(uri) = &metadata.sector_identifier_uri {
         let (document, _) = get_json(
             state.oauth.fetcher.as_ref(),
@@ -696,7 +696,8 @@ async fn register(
     let body = json_body(headers, body)?;
     let (org_id, with_token) = registration_org(state, headers, &global).await?;
     let settings = state.org_settings(org_id).await.map_err(Reply::from)?;
-    let metadata = prepare_metadata(state, &settings, &body).await?;
+    let metadata =
+        prepare_metadata(state, &settings, &body, &registration_policy(&settings)).await?;
     if !with_token {
         check_open_registration_grants(&metadata, None)?;
     }
@@ -930,7 +931,8 @@ async fn update(
         .org_id
         .ok_or_else(|| server_error("updating a client", "client without organization"))?;
     let settings = state.org_settings(org_id).await.map_err(Reply::from)?;
-    let metadata = prepare_metadata(state, &settings, &body).await?;
+    let metadata =
+        prepare_metadata(state, &settings, &body, &registration_policy(&settings)).await?;
     check_open_registration_grants(&metadata, Some(&client.metadata))?;
     let new_secret =
         reconcile_secret(state, &client, &metadata, settings.clients.secret_ttl).await?;

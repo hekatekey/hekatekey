@@ -10,6 +10,7 @@ use hekatekey_identity::client::{ScopeCatalog, ScopeSet};
 use hekatekey_identity::lockout::LockoutPolicy;
 use hekatekey_identity::password_policy::PasswordPolicy;
 use hekatekey_identity::password_reset::DEFAULT_PASSWORD_RESET_TTL_MINUTES;
+use hekatekey_identity::password_rules::PasswordRules;
 use hekatekey_identity::rate_limit::RateLimitPolicy;
 use hekatekey_identity::refresh::RefreshPolicy;
 use hekatekey_identity::role::Role;
@@ -83,6 +84,7 @@ impl GlobalSettings {
             user_link_ttl: Duration::minutes(DEFAULT_PASSWORD_RESET_TTL_MINUTES),
             admin_link_ttl: Duration::minutes(DEFAULT_PASSWORD_RESET_TTL_MINUTES),
             login_with_email_allowed: true,
+            password_rules: PasswordRules::default(),
             registration_email_as_username: false,
             logout: self.logout.to_effective(),
             password_policy: PasswordPolicy {
@@ -120,11 +122,12 @@ impl GlobalSettings {
 
     fn to_hardening_config(&self) -> LoginHardeningConfig {
         LoginHardeningConfig {
-            lockout: LockoutPolicy {
+            lockout: Some(LockoutPolicy {
                 max_failed_attempts: self.lockout.max_failures,
                 lockout_duration: Duration::seconds(self.lockout.lock_seconds),
                 reset_window: Duration::seconds(self.lockout.window_seconds),
-            },
+                growth: None,
+            }),
             rate_limit: RateLimitPolicy {
                 max_requests: self.rate_limit.max_requests,
                 window: Duration::seconds(self.rate_limit.window_seconds),
@@ -219,6 +222,13 @@ impl OrganizationSettings {
         let mut effective = global.clone();
         if let Some(own) = &self.sessions {
             effective.tokens.sessions = own.apply(&global.tokens.sessions);
+        }
+        if let Some(own) = &self.brute_force {
+            effective.hardening.lockout = own.policy();
+        }
+        // Checked when it was written.
+        if let Some(Ok(rules)) = self.password_policy.as_deref().map(PasswordRules::parse) {
+            effective.password_rules = rules;
         }
         let code = self.authorization_code_ttl_seconds;
         for (value, own) in [
@@ -315,6 +325,9 @@ impl OrganizationSettings {
 pub struct EffectiveSettings {
     pub auth: AuthConfig,
     pub hardening: LoginHardeningConfig,
+    /// An organization's own password rules (none for the deployment, whose
+    /// policy applies anyway).
+    pub password_rules: PasswordRules,
     pub tokens: TokenSettings,
     /// Per-address limit on the OAuth endpoints.
     pub oauth_rate_limit: RateLimitPolicy,

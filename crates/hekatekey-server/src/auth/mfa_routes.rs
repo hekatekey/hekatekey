@@ -34,6 +34,8 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use hekatekey_identity::lockout::FailedFactor;
+
 use super::login_hardening::{
     enforce_rate_limit, is_account_locked, record, record_credential_failure, record_sign_in,
     ClientContext,
@@ -225,7 +227,11 @@ async fn require_step_up(
     if passed {
         return Ok(());
     }
-    record_credential_failure(auth, user.user_id, Some(user.org_id), client).await;
+    let factor = match password {
+        Some(_) => FailedFactor::Password,
+        None => FailedFactor::Second,
+    };
+    record_credential_failure(auth, user.user_id, Some(user.org_id), factor, client).await;
     Err(unauthorized(if password.is_some() {
         "wrong password"
     } else {
@@ -343,7 +349,14 @@ pub async fn verify_mfa(
         {
             tracing::warn!(error = %e, "could not count a wrong MFA code");
         }
-        record_credential_failure(auth, user_id, Some(challenge.org_id), &client).await;
+        record_credential_failure(
+            auth,
+            user_id,
+            Some(challenge.org_id),
+            FailedFactor::Second,
+            &client,
+        )
+        .await;
         record(
             auth,
             client

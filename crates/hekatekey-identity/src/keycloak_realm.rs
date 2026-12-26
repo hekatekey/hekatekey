@@ -8,6 +8,7 @@
 use chrono::Duration;
 use serde_json::{json, Map, Value};
 
+use crate::password_rules::PasswordRules;
 use crate::session_lifetimes::{
     ClientLifetimes, LifetimeOverrides, SessionLifetimes, MAX_LIFETIME_SECONDS,
 };
@@ -42,6 +43,19 @@ const REALM_KNOWN: &[&str] = &[
     "loginWithEmailAllowed",
     "registrationEmailAsUsername",
     "duplicateEmailsAllowed",
+    "bruteForceProtected",
+    "permanentLockout",
+    "maxTemporaryLockouts",
+    "bruteForceStrategy",
+    "maxFailureWaitSeconds",
+    "minimumQuickLoginWaitSeconds",
+    "waitIncrementSeconds",
+    "quickLoginCheckMilliSeconds",
+    "maxDeltaTimeSeconds",
+    "failureFactor",
+    "maxSecondaryAuthFailures",
+    // Its rules without effect are found in `realm_without_effect`.
+    "passwordPolicy",
     // Kept, and searched for in the attributes below.
     "attributes",
     // Read-only in Keycloak: it computes them.
@@ -112,19 +126,7 @@ const REALM_INERT: Inert = &[
     ("editUsernameAllowed", FALSE),
     ("userCacheEnabled", &["true", "false"]),
     ("realmCacheEnabled", &["true", "false"]),
-    ("bruteForceProtected", TRUE),
-    ("permanentLockout", FALSE),
-    ("maxTemporaryLockouts", ZERO),
-    ("bruteForceStrategy", &[]),
-    ("maxFailureWaitSeconds", &[]),
-    ("minimumQuickLoginWaitSeconds", &[]),
-    ("waitIncrementSeconds", &[]),
-    ("quickLoginCheckMilliSeconds", &[]),
-    ("maxDeltaTimeSeconds", &[]),
-    ("failureFactor", &[]),
-    ("maxSecondaryAuthFailures", &[]),
     ("requiredCredentials", &["[]", r#"["password"]"#]),
-    ("passwordPolicy", EMPTY),
     ("otpPolicyType", &["\"totp\""]),
     ("otpPolicyAlgorithm", &["\"HmacSHA1\""]),
     ("otpPolicyInitialCounter", ZERO),
@@ -398,6 +400,10 @@ fn without_effect(body: &Map<String, Value>, fields: Inert, attributes: Inert) -
 /// does not do.
 pub fn realm_without_effect(body: &Map<String, Value>) -> Vec<String> {
     let mut out = without_effect(body, REALM_INERT, REALM_ATTRIBUTES);
+    let policy = body.get("passwordPolicy").and_then(Value::as_str);
+    if let Some(Ok(rules)) = policy.map(PasswordRules::parse) {
+        out.extend(rules.inert().iter().map(|r| format!("passwordPolicy.{r}")));
+    }
     let given = body.get("attributes").and_then(Value::as_object);
     for name in given.into_iter().flat_map(Map::keys) {
         // A field written as an attribute, or a security header.

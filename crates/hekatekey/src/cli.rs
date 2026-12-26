@@ -146,9 +146,8 @@ pub struct ImportKeycloakArgs {
     /// The organization slug, when the realm name is not a valid one.
     #[arg(long)]
     pub slug: Option<String>,
-    /// Also write the realm's deployment-wide settings (brute-force
-    /// detection as lockout, registration as signup, secure cookies). They
-    /// apply to every organization.
+    /// Also write the realm's deployment-wide settings (registration as
+    /// signup, secure cookies). They apply to every organization.
     #[arg(long)]
     pub apply_global_settings: bool,
     /// Report format.

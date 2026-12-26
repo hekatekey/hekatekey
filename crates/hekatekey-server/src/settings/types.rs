@@ -483,6 +483,19 @@ pub struct OrganizationSettings {
     /// longer value is capped at the global one when used, because signing
     /// keys are retired on the global lifetime's schedule.
     pub access_token_ttl_seconds: Option<i64>,
+    /// Password rules of this organization, on top of the deployment's
+    /// `passwordPolicy`, in Keycloak's syntax: `length(12) and digits(1)`
+    /// (see docs/configuration.md).
+    pub password_policy: Option<String>,
+    /// The account lockout of this organization's members, instead of the
+    /// deployment's `lockout`: `protected`, `failureFactor`, `strategy`
+    /// (`MULTIPLE` or `LINEAR`), `waitIncrementSeconds`,
+    /// `maxFailureWaitSeconds`, `maxDeltaTimeSeconds`,
+    /// `quickLoginCheckMilliseconds`, `minimumQuickLoginWaitSeconds`,
+    /// `permanentLockout`, `maxTemporaryLockouts` and
+    /// `maxSecondaryAuthFailures` (see docs/configuration.md).
+    #[schema(value_type = Option<Object>)]
+    pub brute_force: Option<hekatekey_identity::brute_force::BruteForce>,
     /// `ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`: the
     /// algorithm access tokens of this organization are signed with. Also
     /// becomes this organization's default for signed responses unless

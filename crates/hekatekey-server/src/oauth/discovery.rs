@@ -25,7 +25,7 @@ use axum::Json;
 use hekatekey_identity::client::ScopeSet;
 use hekatekey_identity::client_assertion::ID_JAG_PROFILE;
 use hekatekey_identity::jose::JwsAlgorithm;
-use hekatekey_identity::oauth_client::GRANT_JWT_BEARER;
+use hekatekey_identity::oauth_client::{GRANT_JWT_BEARER, GRANT_PASSWORD};
 use hekatekey_identity::oidc::{ACR_VALUES, OPENID_SCOPES};
 use hekatekey_identity::signing_key::SigningAlgorithm;
 use serde::Serialize;
@@ -220,6 +220,9 @@ pub fn discovery_document(
         "client_credentials",
         GRANT_JWT_BEARER,
     ]);
+    if crate::keycloak::current().is_some() {
+        grant_types.push(GRANT_PASSWORD.to_string());
+    }
     if config.settings.exchange.enabled {
         grant_types.push(hekatekey_identity::delegation::TOKEN_EXCHANGE_GRANT.to_string());
     }
@@ -339,6 +342,9 @@ pub fn restrict_to_fapi(document: &mut DiscoveryDocument, profile: crate::fapi::
     signed(&mut document.authorization_signing_alg_values_supported);
     signed(&mut document.introspection_signing_alg_values_supported);
     document.require_pushed_authorization_requests = true;
+    document
+        .grant_types_supported
+        .retain(|grant| grant != GRANT_PASSWORD);
     // FAPI-CIBA §5.2.2: poll and ping, signed with PS256, ES256 or EdDSA
     // (see `crate::oauth::ciba`).
     if let Some(modes) = document

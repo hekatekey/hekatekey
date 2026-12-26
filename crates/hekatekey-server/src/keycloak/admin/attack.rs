@@ -2,9 +2,12 @@
 //! account lockout of the realm's members (Keycloak
 //! `AttackDetectionResource.java:83-185`).
 //!
-//! Hekatekey's lockout is always on and counts failures per account, so
-//! `disabled` is a temporary lock (`failedLoginNotBefore` its end, in
-//! seconds) and never a permanent one. `lastIPFailure` is the address of
+//! Failures are counted per account: one that belongs to several realms
+//! follows the deployment's lockout, and only an operator may clear it.
+//! `disabled` is a lock, temporary (`failedLoginNotBefore` its end, in
+//! seconds) or permanent (the largest number of seconds there is); clearing
+//! ends either, where Keycloak disables the user on a permanent one and
+//! leaves enabling them to the administrator. `lastIPFailure` is the address of
 //! the last failed sign-in in the audit log.
 
 use axum::extract::{Path, State};
@@ -18,6 +21,7 @@ use uuid::Uuid;
 
 use super::users::{all_records, record};
 use super::{millis, Admin, KcError, KcResult};
+use crate::auth::login_hardening::lockout_policy;
 use crate::HekatekeyState;
 
 /// Whether `user_id` belongs to more than one organization. Lockout state
@@ -41,7 +45,17 @@ pub(super) async fn user_status(
         .lockouts
         .get_lockout_state(user.user_id)
         .await?;
-    let policy = state.global_settings().await?.hardening.lockout;
+    let Some(policy) = lockout_policy(&state, user.user_id).await? else {
+        return Ok(Json(json!({
+            "disabled": false,
+            "numFailures": 0,
+            "numSecondaryAuthFailures": 0,
+            "numTemporaryLockouts": 0,
+            "lastFailure": 0,
+            "lastIPFailure": "n/a",
+            "failedLoginNotBefore": 0,
+        })));
+    };
     let now = Utc::now();
     let failures = effective_failed_attempts(&lockout, &policy, now);
     let locked = is_locked(&lockout, now);
@@ -81,8 +95,8 @@ pub(super) async fn user_status(
     Ok(Json(json!({
         "disabled": locked,
         "numFailures": failures,
-        "numSecondaryAuthFailures": 0,
-        "numTemporaryLockouts": u32::from(locked),
+        "numSecondaryAuthFailures": lockout.second_factor_failures,
+        "numTemporaryLockouts": lockout.temporary_lockouts,
         "lastFailure": match (failures, lockout.last_failed_at) {
             (0, _) | (_, None) => 0,
             (_, Some(at)) => millis(at),
@@ -92,6 +106,7 @@ pub(super) async fn user_status(
             (_, Some(ip)) => ip,
         },
         "failedLoginNotBefore": match lockout.locked_until {
+            _ if lockout.permanent => i64::MAX,
             Some(until) if locked => until.timestamp(),
             _ => 0,
         },

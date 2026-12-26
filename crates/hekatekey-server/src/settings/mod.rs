@@ -64,7 +64,7 @@ mod tests {
         assert_eq!(effective.auth.signup, auth.signup);
         assert_eq!(effective.auth.mailer, auth.mailer);
         assert!(!effective.auth.secure_cookies);
-        assert_eq!(effective.hardening.lockout, LockoutPolicy::default());
+        assert_eq!(effective.hardening.lockout, Some(LockoutPolicy::default()));
         assert_eq!(
             effective.hardening.rate_limit,
             LoginHardeningConfig::default().rate_limit

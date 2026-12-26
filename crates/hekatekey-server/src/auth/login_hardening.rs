@@ -35,7 +35,9 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{Duration, Utc};
 use hekatekey_identity::audit::{AuditEventType, AuditStore, NewAuditEvent};
-use hekatekey_identity::lockout::{is_locked, LockoutPolicy, LockoutStore};
+use hekatekey_identity::lockout::{
+    is_locked, FailedFactor, LockoutPolicy, LockoutState, LockoutStore,
+};
 use hekatekey_identity::mfa::MfaStore;
 use hekatekey_identity::mfa_challenge::DEFAULT_MFA_CHALLENGE_TTL_SECS;
 use hekatekey_identity::org_store::User;
@@ -61,8 +63,8 @@ pub(crate) const WRONG_CREDENTIALS: &str = "wrong email or password";
 #[derive(Debug, Clone)]
 pub struct LoginHardeningConfig {
     /// When an account locks and for how long (5 failures within 30
-    /// minutes lock it for 15, by default).
-    pub lockout: LockoutPolicy,
+    /// minutes lock it for 15, by default). `None`: never.
+    pub lockout: Option<LockoutPolicy>,
     /// Per client address, per endpoint (30 requests per 5 minutes by
     /// default).
     pub rate_limit: RateLimitPolicy,
@@ -78,7 +80,7 @@ pub struct LoginHardeningConfig {
 impl Default for LoginHardeningConfig {
     fn default() -> Self {
         LoginHardeningConfig {
-            lockout: LockoutPolicy::default(),
+            lockout: Some(LockoutPolicy::default()),
             rate_limit: RateLimitPolicy {
                 max_requests: 30,
                 window: Duration::seconds(300),
@@ -354,6 +356,23 @@ pub(crate) async fn record(auth: &HekatekeyState, event: NewAuditEvent) {
 
 // ── lockout ──────────────────────────────────────────────────────────────
 
+/// The policy that locks `user_id`, if any does. An account of one
+/// organization follows that organization's settings; one shared by several,
+/// the deployment's, so that none of them decides for the others.
+pub(crate) async fn lockout_policy(
+    auth: &HekatekeyState,
+    user_id: Uuid,
+) -> Result<Option<LockoutPolicy>, ApiError> {
+    let organizations = auth.orgs.list_organizations_for_user(user_id).await;
+    let organizations =
+        organizations.map_err(|e| internal_error("listing a user's organizations", e))?;
+    let settings = match organizations.as_slice() {
+        [only] => auth.org_settings(only.org_id).await?,
+        _ => auth.global_settings().await?,
+    };
+    Ok(settings.hardening.lockout)
+}
+
 /// Count a failed credential check (password or second factor) against
 /// `user_id`, and record `locked_out` when this one locked the account.
 /// Errors are logged, not returned: the caller is already answering "no".
@@ -361,11 +380,13 @@ pub(crate) async fn record_credential_failure(
     auth: &HekatekeyState,
     user_id: Uuid,
     org_id: Option<Uuid>,
+    factor: FailedFactor,
     client: &ClientContext,
 ) {
     let hardening = &auth.hardening;
-    let policy = match auth.global_settings().await {
-        Ok(settings) => settings.hardening.lockout,
+    let policy = match lockout_policy(auth, user_id).await {
+        Ok(Some(policy)) => policy,
+        Ok(None) => return,
         Err(_) => {
             tracing::warn!(
                 "settings unavailable; counting the failure under the default lockout policy"
@@ -375,7 +396,7 @@ pub(crate) async fn record_credential_failure(
     };
     match hardening
         .lockouts
-        .record_failed_attempt(user_id, &policy, Utc::now())
+        .record_failed_attempt(user_id, &policy, factor, Utc::now())
         .await
     {
         Ok(outcome) if outcome.newly_locked => {
@@ -389,6 +410,7 @@ pub(crate) async fn record_credential_failure(
                     .metadata(serde_json::json!({
                         "attempts": outcome.state.failed_attempts,
                         "lockedUntil": outcome.state.locked_until,
+                        "permanent": outcome.state.permanent,
                     })),
             )
             .await;
@@ -404,13 +426,26 @@ pub(crate) async fn is_account_locked(
     auth: &HekatekeyState,
     user_id: Uuid,
 ) -> Result<bool, ApiError> {
-    let state = auth
-        .hardening
-        .lockouts
-        .get_lockout_state(user_id)
-        .await
-        .map_err(|e| internal_error("reading the account lockout", e))?;
-    Ok(is_locked(&state, Utc::now()))
+    let policy = lockout_policy(auth, user_id).await?;
+    let state = lockout_state(auth, user_id).await?;
+    Ok(policy.is_some() && is_locked(&state, Utc::now()))
+}
+
+pub(crate) async fn lockout_state(
+    auth: &HekatekeyState,
+    user_id: Uuid,
+) -> Result<LockoutState, ApiError> {
+    let state = auth.hardening.lockouts.get_lockout_state(user_id).await;
+    state.map_err(|e| internal_error("reading the account lockout", e))
+}
+
+/// End what a forgotten password locked, once its owner set another. A
+/// permanent lock is an administrator's to end.
+pub(crate) async fn clear_after_reset(auth: &HekatekeyState, user_id: Uuid) {
+    match lockout_state(auth, user_id).await {
+        Ok(state) if state.permanent => {}
+        _ => clear_failures(auth, user_id).await,
+    }
 }
 
 /// Forget failed attempts after a completed sign-in. Logged, not returned:
@@ -467,7 +502,8 @@ pub(crate) async fn check_password(
         }
         (None, false) => {
             if let Some(user_id) = known_id {
-                record_credential_failure(auth, user_id, None, client).await;
+                record_credential_failure(auth, user_id, None, FailedFactor::Password, client)
+                    .await;
             }
             record(
                 auth,
@@ -529,7 +565,7 @@ mod tests {
     #[test]
     fn defaults_match_the_documented_policy() {
         let config = LoginHardeningConfig::default();
-        assert_eq!(config.lockout, LockoutPolicy::default());
+        assert_eq!(config.lockout, Some(LockoutPolicy::default()));
         assert_eq!(config.rate_limit.max_requests, 30);
         assert_eq!(config.rate_limit.window, Duration::seconds(300));
         assert!(

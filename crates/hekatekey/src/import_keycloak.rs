@@ -164,7 +164,7 @@ pub async fn import_keycloak(args: ImportKeycloakArgs) -> Result<ExitCode, Strin
         .await
         .map_err(|e| format!("reading the settings: {e}"))?
         .global();
-    let policy = hekatekey_server::clients::registration_policy(&settings);
+    let policy = hekatekey_server::clients::administrator_policy(&settings);
     let summary = import(
         &pool,
         &plan,

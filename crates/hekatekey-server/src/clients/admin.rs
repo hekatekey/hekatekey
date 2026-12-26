@@ -257,9 +257,14 @@ pub async fn create_client(
     require_client_admin(&state, &user, org_id).await?;
     let body = body_object(body)?;
     let settings = state.org_settings(org_id).await?;
-    let metadata = prepare_metadata(&state, &settings, &body)
-        .await
-        .map_err(AdminError::Response)?;
+    let metadata = prepare_metadata(
+        &state,
+        &settings,
+        &body,
+        &crate::clients::administrator_policy(&settings),
+    )
+    .await
+    .map_err(AdminError::Response)?;
     let client_id = generate_client_id();
     let secret = if metadata.auth_method().uses_secret() {
         let seal = metadata.auth_method() == TokenEndpointAuthMethod::ClientSecretJwt;
@@ -357,9 +362,14 @@ pub async fn update_client(
     let client = load(&state, org_id, &client_id).await?;
     let body = body_object(body)?;
     let settings = state.org_settings(org_id).await?;
-    let metadata = prepare_metadata(&state, &settings, &body)
-        .await
-        .map_err(AdminError::Response)?;
+    let metadata = prepare_metadata(
+        &state,
+        &settings,
+        &body,
+        &crate::clients::administrator_policy(&settings),
+    )
+    .await
+    .map_err(AdminError::Response)?;
     let secret = reconcile_secret(&state, &client, &metadata, settings.clients.secret_ttl)
         .await
         .map_err(AdminError::Response)?;

@@ -71,6 +71,43 @@ pub struct LockoutPolicy {
     pub max_failed_attempts: u32,
     pub lockout_duration: Duration,
     pub reset_window: Duration,
+    /// Locks that grow with the failures, instead of the fixed one.
+    pub growth: Option<LockoutGrowth>,
+}
+
+/// How a lock grows as failures go on: Keycloak's brute-force settings. The
+/// policy's own fields are then its `failureFactor`, `waitIncrementSeconds`
+/// and `maxDeltaTimeSeconds`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockoutGrowth {
+    pub strategy: GrowthStrategy,
+    /// The longest a temporary lock lasts.
+    pub longest: Duration,
+    /// Two failures closer than this lock the account for `quick_lock`.
+    pub quick_window: Duration,
+    pub quick_lock: Duration,
+    /// Lock for good after `temporary_lockouts` temporary ones.
+    pub permanent: bool,
+    pub temporary_lockouts: u32,
+    /// Lock for good after more wrong second factors than this; 0 never.
+    pub second_factor_failures: u32,
+}
+
+/// How long the next lock is, in lengths of the first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum GrowthStrategy {
+    /// One more at every multiple of the limit.
+    Multiple,
+    /// One more at every failure from the limit on.
+    Linear,
+}
+
+/// What was wrong in a failed attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailedFactor {
+    Password,
+    Second,
 }
 
 impl Default for LockoutPolicy {
@@ -79,6 +116,7 @@ impl Default for LockoutPolicy {
             max_failed_attempts: DEFAULT_MAX_FAILED_ATTEMPTS,
             lockout_duration: Duration::minutes(DEFAULT_LOCKOUT_DURATION_MINUTES),
             reset_window: Duration::minutes(DEFAULT_RESET_WINDOW_MINUTES),
+            growth: None,
         }
     }
 }
@@ -97,6 +135,12 @@ pub struct LockoutState {
     /// Set by the failure that reached the limit. In the past means the
     /// lock has expired.
     pub locked_until: Option<DateTime<Utc>>,
+    /// Temporary locks since the counter was last cleared.
+    pub temporary_lockouts: u32,
+    /// Wrong second factors since then.
+    pub second_factor_failures: u32,
+    /// Locked until an administrator unlocks it.
+    pub permanent: bool,
 }
 
 /// What [`register_failure`] produced: the state to persist, and whether
@@ -111,7 +155,7 @@ pub struct FailureOutcome {
 
 /// Whether the account is locked at `now`.
 pub fn is_locked(state: &LockoutState, now: DateTime<Utc>) -> bool {
-    state.locked_until.is_some_and(|until| now < until)
+    state.permanent || state.locked_until.is_some_and(|until| now < until)
 }
 
 /// How much longer the lock lasts at `now`; zero when not locked (never
@@ -131,6 +175,15 @@ pub fn effective_failed_attempts(
     policy: &LockoutPolicy,
     now: DateTime<Utc>,
 ) -> u32 {
+    if let Some(growth) = &policy.growth {
+        return match state.last_failed_at {
+            // Only what locks for good, at once, never decays.
+            Some(last) if growth.only_permanent() || now - last <= policy.reset_window => {
+                state.failed_attempts
+            }
+            _ => 0,
+        };
+    }
     if state.locked_until.is_some_and(|until| now >= until) {
         return 0;
     }
@@ -146,6 +199,7 @@ pub fn effective_failed_attempts(
 pub fn register_failure(
     state: &LockoutState,
     policy: &LockoutPolicy,
+    factor: FailedFactor,
     now: DateTime<Utc>,
 ) -> FailureOutcome {
     if is_locked(state, now) {
@@ -155,6 +209,9 @@ pub fn register_failure(
         };
     }
     let failed_attempts = effective_failed_attempts(state, policy, now).saturating_add(1);
+    if let Some(growth) = &policy.growth {
+        return growth.register(state, policy, failed_attempts, factor, now);
+    }
     // `max(1)`: a policy of zero attempts would otherwise lock on the
     // failure that never happened; one is the smallest meaningful limit.
     let newly_locked = failed_attempts >= policy.max_failed_attempts.max(1);
@@ -163,8 +220,84 @@ pub fn register_failure(
             failed_attempts,
             last_failed_at: Some(now),
             locked_until: newly_locked.then(|| now + policy.lockout_duration),
+            temporary_lockouts: u32::from(newly_locked),
+            second_factor_failures: 0,
+            permanent: false,
         },
         newly_locked,
+    }
+}
+
+impl LockoutGrowth {
+    fn only_permanent(&self) -> bool {
+        self.permanent && self.temporary_lockouts == 0
+    }
+
+    /// `DefaultBruteForceProtector.failure`, with `failures` the count
+    /// including this one.
+    fn register(
+        &self,
+        state: &LockoutState,
+        policy: &LockoutPolicy,
+        failures: u32,
+        factor: FailedFactor,
+        now: DateTime<Utc>,
+    ) -> FailureOutcome {
+        // A count that started again takes the locks and second factors
+        // counted with it.
+        let (mut lockouts, mut second_factor_failures) = match failures {
+            1 => (0, 0),
+            _ => (state.temporary_lockouts, state.second_factor_failures),
+        };
+        let limit = policy.max_failed_attempts.max(1);
+        let steps = match self.strategy {
+            _ if self.only_permanent() => 0,
+            GrowthStrategy::Multiple => failures / limit,
+            GrowthStrategy::Linear => (failures + 1).saturating_sub(limit),
+        };
+        let steps = i32::try_from(steps).unwrap_or(i32::MAX);
+        let mut wait = policy
+            .lockout_duration
+            .checked_mul(steps)
+            .unwrap_or(self.longest);
+        let quick = wait <= Duration::zero()
+            && state
+                .last_failed_at
+                .is_some_and(|last| now - last < self.quick_window);
+        if quick {
+            wait = self.quick_lock;
+        }
+        let mut locked_until = None;
+        if wait > Duration::zero() {
+            if !self.only_permanent() {
+                wait = wait.min(self.longest);
+            }
+            if !quick {
+                lockouts += 1;
+            }
+            if quick || !self.permanent || lockouts <= self.temporary_lockouts {
+                locked_until = Some(now + wait);
+            }
+        }
+        if factor == FailedFactor::Second {
+            second_factor_failures += 1;
+        }
+        let permanent = (self.second_factor_failures > 0
+            && second_factor_failures > self.second_factor_failures)
+            || (self.permanent
+                && (lockouts > self.temporary_lockouts
+                    || (self.temporary_lockouts == 0 && failures >= limit)));
+        FailureOutcome {
+            state: LockoutState {
+                failed_attempts: failures,
+                last_failed_at: Some(now),
+                locked_until,
+                temporary_lockouts: lockouts,
+                second_factor_failures,
+                permanent,
+            },
+            newly_locked: permanent || locked_until.is_some(),
+        }
     }
 }
 
@@ -187,6 +320,7 @@ pub trait LockoutStore: Send + Sync {
         &self,
         user_id: Uuid,
         policy: &LockoutPolicy,
+        factor: FailedFactor,
         now: DateTime<Utc>,
     ) -> Result<FailureOutcome, Error>;
 
@@ -210,7 +344,7 @@ mod tests {
             newly_locked: false,
         };
         for _ in 0..times {
-            outcome = register_failure(&outcome.state, policy, now);
+            outcome = register_failure(&outcome.state, policy, FailedFactor::Password, now);
         }
         outcome
     }
@@ -228,13 +362,13 @@ mod tests {
         let policy = LockoutPolicy::default();
         let mut state = LockoutState::default();
         for expected in 1..=4 {
-            let outcome = register_failure(&state, &policy, at(10, 0));
+            let outcome = register_failure(&state, &policy, FailedFactor::Password, at(10, 0));
             assert_eq!(outcome.state.failed_attempts, expected);
             assert!(!outcome.newly_locked);
             assert!(!is_locked(&outcome.state, at(10, 0)));
             state = outcome.state;
         }
-        let fifth = register_failure(&state, &policy, at(10, 0));
+        let fifth = register_failure(&state, &policy, FailedFactor::Password, at(10, 0));
         assert_eq!(fifth.state.failed_attempts, 5);
         assert!(fifth.newly_locked);
         assert!(is_locked(&fifth.state, at(10, 0)));
@@ -256,6 +390,7 @@ mod tests {
             max_failed_attempts: 3,
             lockout_duration: Duration::minutes(30),
             reset_window: Duration::minutes(30),
+            growth: None,
         };
         let outcome = fail_n(&policy, 3, at(10, 0));
         assert!(outcome.newly_locked);
@@ -266,7 +401,7 @@ mod tests {
     fn failures_while_locked_neither_count_nor_extend_the_lock() {
         let policy = LockoutPolicy::default();
         let locked = fail_n(&policy, 5, at(10, 0)).state;
-        let again = register_failure(&locked, &policy, at(10, 10));
+        let again = register_failure(&locked, &policy, FailedFactor::Password, at(10, 10));
         assert!(!again.newly_locked, "only the locking failure reports it");
         assert_eq!(again.state, locked, "a lock never slides");
     }
@@ -279,7 +414,7 @@ mod tests {
         assert_eq!(effective_failed_attempts(&four, &policy, at(10, 31)), 0);
         // So the next failure 31 minutes later is the first again, not the
         // locking fifth.
-        let next = register_failure(&four, &policy, at(10, 31));
+        let next = register_failure(&four, &policy, FailedFactor::Password, at(10, 31));
         assert_eq!(next.state.failed_attempts, 1);
         assert!(!next.newly_locked);
     }
@@ -291,7 +426,7 @@ mod tests {
         // 10:16 is inside the reset window of the 10:00 failures, but the
         // lock itself expired at 10:15: the count must not carry over.
         assert_eq!(effective_failed_attempts(&locked, &policy, at(10, 16)), 0);
-        let next = register_failure(&locked, &policy, at(10, 16));
+        let next = register_failure(&locked, &policy, FailedFactor::Password, at(10, 16));
         assert_eq!(next.state.failed_attempts, 1);
         assert!(!next.newly_locked);
         assert!(!is_locked(&next.state, at(10, 16)));
@@ -318,6 +453,157 @@ mod tests {
             ..LockoutPolicy::default()
         };
         assert!(!is_locked(&LockoutState::default(), at(10, 0)));
-        assert!(register_failure(&LockoutState::default(), &policy, at(10, 0)).newly_locked);
+        assert!(
+            register_failure(
+                &LockoutState::default(),
+                &policy,
+                FailedFactor::Password,
+                at(10, 0)
+            )
+            .newly_locked
+        );
+    }
+
+    // Keycloak's defaults, except the quick-login check.
+    fn growing(strategy: GrowthStrategy) -> LockoutPolicy {
+        LockoutPolicy {
+            max_failed_attempts: 3,
+            lockout_duration: Duration::minutes(1),
+            reset_window: Duration::hours(12),
+            growth: Some(LockoutGrowth {
+                strategy,
+                longest: Duration::minutes(15),
+                quick_window: Duration::zero(),
+                quick_lock: Duration::minutes(1),
+                permanent: false,
+                temporary_lockouts: 0,
+                second_factor_failures: 0,
+            }),
+        }
+    }
+
+    fn with(policy: LockoutPolicy, change: impl Fn(&mut LockoutGrowth)) -> LockoutPolicy {
+        let mut growth = policy.growth.unwrap();
+        change(&mut growth);
+        LockoutPolicy {
+            growth: Some(growth),
+            ..policy
+        }
+    }
+
+    /// How long each of `times` failures locks, in minutes, each after the
+    /// lock of the one before it ended.
+    fn locks(policy: &LockoutPolicy, times: u32) -> Vec<Option<i64>> {
+        let mut now = at(1, 0);
+        let mut state = LockoutState::default();
+        (0..times)
+            .map(|_| {
+                let outcome = register_failure(&state, policy, FailedFactor::Password, now);
+                state = outcome.state;
+                let lock = state.locked_until.map(|until| (until - now).num_minutes());
+                assert_eq!(outcome.newly_locked, lock.is_some() || state.permanent);
+                now = state.locked_until.unwrap_or(now) + Duration::seconds(5);
+                lock
+            })
+            .collect()
+    }
+
+    #[test]
+    fn locks_grow_at_every_multiple_of_the_limit() {
+        let locked = locks(&growing(GrowthStrategy::Multiple), 7);
+        let expected = [None, None, Some(1), Some(1), Some(1), Some(2), Some(2)];
+        assert_eq!(locked, expected);
+    }
+
+    #[test]
+    fn locks_grow_at_every_failure_up_to_the_longest() {
+        let policy = with(growing(GrowthStrategy::Linear), |growth| {
+            growth.longest = Duration::minutes(3)
+        });
+        let expected = [None, None, Some(1), Some(2), Some(3), Some(3)];
+        assert_eq!(locks(&policy, 6), expected);
+    }
+
+    #[test]
+    fn a_growing_count_starts_again_after_the_window() {
+        let policy = growing(GrowthStrategy::Multiple);
+        let locked = fail_n(&policy, 3, at(1, 0)).state;
+        assert_eq!(locked.temporary_lockouts, 1);
+        assert_eq!(effective_failed_attempts(&locked, &policy, at(13, 0)), 3);
+        let next = register_failure(&locked, &policy, FailedFactor::Password, at(13, 1));
+        assert_eq!(next.state.failed_attempts, 1);
+        assert_eq!(next.state.temporary_lockouts, 0);
+        assert!(!next.newly_locked);
+    }
+
+    #[test]
+    fn failures_too_close_together_lock_at_once() {
+        let policy = with(growing(GrowthStrategy::Multiple), |growth| {
+            growth.quick_window = Duration::seconds(1)
+        });
+        let first = register_failure(
+            &LockoutState::default(),
+            &policy,
+            FailedFactor::Password,
+            at(1, 0),
+        );
+        assert!(!first.newly_locked);
+        let half = at(1, 0) + Duration::milliseconds(500);
+        let second = register_failure(&first.state, &policy, FailedFactor::Password, half);
+        assert_eq!(second.state.locked_until, Some(half + Duration::minutes(1)));
+        assert_eq!(
+            second.state.temporary_lockouts, 0,
+            "a quick lock is no strike"
+        );
+        let whole = at(1, 0) + Duration::seconds(1);
+        assert!(
+            !register_failure(&first.state, &policy, FailedFactor::Password, whole).newly_locked
+        );
+    }
+
+    #[test]
+    fn a_permanent_lock_comes_at_the_limit_and_never_ends() {
+        let policy = with(growing(GrowthStrategy::Multiple), |growth| {
+            growth.permanent = true
+        });
+        assert_eq!(locks(&policy, 2), [None, None]);
+        let locked = fail_n(&policy, 3, at(1, 0));
+        assert!(locked.newly_locked && locked.state.permanent);
+        assert!(is_locked(&locked.state, at(1, 0) + Duration::days(3650)));
+        // Nor do failures days apart start again.
+        let two = fail_n(&policy, 2, at(1, 0)).state;
+        let later = at(1, 0) + Duration::days(30);
+        let third = register_failure(&two, &policy, FailedFactor::Password, later);
+        assert!(third.state.permanent);
+    }
+
+    #[test]
+    fn a_permanent_lock_can_follow_temporary_ones() {
+        let policy = with(growing(GrowthStrategy::Multiple), |growth| {
+            growth.permanent = true;
+            growth.temporary_lockouts = 2;
+        });
+        let expected = [None, None, Some(1), Some(1), None];
+        assert_eq!(locks(&policy, 5), expected, "the last one is for good");
+    }
+
+    #[test]
+    fn wrong_second_factors_lock_for_good_when_limited() {
+        let policy = with(growing(GrowthStrategy::Multiple), |growth| {
+            growth.second_factor_failures = 1
+        });
+        let once = register_failure(
+            &LockoutState::default(),
+            &policy,
+            FailedFactor::Second,
+            at(1, 0),
+        );
+        assert_eq!(once.state.second_factor_failures, 1);
+        assert!(!once.newly_locked);
+        let password = register_failure(&once.state, &policy, FailedFactor::Password, at(1, 1));
+        assert!(!password.newly_locked);
+        // The third failure also locks for a while; the second factor wins.
+        let twice = register_failure(&password.state, &policy, FailedFactor::Second, at(1, 2));
+        assert!(twice.state.permanent);
     }
 }

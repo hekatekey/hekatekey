@@ -21,6 +21,7 @@
 pub mod grants;
 pub mod oauth;
 pub mod oidc;
+pub mod realm;
 pub mod scim;
 pub mod tls;
 

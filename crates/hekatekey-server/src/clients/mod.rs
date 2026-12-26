@@ -40,7 +40,7 @@ use hekatekey_identity::cimd::{is_metadata_document_client_id, CimdError};
 use hekatekey_identity::jose::{JwkSet, JwsAlgorithm};
 use hekatekey_identity::oauth_client::{
     looks_like_client_id, OAuthClient, RegistrationPolicy, SubjectType, GRANT_AUTHORIZATION_CODE,
-    GRANT_CLIENT_CREDENTIALS, GRANT_JWT_BEARER, GRANT_REFRESH_TOKEN,
+    GRANT_CLIENT_CREDENTIALS, GRANT_JWT_BEARER, GRANT_PASSWORD, GRANT_REFRESH_TOKEN,
 };
 use hekatekey_identity::storage::{
     FederatedIdentityStore, InitialAccessTokenStore, JwtReplayStore, OAuthClientStorage, Storage,
@@ -202,6 +202,16 @@ pub fn registration_policy(settings: &EffectiveSettings) -> RegistrationPolicy {
         // FAPI-CIBA §5.2.2: poll and ping only (push tokens would not be
         // sender-constrained).
         policy.allow_backchannel_push = false;
+    }
+    policy
+}
+
+/// What an administrator may register: also the password grant, which a
+/// client cannot give itself.
+pub fn administrator_policy(settings: &EffectiveSettings) -> RegistrationPolicy {
+    let mut policy = registration_policy(settings);
+    if !settings.fapi_profile.is_fapi() {
+        policy.grant_types.push(GRANT_PASSWORD.to_string());
     }
     policy
 }

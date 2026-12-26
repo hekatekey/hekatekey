@@ -141,9 +141,23 @@ organization is known.
 | `rateLimit.windowSeconds` | integer 1–86400 | `300` | global | The window. The same limit applies to `POST /auth/password/forgot`. |
 | `trustedProxies` | list of CIDR / addresses | `[]` | global | This deployment's own reverse proxies. Empty: the TCP peer address is always the client. When the peer is in this list, `X-Forwarded-For` is read from the right, skipping trusted hops; the first untrusted entry is the client. Never list networks untrusted parties can connect from. |
 
-Lockout and rate limiting are deliberately global: an account can belong to
-several organizations, and the weakest organization's policy must not
-decide for all of them.
+An organization can have its own rule: `bruteForce` in its settings, set with
+the realm's Admin API or by a platform operator. It replaces `lockout` for the
+accounts that belong to that organization only. An account of several
+organizations always has the deployment's `lockout`, so that the weakest of
+them does not decide for all. Rate limiting is global.
+
+| `bruteForce` field | Keycloak | Default | Meaning |
+|---|---|---|---|
+| `protected` | `bruteForceProtected` | `true` | `false`: failures are not counted. |
+| `failureFactor` | same | `30` | Failures that start a lock. |
+| `strategy` | `bruteForceStrategy` | `MULTIPLE` | `MULTIPLE`: the wait grows each time the failures reach a multiple of `failureFactor`. `LINEAR`: at each failure from there on. |
+| `waitIncrementSeconds` | same | `60` | How much it grows by. |
+| `maxFailureWaitSeconds` | same | `900` | The longest wait. |
+| `maxDeltaTimeSeconds` | same | `43200` | Without failures for this long, they are forgotten. |
+| `quickLoginCheckMilliseconds`, `minimumQuickLoginWaitSeconds` | `quickLoginCheckMilliSeconds`, `minimumQuickLoginWaitSeconds` | `1000`, `60` | Two failures closer than the first lock the account for the second. `0`: not checked. |
+| `permanentLockout`, `maxTemporaryLockouts` | same | `false`, `0` | Lock for good, after so many temporary locks. An administrator ends it (`attack-detection`); a new password does not. |
+| `maxSecondaryAuthFailures` | same | `0` | Wrong second factors that lock for good. `0`: they count as any failure. |
 
 ### Password policy
 
@@ -157,6 +171,27 @@ APIs. Imported hashes are kept as they are.
 | `passwordPolicy.maxLength` | integer 64–1024 | `128` | global | Maximum length, in characters. |
 | `passwordPolicy.blockCommonPasswords` | boolean | `true` | global | Refuse passwords of the built-in list of common breached ones. |
 | `passwordPolicy.hibpCheckEnabled` | boolean | `false` | global | Also ask the Have I Been Pwned range API, which sees only the first five characters of the password's SHA-1. |
+
+An organization adds rules with `passwordPolicy` in its settings, Keycloak's
+policy string (`length(12) and digits(1) and notUsername`), set with the
+realm's Admin API or by a platform operator. The deployment's policy always
+applies, then the rules of every organization the account belongs to. Someone
+signing up with a new organization has the deployment's only.
+
+| Rule | Meaning |
+|---|---|
+| `length(n)`, `maxLength(n)` | Number of characters. |
+| `digits(n)`, `lowerCase(n)`, `upperCase(n)`, `specialChars(n)` | At least so many of each. |
+| `notUsername`, `notContainsUsername`, `notEmail` | Compared without regard to case. |
+| `regexPattern(p)` | The whole password matches. No look-around or back-references. |
+| `passwordHistory(n)` | Not the current password nor the ones before it, `n` in all, up to 24. |
+| `passwordAge(days)` | Not a password set in the last days, up to 24 of them. |
+| `forceExpiredPasswordChange(days)` | An older password is changed at the next authorization request. Signing in through an identity provider or with a passkey is not affected. |
+| `maxAuthAge(seconds)` | How recent the sign-in must be to change the password on the hosted page. |
+| `passwordBlacklist(file)` | The built-in list of common passwords. The file is not read. |
+| `hashAlgorithm`, `hashIterations`, `recoveryCodesWarningThreshold` | Accepted, without effect. |
+
+Earlier passwords are kept, hashed, only while a rule looks back at them.
 
 ### Passkeys (WebAuthn)
 
@@ -531,7 +566,7 @@ Owners and admins set, per API key, with
 
 - A KMS or Vault key provider, or the hybrid ML-KEM-768 one.
 - Rotating the root key or changing the unseal passphrase.
-- Per-organization lockout, password policy or MFA enforcement.
+- Per-organization MFA enforcement.
 - Encrypted request objects, ID tokens or UserInfo responses (JWE).
 
 ## Resources (RFC 8707)

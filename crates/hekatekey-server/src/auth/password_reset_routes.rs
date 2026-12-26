@@ -49,7 +49,8 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::routes::{normalize_email, validate_password_for_policy};
+use super::new_password::{self, Holder};
+use super::routes::normalize_email;
 use super::{clear_session_cookie, is_same_origin, HekatekeyState};
 use crate::{internal_error, ApiError, ErrorResponse};
 
@@ -264,13 +265,7 @@ pub async fn reset_password(
     {
         return Err(invalid_link());
     }
-    let has_mfa = auth
-        .hardening
-        .mfa
-        .is_totp_enabled(reset.user_id)
-        .await
-        .unwrap_or(false);
-    validate_password_for_policy(auth, &body.new_password, has_mfa).await?;
+    new_password::check(auth, Holder::Account(reset.user_id), &body.new_password).await?;
 
     // Hash first (slow, can fail) so the token is only spent once
     // everything needed to use it is in hand.
@@ -289,10 +284,7 @@ pub async fn reset_password(
         return Err(invalid_link());
     }
 
-    auth.credentials
-        .set_password_hash(reset.user_id, &password_hash)
-        .await
-        .map_err(|e| internal_error("password reset: setting the password", e))?;
+    new_password::store(auth, reset.user_id, &password_hash).await?;
     // The password has changed; failing to end the old sessions is a 500,
     // not a silent success, because a stolen session might still be alive.
     auth.tokens
@@ -307,7 +299,7 @@ pub async fn reset_password(
         .map_err(|e| internal_error("password reset: revoking sessions", e))?;
     // A successful reset proves control of the address and ends any
     // lockout the forgotten password caused.
-    super::login_hardening::clear_failures(auth, reset.user_id).await;
+    super::login_hardening::clear_after_reset(auth, reset.user_id).await;
     if let Err(e) = auth
         .provider
         .oidc

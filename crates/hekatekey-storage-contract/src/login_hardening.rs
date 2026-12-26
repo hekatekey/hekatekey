@@ -2,7 +2,9 @@
 
 use chrono::{Duration, TimeZone, Utc};
 use hekatekey_identity::audit::{AuditEventType, AuditQuery, NewAuditEvent};
-use hekatekey_identity::lockout::{is_locked, LockoutPolicy};
+use hekatekey_identity::lockout::{
+    is_locked, FailedFactor, GrowthStrategy, LockoutGrowth, LockoutPolicy,
+};
 use hekatekey_identity::mfa::generate_current_totp_code;
 use hekatekey_identity::mfa_challenge::{
     generate_challenge_token, hash_challenge_token, MAX_MFA_CHALLENGE_ATTEMPTS,
@@ -35,14 +37,14 @@ pub async fn lockout_counts_locks_and_clears(stores: &Stores) {
 
     for attempt in 1..=4 {
         let outcome = store
-            .record_failed_attempt(user_id, &policy, now)
+            .record_failed_attempt(user_id, &policy, FailedFactor::Password, now)
             .await
             .unwrap();
         assert_eq!(outcome.state.failed_attempts, attempt);
         assert!(!outcome.newly_locked);
     }
     let fifth = store
-        .record_failed_attempt(user_id, &policy, now)
+        .record_failed_attempt(user_id, &policy, FailedFactor::Password, now)
         .await
         .unwrap();
     assert!(fifth.newly_locked);
@@ -52,7 +54,12 @@ pub async fn lockout_counts_locks_and_clears(stores: &Stores) {
 
     // Failing while locked does not extend the lock.
     let during = store
-        .record_failed_attempt(user_id, &policy, now + Duration::minutes(10))
+        .record_failed_attempt(
+            user_id,
+            &policy,
+            FailedFactor::Password,
+            now + Duration::minutes(10),
+        )
         .await
         .unwrap();
     assert!(!during.newly_locked);
@@ -66,6 +73,43 @@ pub async fn lockout_counts_locks_and_clears(stores: &Stores) {
     store.clear(user_id).await.unwrap();
 }
 
+pub async fn a_permanent_lock_ends_only_when_cleared(stores: &Stores) {
+    let (user_id, _) = user_in_org(stores, "forever@acme.test").await;
+    let store = stores.lockouts.clone();
+    let policy = LockoutPolicy {
+        max_failed_attempts: 2,
+        growth: Some(LockoutGrowth {
+            strategy: GrowthStrategy::Multiple,
+            longest: Duration::minutes(15),
+            quick_window: Duration::zero(),
+            quick_lock: Duration::zero(),
+            permanent: true,
+            temporary_lockouts: 1,
+            second_factor_failures: 0,
+        }),
+        ..LockoutPolicy::default()
+    };
+    let mut now = Utc.with_ymd_and_hms(2026, 3, 21, 10, 0, 0).unwrap();
+    for factor in [FailedFactor::Password, FailedFactor::Second] {
+        let failure = store.record_failed_attempt(user_id, &policy, factor, now);
+        failure.await.unwrap();
+    }
+    let stored = store.get_lockout_state(user_id).await.unwrap();
+    assert_eq!(stored.temporary_lockouts, 1);
+    assert_eq!(stored.second_factor_failures, 1);
+    assert!(!stored.permanent && is_locked(&stored, now));
+
+    now += Duration::minutes(16);
+    let last = store.record_failed_attempt(user_id, &policy, FailedFactor::Password, now);
+    assert!(last.await.unwrap().newly_locked);
+    let stored = store.get_lockout_state(user_id).await.unwrap();
+    assert!(is_locked(&stored, now + Duration::days(3650)));
+
+    store.clear(user_id).await.unwrap();
+    let cleared = store.get_lockout_state(user_id).await.unwrap();
+    assert_eq!(cleared, Default::default());
+}
+
 pub async fn concurrent_failures_are_all_counted(stores: &Stores) {
     let (user_id, _) = user_in_org(stores, "race@acme.test").await;
     let store = stores.lockouts.clone();
@@ -77,7 +121,11 @@ pub async fn concurrent_failures_are_all_counted(stores: &Stores) {
     let tasks: Vec<_> = (0..12)
         .map(|_| {
             let store = store.clone();
-            tokio::spawn(async move { store.record_failed_attempt(user_id, &policy, now).await })
+            tokio::spawn(async move {
+                store
+                    .record_failed_attempt(user_id, &policy, FailedFactor::Password, now)
+                    .await
+            })
         })
         .collect();
     for task in tasks {

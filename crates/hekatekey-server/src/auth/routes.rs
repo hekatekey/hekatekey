@@ -42,6 +42,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::login_hardening::{self, ClientContext};
+use super::new_password::{self, Holder};
 use super::{
     clear_session_cookie, cookie_session_id, format_api_key, is_same_origin, session_cookie,
     CurrentUser, HekatekeyState, Principal, SignupPolicy,
@@ -278,7 +279,7 @@ fn parse_requested_scopes(
         .map_err(|e| bad_request(e.to_string()))
 }
 
-fn bad_request(message: impl Into<String>) -> ApiError {
+pub(crate) fn bad_request(message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, message.into())
 }
 
@@ -1095,8 +1096,14 @@ pub async fn change_password(
     .await
     .is_none()
     {
-        login_hardening::record_credential_failure(auth, user.user_id, Some(user.org_id), &client)
-            .await;
+        login_hardening::record_credential_failure(
+            auth,
+            user.user_id,
+            Some(user.org_id),
+            hekatekey_identity::lockout::FailedFactor::Password,
+            &client,
+        )
+        .await;
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "wrong current password".to_string(),
@@ -1104,23 +1111,15 @@ pub async fn change_password(
     }
     login_hardening::clear_failures(auth, user.user_id).await;
 
-    let has_mfa = auth
-        .hardening
-        .mfa
-        .is_totp_enabled(user.user_id)
-        .await
-        .unwrap_or(false);
-    validate_password_for_policy(auth, &body.new_password, has_mfa).await?;
+    let account = Holder::Account(user.user_id);
+    new_password::check(auth, account, &body.new_password).await?;
     if body.new_password == body.current_password {
         return Err(bad_request(
             "the new password must be different from the current one",
         ));
     }
     let password_hash = hash_secret(body.new_password, false).await?;
-    auth.credentials
-        .set_password_hash(user.user_id, &password_hash)
-        .await
-        .map_err(|e| platform("changing the password", e))?;
+    new_password::store(auth, user.user_id, &password_hash).await?;
 
     // The password has changed; a failure from here on is a 500 rather than
     // a silent success, because other sessions might still be alive.
@@ -1814,7 +1813,12 @@ pub async fn accept_invitation(
             let password = body
                 .password
                 .ok_or_else(|| bad_request("choose a password"))?;
-            validate_password_for_policy(auth, &password, false).await?;
+            let member = Holder::Member {
+                org_id: invitation.org_id,
+                user_name: None,
+                email: Some(&invitation.email),
+            };
+            new_password::check(auth, member, &password).await?;
             let display_name = optional_display_name(body.display_name.as_deref())?;
             let password_hash = hash_secret(password, false).await?;
             let (user, _) = auth
