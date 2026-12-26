@@ -15,8 +15,8 @@ use mongodb::IndexModel;
 use crate::db::{db_error, Db};
 use crate::lease::{Lease, LEASES};
 use crate::store::{
-    AUDIT_EVENTS, CREDENTIALS, GROUPS, GROUP_MEMBERS, INVITATIONS, LOCKOUTS, MEMBERSHIPS,
-    ORGANIZATIONS, PASSWORD_RESETS, RATE_LIMITS, USERS,
+    AUDIT_EVENTS, CREDENTIALS, GROUPS, GROUP_MEMBERS, INVITATIONS, LOCKOUTS, MEMBERSHIPS, MFA,
+    MFA_CHALLENGES, ORGANIZATIONS, PASSWORD_RESETS, RATE_LIMITS, USERS,
 };
 use crate::tx::LOCKS;
 use crate::unique::UNIQUE;
@@ -101,6 +101,16 @@ const STEPS: &[Step] = &[
             index(PASSWORD_RESETS, &[("reset_id", 1)]),
             index(PASSWORD_RESETS, &[("user_id", 1), ("created_at", 1)]),
             index(PASSWORD_RESETS, &[(TTL, 1)]),
+        ],
+    },
+    Step {
+        collections: &[MFA, MFA_CHALLENGES],
+        indexes: &[
+            index(MFA, &[("org_id", 1)]),
+            index(MFA_CHALLENGES, &[("challenge_id", 1)]),
+            index(MFA_CHALLENGES, &[("org_id", 1)]),
+            index(MFA_CHALLENGES, &[("user_id", 1)]),
+            index(MFA_CHALLENGES, &[(TTL, 1)]),
         ],
     },
 ];
