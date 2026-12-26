@@ -21,7 +21,7 @@ use hekatekey_identity::keycloak_import::ImportRun;
 use hekatekey_identity::keycloak_import::{
     parse_realm_export, plan_import, ImportOptions, ImportPlan, Severity,
 };
-use hekatekey_identity::oauth_client::RegistrationPolicy;
+use hekatekey_identity::oauth_client::{RegistrationPolicy, GRANT_PASSWORD};
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::scim::store::{AccountEmail, UserWrite};
@@ -40,6 +40,13 @@ const PASSWORDS: [(&str, &str); 4] = [
     ("carol@acme.example.test", "Carol-Pbkdf2-512-Passw0rd!"),
     ("dave@acme.example.test", "Dave-Totp-Passw0rd!"),
 ];
+
+/// What an administrator may register, which the import runs under.
+fn administrator_policy() -> RegistrationPolicy {
+    let mut policy = RegistrationPolicy::default();
+    policy.grant_types.push(GRANT_PASSWORD.to_string());
+    policy
+}
 
 struct TestDb {
     admin: PgConnectOptions,
@@ -118,13 +125,7 @@ async fn the_fixture_with_a_wildcard_redirect_is_refused_by_default() {
     let Some((pool, db)) = isolated_pool("blocked").await else {
         return;
     };
-    let err = import(
-        &pool,
-        &plan,
-        &RegistrationPolicy::default(),
-        &ImportRun::default(),
-    )
-    .await;
+    let err = import(&pool, &plan, &administrator_policy(), &ImportRun::default()).await;
     assert!(err.is_err());
     assert_eq!(
         count(&pool, "SELECT count(*) FROM hekatekey_organizations").await,
@@ -141,14 +142,9 @@ async fn keycloak_users_sign_in_with_their_original_passwords_and_are_rehashed()
     };
     let plan = plan(options());
     assert!(!plan.is_blocked(), "{:#?}", plan.findings);
-    let summary = import(
-        &pool,
-        &plan,
-        &RegistrationPolicy::default(),
-        &ImportRun::default(),
-    )
-    .await
-    .expect("import");
+    let summary = import(&pool, &plan, &administrator_policy(), &ImportRun::default())
+        .await
+        .expect("import");
     assert!(summary.organization_created);
     assert_eq!(summary.clients_created, 2);
     assert_eq!(
@@ -394,7 +390,7 @@ async fn re_import_is_idempotent_and_keeps_changed_passwords() {
         return;
     };
     let plan = plan(options());
-    let policy = RegistrationPolicy::default();
+    let policy = administrator_policy();
     let first = import(&pool, &plan, &policy, &ImportRun::default())
         .await
         .unwrap();
@@ -474,7 +470,7 @@ async fn dry_run_reports_real_counts_and_writes_nothing() {
     let summary = import(
         &pool,
         &plan,
-        &RegistrationPolicy::default(),
+        &administrator_policy(),
         &ImportRun {
             dry_run: true,
             apply_global_settings: false,
@@ -525,7 +521,7 @@ async fn an_existing_account_joins_without_its_password_being_replaced() {
     let summary = import(
         &pool,
         &plan(options()),
-        &RegistrationPolicy::default(),
+        &administrator_policy(),
         &ImportRun::default(),
     )
     .await
@@ -570,25 +566,15 @@ async fn a_partial_export_with_masked_secrets_gets_a_fresh_secret_once() {
     let plan = plan_import(&export, &options(), &mut || {
         "fresh-secret-value".to_string()
     });
-    let summary = import(
-        &pool,
-        &plan,
-        &RegistrationPolicy::default(),
-        &ImportRun::default(),
-    )
-    .await
-    .unwrap();
+    let summary = import(&pool, &plan, &administrator_policy(), &ImportRun::default())
+        .await
+        .unwrap();
     assert_eq!(summary.users_created, 0);
     assert_eq!(summary.generated_secrets.len(), 1);
     assert_eq!(summary.generated_secrets[0].keycloak_client_id, "webapp");
-    let again = import(
-        &pool,
-        &plan,
-        &RegistrationPolicy::default(),
-        &ImportRun::default(),
-    )
-    .await
-    .unwrap();
+    let again = import(&pool, &plan, &administrator_policy(), &ImportRun::default())
+        .await
+        .unwrap();
     assert!(
         again.generated_secrets.is_empty(),
         "the secret is not rotated by a re-run"
@@ -602,7 +588,7 @@ async fn an_import_never_takes_a_name_or_an_account_it_does_not_own() {
     let Some((pool, db)) = isolated_pool("names").await else {
         return;
     };
-    let policy = RegistrationPolicy::default();
+    let policy = administrator_policy();
     let mut export: serde_json::Value = serde_json::from_slice(FIXTURE).unwrap();
     let users = export["users"].as_array_mut().unwrap();
     for user in users.iter_mut() {
@@ -642,7 +628,7 @@ async fn an_import_leaves_a_member_who_only_has_the_same_name() {
     let Some((pool, db)) = isolated_pool("same_name").await else {
         return;
     };
-    let (policy, run) = (RegistrationPolicy::default(), ImportRun::default());
+    let (policy, run) = (administrator_policy(), ImportRun::default());
     let plan = plan(options());
     let mut empty = plan.clone();
     empty.users.clear();
@@ -702,7 +688,7 @@ async fn a_re_import_never_removes_an_email() {
     let Some((pool, db)) = isolated_pool("keeps_email").await else {
         return;
     };
-    let (policy, run) = (RegistrationPolicy::default(), ImportRun::default());
+    let (policy, run) = (administrator_policy(), ImportRun::default());
     import(&pool, &plan(options()), &policy, &run)
         .await
         .unwrap();
