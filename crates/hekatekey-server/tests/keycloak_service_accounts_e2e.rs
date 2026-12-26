@@ -1144,14 +1144,72 @@ async fn a_narrow_role_does_not_lead_to_the_rest() {
         json!({ "alias": alias, "providerId": "oidc", "displayName": alias, "config": config })
     };
     let instances = "/identity-provider/instances";
-    let made = acme.post(instances, provider("corp", json!({}))).await;
+    let scopes = json!({ "defaultScope": "openid email profile" });
+    let made = acme.post(instances, provider("corp", scopes)).await;
     assert_eq!(made.status, 201, "{}", made.text);
+
+    // It lets nobody new in.
+    let closed = |more: Value| {
+        let mut closed = provider("closed", json!({}));
+        closed["linkOnly"] = json!(true);
+        closed["enabled"] = json!(false);
+        for (key, value) in more.as_object().unwrap() {
+            closed[key] = value.clone();
+        }
+        closed
+    };
+    let made = acme.post(instances, closed(json!({}))).await;
+    assert_eq!(made.status, 201, "{}", made.text);
+    let shut = format!("{instances}/closed");
 
     let corp = format!("{instances}/corp");
     let (idp, _) = acme.signed_in("idp", &["manage-identity-providers"]).await;
     let masked = json!({ "clientSecret": "**********" });
     for (what, answer) in [
         ("add", idp.post(instances, provider("x", json!({}))).await),
+        // Refused before the address is asked: it does not answer.
+        (
+            "add by discovery",
+            idp.post(
+                instances,
+                json!({"alias": "x", "providerId": "oidc", "config": {
+                    "clientId": "hekatekey", "issuer": "https://idp.invalid", "discover": "true",
+                }}),
+            )
+            .await,
+        ),
+        (
+            "ask for more",
+            idp.put(
+                &corp,
+                provider(
+                    "corp",
+                    json!({ "defaultScope": "openid email profile files" }),
+                ),
+            )
+            .await,
+        ),
+        (
+            "keep the tokens",
+            idp.put(
+                &corp,
+                json!({"alias": "corp", "providerId": "oidc", "storeToken": true}),
+            )
+            .await,
+        ),
+        (
+            "read the tokens",
+            idp.put(&corp, provider("corp", json!({ "tokenReaders": "mine" })))
+                .await,
+        ),
+        (
+            "share the refresh token",
+            idp.put(
+                &corp,
+                provider("corp", json!({ "shareRefreshToken": "true" })),
+            )
+            .await,
+        ),
         (
             "link by email",
             idp.put(
@@ -1159,6 +1217,14 @@ async fn a_narrow_role_does_not_lead_to_the_rest() {
                 provider("corp", json!({ "linkByVerifiedEmail": "true" })),
             )
             .await,
+        ),
+        (
+            "let anyone in",
+            idp.put(&shut, closed(json!({ "linkOnly": false }))).await,
+        ),
+        (
+            "turn it on",
+            idp.put(&shut, closed(json!({ "enabled": true }))).await,
         ),
         (
             "move the keys",
@@ -1179,6 +1245,21 @@ async fn a_narrow_role_does_not_lead_to_the_rest() {
     let kept = idp.put(&corp, renamed).await;
     assert_eq!(kept.status, 204, "{}", kept.text);
     assert_eq!(idp.get(&corp).await.body["displayName"], "Corporate");
+
+    // Less is not more.
+    let mut unsaid = closed(json!({}));
+    unsaid.as_object_mut().unwrap().remove("linkOnly");
+    assert_eq!(idp.put(&shut, unsaid).await.status, 204);
+    assert_eq!(idp.get(&shut).await.body["linkOnly"], true);
+    let open = closed(json!({ "linkOnly": false, "enabled": true }));
+    assert_eq!(acme.put(&shut, open).await.status, 204);
+    let fewer = idp.put(&shut, closed(json!({}))).await;
+    assert_eq!(fewer.status, 204, "{}", fewer.text);
+    let fewer = json!({ "clientSecret": "**********", "defaultScope": "openid email" });
+    let fewer = idp.put(&corp, provider("corp", fewer)).await;
+    assert_eq!(fewer.status, 204, "{}", fewer.text);
+    let read = idp.get(&corp).await.body;
+    assert_eq!(read["config"]["defaultScope"], "openid email");
 
     // The stored secret does not follow the token endpoint, for anyone.
     let elsewhere = json!({ "tokenUrl": "https://other.example.com/token" });
