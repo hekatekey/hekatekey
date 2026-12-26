@@ -183,10 +183,11 @@ by `_id`, with a time limit. If no majority answers in time, the request fails.
 | Lists for administration | `majority` |
 
 `linearizable` promises this only for a read of one document by a unique value.
-So the roles of a caller are not decided from a query over many documents: each
-change of roles or groups increments `authz_rev` on the membership or service
-account, and a reader compares it, read with `linearizable`, before and after
-collecting the roles.
+So the roles of a caller are not decided from a query over many documents
+alone. Every change of roles, groups or their members increments `authz_rev` on
+the organization, in the same transaction. A reader reads it with
+`linearizable` before and after collecting the roles, and starts again if it
+moved. Platform administrators are one document per account.
 
 `linearizable` costs a round trip to the other members on each of these reads.
 The benchmark reports it separately. `linearizable` is not available inside a
