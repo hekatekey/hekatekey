@@ -81,7 +81,11 @@ minijinja = { version = "2", default-features = false, features = ["builtins", "
 scraper = { version = "0.24", default-features = false }
 cssparser = "0.35"
 reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "rustls-tls-webpki-roots-no-provider"] }
-aes-gcm = "0.10"
+# `aes-gcm`'s `zeroize` feature only clears its transient GHASH key; enabling
+# `aes/zeroize` directly ensures AES-256 round-key schedules are also zeroed on
+# drop via workspace feature unification.
+aes = { version = "0.8", features = ["zeroize"] }
+aes-gcm = { version = "0.10", features = ["zeroize"] }
 zeroize = "1.9"
 clap = { version = "4", features = ["derive"] }
 # The `hekatekey` binary's allocator (see crates/hekatekey/src/main.rs).

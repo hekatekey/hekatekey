@@ -30,13 +30,19 @@
 //! [`SealedRootKey::params`] and leaving `salt`/`verifier` empty — so it can
 //! be added without touching anything that consumes a [`RootKey`].
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+
 use aes_gcm::aead::{Aead, Payload};
-use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use async_trait::async_trait;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 pub use crate::pqc::{HybridMlKem768KeyProvider, MlKem768Keypair, HYBRID_ML_KEM_768_PROVIDER};
@@ -300,22 +306,79 @@ impl PassphraseKeyProvider {
         self
     }
 
-    fn derive(
+    async fn derive(
         &self,
         salt: &[u8],
         params: PassphraseKdfParams,
     ) -> Result<Zeroizing<[u8; 32]>, SealError> {
-        let argon = Argon2::new(
-            Algorithm::Argon2id,
-            Version::V0x13,
-            bounded_argon2_params(params.m_cost, params.t_cost, params.p_cost)?,
-        );
-        let mut out = Zeroizing::new([0u8; 32]);
-        argon
-            .hash_password_into(self.passphrase.as_bytes(), salt, out.as_mut())
-            .map_err(|e| SealError::Malformed(format!("argon2: {e}")))?;
-        Ok(out)
+        let argon_params = bounded_argon2_params(params.m_cost, params.t_cost, params.p_cost)?;
+        let passphrase = self.passphrase.clone();
+        let salt = salt.to_vec();
+        run_kdf_blocking(move || {
+            let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, argon_params);
+            let mut out = Zeroizing::new([0u8; 32]);
+            argon
+                .hash_password_into(passphrase.as_bytes(), &salt, out.as_mut())
+                .map_err(|e| SealError::Malformed(format!("argon2: {e}")))?;
+            Ok(out)
+        })
+        .await
     }
+}
+
+struct BlockingState<T> {
+    result: Option<Result<T, SealError>>,
+    waker: Option<Waker>,
+}
+
+struct BlockingFuture<T> {
+    state: Arc<Mutex<BlockingState<T>>>,
+}
+
+impl<T> Future for BlockingFuture<T> {
+    type Output = Result<T, SealError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(result) = guard.result.take() {
+            return Poll::Ready(result);
+        }
+        guard.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+/// Run a CPU- and memory-intensive KDF computation off the async executor
+/// without tying `hekatekey-identity` to a specific async runtime.
+pub(crate) async fn run_kdf_blocking<T, F>(f: F) -> Result<T, SealError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, SealError> + Send + 'static,
+{
+    let state = Arc::new(Mutex::new(BlockingState {
+        result: None,
+        waker: None,
+    }));
+    let worker_state = Arc::clone(&state);
+    std::thread::Builder::new()
+        .name("hekatekey-kdf".to_string())
+        .spawn(move || {
+            let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+                Ok(res) => res,
+                Err(_) => Err(SealError::Malformed("kdf worker panicked".to_string())),
+            };
+            let waker = {
+                let mut guard = worker_state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.result = Some(outcome);
+                guard.waker.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        })
+        .map_err(|e| SealError::Malformed(format!("spawning kdf worker: {e}")))?;
+
+    BlockingFuture { state }.await
 }
 
 fn verifier(unseal_key: &[u8; 32]) -> Vec<u8> {
@@ -326,7 +389,7 @@ fn verifier(unseal_key: &[u8; 32]) -> Vec<u8> {
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    bool::from(a.ct_eq(b))
 }
 
 #[async_trait]
@@ -340,8 +403,9 @@ impl KeyProvider for PassphraseKeyProvider {
         OsRng.fill_bytes(&mut salt);
         let mut nonce = [0u8; 12];
         OsRng.fill_bytes(&mut nonce);
-        let unseal_key = self.derive(&salt, self.params)?;
-        let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*unseal_key));
+        let unseal_key = self.derive(&salt, self.params).await?;
+        let cipher = Aes256Gcm::new_from_slice(unseal_key.as_ref())
+            .map_err(|_| SealError::Malformed("invalid unseal key length".to_string()))?;
         let nonce_val = Nonce::from(nonce);
         let wrapped_key = cipher
             .encrypt(
@@ -372,11 +436,12 @@ impl KeyProvider for PassphraseKeyProvider {
         if sealed.nonce.len() != 12 || sealed.salt.is_empty() {
             return Err(SealError::Malformed("nonce or salt".to_string()));
         }
-        let unseal_key = self.derive(&sealed.salt, params)?;
+        let unseal_key = self.derive(&sealed.salt, params).await?;
         if !constant_time_eq(&verifier(&unseal_key), &sealed.verifier) {
             return Err(SealError::WrongPassphrase);
         }
-        let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*unseal_key));
+        let cipher = Aes256Gcm::new_from_slice(unseal_key.as_ref())
+            .map_err(|_| SealError::Malformed("invalid unseal key length".to_string()))?;
         let nonce_arr: [u8; 12] = sealed
             .nonce
             .as_slice()
@@ -532,6 +597,7 @@ mod tests {
         fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
         assert_zeroize_on_drop::<RootKey>();
         assert_zeroize_on_drop::<PassphraseKeyProvider>();
+        assert_zeroize_on_drop::<aes_gcm::aes::Aes256>();
 
         let root = RootKey::from_bytes(&[0xAB; 32]).unwrap();
         let root_dbg = format!("{root:?}");
@@ -546,5 +612,73 @@ mod tests {
 
         let sealed = block_on(prov.seal(&root)).unwrap();
         assert!(!format!("{sealed:?}").contains("wrapped_key"));
+    }
+
+    #[test]
+    fn kdf_work_runs_off_the_async_executor_thread() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let caller_thread = std::thread::current().id();
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let blocking = tokio::spawn(async move {
+                run_kdf_blocking(move || {
+                    let _ = rx.recv();
+                    Ok(std::thread::current().id())
+                })
+                .await
+            });
+            // On a single-threaded runtime, this spawned task can only make
+            // progress and release `tx` if `run_kdf_blocking` did not block
+            // the executor thread.
+            let sibling = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                tx.send(()).unwrap();
+            });
+            let (worker_res, sibling_res) = tokio::join!(blocking, sibling);
+            sibling_res.unwrap();
+            let worker_thread = worker_res.unwrap().unwrap();
+            assert_ne!(worker_thread, caller_thread);
+        });
+    }
+
+    #[test]
+    fn unseal_allows_concurrent_async_tasks_on_single_threaded_runtime() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let root = RootKey::generate();
+            let prod_provider = PassphraseKeyProvider::new("correct horse battery")
+                .unwrap()
+                .with_params(PassphraseKdfParams {
+                    m_cost: 32 * 1024,
+                    t_cost: 2,
+                    p_cost: 1,
+                });
+            let sealed = prod_provider.seal(&root).await.unwrap();
+
+            let ran_while_unsealing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = Arc::clone(&ran_while_unsealing);
+            let unseal_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let done_ref = Arc::clone(&unseal_done);
+
+            // On a single-threaded executor, this task cannot run until
+            // `unseal` yields `Poll::Pending`. If `unseal` blocked the worker
+            // thread, `unseal_done` would already be `true` before this runs.
+            let sibling = tokio::spawn(async move {
+                if !done_ref.load(std::sync::atomic::Ordering::SeqCst) {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+
+            let opened = prod_provider.unseal(&sealed).await.unwrap();
+            unseal_done.store(true, std::sync::atomic::Ordering::SeqCst);
+            sibling.await.unwrap();
+
+            assert_eq!(opened.as_bytes(), root.as_bytes());
+            assert!(ran_while_unsealing.load(std::sync::atomic::Ordering::SeqCst));
+        });
     }
 }
