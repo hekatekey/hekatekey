@@ -30,7 +30,7 @@ use hekatekey_identity::token::{TokenSubjectKind, FIRST_PARTY_CLIENT_ID};
 use serde_json::{json, Map, Value};
 
 use super::params::Params;
-use crate::auth::token_routes::token_config;
+use crate::auth::token_routes::{token_config, ResolvedToken, TokenConfig};
 use crate::auth::HekatekeyState;
 use crate::REALM;
 
@@ -290,6 +290,22 @@ async fn respond(
         Err(e) if scheme == Scheme::Dpop => return e.into_response(),
         Err(_) => return invalid_token(),
     };
+    let mut response = answer(state, &config, &resolved).await;
+    response
+        .extensions_mut()
+        .insert(crate::cors::VerifiedClient {
+            realm: None,
+            client_id: resolved.claims.client_id,
+        });
+    response
+}
+
+/// What a verified access token gets.
+async fn answer(
+    state: &HekatekeyState,
+    config: &TokenConfig,
+    resolved: &ResolvedToken,
+) -> Response {
     let claims = &resolved.claims;
     // A client's own token (`client_credentials` with `openid`) is about
     // its service account.
@@ -332,7 +348,7 @@ async fn respond(
     let mut body: Map<String, Value> = Map::new();
     if service_account {
         body.insert("sub".into(), json!(claims.sub));
-        return answer(state, &config, &client, body).await;
+        return render(state, config, &client, body).await;
     }
     let subjects = match state.oauth.subject_resolver().await {
         Ok(subjects) => subjects,
@@ -363,14 +379,14 @@ async fn respond(
             Err(e) => return e.into_response(),
         }
     }
-    answer(state, &config, &client, body).await
+    render(state, config, &client, body).await
 }
 
 /// `body` as JSON, or as a JWT for a client registered for signed
 /// responses.
-async fn answer(
+async fn render(
     state: &HekatekeyState,
-    config: &crate::auth::token_routes::TokenConfig,
+    config: &TokenConfig,
     client: &hekatekey_identity::oauth_client::OAuthClient,
     mut body: Map<String, Value>,
 ) -> Response {

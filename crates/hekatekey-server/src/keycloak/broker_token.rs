@@ -17,7 +17,7 @@ use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_admin_roles::{BROKER, READ_TOKEN};
 use serde_json::{json, Value};
 
-use super::account::{client_roles, error, signed_in};
+use super::account::{client_roles, error, signed_in, to_client, SignedIn};
 use super::Realm;
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::broker::token;
@@ -45,6 +45,17 @@ async fn read(state: &HekatekeyState, realm: &Realm, alias: &str, parts: &Parts)
         Ok(user) => user,
         Err(response) => return response,
     };
+    let response = kept_token(state, realm, alias, parts, &user).await;
+    to_client(response, &user.claims.client_id)
+}
+
+async fn kept_token(
+    state: &HekatekeyState,
+    realm: &Realm,
+    alias: &str,
+    parts: &Parts,
+    user: &SignedIn,
+) -> Response {
     let roles = client_roles(&user.claims, BROKER);
     if !roles.iter().any(|role| role == READ_TOKEN) {
         return error(
