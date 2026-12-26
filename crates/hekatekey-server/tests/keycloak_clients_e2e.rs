@@ -304,6 +304,7 @@ async fn a_setting_that_cannot_be_honoured_is_refused() {
         json!({ "attributes": { "pkce.code.challenge.method": "plain" } }),
         json!({ "attributes": { "id.token.encrypted.response.alg": "RSA-OAEP" } }),
         json!({ "attributes": { "oidc.ciba.grant.enabled": "true" } }),
+        json!({ "attributes": { "client_credentials.use_refresh_token": "true" } }),
     ] {
         let mut body = json!({ "clientId": "web", "redirectUris": [REDIRECT] });
         body.as_object_mut()

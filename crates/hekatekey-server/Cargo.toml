@@ -17,7 +17,7 @@ hekatekey-identity = { workspace = true }
 hekatekey-postgres = { workspace = true }
 hekatekey-resource = { workspace = true }
 async-trait = { workspace = true }
-axum = { workspace = true }
+axum = { workspace = true, features = ["multipart"] }
 tower-http = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }

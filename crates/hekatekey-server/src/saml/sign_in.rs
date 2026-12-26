@@ -338,24 +338,24 @@ async fn name_id(
     }
 }
 
-/// Keycloak's default mapper: one `Role` attribute per role the user has.
+/// Keycloak's default mapper: one `Role` attribute per role the user has,
+/// the membership role among them, as in a realm's access tokens.
 async fn roles(
     state: &HekatekeyState,
     org_id: Uuid,
     user_id: Uuid,
 ) -> Result<Vec<SamlAttribute>, ApiError> {
-    let Some(keycloak) = &state.storage.keycloak else {
-        return Ok(Vec::new());
-    };
-    let held = keycloak
-        .role_claims(org_id, user_id)
-        .await
-        .map_err(|e| internal_error("loading the user's roles", e))?;
-    let names: BTreeSet<String> = held
-        .realm
-        .into_iter()
-        .chain(held.clients.into_values().flatten())
-        .collect();
+    let failed = |e| internal_error("loading the user's roles", e);
+    let membership = state.orgs.get_membership(org_id, user_id).await;
+    let mut names = BTreeSet::from([membership.map_err(failed)?.role.as_str().to_string()]);
+    if let Some(keycloak) = &state.storage.keycloak {
+        let held = keycloak
+            .role_claims(org_id, user_id)
+            .await
+            .map_err(failed)?;
+        names.extend(held.realm);
+        names.extend(held.clients.into_values().flatten());
+    }
     Ok(names
         .into_iter()
         .map(|name| SamlAttribute {
@@ -476,7 +476,7 @@ async fn assertion(
         Some(user_id),
         ctx,
         json!({
-            "clientId": sp.id,
+            "clientId": client_id(sp.id),
             "spEntityId": sp.entity_id,
             "assertionId": built.assertion_id,
             "inResponseTo": sign_in.request_id,
@@ -545,7 +545,7 @@ pub(crate) async fn refuse(
         None,
         ctx,
         json!({
-            "clientId": sp.id,
+            "clientId": client_id(sp.id),
             "spEntityId": sp.entity_id,
             "status": refusal.status(),
             "inResponseTo": sign_in.request_id,

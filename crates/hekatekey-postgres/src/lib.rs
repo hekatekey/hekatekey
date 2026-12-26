@@ -56,6 +56,7 @@ pub mod invitation_store;
 pub mod keycloak_admin_store;
 pub mod keycloak_import;
 mod keycloak_port;
+pub mod keycloak_service_account_store;
 pub mod keycloak_store;
 pub mod lockout_store;
 pub mod logout_store;

@@ -631,7 +631,7 @@ pub async fn create_saml_client(
         None,
         &ctx,
         json!({
-            "clientId": created.id,
+            "clientId": super::sign_in::client_id(created.id),
             "entityId": created.entity_id,
             "acsUrl": created.acs_url,
         }),
@@ -750,7 +750,7 @@ pub async fn update_saml_client(
         None,
         &ctx,
         json!({
-            "clientId": updated.id,
+            "clientId": super::sign_in::client_id(updated.id),
             "entityId": updated.entity_id,
         }),
     )
@@ -798,7 +798,7 @@ pub async fn delete_saml_client(
         Some(user.user_id),
         None,
         &ctx,
-        json!({ "clientId": client_id }),
+        json!({ "clientId": super::sign_in::client_id(client_id) }),
     )
     .await;
 

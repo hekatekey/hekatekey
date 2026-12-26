@@ -1050,6 +1050,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         sql: crate::saml_store::SIGNING_KEY_MIGRATIONS,
     },
     Migration {
+        version: "0017_keycloak_service_accounts",
+        description: "Keycloak service accounts, their roles and groups",
+        sql: crate::keycloak_service_account_store::MIGRATIONS,
+    },
+    Migration {
         version: "0025_saml_clients",
         description: "Keycloak's SAML clients: settings, roles, sessions and a realm's own key",
         sql: crate::saml_store::CLIENT_MIGRATIONS,

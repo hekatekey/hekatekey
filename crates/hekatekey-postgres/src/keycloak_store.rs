@@ -13,6 +13,8 @@
 //!   their composites, and who holds them (a member directly, or through a
 //!   group). [`role_claims`] expands them for `realm_access` /
 //!   `resource_access`.
+//! - **Service accounts** live in [`crate::keycloak_service_account_store`]
+//!   and hold these roles and groups as members do.
 //! - **Attributes.** Keycloak's free-form `attributes` of users and groups.
 //! - **Client extras.** The parts of a Keycloak client representation
 //!   client metadata has no field for.
@@ -22,7 +24,7 @@
 //! Every row is scoped to one organization and goes with it, with its
 //! client, with the group or with the membership it hangs on.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use hekatekey_core::Error;
 pub use hekatekey_identity::keycloak_storage::RoleClaims;
@@ -184,27 +186,58 @@ pub async fn set_keycloak_client_id<'e>(
     Ok(written == 1)
 }
 
+/// `held`: the roles member or service account `$2` holds in organization
+/// `$1`, directly, through their groups and those groups' parents, and
+/// through composites.
+const HELD: &str = "WITH RECURSIVE own_groups AS ( \
+         SELECT group_id FROM hekatekey_group_members WHERE org_id = $1 AND user_id = $2 \
+         UNION \
+         SELECT sg.group_id FROM hekatekey_keycloak_service_account_groups sg \
+         JOIN hekatekey_groups g USING (group_id) WHERE g.org_id = $1 AND sg.user_id = $2 \
+     ), groups AS ( \
+         SELECT group_id FROM own_groups \
+         UNION \
+         SELECT g.parent_group_id FROM hekatekey_groups g JOIN groups ON g.group_id = groups.group_id \
+         WHERE g.parent_group_id IS NOT NULL \
+     ), direct AS ( \
+         SELECT role_id FROM hekatekey_keycloak_user_roles WHERE org_id = $1 AND user_id = $2 \
+         UNION \
+         SELECT role_id FROM hekatekey_keycloak_service_account_roles WHERE user_id = $2 \
+         UNION \
+         SELECT gr.role_id FROM hekatekey_keycloak_group_roles gr JOIN groups USING (group_id) \
+     ), held AS ( \
+         SELECT role_id FROM direct \
+         UNION \
+         SELECT c.child_id FROM hekatekey_keycloak_role_composites c JOIN held ON held.role_id = c.parent_id \
+     )";
+
+/// The ids of the roles `user_id` holds in organization `org_id`.
+pub async fn effective_roles(
+    pool: &PgPool,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<HashSet<Uuid>, Error> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
+        "{HELD} SELECT role_id FROM held JOIN hekatekey_keycloak_roles r USING (role_id) \
+         WHERE r.org_id = $1"
+    ))
+    .bind(org_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    .map_err(db_err)?;
+    Ok(ids.into_iter().collect())
+}
+
 /// The roles `user_id` holds in organization `org_id` ([`RoleClaims`]).
 pub async fn role_claims(pool: &PgPool, org_id: Uuid, user_id: Uuid) -> Result<RoleClaims, Error> {
-    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-        "WITH RECURSIVE groups AS ( \
-             SELECT group_id FROM hekatekey_group_members WHERE org_id = $1 AND user_id = $2 \
-             UNION \
-             SELECT g.parent_group_id FROM hekatekey_groups g JOIN groups ON g.group_id = groups.group_id \
-             WHERE g.parent_group_id IS NOT NULL \
-         ), held AS ( \
-             SELECT role_id FROM hekatekey_keycloak_user_roles WHERE org_id = $1 AND user_id = $2 \
-             UNION \
-             SELECT gr.role_id FROM hekatekey_keycloak_group_roles gr JOIN groups USING (group_id) \
-             UNION \
-             SELECT c.child_id FROM hekatekey_keycloak_role_composites c JOIN held ON held.role_id = c.parent_id \
-         ) \
-         SELECT DISTINCT r.name, coalesce(kc.keycloak_client_id, sp.entity_id, r.client_id) \
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(&format!(
+        "{HELD} SELECT DISTINCT r.name, coalesce(kc.keycloak_client_id, sp.entity_id, r.client_id) \
          FROM held JOIN hekatekey_keycloak_roles r USING (role_id) \
          LEFT JOIN hekatekey_keycloak_clients kc ON kc.client_id = r.client_id \
          LEFT JOIN hekatekey_saml_service_providers sp ON sp.id = r.saml_client_id \
          WHERE r.org_id = $1 ORDER BY 1",
-    )
+    ))
     .bind(org_id)
     .bind(user_id)
     .fetch_all(pool)
@@ -266,8 +299,11 @@ pub async fn group_paths(pool: &PgPool, org_id: Uuid, user_id: Uuid) -> Result<V
              SELECT g.group_id, g.parent_group_id, paths.path || '/' || g.name \
              FROM hekatekey_groups g JOIN paths ON g.parent_group_id = paths.group_id \
          ) \
-         SELECT paths.path FROM paths JOIN hekatekey_group_members m USING (group_id) \
-         WHERE m.org_id = $1 AND m.user_id = $2 ORDER BY 1",
+         SELECT paths.path FROM paths WHERE group_id IN ( \
+             SELECT group_id FROM hekatekey_group_members WHERE org_id = $1 AND user_id = $2 \
+             UNION \
+             SELECT group_id FROM hekatekey_keycloak_service_account_groups WHERE user_id = $2 \
+         ) ORDER BY 1",
     )
     .bind(org_id)
     .bind(user_id)
