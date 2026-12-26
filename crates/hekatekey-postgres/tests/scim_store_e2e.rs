@@ -239,7 +239,7 @@ async fn owners_are_protected_and_linked_accounts_survive_deletion() {
         store
             .update_user(acme.org_id, owner.user_id, 1, &demote)
             .await,
-        Err(ScimStoreError::Forbidden(_))
+        Err(ScimStoreError::OwnerProtected)
     ));
     let mut deactivate = write("boss", "owner@example.com");
     deactivate.active = Some(false);
@@ -247,11 +247,11 @@ async fn owners_are_protected_and_linked_accounts_survive_deletion() {
         store
             .update_user(acme.org_id, owner.user_id, 1, &deactivate)
             .await,
-        Err(ScimStoreError::Forbidden(_))
+        Err(ScimStoreError::OwnerProtected)
     ));
     assert!(matches!(
         store.delete_user(acme.org_id, owner.user_id).await,
-        Err(ScimStoreError::Forbidden(_))
+        Err(ScimStoreError::OwnerProtected)
     ));
     let mut promote = write("cat", "cat@example.com");
     promote.role = Some(Role::Owner);

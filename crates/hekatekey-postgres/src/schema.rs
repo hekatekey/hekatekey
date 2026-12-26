@@ -73,11 +73,8 @@ CREATE TABLE IF NOT EXISTS hekatekey_memberships (
 CREATE INDEX IF NOT EXISTS hekatekey_memberships_user_id_idx
     ON hekatekey_memberships (user_id);
 
--- `count_active_owners`'s access path (the query every last-active-owner
--- guard in hekatekey-identity's rules.rs depends on a caller having read
--- first) — partial on the exact predicate that query filters by, so it
--- stays an index-only scan even as an organization accumulates many
--- non-owner or non-active membership rows over time.
+-- An organization's active owners, few among its members: partial, so it
+-- stays small as other membership rows accumulate.
 CREATE INDEX IF NOT EXISTS hekatekey_memberships_active_owners_idx
     ON hekatekey_memberships (org_id)
     WHERE role = 'owner' AND status = 'active';
@@ -1098,13 +1095,18 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         sql: saml_store::PROVIDER_MIGRATIONS,
     },
     Migration {
-        version: "0026_sign_ins",
+        version: "0026_memberships",
+        description: "Group memberships and provider links that end with the membership",
+        sql: crate::memberships::MIGRATIONS,
+    },
+    Migration {
+        version: "0027_sign_ins",
         description:
             "When sign-ins in progress ended, and whom a password reset link was mailed to",
         sql: crate::session_store::SIGN_IN_MIGRATIONS,
     },
     Migration {
-        version: "0027_required_actions",
+        version: "0028_required_actions",
         description: "What members must do before signing in, and the actions each realm uses",
         sql: crate::required_action_store::MIGRATIONS,
     },

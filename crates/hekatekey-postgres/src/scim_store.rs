@@ -64,9 +64,6 @@ fn unique(e: sqlx::Error, constraint: &str, message: &str) -> ScimStoreError {
     store_err(e)
 }
 
-const OWNER_PROTECTED: &str =
-    "owners cannot be demoted, deactivated or removed through SCIM; transfer ownership first";
-
 fn status_from_str(raw: &str) -> Result<MemberStatus, Error> {
     match raw {
         "pending" => Ok(MemberStatus::Pending),
@@ -287,12 +284,12 @@ fn guard_owner(current: Option<Role>, write: &UserWrite) -> Result<(), ScimStore
             ))
         }
         Some(role) if is_owner && role != Role::Owner => {
-            return Err(ScimStoreError::Forbidden(OWNER_PROTECTED.into()))
+            return Err(ScimStoreError::OwnerProtected)
         }
         _ => {}
     }
     if is_owner && write.active == Some(false) {
-        return Err(ScimStoreError::Forbidden(OWNER_PROTECTED.into()));
+        return Err(ScimStoreError::OwnerProtected);
     }
     Ok(())
 }
@@ -396,7 +393,9 @@ async fn check_members(
     members: &[Uuid],
 ) -> Result<(), ScimStoreError> {
     let found: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT user_id FROM hekatekey_memberships WHERE org_id = $1 AND user_id = ANY($2)",
+        // Locked, so that none ends before the group has them.
+        "SELECT user_id FROM hekatekey_memberships \
+         WHERE org_id = $1 AND user_id = ANY($2) ORDER BY user_id FOR KEY SHARE",
     )
     .bind(org_id)
     .bind(members)
@@ -794,14 +793,8 @@ impl ScimStore for PgScimStore {
         .map_err(store_err)?;
         let (role, owns_account) = found.ok_or(ScimStoreError::NotFound)?;
         if normalize_role(&role) == Role::Owner {
-            return Err(ScimStoreError::Forbidden(OWNER_PROTECTED.into()));
+            return Err(ScimStoreError::OwnerProtected);
         }
-        sqlx::query("DELETE FROM hekatekey_group_members WHERE org_id = $1 AND user_id = $2")
-            .bind(org_id)
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(store_err)?;
         crate::session_store::end_former_member_sign_ins(&mut tx, org_id, user_id)
             .await
             .map_err(store_err)?;

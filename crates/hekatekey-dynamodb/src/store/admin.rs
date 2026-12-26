@@ -6,7 +6,7 @@ use hekatekey_identity::admin::{
     MAX_MEMBER_PAGE,
 };
 use hekatekey_identity::org_store::Membership;
-use hekatekey_identity::role::{MemberStatus, Role};
+use hekatekey_identity::rules::MemberStanding;
 use hekatekey_identity::session::Session;
 use hekatekey_identity::storage::AdminStorage;
 use uuid::Uuid;
@@ -14,7 +14,7 @@ use uuid::Uuid;
 use super::org::{membership_from, user_from};
 use super::session::{list_active, next_event, revoke_all, same_mark, Scope};
 use super::{
-    activity_key, get_array, live, lost_race, member_key, now, org_key, org_pk, query_org,
+    activity_key, get_array, live, lost_race, member_key, now, org_key, org_pk, owners, query_org,
     user_key, user_pk, MAX_RACES,
 };
 use crate::item::Item;
@@ -53,28 +53,29 @@ fn add_activity(record: &mut MemberRecord, activity: Option<&Item>) -> Result<()
     Ok(())
 }
 
-/// Set a block's time, keeping the first one, and end the sign-ins in
-/// progress; or remove it. `None` if there is no such item.
+/// Set a block's time on `item`, keeping the first one, and end the sign-ins
+/// in progress; or remove it. On condition of [`same_mark`].
+fn block_update(item: &Item, attribute: &str, blocked: bool) -> Result<Expr, Error> {
+    if !blocked {
+        return Ok(Expr::new(format!("REMOVE {attribute}")));
+    }
+    let (at, _) = next_event(Some(item))?;
+    let set = format!("SET {attribute} = if_not_exists({attribute}, :now), sign_ins_since = :now");
+    Ok(Expr::new(set).value(":now", at))
+}
+
+/// Write a [`block_update`]. `None` if there is no such item.
 async fn block(
     table: &Table,
     key: Key,
     attribute: &str,
     blocked: bool,
 ) -> Result<Option<()>, Error> {
-    if !blocked {
-        let removed = Expr::new(format!("REMOVE {attribute}"));
-        let updated = table.update(key, removed, Some(Expr::live())).await?;
-        return Ok(updated.map(|_| ()));
-    }
     for attempt in 0..MAX_RACES {
         let Some(item) = live(table.get(key.clone()).await?)? else {
             return Ok(None);
         };
-        let (at, _) = next_event(Some(&item))?;
-        let set = Expr::new(format!(
-            "SET {attribute} = if_not_exists({attribute}, :now), sign_ins_since = :now"
-        ))
-        .value(":now", at);
+        let set = block_update(&item, attribute, blocked)?;
         let same = same_mark(Some(&item))?.and(&Expr::live().text);
         if table.update(key.clone(), set, Some(same)).await?.is_some() {
             return Ok(Some(()));
@@ -193,29 +194,11 @@ impl UserAdminStore for DynamoAdminStore {
         user_id: Uuid,
         suspended: bool,
     ) -> Result<(), Error> {
-        let key = member_key(org_id, user_id);
-        block(&self.table, key, "suspended_at", suspended)
-            .await?
-            .ok_or_else(|| Error::not_found("Membership", user_id.to_string()))
-    }
-
-    async fn count_usable_owners(&self, org_id: Uuid) -> Result<u32, Error> {
-        let members = query_org(&self.table, org_id, "MEMBER#").await?;
-        let mut owners = Vec::new();
-        for member in &members {
-            let membership = membership_from(member)?;
-            if membership.role == Role::Owner
-                && membership.status == MemberStatus::Active
-                && member.opt_time("suspended_at")?.is_none()
-            {
-                owners.push(user_key(membership.user_id));
-            }
-        }
-        let mut usable = 0;
-        for user in self.table.get_many(&owners).await?.into_iter().flatten() {
-            usable += u32::from(user.opt_time("disabled_at")?.is_none());
-        }
-        Ok(usable)
+        let update = |member: &Item| block_update(member, "suspended_at", suspended);
+        let next = |now| MemberStanding { suspended, ..now };
+        owners::change_member(&self.table, (org_id, user_id), update, next)
+            .await
+            .map(|_| ())
     }
 
     async fn set_user_disabled(&self, user_id: Uuid, disabled: bool) -> Result<(), Error> {

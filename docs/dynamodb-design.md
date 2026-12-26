@@ -99,7 +99,7 @@ as not found.
 | Password reset (+ pointer by token hash, + `USER#` pointer) | `RESET#<id>` | `META` |
 | The newest password reset, the only one that can be pending | `USER#<user>` | `LATESTRESET` |
 | Consent (+ `ORG#` pointer) | `USER#<user>` | `CONSENT#<org>#<h(client)>` |
-| Federated identity | `ORG#<org>` | `FEDERATED#<h(issuer, subject)>` |
+| Federated identity / its reverse | `ORG#<org>` | `FEDERATED#<h(issuer, subject)>` / `UF#<user>#<h(issuer, subject)>` |
 
 Password hashes and TOTP secrets are separate items, so no profile query can
 return them.
@@ -210,6 +210,15 @@ A failed transaction reports one cancellation reason per action, in order.
 That order maps a failure back to "email already registered" as opposed to
 "already a member", so callers see today's errors.
 
+**Limitation:** removing a member also deletes their group memberships and
+provider links. Up to 48 of them go in the transaction that ends the
+membership. With more, the first ones go in transactions before it: if the
+removal is interrupted, the caller gets an error, the member stays with part of
+their groups, and removing them again finishes it. The last-owner rule is
+checked before the first of them, so the last owner loses nothing, and again in
+the last. An owner whose removal is refused only there, because the other owners
+left in between, also stays with part of their groups.
+
 ## 4. Concurrency
 
 DynamoDB has no row locks. PostgreSQL's `SELECT ... FOR UPDATE` and advisory
@@ -304,6 +313,15 @@ to one organization conflict with each other. The marks of its user and
 membership (next paragraphs) and the date of the password are checked in it: a
 sign-in that has ended starts no session. Counters are used and not
 timestamps, because Lambda instances' clocks differ.
+
+An organization keeps an owner who can act: active, not suspended, account not
+disabled. A change that ends or lowers an ownership reads all owners and writes
+one, so its transaction also adds to `owners_rev` on the organization, on
+condition that it has not moved since the read. Of two owners who leave at
+once, one starts again and is refused. It does so also for an owner whose
+account is disabled, since the account may be enabled before the change is
+written. Other changes to members, and enabling or disabling an account, do not
+touch the counter.
 
 The epoch of a user in an organization is not on the membership. A session can
 exist without one, and removing and adding a member again would reset it and

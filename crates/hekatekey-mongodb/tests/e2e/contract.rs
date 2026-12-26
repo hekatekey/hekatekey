@@ -1,0 +1,119 @@
+//! The scenarios of the storage contract whose stores exist here. It becomes
+//! `identity_contract!` with the last one.
+
+use std::sync::Arc;
+
+use crate::support::{migrated, TestDb};
+use hekatekey_identity::mfa::MfaStore;
+use hekatekey_mongodb::store::*;
+use hekatekey_storage_contract::Stores;
+
+struct Guard(TestDb);
+
+impl Guard {
+    async fn cleanup(self) {
+        self.0.drop().await;
+    }
+}
+
+async fn open() -> Option<(Stores, Guard)> {
+    let test = migrated().await?;
+    let db = || test.db.clone();
+    // What is missing has no database behind it: a scenario that uses it fails.
+    let nowhere = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_millis(100))
+        .connect_lazy("postgres://127.0.0.1:1/none")
+        .expect("pool");
+    let mfa = Arc::new(MongoMfaStore::new(db()));
+    mfa.install_seed_key(&[7; 32]);
+    let stores = Stores {
+        orgs: Arc::new(MongoOrganizationStore::new(db())),
+        groups: Arc::new(MongoGroupStore::new(db())),
+        lockouts: Arc::new(MongoLockoutStore::new(db())),
+        rate_limits: Arc::new(MongoRateLimitStore::new(db())),
+        audit: Arc::new(MongoAuditStore::new(db())),
+        credentials: Arc::new(MongoCredentialStore::new(db())),
+        invitations: Arc::new(MongoInvitationStore::new(db())),
+        password_resets: Arc::new(MongoPasswordResetStore::new(db())),
+        provisioner: Arc::new(MongoProvisioner::new(db())),
+        mfa,
+        mfa_challenges: Arc::new(MongoMfaChallengeStore::new(db())),
+        clients: Arc::new(MongoClientStore::new(db())),
+        oauth_clients: Arc::new(MongoOAuthClientStore::new(db())),
+        agents: Arc::new(MongoAgentStore::new(db())),
+        initial_access_tokens: Arc::new(MongoInitialAccessTokenStore::new(db())),
+        signing_keys: Arc::new(MongoSigningKeyStore::new(db())),
+        authorization: Arc::new(MongoAuthorizationStore::new(db())),
+        pushed_requests: Arc::new(MongoPushedRequestStore::new(db())),
+        device: Arc::new(MongoDeviceAuthorizationStore::new(db())),
+        backchannel: Arc::new(MongoBackchannelStore::new(db())),
+        ..hekatekey_postgres::storage(nowhere).into()
+    };
+    Some((stores, Guard(test)))
+}
+
+hekatekey_storage_contract::contract_tests! { open;
+    identity::create_org_and_add_members_with_different_roles,
+    identity::organization_timezone_defaults_to_utc_and_can_be_updated,
+    identity::add_member_rejects_super_admin,
+    identity::the_last_owner_is_neither_removed_nor_demoted,
+    identity::owners_going_at_once_leave_one,
+    identity::ownership_goes_to_one_who_is_still_there,
+    identity::invite_lifecycle_guards,
+    identity::ownership_goes_from_an_owner_to_an_active_member,
+    identity::create_group_hierarchy_and_list_members,
+    identity::group_parent_must_belong_to_the_same_org,
+    identity::authenticate_with_correct_wrong_and_unknown_credentials,
+    identity::previous_passwords_are_kept_newest_first,
+    identity::a_password_is_replaced_only_as_it_was_seen,
+    identity::totp_confirm_with_correct_code_activates,
+    identity::totp_confirm_with_wrong_code_is_rejected_and_does_not_activate,
+    identity::totp_verify_accepts_current_code_and_rejects_replay,
+    identity::totp_verify_refuses_codes_not_newer_than_the_last_accepted,
+    identity::totp_backup_code_is_single_use,
+    identity::totp_disable_deactivates_mfa_and_backup_codes,
+    identity::deleting_an_organization_deletes_the_second_factors_enrolled_in_it,
+    identity::groups_end_with_the_membership,
+    identity::the_last_owner_keeps_their_groups,
+    identity::an_account_without_an_email_belongs_to_one_organization,
+    identity::an_empty_email_is_refused,
+    identity::deleting_an_organization_deletes_its_accounts_without_an_email,
+    login_hardening::lockout_counts_locks_and_clears,
+    login_hardening::a_permanent_lock_ends_only_when_cleared,
+    login_hardening::an_organizations_count_is_apart_from_the_deployments,
+    login_hardening::concurrent_failures_are_all_counted,
+    login_hardening::rate_limit_counts_exactly_under_concurrency,
+    login_hardening::mfa_challenges_are_single_use_expire_and_burn_after_too_many_wrong_codes,
+    login_hardening::unused_backup_codes_are_counted,
+    login_hardening::audit_events_are_recorded_sanitized_filtered_and_paginated,
+    password_reset::a_reset_is_found_by_hash_and_redeemed_exactly_once,
+    password_reset::a_new_reset_supersedes_the_previous_pending_one,
+    password_reset::an_expired_reset_cannot_be_redeemed,
+    password_reset::a_reset_is_given_back_unless_there_is_a_newer_one,
+    password_reset::requests_are_counted_per_user_within_the_window,
+    password_reset::a_reset_for_an_unknown_user_is_not_found,
+    password_reset::a_reset_ends_when_the_account_gets_another_email,
+    password_reset::a_reset_and_another_email_at_once_leave_no_link,
+    password_reset::concurrent_requests_leave_exactly_one_pending_reset,
+    provision::signup_is_atomic_and_rejects_a_taken_email_without_leftovers,
+    provision::an_organization_can_take_a_chosen_id_and_be_renamed,
+    provision::an_invitation_is_redeemed_once_by_a_new_user,
+    provision::an_existing_user_joins_and_a_failed_join_keeps_the_invitation_open,
+    provision::an_expired_invitation_cannot_be_redeemed,
+    clients::api_key_secret_rotation_and_revocation,
+    clients::oauth_clients_round_trip_and_deletion_removes_every_credential,
+    clients::abandoned_registrations_are_swept,
+    clients::initial_access_tokens_are_counted_atomically,
+    clients::agents_are_disabled_once_and_go_with_their_client,
+    tokens::signing_keys_rotate_and_retire,
+    tokens::a_signing_key_is_published_before_it_signs,
+    grants::a_pushed_request_is_used_once,
+    grants::an_authorization_code_is_redeemed_once,
+    grants::a_code_and_its_replay_never_miss_each_other,
+    grants::consent_accumulates_scopes_until_it_is_revoked,
+    grants::an_organizations_resource_wins_over_a_global_one,
+    grants::a_device_is_approved_and_its_grant_used_once,
+    grants::polling_a_device_too_fast_slows_it_down,
+    grants::a_backchannel_request_is_decided_by_its_user,
+    grants::backchannel_deliveries_are_leased_retried_and_completed,
+}

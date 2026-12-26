@@ -155,6 +155,13 @@ pub fn verify_client_assertion(
     keys: VerificationKeys<'_>,
     rules: &AssertionRules,
 ) -> Result<VerifiedClientAssertion, AssertionError> {
+    match jws.header.typ.as_deref() {
+        None => {}
+        Some(typ)
+            if typ.eq_ignore_ascii_case("JWT")
+                || typ.eq_ignore_ascii_case("client-authentication+jwt") => {}
+        Some(_) => return Err(AssertionError::WrongType),
+    }
     let alg = jws.verify(keys, &rules.allowed_algs)?;
     let claims = jws.claims()?;
     let iss = string_claim(&claims, "iss")?;
@@ -545,6 +552,39 @@ mod tests {
             check_grant(json!({"typ": "at+jwt"}), &grant_claims(), None).unwrap_err(),
             AssertionError::WrongType
         );
+    }
+
+    #[test]
+    fn client_assertions_refuse_other_jwt_types() {
+        let (key, set) = key();
+        let c = claims();
+        for allowed_header in [
+            json!({ "kid": "k1" }),
+            json!({ "kid": "k1", "typ": "JWT" }),
+            json!({ "kid": "k1", "typ": "client-authentication+jwt" }),
+        ] {
+            let token = key.sign(&allowed_header, &c).unwrap();
+            let jws = single_jwt(&token).unwrap();
+            assert!(verify_client_assertion(
+                &jws,
+                CLIENT,
+                VerificationKeys::Public(&set),
+                &rules()
+            )
+            .is_ok());
+        }
+        for refused in ["at+jwt", "oauth-authz-req+jwt", "dpop+jwt", ID_JAG_TYP] {
+            let token = key
+                .sign(&json!({ "kid": "k1", "typ": refused }), &c)
+                .unwrap();
+            let jws = single_jwt(&token).unwrap();
+            assert_eq!(
+                verify_client_assertion(&jws, CLIENT, VerificationKeys::Public(&set), &rules())
+                    .unwrap_err(),
+                AssertionError::WrongType,
+                "{refused}"
+            );
+        }
     }
 
     #[test]

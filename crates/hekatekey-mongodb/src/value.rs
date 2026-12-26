@@ -3,7 +3,9 @@
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use mongodb::bson::spec::BinarySubtype;
-use mongodb::bson::{Binary, Bson, Document};
+use mongodb::bson::{self, Binary, Bson, Document};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
 use uuid::Uuid;
 
 use crate::db::micros;
@@ -13,6 +15,24 @@ pub(crate) fn uuid(id: Uuid) -> Bson {
         subtype: BinarySubtype::Uuid,
         bytes: id.as_bytes().to_vec(),
     })
+}
+
+pub(crate) fn bytes(bytes: &[u8]) -> Bson {
+    Bson::Binary(Binary {
+        subtype: BinarySubtype::Generic,
+        bytes: bytes.to_vec(),
+    })
+}
+
+/// The date a document is deleted after, for its `ttl`.
+pub(crate) fn date(at: DateTime<Utc>) -> bson::DateTime {
+    bson::DateTime::from_millis(at.timestamp_millis())
+}
+
+/// As text: a member may have any name, and `$` and `.` mean something in the
+/// name of a field.
+pub(crate) fn json<T: Serialize + ?Sized>(value: &T) -> Result<String, Error> {
+    serde_json::to_string(value).map_err(|e| Error::Internal(format!("storing as JSON: {e}")))
 }
 
 pub(crate) fn uuids(ids: impl IntoIterator<Item = Uuid>) -> Vec<Bson> {
@@ -51,6 +71,24 @@ pub(crate) trait Fields {
         self.opt_text(name)?.ok_or_else(|| invalid(name))
     }
 
+    fn texts(&self, name: &str) -> Result<Vec<String>, Error> {
+        self.opt(name, |value| {
+            let texts = value.as_array()?.iter();
+            texts
+                .map(|text| text.as_str().map(str::to_string))
+                .collect()
+        })?
+        .ok_or_else(|| invalid(name))
+    }
+
+    fn bytes(&self, name: &str) -> Result<Vec<u8>, Error> {
+        self.opt(name, |value| match value {
+            Bson::Binary(binary) => Some(binary.bytes.clone()),
+            _ => None,
+        })?
+        .ok_or_else(|| invalid(name))
+    }
+
     fn opt_at(&self, name: &str) -> Result<Option<DateTime<Utc>>, Error> {
         self.opt(name, |value| {
             value.as_i64().and_then(DateTime::from_timestamp_micros)
@@ -66,6 +104,18 @@ pub(crate) trait Fields {
             value.as_i64().and_then(|count| u32::try_from(count).ok())
         })?
         .ok_or_else(|| invalid(name))
+    }
+
+    fn int(&self, name: &str) -> Result<i64, Error> {
+        self.opt(name, Bson::as_i64)?.ok_or_else(|| invalid(name))
+    }
+
+    fn opt_json<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>, Error> {
+        self.opt(name, |value| serde_json::from_str(value.as_str()?).ok())
+    }
+
+    fn json<T: DeserializeOwned>(&self, name: &str) -> Result<T, Error> {
+        self.opt_json(name)?.ok_or_else(|| invalid(name))
     }
 
     fn flag(&self, name: &str) -> Result<bool, Error> {

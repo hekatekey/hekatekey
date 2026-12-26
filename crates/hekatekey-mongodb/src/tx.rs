@@ -153,6 +153,18 @@ impl Tx {
         Ok(updated.session(&mut self.session).await?.matched_count == 1)
     }
 
+    /// Update every document with `filter`. Returns how many there were.
+    pub(crate) async fn update_all(
+        &mut self,
+        collection: &str,
+        filter: Document,
+        update: Document,
+    ) -> Result<u64, TxError> {
+        let documents = self.db.collection::<Document>(collection);
+        let updated = documents.update_many(filter, update);
+        Ok(updated.session(&mut self.session).await?.matched_count)
+    }
+
     /// Delete every document with `filter`. Returns how many there were.
     pub(crate) async fn delete(
         &mut self,
@@ -162,6 +174,25 @@ impl Tx {
         let documents = self.db.collection::<Document>(collection);
         let deleted = documents.delete_many(filter);
         Ok(deleted.session(&mut self.session).await?.deleted_count)
+    }
+
+    /// Create the document `id`, or replace it.
+    pub(crate) async fn put(
+        &mut self,
+        collection: &str,
+        id: &str,
+        document: Document,
+    ) -> Result<(), TxError> {
+        let documents = self.db.collection::<Document>(collection);
+        let put = documents
+            .replace_one(doc! { "_id": id }, document)
+            .upsert(true)
+            .session(&mut self.session)
+            .await;
+        match put {
+            Err(e) if is_duplicate(&e) => Err(TxError::Raced),
+            other => Ok(other.map(|_| ())?),
+        }
     }
 
     /// Increment `rev` of the document `id`, so that of two transactions that
