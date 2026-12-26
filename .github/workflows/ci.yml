@@ -202,7 +202,8 @@ jobs:
             https://github.com/gitleaks/gitleaks/releases/download/v8.28.0/gitleaks_8.28.0_linux_x64.tar.gz
           echo "a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb  gitleaks.tar.gz" | sha256sum -c -
           tar -xzf gitleaks.tar.gz gitleaks
-          ./gitleaks git . --no-banner --redact
+          # The checkout has every branch: scan the history of this commit only.
+          ./gitleaks git . --log-opts=HEAD --no-banner --redact
 
   linux-release:
     name: Linux release build (glibc <= 2.34)
