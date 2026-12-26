@@ -507,14 +507,39 @@ pub fn validate_alias(alias: &str) -> Result<String, SamlError> {
     Ok(trimmed)
 }
 
-/// Validate an HTTP or HTTPS URL (rejecting `javascript:`, `data:`, etc.).
+/// Validate an HTTPS URL, or HTTP on a loopback host only, without userinfo or fragments.
 pub fn validate_http_url(field: &str, raw: &str) -> Result<String, SamlError> {
     let trimmed = raw.trim();
     let parsed = Url::parse(trimmed)
         .map_err(|_| SamlError::Validation(format!("{field} must be a valid absolute URL")))?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+    let Some(host) = parsed.host() else {
         return Err(SamlError::Validation(format!(
-            "{field} must use http or https scheme with a host"
+            "{field} must use https (or loopback http) with a host"
+        )));
+    };
+    let loopback = match host {
+        url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+    };
+    let scheme_ok = parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback);
+    if !scheme_ok {
+        return Err(SamlError::Validation(format!(
+            "{field} must use https (or loopback http for local development)"
+        )));
+    }
+    let has_at_in_authority = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
+        .is_some_and(|authority| authority.contains('@'));
+    if !parsed.username().is_empty() || parsed.password().is_some() || has_at_in_authority {
+        return Err(SamlError::Validation(format!(
+            "{field} must not contain userinfo"
+        )));
+    }
+    if parsed.fragment().is_some() {
+        return Err(SamlError::Validation(format!(
+            "{field} must not contain a fragment"
         )));
     }
     Ok(trimmed.to_string())

@@ -455,7 +455,7 @@ pub fn validate_saml_response_xml(
         }
     }
     let in_response_to = scd_in_response_to
-        .or(resp_in_response_to)
+        .or(response_signed.then_some(resp_in_response_to).flatten())
         .map(str::to_string);
 
     // 9. Validate <saml:Conditions>: NotBefore, NotOnOrAfter, AudienceRestriction.
@@ -478,15 +478,17 @@ pub fn validate_saml_response_xml(
         }
     }
 
-    // AudienceRestriction MUST include our sp_entity_id.
-    let audience_matched = conditions
+    // Every AudienceRestriction MUST include our sp_entity_id (SAML 2.0 Core §2.5.1.4).
+    let audience_restrictions: Vec<_> = conditions
         .children()
         .filter(|c| {
             c.is_element()
                 && c.tag_name().namespace() == Some(NS_SAML)
                 && c.tag_name().name() == "AudienceRestriction"
         })
-        .any(|ar| {
+        .collect();
+    let audience_matched = !audience_restrictions.is_empty()
+        && audience_restrictions.iter().all(|ar| {
             ar.children().any(|aud| {
                 aud.is_element()
                     && aud.tag_name().namespace() == Some(NS_SAML)
