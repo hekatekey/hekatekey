@@ -387,8 +387,11 @@ impl Resource {
 pub struct ResourceQuery {
     pub ids: Option<Vec<Uuid>>,
     /// The id, or the whole name of one that `owner` has; without `owner`,
-    /// of one that the resource server has.
+    /// of one that the resource server or a user in `mentioned_owners` has.
     pub mentioned: Option<Vec<String>>,
+    /// Users whose resources `mentioned` also finds by name when `owner` is
+    /// `None`.
+    pub mentioned_owners: Vec<Uuid>,
     /// Part of the name, without case; `*` stands for anything.
     pub name_like: Option<String>,
     /// The whole name, without case.

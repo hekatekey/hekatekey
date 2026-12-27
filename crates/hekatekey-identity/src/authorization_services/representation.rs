@@ -348,31 +348,70 @@ fn mentioned_resources(body: &Value) -> Vec<String> {
 
 /// What finds the resources `body` mentions, `users` being those it names:
 /// a resource of a user, by name, is only found with its owner.
-pub fn mentioned_queries(body: &Value, users: &BTreeSet<Uuid>) -> Vec<ResourceQuery> {
+pub fn mentioned_query(body: &Value, users: &BTreeSet<Uuid>) -> Option<ResourceQuery> {
     let mentioned = mentioned_resources(body);
-    if mentioned.is_empty() {
-        return Vec::new();
-    }
-    let owners = users.iter().map(|user| Some(Owner::User(*user)));
-    (std::iter::once(None).chain(owners))
-        .map(|owner| ResourceQuery {
-            mentioned: Some(mentioned.clone()),
-            owner,
-            brief: true,
-            ..ResourceQuery::default()
-        })
-        .collect()
+    (!mentioned.is_empty()).then(|| ResourceQuery {
+        mentioned: Some(mentioned),
+        mentioned_owners: users.iter().copied().collect(),
+        brief: true,
+        ..ResourceQuery::default()
+    })
 }
 
 /// What finds the resource server's own resources that share a type with
-/// one of `resources` that is somebody else's.
-pub fn typed_query(resources: &[Resource]) -> Option<ResourceQuery> {
-    let kinds: BTreeSet<&String> = (resources.iter())
+/// one of `resources` that is somebody else's, or with one that `imported`
+/// brings in.
+pub fn typed_query(
+    resources: &[Resource],
+    imported: Option<(&Value, &Directory, &str)>,
+) -> Option<ResourceQuery> {
+    let mut kinds: BTreeSet<String> = (resources.iter())
         .filter(|resource| resource.owner != Owner::Server)
-        .filter_map(|resource| resource.kind.as_ref())
+        .filter_map(|resource| resource.kind.clone())
         .collect();
+    if let Some((body, directory, client_id)) = imported {
+        if let Some(items) = body.get("resources").and_then(Value::as_array) {
+            let known = Lookup::new(directory);
+            let existing: HashSet<Uuid> = (resources.iter())
+                .filter(|resource| resource.owner != Owner::Server)
+                .map(|resource| resource.id)
+                .collect();
+            fn trimmed<'a>(map: &'a Body, name: &str) -> Option<&'a str> {
+                map.get(name)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            }
+            for item in items.iter().filter_map(Value::as_object) {
+                let Some(kind) = trimmed(item, "type") else {
+                    continue;
+                };
+                let owner_text = match item.get("owner") {
+                    Some(Value::String(text)) => Some(text.trim()).filter(|s| !s.is_empty()),
+                    Some(Value::Object(owner)) => {
+                        trimmed(owner, "id").or_else(|| trimmed(owner, "name"))
+                    }
+                    _ => None,
+                };
+                let of_user = match owner_text {
+                    Some(text) => {
+                        !known.client(text).is_some_and(|c| c.client_id == client_id)
+                            && known.user(text).is_some()
+                    }
+                    None => ["_id", "id"]
+                        .into_iter()
+                        .filter_map(|field| trimmed(item, field))
+                        .filter_map(|id| Uuid::parse_str(id).ok())
+                        .any(|id| existing.contains(&id)),
+                };
+                if of_user {
+                    kinds.insert(kind.to_string());
+                }
+            }
+        }
+    }
     (!kinds.is_empty()).then(|| ResourceQuery {
-        kinds: Some(kinds.into_iter().cloned().collect()),
+        kinds: Some(kinds.into_iter().collect()),
         owner: Some(Owner::Server),
         brief: true,
         ..ResourceQuery::default()
@@ -2619,5 +2658,56 @@ mod tests {
         let roles = directory().roles_in(&claims);
         let expected = [Target::Role(uuid(1)), Target::MembershipRole(Role::Owner)];
         assert_eq!(roles, HashSet::from(expected));
+    }
+
+    #[test]
+    fn mentioned_query_reads_all_mentioned_owners_at_once() {
+        let users = BTreeSet::from([uuid(40), uuid(41)]);
+        let payload = json!({
+            "resources": [
+                { "name": "album", "owner": { "id": "alice" } },
+                { "name": "notes", "owner": { "id": uuid(41) } }
+            ]
+        });
+        let query = mentioned_query(&payload, &users).expect("query");
+        assert_eq!(query.owner, None);
+        assert_eq!(query.mentioned_owners, vec![uuid(40), uuid(41)]);
+        assert_eq!(query.mentioned, Some(vec!["album".into(), "notes".into()]));
+        assert!(mentioned_query(&json!({}), &users).is_none());
+    }
+
+    #[test]
+    fn typed_query_includes_types_of_newly_imported_user_resources() {
+        let directory = directory();
+        let existing_user = Resource {
+            id: uuid(70),
+            name: "existing".into(),
+            display_name: None,
+            kind: None,
+            uris: Vec::new(),
+            icon_uri: None,
+            owner: Owner::User(uuid(40)),
+            owner_managed_access: false,
+            attributes: None,
+            scopes: Vec::new(),
+        };
+        let payload = json!({
+            "resources": [
+                { "name": "new-user", "type": "album", "owner": { "name": "alice" } },
+                { "name": "new-server", "type": "server-only", "owner": { "id": "web" } },
+                { "_id": uuid(70), "name": "existing", "type": "retyped" }
+            ]
+        });
+        let query = typed_query(&[existing_user], Some((&payload, &directory, "client-web")))
+            .expect("query");
+        assert_eq!(query.owner, Some(Owner::Server));
+        assert_eq!(query.kinds, Some(vec!["album".into(), "retyped".into()]));
+        // Server-owned resources alone do not ask for typed server resources.
+        let server_only = json!({
+            "resources": [
+                { "name": "new-server", "type": "server-only", "owner": { "id": "web" } }
+            ]
+        });
+        assert!(typed_query(&[], Some((&server_only, &directory, "client-web"))).is_none());
     }
 }

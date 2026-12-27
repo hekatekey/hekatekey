@@ -297,6 +297,26 @@ pub async fn a_resource_server_reads_back_what_was_written(stores: &Authorizatio
         ),
         (
             ResourceQuery {
+                mentioned: Some(vec!["album".into(), "100%_done".into()]),
+                mentioned_owners: vec![robot_user.user_id],
+                ..all.clone()
+            },
+            vec![of_robot.id, album.id],
+        ),
+        (
+            ResourceQuery {
+                mentioned: Some(vec!["album".into(), "100%_done".into()]),
+                mentioned_owners: vec![alice, robot_user.user_id],
+                ..all.clone()
+            },
+            {
+                let mut albums = [album.id, of_alice.id];
+                albums.sort();
+                vec![of_robot.id, albums[0], albums[1]]
+            },
+        ),
+        (
+            ResourceQuery {
                 mentioned: Some(vec![of_robot.id.to_string()]),
                 ..all.clone()
             },

@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use hekatekey_core::Error;
 use hekatekey_identity::authorization_services::evaluate::GroupNode;
 use hekatekey_identity::authorization_services::representation::{
-    mentioned_queries, mentioned_users, typed_query, Directory, Draft, NamedClient, NamedRole,
+    mentioned_query, mentioned_users, typed_query, Directory, Draft, NamedClient, NamedRole,
 };
 use hekatekey_identity::authorization_services::{
     Applied, ResourceServer, Target, NEEDS_CONFIDENTIAL,
@@ -41,11 +41,11 @@ pub(crate) async fn import(
     let Some(current) = settings(&mut attempt, client_id).await? else {
         return Ok(Some("the client does not exist".into()));
     };
-    let mut known = Vec::new();
-    for query in mentioned_queries(exported, &directory.users_named(&users)) {
-        known.extend(resources(&mut attempt, client_id, &query).await?);
-    }
-    if let Some(query) = typed_query(&known) {
+    let mut known = match mentioned_query(exported, &directory.users_named(&users)) {
+        Some(query) => resources(&mut attempt, client_id, &query).await?,
+        None => Vec::new(),
+    };
+    if let Some(query) = typed_query(&known, Some((exported, &directory, client_id))) {
         known.extend(resources(&mut attempt, client_id, &query).await?);
     }
     let mut seen = HashSet::new();

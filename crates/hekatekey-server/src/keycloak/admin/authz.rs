@@ -16,8 +16,8 @@ use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::authorization_services::evaluate::{local_time, GroupNode, TooMuch};
 use hekatekey_identity::authorization_services::representation::{
-    export, mentioned_queries, mentioned_users, policy_json, resource_json, scope_json,
-    server_json, typed_query, Directory, Draft, Form, NamedClient, NamedRole, Names, Refusal,
+    export, mentioned_query, mentioned_users, policy_json, resource_json, scope_json, server_json,
+    typed_query, Directory, Draft, Form, NamedClient, NamedRole, Names, Refusal,
 };
 use hekatekey_identity::authorization_services::{
     uri, Applied, AuthorizationServicesStore, Change, Owner, Policy, PolicyKind, Resource,
@@ -262,6 +262,26 @@ fn scopes_of(resources: &[Resource]) -> usize {
     resources.iter().map(|resource| resource.scopes.len()).sum()
 }
 
+fn check_limits(found: &[Resource], instead: &str) -> KcResult<()> {
+    if found.iter().map(Resource::size).sum::<usize>() > MAX_SIZE {
+        return Err(KcError::bad_request(format!(
+            "More than {} MiB of URIs and attributes: {instead}",
+            MAX_SIZE >> 20
+        )));
+    }
+    for (count, most, what) in [
+        (found.len(), MAX_RESOURCES, "resources"),
+        (scopes_of(found), MAX_LINKS, "scopes of the resources"),
+    ] {
+        if count > most {
+            return Err(KcError::bad_request(format!(
+                "More than {most} {what}: {instead}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Server {
     /// Look up users by id or username.
     async fn know(&mut self, state: &HekatekeyState, users: Vec<String>) -> KcResult<()> {
@@ -370,34 +390,21 @@ impl Server {
             ..query
         };
         let found = self.find(state, &query).await?;
-        if found.iter().map(Resource::size).sum::<usize>() > MAX_SIZE {
-            return Err(KcError::bad_request(format!(
-                "More than {} MiB of URIs and attributes: {instead}",
-                MAX_SIZE >> 20
-            )));
-        }
-        for (count, most, what) in [
-            (found.len(), MAX_RESOURCES, "resources"),
-            (scopes_of(&found), MAX_LINKS, "scopes of the resources"),
-        ] {
-            if count > most {
-                return Err(KcError::bad_request(format!(
-                    "More than {most} {what}: {instead}"
-                )));
-            }
-        }
+        check_limits(&found, instead)?;
         Ok(found)
     }
 
     /// The resources, and the resource server's own that share a type with
-    /// one of somebody else.
+    /// one of somebody else (or one that `body` brings in).
     async fn with_types(
         &self,
         state: &HekatekeyState,
         mut resources: Vec<Resource>,
+        body: Option<&Value>,
     ) -> KcResult<Vec<Resource>> {
         let mut known: HashSet<Uuid> = resources.iter().map(|resource| resource.id).collect();
-        if let Some(query) = typed_query(&resources) {
+        let imported = body.map(|body| (body, &self.directory, self.client.client_id.as_str()));
+        if let Some(query) = typed_query(&resources, imported) {
             let instead = "too many have the type of a resource of a user";
             let typed = self.bounded(state, query, instead).await?;
             resources.extend(typed.into_iter().filter(|typed| known.insert(typed.id)));
@@ -445,13 +452,15 @@ impl Server {
     ) -> KcResult<Vec<Resource>> {
         let users = mentioned_users(body);
         self.know(state, users.clone()).await?;
-        let mut resources = Vec::new();
-        for query in mentioned_queries(body, &self.directory.users_named(&users)) {
-            resources.extend(self.bounded(state, query, "name fewer at once").await?);
-        }
+        let instead = "name fewer at once";
+        let mut resources = match mentioned_query(body, &self.directory.users_named(&users)) {
+            Some(query) => self.bounded(state, query, instead).await?,
+            None => Vec::new(),
+        };
         resources.extend(more);
         let mut seen = HashSet::new();
         resources.retain(|resource| seen.insert(resource.id));
+        check_limits(&resources, instead)?;
         Ok(resources)
     }
 
@@ -464,7 +473,7 @@ impl Server {
         more: Vec<Resource>,
     ) -> KcResult<Vec<Resource>> {
         let resources = self.mentioned(state, body, more).await?;
-        self.with_types(state, resources).await
+        self.with_types(state, resources, Some(body)).await
     }
 
     /// The place [`load_to_work`] waited for, or one from now on.
@@ -1060,45 +1069,56 @@ pub(super) async fn of_resource(
     State(state): State<HekatekeyState>,
     admin: Admin,
     Path((realm, id, resource, what)): Path<(String, String, String, String)>,
-) -> KcResult<Json<Value>> {
+) -> KcResult<Response> {
     let moment = Moment::default();
     consistently(|| async {
-        let server = load(&state, &admin, &realm, &id, &moment).await?;
+        let server = load_to_work(&state, &admin, &realm, &id, &moment).await?;
         let resource = server.resource(&state, &resource).await?;
-        if what == "attributes" {
-            return Ok(Json(json!(resource.attributes.unwrap_or_default())));
+        match what.as_str() {
+            "attributes" => {
+                answer(server, move |_, out| {
+                    resource.attributes.unwrap_or_default().serialize(out)
+                })
+                .await
+            }
+            "scopes" => {
+                let all = server.with_types(&state, vec![resource], None).await?;
+                answer(server, move |server, out| {
+                    let scopes: HashSet<Uuid> = (all.iter())
+                        .flat_map(|resource| resource.scopes.iter().copied())
+                        .collect();
+                    let found = (server.settings.scopes.iter())
+                        .filter(|scope| scopes.contains(&scope.id))
+                        .map(|scope| json!({ "id": scope.id, "name": scope.name }));
+                    out.collect_seq(found)
+                })
+                .await
+            }
+            "permissions" => {
+                let all = server
+                    .with_types(&state, vec![resource.clone()], None)
+                    .await?;
+                answer(server, move |server, out| {
+                    let resources: HashSet<Uuid> = all.iter().map(|r| r.id).collect();
+                    let scopes: HashSet<Uuid> = (all.iter())
+                        .flat_map(|r| r.scopes.iter().copied())
+                        .collect();
+                    let about = |policy: &&Policy| {
+                        policy.kind.is_permission()
+                            && (policy.resources.iter().any(|id| resources.contains(id))
+                                || (resource.kind.is_some()
+                                    && policy.resource_type == resource.kind)
+                                || (policy.kind == PolicyKind::Scope
+                                    && policy.resources.is_empty()
+                                    && policy.resource_type.is_none()
+                                    && policy.scopes.iter().any(|scope| scopes.contains(scope))))
+                    };
+                    out.collect_seq(server.settings.policies.iter().filter(about).map(brief))
+                })
+                .await
+            }
+            _ => Err(KcError::not_found("HTTP 404 Not Found")),
         }
-        let all = server.with_types(&state, vec![resource.clone()]).await?;
-        let resources: HashSet<Uuid> = all.iter().map(|resource| resource.id).collect();
-        let scopes: HashSet<Uuid> = (all.iter())
-            .flat_map(|resource| resource.scopes.iter().copied())
-            .collect();
-        if what == "scopes" {
-            return Ok(Json(
-                (server.settings.scopes.iter())
-                    .filter(|scope| scopes.contains(&scope.id))
-                    .map(|scope| json!({ "id": scope.id, "name": scope.name }))
-                    .collect(),
-            ));
-        }
-        if what != "permissions" {
-            return Err(KcError::not_found("HTTP 404 Not Found"));
-        }
-        let about = |policy: &&Policy| {
-            policy.kind.is_permission()
-                && (policy.resources.iter().any(|id| resources.contains(id))
-                    || (resource.kind.is_some() && policy.resource_type == resource.kind)
-                    || (policy.kind == PolicyKind::Scope
-                        && policy.resources.is_empty()
-                        && policy.resource_type.is_none()
-                        && policy.scopes.iter().any(|scope| scopes.contains(scope))))
-        };
-        Ok(Json(
-            (server.settings.policies.iter())
-                .filter(about)
-                .map(brief)
-                .collect(),
-        ))
     })
     .await
 }

@@ -619,7 +619,18 @@ pub(crate) async fn resources(
             .push_bind(mentioned)
             .push(")");
         if query.owner.is_none() {
-            sql.push(" AND r.owner_user IS NULL AND r.owner_account IS NULL");
+            if query.mentioned_owners.is_empty() {
+                sql.push(" AND r.owner_user IS NULL AND r.owner_account IS NULL");
+            } else {
+                sql.push(
+                    " AND ((r.owner_user IS NULL AND r.owner_account IS NULL) \
+                     OR r.owner_user = ANY(",
+                )
+                .push_bind(&query.mentioned_owners)
+                .push(") OR r.owner_account = ANY(")
+                .push_bind(&query.mentioned_owners)
+                .push("))");
+            }
         }
         sql.push("))");
     }

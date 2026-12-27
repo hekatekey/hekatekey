@@ -1064,6 +1064,38 @@ async fn an_export_is_imported_into_another_realm() {
     };
     let copy = other.get(&format!("{same}/settings")).await.body;
     assert_eq!(names_only(&copy), names_only(&export.body));
+
+    // Importing a new user-owned resource of an existing server resource's
+    // type accepts a scope permission naming that type's inherited scope.
+    let copy_id = uuid::Uuid::new_v4().to_string();
+    let typed_import = json!({
+        "resources": [
+            { "_id": copy_id, "name": "Ana's Copy", "type": "urn:library:book", "owner": { "id": "ana" } }
+        ],
+        "policies": [
+            {
+                "name": "read ana copy",
+                "type": "scope",
+                "decisionStrategy": "UNANIMOUS",
+                "config": {
+                    "resources": json!([copy_id]).to_string(),
+                    "scopes": "[\"read\"]",
+                    "applyPolicies": "[\"librarians\"]"
+                }
+            }
+        ]
+    });
+    let added = other.post(&format!("{same}/import"), typed_import).await;
+    assert_eq!(added.status, 204, "{}", added.text);
+    let ana_id = other.get("/users?username=ana").await.body[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ask = json!({
+        "userId": ana_id,
+        "resources": [{ "_id": copy_id, "scopes": [{ "name": "read" }] }]
+    });
+    assert_eq!(other.evaluate(&same, ask).await.0, "PERMIT");
     db.cleanup().await;
 }
 

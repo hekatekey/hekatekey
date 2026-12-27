@@ -39,6 +39,10 @@ async fn work_on_a_resource_server_waits_for_a_place() {
         let book = json!({ "resources": [{ "name": "Book" }] });
         send(Method::POST, "/policy/evaluate", book)
     };
+    let shed = get("/resource/search?name=Shed").await.body["_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert_eq!(evaluate().await.status, 200);
 
     let held = hold_authorization_work().await;
@@ -48,12 +52,18 @@ async fn work_on_a_resource_server_waits_for_a_place() {
     let mut exported = Box::pin(get("/settings"));
     let mut resources = Box::pin(get("/resource"));
     let mut permissions = Box::pin(get("/permission"));
+    let shed_scopes = format!("/resource/{shed}/scopes");
+    let shed_permissions = format!("/resource/{shed}/permissions");
+    let mut resource_scopes = Box::pin(get(&shed_scopes));
+    let mut resource_permissions = Box::pin(get(&shed_permissions));
     let early = tokio::select! {
         _ = &mut evaluated => "an evaluation",
         _ = &mut imported => "an import",
         _ = &mut exported => "an export",
         _ = &mut resources => "a list of resources",
         _ = &mut permissions => "a list of permissions",
+        _ = &mut resource_scopes => "scopes of a resource",
+        _ = &mut resource_permissions => "permissions of a resource",
         () = tokio::time::sleep(Duration::from_secs(2)) => "",
     };
     assert_eq!(early, "", "answered without a place");
@@ -64,12 +74,33 @@ async fn work_on_a_resource_server_waits_for_a_place() {
     let gone = "DELETE FROM hekatekey_authz_resources WHERE name = 'Book'";
     world.sql(gone).await;
     drop(held);
-    let (evaluated, imported, exported, resources, permissions) =
-        tokio::join!(evaluated, imported, exported, resources, permissions);
+    let (
+        evaluated,
+        imported,
+        exported,
+        resources,
+        permissions,
+        resource_scopes,
+        resource_permissions,
+    ) = tokio::join!(
+        evaluated,
+        imported,
+        exported,
+        resources,
+        permissions,
+        resource_scopes,
+        resource_permissions
+    );
     assert_eq!(evaluated.status, 400, "{}", evaluated.text);
     assert!(evaluated.text.contains("[Book] could not be found"));
     assert_eq!(imported.status, 204, "{}", imported.text);
-    for read in [&exported, &resources, &permissions] {
+    for read in [
+        &exported,
+        &resources,
+        &permissions,
+        &resource_scopes,
+        &resource_permissions,
+    ] {
         assert_eq!(read.status, 200, "{}", read.text);
     }
 

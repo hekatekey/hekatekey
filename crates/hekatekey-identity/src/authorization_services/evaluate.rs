@@ -374,8 +374,12 @@ impl<'a> Evaluator<'a> {
             found
         };
         let sizes = (questions.asked.iter().zip(&asked)).map(|(question, asked)| {
-            let own = resource(question).map_or(0, |resource| resource.scopes.len());
             let found = found(question, asked);
+            let own = if found.iter().any(|found| !found.places.is_empty()) {
+                resource(question).map_or(0, |resource| resource.scopes.len())
+            } else {
+                0
+            };
             let each = found.iter().map(|found| found.steps(asked.len()));
             each.fold(1 + 2 * asked.len() + own, usize::saturating_add)
         });
