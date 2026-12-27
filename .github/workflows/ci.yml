@@ -23,6 +23,7 @@ jobs:
   rust-checks:
     name: Rust checks (fmt, clippy, OpenAPI)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold"
     steps:
@@ -85,6 +86,7 @@ jobs:
   rust-test-backends:
     name: Rust tests (core & storage backends)
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     env:
       RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold"
     services:
@@ -146,11 +148,12 @@ jobs:
           HEKATEKEY_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/hekatekey_test
           HEKATEKEY_TEST_DYNAMODB_ENDPOINT: http://127.0.0.1:8000
           HEKATEKEY_TEST_MONGODB_URL: mongodb://127.0.0.1:27017/?replicaSet=rs0
-        run: cargo nextest run --workspace --exclude hekatekey-server --no-fail-fast
+        run: cargo nextest run --profile ci --workspace --exclude hekatekey-server
 
   rust-test-server:
     name: Rust tests (server ${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -200,11 +203,12 @@ jobs:
       - name: Test server (shard ${{ matrix.shard }}/2)
         env:
           HEKATEKEY_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/hekatekey_test
-        run: cargo nextest run -p hekatekey-server --partition "count:${{ matrix.shard }}/2" --no-fail-fast
+        run: cargo nextest run --profile ci -p hekatekey-server --partition "count:${{ matrix.shard }}/2"
 
   browser:
     name: Hosted pages in Chrome
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       RUSTFLAGS: "-C linker=clang -C link-arg=-fuse-ld=mold"
     services:
