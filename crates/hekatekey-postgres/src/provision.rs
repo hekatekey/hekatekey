@@ -17,7 +17,7 @@ use hekatekey_identity::invitation::Invitation;
 use hekatekey_identity::org_store::{Membership, Organization, User};
 use hekatekey_identity::role::Role;
 pub use hekatekey_identity::storage::NewAccount;
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{PgExecutor, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::invitation_store::MARK_ACCEPTED;
@@ -34,10 +34,7 @@ impl PgProvisioner {
 
     /// Whether any account exists.
     pub async fn any_account_exists(&self) -> Result<bool, Error> {
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM hekatekey_users)")
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| Error::Database(e.to_string()))
+        any_account_exists(&self.pool).await
     }
 
     /// Create a user with a password, a new organization named
@@ -60,6 +57,28 @@ impl PgProvisioner {
         .await?;
         tx.commit().await.map_err(db_err)?;
         Ok(created)
+    }
+
+    /// [`Self::create_account_with_organization`] for the deployment's first
+    /// account: `None` when there is one already.
+    pub async fn create_first_account_with_organization(
+        &self,
+        account: NewAccount<'_>,
+        organization_name: &str,
+    ) -> Result<Option<(User, Organization, Membership)>, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // Each waits for the one before it, and then sees its account.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('hekatekey-first-account'))")
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        if any_account_exists(&mut *tx).await? {
+            return Ok(None);
+        }
+        let created =
+            create_account_with_organization_in(&mut tx, &account, organization_name, None).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(Some(created))
     }
 
     /// Redeem `invitation` for someone with no account yet: create the user
@@ -103,6 +122,13 @@ impl PgProvisioner {
         tx.commit().await.map_err(db_err)?;
         Ok(membership)
     }
+}
+
+async fn any_account_exists(db: impl PgExecutor<'_>) -> Result<bool, Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM hekatekey_users)")
+        .fetch_one(db)
+        .await
+        .map_err(db_err)
 }
 
 /// [`PgProvisioner::create_account_with_organization`] inside a caller's

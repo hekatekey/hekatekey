@@ -61,7 +61,9 @@ async fn open() -> Option<(Stores, Guard)> {
         pushed_requests: Arc::new(MongoPushedRequestStore::new(db())),
         device: Arc::new(MongoDeviceAuthorizationStore::new(db())),
         backchannel: Arc::new(MongoBackchannelStore::new(db())),
+        jwt_replay: Arc::new(MongoJwtReplayStore::new(db())),
         federated_identities: Arc::new(MongoFederatedIdentityStore::new(db())),
+        subject_salt: Arc::new(MongoSubjectSaltStore::new(db())),
         keycloak: None,
         ..hekatekey_postgres::storage(nowhere()).into()
     };
@@ -114,6 +116,7 @@ hekatekey_storage_contract::contract_tests! { open;
     password_reset::a_reset_and_another_email_at_once_leave_no_link,
     password_reset::concurrent_requests_leave_exactly_one_pending_reset,
     provision::signup_is_atomic_and_rejects_a_taken_email_without_leftovers,
+    provision::of_several_first_accounts_one_is_created,
     provision::an_organization_can_take_a_chosen_id_and_be_renamed,
     provision::an_invitation_is_redeemed_once_by_a_new_user,
     provision::an_existing_user_joins_and_a_failed_join_keeps_the_invitation_open,
@@ -140,17 +143,13 @@ async fn open_configuration() -> Option<(ConfigurationStores, Guard)> {
     let test = migrated().await?;
     let stores = ConfigurationStores {
         orgs: Arc::new(MongoOrganizationStore::new(test.db.clone())),
-        oidc: hekatekey_postgres::storage(nowhere()).oidc,
+        oidc: Arc::new(MongoOidcStore::new(test.db.clone())),
         settings: Arc::new(MongoSettingsStore::new(test.db.clone())),
     };
     Some((stores, Guard(test)))
 }
 
-hekatekey_storage_contract::contract_tests! { open_configuration;
-    configuration::settings_are_replaced_only_at_the_version_that_was_read,
-    configuration::a_custom_domain_is_of_one_organization,
-    configuration::of_writes_at_once_one_has_the_custom_domain,
-}
+hekatekey_storage_contract::configuration_contract!(open_configuration);
 
 #[tokio::test]
 async fn passwords_are_in_order_whatever_the_clock_says() {

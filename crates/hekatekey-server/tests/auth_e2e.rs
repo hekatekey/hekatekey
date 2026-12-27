@@ -1622,6 +1622,30 @@ async fn first_account_only_allows_exactly_one_signup() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_first_account_is_one_even_of_several_at_once() {
+    let Some((pool, test_db)) = isolated_pool("firstofmany").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = spawn(&pool, json!({ "signup": "first-account-only" })).await;
+    let mut signups = tokio::task::JoinSet::new();
+    for n in 0..4 {
+        let request = reqwest::Client::new()
+            .post(app.url("/auth/signup"))
+            .json(&json!({
+                "email": format!("first-{n}@example.com"),
+                "password": PASSWORD,
+                "organizationName": format!("Org {n}"),
+            }));
+        signups.spawn(async move { request.send().await.unwrap().status().as_u16() });
+    }
+    let mut statuses = signups.join_all().await;
+    statuses.sort();
+    assert_eq!(statuses, [201, 403, 403, 403]);
+    test_db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_session_lifetime_follows_the_organization_override() {
     let Some((pool, test_db)) = isolated_pool("sessionttl").await else {
         eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");

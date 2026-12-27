@@ -588,20 +588,23 @@ Each is one pull request and leaves the main branch working.
    signing keys, authorization codes, consent, resource servers, pushed requests,
    devices, CIBA, `initialize`.
 4. OpenID Connect, logout, settings, hosted pages, SAML, SCIM, shared signals.
-   Done so far: settings, hosted pages, external identity providers with the
-   accounts linked and the tokens kept, SAML except who is signed in to a service
-   provider (which comes with the sessions) and the `saml_keycloak_contract!`
-   scenarios shared with Keycloak realms (client names, SAML client roles, and
-   persistent NameIDs in user attributes, which come with `KeycloakStore` in
-   step 5), SCIM users, groups and tokens (on the consolidated layout: embedded
-   per-domain `external_ids` on `scim_users` and `groups`, and group SCIM
-   metadata on `groups`; ending sign-ins in progress on deactivation follows
-   #167, with the sessions store).
+   Done so far: settings, hosted pages, OpenID Connect (`OidcStore`,
+   `JwtReplayStore`, `SubjectSaltStore` on the consolidated layout: `jwt_replay`
+   with `(ttl, 1)` only, `deployment` with zero secondary indexes, `ephemeral`
+   for interactions filtering by `_id` and `kind`, and `redirect_origins` /
+   `web_origins` indexes), external identity providers with the accounts linked
+   and the tokens kept, SAML except who is signed in to a service provider
+   (which comes with the sessions) and the `saml_keycloak_contract!` scenarios
+   shared with Keycloak realms (client names, SAML client roles, and persistent
+   NameIDs in user attributes, which come with `KeycloakStore` in step 5), SCIM
+   users, groups and tokens (on the consolidated layout: embedded per-domain
+   `external_ids` on `scim_users` and `groups`, and group SCIM metadata on
+   `groups`).
 5. Remaining stores built directly on the consolidated layout (sections 2, 4
    and 5) so the server starts without PostgreSQL: Keycloak API and
    import (`KeycloakStore`, `realm_settings`), sessions, admin, refresh tokens
-   (with embedded `token_binding`), `jwt_replay`, logout
-   (`logout_participants`), shared signals, and LDAP directories. Existing
+   (with embedded `token_binding`), logout (`logout_participants`), shared
+   signals, and LDAP directories. Existing
    stores migrate to the consolidated layout incrementally in small,
    contract-preserving pull requests (one group at a time: `oauth_clients`
    secrets with inclusion projection, `external_links`, `ephemeral`,
