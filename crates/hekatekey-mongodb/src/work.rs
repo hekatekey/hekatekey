@@ -23,11 +23,11 @@ use crate::store::{
     BACKCHANNEL_REQUESTS, BROKER_LINKS, BROKER_STATES, CLIENTS, CLIENT_SCOPE_LINKS, CONSENTS,
     CREDENTIALS, DEVICE_AUTHORIZATIONS, FEDERATED_IDENTITIES, GROUPS, GROUP_MEMBERS,
     INITIAL_ACCESS_TOKENS, INVITATIONS, KEYCLOAK_ROLE_COMPOSITES, KEYCLOAK_ROLE_MAPPINGS, LOCKOUTS,
-    LOGOUT_PARTICIPANTS, MEMBERSHIPS, MFA, MFA_CHALLENGES, PASSWORD_RESETS, PLATFORM_ADMINS,
-    REALM_DEFAULT_SCOPES, REALM_SETTINGS, REFRESH_FAMILIES, REFRESH_TOKENS, RESOURCES,
-    REVOKED_ACCESS_TOKENS, SAML_LINKS, SAML_REALM_KEYS, SCIM_TOKENS, SERVICE_ACCOUNT_GROUPS,
-    SESSIONS, SESSION_ACTIVITY, TOKEN_LINEAGE, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS,
-    USER_ATTRIBUTES, WEBAUTHN_CHALLENGES,
+    LOGOUT_PARTICIPANTS, MEMBERSHIPS, MEMBER_REQUIRED_ACTIONS, MFA, MFA_CHALLENGES,
+    PASSWORD_RESETS, PLATFORM_ADMINS, REALM_DEFAULT_SCOPES, REALM_REQUIRED_ACTIONS, REALM_SETTINGS,
+    REFRESH_FAMILIES, REFRESH_TOKENS, RESOURCES, REVOKED_ACCESS_TOKENS, SAML_LINKS,
+    SAML_REALM_KEYS, SCIM_TOKENS, SERVICE_ACCOUNT_GROUPS, SESSIONS, SESSION_ACTIVITY,
+    TOKEN_LINEAGE, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USER_ATTRIBUTES, WEBAUTHN_CHALLENGES,
 };
 use crate::transaction;
 use crate::tx::{Tx, TxError};
@@ -261,7 +261,7 @@ impl Pending {
                 saml::delete_saml(db, *org_id, self).await?;
                 broker::delete_providers(db, *org_id, self).await?;
                 let own = doc! { "_id": uuid(*org_id) };
-                for collection in [SAML_REALM_KEYS, REALM_SETTINGS] {
+                for collection in [SAML_REALM_KEYS, REALM_SETTINGS, REALM_REQUIRED_ACTIONS] {
                     self.delete_all(db, collection, &own).await?;
                 }
                 let pages = doc! { "scope": SettingsScope::Organization(*org_id).id() };
@@ -302,6 +302,7 @@ impl Pending {
                     TOKEN_LINEAGE,
                     LOGOUT_PARTICIPANTS,
                     BACKCHANNEL_LOGOUTS,
+                    MEMBER_REQUIRED_ACTIONS,
                 ] {
                     self.delete_all(db, collection, &of_org).await?;
                 }
@@ -328,6 +329,7 @@ impl Pending {
                     SESSION_ACTIVITY,
                     REFRESH_FAMILIES,
                     REFRESH_TOKENS,
+                    MEMBER_REQUIRED_ACTIONS,
                 ] {
                     self.delete_all(db, collection, &of_user).await?;
                 }
