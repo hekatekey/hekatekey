@@ -27,8 +27,9 @@ use super::broker::{after, alias_taken, alias_value};
 use super::oauth_client::name_value;
 use super::org::{member_id, no_member};
 use super::{
-    in_live_org, purge, require_org, KEPT, MEMBERSHIPS, ORGANIZATIONS, SAML_ASSERTIONS,
-    SAML_IDENTITY_PROVIDERS, SAML_REQUESTS, SAML_SERVICE_PROVIDERS, USER_ATTRIBUTES,
+    in_live_org, purge, require_account, require_org, KEPT, MEMBERSHIPS, ORGANIZATIONS,
+    SAML_ASSERTIONS, SAML_IDENTITY_PROVIDERS, SAML_REQUESTS, SAML_SERVICE_PROVIDERS,
+    USER_ATTRIBUTES,
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
@@ -689,6 +690,10 @@ impl SamlNameIdStore for MongoSamlStore {
         let own = persistent_attribute(entity_id);
         let of_every_client = persistent_attribute("*");
         transaction!(&self.db, |tx| {
+            require_account(tx, org_id, user_id).await?;
+            if tx.find(MEMBERSHIPS, doc! { "_id": &id }).await?.is_none() {
+                return Err(no_member(org_id, user_id).into());
+            }
             let found = tx.find(USER_ATTRIBUTES, doc! { "_id": &id }).await?;
             let mut attributes: Map<String, Value> = match &found {
                 Some(found) => found.json("attributes")?,

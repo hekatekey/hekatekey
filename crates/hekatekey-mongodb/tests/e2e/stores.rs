@@ -19,10 +19,11 @@ use hekatekey_identity::oauth_client::{
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::password_reset::PasswordResetStore;
 use hekatekey_identity::role::{MemberStatus, Role};
+use hekatekey_identity::saml::store::SamlNameIdStore;
 use hekatekey_identity::storage::{
-    InitialAccessTokenStore, NewAccount, OAuthClientStorage, Provisioner,
+    InitialAccessTokenStore, MfaChallengeStorage, NewAccount, OAuthClientStorage, Provisioner,
 };
-use hekatekey_mongodb::bson::{doc, Document};
+use hekatekey_mongodb::bson::{doc, Bson, Document, Uuid as BsonUuid};
 use hekatekey_mongodb::store::*;
 use hekatekey_mongodb::{work, Db};
 use serde_json::json;
@@ -604,7 +605,7 @@ async fn reads_that_authorize_are_linearizable() {
     }
     reads.sort_unstable();
     drop_last_unique(&mut reads);
-    assert_eq!(reads.len(), 29, "{reads:?}");
+    assert_eq!(reads.len(), 31, "{reads:?}");
     assert!(
         reads.iter().all(|(_, level)| *level == "linearizable"),
         "{reads:?}"
@@ -699,4 +700,136 @@ fn drop_last_unique(reads: &mut Vec<(&str, &str)>) {
     let before = reads.len();
     reads.retain(|read| *read != ("unique", "majority"));
     assert_eq!(before - reads.len(), 1, "{reads:?}");
+}
+
+#[tokio::test]
+async fn deleted_parents_refuse_mfa_challenges_invitations_resets_and_name_ids() {
+    let Some(w) = world().await else { return };
+    let db = &w.test.db;
+    let saml = MongoSamlStore::new(db.clone());
+    let org = w.org().await;
+    let ada = w.user(Some("ada@acme.test")).await;
+    w.join(org, ada).await;
+
+    let now = Utc::now();
+    let challenge = w
+        .challenges
+        .create_challenge(ada, org, "mfa-live-hash", Duration::minutes(5))
+        .await
+        .unwrap();
+    let expired = w
+        .challenges
+        .create_challenge(ada, org, "mfa-expired-hash", Duration::seconds(-10))
+        .await
+        .unwrap();
+    assert_eq!(
+        w.challenges.purge_expired(now).await.unwrap(),
+        1,
+        "expired challenge purged via ttl index"
+    );
+    assert!(w
+        .challenges
+        .find_open_challenge("mfa-expired-hash", now)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(w
+        .challenges
+        .find_open_challenge("mfa-live-hash", now)
+        .await
+        .unwrap()
+        .is_some());
+    assert_ne!(expired.challenge_id, challenge.challenge_id);
+
+    let invite = w.invite(org, ada, "grace@acme.test").await;
+    let reset = w
+        .resets
+        .create_password_reset(ada, "reset-hash-1", Duration::minutes(10))
+        .await
+        .unwrap();
+    assert_eq!(
+        saml.persistent_name_id(org, ada, "https://sp.example", "pid-1")
+            .await
+            .unwrap(),
+        "pid-1"
+    );
+
+    // Delete only the organization document (before Job::Organization runs).
+    let org_bin = Bson::from(BsonUuid::from_bytes(*org.as_bytes()));
+    db.collection::<Document>("organizations")
+        .delete_one(doc! { "_id": org_bin })
+        .await
+        .unwrap();
+
+    assert!(w
+        .challenges
+        .create_challenge(ada, org, "mfa-after-org", Duration::minutes(5))
+        .await
+        .unwrap_err()
+        .is_not_found());
+    assert!(w
+        .challenges
+        .find_open_challenge("mfa-live-hash", now)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(!w
+        .challenges
+        .consume_challenge(challenge.challenge_id, now)
+        .await
+        .unwrap());
+    assert!(!w
+        .invitations
+        .mark_invitation_accepted(invite.invitation_id)
+        .await
+        .unwrap());
+    assert!(saml
+        .persistent_name_id(org, ada, "https://sp.example", "pid-2")
+        .await
+        .unwrap_err()
+        .is_not_found());
+
+    // Delete only the account documents (before Job::Account runs).
+    // Use a second account so `used` stays `newest: true` when testing `unmark`.
+    let bob = w.user(Some("bob@acme.test")).await;
+    let used = w
+        .resets
+        .create_password_reset(bob, "reset-hash-2", Duration::minutes(10))
+        .await
+        .unwrap();
+    assert!(w
+        .resets
+        .mark_password_reset_used(used.reset_id)
+        .await
+        .unwrap());
+    let fresh = w
+        .resets
+        .create_password_reset(ada, "reset-hash-3", Duration::minutes(10))
+        .await
+        .unwrap();
+    for uid in [ada, bob] {
+        let user_bin = Bson::from(BsonUuid::from_bytes(*uid.as_bytes()));
+        db.collection::<Document>("users")
+            .delete_one(doc! { "_id": user_bin })
+            .await
+            .unwrap();
+    }
+
+    assert!(!w
+        .resets
+        .mark_password_reset_used(fresh.reset_id)
+        .await
+        .unwrap());
+    assert!(!w
+        .resets
+        .unmark_password_reset_used(used.reset_id)
+        .await
+        .unwrap());
+    assert!(!w
+        .resets
+        .mark_password_reset_used(reset.reset_id)
+        .await
+        .unwrap());
+
+    w.test.drop().await;
 }

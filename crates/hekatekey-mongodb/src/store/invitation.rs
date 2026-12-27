@@ -164,7 +164,21 @@ impl InvitationStore for MongoInvitationStore {
 
     #[tracing::instrument(skip(self), fields(%invitation_id))]
     async fn mark_invitation_accepted(&self, invitation_id: Uuid) -> Result<bool, Error> {
-        let (pending, accepted) = acceptance(invitation_id);
-        self.update(pending, accepted).await
+        transaction!(&self.db, |tx| {
+            let (pending, accepted) = acceptance(invitation_id);
+            let Some(found) = tx.find(INVITATIONS, pending).await? else {
+                return Ok(false);
+            };
+            for (collection, field) in [(ORGANIZATIONS, "org_id"), (USERS, "invited_by")] {
+                if tx
+                    .find(collection, doc! { "_id": uuid(found.uuid(field)?) })
+                    .await?
+                    .is_none()
+                {
+                    return Ok(false);
+                }
+            }
+            tx.update(INVITATIONS, found.text("_id")?, accepted).await
+        })
     }
 }
