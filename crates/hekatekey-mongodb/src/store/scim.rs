@@ -41,10 +41,11 @@ use super::org::{
     no_org, normalized, user_name_value,
 };
 use super::password_reset::end_links_to_other_addresses;
+use super::required_actions;
 use super::{
     in_live_org, of_one_moment, BROKER_LINKS, FEDERATED_IDENTITIES, GROUPS, GROUP_MEMBERS,
-    MEMBERSHIPS, ORGANIZATIONS, PLATFORM_ADMINS, SAML_LINKS, SCIM_TOKENS, SCIM_USERS,
-    SESSION_ACTIVITY, USERS, USER_ATTRIBUTES,
+    MEMBERSHIPS, MEMBER_REQUIRED_ACTIONS, ORGANIZATIONS, PLATFORM_ADMINS, SAML_LINKS, SCIM_TOKENS,
+    SCIM_USERS, SESSION_ACTIVITY, USERS, USER_ATTRIBUTES,
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
@@ -1161,6 +1162,7 @@ impl ScimStore for MongoScimStore {
                         "suspended_at": suspended_at,
                     };
                     tx.insert_missing(MEMBERSHIPS, member_doc).await?;
+                    required_actions::demand_defaults(tx, org_id, new_user_id).await?;
                     if !user_name_value(&[&org_str, &write.user_name_key])
                         .try_claim(tx, &owner)
                         .await?
@@ -1190,6 +1192,10 @@ impl ScimStore for MongoScimStore {
                     }
                 }
             };
+            if !write.required_actions.is_empty() {
+                required_actions::demand(tx, org_id, created.user_id, &write.required_actions)
+                    .await?;
+            }
             Ok(Ok(created))
         })
     }
@@ -1463,6 +1469,8 @@ impl ScimStore for MongoScimStore {
                 delete_scim_user(tx, scim).await?;
             }
             tx.delete(USER_ATTRIBUTES, doc! { "_id": &id }).await?;
+            tx.delete(MEMBER_REQUIRED_ACTIONS, doc! { "_id": &id })
+                .await?;
             for collection in [FEDERATED_IDENTITIES, BROKER_LINKS, SAML_LINKS] {
                 tx.delete(collection, of_member.clone()).await?;
             }

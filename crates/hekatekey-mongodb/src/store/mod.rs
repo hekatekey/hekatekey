@@ -28,6 +28,7 @@ mod rate_limit;
 pub(crate) mod refresh;
 mod registration;
 mod replay;
+pub(crate) mod required_actions;
 pub(crate) mod saml;
 mod saml_key;
 pub(crate) mod scim;
@@ -79,6 +80,7 @@ pub use rate_limit::MongoRateLimitStore;
 pub use refresh::MongoRefreshTokenStore;
 pub use registration::MongoInitialAccessTokenStore;
 pub use replay::{MongoJwtReplayStore, MongoSubjectSaltStore};
+pub use required_actions::MongoRequiredActionStore;
 pub use saml::MongoSamlStore;
 pub use scim::MongoScimStore;
 pub use session::MongoSessionStore;
@@ -213,6 +215,8 @@ pub(crate) const SSF_STREAMS: &str = "ssf_streams";
 pub(crate) const SSF_STREAM_SUBJECTS: &str = "ssf_stream_subjects";
 pub(crate) const SSF_DELIVERIES: &str = "ssf_deliveries";
 pub(crate) const SSF_SIGNING_KEYS: &str = "ssf_signing_keys";
+pub(crate) const REALM_REQUIRED_ACTIONS: &str = "realm_required_actions";
+pub(crate) const MEMBER_REQUIRED_ACTIONS: &str = "member_required_actions";
 
 /// How long a code or a request is kept after it expired: one presented late is
 /// then still answered as expired, denied or used, and not as unknown.
