@@ -37,11 +37,10 @@ pub(crate) async fn check(
             user_name,
             email,
         } => {
-            validate_password_for_policy(state, password, false).await?;
             let settings = state.org_settings(org_id).await?;
             let user_name = user_name.or(email);
             let owner = PasswordOwner { user_name, email };
-            return refused(settings.password_rules.check(password, owner));
+            return check_first(state, &settings.password_rules, owner, password).await;
         }
         Holder::Account(user_id) => user_id,
     };
@@ -75,6 +74,18 @@ pub(crate) async fn check(
         return Ok(());
     }
     not_used_before(state, user_id, password, &looking_back).await
+}
+
+/// As [`check`], for the first password of an account of `owner`'s, in an
+/// organization with these rules that may not exist yet.
+pub(crate) async fn check_first(
+    state: &HekatekeyState,
+    rules: &PasswordRules,
+    owner: PasswordOwner<'_>,
+    password: &str,
+) -> Result<(), ApiError> {
+    validate_password_for_policy(state, password, false).await?;
+    refused(rules.check(password, owner))
 }
 
 fn refused(

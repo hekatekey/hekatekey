@@ -22,7 +22,7 @@ use uuid::Uuid;
 use super::groups::{group_brief, group_paths};
 use super::roles::group_grants;
 use super::service_accounts::{self, account, account_to_change, Account};
-use super::{created, db, millis, object, page, search_term, Admin, KcError, KcResult, Realm};
+use super::{created, db, millis, page, search_term, typed, Admin, KcError, KcResult, Kind, Realm};
 use crate::auth::admin_routes::sign_out_in_org;
 use crate::auth::login_hardening::ClientContext;
 use crate::auth::password_reset_routes::{issue_password_reset, ResetMail};
@@ -441,7 +441,7 @@ pub(super) async fn create(
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
-    let body = object(body)?;
+    let body = typed(Kind::User, body)?;
     let email = string(&body, "email")
         .map(str::trim)
         .filter(|e| !e.is_empty());
@@ -544,7 +544,7 @@ pub(super) async fn update(
     Json(body): Json<Value>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
-    let body = object(body)?;
+    let body = typed(Kind::User, body)?;
     let current = match account_to_change(&state, &admin, &realm, &id).await? {
         Account::Member(record) => *record,
         Account::Service(account) => {

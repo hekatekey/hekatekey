@@ -295,6 +295,7 @@ macro_rules! keycloak_contract {
             keycloak::a_realm_gets_its_admin_roles_once,
             keycloak::a_realm_gets_its_broker_client_once,
             keycloak::a_realm_keeps_its_mail_server_and_password_together,
+            keycloak::a_group_keeps_its_attributes_in_its_realm,
         }
     };
 }

@@ -32,7 +32,7 @@ use super::permissions::check_not_built_in;
 use super::service_accounts::{self, account};
 use super::users::{all_records, record, representations};
 use super::{
-    created, db, object, page, saml_clients, search_term, Admin, KcError, KcResult, Realm,
+    created, db, page, saml_clients, search_term, typed, Admin, KcError, KcResult, Kind, Realm,
 };
 use crate::auth::login_hardening::ClientContext;
 use crate::scim::service;
@@ -260,7 +260,7 @@ async fn create_role(
     body: Value,
 ) -> KcResult<(String, Uuid)> {
     check_not_built_in(realm, container.client_id())?;
-    let body = object(body)?;
+    let body = typed(Kind::Role, body)?;
     let role::Fields {
         name,
         description,
@@ -342,7 +342,7 @@ async fn update_role(
         return Err(built_in_refused());
     };
     check_not_built_in(realm, row.client_id.as_deref())?;
-    let body = object(body)?;
+    let body = typed(Kind::Role, body)?;
     let role::Fields {
         name,
         description,

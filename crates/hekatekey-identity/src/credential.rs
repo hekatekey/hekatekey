@@ -175,6 +175,10 @@ pub fn password_needs_rehash(password_hash: &str) -> bool {
 /// sign-in attempt into a CPU-exhaustion lever, so it never verifies.
 pub const MAX_PBKDF2_ITERATIONS: u32 = 1_000_000;
 
+/// The longest derived key, and salt, of an imported hash: PBKDF2 repeats all
+/// its iterations for every block of the key. Keycloak derives 64 bytes.
+pub const MAX_HASH_BYTES: usize = 64;
+
 /// `$pbkdf2-<sha256|sha512>$i=<iterations>$<salt>$<hash>`, salt and hash in
 /// unpadded standard base64 (the PHC string format). Constant-time:
 /// `aws_lc_rs::pbkdf2::verify` compares the derived key without early exit.
@@ -220,6 +224,9 @@ pub(crate) fn parse_pbkdf2(password_hash: &str) -> Option<Pbkdf2Parts> {
     let salt = STANDARD_NO_PAD.decode(parts.next()?).ok()?;
     let derived = STANDARD_NO_PAD.decode(parts.next()?).ok()?;
     if parts.next().is_some() || salt.is_empty() || derived.len() < 16 {
+        return None;
+    }
+    if salt.len() > MAX_HASH_BYTES || derived.len() > MAX_HASH_BYTES {
         return None;
     }
     Some((algorithm, iterations, salt, derived))
