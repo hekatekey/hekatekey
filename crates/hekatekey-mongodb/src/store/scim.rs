@@ -1348,6 +1348,7 @@ impl ScimStore for MongoScimStore {
                 None => false,
             };
             let of_member = doc! { "org_id": uuid(org_id), "user_id": uuid(user_id) };
+            super::session::end_former_member_sign_ins(tx, org_id, user_id).await?;
             tx.delete(MEMBERSHIPS, of_member.clone()).await?;
             tx.delete(GROUP_MEMBERS, of_member.clone()).await?;
             if let Some(scim) = &scim_doc {

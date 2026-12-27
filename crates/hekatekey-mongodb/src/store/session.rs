@@ -210,7 +210,8 @@ pub(crate) async fn revoke_all(db: &Db, scope: RevokeScope) -> Result<u64, Error
                 let Some(user) = tx.find(USERS, doc! { "_id": uuid(user_id) }).await? else {
                     return Ok(false);
                 };
-                let at = first_after(now(), user.opt_at("sign_ins_since")?);
+                let wall = now();
+                let since = first_after(wall, user.opt_at("sign_ins_since")?);
                 let next_epoch = opt_epoch(Some(&user))? + 1;
                 tx.update(
                     USERS,
@@ -218,8 +219,8 @@ pub(crate) async fn revoke_all(db: &Db, scope: RevokeScope) -> Result<u64, Error
                     doc! {
                         "$set": {
                             "session_epoch": next_epoch,
-                            "epoch_at": micros(at),
-                            "sign_ins_since": micros(at),
+                            "epoch_at": micros(wall),
+                            "sign_ins_since": micros(since),
                         },
                         "$inc": { "rev": 1_i64 },
                     },
@@ -231,7 +232,8 @@ pub(crate) async fn revoke_all(db: &Db, scope: RevokeScope) -> Result<u64, Error
                 let Some(org) = tx.find(ORGANIZATIONS, doc! { "_id": uuid(org_id) }).await? else {
                     return Ok(false);
                 };
-                let at = first_after(now(), org.opt_at("sign_ins_since")?);
+                let wall = now();
+                let since = first_after(wall, org.opt_at("sign_ins_since")?);
                 let next_epoch = opt_epoch(Some(&org))? + 1;
                 tx.update(
                     ORGANIZATIONS,
@@ -239,8 +241,8 @@ pub(crate) async fn revoke_all(db: &Db, scope: RevokeScope) -> Result<u64, Error
                     doc! {
                         "$set": {
                             "session_epoch": next_epoch,
-                            "epoch_at": micros(at),
-                            "sign_ins_since": micros(at),
+                            "epoch_at": micros(wall),
+                            "sign_ins_since": micros(since),
                         },
                         "$inc": { "rev": 1_i64 },
                     },
@@ -271,13 +273,14 @@ pub(crate) async fn revoke_all(db: &Db, scope: RevokeScope) -> Result<u64, Error
                             .flatten(),
                     )
                     .max(org.opt_at("sign_ins_since")?);
-                let at = first_after(now(), before);
+                let wall = now();
+                let since = first_after(wall, before);
                 let next_epoch = opt_epoch(activity.as_ref())? + 1;
                 if member.is_some() {
                     tx.update(
                         MEMBERSHIPS,
                         &id,
-                        doc! { "$set": { "sign_ins_since": micros(at) }, "$inc": { "rev": 1_i64 } },
+                        doc! { "$set": { "sign_ins_since": micros(since) }, "$inc": { "rev": 1_i64 } },
                     )
                     .await?;
                 }
@@ -288,8 +291,8 @@ pub(crate) async fn revoke_all(db: &Db, scope: RevokeScope) -> Result<u64, Error
                         doc! {
                             "$set": {
                                 "session_epoch": next_epoch,
-                                "epoch_at": micros(at),
-                                "sign_ins_since": micros(at),
+                                "epoch_at": micros(wall),
+                                "sign_ins_since": micros(since),
                             },
                             "$inc": { "rev": 1_i64 },
                         },
@@ -304,8 +307,8 @@ pub(crate) async fn revoke_all(db: &Db, scope: RevokeScope) -> Result<u64, Error
                             "user_id": uuid(user_id),
                             "session_epoch": next_epoch,
                             "family_epoch": 0_i64,
-                            "epoch_at": micros(at),
-                            "sign_ins_since": micros(at),
+                            "epoch_at": micros(wall),
+                            "sign_ins_since": micros(since),
                             "rev": 1_i64,
                         },
                     )
