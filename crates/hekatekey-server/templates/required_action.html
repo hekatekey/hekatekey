@@ -7,7 +7,7 @@
 {% else %}
 <h1 class="ws-title" id="kc-action" data-action="{{ action.alias }}">{{ t["action." ~ action.alias ~ ".heading"] }}</h1>
 {% if form.error %}<div class="ws-alert" role="alert" id="action-error">{{ form.error }}</div>{% endif %}
-<form class="ws-form" method="post" action="{{ urls.action }}">
+<form class="ws-form" id="kc-action-form" method="post" action="{{ urls.action }}">
   <input type="hidden" name="interaction" value="{{ interaction }}">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   {% if action.alias == "UPDATE_PASSWORD" %}
@@ -35,15 +35,27 @@
   </div>
   {% elif action.alias == "CONFIGURE_TOTP" %}
   <p class="ws-subtitle">{{ t["action.totp_help"] }}</p>
-  <p class="ws-code-display" id="totp-secret">{{ totp.secret }}</p>
-  <p class="ws-note"><a id="totp-url" href="{{ totp.url }}">{{ totp.url }}</a></p>
+  {% if totp.qr %}
+  <div class="ws-qr-wrap">
+    <svg class="ws-qr" id="totp-qr" viewBox="0 0 {{ totp.qr.size }} {{ totp.qr.size }}" width="208" height="208" role="img" aria-label="{{ t['action.totp_qr_alt'] }}">
+      <rect width="{{ totp.qr.size }}" height="{{ totp.qr.size }}" fill="#ffffff"/>
+      <path d="{{ totp.qr.path }}" fill="#0d0d0f"/>
+    </svg>
+  </div>
+  {% endif %}
+  <div class="ws-totp-secret-box">
+    <span class="ws-label">{{ t["action.totp_manual_key"] }}</span>
+    <code class="ws-code-display" id="totp-secret">{{ totp.secret }}</code>
+    <p class="ws-note ws-totp-uri"><a id="totp-url" href="{{ totp.url }}">{{ totp.url }}</a></p>
+  </div>
   <div class="ws-field">
     <label class="ws-label" for="totp">{{ t["action.totp_code"] }}</label>
     <input class="ws-input ws-input-code" id="totp" name="totp" type="text" inputmode="numeric" autocomplete="one-time-code" required autofocus>
   </div>
   {% elif action.alias == "webauthn-register" %}
   <p class="ws-subtitle">{{ t["action.webauthn_help"] }}</p>
-  <div id="webauthn-options" data-challenge-id="{{ webauthn.challengeId }}" data-options="{{ webauthn.optionsJson }}"></div>
+  <div class="ws-status" id="webauthn-status" role="status" aria-live="polite" hidden></div>
+  <div id="webauthn-options" data-challenge-id="{{ webauthn.challengeId }}" data-options="{{ webauthn.optionsJson }}" data-msg-prompt="{{ t['action.webauthn_prompt'] }}" data-msg-unsupported="{{ t['action.webauthn_unsupported'] }}" data-msg-failed="{{ t['action.error.webauthn'] }}"></div>
   <input type="hidden" id="challenge-id" name="challenge-id" value="{{ webauthn.challengeId }}">
   <input type="hidden" id="credential-id" name="credential-id" value="">
   <input type="hidden" id="client-data-json" name="client-data-json" value="">
@@ -51,20 +63,20 @@
   <input type="hidden" id="transports" name="transports" value="">
   <div class="ws-field">
     <label class="ws-label" for="label">{{ t["action.webauthn_label"] }}</label>
-    <input class="ws-input" id="label" name="label" type="text" maxlength="120" value="Passkey">
+    <input class="ws-input" id="label" name="label" type="text" maxlength="120" value="Passkey" autofocus>
   </div>
   {% elif action.alias == "TERMS_AND_CONDITIONS" %}
   <p class="ws-subtitle" id="terms-text">{{ t["action.terms_text"] }}</p>
   {% elif action.alias == "delete_account" %}
   <div class="ws-warning" id="delete-warning">{{ t["action.delete_warning"] }}</div>
   {% endif %}
-  <div class="ws-actions">
+  <div class="ws-actions ws-actions-primary-first">
   {% if action.alias == "TERMS_AND_CONDITIONS" %}
-    <button class="ws-button ws-button-secondary" id="kc-decline" type="submit" name="cancel" value="on" formnovalidate>{{ t["action.decline"] }}</button>
     <button class="ws-button" id="kc-accept" type="submit" name="accept" value="on">{{ t["action.accept"] }}</button>
+    <button class="ws-button ws-button-secondary" id="kc-decline" type="submit" name="cancel" value="on" formnovalidate>{{ t["action.decline"] }}</button>
   {% else %}
+    <button class="ws-button" id="kc-submit" type="submit">{% if action.alias == "delete_account" %}{{ t["action.delete_confirm"] }}{% elif action.alias == "webauthn-register" %}{{ t["action.webauthn_submit"] }}{% else %}{{ t["action.submit"] }}{% endif %}</button>
     <button class="ws-button ws-button-secondary" id="cancel-aia" type="submit" name="cancel-aia" value="true" formnovalidate>{{ t["action.cancel"] }}</button>
-    <button class="ws-button" id="kc-submit" type="submit">{% if action.alias == "delete_account" %}{{ t["action.delete_confirm"] }}{% else %}{{ t["action.submit"] }}{% endif %}</button>
   {% endif %}
   </div>
 </form>

@@ -17,11 +17,25 @@
   </div>
   <button class="ws-button" id="login-submit" type="submit">{{ t["login.submit"] }}</button>
 </form>
+<p class="ws-aux-row"><a class="ws-aux-link" id="forgot-password-link" href="/forgot-password">{{ t["login.forgot_password"] }}</a></p>
 {% if identity_providers %}
 <div class="ws-divider" role="separator"><span>{{ t["login.or"] }}</span></div>
 <div class="ws-idp-list">
   {% for idp in identity_providers %}
-  <a class="ws-button ws-button-secondary ws-idp-button" id="idp-{{ idp.alias }}" href="{{ idp.href }}">{{ t["login.continue_with"] }} {{ idp.display_name }}</a>
+  <a class="ws-button ws-button-secondary ws-idp-button" id="idp-{{ idp.alias }}" href="{{ idp.href }}">
+    {% if idp.preset == "google" %}
+    <svg class="ws-idp-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M21.35 11.1H12v2.92h5.35c-.23 1.48-1.74 4.35-5.35 4.35-3.22 0-5.85-2.67-5.85-5.97s2.63-5.97 5.85-5.97c1.83 0 3.06.78 3.76 1.45l2.56-2.48C16.68 3.86 14.55 3 12 3 6.97 3 2.9 7.03 2.9 12.4S6.97 21.8 12 21.8c6.93 0 9.1-4.86 9.1-7.38 0-.5-.06-.88-.15-1.32z"/></svg>
+    {% elif idp.preset == "github" %}
+    <svg class="ws-idp-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 2C6.48 2 2 6.58 2 12.26c0 4.54 2.87 8.39 6.84 9.75.5.09.68-.22.68-.49 0-.24-.01-1.04-.01-1.88-2.78.62-3.37-1.22-3.37-1.22-.45-1.18-1.11-1.49-1.11-1.49-.91-.64.07-.63.07-.63 1 .07 1.53 1.06 1.53 1.06.9 1.57 2.35 1.12 2.92.85.09-.66.35-1.12.64-1.38-2.22-.26-4.56-1.14-4.56-5.08 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.3.1-2.72 0 0 .84-.28 2.75 1.05A9.38 9.38 0 0 1 12 6.84c.85 0 1.71.12 2.51.35 1.91-1.33 2.75-1.05 2.75-1.05.55 1.42.2 2.46.1 2.72.64.72 1.03 1.64 1.03 2.76 0 3.95-2.34 4.82-4.57 5.07.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.59.69.49A10.02 10.02 0 0 0 22 12.26C22 6.58 17.52 2 12 2z"/></svg>
+    {% elif idp.preset == "microsoft" %}
+    <svg class="ws-idp-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M3 3h8.5v8.5H3V3zm9.5 0H21v8.5h-8.5V3zM3 12.5h8.5V21H3v-8.5zm9.5 0H21V21h-8.5v-8.5z"/></svg>
+    {% elif idp.preset == "apple" %}
+    <svg class="ws-idp-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M16.37 12.7c-.02-2.06 1.68-3.05 1.76-3.1-.96-1.4-2.45-1.59-2.98-1.61-1.26-.13-2.47.74-3.11.74-.64 0-1.63-.72-2.69-.7-1.38.02-2.66.8-3.37 2.04-1.44 2.5-.37 6.2 1.03 8.23.69.99 1.5 2.11 2.57 2.07 1.03-.04 1.42-.67 2.67-.67s1.6.67 2.69.65c1.11-.02 1.82-1.01 2.5-2 .79-1.15 1.11-2.27 1.13-2.33-.03-.01-2.17-.83-2.2-3.32zM14.33 6.67c.57-.69.95-1.65.85-2.6-.82.03-1.82.55-2.41 1.24-.53.61-.99 1.59-.86 2.52.91.07 1.85-.46 2.42-1.16z"/></svg>
+    {% else %}
+    <svg class="ws-idp-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm6.93 9h-3.17a15.3 15.3 0 0 0-1.38-5.01A8.03 8.03 0 0 1 18.93 11zM12 4.07c.83 1.2 1.48 2.84 1.75 4.93h-3.5c.27-2.09.92-3.73 1.75-4.93zM4.26 14A8.26 8.26 0 0 1 4 12c0-.69.09-1.36.26-2h3.38c-.08.66-.14 1.32-.14 2s.06 1.34.14 2H4.26zm.81 2h2.95c.32 1.25.78 2.45 1.38 3.56A7.99 7.99 0 0 1 5.07 16zm2.95-8H5.07a7.99 7.99 0 0 1 4.33-3.56A15.65 15.65 0 0 0 8.02 8zM12 19.93c-.83-1.2-1.48-2.84-1.75-4.93h3.5c-.27 2.09-.92 3.73-1.75 4.93zM14.34 13H9.66c-.09-.66-.16-1.32-.16-2s.07-1.35.16-2h4.68c.09.65.16 1.32.16 2s-.07 1.34-.16 2zm.25 6.56c.6-1.11 1.06-2.31 1.38-3.56h2.95a8.03 8.03 0 0 1-4.33 3.56zM16.36 14c.08-.66.14-1.32.14-2s-.06-1.34-.14-2h3.38c.17.64.26 1.31.26 2s-.09 1.36-.26 2h-3.38z"/></svg>
+    {% endif %}
+    <span>{{ t["login.continue_with"] }} {{ idp.display_name }}</span>
+  </a>
   {% endfor %}
 </div>
 {% endif %}

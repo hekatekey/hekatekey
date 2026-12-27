@@ -24,6 +24,7 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+pub mod account_ui;
 pub mod auth;
 pub mod broker;
 pub mod clients;
@@ -34,6 +35,7 @@ pub mod keycloak;
 pub mod logout;
 pub mod mtls;
 pub mod oauth;
+pub mod password_ui;
 pub mod saml;
 pub mod scim;
 pub mod settings;
@@ -433,6 +435,7 @@ fn oauth_routes() -> OpenApiRouter<HekatekeyState> {
             "/ui/hekatekey.css",
             axum::routing::get(ui::render::base_stylesheet),
         )
+        .route("/ui/icon.svg", axum::routing::get(ui::render::brand_icon))
         .route(
             "/ui/theme.css",
             axum::routing::get(ui::render::theme_stylesheet),
@@ -474,18 +477,25 @@ pub fn router_with(state: HekatekeyState, extra: OpenApiRouter<HekatekeyState>) 
     }
     let (api, openapi) = routes
         .merge(extra)
+        .split_for_parts();
+    let api = api
+        .merge(account_ui::api_router())
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::middleware,
-        ))
-        .split_for_parts();
+        ));
     // SCIM authenticates itself and answers in its own error format, so it
     // sits outside the authentication middleware. The built-in Admin Console
     // serves static assets at `/console` and authenticates its API calls via
     // the session cookie. The Keycloak-compatible realm routes
     // (`/realms/{realm}/…`, see [`keycloak`]) are served by this same router.
-    let mut api = api.merge(scim::router()).merge(console::router()).route(
+    let mut api = api
+        .merge(scim::router())
+        .merge(console::router())
+        .merge(account_ui::static_router())
+        .merge(password_ui::router())
+        .route(
         "/openapi.json",
         axum::routing::get(move || {
             let openapi = openapi.clone();

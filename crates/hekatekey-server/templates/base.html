@@ -8,7 +8,7 @@
   <meta name="referrer" content="no-referrer">
   <title>{% block title %}{{ theme.name }}{% endblock %} · {{ theme.name }}</title>
   {% for sheet in urls.stylesheets %}<link rel="stylesheet" href="{{ sheet }}">
-  {% endfor %}{% if theme.favicon_url %}<link rel="icon" href="{{ theme.favicon_url }}">{% else %}<link rel="icon" type="image/svg+xml" href="/console/icon.svg">{% endif %}
+  {% endfor %}{% if theme.favicon_url %}<link rel="icon" href="{{ theme.favicon_url }}">{% else %}<link rel="icon" type="image/svg+xml" href="{{ urls.icon or '/ui/icon.svg' }}">{% endif %}
 </head>
 <body class="ws-body ws-layout-{{ theme.layout }} ws-page-{{ page }}">
   <div class="ws-shell">
@@ -28,6 +28,11 @@
             {% if theme.logo_dark_url %}<source srcset="{{ theme.logo_dark_url }}" media="(prefers-color-scheme: dark)">{% endif %}
             <img class="ws-logo" src="{{ theme.logo_url }}" alt="{{ theme.name }}">
           </picture>
+          {% elif theme.name == "Hekatekey" %}
+          <span class="ws-brand-lockup">
+            <img class="ws-brand-mark" src="{{ urls.icon or '/ui/icon.svg' }}" alt="" width="28" height="28">
+            <span class="ws-wordmark-text">hekatekey</span>
+          </span>
           {% else %}
           <span class="ws-wordmark">{{ theme.name }}</span>
           {% endif %}

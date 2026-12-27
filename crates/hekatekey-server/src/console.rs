@@ -19,10 +19,11 @@ const ICON_SVG: &str = include_str!("../static/console/icon.svg");
 
 /// Strict Content Security Policy for the Admin Console.
 ///
-/// No inline scripts, no inline styles, no third-party origins, no framing.
+/// No inline scripts, no inline styles, no data-URI images, no third-party
+/// origins, no cross-origin form actions, and no framing.
 const CONSOLE_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; \
-    img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-src 'self'; \
-    object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+    img-src 'self'; font-src 'self'; connect-src 'self'; frame-src 'self'; \
+    form-action 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 /// Routes for the built-in Admin Console (`/console`).
 pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
@@ -55,6 +56,7 @@ async fn index() -> Response {
         HeaderValue::from_static("no-referrer"),
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
     res
 }
 
@@ -107,9 +109,14 @@ mod tests {
             .unwrap();
         assert!(csp.contains("script-src 'self'"));
         assert!(csp.contains("style-src 'self'"));
+        assert!(csp.contains("img-src 'self';"));
+        assert!(!csp.contains("data:"));
+        assert!(csp.contains("form-action 'self'"));
         assert!(csp.contains("frame-ancestors 'none'"));
         assert_eq!(res.headers()[header::X_FRAME_OPTIONS], "DENY");
         assert_eq!(res.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(res.headers()[header::PRAGMA], "no-cache");
 
         let css = app
             .clone()

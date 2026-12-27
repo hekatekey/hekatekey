@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en" data-theme="auto" data-page="forgot">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="referrer" content="no-referrer">
+  <title>Reset password · Hekatekey</title>
+  <link rel="icon" type="image/svg+xml" href="/ui/icon.svg">
+  <link rel="stylesheet" href="/password/password.css">
+</head>
+<body>
+  <main class="pw-shell">
+    <div class="pw-column">
+      <header class="pw-brand">
+        <img class="pw-brand-icon" src="/ui/icon.svg" alt="" width="30" height="30">
+        <span class="pw-brand-name">hekatekey</span>
+      </header>
+
+      <section class="pw-card">
+        <h1 class="pw-title" data-i18n="forgot.title">Reset your password</h1>
+        <p class="pw-lead" data-i18n="forgot.lead">Enter your account email and we will send a single-use link to set a new password.</p>
+
+        <div id="forgot-error" class="pw-alert pw-alert-danger" role="alert" hidden></div>
+        <div id="forgot-result" class="pw-alert pw-alert-ok" role="status" hidden></div>
+
+        <form id="forgot-form" class="pw-form">
+          <div class="pw-field">
+            <label class="pw-label" for="forgot-email" data-i18n="common.email">Email</label>
+            <input class="pw-input" id="forgot-email" name="email" type="email" inputmode="email" autocomplete="email" autocapitalize="none" spellcheck="false" required autofocus>
+          </div>
+          <button class="pw-btn pw-btn-primary" id="forgot-submit" type="submit" data-i18n="forgot.submit">Send reset link</button>
+        </form>
+
+        <div class="pw-links-row">
+          <a class="pw-link" href="/account" data-i18n="common.back_account">Back to Account</a>
+          <span aria-hidden="true">·</span>
+          <a class="pw-link" href="/console" data-i18n="common.back_console">Back to Console</a>
+        </div>
+      </section>
+
+      <footer class="pw-footer">
+        <button id="pw-lang-toggle" class="pw-link-btn" type="button">PT-BR</button>
+        <span aria-hidden="true">·</span>
+        <button id="pw-theme-toggle" class="pw-link-btn" type="button">Theme: auto</button>
+      </footer>
+    </div>
+  </main>
+
+  <script src="/password/password.js" defer></script>
+</body>
+</html>

@@ -1,9 +1,12 @@
-/* Hekatekey hosted pages — Hekatekey editorial theme.
+/* Hekatekey hosted pages — Editorial Design System.
  *
- * Built on the Hekatekey visual language: warm paper canvas (#f7f4ee),
- * crisp raised sheet (#fbfaf6), mar brand blue (#1f3f8f, 8.8:1 contrast),
- * deep DF accent (#2d1a60), sunken support surface (#e9eef8), and off-black
- * dark mode (#111111 / #1a1a1a / #9fb6ea).
+ * Official HekateKey brand tokens (docs/brand.html):
+ * - Warm Limestone (#f7f4ee) light canvas, crisp white cards (#ffffff),
+ *   warm secondary surface (#f1ece2), Cobalt Trust (#1f3f8f), Keystone Gold
+ *   (#b88424 / #d9a74e), Verified Emerald (#155e38 / #6dd39b), and Kill-Switch
+ *   Crimson (#9c2b21 / #f08b82).
+ * - Obsidian Vault (#0d0d0f) dark canvas, charcoal cards (#15161a), inset
+ *   surface (#1c1d22), and Dark Cobalt Trust (#9fb6ea).
  *
  * Every color, radius, and font flows through `--ws-*` custom properties so
  * per-organization themes (/ui/theme.css) and custom stylesheets (/ui/custom.css)
@@ -11,26 +14,26 @@
 :root {
   --ws-primary: #1f3f8f;
   --ws-on-primary: #ffffff;
-  --ws-accent: #2d1a60;
+  --ws-accent: #b88424;
   --ws-background: #f7f4ee;
-  --ws-surface: #fbfaf6;
+  --ws-surface: #ffffff;
   --ws-surface-raised: #ffffff;
-  --ws-surface-sunken: #e9eef8;
+  --ws-surface-sunken: #f1ece2;
   --ws-text: #1c1a17;
-  --ws-text-secondary: #3d3933;
-  --ws-muted: #5d574f;
-  --ws-border: rgba(28, 26, 23, 0.16);
-  --ws-border-strong: rgba(28, 26, 23, 0.36);
-  --ws-danger: #b42318;
-  --ws-success: #166534;
-  --ws-warning: #9a5b13;
+  --ws-text-secondary: #4b463f;
+  --ws-muted: #767067;
+  --ws-border: rgba(28, 26, 23, 0.12);
+  --ws-border-strong: rgba(28, 26, 23, 0.24);
+  --ws-danger: #9c2b21;
+  --ws-success: #155e38;
+  --ws-warning: #b88424;
   --ws-radius: 8px;
   --ws-font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", "Noto Sans", Arial, sans-serif;
   --ws-font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, "DejaVu Sans Mono", monospace;
   --ws-background-image: none;
   --ws-shadow:
-    0 1px 2px rgba(28, 26, 23, 0.05),
-    0 14px 36px -18px rgba(28, 26, 23, 0.18);
+    0 1px 2px rgba(28, 26, 23, 0.04),
+    0 8px 24px -16px rgba(28, 26, 23, 0.12);
   --ws-focus: 0 0 0 2px var(--ws-surface), 0 0 0 4px var(--ws-primary);
   color-scheme: light dark;
 }
@@ -38,27 +41,28 @@
 @media (prefers-color-scheme: dark) {
   :root {
     --ws-primary: #9fb6ea;
-    --ws-on-primary: #111111;
-    --ws-accent: #c9d6f3;
-    --ws-background: #111111;
-    --ws-surface: #1a1a1a;
-    --ws-surface-raised: #242424;
-    --ws-surface-sunken: #0a0a0a;
+    --ws-on-primary: #0d0d0f;
+    --ws-accent: #d9a74e;
+    --ws-background: #0d0d0f;
+    --ws-surface: #15161a;
+    --ws-surface-raised: #1c1d22;
+    --ws-surface-sunken: #1c1d22;
     --ws-text: #f7f4ee;
-    --ws-text-secondary: #d8d3ca;
-    --ws-muted: #aaa49a;
-    --ws-border: rgba(247, 244, 238, 0.14);
-    --ws-border-strong: rgba(247, 244, 238, 0.34);
-    --ws-danger: #f97066;
-    --ws-success: #4ade80;
-    --ws-warning: #fbbf24;
+    --ws-text-secondary: #b9b3a8;
+    --ws-muted: #8a857c;
+    --ws-border: rgba(247, 244, 238, 0.12);
+    --ws-border-strong: rgba(247, 244, 238, 0.24);
+    --ws-danger: #f08b82;
+    --ws-success: #6dd39b;
+    --ws-warning: #d9a74e;
     --ws-shadow:
-      0 1px 2px rgba(0, 0, 0, 0.45),
-      0 20px 44px -20px rgba(0, 0, 0, 0.78);
+      0 1px 2px rgba(0, 0, 0, 0.4),
+      0 14px 32px -16px rgba(0, 0, 0, 0.65);
   }
 }
 
 *, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
 
 html {
   -webkit-text-size-adjust: 100%;
@@ -122,6 +126,27 @@ body.ws-body {
   height: auto;
 }
 
+.ws-brand-lockup {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ws-brand-mark {
+  display: block;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid var(--ws-border);
+}
+
+.ws-wordmark-text {
+  font-weight: 700;
+  font-size: 1.08rem;
+  letter-spacing: -0.025em;
+  color: var(--ws-text);
+}
+
 .ws-wordmark {
   display: inline-flex;
   align-items: center;
@@ -135,11 +160,11 @@ body.ws-body {
 .ws-wordmark::before {
   content: "";
   display: inline-block;
-  width: 10px;
-  height: 10px;
+  width: 9px;
+  height: 9px;
   border-radius: 2px;
-  background: var(--ws-primary);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ws-primary) 18%, transparent);
+  background: var(--ws-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ws-accent) 20%, transparent);
 }
 
 /* Editorial headings with Hekatekey brand rule */
@@ -288,9 +313,14 @@ body.ws-body {
 }
 
 .ws-actions {
+  display: flex;
   flex-direction: row;
   gap: 10px;
   margin-top: 8px;
+}
+
+.ws-actions-primary-first {
+  flex-direction: row-reverse;
 }
 
 .ws-actions .ws-button { flex: 1; }
@@ -624,6 +654,7 @@ a:focus-visible {
 @media (max-width: 480px) {
   .ws-card { border-radius: var(--ws-radius); }
   .ws-actions { flex-direction: column-reverse; }
+  .ws-actions-primary-first { flex-direction: column; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -798,6 +829,102 @@ a:focus-visible {
   gap: 10px;
 }
 
+/* Required actions: TOTP QR code, WebAuthn status, checkboxes */
+.ws-qr-wrap {
+  display: flex;
+  justify-content: center;
+  padding: 16px;
+  border-radius: var(--ws-radius);
+  border: 1px solid var(--ws-border);
+  background: #ffffff;
+}
+
+.ws-qr {
+  display: block;
+  width: 208px;
+  max-width: 100%;
+  height: auto;
+  aspect-ratio: 1;
+  shape-rendering: crispEdges;
+}
+
+.ws-totp-secret-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: var(--ws-radius);
+  border: 1px solid var(--ws-border);
+  background: var(--ws-surface-sunken);
+  text-align: center;
+}
+
+.ws-totp-secret-box .ws-code-display {
+  margin-top: 2px;
+  font-size: 1.05rem;
+  letter-spacing: 0.14em;
+  overflow-wrap: anywhere;
+}
+
+.ws-totp-uri {
+  margin: 4px 0 0;
+  font-size: 0.76rem;
+  overflow-wrap: anywhere;
+}
+
+.ws-status {
+  margin: 0;
+  padding: 10px 14px;
+  border-radius: var(--ws-radius);
+  border: 1px solid color-mix(in srgb, var(--ws-primary) 30%, transparent);
+  background: color-mix(in srgb, var(--ws-primary) 10%, transparent);
+  color: var(--ws-text);
+  font-size: 0.88rem;
+}
+
+.ws-check {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 0.9rem;
+  color: var(--ws-text-secondary);
+  cursor: pointer;
+}
+
+.ws-button:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
 .ws-idp-button {
   text-decoration: none;
+}
+
+.ws-idp-icon {
+  flex: none;
+  width: 18px;
+  height: 18px;
+}
+
+.ws-error-actions {
+  margin-top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ws-aux-row {
+  margin: 12px 0 0;
+  text-align: center;
+  font-size: 0.85rem;
+}
+
+.ws-aux-link {
+  color: var(--ws-primary);
+  text-decoration: none;
+  font-weight: 550;
+}
+
+.ws-aux-link:hover {
+  text-decoration: underline;
 }

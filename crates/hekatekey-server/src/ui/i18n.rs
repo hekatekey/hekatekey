@@ -88,6 +88,7 @@ pub const KEYS: &[(&str, &str, &str)] = &[
     ("login.email", "Email", "E-mail"),
     ("login.password", "Password", "Senha"),
     ("login.submit", "Sign in", "Entrar"),
+    ("login.forgot_password", "Forgot your password?", "Esqueceu sua senha?"),
     ("login.or", "or", "ou"),
     ("login.continue_with", "Continue with", "Continuar com"),
     (
@@ -185,6 +186,16 @@ pub const KEYS: &[(&str, &str, &str)] = &[
         "Volte ao aplicativo e tente novamente. Se o problema continuar, entre em contato com o suporte dele.",
     ),
     ("error.code_label", "Error code", "Código do erro"),
+    (
+        "error.back_to_app",
+        "Back to application",
+        "Voltar ao aplicativo",
+    ),
+    (
+        "error.go_account",
+        "Manage your account",
+        "Gerenciar sua conta",
+    ),
     (
         "error.invalid_request",
         "The application sent an invalid request.",
@@ -318,8 +329,18 @@ pub const KEYS: &[(&str, &str, &str)] = &[
     ("action.CONFIGURE_TOTP.heading", "Mobile authenticator setup", "Configurar autenticador"),
     (
         "action.totp_help",
-        "Add this key to your authenticator app, then enter the code it shows.",
-        "Adicione esta chave ao seu aplicativo autenticador e digite o código que ele mostrar.",
+        "Scan this QR code with your authenticator app or enter the key manually, then enter the 6-digit code it shows.",
+        "Escaneie este QR code com seu aplicativo autenticador ou digite a chave manualmente, e então informe o código de 6 dígitos.",
+    ),
+    (
+        "action.totp_qr_alt",
+        "QR code for authenticator app setup",
+        "QR code para configurar o aplicativo autenticador",
+    ),
+    (
+        "action.totp_manual_key",
+        "Manual setup key",
+        "Chave de configuração manual",
     ),
     ("action.totp_code", "One-time code", "Código de uso único"),
     ("action.error.totp", "Invalid authenticator code.", "Código do autenticador inválido."),
@@ -330,6 +351,21 @@ pub const KEYS: &[(&str, &str, &str)] = &[
         "Use sua chave de segurança ou biometria do dispositivo para registrar uma chave de acesso.",
     ),
     ("action.webauthn_label", "Passkey name", "Nome da chave de acesso"),
+    (
+        "action.webauthn_submit",
+        "Register passkey",
+        "Registrar chave de acesso",
+    ),
+    (
+        "action.webauthn_prompt",
+        "Follow your browser or device prompt to complete registration…",
+        "Siga as instruções do seu navegador ou dispositivo para concluir o registro…",
+    ),
+    (
+        "action.webauthn_unsupported",
+        "This browser does not support passkeys (WebAuthn).",
+        "Este navegador não oferece suporte a chaves de acesso (WebAuthn).",
+    ),
     (
         "action.error.webauthn",
         "Passkey registration failed. Please try again.",

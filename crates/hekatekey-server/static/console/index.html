@@ -11,46 +11,49 @@
   <link rel="stylesheet" href="/console/console.css">
 </head>
 <body>
-  <div id="toast-region" class="ty-toasts" aria-live="polite"></div>
+  <div id="toast-region" class="hk-toasts" aria-live="polite"></div>
 
-  <!-- Unauthenticated Hekatekey AuthFrame -->
-  <section id="auth-view" class="ty-auth-shell" hidden>
-    <div class="ty-auth-column">
-      <div class="ty-auth-brand">
-        <img class="ty-brand-icon" src="/console/icon.svg" alt="" width="28" height="28">
-        <span class="ty-brand-name">Hekatekey</span>
-        <span class="ty-pill">Console</span>
+  <!-- Unauthenticated Auth Frame -->
+  <section id="auth-view" class="hk-auth-shell" hidden>
+    <div class="hk-auth-column">
+      <div class="hk-auth-brand">
+        <img class="hk-brand-icon" src="/console/icon.svg" alt="" width="30" height="30">
+        <span class="hk-brand-name">hekatekey</span>
+        <span class="hk-pill">Console</span>
       </div>
-      <div class="ty-sheet">
-        <h1 class="ty-auth-title" data-i18n="auth.title">Sign in to Console</h1>
-        <p class="ty-auth-lead" data-i18n="auth.subtitle">Post-quantum open-source identity &amp; authentication server in Rust.</p>
-        <div id="auth-error" class="ty-alert ty-alert-danger" role="alert" hidden></div>
+      <div class="hk-sheet">
+        <h1 class="hk-auth-title" data-i18n="auth.title">Sign in to Console</h1>
+        <p class="hk-auth-lead" data-i18n="auth.subtitle">Post-quantum open-source identity &amp; authentication server in Rust.</p>
+        <div id="auth-error" class="hk-alert hk-alert-danger" role="alert" hidden></div>
 
-        <form id="login-form" class="ty-form">
-          <div class="ty-field">
-            <label class="ty-label" for="login-email" data-i18n="auth.email">Email</label>
-            <input class="ty-input" id="login-email" name="email" type="email" autocomplete="username" required>
+        <form id="login-form" class="hk-form">
+          <div class="hk-field">
+            <label class="hk-label" for="login-email" data-i18n="auth.identifier">Email or username</label>
+            <input class="hk-input" id="login-email" name="email" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required>
           </div>
-          <div class="ty-field">
-            <label class="ty-label" for="login-password" data-i18n="auth.password">Password</label>
-            <input class="ty-input" id="login-password" name="password" type="password" autocomplete="current-password" required>
+          <div class="hk-field">
+            <label class="hk-label" for="login-password" data-i18n="auth.password">Password</label>
+            <input class="hk-input" id="login-password" name="password" type="password" autocomplete="current-password" required>
           </div>
-          <button class="ty-btn ty-btn-primary ty-btn-block" type="submit" data-i18n="auth.submit">Sign in</button>
+          <button class="hk-btn hk-btn-primary hk-btn-block" id="console-login-submit" type="submit" data-i18n="auth.submit">Sign in</button>
+          <p class="hk-aux-row"><a class="hk-aux-link" id="console-forgot-link" href="/forgot-password" data-i18n="auth.forgot">Forgot your password?</a></p>
+          <div class="hk-divider" role="separator"><span data-i18n="auth.or">or</span></div>
+          <button class="hk-btn hk-btn-secondary hk-btn-block" id="passkey-login-btn" type="button" data-i18n="auth.passkey">Sign in with passkey</button>
         </form>
 
-        <form id="mfa-form" class="ty-form" hidden>
-          <p class="ty-muted" data-i18n="auth.mfa_help">Enter the 6-digit authenticator code or a backup code.</p>
-          <div class="ty-field">
-            <label class="ty-label" for="mfa-code" data-i18n="auth.mfa_code">Verification code</label>
-            <input class="ty-input ty-input-mono" id="mfa-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required>
+        <form id="mfa-form" class="hk-form" hidden>
+          <p class="hk-muted" data-i18n="auth.mfa_help">Enter the 6-digit authenticator code or a backup code.</p>
+          <div class="hk-field">
+            <label class="hk-label" for="mfa-code" data-i18n="auth.mfa_code">Verification code</label>
+            <input class="hk-input hk-input-mono" id="mfa-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required>
           </div>
-          <button class="ty-btn ty-btn-primary ty-btn-block" type="submit" data-i18n="auth.verify">Verify</button>
+          <button class="hk-btn hk-btn-primary hk-btn-block" id="console-mfa-submit" type="submit" data-i18n="auth.verify">Verify</button>
         </form>
       </div>
-      <footer class="ty-auth-footer">
-        <button id="auth-lang-toggle" class="ty-link-btn" type="button">PT-BR</button>
+      <footer class="hk-auth-footer">
+        <button id="auth-lang-toggle" class="hk-link-btn" type="button">PT-BR</button>
         <span aria-hidden="true">·</span>
-        <button id="auth-theme-toggle" class="ty-link-btn" type="button">Theme</button>
+        <button id="auth-theme-toggle" class="hk-link-btn" type="button">Theme</button>
         <span aria-hidden="true">·</span>
         <a href="/.well-known/openid-configuration" target="_blank" rel="noopener noreferrer">OIDC Discovery</a>
         <span aria-hidden="true">·</span>
@@ -60,341 +63,1136 @@
   </section>
 
   <!-- Authenticated Console Shell -->
-  <div id="app-view" class="ty-app" hidden>
-    <aside class="ty-sidebar">
-      <div class="ty-sidebar-head">
-        <div class="ty-sidebar-brand">
-          <img class="ty-brand-icon" src="/console/icon.svg" alt="" width="24" height="24">
-          <span class="ty-brand-name">Hekatekey</span>
+  <div id="app-view" class="hk-app" hidden>
+    <aside class="hk-sidebar">
+      <div class="hk-sidebar-head">
+        <div class="hk-sidebar-brand">
+          <img class="hk-brand-icon" src="/console/icon.svg" alt="" width="26" height="26">
+          <div class="hk-brand-stack">
+            <span class="hk-brand-name">hekatekey</span>
+            <span id="sidebar-realm-label" class="hk-brand-sub"></span>
+          </div>
         </div>
-        <div class="ty-org-box">
-          <label class="ty-sr-only" for="org-select">Organization</label>
-          <select id="org-select" class="ty-select"></select>
-          <button id="new-org-btn" class="ty-icon-btn" type="button" title="New organization">+</button>
+        <div class="hk-org-box">
+          <label class="hk-sr-only" for="org-select" data-i18n="sidebar.org">Organization</label>
+          <select id="org-select" class="hk-select"></select>
+          <button id="new-org-btn" class="hk-icon-btn" type="button" title="New organization">+</button>
         </div>
       </div>
 
-      <nav class="ty-nav" aria-label="Console navigation">
-        <button class="ty-nav-item" data-tab="overview" data-i18n="nav.overview">Overview</button>
-        <button class="ty-nav-item" data-tab="members" data-i18n="nav.members">Members &amp; Sessions</button>
-        <button class="ty-nav-item" data-tab="clients" data-i18n="nav.clients">OAuth / OIDC Clients</button>
-        <button class="ty-nav-item" data-tab="apikeys" data-i18n="nav.apikeys">API Keys</button>
-        <button class="ty-nav-item" data-tab="agents" data-i18n="nav.agents">AI Agents</button>
-        <button class="ty-nav-item" data-tab="resources" data-i18n="nav.resources">Protected Resources</button>
-        <button class="ty-nav-item" data-tab="theme" data-i18n="nav.theme">Hekatekey UI Studio</button>
-        <button class="ty-nav-item" data-tab="scim" data-i18n="nav.scim">SCIM &amp; Audit Log</button>
-        <button class="ty-nav-item" data-tab="settings" data-i18n="nav.settings">Settings</button>
+      <nav class="hk-nav" aria-label="Console navigation">
+        <div class="hk-nav-group">
+          <span class="hk-nav-group-label" data-i18n="group.environment">Environment</span>
+          <button class="hk-nav-item" type="button" data-module="overview" data-tab="overview">
+            <span class="hk-nav-left">
+              <svg class="hk-nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="2.5" width="12" height="4.5" rx="1.2"/><rect x="2" y="9" width="12" height="4.5" rx="1.2"/></svg>
+              <span class="hk-nav-label" data-i18n="nav.overview">Overview</span>
+            </span>
+          </button>
+          <button class="hk-nav-item" type="button" data-module="realms" data-tab="realms">
+            <span class="hk-nav-left">
+              <svg class="hk-nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 14V3.5A1.5 1.5 0 0 1 4.5 2h7A1.5 1.5 0 0 1 13 3.5V14M2 14h12M6 5h1M9 5h1M6 8h1M9 8h1M7 14v-3h2v3"/></svg>
+              <span class="hk-nav-label" data-i18n="nav.realms">Realms</span>
+            </span>
+          </button>
+        </div>
+
+        <div class="hk-nav-group">
+          <span class="hk-nav-group-label" data-i18n="group.directory">Directory</span>
+          <button class="hk-nav-item" type="button" data-module="users" data-tab="users">
+            <span class="hk-nav-left">
+              <svg class="hk-nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="6.2" cy="5.2" r="2.5"/><path d="M1.8 13.5c.4-2.3 2.1-3.6 4.4-3.6s4 1.3 4.4 3.6"/><circle cx="11.4" cy="5.8" r="1.8"/><path d="M11.6 10c1.4.2 2.4 1.1 2.7 2.8"/></svg>
+              <span class="hk-nav-label" data-i18n="nav.users">Users</span>
+            </span>
+            <span id="badge-users" class="hk-nav-badge" hidden></span>
+          </button>
+          <button class="hk-nav-item" type="button" data-module="access" data-tab="groups-roles">
+            <span class="hk-nav-left">
+              <svg class="hk-nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M8 2.2 13 4.4v3.4c0 3.1-2.1 5.1-5 6-2.9-.9-5-2.9-5-6V4.4L8 2.2Z"/></svg>
+              <span class="hk-nav-label" data-i18n="nav.access">Access</span>
+            </span>
+          </button>
+        </div>
+
+        <div class="hk-nav-group">
+          <span class="hk-nav-group-label" data-i18n="group.platform">Platform</span>
+          <button class="hk-nav-item" type="button" data-module="clients" data-tab="clients">
+            <span class="hk-nav-left">
+              <svg class="hk-nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="5.2" cy="8" r="2.7"/><path d="M7.9 8H14M11.5 8v2.2M13.6 8v1.6"/></svg>
+              <span class="hk-nav-label" data-i18n="nav.clients">Clients</span>
+            </span>
+            <span id="badge-clients" class="hk-nav-badge" hidden></span>
+          </button>
+          <button class="hk-nav-item" type="button" data-module="security" data-tab="security-audit">
+            <span class="hk-nav-left">
+              <svg class="hk-nav-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M8 2 13 4.2v3.6c0 3-2.1 5.1-5 6.2-2.9-1.1-5-3.2-5-6.2V4.2L8 2Z"/><path d="m5.8 8.1 1.5 1.5 3-3"/></svg>
+              <span class="hk-nav-label" data-i18n="nav.security">Security</span>
+            </span>
+            <span id="badge-security" class="hk-nav-badge" hidden></span>
+          </button>
+        </div>
       </nav>
 
-      <div class="ty-sidebar-foot">
-        <div class="ty-user-card">
-          <div id="user-email" class="ty-user-email"></div>
-          <div id="user-role" class="ty-user-role"></div>
+      <div class="hk-sidebar-foot">
+        <div class="hk-user-card">
+          <div class="hk-user-row">
+            <span class="hk-status-dot hk-dot-ok" aria-hidden="true"></span>
+            <span id="user-email" class="hk-user-email"></span>
+          </div>
+          <div id="user-role" class="hk-user-role"></div>
         </div>
-        <div class="ty-foot-controls">
-          <button id="lang-toggle" class="ty-btn ty-btn-ghost ty-btn-sm" type="button">PT-BR</button>
-          <button id="theme-toggle" class="ty-btn ty-btn-ghost ty-btn-sm" type="button">Dark</button>
-          <button id="logout-btn" class="ty-btn ty-btn-ghost ty-btn-sm" type="button" data-i18n="auth.signout">Sign out</button>
+        <div class="hk-foot-controls">
+          <a class="hk-btn hk-btn-ghost hk-btn-sm hk-nav-link" href="/account" data-i18n="nav.my_account">Account</a>
+          <button id="lang-toggle" class="hk-btn hk-btn-ghost hk-btn-sm" type="button">PT-BR</button>
+          <button id="theme-toggle" class="hk-btn hk-btn-ghost hk-btn-sm" type="button">Dark</button>
+          <button id="logout-btn" class="hk-btn hk-btn-ghost hk-btn-sm" type="button" data-i18n="auth.signout">Sign out</button>
         </div>
       </div>
     </aside>
 
-    <main class="ty-main">
-      <header class="ty-topbar">
-        <div>
-          <h1 id="page-title" class="ty-page-title">Overview</h1>
-          <p id="page-subtitle" class="ty-page-subtitle"></p>
-        </div>
-        <div class="ty-topbar-actions">
-          <span id="seal-badge" class="ty-badge"></span>
-          <button id="refresh-btn" class="ty-btn ty-btn-secondary ty-btn-sm" type="button" data-i18n="common.refresh">Refresh</button>
-        </div>
-      </header>
-
-      <div id="secret-banner" class="ty-secret-banner" hidden>
-        <div class="ty-secret-head">
-          <strong id="secret-banner-title">Secret created — copy it now (shown once)</strong>
-          <button id="secret-banner-close" class="ty-link-btn" type="button">Dismiss</button>
-        </div>
-        <div class="ty-secret-row">
-          <code id="secret-banner-value" class="ty-code-block"></code>
-          <button id="secret-banner-copy" class="ty-btn ty-btn-primary ty-btn-sm" type="button">Copy</button>
-        </div>
+    <!-- Secondary Workspace Views Rail -->
+    <aside id="module-subnav" class="hk-subnav" aria-label="Workspace views" hidden>
+      <div class="hk-subnav-head">
+        <span id="subnav-module-label" class="hk-subnav-module"></span>
+        <span class="hk-subnav-caption" data-i18n="subnav.caption">Workspace views</span>
       </div>
+      <div id="subnav-clients" class="hk-subnav-list" hidden>
+        <button class="hk-subnav-item" type="button" data-tab="clients">
+          <strong data-i18n="sub.oidc_saml">OIDC &amp; SAML</strong>
+          <span data-i18n="sub.oidc_saml_desc">Apps, metadata &amp; policies</span>
+        </button>
+        <button class="hk-subnav-item" type="button" data-tab="client-scopes">
+          <strong data-i18n="sub.client_scopes">Client Scopes</strong>
+          <span data-i18n="sub.client_scopes_desc">Default &amp; optional scopes</span>
+        </button>
+        <button class="hk-subnav-item" type="button" data-tab="identity-providers">
+          <strong data-i18n="sub.federation">Federation &amp; IdPs</strong>
+          <span data-i18n="sub.federation_desc">OIDC, Social &amp; SAML 2.0</span>
+        </button>
+      </div>
+      <div id="subnav-security" class="hk-subnav-list" hidden>
+        <button class="hk-subnav-item" type="button" data-tab="security-audit">
+          <strong data-i18n="sub.audit_keys">Audit &amp; Keys</strong>
+          <span data-i18n="sub.audit_keys_desc">Sessions, events &amp; JWKS</span>
+        </button>
+        <button class="hk-subnav-item" type="button" data-tab="agents">
+          <strong data-i18n="sub.ai_agents">AI Agents</strong>
+          <span data-i18n="sub.ai_agents_desc">Kill switch &amp; grants</span>
+        </button>
+        <button class="hk-subnav-item" type="button" data-tab="integrations">
+          <strong data-i18n="sub.integrations">API Keys, SCIM &amp; SSF</strong>
+          <span data-i18n="sub.integrations_desc">Tokens &amp; event streams</span>
+        </button>
+        <button class="hk-subnav-item" type="button" data-tab="ui-studio">
+          <strong data-i18n="sub.ui_studio">Hosted UI Studio</strong>
+          <span data-i18n="sub.ui_studio_desc">Themes, CSS &amp; templates</span>
+        </button>
+      </div>
+    </aside>
 
-      <!-- TAB: Overview -->
-      <section id="tab-overview" class="ty-tab">
-        <div class="ty-kpi-grid">
-          <article class="ty-kpi"><span class="ty-kpi-label" data-i18n="kpi.members">Members</span><strong id="kpi-members" class="ty-kpi-val">—</strong></article>
-          <article class="ty-kpi"><span class="ty-kpi-label" data-i18n="kpi.clients">OAuth Clients</span><strong id="kpi-clients" class="ty-kpi-val">—</strong></article>
-          <article class="ty-kpi"><span class="ty-kpi-label" data-i18n="kpi.apikeys">Active API Keys</span><strong id="kpi-apikeys" class="ty-kpi-val">—</strong></article>
-          <article class="ty-kpi"><span class="ty-kpi-label" data-i18n="kpi.agents">AI Agents</span><strong id="kpi-agents" class="ty-kpi-val">—</strong></article>
-          <article class="ty-kpi"><span class="ty-kpi-label" data-i18n="kpi.resources">Resources</span><strong id="kpi-resources" class="ty-kpi-val">—</strong></article>
-          <article class="ty-kpi"><span class="ty-kpi-label" data-i18n="kpi.keys">Signing Keys</span><strong id="kpi-keys" class="ty-kpi-val">—</strong></article>
+    <main class="hk-main">
+      <div class="hk-workspace">
+        <header class="hk-topbar">
+          <div>
+            <h1 id="page-title" class="hk-page-title">Overview</h1>
+            <p id="page-subtitle" class="hk-page-subtitle"></p>
+          </div>
+          <div class="hk-topbar-actions">
+            <span class="hk-signed-in-pill">
+              <span class="hk-status-dot hk-dot-ok" aria-hidden="true"></span>
+              <span data-i18n="topbar.signed_in">Signed In</span>
+            </span>
+            <span id="seal-badge" class="hk-pill-status"></span>
+            <button id="refresh-btn" class="hk-btn hk-btn-secondary hk-btn-sm" type="button" title="Refresh active view (⌘R)" data-i18n="common.refresh">Refresh</button>
+          </div>
+        </header>
+
+        <!-- Unified Banner Stack -->
+        <div id="banners-stack" class="hk-banners">
+          <div id="secret-banner" class="hk-banner hk-banner-gold" hidden>
+            <div class="hk-banner-head">
+              <strong id="secret-banner-title">Secret created — copy it now (shown once)</strong>
+              <button id="secret-banner-close" class="hk-link-btn" type="button" data-i18n="common.dismiss">Dismiss</button>
+            </div>
+            <div class="hk-secret-row">
+              <code id="secret-banner-value" class="hk-code-block"></code>
+              <button id="secret-banner-copy" class="hk-btn hk-btn-primary hk-btn-sm" type="button" data-i18n="common.copy">Copy</button>
+            </div>
+          </div>
+
+          <div id="without-effect-banner" class="hk-banner hk-banner-gold" hidden>
+            <div class="hk-banner-head">
+              <strong>Hekatekey-Without-Effect</strong>
+              <button id="without-effect-close" class="hk-link-btn" type="button" data-i18n="common.dismiss">Dismiss</button>
+            </div>
+            <p id="without-effect-text" class="hk-banner-body"></p>
+          </div>
+
+          <div id="section-error-banner" class="hk-banner hk-banner-danger" role="alert" hidden>
+            <div class="hk-banner-head">
+              <strong id="section-error-title">Access / capability notice</strong>
+              <button id="section-error-close" class="hk-link-btn" type="button" data-i18n="common.dismiss">Dismiss</button>
+            </div>
+            <p id="section-error-text" class="hk-banner-body"></p>
+          </div>
         </div>
 
-        <div class="ty-grid-2">
-          <article class="ty-card">
-            <div class="ty-card-head">
-              <h2 class="ty-card-title" data-i18n="overview.seal">Root Key Seal &amp; Signing Keys</h2>
-              <button id="rotate-key-btn" class="ty-btn ty-btn-secondary ty-btn-sm" type="button" data-i18n="overview.rotate">Rotate Key</button>
+        <!-- TAB: Overview -->
+        <section id="tab-overview" class="hk-tab">
+          <div class="hk-kpi-grid">
+            <article class="hk-kpi"><span class="hk-kpi-label" data-i18n="kpi.members">Members</span><strong id="kpi-members" class="hk-kpi-val">—</strong></article>
+            <article class="hk-kpi"><span class="hk-kpi-label" data-i18n="kpi.clients">OAuth Clients</span><strong id="kpi-clients" class="hk-kpi-val">—</strong></article>
+            <article class="hk-kpi"><span class="hk-kpi-label" data-i18n="kpi.apikeys">Active API Keys</span><strong id="kpi-apikeys" class="hk-kpi-val">—</strong></article>
+            <article class="hk-kpi"><span class="hk-kpi-label" data-i18n="kpi.agents">AI Agents</span><strong id="kpi-agents" class="hk-kpi-val">—</strong></article>
+            <article class="hk-kpi"><span class="hk-kpi-label" data-i18n="kpi.resources">Resources</span><strong id="kpi-resources" class="hk-kpi-val">—</strong></article>
+            <article class="hk-kpi"><span class="hk-kpi-label" data-i18n="kpi.keys">Signing Keys</span><strong id="kpi-keys" class="hk-kpi-val">—</strong></article>
+          </div>
+
+          <div class="hk-grid-2">
+            <article class="hk-card">
+              <div class="hk-card-head">
+                <h2 class="hk-card-title" data-i18n="overview.seal">Root Key Seal &amp; Signing Keys</h2>
+                <button id="rotate-key-btn" class="hk-btn hk-btn-secondary hk-btn-sm" type="button" data-i18n="overview.rotate">Rotate Keys</button>
+              </div>
+              <p id="seal-description" class="hk-muted"></p>
+              <form id="unseal-form" class="hk-inline-form" hidden>
+                <input id="unseal-passphrase" class="hk-input" type="password" placeholder="Unseal passphrase" required>
+                <button class="hk-btn hk-btn-primary" type="submit" data-i18n="overview.unseal">Unseal</button>
+              </form>
+              <div id="signing-keys-list" class="hk-table-wrap"></div>
+            </article>
+
+            <article class="hk-card">
+              <div class="hk-card-head">
+                <h2 class="hk-card-title" data-i18n="overview.endpoints">Discovery &amp; Protocol Endpoints</h2>
+              </div>
+              <dl id="endpoints-list" class="hk-kv-list"></dl>
+            </article>
+          </div>
+        </section>
+
+        <!-- TAB: Realms & Settings -->
+        <section id="tab-realms" class="hk-tab" hidden>
+          <div class="hk-card">
+            <div class="hk-card-head">
+              <h2 class="hk-card-title" data-i18n="realms.org_heading">Organization Overrides &amp; Realm Slug</h2>
+              <span id="org-settings-version" class="hk-badge"></span>
             </div>
-            <p id="seal-description" class="ty-muted"></p>
-            <form id="unseal-form" class="ty-inline-form" hidden>
-              <input id="unseal-passphrase" class="ty-input" type="password" placeholder="Unseal passphrase" required>
-              <button class="ty-btn ty-btn-primary" type="submit" data-i18n="overview.unseal">Unseal</button>
+            <form id="org-slug-form" class="hk-inline-form hk-mb">
+              <input id="org-slug-input" class="hk-input hk-input-mono" type="text" placeholder="realm-slug (e.g. acme)" required>
+              <button class="hk-btn hk-btn-secondary" type="submit" data-i18n="realms.save_slug">Set Realm Slug</button>
             </form>
-            <div id="signing-keys-list" class="ty-table-wrap"></div>
-          </article>
+            <p class="hk-muted" data-i18n="realms.org_help">Per-organization overrides (customDomain, fapiProfile, registrationPolicy, TTLs, signingAlgorithm). Platform operators only.</p>
+            <form id="org-settings-form" class="hk-form">
+              <div class="hk-form-grid hk-mb">
+                <div class="hk-field">
+                  <label class="hk-label" for="org-ov-custom-domain">Custom Domain</label>
+                  <input id="org-ov-custom-domain" class="hk-input hk-input-mono" type="text" placeholder="login.acme.com">
+                </div>
+                <div class="hk-field">
+                  <label class="hk-label" for="org-ov-fapi">FAPI 2.0 Profile</label>
+                  <select id="org-ov-fapi" class="hk-select">
+                    <option value="">Inherit global</option>
+                    <option value="fapi2-security">fapi2-security</option>
+                    <option value="fapi2-message-signing">fapi2-message-signing</option>
+                  </select>
+                </div>
+                <div class="hk-field">
+                  <label class="hk-label" for="org-ov-reg-policy">Client Registration Policy</label>
+                  <select id="org-ov-reg-policy" class="hk-select">
+                    <option value="">Inherit global</option>
+                    <option value="open">open</option>
+                    <option value="initial-access-token">initial-access-token</option>
+                    <option value="disabled">disabled</option>
+                  </select>
+                </div>
+                <div class="hk-field">
+                  <label class="hk-label" for="org-ov-signing-alg">Signing Algorithm</label>
+                  <select id="org-ov-signing-alg" class="hk-select">
+                    <option value="">Inherit global</option>
+                    <option value="EdDSA">EdDSA</option>
+                    <option value="ES256">ES256</option>
+                    <option value="ES384">ES384</option>
+                    <option value="RS256">RS256</option>
+                    <option value="PS256">PS256</option>
+                    <option value="ML-DSA-65">ML-DSA-65 (PQC)</option>
+                    <option value="ML-DSA-87">ML-DSA-87 (PQC)</option>
+                  </select>
+                </div>
+                <div class="hk-field">
+                  <label class="hk-label" for="org-ov-session-ttl">Session TTL (hours, 1–8760)</label>
+                  <input id="org-ov-session-ttl" class="hk-input hk-input-mono" type="number" min="1" max="8760" placeholder="inherit">
+                </div>
+                <div class="hk-field">
+                  <label class="hk-label" for="org-ov-access-ttl">Access Token TTL (sec, 60–3600)</label>
+                  <input id="org-ov-access-ttl" class="hk-input hk-input-mono" type="number" min="60" max="3600" placeholder="inherit">
+                </div>
+                <div class="hk-field">
+                  <label class="hk-label" for="org-ov-mfa-ttl">MFA Challenge TTL (sec, 30–1800)</label>
+                  <input id="org-ov-mfa-ttl" class="hk-input hk-input-mono" type="number" min="30" max="1800" placeholder="inherit">
+                </div>
+                <div class="hk-field">
+                  <label class="hk-label" for="org-ov-token-exchange">Token Exchange / Impersonation</label>
+                  <div class="hk-btn-row">
+                    <select id="org-ov-token-exchange" class="hk-select" aria-label="Token exchange">
+                      <option value="">Exchange: inherit</option>
+                      <option value="true">Exchange: enabled</option>
+                      <option value="false">Exchange: disabled</option>
+                    </select>
+                    <select id="org-ov-impersonation" class="hk-select" aria-label="Allow impersonation">
+                      <option value="">Impersonation: inherit</option>
+                      <option value="true">Impersonation: allowed</option>
+                      <option value="false">Impersonation: denied</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+              <details class="hk-details">
+                <summary>Advanced Overrides JSON</summary>
+                <div class="hk-details-body">
+                  <textarea id="org-settings-json" class="hk-textarea" rows="10" spellcheck="false"></textarea>
+                </div>
+              </details>
+              <div class="hk-btn-row">
+                <button class="hk-btn hk-btn-primary" id="org-settings-save" type="submit" data-i18n="realms.save_org">Save Organization Overrides</button>
+                <button class="hk-btn hk-btn-danger" id="org-settings-reset" type="button" data-i18n="realms.reset_org">Reset Overrides</button>
+              </div>
+            </form>
+          </div>
 
-          <article class="ty-card">
-            <div class="ty-card-head">
-              <h2 class="ty-card-title" data-i18n="overview.endpoints">Discovery &amp; Protocol Endpoints</h2>
+          <div class="hk-card">
+            <div class="hk-card-head">
+              <h2 class="hk-card-title" data-i18n="settings.heading">Deployment Settings (Platform Operators)</h2>
+              <span id="settings-version" class="hk-badge"></span>
             </div>
-            <dl id="endpoints-list" class="ty-kv-list"></dl>
-          </article>
-        </div>
-      </section>
-
-      <!-- TAB: Members & Sessions -->
-      <section id="tab-members" class="ty-tab" hidden>
-        <div class="ty-card">
-          <div class="ty-card-head">
-            <h2 class="ty-card-title" data-i18n="members.invite">Invite Member</h2>
+            <p class="hk-muted" data-i18n="settings.help">Every runtime setting is stored in your configured backend and validated on write.</p>
+            <form id="settings-form" class="hk-form">
+              <textarea id="settings-json" class="hk-textarea" rows="16" spellcheck="false"></textarea>
+              <div class="hk-btn-row">
+                <button class="hk-btn hk-btn-primary" id="settings-save" type="submit" data-i18n="settings.save">Save Settings</button>
+              </div>
+            </form>
           </div>
-          <form id="invite-form" class="ty-inline-form">
-            <input id="invite-email" class="ty-input" type="email" placeholder="person@company.com" required>
-            <select id="invite-role" class="ty-select ty-select-auto">
-              <option value="member">member</option>
-              <option value="admin">admin</option>
-              <option value="viewer">viewer</option>
-              <option value="owner">owner</option>
-            </select>
-            <button class="ty-btn ty-btn-primary" type="submit" data-i18n="members.send_invite">Create Invitation</button>
-          </form>
-        </div>
+        </section>
 
-        <div class="ty-card">
-          <div class="ty-card-head"><h2 class="ty-card-title" data-i18n="members.heading">Organization Members</h2></div>
-          <div id="members-table" class="ty-table-wrap"></div>
-        </div>
-
-        <div class="ty-grid-2">
-          <div class="ty-card">
-            <div class="ty-card-head"><h2 class="ty-card-title" data-i18n="members.invitations">Open Invitations</h2></div>
-            <div id="invitations-table" class="ty-table-wrap"></div>
-          </div>
-          <div class="ty-card">
-            <div class="ty-card-head"><h2 class="ty-card-title" data-i18n="members.sessions">Active Sessions</h2></div>
-            <div id="sessions-table" class="ty-table-wrap"></div>
-          </div>
-        </div>
-      </section>
-
-      <!-- TAB: OAuth / OIDC Clients -->
-      <section id="tab-clients" class="ty-tab" hidden>
-        <div class="ty-card">
-          <div class="ty-card-head"><h2 class="ty-card-title" data-i18n="clients.create">Register OAuth / OIDC Client</h2></div>
-          <form id="client-form" class="ty-form-grid">
-            <div class="ty-field">
-              <label class="ty-label" for="client-name">Client Name</label>
-              <input id="client-name" class="ty-input" type="text" placeholder="Web App" required>
+        <!-- TAB: Users & Members -->
+        <section id="tab-users" class="hk-tab" hidden>
+          <div class="hk-card">
+            <div class="hk-card-head">
+              <h2 class="hk-card-title" data-i18n="users.directory">Realm Users Directory</h2>
+              <div class="hk-btn-row">
+                <input id="users-search" class="hk-input hk-input-sm" type="search" placeholder="Search username, email, name...">
+                <button id="users-search-btn" class="hk-btn hk-btn-secondary hk-btn-sm" type="button" data-i18n="common.search">Search</button>
+              </div>
             </div>
-            <div class="ty-field">
-              <label class="ty-label" for="client-auth">Auth Method</label>
-              <select id="client-auth" class="ty-select">
-                <option value="client_secret_basic">client_secret_basic</option>
-                <option value="client_secret_post">client_secret_post</option>
-                <option value="none">none (PKCE public client)</option>
+            <details class="hk-details hk-mb">
+              <summary data-i18n="users.create">Create User</summary>
+              <div class="hk-details-body">
+                <form id="create-user-form" class="hk-form-grid">
+                  <div class="hk-field">
+                    <label class="hk-label" for="new-user-username">Username</label>
+                    <input id="new-user-username" class="hk-input" type="text" placeholder="grace" required>
+                  </div>
+                  <div class="hk-field">
+                    <label class="hk-label" for="new-user-email">Email</label>
+                    <input id="new-user-email" class="hk-input" type="email" placeholder="grace@example.com" required>
+                  </div>
+                  <div class="hk-field">
+                    <label class="hk-label" for="new-user-first">First Name</label>
+                    <input id="new-user-first" class="hk-input" type="text" placeholder="Grace">
+                  </div>
+                  <div class="hk-field">
+                    <label class="hk-label" for="new-user-last">Last Name</label>
+                    <input id="new-user-last" class="hk-input" type="text" placeholder="Hopper">
+                  </div>
+                  <div class="hk-field">
+                    <label class="hk-label" for="new-user-password">Initial Password (optional)</label>
+                    <input id="new-user-password" class="hk-input" type="password" autocomplete="new-password">
+                  </div>
+                  <div class="hk-field hk-check-group">
+                    <label class="hk-check-row"><input id="new-user-enabled" type="checkbox" checked> Enabled</label>
+                    <label class="hk-check-row"><input id="new-user-verified" type="checkbox"> Email verified</label>
+                  </div>
+                  <div>
+                    <button class="hk-btn hk-btn-primary" id="create-user-submit" type="submit" data-i18n="users.create_submit">Create User</button>
+                  </div>
+                </form>
+              </div>
+            </details>
+            <div id="directory-users-table" class="hk-table-wrap"></div>
+          </div>
+
+          <!-- User Detail / Help-Desk Inspector -->
+          <div id="user-inspector" class="hk-card hk-inspector" hidden>
+            <div class="hk-card-head">
+              <div>
+                <h2 id="user-inspector-title" class="hk-card-title">User Inspector</h2>
+                <p id="user-inspector-subtitle" class="hk-muted"></p>
+              </div>
+              <button id="user-inspector-close" class="hk-btn hk-btn-secondary hk-btn-sm" type="button" data-i18n="common.close">Close</button>
+            </div>
+            <div class="hk-subtabs" role="tablist" aria-label="User inspector tabs">
+              <button class="hk-subtab hk-user-subtab is-active" type="button" role="tab" aria-selected="true" data-user-tab="profile">Profile</button>
+              <button class="hk-subtab hk-user-subtab" type="button" role="tab" aria-selected="false" data-user-tab="credentials">Credentials &amp; Recovery</button>
+              <button class="hk-subtab hk-user-subtab" type="button" role="tab" aria-selected="false" data-user-tab="sessions">Sessions</button>
+              <button class="hk-subtab hk-user-subtab" type="button" role="tab" aria-selected="false" data-user-tab="access">Groups &amp; Roles</button>
+            </div>
+
+            <div id="user-panel-profile" class="hk-user-panel">
+              <form id="user-edit-form" class="hk-form-grid">
+                <div class="hk-field">
+                  <label class="hk-label" for="edit-user-username">Username</label>
+                  <input id="edit-user-username" class="hk-input" type="text" required>
+                </div>
+                <div class="hk-field">
+                  <label class="hk-label" for="edit-user-email">Email</label>
+                  <input id="edit-user-email" class="hk-input" type="email" required>
+                </div>
+                <div class="hk-field">
+                  <label class="hk-label" for="edit-user-first">First Name</label>
+                  <input id="edit-user-first" class="hk-input" type="text">
+                </div>
+                <div class="hk-field">
+                  <label class="hk-label" for="edit-user-last">Last Name</label>
+                  <input id="edit-user-last" class="hk-input" type="text">
+                </div>
+                <div class="hk-field hk-check-group hk-span-2">
+                  <label class="hk-check-row"><input id="edit-user-enabled" type="checkbox"> Enabled</label>
+                  <label class="hk-check-row"><input id="edit-user-verified" type="checkbox"> Email verified</label>
+                </div>
+                <div class="hk-btn-row hk-span-2">
+                  <button class="hk-btn hk-btn-primary" id="user-edit-save" type="submit">Save Profile</button>
+                  <button class="hk-btn hk-btn-danger" id="user-delete-btn" type="button">Delete User</button>
+                </div>
+              </form>
+            </div>
+
+            <div id="user-panel-credentials" class="hk-user-panel" hidden>
+              <form id="user-reset-password-form" class="hk-inline-form hk-mb">
+                <input id="user-reset-password-val" class="hk-input" type="password" autocomplete="new-password" placeholder="New password (help-desk reset)" required>
+                <button class="hk-btn hk-btn-primary" id="user-reset-password-submit" type="submit">Set Password</button>
+                <button class="hk-btn hk-btn-secondary" id="user-send-reset-email-btn" type="button">Send Reset Email</button>
+              </form>
+              <div id="user-credentials-table" class="hk-table-wrap"></div>
+            </div>
+
+            <div id="user-panel-sessions" class="hk-user-panel" hidden>
+              <div class="hk-btn-row hk-mb">
+                <button class="hk-btn hk-btn-danger hk-btn-sm" id="user-force-logout-btn" type="button">Force Sign Out All Sessions</button>
+              </div>
+              <div id="user-sessions-table" class="hk-table-wrap"></div>
+            </div>
+
+            <div id="user-panel-access" class="hk-user-panel" hidden>
+              <div class="hk-grid-2">
+                <div>
+                  <h3 class="hk-subheading">Group Memberships</h3>
+                  <div class="hk-inline-form hk-mb">
+                    <select id="user-add-group-select" class="hk-select"></select>
+                    <button id="user-add-group-btn" class="hk-btn hk-btn-secondary hk-btn-sm" type="button">Join Group</button>
+                  </div>
+                  <div id="user-groups-table" class="hk-table-wrap"></div>
+                </div>
+                <div>
+                  <h3 class="hk-subheading">Realm Role Mappings</h3>
+                  <div class="hk-inline-form hk-mb">
+                    <select id="user-add-role-select" class="hk-select"></select>
+                    <button id="user-add-role-btn" class="hk-btn hk-btn-secondary hk-btn-sm" type="button">Assign Role</button>
+                  </div>
+                  <div id="user-roles-table" class="hk-table-wrap"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="hk-card">
+            <div class="hk-card-head">
+              <h2 class="hk-card-title" data-i18n="members.invite">Invite Member</h2>
+            </div>
+            <form id="invite-form" class="hk-inline-form">
+              <input id="invite-email" class="hk-input" type="email" placeholder="person@company.com" required>
+              <select id="invite-role" class="hk-select hk-select-auto">
+                <option value="member">member</option>
+                <option value="admin">admin</option>
+                <option value="viewer">viewer</option>
+                <option value="owner">owner</option>
               </select>
-            </div>
-            <div class="ty-field ty-span-2">
-              <label class="ty-label" for="client-redirects">Redirect URIs (comma-separated)</label>
-              <input id="client-redirects" class="ty-input" type="text" placeholder="https://app.example.com/callback">
-            </div>
-            <div class="ty-field ty-span-2">
-              <label class="ty-label" for="client-scopes">Scopes (space-separated)</label>
-              <input id="client-scopes" class="ty-input" type="text" value="openid profile email offline_access">
-            </div>
-            <div>
-              <button class="ty-btn ty-btn-primary" type="submit" data-i18n="clients.submit">Create Client</button>
-            </div>
-          </form>
-        </div>
+              <button class="hk-btn hk-btn-primary" type="submit" data-i18n="members.send_invite">Create Invitation</button>
+            </form>
+          </div>
 
-        <div class="ty-card">
-          <div class="ty-card-head"><h2 class="ty-card-title" data-i18n="clients.list">Registered Clients</h2></div>
-          <div id="clients-table" class="ty-table-wrap"></div>
-        </div>
-      </section>
+          <div class="hk-card">
+            <div class="hk-card-head"><h2 class="hk-card-title" data-i18n="members.heading">Organization Members</h2></div>
+            <div id="members-table" class="hk-table-wrap"></div>
+          </div>
 
-      <!-- TAB: API Keys -->
-      <section id="tab-apikeys" class="ty-tab" hidden>
-        <div class="ty-card">
-          <div class="ty-card-head"><h2 class="ty-card-title" data-i18n="apikeys.create">Create Organization API Key</h2></div>
-          <form id="apikey-form" class="ty-inline-form">
-            <input id="apikey-name" class="ty-input" type="text" placeholder="CI Service" required>
-            <input id="apikey-scopes" class="ty-input" type="text" placeholder="Scopes (comma-separated, optional)">
-            <button class="ty-btn ty-btn-primary" type="submit" data-i18n="apikeys.submit">Mint API Key</button>
-          </form>
-        </div>
-        <div class="ty-card">
-          <div class="ty-card-head"><h2 class="ty-card-title" data-i18n="apikeys.list">API Keys</h2></div>
-          <div id="apikeys-table" class="ty-table-wrap"></div>
-        </div>
-      </section>
+          <div class="hk-card">
+            <div class="hk-card-head"><h2 class="hk-card-title" data-i18n="members.invitations">Open Invitations</h2></div>
+            <div id="invitations-table" class="hk-table-wrap"></div>
+          </div>
+        </section>
 
-      <!-- TAB: AI Agents -->
-      <section id="tab-agents" class="ty-tab" hidden>
-        <div class="ty-card">
-          <div class="ty-card-head"><h2 class="ty-card-title" data-i18n="agents.list">Registered AI Agents</h2></div>
-          <p class="ty-muted" data-i18n="agents.help">Agents are first-class principals with a human sponsor, scope/resource ceilings, DPoP-bound tokens, and an instant kill switch.</p>
-          <div id="agents-table" class="ty-table-wrap"></div>
-        </div>
-      </section>
-
-      <!-- TAB: Protected Resources -->
-      <section id="tab-resources" class="ty-tab" hidden>
-        <div class="ty-card">
-          <div class="ty-card-head"><h2 class="ty-card-title" data-i18n="resources.create">Register Protected Resource (RFC 8707)</h2></div>
-          <form id="resource-form" class="ty-inline-form">
-            <input id="resource-url" class="ty-input" type="url" placeholder="https://api.example.com" required>
-            <input id="resource-name" class="ty-input" type="text" placeholder="Orders API" required>
-            <button class="ty-btn ty-btn-primary" type="submit" data-i18n="resources.submit">Register</button>
-          </form>
-        </div>
-        <div class="ty-card">
-          <div class="ty-card-head"><h2 class="ty-card-title" data-i18n="resources.list">Organization Resources</h2></div>
-          <div id="resources-table" class="ty-table-wrap"></div>
-        </div>
-      </section>
-
-      <!-- TAB: Hekatekey UI Studio -->
-      <section id="tab-theme" class="ty-tab" hidden>
-        <div class="ty-grid-studio">
-          <div class="ty-card">
-            <div class="ty-card-head">
-              <h2 class="ty-card-title" data-i18n="theme.studio">Hekatekey Hosted UI Studio</h2>
+        <!-- TAB: OAuth / OIDC Clients & Protected Resources -->
+        <section id="tab-clients" class="hk-tab" hidden>
+          <div class="hk-card">
+            <div class="hk-card-head">
+              <h2 class="hk-card-title" data-i18n="clients.create">Register OAuth / OIDC Client</h2>
+              <button id="desktop-client-preset-btn" class="hk-btn hk-btn-secondary hk-btn-sm" type="button" data-i18n="clients.desktop_preset">Desktop App Preset (PKCE)</button>
             </div>
-            <form id="theme-form" class="ty-form">
-              <div class="ty-field">
-                <label class="ty-label" for="theme-scope">Scope</label>
-                <select id="theme-scope" class="ty-select">
-                  <option value="org">Current Organization</option>
-                  <option value="global">Global Default (Operators)</option>
+            <form id="client-form" class="hk-form-grid">
+              <div class="hk-field">
+                <label class="hk-label" for="client-name" data-i18n="clients.name">Client Name</label>
+                <input id="client-name" class="hk-input" type="text" placeholder="Web App" required>
+              </div>
+              <div class="hk-field">
+                <label class="hk-label" for="client-auth" data-i18n="clients.auth">Auth Method</label>
+                <select id="client-auth" class="hk-select">
+                  <option value="client_secret_basic">client_secret_basic</option>
+                  <option value="client_secret_post">client_secret_post</option>
+                  <option value="none">none (PKCE public client)</option>
                 </select>
               </div>
-              <div class="ty-field">
-                <label class="ty-label" for="theme-display-name">Display Name</label>
-                <input id="theme-display-name" class="ty-input" type="text" placeholder="Hekatekey">
+              <div class="hk-field">
+                <label class="hk-label" for="client-app-type" data-i18n="clients.app_type">Application Type</label>
+                <select id="client-app-type" class="hk-select">
+                  <option value="web">web</option>
+                  <option value="native">native (RFC 8252 loopback)</option>
+                </select>
               </div>
-              <div class="ty-form-grid">
-                <div class="ty-field">
-                  <label class="ty-label" for="theme-layout">Layout</label>
-                  <select id="theme-layout" class="ty-select">
-                    <option value="centered">centered</option>
-                    <option value="split">split</option>
-                    <option value="full-bleed">full-bleed</option>
-                  </select>
-                </div>
-                <div class="ty-field">
-                  <label class="ty-label" for="theme-font">Font Stack</label>
-                  <select id="theme-font" class="ty-select">
-                    <option value="system">system</option>
-                    <option value="humanist">humanist</option>
-                    <option value="geometric">geometric</option>
-                    <option value="rounded">rounded</option>
-                    <option value="serif">serif</option>
-                    <option value="mono">mono</option>
-                  </select>
-                </div>
-                <div class="ty-field">
-                  <label class="ty-label" for="theme-radius">Radius (0–32px)</label>
-                  <input id="theme-radius" class="ty-input" type="number" min="0" max="32" placeholder="8">
-                </div>
-                <div class="ty-field">
-                  <label class="ty-label" for="theme-primary">Primary Override (#hex)</label>
-                  <input id="theme-primary" class="ty-input ty-input-mono" type="text" placeholder="#1f3f8f">
-                </div>
+              <div class="hk-field">
+                <label class="hk-label" for="client-scopes" data-i18n="clients.scopes">Scopes (space-separated)</label>
+                <input id="client-scopes" class="hk-input" type="text" value="openid profile email offline_access">
               </div>
-              <div class="ty-field">
-                <label class="ty-label" for="theme-social-proof">Tagline / Social Proof</label>
-                <input id="theme-social-proof" class="ty-input" type="text" placeholder="Secure identity for your workspace">
+              <div class="hk-field hk-span-2">
+                <label class="hk-label" for="client-redirects" data-i18n="clients.redirects">Redirect URIs (comma-separated)</label>
+                <input id="client-redirects" class="hk-input" type="text" placeholder="https://app.example.com/callback">
               </div>
-              <div class="ty-btn-row">
-                <button class="ty-btn ty-btn-primary" type="submit" data-i18n="theme.save">Save Theme</button>
-                <button id="theme-preview-btn" class="ty-btn ty-btn-secondary" type="button" data-i18n="theme.refresh_preview">Refresh Preview</button>
+              <div>
+                <button class="hk-btn hk-btn-primary" type="submit" data-i18n="clients.submit">Create Client</button>
               </div>
             </form>
           </div>
 
-          <div class="ty-card ty-preview-card">
-            <div class="ty-card-head">
-              <h2 class="ty-card-title" data-i18n="theme.preview">Live Hosted Page Preview</h2>
-              <select id="preview-page" class="ty-select ty-select-auto">
-                <option value="login">Login</option>
-                <option value="mfa">MFA / TOTP</option>
-                <option value="consent">Consent</option>
-                <option value="organization">Organization Picker</option>
-                <option value="device">Device Verification</option>
-                <option value="logout">Logout</option>
-              </select>
+          <div class="hk-card">
+            <div class="hk-card-head"><h2 class="hk-card-title" data-i18n="clients.list">Registered Clients</h2></div>
+            <div id="clients-table" class="hk-table-wrap"></div>
+          </div>
+
+          <!-- Client Detail / Edit Inspector -->
+          <div id="client-inspector" class="hk-card hk-inspector" hidden>
+            <div class="hk-card-head">
+              <div>
+                <h2 id="client-inspector-title" class="hk-card-title">Client Inspector</h2>
+                <p id="client-inspector-subtitle" class="hk-muted"></p>
+              </div>
+              <button id="client-inspector-close" class="hk-btn hk-btn-secondary hk-btn-sm" type="button" data-i18n="common.close">Close</button>
             </div>
-            <iframe id="preview-frame" class="ty-preview-frame" sandbox="allow-same-origin" title="Hosted page preview"></iframe>
-          </div>
-        </div>
-      </section>
-
-      <!-- TAB: SCIM & Audit Log -->
-      <section id="tab-scim" class="ty-tab" hidden>
-        <div class="ty-card">
-          <div class="ty-card-head"><h2 class="ty-card-title" data-i18n="scim.create">Mint SCIM 2.0 Provisioning Token</h2></div>
-          <form id="scim-form" class="ty-inline-form">
-            <input id="scim-name" class="ty-input" type="text" placeholder="Okta / Entra ID" required>
-            <button class="ty-btn ty-btn-primary" type="submit" data-i18n="scim.submit">Mint SCIM Token</button>
-          </form>
-          <div id="scim-table" class="ty-table-wrap ty-mt"></div>
-        </div>
-
-        <div class="ty-card">
-          <div class="ty-card-head">
-            <h2 class="ty-card-title" data-i18n="audit.heading">Security Audit Log</h2>
-            <input id="audit-filter" class="ty-input ty-input-sm" type="search" placeholder="Filter event type...">
-          </div>
-          <div id="audit-table" class="ty-table-wrap"></div>
-        </div>
-      </section>
-
-      <!-- TAB: Settings -->
-      <section id="tab-settings" class="ty-tab" hidden>
-        <div class="ty-card">
-          <div class="ty-card-head">
-            <h2 class="ty-card-title" data-i18n="settings.heading">Deployment Settings (Platform Operators)</h2>
-            <span id="settings-version" class="ty-badge"></span>
-          </div>
-          <p class="ty-muted" data-i18n="settings.help">Every runtime setting lives in Postgres and is validated on write.</p>
-          <form id="settings-form" class="ty-form">
-            <textarea id="settings-json" class="ty-textarea" rows="18" spellcheck="false"></textarea>
-            <div class="ty-btn-row">
-              <button class="ty-btn ty-btn-primary" type="submit" data-i18n="settings.save">Save Settings</button>
+            <div class="hk-subtabs" role="tablist" aria-label="Client inspector tabs">
+              <button class="hk-subtab hk-client-subtab is-active" type="button" role="tab" aria-selected="true" data-client-tab="settings">Settings</button>
+              <button class="hk-subtab hk-client-subtab" type="button" role="tab" aria-selected="false" data-client-tab="policy">Provider Policy</button>
+              <button class="hk-subtab hk-client-subtab" type="button" role="tab" aria-selected="false" data-client-tab="scopes">Scopes &amp; Roles</button>
             </div>
-          </form>
-        </div>
-      </section>
+
+            <div id="client-panel-settings" class="hk-client-panel">
+              <form id="client-edit-form" class="hk-form-grid">
+                <div class="hk-field">
+                  <label class="hk-label" for="edit-client-name">Client Name</label>
+                  <input id="edit-client-name" class="hk-input" type="text" required>
+                </div>
+                <div class="hk-field">
+                  <label class="hk-label" for="edit-client-auth">Auth Method</label>
+                  <select id="edit-client-auth" class="hk-select">
+                    <option value="client_secret_basic">client_secret_basic</option>
+                    <option value="client_secret_post">client_secret_post</option>
+                    <option value="private_key_jwt">private_key_jwt</option>
+                    <option value="none">none (PKCE public client)</option>
+                  </select>
+                </div>
+                <div class="hk-field">
+                  <label class="hk-label" for="edit-client-app-type">Application Type</label>
+                  <select id="edit-client-app-type" class="hk-select">
+                    <option value="web">web</option>
+                    <option value="native">native</option>
+                  </select>
+                </div>
+                <div class="hk-field">
+                  <label class="hk-label" for="edit-client-scopes">Scopes (space-separated)</label>
+                  <input id="edit-client-scopes" class="hk-input" type="text">
+                </div>
+                <div class="hk-field hk-span-2">
+                  <label class="hk-label" for="edit-client-redirects">Redirect URIs (comma or newline separated)</label>
+                  <textarea id="edit-client-redirects" class="hk-textarea" rows="3" spellcheck="false"></textarea>
+                </div>
+                <div class="hk-field hk-span-2">
+                  <label class="hk-label" for="edit-client-post-logout">Post-Logout Redirect URIs (comma or newline separated)</label>
+                  <textarea id="edit-client-post-logout" class="hk-textarea" rows="2" spellcheck="false"></textarea>
+                </div>
+                <div class="hk-field hk-span-2">
+                  <span class="hk-label">Grant Types</span>
+                  <div class="hk-check-group">
+                    <label class="hk-check-row"><input id="edit-grant-auth-code" type="checkbox" value="authorization_code"> authorization_code</label>
+                    <label class="hk-check-row"><input id="edit-grant-refresh" type="checkbox" value="refresh_token"> refresh_token</label>
+                    <label class="hk-check-row"><input id="edit-grant-cc" type="checkbox" value="client_credentials"> client_credentials</label>
+                    <label class="hk-check-row"><input id="edit-grant-device" type="checkbox" value="urn:ietf:params:oauth:grant-type:device_code"> device_code</label>
+                  </div>
+                </div>
+                <div class="hk-field">
+                  <label class="hk-label" for="edit-client-fc-logout">Front-channel Logout URI</label>
+                  <input id="edit-client-fc-logout" class="hk-input hk-input-mono" type="url" placeholder="https://app.example.com/logout/fc">
+                </div>
+                <div class="hk-field">
+                  <label class="hk-label" for="edit-client-bc-logout">Back-channel Logout URI</label>
+                  <input id="edit-client-bc-logout" class="hk-input hk-input-mono" type="url" placeholder="https://app.example.com/logout/bc">
+                </div>
+                <div class="hk-btn-row hk-span-2">
+                  <button class="hk-btn hk-btn-primary" id="client-edit-save" type="submit">Save Client Metadata</button>
+                </div>
+              </form>
+            </div>
+
+            <div id="client-panel-policy" class="hk-client-panel" hidden>
+              <div id="client-policy-notice" class="hk-muted hk-mb" hidden></div>
+              <form id="client-policy-form" class="hk-form-grid">
+                <div class="hk-field hk-check-group hk-span-2">
+                  <label class="hk-check-row"><input id="policy-first-party" type="checkbox"> First-party (skip consent)</label>
+                  <label class="hk-check-row"><input id="policy-require-pkce" type="checkbox" checked> Require PKCE</label>
+                  <label class="hk-check-row"><input id="policy-all-orgs" type="checkbox"> Allow all organizations</label>
+                </div>
+                <div class="hk-field">
+                  <label class="hk-label" for="policy-fapi">FAPI 2.0 Profile</label>
+                  <select id="policy-fapi" class="hk-select">
+                    <option value="">Follow organization</option>
+                    <option value="fapi2-security">fapi2-security</option>
+                    <option value="fapi2-message-signing">fapi2-message-signing</option>
+                  </select>
+                </div>
+                <div class="hk-field">
+                  <label class="hk-label" for="policy-headless-uri">Headless Login URI (first-party only)</label>
+                  <input id="policy-headless-uri" class="hk-input hk-input-mono" type="url" placeholder="https://app.example.com/login">
+                </div>
+                <div class="hk-field hk-span-2">
+                  <label class="hk-label" for="policy-web-origins">Web Origins (CORS, comma-separated)</label>
+                  <input id="policy-web-origins" class="hk-input hk-input-mono" type="text" placeholder="https://app.example.com">
+                </div>
+                <div class="hk-btn-row hk-span-2">
+                  <button class="hk-btn hk-btn-primary" id="client-policy-save" type="submit">Save Provider Policy</button>
+                </div>
+              </form>
+            </div>
+
+            <div id="client-panel-scopes" class="hk-client-panel" hidden>
+              <div class="hk-grid-2">
+                <div>
+                  <h3 class="hk-subheading">Client Scopes</h3>
+                  <div class="hk-inline-form hk-mb">
+                    <select id="client-scope-select" class="hk-select"></select>
+                    <select id="client-scope-kind" class="hk-select hk-select-auto">
+                      <option value="default">Default</option>
+                      <option value="optional">Optional</option>
+                    </select>
+                    <button id="client-scope-attach-btn" class="hk-btn hk-btn-secondary hk-btn-sm" type="button">Attach</button>
+                  </div>
+                  <div id="client-scopes-table" class="hk-table-wrap"></div>
+                </div>
+                <div>
+                  <h3 class="hk-subheading">Client Roles</h3>
+                  <form id="client-role-form" class="hk-inline-form hk-mb">
+                    <input id="client-role-name" class="hk-input" type="text" placeholder="role-name" required>
+                    <button class="hk-btn hk-btn-secondary hk-btn-sm" type="submit">Create Role</button>
+                  </form>
+                  <div id="client-roles-table" class="hk-table-wrap"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="hk-card">
+            <div class="hk-card-head"><h2 class="hk-card-title" data-i18n="resources.create">Register Protected Resource (RFC 8707)</h2></div>
+            <form id="resource-form" class="hk-inline-form">
+              <input id="resource-url" class="hk-input" type="url" placeholder="https://api.example.com" required>
+              <input id="resource-name" class="hk-input" type="text" placeholder="Orders API" required>
+              <button class="hk-btn hk-btn-secondary" type="submit" data-i18n="resources.submit">Register</button>
+            </form>
+            <div id="resources-table" class="hk-table-wrap hk-mt"></div>
+          </div>
+        </section>
+
+        <!-- TAB: Groups & Roles -->
+        <section id="tab-groups-roles" class="hk-tab" hidden>
+          <div class="hk-grid-2">
+            <div class="hk-card">
+              <div class="hk-card-head"><h2 class="hk-card-title" data-i18n="groups.heading">Groups Hierarchy</h2></div>
+              <form id="group-form" class="hk-inline-form hk-mb">
+                <input id="group-name" class="hk-input" type="text" placeholder="Engineering" required>
+                <select id="group-parent" class="hk-select hk-select-auto" aria-label="Parent group">
+                  <option value="">Root group</option>
+                </select>
+                <button class="hk-btn hk-btn-primary hk-btn-sm" id="group-submit" type="submit" data-i18n="groups.create">Create Group</button>
+              </form>
+              <div id="groups-table" class="hk-table-wrap"></div>
+            </div>
+
+            <div class="hk-card">
+              <div class="hk-card-head"><h2 class="hk-card-title" data-i18n="roles.heading">Realm Roles</h2></div>
+              <form id="realm-role-form" class="hk-inline-form hk-mb">
+                <input id="realm-role-name" class="hk-input" type="text" placeholder="auditor" required>
+                <input id="realm-role-desc" class="hk-input" type="text" placeholder="Description (optional)">
+                <button class="hk-btn hk-btn-primary hk-btn-sm" id="realm-role-submit" type="submit" data-i18n="roles.create">Create Role</button>
+              </form>
+              <div id="realm-roles-table" class="hk-table-wrap"></div>
+            </div>
+          </div>
+
+          <div id="group-inspector" class="hk-card hk-inspector" hidden>
+            <div class="hk-card-head">
+              <div>
+                <h2 id="group-inspector-title" class="hk-card-title">Group Inspector</h2>
+                <p id="group-inspector-subtitle" class="hk-muted"></p>
+              </div>
+              <button id="group-inspector-close" class="hk-btn hk-btn-secondary hk-btn-sm" type="button" data-i18n="common.close">Close</button>
+            </div>
+            <div class="hk-grid-2">
+              <div>
+                <h3 class="hk-subheading">Group Members</h3>
+                <div id="group-members-table" class="hk-table-wrap"></div>
+              </div>
+              <div>
+                <h3 class="hk-subheading">Group Realm Roles</h3>
+                <div class="hk-inline-form hk-mb">
+                  <select id="group-add-role-select" class="hk-select"></select>
+                  <button id="group-add-role-btn" class="hk-btn hk-btn-secondary hk-btn-sm" type="button">Assign Role</button>
+                </div>
+                <div id="group-roles-table" class="hk-table-wrap"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB: Client Scopes -->
+        <section id="tab-client-scopes" class="hk-tab" hidden>
+          <div class="hk-card">
+            <div class="hk-card-head"><h2 class="hk-card-title" data-i18n="scopes.create">Create Client Scope</h2></div>
+            <form id="scope-form" class="hk-inline-form">
+              <input id="scope-name" class="hk-input hk-input-mono" type="text" placeholder="reports:read" required>
+              <input id="scope-desc" class="hk-input" type="text" placeholder="Read access to billing reports">
+              <button class="hk-btn hk-btn-primary" id="scope-submit" type="submit" data-i18n="scopes.submit">Create Scope</button>
+            </form>
+          </div>
+          <div class="hk-card">
+            <div class="hk-card-head"><h2 class="hk-card-title" data-i18n="scopes.list">Realm Client Scopes</h2></div>
+            <div id="client-scopes-list-table" class="hk-table-wrap"></div>
+          </div>
+        </section>
+
+        <!-- TAB: Identity Providers & SAML 2.0 -->
+        <section id="tab-identity-providers" class="hk-tab" hidden>
+          <div class="hk-card">
+            <div class="hk-card-head"><h2 class="hk-card-title" data-i18n="idp.oidc_heading">OIDC &amp; Social Identity Providers</h2></div>
+            <form id="idp-form" class="hk-form-grid hk-mb">
+              <div class="hk-field">
+                <label class="hk-label" for="idp-provider">Provider Preset</label>
+                <select id="idp-provider" class="hk-select">
+                  <option value="google">Google</option>
+                  <option value="github">GitHub</option>
+                  <option value="microsoft">Microsoft Entra ID</option>
+                  <option value="apple">Apple</option>
+                  <option value="oidc">Generic OIDC</option>
+                </select>
+              </div>
+              <div class="hk-field">
+                <label class="hk-label" for="idp-alias">Alias</label>
+                <input id="idp-alias" class="hk-input hk-input-mono" type="text" placeholder="google-corp" required>
+              </div>
+              <div class="hk-field">
+                <label class="hk-label" for="idp-display-name">Display Name</label>
+                <input id="idp-display-name" class="hk-input" type="text" placeholder="Sign in with Google">
+              </div>
+              <div class="hk-field">
+                <label class="hk-label" for="idp-client-id">Client ID</label>
+                <input id="idp-client-id" class="hk-input hk-input-mono" type="text" required>
+              </div>
+              <div class="hk-field">
+                <label class="hk-label" for="idp-client-secret">Client Secret</label>
+                <input id="idp-client-secret" class="hk-input" type="password" autocomplete="new-password" placeholder="Optional for PKCE-only">
+              </div>
+              <div class="hk-field">
+                <label class="hk-label" for="idp-scopes">Scopes (space-separated)</label>
+                <input id="idp-scopes" class="hk-input" type="text" placeholder="openid email profile">
+              </div>
+              <div class="hk-field">
+                <label class="hk-label" for="idp-issuer">Issuer URL (required for Generic OIDC)</label>
+                <input id="idp-issuer" class="hk-input hk-input-mono" type="url" placeholder="https://idp.example.com">
+              </div>
+              <div class="hk-field">
+                <label class="hk-label" for="idp-auth-url">Authorization URL (Generic OIDC)</label>
+                <input id="idp-auth-url" class="hk-input hk-input-mono" type="url" placeholder="https://idp.example.com/authorize">
+              </div>
+              <div class="hk-field">
+                <label class="hk-label" for="idp-token-url">Token URL (Generic OIDC)</label>
+                <input id="idp-token-url" class="hk-input hk-input-mono" type="url" placeholder="https://idp.example.com/token">
+              </div>
+              <div class="hk-field hk-check-group">
+                <label class="hk-check-row"><input id="idp-jit" type="checkbox" checked> JIT Provisioning</label>
+                <label class="hk-check-row"><input id="idp-link-email" type="checkbox"> Link by verified email</label>
+              </div>
+              <div class="hk-span-2">
+                <button class="hk-btn hk-btn-primary" id="idp-submit" type="submit" data-i18n="idp.create_oidc">Add Identity Provider</button>
+              </div>
+            </form>
+            <div id="idps-table" class="hk-table-wrap"></div>
+          </div>
+
+          <div class="hk-card">
+            <div class="hk-card-head"><h2 class="hk-card-title" data-i18n="idp.saml_idp_heading">SAML 2.0 Upstream Identity Providers</h2></div>
+            <details class="hk-details hk-mb">
+              <summary data-i18n="idp.create_saml_idp">Add SAML 2.0 Identity Provider</summary>
+              <div class="hk-details-body">
+                <form id="saml-idp-form" class="hk-form-grid">
+                  <div class="hk-field">
+                    <label class="hk-label" for="saml-idp-alias">Alias</label>
+                    <input id="saml-idp-alias" class="hk-input hk-input-mono" type="text" placeholder="okta-saml" required>
+                  </div>
+                  <div class="hk-field">
+                    <label class="hk-label" for="saml-idp-name">Display Name</label>
+                    <input id="saml-idp-name" class="hk-input" type="text" placeholder="Okta SAML" required>
+                  </div>
+                  <div class="hk-field">
+                    <label class="hk-label" for="saml-idp-entity">Entity ID</label>
+                    <input id="saml-idp-entity" class="hk-input hk-input-mono" type="text" placeholder="https://idp.example.com/saml">
+                  </div>
+                  <div class="hk-field">
+                    <label class="hk-label" for="saml-idp-sso">SSO URL</label>
+                    <input id="saml-idp-sso" class="hk-input hk-input-mono" type="url" placeholder="https://idp.example.com/sso">
+                  </div>
+                  <div class="hk-field hk-span-2">
+                    <label class="hk-label" for="saml-idp-cert">X.509 Certificate PEM (or paste Metadata XML below)</label>
+                    <textarea id="saml-idp-cert" class="hk-textarea" rows="3" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
+                  </div>
+                  <div class="hk-field hk-span-2">
+                    <label class="hk-label" for="saml-idp-metadata">Metadata XML (optional alternative)</label>
+                    <textarea id="saml-idp-metadata" class="hk-textarea" rows="3" spellcheck="false"></textarea>
+                  </div>
+                  <div class="hk-span-2">
+                    <button class="hk-btn hk-btn-primary" id="saml-idp-submit" type="submit">Add SAML Provider</button>
+                  </div>
+                </form>
+              </div>
+            </details>
+            <div id="saml-idps-table" class="hk-table-wrap"></div>
+          </div>
+
+          <div class="hk-card">
+            <div class="hk-card-head"><h2 class="hk-card-title" data-i18n="idp.saml_sp_heading">SAML 2.0 Downstream Service Providers (SP Clients)</h2></div>
+            <form id="saml-sp-form" class="hk-form-grid hk-mb">
+              <div class="hk-field">
+                <label class="hk-label" for="saml-sp-entity">SP Entity ID</label>
+                <input id="saml-sp-entity" class="hk-input hk-input-mono" type="text" placeholder="https://sp.example.com/metadata" required>
+              </div>
+              <div class="hk-field">
+                <label class="hk-label" for="saml-sp-acs">ACS URL</label>
+                <input id="saml-sp-acs" class="hk-input hk-input-mono" type="url" placeholder="https://sp.example.com/saml/acs" required>
+              </div>
+              <div class="hk-field">
+                <label class="hk-label" for="saml-sp-slo">SLO URL (optional)</label>
+                <input id="saml-sp-slo" class="hk-input hk-input-mono" type="url" placeholder="https://sp.example.com/saml/slo">
+              </div>
+              <div class="hk-field hk-check-group">
+                <label class="hk-check-row"><input id="saml-sp-sign-resp" type="checkbox" checked> Sign Response</label>
+                <label class="hk-check-row"><input id="saml-sp-sign-assert" type="checkbox" checked> Sign Assertion</label>
+              </div>
+              <div class="hk-span-2">
+                <button class="hk-btn hk-btn-secondary" id="saml-sp-submit" type="submit" data-i18n="idp.create_saml_sp">Register SAML SP Client</button>
+              </div>
+            </form>
+            <div id="saml-sps-table" class="hk-table-wrap"></div>
+          </div>
+        </section>
+
+        <!-- TAB: Audit, Sessions & Keys -->
+        <section id="tab-security-audit" class="hk-tab" hidden>
+          <div class="hk-card">
+            <div class="hk-card-head">
+              <h2 class="hk-card-title" data-i18n="audit.keys_heading">Signing Keys (JWKS)</h2>
+              <button id="audit-rotate-keys-btn" class="hk-btn hk-btn-secondary hk-btn-sm" type="button" data-i18n="overview.rotate">Rotate Keys</button>
+            </div>
+            <div id="audit-signing-keys-list" class="hk-table-wrap"></div>
+          </div>
+
+          <div class="hk-card">
+            <div class="hk-card-head">
+              <h2 class="hk-card-title" data-i18n="members.sessions">Active Sessions</h2>
+              <button id="logout-all-sessions-btn" class="hk-btn hk-btn-danger hk-btn-sm" type="button" data-i18n="audit.logout_all">Sign Out All</button>
+            </div>
+            <div id="sessions-table" class="hk-table-wrap"></div>
+          </div>
+
+          <div class="hk-card">
+            <div class="hk-card-head">
+              <h2 class="hk-card-title" data-i18n="audit.heading">Security Audit Log</h2>
+              <input id="audit-filter" class="hk-input hk-input-sm" type="search" placeholder="Filter event type...">
+            </div>
+            <div id="audit-table" class="hk-table-wrap"></div>
+          </div>
+        </section>
+
+        <!-- TAB: AI Agents & Kill Switch -->
+        <section id="tab-agents" class="hk-tab" hidden>
+          <div class="hk-card">
+            <div class="hk-card-head"><h2 class="hk-card-title" data-i18n="agents.list">Registered AI Agents</h2></div>
+            <p class="hk-muted" data-i18n="agents.help">Agents are first-class principals with a human sponsor, scope/resource ceilings, DPoP-bound tokens, and an instant kill switch.</p>
+            <div id="agents-table" class="hk-table-wrap"></div>
+          </div>
+        </section>
+
+        <!-- TAB: API Keys, SCIM & SSF -->
+        <section id="tab-integrations" class="hk-tab" hidden>
+          <div class="hk-card">
+            <div class="hk-card-head"><h2 class="hk-card-title" data-i18n="apikeys.create">Create Organization API Key</h2></div>
+            <form id="apikey-form" class="hk-inline-form">
+              <input id="apikey-name" class="hk-input" type="text" placeholder="CI Service" required>
+              <input id="apikey-scopes" class="hk-input" type="text" placeholder="Scopes (comma-separated, optional)">
+              <button class="hk-btn hk-btn-primary" type="submit" data-i18n="apikeys.submit">Mint API Key</button>
+            </form>
+            <div id="apikeys-table" class="hk-table-wrap hk-mt"></div>
+          </div>
+
+          <div class="hk-card">
+            <div class="hk-card-head"><h2 class="hk-card-title" data-i18n="scim.create">Mint SCIM 2.0 Provisioning Token</h2></div>
+            <form id="scim-form" class="hk-inline-form">
+              <input id="scim-name" class="hk-input" type="text" placeholder="Okta / Entra ID" required>
+              <button class="hk-btn hk-btn-secondary" type="submit" data-i18n="scim.submit">Mint SCIM Token</button>
+            </form>
+            <div id="scim-table" class="hk-table-wrap hk-mt"></div>
+          </div>
+
+          <div class="hk-card">
+            <div class="hk-card-head">
+              <h2 class="hk-card-title" data-i18n="ssf.heading">Shared Signals Framework (SSF 1.0)</h2>
+              <button id="ssf-rotate-key-btn" class="hk-btn hk-btn-secondary hk-btn-sm" type="button" data-i18n="ssf.rotate_key">Rotate SET Key</button>
+            </div>
+            <div id="ssf-streams-table" class="hk-table-wrap"></div>
+            <div id="ssf-keys-table" class="hk-table-wrap hk-mt"></div>
+          </div>
+        </section>
+
+        <!-- TAB: Hosted UI Studio -->
+        <section id="tab-ui-studio" class="hk-tab" hidden>
+          <div class="hk-grid-studio">
+            <div class="hk-card">
+              <div class="hk-card-head">
+                <h2 class="hk-card-title" data-i18n="theme.studio">Hosted UI Studio</h2>
+                <select id="theme-scope" class="hk-select hk-select-auto" aria-label="Customization scope">
+                  <option value="org" data-i18n="theme.scope_org">Current Organization</option>
+                  <option value="global" data-i18n="theme.scope_global">Global Default (Operators)</option>
+                </select>
+              </div>
+
+              <div class="hk-subtabs" role="tablist" aria-label="UI Studio sections">
+                <button class="hk-subtab is-active" type="button" role="tab" aria-selected="true" data-studio-tab="theme" data-i18n="studio.tab_theme">Theme</button>
+                <button class="hk-subtab" type="button" role="tab" aria-selected="false" data-studio-tab="assets" data-i18n="studio.tab_assets">Assets</button>
+                <button class="hk-subtab" type="button" role="tab" aria-selected="false" data-studio-tab="css" data-i18n="studio.tab_css">Custom CSS</button>
+                <button class="hk-subtab" type="button" role="tab" aria-selected="false" data-studio-tab="templates" data-i18n="studio.tab_templates">Templates</button>
+                <button class="hk-subtab" type="button" role="tab" aria-selected="false" data-studio-tab="i18n" data-i18n="studio.tab_i18n">Texts (i18n)</button>
+              </div>
+
+              <!-- Studio Sub-tab: Theme & Colors -->
+              <div id="studio-panel-theme" class="hk-studio-panel">
+                <form id="theme-form" class="hk-form">
+                  <div class="hk-field">
+                    <label class="hk-label" for="theme-display-name" data-i18n="theme.display_name">Display Name</label>
+                    <input id="theme-display-name" class="hk-input" type="text" placeholder="Hekatekey">
+                  </div>
+                  <div class="hk-form-grid">
+                    <div class="hk-field">
+                      <label class="hk-label" for="theme-layout" data-i18n="theme.layout">Layout</label>
+                      <select id="theme-layout" class="hk-select">
+                        <option value="centered">centered</option>
+                        <option value="split">split</option>
+                        <option value="full-bleed">full-bleed</option>
+                      </select>
+                    </div>
+                    <div class="hk-field">
+                      <label class="hk-label" for="theme-font" data-i18n="theme.font">Font Stack</label>
+                      <select id="theme-font" class="hk-select">
+                        <option value="system">system</option>
+                        <option value="humanist">humanist</option>
+                        <option value="geometric">geometric</option>
+                        <option value="rounded">rounded</option>
+                        <option value="serif">serif</option>
+                        <option value="mono">mono</option>
+                      </select>
+                    </div>
+                    <div class="hk-field">
+                      <label class="hk-label" for="theme-radius" data-i18n="theme.radius">Radius (0–32px)</label>
+                      <input id="theme-radius" class="hk-input" type="number" min="0" max="32" placeholder="8">
+                    </div>
+                    <div class="hk-field">
+                      <label class="hk-label" for="theme-social-proof" data-i18n="theme.social_proof">Tagline / Social Proof</label>
+                      <input id="theme-social-proof" class="hk-input" type="text" placeholder="Secure identity for your workspace">
+                    </div>
+                  </div>
+
+                  <details class="hk-details" open>
+                    <summary class="hk-details-summary" data-i18n="theme.light_colors">Light Palette Colors (#hex)</summary>
+                    <div id="theme-light-colors" class="hk-color-grid"></div>
+                  </details>
+
+                  <details class="hk-details">
+                    <summary class="hk-details-summary" data-i18n="theme.dark_colors">Dark Palette Colors (#hex)</summary>
+                    <div id="theme-dark-colors" class="hk-color-grid"></div>
+                  </details>
+
+                  <details class="hk-details">
+                    <summary class="hk-details-summary" data-i18n="theme.asset_bindings">Brand Assets (Logo, Favicon, Background, Font)</summary>
+                    <div class="hk-form-grid hk-mt-sm">
+                      <div class="hk-field"><label class="hk-label" for="theme-logo-asset">Logo Asset</label><select id="theme-logo-asset" class="hk-select"></select></div>
+                      <div class="hk-field"><label class="hk-label" for="theme-logo-dark-asset">Dark Logo Asset</label><select id="theme-logo-dark-asset" class="hk-select"></select></div>
+                      <div class="hk-field"><label class="hk-label" for="theme-favicon-asset">Favicon Asset</label><select id="theme-favicon-asset" class="hk-select"></select></div>
+                      <div class="hk-field"><label class="hk-label" for="theme-bg-asset">Background Asset</label><select id="theme-bg-asset" class="hk-select"></select></div>
+                      <div class="hk-field hk-span-2"><label class="hk-label" for="theme-font-asset">Custom Font Asset (WOFF/WOFF2)</label><select id="theme-font-asset" class="hk-select"></select></div>
+                    </div>
+                  </details>
+
+                  <details class="hk-details">
+                    <summary class="hk-details-summary" data-i18n="theme.footer_links">Footer Links (up to 6 https URLs)</summary>
+                    <div id="theme-footer-links-list" class="hk-stack hk-mt-sm"></div>
+                    <div class="hk-inline-form hk-mt-sm">
+                      <input id="footer-link-label" class="hk-input" type="text" placeholder="Privacy">
+                      <input id="footer-link-url" class="hk-input" type="url" placeholder="https://example.com/privacy">
+                      <button id="add-footer-link-btn" class="hk-btn hk-btn-secondary hk-btn-sm" type="button" data-i18n="theme.add_link">Add Link</button>
+                    </div>
+                  </details>
+
+                  <div class="hk-btn-row">
+                    <button class="hk-btn hk-btn-primary" id="theme-save-btn" type="submit" data-i18n="theme.save">Save Theme</button>
+                    <button id="theme-preview-btn" class="hk-btn hk-btn-secondary" type="button" data-i18n="theme.refresh_preview">Refresh Preview</button>
+                  </div>
+                </form>
+              </div>
+
+              <!-- Studio Sub-tab: Assets -->
+              <div id="studio-panel-assets" class="hk-studio-panel" hidden>
+                <form id="asset-upload-form" class="hk-form">
+                  <div class="hk-form-grid">
+                    <div class="hk-field">
+                      <label class="hk-label" for="asset-kind" data-i18n="studio.asset_kind">Asset Kind</label>
+                      <select id="asset-kind" class="hk-select">
+                        <option value="logo">logo</option>
+                        <option value="logo_dark">logo_dark</option>
+                        <option value="favicon">favicon</option>
+                        <option value="background">background</option>
+                        <option value="font">font</option>
+                        <option value="image">image</option>
+                      </select>
+                    </div>
+                    <div class="hk-field">
+                      <label class="hk-label" for="asset-file" data-i18n="studio.asset_file">File (PNG, JPEG, SVG, WebP, ICO, WOFF2)</label>
+                      <input id="asset-file" class="hk-input" type="file" required>
+                    </div>
+                  </div>
+                  <div>
+                    <button class="hk-btn hk-btn-primary" id="asset-upload-btn" type="submit" data-i18n="studio.upload_asset">Upload Asset</button>
+                  </div>
+                </form>
+                <div id="assets-table" class="hk-table-wrap hk-mt"></div>
+              </div>
+
+              <!-- Studio Sub-tab: Custom CSS -->
+              <div id="studio-panel-css" class="hk-studio-panel" hidden>
+                <div id="css-error" class="hk-alert hk-alert-danger" role="alert" hidden></div>
+                <form id="css-form" class="hk-form">
+                  <label class="hk-label" for="css-editor" data-i18n="studio.css_editor">Custom Stylesheet (validated server-side, max 64 KiB)</label>
+                  <textarea id="css-editor" class="hk-textarea" rows="12" spellcheck="false" placeholder=".ws-title { letter-spacing: 0.04em; }"></textarea>
+                  <div class="hk-btn-row">
+                    <button class="hk-btn hk-btn-primary" id="css-save-btn" type="submit" data-i18n="studio.save_css">Save CSS</button>
+                    <button class="hk-btn hk-btn-danger" id="css-reset-btn" type="button" data-i18n="studio.reset_css">Reset CSS</button>
+                  </div>
+                </form>
+                <div id="css-versions-table" class="hk-table-wrap hk-mt"></div>
+              </div>
+
+              <!-- Studio Sub-tab: Templates -->
+              <div id="studio-panel-templates" class="hk-studio-panel" hidden>
+                <div class="hk-inline-form hk-mb">
+                  <label class="hk-sr-only" for="template-select">Template</label>
+                  <select id="template-select" class="hk-select"></select>
+                  <button id="template-load-btn" class="hk-btn hk-btn-secondary hk-btn-sm" type="button" data-i18n="studio.load_template">Load</button>
+                </div>
+                <div id="template-problems" class="hk-alert hk-alert-danger" role="alert" hidden></div>
+                <form id="template-form" class="hk-form">
+                  <textarea id="template-editor" class="hk-textarea" rows="12" spellcheck="false"></textarea>
+                  <div class="hk-btn-row">
+                    <button class="hk-btn hk-btn-primary" id="template-save-btn" type="submit" data-i18n="studio.save_template">Save Template</button>
+                    <button class="hk-btn hk-btn-danger" id="template-reset-btn" type="button" data-i18n="studio.reset_template">Reset Template</button>
+                  </div>
+                </form>
+                <div id="template-versions-table" class="hk-table-wrap hk-mt"></div>
+              </div>
+
+              <!-- Studio Sub-tab: Localization (i18n) -->
+              <div id="studio-panel-i18n" class="hk-studio-panel" hidden>
+                <div class="hk-inline-form hk-mb">
+                  <label class="hk-label" for="i18n-locale-select" data-i18n="studio.locale">Locale</label>
+                  <select id="i18n-locale-select" class="hk-select hk-select-auto">
+                    <option value="en">en (English)</option>
+                    <option value="pt-BR">pt-BR (Português)</option>
+                  </select>
+                </div>
+                <form id="i18n-add-form" class="hk-inline-form hk-mb">
+                  <input id="i18n-key-input" class="hk-input hk-input-mono" type="text" list="i18n-known-keys" placeholder="login.heading" required>
+                  <datalist id="i18n-known-keys">
+                    <option value="login.heading"></option>
+                    <option value="login.submit"></option>
+                    <option value="login.title"></option>
+                    <option value="mfa.heading"></option>
+                    <option value="consent.approve"></option>
+                    <option value="consent.deny"></option>
+                    <option value="logout.heading"></option>
+                    <option value="common.secured_by"></option>
+                  </datalist>
+                  <input id="i18n-val-input" class="hk-input" type="text" placeholder="Welcome back" required>
+                  <button class="hk-btn hk-btn-primary hk-btn-sm" id="i18n-save-btn" type="submit" data-i18n="studio.save_text">Save Text</button>
+                </form>
+                <div id="i18n-overrides-table" class="hk-table-wrap"></div>
+              </div>
+            </div>
+
+            <!-- Live Hosted Page Preview -->
+            <div class="hk-card hk-preview-card">
+              <div class="hk-card-head">
+                <h2 class="hk-card-title" data-i18n="theme.preview">Live Hosted Page Preview</h2>
+                <select id="preview-page" class="hk-select hk-select-auto" aria-label="Preview page">
+                  <option value="login">Login</option>
+                  <option value="mfa">MFA / TOTP</option>
+                  <option value="consent">Consent</option>
+                  <option value="organization">Organization Picker</option>
+                  <option value="device">Device Verification</option>
+                  <option value="approve">Backchannel Approval</option>
+                  <option value="logout">Logout</option>
+                  <option value="logged_out">Logged Out</option>
+                  <option value="error">Error</option>
+                </select>
+              </div>
+              <div id="preview-error" class="hk-alert hk-alert-danger" role="alert" hidden></div>
+              <iframe id="preview-frame" class="hk-preview-frame" sandbox="allow-same-origin" title="Hosted page preview"></iframe>
+            </div>
+          </div>
+        </section>
+      </div>
     </main>
   </div>
 
   <!-- Create Organization Modal -->
-  <dialog id="org-dialog" class="ty-dialog">
-    <form id="create-org-form" class="ty-form">
-      <h2 class="ty-card-title">Create Organization</h2>
-      <div class="ty-field">
-        <label class="ty-label" for="new-org-name">Organization Name</label>
-        <input id="new-org-name" class="ty-input" type="text" required placeholder="Acme Corp">
+  <dialog id="org-dialog" class="hk-dialog">
+    <form id="create-org-form" class="hk-form">
+      <h2 class="hk-card-title" data-i18n="org.create_title">Create Organization</h2>
+      <div class="hk-field">
+        <label class="hk-label" for="new-org-name" data-i18n="org.name">Organization Name</label>
+        <input id="new-org-name" class="hk-input" type="text" required placeholder="Acme Corp">
       </div>
-      <div class="ty-btn-row">
-        <button id="cancel-org-btn" class="ty-btn ty-btn-secondary" type="button">Cancel</button>
-        <button class="ty-btn ty-btn-primary" type="submit">Create</button>
+      <div class="hk-btn-row">
+        <button id="cancel-org-btn" class="hk-btn hk-btn-secondary" type="button" data-i18n="common.cancel">Cancel</button>
+        <button class="hk-btn hk-btn-primary" type="submit" data-i18n="common.create">Create</button>
       </div>
     </form>
   </dialog>

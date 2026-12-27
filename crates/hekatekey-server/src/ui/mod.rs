@@ -26,6 +26,7 @@ pub mod admin;
 pub mod assets;
 pub mod css;
 pub mod i18n;
+pub mod qr;
 pub mod render;
 pub mod required_action;
 pub mod templates;

@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="en" data-theme="auto">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="referrer" content="no-referrer">
+  <title>Hekatekey Account</title>
+  <link rel="icon" type="image/svg+xml" href="/ui/icon.svg">
+  <link rel="stylesheet" href="/account/account.css">
+</head>
+<body>
+  <div id="toast-region" class="ac-toasts" aria-live="polite"></div>
+
+  <!-- Unauthenticated Auth Frame -->
+  <section id="auth-view" class="ac-auth-shell" hidden>
+    <div class="ac-auth-column">
+      <div class="ac-auth-brand">
+        <img class="ac-brand-icon" src="/ui/icon.svg" alt="" width="30" height="30">
+        <span class="ac-brand-name">hekatekey</span>
+        <span class="ac-pill" data-i18n="brand.badge">Account</span>
+      </div>
+      <div class="ac-sheet">
+        <h1 class="ac-auth-title" data-i18n="auth.title">Sign in to Your Account</h1>
+        <p class="ac-auth-lead" data-i18n="auth.subtitle">Manage your profile, password, authenticator app, passkeys, sessions, and connected apps.</p>
+        <div id="auth-error" class="ac-alert ac-alert-danger" role="alert" hidden></div>
+
+        <form id="login-form" class="ac-form">
+          <div class="ac-field">
+            <label class="ac-label" for="login-email" data-i18n="auth.email">Email</label>
+            <input class="ac-input" id="login-email" name="email" type="email" inputmode="email" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+          </div>
+          <div class="ac-field">
+            <label class="ac-label" for="login-password" data-i18n="auth.password">Password</label>
+            <input class="ac-input" id="login-password" name="password" type="password" autocomplete="current-password" required>
+          </div>
+          <button class="ac-btn ac-btn-primary ac-btn-block" id="account-login-submit" type="submit" data-i18n="auth.submit">Sign in</button>
+          <p class="ac-aux-row"><a class="ac-link" id="account-forgot-link" href="/forgot-password" data-i18n="auth.forgot">Forgot your password?</a></p>
+          <div class="ac-divider" role="separator"><span data-i18n="auth.or">or</span></div>
+          <button class="ac-btn ac-btn-secondary ac-btn-block" id="passkey-login-btn" type="button" data-i18n="auth.passkey">Sign in with passkey</button>
+        </form>
+
+        <form id="mfa-form" class="ac-form" hidden>
+          <p class="ac-muted" data-i18n="auth.mfa_help">Enter the 6-digit authenticator code or a backup code.</p>
+          <div class="ac-field">
+            <label class="ac-label" for="mfa-code" data-i18n="auth.mfa_code">Verification code</label>
+            <input class="ac-input ac-input-mono" id="mfa-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required>
+          </div>
+          <button class="ac-btn ac-btn-primary ac-btn-block" id="account-mfa-submit" type="submit" data-i18n="auth.verify">Verify</button>
+        </form>
+      </div>
+      <footer class="ac-auth-footer">
+        <button id="auth-lang-toggle" class="ac-link-btn" type="button">PT-BR</button>
+        <span aria-hidden="true">·</span>
+        <button id="auth-theme-toggle" class="ac-link-btn" type="button">Theme: auto</button>
+      </footer>
+    </div>
+  </section>
+
+  <!-- Authenticated Account Console Shell -->
+  <div id="app-view" class="ac-app" hidden>
+    <aside class="ac-sidebar">
+      <div class="ac-sidebar-head">
+        <div class="ac-sidebar-brand">
+          <img class="ac-brand-icon" src="/ui/icon.svg" alt="" width="26" height="26">
+          <div class="ac-brand-stack">
+            <span class="ac-brand-name">hekatekey</span>
+            <span id="sidebar-org-label" class="ac-brand-sub"></span>
+          </div>
+        </div>
+      </div>
+
+      <nav class="ac-nav" aria-label="Account navigation">
+        <button class="ac-nav-item is-active" type="button" data-tab="profile" aria-current="page">
+          <span data-i18n="nav.profile">Personal Info</span>
+        </button>
+        <button class="ac-nav-item" type="button" data-tab="security">
+          <span data-i18n="nav.security">Account Security</span>
+        </button>
+        <button class="ac-nav-item" type="button" data-tab="sessions">
+          <span data-i18n="nav.sessions">Device Activity</span>
+        </button>
+        <button class="ac-nav-item" type="button" data-tab="applications">
+          <span data-i18n="nav.applications">Applications</span>
+        </button>
+      </nav>
+
+      <div class="ac-sidebar-foot">
+        <div class="ac-user-card">
+          <div class="ac-user-row">
+            <span class="ac-status-dot" aria-hidden="true"></span>
+            <span id="user-email" class="ac-user-email"></span>
+          </div>
+          <div id="user-org-role" class="ac-user-role"></div>
+        </div>
+        <div class="ac-foot-controls">
+          <button id="lang-toggle" class="ac-btn ac-btn-ghost ac-btn-sm" type="button">PT-BR</button>
+          <button id="theme-toggle" class="ac-btn ac-btn-ghost ac-btn-sm" type="button">Dark</button>
+          <button id="logout-btn" class="ac-btn ac-btn-ghost ac-btn-sm" type="button" data-i18n="auth.signout">Sign out</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="ac-main">
+      <div class="ac-workspace">
+        <header class="ac-topbar">
+          <div>
+            <h1 id="page-title" class="ac-page-title" data-i18n="nav.profile">Personal Info</h1>
+            <p id="page-subtitle" class="ac-page-subtitle"></p>
+          </div>
+          <div class="ac-topbar-actions">
+            <button id="refresh-btn" class="ac-btn ac-btn-secondary ac-btn-sm" type="button" data-i18n="common.refresh">Refresh</button>
+          </div>
+        </header>
+
+        <!-- Realm Mismatch Notice Banner -->
+        <div id="realm-mismatch-banner" class="ac-banner ac-banner-danger" role="alert" hidden>
+          <div class="ac-banner-head">
+            <strong id="realm-mismatch-title" data-i18n="realm.mismatch_title">Realm mismatch</strong>
+            <button id="realm-mismatch-signout" class="ac-btn ac-btn-danger ac-btn-sm" type="button" data-i18n="realm.signout_switch">Sign out</button>
+          </div>
+          <p id="realm-mismatch-text" class="ac-banner-body"></p>
+        </div>
+
+        <!-- One-time Backup Codes Banner -->
+        <div id="backup-codes-banner" class="ac-banner ac-banner-gold" hidden>
+          <div class="ac-banner-head">
+            <strong data-i18n="mfa.backup_once">Recovery backup codes — save them now (shown once)</strong>
+            <button id="backup-codes-close" class="ac-link-btn" type="button" data-i18n="common.dismiss">Dismiss</button>
+          </div>
+          <pre id="backup-codes-value" class="ac-code-block"></pre>
+        </div>
+
+        <!-- TAB: Personal Info -->
+        <section id="tab-profile" class="ac-tab">
+          <div class="ac-card">
+            <div class="ac-card-head">
+              <h2 class="ac-card-title" data-i18n="profile.heading">Personal Information</h2>
+              <span id="profile-email-badge" class="ac-badge"></span>
+            </div>
+            <form id="profile-form" class="ac-form-grid">
+              <div class="ac-field">
+                <label class="ac-label" for="prof-email" data-i18n="profile.email">Email (read-only)</label>
+                <input id="prof-email" class="ac-input" type="email" readonly>
+              </div>
+              <div class="ac-field">
+                <label class="ac-label" for="prof-username" data-i18n="profile.username">Preferred Username</label>
+                <input id="prof-username" class="ac-input" type="text">
+              </div>
+              <div class="ac-field">
+                <label class="ac-label" for="prof-given" data-i18n="profile.given">First Name</label>
+                <input id="prof-given" class="ac-input" type="text">
+              </div>
+              <div class="ac-field">
+                <label class="ac-label" for="prof-family" data-i18n="profile.family">Last Name</label>
+                <input id="prof-family" class="ac-input" type="text">
+              </div>
+              <div class="ac-field">
+                <label class="ac-label" for="prof-name" data-i18n="profile.name">Display Name</label>
+                <input id="prof-name" class="ac-input" type="text">
+              </div>
+              <div class="ac-field">
+                <label class="ac-label" for="prof-phone" data-i18n="profile.phone">Phone (E.164)</label>
+                <input id="prof-phone" class="ac-input ac-input-mono" type="tel" placeholder="+5511999990000">
+              </div>
+              <div class="ac-field">
+                <label class="ac-label" for="prof-locale" data-i18n="profile.locale">Locale</label>
+                <input id="prof-locale" class="ac-input" type="text" placeholder="en / pt-BR">
+              </div>
+              <div class="ac-field">
+                <label class="ac-label" for="prof-zoneinfo" data-i18n="profile.zoneinfo">Time Zone</label>
+                <input id="prof-zoneinfo" class="ac-input" type="text" placeholder="America/Sao_Paulo">
+              </div>
+              <div class="ac-span-2">
+                <button class="ac-btn ac-btn-primary" id="profile-save-btn" type="submit" data-i18n="profile.save">Save Profile</button>
+              </div>
+            </form>
+          </div>
+        </section>
+
+        <!-- TAB: Account Security -->
+        <section id="tab-security" class="ac-tab" hidden>
+          <!-- Change Password -->
+          <div class="ac-card">
+            <div class="ac-card-head">
+              <h2 class="ac-card-title" data-i18n="security.password">Change Password</h2>
+            </div>
+            <p class="ac-muted" data-i18n="security.password_help">Changing your password signs out all other active sessions.</p>
+            <form id="password-form" class="ac-form-grid">
+              <div class="ac-field">
+                <label class="ac-label" for="pw-current" data-i18n="security.pw_current">Current Password</label>
+                <input id="pw-current" class="ac-input" type="password" autocomplete="current-password" required>
+              </div>
+              <div class="ac-field">
+                <label class="ac-label" for="pw-new" data-i18n="security.pw_new">New Password</label>
+                <input id="pw-new" class="ac-input" type="password" autocomplete="new-password" minlength="8" required>
+              </div>
+              <div class="ac-span-2">
+                <button class="ac-btn ac-btn-primary" id="password-save-btn" type="submit" data-i18n="security.pw_submit">Update Password</button>
+              </div>
+            </form>
+          </div>
+
+          <!-- Authenticator App (TOTP) -->
+          <div class="ac-card">
+            <div class="ac-card-head">
+              <h2 class="ac-card-title" data-i18n="security.totp">Authenticator App (TOTP)</h2>
+              <span id="totp-status-badge" class="ac-badge"></span>
+            </div>
+            <p id="totp-status-text" class="ac-muted"></p>
+
+            <!-- Start enrollment -->
+            <form id="totp-enroll-form" class="ac-inline-form" hidden>
+              <label class="ac-sr-only" for="totp-enroll-password" data-i18n="security.totp_enroll_pw_label">Current password to start setup</label>
+              <input id="totp-enroll-password" class="ac-input" type="password" autocomplete="current-password" data-i18n-placeholder="security.totp_enroll_pw_label" placeholder="Current password to start setup" required>
+              <button class="ac-btn ac-btn-primary" id="totp-enroll-btn" type="submit" data-i18n="security.totp_start">Set Up Authenticator</button>
+            </form>
+
+            <!-- Confirm enrollment with QR code -->
+            <div id="totp-confirm-panel" class="ac-totp-setup" hidden>
+              <div class="ac-qr-wrap">
+                <svg id="account-totp-qr" class="ac-qr" role="img" aria-label="Authenticator QR code"></svg>
+              </div>
+              <div class="ac-field">
+                <span class="ac-label" data-i18n="security.totp_manual">Manual setup key</span>
+                <code id="totp-manual-secret" class="ac-code-block"></code>
+              </div>
+              <form id="totp-confirm-form" class="ac-inline-form">
+                <label class="ac-sr-only" for="totp-confirm-code" data-i18n="security.totp_code_label">6-digit code</label>
+                <input id="totp-confirm-code" class="ac-input ac-input-mono" type="text" inputmode="numeric" autocomplete="one-time-code" data-i18n-placeholder="security.totp_code_label" placeholder="6-digit code" required>
+                <button class="ac-btn ac-btn-primary" id="totp-confirm-btn" type="submit" data-i18n="security.totp_confirm">Verify &amp; Enable</button>
+              </form>
+            </div>
+
+            <!-- Manage active TOTP -->
+            <div id="totp-manage-panel" class="ac-form" hidden>
+              <form id="totp-stepup-form" class="ac-inline-form">
+                <label class="ac-sr-only" for="totp-manage-password" data-i18n="security.pw_current">Current Password</label>
+                <input id="totp-manage-password" class="ac-input" type="password" autocomplete="current-password" data-i18n-placeholder="security.pw_current" placeholder="Current Password" required>
+                <label class="ac-sr-only" for="totp-manage-code" data-i18n="security.totp_manage_code_label">Current TOTP or backup code (optional)</label>
+                <input id="totp-manage-code" class="ac-input ac-input-mono" type="text" inputmode="numeric" data-i18n-placeholder="security.totp_manage_code_label" placeholder="Current TOTP or backup code (optional)">
+                <button class="ac-btn ac-btn-secondary" id="totp-regen-btn" type="button" data-i18n="security.totp_regen">Regenerate Backup Codes</button>
+                <button class="ac-btn ac-btn-danger" id="totp-disable-btn" type="submit" data-i18n="security.totp_disable">Disable TOTP</button>
+              </form>
+            </div>
+          </div>
+
+          <!-- Passkeys (WebAuthn) -->
+          <div class="ac-card">
+            <div class="ac-card-head">
+              <h2 class="ac-card-title" data-i18n="security.passkeys">Passkeys (WebAuthn)</h2>
+            </div>
+            <p class="ac-muted" data-i18n="security.passkeys_help">Register Touch ID, Face ID, Windows Hello, or a hardware security key for passwordless sign-in.</p>
+            <form id="passkey-register-form" class="ac-inline-form ac-mb">
+              <label class="ac-sr-only" for="passkey-label-input" data-i18n="security.passkey_label_placeholder">Passkey label (e.g. MacBook Touch ID)</label>
+              <input id="passkey-label-input" class="ac-input" type="text" data-i18n-placeholder="security.passkey_label_placeholder" placeholder="Passkey label (e.g. MacBook Touch ID)">
+              <button class="ac-btn ac-btn-primary" id="passkey-register-btn" type="submit" data-i18n="security.passkeys_add">Register Passkey</button>
+            </form>
+            <div id="passkeys-table" class="ac-table-wrap"></div>
+          </div>
+        </section>
+
+        <!-- TAB: Device Activity / Sessions -->
+        <section id="tab-sessions" class="ac-tab" hidden>
+          <div class="ac-card">
+            <div class="ac-card-head">
+              <h2 class="ac-card-title" data-i18n="sessions.heading">Active Sessions</h2>
+              <button id="revoke-others-btn" class="ac-btn ac-btn-danger ac-btn-sm" type="button" data-i18n="sessions.revoke_others">Sign Out Other Devices</button>
+            </div>
+            <div id="sessions-table" class="ac-table-wrap"></div>
+          </div>
+        </section>
+
+        <!-- TAB: Connected Applications -->
+        <section id="tab-applications" class="ac-tab" hidden>
+          <div class="ac-card">
+            <div class="ac-card-head">
+              <h2 class="ac-card-title" data-i18n="apps.heading">Connected Applications</h2>
+            </div>
+            <p class="ac-muted" data-i18n="apps.help">Applications you granted access to your account. Revoking access forces consent on next sign-in.</p>
+            <div id="applications-table" class="ac-table-wrap"></div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="/account/account.js" defer></script>
+</body>
+</html>

@@ -79,6 +79,10 @@ pub(crate) async fn handle(
 ) -> Response {
     let (mut parts, body) = request.into_parts();
     if !wants_json(&parts.headers) {
+        let path = tail.trim_end_matches('/');
+        if parts.method == Method::GET && path.is_empty() && wants_html(&parts.headers) {
+            return crate::account_ui::index().await;
+        }
         return error(StatusCode::NOT_FOUND, "no account console under the realm");
     }
     let user = match authenticate(state, realm, tail, &parts).await {
@@ -159,6 +163,15 @@ fn wants_json(headers: &HeaderMap) -> bool {
             .any(|v| v.contains("application/json"))
     };
     has_json(header::ACCEPT) || has_json(header::CONTENT_TYPE)
+}
+
+/// Browser navigation asking explicitly for HTML serves the self-service Account Console.
+fn wants_html(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.contains("text/html"))
 }
 
 fn error(status: StatusCode, description: &str) -> Response {

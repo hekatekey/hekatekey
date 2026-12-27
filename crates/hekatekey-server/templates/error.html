@@ -6,4 +6,10 @@
 <p class="ws-subtitle">{{ error.description }}</p>
 <p class="ws-error-code"><span class="ws-muted">{{ t["error.code_label"] }}:</span> <code id="error">{{ error.code }}</code></p>
 <p class="ws-note">{{ t["error.help"] }}</p>
+{% if client and client.uri %}
+<div class="ws-error-actions">
+  <a class="ws-button ws-button-secondary ws-idp-button" id="error-back-app" href="{{ client.uri }}" rel="noopener noreferrer">{{ t["error.back_to_app"] }}</a>
+</div>
+{% endif %}
+<p class="ws-aux-row"><a class="ws-aux-link" id="error-account-link" href="/account">{{ t["error.go_account"] }}</a></p>
 {% endblock %}

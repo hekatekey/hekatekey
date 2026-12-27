@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en" data-theme="auto" data-page="invite">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="referrer" content="no-referrer">
+  <title>Accept invitation · Hekatekey</title>
+  <link rel="icon" type="image/svg+xml" href="/ui/icon.svg">
+  <link rel="stylesheet" href="/password/password.css">
+</head>
+<body>
+  <main class="pw-shell">
+    <div class="pw-column">
+      <header class="pw-brand">
+        <img class="pw-brand-icon" src="/ui/icon.svg" alt="" width="30" height="30">
+        <span class="pw-brand-name">hekatekey</span>
+      </header>
+
+      <section class="pw-card">
+        <h1 class="pw-title" data-i18n="invite.title">Accept your invitation</h1>
+        <p class="pw-lead" data-i18n="invite.lead">Join the organization using this single-use invitation link.</p>
+
+        <div id="invite-error" class="pw-alert pw-alert-danger" role="alert" hidden></div>
+        <div id="invite-success" class="pw-alert pw-alert-ok" role="status" hidden></div>
+
+        <div id="invite-signedin-panel" class="pw-stack" hidden>
+          <p class="pw-account-pill"><span data-i18n="invite.signed_in_as">Signed in as</span> <strong id="invite-current-email"></strong></p>
+          <button class="pw-btn pw-btn-primary" id="invite-accept-signedin" type="button" data-i18n="invite.accept">Accept invitation</button>
+          <button class="pw-btn pw-btn-secondary" id="invite-signout-btn" type="button" data-i18n="invite.switch_account">Sign out to use another account</button>
+        </div>
+
+        <form id="invite-password-form" class="pw-form" hidden>
+          <p class="pw-hint" data-i18n="invite.password_hint">Enter your current password if you already have an account, or choose a new password to create one.</p>
+          <div class="pw-field">
+            <label class="pw-label" for="invite-password" data-i18n="invite.password">Password</label>
+            <input class="pw-input" id="invite-password" name="password" type="password" autocomplete="new-password" required>
+          </div>
+          <button class="pw-btn pw-btn-primary" id="invite-submit" type="submit" data-i18n="invite.accept">Accept invitation</button>
+        </form>
+
+        <form id="invite-mfa-form" class="pw-form" hidden>
+          <p class="pw-hint" data-i18n="invite.mfa_hint">Your account joined the organization. Enter a 6-digit authenticator code or backup code to finish signing in.</p>
+          <div class="pw-field">
+            <label class="pw-label" for="invite-mfa-code" data-i18n="invite.mfa_code">Verification code</label>
+            <input class="pw-input pw-code-input" id="invite-mfa-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required>
+          </div>
+          <button class="pw-btn pw-btn-primary" id="invite-mfa-submit" type="submit" data-i18n="invite.mfa_verify">Verify and continue</button>
+        </form>
+
+        <div id="invite-done-actions" class="pw-stack" hidden>
+          <a class="pw-btn pw-btn-primary pw-btn-link" href="/account" data-i18n="invite.open_account">Open Account Console</a>
+          <a class="pw-btn pw-btn-secondary pw-btn-link" href="/console" data-i18n="invite.open_console">Open Admin Console</a>
+        </div>
+
+        <div class="pw-links-row">
+          <a class="pw-link" href="/account" data-i18n="common.back_account">Back to Account</a>
+          <span aria-hidden="true">·</span>
+          <a class="pw-link" href="/console" data-i18n="common.back_console">Back to Console</a>
+        </div>
+      </section>
+
+      <footer class="pw-footer">
+        <button id="pw-lang-toggle" class="pw-link-btn" type="button">PT-BR</button>
+        <span aria-hidden="true">·</span>
+        <button id="pw-theme-toggle" class="pw-link-btn" type="button">Theme: auto</button>
+      </footer>
+    </div>
+  </main>
+
+  <script src="/password/password.js" defer></script>
+</body>
+</html>

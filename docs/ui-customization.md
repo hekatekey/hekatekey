@@ -110,10 +110,11 @@ auto-escaping on, and a fuel limit that stops runaway loops. Overridable:
 sign-out question), `logged_out.html` (signed out, or "still signed
 in"), and the pages of the decoupled grants: `device.html` (RFC 8628 code
 entry), `approve.html` (a CIBA approval) and `result.html` (the outcome of
-either). The `form_post` response page and the front-channel logout page
-(the only pages with a script; the latter frames the RPs' logout pages)
-are not overridable. Start from the built-in templates in
-`crates/hekatekey-server/templates/`.
+either). The `form_post` response page, the front-channel logout page, and
+`required_action.html` are not overridable. For `webauthn-register`, the
+server appends its nonce-authorized script strictly after rendering
+`base.html` so custom `base.html` overrides can never read the CSP nonce.
+Start from the built-in templates in `crates/hekatekey-server/templates/`.
 
 ### Context
 
@@ -125,6 +126,7 @@ Every page receives:
 | `locale` | `en` or `pt-BR`. |
 | `t` | The strings for the locale, with the theme's text overrides applied: `{{ t["login.heading"] }}`. |
 | `theme` | `name`, `layout`, `logo_url`, `logo_dark_url`, `favicon_url`, `background_url`, `footer_links` (`label`, `url`), `social_proof`. |
+| `urls.icon` | Built-in brand mark SVG (`/ui/icon.svg`, prefixed with the issuer base path). |
 | `urls.stylesheets` | Stylesheets to link, in order. |
 | `urls.action` | Where the page's form posts. |
 | `urls.languages` | `tag`, `label`, `href`, `current` for a language switcher. |

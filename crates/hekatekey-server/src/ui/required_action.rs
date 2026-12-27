@@ -136,8 +136,11 @@ pub(crate) fn pending(
     session_id: Option<Uuid>,
 ) -> Option<Step> {
     let action = RequiredAction::requested(&flow.request)?;
-    let interaction = flow.interaction.as_ref()?;
-    if interaction.state.kc_action_status.is_some()
+    let already_done = flow
+        .interaction
+        .as_ref()
+        .is_some_and(|interaction| interaction.state.kc_action_status.is_some());
+    if already_done
         || !flow.in_browser
         || session_id.is_none()
         || flow.request.prompt.none
@@ -207,6 +210,7 @@ async fn at_action(
         RequiredAction,
         Uuid,
         Uuid,
+        Option<Uuid>,
     ),
     Response,
 > {
@@ -220,8 +224,10 @@ async fn at_action(
         return Err(pages::elsewhere(flow, step));
     };
     let cookies = std::mem::take(&mut flow.cookies);
+    let browser_session = flow.browser.as_ref().map(|s| s.session_id);
     let interaction = flow.interaction.take().expect("an interaction flow");
-    Ok((interaction, cookies, action, user_id, org_id))
+    let keep_session = interaction.state.session_id.or(browser_session);
+    Ok((interaction, cookies, action, user_id, org_id, keep_session))
 }
 
 /// Record the outcome and continue the authorization.
@@ -278,7 +284,7 @@ pub async fn action_page(
         Ok(interaction) => interaction,
         Err(response) => return response,
     };
-    let (interaction, cookies, action, user_id, org_id) =
+    let (interaction, cookies, action, user_id, org_id, _) =
         match at_action(&state, &headers, &client_ctx, interaction).await {
             Ok(found) => found,
             Err(response) => return response,
@@ -351,12 +357,13 @@ async fn totp_page(
         Err(e) => return e.into_response(),
     };
     let url = otpauth_url_for(&enrollment.secret_base32, &issuer, &email).unwrap_or_default();
+    let qr = (!url.is_empty()).then(|| crate::ui::qr::encode_svg(&url)).flatten();
     render(
         state,
         headers,
         interaction,
         RequiredAction::ConfigureTotp,
-        json!({ "totp": { "secret": enrollment.secret_base32, "url": url } }),
+        json!({ "totp": { "secret": enrollment.secret_base32, "url": url, "qr": qr } }),
     )
     .await
 }
@@ -450,7 +457,7 @@ pub async fn action_submit(
         Ok(interaction) => interaction,
         Err(response) => return response,
     };
-    let (mut interaction, cookies, action, user_id, org_id) =
+    let (mut interaction, cookies, action, user_id, org_id, keep_session) =
         match at_action(&state, &headers, &client_ctx, interaction).await {
             Ok(found) => found,
             Err(response) => return response,
@@ -471,7 +478,7 @@ pub async fn action_submit(
             RequiredAction::UpdatePassword => {
                 update_password(
                     &state,
-                    &interaction,
+                    keep_session,
                     user_id,
                     org_id,
                     &field("password-new"),
@@ -576,17 +583,12 @@ enum Done {
     Deleted,
 }
 
-/// The session this authorization runs in.
-fn current_session(interaction: &Interaction) -> Option<Uuid> {
-    interaction.state.session_id
-}
-
 /// `UpdatePassword.processAction`: the two fields must match, the password
 /// pass the policy; "sign out from other devices" (checked by default)
 /// ends every other session of the user.
 async fn update_password(
     state: &HekatekeyState,
-    interaction: &Interaction,
+    keep_session: Option<Uuid>,
     user_id: Uuid,
     org_id: Uuid,
     new: &str,
@@ -626,7 +628,7 @@ async fn update_password(
     )
     .await;
     if logout_sessions {
-        let keep = current_session(interaction);
+        let keep = keep_session;
         state
             .tokens
             .refresh

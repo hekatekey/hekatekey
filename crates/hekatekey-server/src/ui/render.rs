@@ -4,8 +4,10 @@
 //! **Headers.** `Content-Security-Policy: default-src 'self'; script-src
 //! 'none'; style-src 'self'; img-src 'self' data:; font-src 'self';
 //! object-src 'none'; base-uri 'none'; frame-ancestors 'none'` (the
-//! `form_post` page alone allows its one auto-submit script by nonce),
-//! `X-Frame-Options: DENY` for older browsers, `X-Content-Type-Options:
+//! `form_post`, `frontchannel_logout`, and `webauthn-register` pages alone
+//! allow their own script by per-render nonce — and for `webauthn-register`
+//! the script is injected post-render so customizable `base.html` overrides
+//! never see the nonce), `X-Frame-Options: DENY` for older browsers, `X-Content-Type-Options:
 //! nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`
 //! (a page carries a CSRF token). `form-action` is deliberately not
 //! restricted: a form posts here, and the answer redirects to the client,
@@ -32,6 +34,15 @@ pub const DEFAULT_NAME: &str = "Hekatekey";
 
 /// The stylesheet every page loads first.
 pub const BASE_STYLESHEET: &str = include_str!("../../static/hekatekey.css");
+
+/// Official Hekatekey brand mark SVG served under `/ui/icon.svg` so it works
+/// identically under root, reverse-proxy subpath, and `/realms/{realm}/ui/`
+/// deployments.
+pub const BRAND_ICON_SVG: &str = include_str!("../../static/console/icon.svg");
+
+/// Built-in WebAuthn registration script injected post-render (never exposed
+/// to Jinja template context so `base.html` overrides cannot read the nonce).
+const PASSKEY_REGISTER_SCRIPT: &str = include_str!("../../static/passkey-register.js");
 
 /// The page locale: an explicit choice (`lang` on a page), then
 /// `ui_locales`, then `Accept-Language`.
@@ -178,6 +189,7 @@ pub async fn base_context(
     context.insert(
         "urls".into(),
         json!({
+            "icon": format!("{base}/ui/icon.svg"),
             "stylesheets": [
                 format!("{base}/ui/hekatekey.css"),
                 format!("{base}/ui/theme.css?scope={scope}&v={version}"),
@@ -312,10 +324,21 @@ async fn render_with(
     frame_origins: &[String],
 ) -> Response {
     let mut context = base_context(state, org, locale, page).await;
-    let nonce = matches!(page, Page::FormPost | Page::FrontchannelLogout)
-        .then(super::super::oauth::interaction::random_token);
     merge(&mut context, extra);
+    let inject_passkey_script = page == Page::RequiredAction
+        && context
+            .get("action")
+            .and_then(|a| a.get("alias"))
+            .and_then(Value::as_str)
+            == Some("webauthn-register")
+        && context.contains_key("webauthn");
+    let nonce = (matches!(page, Page::FormPost | Page::FrontchannelLogout)
+        || inject_passkey_script)
+        .then(super::super::oauth::interaction::random_token);
     if let Some(nonce) = &nonce {
+        // Only non-overridable pages (`form_post`, `frontchannel_logout`) receive
+        // the nonce in template context; `webauthn-register` extends customizable
+        // `base.html`, so its script is appended strictly after rendering.
         for key in ["form_post", "frontchannel"] {
             if let Some(Value::Object(object)) = context.get_mut(key) {
                 object.insert("nonce".into(), json!(nonce));
@@ -324,7 +347,7 @@ async fn render_with(
     }
     let context = Value::Object(context);
     let env = environment_for(state, org).await;
-    let html = match templates::render(&env, page, &context) {
+    let mut html = match templates::render(&env, page, &context) {
         Ok(html) => html,
         Err(e) => {
             tracing::error!(error = %e, "a customized template failed to render; using the built-in one");
@@ -338,6 +361,16 @@ async fn render_with(
             }
         }
     };
+    if inject_passkey_script {
+        if let Some(nonce) = &nonce {
+            let tag = format!("<script nonce=\"{nonce}\">{PASSKEY_REGISTER_SCRIPT}</script>");
+            if let Some(pos) = html.rfind("</body>") {
+                html.insert_str(pos, &tag);
+            } else {
+                html.push_str(&tag);
+            }
+        }
+    }
     secure_page_framing(
         (status, html).into_response(),
         nonce.as_deref(),
@@ -424,6 +457,25 @@ fn css_response(css: String, cache: &'static str) -> Response {
 /// The default stylesheet.
 pub async fn base_stylesheet() -> Response {
     css_response(BASE_STYLESHEET.to_string(), "public, max-age=3600")
+}
+
+/// Official brand mark SVG (`/ui/icon.svg`).
+pub async fn brand_icon() -> Response {
+    let mut response = BRAND_ICON_SVG.into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("image/svg+xml"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=3600"),
+    );
+    response
 }
 
 #[derive(Deserialize)]
