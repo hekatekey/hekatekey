@@ -193,7 +193,10 @@ impl Worker {
             let Some(sync) = store.sync_state(org_id, &id).await? else {
                 continue;
             };
-            checks.push((org_id, id.clone(), sync.check.unwrap_or(sync.created_at)));
+            checks.push((
+                sync.check.unwrap_or(sync.created_at),
+                sync.check_age() >= CHECK_PERIOD * 3,
+            ));
             self.warn_if_late(org_id, &id, &sync);
             let directory = match load(state, org_id, &id).await {
                 Ok(Some(directory)) => directory,
@@ -218,7 +221,7 @@ impl Worker {
                 });
             }
         }
-        state.metrics().set_directory_checks(checks);
+        state.metrics().set_directory_checks(&checks);
         due.sort_by_key(|due| due.last);
         Ok(due)
     }

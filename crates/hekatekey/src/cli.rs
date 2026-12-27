@@ -104,6 +104,11 @@ pub struct ServeArgs {
     /// Address to listen on.
     #[arg(long, default_value = "127.0.0.1:8080")]
     pub bind: SocketAddr,
+    /// Dedicated address to serve Prometheus/OpenMetrics (`GET /metrics`) on.
+    /// Off by default; never served on `--bind`. Overrides
+    /// `[telemetry].metrics_bind` in `hekatekey.toml`.
+    #[arg(long)]
+    pub metrics_bind: Option<SocketAddr>,
     /// Unseal at start with the passphrase in this file. Without it the
     /// server starts sealed until an operator calls POST /admin/unseal.
     #[arg(long)]
@@ -394,4 +399,35 @@ fn init_logging(
     Ok(TelemetryGuard {
         provider: Some(provider),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serve_parses_optional_metrics_bind_flag() {
+        let default_cli = Cli::try_parse_from(["hekatekey", "serve"]).expect("parse default serve");
+        let Command::Serve(args) = default_cli.command else {
+            panic!("expected serve command");
+        };
+        assert_eq!(args.metrics_bind, None);
+
+        let with_metrics = Cli::try_parse_from([
+            "hekatekey",
+            "serve",
+            "--bind",
+            "0.0.0.0:8080",
+            "--metrics-bind",
+            "127.0.0.1:9090",
+        ])
+        .expect("parse serve with --metrics-bind");
+        let Command::Serve(args) = with_metrics.command else {
+            panic!("expected serve command");
+        };
+        assert_eq!(
+            args.metrics_bind,
+            Some("127.0.0.1:9090".parse::<SocketAddr>().unwrap())
+        );
+    }
 }

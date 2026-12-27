@@ -1,5 +1,6 @@
 //! The identity server runtime.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -70,13 +71,8 @@ pub async fn serve(
         }
         _ => None,
     };
-    let metrics_enabled = config
-        .telemetry
-        .as_ref()
-        .is_none_or(|t| t.metrics_enabled());
-    let mut state = HekatekeyState::with_storage(storage)
-        .with_metrics_enabled(metrics_enabled)
-        .with_outbound(outbound.clone());
+    let metrics_bind = resolve_metrics_bind(args.bind, args.metrics_bind, &config)?;
+    let mut state = HekatekeyState::with_storage(storage).with_outbound(outbound.clone());
     if let Some(tls) = &tls {
         state = state.with_client_cas(tls.client_cas().clone());
     }
@@ -138,6 +134,10 @@ pub async fn serve(
     }
 
     let listener = bind(args.bind).await?;
+    let metrics_listener = match metrics_bind {
+        Some(addr) => Some(bind(addr).await?),
+        None => None,
+    };
     let shutdown = Shutdown::on_signal();
     let shutdown_signal = || {
         let mut s = shutdown.clone();
@@ -163,12 +163,15 @@ pub async fn serve(
         state.clone(),
         hekatekey_server::telemetry::middleware,
     ));
+    let metrics_app = metrics_listener
+        .as_ref()
+        .map(|_| hekatekey_server::metrics_router(state.clone()));
     let app = hekatekey_server::router(state).merge(health);
 
     tracing::info!(
         address = %args.bind,
         tls = tls.is_some(),
-        metrics_enabled,
+        metrics_bind = metrics_bind.map(|addr| addr.to_string()),
         otlp_configured = config
             .telemetry
             .as_ref()
@@ -176,7 +179,25 @@ pub async fn serve(
             .is_some(),
         "hekatekey listening"
     );
-    let serve_result = listen(listener, app, tls, shutdown.clone()).await;
+    let main_shutdown = shutdown.clone();
+    let main_fut = async move {
+        let res = listen(listener, app, tls, main_shutdown.clone()).await;
+        main_shutdown.trigger();
+        res
+    };
+    let metrics_shutdown = shutdown.clone();
+    let metrics_fut = async move {
+        match (metrics_listener, metrics_app) {
+            (Some(metrics_listener), Some(metrics_app)) => {
+                let res = serve_http(metrics_listener, metrics_app, metrics_shutdown.clone()).await;
+                metrics_shutdown.trigger();
+                res
+            }
+            _ => Ok(()),
+        }
+    };
+    let (main_res, metrics_res) = tokio::join!(main_fut, metrics_fut);
+    let serve_result = main_res.and(metrics_res);
     let workers = vec![
         ("ssf", ssf_worker),
         ("logout", logout_worker),
@@ -340,9 +361,72 @@ async fn readyz(State(state): State<HekatekeyState>) -> StatusCode {
     }
 }
 
+/// Resolve the dedicated metrics listener address: `--metrics-bind` wins over
+/// `[telemetry].metrics_bind`, and it must never share `--bind`.
+fn resolve_metrics_bind(
+    public_bind: SocketAddr,
+    flag: Option<SocketAddr>,
+    config: &ConfigFile,
+) -> Result<Option<SocketAddr>, String> {
+    let resolved = flag.or_else(|| config.telemetry.as_ref().and_then(|t| t.metrics_bind()));
+    if let Some(addr) = resolved {
+        let same_family_wildcard_port_collision = addr.port() != 0
+            && addr.port() == public_bind.port()
+            && addr.is_ipv4() == public_bind.is_ipv4()
+            && (addr.ip().is_unspecified() || public_bind.ip().is_unspecified());
+        if addr == public_bind || same_family_wildcard_port_collision {
+            return Err(format!(
+                "`metrics_bind` ({addr}) must be a different address from `--bind` ({public_bind})"
+            ));
+        }
+    }
+    Ok(resolved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::parse_config_file;
+
+    #[test]
+    fn resolve_metrics_bind_defaults_off_and_rejects_public_bind() {
+        let public: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let wildcard_public: SocketAddr = "0.0.0.0:8080".parse().unwrap();
+        let metrics_file: SocketAddr = "127.0.0.1:9090".parse().unwrap();
+        let metrics_flag: SocketAddr = "127.0.0.1:9091".parse().unwrap();
+
+        let empty = ConfigFile::default();
+        assert_eq!(resolve_metrics_bind(public, None, &empty).unwrap(), None);
+        assert_eq!(
+            resolve_metrics_bind(public, Some(metrics_flag), &empty).unwrap(),
+            Some(metrics_flag)
+        );
+
+        let with_file = parse_config_file("[telemetry]\nmetrics_bind = \"127.0.0.1:9090\"\n")
+            .expect("valid config");
+        assert_eq!(
+            resolve_metrics_bind(public, None, &with_file).unwrap(),
+            Some(metrics_file)
+        );
+        assert_eq!(
+            resolve_metrics_bind(public, Some(metrics_flag), &with_file).unwrap(),
+            Some(metrics_flag)
+        );
+
+        let collision = resolve_metrics_bind(public, Some(public), &empty).unwrap_err();
+        assert!(collision.contains("--bind"), "{collision}");
+
+        let wildcard_collision =
+            resolve_metrics_bind(wildcard_public, Some(public), &empty).unwrap_err();
+        assert!(
+            wildcard_collision.contains("--bind"),
+            "{wildcard_collision}"
+        );
+
+        let file_collision = parse_config_file("[telemetry]\nmetrics_bind = \"127.0.0.1:8080\"\n")
+            .expect("valid config");
+        assert!(resolve_metrics_bind(public, None, &file_collision).is_err());
+    }
 
     #[test]
     fn prune_startup_jitter_stays_within_bounds() {

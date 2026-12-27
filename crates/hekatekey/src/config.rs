@@ -23,9 +23,10 @@
 //! otlp_endpoint = "http://127.0.0.1:4318/v1/traces"
 //! service_name = "hekatekey"
 //! sample_ratio = 1.0
-//! metrics_enabled = true
+//! metrics_bind = "127.0.0.1:9090"     # optional dedicated GET /metrics listener
 //! ```
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use hekatekey_identity::ssrf::PrivateHosts;
@@ -140,9 +141,11 @@ pub struct TelemetrySection {
     /// Trace head-sampling ratio in `[0.0, 1.0]` (default `1.0`).
     #[serde(default)]
     pub sample_ratio: Option<f64>,
-    /// Whether to expose Prometheus/OpenMetrics at `GET /metrics` (default `true`).
+    /// Optional dedicated listen address (`ip:port`) for Prometheus/OpenMetrics
+    /// scraping at `GET /metrics` (for example `"127.0.0.1:9090"`). Off by
+    /// default; never served on the public `--bind` listener.
     #[serde(default)]
-    pub metrics_enabled: Option<bool>,
+    pub metrics_bind: Option<String>,
 }
 
 impl TelemetrySection {
@@ -157,8 +160,10 @@ impl TelemetrySection {
         self.sample_ratio.unwrap_or(DEFAULT_SAMPLE_RATIO)
     }
 
-    pub fn metrics_enabled(&self) -> bool {
-        self.metrics_enabled.unwrap_or(true)
+    pub fn metrics_bind(&self) -> Option<SocketAddr> {
+        self.metrics_bind
+            .as_deref()
+            .and_then(|raw| raw.parse::<SocketAddr>().ok())
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -177,6 +182,10 @@ impl TelemetrySection {
                     "`telemetry.otlp_endpoint` must use an `http://` or `https://` URL".into(),
                 );
             }
+        }
+        if let Some(addr) = &self.metrics_bind {
+            addr.parse::<SocketAddr>()
+                .map_err(|e| format!("invalid `telemetry.metrics_bind`: {e}"))?;
         }
         Ok(())
     }
@@ -463,7 +472,7 @@ database_url = "postgres://localhost/hekatekey"
 otlp_endpoint = "https://otel.example.com/v1/traces"
 service_name = "hekatekey-prod"
 sample_ratio = 0.25
-metrics_enabled = false
+metrics_bind = "127.0.0.1:9090"
 "#,
         )
         .unwrap();
@@ -474,18 +483,23 @@ metrics_enabled = false
         );
         assert_eq!(t.service_name(), "hekatekey-prod");
         assert!((t.sample_ratio() - 0.25).abs() < f64::EPSILON);
-        assert!(!t.metrics_enabled());
+        assert_eq!(
+            t.metrics_bind(),
+            Some("127.0.0.1:9090".parse::<SocketAddr>().unwrap())
+        );
 
         let defaults = parse_config_file("[telemetry]\n").unwrap();
         let t = defaults.telemetry.expect("empty telemetry section");
         assert!(t.otlp_endpoint.is_none());
         assert_eq!(t.service_name(), "hekatekey");
         assert!((t.sample_ratio() - 1.0).abs() < f64::EPSILON);
-        assert!(t.metrics_enabled());
+        assert!(t.metrics_bind().is_none());
 
         assert!(parse_config_file("[telemetry]\nsample_ratio = 1.5\n").is_err());
         assert!(parse_config_file("[telemetry]\nsample_ratio = -0.1\n").is_err());
         assert!(parse_config_file("[telemetry]\notlp_endpoint = \"ftp://otel.local\"\n").is_err());
+        assert!(parse_config_file("[telemetry]\nmetrics_bind = \"not-an-addr\"\n").is_err());
+        assert!(parse_config_file("[telemetry]\nmetrics_enabled = true\n").is_err());
         assert!(parse_config_file("[telemetry]\nunknown_key = true\n").is_err());
     }
 }
