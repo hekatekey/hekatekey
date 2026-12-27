@@ -85,6 +85,7 @@ async fn client_endpoints_answer_the_clients_own_origins() {
         "/oauth/par",
         "/oauth/introspect",
         "/oauth/revoke",
+        "/oauth/device_authorization",
         "/oauth/userinfo",
     ] {
         let headers = preflight(&app, path, APP, "POST").await;
@@ -367,7 +368,7 @@ async fn the_account_api_answers_the_origins_of_the_tokens_client() {
     }
     let tokens: Value = reqwest::Client::new()
         .post(app.url("/realms/acme/protocol/openid-connect/token"))
-        .basic_auth(&client_id, secret)
+        .basic_auth(&client_id, secret.as_deref())
         .form(&[
             ("grant_type", "authorization_code"),
             ("code", &landing.param("code").unwrap()),
@@ -381,6 +382,38 @@ async fn the_account_api_answers_the_origins_of_the_tokens_client() {
         .await
         .unwrap();
     let token = tokens["access_token"].as_str().unwrap();
+
+    // The endpoints under the realm that a page calls as its client.
+    let realm = "/realms/acme/protocol/openid-connect";
+    for path in ["auth/device", "logout"] {
+        let path = format!("{realm}/{path}");
+        for (origin, expected) in [(APP, Some(APP)), (EVIL, None)] {
+            let headers = preflight(&app, &path, origin, "POST").await;
+            assert_eq!(allowed(&headers).as_deref(), expected, "{path}");
+            if expected.is_some() {
+                assert_eq!(headers["access-control-allow-credentials"], "true");
+                let methods = headers["access-control-allow-methods"].to_str().unwrap();
+                assert!(methods.contains("POST"), "{methods}");
+            }
+        }
+    }
+    let secret = secret.unwrap();
+    let from = |path: &str, origin: &str, field: (&str, &str)| {
+        let request = reqwest::Client::new()
+            .post(app.url(&format!("{realm}/{path}")))
+            .header("origin", origin)
+            .basic_auth(&client_id, Some(&secret))
+            .form(&[field]);
+        async move {
+            let response = request.send().await.unwrap();
+            (response.status().as_u16(), allowed(response.headers()))
+        }
+    };
+    let device = from("auth/device", APP, ("scope", "openid")).await;
+    assert_eq!(device.1.as_deref(), Some(APP));
+    let device = from("auth/device", EVIL, ("scope", "openid")).await;
+    assert_eq!(device.1, None);
+
     let profile = ("GET", "/realms/acme/account");
     let (status, headers) = from_page(&app, profile, APP, token, json!({})).await;
     assert_eq!(status, 200);
@@ -406,6 +439,58 @@ async fn the_account_api_answers_the_origins_of_the_tokens_client() {
             assert_eq!((status, allowed(&headers)), (404, None), "{realm}");
         }
     }
+    // Signing out with the refresh token, which the page learns has worked.
+    let refresh = ("refresh_token", tokens["refresh_token"].as_str().unwrap());
+    let logout = from("logout", EVIL, refresh).await;
+    assert_eq!(logout, (204, None));
+    let logout = from("logout", APP, refresh).await;
+    assert_eq!(logout, (204, Some(APP.to_string())));
+
+    // keycloak-js sends the browser's cookies along: the session they name
+    // has no say in what a client asks with its own credentials.
+    let request = Authorize::new(&client_id, REDIRECT).set("scope", "openid");
+    let url = request
+        .url(&app.url("/realms/acme"))
+        .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+    let code = browser.open(&url).await.param("code").expect("a code");
+    let token = |fields: Vec<(&'static str, String)>| {
+        let request = reqwest::Client::new()
+            .post(app.url(&format!("{realm}/token")))
+            .basic_auth(&client_id, Some(&secret))
+            .form(&fields);
+        async move {
+            let response = request.send().await.unwrap();
+            let status = response.status().as_u16();
+            (status, response.json::<Value>().await.unwrap())
+        }
+    };
+    let (status, tokens) = token(vec![
+        ("grant_type", "authorization_code".into()),
+        ("code", code),
+        ("redirect_uri", REDIRECT.into()),
+        ("code_verifier", request.verifier.clone().unwrap()),
+    ])
+    .await;
+    assert_eq!(status, 200, "{tokens}");
+    let refresh = tokens["refresh_token"].as_str().unwrap().to_string();
+    let response = browser
+        .http
+        .post(app.url(&format!("{realm}/logout")))
+        .header("origin", APP)
+        .header("sec-fetch-site", "cross-site")
+        .basic_auth(&client_id, Some(&secret))
+        .form(&[("refresh_token", &refresh)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 204);
+    assert_eq!(allowed(response.headers()).as_deref(), Some(APP));
+    let (status, refused) = token(vec![
+        ("grant_type", "refresh_token".into()),
+        ("refresh_token", refresh),
+    ])
+    .await;
+    assert_eq!((status, &refused["error"]), (400, &json!("invalid_grant")));
     db.cleanup().await;
 }
 

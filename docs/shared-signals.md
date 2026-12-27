@@ -212,7 +212,8 @@ with exponential backoff (2 s, 4 s, 8 s, … up to 10 minutes) until
 ```
 
 The answer is `{"sets": {"<jti>": "<SET>"}, "moreAvailable": true}`. SETs
-you do not acknowledge come back in the next poll. With
+you do not acknowledge come back in the next poll. `ack` and `setErrs`
+together name at most 1000 SETs; more is a `400`. With
 `"returnImmediately": false` an empty poll waits up to
 `ssf.poll.maxWaitSeconds` for a SET.
 
