@@ -187,7 +187,10 @@ fn a_hex_value_is_compared_with_the_certificates_encoding() {
     // The same text as a UTF8String encoding is another value.
     assert!(!dn("CN=#0c024869").matches(cert.subject()));
     assert!(dn("CN=hi").matches(cert.subject()));
-    assert_eq!(DistinguishedName::parse("CN=#1"), Err(DnError::BadHex(3)));
+    for value in ["1", "+1", "é", "1é1", "0g"] {
+        let parsed = DistinguishedName::parse(&format!("CN=#{value}"));
+        assert_eq!(parsed, Err(DnError::BadHex(3)), "{value}");
+    }
 }
 
 #[test]

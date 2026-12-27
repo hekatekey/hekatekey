@@ -6,6 +6,34 @@ fn config() -> TokenConfig {
 }
 
 #[test]
+fn an_algorithm_has_a_bounded_number_of_replaced_keys() {
+    let now = Utc::now();
+    let ring = KeyEncryptionKey::from_bytes(&[7; 32]).unwrap();
+    let made = generate_signing_key_for(SigningAlgorithm::Es256, &ring).unwrap();
+    let key = |alg, state, retire_after| SigningKey {
+        kid: made.kid.clone(),
+        alg,
+        state,
+        public_jwk: made.public_jwk.clone(),
+        created_at: now,
+        activate_after: None,
+        activated_at: Some(now),
+        retire_after: Some(retire_after),
+        retired_at: None,
+    };
+    let later = now + Duration::hours(1);
+    let retiring = |alg| key(alg, SigningKeyState::Retiring, later);
+    let mut keys = vec![retiring(SigningAlgorithm::Es256); MAX_RETIRING_KEYS - 1];
+    // None of these counts: another algorithm's, one in use, one expired.
+    keys.push(retiring(SigningAlgorithm::Rs256));
+    keys.push(key(SigningAlgorithm::Es256, SigningKeyState::Active, later));
+    keys.push(key(SigningAlgorithm::Es256, SigningKeyState::Retiring, now));
+    assert!(!replaced_too_often(&keys, now));
+    keys.push(retiring(SigningAlgorithm::Es256));
+    assert!(replaced_too_often(&keys, now));
+}
+
+#[test]
 fn the_issuer_path_is_what_follows_the_authority() {
     assert_eq!(issuer_path("https://id.example.com"), "");
     assert_eq!(issuer_path("https://id.example.com/"), "");

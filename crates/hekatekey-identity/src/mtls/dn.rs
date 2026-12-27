@@ -262,7 +262,9 @@ impl DistinguishedName {
                     at += 1;
                 }
                 let hex = hex.trim_end();
-                if hex.is_empty() || !hex.len().is_multiple_of(2) {
+                // Every character one byte: what follows cuts the text in pairs.
+                let digits = hex.bytes().all(|b| b.is_ascii_hexdigit());
+                if hex.is_empty() || !digits || !hex.len().is_multiple_of(2) {
                     return Err(DnError::BadHex(hex_start));
                 }
                 let bytes = (0..hex.len())
