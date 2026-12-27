@@ -10,6 +10,12 @@ on:
         description: "Release tag name (e.g. v0.2.0)"
         required: true
         type: string
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.2.0)"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -18,8 +24,53 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify-version:
+    name: Verify tag matches workspace and Helm chart versions
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Check tag format and version alignment
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "invalid release tag: ${TAG}" >&2
+            exit 1
+          fi
+          VER="${TAG#v}"
+          python3 - "${VER}" <<'PY'
+          import pathlib, re, sys
+          ver = sys.argv[1]
+
+          cargo = pathlib.Path("Cargo.toml").read_text()
+          m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', cargo)
+          if not m or m.group(1) != ver:
+              sys.exit(f"Cargo.toml workspace version mismatch: expected {ver}, got {m.group(1) if m else None}")
+
+          chart = pathlib.Path("deploy/helm/hekatekey/Chart.yaml").read_text()
+          c_ver = re.search(r'(?m)^version:\s*"?([^\s"]+)"?$', chart)
+          c_app = re.search(r'(?m)^appVersion:\s*"?([^\s"]+)"?$', chart)
+          if not c_ver or c_ver.group(1) != ver:
+              sys.exit(f"Chart.yaml version mismatch: expected {ver}, got {c_ver.group(1) if c_ver else None}")
+          if not c_app or c_app.group(1) != ver:
+              sys.exit(f"Chart.yaml appVersion mismatch: expected {ver}, got {c_app.group(1) if c_app else None}")
+
+          values = pathlib.Path("deploy/helm/hekatekey/values.yaml").read_text()
+          v_tag = re.search(r'(?m)^image:\n(?:[ \t]+.*\n)*?[ \t]+tag:\s*"?([^\s"]+)"?$', values)
+          if not v_tag or v_tag.group(1) != ver:
+              sys.exit(f"values.yaml image.tag mismatch: expected {ver}, got {v_tag.group(1) if v_tag else None}")
+
+          print(f"Verified tag v{ver} matches Cargo.toml, Chart.yaml, and values.yaml")
+          PY
+
   build:
     name: Build (${{ matrix.target }})
+    needs: verify-version
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -108,6 +159,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -117,6 +170,13 @@ jobs:
       - name: Generate SHA256SUMS.txt
         working-directory: dist
         run: sha256sum hekatekey-* > SHA256SUMS.txt
+      - name: Attest build provenance for release binaries (SLSA)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: |
+            dist/hekatekey-*.tar.gz
+            dist/hekatekey-*.zip
+            dist/SHA256SUMS.txt
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -142,6 +202,7 @@ jobs:
 
   docker-build:
     name: Docker (${{ matrix.platform }})
+    needs: verify-version
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -161,7 +222,7 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f7ddde61ae58019f55019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -207,7 +268,7 @@ jobs:
           path: /tmp/digests
           pattern: digests-*
           merge-multiple: true
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f7ddde61ae58019f55019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -236,4 +297,47 @@ jobs:
         with:
           subject-name: ghcr.io/hekatekey/hekatekey
           subject-digest: ${{ steps.merge.outputs.digest }}
+          push-to-registry: true
+
+  helm-publish:
+    name: Publish Helm Chart (GHCR OCI)
+    needs: verify-version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Package and push Helm chart to GHCR OCI
+        id: push
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "invalid release tag: ${TAG}" >&2
+            exit 1
+          fi
+          VER="${TAG#v}"
+          helm lint deploy/helm/hekatekey
+          helm package deploy/helm/hekatekey --version "${VER}" --app-version "${VER}"
+          echo "${GH_TOKEN}" | helm registry login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          OUT=$(helm push "hekatekey-${VER}.tgz" "oci://ghcr.io/hekatekey/charts" 2>&1)
+          echo "${OUT}"
+          DIGEST=$(printf '%s\n' "${OUT}" | awk '/Digest:/ {print $2; exit}')
+          if [[ ! "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "failed to parse OCI chart digest" >&2
+            exit 1
+          fi
+          echo "digest=${DIGEST}" >> "${GITHUB_OUTPUT}"
+      - name: Attest Helm chart provenance (SLSA)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-name: ghcr.io/hekatekey/charts/hekatekey
+          subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
