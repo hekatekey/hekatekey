@@ -642,6 +642,35 @@ async fn the_configuration_endpoint_matches_the_token_to_the_client() {
     db.cleanup().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disabled_clients_registration_is_an_administrators_to_change() {
+    let Some(db) = database("register_disabled").await else {
+        return;
+    };
+    let app = spawn(&db, issuer_patch()).await;
+    let (info, _owner) = registered(&app).await;
+    let id = info["client_id"].as_str().unwrap();
+    let api = with_token(info["registration_access_token"].as_str().unwrap());
+    let url = app.url(&format!("/oauth/register/{id}"));
+    let mut replacement = web_client();
+    replacement["client_id"] = json!(id);
+    let clients = db.storage().oauth_clients;
+    clients.set_enabled(id, false).await.unwrap();
+    for request in [
+        api.get(&url),
+        api.put(&url).json(&replacement),
+        api.delete(&url),
+    ] {
+        let (status, _, error) = call(request).await;
+        assert_eq!(status, 403, "{error}");
+        assert_eq!(error["error"], "access_denied");
+    }
+    clients.set_enabled(id, true).await.unwrap();
+    let (status, _, read) = call(api.get(&url)).await;
+    assert_eq!(status, 200, "{read}");
+    db.cleanup().await;
+}
+
 // req: rfc7592-5-a, rfc7592-2.2-a, rfc7592-2.2-b, rfc7592-2.2-c, rfc7592-2.2-e, rfc7592-2.2-f, rfc7592-2.2-g, rfc7592-2.2-h, rfc7592-2.2-i, rfc7592-2.2-j, rfc7592-2.2-k, rfc7592-2.2-l, rfc7592-2.2-m
 #[tokio::test(flavor = "multi_thread")]
 async fn an_update_replaces_the_registration() {
