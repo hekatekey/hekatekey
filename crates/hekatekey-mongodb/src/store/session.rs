@@ -28,7 +28,8 @@ use uuid::Uuid;
 
 use super::org::{member_id, membership_from};
 use super::{
-    is_live_in, CREDENTIALS, MEMBERSHIPS, ORGANIZATIONS, SESSIONS, SESSION_ACTIVITY, USERS,
+    is_live_in, CREDENTIALS, LOGOUT_PARTICIPANTS, MEMBERSHIPS, ORGANIZATIONS, SESSIONS,
+    SESSION_ACTIVITY, USERS,
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
@@ -328,6 +329,28 @@ pub(crate) async fn revoke_all(db: &Db, scope: RevokeScope) -> Result<u64, Error
     stamp_revoked(db, scope).await
 }
 
+/// Load and resolve a session inside a transaction, returning `None` when the
+/// session or its parent user/organization is gone.
+pub(crate) async fn load_session_in_tx(
+    tx: &mut Tx,
+    session_id: Uuid,
+) -> Result<Option<Session>, TxError> {
+    let Some(doc) = tx.find(SESSIONS, doc! { "_id": uuid(session_id) }).await? else {
+        return Ok(None);
+    };
+    let (user_id, org_id) = (doc.uuid("user_id")?, doc.uuid("org_id")?);
+    let mem_id = member_id(org_id, user_id);
+    let user = tx.find(USERS, doc! { "_id": uuid(user_id) }).await?;
+    let org = tx.find(ORGANIZATIONS, doc! { "_id": uuid(org_id) }).await?;
+    let activity = tx.find(SESSION_ACTIVITY, doc! { "_id": &mem_id }).await?;
+    Ok(resolve_session(
+        &doc,
+        user.as_ref(),
+        org.as_ref(),
+        activity.as_ref(),
+    )?)
+}
+
 /// Stamp `revoked_at` on every unrevoked session in `scope` whose stored epoch
 /// is older than the gate's current `session_epoch`. Returns how many sessions
 /// were newly stamped.
@@ -382,7 +405,9 @@ pub(crate) async fn stamp_revoked(db: &Db, scope: RevokeScope) -> Result<u64, Er
         .await
         .map_err(db_error)?;
     let mut stamped = 0_u64;
-    let mut batch = Vec::with_capacity(CHUNK);
+    // Keep atomic multi-collection stamping batches small for Firestore Enterprise.
+    const STAMP_BATCH: usize = 100;
+    let mut batch = Vec::with_capacity(STAMP_BATCH);
     while let Some(doc) = cursor.try_next().await.map_err(db_error)? {
         if open_only
             && doc
@@ -392,7 +417,7 @@ pub(crate) async fn stamp_revoked(db: &Db, scope: RevokeScope) -> Result<u64, Er
             continue;
         }
         batch.push(doc.uuid("_id")?);
-        if batch.len() >= CHUNK {
+        if batch.len() >= STAMP_BATCH {
             stamped += stamp_batch(db, &batch, seen_field, epoch, revoked_at).await?;
             batch.clear();
         }
@@ -410,19 +435,30 @@ async fn stamp_batch(
     epoch: i64,
     revoked_at: DateTime<Utc>,
 ) -> Result<u64, Error> {
-    let updated = db
-        .collection::<Document>(SESSIONS)
-        .update_many(
+    let ids = uuids(ids.iter().copied());
+    transaction!(db, |tx| {
+        let updated = tx
+            .update_all(
+                SESSIONS,
+                doc! {
+                    "_id": { "$in": ids.clone() },
+                    "revoked_at": null,
+                    seen_field: { "$lt": epoch },
+                },
+                doc! { "$set": { "revoked_at": micros(revoked_at) } },
+            )
+            .await?;
+        tx.update_all(
+            LOGOUT_PARTICIPANTS,
             doc! {
-                "_id": { "$in": uuids(ids.iter().copied()) },
-                "revoked_at": null,
-                seen_field: { "$lt": epoch },
+                "session_id": { "$in": ids.clone() },
+                "ended": false,
             },
-            doc! { "$set": { "revoked_at": micros(revoked_at) } },
+            doc! { "$set": { "ended": true } },
         )
-        .await
-        .map_err(db_error)?;
-    Ok(updated.modified_count)
+        .await?;
+        Ok(updated)
+    })
 }
 
 /// Resolve a list of candidate session documents against their parents and
@@ -703,7 +739,7 @@ impl SessionStore for MongoSessionStore {
             let prev_idle = doc.opt_at("idle_expires_at")?;
             let expired_idle = prev_idle.is_some_and(|t| t <= at);
             if !expired_idle {
-                let next_idle = match (prev_idle, idle.map(|d| at + d)) {
+                let next_idle = match (prev_idle, idle.map(|d| last_seen + d)) {
                     (Some(prev), Some(next)) => Some(prev.max(next)),
                     (_, next) => next,
                 };
@@ -747,6 +783,12 @@ impl SessionStore for MongoSessionStore {
                 )
                 .await?;
             }
+            tx.update_all(
+                LOGOUT_PARTICIPANTS,
+                doc! { "session_id": uuid(session_id), "ended": false },
+                doc! { "$set": { "ended": true } },
+            )
+            .await?;
             Ok(())
         })
     }

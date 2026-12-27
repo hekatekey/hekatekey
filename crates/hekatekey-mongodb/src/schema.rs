@@ -15,18 +15,19 @@ use mongodb::IndexModel;
 use crate::db::{db_error, Db};
 use crate::lease::{Lease, LEASES};
 use crate::store::{
-    AGENTS, AUDIT_EVENTS, AUTHORIZATION_CODES, BACKCHANNEL_REQUESTS, BROKER_LINKS, BROKER_STATES,
-    CLIENTS, CLIENT_FAMILY_EPOCHS, CLIENT_SCOPES, CLIENT_SCOPE_LINKS, CONSENTS, CREDENTIALS,
-    DEPLOYMENT, DEVICE_AUTHORIZATIONS, EPHEMERAL, FEDERATED_IDENTITIES, GROUPS, GROUP_MEMBERS,
-    IDENTITY_PROVIDERS, INITIAL_ACCESS_TOKENS, INSTALLATION, INVITATIONS, JWT_REPLAY,
-    KEYCLOAK_ROLES, KEYCLOAK_ROLE_COMPOSITES, KEYCLOAK_ROLE_MAPPINGS, LOCKOUTS, MEMBERSHIPS, MFA,
-    MFA_CHALLENGES, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES, OAUTH_CLIENT_SECRETS, ORGANIZATIONS,
-    PASSWORD_RESETS, PLATFORM_ADMINS, PUSHED_REQUESTS, RATE_LIMITS, REALM_DEFAULT_SCOPES,
-    REALM_SETTINGS, REFRESH_FAMILIES, REFRESH_TOKENS, RESOURCES, REVOKED_ACCESS_TOKENS,
-    SAML_ASSERTIONS, SAML_IDENTITY_PROVIDERS, SAML_LINKS, SAML_REALM_KEYS, SAML_REQUESTS,
-    SAML_SERVICE_PROVIDERS, SAML_SIGNING_KEYS, SCIM_TOKENS, SCIM_USERS, SEAL, SERVICE_ACCOUNTS,
-    SERVICE_ACCOUNT_GROUPS, SESSIONS, SESSION_ACTIVITY, SETTINGS, SIGNING_KEYS,
-    SIGNING_KEY_SECRETS, TOKEN_LINEAGE, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USERS,
+    AGENTS, AUDIT_EVENTS, AUTHORIZATION_CODES, BACKCHANNEL_LOGOUTS, BACKCHANNEL_REQUESTS,
+    BROKER_LINKS, BROKER_STATES, CLIENTS, CLIENT_FAMILY_EPOCHS, CLIENT_SCOPES, CLIENT_SCOPE_LINKS,
+    CONSENTS, CREDENTIALS, DEPLOYMENT, DEVICE_AUTHORIZATIONS, EPHEMERAL, FEDERATED_IDENTITIES,
+    GROUPS, GROUP_MEMBERS, IDENTITY_PROVIDERS, INITIAL_ACCESS_TOKENS, INSTALLATION, INVITATIONS,
+    JWT_REPLAY, KEYCLOAK_ROLES, KEYCLOAK_ROLE_COMPOSITES, KEYCLOAK_ROLE_MAPPINGS, LOCKOUTS,
+    LOGOUT_PARTICIPANTS, MEMBERSHIPS, MFA, MFA_CHALLENGES, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES,
+    OAUTH_CLIENT_SECRETS, ORGANIZATIONS, PASSWORD_RESETS, PLATFORM_ADMINS, PUSHED_REQUESTS,
+    RATE_LIMITS, REALM_DEFAULT_SCOPES, REALM_SETTINGS, REFRESH_FAMILIES, REFRESH_TOKENS, RESOURCES,
+    REVOKED_ACCESS_TOKENS, SAML_ASSERTIONS, SAML_IDENTITY_PROVIDERS, SAML_LINKS, SAML_REALM_KEYS,
+    SAML_REQUESTS, SAML_SERVICE_PROVIDERS, SAML_SIGNING_KEYS, SCIM_TOKENS, SCIM_USERS, SEAL,
+    SECURITY_EVENTS, SERVICE_ACCOUNTS, SERVICE_ACCOUNT_GROUPS, SESSIONS, SESSION_ACTIVITY,
+    SETTINGS, SIGNING_KEYS, SIGNING_KEY_SECRETS, SSF_DELIVERIES, SSF_SIGNING_KEYS, SSF_STREAMS,
+    SSF_STREAM_SUBJECTS, TOKEN_LINEAGE, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USERS,
     USER_ATTRIBUTES, WEBAUTHN_CHALLENGES, WEBAUTHN_CREDENTIALS,
 };
 use crate::tx::LOCKS;
@@ -38,6 +39,9 @@ const LEASE: &str = "migrate";
 
 /// Longer than creating one index takes, which on Firestore is about a minute.
 const LEASE_DURATION: Duration = Duration::from_secs(300);
+
+/// Maximum number of indexes created concurrently within one schema step.
+const MAX_CONCURRENT_INDEXES: usize = 16;
 
 /// What one version adds.
 struct Step {
@@ -330,6 +334,76 @@ const STEPS: &[Step] = &[
             index(TOKEN_LINEAGE, &[(TTL, 1)]),
         ],
     },
+    Step {
+        collections: &[LOGOUT_PARTICIPANTS, BACKCHANNEL_LOGOUTS],
+        indexes: &[
+            index(
+                LOGOUT_PARTICIPANTS,
+                &[("session_id", 1), ("protocol", 1), ("created_at", 1)],
+            ),
+            index(
+                LOGOUT_PARTICIPANTS,
+                &[
+                    ("protocol", 1),
+                    ("ended", 1),
+                    ("handled", 1),
+                    ("next_attempt_at", 1),
+                    ("created_at", 1),
+                ],
+            ),
+            index(LOGOUT_PARTICIPANTS, &[("id", 1)]),
+            index(
+                LOGOUT_PARTICIPANTS,
+                &[("org_id", 1), ("sp_id", 1), ("session_index", 1)],
+            ),
+            index(
+                LOGOUT_PARTICIPANTS,
+                &[("org_id", 1), ("sp_id", 1), ("name_id", 1)],
+            ),
+            index(LOGOUT_PARTICIPANTS, &[("user_id", 1)]),
+            index(
+                LOGOUT_PARTICIPANTS,
+                &[("protocol", 1), ("handled", 1), ("finished_at", 1)],
+            ),
+            index(
+                LOGOUT_PARTICIPANTS,
+                &[("protocol", 1), ("ended", 1), ("session_expires_at", 1)],
+            ),
+            index(
+                BACKCHANNEL_LOGOUTS,
+                &[("status", 1), ("next_attempt_at", 1)],
+            ),
+            index(BACKCHANNEL_LOGOUTS, &[("status", 1), ("finished_at", 1)]),
+            index(BACKCHANNEL_LOGOUTS, &[("session_id", 1)]),
+            index(BACKCHANNEL_LOGOUTS, &[("org_id", 1)]),
+            index(EPHEMERAL, &[("kind", 1), (TTL, 1)]),
+        ],
+    },
+    Step {
+        collections: &[
+            SECURITY_EVENTS,
+            SSF_STREAMS,
+            SSF_STREAM_SUBJECTS,
+            SSF_DELIVERIES,
+            SSF_SIGNING_KEYS,
+        ],
+        indexes: &[
+            index(SECURITY_EVENTS, &[("processed", 1), ("seq", 1)]),
+            index(SECURITY_EVENTS, &[("processed", 1), ("processed_at", 1)]),
+            index(SSF_STREAMS, &[("org_id", 1), ("receiver_id", 1)]),
+            index(SSF_STREAMS, &[("delivery_method", 1), ("status", 1)]),
+            index(SSF_STREAM_SUBJECTS, &[("stream_id", 1)]),
+            index(
+                SSF_DELIVERIES,
+                &[("stream_id", 1), ("status", 1), ("signed", 1), ("_id", 1)],
+            ),
+            index(SSF_DELIVERIES, &[("stream_id", 1), ("jti", 1)]),
+            index(SSF_DELIVERIES, &[("stream_id", 1), ("event_id", 1)]),
+            index(SSF_DELIVERIES, &[("status", 1), ("signed", 1), ("_id", 1)]),
+            index(SSF_DELIVERIES, &[("status", 1), ("created_at", 1)]),
+            index(SSF_SIGNING_KEYS, &[("state", 1)]),
+        ],
+    },
 ];
 
 /// The version this binary brings a database to.
@@ -384,9 +458,19 @@ async fn run(db: &Db, lease: &Lease) -> Result<(), Error> {
         for collection in step.collections {
             create(db, collection).await?;
         }
-        for index in step.indexes {
-            create_index(db, index).await?;
+        let mut creating = tokio::task::JoinSet::new();
+        let mut remaining = step.indexes.iter();
+        for idx in remaining.by_ref().take(MAX_CONCURRENT_INDEXES) {
+            let db = db.clone();
+            creating.spawn(async move { create_index(&db, idx).await });
+        }
+        while let Some(joined) = creating.join_next().await {
+            joined.map_err(|e| Error::Internal(format!("index creation task failed: {e}")))??;
             keep(lease).await?;
+            if let Some(idx) = remaining.next() {
+                let db = db.clone();
+                creating.spawn(async move { create_index(&db, idx).await });
+            }
         }
         // `$max`: a slow instance never takes the version back.
         db.collection::<Document>(SCHEMA)
@@ -409,6 +493,7 @@ async fn keep(lease: &Lease) -> Result<(), Error> {
 }
 
 async fn create_index(db: &Db, index: &Index) -> Result<(), Error> {
+    const INDEX_ALREADY_EXISTS: i32 = 68;
     let keys: Document = index
         .keys
         .iter()
@@ -419,11 +504,21 @@ async fn create_index(db: &Db, index: &Index) -> Result<(), Error> {
         .expire_after(expires.then_some(Duration::ZERO))
         .build();
     let model = IndexModel::builder().keys(keys).options(options).build();
-    db.collection::<Document>(index.collection)
+    match db
+        .collection::<Document>(index.collection)
         .create_index(model)
         .await
-        .map_err(db_error)?;
-    Ok(())
+    {
+        Err(e)
+            if matches!(
+                e.kind.as_ref(),
+                ErrorKind::Command(c) if c.code == INDEX_ALREADY_EXISTS
+            ) =>
+        {
+            Ok(())
+        }
+        result => result.map(|_| ()).map_err(db_error),
+    }
 }
 
 async fn create(db: &Db, collection: &str) -> Result<(), Error> {
