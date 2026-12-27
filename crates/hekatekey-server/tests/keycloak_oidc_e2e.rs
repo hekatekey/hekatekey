@@ -371,7 +371,12 @@ async fn a_token_of_one_realm_is_refused_under_another() {
         .await
         .unwrap();
     let acme_key_id = key_resp["apiKey"]["keyId"].as_str().unwrap();
-    let acme_key_secret = key_resp["key"].as_str().unwrap().rsplit_once('_').unwrap().1;
+    let acme_key_secret = key_resp["key"]
+        .as_str()
+        .unwrap()
+        .rsplit_once('_')
+        .unwrap()
+        .1;
     let (_, info) = post(
         &format!("{globex}/token/introspect"),
         (acme_key_id, acme_key_secret),
