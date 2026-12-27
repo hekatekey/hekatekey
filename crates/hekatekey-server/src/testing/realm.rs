@@ -1,7 +1,11 @@
 //! A Keycloak realm for the end-to-end tests of what its settings do.
 
+use std::sync::Arc;
+
 use chrono::{Duration, Utc};
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::mailer::Mailer;
+use hekatekey_identity::seal::RootKey;
 use hekatekey_identity::session::Session;
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -9,7 +13,7 @@ use serde_json::{json, Value};
 use super::oidc::*;
 use super::scim::{bearer, send, Resp};
 use super::tls::TestHttps;
-use super::{database, spawn, spawn_with_outbound, App, Stored as _, TestDb};
+use super::{database, spawn_with, spawn_with_outbound, App, Stored as _, TestDb};
 
 pub const REDIRECT: &str = "https://app.example.test/callback";
 
@@ -31,7 +35,18 @@ pub async fn world(label: &str) -> Option<World> {
 
 /// [`world`] in a deployment with `settings`.
 pub async fn world_with(label: &str, settings: Value) -> Option<World> {
-    world_reaching(label, settings, None).await
+    world_mailing(label, settings, None).await
+}
+
+/// [`world_with`] whose mail goes to `mailer`.
+pub async fn world_mailing(
+    label: &str,
+    settings: Value,
+    mailer: Option<Arc<dyn Mailer>>,
+) -> Option<World> {
+    let db = database(label).await?;
+    let app = spawn_with(&db, settings, mailer, Some(RootKey::generate())).await;
+    Some(world_on(app, db.pool(), db).await)
 }
 
 /// [`world_with`] in a deployment that connects to `server`, if any.
@@ -40,11 +55,11 @@ pub async fn world_reaching(
     settings: Value,
     server: Option<&TestHttps>,
 ) -> Option<World> {
-    let db = database(label).await?;
-    let app = match server {
-        Some(server) => spawn_with_outbound(&db, settings, server.outbound()).await,
-        None => spawn(&db, settings).await,
+    let Some(server) = server else {
+        return world_with(label, settings).await;
     };
+    let db = database(label).await?;
+    let app = spawn_with_outbound(&db, settings, server.outbound()).await;
     Some(world_on(app, db.pool(), db).await)
 }
 

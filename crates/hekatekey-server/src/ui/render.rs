@@ -3,8 +3,9 @@
 //!
 //! **Headers.** `Content-Security-Policy: default-src 'self'; script-src
 //! 'none'; style-src 'self'; img-src 'self' data:; font-src 'self';
-//! object-src 'none'; base-uri 'none'; frame-ancestors 'none'` (the
-//! `form_post` page alone allows its one auto-submit script by nonce),
+//! object-src 'none'; base-uri 'none'; frame-ancestors 'none'` (only
+//! `form_post`, front-channel logout and passkey registration run a script of
+//! ours, by nonce),
 //! `X-Frame-Options: DENY` for older browsers, `X-Content-Type-Options:
 //! nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`
 //! (a page carries a CSRF token). An organization may have others for its
@@ -38,6 +39,10 @@ pub const DEFAULT_NAME: &str = "Hekatekey";
 
 /// The stylesheet every page loads first.
 pub const BASE_STYLESHEET: &str = include_str!("../../static/hekatekey.css");
+
+/// Has the browser make the passkey that the page's `#webauthn-options`
+/// describe, when its form is sent, and fills the form with the answer.
+const PASSKEY_SCRIPT: &str = include_str!("../../static/passkey-register.js");
 
 /// The page locale: an explicit choice (`lang` on a page), then
 /// `ui_locales`, then `Accept-Language`; under a realm, only its languages,
@@ -355,9 +360,10 @@ async fn render_with(
     frame_origins: &[String],
 ) -> Response {
     let mut context = base_context(state, org, locale, page).await;
-    let nonce = matches!(page, Page::FormPost | Page::FrontchannelLogout)
-        .then(super::super::oauth::interaction::random_token);
     merge(&mut context, extra);
+    let passkey = page == Page::RequiredAction && context.contains_key("webauthn");
+    let scripted = passkey || matches!(page, Page::FormPost | Page::FrontchannelLogout);
+    let nonce = scripted.then(super::super::oauth::interaction::random_token);
     if let Some(nonce) = &nonce {
         for key in ["form_post", "frontchannel"] {
             if let Some(Value::Object(object)) = context.get_mut(key) {
@@ -366,24 +372,46 @@ async fn render_with(
         }
     }
     let context = Value::Object(context);
-    let env = environment_for(state, org).await;
-    let html = match templates::serve(&env, page, &context) {
-        Ok(html) => html,
-        Err(problems) => {
-            tracing::error!(
-                page = page.name(),
-                scope = %scope_key(org),
-                ?problems,
-                "a customized page failed to render or breaks the contract; using the built-in one"
-            );
-            match templates::render(&templates::BUILT_IN_PAGES, page, &context) {
-                Ok(html) => html,
-                Err(e) => {
-                    tracing::error!(error = %e, "the built-in template failed to render");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
+    let built_in = || match templates::render(&templates::BUILT_IN_PAGES, page, &context) {
+        Ok(html) => Ok(html),
+        Err(e) => {
+            tracing::error!(error = %e, "the built-in template failed to render");
+            Err((StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response())
+        }
+    };
+    let html = if Page::OVERRIDABLE.contains(&page) {
+        let env = environment_for(state, org).await;
+        match templates::serve(&env, page, &context) {
+            Ok(html) => html,
+            Err(problems) => {
+                tracing::error!(
+                    page = page.name(),
+                    scope = %scope_key(org),
+                    ?problems,
+                    "a customized page failed to render or breaks the contract; using the built-in one"
+                );
+                match built_in() {
+                    Ok(html) => html,
+                    Err(response) => return response,
                 }
             }
         }
+    } else {
+        match built_in() {
+            Ok(html) => html,
+            Err(response) => return response,
+        }
+    };
+    // Added here, for a template cannot carry a script.
+    let html = match &nonce {
+        Some(nonce) if passkey => {
+            let script = format!("<script nonce=\"{nonce}\">{PASSKEY_SCRIPT}</script>");
+            match html.rfind("</body>") {
+                Some(at) => format!("{}{script}{}", &html[..at], &html[at..]),
+                None => html + &script,
+            }
+        }
+        _ => html,
     };
     // A page about no organization in particular is still its realm's.
     let own = match org.or_else(|| crate::keycloak::current().map(|realm| realm.org_id)) {

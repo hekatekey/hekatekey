@@ -24,14 +24,15 @@ use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::par::PushedRequestStore;
 use hekatekey_identity::password_reset::PasswordResetStore;
 use hekatekey_identity::rate_limit::RateLimitStore;
+use hekatekey_identity::required_actions::RequiredActionStore;
 use hekatekey_identity::rules::OrgRuleViolation;
 use hekatekey_identity::scim::store::ScimStore;
 use hekatekey_identity::session::{NewSession, Proof, SessionLimits, SessionStore};
 use hekatekey_identity::signing_key::SigningKeyStore;
 use hekatekey_identity::storage::{
     AdminStorage, AuthorizationStorage, FederatedIdentityStore, InitialAccessTokenStore,
-    JwtReplayStore, MfaChallengeStorage, OAuthClientStorage, Provisioner, RefreshTokenStorage,
-    Storage, SubjectSaltStore, TokenBindingStore,
+    JwtReplayStore, MfaChallengeStorage, OAuthClientStorage, OidcStore, Provisioner,
+    RefreshTokenStorage, Storage, SubjectSaltStore, TokenBindingStore,
 };
 use uuid::Uuid;
 
@@ -52,6 +53,7 @@ pub mod pages;
 pub mod passkeys;
 pub mod password_reset;
 pub mod provision;
+pub mod required_actions;
 pub mod saml;
 pub mod tokens;
 pub mod webauthn;
@@ -324,6 +326,30 @@ macro_rules! directory_contract {
             directories::the_later_answer_about_a_member_stands,
             directories::a_mappers_group_is_created_once,
             directories::one_instance_synchronizes_a_directory,
+        }
+    };
+}
+
+/// What the [`required_actions`] scenarios use.
+#[derive(Clone)]
+pub struct RequiredActionStores {
+    pub orgs: Arc<dyn OrganizationStore>,
+    pub provisioner: Arc<dyn Provisioner>,
+    pub scim: Arc<dyn ScimStore>,
+    pub required_actions: Arc<dyn RequiredActionStore>,
+    pub oidc: Arc<dyn OidcStore>,
+}
+
+/// [`identity_contract!`] for a backend that has a `RequiredActionStore`;
+/// `$open` returns [`RequiredActionStores`].
+#[macro_export]
+macro_rules! required_action_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            required_actions::a_realm_keeps_what_it_changed_of_its_actions,
+            required_actions::an_action_is_demanded_and_done_in_one_realm,
+            required_actions::new_members_have_the_default_actions,
+            required_actions::an_email_is_verified_only_while_it_is_the_accounts,
         }
     };
 }

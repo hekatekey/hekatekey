@@ -1339,6 +1339,150 @@ async fn active_directory_makes_a_user_choose_a_new_password() {
         imported["attributes"]["LDAP_ID"],
         json!(["04030201-0605-0807-090a-0b0c0d0e0f10"])
     );
+
+    // The realm asks for one too: once does for both.
+    let user = format!("/users/{}", imported["id"].as_str().unwrap());
+    let demand = async |actions: Value| {
+        let body = json!({ "requiredActions": actions });
+        let done = world.admin(Method::PUT, &user, body).await;
+        assert_eq!(done.status, 204, "{}", done.text);
+    };
+    world.ldap.set(&ana, "pwdLastSet", &["0"]);
+    world.ldap.set(&ana, "userAccountControl", &["8389152"]);
+    demand(json!(["UPDATE_PASSWORD"])).await;
+    let browser = Browser::new(&world.app);
+    let sign_in = async |password: &str| {
+        let (login, _) = world.login_page(&browser).await;
+        browser.login(&login, "ana", password).await
+    };
+    let form = sign_in("a brand new password").await.page();
+    assert!(form.has("input[name=password-new]"), "{}", form.body);
+    let fields = [
+        ("password-new", "the third password"),
+        ("password-confirm", "the third password"),
+    ];
+    let landing = browser.submit(&form, &fields, None).await;
+    let landing = match landing {
+        Landing::Page(consent) => browser.approve(&consent).await,
+        landing => landing,
+    };
+    assert!(landing.param("code").is_some());
+    let now = world.user("ana").await.unwrap();
+    assert_eq!(now["requiredActions"], json!([]));
+
+    // The realm alone, of someone signed in some time ago: only after the
+    // password itself.
+    demand(json!(["UPDATE_PASSWORD"])).await;
+    let earlier = "UPDATE hekatekey_sessions SET auth_time = auth_time - interval '1 hour'";
+    sqlx::query(earlier).execute(&world.pool).await.unwrap();
+    let (page, _) = world.login_page(&browser).await;
+    assert!(page.has("input[name=password]"), "{}", page.body);
+    let form = browser.login(&page, "ana", "the third password").await;
+    let form = form.page();
+    assert!(form.has("input[name=password-new]"), "{}", form.body);
+    let fields = [
+        ("password-new", "the fourth password"),
+        ("password-confirm", "the fourth password"),
+    ];
+    let landing = browser.submit(&form, &fields, None).await;
+    assert!(landing.param("code").is_some());
+    assert_eq!(kept("userPassword"), ["the fourth password"]);
+    let now = world.user("ana").await.unwrap();
+    assert_eq!(now["requiredActions"], json!([]));
+
+    // Nobody is asked for what the directory would refuse.
+    let path = format!("/components/{directory}");
+    let read_only = world.settings(&settings("READ_ONLY"));
+    let changed = world.admin(Method::PUT, &path, read_only).await;
+    assert_eq!(changed.status, 204, "{}", changed.text);
+    let body = json!({ "requiredActions": ["UPDATE_PASSWORD"] });
+    let refused = world.admin(Method::PUT, &user, body).await;
+    assert_eq!(refused.status, 400, "{}", refused.text);
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directorys_user_is_not_asked_for_what_they_cannot_do() {
+    let world = world!("ldap_impossible");
+    world.ldap.add_person("ana", SECRET);
+    world
+        .ldap
+        .set(&dn("ana"), "mail", &["Ana@Directory.example"]);
+    world.connect(&[]).await;
+    let actions = "/authentication/required-actions";
+    for action in ["CONFIGURE_TOTP", "UPDATE_PASSWORD", "UPDATE_PROFILE"] {
+        let path = format!("{actions}/{action}");
+        let default = world.admin(Method::PUT, &path, json!({ "defaultAction": true }));
+        let default = default.await;
+        assert_eq!(default.status, 204, "{}", default.text);
+    }
+    // Everything the profile needs is there: the page has nothing to change.
+    let browser = Browser::new(&world.app);
+    let (login, _) = world.login_page(&browser).await;
+    let page = browser.login(&login, "ana", SECRET).await.page();
+    assert_eq!(
+        page.attr("#kc-action", "data-action").as_deref(),
+        Some("UPDATE_PROFILE"),
+        "{}",
+        page.body
+    );
+    let landing = browser
+        .submit(
+            &page,
+            &[
+                ("email", "ana@directory.example"),
+                ("firstName", "ana"),
+                ("lastName", "Silva"),
+            ],
+            None,
+        )
+        .await;
+    match landing {
+        Landing::Page(page) => assert!(page.has("button#consent-approve"), "{}", page.body),
+        landing => assert!(landing.param("code").is_some()),
+    }
+    let not_asked = "SELECT count(*) FROM hekatekey_audit_events \
+                     WHERE event_type = 'required_actions_not_asked'";
+    let count: i64 = sqlx::query_scalar(not_asked)
+        .fetch_one(&world.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+
+    // Also where the email is the user name: the directory names its own.
+    let named = json!({ "registrationEmailAsUsername": true });
+    let named = world.admin(Method::PUT, "", named).await;
+    assert_eq!(named.status, 204, "{}", named.text);
+    let id = world.id_of("ana").await;
+    let body = json!({ "requiredActions": ["UPDATE_PROFILE"] });
+    let path = format!("/users/{id}");
+    let asked = world.admin(Method::PUT, &path, body).await;
+    assert_eq!(asked.status, 204, "{}", asked.text);
+    let browser = Browser::new(&world.app);
+    let (login, _) = world.login_page(&browser).await;
+    let page = browser.login(&login, "ana", SECRET).await.page();
+    let profile = [
+        ("email", "ana@directory.example"),
+        ("firstName", "ana"),
+        ("lastName", "Silva"),
+    ];
+    if let Landing::Page(page) = browser.submit(&page, &profile, None).await {
+        assert!(page.has("button#consent-approve"), "{}", page.body);
+    }
+    let now = world.user("ana").await.unwrap();
+    assert_eq!(now["requiredActions"], json!([]));
+
+    // Something is missing, and the directory takes no change.
+    let without = "UPDATE hekatekey_scim_users SET document = document #- '{name,familyName}'";
+    sqlx::query(without).execute(&world.pool).await.unwrap();
+    let lifted = json!({ "requiredActions": [] });
+    let lifted = world.admin(Method::PUT, &path, lifted).await;
+    assert_eq!(lifted.status, 204, "{}", lifted.text);
+    for action in ["UPDATE_PROFILE", "CONFIGURE_TOTP", "UPDATE_PASSWORD"] {
+        let body = json!({ "requiredActions": [action] });
+        let refused = world.admin(Method::PUT, &path, body).await;
+        assert_eq!(refused.status, 400, "{}", refused.text);
+    }
     world.done().await;
 }
 

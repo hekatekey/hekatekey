@@ -35,7 +35,7 @@ use super::{client, freshness, resolve_org_id, token};
 use crate::auth::evidence::{self, Evidence};
 use crate::auth::federated::{self, FederatedFlow, AMR_FEDERATED};
 use crate::auth::login_hardening::{self, ClientContext};
-use crate::auth::routes::{start_session, SignedIn};
+use crate::auth::routes::SignedIn;
 use crate::oauth::authorize;
 use crate::oauth::interaction;
 use crate::saml::sp_routes;
@@ -596,16 +596,33 @@ async fn complete(
         remember_me: interaction.as_ref().is_some_and(|i| i.state.remember_me),
         proof: held,
     };
-    let session = start_session(state, user_id, org_id, client_ctx, &signed_in).await?;
+    let started = account::start_session(
+        state,
+        client_ctx,
+        org_id,
+        user_id,
+        &signed_in,
+        interaction.as_ref(),
+    );
+    let session = match started.await {
+        Ok(session) => session,
+        Err(e) => {
+            failed("session_refused").await;
+            return Err(e);
+        }
+    };
     // The session lasts from now on, but the user may have signed in to the
     // provider long before.
     signed_in.auth_time = auth_time;
-    state
-        .provider
-        .oidc
-        .set_session_authentication(session.session_id, signed_in.auth_time, &signed_in.amr)
-        .await
-        .map_err(|e| internal_error("recording the session's authentication", e))?;
+    let session_id = session.as_ref().map(|session| session.session_id);
+    if let Some(session_id) = session_id {
+        state
+            .provider
+            .oidc
+            .set_session_authentication(session_id, signed_in.auth_time, &signed_in.amr)
+            .await
+            .map_err(|e| internal_error("recording the session's authentication", e))?;
+    }
 
     login_hardening::record(
         state,
@@ -621,12 +638,11 @@ async fn complete(
             })),
     )
     .await;
-    crate::ssf::events::session_established(state, user_id, org_id, session.session_id, None).await;
-
-    let cookies = vec![
-        session.cookie,
-        federated::clear_binding_cookie(binding, raw_state, secure),
-    ];
+    if let Some(session_id) = session_id {
+        crate::ssf::events::session_established(state, user_id, org_id, session_id, None).await;
+    }
+    let mut cookies: Vec<_> = session.map(|session| session.cookie).into_iter().collect();
+    cookies.push(federated::clear_binding_cookie(binding, raw_state, secure));
 
     // 6. Resume the OAuth interaction that started this broker login, or
     //    redirect to `return_to` (or `/`), carrying the session cookie.
@@ -636,7 +652,7 @@ async fn complete(
             &mut interaction,
             org_id,
             user_id,
-            session.session_id,
+            session_id,
             signed_in,
             evidence,
         )

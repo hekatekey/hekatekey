@@ -142,6 +142,7 @@ impl Reader<'_> {
             password_hash: credentials.password_hash,
             totp_secret_base32: credentials.totp_secret_base32,
             directory: None,
+            required_actions: Vec::new(),
         };
         self.contents.users.push(NewUser {
             user,

@@ -555,26 +555,38 @@ pub async fn confirm_mfa(
             _ => mfa_error(auth, "confirming MFA enrollment", e),
         })?;
     let backup_codes = fresh_backup_codes(auth, &user).await?;
+    enrolled(auth, &client, user.user_id, user.org_id, backup_codes.len()).await;
+    Ok(Json(BackupCodes { backup_codes }))
+}
+
+/// Tell the audit log and the event streams that `user_id` turned on an
+/// authenticator app.
+pub(crate) async fn enrolled(
+    auth: &HekatekeyState,
+    client: &ClientContext,
+    user_id: Uuid,
+    org_id: Uuid,
+    backup_codes: usize,
+) {
     record(
         auth,
         client
             .event(AuditEventType::MfaEnrolled)
-            .org(user.org_id)
-            .actor_user(user.user_id)
-            .metadata(serde_json::json!({ "method": "totp", "backupCount": backup_codes.len() })),
+            .org(org_id)
+            .actor_user(user_id)
+            .metadata(serde_json::json!({ "method": "totp", "backupCount": backup_codes })),
     )
     .await;
     crate::ssf::events::credential_changed(
         auth,
-        user.user_id,
+        user_id,
         CredentialType::App,
         CredentialChangeType::Create,
         InitiatingEntity::User,
         "An authenticator app was enrolled",
     )
     .await;
-    crate::ssf::events::assurance_changed(auth, user.user_id, 1, 2).await;
-    Ok(Json(BackupCodes { backup_codes }))
+    crate::ssf::events::assurance_changed(auth, user_id, 1, 2).await;
 }
 
 /// Turn MFA off. Needs the current password or a current code.

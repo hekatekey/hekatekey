@@ -5854,7 +5854,7 @@
             }
           },
           "403": {
-            "description": "Signed in as a different email, or the existing account is disabled; with the code `sign_in_again` the sign-in has ended: the invitation is still valid, and is accepted after another one",
+            "description": "Signed in as a different email, or the existing account is disabled; with the code `joined_action_required`, joined, and the organization asks for something before the first sign-in to it; with the code `sign_in_again` the sign-in has ended: the invitation is still valid, and is accepted after another one",
             "content": {
               "application/json": {
                 "schema": {
@@ -5980,7 +5980,7 @@
         "summary": "Submit the required action's form.",
         "operationId": "action_submit",
         "requestBody": {
-          "description": "interaction, csrf, the action's fields, or cancel-aia",
+          "description": "interaction, csrf, execution (the alias of the action), its fields, or cancel-aia",
           "content": {
             "application/x-www-form-urlencoded": {
               "schema": {
@@ -11900,6 +11900,17 @@
               "null"
             ]
           },
+          "principalAttribute": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The attribute, unless `principalType` is `subject`."
+          },
+          "principalType": {
+            "$ref": "#/components/schemas/SamlPrincipalType",
+            "description": "What tells its users apart. An attribute must be one that never\nchanges, that no two users share and that they cannot edit."
+          },
           "ssoUrl": {
             "type": [
               "string",
@@ -12394,7 +12405,7 @@
               "string",
               "null"
             ],
-            "description": "What a client can act on. `sign_in_again` (403): the user is signed in,\nbut this needs a new sign-in, after which the same request is accepted."
+            "description": "What a client can act on. `sign_in_again` (403): the user is signed in,\nbut this needs a new sign-in, after which the same request is accepted.\n`joined_action_required` (403): the user joined the organization, which\nasks something of them before the first sign-in to it."
           },
           "error": {
             "type": "string"
@@ -15519,6 +15530,15 @@
         },
         "additionalProperties": false
       },
+      "SamlPrincipalType": {
+        "type": "string",
+        "description": "Where an assertion says which user it is about.",
+        "enum": [
+          "subject",
+          "attribute",
+          "friendly_attribute"
+        ]
+      },
       "SamlProviderView": {
         "type": "object",
         "required": [
@@ -15536,6 +15556,7 @@
           "linkByEmail",
           "allowIdpInitiated",
           "groupMappings",
+          "principalType",
           "createdAt",
           "updatedAt"
         ],
@@ -15604,6 +15625,16 @@
           "organizationId": {
             "type": "string",
             "format": "uuid"
+          },
+          "principalAttribute": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "principalType": {
+            "$ref": "#/components/schemas/SamlPrincipalType",
+            "description": "What tells its users apart."
           },
           "ssoUrl": {
             "type": "string"
@@ -17030,6 +17061,17 @@
               "string",
               "null"
             ]
+          },
+          "principalAttribute": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The attribute, unless `principalType` is `subject`."
+          },
+          "principalType": {
+            "$ref": "#/components/schemas/SamlPrincipalType",
+            "description": "What tells its users apart. An attribute must be one that never\nchanges, that no two users share and that they cannot edit."
           },
           "ssoUrl": {
             "type": [

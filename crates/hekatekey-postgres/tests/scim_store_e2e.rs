@@ -84,6 +84,7 @@ fn write(user_name: &str, email: &str) -> UserWrite {
         account_email: AccountEmail::Set(Some(email.into())),
         account_display_name: None,
         acting_as: Role::Admin,
+        required_actions: Vec::new(),
     }
 }
 

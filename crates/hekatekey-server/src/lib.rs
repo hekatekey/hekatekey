@@ -549,6 +549,8 @@ pub struct ErrorResponse {
     pub error: String,
     /// What a client can act on. `sign_in_again` (403): the user is signed in,
     /// but this needs a new sign-in, after which the same request is accepted.
+    /// `joined_action_required` (403): the user joined the organization, which
+    /// asks something of them before the first sign-in to it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
 }
@@ -556,6 +558,10 @@ pub struct ErrorResponse {
 /// [`ErrorResponse::code`] where the session proves no longer enough who its
 /// user is.
 pub(crate) const SIGN_IN_AGAIN: &str = "sign_in_again";
+
+/// [`ErrorResponse::code`] of an accepted invitation that starts no session
+/// yet.
+pub(crate) const JOINED_ACTION_REQUIRED: &str = "joined_action_required";
 
 /// The realm every `WWW-Authenticate` challenge names.
 pub const REALM: &str = "hekatekey";

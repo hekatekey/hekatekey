@@ -30,6 +30,7 @@ use uuid::Uuid;
 use crate::credential_store::replace_password;
 use crate::member_names;
 use crate::password_reset_store::end_links_to_other_addresses;
+use crate::required_action_store::{demand, demand_defaults};
 use crate::session_store::{SignInsOf, NEXT_EVENT};
 
 pub struct PgScimStore {
@@ -312,19 +313,22 @@ fn guard_owner_identity(
     let emails_changed = match existing_doc {
         Some(doc) => doc.get("emails") != write.document.get("emails"),
         None => {
-            let next_emails: Vec<String> = write
-                .document
-                .get("emails")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|e| e.get("value").and_then(Value::as_str))
-                .map(|s| s.trim().to_ascii_lowercase())
-                .collect();
+            let next_emails: Option<Vec<String>> = match write.document.get("emails") {
+                None => Some(Vec::new()),
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .map(|e| {
+                        e.get("value")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase())
+                    })
+                    .collect(),
+                Some(_) => None,
+            };
             let expected: Vec<String> = account_email
                 .map(|s| vec![s.trim().to_ascii_lowercase()])
                 .unwrap_or_default();
-            next_emails != expected
+            next_emails.as_deref() != Some(expected.as_slice())
         }
     };
     if emails_changed {
@@ -390,6 +394,9 @@ pub(crate) async fn insert_membership(
     .execute(&mut **tx)
     .await
     .map_err(store_err)?;
+    demand_defaults(tx, org_id, user_id)
+        .await
+        .map_err(store_err)?;
     Ok(())
 }
 
@@ -658,6 +665,9 @@ impl ScimStore for PgScimStore {
                 }
             }
         };
+        demand(&mut tx, org_id, created.user_id, &write.required_actions)
+            .await
+            .map_err(store_err)?;
         upsert_external_id(
             &mut tx,
             "hekatekey_scim_user_external_ids",
@@ -1096,6 +1106,20 @@ async fn apply_membership_changes(
                 > 0;
         }
         Some(true) => {
+            if current == Role::Owner && !acts_on(write.acting_as, current) {
+                let suspended: bool = sqlx::query_scalar(
+                    "SELECT suspended_at IS NOT NULL FROM hekatekey_memberships \
+                     WHERE org_id = $1 AND user_id = $2",
+                )
+                .bind(org_id)
+                .bind(user_id)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(store_err)?;
+                if suspended {
+                    return Err(ScimStoreError::OwnerProtected);
+                }
+            }
             outcome.reactivated = sqlx::query(
                 "UPDATE hekatekey_memberships SET suspended_at = NULL \
                  WHERE org_id = $1 AND user_id = $2 AND suspended_at IS NOT NULL",

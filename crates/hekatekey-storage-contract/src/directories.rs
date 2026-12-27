@@ -92,6 +92,7 @@ fn user(name: &str, email: Option<&str>) -> UserWrite {
         account_email: AccountEmail::Set(email.map(str::to_string)),
         account_display_name: Some("Ada".into()),
         acting_as: Role::Admin,
+        required_actions: Vec::new(),
     }
 }
 

@@ -511,7 +511,7 @@ impl SamlProviderStore for PgSamlStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?;
-        if row.is_some() && input.entity_id != provider.entity_id {
+        if row.is_some() && !input.keeps_subjects(provider) {
             sqlx::query("DELETE FROM hekatekey_saml_federated_identities WHERE provider_id = $1")
                 .bind(provider.id)
                 .execute(&mut *tx)

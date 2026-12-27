@@ -22,9 +22,9 @@ use uuid::Uuid;
 
 use super::oidc::org_slug_value;
 use super::{
-    of_one_moment, owners, password_reset, BROKER_LINKS, FEDERATED_IDENTITIES, GROUP_MEMBERS,
-    KEYCLOAK_ROLE_MAPPINGS, MEMBERSHIPS, ORGANIZATIONS, SAML_LINKS, SCIM_USERS, USERS,
-    USER_ATTRIBUTES,
+    of_one_moment, owners, password_reset, session, BROKER_LINKS, FEDERATED_IDENTITIES,
+    GROUP_MEMBERS, KEYCLOAK_ROLE_MAPPINGS, MEMBERSHIPS, ORGANIZATIONS, SAML_LINKS, SCIM_USERS,
+    USERS, USER_ATTRIBUTES,
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
@@ -47,7 +47,7 @@ fn organization_from(document: &Document) -> Result<Organization, Error> {
     })
 }
 
-fn user_from(document: &Document) -> Result<User, Error> {
+pub(super) fn user_from(document: &Document) -> Result<User, Error> {
     Ok(User {
         user_id: document.uuid("_id")?,
         email: document.opt_text("email")?,
@@ -340,6 +340,7 @@ async fn end_membership(
     org_id: Uuid,
     user_id: Uuid,
 ) -> Result<Option<Pending>, TxError> {
+    session::end_former_member_sign_ins(tx, org_id, user_id).await?;
     let of_member = doc! { "org_id": uuid(org_id), "user_id": uuid(user_id) };
     if tx.delete(MEMBERSHIPS, of_member.clone()).await? == 0 {
         return Err(no_member(org_id, user_id).into());

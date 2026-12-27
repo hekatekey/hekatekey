@@ -43,8 +43,8 @@ use super::org::{
 use super::password_reset::end_links_to_other_addresses;
 use super::{
     in_live_org, of_one_moment, BROKER_LINKS, FEDERATED_IDENTITIES, GROUPS, GROUP_MEMBERS,
-    MEMBERSHIPS, ORGANIZATIONS, PLATFORM_ADMINS, SAML_LINKS, SCIM_TOKENS, SCIM_USERS, USERS,
-    USER_ATTRIBUTES,
+    MEMBERSHIPS, ORGANIZATIONS, PLATFORM_ADMINS, SAML_LINKS, SCIM_TOKENS, SCIM_USERS,
+    SESSION_ACTIVITY, USERS, USER_ATTRIBUTES,
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
@@ -168,19 +168,22 @@ fn guard_owner_identity(
     let emails_changed = match existing_doc {
         Some(doc) => doc.get("emails") != write.document.get("emails"),
         None => {
-            let next_emails: Vec<String> = write
-                .document
-                .get("emails")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|e| e.get("value").and_then(Value::as_str))
-                .map(|s| s.trim().to_ascii_lowercase())
-                .collect();
+            let next_emails: Option<Vec<String>> = match write.document.get("emails") {
+                None => Some(Vec::new()),
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .map(|e| {
+                        e.get("value")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase())
+                    })
+                    .collect(),
+                Some(_) => None,
+            };
             let expected: Vec<String> = account_email
                 .map(|s| vec![s.trim().to_ascii_lowercase()])
                 .unwrap_or_default();
-            next_emails != expected
+            next_emails.as_deref() != Some(expected.as_slice())
         }
     };
     if emails_changed {
@@ -265,28 +268,49 @@ async fn apply_membership_changes(
     current: Role,
     write: &UserWrite,
     at: chrono::DateTime<chrono::Utc>,
-) -> Result<UserUpdate, TxError> {
+) -> Result<Result<UserUpdate, ScimStoreError>, TxError> {
     let mut outcome = UserUpdate::default();
     let mut changes = Document::new();
     if let Some(role) = write.role.filter(|role| *role != current) {
         changes.insert("role", role.as_str());
         outcome.role_changed = true;
     }
+    let id = member_id(org_id, user_id);
     let currently_suspended = member_doc.opt_at("suspended_at")?.is_some();
     match write.active {
         Some(false) if !currently_suspended => {
             changes.insert("suspended_at", micros(at));
-            let since = first_after(at, member_doc.opt_at("sign_ins_since")?);
+            let org_since = tx
+                .find(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
+                .await?
+                .map(|d| d.opt_at("sign_ins_since"))
+                .transpose()?
+                .flatten();
+            let activity_since = tx
+                .find(SESSION_ACTIVITY, doc! { "_id": &id })
+                .await?
+                .map(|d| d.opt_at("sign_ins_since"))
+                .transpose()?
+                .flatten();
+            let since = first_after(
+                at,
+                member_doc
+                    .opt_at("sign_ins_since")?
+                    .max(activity_since)
+                    .max(org_since),
+            );
             changes.insert("sign_ins_since", micros(since));
             outcome.deactivated = true;
         }
         Some(true) if currently_suspended => {
+            if current == Role::Owner && !acts_on(write.acting_as, current) {
+                return Ok(Err(ScimStoreError::OwnerProtected));
+            }
             changes.insert("suspended_at", Bson::Null);
             outcome.reactivated = true;
         }
         _ => {}
     }
-    let id = member_id(org_id, user_id);
     if changes.is_empty() {
         tx.touch(MEMBERSHIPS, id).await?;
     } else {
@@ -295,7 +319,7 @@ async fn apply_membership_changes(
     }
     // Note: when DirectoryStore is added on MongoDB, update the directory
     // suspension state here when outcome.deactivated || outcome.reactivated.
-    Ok(outcome)
+    Ok(Ok(outcome))
 }
 
 async fn group_name_taken(
@@ -1018,7 +1042,7 @@ impl ScimStore for MongoScimStore {
                             ) {
                                 return Ok(Err(err));
                             }
-                            apply_membership_changes(
+                            if let Err(err) = apply_membership_changes(
                                 tx,
                                 org_id,
                                 user_id,
@@ -1027,7 +1051,10 @@ impl ScimStore for MongoScimStore {
                                 write,
                                 at,
                             )
-                            .await?;
+                            .await?
+                            {
+                                return Ok(Err(err));
+                            }
                             if !user_name_value(&[&org_str, &write.user_name_key])
                                 .try_claim(tx, &user_id.to_string())
                                 .await?
@@ -1310,7 +1337,12 @@ impl ScimStore for MongoScimStore {
             }
 
             let mut outcome =
-                apply_membership_changes(tx, org_id, user_id, &member_doc, role, write, at).await?;
+                match apply_membership_changes(tx, org_id, user_id, &member_doc, role, write, at)
+                    .await?
+                {
+                    Ok(outcome) => outcome,
+                    Err(err) => return Ok(Err(err)),
+                };
             if let Some(hash) = &write.password_hash {
                 replace_password(tx, user_id, hash, write.keep_passwords, None).await?;
                 outcome.password_changed = true;
@@ -1397,6 +1429,7 @@ impl ScimStore for MongoScimStore {
                 None => false,
             };
             let of_member = doc! { "org_id": uuid(org_id), "user_id": uuid(user_id) };
+            super::session::end_former_member_sign_ins(tx, org_id, user_id).await?;
             tx.delete(MEMBERSHIPS, of_member.clone()).await?;
             tx.delete(GROUP_MEMBERS, of_member.clone()).await?;
             if let Some(scim) = &scim_doc {

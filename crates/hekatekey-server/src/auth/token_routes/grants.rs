@@ -1,5 +1,6 @@
 use super::*;
 use crate::auth::evidence::{self, Evidence};
+use crate::auth::required_actions;
 use crate::auth::routes::{try_start_session, SignedIn};
 
 // ── first pair from a session ────────────────────────────────────────────
@@ -51,6 +52,7 @@ pub async fn session_token(
     if cookie_session != Some(user.session_id) {
         return Err(unauthorized().into());
     }
+    required_actions::require_none(auth, user.org_id, user.user_id).await?;
     let session = auth
         .sessions
         .get_session(user.session_id)
@@ -987,8 +989,27 @@ pub(crate) async fn operator_password_grant(
         .into());
     }
     let organizations = crate::auth::routes::active_organizations(auth, user.user_id).await?;
-    let Some(org_id) = organizations.first().map(|o| o.organization_id) else {
+    if organizations.is_empty() {
         return Err(OAuthError::invalid_grant("this account belongs to no organization").into());
+    }
+    // The first that asks nothing of them: what one organization asks of its
+    // members does not keep an operator out of the deployment. Except a new
+    // password or factor that somebody told them to set.
+    let mut open = None;
+    let mut asked = Vec::new();
+    for organization in &organizations {
+        let org_id = organization.organization_id;
+        let there = required_actions::outstanding(auth, org_id, user.user_id).await?;
+        if there.is_empty() {
+            open = open.or(Some(org_id));
+        }
+        asked.extend(there.into_iter().map(|action| (org_id, action)));
+    }
+    if required_actions::credentials_demanded(auth, user.user_id, &asked).await? {
+        open = None;
+    }
+    let Some(org_id) = open else {
+        return Err(OAuthError::invalid_grant(required_actions::NOT_SET_UP).into());
     };
     let membership = auth
         .orgs

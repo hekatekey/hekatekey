@@ -39,6 +39,7 @@ const STILL_SQL: &[&str] = &[
     "oidc_e2e",
     "password_grant_e2e",
     "realm_policies_e2e",
+    "required_actions_e2e",
     "revocation_e2e",
     "saml_providers_e2e",
     "saml_routes_e2e",
@@ -303,7 +304,9 @@ mod tests {
             let path = format!("{}/tests/{file}.rs", env!("CARGO_MANIFEST_DIR"));
             let source = std::fs::read_to_string(&path).expect(&path);
             assert!(
-                source.contains("sqlx") || source.contains("isolated_pool"),
+                source.contains("sqlx")
+                    || source.contains("isolated_pool")
+                    || source.contains(".sql("),
                 "{file}"
             );
         }

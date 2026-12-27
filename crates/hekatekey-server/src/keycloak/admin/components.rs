@@ -361,7 +361,9 @@ pub(super) async fn create(
             .iter()
             .find(|stored| stored.component.is_directory() && stored.component.id == parent)
             .ok_or_else(|| KcError::bad_request("the mapper's directory does not exist"))?;
+        admin.check_vouching()?;
         check_email_trust(&admin, &parent.component)?;
+        check_linked_users(&state, &admin, &realm, &parent.component.id).await?;
         let mut mappers = plain(&existing);
         mappers.push(component.clone());
         check(
@@ -494,7 +496,9 @@ pub(super) async fn update(
         }
         let parent = old.parent_id.as_deref().unwrap_or_default();
         let (parent, _) = find(&state, org_id, parent).await?;
+        admin.check_vouching()?;
         check_email_trust(&admin, &parent.component)?;
+        check_linked_users(&state, &admin, &realm, &parent.component.id).await?;
         let has_password = parent.secret.is_some();
         check(&state, org_id, &parent.component, &mappers, has_password)?;
     }
@@ -651,7 +655,9 @@ pub(super) async fn delete(
         remove_members(&state, &admin, &realm, client, &id).await?;
     } else if let Some(parent) = &stored.component.parent_id {
         let (parent, _) = find(&state, org_id, parent).await?;
+        admin.check_vouching()?;
         check_email_trust(&admin, &parent.component)?;
+        check_linked_users(&state, &admin, &realm, &parent.component.id).await?;
     }
     if !store(&state)?.delete_component(org_id, &id).await? {
         return Err(not_found());
@@ -1009,6 +1015,7 @@ pub(super) async fn release_name(
         account_email: AccountEmail::Set(None),
         account_display_name: None,
         acting_as: admin.acting_as,
+        required_actions: Vec::new(),
     };
     let written = scim.update_user(org_id, user, current.revision, &write);
     written.await.map_err(|e| match e {

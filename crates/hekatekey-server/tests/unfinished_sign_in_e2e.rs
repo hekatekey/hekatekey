@@ -401,6 +401,9 @@ async fn a_session_that_proves_no_more_changes_no_credential() {
         return;
     };
     let world = &ann.world;
+    let delete = "/authentication/required-actions/delete_account";
+    let enabled = world.admin(Method::PUT, delete, json!({ "enabled": true }));
+    assert_eq!(enabled.await.status, 204);
     let storage = world.app.state.storage();
     let user = ann.id.parse().unwrap();
     let passkey = storage.webauthn.create_credential(NewWebAuthnCredential {

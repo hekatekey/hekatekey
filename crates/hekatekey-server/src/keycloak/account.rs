@@ -375,11 +375,16 @@ fn document_text<'a>(record: &'a ScimUserRecord, path: &[&str]) -> Option<&'a st
     value.as_str()
 }
 
+/// The member's email in the realm.
+pub(crate) fn email(record: &ScimUserRecord) -> Option<String> {
+    super::admin::users::email(record)
+}
+
 /// The editable profile: `email`, `firstName`, `lastName` (what the
 /// `UPDATE_PROFILE` page shows).
 pub(crate) fn profile_fields(record: &ScimUserRecord) -> Value {
     json!({
-        "email": super::admin::users::email(record),
+        "email": email(record),
         "firstName": document_text(record, &["name", "givenName"]),
         "lastName": document_text(record, &["name", "familyName"]),
     })
@@ -505,6 +510,17 @@ pub(crate) fn scim_error(e: hekatekey_identity::scim::ScimError) -> ApiError {
     ApiError::new(status, e.detail)
 }
 
+/// Whether a directory of `org_id` keeps `user_id`.
+async fn is_directorys(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<bool, ApiError> {
+    let link = crate::ldap::password::link_of(state, user_id).await;
+    let link = link.map_err(|e| crate::internal_error("reading a directory's user", e))?;
+    Ok(link.is_some_and(|link| link.org_id == org_id))
+}
+
 /// Update `email`, `firstName` and `lastName` from a UserRepresentation, as
 /// Keycloak's default user profile validates them (all three required, the
 /// email well-formed); the user name is read-only (it follows the email with
@@ -565,13 +581,27 @@ pub(crate) async fn update_profile(
     let settings = state.org_settings(org_id).await?;
     // The user name is the account's email, so it changes with it or not at
     // all (`DefaultAttributes.java:446`). Keycloak keeps both silently where
-    // the user may not change them; here the change is refused.
+    // the user may not change them; here the change is refused. A directory
+    // names its own members.
     let email = email.to_ascii_lowercase();
-    let changes_email = record
-        .email
-        .as_deref()
-        .is_none_or(|current| !current.eq_ignore_ascii_case(&email));
-    if !acting_as.can_manage() && changes_email {
+    let same_email = self::email(&record).is_some_and(|own| own.eq_ignore_ascii_case(&email));
+    let changes_email = !same_email
+        || record
+            .email
+            .as_deref()
+            .is_none_or(|current| !current.eq_ignore_ascii_case(&email));
+    let renames = settings.registration_email_as_username
+        && !same_email
+        && !is_directorys(state, org_id, user_id).await?;
+    // Confirmed as it is: a directory that keeps it takes no change, not even
+    // of the letter case.
+    let same = document_text(&record, &["name", "givenName"]) == Some(first.as_str())
+        && document_text(&record, &["name", "familyName"]) == Some(last.as_str())
+        && same_email;
+    if same {
+        return Ok(Ok(()));
+    }
+    if !acting_as.can_manage() && !same_email {
         return Ok(Err(vec![FieldError {
             field: "email",
             message: "error-user-attribute-read-only",
@@ -580,11 +610,10 @@ pub(crate) async fn update_profile(
     if changes_email {
         // Links to reset the password go to the account's email.
         if let Some(session_id) = session_id {
-            let evidence = Evidence::by_session(state, user_id, session_id).await?;
+            let evidence = Evidence::by_session(state, user_id, session_id, Some(org_id)).await?;
             evidence.ok_or_else(evidence::ended)?;
         }
     }
-    let renames = settings.registration_email_as_username && changes_email;
     if renames {
         operations.push(replace("userName", Value::String(email.clone())));
     } else if record.provisioned.is_none() {

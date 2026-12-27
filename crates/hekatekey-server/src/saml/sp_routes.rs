@@ -36,10 +36,11 @@ use super::{audit_saml, effective_base_url, group_sync, provider_metadata, resol
 use crate::auth::evidence::{self, Evidence};
 use crate::auth::federated::{self, FederatedFlow, AMR_FEDERATED};
 use crate::auth::login_hardening::ClientContext;
-use crate::auth::routes::{start_session, SignedIn};
+use crate::auth::routes::SignedIn;
 use crate::broker::account::{self, Protocol, Refusal, Voucher};
 use crate::oauth::{interaction, no_store};
 use crate::state::HekatekeyState;
+use crate::ui::render;
 use crate::{internal_error, ApiError, ErrorResponse};
 
 const AUTHN_REQUEST_TTL_MINUTES: i64 = 10;
@@ -421,7 +422,11 @@ async fn accept(
 
     // 5. Find, link or provision the account, and check its standing.
     let began_at = evidence::begin(state).await?;
-    let identity = upstream_identity(&assertion);
+    let principal = assertion.principal(&provider.settings.principal);
+    let subject = principal.ok_or_else(|| {
+        bad_request("the SAML assertion does not say in one value of a usable length which user it is about")
+    })?;
+    let identity = upstream_identity(&assertion, subject);
     let resolved = account::resolve(
         state,
         ctx,
@@ -484,18 +489,49 @@ async fn accept(
         remember_me: interaction.as_ref().is_some_and(|i| i.state.remember_me),
         proof: held,
     };
-    let session = start_session(state, user_id, org_id, ctx, &signed_in).await?;
+    let waiting = interaction.as_ref();
+    let started = account::start_session(state, ctx, org_id, user_id, &signed_in, waiting);
+    let session = match started.await {
+        Ok(session) => session,
+        // The user is in a browser, with nothing here to go on to.
+        Err(e) if waiting.is_none() && e.status() == StatusCode::FORBIDDEN => {
+            let what = json!({
+                "providerId": provider.id,
+                "alias": provider.alias,
+                "reason": e.message(),
+            });
+            let event = AuditEventType::SamlLoginFailed;
+            audit_saml(state, event, org_id, None, Some(user_id), ctx, what).await;
+            let locale = render::locale_for(headers, &[], None);
+            let key = "error.sign_in_elsewhere";
+            let page =
+                render::error_page(state, headers, Some(org_id), locale, "access_denied", key);
+            let mut response = page.await;
+            if let Some(request) = &request {
+                let cookie = federated::clear_binding_cookie(
+                    FederatedFlow::Saml,
+                    &request.request_id,
+                    secure,
+                );
+                response.headers_mut().append(header::SET_COOKIE, cookie);
+            }
+            return Ok(response);
+        }
+        Err(e) => return Err(e.into()),
+    };
     // The session lasts from now on, but the user may have signed in to the
     // provider long before.
     signed_in.auth_time = authn_instant.min(now);
-    state
-        .provider
-        .oidc
-        .set_session_authentication(session.session_id, signed_in.auth_time, &signed_in.amr)
-        .await
-        .map_err(|e| internal_error("recording the session's authentication", e))?;
+    let id = session.as_ref().map(|session| session.session_id);
+    if let Some(id) = id {
+        state
+            .provider
+            .oidc
+            .set_session_authentication(id, signed_in.auth_time, &signed_in.amr)
+            .await
+            .map_err(|e| internal_error("recording the session's authentication", e))?;
+    }
     if let Some(interaction) = &mut interaction {
-        let id = session.session_id;
         account::authenticate(state, interaction, org_id, user_id, id, signed_in, evidence).await?;
     }
     audit_saml(
@@ -515,14 +551,16 @@ async fn accept(
         }),
     )
     .await;
-    crate::ssf::events::session_established(state, user_id, org_id, session.session_id, None).await;
+    if let Some(id) = id {
+        crate::ssf::events::session_established(state, user_id, org_id, id, None).await;
+    }
 
     // Where this server meant to go, for a request of its own.
     let target = match &request {
         Some(request) => request.relay_state.clone(),
         None => form.relay_state.as_deref().and_then(validate_return_to),
     };
-    let mut cookies = vec![session.cookie];
+    let mut cookies: Vec<_> = session.map(|session| session.cookie).into_iter().collect();
     if let Some(request) = &request {
         cookies.push(federated::clear_binding_cookie(
             FederatedFlow::Saml,
@@ -536,11 +574,14 @@ async fn accept(
     Ok(response)
 }
 
-/// The user the assertion names. Its email is an attribute, or the NameID
+/// The user `subject` the assertion is about. Its email is an attribute, or the NameID
 /// when its format says it is one; what merely looks like one is not. SAML
 /// has no word for a verified email: whether the provider's is taken is the
 /// administrator's decision (`linkByEmail`).
-fn upstream_identity(assertion: &ValidatedSamlAssertion) -> VerifiedUpstreamIdentity {
+fn upstream_identity(
+    assertion: &ValidatedSamlAssertion,
+    subject: &str,
+) -> VerifiedUpstreamIdentity {
     let email = assertion
         .email
         .as_deref()
@@ -557,7 +598,7 @@ fn upstream_identity(assertion: &ValidatedSamlAssertion) -> VerifiedUpstreamIden
         (!names.is_empty()).then(|| names.join(" "))
     });
     VerifiedUpstreamIdentity {
-        subject: assertion.name_id.clone(),
+        subject: subject.to_string(),
         former_subject: None,
         email,
         email_verified: true,

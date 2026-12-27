@@ -52,6 +52,7 @@
 //! SCIM write) against the one the caller read: a caller does
 //! read-modify-write and retries on [`ScimStoreError::RevisionMismatch`].
 
+use crate::required_actions::RequiredAction;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
@@ -222,6 +223,9 @@ pub struct UserWrite {
     /// federated session write as [`Role::Admin`] at most: an owner's email
     /// and password are not theirs to change (`crate::admin::acts_on`).
     pub acting_as: Role,
+    /// What a create demands of the member, over the organization's default
+    /// actions. An update demands nothing.
+    pub required_actions: Vec<RequiredAction>,
 }
 
 /// What a create did.

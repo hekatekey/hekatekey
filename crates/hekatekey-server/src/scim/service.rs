@@ -12,6 +12,7 @@ use hekatekey_identity::admin::acts_on;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::ldap::config::EditMode;
 use hekatekey_identity::refresh::FamilyRevocationReason;
+use hekatekey_identity::required_actions::RequiredAction;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::rules::OrgRuleViolation;
 use hekatekey_identity::scim::patch;
@@ -367,6 +368,7 @@ impl UserInput {
             account_email,
             account_display_name: account_display_name(self),
             acting_as: caller.acting_as,
+            required_actions: Vec::new(),
         }
     }
 }
@@ -517,6 +519,15 @@ async fn after_user_update(
 
 /// POST /Users.
 pub(crate) async fn create_user(ctx: &Ctx, body: &Value) -> Result<Outcome, ScimError> {
+    create_user_who_must(ctx, body, &[]).await
+}
+
+/// [`create_user`], who is not there without `required_actions` to do.
+pub(crate) async fn create_user_who_must(
+    ctx: &Ctx,
+    body: &Value,
+    required_actions: &[RequiredAction],
+) -> Result<Outcome, ScimError> {
     ctx.caller.require_write()?;
     let object = body
         .as_object()
@@ -533,7 +544,8 @@ pub(crate) async fn create_user(ctx: &Ctx, body: &Value) -> Result<Outcome, Scim
         Some(password) => Some(hash_new_password(ctx, holder, password).await?),
         None => None,
     };
-    let write = input.write(&ctx.caller, password_hash, AccountEmail::Set(email));
+    let mut write = input.write(&ctx.caller, password_hash, AccountEmail::Set(email));
+    write.required_actions = required_actions.to_vec();
     let created = ctx
         .store()
         .create_user(ctx.caller.org_id, &write)

@@ -261,7 +261,8 @@ async fn require_lasting_sign_in(
     state: &HekatekeyState,
     user: &CurrentUser,
 ) -> Result<(), ApiError> {
-    let evidence = Evidence::by_session(state, user.user_id, user.session_id).await?;
+    let evidence =
+        Evidence::by_session(state, user.user_id, user.session_id, Some(user.org_id)).await?;
     evidence.map(|_| ()).ok_or_else(sign_in_again)
 }
 

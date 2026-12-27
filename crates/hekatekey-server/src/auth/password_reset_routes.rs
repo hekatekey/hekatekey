@@ -37,7 +37,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{Duration, Utc};
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::mailer::{password_reset_email, public_link};
+use hekatekey_identity::mailer::{password_reset_email, public_link, EmailMessage};
 use hekatekey_identity::org_store::User;
 use hekatekey_identity::password_reset::{
     generate_password_reset_token, hash_password_reset_token, is_well_formed_password_reset_token,
@@ -159,7 +159,7 @@ pub async fn forgot_password(
             super::sign_in_name::resolve(&auth, body.organization_id, &name).await
         {
             let sent = match link_ttl(&auth, body.organization_id, user.user_id).await {
-                Ok(ttl) => issue_password_reset(&auth, &user, ttl).await,
+                Ok(ttl) => issue_password_reset(&auth, &user, ttl, &password_reset_email).await,
                 Err(e) => Err(e),
             };
             match sent {
@@ -246,11 +246,13 @@ async fn is_theirs(auth: &HekatekeyState, reset: &PasswordReset) -> Result<bool,
     Ok(address.is_some_and(|address| address.to_lowercase() == reset.email.to_lowercase()))
 }
 
-/// Everything `forgot` does after answering.
+/// Everything `forgot` does after answering. `message`: what to send to an
+/// address, with the link and the minutes it is good for.
 pub(crate) async fn issue_password_reset(
     auth: &HekatekeyState,
     user: &User,
     lasting: Duration,
+    message: &(dyn Fn(&str, &str, i64) -> EmailMessage + Sync),
 ) -> Result<ResetMail, ApiError> {
     let email = address_of(auth, user).await?;
     let Some(email) = email.as_deref() else {
@@ -306,7 +308,7 @@ pub(crate) async fn issue_password_reset(
         .map_err(|e| internal_error("password reset: creating the token", e))?;
 
     let link = public_link(base_url, &password_reset_path(&token));
-    let message = password_reset_email(email, &link, lasting.num_minutes());
+    let message = message(email, &link, lasting.num_minutes());
     mailer
         .send(&message)
         .await
@@ -427,6 +429,7 @@ pub async fn reset_password(
     // A successful reset proves control of the address and ends any
     // lockout the forgotten password caused.
     super::login_hardening::clear_after_reset(auth, reset.user_id).await;
+    super::required_actions::password_reset(auth, &client, reset.user_id).await;
     if let Err(e) = auth
         .provider
         .oidc

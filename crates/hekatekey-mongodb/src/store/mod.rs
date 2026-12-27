@@ -1,5 +1,6 @@
 //! The storage traits of `hekatekey-identity`.
 
+mod admin;
 mod agent;
 mod audit;
 mod authorization;
@@ -28,6 +29,7 @@ mod replay;
 pub(crate) mod saml;
 mod saml_key;
 pub(crate) mod scim;
+pub(crate) mod session;
 pub(crate) mod settings;
 pub(crate) mod signing_key;
 mod ui;
@@ -43,6 +45,7 @@ use crate::db::{db_error, Db};
 use crate::tx::{Tx, TxError};
 use crate::value::{date, uuid, Fields};
 
+pub use admin::MongoAdminStore;
 pub use agent::MongoAgentStore;
 pub use audit::MongoAuditStore;
 pub use authorization::MongoAuthorizationStore;
@@ -72,6 +75,7 @@ pub use registration::MongoInitialAccessTokenStore;
 pub use replay::{MongoJwtReplayStore, MongoSubjectSaltStore};
 pub use saml::MongoSamlStore;
 pub use scim::MongoScimStore;
+pub use session::MongoSessionStore;
 pub use settings::MongoSettingsStore;
 pub use signing_key::MongoSigningKeyStore;
 pub use ui::MongoUiStore;
@@ -188,6 +192,7 @@ pub(crate) const KEYCLOAK_ROLE_COMPOSITES: &str = "keycloak_role_composites";
 pub(crate) const KEYCLOAK_ROLE_MAPPINGS: &str = "keycloak_role_mappings";
 pub(crate) const SERVICE_ACCOUNTS: &str = "service_accounts";
 pub(crate) const SERVICE_ACCOUNT_GROUPS: &str = "service_account_groups";
+pub(crate) const SESSION_ACTIVITY: &str = "session_activity";
 
 /// How long a code or a request is kept after it expired: one presented late is
 /// then still answered as expired, denied or used, and not as unknown.

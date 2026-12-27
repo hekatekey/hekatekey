@@ -519,6 +519,7 @@ pub fn validate_saml_response_xml(
 
     // 11. Extract attributes from <saml:AttributeStatement>.
     let mut attributes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut friendly_attributes: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for attr_stmt in assertion.children().filter(|c| {
         c.is_element()
             && c.tag_name().namespace() == Some(NS_SAML)
@@ -547,12 +548,20 @@ pub fn validate_saml_response_xml(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
-            if !values.is_empty() {
-                attributes
+            if values.is_empty() {
+                continue;
+            }
+            let friendly_name = attr.attribute("FriendlyName").map(str::trim);
+            if let Some(name) = friendly_name.filter(|name| !name.is_empty()) {
+                friendly_attributes
                     .entry(name.to_string())
                     .or_default()
-                    .extend(values);
+                    .extend(values.iter().cloned());
             }
+            attributes
+                .entry(name.to_string())
+                .or_default()
+                .extend(values);
         }
     }
 
@@ -623,6 +632,7 @@ pub fn validate_saml_response_xml(
         display_name,
         groups,
         attributes,
+        friendly_attributes,
         authn_instant,
         not_on_or_after: effective_not_on_or_after,
         accepted_until: effective_not_on_or_after + skew,

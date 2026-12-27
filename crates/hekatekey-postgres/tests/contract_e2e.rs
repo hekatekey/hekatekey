@@ -16,7 +16,7 @@ use hekatekey_storage_contract::pages::PagesStores;
 use hekatekey_storage_contract::passkeys::PasskeyStores;
 use hekatekey_storage_contract::saml::{SamlSessionStores, SamlStores};
 use hekatekey_storage_contract::webauthn::WebAuthnStores;
-use hekatekey_storage_contract::{DirectoryStores, MemberNameStores, Stores};
+use hekatekey_storage_contract::{DirectoryStores, MemberNameStores, RequiredActionStores, Stores};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
 use uuid::Uuid;
@@ -93,6 +93,18 @@ async fn open_directories() -> Option<(DirectoryStores, TestDb)> {
         admin: storage.admin,
         groups: storage.groups,
         scim: storage.scim,
+    };
+    Some((stores, db))
+}
+
+async fn open_required_actions() -> Option<(RequiredActionStores, TestDb)> {
+    let (storage, db) = scratch().await?;
+    let stores = RequiredActionStores {
+        orgs: storage.orgs,
+        provisioner: storage.provisioner,
+        scim: storage.scim,
+        required_actions: storage.required_actions.expect("PostgreSQL has them"),
+        oidc: storage.oidc,
     };
     Some((stores, db))
 }
@@ -198,6 +210,7 @@ hekatekey_storage_contract::identity_contract!(open);
 hekatekey_storage_contract::configuration_contract!(open_configuration);
 hekatekey_storage_contract::member_name_contract!(open_member_names);
 hekatekey_storage_contract::directory_contract!(open_directories);
+hekatekey_storage_contract::required_action_contract!(open_required_actions);
 hekatekey_storage_contract::installation_contract!(open_installation);
 hekatekey_storage_contract::keycloak_contract!(open);
 hekatekey_storage_contract::logout_contract!(open_logout);
@@ -425,6 +438,7 @@ async fn a_member_goes_with_the_account_while_signing_in() {
                         account_email: AccountEmail::Keep,
                         account_display_name: None,
                         acting_as: hekatekey_identity::role::Role::Owner,
+                        required_actions: Vec::new(),
                     };
                     stores.scim.update_user(org, user, 1, &write).await.is_ok()
                 }
