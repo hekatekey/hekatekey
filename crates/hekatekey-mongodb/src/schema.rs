@@ -40,6 +40,9 @@ const LEASE: &str = "migrate";
 /// Longer than creating one index takes, which on Firestore is about a minute.
 const LEASE_DURATION: Duration = Duration::from_secs(300);
 
+/// Maximum number of indexes created concurrently within one schema step.
+const MAX_CONCURRENT_INDEXES: usize = 16;
+
 /// What one version adds.
 struct Step {
     collections: &'static [&'static str],
@@ -455,9 +458,19 @@ async fn run(db: &Db, lease: &Lease) -> Result<(), Error> {
         for collection in step.collections {
             create(db, collection).await?;
         }
-        for index in step.indexes {
-            create_index(db, index).await?;
+        let mut creating = tokio::task::JoinSet::new();
+        let mut remaining = step.indexes.iter();
+        for idx in remaining.by_ref().take(MAX_CONCURRENT_INDEXES) {
+            let db = db.clone();
+            creating.spawn(async move { create_index(&db, idx).await });
+        }
+        while let Some(joined) = creating.join_next().await {
+            joined.map_err(|e| Error::Internal(format!("index creation task failed: {e}")))??;
             keep(lease).await?;
+            if let Some(idx) = remaining.next() {
+                let db = db.clone();
+                creating.spawn(async move { create_index(&db, idx).await });
+            }
         }
         // `$max`: a slow instance never takes the version back.
         db.collection::<Document>(SCHEMA)
@@ -480,6 +493,7 @@ async fn keep(lease: &Lease) -> Result<(), Error> {
 }
 
 async fn create_index(db: &Db, index: &Index) -> Result<(), Error> {
+    const INDEX_ALREADY_EXISTS: i32 = 68;
     let keys: Document = index
         .keys
         .iter()
@@ -490,11 +504,21 @@ async fn create_index(db: &Db, index: &Index) -> Result<(), Error> {
         .expire_after(expires.then_some(Duration::ZERO))
         .build();
     let model = IndexModel::builder().keys(keys).options(options).build();
-    db.collection::<Document>(index.collection)
+    match db
+        .collection::<Document>(index.collection)
         .create_index(model)
         .await
-        .map_err(db_error)?;
-    Ok(())
+    {
+        Err(e)
+            if matches!(
+                e.kind.as_ref(),
+                ErrorKind::Command(c) if c.code == INDEX_ALREADY_EXISTS
+            ) =>
+        {
+            Ok(())
+        }
+        result => result.map(|_| ()).map_err(db_error),
+    }
 }
 
 async fn create(db: &Db, collection: &str) -> Result<(), Error> {

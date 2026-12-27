@@ -3,11 +3,13 @@
 //!
 //! The scheme of `database_url` chooses the backend.
 
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use hekatekey_identity::storage::Storage;
 use hekatekey_postgres::PgConnectOptions;
 use hekatekey_server::outbound::{to_pem, Outbound};
+use uuid::Uuid;
 
 /// The schemes [`open`] understands.
 const SUPPORTED: &str = "postgres://, mongodb://, or mongodb+srv://";
@@ -17,7 +19,7 @@ const SUPPORTED: &str = "postgres://, mongodb://, or mongodb+srv://";
 pub async fn open(url: &str, max_connections: u32, outbound: &Outbound) -> Result<Storage, String> {
     match url.split_once("://").map(|(scheme, _)| scheme) {
         Some("postgres" | "postgresql") => postgres(url, max_connections, outbound).await,
-        Some("mongodb" | "mongodb+srv") => mongodb(url, max_connections).await,
+        Some("mongodb" | "mongodb+srv") => mongodb(url, max_connections, outbound).await,
         // The URL may carry a password: name the scheme only.
         Some(scheme) => Err(format!(
             "no storage backend for `{scheme}://`: the database URL must start with {SUPPORTED}"
@@ -68,10 +70,56 @@ async fn postgres(url: &str, max_connections: u32, outbound: &Outbound) -> Resul
     Ok(hekatekey_postgres::storage(pool))
 }
 
-async fn mongodb(url: &str, max_connections: u32) -> Result<Storage, String> {
-    let options = hekatekey_mongodb::connect::options(url, max_connections)
+struct TempCaFile(PathBuf);
+
+impl Drop for TempCaFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn mongodb_options(
+    url: &str,
+    max_connections: u32,
+    outbound: &Outbound,
+) -> Result<
+    (
+        hekatekey_mongodb::connect::ClientOptions,
+        Option<TempCaFile>,
+    ),
+    String,
+> {
+    let mut options = hekatekey_mongodb::connect::options(url, max_connections)
         .await
         .map_err(|e| e.to_string())?;
+    if outbound.trusted_cas().is_empty() {
+        return Ok((options, None));
+    }
+    let Some(existing_ca) = hekatekey_mongodb::connect::tls_ca_file(&options) else {
+        return Ok((options, None));
+    };
+    let mut pem = to_pem(outbound.trusted_cas());
+    if let Some(path) = existing_ca {
+        let own = std::fs::read_to_string(path).map_err(|e| {
+            format!(
+                "reading the database URL's tlsCAFile {}: {e}",
+                path.display()
+            )
+        })?;
+        if !pem.ends_with('\n') {
+            pem.push('\n');
+        }
+        pem.push_str(&own);
+    }
+    let temp_path = std::env::temp_dir().join(format!("hekatekey-mongo-ca-{}.pem", Uuid::new_v4()));
+    std::fs::write(&temp_path, pem)
+        .map_err(|e| format!("writing merged MongoDB CA bundle: {e}"))?;
+    hekatekey_mongodb::connect::set_tls_ca_file(&mut options, temp_path.clone());
+    Ok((options, Some(TempCaFile(temp_path))))
+}
+
+async fn mongodb(url: &str, max_connections: u32, outbound: &Outbound) -> Result<Storage, String> {
+    let (options, _ca_guard) = mongodb_options(url, max_connections, outbound).await?;
     let db = hekatekey_mongodb::connect::open(options)
         .await
         .map_err(|e| format!("connecting to the database: {e}"))?;

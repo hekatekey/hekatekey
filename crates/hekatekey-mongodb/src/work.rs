@@ -421,7 +421,12 @@ impl Pending {
         Ok(())
     }
 
-    async fn delete_all(&self, db: &Db, collection: &str, filter: &Document) -> Result<(), Error> {
+    pub(crate) async fn delete_all(
+        &self,
+        db: &Db,
+        collection: &str,
+        filter: &Document,
+    ) -> Result<(), Error> {
         loop {
             let ids = ids(db, collection, filter.clone()).await?;
             if ids.is_empty() {

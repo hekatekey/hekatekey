@@ -325,11 +325,141 @@ async fn ssf_streams_fanout_poll_push_and_set_keys_round_trip() {
         .await
         .unwrap()
         .is_none());
+    assert!(stores.ssf.list_streams(org, None).await.unwrap().is_empty());
+    assert!(stores
+        .ssf
+        .list_subjects(&s1.stream_id)
+        .await
+        .unwrap()
+        .is_empty());
     let report = MongoPruner::new(test.db.clone())
         .prune_expired(Utc::now() + Duration::minutes(15))
         .await
         .unwrap();
     assert!(report.total_deleted >= 1);
+
+    // Dead-organization liveness: if the organization document disappears
+    // before background deletion sweeps the stream, every read and mutation
+    // rejects or hides the stream cleanly.
+    let dead_org = stores
+        .orgs
+        .create_organization("DeadSsfOrg")
+        .await
+        .unwrap()
+        .org_id;
+    let dead_stream = stores
+        .ssf
+        .create_stream(
+            NewStream {
+                stream_id: "stream-dead-org".into(),
+                org_id: dead_org,
+                receiver_id: receiver,
+                audience: "client-dead".into(),
+                properties: push_props(),
+            },
+            2,
+        )
+        .await
+        .unwrap()
+        .expect("stream in dead_org");
+    stores
+        .ssf
+        .set_subject(&dead_stream.stream_id, &subj, true)
+        .await
+        .unwrap();
+    stores
+        .ssf
+        .enqueue(NewDelivery {
+            jti: "jti-dead-org".into(),
+            stream_id: dead_stream.stream_id.clone(),
+            event_id: None,
+            event_type: CAEP_SESSION_REVOKED.into(),
+            control: false,
+            claims: json!({}),
+        })
+        .await
+        .unwrap();
+    // Simulate mid-deletion where organizations doc is gone while children remain.
+    test.db
+        .collection::<hekatekey_mongodb::bson::Document>("organizations")
+        .delete_one(hekatekey_mongodb::bson::doc! {
+            "_id": hekatekey_mongodb::bson::Uuid::from_bytes(*dead_org.as_bytes())
+        })
+        .await
+        .unwrap();
+    assert!(stores
+        .ssf
+        .list_streams(dead_org, None)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(stores
+        .ssf
+        .list_subjects(&dead_stream.stream_id)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(stores.ssf.unsigned_deliveries(10).await.unwrap().is_empty());
+    assert!(stores
+        .ssf
+        .claim_push(10, Utc::now(), Duration::seconds(60))
+        .await
+        .unwrap()
+        .is_empty());
+    let (polled_dead, more_dead) = stores
+        .ssf
+        .poll(&dead_stream.stream_id, &[], &[], 10)
+        .await
+        .unwrap();
+    assert!(polled_dead.is_empty() && !more_dead);
+    assert!(stores
+        .ssf
+        .update_stream(&dead_stream.stream_id, poll_props())
+        .await
+        .unwrap_err()
+        .is_not_found());
+    assert!(stores
+        .ssf
+        .set_status(&dead_stream.stream_id, StreamStatus::Paused, None, None)
+        .await
+        .unwrap_err()
+        .is_not_found());
+    assert!(stores
+        .ssf
+        .set_subject(&dead_stream.stream_id, &subj, false)
+        .await
+        .unwrap_err()
+        .is_not_found());
+    assert!(!stores
+        .ssf
+        .record_verification(
+            &dead_stream.stream_id,
+            Utc::now(),
+            Duration::seconds(60),
+            None
+        )
+        .await
+        .unwrap());
+
+    // Enqueueing onto a deleted stream fails cleanly with NotFound.
+    assert!(stores
+        .ssf
+        .delete_stream(&dead_stream.stream_id)
+        .await
+        .unwrap());
+    assert!(stores
+        .ssf
+        .enqueue(NewDelivery {
+            jti: "jti-deleted-stream".into(),
+            stream_id: dead_stream.stream_id.clone(),
+            event_id: None,
+            event_type: CAEP_SESSION_REVOKED.into(),
+            control: false,
+            claims: json!({}),
+        })
+        .await
+        .unwrap_err()
+        .is_not_found());
 
     test.drop().await;
 }
