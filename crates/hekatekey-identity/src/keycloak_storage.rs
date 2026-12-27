@@ -384,9 +384,6 @@ pub trait KeycloakStore: Send + Sync {
     /// The accounts the organization created (see SCIM's `owns_account`).
     async fn owned_accounts(&self, org_id: Uuid) -> Result<Vec<Uuid>, Error>;
 
-    /// Whether the organization created the account.
-    async fn owns_account(&self, org_id: Uuid, user_id: Uuid) -> Result<bool, Error>;
-
     /// Delete those of `user_ids` that belong to no organization and are not
     /// platform operators.
     async fn delete_orphaned_accounts(&self, user_ids: &[Uuid]) -> Result<(), Error>;

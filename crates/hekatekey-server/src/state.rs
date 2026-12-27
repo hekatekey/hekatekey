@@ -87,8 +87,6 @@ pub struct HekatekeyState {
     pub(crate) root_key_consumers: Arc<Vec<Arc<dyn RootKeyConsumer>>>,
     /// Prometheus / OpenMetrics counters, histograms and gauges.
     pub(crate) metrics: Arc<crate::telemetry::TelemetryMetrics>,
-    /// Whether `GET /metrics` exposes Prometheus metrics (default `true`).
-    pub(crate) metrics_enabled: bool,
 }
 
 /// A component sealed by the same root key as the signing keys. When the
@@ -146,15 +144,8 @@ impl HekatekeyState {
             client_cas: Arc::new(hekatekey_identity::mtls::TrustAnchors::default()),
             root_key_consumers: Arc::new(Vec::new()),
             metrics: Arc::new(crate::telemetry::TelemetryMetrics::new()),
-            metrics_enabled: true,
             storage: Arc::new(storage),
         }
-    }
-
-    /// Enable or disable the `GET /metrics` Prometheus exposition endpoint.
-    pub fn with_metrics_enabled(mut self, enabled: bool) -> Self {
-        self.metrics_enabled = enabled;
-        self
     }
 
     /// The Prometheus metrics registry for this state instance.

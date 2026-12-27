@@ -39,7 +39,7 @@ use super::{
 use crate::auth::admin_routes::sign_out_organization;
 use crate::keycloak::mail;
 use crate::settings::{load_stored, EffectiveSettings, OrganizationSettings};
-use crate::{HekatekeyState, Principal};
+use crate::HekatekeyState;
 
 async fn load(state: &HekatekeyState, org_id: Uuid) -> KcResult<KeycloakRealm> {
     state
@@ -1019,16 +1019,10 @@ pub(super) async fn delete(
         return Err(KcError::bad_request("the master realm cannot be deleted"));
     }
     let realm = admin.realm(&state, &realm).await?;
-    let owner = matches!(&admin.principal, Principal::User { role, org_id, .. }
-        if role.can_delete_org() && *org_id == realm.org_id);
+    let owner = admin.acting_as == hekatekey_identity::role::Role::Owner
+        && admin.principal.org_id() == realm.org_id;
     if !admin.operator && !owner {
         return Err(KcError::forbidden());
-    }
-    // An identity provider's word is not enough for what is an owner's alone.
-    if let (false, Principal::User { session_id, .. }) = (admin.operator, &admin.principal) {
-        if crate::auth::federated::is_federated_session(&state, *session_id).await? {
-            return Err(KcError::forbidden());
-        }
     }
     // Accounts the organization created (and only it holds) go with it, as
     // when SCIM deletes such a member.

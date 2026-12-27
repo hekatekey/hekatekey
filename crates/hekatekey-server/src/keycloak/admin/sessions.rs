@@ -16,9 +16,9 @@
 //! replaces them), so both `logout-all` and `push-revocation` answer an
 //! empty `GlobalRequestResult`.
 //!
-//! As in Keycloak, `manage-users` is enough to end anyone's session, an
-//! owner's included (`RealmAdminResource.java:731` and `:755`): it gives
-//! nobody a right, and whoever is signed out signs in again.
+//! `logout-all` ends every session and refresh token of the realm (owners
+//! included) and sets `notBefore`, so only an organization owner or a platform
+//! operator may invoke it.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -30,7 +30,7 @@ use hekatekey_identity::admin::session_ref;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_representation::client::client_uuid;
 use hekatekey_identity::keycloak_storage::{
-    ClientRefreshPolicy, KeycloakSession, SessionPage, SessionQuery,
+    ClientRefreshPolicy, KeycloakSession, RoleHolder, SessionPage, SessionQuery,
 };
 use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::security_event::InitiatingEntity;
@@ -423,6 +423,12 @@ pub(super) async fn delete(
     };
     let found = sessions(&state, &realm, &named, kind, SessionPage::default()).await?;
     let session = found.first().ok_or_else(not_found)?;
+    let holder = RoleHolder::User(session.user_id);
+    match admin.check_user(&state, &realm, holder).await {
+        // Nobody is signed in with the session of someone who left.
+        Err(e) if e.status() == StatusCode::NOT_FOUND => {}
+        checked => checked?,
+    }
     match kind {
         Kind::Offline => {
             let grants = &state.logout.store;
@@ -458,6 +464,9 @@ pub(super) async fn logout_all(
     Path(realm): Path<String>,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
+    if !admin.operator && admin.acting_as != hekatekey_identity::role::Role::Owner {
+        return Err(KcError::forbidden());
+    }
     // Whole seconds, like the `iat` it is compared with.
     let now = chrono::Utc::now().trunc_subsecs(0);
     state

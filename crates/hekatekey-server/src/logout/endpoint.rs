@@ -131,9 +131,13 @@ impl LogoutRequest {
 /// Validate the end-session parameters (see the module doc comment).
 pub(crate) async fn parse_request(
     state: &HekatekeyState,
+    headers: &HeaderMap,
     config: &TokenConfig,
     params: &Params,
 ) -> Result<LogoutRequest, Response> {
+    const MAX_UI_LOCALES_BYTES: usize = 256;
+    const MAX_UI_LOCALES_COUNT: usize = 16;
+
     let mut request = LogoutRequest {
         csrf: random_token(),
         ..LogoutRequest::default()
@@ -150,9 +154,11 @@ pub(crate) async fn parse_request(
             .map(str::to_string)
     };
     request.ui_locales = get("ui_locales")
+        .filter(|v| v.len() <= MAX_UI_LOCALES_BYTES)
         .unwrap_or_default()
         .split(' ')
         .filter(|v| !v.is_empty())
+        .take(MAX_UI_LOCALES_COUNT)
         .map(str::to_string)
         .collect();
     request.state = get("state").filter(|v| v.len() <= 2048);
@@ -199,10 +205,32 @@ pub(crate) async fn parse_request(
         }
         (None, None) => None,
     };
+    let scoped_org = match crate::keycloak::current() {
+        Some(realm) => Some(realm.org_id),
+        None => crate::oauth::authorize::host_org(state, headers)
+            .await
+            .map_err(IntoResponse::into_response)?,
+    };
     let client = match client_id {
         None => None,
-        Some(id) => match crate::clients::lookup_client(state, &id, None).await {
-            Ok(client) => Some(client),
+        Some(id) => match crate::clients::lookup_client(state, &id, scoped_org).await {
+            Ok(client) => {
+                let wrong_org = match (scoped_org, client.org_id) {
+                    (Some(expected), Some(owner)) if owner != expected => !state
+                        .provider
+                        .oidc
+                        .client_policy(&client.client_id)
+                        .await
+                        .is_ok_and(|policy| policy.all_organizations),
+                    _ => false,
+                };
+                if wrong_org {
+                    request.fail("logout.problem.unknown_client");
+                    None
+                } else {
+                    Some(client)
+                }
+            }
             Err(_) => {
                 request.fail("logout.problem.unknown_client");
                 None
@@ -257,6 +285,11 @@ pub async fn logout_get(
     headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Response {
+    if let Some(refused) =
+        login_hardening::enforce_oauth_rate_limit(&state, "oauth-logout", &client_ctx).await
+    {
+        return refused;
+    }
     let params = Params::parse(query.unwrap_or_default().as_bytes());
     let Some(config) = (match token_config(&state, None).await {
         Ok(config) => config,
@@ -278,7 +311,7 @@ pub async fn logout_get(
         let request: LogoutRequest = serde_json::from_value(row.state).unwrap_or_default();
         return present(&state, &headers, &client_ctx, &config, request, Some(id)).await;
     }
-    let request = match parse_request(&state, &config, &params).await {
+    let request = match parse_request(&state, &headers, &config, &params).await {
         Ok(request) => request,
         Err(response) => return response,
     };
@@ -293,26 +326,35 @@ pub async fn logout_get(
     responses((status = 303, description = "To the confirmation page")))]
 pub async fn logout_post(
     State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Some(refused) =
+        login_hardening::enforce_oauth_rate_limit(&state, "oauth-logout", &client_ctx).await
+    {
+        return refused;
+    }
     let Some(config) = (match token_config(&state, None).await {
         Ok(config) => config,
         Err(e) => return e.into_response(),
     }) else {
         return not_configured();
     };
-    let params = if is_form(&headers) {
-        Params::parse(&body)
-    } else {
-        Params::default()
-    };
-    let mut request = match parse_request(&state, &config, &params).await {
+    if !is_form(&headers) {
+        return crate::ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "logout POST requests must use application/x-www-form-urlencoded",
+        )
+        .into_response();
+    }
+    let params = Params::parse(&body);
+    let request = match parse_request(&state, &headers, &config, &params).await {
         Ok(request) => request,
         Err(response) => return response,
     };
-    if !is_form(&headers) {
-        request.fail("logout.problem.invalid_request");
+    if request.problem.is_some() {
+        return present(&state, &headers, &client_ctx, &config, request, None).await;
     }
     let settings = match state.global_settings().await {
         Ok(settings) => settings,
@@ -396,14 +438,21 @@ async fn present(
         Err(e) => return e.into_response(),
     };
     if let Some(id) = stored {
-        // The POSTed request is used up either way.
-        let _ = state.logout.store.complete_request(id, Utc::now()).await;
+        // The POSTed request is single-use: refuse concurrent replays.
+        match state.logout.store.complete_request(id, Utc::now()).await {
+            Ok(true) => {}
+            Ok(false) => return expired_page(state, headers, locale).await,
+            Err(e) => {
+                return crate::internal_error("completing a logout request", e).into_response();
+            }
+        }
     }
     let browser = match interaction::browser_session_to_end(state, headers).await {
         Ok(browser) => browser,
         Err(e) => return e.into_response(),
     };
-    let client = client_of(state, &request).await;
+    let mut request = request;
+    let client = scoped_client_of(state, &mut request, browser.as_ref().map(|s| s.org_id)).await;
     let Some(session) = browser else {
         // Nothing to end.
         return finish(state, config, &request, client.as_ref(), None, locale).await;
@@ -479,11 +528,30 @@ async fn present(
     interaction::with_cookies(response, binding_cookie.into_iter().collect())
 }
 
-async fn client_of(state: &HekatekeyState, request: &LogoutRequest) -> Option<OAuthClient> {
-    match &request.client_id {
-        Some(id) => crate::clients::lookup_client(state, id, None).await.ok(),
-        None => None,
+async fn scoped_client_of(
+    state: &HekatekeyState,
+    request: &mut LogoutRequest,
+    org_id: Option<Uuid>,
+) -> Option<OAuthClient> {
+    let id = request.client_id.as_deref()?;
+    let client = crate::clients::lookup_client(state, id, org_id)
+        .await
+        .ok()?;
+    if let (Some(expected_org), Some(owner_org)) = (org_id, client.org_id) {
+        if owner_org != expected_org {
+            let shared = state
+                .provider
+                .oidc
+                .client_policy(&client.client_id)
+                .await
+                .is_ok_and(|policy| policy.all_organizations);
+            if !shared {
+                request.fail("logout.problem.client_mismatch");
+                return None;
+            }
+        }
     }
+    Some(client)
 }
 
 async fn problem_text(
@@ -576,11 +644,12 @@ pub async fn logout_confirm(
         Err(e) => return crate::internal_error("completing a logout request", e).into_response(),
     }
     let locale = render::locale_for(&headers, &request.ui_locales, None);
-    let client = client_of(&state, &request).await;
     let browser = match interaction::browser_session_to_end(&state, &headers).await {
         Ok(browser) => browser,
         Err(e) => return e.into_response(),
     };
+    let mut request = request;
+    let client = scoped_client_of(&state, &mut request, browser.as_ref().map(|s| s.org_id)).await;
     if form.decision.as_deref() == Some("cancel") {
         let org = browser.as_ref().map(|s| s.org_id);
         return render::render_page(
@@ -746,9 +815,10 @@ pub(crate) async fn signed_out(
     request: &LogoutRequest,
     org_id: Uuid,
 ) -> Result<Response, crate::ApiError> {
-    let client = client_of(state, request).await;
+    let mut request = request.clone();
+    let client = scoped_client_of(state, &mut request, Some(org_id)).await;
     let locale = render::locale_for(&HeaderMap::new(), &request.ui_locales, None);
-    Ok(last_page(state, request, client.as_ref(), Some(org_id), locale).await)
+    Ok(last_page(state, &request, client.as_ref(), Some(org_id), locale).await)
 }
 
 /// After signing out (or with nothing to sign out of): the front-channel

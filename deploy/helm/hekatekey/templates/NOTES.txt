@@ -9,7 +9,7 @@ Hekatekey {{ .Chart.AppVersion }} has been deployed!
    - Liveness:  GET /healthz
    - Readiness: GET /readyz (returns 503 while sealed or if PostgreSQL is unreachable)
 {{- if or .Values.metrics.scrape .Values.metrics.serviceMonitor.enabled }}
-   - Metrics:   GET {{ .Values.metrics.path }}
+   - Metrics:   GET {{ .Values.metrics.path }} (dedicated HTTP port {{ .Values.metrics.port }}, never on the public Ingress port)
 {{- end }}
 
 {{- if not .Values.unsealSecretName }}
@@ -39,10 +39,6 @@ unsealed. Configure `unsealSecretName` for unattended multi-replica operation.
   https://{{ $host.host }}{{ .path }}
   {{- end }}
 {{- end }}
-
-WARNING: `GET {{ .Values.metrics.path }}` is unauthenticated on the same listener
-as application traffic. Ensure your Ingress controller, Gateway, or reverse proxy
-blocks external access to `{{ .Values.metrics.path }}` when routing `/`.
 {{- if .Values.server.tls.secretName }}
 NOTE: Native TLS is enabled (`server.tls.secretName`). Verify your Ingress
 controller forwards HTTPS to the backend (via Service `appProtocol: https` or

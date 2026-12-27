@@ -20,6 +20,7 @@ fn named(user_name: &str, email: Option<&str>) -> UserWrite {
         keep_passwords: 0,
         account_email: AccountEmail::Set(email.map(str::to_string)),
         account_display_name: None,
+        acting_as: Role::Admin,
         required_actions: Vec::new(),
     }
 }
@@ -170,6 +171,55 @@ pub async fn an_account_shared_with_another_organization_keeps_its_email(stores:
     assert_eq!(email().await, new());
     update("ada", AccountEmail::Require(None)).await.unwrap();
     assert_eq!(email().await, None);
+}
+
+pub async fn an_owners_email_and_password_are_changed_by_owners_only(stores: &Stores) {
+    let acme = organization(stores, "Acme").await;
+    let ada = create(stores, acme, "ada", Some("ada@acme.test")).await;
+    let promote = stores.orgs.change_member_role(acme, ada, Role::Owner);
+    promote.await.unwrap();
+    let email = |address: &str| Some(address.to_string());
+    let write = |acting_as, account_email, password_hash: Option<&str>| {
+        let write = UserWrite {
+            account_email,
+            password_hash: password_hash.map(str::to_string),
+            acting_as,
+            ..named("ada", None)
+        };
+        async move {
+            let record = stores.scim.get_user(acme, "default", ada).await;
+            let revision = record.unwrap().unwrap().revision;
+            stores.scim.update_user(acme, ada, revision, &write).await
+        }
+    };
+    let account = || async {
+        let user = stores.orgs.get_user(ada).await.unwrap();
+        let password = stores.credentials.get_password_hash(ada).await.ok();
+        (user.email, password)
+    };
+
+    let kept = (email("ada@acme.test"), None);
+    let left = AccountEmail::Set(email("other@acme.test"));
+    write(Role::Admin, left, None).await.unwrap();
+    assert_eq!(account().await, kept);
+    let required = AccountEmail::Require(email("other@acme.test"));
+    for (account_email, password) in [(required, None), (AccountEmail::Keep, Some("hash"))] {
+        let refused = write(Role::Admin, account_email, password).await;
+        assert!(
+            matches!(refused, Err(ScimStoreError::Mutability(_))),
+            "{refused:?}"
+        );
+        assert_eq!(account().await, kept);
+    }
+
+    for (acting_as, address, hash) in [
+        (Role::Owner, "ada@acme.example", "one"),
+        (Role::SuperAdmin, "ada@acme.invalid", "two"),
+    ] {
+        let account_email = AccountEmail::Require(email(address));
+        write(acting_as, account_email, Some(hash)).await.unwrap();
+        assert_eq!(account().await, (email(address), email(hash)));
+    }
 }
 
 pub async fn a_password_only_its_organization_may_set_is_replaced_with_its_history(

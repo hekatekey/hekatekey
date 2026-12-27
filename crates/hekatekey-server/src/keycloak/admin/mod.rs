@@ -72,6 +72,7 @@ use axum::routing::{delete, get, post, put};
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_representation::{type_fields, Kind, Refusal};
+use hekatekey_identity::role::Role;
 use hekatekey_identity::scim::token::DEFAULT_PROVISIONING_DOMAIN;
 use hekatekey_identity::scim::ScimError;
 use serde_json::{json, Value};
@@ -79,6 +80,7 @@ use utoipa_axum::router::OpenApiRouter;
 use uuid::Uuid;
 
 use self::permissions::{Access, Need};
+use crate::auth::federated::acting_role;
 use crate::auth::login_hardening::{record, ClientContext};
 use crate::auth::DelegatedToken;
 use crate::scim::auth::{Actor, Caller};
@@ -786,6 +788,9 @@ pub(crate) struct Admin {
     pub principal: Principal,
     /// A platform operator: administers every realm.
     pub operator: bool,
+    /// The role the caller acts with on the members of a realm
+    /// (`hekatekey_identity::admin::acts_on`).
+    acting_as: Role,
     /// What the caller may do in their own organization.
     access: Access,
     /// What the route asks for.
@@ -827,6 +832,15 @@ impl FromRequestParts<HekatekeyState> for Admin {
             Principal::ApiKey { .. } => false,
             Principal::Agent { .. } => return Err(KcError::forbidden()),
         };
+        let acting_as = match &principal {
+            _ if operator => Role::SuperAdmin,
+            Principal::User {
+                role: Role::Owner,
+                session_id,
+                ..
+            } if !application => acting_role(state, Role::Owner, *session_id).await?,
+            _ => Role::Admin,
+        };
         let access = Admin::access_of(state, &principal, operator, delegated).await?;
         let need = parts
             .extensions
@@ -836,6 +850,7 @@ impl FromRequestParts<HekatekeyState> for Admin {
         Ok(Admin {
             principal,
             operator,
+            acting_as,
             access,
             need,
             client: ClientContext::from_request_parts(parts, state).await?,
@@ -956,6 +971,7 @@ impl Admin {
                 domain: DEFAULT_PROVISIONING_DOMAIN.to_string(),
                 read_only: false,
                 actor,
+                acting_as: self.acting_as,
             },
             settings,
             client,

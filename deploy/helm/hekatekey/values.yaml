@@ -84,17 +84,19 @@ service:
     enabled: null
     annotations: {}
 
-# Prometheus / OpenMetrics scraping of `GET /metrics`.
+# Prometheus / OpenMetrics scraping of `GET /metrics` on a dedicated non-public
+# listener (`--metrics-bind 0.0.0.0:<metrics.port>`). Disabled by default;
+# enabled automatically when either `metrics.scrape` or
+# `metrics.serviceMonitor.enabled` is true. Never served on `server.bindPort`
+# or exposed through Ingress.
 metrics:
   scrape: false
+  port: 9090
   path: "/metrics"
   serviceMonitor:
     enabled: false
-    # Defaults to `https` when `server.tls.secretName` is set, otherwise `http`.
+    # The dedicated metrics listener serves plain HTTP (`http`).
     scheme: ""
-    # TLS configuration for HTTPS scraping. When `server.tls.secretName` is set
-    # and `tlsConfig` is left empty, the chart sets `insecureSkipVerify: true`
-    # so scraping works against pod IPs; set `ca`/`serverName` in production.
     tlsConfig: {}
     interval: 30s
     scrapeTimeout: 10s
@@ -181,12 +183,10 @@ networkPolicy:
 extraVolumes: []
 extraVolumeMounts: []
 
-# NOTE: `GET /metrics` is unauthenticated on the same listener as application
-# traffic. When exposing `/` via Ingress, block `/metrics` at your Ingress
-# controller, Gateway, or WAF (for example via a Traefik Middleware, Envoy
-# route rule, or NGINX deny rule). If `server.tls.secretName` is enabled and
-# your controller ignores Service `appProtocol: https`, also set the
-# controller's HTTPS backend annotation (e.g.
+# Ingress always routes only to the `http` application port (never to the
+# dedicated `metrics` port). If `server.tls.secretName` is enabled and your
+# controller ignores Service `appProtocol: https`, also set the controller's
+# HTTPS backend annotation (e.g.
 # `nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"`).
 ingress:
   enabled: false

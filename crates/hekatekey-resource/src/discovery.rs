@@ -430,6 +430,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_https_issuers_keys_are_not_fetched_over_http() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (base, served) = serving(|_| keys(&["a"])).await;
         let discovery = Discovery::new("https://id.example.com", reqwest::Client::new());
         let metadata = AuthorizationServerMetadata {

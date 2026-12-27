@@ -10,6 +10,7 @@ use hekatekey_server::testing;
 
 use chrono::DateTime;
 use hekatekey_core::Error;
+use hekatekey_identity::role::Role;
 use hekatekey_server::testing::Stored as _;
 use reqwest::header::{CONTENT_TYPE, IF_MATCH, IF_NONE_MATCH};
 use serde_json::{json, Value};
@@ -616,6 +617,36 @@ async fn owners_are_out_of_scims_reach_but_roles_below_owner_are_managed() {
     db.cleanup().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owners_email_and_password_are_not_a_tokens_to_change() {
+    let (scim, db) = scim_setup!("scim_owner_account");
+    let hana = scim
+        .create_user(json!({ "userName": "hana@example.com", "password": PASSWORD }))
+        .await;
+    let id = hana["id"].as_str().unwrap();
+    let (org, user) = (scim.org.parse().unwrap(), id.parse().unwrap());
+    let orgs = &db.storage().orgs;
+    orgs.change_member_role(org, user, Role::Owner)
+        .await
+        .unwrap();
+    let (status, browser, _) = login(&scim, "hana@example.com", PASSWORD).await;
+    assert_eq!(status, 200);
+
+    let path = format!("/Users/{id}");
+    for password in ["another horse battery staple", PASSWORD] {
+        let password = json!([{ "op": "replace", "path": "password", "value": password }]);
+        scim.patch(&path, password).await.assert_error(403, None);
+    }
+    let emails = json!([{ "value": "other@example.com", "primary": true }]);
+    let emails = json!([{ "op": "replace", "path": "emails", "value": emails }]);
+    scim.patch(&path, emails).await.assert_error(403, None);
+
+    let me = send(browser.get(scim.app.url("/auth/me"))).await;
+    assert_eq!(me.status, 200, "{}", me.text);
+    assert_eq!(me.body["user"]["email"], "hana@example.com");
+    db.cleanup().await;
+}
+
 // req: rfc7644-3.14-a, rfc7644-3.14-b, rfc7644-3.14-c, rfc7643-3.1-o
 #[tokio::test(flavor = "multi_thread")]
 async fn entity_tags_make_reads_and_writes_conditional() {
@@ -802,16 +833,24 @@ async fn members_not_yet_provisioned_are_users_with_their_account_email_as_user_
         .get(&format!("/Users?filter={}", enc("active eq true")))
         .await;
     assert!(Scim::ids(&list.body).contains(&scim.owner_id));
-    // Provisioning an existing member by email links them.
-    let resp = scim
+    // A SCIM token cannot change an owner's userName when linking them, but
+    // can link them while keeping their existing login name.
+    let refused = scim
         .post(
             "/Users",
             json!({ "schemas": [USER_SCHEMA], "userName": "the.owner", "emails": [{ "value": "owner@example.com" }] }),
         )
         .await;
+    assert_eq!(refused.status, 403, "{}", refused.text);
+    let resp = scim
+        .post(
+            "/Users",
+            json!({ "schemas": [USER_SCHEMA], "userName": "owner@example.com", "emails": [{ "value": "owner@example.com" }] }),
+        )
+        .await;
     assert_eq!(resp.status, 201, "{}", resp.text);
     assert_eq!(resp.body["id"], scim.owner_id.as_str());
-    assert_eq!(resp.body["userName"], "the.owner");
+    assert_eq!(resp.body["userName"], "owner@example.com");
     assert_eq!(resp.body["roles"][0]["value"], "owner");
     db.cleanup().await;
 }

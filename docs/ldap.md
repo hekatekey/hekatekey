@@ -204,11 +204,14 @@ gone.
 
 `GET /admin/realms/{realm}/user-storage/{id}/status` answers with the last
 success and failure of each kind of run, the age of the last successful check
-in seconds (`check.ageSeconds`), and the removals held. The metric
-`hekatekey_directory_last_check_timestamp_seconds` has the time of the last
-successful check of each directory (at most 500 of them, the oldest first).
-Alert on its age: while it grows, who left still has access. The log warns
-after 30 minutes, and once an hour from then on.
+in seconds (`check.ageSeconds`), and the removals held. The aggregated metrics
+`hekatekey_directories{status="ok"|"stale"}` and
+`hekatekey_directory_last_check_timestamp_seconds` report the count of healthy
+versus overdue enabled directories and the oldest successful member check
+timestamp across them (without exposing organization or directory IDs). Alert on
+`hekatekey_directories{status="stale"} > 0` or the age of the oldest check:
+while it grows, who left still has access. The log warns after 30 minutes, and
+once an hour from then on.
 
 ### Groups
 

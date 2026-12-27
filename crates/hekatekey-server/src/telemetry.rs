@@ -1,25 +1,27 @@
 //! Enterprise observability: W3C `traceparent`/`tracestate` context propagation,
 //! `X-Request-Id` correlation, structured HTTP request spans, outbound trace
-//! injection, and Prometheus/OpenMetrics exposition at `GET /metrics`.
+//! injection, and Prometheus/OpenMetrics exposition via [`crate::metrics_router`].
 //!
 //! # Security & Cardinality Invariants
 //!
-//! - **Zero secrets / PII**: no tokens, passwords, cookies, `Authorization`
-//!   headers, query strings, or request bodies are ever attached to spans or
-//!   metric labels.
+//! - **Zero secrets / PII / tenant identifiers**: no tokens, passwords,
+//!   cookies, `Authorization` headers, query strings, request bodies,
+//!   organization UUIDs, or directory IDs are ever attached to spans or metric
+//!   labels.
 //! - **Bounded label cardinality**: HTTP metrics always use Axum's normalized
 //!   [`MatchedPath`] (e.g. `/organizations/current/agents/{agent_id}/disable`),
 //!   never raw URI paths containing IDs. Unmatched requests collapse to
-//!   `"unmatched"`. Grant types and auth failure kinds are normalized through
-//!   closed allowlists. Directories are labelled by their ids, no more than
-//!   [`MAX_DIRECTORIES`] of them.
+//!   `"unmatched"`. Grant types, auth failure kinds, DB pool states, and
+//!   directory freshness statuses are normalized through closed allowlists.
 //! - **Zero environment variables**: nothing here reads `OTEL_*` or any other
 //!   environment variable.
 
 use std::time::Instant;
 
 use axum::extract::{MatchedPath, Request, State};
-use axum::http::header::{HeaderName, HeaderValue, CONTENT_TYPE};
+use axum::http::header::{
+    HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
+};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -165,6 +167,11 @@ struct DbPoolLabels {
     state: &'static str,
 }
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct DirectoryStatusLabels {
+    status: &'static str,
+}
+
 /// Process-instance Prometheus metrics registry attached to [`HekatekeyState`].
 pub struct TelemetryMetrics {
     registry: Registry,
@@ -175,16 +182,8 @@ pub struct TelemetryMetrics {
     agent_kill_switch: Counter,
     pruned_rows: Counter,
     db_pool_connections: Family<DbPoolLabels, Gauge>,
-    directory_last_check: Family<DirectoryLabels, Gauge>,
-}
-
-/// Directories in the metrics: those checked the longest ago.
-const MAX_DIRECTORIES: usize = 500;
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-struct DirectoryLabels {
-    organization: String,
-    directory: String,
+    directories: Family<DirectoryStatusLabels, Gauge>,
+    directory_last_check: Gauge,
 }
 
 impl Default for TelemetryMetrics {
@@ -249,10 +248,17 @@ impl TelemetryMetrics {
             db_pool_connections.clone(),
         );
 
-        let directory_last_check = Family::<DirectoryLabels, Gauge>::default();
+        let directories = Family::<DirectoryStatusLabels, Gauge>::default();
+        registry.register(
+            "hekatekey_directories",
+            "Enabled LDAP directories monitored by the sync worker, by check freshness",
+            directories.clone(),
+        );
+
+        let directory_last_check = Gauge::default();
         registry.register(
             "hekatekey_directory_last_check_timestamp_seconds",
-            "When the members of an LDAP directory were last looked up with success",
+            "Oldest successful member check timestamp across enabled LDAP directories (0 when none)",
             directory_last_check.clone(),
         );
 
@@ -265,6 +271,7 @@ impl TelemetryMetrics {
             agent_kill_switch,
             pruned_rows,
             db_pool_connections,
+            directories,
             directory_last_check,
         }
     }
@@ -318,21 +325,30 @@ impl TelemetryMetrics {
         }
     }
 
-    /// When the members of each directory were last looked up with success.
-    pub(crate) fn set_directory_checks(
-        &self,
-        mut checks: Vec<(Uuid, String, chrono::DateTime<chrono::Utc>)>,
-    ) {
-        checks.sort_by_key(|(.., at)| *at);
-        self.directory_last_check.clear();
-        for (org_id, directory, at) in checks.into_iter().take(MAX_DIRECTORIES) {
-            let labels = DirectoryLabels {
-                organization: org_id.to_string(),
-                directory,
-            };
-            let gauge = self.directory_last_check.get_or_create(&labels);
-            gauge.set(at.timestamp());
+    /// Update aggregated LDAP directory check health gauges without exposing
+    /// organization UUIDs or directory component identifiers.
+    ///
+    /// Each entry is `(last_successful_check, is_stale)`.
+    pub fn set_directory_checks(&self, checks: &[(chrono::DateTime<chrono::Utc>, bool)]) {
+        let mut ok: i64 = 0;
+        let mut stale: i64 = 0;
+        let mut oldest: Option<i64> = None;
+        for (at, is_stale) in checks {
+            if *is_stale {
+                stale = stale.saturating_add(1);
+            } else {
+                ok = ok.saturating_add(1);
+            }
+            let ts = at.timestamp();
+            oldest = Some(oldest.map_or(ts, |current| current.min(ts)));
         }
+        self.directories
+            .get_or_create(&DirectoryStatusLabels { status: "ok" })
+            .set(ok);
+        self.directories
+            .get_or_create(&DirectoryStatusLabels { status: "stale" })
+            .set(stale);
+        self.directory_last_check.set(oldest.unwrap_or(0));
     }
 
     /// Refresh storage connection pool active/idle gauges right before scrape.
@@ -494,21 +510,23 @@ pub async fn middleware(
     response
 }
 
-/// `GET /metrics`: Prometheus / OpenMetrics exposition endpoint.
+/// `GET /metrics`: Prometheus / OpenMetrics exposition endpoint for the
+/// dedicated [`crate::metrics_router`].
 pub async fn metrics_handler(State(state): State<HekatekeyState>) -> Response {
-    if !state.metrics_enabled {
-        return StatusCode::NOT_FOUND.into_response();
-    }
     if let Some(stats) = state.diagnostics().pool_stats() {
         state.metrics.update_db_pool(stats);
     }
     let body = state.metrics.render();
     (
         StatusCode::OK,
-        [(
-            CONTENT_TYPE,
-            HeaderValue::from_static(OPENMETRICS_CONTENT_TYPE),
-        )],
+        [
+            (
+                CONTENT_TYPE,
+                HeaderValue::from_static(OPENMETRICS_CONTENT_TYPE),
+            ),
+            (CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+        ],
         body,
     )
         .into_response()
@@ -629,21 +647,34 @@ mod tests {
         metrics.record_agent_kill_switch();
         metrics.record_pruned_rows(42);
         metrics.update_db_pool(PoolStats { active: 2, idle: 3 });
-        let checked = |id: &str, at| {
-            let at = chrono::DateTime::from_timestamp(at, 0).unwrap();
-            (Uuid::nil(), id.to_string(), at)
-        };
-        metrics.set_directory_checks(vec![checked("former", 5)]);
-        let many = (0..MAX_DIRECTORIES as i64).map(|n| checked(&format!("d{n}"), 100 + n));
-        metrics.set_directory_checks(std::iter::once(checked("late", 50)).chain(many).collect());
-        let checks = metrics.render();
-        assert!(!checks.contains("former"));
-        let line = "directory=\"late\"} 50\n";
-        assert!(checks.contains(line), "{checks}");
-        let name = "hekatekey_directory_last_check_timestamp_seconds{";
-        assert_eq!(checks.matches(name).count(), MAX_DIRECTORIES);
-
+        let ts = |secs| chrono::DateTime::from_timestamp(secs, 0).unwrap();
+        metrics.set_directory_checks(&[(ts(100), false), (ts(50), true), (ts(200), false)]);
         let rendered = metrics.render();
+        assert!(
+            rendered.contains("hekatekey_directories{status=\"ok\"} 2\n"),
+            "missing ok directory count in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("hekatekey_directories{status=\"stale\"} 1\n"),
+            "missing stale directory count in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("hekatekey_directory_last_check_timestamp_seconds 50\n"),
+            "missing oldest directory check gauge in:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("organization=") && !rendered.contains("directory="),
+            "tenant and directory identifiers must never appear as metric labels:\n{rendered}"
+        );
+
+        metrics.set_directory_checks(&[]);
+        let cleared = metrics.render();
+        assert!(
+            cleared.contains("hekatekey_directories{status=\"ok\"} 0\n")
+                && cleared.contains("hekatekey_directories{status=\"stale\"} 0\n")
+                && cleared.contains("hekatekey_directory_last_check_timestamp_seconds 0\n"),
+            "expected cleared directory gauges in:\n{cleared}"
+        );
         assert!(
             rendered.contains(
                 "hekatekey_http_requests_total{method=\"POST\",route=\"/oauth/token\",status=\"200\"} 2"

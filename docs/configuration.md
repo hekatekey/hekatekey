@@ -11,6 +11,7 @@ database are:
 | SMTP mailer | `[smtp]` in `hekatekey.toml` | Optional built-in SMTP mailer (STARTTLS, implicit TLS via `aws-lc-rs`, or plain local relay). |
 | Connections to other servers | `[outbound]` in `hekatekey.toml` | Optional: private certificate authorities, private hosts and proxies. See [Outbound connections](#outbound-connections). |
 | Listen address | `hekatekey serve --bind <addr:port>` | Default `127.0.0.1:8080`. On `SIGINT`/`SIGTERM`, the server drains connections (up to 20 seconds on both HTTP and TLS listeners) and background workers under a single 30-second shutdown budget (below the Helm chart's 45-second `terminationGracePeriodSeconds`), aborting any worker still running at the deadline with a warning naming it. |
+| Metrics listener | `hekatekey serve --metrics-bind <addr:port>` or `telemetry.metrics_bind` in `hekatekey.toml` | Optional dedicated plain-HTTP listener serving only `GET /metrics`. Off by default; never served on `--bind`. The flag wins over the file, and the address must differ from `--bind`. |
 | TLS | `hekatekey serve --tls-cert <pem> --tls-key <pem> [--tls-client-ca <pem>]` | Terminate TLS 1.3 (AWS-LC with post-quantum hybrid `X25519MLKEM768` key exchange) in hekatekey itself, requesting (never requiring) client certificates for mutual TLS; `--tls-client-ca` adds CAs for `tls_client_auth`. Without these flags hekatekey speaks HTTP to a TLS-terminating proxy. See [mtls.md](mtls.md). |
 | Unseal passphrase | `--unseal-passphrase-file <path>`, or `POST /admin/unseal` | See [Sealing](#sealing). |
 | Initial data | `hekatekey init --seed <file>` or interactive prompts | Only at initialization. |
@@ -40,7 +41,7 @@ timeout_seconds = 30                   # default; for a whole send, not only for
 otlp_endpoint = "https://otel.example.com/v1/traces"  # OTLP/HTTP; without it, no trace is exported
 service_name = "hekatekey"             # default
 sample_ratio = 1.0                     # default; 0.0 to 1.0
-metrics_enabled = true                 # default; serves GET /metrics
+metrics_bind = "127.0.0.1:9090"        # optional; dedicated GET /metrics listener (off by default)
 
 [outbound]                             # optional; see "Outbound connections"
 trusted_ca_paths = ["corporate-ca.pem", "ca.d"]           # relative to this file

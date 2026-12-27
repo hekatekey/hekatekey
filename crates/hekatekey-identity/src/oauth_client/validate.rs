@@ -266,6 +266,13 @@ pub(super) fn validate_grant_extension_metadata(
                 "backchannel_token_delivery_mode push is not allowed here (poll or ping)",
             ));
         }
+        if mode == DeliveryMode::Push
+            && (metadata.requires_dpop() || metadata.requires_certificate_bound_tokens())
+        {
+            return Err(RegistrationError::metadata(
+                "backchannel_token_delivery_mode push cannot be combined with sender-constrained access tokens",
+            ));
+        }
         match (
             &metadata.backchannel_client_notification_endpoint,
             mode.notifies(),

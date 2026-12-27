@@ -19,6 +19,7 @@
 pub mod connect;
 pub mod db;
 pub mod lease;
+pub mod ports;
 pub mod schema;
 pub mod store;
 pub mod tx;
@@ -28,5 +29,6 @@ pub mod work;
 
 pub use db::Db;
 pub use mongodb::bson;
+pub use ports::{storage, MongoDiagnostics, MongoPruner};
 pub use tx::{Tx, TxError};
 pub use unique::Unique;

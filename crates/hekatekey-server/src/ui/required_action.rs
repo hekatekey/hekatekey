@@ -40,6 +40,7 @@ use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::mfa::{otpauth_url_for, SecondFactorCode};
 use hekatekey_identity::org_store::User;
 use hekatekey_identity::required_actions::RequiredAction;
+use hekatekey_identity::role::Role;
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
 use hekatekey_identity::webauthn::{
     build_registration_options, generate_challenge, normalize_label, verify_registration,
@@ -49,6 +50,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use crate::auth::evidence::Evidence;
+use crate::auth::federated::is_federated_session;
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::new_password::{self, Holder};
 use crate::auth::required_actions;
@@ -158,9 +160,9 @@ pub(crate) async fn directory_password(
     directory_user: Option<Uuid>,
 ) -> Result<bool, ApiError> {
     match directory_user.filter(|_| action == RequiredAction::UpdatePassword) {
-        Some(user_id) => Ok(!matches!(
+        Some(user_id) => Ok(matches!(
             password::keeper(state, user_id).await?,
-            Keeper::ReadOnly
+            Keeper::Directory(..)
         )),
         None => Ok(false),
     }
@@ -678,11 +680,22 @@ pub async fn action_submit(
                 for name in ["email", "firstName", "lastName"] {
                     body.insert(name.into(), Value::String(field(name)));
                 }
+                let federated = match at.session_id {
+                    Some(sid) => match is_federated_session(&state, sid).await {
+                        Ok(federated) => federated,
+                        Err(e) => return e.into_response(),
+                    },
+                    None => at.interaction.state.authenticated.as_ref().is_none_or(|a| {
+                        a.federated_org.is_some() || crate::auth::federated::is_federated(&a.amr)
+                    }),
+                };
+                let acting_as = if federated { Role::Member } else { Role::Owner };
                 let updated = account::update_profile(
                     &state,
                     org_id,
                     user_id,
                     at.reused_session(),
+                    acting_as,
                     client_ctx.clone(),
                     &body,
                 );
@@ -1207,7 +1220,8 @@ async fn delete_account(
     {
         return Ok(Done::Ended);
     }
-    let ctx = account::self_service(state, org_id, user_id, client_ctx.clone()).await?;
+    let ctx =
+        account::self_service(state, org_id, user_id, Role::Admin, client_ctx.clone()).await?;
     // `DeleteAccount.processAction`: a failure shows the confirmation page
     // again with the error (an owner, for one, must hand over first).
     if let Err(e) = crate::scim::service::delete_user(&ctx, &user_id.to_string(), None).await {

@@ -37,7 +37,7 @@ pub struct Unique<'a> {
 }
 
 impl Unique<'_> {
-    fn id(&self) -> String {
+    pub(crate) fn id(&self) -> String {
         format!("{}:{}", self.kind, hashed(self.value))
     }
 

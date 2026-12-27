@@ -77,30 +77,54 @@ async fn serve_http_with_grace(
     }
 }
 
-/// Broadcast shutdown signal triggered by SIGINT / SIGTERM, recording when the
-/// signal fired so the post-listener worker drain stays within one shared budget.
+/// Broadcast shutdown signal triggered by SIGINT / SIGTERM or an early
+/// listener exit, recording when the signal fired so the post-listener worker
+/// drain stays within one shared budget.
 #[derive(Clone)]
-struct Shutdown(watch::Receiver<Option<tokio::time::Instant>>);
+struct Shutdown {
+    tx: Arc<watch::Sender<Option<tokio::time::Instant>>>,
+    rx: watch::Receiver<Option<tokio::time::Instant>>,
+}
 
 impl Shutdown {
-    fn on_signal() -> Self {
+    fn new() -> Self {
         let (tx, rx) = watch::channel(None);
+        Self {
+            tx: Arc::new(tx),
+            rx,
+        }
+    }
+
+    fn on_signal() -> Self {
+        let shutdown = Self::new();
+        let signal_shutdown = shutdown.clone();
         tokio::spawn(async move {
             shutdown_signal().await;
-            let _ = tx.send(Some(tokio::time::Instant::now()));
+            signal_shutdown.trigger();
         });
-        Self(rx)
+        shutdown
+    }
+
+    fn trigger(&self) {
+        self.tx.send_if_modified(|triggered| {
+            if triggered.is_none() {
+                *triggered = Some(tokio::time::Instant::now());
+                true
+            } else {
+                false
+            }
+        });
     }
 
     async fn wait(&mut self) {
-        if self.0.borrow().is_some() {
+        if self.rx.borrow().is_some() {
             return;
         }
-        let _ = self.0.changed().await;
+        let _ = self.rx.changed().await;
     }
 
     fn triggered_at(&self) -> Option<tokio::time::Instant> {
-        *self.0.borrow()
+        *self.rx.borrow()
     }
 }
 
@@ -136,9 +160,8 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::Notify;
 
-    fn test_shutdown() -> (watch::Sender<Option<tokio::time::Instant>>, Shutdown) {
-        let (tx, rx) = watch::channel(None);
-        (tx, Shutdown(rx))
+    fn test_shutdown() -> Shutdown {
+        Shutdown::new()
     }
 
     #[tokio::test]
@@ -159,9 +182,14 @@ mod tests {
             }),
         );
 
-        let (tx, shutdown) = test_shutdown();
+        let shutdown = test_shutdown();
         let grace = Duration::from_millis(120);
-        let server = tokio::spawn(serve_http_with_grace(listener, app, shutdown, grace));
+        let server = tokio::spawn(serve_http_with_grace(
+            listener,
+            app,
+            shutdown.clone(),
+            grace,
+        ));
 
         let mut client = TcpStream::connect(addr).await.expect("connect");
         client
@@ -171,7 +199,7 @@ mod tests {
         entered.notified().await;
 
         let started = tokio::time::Instant::now();
-        let _ = tx.send(Some(started));
+        shutdown.trigger();
 
         let result = tokio::time::timeout(Duration::from_secs(2), server)
             .await
@@ -208,11 +236,11 @@ mod tests {
             }),
         );
 
-        let (tx, shutdown) = test_shutdown();
+        let shutdown = test_shutdown();
         let server = tokio::spawn(serve_http_with_grace(
             listener,
             app,
-            shutdown,
+            shutdown.clone(),
             Duration::from_secs(5),
         ));
 
@@ -224,7 +252,7 @@ mod tests {
         entered.notified().await;
 
         let started = tokio::time::Instant::now();
-        let _ = tx.send(Some(started));
+        shutdown.trigger();
 
         tokio::time::sleep(Duration::from_millis(40)).await;
         release.notify_one();
@@ -247,5 +275,71 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "server should not wait for the full grace timeout after all connections finish"
         );
+    }
+
+    #[tokio::test]
+    async fn paired_http_listeners_drain_together_on_shared_shutdown() {
+        let main_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind main");
+        let main_addr = main_listener.local_addr().expect("main local_addr");
+        let metrics_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind metrics");
+        let metrics_addr = metrics_listener.local_addr().expect("metrics local_addr");
+
+        let main_app = Router::new().route("/ok", get(|| async { "main" }));
+        let metrics_app = Router::new().route("/metrics", get(|| async { "metrics" }));
+
+        let shutdown = test_shutdown();
+        let main_shutdown = shutdown.clone();
+        let metrics_shutdown = shutdown.clone();
+
+        let servers = tokio::spawn(async move {
+            let main_fut = async move {
+                let res = serve_http_with_grace(
+                    main_listener,
+                    main_app,
+                    main_shutdown.clone(),
+                    Duration::from_secs(2),
+                )
+                .await;
+                main_shutdown.trigger();
+                res
+            };
+            let metrics_fut = async move {
+                let res = serve_http_with_grace(
+                    metrics_listener,
+                    metrics_app,
+                    metrics_shutdown.clone(),
+                    Duration::from_secs(2),
+                )
+                .await;
+                metrics_shutdown.trigger();
+                res
+            };
+            let (main_res, metrics_res) = tokio::join!(main_fut, metrics_fut);
+            main_res.and(metrics_res)
+        });
+
+        let fetch = |addr: SocketAddr, path: &'static str| async move {
+            let mut stream = TcpStream::connect(addr).await.expect("connect");
+            let req =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            stream.write_all(req.as_bytes()).await.expect("write");
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.expect("read");
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+
+        assert!(fetch(main_addr, "/ok").await.ends_with("main"));
+        assert!(fetch(main_addr, "/metrics").await.contains("404 Not Found"));
+        assert!(fetch(metrics_addr, "/metrics").await.ends_with("metrics"));
+        assert!(fetch(metrics_addr, "/ok").await.contains("404 Not Found"));
+
+        shutdown.trigger();
+        let result = tokio::time::timeout(Duration::from_secs(2), servers)
+            .await
+            .expect("both listeners must exit promptly on shared shutdown")
+            .expect("server task should not panic");
+        assert_eq!(result, Ok(()));
     }
 }
