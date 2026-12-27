@@ -232,6 +232,7 @@ macro_rules! identity_contract {
             password_reset::a_reset_ends_when_the_account_gets_another_email,
             password_reset::a_reset_and_another_email_at_once_leave_no_link,
             provision::signup_is_atomic_and_rejects_a_taken_email_without_leftovers,
+            provision::of_several_first_accounts_one_is_created,
             provision::an_organization_can_take_a_chosen_id_and_be_renamed,
             provision::an_invitation_is_redeemed_once_by_a_new_user,
             provision::an_existing_user_joins_and_a_failed_join_keeps_the_invitation_open,

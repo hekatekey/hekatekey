@@ -21,6 +21,7 @@ async fn create_account(
     table: &Table,
     tx: &mut Tx,
     account: &NewAccount<'_>,
+    only_first: bool,
 ) -> Result<NewUser, Error> {
     let user_id = Uuid::now_v7();
     let new = create_user(
@@ -29,6 +30,7 @@ async fn create_account(
         user_id,
         Some(account.email),
         account.display_name,
+        only_first,
     )
     .await?;
     tx.put(
@@ -66,7 +68,7 @@ impl Provisioner for DynamoProvisioner {
     ) -> Result<(User, Organization, Membership), Error> {
         let table = &self.table;
         let mut tx = Tx::new();
-        let new = create_account(table, &mut tx, &account).await?;
+        let new = create_account(table, &mut tx, &account, false).await?;
         let org_id = organization_id.unwrap_or_else(Uuid::now_v7);
         let (organization, _) = create_org(table, &mut tx, org_id, organization_name);
         let (membership, _) = create_member(
@@ -84,6 +86,30 @@ impl Provisioner for DynamoProvisioner {
         }
     }
 
+    async fn create_first_account_with_organization(
+        &self,
+        account: NewAccount<'_>,
+        organization_name: &str,
+    ) -> Result<Option<(User, Organization, Membership)>, Error> {
+        let table = &self.table;
+        let mut tx = Tx::new();
+        let new = create_account(table, &mut tx, &account, true).await?;
+        if new.accounts.is_none() {
+            return Ok(None);
+        }
+        let org_id = Uuid::now_v7();
+        let (organization, _) = create_org(table, &mut tx, org_id, organization_name);
+        let (role, status) = (Role::Owner, MemberStatus::Active);
+        let user_id = new.user.user_id;
+        let (membership, _) = create_member(table, &mut tx, org_id, user_id, role, status)?;
+        match table.commit(tx).await {
+            Ok(()) => Ok(Some((new.user, organization, membership))),
+            Err(e) if new.not_first(&e) => Ok(None),
+            Err(e) if new.email_taken(&e) => Err(email_taken()),
+            Err(e) => Err(e.unexpected("create the first account")),
+        }
+    }
+
     async fn create_account_from_invitation(
         &self,
         account: NewAccount<'_>,
@@ -97,7 +123,7 @@ impl Provisioner for DynamoProvisioner {
         let table = &self.table;
         let mut tx = Tx::new();
         let accepted = accept(table, &mut tx, invitation);
-        let new = create_account(table, &mut tx, &account).await?;
+        let new = create_account(table, &mut tx, &account, false).await?;
         let org = tx.check(table, org_key(invitation.org_id), Expr::live());
         let (membership, _) = create_member(
             table,

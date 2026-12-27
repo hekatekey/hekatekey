@@ -580,6 +580,15 @@ impl Provisioner for PgProvisioner {
         .await
     }
 
+    async fn create_first_account_with_organization(
+        &self,
+        account: NewAccount<'_>,
+        organization_name: &str,
+    ) -> Result<Option<(User, Organization, Membership)>, Error> {
+        PgProvisioner::create_first_account_with_organization(self, account, organization_name)
+            .await
+    }
+
     async fn create_account_from_invitation(
         &self,
         account: NewAccount<'_>,

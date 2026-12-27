@@ -663,6 +663,15 @@ pub trait Provisioner: Send + Sync {
         organization_id: Option<Uuid>,
     ) -> Result<(User, Organization, Membership), Error>;
 
+    /// As [`Self::create_account_with_organization`], for the deployment's
+    /// first account: `None`, with nothing written, when there is one
+    /// already. Of several at once, one is the first.
+    async fn create_first_account_with_organization(
+        &self,
+        account: NewAccount<'_>,
+        organization_name: &str,
+    ) -> Result<Option<(User, Organization, Membership)>, Error>;
+
     /// Redeem `invitation` for someone with no account yet: create the user
     /// (with the invitation's email) and password, join the organization
     /// with the invited role, and mark the invitation accepted. Fails, and

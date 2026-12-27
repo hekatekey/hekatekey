@@ -5,6 +5,7 @@ mod broker;
 mod contract;
 mod foundation;
 mod grants;
+mod oidc;
 mod saml;
 mod setup;
 mod stores;
