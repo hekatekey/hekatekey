@@ -19,11 +19,20 @@ const AUTHORIZING_READ_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct Db {
     client: Client,
     database: Database,
+    load_balanced: bool,
 }
 
 impl Db {
-    pub(crate) fn new(client: Client, database: Database) -> Self {
-        Self { client, database }
+    pub(crate) fn new(client: Client, database: Database, load_balanced: bool) -> Self {
+        Self {
+            client,
+            database,
+            load_balanced,
+        }
+    }
+
+    pub(crate) fn is_load_balanced(&self) -> bool {
+        self.load_balanced
     }
 
     pub fn client(&self) -> &Client {

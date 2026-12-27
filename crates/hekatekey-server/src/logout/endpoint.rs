@@ -285,6 +285,11 @@ pub async fn logout_get(
     headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Response {
+    if let Some(refused) =
+        login_hardening::enforce_oauth_rate_limit(&state, "oauth-logout", &client_ctx).await
+    {
+        return refused;
+    }
     let params = Params::parse(query.unwrap_or_default().as_bytes());
     let Some(config) = (match token_config(&state, None).await {
         Ok(config) => config,
@@ -433,8 +438,14 @@ async fn present(
         Err(e) => return e.into_response(),
     };
     if let Some(id) = stored {
-        // The POSTed request is used up either way.
-        let _ = state.logout.store.complete_request(id, Utc::now()).await;
+        // The POSTed request is single-use: refuse concurrent replays.
+        match state.logout.store.complete_request(id, Utc::now()).await {
+            Ok(true) => {}
+            Ok(false) => return expired_page(state, headers, locale).await,
+            Err(e) => {
+                return crate::internal_error("completing a logout request", e).into_response();
+            }
+        }
     }
     let browser = match interaction::browser_session_to_end(state, headers).await {
         Ok(browser) => browser,

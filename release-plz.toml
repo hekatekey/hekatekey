@@ -1,0 +1,72 @@
+# Release automation configuration for `release-plz`.
+#
+# All published workspace crates move together in one synchronized version group
+# (`hekatekey`), driven by conventional commits and Git tags (`vX.Y.Z`).
+#
+# - `release-plz release-pr` keeps a Draft Release PR up to date with bumped
+#   `Cargo.toml` / `Cargo.lock` versions and `CHANGELOG.md`.
+# - Merging that Release PR lets `release-plz release` create the single
+#   annotated tag `vX.Y.Z`, which invokes `.github/workflows/release.yml` to
+#   build and attest the 5 platform binaries, multi-arch Docker image, and OCI
+#   Helm chart.
+# - `crates.io` publication stays disabled (`git_only = true`, `publish = false`)
+#   until a `CARGO_REGISTRY_TOKEN` is intentionally configured.
+
+[workspace]
+git_only = true
+publish = false
+release_always = false
+pr_draft = true
+pr_labels = ["release"]
+semver_check = false
+changelog_update = true
+git_tag_enable = false
+git_release_enable = false
+
+[[package]]
+name = "hekatekey"
+version_group = "hekatekey"
+git_tag_enable = true
+git_tag_name = "v{{ version }}"
+git_release_enable = false
+changelog_path = "CHANGELOG.md"
+
+[[package]]
+name = "hekatekey-core"
+version_group = "hekatekey"
+changelog_update = false
+
+[[package]]
+name = "hekatekey-identity"
+version_group = "hekatekey"
+changelog_update = false
+
+[[package]]
+name = "hekatekey-postgres"
+version_group = "hekatekey"
+changelog_update = false
+
+[[package]]
+name = "hekatekey-dynamodb"
+version_group = "hekatekey"
+changelog_update = false
+
+[[package]]
+name = "hekatekey-mongodb"
+version_group = "hekatekey"
+changelog_update = false
+
+[[package]]
+name = "hekatekey-server"
+version_group = "hekatekey"
+changelog_update = false
+
+[[package]]
+name = "hekatekey-resource"
+version_group = "hekatekey"
+changelog_update = false
+
+[[package]]
+name = "hekatekey-storage-contract"
+release = false
+changelog_update = false

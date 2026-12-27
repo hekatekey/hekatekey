@@ -482,6 +482,11 @@ impl SignedIn {
         }
     }
 
+    /// Whether this sign-in used a password.
+    fn used_password(&self) -> bool {
+        self.amr.iter().any(|method| method == "pwd")
+    }
+
     /// As the user of this open session did.
     async fn by_session(auth: &HekatekeyState, session_id: Uuid) -> Result<Self, ApiError> {
         let session = auth.sessions.get_session(session_id).await;
@@ -1110,7 +1115,8 @@ pub async fn switch_organization(
     if super::admin_routes::access_blocked(auth, Some(user.user_id), org_id).await? {
         return Err(forbidden("organization access is suspended"));
     }
-    if super::new_password::expired(auth, org_id, user.user_id).await? {
+    if signed_in.used_password() && super::new_password::expired(auth, org_id, user.user_id).await?
+    {
         return Err(forbidden("your password has expired; reset it to sign in"));
     }
     let session = start_session(auth, user.user_id, org_id, &client, &signed_in).await?;
@@ -2028,7 +2034,9 @@ pub async fn accept_invitation(
             {
                 return Err(forbidden("organization access is suspended"));
             }
-            if super::new_password::expired(auth, invitation.org_id, current.user_id).await? {
+            if by_session.used_password()
+                && super::new_password::expired(auth, invitation.org_id, current.user_id).await?
+            {
                 return Err(forbidden("your password has expired; reset it to sign in"));
             }
             auth.provisioner
