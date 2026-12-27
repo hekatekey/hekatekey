@@ -224,23 +224,25 @@ fn check_trust(
     after: &Component,
     new_password: bool,
 ) -> KcResult<()> {
-    let of = |component: &Component| {
-        let mut config = component.config.clone();
-        config.retain(|key, _| !SCHEDULE.contains(&key.as_str()));
-        config
+    // The same but for its schedule and the setting `but`.
+    let same = |but: &str| {
+        let of = |component: &Component| {
+            let mut config = component.config.clone();
+            config.retain(|key, _| key != but && !SCHEDULE.contains(&key.as_str()));
+            config
+        };
+        !new_password && before.is_some_and(|before| of(before) == of(after))
     };
-    let trusted = before
-        .is_some_and(|before| before.is_directory() && !new_password && of(before) == of(after));
-    if trusted {
+    if before.is_some_and(Component::is_directory) && same("") {
         return Ok(());
     }
     if before.is_some_and(Component::is_directory) {
         admin.check_vouching()?;
     }
     admin.check_everything()?;
-    // One that was trusted can be turned off, and left as it is.
-    let left = before.is_some_and(|before| before.flag(TRUST_EMAIL));
-    if after.is_directory() && !(left && crate::ldap::is_disabled(after)) {
+    // One that was trusted can be turned off, otherwise as it was.
+    let turned_off = crate::ldap::is_disabled(after) && same("enabled");
+    if after.is_directory() && !turned_off {
         check_email_trust(admin, after)?;
     }
     Ok(())
@@ -562,6 +564,9 @@ pub(super) async fn delete(
             return Err(changed_meanwhile());
         }
         remove_members(&state, &admin, &realm, client, &id).await?;
+    } else if let Some(parent) = &stored.component.parent_id {
+        let (parent, _) = find(&state, org_id, parent).await?;
+        check_email_trust(&admin, &parent.component)?;
     }
     if !store(&state)?.delete_component(org_id, &id).await? {
         return Err(not_found());

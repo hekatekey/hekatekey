@@ -1633,8 +1633,33 @@ async fn only_a_full_administrator_says_who_answers_for_the_users() {
         let refused = theirs(method, path, body).await;
         assert_eq!(refused.status, 403, "{path}: {}", refused.text);
     }
+    // Turning it off changes nothing else, then or later.
+    let mut asleep = asleep;
+    asleep["config"]["bindCredential"] = json!([MASK]);
+    let mut elsewhere = asleep.clone();
+    elsewhere["config"]["connectionUrl"] = json!(["ldaps://other.example.com"]);
+    let mut others = asleep.clone();
+    others["config"]["usersDn"] = json!([GROUPS]);
+    let mut bound = asleep.clone();
+    bound["config"]["bindCredential"] = json!(["another password"]);
+    let changed = [elsewhere, others, bound];
+    for changed in &changed {
+        let refused = theirs(Method::PUT, &path, changed.clone()).await;
+        assert_eq!(refused.status, 403, "{}", refused.text);
+    }
     let slept = theirs(Method::PUT, &path, asleep).await;
     assert_eq!(slept.status, 204, "{}", slept.text);
+    for changed in changed {
+        let refused = theirs(Method::PUT, &path, changed).await;
+        assert_eq!(refused.status, 403, "{}", refused.text);
+    }
+    let all = theirs(Method::GET, "/components", Value::Null).await;
+    let mapper = all.body.as_array().unwrap().iter();
+    let mapper = mapper.filter(|one| one["providerType"] == MAPPER);
+    let mapper = mapper.map(|one| one["id"].as_str().unwrap()).next();
+    let mapper = format!("/components/{}", mapper.unwrap());
+    let kept = theirs(Method::DELETE, &mapper, Value::Null).await;
+    assert_eq!(kept.status, 403, "{}", kept.text);
     let woken = theirs(Method::PUT, &path, trusting).await;
     assert_eq!(woken.status, 403, "{}", woken.text);
     let off = theirs(Method::PUT, &path, world.settings(&[])).await;

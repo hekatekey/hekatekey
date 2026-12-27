@@ -52,8 +52,8 @@ changed.
 - An email a directory states is the organization's word, not the account's
   (see [Emails](#emails)). `trustEmail` changes that for the whole
   deployment, so only a platform operator sets it, even on a directory that is
-  turned off, or changes a directory that has it. Anyone who may change the
-  directory turns it off.
+  turned off, or changes a directory that has it or its mappers. Anyone who may
+  change the directory turns off that setting, or the directory.
 - Mappers never give a group or a role that administers the realm or the
   organization.
 - A sign-in through a directory holds in its organization only, and never as
