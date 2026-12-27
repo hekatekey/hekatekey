@@ -118,7 +118,8 @@ the metadata's `end_session_endpoint` (`/oauth/logout`) with:
 
 The user is asked to confirm (an operator may let a valid `id_token_hint`
 for the browser's own session skip the question:
-`logout.skipConfirmationWithIdTokenHint`), the session ends, every RP of
+`logout.skipConfirmationWithIdTokenHint`; a Keycloak realm's endpoint always
+does), the session ends, every RP of
 the session is notified (below), and the browser goes back to your
 `post_logout_redirect_uri` with only `state` added. Hekatekey never redirects
 when it cannot verify the request — an `id_token_hint` that does not

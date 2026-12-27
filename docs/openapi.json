@@ -13709,7 +13709,7 @@
           },
           "skipConfirmationWithIdTokenHint": {
             "type": "boolean",
-            "description": "Sign out without asking when the request carries a valid\n`id_token_hint` naming the browser's current session and user.\nOtherwise (and by default) the user always confirms.",
+            "description": "Sign out without asking when the request carries a valid\n`id_token_hint` naming the browser's current session and user, which\na Keycloak realm's endpoint always does. Otherwise (and by default)\nthe user always confirms.",
             "default": false
           }
         },
