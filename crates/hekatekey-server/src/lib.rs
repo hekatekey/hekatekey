@@ -500,16 +500,13 @@ pub fn router_with(state: HekatekeyState, extra: OpenApiRouter<HekatekeyState>) 
     // serves static assets at `/console` and authenticates its API calls via
     // the session cookie. The Keycloak-compatible realm routes
     // (`/realms/{realm}/…`, see [`keycloak`]) are served by this same router.
-    let mut api = api.merge(scim::router()).merge(console::router()).route(
+    let api = api.merge(scim::router()).merge(console::router()).route(
         "/openapi.json",
         axum::routing::get(move || {
             let openapi = openapi.clone();
             async move { Json(openapi) }
         }),
     );
-    if state.metrics_enabled {
-        api = api.route("/metrics", axum::routing::get(telemetry::metrics_handler));
-    }
     let api = api
         // Path-appended metadata for an issuer with a path, else 404.
         .fallback(oauth::discovery::fallback)
@@ -533,11 +530,40 @@ pub fn router_with(state: HekatekeyState, extra: OpenApiRouter<HekatekeyState>) 
             telemetry::middleware,
         ))
         .with_state(state.clone());
-    if with_keycloak {
+    let router = if with_keycloak {
         keycloak::wrap(state, api)
     } else {
         api
-    }
+    };
+    router.layer(axum::middleware::from_fn(default_security_headers))
+}
+
+/// Dedicated router for Prometheus / OpenMetrics scraping (`GET /metrics`).
+///
+/// Bind this only on a separate, non-public listener (for example
+/// `hekatekey serve --metrics-bind 127.0.0.1:9090`), never on the public
+/// application listener.
+pub fn metrics_router(state: HekatekeyState) -> Router {
+    Router::new()
+        .route("/metrics", axum::routing::get(telemetry::metrics_handler))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            HTTP_REQUEST_TIMEOUT,
+        ))
+        .layer(axum::middleware::from_fn(default_security_headers))
+        .with_state(state)
+}
+
+async fn default_security_headers(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let mut response = next.run(req).await;
+    response
+        .headers_mut()
+        .entry(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(axum::http::HeaderValue::from_static("nosniff"));
+    response
 }
 
 // ── error envelope ───────────────────────────────────────────────────────

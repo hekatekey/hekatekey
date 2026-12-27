@@ -1,18 +1,26 @@
 //! Enterprise observability end-to-end against PostgreSQL:
 //! - `X-Request-Id` auto-generation, preservation, and response echoing
+//! - Global `X-Content-Type-Options: nosniff` on public API and metrics responses
 //! - W3C `traceparent` / `tracestate` header acceptance without error
-//! - `GET /metrics` Prometheus/OpenMetrics exposition with live counters,
-//!   histograms, normalized Axum route templates (no ID cardinality explosion),
-//!   token issuance, auth failures, agent kill switch, and DB pool gauges
-//! - `metrics_enabled = false` disabling `GET /metrics`
+//! - Strict listener isolation: `GET /metrics` is never served on the public
+//!   application router (`404`), and [`hekatekey_server::metrics_router`] serves
+//!   only `GET /metrics` with live counters, histograms, normalized Axum route
+//!   templates, token issuance, auth failures, agent kill switch, DB pool
+//!   gauges, and aggregated LDAP directory health gauges without leaking tenant
+//!   or directory IDs
 //!
 //! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
 
+use std::net::SocketAddr;
+
+use chrono::DateTime;
+use hekatekey_server::metrics_router;
 use hekatekey_server::telemetry::{OPENMETRICS_CONTENT_TYPE, REQUEST_ID_HEADER};
 use hekatekey_server::testing::oauth::*;
-use hekatekey_server::testing::{database, spawn, spawn_with_routes};
+use hekatekey_server::testing::{database, spawn};
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use serde_json::json;
+use tokio::net::TcpListener;
 use uuid::Uuid;
 
 #[tokio::test]
@@ -30,6 +38,12 @@ async fn request_id_auto_generated_preserved_and_echoed() {
         .await
         .expect("discovery request");
     assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
     let generated = resp
         .headers()
         .get(REQUEST_ID_HEADER.as_str())
@@ -91,7 +105,11 @@ async fn w3c_traceparent_and_prometheus_metrics_live_e2e() {
     let http = reqwest::Client::new();
 
     // Sign up an owner and mint an API key for client_credentials.
-    let (owner, _me) = signup(&app, "obs-owner@example.com", "Observability Org").await;
+    let (owner, me) = signup(&app, "obs-owner@example.com", "Observability Org").await;
+    let org_id = me["organization"]["organizationId"]
+        .as_str()
+        .expect("organization id")
+        .to_string();
     let (client_id, api_key) = create_api_key(&app, &owner, json!(["reports:read"])).await;
 
     // Issue a real access token carrying W3C traceparent + tracestate headers.
@@ -143,9 +161,67 @@ async fn w3c_traceparent_and_prometheus_metrics_live_e2e() {
         .expect("disable agent");
     assert_eq!(disable_resp.status(), 200);
 
-    // Scrape GET /metrics.
-    let metrics_resp = http
+    // Public listener must never serve GET /metrics.
+    let public_metrics = http
         .get(app.url("/metrics"))
+        .send()
+        .await
+        .expect("public /metrics request");
+    assert_eq!(public_metrics.status(), 404);
+    assert_eq!(
+        public_metrics
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert!(
+        public_metrics.headers().get("x-request-id").is_some(),
+        "x-request-id is echoed even on 404"
+    );
+
+    // Record aggregated LDAP directory check health (two healthy, one stale).
+    let ts = |secs| DateTime::from_timestamp(secs, 0).expect("valid timestamp");
+    app.state.metrics().set_directory_checks(&[
+        (ts(1_700_000_200), false),
+        (ts(1_700_000_050), true),
+        (ts(1_700_000_300), false),
+    ]);
+
+    // Bind the dedicated metrics router on its own ephemeral listener.
+    let metrics_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind metrics listener");
+    let metrics_addr = metrics_listener.local_addr().expect("metrics local_addr");
+    let metrics_app = metrics_router(app.state.clone());
+    let metrics_server = tokio::spawn(async move {
+        let _ = axum::serve(
+            metrics_listener,
+            metrics_app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    // Dedicated listener exposes only GET /metrics, never public API routes.
+    let non_metrics = http
+        .get(format!(
+            "http://{metrics_addr}/.well-known/oauth-authorization-server"
+        ))
+        .send()
+        .await
+        .expect("non-metrics route on metrics listener");
+    assert_eq!(non_metrics.status(), 404);
+    assert_eq!(
+        non_metrics
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+
+    // Scrape GET /metrics on the dedicated listener.
+    let metrics_resp = http
+        .get(format!("http://{metrics_addr}/metrics"))
         .send()
         .await
         .expect("metrics scrape");
@@ -157,7 +233,22 @@ async fn w3c_traceparent_and_prometheus_metrics_live_e2e() {
             .and_then(|v| v.to_str().ok()),
         Some(OPENMETRICS_CONTENT_TYPE)
     );
+    assert_eq!(
+        metrics_resp
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        metrics_resp
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
     let body = metrics_resp.text().await.expect("metrics text");
+    metrics_server.abort();
 
     // Verify Prometheus/OpenMetrics counters, histograms, gauges, and normalized routes.
     assert!(
@@ -193,8 +284,18 @@ async fn w3c_traceparent_and_prometheus_metrics_live_e2e() {
         "expected normalized MatchedPath route template in:\n{body}"
     );
     assert!(
+        body.contains("hekatekey_directories{status=\"ok\"} 2\n")
+            && body.contains("hekatekey_directories{status=\"stale\"} 1\n")
+            && body.contains("hekatekey_directory_last_check_timestamp_seconds 1700000050\n"),
+        "expected aggregated directory health gauges in:\n{body}"
+    );
+    assert!(
         !body.contains(agent_id),
         "raw agent UUID must never appear in Prometheus metric labels:\n{body}"
+    );
+    assert!(
+        !body.contains(&org_id) && !body.contains("organization=") && !body.contains("directory="),
+        "organization UUIDs and directory IDs must never appear in Prometheus metric labels:\n{body}"
     );
     // Not every storage backend has a pool to count.
     let pooled = app.state.diagnostics().pool_stats().is_some();
@@ -208,24 +309,24 @@ async fn w3c_traceparent_and_prometheus_metrics_live_e2e() {
 }
 
 #[tokio::test]
-async fn metrics_endpoint_respects_metrics_enabled_false() {
+async fn public_router_never_exposes_metrics_endpoint() {
     let Some(db) = database("obs_metrics_off").await else {
         return;
     };
-    let app = spawn_with_routes(
-        &db,
-        json!({}),
-        |state| state.with_metrics_enabled(false),
-        Default::default(),
-    )
-    .await;
+    let app = spawn(&db, json!({})).await;
 
     let resp = reqwest::Client::new()
         .get(app.url("/metrics"))
         .send()
         .await
-        .expect("metrics request when disabled");
+        .expect("metrics request on public listener");
     assert_eq!(resp.status(), 404);
+    assert_eq!(
+        resp.headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
     assert!(
         resp.headers().get("x-request-id").is_some(),
         "x-request-id is echoed even on 404"
