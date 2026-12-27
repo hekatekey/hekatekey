@@ -48,6 +48,7 @@ mod events;
 mod groups;
 mod identity_providers;
 mod keys;
+mod partial;
 mod permissions;
 mod profile;
 mod realms;
@@ -109,6 +110,8 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             r,
             get(realms::get).put(realms::update).delete(realms::delete),
         )
+        .only(&format!("{r}/partialImport"), post(partial::import))
+        .only(&format!("{r}/partial-export"), post(partial::export))
         // realm sessions, attack detection, keys, events
         .only(
             &format!("{r}/sessions/{{session}}"),
@@ -603,11 +606,16 @@ impl From<crate::ApiError> for KcError {
 
 impl From<hekatekey_core::Error> for KcError {
     fn from(e: hekatekey_core::Error) -> Self {
-        match e.status_code() {
-            400 => KcError::bad_request(e.to_string()),
-            404 => KcError::not_found(e.to_string()),
-            409 => KcError::conflict(e.to_string()),
-            _ => KcError::internal("storage", e),
+        match e {
+            hekatekey_core::Error::Forbidden(message) => {
+                KcError::new(StatusCode::FORBIDDEN, message)
+            }
+            _ => match e.status_code() {
+                400 => KcError::bad_request(e.to_string()),
+                404 => KcError::not_found(e.to_string()),
+                409 => KcError::conflict(e.to_string()),
+                _ => KcError::internal("storage", e),
+            },
         }
     }
 }

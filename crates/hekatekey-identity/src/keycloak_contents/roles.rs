@@ -57,18 +57,28 @@ impl Reader<'_> {
         }
     }
 
-    fn role_index(&self, client: Option<&str>, name: &str) -> Option<usize> {
+    fn has_role(&self, client: Option<&str>, name: &str) -> bool {
         let key = (client.map(str::to_string), name.to_string());
-        self.roles.get(&key).copied()
+        self.roles.contains_key(&key) || self.known_roles.contains(&key)
     }
 
-    /// Plan `role`; its place.
-    fn add_role(&mut self, role: PlannedRole) -> usize {
+    /// Plan `role`; its place, refusing any built-in client.
+    fn add_role(&mut self, role: PlannedRole) -> Option<usize> {
+        if role
+            .client
+            .as_deref()
+            .is_some_and(|c| c == REALM_MANAGEMENT || self.stock.has_client(c))
+        {
+            let subject = role_subject(role.client.as_deref(), &role.name);
+            self.refused
+                .unsupported(&subject, "a role of a built-in client");
+            return None;
+        }
         let at = self.contents.roles.len();
         self.roles
             .insert((role.client.clone(), role.name.clone()), at);
         self.contents.roles.push(role);
-        at
+        Some(at)
     }
 
     /// Plan one role; its place and the composites it is still to be given.
@@ -102,7 +112,10 @@ impl Reader<'_> {
                     .unsupported(&subject, "a built-in role, changed");
                 return None;
             }
-            None if client.is_some_and(|client| self.stock.has_client(client)) => {
+            None if client.is_some_and(|client| {
+                client == REALM_MANAGEMENT || self.stock.has_client(client)
+            }) =>
+            {
                 self.refused
                     .unsupported(&subject, "a role of a built-in client");
                 return None;
@@ -121,7 +134,7 @@ impl Reader<'_> {
         let class = "RoleRepresentation";
         self.fields(Of::Role, class, &subject, body, &known, &["id"]);
         let membership = client.is_none() && role::membership(&name).is_some();
-        if membership || self.role_index(client, &name).is_some() {
+        if membership || self.has_role(client, &name) {
             self.refused
                 .conflict(&subject, "a role with this name already exists");
             return None;
@@ -132,7 +145,7 @@ impl Reader<'_> {
             description: fields.description,
             attributes: fields.attributes.unwrap_or_else(|| json!({})),
             composites: None,
-        });
+        })?;
         match body.get("composites") {
             None | Some(Value::Null) => None,
             Some(Value::Object(composites)) => Some((at, composites)),
@@ -188,7 +201,12 @@ impl Reader<'_> {
         if client == Some(REALM_MANAGEMENT) && AdminRole::ALL.iter().any(|r| r.name() == name) {
             return true;
         }
-        if self.role_index(client, name).is_some() {
+        if client.is_none() && role::membership(name).is_some() {
+            let message = format!("{shown} is a membership role: give it at role-mappings");
+            self.refused.unsupported(subject, &message);
+            return false;
+        }
+        if self.has_role(client, name) {
             return true;
         }
         if self.stock.has_role(client, name) {
@@ -196,8 +214,8 @@ impl Reader<'_> {
             self.left_out(format!("{collection}: {shown}"));
             return false;
         }
-        if client.is_none() && role::membership(name).is_some() {
-            let message = format!("{shown} is a membership role: give it at role-mappings");
+        if client.is_some_and(|c| c == REALM_MANAGEMENT || self.stock.has_client(c)) {
+            let message = format!("{shown}: a role of a built-in client");
             self.refused.unsupported(subject, &message);
             return false;
         }
@@ -217,8 +235,8 @@ impl Reader<'_> {
             description: None,
             attributes: json!({}),
             composites: None,
-        });
-        true
+        })
+        .is_some()
     }
 
     /// Refuse a role that contains itself, at any depth.

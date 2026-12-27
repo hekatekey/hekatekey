@@ -10,8 +10,9 @@
 use axum::extract::{Path, State};
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::keycloak_contents::{USER_PROFILE_CONFIG, USER_PROFILE_PROVIDER};
 use hekatekey_identity::keycloak_representation::profile;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use super::{Admin, KcError, KcResult, Realm};
 use crate::HekatekeyState;
@@ -25,6 +26,21 @@ async fn current(state: &HekatekeyState, realm: &Realm) -> KcResult<Value> {
             serde_json::from_str(DEFAULT).map_err(|e| KcError::internal("default user profile", e))
         }
     }
+}
+
+/// The realm's own configuration as the component Keycloak keeps it in, by
+/// the type of its provider; nothing while it is Keycloak's.
+pub(super) async fn export(state: &HekatekeyState, realm: &Realm) -> KcResult<Map<String, Value>> {
+    let mut components = Map::new();
+    if let Some(config) = state.keycloak().user_profile_config(realm.org_id).await? {
+        let component = json!([{
+            "providerId": "declarative-user-profile",
+            "subComponents": {},
+            "config": { USER_PROFILE_CONFIG: [config.to_string()] },
+        }]);
+        components.insert(USER_PROFILE_PROVIDER.to_string(), component);
+    }
+    Ok(components)
 }
 
 /// `GET /users/profile`.
