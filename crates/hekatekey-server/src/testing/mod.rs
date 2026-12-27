@@ -312,3 +312,9 @@ async fn write_report(principal: Principal) -> Result<(StatusCode, Json<Value>),
         Json(json!({ "orgId": principal.org_id(), "reportId": Uuid::now_v7() })),
     ))
 }
+
+/// Hold every place for work on whole resource servers until this is
+/// dropped.
+pub async fn hold_authorization_work() -> impl Sized {
+    crate::keycloak::admin::hold_authorization_work().await
+}

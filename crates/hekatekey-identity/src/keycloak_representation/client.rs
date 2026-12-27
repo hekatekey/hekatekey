@@ -452,6 +452,49 @@ pub(crate) fn kept_fields(
     kept
 }
 
+/// What a representation asks about Authorization Services.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuthorizationServices {
+    pub enabled: Option<bool>,
+    /// Settings to import, on creation.
+    pub settings: Option<Value>,
+}
+
+/// Read what `body` asks, `current` saying whether the client is a resource
+/// server. One is confidential and has a service account, which is what its
+/// Protection API tokens are for: switched on with it, as in Keycloak.
+pub fn authorization_services(
+    body: &mut Map<String, Value>,
+    current: bool,
+) -> Result<AuthorizationServices, Refusal> {
+    let enabled = match body.get("authorizationServicesEnabled") {
+        Some(value) if !value.is_null() && !value.is_boolean() => {
+            return Err(Refusal::invalid(
+                "authorizationServicesEnabled must be a boolean",
+            ))
+        }
+        _ => flag(body, "authorizationServicesEnabled"),
+    };
+    let settings = (body.get("authorizationSettings"))
+        .filter(|settings| settings.as_object().is_some_and(|s| !s.is_empty()))
+        .cloned();
+    if enabled.unwrap_or(current) {
+        if flag(body, "publicClient") == Some(true) || flag(body, "bearerOnly") == Some(true) {
+            return Err(Refusal::invalid(
+                "Only confidential clients are allowed to set authorization settings",
+            ));
+        }
+        if flag(body, "serviceAccountsEnabled") == Some(false) {
+            return Err(Refusal::invalid(
+                "a client with authorization services needs its service account: \
+                 serviceAccountsEnabled cannot be false",
+            ));
+        }
+        body.insert("serviceAccountsEnabled".into(), json!(true));
+    }
+    Ok(AuthorizationServices { enabled, settings })
+}
+
 pub fn is_valid_client_id(raw: &str) -> bool {
     (1..=255).contains(&raw.len())
         && raw
@@ -496,6 +539,38 @@ mod tests {
         let again = asked(json!({ "name": "" }), parts.clone()).unwrap();
         assert!(!again.metadata.contains_key("client_name"));
         assert_eq!((again.extras, again.policy), (parts.extras, parts.policy));
+    }
+
+    #[test]
+    fn a_resource_server_is_confidential_and_has_a_service_account() {
+        let asked = |body: Value, current| {
+            let mut body = body.as_object().unwrap().clone();
+            let asked = authorization_services(&mut body, current);
+            asked.map(|asked| (asked, body.contains_key("serviceAccountsEnabled")))
+        };
+        let on = json!({
+            "authorizationServicesEnabled": true, "authorizationSettings": { "scopes": [] }
+        });
+        let (parts, account) = asked(on, false).unwrap();
+        assert_eq!(parts.enabled, Some(true));
+        assert_eq!(parts.settings, Some(json!({ "scopes": [] })));
+        assert!(account);
+        // Left out, it stays what it is.
+        for current in [false, true] {
+            let (parts, account) = asked(json!({ "authorizationSettings": {} }), current).unwrap();
+            assert_eq!((parts.enabled, parts.settings), (None, None));
+            assert_eq!(account, current);
+        }
+        let off = json!({ "authorizationServicesEnabled": false, "publicClient": true });
+        assert!(asked(off, true).is_ok());
+        for wrong in [
+            json!({ "authorizationServicesEnabled": "yes" }),
+            json!({ "publicClient": true }),
+            json!({ "bearerOnly": true }),
+            json!({ "serviceAccountsEnabled": false }),
+        ] {
+            assert!(asked(wrong.clone(), true).is_err(), "{wrong}");
+        }
     }
 
     #[test]

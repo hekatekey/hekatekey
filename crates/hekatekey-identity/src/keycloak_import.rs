@@ -586,6 +586,8 @@ pub struct PlannedClient {
     /// Its client scopes; `None` for the realm's.
     pub scopes: Option<ScopeNames>,
     pub enabled: bool,
+    /// Its `authorizationSettings`, when it has Authorization Services.
+    pub authorization: Option<Value>,
 }
 
 /// A client secret as it is stored.
@@ -1691,7 +1693,23 @@ fn plan_client(
             grants.push(GRANT_REFRESH_TOKEN.to_string());
         }
     }
-    if client.service_accounts_enabled {
+    let asked = client.rest.get("authorizationServicesEnabled") == Some(&json!(true));
+    if asked && client.public_client {
+        report.push(
+            Severity::Unmapped,
+            subject.clone(),
+            "authorization services on a public client: they need a confidential client",
+        );
+    }
+    let authorization = (asked && !client.public_client).then(|| {
+        let settings = client.rest.get("authorizationSettings");
+        settings
+            .filter(|s| s.is_object())
+            .cloned()
+            .unwrap_or(json!({}))
+    });
+    // As in Keycloak, a resource server has its service account.
+    if client.service_accounts_enabled || authorization.is_some() {
         if client.public_client {
             report.push(
                 Severity::Unmapped,
@@ -1793,7 +1811,10 @@ fn plan_client(
 
     let mut rest = client.rest.clone();
     rest.insert("attributes".into(), json!(client.attributes));
-    let inert = keycloak_realm::client_without_effect(&rest);
+    let mut inert = keycloak_realm::client_without_effect(&rest);
+    if authorization.is_some() {
+        inert.retain(|field| field != "authorizationSettings");
+    }
     if !inert.is_empty() {
         report.push(
             Severity::Unmapped,
@@ -1943,6 +1964,7 @@ fn plan_client(
         extras,
         scopes: None,
         enabled: client.enabled != Some(false),
+        authorization,
     })
 }
 

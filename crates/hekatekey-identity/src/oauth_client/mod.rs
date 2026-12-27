@@ -603,6 +603,13 @@ impl ClientMetadata {
             .unwrap_or_else(|| vec![GRANT_AUTHORIZATION_CODE.to_string()])
     }
 
+    /// Whether the client can have authorization services: it proves who it
+    /// is and has a service account, which its Protection API is for.
+    pub fn can_be_resource_server(&self) -> bool {
+        self.auth_method() != TokenEndpointAuthMethod::None
+            && (self.grant_types().iter()).any(|grant| grant == GRANT_CLIENT_CREDENTIALS)
+    }
+
     /// RFC 9449 §5.2 `dpop_bound_access_tokens` (default false).
     pub fn requires_dpop(&self) -> bool {
         self.dpop_bound_access_tokens.unwrap_or(false)
