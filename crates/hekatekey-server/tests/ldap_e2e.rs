@@ -1598,14 +1598,22 @@ async fn only_a_full_administrator_says_who_answers_for_the_users() {
         send(stranger.request(method, url).json(&body))
     };
     let trusting = world.settings(&[("trustEmail", "true")]);
-    let refused = theirs(Method::POST, "/components", trusting.clone()).await;
-    assert_eq!(refused.status, 403, "{}", refused.text);
+    let asleep = world.settings(&[("trustEmail", "true"), ("enabled", "false")]);
+    for trusting in [&trusting, &asleep] {
+        let refused = theirs(Method::POST, "/components", trusting.clone()).await;
+        assert_eq!(refused.status, 403, "{}", refused.text);
+    }
     let made = theirs(Method::POST, "/components", world.settings(&[])).await;
     assert_eq!(made.status, 201, "{}", made.text);
     let id = made.header("location").unwrap();
     let path = format!("/components/{}", id.rsplit('/').next().unwrap());
-    let refused = theirs(Method::PUT, &path, trusting.clone()).await;
-    assert_eq!(refused.status, 403, "{}", refused.text);
+    // A component's type is known without being said.
+    let mut untyped = trusting.clone();
+    untyped.as_object_mut().unwrap().remove("providerType");
+    for trusting in [&trusting, &asleep, &untyped] {
+        let refused = theirs(Method::PUT, &path, trusting.clone()).await;
+        assert_eq!(refused.status, 403, "{}", refused.text);
+    }
 
     // Nor on a directory an operator trusts, but for turning that off.
     let url = world.app.url(&format!("/admin/realms/{other}{path}"));
@@ -1625,6 +1633,35 @@ async fn only_a_full_administrator_says_who_answers_for_the_users() {
         let refused = theirs(method, path, body).await;
         assert_eq!(refused.status, 403, "{path}: {}", refused.text);
     }
+    // Turning it off changes nothing else, then or later.
+    let mut asleep = asleep;
+    asleep["config"]["bindCredential"] = json!([MASK]);
+    let mut elsewhere = asleep.clone();
+    elsewhere["config"]["connectionUrl"] = json!(["ldaps://other.example.com"]);
+    let mut others = asleep.clone();
+    others["config"]["usersDn"] = json!([GROUPS]);
+    let mut bound = asleep.clone();
+    bound["config"]["bindCredential"] = json!(["another password"]);
+    let changed = [elsewhere, others, bound];
+    for changed in &changed {
+        let refused = theirs(Method::PUT, &path, changed.clone()).await;
+        assert_eq!(refused.status, 403, "{}", refused.text);
+    }
+    let slept = theirs(Method::PUT, &path, asleep).await;
+    assert_eq!(slept.status, 204, "{}", slept.text);
+    for changed in changed {
+        let refused = theirs(Method::PUT, &path, changed).await;
+        assert_eq!(refused.status, 403, "{}", refused.text);
+    }
+    let all = theirs(Method::GET, "/components", Value::Null).await;
+    let mapper = all.body.as_array().unwrap().iter();
+    let mapper = mapper.filter(|one| one["providerType"] == MAPPER);
+    let mapper = mapper.map(|one| one["id"].as_str().unwrap()).next();
+    let mapper = format!("/components/{}", mapper.unwrap());
+    let kept = theirs(Method::DELETE, &mapper, Value::Null).await;
+    assert_eq!(kept.status, 403, "{}", kept.text);
+    let woken = theirs(Method::PUT, &path, trusting).await;
+    assert_eq!(woken.status, 403, "{}", woken.text);
     let off = theirs(Method::PUT, &path, world.settings(&[])).await;
     assert_eq!(off.status, 204, "{}", off.text);
     world.done().await;
