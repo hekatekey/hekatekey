@@ -1,0 +1,407 @@
+//! MongoDB (and Firestore MongoDB-compatibility) for the server's HTTP
+//! end-to-end tests: an isolated scratch database per test.
+
+use std::cmp::Reverse;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Duration, Utc};
+use futures_util::TryStreamExt;
+use hekatekey_identity::session::Session;
+use hekatekey_identity::storage::Storage;
+use hekatekey_mongodb::bson::spec::BinarySubtype;
+use hekatekey_mongodb::bson::{doc, Binary, Bson, Document};
+use hekatekey_mongodb::{connect, Db};
+use mongodb::options::{ClientOptions, WriteConcern};
+use mongodb::Client;
+use tokio::sync::OnceCell;
+use uuid::Uuid;
+
+use super::database::{Record, TestBackend};
+
+pub(super) struct Mongo {
+    db: Db,
+}
+
+/// An empty scratch database, not migrated.
+pub(super) async fn create(url: &str, label: &str) -> Mongo {
+    static INITIATED: OnceCell<()> = OnceCell::const_new();
+    INITIATED.get_or_init(|| maybe_initiate(url)).await;
+
+    let name = scratch_db_name(label);
+    let scratch_url = with_database(url, &name);
+    let options = connect::options(&scratch_url, 20)
+        .await
+        .expect("valid mongodb:// test URL");
+    let db = connect::open(options)
+        .await
+        .expect("connect to MongoDB test database");
+    Mongo { db }
+}
+
+/// Build a valid MongoDB database name (<= 63 bytes).
+fn scratch_db_name(label: &str) -> String {
+    let clean: String = label
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take(14)
+        .collect();
+    if clean.is_empty() {
+        format!("hekatekey_test_{}", Uuid::new_v4().simple())
+    } else {
+        format!("hekatekey_test_{clean}_{}", Uuid::new_v4().simple())
+    }
+}
+
+/// Replace (or insert) the database path in `url` with `db_name`.
+fn with_database(url: &str, db_name: &str) -> String {
+    let (base, query) = match url.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (url, None),
+    };
+    let (scheme, rest) = base
+        .split_once("://")
+        .expect("mongodb URL must contain ://");
+    let authority = rest.split_once('/').map_or(rest, |(a, _)| a);
+    match query {
+        Some(q) if !q.is_empty() => format!("{scheme}://{authority}/{db_name}?{q}"),
+        _ => format!("{scheme}://{authority}/{db_name}"),
+    }
+}
+
+/// Initiate a local single-node replica set if started with `--replSet` and
+/// not yet initiated. Errors (already initiated, Atlas, Firestore) are ignored.
+async fn maybe_initiate(url: &str) {
+    if url.to_ascii_lowercase().starts_with("mongodb+srv://")
+        || url.to_ascii_lowercase().contains("loadbalanced=true")
+    {
+        return;
+    }
+    let Ok(mut options) = ClientOptions::parse(url).await else {
+        return;
+    };
+    let Some(host) = options.hosts.first().map(ToString::to_string) else {
+        return;
+    };
+    options.direct_connection = Some(true);
+    options.repl_set_name = None;
+    let Ok(client) = Client::with_options(options) else {
+        return;
+    };
+    let config = doc! { "_id": "rs0", "members": [{ "_id": 0, "host": host }] };
+    let _ = client
+        .database("admin")
+        .run_command(doc! { "replSetInitiate": config })
+        .await;
+}
+
+fn uuid_bson(id: Uuid) -> Bson {
+    Bson::Binary(Binary {
+        subtype: BinarySubtype::Uuid,
+        bytes: id.as_bytes().to_vec(),
+    })
+}
+
+fn micros(at: DateTime<Utc>) -> i64 {
+    at.timestamp_micros()
+}
+
+fn bson_holds_bytes(value: &Bson, needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    match value {
+        Bson::String(s) => s.as_bytes().windows(needle.len()).any(|w| w == needle),
+        Bson::Binary(b) => b.bytes.windows(needle.len()).any(|w| w == needle),
+        Bson::Document(d) => d.iter().any(|(k, v)| {
+            k.as_bytes().windows(needle.len()).any(|w| w == needle) || bson_holds_bytes(v, needle)
+        }),
+        Bson::Array(arr) => arr.iter().any(|item| bson_holds_bytes(item, needle)),
+        _ => false,
+    }
+}
+
+fn is_schema_metadata(collection: &str, doc: &Document) -> bool {
+    match collection {
+        "schema" => doc.get_str("_id").ok() == Some("schema"),
+        "leases" => doc.get_str("_id").ok() == Some("migrate"),
+        _ => false,
+    }
+}
+
+#[async_trait]
+impl TestBackend for Mongo {
+    fn storage(&self) -> Storage {
+        hekatekey_mongodb::storage(self.db.clone())
+    }
+
+    async fn remove(&self) {
+        let _ = self
+            .db
+            .database()
+            .drop()
+            .write_concern(WriteConcern::majority())
+            .await;
+    }
+
+    async fn age(&self, record: Record, by: Duration) {
+        let delta = by
+            .num_microseconds()
+            .expect("age duration fits in microseconds");
+        for (collection, filter, fields) in times_of(record) {
+            let coll = self.db.collection::<Document>(collection);
+            let docs: Vec<Document> = coll
+                .find(filter)
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            for doc in docs {
+                let id = doc.get("_id").cloned().unwrap();
+                let mut set = Document::new();
+                for &field in fields {
+                    if let Some(Bson::Int64(val)) = doc.get(field) {
+                        set.insert(field, val.saturating_sub(delta));
+                    }
+                }
+                if !set.is_empty() {
+                    coll.update_one(doc! { "_id": id }, doc! { "$set": set })
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    async fn set_session_times(&self, session: &Session) {
+        let idle = match session.idle_expires_at {
+            Some(at) => Bson::Int64(micros(at)),
+            None => Bson::Null,
+        };
+        let updated = self
+            .db
+            .collection::<Document>("sessions")
+            .update_one(
+                doc! { "_id": uuid_bson(session.session_id) },
+                doc! {
+                    "$set": {
+                        "created_at": micros(session.created_at),
+                        "last_seen_at": micros(session.last_seen_at),
+                        "expires_at": micros(session.expires_at),
+                        "idle_expires_at": idle,
+                        "proved_at": micros(session.proved_at),
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.matched_count, 1);
+    }
+
+    async fn lifetimes(&self, record: Record) -> Vec<Duration> {
+        let (collection, filter, end_field) = match record {
+            Record::AuthorizationCodes => ("authorization_codes", doc! {}, "expires_at"),
+            Record::Interactions => ("ephemeral", doc! { "kind": "interaction" }, "expires_at"),
+            Record::PasswordResets => ("password_resets", doc! {}, "expires_at"),
+            Record::PushedRequests => ("pushed_requests", doc! {}, "expires_at"),
+            Record::RefreshTokens => ("refresh_families", doc! {}, "absolute_expires_at"),
+            Record::ScimTokens => ("scim_tokens", doc! {}, "expires_at"),
+            Record::LogoutDeliveries | Record::Passwords | Record::SamlLogoutDeliveries => {
+                panic!("{record:?} have no end")
+            }
+        };
+        let docs: Vec<Document> = self
+            .db
+            .collection::<Document>(collection)
+            .find(filter)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let mut pairs: Vec<(i64, i64)> = docs
+            .into_iter()
+            .map(|doc| {
+                let created = doc.get_i64("created_at").unwrap();
+                let end = doc.get_i64(end_field).unwrap();
+                (created, end)
+            })
+            .collect();
+        pairs.sort_by_key(|a| Reverse(a.0));
+        pairs
+            .into_iter()
+            .map(|(from, to)| Duration::microseconds(to - from))
+            .collect()
+    }
+
+    async fn saml_logout_errors(&self) -> Vec<String> {
+        let docs: Vec<Document> = self
+            .db
+            .collection::<Document>("logout_participants")
+            .find(doc! { "protocol": "saml" })
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let mut errors: Vec<(i64, String)> = docs
+            .into_iter()
+            .filter_map(|doc| {
+                let err = doc.get_str("last_error").ok()?.to_string();
+                let created = doc.get_i64("created_at").unwrap_or(0);
+                Some((created, err))
+            })
+            .collect();
+        errors.sort_by_key(|a| Reverse(a.0));
+        errors.into_iter().map(|(_, err)| err).collect()
+    }
+
+    async fn saml_keys_with_private_half(&self) -> Vec<String> {
+        let docs: Vec<Document> = self
+            .db
+            .collection::<Document>("signing_key_secrets")
+            .find(doc! { "_id": { "$in": ["active:saml", "next:saml"] } })
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        docs.into_iter()
+            .filter_map(|doc| {
+                if doc.get_document("sealed").is_ok() {
+                    doc.get_str("kid").ok().map(str::to_string)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    async fn holds_text(&self, text: &str) -> bool {
+        let needle = text.as_bytes();
+        let collections = self
+            .db
+            .database()
+            .list_collection_names()
+            .await
+            .unwrap_or_default();
+        for collection in collections {
+            let docs: Vec<Document> = self
+                .db
+                .collection::<Document>(&collection)
+                .find(doc! {})
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            for doc in docs {
+                if is_schema_metadata(&collection, &doc) {
+                    continue;
+                }
+                if bson_holds_bytes(&Bson::Document(doc), needle) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    async fn store_plain_totp_seed(&self, user_id: Uuid, seed: &str) -> bool {
+        let updated = self
+            .db
+            .collection::<Document>("mfa")
+            .update_one(
+                doc! { "_id": uuid_bson(user_id) },
+                doc! { "$set": { "secret_base32": seed } },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.matched_count, 1);
+        true
+    }
+
+    async fn is_untouched(&self) -> bool {
+        let collections = self
+            .db
+            .database()
+            .list_collection_names()
+            .await
+            .unwrap_or_default();
+        for collection in collections {
+            let docs: Vec<Document> = self
+                .db
+                .collection::<Document>(&collection)
+                .find(doc! {})
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            for doc in docs {
+                if !is_schema_metadata(&collection, &doc) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+fn times_of(record: Record) -> Vec<(&'static str, Document, &'static [&'static str])> {
+    match record {
+        Record::AuthorizationCodes => vec![(
+            "authorization_codes",
+            doc! {},
+            &["created_at", "expires_at", "consumed_at"],
+        )],
+        Record::Interactions => vec![(
+            "ephemeral",
+            doc! { "kind": "interaction" },
+            &["created_at", "expires_at", "completed_at"],
+        )],
+        Record::LogoutDeliveries => vec![(
+            "backchannel_logouts",
+            doc! {},
+            &["created_at", "next_attempt_at", "finished_at"],
+        )],
+        Record::Passwords => vec![("credentials", doc! {}, &["set_at"])],
+        Record::PasswordResets => vec![(
+            "password_resets",
+            doc! {},
+            &["created_at", "expires_at", "used_at", "superseded_at"],
+        )],
+        Record::PushedRequests => vec![(
+            "pushed_requests",
+            doc! {},
+            &["created_at", "expires_at", "consumed_at"],
+        )],
+        Record::RefreshTokens => vec![
+            (
+                "refresh_tokens",
+                doc! {},
+                &["created_at", "renewed_at", "idle_expires_at", "used_at"],
+            ),
+            (
+                "refresh_families",
+                doc! {},
+                &["created_at", "absolute_expires_at", "revoked_at"],
+            ),
+        ],
+        Record::SamlLogoutDeliveries => vec![(
+            "logout_participants",
+            doc! { "protocol": "saml" },
+            &[
+                "created_at",
+                "next_attempt_at",
+                "leased_until",
+                "finished_at",
+            ],
+        )],
+        Record::ScimTokens => vec![(
+            "scim_tokens",
+            doc! {},
+            &["created_at", "expires_at", "last_used_at", "revoked_at"],
+        )],
+    }
+}

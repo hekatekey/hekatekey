@@ -72,7 +72,11 @@ impl PushedRequestStore for MongoPushedRequestStore {
         request_uri_hash: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, Error> {
-        let unused = doc! { "_id": request_uri_hash, "consumed_at": null };
+        let unused = doc! {
+            "_id": request_uri_hash,
+            "consumed_at": null,
+            "expires_at": { "$gt": micros(now) },
+        };
         let used = doc! { "$set": { "consumed_at": micros(now) } };
         let requests = self.db.collection::<Document>(PUSHED_REQUESTS);
         let updated = requests.update_one(unused, used).await.map_err(db_error)?;

@@ -11,7 +11,7 @@ use hekatekey_identity::session::Session;
 use hekatekey_identity::storage::Storage;
 use uuid::Uuid;
 
-use super::postgres;
+use super::{mongodb, postgres};
 
 const URL: &str = "HEKATEKEY_TEST_DATABASE_URL";
 
@@ -30,6 +30,8 @@ const STILL_SQL: &[&str] = &[
     "keycloak_account_e2e",
     "keycloak_admin_breadth_e2e",
     "keycloak_admin_e2e",
+    "keycloak_authorization_services_e2e",
+    "keycloak_authorization_work_e2e",
     "keycloak_claims_e2e",
     "keycloak_clients_e2e",
     "keycloak_oidc_e2e",
@@ -37,7 +39,9 @@ const STILL_SQL: &[&str] = &[
     "ldap_e2e",
     "mtls_e2e",
     "oidc_e2e",
+    "partial_import_e2e",
     "password_grant_e2e",
+    "realm_pages_and_mail_e2e",
     "realm_policies_e2e",
     "required_actions_e2e",
     "revocation_e2e",
@@ -49,6 +53,7 @@ const STILL_SQL: &[&str] = &[
     "ui_e2e",
     "unfinished_sign_in_e2e",
     "webauthn_e2e",
+    "whole_realm_e2e",
 ];
 
 /// What a test can make older ([`TestDb::age`]) or ask how long it lasts
@@ -233,6 +238,7 @@ pub async fn database(label: &str) -> Option<TestDb> {
 async fn open(url: &str, label: &str) -> TestDb {
     match scheme(url).as_str() {
         "postgres" | "postgresql" => TestDb::new(postgres::create(url, label).await),
+        "mongodb" | "mongodb+srv" => TestDb::new(mongodb::create(url, label).await),
         // The URL may carry a password: name the scheme only.
         scheme => panic!("{URL}: these tests have no backend for `{scheme}://`"),
     }

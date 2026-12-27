@@ -256,17 +256,18 @@ impl LogoutStore for MongoLogoutStore {
     ) -> Result<Vec<BackchannelLogout>, Error> {
         let target = limit as usize;
         let max_attempts = target.saturating_mul(10).max(50);
+        let cutoff = micros(now());
+        let mut seen = std::collections::HashSet::with_capacity(target);
         let mut claimed = Vec::with_capacity(target);
         let mut attempts = 0;
         while claimed.len() < target && attempts < max_attempts {
             attempts += 1;
-            let at = now();
             let due = doc! {
                 "status": "pending",
-                "next_attempt_at": { "$lte": micros(at) },
+                "next_attempt_at": { "$lte": cutoff },
             };
             let leased = doc! {
-                "$set": { "next_attempt_at": micros(at + lease) },
+                "$set": { "next_attempt_at": micros(now() + lease) },
             };
             let found = self
                 .db
@@ -279,7 +280,11 @@ impl LogoutStore for MongoLogoutStore {
             let Some(found) = found else { break };
             let doc_id = found.get("_id").cloned();
             if let Some(found) = in_live_org(&self.db, Some(found)).await? {
-                claimed.push(backchannel_from(&found)?);
+                let delivery = backchannel_from(&found)?;
+                if !seen.insert(delivery.logout_id) {
+                    break;
+                }
+                claimed.push(delivery);
             } else if let Some(doc_id) = doc_id {
                 let _ = self
                     .db
