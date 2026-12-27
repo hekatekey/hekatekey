@@ -125,10 +125,75 @@ fn revoked_with_user(user: Option<&Item>, family: &Item) -> Result<Option<Revoca
     revoked_by(user, seen)
 }
 
+/// Observed revocation gate epochs when a family was loaded, checked
+/// atomically inside `use_token`'s transaction so concurrent epoch-based
+/// revocations (including `session_epoch` bumps for non-offline families)
+/// cannot race with token rotation.
+struct GateEpochs {
+    user: i64,
+    user_session: i64,
+    user_kept_session: Option<Uuid>,
+    org: i64,
+    org_session: i64,
+    member: i64,
+    member_session: i64,
+    client: i64,
+    session: i64,
+}
+
 /// A family with everything that decides about it.
 struct Loaded {
     item: Item,
     status: FamilyStatus,
+    epochs: GateEpochs,
+}
+
+fn session_epoch(gate: Option<&Item>) -> Result<i64, Error> {
+    Ok(gate
+        .map(|item| item.opt_int("session_epoch"))
+        .transpose()?
+        .flatten()
+        .unwrap_or(0))
+}
+
+fn with_epoch_attr(expr: Expr, attr: &str, placeholder: &str, expected: i64) -> Expr {
+    if expected == 0 {
+        expr.and(&format!(
+            "attribute_not_exists({attr}) OR {attr} = {placeholder}"
+        ))
+        .value(placeholder, 0_i64)
+    } else {
+        expr.and(&format!("{attr} = {placeholder}"))
+            .value(placeholder, expected)
+    }
+}
+
+fn optional_gate_epochs(expected_family: i64, expected_session: Option<i64>) -> Expr {
+    match expected_session {
+        None => {
+            if expected_family == 0 {
+                Expr::new(
+                    "attribute_not_exists(pk) OR attribute_not_exists(family_epoch) OR family_epoch = :e",
+                )
+                .value(":e", 0_i64)
+            } else {
+                Expr::new("attribute_exists(pk) AND family_epoch = :e").value(":e", expected_family)
+            }
+        }
+        Some(expected_session) => {
+            if expected_family == 0 && expected_session == 0 {
+                Expr::new(
+                    "attribute_not_exists(pk) OR ((attribute_not_exists(family_epoch) OR family_epoch = :e) \
+                     AND (attribute_not_exists(session_epoch) OR session_epoch = :se))",
+                )
+                .value(":e", 0_i64)
+                .value(":se", 0_i64)
+            } else {
+                let expr = with_epoch_attr(Expr::exists(), "family_epoch", ":e", expected_family);
+                with_epoch_attr(expr, "session_epoch", ":se", expected_session)
+            }
+        }
+    }
 }
 
 /// `None` also when its session, user or organization is gone.
@@ -151,6 +216,21 @@ async fn load(table: &Table, family_id: Uuid) -> Result<Option<Loaded>, Error> {
     let seen = |name| item.opt_int(name).map(Option::unwrap_or_default);
     let by_org = revoked_by(org.as_ref(), seen("org_family_epoch")?)?;
     let by_member = revoked_by(activity.as_ref(), seen("member_family_epoch")?)?;
+    let epochs = GateEpochs {
+        user: epoch(user.as_ref())?,
+        user_session: session_epoch(user.as_ref())?,
+        user_kept_session: user
+            .as_ref()
+            .map(|u| u.opt_uuid("families_kept_session"))
+            .transpose()?
+            .flatten(),
+        org: epoch(org.as_ref())?,
+        org_session: session_epoch(org.as_ref())?,
+        member: epoch(activity.as_ref())?,
+        member_session: session_epoch(activity.as_ref())?,
+        client: epoch(client.as_ref())?,
+        session: epoch(session.as_ref())?,
+    };
     let Some(session_item) = session else {
         return Ok(None);
     };
@@ -177,7 +257,11 @@ async fn load(table: &Table, family_id: Uuid) -> Result<Option<Loaded>, Error> {
         family,
         session: Some(session.life()),
     };
-    Ok(Some(Loaded { item, status }))
+    Ok(Some(Loaded {
+        item,
+        status,
+        epochs,
+    }))
 }
 
 fn family_from(item: &Item) -> Result<RefreshFamily, Error> {
@@ -391,6 +475,57 @@ impl DynamoRefreshTokenStore {
             };
             let presented = tx.update(&self.table, token_key(presented_hash), update, Some(unused));
             let live = tx.check(&self.table, family_key(family.family_id), Expr::new(LIVE));
+            // Check every revocation gate epoch atomically so concurrent
+            // epoch-based revocations (`revoke_families_*`, client/session
+            // revocation, and `revoke_all_sessions_*` for non-offline families)
+            // cannot race with token rotation.
+            let mut user_check =
+                with_epoch_attr(Expr::exists(), "family_epoch", ":e", loaded.epochs.user);
+            if !family.offline {
+                user_check = with_epoch_attr(
+                    user_check,
+                    "session_epoch",
+                    ":se",
+                    loaded.epochs.user_session,
+                );
+            }
+            user_check = match loaded.epochs.user_kept_session {
+                Some(kept) => user_check
+                    .and("families_kept_session = :kept")
+                    .value(":kept", kept),
+                None => user_check.and("attribute_not_exists(families_kept_session)"),
+            };
+            let mut org_check =
+                with_epoch_attr(Expr::live(), "family_epoch", ":e", loaded.epochs.org);
+            if !family.offline {
+                org_check =
+                    with_epoch_attr(org_check, "session_epoch", ":se", loaded.epochs.org_session);
+            }
+            let member_check = optional_gate_epochs(
+                loaded.epochs.member,
+                (!family.offline).then_some(loaded.epochs.member_session),
+            );
+            let mut gate_checks = vec![
+                tx.check(&self.table, user_key(family.user_id), user_check),
+                tx.check(&self.table, org_key(family.org_id), org_check),
+                tx.check(
+                    &self.table,
+                    activity_key(family.org_id, family.user_id),
+                    member_check,
+                ),
+                tx.check(
+                    &self.table,
+                    client_epoch_key(&hashed(&[&family.client_id])),
+                    optional_gate_epochs(loaded.epochs.client, None),
+                ),
+            ];
+            if !family.offline {
+                gate_checks.push(tx.check(
+                    &self.table,
+                    session_key(family.session_id),
+                    with_epoch_attr(Expr::new(LIVE), "family_epoch", ":e", loaded.epochs.session),
+                ));
+            }
             if let Some(next_hash) = next_hash {
                 let next = token_item(next_hash, &family, generation, at, next_idle_expires_at);
                 tx.put(&self.table, next, Some(Expr::absent()));
@@ -406,7 +541,13 @@ impl DynamoRefreshTokenStore {
                         next_idle_expires_at,
                     })
                 }
-                Err(e) if e.failed_at(presented) || e.failed_at(live) => backoff(attempt).await,
+                Err(e)
+                    if e.failed_at(presented)
+                        || e.failed_at(live)
+                        || gate_checks.iter().any(|&check| e.failed_at(check)) =>
+                {
+                    backoff(attempt).await
+                }
                 Err(e) => return Err(e.unexpected("the next refresh token is taken")),
             }
         }
