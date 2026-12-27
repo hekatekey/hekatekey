@@ -573,6 +573,11 @@ impl OrganizationStore for MongoOrganizationStore {
         user_id: Uuid,
         new_role: Role,
     ) -> Result<Membership, Error> {
+        if new_role == Role::SuperAdmin {
+            return Err(Error::bad_request(
+                "SuperAdmin cannot be persisted as an organization member",
+            ));
+        }
         self.change_member(org_id, user_id, |member| member.role = new_role)
             .await
     }

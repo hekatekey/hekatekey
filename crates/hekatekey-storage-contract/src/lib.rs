@@ -42,6 +42,7 @@ pub mod grants;
 pub mod identity;
 pub mod installation;
 pub mod keycloak;
+pub mod keycloak_sessions;
 pub mod login_hardening;
 pub mod logout;
 pub mod member_names;
@@ -137,6 +138,7 @@ macro_rules! identity_contract {
             identity::create_org_and_add_members_with_different_roles,
             identity::organization_timezone_defaults_to_utc_and_can_be_updated,
             identity::add_member_rejects_super_admin,
+            identity::change_member_role_rejects_super_admin,
             identity::the_last_owner_is_neither_removed_nor_demoted,
             identity::owners_going_at_once_leave_one,
             identity::owners_suspended_at_once_leave_one,
@@ -426,6 +428,18 @@ macro_rules! logout_contract {
             logout::ending_offline_access_ends_the_sessions_offline_families_only,
             logout::a_confirmation_is_of_one_browser_and_answered_once,
             logout::housekeeping_drops_only_what_is_finished,
+        }
+    };
+}
+
+/// [`identity_contract!`] for the sessions of a Keycloak realm; `$open`
+/// returns [`KeycloakSessionStores`](keycloak_sessions::KeycloakSessionStores).
+#[macro_export]
+macro_rules! keycloak_session_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            keycloak_sessions::the_sessions_listed_are_the_active_ones,
+            keycloak_sessions::the_offline_sessions_listed_are_the_usable_ones,
         }
     };
 }

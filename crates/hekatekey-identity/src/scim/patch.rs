@@ -32,14 +32,54 @@
 //!   (`emails[type eq "work"].value`) creates the value described by the
 //!   filter's equality tests.
 
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+
 use serde_json::{Map, Value};
 
 use super::error::ScimError;
 use super::filter::{CompValue, CompareOp, Filter};
 use super::path::{AttrPath, PatchPath};
 use super::precis::fold;
+use super::resource::check_value_count;
 use super::schema::{resolve, AttrDef, AttrType, Mutability, Resolved, ResourceKind};
 use super::PATCH_OP_SCHEMA;
+
+/// Most attributes one request may name: a path, what its filter compares,
+/// or a key of an object value, each. Adding or removing many values takes
+/// one operation.
+pub const MAX_PATCH_TARGETS: usize = 256;
+
+/// Most memory one request may fill by giving a value to many elements.
+const MAX_COPIED_BYTES: usize = 8 * 1024 * 1024;
+
+/// What is left of [`MAX_COPIED_BYTES`].
+struct Room(usize);
+
+impl Room {
+    /// Take what `count` copies of `value` fill.
+    fn take(&mut self, count: usize, value: &Value) -> Result<(), ScimError> {
+        let left = self.0.checked_sub(count.saturating_mul(size_of(value)));
+        self.0 = left.ok_or_else(|| {
+            ScimError::payload_too_large("a PATCH gives too large a value to too many elements")
+        })?;
+        Ok(())
+    }
+}
+
+/// About how much memory `value` fills.
+fn size_of(value: &Value) -> usize {
+    let inner = match value {
+        Value::String(text) => text.len(),
+        Value::Array(items) => items.iter().map(size_of).sum(),
+        Value::Object(object) => object
+            .iter()
+            .map(|(key, value)| std::mem::size_of::<String>() + key.len() + size_of(value))
+            .sum(),
+        _ => 0,
+    };
+    std::mem::size_of::<Value>() + inner
+}
 
 /// `add`, `remove` or `replace`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,7 +107,8 @@ fn get_ci<'a>(object: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
 /// Parse a PATCH request body: the PatchOp schema is required (400
 /// `invalidSyntax` without it), `Operations` must be a non-empty array,
 /// every operation needs a valid `op`, `add` and `replace` need a `value`,
-/// and `remove` needs a `path` (400 `noTarget`).
+/// and `remove` needs a `path` (400 `noTarget`). Naming more than
+/// [`MAX_PATCH_TARGETS`] attributes is a 413.
 pub fn parse_request(body: &Value) -> Result<Vec<PatchOperation>, ScimError> {
     let object = body
         .as_object()
@@ -91,7 +132,40 @@ pub fn parse_request(body: &Value) -> Result<Vec<PatchOperation>, ScimError> {
         .ok_or_else(|| {
             ScimError::invalid_syntax("a PATCH body needs a non-empty Operations array")
         })?;
-    operations.iter().map(parse_operation).collect()
+    let mut targets = 0;
+    let mut parsed = Vec::new();
+    for raw in operations {
+        let operation = parse_operation(raw)?;
+        let compared = operation.path.as_ref().map_or(0, compared_in);
+        targets += operation.value.as_ref().map_or(1, named_by).max(1) + compared;
+        if targets > MAX_PATCH_TARGETS {
+            return Err(ScimError::payload_too_large(format!(
+                "a PATCH names at most {MAX_PATCH_TARGETS} attributes"
+            )));
+        }
+        parsed.push(operation);
+    }
+    Ok(parsed)
+}
+
+/// How many comparisons the filter of `path` makes after its first.
+fn compared_in(path: &PatchPath) -> usize {
+    let comparisons = Cell::new(0_usize);
+    if let Some(filter) = &path.filter {
+        filter.mentions(&|_| {
+            comparisons.set(comparisons.get() + 1);
+            false
+        });
+    }
+    comparisons.get().saturating_sub(1)
+}
+
+/// How many attributes an object names, those of a schema's container
+/// included.
+fn named_by(value: &Value) -> usize {
+    value.as_object().map_or(0, |object| {
+        object.values().map(|value| 1 + named_by(value)).sum()
+    })
 }
 
 fn parse_operation(raw: &Value) -> Result<PatchOperation, ScimError> {
@@ -138,14 +212,18 @@ pub fn apply(
     if !resource.is_object() {
         return Err(ScimError::internal());
     }
+    let mut room = Room(MAX_COPIED_BYTES);
     for operation in operations {
         match &operation.path {
-            Some(path) => apply_at(kind, resource, operation.op, path, operation.value.as_ref())?,
+            Some(path) => {
+                let value = operation.value.as_ref();
+                apply_at(kind, resource, operation.op, path, value, &mut room)?;
+            }
             None => {
                 let value = operation.value.as_ref().ok_or_else(|| {
                     ScimError::invalid_value("add and replace operations need a \"value\"")
                 })?;
-                apply_without_path(kind, resource, operation.op, value)?;
+                apply_without_path(kind, resource, operation.op, value, &mut room)?;
             }
         }
     }
@@ -158,6 +236,7 @@ fn apply_without_path(
     resource: &mut Value,
     op: OpKind,
     value: &Value,
+    room: &mut Room,
 ) -> Result<(), ScimError> {
     let object = value.as_object().ok_or_else(|| {
         ScimError::invalid_value("without a path, \"value\" must be an object of attributes")
@@ -173,7 +252,7 @@ fn apply_without_path(
             return Err(ScimError::mutability("id is read-only"));
         }
         if key.eq_ignore_ascii_case(kind.schema().id) {
-            apply_without_path(kind, resource, op, item)?;
+            apply_without_path(kind, resource, op, item, room)?;
             continue;
         }
         let attr = AttrPath::parse(key)
@@ -183,7 +262,7 @@ fn apply_without_path(
             filter: None,
             sub: None,
         };
-        apply_at(kind, resource, op, &path, Some(item))?;
+        apply_at(kind, resource, op, &path, Some(item), room)?;
     }
     Ok(())
 }
@@ -264,38 +343,64 @@ fn complex_value(def: &AttrDef, value: &Value) -> Result<Map<String, Value>, Sci
     }
 }
 
-/// Whether two values of a multi-valued complex attribute are the same
-/// value: same `value` (per its case exactness) and same `type`; without a
-/// `value` sub-attribute, the same JSON.
-fn same_element(def: &AttrDef, a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
-    match (def.sub("value"), a.get("value"), b.get("value")) {
-        (Some(value_def), Some(x), Some(y)) => {
-            let text = |v: &Value| match v {
-                Value::String(s) => fold(s, value_def.case_exact),
-                other => other.to_string(),
-            };
-            let type_of = |m: &Map<String, Value>| {
-                m.get("type")
-                    .and_then(Value::as_str)
-                    .map(|t| t.to_lowercase())
-            };
-            text(x) == text(y) && (type_of(a) == type_of(b) || type_of(b).is_none())
-        }
+/// What one value of a multi-valued attribute is known by: two values are
+/// the same when their identities are equal, and so are their types.
+#[derive(PartialEq, Eq, Hash)]
+enum Identity {
+    /// Its `value`, folded per its case exactness.
+    Value(String),
+    /// Without a `value`, all of it but `primary`.
+    Whole(Map<String, Value>),
+}
+
+fn identity(attr: &AttrDef, element: &Map<String, Value>) -> Identity {
+    match (attr.sub("value"), element.get("value")) {
+        (Some(def), Some(Value::String(s))) => Identity::Value(fold(s, def.case_exact)),
+        (Some(_), Some(other)) => Identity::Value(other.to_string()),
         _ => {
-            let strip = |m: &Map<String, Value>| {
-                let mut m = m.clone();
-                m.remove("primary");
-                m
-            };
-            strip(a) == strip(b)
+            let mut whole = element.clone();
+            whole.remove("primary");
+            Identity::Whole(whole)
         }
     }
 }
 
-/// Clear `primary` on every value but `keep`.
+fn type_of(element: &Map<String, Value>) -> Option<String> {
+    element
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::to_lowercase)
+}
+
+/// Where the values of a multi-valued attribute are: for each identity, the
+/// first of them, and the first of each type.
+#[derive(Default)]
+struct Positions(HashMap<Identity, (usize, HashMap<Option<String>, usize>)>);
+
+impl Positions {
+    fn insert(&mut self, attr: &AttrDef, element: &Map<String, Value>, index: usize) {
+        let (_, kinds) = self
+            .0
+            .entry(identity(attr, element))
+            .or_insert_with(|| (index, HashMap::new()));
+        kinds.entry(type_of(element)).or_insert(index);
+    }
+
+    /// The first value that `element` is the same as. One without a type is
+    /// the same as one of any type.
+    fn find(&self, attr: &AttrDef, element: &Map<String, Value>) -> Option<usize> {
+        let (first, kinds) = self.0.get(&identity(attr, element))?;
+        match type_of(element) {
+            None => Some(*first),
+            kind => kinds.get(&kind).copied(),
+        }
+    }
+}
+
+/// Clear `primary` on every value but those of `keep`, in order.
 fn clear_other_primaries(items: &mut [Value], keep: &[usize]) {
     for (index, item) in items.iter_mut().enumerate() {
-        if keep.contains(&index) {
+        if keep.binary_search(&index).is_ok() {
             continue;
         }
         if let Some(object) = item.as_object_mut() {
@@ -375,9 +480,10 @@ fn apply_at(
     op: OpKind,
     path: &PatchPath,
     value: Option<&Value>,
+    room: &mut Room,
 ) -> Result<(), ScimError> {
     if path.attr.is_schema_only() {
-        return apply_extension_object(kind, resource, op, path, value);
+        return apply_extension_object(kind, resource, op, path, value, room);
     }
 
     let target = resolve_target(kind, path)?;
@@ -388,11 +494,15 @@ fn apply_at(
     let value = value.ok_or_else(|| ScimError::invalid_value("the operation needs a value"))?;
     let root = container(resource, target.container, true).ok_or_else(ScimError::internal)?;
 
-    match op {
-        OpKind::Add => apply_add(root, &target, path.filter.as_ref(), value),
-        OpKind::Replace => apply_replace(root, &target, path.filter.as_ref(), value),
+    let changed = match op {
+        OpKind::Add => apply_add(root, &target, path.filter.as_ref(), value, room),
+        OpKind::Replace => apply_replace(root, &target, path.filter.as_ref(), value, room),
         OpKind::Remove => Ok(()),
+    };
+    if let Some(Value::Array(items)) = root.get(target.attr.name) {
+        check_value_count(kind, target.attr, items.len())?;
     }
+    changed
 }
 
 /// Apply an operation targeting a bare extension URN (the whole extension object).
@@ -402,6 +512,7 @@ fn apply_extension_object(
     op: OpKind,
     path: &PatchPath,
     value: Option<&Value>,
+    room: &mut Room,
 ) -> Result<(), ScimError> {
     let urn = path.attr.schema.as_deref().unwrap_or_default();
     let extension = kind.extension(urn).ok_or_else(|| {
@@ -432,7 +543,7 @@ fn apply_extension_object(
             filter: None,
             sub: None,
         };
-        apply_at(kind, resource, op, &inner, Some(item))?;
+        apply_at(kind, resource, op, &inner, Some(item), room)?;
     }
     Ok(())
 }
@@ -487,12 +598,13 @@ fn apply_add(
     target: &ResolvedTarget,
     filter: Option<&Filter>,
     value: &Value,
+    room: &mut Room,
 ) -> Result<(), ScimError> {
     if let Some(filter) = filter {
-        return apply_filtered(root, OpKind::Add, target, filter, value);
+        return apply_filtered(root, OpKind::Add, target, filter, value, room);
     }
     if let Some(sub) = target.sub {
-        return apply_sub_attribute(root, target.attr, sub, value);
+        return apply_sub_attribute(root, target.attr, sub, value, room);
     }
     if target.attr.multi_valued {
         return add_multi_valued(root, target.attr, value);
@@ -508,12 +620,13 @@ fn apply_replace(
     target: &ResolvedTarget,
     filter: Option<&Filter>,
     value: &Value,
+    room: &mut Room,
 ) -> Result<(), ScimError> {
     if let Some(filter) = filter {
-        return apply_filtered(root, OpKind::Replace, target, filter, value);
+        return apply_filtered(root, OpKind::Replace, target, filter, value, room);
     }
     if let Some(sub) = target.sub {
-        return apply_sub_attribute(root, target.attr, sub, value);
+        return apply_sub_attribute(root, target.attr, sub, value, room);
     }
     if target.attr.multi_valued {
         return replace_multi_valued(root, target.attr, value);
@@ -531,6 +644,7 @@ fn apply_filtered(
     target: &ResolvedTarget,
     filter: &Filter,
     value: &Value,
+    room: &mut Room,
 ) -> Result<(), ScimError> {
     let items = ensure_array_mut(root, target.attr.name)?;
     let matching: Vec<usize> = items
@@ -549,6 +663,7 @@ fn apply_filtered(
         return create_filtered_element(items, target.attr, target.sub, filter, value);
     }
 
+    room.take(matching.len(), value)?;
     let mut primaries = Vec::new();
     for index in matching {
         let element = items[index]
@@ -624,7 +739,9 @@ fn apply_sub_attribute(
     attr: &AttrDef,
     sub: &AttrDef,
     value: &Value,
+    room: &mut Room,
 ) -> Result<(), ScimError> {
+    let label = format!("{}.{}", attr.name, sub.name);
     if attr.multi_valued {
         // Every existing value (or a new one when there is none).
         let items = ensure_array_mut(root, attr.name)?;
@@ -634,13 +751,14 @@ fn apply_sub_attribute(
             items.push(Value::Object(created));
             return Ok(());
         }
+        room.take(items.len(), value)?;
         for item in items.iter_mut().filter_map(Value::as_object_mut) {
+            check_immutable(item.get(sub.name), sub, value, &label)?;
             item.insert(sub.name.to_string(), value.clone());
         }
         return Ok(());
     }
     let object = ensure_object_mut(root, attr.name)?;
-    let label = format!("{}.{}", attr.name, sub.name);
     check_immutable(object.get(sub.name), sub, value, &label)?;
     object.insert(sub.name.to_string(), value.clone());
     Ok(())
@@ -669,42 +787,53 @@ fn add_multi_valued(
     value: &Value,
 ) -> Result<(), ScimError> {
     let items = ensure_array_mut(root, attr.name)?;
+    if attr.is_complex() {
+        return add_complex_elements(items, attr, &values_of(value));
+    }
+    let mut present: HashSet<Value> = items.iter().cloned().collect();
     for item in values_of(value) {
-        if attr.is_complex() {
-            add_complex_element(items, attr, &item)?;
-        } else if !items.contains(&item) {
+        if present.insert(item.clone()) {
             items.push(item);
         }
     }
     Ok(())
 }
 
-fn add_complex_element(
+fn add_complex_elements(
     items: &mut Vec<Value>,
     attr: &AttrDef,
-    item: &Value,
+    added: &[Value],
 ) -> Result<(), ScimError> {
-    let element = complex_value(attr, item)?;
-    let existing = items.iter().position(|current| {
-        current
-            .as_object()
-            .is_some_and(|current| same_element(attr, current, &element))
-    });
-    let primary = element.get("primary").and_then(as_bool) == Some(true);
-    let index = if let Some(index) = existing {
-        // Already there: nothing to add (but a primary flag on the repeat still
-        // moves primary).
-        if primary {
-            if let Some(current) = items[index].as_object_mut() {
-                current.insert("primary".into(), Value::Bool(true));
-            }
+    let mut positions = Positions::default();
+    for (index, item) in items.iter().enumerate() {
+        if let Some(element) = item.as_object() {
+            positions.insert(attr, element, index);
         }
-        index
-    } else {
-        items.push(Value::Object(element));
-        items.len() - 1
-    };
-    if primary {
+    }
+    // The last value added as primary is the one that is.
+    let mut primary = None;
+    for item in added {
+        let element = complex_value(attr, item)?;
+        let is_primary = element.get("primary").and_then(as_bool) == Some(true);
+        let index = if let Some(index) = positions.find(attr, &element) {
+            // Already there: nothing to add (but a primary flag on the repeat
+            // still moves primary).
+            if is_primary {
+                if let Some(current) = items[index].as_object_mut() {
+                    current.insert("primary".into(), Value::Bool(true));
+                }
+            }
+            index
+        } else {
+            positions.insert(attr, &element, items.len());
+            items.push(Value::Object(element));
+            items.len() - 1
+        };
+        if is_primary {
+            primary = Some(index);
+        }
+    }
+    if let Some(index) = primary {
         clear_other_primaries(items, &[index]);
     }
     Ok(())
@@ -859,30 +988,35 @@ fn remove_listed_values(
     attr: &AttrDef,
     listed: &[Value],
 ) -> Result<(), ScimError> {
-    let mut targets = Vec::new();
+    // A target without a type takes the values of every type.
+    let mut targets: HashMap<Identity, HashSet<Option<String>>> = HashMap::new();
     for item in listed {
-        targets.push(if attr.is_complex() {
+        let target = if attr.is_complex() {
             complex_value(attr, item)?
         } else {
-            let mut m = Map::new();
-            m.insert("value".into(), item.clone());
-            m
-        });
+            simple_element(item)
+        };
+        let kinds = targets.entry(identity(attr, &target)).or_default();
+        kinds.insert(type_of(&target));
     }
     items.retain(|item| {
+        let simple;
         let element = match item {
-            Value::Object(object) => object.clone(),
+            Value::Object(object) => object,
             other => {
-                let mut m = Map::new();
-                m.insert("value".into(), other.clone());
-                m
+                simple = simple_element(other);
+                &simple
             }
         };
         !targets
-            .iter()
-            .any(|target| same_element(attr, &element, target))
+            .get(&identity(attr, element))
+            .is_some_and(|kinds| kinds.contains(&None) || kinds.contains(&type_of(element)))
     });
     Ok(())
+}
+
+fn simple_element(value: &Value) -> Map<String, Value> {
+    Map::from_iter([("value".to_string(), value.clone())])
 }
 
 /// Whether a type is one a boolean string may stand for (used by callers
@@ -911,6 +1045,61 @@ mod tests {
             "active": true,
             "meta": { "resourceType": "User" }
         })
+    }
+
+    #[test]
+    fn a_value_is_not_copied_without_end() {
+        let member = |n: usize| json!({ "value": n.to_string() });
+        let members: Vec<Value> = (0..20_000).map(member).collect();
+        let group = json!({ "displayName": "g", "members": members });
+        let patched = |operations: Value| {
+            let body = json!({ "schemas": [PATCH_OP_SCHEMA], "Operations": operations });
+            let mut copy = group.clone();
+            apply(ResourceKind::Group, &mut copy, &parse_request(&body)?)?;
+            Ok::<_, ScimError>(copy)
+        };
+        let long = "x".repeat(10_000);
+        for (path, value) in [
+            ("members.type", json!(long)),
+            ("members[value pr].type", json!(long)),
+            ("members[value pr]", json!({ "other": long })),
+        ] {
+            let operation = json!({ "op": "replace", "path": path, "value": value });
+            let refused = patched(json!([operation])).unwrap_err();
+            assert_eq!(refused.status, 413, "{path}");
+        }
+        // Many operations have no more room than one.
+        let some = |n: usize| {
+            let value = json!({ format!("other{n}"): "x".repeat(100) });
+            json!({ "op": "replace", "path": "members[value pr]", "value": value })
+        };
+        assert!(patched(json!([some(0)])).is_ok());
+        let many: Vec<Value> = (0..50).map(some).collect();
+        assert_eq!(patched(json!(many)).unwrap_err().status, 413);
+
+        let typed = json!([{ "op": "replace", "path": "members.type", "value": "User" }]);
+        let typed = patched(typed).unwrap();
+        assert_eq!(typed["members"][19_999]["type"], "User");
+        let renamed = json!([{ "op": "replace", "path": "members.value", "value": "1" }]);
+        let refused = patched(renamed).unwrap_err();
+        assert_eq!(refused.scim_type, Some(ScimType::Mutability));
+    }
+
+    #[test]
+    fn a_user_never_has_more_values_than_it_may_keep() {
+        let emails: Vec<Value> = (0..1001)
+            .map(|n| json!({ "value": n.to_string() }))
+            .collect();
+        for op in ["add", "replace"] {
+            let refused = patch(
+                &user(),
+                json!([
+                    { "op": op, "path": "emails", "value": emails },
+                    { "op": "remove", "path": "emails" }
+                ]),
+            );
+            assert_eq!(refused.unwrap_err().scim_type, Some(ScimType::InvalidValue));
+        }
     }
 
     fn patch(resource: &Value, operations: Value) -> Result<Value, ScimError> {
@@ -945,6 +1134,100 @@ mod tests {
             assert_eq!(err.status, 400, "{body}");
             assert_eq!(err.scim_type, Some(ScimType::InvalidSyntax), "{body}");
         }
+    }
+
+    #[test]
+    fn a_request_names_a_bounded_number_of_attributes() {
+        let remove = |i: usize| json!({ "op": "remove", "path": format!("emails[value eq \"{i}@example.com\"]") });
+        let some: Vec<Value> = (0..MAX_PATCH_TARGETS).map(remove).collect();
+        assert!(patch(&user(), json!(some)).is_ok());
+        let too_many: Vec<Value> = (0..=MAX_PATCH_TARGETS).map(remove).collect();
+        // So does all that a filter compares.
+        let any = vec!["value eq \"x\""; MAX_PATCH_TARGETS / 2 + 1].join(" or ");
+        let long = json!({ "op": "remove", "path": format!("emails[{any}]") });
+        assert!(patch(&user(), json!([long])).is_ok());
+        // Keys of a path-less value count, wherever they are.
+        let keys: Map<String, Value> = (0..=MAX_PATCH_TARGETS)
+            .map(|i| (format!("x{i}"), json!("y")))
+            .collect();
+        for operations in [
+            json!(too_many),
+            json!([long, long]),
+            json!([{ "op": "add", "value": keys }]),
+            json!([{ "op": "add", "value": { ENTERPRISE_USER_SCHEMA: keys } }]),
+        ] {
+            let err = patch(&user(), operations).unwrap_err();
+            assert_eq!(err.status, 413);
+        }
+    }
+
+    #[test]
+    fn many_values_are_added_and_removed_in_one_operation() {
+        let members = |from: usize, to: usize| {
+            let member = |i: usize| json!({ "value": format!("m{i}"), "primary": true });
+            (from..to).map(member).collect::<Vec<Value>>()
+        };
+        let group = json!({ "displayName": "Staff", "members": members(0, 20_000) });
+        let started = std::time::Instant::now();
+        let next = group_patch(
+            &group,
+            json!([
+                { "op": "add", "path": "members", "value": members(10_000, 30_000) },
+                { "op": "remove", "path": "members", "value": members(5, 29_999) }
+            ]),
+        )
+        .unwrap();
+        let left: Vec<&str> = next["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["value"].as_str().unwrap())
+            .collect();
+        assert_eq!(left, ["m0", "m1", "m2", "m3", "m4", "m29999"]);
+        assert_eq!(next["members"][0]["primary"], false);
+        assert_eq!(next["members"][5]["primary"], true);
+        // Comparing every pair would take minutes.
+        assert!(started.elapsed().as_secs() < 20);
+    }
+
+    #[test]
+    fn values_are_the_same_by_value_and_type() {
+        let add = |value: Value| {
+            let patched = patch(
+                &user(),
+                json!([{ "op": "add", "path": "emails", "value": value }]),
+            );
+            patched.unwrap()["emails"].as_array().unwrap().len()
+        };
+        assert_eq!(add(json!([{ "value": "BABS@jensen.org" }])), 2);
+        assert_eq!(
+            add(json!([{ "value": "babs@jensen.org", "type": "Home" }])),
+            2
+        );
+        assert_eq!(
+            add(json!([{ "value": "babs@jensen.org", "type": "work" }])),
+            3
+        );
+        assert_eq!(
+            add(json!([{ "display": "x" }, { "display": "x", "primary": true }])),
+            3
+        );
+        let remove = |value: Value| {
+            let patched = patch(
+                &user(),
+                json!([{ "op": "remove", "path": "emails", "value": value }]),
+            );
+            patched.unwrap()["emails"].as_array().unwrap().len()
+        };
+        assert_eq!(remove(json!([{ "value": "BABS@jensen.org" }])), 1);
+        assert_eq!(
+            remove(json!([{ "value": "babs@jensen.org", "type": "home" }])),
+            1
+        );
+        assert_eq!(
+            remove(json!([{ "value": "babs@jensen.org", "type": "work" }])),
+            2
+        );
     }
 
     // req: rfc7644-3.5.2-e

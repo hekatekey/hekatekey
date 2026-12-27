@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 use super::oidc::{signup, Browser, Page, User, PASSWORD};
 use super::scim::{send, Resp};
 use super::tls::TestHttps;
-use super::{isolated_pool, spawn, spawn_with_outbound, App, TestDb};
+use super::{database, spawn, spawn_with_outbound, App, TestDb};
 
 pub const ENDPOINT: &str = "/realms/acme/protocol/saml";
 pub const CLIENTS: &str = "/admin/realms/acme/clients";
@@ -156,6 +156,7 @@ impl Sp {
 /// The realm `acme`, administered with its owner's token.
 pub struct SamlRealm {
     pub app: App,
+    /// For the test files that still use SQL.
     pub pool: sqlx::PgPool,
     pub db: TestDb,
     pub owner: User,
@@ -169,30 +170,31 @@ impl SamlRealm {
 
     /// The realm of a deployment that connects to `server`, if any.
     pub async fn reaching(label: &str, server: Option<&TestHttps>) -> Option<Self> {
-        let Some((pool, db)) = isolated_pool(label).await else {
-            eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
-            return None;
-        };
+        let db = database(label).await?;
         let app = match server {
-            Some(server) => spawn_with_outbound(&pool, json!({}), server.outbound()).await,
-            None => spawn(&pool, json!({})).await,
+            Some(server) => spawn_with_outbound(&db, json!({}), server.outbound()).await,
+            None => spawn(&db, json!({})).await,
         };
+        Some(Self::on(app, db).await)
+    }
+
+    /// The realm on a server of the test's own.
+    pub async fn on(app: App, db: TestDb) -> Self {
         let owner = signup(&app, "owner@acme.test", "Acme").await;
         let slug = app.url("/organizations/current/slug");
         let named = send(owner.api.put(slug).json(&json!({ "slug": "acme" }))).await;
         assert_eq!(named.status, 200, "{}", named.text);
         let token = send(owner.api.post(app.url("/auth/token"))).await;
-        Some(SamlRealm {
+        SamlRealm {
             token: token.body["access_token"].as_str().unwrap().to_string(),
             app,
-            pool,
+            pool: db.pool(),
             db,
             owner,
-        })
+        }
     }
 
     pub async fn finish(self) {
-        self.pool.close().await;
         self.db.cleanup().await;
     }
 

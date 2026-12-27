@@ -86,11 +86,12 @@ What is supported, in short:
 The token endpoint is `POST /oauth/token` (rate limited per client
 address), UserInfo is `GET|POST /oauth/userinfo`.
 
-Browser-based clients may call the token, PAR, UserInfo, introspection and
-revocation endpoints cross-origin (CORS) from the origin of any of their
+Browser-based clients may call the token, PAR, device authorization, UserInfo,
+introspection and revocation endpoints cross-origin (CORS) from the origin of any of their
 `http(s)` redirect URIs, and from the `webOrigins` of their client policy;
 the metadata documents and the JWKS answer every origin. The answer is
-readable only by the calling client's origins (no cookies are involved);
+readable only by the calling client's origins (no cookies are involved), but
+any page can read why UserInfo refused an access token;
 the authorization endpoint never answers CORS — send the browser there.
 Keycloak's Account API (`/realms/{realm}/account`) and Admin API
 (`/admin/realms`) answer the same origins, by the client the access token was
@@ -117,7 +118,8 @@ the metadata's `end_session_endpoint` (`/oauth/logout`) with:
 
 The user is asked to confirm (an operator may let a valid `id_token_hint`
 for the browser's own session skip the question:
-`logout.skipConfirmationWithIdTokenHint`), the session ends, every RP of
+`logout.skipConfirmationWithIdTokenHint`; a Keycloak realm's endpoint always
+does), the session ends, every RP of
 the session is notified (below), and the browser goes back to your
 `post_logout_redirect_uri` with only `state` added. Hekatekey never redirects
 when it cannot verify the request — an `id_token_hint` that does not

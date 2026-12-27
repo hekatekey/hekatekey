@@ -196,7 +196,11 @@ These request shapes are accepted, where the RFCs allow:
 | `scim.bulk.maxPayloadBytes` | 1048576 | |
 | `scim.tokenMaxLifetimeDays` | 366 | |
 
-Other request bodies are limited to 1 MiB. A filter in a GET URL that tests
+Other request bodies are limited to 1 MiB. A PATCH names at most 256
+attributes, those its filters compare included (`413` above that; one
+operation adds or removes any number of values) and copies at most 8 MiB into
+the elements it changes (`413`), and an attribute of a User has
+at most 1000 values. A filter in a GET URL that tests
 `password` is refused with `403 sensitive`; send it with `POST /.search`.
 
 ## Audit and events
