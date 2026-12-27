@@ -806,4 +806,16 @@ impl KeycloakStore for PgKeycloakStore {
     ) -> Result<HashMap<String, u64>, Error> {
         keycloak_session_store::offline_session_counts(&self.pool, query, policies).await
     }
+
+    async fn revoke_client_offline_families(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        client_id: &str,
+    ) -> Result<u64, Error> {
+        keycloak_session_store::revoke_client_offline_families(
+            &self.pool, org_id, user_id, client_id,
+        )
+        .await
+    }
 }
