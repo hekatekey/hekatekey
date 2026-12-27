@@ -44,6 +44,7 @@ mod authz;
 mod cache;
 mod clients;
 mod components;
+mod consents;
 mod contents;
 mod credentials;
 mod events;
@@ -283,6 +284,11 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
         .at(
             &format!("{r}/users/{{id}}/offline-sessions/{{client}}"),
             get(sessions::offline_of_user),
+        )
+        .at(&format!("{r}/users/{{id}}/consents"), get(consents::list))
+        .at(
+            &format!("{r}/users/{{id}}/consents/{{client}}"),
+            delete(consents::revoke),
         )
         .at(&format!("{r}/users/{{id}}/logout"), post(users::logout))
         .at(&format!("{r}/users/{{id}}/groups"), get(users::groups))
@@ -577,6 +583,10 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
         )
         // identity providers
         .at(
+            &format!("{r}/identity-provider/providers/{{provider_id}}"),
+            get(identity_providers::provider),
+        )
+        .at(
             &format!("{r}/identity-provider/instances"),
             get(identity_providers::list).post(identity_providers::create),
         )
@@ -585,6 +595,10 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             get(identity_providers::get)
                 .put(identity_providers::update)
                 .delete(identity_providers::delete),
+        )
+        .at(
+            &format!("{r}/identity-provider/instances/{{alias}}/export"),
+            get(identity_providers::export),
         )
         // required actions
         .at(

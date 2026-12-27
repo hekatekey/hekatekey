@@ -179,7 +179,13 @@ impl PasswordRules {
                 self.history = Some(usize::try_from(history).unwrap_or(0));
             }
             "passwordAge" => self.age_days = days(30)?,
-            "forceExpiredPasswordChange" => self.expires_after_days = days(365)?,
+            "forceExpiredPasswordChange" => {
+                let d = days(365)?;
+                if d == Some(0) {
+                    return Err(format!("Invalid config for {name}: from 1 to 3650"));
+                }
+                self.expires_after_days = d;
+            }
             "maxAuthAge" => self.max_auth_age = Some(number(name, config, 300, 31_536_000)?),
             "passwordBlacklist" => {
                 // The built-in list; Keycloak's is a file on its server.
@@ -235,7 +241,11 @@ impl PasswordRules {
             return Err(RuleViolation::SpecialChars(min));
         }
         let folded = password.to_lowercase();
-        if let Some(name) = owner.user_name.map(str::to_lowercase) {
+        if let Some(name) = owner
+            .user_name
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase)
+        {
             if self.not_username && folded == name {
                 return Err(RuleViolation::UserName);
             }
