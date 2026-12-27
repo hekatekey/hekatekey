@@ -1131,6 +1131,7 @@ impl ScimStore for MongoScimStore {
                         "user_id": uuid(new_user_id),
                         "role": role.as_str(),
                         "status": MemberStatus::Active.as_str(),
+                        "instance_id": uuid(Uuid::new_v4()),
                         "invited_at": micros(at),
                         "joined_at": micros(at),
                         "suspended_at": suspended_at,

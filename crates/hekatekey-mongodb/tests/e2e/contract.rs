@@ -9,6 +9,7 @@ use hekatekey_identity::mfa::MfaStore;
 use hekatekey_mongodb::bson::{doc, Document};
 use hekatekey_mongodb::store::*;
 use hekatekey_storage_contract::administration;
+use hekatekey_storage_contract::authorization_services::AuthorizationServicesStores;
 use hekatekey_storage_contract::broker::BrokerStores;
 use hekatekey_storage_contract::configuration::ConfigurationStores;
 use hekatekey_storage_contract::installation::{InstallationStores, OperatorStores};
@@ -371,6 +372,18 @@ async fn open_directories() -> Option<(DirectoryStores, Guard)> {
 }
 
 hekatekey_storage_contract::directory_contract!(open_directories);
+
+async fn open_authorization_services() -> Option<(AuthorizationServicesStores, Guard)> {
+    let (stores, guard) = open().await?;
+    let db = guard.0.db.clone();
+    let stores = AuthorizationServicesStores {
+        stores,
+        authorization_services: Arc::new(MongoAuthorizationServicesStore::new(db)),
+    };
+    Some((stores, guard))
+}
+
+hekatekey_storage_contract::authorization_services_contract!(open_authorization_services);
 hekatekey_storage_contract::broker_contract!(open_broker);
 hekatekey_storage_contract::installation_contract!(open_installation);
 hekatekey_storage_contract::operator_contract!(open_operator);

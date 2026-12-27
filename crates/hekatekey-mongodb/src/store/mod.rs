@@ -4,6 +4,7 @@ mod admin;
 mod agent;
 pub(crate) mod audit;
 mod authorization;
+pub(crate) mod authorization_services;
 pub(crate) mod broker;
 mod client;
 mod credential;
@@ -55,6 +56,7 @@ pub use admin::MongoAdminStore;
 pub use agent::MongoAgentStore;
 pub use audit::MongoAuditStore;
 pub use authorization::MongoAuthorizationStore;
+pub use authorization_services::MongoAuthorizationServicesStore;
 pub use broker::{
     MongoBrokerIdentityStore, MongoBrokerStateStore, MongoBrokerTokenStore,
     MongoIdentityProviderStore,
@@ -223,6 +225,10 @@ pub(crate) const DIRECTORY_COMPONENTS: &str = "directory_components";
 pub(crate) const DIRECTORY_SYNC: &str = "directory_sync";
 pub(crate) const DIRECTORY_USERS: &str = "directory_users";
 pub(crate) const DIRECTORY_GROUPS: &str = "directory_groups";
+pub(crate) const AUTHZ_SERVERS: &str = "authz_servers";
+pub(crate) const AUTHZ_SCOPES: &str = "authz_scopes";
+pub(crate) const AUTHZ_RESOURCES: &str = "authz_resources";
+pub(crate) const AUTHZ_POLICIES: &str = "authz_policies";
 
 /// How long a code or a request is kept after it expired: one presented late is
 /// then still answered as expired, denied or used, and not as unknown.

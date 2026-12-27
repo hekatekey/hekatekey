@@ -1329,6 +1329,7 @@ impl KeycloakStore for MongoKeycloakStore {
                     "org_id": uuid(org_id),
                     "name": &scope.name,
                     "representation": &rep,
+                    "instance_id": uuid(Uuid::new_v4()),
                     "created_at": micros(now()),
                 },
                 taken_error,
@@ -1418,6 +1419,11 @@ impl KeycloakStore for MongoKeycloakStore {
             else {
                 return Ok(());
             };
+            match authorization_changed(tx, org_id).await {
+                Ok(()) => {}
+                Err(TxError::Answer(e)) if e.is_not_found() => {}
+                Err(e) => return Err(e),
+            }
             let org = org_id.to_string();
             let name = found.text("name")?;
             scope_name_value(&[&org, &name])
@@ -1756,6 +1762,7 @@ impl KeycloakStore for MongoKeycloakStore {
                     "name": &role.name,
                     "description": &role.description,
                     "attributes": &attributes,
+                    "instance_id": uuid(Uuid::new_v4()),
                     "created_at": micros(now()),
                 },
                 taken_error,
@@ -2658,6 +2665,7 @@ impl KeycloakStore for MongoKeycloakStore {
                     "first_name": &account.first_name,
                     "last_name": &account.last_name,
                     "attributes": &attributes,
+                    "instance_id": uuid(Uuid::new_v4()),
                     "created_at": micros(account.created_at),
                 },
                 taken_error,

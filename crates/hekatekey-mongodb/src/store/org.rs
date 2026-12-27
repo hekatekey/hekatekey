@@ -350,6 +350,7 @@ pub(crate) async fn create_member(
         "user_id": uuid(user_id),
         "role": role.as_str(),
         "status": status.as_str(),
+        "instance_id": uuid(Uuid::new_v4()),
         "invited_at": micros(at),
         "joined_at": membership.joined_at.map(micros),
     };

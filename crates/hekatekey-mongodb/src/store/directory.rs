@@ -984,6 +984,7 @@ impl DirectoryStore for MongoDirectoryStore {
                         "user_id": uuid(user_id),
                         "role": role.as_str(),
                         "status": MemberStatus::Active.as_str(),
+                        "instance_id": uuid(Uuid::new_v4()),
                         "invited_at": micros(at),
                         "joined_at": micros(at),
                         "suspended_at": suspended_at,
@@ -1588,6 +1589,7 @@ impl DirectoryStore for MongoDirectoryStore {
                     "org_id": uuid(org_id),
                     "name": name,
                     "parent_group_id": parent.map(uuid),
+                    "instance_id": uuid(Uuid::new_v4()),
                     "created_at": micros(created_at),
                 },
             )

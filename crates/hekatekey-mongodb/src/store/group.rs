@@ -98,6 +98,7 @@ impl GroupStore for MongoGroupStore {
                 "org_id": uuid(org_id),
                 "name": name,
                 "parent_group_id": parent_group_id.map(uuid),
+                "instance_id": uuid(Uuid::new_v4()),
                 "created_at": micros(group.created_at),
             };
             tx.insert_missing(GROUPS, document).await

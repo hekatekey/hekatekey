@@ -15,20 +15,20 @@ use uuid::Uuid;
 
 use crate::db::{db_error, micros, Db};
 use crate::store::{
-    broker, directory, keycloak, oauth_client, org,
+    authorization_services, broker, directory, keycloak, oauth_client, org,
     refresh::{self, FamilyRevokeScope},
     saml, scim,
     session::{self, RevokeScope},
-    settings, ssf, webauthn, AGENTS, AUTHORIZATION_CODES, BACKCHANNEL_LOGOUTS,
-    BACKCHANNEL_REQUESTS, BROKER_LINKS, BROKER_STATES, CLIENTS, CLIENT_SCOPE_LINKS, CONSENTS,
-    CREDENTIALS, DEVICE_AUTHORIZATIONS, DIRECTORY_GROUPS, FEDERATED_IDENTITIES, GROUPS,
-    GROUP_MEMBERS, INITIAL_ACCESS_TOKENS, INVITATIONS, KEYCLOAK_ROLE_COMPOSITES,
-    KEYCLOAK_ROLE_MAPPINGS, LOCKOUTS, LOGOUT_PARTICIPANTS, MEMBERSHIPS, MEMBER_REQUIRED_ACTIONS,
-    MFA, MFA_CHALLENGES, PASSWORD_RESETS, PLATFORM_ADMINS, REALM_DEFAULT_SCOPES,
-    REALM_REQUIRED_ACTIONS, REALM_SETTINGS, REFRESH_FAMILIES, REFRESH_TOKENS, RESOURCES,
-    REVOKED_ACCESS_TOKENS, SAML_LINKS, SAML_REALM_KEYS, SCIM_TOKENS, SERVICE_ACCOUNT_GROUPS,
-    SESSIONS, SESSION_ACTIVITY, TOKEN_LINEAGE, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS,
-    USER_ATTRIBUTES, WEBAUTHN_CHALLENGES,
+    settings, ssf, webauthn, AGENTS, AUTHORIZATION_CODES, AUTHZ_POLICIES, AUTHZ_RESOURCES,
+    AUTHZ_SCOPES, AUTHZ_SERVERS, BACKCHANNEL_LOGOUTS, BACKCHANNEL_REQUESTS, BROKER_LINKS,
+    BROKER_STATES, CLIENTS, CLIENT_SCOPE_LINKS, CONSENTS, CREDENTIALS, DEVICE_AUTHORIZATIONS,
+    DIRECTORY_GROUPS, FEDERATED_IDENTITIES, GROUPS, GROUP_MEMBERS, INITIAL_ACCESS_TOKENS,
+    INVITATIONS, KEYCLOAK_ROLE_COMPOSITES, KEYCLOAK_ROLE_MAPPINGS, LOCKOUTS, LOGOUT_PARTICIPANTS,
+    MEMBERSHIPS, MEMBER_REQUIRED_ACTIONS, MFA, MFA_CHALLENGES, PASSWORD_RESETS, PLATFORM_ADMINS,
+    REALM_DEFAULT_SCOPES, REALM_REQUIRED_ACTIONS, REALM_SETTINGS, REFRESH_FAMILIES, REFRESH_TOKENS,
+    RESOURCES, REVOKED_ACCESS_TOKENS, SAML_LINKS, SAML_REALM_KEYS, SCIM_TOKENS,
+    SERVICE_ACCOUNT_GROUPS, SESSIONS, SESSION_ACTIVITY, TOKEN_LINEAGE, UI_ASSETS,
+    UI_CUSTOMIZATIONS, UI_VERSIONS, USER_ATTRIBUTES, WEBAUTHN_CHALLENGES,
 };
 use crate::transaction;
 use crate::tx::{Tx, TxError};
@@ -62,6 +62,8 @@ pub(crate) enum Job {
     SamlParticipants(Uuid, Uuid),
     /// Child mappers, links, and group markers of a deleted directory component.
     DirectoryComponent(Uuid, String),
+    /// Scopes, resources, and policies of a disabled or deleted authorization server instance.
+    AuthzServer(String, Uuid),
 }
 
 impl Job {
@@ -85,6 +87,7 @@ impl Job {
             Job::RevokeFamilies(FamilyRevokeScope::OrgMember(_, _)) => "revoke_families_member",
             Job::SamlParticipants(_, _) => "saml_participants",
             Job::DirectoryComponent(_, _) => "directory_component",
+            Job::AuthzServer(_, _) => "authz_server",
         }
     }
 
@@ -95,6 +98,7 @@ impl Job {
             | Job::Links(id)
             | Job::Tokens(id)
             | Job::DirectoryComponent(id, _)
+            | Job::AuthzServer(_, id)
             | Job::RevokeSessions(RevokeScope::User(id) | RevokeScope::Org(id))
             | Job::RevokeFamilies(
                 FamilyRevokeScope::Session(id)
@@ -120,6 +124,7 @@ impl Job {
         match self {
             Job::RevokeFamilies(FamilyRevokeScope::Client(client_id)) => Some(client_id.as_str()),
             Job::DirectoryComponent(_, component_id) => Some(component_id.as_str()),
+            Job::AuthzServer(client_id, _) => Some(client_id.as_str()),
             _ => None,
         }
     }
@@ -136,6 +141,9 @@ impl Job {
             }
             Job::DirectoryComponent(org_id, component_id) => {
                 format!("{}:{org_id}:{}", self.kind(), hashed(&[component_id]))
+            }
+            Job::AuthzServer(client_id, instance_id) => {
+                format!("{}:{}:{instance_id}", self.kind(), hashed(&[client_id]))
             }
             _ => {
                 let ids = self.ids();
@@ -182,6 +190,9 @@ impl Job {
             ("saml_participants", [org, sp]) => Ok(Job::SamlParticipants(*org, *sp)),
             ("directory_component", [org]) => {
                 Ok(Job::DirectoryComponent(*org, document.text("client_id")?))
+            }
+            ("authz_server", [instance_id]) => {
+                Ok(Job::AuthzServer(document.text("client_id")?, *instance_id))
             }
             (kind, _) => Err(Error::Database(format!("unknown work {kind:?}"))),
         }
@@ -321,6 +332,10 @@ impl Pending {
                     LOGOUT_PARTICIPANTS,
                     BACKCHANNEL_LOGOUTS,
                     MEMBER_REQUIRED_ACTIONS,
+                    AUTHZ_SERVERS,
+                    AUTHZ_SCOPES,
+                    AUTHZ_RESOURCES,
+                    AUTHZ_POLICIES,
                 ] {
                     self.delete_all(db, collection, &of_org).await?;
                 }
@@ -445,6 +460,10 @@ impl Pending {
             }
             Job::DirectoryComponent(org_id, component_id) => {
                 directory::delete_component_data(db, *org_id, component_id, self).await?;
+            }
+            Job::AuthzServer(client_id, instance_id) => {
+                authorization_services::delete_server_data(db, client_id, *instance_id, self)
+                    .await?;
             }
         }
         Ok(())

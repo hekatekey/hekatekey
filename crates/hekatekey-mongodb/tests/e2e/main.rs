@@ -1,6 +1,7 @@
 //! One binary, so that the tests that make the server fail take turns: it has
 //! one fail point for all.
 
+mod authorization_services;
 mod broker;
 mod contract;
 mod directory;
