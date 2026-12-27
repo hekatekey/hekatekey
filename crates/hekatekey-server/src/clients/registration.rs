@@ -597,11 +597,13 @@ async fn enforce_registration_rate_limit(
     }
 }
 
-/// Non-interactive grant types that cannot be self-registered without an
-/// initial access token.
-const OPEN_REGISTRATION_FORBIDDEN_GRANTS: [&str; 2] = [
+/// Grant types that cannot be self-registered without an initial access token
+/// or added later through RFC 7592 self-service updates.
+const OPEN_REGISTRATION_FORBIDDEN_GRANTS: [&str; 4] = [
     "client_credentials",
     "urn:ietf:params:oauth:grant-type:jwt-bearer",
+    "urn:openid:params:grant-type:ciba",
+    "urn:ietf:params:oauth:grant-type:token-exchange",
 ];
 
 fn check_open_registration_grants(
@@ -797,9 +799,20 @@ async fn register(
 /// against the addressed `client_id`.
 async fn configured_client(
     state: &HekatekeyState,
+    context: &ClientContext,
     headers: &HeaderMap,
     client_id: &str,
 ) -> Result<(OAuthClient, String), Reply> {
+    if crate::auth::login_hardening::enforce_oauth_rate_limit(state, "client-config", context)
+        .await
+        .is_some()
+    {
+        return Err(error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_requests",
+            "too many client configuration requests; try again later",
+        ));
+    }
     let Some(token) = bearer(headers) else {
         return Err(bearer_error(
             false,
@@ -872,12 +885,13 @@ async fn issuer(state: &HekatekeyState) -> Result<String, Reply> {
 )]
 pub async fn read_client(
     State(state): State<HekatekeyState>,
+    context: ClientContext,
     headers: HeaderMap,
     Path(client_id): Path<String>,
 ) -> Response {
     let result = async {
         let issuer = issuer(&state).await?;
-        let (client, token) = configured_client(&state, &headers, &client_id).await?;
+        let (client, token) = configured_client(&state, &context, &headers, &client_id).await?;
         let secret = current_secret(&state, &client).await?;
         Ok::<_, Reply>(with_headers(
             Json(client_information(
@@ -941,7 +955,7 @@ async fn update(
     body: &Bytes,
 ) -> Result<Response, Reply> {
     let issuer = issuer(state).await?;
-    let (client, token) = configured_client(state, headers, client_id).await?;
+    let (client, token) = configured_client(state, context, headers, client_id).await?;
     let body = json_body(headers, body)?;
     if let Some(field) = SERVER_ASSIGNED.iter().find(|f| body.contains_key(**f)) {
         return Err(metadata_error(format!(
@@ -1041,7 +1055,7 @@ pub async fn delete_client(
     Path(client_id): Path<String>,
 ) -> Response {
     let result = async {
-        let (client, _) = configured_client(&state, &headers, &client_id).await?;
+        let (client, _) = configured_client(&state, &context, &headers, &client_id).await?;
         state
             .oauth
             .store
@@ -1090,4 +1104,38 @@ pub async fn registration_preflight() -> Response {
         HeaderValue::from_static("600"),
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metadata_with_grants(grants: &[&str]) -> ClientMetadata {
+        ClientMetadata {
+            grant_types: Some(grants.iter().map(|s| s.to_string()).collect()),
+            ..ClientMetadata::default()
+        }
+    }
+
+    #[test]
+    fn open_registration_blocks_privileged_grants_and_put_escalation() {
+        for grant in OPEN_REGISTRATION_FORBIDDEN_GRANTS {
+            let requested = metadata_with_grants(&["authorization_code", grant]);
+            assert!(
+                check_open_registration_grants(&requested, None).is_err(),
+                "{grant} must be refused in open registration"
+            );
+            let existing_basic = metadata_with_grants(&["authorization_code"]);
+            assert!(
+                check_open_registration_grants(&requested, Some(&existing_basic)).is_err(),
+                "{grant} must be refused when escalated via RFC 7592 PUT"
+            );
+            assert!(
+                check_open_registration_grants(&requested, Some(&requested)).is_ok(),
+                "{grant} must stay allowed when already granted by IAT or admin"
+            );
+        }
+        let standard = metadata_with_grants(&["authorization_code", "refresh_token"]);
+        assert!(check_open_registration_grants(&standard, None).is_ok());
+    }
 }

@@ -13,7 +13,7 @@ spec:
   selector:
     matchLabels:
       {{- include "hekatekey.selectorLabels" . | nindent 6 }}
-      app.kubernetes.io/component: server
+      app.kubernetes.io/component: metrics
   endpoints:
     - port: metrics
       scheme: {{ $scheme }}

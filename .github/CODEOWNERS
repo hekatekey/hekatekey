@@ -1,0 +1,5 @@
+# Require maintainer review on CI/CD workflows, release scripts, and ownership rules.
+/.github/workflows/ @nataliasm23
+/.github/CODEOWNERS @nataliasm23
+/tools/release/ @nataliasm23
+/release-plz.toml @nataliasm23

@@ -33,6 +33,7 @@ use hekatekey_identity::keycloak_storage::{
     ServiceAccount, SessionPage, SessionQuery,
 };
 use hekatekey_identity::oauth_client::{ClientMetadata, ClientSource, NewOAuthClient};
+use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::saml::name_id::persistent_attribute;
 use hekatekey_identity::session::SessionRule;
 use hekatekey_identity::session_lifetimes::ClientLifetimes;
@@ -47,8 +48,8 @@ use super::{
     in_live_org, is_live_in, of_one_moment, require_org, CLIENT_SCOPES, CLIENT_SCOPE_LINKS,
     CREDENTIALS, GROUPS, GROUP_MEMBERS, KEYCLOAK_ROLES, KEYCLOAK_ROLE_COMPOSITES,
     KEYCLOAK_ROLE_MAPPINGS, MEMBERSHIPS, MFA, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES, ORGANIZATIONS,
-    PLATFORM_ADMINS, REALM_DEFAULT_SCOPES, REALM_SETTINGS, SAML_SERVICE_PROVIDERS,
-    SERVICE_ACCOUNTS, SERVICE_ACCOUNT_GROUPS, USERS, USER_ATTRIBUTES,
+    PLATFORM_ADMINS, REALM_DEFAULT_SCOPES, REALM_SETTINGS, REFRESH_FAMILIES,
+    SAML_SERVICE_PROVIDERS, SERVICE_ACCOUNTS, SERVICE_ACCOUNT_GROUPS, USERS, USER_ATTRIBUTES,
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
@@ -2866,5 +2867,80 @@ impl KeycloakStore for MongoKeycloakStore {
         _policies: &[ClientRefreshPolicy],
     ) -> Result<HashMap<String, u64>, Error> {
         Ok(HashMap::new())
+    }
+
+    #[tracing::instrument(skip(self))]
+    async fn revoke_client_offline_families(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        client_id: &str,
+    ) -> Result<u64, Error> {
+        const CHUNK: usize = 30;
+        let mut cursor = self
+            .db
+            .collection::<Document>(REFRESH_FAMILIES)
+            .find(doc! { "org_id": uuid(org_id), "user_id": uuid(user_id) })
+            .projection(doc! { "_id": 1, "client_id": 1, "offline": 1, "revoked_at": 1 })
+            .await
+            .map_err(db_error)?;
+        let at = now();
+        let mut revoked = 0_u64;
+        let mut batch = Vec::with_capacity(CHUNK);
+        while let Some(doc) = cursor.try_next().await.map_err(db_error)? {
+            let matches_client = doc.get_str("client_id").ok() == Some(client_id);
+            let is_offline = doc.get_bool("offline").unwrap_or(false);
+            let is_live = doc
+                .get("revoked_at")
+                .is_none_or(|v| matches!(v, mongodb::bson::Bson::Null));
+            if !matches_client || !is_offline || !is_live {
+                continue;
+            }
+            batch.push(doc.uuid("_id")?);
+            if batch.len() >= CHUNK {
+                let updated = self
+                    .db
+                    .collection::<Document>(REFRESH_FAMILIES)
+                    .update_many(
+                        doc! {
+                            "_id": { "$in": uuids(batch.iter().copied()) },
+                            "revoked_at": null,
+                        },
+                        doc! {
+                            "$set": {
+                                "revoked_at": micros(at),
+                                "revoked_reason": FamilyRevocationReason::Revoked.as_str(),
+                            },
+                            "$inc": { "rev": 1_i64 },
+                        },
+                    )
+                    .await
+                    .map_err(db_error)?;
+                revoked += updated.modified_count;
+                batch.clear();
+            }
+        }
+        if !batch.is_empty() {
+            let updated = self
+                .db
+                .collection::<Document>(REFRESH_FAMILIES)
+                .update_many(
+                    doc! {
+                        "_id": { "$in": uuids(batch.iter().copied()) },
+                        "revoked_at": null,
+                    },
+                    doc! {
+                        "$set": {
+                            "revoked_at": micros(at),
+                            "revoked_reason": FamilyRevocationReason::Revoked.as_str(),
+                        },
+                        "$inc": { "rev": 1_i64 },
+                    },
+                )
+                .await
+                .map_err(db_error)?;
+            revoked += updated.modified_count;
+        }
+        Ok(revoked)
     }
 }

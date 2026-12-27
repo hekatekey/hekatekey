@@ -103,10 +103,18 @@ pub async fn sp_metadata(
 ) -> Result<Response, ApiError> {
     let (org_id, _) = resolve_org(&state, &org).await?;
     let base = effective_base_url(&state, org_id).await?;
-    let alias = query
+    let alias = match query
         .alias
-        .map(|alias| alias.trim().to_ascii_lowercase())
-        .filter(|alias| !alias.is_empty());
+        .as_deref()
+        .map(str::trim)
+        .filter(|alias| !alias.is_empty())
+    {
+        Some(raw) => Some(
+            hekatekey_identity::saml::models::validate_alias(raw)
+                .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?,
+        ),
+        None => None,
+    };
     let (entity_id, acs_url) = names(&base, org_id, alias.as_deref());
     let xml = generate_sp_metadata(&entity_id, &acs_url, NAMEID_FORMAT_EMAIL, None);
     let mut response = (StatusCode::OK, xml).into_response();
@@ -142,6 +150,11 @@ pub async fn sp_login(
     Path((org, alias)): Path<(String, String)>,
     Query(query): Query<SpLoginQuery>,
 ) -> Result<Response, ApiError> {
+    if let Some(refused) =
+        crate::auth::login_hardening::enforce_oauth_rate_limit(&state, "saml-sp-login", &ctx).await
+    {
+        return Ok(refused);
+    }
     let (org_id, _) = resolve_org(&state, &org).await?;
     let provider = provider(&state, org_id, &alias).await?;
     let relay_state = query.relay_state.as_deref().and_then(validate_return_to);
@@ -300,6 +313,11 @@ pub async fn sp_acs(
     headers: HeaderMap,
     Form(form): Form<AcsForm>,
 ) -> Result<Response, ApiError> {
+    if let Some(refused) =
+        crate::auth::login_hardening::enforce_oauth_rate_limit(&state, "saml-sp-acs", &ctx).await
+    {
+        return Ok(refused);
+    }
     let (org_id, _) = resolve_org(&state, &org).await?;
     let provider = provider(&state, org_id, &alias).await?;
     let provider = provider_metadata::up_to_date(&state, &ctx, provider).await?;
