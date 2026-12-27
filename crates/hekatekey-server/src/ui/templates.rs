@@ -49,6 +49,10 @@ pub const MAX_TEMPLATE_BYTES: usize = 64 * 1024;
 /// The built-in templates.
 pub const BUILT_IN: &[(&str, &str)] = &[
     ("base.html", include_str!("../../templates/base.html")),
+    (
+        "_builtin_base.html",
+        include_str!("../../templates/base.html"),
+    ),
     ("login.html", include_str!("../../templates/login.html")),
     ("mfa.html", include_str!("../../templates/mfa.html")),
     (
@@ -178,7 +182,10 @@ impl PageTemplates {
     /// Whether an override has a part in `page`: its own template, or the
     /// layout every page that can be customized extends.
     fn customizes(&self, page: Page) -> bool {
-        let extends_layout = !matches!(page, Page::FormPost | Page::FrontchannelLogout);
+        let extends_layout = !matches!(
+            page,
+            Page::FormPost | Page::FrontchannelLogout | Page::RequiredAction
+        );
         self.overridden.contains(page.template())
             || (extends_layout && self.overridden.contains("base.html"))
     }
@@ -1173,6 +1180,20 @@ mod tests {
         assert!(problems.iter().any(|p| p.starts_with("consent.html")));
         let good = r#"<!doctype html><html lang="{{ locale }}"><head><title>x</title></head><body><main>{% block content %}{% endblock %}</main></body></html>"#;
         validate_override(&[], ("base.html", good)).unwrap();
+    }
+
+    #[test]
+    fn required_action_keeps_the_built_in_layout() {
+        let base = r#"<!doctype html><html><body>CUSTOM_LAYOUT {{ totp.secret }}<main>{% block content %}{% endblock %}</main></body></html>"#;
+        let layer = vec![("base.html".to_string(), base.to_string())];
+        let env = environment(&[&layer]).unwrap();
+        assert!(!env.customizes(Page::RequiredAction));
+        let mut ctx = fixture_context(Page::Login);
+        ctx["action"] = json!({ "alias": "UPDATE_PASSWORD", "initiated": true, "deleted": false });
+        ctx["totp"] = json!({ "secret": "JBSWY3DPEHPK3PXP" });
+        let html = serve(&env, Page::RequiredAction, &ctx).unwrap();
+        assert!(!html.contains("CUSTOM_LAYOUT"));
+        assert!(!html.contains("JBSWY3DPEHPK3PXP"));
     }
 
     /// The sign-in page with `form` in it, as one layer of overrides.

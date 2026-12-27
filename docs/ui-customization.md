@@ -121,14 +121,15 @@ Nothing else: no `set`, `with`, `macro`, `include` or `import`, no slice
 steps or argument unpacking, and no calls, `super()` among them. If an
 override layer stored by an earlier version uses them, that layer is skipped
 and the layer below it (or the built-in pages) is shown. Overridable:
-`base.html` (the layout every page extends), `login.html`, `mfa.html`,
+`base.html` (the layout overridable pages extend), `login.html`, `mfa.html`,
 `organization.html`, `consent.html`, `error.html`, `logout.html` (the
 sign-out question), `logged_out.html` (signed out, or "still signed
 in"), and the pages of the decoupled grants: `device.html` (RFC 8628 code
 entry), `approve.html` (a CIBA approval) and `result.html` (the outcome of
-either). The `form_post` response page and the front-channel logout page
-(the only pages with a script; the latter frames the RPs' logout pages)
-are not overridable. Start from the built-in templates in
+either). The `form_post` response page, the front-channel logout page
+(the only pages with a script; the latter frames the RPs' logout pages),
+and the required-action page are not overridable and always use the
+built-in layout. Start from the built-in templates in
 `crates/hekatekey-server/templates/`.
 
 ### Context
