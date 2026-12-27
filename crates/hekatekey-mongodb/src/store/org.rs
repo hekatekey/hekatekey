@@ -19,6 +19,7 @@ use mongodb::bson::{doc, Document};
 use mongodb::options::ReturnDocument;
 use uuid::Uuid;
 
+use super::oidc::org_slug_value;
 use super::{
     of_one_moment, owners, BROKER_LINKS, FEDERATED_IDENTITIES, GROUP_MEMBERS, MEMBERSHIPS,
     ORGANIZATIONS, SAML_LINKS, USERS, USER_ATTRIBUTES,
@@ -493,13 +494,17 @@ impl OrganizationStore for MongoOrganizationStore {
     #[tracing::instrument(skip(self), fields(%org_id))]
     async fn delete_organization(&self, org_id: Uuid) -> Result<(), Error> {
         let work = transaction!(&self.db, |tx| {
-            if tx
-                .delete(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
-                .await?
-                == 0
-            {
+            let Some(org) = tx.find(ORGANIZATIONS, doc! { "_id": uuid(org_id) }).await? else {
                 return Err(no_org(org_id).into());
+            };
+            if let Some(slug) = org.opt_text("slug")? {
+                let key = slug.to_lowercase();
+                org_slug_value(&[&key])
+                    .release(tx, &org_id.to_string())
+                    .await?;
             }
+            tx.delete(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
+                .await?;
             Job::Organization(org_id).leave(tx).await
         })?;
         work.start(&self.db).await;

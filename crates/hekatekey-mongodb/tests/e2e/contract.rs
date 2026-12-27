@@ -57,7 +57,9 @@ async fn open() -> Option<(Stores, Guard)> {
         pushed_requests: Arc::new(MongoPushedRequestStore::new(db())),
         device: Arc::new(MongoDeviceAuthorizationStore::new(db())),
         backchannel: Arc::new(MongoBackchannelStore::new(db())),
+        jwt_replay: Arc::new(MongoJwtReplayStore::new(db())),
         federated_identities: Arc::new(MongoFederatedIdentityStore::new(db())),
+        subject_salt: Arc::new(MongoSubjectSaltStore::new(db())),
         keycloak: None,
         ..hekatekey_postgres::storage(nowhere()).into()
     };
@@ -133,17 +135,13 @@ async fn open_configuration() -> Option<(ConfigurationStores, Guard)> {
     let test = migrated().await?;
     let stores = ConfigurationStores {
         orgs: Arc::new(MongoOrganizationStore::new(test.db.clone())),
-        oidc: hekatekey_postgres::storage(nowhere()).oidc,
+        oidc: Arc::new(MongoOidcStore::new(test.db.clone())),
         settings: Arc::new(MongoSettingsStore::new(test.db.clone())),
     };
     Some((stores, Guard(test)))
 }
 
-hekatekey_storage_contract::contract_tests! { open_configuration;
-    configuration::settings_are_replaced_only_at_the_version_that_was_read,
-    configuration::a_custom_domain_is_of_one_organization,
-    configuration::of_writes_at_once_one_has_the_custom_domain,
-}
+hekatekey_storage_contract::configuration_contract!(open_configuration);
 
 async fn open_installation() -> Option<(InstallationStores, Guard)> {
     let test = migrated().await?;
