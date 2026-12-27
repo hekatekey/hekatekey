@@ -840,7 +840,7 @@ the client did not register (when it registered
 
 | Field | Type | Default | Scope | Meaning |
 |---|---|---|---|---|
-| `oauthRateLimit.maxRequests` | integer 1–1000000 | `1200` | global | Requests per client address per window on each of `POST /oauth/token`, `/oauth/introspect` and `/oauth/revoke`. Over the limit: 429 with `Retry-After`; if the limiter's storage fails, 503. Separate from, and much higher than, the sign-in limit, because machines call these endpoints. |
+| `oauthRateLimit.maxRequests` | integer 1–1000000 | `1200` | global | Requests per client address per window on each of `POST /oauth/token`, `/oauth/introspect` and `/oauth/revoke`, and API keys presented to any route that this process did not verify in the last five minutes. Over the limit: 429 with `Retry-After`; if the limiter's storage fails, 503. Separate from, and much higher than, the sign-in limit, because machines call these endpoints. |
 | `oauthRateLimit.windowSeconds` | integer 1–86400 | `60` | global | The window. |
 
 ### OpenID Provider and hosted pages

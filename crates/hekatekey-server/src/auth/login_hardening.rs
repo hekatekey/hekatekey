@@ -163,6 +163,23 @@ pub struct ClientContext {
 }
 
 impl ClientContext {
+    /// That of a request with `headers` on a connection from `peer`.
+    pub(crate) async fn at(
+        state: &HekatekeyState,
+        peer: SocketAddr,
+        headers: &HeaderMap,
+    ) -> Result<Self, ApiError> {
+        let settings = state.global_settings().await?;
+        Ok(ClientContext {
+            ip: Some(client_ip(
+                peer,
+                headers,
+                &settings.hardening.trusted_proxies,
+            )),
+            user_agent: user_agent(headers),
+        })
+    }
+
     pub(crate) fn ip_string(&self) -> Option<String> {
         self.ip.map(|ip| ip.to_canonical().to_string())
     }
@@ -186,24 +203,19 @@ impl FromRequestParts<HekatekeyState> for ClientContext {
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|ConnectInfo(peer)| *peer);
-        let ip = match peer {
-            Some(peer) => {
-                let settings = state.global_settings().await?;
-                Some(client_ip(
-                    peer,
-                    &parts.headers,
-                    &settings.hardening.trusted_proxies,
-                ))
-            }
-            None => None,
-        };
-        let user_agent = parts
-            .headers
-            .get(header::USER_AGENT)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string);
-        Ok(ClientContext { ip, user_agent })
+        match peer {
+            Some(peer) => ClientContext::at(state, peer, &parts.headers).await,
+            None => Ok(ClientContext {
+                ip: None,
+                user_agent: user_agent(&parts.headers),
+            }),
+        }
     }
+}
+
+fn user_agent(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(header::USER_AGENT)?;
+    value.to_str().ok().map(str::to_string)
 }
 
 // ── rate limit ───────────────────────────────────────────────────────────

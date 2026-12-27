@@ -333,11 +333,8 @@ async fn verify_client_secret(
     }
     let hash = stored.clone();
     let verified = verify_secret(stored, presented).await?;
-    match hash {
-        Some(hash) if verified && !presented.is_empty() => {
-            cache.insert(client_id, &hash, presented)
-        }
-        _ => cache.remove(client_id),
+    if let Some(hash) = hash.filter(|_| verified && !presented.is_empty()) {
+        cache.insert(client_id, &hash, presented);
     }
     Ok(verified)
 }

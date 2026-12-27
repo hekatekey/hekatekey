@@ -55,9 +55,10 @@ pub mod token_exchange;
 pub mod token_routes;
 pub mod webauthn_routes;
 
+use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock};
 
-use axum::extract::{FromRequestParts, Request, State};
+use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
@@ -264,9 +265,17 @@ pub(crate) async fn resolve(
         &parts.method,
         parts.uri.path(),
         &parts.headers,
+        peer(&parts.extensions),
         &certificate,
     )
     .await
+}
+
+/// The address the request's connection came from, when it is known.
+fn peer(extensions: &axum::http::Extensions) -> Option<SocketAddr> {
+    extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(peer)| *peer)
 }
 
 /// `axum::middleware::from_fn_with_state` function running [`authenticate`]
@@ -299,6 +308,7 @@ pub async fn middleware(
         request.method(),
         &path,
         request.headers(),
+        peer(request.extensions()),
         &certificate,
     )
     .await
@@ -426,6 +436,7 @@ async fn resolve_principal(
     method: &Method,
     path: &str,
     headers: &HeaderMap,
+    peer: Option<SocketAddr>,
     certificate: &crate::mtls::PresentedCertificate,
 ) -> Result<Option<Resolved>, ApiError> {
     let realm = match dpop_token(headers).or_else(|| bearer_token(headers)) {
@@ -473,7 +484,12 @@ async fn resolve_principal(
         let Some((org_id, client_id, secret)) = parse_api_key(token) else {
             return Err(ApiError::invalid_token());
         };
-        let Some(scopes) = verify_api_key(auth, org_id, client_id, secret).await? else {
+        let client = match peer {
+            Some(peer) => Some(login_hardening::ClientContext::at(auth, peer, headers).await?),
+            None => None,
+        };
+        let Some(scopes) = verify_api_key(auth, org_id, client_id, secret, client.as_ref()).await?
+        else {
             return Err(ApiError::invalid_token());
         };
         // admin: a suspended organization's API keys stop working too.
@@ -589,24 +605,48 @@ static UNKNOWN_KEY_HASH: LazyLock<String> =
 /// deliberately indistinguishable, per [`ClientStore::verify_client_secret`].
 /// The scope lookup happens only after a secret verifies, so it adds no query
 /// to the rejection path and nothing to time.
+///
+/// A key that verified a short while ago is not hashed again (see
+/// `crate::clients::secret_cache`). Any other counts against the address in
+/// `from` first (`oauthRateLimit`), since anyone may present one, to any
+/// route; `None` when the caller counted the request itself, or nobody knows
+/// the address.
 async fn verify_api_key(
     auth: &HekatekeyState,
     org_id: Uuid,
     client_id: Uuid,
     secret: &str,
+    from: Option<&login_hardening::ClientContext>,
 ) -> Result<Option<ScopeSet>, ApiError> {
     let stored = match auth.clients.get_client_secret_hash(org_id, client_id).await {
         Ok(hash) => Some(hash),
         Err(e) if e.status_code() == 404 => None,
         Err(e) => return Err(crate::internal_error("api key verification", e)),
     };
-    let verified =
-        argon2_pool::verify_client_secret_or_dummy(stored, secret.to_string(), &UNKNOWN_KEY_HASH)
-            .await
-            .map_err(|e| crate::internal_error("api key verification", e))?;
-
-    if !verified {
-        return Ok(None);
+    let cache = &auth.oauth.verified_secrets;
+    let name = format!("{API_KEY_PREFIX}_{client_id}");
+    let known = stored
+        .as_deref()
+        .is_some_and(|hash| cache.contains(&name, hash, secret));
+    if !known {
+        if let Some(client) = from {
+            let policy = auth.global_settings().await?.oauth_rate_limit;
+            let bucket = login_hardening::rate_limit_bucket(client.ip);
+            login_hardening::count_request(auth, "api-key", &bucket, client, policy)
+                .await
+                .map_err(|over| ApiError::new(over.status, over.message))?;
+        }
+        let verified = argon2_pool::verify_client_secret_or_dummy(
+            stored.clone(),
+            secret.to_string(),
+            &UNKNOWN_KEY_HASH,
+        )
+        .await
+        .map_err(|e| crate::internal_error("api key verification", e))?;
+        let Some(hash) = stored.filter(|_| verified) else {
+            return Ok(None);
+        };
+        cache.insert(&name, &hash, secret);
     }
     match auth.clients.get_client(org_id, client_id).await {
         Ok(client) => Ok(Some(client.scopes)),

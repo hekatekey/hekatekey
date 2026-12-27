@@ -15,7 +15,8 @@
 //!   in constant time).
 //!
 //! Anything else, including every wrong secret, goes through Argon2id as
-//! before, so guessing costs exactly what it did. What the cache holds is
+//! before, so guessing costs exactly what it did, and leaves the entry of the
+//! right one alone: anyone may present a wrong secret. What the cache holds is
 //! no more useful to an attacker who can read process memory than the
 //! presented plaintext, which passes through the same memory on every
 //! request; the MAC key never leaves the process. Generated secrets are 256
@@ -107,14 +108,6 @@ impl VerifiedSecrets {
         );
     }
 
-    /// Forget `client_id` (its secret failed to verify).
-    pub(crate) fn remove(&self, client_id: &str) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(client_id);
-    }
-
     #[cfg(test)]
     fn age(&self, client_id: &str, by: Duration) {
         let mut entries = self.entries.lock().unwrap();
@@ -140,13 +133,10 @@ mod tests {
     }
 
     #[test]
-    fn entries_expire_and_can_be_removed() {
+    fn entries_expire() {
         let cache = VerifiedSecrets::default();
         cache.insert("c1", "hash-a", "s3cret");
         cache.age("c1", TTL);
-        assert!(!cache.contains("c1", "hash-a", "s3cret"));
-        cache.insert("c1", "hash-a", "s3cret");
-        cache.remove("c1");
         assert!(!cache.contains("c1", "hash-a", "s3cret"));
     }
 

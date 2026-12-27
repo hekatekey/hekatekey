@@ -71,6 +71,61 @@ pub(crate) async fn require_direct_sign_in(
     Ok(())
 }
 
+/// `403` for a federated session about to change how the account signs in
+/// everywhere, unless the account is the directory's own: it signs in with
+/// the password of this organization's directory and belongs to no other
+/// organization, so there is nobody else to protect from the directory.
+pub(crate) async fn require_own_second_factor(
+    state: &HekatekeyState,
+    user: &CurrentUser,
+) -> Result<(), ApiError> {
+    if is_directorys_session(state, user).await? {
+        let organizations = state
+            .orgs
+            .list_organizations_for_user(user.user_id)
+            .await
+            .map_err(|e| crate::internal_error("listing the account's organizations", e))?;
+        if organizations.iter().all(|org| org.org_id == user.org_id) {
+            return Ok(());
+        }
+    }
+    require_direct_sign_in(state, user).await
+}
+
+/// `403` for a federated session about to change the account's password,
+/// unless this organization's directory is where the password comes from.
+pub(crate) async fn require_own_password(
+    state: &HekatekeyState,
+    user: &CurrentUser,
+) -> Result<(), ApiError> {
+    if is_directorys_session(state, user).await? {
+        return Ok(());
+    }
+    require_direct_sign_in(state, user).await
+}
+
+/// Whether the user signed in with the password of the directory their
+/// account comes from, in the organization of that directory.
+async fn is_directorys_session(
+    state: &HekatekeyState,
+    user: &CurrentUser,
+) -> Result<bool, ApiError> {
+    let by_directory = state
+        .provider
+        .oidc
+        .session_authentication(user.session_id)
+        .await
+        .map_err(|e| crate::internal_error("reading the session's authentication", e))?
+        .is_some_and(|authentication| is_by_directory(&authentication.amr));
+    if !by_directory {
+        return Ok(false);
+    }
+    let link = crate::ldap::password::link_of(state, user.user_id)
+        .await
+        .map_err(|e| crate::internal_error("reading the account's directory", e))?;
+    Ok(link.is_some_and(|link| link.org_id == user.org_id))
+}
+
 /// The role a member with `role` acts with in `session_id`: an owner whom an
 /// identity provider vouched for acts as an admin, who chose the provider.
 pub(crate) async fn acting_role(
