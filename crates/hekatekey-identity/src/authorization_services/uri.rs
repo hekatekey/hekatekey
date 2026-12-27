@@ -35,22 +35,44 @@ pub fn invalid_template(uri: &str) -> Option<&'static str> {
     )
 }
 
-/// The path a request is really about: no query, matrix parameters, empty
-/// or dot segments, percent-decoded once, no trailing slash. `None` when it
-/// cannot be told; such a path belongs to no resource.
-pub fn normalize(uri: &str) -> Option<String> {
-    let uri = &uri[..uri.find(['?', '#']).unwrap_or(uri.len())];
-    let (origin, path) = match (uri.find(':'), uri.find('/')) {
+/// Split `scheme://authority` (lowercased, default port stripped) from the
+/// path portion of a URI or URI pattern.
+fn split_normalized_origin(uri: &str) -> Option<(String, &str)> {
+    match (uri.find(':'), uri.find('/')) {
         (Some(colon), slash) if colon > 0 && slash.is_none_or(|slash| colon < slash) => {
             let rest = uri[colon + 1..].strip_prefix("//")?;
             let end = rest.find('/').unwrap_or(rest.len());
             if end == 0 {
                 return None;
             }
-            uri.split_at(colon + 3 + end)
+            let scheme = uri[..colon].to_ascii_lowercase();
+            let authority = &rest[..end];
+            let normalized_auth = normalize_authority(&scheme, authority);
+            Some((format!("{scheme}://{normalized_auth}"), &rest[end..]))
         }
-        _ => ("", uri),
+        _ => Some((String::new(), uri)),
+    }
+}
+
+fn normalize_authority(scheme: &str, authority: &str) -> String {
+    let lower = authority.to_ascii_lowercase();
+    let default_port = match scheme {
+        "http" => Some(":80"),
+        "https" => Some(":443"),
+        _ => None,
     };
+    match default_port {
+        Some(port) => lower.strip_suffix(port).unwrap_or(&lower).to_string(),
+        None => lower,
+    }
+}
+
+/// The path a request is really about: no query, matrix parameters, empty
+/// or dot segments, percent-decoded once, no trailing slash. `None` when it
+/// cannot be told; such a path belongs to no resource.
+pub fn normalize(uri: &str) -> Option<String> {
+    let uri = &uri[..uri.find(['?', '#']).unwrap_or(uri.len())];
+    let (origin, path) = split_normalized_origin(uri)?;
     let decoded = percent_decode(&without_matrix(path))?;
     // Decoding can reveal separators, so what they mean is applied after it.
     if decoded.contains(['?', '#', '\0', '\\']) {
@@ -68,7 +90,9 @@ pub fn normalize(uri: &str) -> Option<String> {
         }
     }
     let path = segments.join("/");
-    let path = if decoded.starts_with('/') {
+    let path = if !origin.is_empty() && path.is_empty() {
+        String::new()
+    } else if decoded.starts_with('/') {
         format!("/{path}")
     } else {
         path
@@ -113,6 +137,11 @@ pub fn best_match<'a>(
 }
 
 fn matches(pattern: &str, target: &str) -> bool {
+    let normalized_pattern = match split_normalized_origin(pattern) {
+        Some((origin, rest)) if !origin.is_empty() => format!("{origin}{rest}"),
+        _ => pattern.to_string(),
+    };
+    let pattern = normalized_pattern.as_str();
     if pattern == target {
         return true;
     }
@@ -221,6 +250,18 @@ mod tests {
             ("/a/v{major}.{minor}", "/a/v1.", false),
             ("/a/{id}/*", "/a/7/b/c", true),
             ("https://api.example/a/*", "https://api.example/a/b", true),
+            (
+                "https://API.Example:443/a/*",
+                "https://api.example/a/b",
+                true,
+            ),
+            ("https://api.example", "https://api.example/", true),
+            ("https://api.example/", "https://api.example", true),
+            (
+                "https://other.example/a/b",
+                "https://other.example/a/b",
+                true,
+            ),
             (
                 "https://api.example/a/*",
                 "https://other.example/a/b",

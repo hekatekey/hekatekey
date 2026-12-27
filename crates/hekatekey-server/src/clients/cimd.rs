@@ -111,6 +111,36 @@ impl CimdResolver {
         Ok(client)
     }
 
+    /// Return a cached and fresh metadata document client without performing
+    /// any outbound network fetch. Enforces `metadata_documents_enabled`,
+    /// domain policy, and document validation against the caller's policy.
+    pub fn resolve_cached(
+        &self,
+        settings: &ClientSettings,
+        policy: &RegistrationPolicy,
+        domains: &DomainPolicy,
+        client_id: &str,
+    ) -> Result<Option<OAuthClient>, CimdError> {
+        if !settings.metadata_documents_enabled {
+            return Err(CimdError::Fetch(
+                "client ID metadata documents are not accepted by this server".into(),
+            ));
+        }
+        let url = parse_client_id_url(client_id)?;
+        if !domains.permits(&url.host) {
+            return Err(CimdError::HostNotAllowed);
+        }
+        let cached = self
+            .cache
+            .lock()
+            .expect("cimd cache lock")
+            .get(client_id)
+            .and_then(|(document, expires)| (*expires > Instant::now()).then(|| document.clone()));
+        cached
+            .map(|document| validate_document(&url, &document, policy, Utc::now()))
+            .transpose()
+    }
+
     /// Drop every cached document (tests, or after a policy change).
     pub fn clear(&self) {
         self.cache.lock().expect("cimd cache lock").clear();
@@ -222,5 +252,61 @@ mod tests {
             .await
             .is_err());
         assert_eq!(fetcher.hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn resolve_cached_never_fetches_and_enforces_domain_policy() {
+        let client_id = "https://app.example.com/client.json";
+        let doc = json!({
+            "client_id": client_id,
+            "client_name": "Cached App",
+            "redirect_uris": ["https://app.example.com/cb"],
+            "grant_types": ["authorization_code"],
+            "token_endpoint_auth_method": "none"
+        });
+        let fetcher = CountingFetcher {
+            body: serde_json::to_vec(&doc).unwrap(),
+            hits: AtomicUsize::new(0),
+        };
+        let resolver = CimdResolver::default();
+        let settings = ClientSettings {
+            metadata_documents_enabled: true,
+            ..crate::clients::settings::ClientSettingsDocument::default().to_effective()
+        };
+        let policy = RegistrationPolicy {
+            grant_types: vec!["authorization_code".into()],
+            ..RegistrationPolicy::default()
+        };
+        let open_domains = DomainPolicy::default();
+
+        // Cache miss returns Ok(None) with zero network fetches.
+        assert!(resolver
+            .resolve_cached(&settings, &policy, &open_domains, client_id)
+            .unwrap()
+            .is_none());
+        assert_eq!(fetcher.hits.load(Ordering::SeqCst), 0);
+
+        // Once populated, resolve_cached returns the validated client without fetching.
+        assert!(resolver
+            .resolve(&fetcher, &settings, &policy, &open_domains, client_id)
+            .await
+            .is_ok());
+        assert_eq!(fetcher.hits.load(Ordering::SeqCst), 1);
+        let cached = resolver
+            .resolve_cached(&settings, &policy, &open_domains, client_id)
+            .unwrap()
+            .expect("cached client");
+        assert_eq!(cached.client_id, client_id);
+        assert_eq!(fetcher.hits.load(Ordering::SeqCst), 1);
+
+        // Tightened domain policy still blocks cached entries.
+        let denied = DomainPolicy {
+            allowed: Vec::new(),
+            denied: vec!["app.example.com".into()],
+        };
+        assert!(matches!(
+            resolver.resolve_cached(&settings, &policy, &denied, client_id),
+            Err(CimdError::HostNotAllowed)
+        ));
     }
 }
