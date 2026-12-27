@@ -96,15 +96,30 @@ impl TestDb {
     }
 
     async fn fault(&self, mode: Document, mut data: Document) -> Fault {
-        // The server has one such fail point, so one test at a time uses it.
+        // The server has one such fail point, so one test at a time uses it
+        // (both within a process and across processes under cargo-nextest).
         static FAIL_POINT: AsyncMutex<()> = AsyncMutex::const_new(());
         let turn = FAIL_POINT.lock().await;
+        let file_lock = tokio::task::spawn_blocking(|| {
+            let path = std::env::temp_dir().join("hekatekey-mongodb-failpoint.lock");
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+                .expect("open failpoint lock file");
+            file.lock().expect("lock failpoint file");
+            file
+        })
+        .await
+        .expect("acquire failpoint file lock");
         if !data.contains_key("appName") {
             data.insert("appName", &self.app);
         }
         let fault = Fault {
             db: self.db.clone(),
             _turn: turn,
+            _file_lock: file_lock,
         };
         fault
             .configure(doc! {
@@ -128,6 +143,7 @@ impl TestDb {
 pub struct Fault {
     db: Db,
     _turn: MutexGuard<'static, ()>,
+    _file_lock: std::fs::File,
 }
 
 impl Fault {
