@@ -200,6 +200,47 @@ fn describe(operation: Option<&BulkOperation>, raw: Option<&Value>, result: &OpR
     out
 }
 
+/// Maximum password-setting operations allowed in a single `/Bulk` request so
+/// one request cannot saturate Argon2id worker permits.
+const MAX_BULK_PASSWORD_OPS: usize = 16;
+
+fn operation_sets_password(op: &BulkOperation) -> bool {
+    let Some(data) = &op.data else {
+        return false;
+    };
+    if let Some(obj) = data.as_object() {
+        if obj
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("password") && !v.is_null())
+        {
+            return true;
+        }
+        if let Some(ops) = obj
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("operations"))
+            .and_then(|(_, v)| v.as_array())
+        {
+            for patch_op in ops {
+                let path_is_password = patch_op
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| p.trim().eq_ignore_ascii_case("password"));
+                let value_has_password = patch_op
+                    .get("value")
+                    .and_then(Value::as_object)
+                    .is_some_and(|m| {
+                        m.iter()
+                            .any(|(k, v)| k.eq_ignore_ascii_case("password") && !v.is_null())
+                    });
+                if path_is_password || value_has_password {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// POST /Bulk.
 pub(crate) async fn handle(ctx: &Ctx, headers: &HeaderMap, body: Body) -> ScimResult {
     let limits = ctx.settings.scim.clone();
@@ -209,6 +250,12 @@ pub(crate) async fn handle(ctx: &Ctx, headers: &HeaderMap, body: Body) -> ScimRe
         );
     }
     ctx.caller.require_write()?;
+    if crate::auth::login_hardening::enforce_oauth_rate_limit(&ctx.state, "scim-bulk", &ctx.client)
+        .await
+        .is_some()
+    {
+        return Err(ScimError::new(429, None, "too many bulk requests; try again later").into());
+    }
     let max_payload = limits.bulk_max_payload_bytes;
     let body = read_json(headers, body, max_payload, || {
         ScimError::payload_too_large(format!(
@@ -222,6 +269,16 @@ pub(crate) async fn handle(ctx: &Ctx, headers: &HeaderMap, body: Body) -> ScimRe
             "The number of operations ({}) exceeds the maxOperations ({}).",
             parsed.len(),
             limits.bulk_max_operations
+        ))));
+    }
+    let password_ops = parsed
+        .iter()
+        .filter_map(|op| op.as_ref().ok())
+        .filter(|op| operation_sets_password(op))
+        .count();
+    if password_ops > MAX_BULK_PASSWORD_OPS {
+        return Err(Failure::from(ScimError::payload_too_large(format!(
+            "A bulk request may set at most {MAX_BULK_PASSWORD_OPS} passwords."
         ))));
     }
     let raws: Vec<Value> = body
@@ -437,5 +494,48 @@ mod tests {
         assert_eq!(target("Users/abc/").unwrap().1.as_deref(), Some("abc"));
         assert!(target("/Nope").is_err());
         assert!(target("/Users/a/b").is_err());
+    }
+
+    #[test]
+    fn detects_password_operations_across_post_put_and_patch() {
+        let post_pw = BulkOperation {
+            method: BulkMethod::Post,
+            bulk_id: None,
+            version: None,
+            path: "/Users".into(),
+            data: Some(json!({ "userName": "a", "password": "secret" })),
+        };
+        assert!(operation_sets_password(&post_pw));
+
+        let patch_pw_path = BulkOperation {
+            method: BulkMethod::Patch,
+            bulk_id: None,
+            version: None,
+            path: "/Users/1".into(),
+            data: Some(json!({
+                "Operations": [{ "op": "replace", "path": "Password", "value": "secret" }]
+            })),
+        };
+        assert!(operation_sets_password(&patch_pw_path));
+
+        let patch_pw_value = BulkOperation {
+            method: BulkMethod::Patch,
+            bulk_id: None,
+            version: None,
+            path: "/Users/1".into(),
+            data: Some(json!({
+                "Operations": [{ "op": "replace", "value": { "password": "secret" } }]
+            })),
+        };
+        assert!(operation_sets_password(&patch_pw_value));
+
+        let no_pw = BulkOperation {
+            method: BulkMethod::Post,
+            bulk_id: None,
+            version: None,
+            path: "/Users".into(),
+            data: Some(json!({ "userName": "a" })),
+        };
+        assert!(!operation_sets_password(&no_pw));
     }
 }

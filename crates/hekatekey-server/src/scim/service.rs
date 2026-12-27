@@ -517,6 +517,36 @@ async fn after_user_update(
     signed_out
 }
 
+/// Record audit and SSF events when an external LDAP directory password write
+/// succeeded but the subsequent local user update failed.
+async fn record_directory_password_change(ctx: &Ctx, user_id: Uuid) {
+    use crate::ssf::events::{self, Audience};
+    let state = &ctx.state;
+    events::credential_changed(
+        state,
+        user_id,
+        CredentialType::Password,
+        CredentialChangeType::Update,
+        InitiatingEntity::Admin,
+        SCIM_REASON,
+    )
+    .await;
+    events::sessions_revoked(
+        state,
+        user_id,
+        Audience::AllOrganizations,
+        InitiatingEntity::Admin,
+        "Signed out everywhere: the password was set through SCIM",
+    )
+    .await;
+    ctx.audit(
+        AuditEventType::ScimUserUpdated,
+        Some(user_id),
+        serde_json::json!({ "changes": ["password"] }),
+    )
+    .await;
+}
+
 /// POST /Users.
 pub(crate) async fn create_user(ctx: &Ctx, body: &Value) -> Result<Outcome, ScimError> {
     create_user_who_must(ctx, body, &[]).await
@@ -705,6 +735,13 @@ async fn update_user(
             },
             None => None,
         };
+        // Guard owner role/active mutations before writing to an external
+        // directory so a forbidden request cannot partially mutate LDAP.
+        if (next.role != now.role || next.active != current_active)
+            && !acts_on(ctx.caller.acting_as, record.role)
+        {
+            return Err(store_error(ScimStoreError::OwnerProtected));
+        }
         // First, as it may be refused: nothing else is changed then.
         if let (Keeper::Directory(directory, link), Some(password), false) =
             (&keeper, &next.password, in_directory)
@@ -739,8 +776,16 @@ async fn update_user(
                 ));
             }
             Err(ScimStoreError::RevisionMismatch) => continue,
-            Err(e) => return Err(store_error(e)),
+            Err(e) => {
+                if in_directory {
+                    record_directory_password_change(ctx, id).await;
+                }
+                return Err(store_error(e));
+            }
         }
+    }
+    if in_directory {
+        record_directory_password_change(ctx, id).await;
     }
     Err(ScimError::conflict(
         "the resource kept changing; retry the request",
