@@ -642,8 +642,6 @@ pub(crate) async fn advance(
         ));
     }
 
-    }
-
     // Enforce the target organization's FAPI 2.0 profile when stricter than
     // what was validated before organization selection (e.g. CIMD or
     // allOrganizations clients).
