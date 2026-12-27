@@ -122,6 +122,7 @@ impl MongoSamlStore {
         &self,
         provider: &SamlIdentityProvider,
         fields: Document,
+        keeps_subjects: bool,
     ) -> Result<Option<SamlIdentityProvider>, Error> {
         let own = doc! { "_id": uuid(provider.id), "org_id": uuid(provider.org_id) };
         let epoch = Uuid::new_v4();
@@ -142,13 +143,11 @@ impl MongoSamlStore {
             }
             let mut fields = fields.clone();
             fields.insert("updated_at", micros(after(changed)));
-            // Another entity id is another provider's subjects.
-            let entity_id = fields.get("entity_id");
-            let ended = if entity_id.is_some_and(|new| Some(new) != found.get("entity_id")) {
+            let ended = if keeps_subjects {
+                None
+            } else {
                 fields.insert("epoch", uuid(epoch));
                 Some(Job::Links(found.uuid("epoch")?).leave(tx).await?)
-            } else {
-                None
             };
             found.extend(fields.clone());
             let set = doc! { "$set": fields };
@@ -264,7 +263,8 @@ impl SamlProviderStore for MongoSamlStore {
             "metadata_refresh_at": input.metadata_refresh_at.map(micros),
             "metadata_signed": input.metadata_signed,
         };
-        self.set_provider(provider, fields).await
+        self.set_provider(provider, fields, input.keeps_subjects(provider))
+            .await
     }
 
     #[tracing::instrument(skip(self))]
@@ -310,7 +310,7 @@ impl SamlProviderStore for MongoSamlStore {
             "metadata_refresh_at": micros(update.refresh_at),
             "metadata_signed": update.signed,
         };
-        self.set_provider(provider, fields).await
+        self.set_provider(provider, fields, true).await
     }
 }
 

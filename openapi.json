@@ -11840,6 +11840,17 @@
               "null"
             ]
           },
+          "principalAttribute": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The attribute, unless `principalType` is `subject`."
+          },
+          "principalType": {
+            "$ref": "#/components/schemas/SamlPrincipalType",
+            "description": "What tells its users apart. An attribute must be one that never\nchanges, that no two users share and that they cannot edit."
+          },
           "ssoUrl": {
             "type": [
               "string",
@@ -15452,6 +15463,15 @@
         },
         "additionalProperties": false
       },
+      "SamlPrincipalType": {
+        "type": "string",
+        "description": "Where an assertion says which user it is about.",
+        "enum": [
+          "subject",
+          "attribute",
+          "friendly_attribute"
+        ]
+      },
       "SamlProviderView": {
         "type": "object",
         "required": [
@@ -15469,6 +15489,7 @@
           "linkByEmail",
           "allowIdpInitiated",
           "groupMappings",
+          "principalType",
           "createdAt",
           "updatedAt"
         ],
@@ -15537,6 +15558,16 @@
           "organizationId": {
             "type": "string",
             "format": "uuid"
+          },
+          "principalAttribute": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "principalType": {
+            "$ref": "#/components/schemas/SamlPrincipalType",
+            "description": "What tells its users apart."
           },
           "ssoUrl": {
             "type": "string"
@@ -16963,6 +16994,17 @@
               "string",
               "null"
             ]
+          },
+          "principalAttribute": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The attribute, unless `principalType` is `subject`."
+          },
+          "principalType": {
+            "$ref": "#/components/schemas/SamlPrincipalType",
+            "description": "What tells its users apart. An attribute must be one that never\nchanges, that no two users share and that they cannot edit."
           },
           "ssoUrl": {
             "type": [

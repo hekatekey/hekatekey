@@ -12,10 +12,13 @@ use hekatekey_identity::saml::metadata::parse_idp_metadata;
 use hekatekey_identity::saml::models::{
     validate_alias, validate_entity_id, validate_http_url, validate_signing_certs,
     validate_x509_cert_pem, GroupMapping, MetadataSource, NewSamlIdentityProvider,
-    NewSamlServiceProvider, SamlClientSettings, SamlIdentityProvider, SamlProviderSettings,
-    SamlServiceProvider, UpdateSamlIdentityProvider, UpdateSamlServiceProvider,
+    NewSamlServiceProvider, SamlClientSettings, SamlIdentityProvider, SamlPrincipal,
+    SamlProviderSettings, SamlServiceProvider, UpdateSamlIdentityProvider,
+    UpdateSamlServiceProvider,
 };
-use hekatekey_identity::saml::{certificate_fingerprint, name_id, SamlError, NAMEID_FORMAT_EMAIL};
+use hekatekey_identity::saml::{
+    certificate_fingerprint, name_id, SamlError, NAMEID_FORMAT_EMAIL, NAMEID_FORMAT_TRANSIENT,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use utoipa::ToSchema;
@@ -69,6 +72,9 @@ pub struct SamlProviderView {
     pub allow_idp_initiated: bool,
     /// The groups it decides about.
     pub group_mappings: Vec<SamlGroupMapping>,
+    /// What tells its users apart.
+    pub principal_type: SamlPrincipalType,
+    pub principal_attribute: Option<String>,
     pub metadata_url: Option<String>,
     pub metadata_certificate_pem: Option<String>,
     /// Until when its metadata holds. Past it nobody signs in with it.
@@ -77,8 +83,62 @@ pub struct SamlProviderView {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Where an assertion says which user it is about.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SamlPrincipalType {
+    /// In the `NameID` of its subject.
+    #[default]
+    Subject,
+    /// In the attribute whose `Name` is `principalAttribute`.
+    Attribute,
+    /// In the attribute whose `FriendlyName` is `principalAttribute`.
+    FriendlyAttribute,
+}
+
+fn principal_parts(principal: &SamlPrincipal) -> (SamlPrincipalType, Option<&str>) {
+    match principal {
+        SamlPrincipal::Subject => (SamlPrincipalType::Subject, None),
+        SamlPrincipal::Attribute(name) => (SamlPrincipalType::Attribute, Some(name)),
+        SamlPrincipal::FriendlyAttribute(name) => {
+            (SamlPrincipalType::FriendlyAttribute, Some(name))
+        }
+    }
+}
+
+fn principal_of(
+    kind: SamlPrincipalType,
+    attribute: Option<String>,
+    name_id_format: &str,
+) -> Result<SamlPrincipal, ApiError> {
+    let named = |attribute: Option<String>| match attribute {
+        Some(name) if name.len() <= 256 => Ok(name),
+        Some(_) => Err(bad_request("principalAttribute has at most 256 characters")),
+        None => Err(bad_request("this principalType needs a principalAttribute")),
+    };
+    match kind {
+        SamlPrincipalType::Subject if attribute.is_some() => Err(bad_request(
+            "principalAttribute needs a principalType: attribute or friendly_attribute",
+        )),
+        // A new NameID at every sign-in would be a new user at every sign-in.
+        SamlPrincipalType::Subject if name_id_format == NAMEID_FORMAT_TRANSIENT => {
+            Err(bad_request(
+                "a transient nameIdFormat says nothing of who the user is: choose another, or a \
+                 principalType of attribute or friendly_attribute",
+            ))
+        }
+        SamlPrincipalType::Subject => Ok(SamlPrincipal::Subject),
+        SamlPrincipalType::Attribute => named(attribute).map(SamlPrincipal::Attribute),
+        SamlPrincipalType::FriendlyAttribute => {
+            named(attribute).map(SamlPrincipal::FriendlyAttribute)
+        }
+    }
+}
+
 impl From<SamlIdentityProvider> for SamlProviderView {
     fn from(p: SamlIdentityProvider) -> Self {
+        let (principal_type, attribute) = principal_parts(&p.settings.principal);
+        let principal_attribute = attribute.map(str::to_string);
         let (metadata_url, metadata_certificate_pem) = p
             .settings
             .metadata
@@ -107,6 +167,8 @@ impl From<SamlIdentityProvider> for SamlProviderView {
                     group_id: m.group_id,
                 })
                 .collect(),
+            principal_type,
+            principal_attribute,
             metadata_url,
             metadata_certificate_pem: metadata_certificate_pem.flatten(),
             metadata_valid_until: p.metadata_valid_until,
@@ -159,6 +221,12 @@ pub struct CreateSamlProviderRequest {
     /// administer the realm. Other groups it names are ignored.
     #[serde(default)]
     pub group_mappings: Vec<SamlGroupMapping>,
+    /// What tells its users apart. An attribute must be one that never
+    /// changes, that no two users share and that they cannot edit.
+    #[serde(default)]
+    pub principal_type: SamlPrincipalType,
+    /// The attribute, unless `principalType` is `subject`.
+    pub principal_attribute: Option<String>,
     /// Where its metadata is read from, `https` only, now and whenever it is
     /// due. `ssoUrl` and `x509CertsPem` come from it.
     pub metadata_url: Option<String>,
@@ -197,6 +265,12 @@ pub struct UpdateSamlProviderRequest {
     /// administer the realm. Other groups it names are ignored.
     #[serde(default)]
     pub group_mappings: Vec<SamlGroupMapping>,
+    /// What tells its users apart. An attribute must be one that never
+    /// changes, that no two users share and that they cannot edit.
+    #[serde(default)]
+    pub principal_type: SamlPrincipalType,
+    /// The attribute, unless `principalType` is `subject`.
+    pub principal_attribute: Option<String>,
     /// Where its metadata is read from, `https` only, now and whenever it is
     /// due. `ssoUrl` and `x509CertsPem` come from it.
     pub metadata_url: Option<String>,
@@ -291,6 +365,8 @@ pub(crate) struct ProviderInput {
     pub link_by_email: bool,
     pub allow_idp_initiated: bool,
     pub group_mappings: Vec<SamlGroupMapping>,
+    pub principal_type: SamlPrincipalType,
+    pub principal_attribute: Option<String>,
     pub metadata_url: Option<String>,
     pub metadata_certificate_pem: Option<String>,
 }
@@ -422,12 +498,15 @@ async fn prepare(
         .collect();
     let checked = existing.map_or(&[][..], |p| &p.settings.group_mappings);
     group_sync::check_mappings(state, org_id, &group_mappings, checked).await?;
+    let name_id_format = name_id_format.unwrap_or_else(|| NAMEID_FORMAT_EMAIL.to_string());
+    let attribute = given(input.principal_attribute);
+    let principal = principal_of(input.principal_type, attribute, &name_id_format)?;
     Ok(UpdateSamlIdentityProvider {
         display_name,
         entity_id,
         sso_url,
         x509_certs_pem,
-        name_id_format: name_id_format.unwrap_or_else(|| NAMEID_FORMAT_EMAIL.to_string()),
+        name_id_format,
         want_assertions_signed: input.want_assertions_signed,
         enabled: input.enabled,
         jit_provisioning: input.jit_provisioning,
@@ -436,6 +515,7 @@ async fn prepare(
             allow_idp_initiated: input.allow_idp_initiated,
             group_mappings,
             metadata: source,
+            principal,
         },
         metadata_valid_until: valid_until,
         metadata_refresh_at: refresh_at,
@@ -478,9 +558,12 @@ pub(crate) fn audited(provider: &SamlIdentityProvider) -> serde_json::Value {
         .iter()
         .filter_map(|pem| certificate_fingerprint(pem).ok())
         .collect();
+    let (principal_type, principal_attribute) = principal_parts(&settings.principal);
     json!({
         "providerId": provider.id,
         "alias": provider.alias,
+        "principalType": principal_type,
+        "principalAttribute": principal_attribute,
         "enabled": provider.enabled,
         "entityId": provider.entity_id,
         "ssoUrl": provider.sso_url,
@@ -563,6 +646,8 @@ pub async fn create_saml_provider(
         link_by_email: body.link_by_email,
         allow_idp_initiated: body.allow_idp_initiated,
         group_mappings: body.group_mappings,
+        principal_type: body.principal_type,
+        principal_attribute: body.principal_attribute,
         metadata_url: body.metadata_url,
         metadata_certificate_pem: body.metadata_certificate_pem,
     };
@@ -718,6 +803,8 @@ pub async fn update_saml_provider(
         link_by_email: body.link_by_email,
         allow_idp_initiated: body.allow_idp_initiated,
         group_mappings: body.group_mappings,
+        principal_type: body.principal_type,
+        principal_attribute: body.principal_attribute,
         metadata_url: body.metadata_url,
         metadata_certificate_pem: body.metadata_certificate_pem,
     };

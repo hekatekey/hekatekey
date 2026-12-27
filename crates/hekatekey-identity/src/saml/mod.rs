@@ -44,7 +44,7 @@ pub use models::{
     validate_alias, validate_entity_id, validate_http_url, validate_signing_certs,
     validate_x509_cert_pem, GroupMapping, MetadataSource, MetadataUpdate, NewSamlIdentityProvider,
     NewSamlServiceProvider, ParsedAuthnRequest, ParsedIdpMetadata, ParsedLogoutRequest,
-    SamlAuthRequestRecord, SamlBinding, SamlClientSettings, SamlIdentityProvider,
+    SamlAuthRequestRecord, SamlBinding, SamlClientSettings, SamlIdentityProvider, SamlPrincipal,
     SamlProviderSettings, SamlServiceProvider, UpdateSamlIdentityProvider,
     UpdateSamlServiceProvider, ValidatedSamlAssertion,
 };
