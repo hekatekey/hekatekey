@@ -428,6 +428,13 @@ fn validate_client_auth_and_signing_alg(
             )));
         }
     }
+    if let Some(max_exp) = metadata.token_endpoint_auth_signing_max_exp {
+        if !(1..=MAX_ASSERTION_MAX_EXP_SECONDS).contains(&max_exp) {
+            return Err(RegistrationError::metadata(format!(
+                "token_endpoint_auth_signing_max_exp must be between 1 and {MAX_ASSERTION_MAX_EXP_SECONDS} seconds"
+            )));
+        }
+    }
     Ok(method)
 }
 

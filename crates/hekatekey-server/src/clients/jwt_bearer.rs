@@ -165,10 +165,18 @@ pub(crate) fn require_sender_constraint(
     if client.missing_bound_certificate() {
         return Err(missing_certificate());
     }
-    // FAPI 2.0 §5.3.2.1-4, -5, §5.4.1: every access token sender-constrained,
-    // by a DPoP proof signed with PS256, ES256 or EdDSA, or else by the
-    // TLS client certificate.
+    // FAPI 2.0 §5.3.2.1-3, -4, -5, -6, §5.4.1: FAPI clients authenticate with
+    // private_key_jwt or mutual TLS, and every access token is
+    // sender-constrained by a DPoP proof signed with PS256, ES256 or EdDSA,
+    // or else by the TLS client certificate.
     if client.profile.is_fapi() {
+        if !crate::fapi::is_fapi_auth_method(client.method) {
+            return Err(OAuthError::new(
+                StatusCode::UNAUTHORIZED,
+                "invalid_client",
+                "under the FAPI 2.0 profile clients authenticate with private_key_jwt or mutual TLS",
+            ));
+        }
         match proof {
             Some(proof) if !crate::fapi::is_fapi_algorithm_name(proof.alg.as_str()) => {
                 return Err(OAuthError::dpop_required(

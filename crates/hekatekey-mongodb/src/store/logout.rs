@@ -7,6 +7,8 @@
 //! share [`LOGOUT_PARTICIPANTS`] so session revocation marks both ended in a
 //! single collection update.
 
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use futures_util::TryStreamExt;
@@ -256,17 +258,19 @@ impl LogoutStore for MongoLogoutStore {
     ) -> Result<Vec<BackchannelLogout>, Error> {
         let target = limit as usize;
         let max_attempts = target.saturating_mul(10).max(50);
+        let cutoff = now();
         let mut claimed = Vec::with_capacity(target);
+        let mut seen = HashSet::with_capacity(target);
         let mut attempts = 0;
         while claimed.len() < target && attempts < max_attempts {
             attempts += 1;
-            let at = now();
+            let lease_until = now().max(cutoff) + lease;
             let due = doc! {
                 "status": "pending",
-                "next_attempt_at": { "$lte": micros(at) },
+                "next_attempt_at": { "$lte": micros(cutoff) },
             };
             let leased = doc! {
-                "$set": { "next_attempt_at": micros(at + lease) },
+                "$set": { "next_attempt_at": micros(lease_until) },
             };
             let found = self
                 .db
@@ -279,7 +283,11 @@ impl LogoutStore for MongoLogoutStore {
             let Some(found) = found else { break };
             let doc_id = found.get("_id").cloned();
             if let Some(found) = in_live_org(&self.db, Some(found)).await? {
-                claimed.push(backchannel_from(&found)?);
+                let item = backchannel_from(&found)?;
+                if !seen.insert(item.logout_id) {
+                    break;
+                }
+                claimed.push(item);
             } else if let Some(doc_id) = doc_id {
                 let _ = self
                     .db

@@ -247,7 +247,7 @@ impl<'a> Replacer<'a> {
     fn scalar(&self, key: &str) -> Result<String, String> {
         // As the file has them: what is around may come from a variable.
         let name = key.split(':').next().unwrap_or_default();
-        let Some(value) = self.variable(key, Text::Plain, 0)? else {
+        let Resolved::Replaced(value) = self.variable(key, Text::Plain, 0)? else {
             return Err(format!("the variable {name} is not set"));
         };
         match serde_json::from_str(&value) {
@@ -272,11 +272,12 @@ impl<'a> Replacer<'a> {
                 rest = after;
                 continue;
             };
+            self.spend(1)?;
             match self.variable(&after[..end], kind, depth)? {
-                Some(value) => out.push_str(&value),
-                None => {
+                Resolved::Replaced(value) => out.push_str(&value),
+                Resolved::Unchanged(key) => {
                     out.push_str("${");
-                    out.push_str(&self.replaced(&after[..end], kind, depth + 1)?);
+                    out.push_str(&key);
                     out.push('}');
                 }
             }
@@ -287,13 +288,13 @@ impl<'a> Replacer<'a> {
     }
 
     /// What there is for the text of a variable, ready for where it goes.
-    fn variable(&self, key: &str, kind: Text, depth: usize) -> Result<Option<String>, String> {
+    fn variable(&self, key: &str, kind: Text, depth: usize) -> Result<Resolved, String> {
         let key = self.replaced(key, kind, depth + 1)?;
         let (value, own) = match find(&key, self.lookup) {
             Some(Found::Value(value)) => (value, Text::Plain),
             // Of the text itself, and written as it is.
             Some(Found::Default(value)) => (value.to_string(), kind),
-            None => return Ok(None),
+            None => return Ok(Resolved::Unchanged(key)),
         };
         self.spend(value.len())?;
         let mut value = self.replaced(&value, own, depth + 1)?;
@@ -302,7 +303,7 @@ impl<'a> Replacer<'a> {
             value = quoted[1..quoted.len() - 1].to_string();
         }
         self.spend(value.len())?;
-        Ok(Some(value))
+        Ok(Resolved::Replaced(value))
     }
 
     /// Variables that refer to others grow with every level. An empty one
@@ -338,6 +339,11 @@ fn closing(text: &str) -> Option<usize> {
         }
     }
     None
+}
+
+enum Resolved {
+    Replaced(String),
+    Unchanged(String),
 }
 
 enum Found<'a> {
@@ -536,6 +542,18 @@ mod tests {
             let error = Replacer::new(&grow).json("\"${V12}\"").unwrap_err();
             assert!(error.contains("too much text"), "{error}");
         }
+    }
+
+    #[test]
+    fn nested_undefined_variables_stay_linear() {
+        let none = |_: &str| None;
+        let mut expr = "x".to_string();
+        for i in 0..MAX_DEPTH {
+            expr = format!("${{UNSET_{i}_{expr}}}");
+        }
+        let quoted = format!("\"{expr}\"");
+        let out = Replacer::new(&none).json(&quoted).unwrap();
+        assert_eq!(out, quoted);
     }
 
     #[test]

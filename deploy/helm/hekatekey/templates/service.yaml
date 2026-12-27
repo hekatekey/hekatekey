@@ -17,12 +17,5 @@ spec:
       protocol: TCP
       name: http
       appProtocol: {{ include "hekatekey.scheme" . }}
-    {{- if or .Values.metrics.scrape .Values.metrics.serviceMonitor.enabled }}
-    - port: {{ .Values.metrics.port }}
-      targetPort: metrics
-      protocol: TCP
-      name: metrics
-      appProtocol: http
-    {{- end }}
   selector:
     {{- include "hekatekey.selectorLabels" . | nindent 4 }}
