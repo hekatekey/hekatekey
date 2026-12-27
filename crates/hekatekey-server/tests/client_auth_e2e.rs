@@ -164,6 +164,14 @@ async fn private_key_jwt_authenticates_with_registered_keys() {
         assert_eq!(call(bearer(access).get(app.url("/reports"))).await.0, 200);
         assert_eq!(call(bearer(access).post(app.url("/reports"))).await.0, 403);
     }
+    // The URL of another endpoint is no audience here.
+    for path in ["/oauth/par", "/oauth/bc-authorize"] {
+        let aud = json!(format!("{ISSUER}{path}"));
+        let claims = assertion_claims(&id, aud);
+        let jwt = rsa.sign(&json!({"kid": "rsa-1"}), &claims).unwrap();
+        let (status, body) = token_with_assertion(&app, &jwt).await;
+        assert_eq!(status, 401, "{path}: {body}");
+    }
     // Wrong audience: invalid_client, with a description.
     let jwt = rsa
         .sign(
@@ -516,6 +524,39 @@ async fn a_metadata_document_client_is_fetched_validated_and_cached() {
     assert_eq!(revoke_as(&app, &other).await.0, 200);
     assert_eq!(revoke_as(&app, &other).await.0, 200);
     assert_eq!(web.hits("/nostore.json"), 2);
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_metadata_documents_sector_must_list_its_redirect_uris() {
+    let Some((pool, db)) = isolated_pool("cimd_sector").await else {
+        return;
+    };
+    let web = TestHttps::start().await;
+    let app = spawn_with_fetcher(&pool, cimd_settings(), web.fetcher()).await;
+    let url = web.url("/client.json");
+    let mut metadata = document(&url);
+    metadata["subject_type"] = json!("pairwise");
+    metadata["sector_identifier_uri"] = json!(web.url("/sector.json"));
+    web.set("/client.json", Route::json(&metadata));
+
+    let (status, body) = revoke_as(&app, &url).await;
+    assert_eq!(status, 401, "nothing at the sector's URI: {body}");
+    web.set(
+        "/sector.json",
+        Route::json(&json!(["https://other.example.com/cb"])),
+    );
+    let (status, body) = revoke_as(&app, &url).await;
+    assert_eq!(status, 401, "another client's sector: {body}");
+    web.set(
+        "/sector.json",
+        Route::json(&json!([
+            "https://other.example.com/cb",
+            "https://app.example.com/cb"
+        ])),
+    );
+    let (status, body) = revoke_as(&app, &url).await;
+    assert_eq!(status, 200, "{body}");
     db.cleanup().await;
 }
 
@@ -893,6 +934,38 @@ async fn a_client_secret_jwt_client_signs_request_objects_with_its_secret() {
         .unwrap()
         .unwrap();
     assert_eq!(params.get("response_type").as_deref(), Some("code"));
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_secret_signs_no_request_object() {
+    let Some((pool, db)) = isolated_pool("jar_expired").await else {
+        return;
+    };
+    let app = spawn(&pool, issuer_patch()).await;
+    let owner = owner(&app, "ada@example.com").await;
+    let (id, secret) = create_client(
+        &app,
+        &owner,
+        json!({"redirect_uris": ["https://app.example.com/cb"],
+               "token_endpoint_auth_method": "client_secret_jwt"}),
+    )
+    .await;
+    let object = JwsSigningKey::hmac(JwsAlgorithm::Hs256, secret.unwrap().as_bytes())
+        .sign(
+            &json!({}),
+            &json!({"client_id": id, "response_type": "code"}),
+        )
+        .unwrap();
+    let mut client = lookup_client(&app.state, &id, None).await.unwrap();
+    let mut verified = Vec::new();
+    for lifetime in [60, -60] {
+        client.secret_expires_at = Some(Utc::now() + chrono::Duration::seconds(lifetime));
+        let answer =
+            verify_authorization_request(&app.state, &client, Some(&id), Some(&object), None).await;
+        verified.push(answer.map(|_| ()).map_err(|e| e.code().to_string()));
+    }
+    assert_eq!(verified, [Ok(()), Err("invalid_request_object".into())]);
     db.cleanup().await;
 }
 

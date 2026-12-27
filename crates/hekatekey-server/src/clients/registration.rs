@@ -58,8 +58,8 @@ use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::authorization_services::NEEDS_CONFIDENTIAL;
 use hekatekey_identity::oauth_client::{
     check_sector_identifier, generate_client_id, generate_client_secret,
-    generate_registration_access_token, validate_metadata, ClientMetadata, ClientSource,
-    NewOAuthClient, OAuthClient, RegistrationError, TokenEndpointAuthMethod,
+    generate_registration_access_token, sector_identifier_uris, validate_metadata, ClientMetadata,
+    ClientSource, NewOAuthClient, OAuthClient, RegistrationError, TokenEndpointAuthMethod,
 };
 use hekatekey_identity::rate_limit::check_rate_limit;
 use hekatekey_identity::signing_key::SealedPrivateKey;
@@ -70,7 +70,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::authenticator::secret_label;
-use super::fetch::{get_json, FetchLimits};
+use super::fetch::{get_json, FetchLimits, Fetcher};
 use super::self_registration_policy;
 use super::settings::RegistrationPolicy;
 use crate::auth::login_hardening::{rate_limit_bucket, record, ClientContext};
@@ -300,23 +300,10 @@ pub(crate) async fn prepare_metadata(
     };
     let metadata = ClientMetadata::from_json(&Value::Object(merged)).map_err(registration_error)?;
     let metadata = validate_metadata(metadata, policy).map_err(registration_error)?;
-    if let Some(uri) = &metadata.sector_identifier_uri {
-        let (document, _) = get_json(
-            state.oauth.fetcher.as_ref(),
-            uri,
-            FetchLimits {
-                max_bytes: 64 * 1024,
-                timeout: settings.clients.metadata_document_timeout,
-            },
-        )
+    let timeout = settings.clients.metadata_document_timeout;
+    confirm_sector(state.oauth.fetcher.as_ref(), &metadata, timeout)
         .await
-        .map_err(|e| metadata_error(format!("sector_identifier_uri: {e}")))?;
-        check_sector_identifier(
-            &hekatekey_identity::oauth_client::sector_identifier_uris(&metadata),
-            &document,
-        )
         .map_err(registration_error)?;
-    }
     Ok(metadata)
 }
 
@@ -347,6 +334,27 @@ pub(crate) fn update_failed(e: hekatekey_core::Error) -> Reply {
         hekatekey_core::Error::Validation { .. } => metadata_error(NEEDS_CONFIDENTIAL),
         e => server_error("updating a client", e),
     }
+}
+
+/// Fetch the client's `sector_identifier_uri`, if it has one: it must list
+/// every redirect URI (OpenID Connect Registration §5). Clients of a sector
+/// see the same `sub`, so the sector says who they are.
+pub(super) async fn confirm_sector(
+    fetcher: &dyn Fetcher,
+    metadata: &ClientMetadata,
+    timeout: std::time::Duration,
+) -> Result<(), RegistrationError> {
+    let Some(uri) = &metadata.sector_identifier_uri else {
+        return Ok(());
+    };
+    let limits = FetchLimits {
+        max_bytes: 64 * 1024,
+        timeout,
+    };
+    let (document, _) = get_json(fetcher, uri, limits)
+        .await
+        .map_err(|e| RegistrationError::metadata(format!("sector_identifier_uri: {e}")))?;
+    check_sector_identifier(&sector_identifier_uris(metadata), &document)
 }
 
 /// A freshly issued client secret.
@@ -614,6 +622,12 @@ fn check_open_registration_grants(
     Ok(())
 }
 
+/// Under a realm's route only the realm's own organization registers clients
+/// and has them configured.
+fn in_this_realm(org_id: Option<Uuid>) -> bool {
+    crate::keycloak::current().is_none_or(|realm| org_id == Some(realm.org_id))
+}
+
 /// The organization a registration goes into and whether an initial access
 /// token authenticated the request (see the module doc comment).
 async fn registration_org(
@@ -633,7 +647,7 @@ async fn registration_org(
             } else {
                 None
             };
-            let org = org.ok_or_else(|| {
+            let org = org.filter(|org| in_this_realm(Some(*org))).ok_or_else(|| {
                 bearer_error(
                     true,
                     "the initial access token is invalid, expired or used up",
@@ -645,6 +659,7 @@ async fn registration_org(
             let org = global
                 .clients
                 .open_registration_organization
+                .filter(|org| in_this_realm(Some(*org)))
                 .ok_or_else(|| bearer_error(false, "an initial access token is required"))?;
             (org, false)
         }
@@ -797,12 +812,20 @@ async fn configured_client(
         .find_by_registration_token(&super::token_hash(token))
         .await
         .map_err(|e| server_error("checking a registration access token", e))?
+        .filter(|client| in_this_realm(client.org_id))
         .ok_or_else(|| bearer_error(true, "the registration access token is invalid"))?;
     if client.client_id != client_id {
         return Err(error(
             StatusCode::FORBIDDEN,
             "access_denied",
             "the registration access token was issued for another client",
+        ));
+    }
+    if !client.enabled {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "access_denied",
+            "this client is disabled",
         ));
     }
     if let Some(org_id) = client.org_id {

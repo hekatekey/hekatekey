@@ -15,7 +15,9 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::oauth_client::{ClientMetadata, ClientSource, OAuthClient};
+use hekatekey_identity::oidc::ACR_TWO_FACTOR;
 use hekatekey_identity::org_store::User;
+use hekatekey_identity::saml::authn_context::AuthnContext;
 use hekatekey_identity::saml::idp::{
     build_signed_saml_response, build_signed_status_response, post_binding_csp,
     render_post_binding_html, SamlAttribute, SamlResponseBuildParams,
@@ -24,9 +26,9 @@ use hekatekey_identity::saml::logout::REPLAY_WINDOW;
 use hekatekey_identity::saml::models::{AssertionAttributes, SamlServiceProvider};
 use hekatekey_identity::saml::store::NewSamlParticipant;
 use hekatekey_identity::saml::{
-    name_id, ATTRNAME_FORMAT_BASIC, AUTHN_CONTEXT_PASSWORD_PROTECTED, AUTHN_CONTEXT_UNSPECIFIED,
-    NAMEID_FORMAT_EMAIL, NAMEID_FORMAT_PERSISTENT, NAMEID_FORMAT_TRANSIENT,
-    STATUS_INVALID_NAME_ID_POLICY, STATUS_NO_PASSIVE, STATUS_REQUEST_DENIED,
+    name_id, ATTRNAME_FORMAT_BASIC, NAMEID_FORMAT_EMAIL, NAMEID_FORMAT_PERSISTENT,
+    NAMEID_FORMAT_TRANSIENT, STATUS_INVALID_NAME_ID_POLICY, STATUS_NO_AUTHN_CONTEXT,
+    STATUS_NO_PASSIVE, STATUS_REQUEST_DENIED,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -67,6 +69,8 @@ pub struct SamlSignIn {
     pub force_authn: bool,
     /// `IsPassive`: never show a page.
     pub is_passive: bool,
+    /// How the user has to sign in (`RequestedAuthnContext`).
+    pub authn_context: AuthnContext,
 }
 
 /// How the request reached the endpoint.
@@ -137,6 +141,10 @@ pub(crate) fn client_id(sp_id: Uuid) -> String {
 }
 
 fn authorization_request(sign_in: SamlSignIn) -> AuthorizationRequest {
+    // Two factors are asked for the way an application makes them essential.
+    let claims = sign_in.authn_context.two_factors().then(
+        || json!({ "id_token": { "acr": { "essential": true, "values": [ACR_TWO_FACTOR] } } }),
+    );
     AuthorizationRequest {
         client_id: client_id(sign_in.sp_id),
         redirect_uri: None,
@@ -160,7 +168,7 @@ fn authorization_request(sign_in: SamlSignIn) -> AuthorizationRequest {
         claims_locales: Vec::new(),
         acr_values: Vec::new(),
         display: None,
-        claims: None,
+        claims,
         resources: Vec::new(),
         organization: Some(RequestedOrganization {
             raw: sign_in.org_id.to_string(),
@@ -383,6 +391,9 @@ async fn assertion(
     let Some(name_id) = name_id(state, sp, &sign_in.name_id_format, &user).await? else {
         return refuse(state, ctx, sign_in, Refusal::NoNameId).await;
     };
+    let Some(authn_context) = sign_in.authn_context.class_for(amr) else {
+        return refuse(state, ctx, sign_in, Refusal::NoAuthnContext).await;
+    };
     let session_index = session_index(session_id, sp.id);
     let signer = state.saml.signer(state, org_id).await?;
     let settings = &sp.settings;
@@ -398,11 +409,7 @@ async fn assertion(
         sign_assertion: sp.sign_assertion,
         now: Utc::now(),
         authn_instant: auth_time,
-        authn_context: if amr.iter().any(|method| method == "pwd") {
-            AUTHN_CONTEXT_PASSWORD_PROTECTED
-        } else {
-            AUTHN_CONTEXT_UNSPECIFIED
-        },
+        authn_context,
         assertion_ttl: settings
             .assertion_lifespan
             .map(|seconds| Duration::seconds(seconds.into()))
@@ -493,11 +500,16 @@ pub(crate) enum Refusal {
     Denied,
     /// The user has no identifier of the format asked for.
     NoNameId,
+    /// The user cannot sign in the way asked for.
+    NoAuthnContext,
 }
 
 impl Refusal {
-    pub(crate) fn of(sign_in: &SamlSignIn) -> Self {
-        if sign_in.is_passive {
+    /// `error`: the OAuth error the sign-in ended with.
+    pub(crate) fn of(sign_in: &SamlSignIn, error: &str) -> Self {
+        if error == "unmet_authentication_requirements" {
+            Refusal::NoAuthnContext
+        } else if sign_in.is_passive {
             Refusal::NoPassive
         } else {
             Refusal::Denied
@@ -509,6 +521,7 @@ impl Refusal {
             Refusal::NoPassive => STATUS_NO_PASSIVE,
             Refusal::Denied => STATUS_REQUEST_DENIED,
             Refusal::NoNameId => STATUS_INVALID_NAME_ID_POLICY,
+            Refusal::NoAuthnContext => STATUS_NO_AUTHN_CONTEXT,
         }
     }
 }

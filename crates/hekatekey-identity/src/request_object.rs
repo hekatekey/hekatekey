@@ -262,10 +262,11 @@ pub fn verify_request_object(
             return Err(invalid("exp is too long after nbf"));
         }
     }
-    let jti = claims
-        .get("jti")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let jti = match string_claim(&claims, "jti") {
+        Ok(jti) => Some(jti.to_string()),
+        Err(ClaimError::Missing(_)) => None,
+        Err(e) => return Err(invalid(e)),
+    };
     let mut parameters = claims;
     for claim in JWT_CLAIMS {
         parameters.remove(claim);
@@ -327,6 +328,21 @@ mod tests {
     ) -> Result<RequestParameters, JarError> {
         let token = key.sign(&json!({"kid": "rk"}), claims).unwrap();
         verify_request_object(&token, VerificationKeys::Public(set), &rules())
+    }
+
+    #[test]
+    fn a_jti_is_a_string_that_says_something() {
+        let (key, set) = key();
+        for jti in [json!(123), json!(""), json!(["ro-1"]), json!({})] {
+            let mut claims = object();
+            claims["jti"] = jti;
+            let refused = verify(&key, &set, &claims);
+            assert!(
+                matches!(refused, Err(JarError::InvalidRequestObject(_))),
+                "{}: {refused:?}",
+                claims["jti"]
+            );
+        }
     }
 
     // req: rfc9101-6.2-a, rfc9101-6.3-a, rfc9101-4-e, oidc-registration-2-aa
