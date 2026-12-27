@@ -64,6 +64,53 @@ pub async fn signup_is_atomic_and_rejects_a_taken_email_without_leftovers(stores
     );
 }
 
+/// In a deployment without accounts.
+pub async fn of_several_first_accounts_one_is_created(stores: &Stores) {
+    let hash = hash_password("correct horse battery staple").unwrap();
+    assert!(!stores.provisioner.any_account_exists().await.unwrap());
+    let mut signups = Vec::new();
+    for n in 0..6 {
+        let (provisioner, hash) = (stores.provisioner.clone(), hash.clone());
+        signups.push(tokio::spawn(async move {
+            let email = format!("first-{n}@example.com");
+            let account = account(&email, &hash);
+            let name = format!("Org {n}");
+            provisioner
+                .create_first_account_with_organization(account, &name)
+                .await
+                .expect("a first account, or none")
+        }));
+    }
+    let mut created = Vec::new();
+    for (n, signup) in signups.into_iter().enumerate() {
+        match signup.await.unwrap() {
+            Some(first) => created.push(first),
+            None => {
+                let email = format!("first-{n}@example.com");
+                let missing = stores.orgs.get_user_by_email(&email).await.unwrap_err();
+                assert_eq!(missing.status_code(), 404, "{missing}");
+            }
+        }
+    }
+    assert_eq!(created.len(), 1, "{created:?}");
+    let (user, org, membership) = &created[0];
+    assert_eq!(
+        (membership.org_id, membership.role),
+        (org.org_id, Role::Owner)
+    );
+    let theirs = stores.orgs.list_organizations_for_user(user.user_id).await;
+    assert_eq!(theirs.unwrap().len(), 1);
+
+    // Nor later, whatever the email.
+    for email in ["later@example.com", user.email.as_deref().unwrap()] {
+        let later = stores
+            .provisioner
+            .create_first_account_with_organization(account(email, &hash), "Later")
+            .await;
+        assert!(later.unwrap().is_none(), "{email}");
+    }
+}
+
 pub async fn an_organization_can_take_a_chosen_id_and_be_renamed(stores: &Stores) {
     let provisioner = stores.provisioner.clone();
     let orgs = stores.orgs.clone();
