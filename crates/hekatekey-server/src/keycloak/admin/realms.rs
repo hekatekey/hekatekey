@@ -20,7 +20,7 @@ use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::browser_headers::BrowserHeaders;
 use hekatekey_identity::brute_force::{is_brute_force, BruteForce};
 use hekatekey_identity::keycloak_contents::LeftOut;
-use hekatekey_identity::keycloak_import::{ImportPlan, NewRealm};
+use hekatekey_identity::keycloak_import::{ImportPlan, ImportRun, NewRealm};
 use hekatekey_identity::keycloak_realm::{self, REALM_COLLECTIONS};
 use hekatekey_identity::keycloak_storage::KeycloakRealm;
 use hekatekey_identity::languages;
@@ -709,6 +709,20 @@ fn check_fields(body: &Map<String, Value>) -> KcResult<()> {
 /// since it has the realm's users and clients in it.
 const MAX_REALM_BYTES: usize = 8 * 1024 * 1024;
 
+/// The JSON of a request that holds the items of a realm.
+pub(super) async fn whole_realm(state: &HekatekeyState, mut request: Request) -> KcResult<Value> {
+    DefaultBodyLimit::max(MAX_REALM_BYTES).apply(&mut request);
+    Json::<Value>::from_request(request, state)
+        .await
+        .map(|Json(body)| body)
+        .map_err(|rejection| KcError::raw(rejection.into_response()))
+}
+
+/// The realm's own fields.
+pub(super) async fn shown(state: &HekatekeyState, realm: &Realm) -> KcResult<Value> {
+    representation(state, &load(state, realm.org_id).await?).await
+}
+
 /// Create a realm: a new organization with that slug and all that the
 /// representation holds ([`contents`]), or none of it. Platform operators
 /// only (a realm is a tenant of the platform).
@@ -721,12 +735,7 @@ pub(super) async fn create(
     if !admin.operator {
         return Err(KcError::forbidden());
     }
-    let mut request = request;
-    DefaultBodyLimit::max(MAX_REALM_BYTES).apply(&mut request);
-    let Json(body) = Json::<Value>::from_request(request, &state)
-        .await
-        .map_err(|rejection| KcError::raw(rejection.into_response()))?;
-    let body = typed(Kind::Realm, body)?;
+    let body = typed(Kind::Realm, whole_realm(&state, request).await?)?;
     check_fields(&body)?;
     let name = body
         .get("realm")
@@ -807,7 +816,11 @@ struct NewContents {
 async fn write_new(state: HekatekeyState, admin: Admin, new: NewContents) -> KcResult<Vec<String>> {
     let NewContents { plan, body, .. } = new;
     let (org_id, enabled, name) = (new.realm.org_id, new.realm.enabled, &plan.slug);
-    let summary = contents::write(&state, &new.settings, &plan, new.realm).await?;
+    let run = ImportRun {
+        new_realm: Some(new.realm),
+        ..ImportRun::new(contents::totp_seeds(&state)?)
+    };
+    let summary = contents::write(&state, &new.settings, &plan, run).await?;
 
     // What follows reads the settings of the new realm.
     if let Err(e) = state.settings.reload().await {

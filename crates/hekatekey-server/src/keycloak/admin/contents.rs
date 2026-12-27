@@ -3,17 +3,19 @@
 //! ([`hekatekey_identity::keycloak_contents`]), checked against the settings
 //! the realm will have, its secrets sealed and hashed.
 
+use std::future::Future;
 use std::time::Duration;
 
 use axum::http::StatusCode;
 use futures_util::future::BoxFuture;
 use futures_util::{stream, FutureExt, StreamExt, TryStreamExt};
+use hekatekey_identity::keycloak_contents::partial::{read_partial, Known, Partial};
 use hekatekey_identity::keycloak_contents::{
     self, without_values, Contents, LeftOut, NewClient, NewUser, Refused, Rules,
 };
 use hekatekey_identity::keycloak_import::{
-    hekatekey_client_id, ImportPlan, ImportRun, ImportSummary, IssuedSecret, NewRealm,
-    PlannedClient, PlannedUser, Severity, TotpSeeds,
+    hekatekey_client_id, ImportPlan, ImportRun, ImportSummary, IssuedSecret, PlannedClient,
+    PlannedUser, Severity, TotpSeeds,
 };
 use hekatekey_identity::keycloak_representation::client::ClientParts;
 use hekatekey_identity::oauth_client::generate_client_secret;
@@ -39,7 +41,7 @@ fn listed(status: StatusCode, mut problems: Vec<String>) -> KcError {
     if more > 0 {
         problems.push(format!("and {more} more"));
     }
-    let message = format!("the realm was not created: {}", problems.join("; "));
+    let message = format!("nothing was written: {}", problems.join("; "));
     KcError::new(status, message)
 }
 
@@ -62,7 +64,8 @@ fn refused(refused: Refused) -> KcError {
 /// a server that cannot seal them.
 pub(super) fn totp_seeds(state: &HekatekeyState) -> KcResult<TotpSeeds> {
     if state.is_sealed() {
-        let message = "this server is sealed; unseal it before creating or importing a realm";
+        let message =
+            "this server is sealed; unseal it before creating a realm or importing into one";
         return Err(KcError::new(StatusCode::SERVICE_UNAVAILABLE, message));
     }
     Ok(TotpSeeds::Sealed(state.totp_seeds.clone()))
@@ -72,75 +75,108 @@ pub(super) fn totp_seeds(state: &HekatekeyState) -> KcResult<TotpSeeds> {
 /// made ready: less than a request may.
 const PREPARED_IN: Duration = Duration::from_secs(20);
 
-/// [`prepared`], in the time there is for it.
-pub(super) async fn plan(
-    state: &HekatekeyState,
-    admin: &Admin,
-    realm: (Uuid, &str),
-    settings: &EffectiveSettings,
-    body: &Map<String, Value>,
-) -> KcResult<(ImportPlan, LeftOut)> {
-    totp_seeds(state)?;
-    let prepared = prepared(state, admin, realm, settings, body);
+/// `prepared`, in the time there is for it.
+async fn in_time<T>(prepared: impl Future<Output = KcResult<T>>) -> KcResult<T> {
     tokio::time::timeout(PREPARED_IN, prepared)
         .await
         .unwrap_or_else(|_| {
-            let message = "its clients, passwords and identity providers took too long to \
+            let message = "the clients, passwords and identity providers took too long to \
                            prepare: use `hekatekey import-keycloak`, or fewer of them";
             let status = StatusCode::GATEWAY_TIMEOUT;
             Err(listed(status, vec![message.to_string()]))
         })
 }
 
+/// `read` with the rules of a realm called `name` whose settings are
+/// `settings`, off the async workers.
+async fn read<T: Send + 'static>(
+    name: &str,
+    settings: &EffectiveSettings,
+    read: impl FnOnce(Rules<'_>) -> Result<T, Refused> + Send + 'static,
+) -> KcResult<T> {
+    let policy = administrator_policy(settings);
+    let fapi = settings.fapi_profile.is_fapi();
+    let email_as_username = settings.registration_email_as_username;
+    let realm = name.to_string();
+    let read = tokio::task::spawn_blocking(move || {
+        read(Rules {
+            realm: &realm,
+            registration: &policy,
+            fapi,
+            email_as_username,
+        })
+    });
+    read.await
+        .map_err(|e| KcError::internal("reading a realm", e))?
+        .map_err(refused)
+}
+
 /// The plan for the new realm `org_id`, whose settings will be `settings`,
 /// and what of `body` it leaves out.
-async fn prepared(
+pub(super) async fn plan(
     state: &HekatekeyState,
     admin: &Admin,
     (org_id, name): (Uuid, &str),
     settings: &EffectiveSettings,
     body: &Map<String, Value>,
 ) -> KcResult<(ImportPlan, LeftOut)> {
-    let policy = administrator_policy(settings);
-    let fapi = settings.fapi_profile.is_fapi();
-    let email_as_username = settings.registration_email_as_username;
-    let (whole, realm) = (body.clone(), name.to_string());
-    let read = tokio::task::spawn_blocking(move || {
-        let rules = Rules {
-            realm: &realm,
-            registration: &policy,
-            fapi,
-            email_as_username,
-        };
-        keycloak_contents::read(&whole, rules)
-    });
-    let contents = read
-        .await
-        .map_err(|e| KcError::internal("reading a realm", e))?
-        .map_err(refused)?;
-    let Contents {
-        scopes,
-        roles,
-        groups,
-        clients: new_clients,
-        saml_clients,
-        users: new_users,
-        service_accounts,
-        identity_providers: new_providers,
-        user_profile,
-        left_out,
-    } = contents;
-    let clients = new_clients.into_iter();
+    totp_seeds(state)?;
+    let whole = body.clone();
+    in_time(async {
+        let contents = read(name, settings, move |rules| {
+            keycloak_contents::read(&whole, rules)
+        });
+        let mut contents = contents.await?;
+        let left_out = std::mem::take(&mut contents.left_out);
+        let scopes = std::mem::take(&mut contents.scopes);
+        let mut plan = made(state, admin, (org_id, name), settings, contents).await?;
+        plan.scopes = Some(scopes);
+        Ok((plan, left_out))
+    })
+    .await
+}
+
+/// The plan for what `body` adds to a realm that has `known`. The contents
+/// of the answer are in the plan: what is left of them is what was left out.
+pub(super) async fn partial_plan(
+    state: &HekatekeyState,
+    admin: &Admin,
+    (org_id, name): (Uuid, &str),
+    settings: &EffectiveSettings,
+    body: &Map<String, Value>,
+    known: &Known,
+) -> KcResult<(ImportPlan, Partial)> {
+    totp_seeds(state)?;
+    let (whole, known, operator) = (body.clone(), known.clone(), admin.operator);
+    in_time(async {
+        let partial = read(name, settings, move |rules| {
+            read_partial(&whole, rules, &known, operator)
+        });
+        let mut partial = partial.await?;
+        let left_out = std::mem::take(&mut partial.contents.left_out);
+        let contents = std::mem::take(&mut partial.contents);
+        partial.contents.left_out = left_out;
+        let plan = made(state, admin, (org_id, name), settings, contents).await?;
+        Ok((plan, partial))
+    })
+    .await
+}
+
+/// `contents` with secrets sealed and hashed, but its client scopes.
+async fn made(
+    state: &HekatekeyState,
+    admin: &Admin,
+    (org_id, name): (Uuid, &str),
+    settings: &EffectiveSettings,
+    contents: Contents,
+) -> KcResult<ImportPlan> {
+    let clients = contents.clients.into_iter();
     let clients = clients.map(|new| client(state, admin, name, settings, new).boxed());
     let clients = at_once(clients.collect()).await?;
-    let users = new_users.into_iter();
-    let users = at_once(
-        users
-            .map(|new| user(state, settings, new).boxed())
-            .collect(),
-    )
-    .await?;
-    let providers = new_providers.into_iter();
+    let users = contents.users.into_iter();
+    let users = users.map(|new| user(state, settings, new).boxed());
+    let users = at_once(users.collect()).await?;
+    let providers = contents.identity_providers.into_iter();
     let providers = providers.map(|new| provider(state, org_id, new).boxed());
     let (mut identity_providers, mut saml_identity_providers) = (Vec::new(), Vec::new());
     for provider in at_once(providers.collect()).await? {
@@ -149,22 +185,20 @@ async fn prepared(
             NewProvider::Saml(provider) => saml_identity_providers.push(*provider),
         }
     }
-    let plan = ImportPlan {
+    Ok(ImportPlan {
         realm: name.to_string(),
         slug: name.to_string(),
-        scopes: Some(scopes),
-        roles,
-        groups,
+        roles: contents.roles,
+        groups: contents.groups,
         clients,
-        saml_clients,
+        saml_clients: contents.saml_clients,
         users,
-        service_accounts,
+        service_accounts: contents.service_accounts,
         identity_providers,
         saml_identity_providers,
-        user_profile,
+        user_profile: contents.user_profile,
         ..ImportPlan::default()
-    };
-    Ok((plan, left_out))
+    })
 }
 
 /// How many clients, users or providers are made ready at a time: each waits
@@ -279,20 +313,16 @@ async fn hashed(
     Ok(argon2_pool::hash_password(password.to_string()).await?)
 }
 
-/// Create the realm with all of `plan`, or nothing.
+/// Write all of `plan` as `run` says, or nothing.
 pub(super) async fn write(
     state: &HekatekeyState,
     settings: &EffectiveSettings,
     plan: &ImportPlan,
-    new_realm: NewRealm,
+    run: ImportRun,
 ) -> KcResult<ImportSummary> {
     let Some(importer) = state.storage.keycloak_importer.as_deref() else {
-        let message = "this storage cannot create a realm";
+        let message = "this storage cannot import a realm";
         return Err(KcError::not_implemented(message));
-    };
-    let run = ImportRun {
-        new_realm: Some(new_realm),
-        ..ImportRun::new(totp_seeds(state)?)
     };
     let policy = administrator_policy(settings);
     let summary = importer.import(plan, &policy, &run).await?;
