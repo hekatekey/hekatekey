@@ -611,10 +611,11 @@ address of return, as for all of them, is `/auth/broker/{org}/{alias}/callback`
 or `/realms/{realm}/broker/{alias}/endpoint`, whichever the sign-in started at.
 
 `settings` has the rest. A setting that means nothing to the provider is
-refused, and so is a name this server does not know. In the Admin API only
-who administers the whole realm adds a provider, changes who answers for its
-users, asks it for more (`defaultScope`, `offlineAccess`) or gives its tokens
-to more; `manage-identity-providers` alone does the rest. That API refuses an
+refused, and so is a name this server does not know. In the Admin API only an
+owner or admin adds a provider that links by email, changes who answers for a
+provider's users, asks it for more (`defaultScope`, `offlineAccess`) or gives
+its tokens to more: it may sign them in. `realm-admin` adds one that does not
+link by email; `manage-identity-providers` alone does the rest. That API refuses an
 unknown `config` name that sounds like a restriction (a domain, a tenant, a
 filter) and names the others in the `Hekatekey-Without-Effect` header.
 

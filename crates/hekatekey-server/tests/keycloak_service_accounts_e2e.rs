@@ -1240,6 +1240,24 @@ async fn a_narrow_role_does_not_lead_to_the_rest() {
     ] {
         assert_eq!(answer.status, 403, "{what}: {}", answer.text);
     }
+    // Every admin role is less than an owner or admin, whom a provider that
+    // finds accounts by email, or a moved one, signs in.
+    let (root, _) = acme.signed_in("root", &["realm-admin"]).await;
+    let links = json!({ "linkByVerifiedEmail": "true" });
+    let keys = json!({ "jwksUrl": "https://other.example.com/jwks" });
+    for (what, answer) in [
+        (
+            "add",
+            root.post(instances, provider("y", links.clone())).await,
+        ),
+        ("link", root.put(&corp, provider("corp", links)).await),
+        ("move", root.put(&corp, provider("corp", keys)).await),
+    ] {
+        assert_eq!(answer.status, 403, "{what}: {}", answer.text);
+    }
+    let made = root.post(instances, provider("y", json!({}))).await;
+    assert_eq!(made.status, 201, "{}", made.text);
+
     let mut renamed = provider("corp", masked.clone());
     renamed["displayName"] = json!("Corporate");
     let kept = idp.put(&corp, renamed).await;

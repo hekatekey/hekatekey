@@ -1598,14 +1598,22 @@ async fn only_a_full_administrator_says_who_answers_for_the_users() {
         send(stranger.request(method, url).json(&body))
     };
     let trusting = world.settings(&[("trustEmail", "true")]);
-    let refused = theirs(Method::POST, "/components", trusting.clone()).await;
-    assert_eq!(refused.status, 403, "{}", refused.text);
+    let asleep = world.settings(&[("trustEmail", "true"), ("enabled", "false")]);
+    for trusting in [&trusting, &asleep] {
+        let refused = theirs(Method::POST, "/components", trusting.clone()).await;
+        assert_eq!(refused.status, 403, "{}", refused.text);
+    }
     let made = theirs(Method::POST, "/components", world.settings(&[])).await;
     assert_eq!(made.status, 201, "{}", made.text);
     let id = made.header("location").unwrap();
     let path = format!("/components/{}", id.rsplit('/').next().unwrap());
-    let refused = theirs(Method::PUT, &path, trusting.clone()).await;
-    assert_eq!(refused.status, 403, "{}", refused.text);
+    // A component's type is known without being said.
+    let mut untyped = trusting.clone();
+    untyped.as_object_mut().unwrap().remove("providerType");
+    for trusting in [&trusting, &asleep, &untyped] {
+        let refused = theirs(Method::PUT, &path, trusting.clone()).await;
+        assert_eq!(refused.status, 403, "{}", refused.text);
+    }
 
     // Nor on a directory an operator trusts, but for turning that off.
     let url = world.app.url(&format!("/admin/realms/{other}{path}"));
@@ -1625,6 +1633,10 @@ async fn only_a_full_administrator_says_who_answers_for_the_users() {
         let refused = theirs(method, path, body).await;
         assert_eq!(refused.status, 403, "{path}: {}", refused.text);
     }
+    let slept = theirs(Method::PUT, &path, asleep).await;
+    assert_eq!(slept.status, 204, "{}", slept.text);
+    let woken = theirs(Method::PUT, &path, trusting).await;
+    assert_eq!(woken.status, 403, "{}", woken.text);
     let off = theirs(Method::PUT, &path, world.settings(&[])).await;
     assert_eq!(off.status, 204, "{}", off.text);
     world.done().await;
