@@ -59,6 +59,23 @@ impl Db {
             .map_err(db_error)
     }
 
+    /// As [`Self::authorizing_read`], returning only the fields named by
+    /// `projection`.
+    pub(crate) async fn authorizing_read_projected(
+        &self,
+        collection: &str,
+        id: impl Into<Bson>,
+        projection: Document,
+    ) -> Result<Option<Document>, Error> {
+        self.collection::<Document>(collection)
+            .find_one(doc! { "_id": id.into() })
+            .projection(projection)
+            .read_concern(ReadConcern::linearizable())
+            .max_time(AUTHORIZING_READ_TIMEOUT)
+            .await
+            .map_err(db_error)
+    }
+
     /// Read any document with `filter`, as a majority has it. A former primary
     /// may answer with old data, so nothing is allowed on this alone.
     pub async fn read(
@@ -72,6 +89,20 @@ impl Db {
             .map_err(db_error)
     }
 
+    /// As [`Self::read`], returning only the fields named by `projection`.
+    pub(crate) async fn read_projected(
+        &self,
+        collection: &str,
+        filter: Document,
+        projection: Document,
+    ) -> Result<Option<Document>, Error> {
+        self.collection(collection)
+            .find_one(filter)
+            .projection(projection)
+            .await
+            .map_err(db_error)
+    }
+
     /// Every document with `filter`, as [`Self::read`] reads one.
     pub(crate) async fn list(
         &self,
@@ -80,6 +111,23 @@ impl Db {
     ) -> Result<Vec<Document>, Error> {
         self.collection(collection)
             .find(filter)
+            .await
+            .map_err(db_error)?
+            .try_collect()
+            .await
+            .map_err(db_error)
+    }
+
+    /// As [`Self::list`], returning only the fields named by `projection`.
+    pub(crate) async fn list_projected(
+        &self,
+        collection: &str,
+        filter: Document,
+        projection: Document,
+    ) -> Result<Vec<Document>, Error> {
+        self.collection(collection)
+            .find(filter)
+            .projection(projection)
             .await
             .map_err(db_error)?
             .try_collect()
