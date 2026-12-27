@@ -1364,6 +1364,9 @@ async fn write_user(
     .fetch_one(&mut **tx)
     .await
     .map_err(db_err)?;
+    if !user.enabled {
+        ended.members.push(user_id);
+    }
     // A member from before may have done them since.
     if joined {
         demand(tx, org_id, user_id, &user.required_actions)

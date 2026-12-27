@@ -266,6 +266,13 @@ pub(super) fn validate_grant_extension_metadata(
                 "backchannel_token_delivery_mode push is not allowed here (poll or ping)",
             ));
         }
+        if mode == DeliveryMode::Push
+            && (metadata.requires_dpop() || metadata.requires_certificate_bound_tokens())
+        {
+            return Err(RegistrationError::metadata(
+                "backchannel_token_delivery_mode push cannot be combined with sender-constrained access tokens",
+            ));
+        }
         match (
             &metadata.backchannel_client_notification_endpoint,
             mode.notifies(),
@@ -418,6 +425,13 @@ fn validate_client_auth_and_signing_alg(
             return Err(RegistrationError::metadata(format!(
                 "token_endpoint_auth_signing_alg {alg} does not fit {}",
                 method.as_str()
+            )));
+        }
+    }
+    if let Some(max_exp) = metadata.token_endpoint_auth_signing_max_exp {
+        if !(1..=MAX_ASSERTION_MAX_EXP_SECONDS).contains(&max_exp) {
+            return Err(RegistrationError::metadata(format!(
+                "token_endpoint_auth_signing_max_exp must be between 1 and {MAX_ASSERTION_MAX_EXP_SECONDS} seconds"
             )));
         }
     }

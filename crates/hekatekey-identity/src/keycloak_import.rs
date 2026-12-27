@@ -54,7 +54,7 @@ use crate::ldap::component::STORAGE_PROVIDER;
 use crate::ldap::import::{self, PlannedDirectory, PlannedLink};
 use crate::oauth_client::{
     ClientMetadata, RegistrationPolicy, CLIENT_ID_PREFIX, GRANT_AUTHORIZATION_CODE,
-    GRANT_CLIENT_CREDENTIALS, GRANT_PASSWORD, GRANT_REFRESH_TOKEN,
+    GRANT_CLIENT_CREDENTIALS, GRANT_PASSWORD, GRANT_REFRESH_TOKEN, MAX_ASSERTION_MAX_EXP_SECONDS,
 };
 use crate::org_store::usable_email;
 use crate::password_rules::PasswordRules;
@@ -1823,6 +1823,44 @@ fn plan_client(
         );
     }
     let lifetimes = plan_client_lifetimes(client, &subject, report);
+    if let Some(raw) = client.attribute("token.endpoint.auth.signing.max.exp") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let parsed = trimmed
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| trimmed.parse::<i64>().ok())
+                .flatten();
+            match parsed {
+                Some(seconds) if (1..=MAX_ASSERTION_MAX_EXP_SECONDS).contains(&seconds) => {
+                    metadata.token_endpoint_auth_signing_max_exp = Some(seconds);
+                }
+                Some(seconds) if seconds > MAX_ASSERTION_MAX_EXP_SECONDS => {
+                    metadata.token_endpoint_auth_signing_max_exp =
+                        Some(MAX_ASSERTION_MAX_EXP_SECONDS);
+                    report.push(
+                        Severity::Changed,
+                        subject.clone(),
+                        format!(
+                            "token.endpoint.auth.signing.max.exp ({seconds} s) exceeds \
+                             Hekatekey's maximum of {MAX_ASSERTION_MAX_EXP_SECONDS} s; set to \
+                             {MAX_ASSERTION_MAX_EXP_SECONDS} s"
+                        ),
+                    );
+                }
+                _ => {
+                    report.push(
+                        Severity::Changed,
+                        subject.clone(),
+                        format!(
+                            "token.endpoint.auth.signing.max.exp ({raw:?}) is not a positive \
+                             number of seconds and was not imported"
+                        ),
+                    );
+                }
+            }
+        }
+    }
 
     // Logout.
     if client.frontchannel_logout {
@@ -1945,7 +1983,8 @@ fn plan_client(
     if client.frontchannel_logout {
         body.insert("frontchannelLogout".into(), true.into());
     }
-    let attributes = client.attributes.clone().into_iter().collect();
+    let mut attributes: Map<String, Value> = client.attributes.clone().into_iter().collect();
+    attributes.remove("token.endpoint.auth.signing.max.exp");
     let extras = kept_fields(&body, attributes, &metadata.to_json(), Map::new());
     Some(PlannedClient {
         keycloak_client_id: client.client_id.clone(),

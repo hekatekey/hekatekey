@@ -343,6 +343,12 @@ pub(crate) async fn issue_user_grant(
     request: &TokenRequest,
     proof: Option<&VerifiedProof>,
 ) -> Result<(Response, Uuid, Issued), OAuthError> {
+    let authenticated = authenticated
+        .for_org(auth, grant.org_id)
+        .await
+        .map_err(|_| OAuthError::server("loading FAPI profile", "profile lookup failed"))?;
+    crate::clients::jwt_bearer::require_sender_constraint(&authenticated, proof)?;
+    let authenticated = &authenticated;
     let client = &authenticated.client;
     let Some(role) = active_role(auth, grant.user_id, grant.org_id).await? else {
         return Err(OAuthError::invalid_grant(
@@ -774,8 +780,11 @@ pub(crate) async fn id_token_with(
         crate::keycloak::claims::enrich_id_token(&realm, family.user_id, &scopes, &mut extra)
             .await?;
     }
+    let effective_profile = crate::fapi::profile_for_org(auth, client, Some(family.org_id))
+        .await?
+        .max(authenticated.profile);
     let alg = id_token_algorithm(
-        authenticated.profile,
+        effective_profile,
         client,
         config.settings.response_signing_algorithm,
     );
@@ -844,8 +853,13 @@ pub(crate) async fn service_account_id_token(
         extra.insert("typ".into(), "ID".into());
         extra.insert("jti".into(), uuid::Uuid::new_v4().to_string().into());
     }
+    let effective_profile =
+        crate::fapi::profile_for_org(auth, &authenticated.client, Some(access.org_id))
+            .await
+            .map_err(|_| OAuthError::server("loading FAPI profile", "profile lookup failed"))?
+            .max(authenticated.profile);
     let alg = id_token_algorithm(
-        authenticated.profile,
+        effective_profile,
         &authenticated.client,
         config.settings.response_signing_algorithm,
     );
@@ -916,6 +930,12 @@ pub(crate) async fn oauth_client_refresh(
             "this client may not use the refresh token grant",
         ));
     }
+    let authenticated = authenticated
+        .for_org(auth, status.family.org_id)
+        .await
+        .map_err(|_| OAuthError::server("loading FAPI profile", "profile lookup failed"))?;
+    crate::clients::jwt_bearer::require_sender_constraint(&authenticated, proof)?;
+    let authenticated = &authenticated;
     let context = status.family.context.clone().unwrap_or_default();
     let scopes: Vec<String> = match request.scope.as_deref() {
         None => context.scopes.clone(),

@@ -110,6 +110,7 @@ pub(crate) async fn authenticate(
     state: &HekatekeyState,
     headers: &HeaderMap,
     org_id: Uuid,
+    client: &crate::auth::login_hardening::ClientContext,
 ) -> Result<Caller, Failure> {
     let Some(token) = bearer(headers) else {
         state.metrics.record_auth_failure("scim_unauthorized");
@@ -139,6 +140,19 @@ pub(crate) async fn authenticate(
             acting_as: Role::Admin,
         }
     } else {
+        // Guard Argon2id API-key verification against unauthenticated floods.
+        if !hekatekey_identity::token::looks_like_jwt(token)
+            && crate::auth::login_hardening::enforce_oauth_rate_limit(state, "scim-auth", client)
+                .await
+                .is_some()
+        {
+            return Err(ScimError::new(
+                429,
+                None,
+                "too many authentication attempts; try again later",
+            )
+            .into());
+        }
         // An access token or API key: resolved exactly as every other
         // route resolves it, from the Authorization header alone (no
         // cookie: SCIM is not a browser API).

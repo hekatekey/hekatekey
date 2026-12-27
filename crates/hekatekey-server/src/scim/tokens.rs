@@ -194,16 +194,23 @@ pub async fn create_scim_token(
     }
     let settings = state.org_settings(org_id).await?;
     let max = settings.scim.token_max_lifetime;
+    let max_days = max.num_days();
     let lifetime = match request.expires_in_days {
         None => max,
-        Some(days) if days >= 1 && Duration::days(days) <= max => Duration::days(days),
+        Some(days) if (1..=max_days).contains(&days) => Duration::try_days(days).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "expiresInDays must be between 1 and {max_days} (the scim.tokenMaxLifetimeDays setting)"
+                ),
+            )
+        })?,
         Some(_) => {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
                 format!(
-                "expiresInDays must be between 1 and {} (the scim.tokenMaxLifetimeDays setting)",
-                max.num_days()
-            ),
+                    "expiresInDays must be between 1 and {max_days} (the scim.tokenMaxLifetimeDays setting)"
+                ),
             ))
         }
     };

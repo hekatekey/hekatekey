@@ -180,6 +180,7 @@ fn authorization_request(sign_in: SamlSignIn) -> AuthorizationRequest {
         approval: None,
         saml: Some(sign_in),
         pushed_request: None,
+        signed_request: false,
         kc_action: None,
         idp_hint: None,
         fapi_profile: crate::fapi::FapiProfile::None,
