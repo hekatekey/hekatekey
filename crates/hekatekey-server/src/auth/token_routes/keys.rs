@@ -75,6 +75,8 @@ pub struct RotateKeysQuery {
         (status = 200, description = "Rotated; keys, newest first", body = [SigningKeyView]),
         (status = 403, description = "Not a signing-key administrator", body = ErrorResponse),
         (status = 404, description = "Access tokens are not configured", body = ErrorResponse),
+        (status = 409, description = "Too many replaced keys still verify tokens", body = ErrorResponse),
+        (status = 429, description = "Too many requests from this address, or another key rotation is under way", body = ErrorResponse),
         (status = 503, description = "The server is sealed", body = ErrorResponse),
     )
 )]
@@ -83,19 +85,67 @@ pub async fn rotate_signing_keys(
     client: ClientContext,
     user: CurrentUser,
     Query(query): Query<RotateKeysQuery>,
-) -> Result<Json<Vec<SigningKeyView>>, ApiError> {
+) -> Result<Response, ApiError> {
     let config = configured(&state).await?;
     require_key_admin(&state, &config, &user).await?;
+    if let Some(refused) =
+        login_hardening::enforce_rate_limit(&state, "signing-keys", &client).await
+    {
+        return Ok(refused);
+    }
     if state.tokens.is_sealed() {
         return Err(sealed());
     }
     let service = &state.tokens;
-    let rotated = if query.immediate {
-        service.replace_signing_keys(&config).await
-    } else {
-        service.rotate_signing_keys(&config).await
-    }
-    .map_err(|e| internal_error("rotating the signing keys", e))?;
+    let Ok(turn) = service.rotating.clone().try_lock_owned() else {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "another key rotation is under way".to_string(),
+        ));
+    };
+    // Keep the turn in a spawned task so a client disconnect does not release
+    // it mid-keygen.
+    let task = {
+        let state = state.clone();
+        let config = config.clone();
+        let immediate = query.immediate;
+        tokio::spawn(async move {
+            let _turn = turn;
+            if state.tokens.is_sealed() {
+                return Err(sealed());
+            }
+            if immediate {
+                let keys = state
+                    .tokens
+                    .list_signing_keys()
+                    .await
+                    .map_err(|e| internal_error("listing signing keys", e))?;
+                if replaced_too_often(&keys, Utc::now()) {
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        format!(
+                            "{MAX_RETIRING_KEYS} keys of an algorithm still verify tokens; wait for one \
+                             to retire"
+                        ),
+                    ));
+                }
+                state
+                    .tokens
+                    .replace_signing_keys(&config)
+                    .await
+                    .map_err(|e| internal_error("rotating the signing keys", e))
+            } else {
+                state
+                    .tokens
+                    .rotate_signing_keys(&config)
+                    .await
+                    .map_err(|e| internal_error("rotating the signing keys", e))
+            }
+        })
+    };
+    let rotated = task
+        .await
+        .map_err(|e| internal_error("rotating the signing keys", e))??;
     for key in &rotated {
         tracing::info!(kid = %key.kid, alg = key.alg.as_str(), state = key.state.as_str(), actor = %format!("user:{}", user.user_id), "signing key rotated");
     }
@@ -118,5 +168,20 @@ pub async fn rotate_signing_keys(
         .list_signing_keys()
         .await
         .map_err(|e| internal_error("listing signing keys", e))?;
-    Ok(Json(keys.into_iter().map(signing_key_view).collect()))
+    let keys: Vec<SigningKeyView> = keys.into_iter().map(signing_key_view).collect();
+    Ok(Json(keys).into_response())
+}
+
+/// Keys of one algorithm that no longer sign and are still in the key set,
+/// which every client downloads.
+pub(super) const MAX_RETIRING_KEYS: usize = 10;
+
+/// Whether an algorithm has [`MAX_RETIRING_KEYS`].
+pub(super) fn replaced_too_often(keys: &[SigningKey], now: DateTime<Utc>) -> bool {
+    SigningAlgorithm::ALL.into_iter().any(|alg| {
+        let retiring = |key: &&SigningKey| {
+            key.alg == alg && key.state == SigningKeyState::Retiring && is_publishable(key, now)
+        };
+        keys.iter().filter(retiring).count() >= MAX_RETIRING_KEYS
+    })
 }

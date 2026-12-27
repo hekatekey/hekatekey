@@ -930,6 +930,12 @@ async fn a_rotation_publishes_the_next_keys_before_they_sign() {
     let asked = chrono::Utc::now();
     let next = rotate().await;
     assert_eq!(next.len(), 5);
+    let kids_of = |keys: &[Value]| keys.iter().map(|k| k["kid"].clone()).collect::<Vec<_>>();
+    assert_eq!(
+        kids_of(&rotate().await),
+        kids_of(&next),
+        "one waits already"
+    );
     let kids = published().await;
     for key in &next {
         assert!(kids.contains(&key["kid"]), "{key}");

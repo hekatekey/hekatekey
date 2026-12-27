@@ -9,6 +9,7 @@ use hekatekey_identity::password_rules::PasswordRules;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::signing_key::SigningAlgorithm;
 use serde::Serialize;
+use url::{Host, Url};
 use utoipa::ToSchema;
 
 use super::types::{GlobalSettings, OrganizationSettings};
@@ -102,19 +103,29 @@ fn push_theme_violations(errors: &mut SettingsErrors, prefix: &str, theme: &Them
 /// Whether `url` (normalized) may be the token issuer: `https`, or `http`
 /// on a loopback host.
 pub(crate) fn is_secure_issuer(url: &str) -> bool {
-    if url.starts_with("https://") {
-        return true;
-    }
-    let Some(rest) = url.strip_prefix("http://") else {
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
         return false;
     };
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let Ok(url) = Url::parse(url) else {
+        return false;
     };
-    host.eq_ignore_ascii_case("localhost") || host == "::1" || host.starts_with("127.")
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let loopback = match url.host() {
+        Some(Host::Domain(name)) => name == "localhost",
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => return false,
+    };
+    url.scheme() == "https" || (url.scheme() == "http" && loopback)
 }
 
 pub(super) fn valid_audience(raw: &str) -> bool {
@@ -507,9 +518,9 @@ impl GlobalSettings {
             }
         }
         for (index, origin) in self.webauthn.allowed_origins.iter().enumerate() {
-            match url::Url::parse(origin) {
+            match Url::parse(origin) {
                 Ok(parsed)
-                    if (parsed.scheme() == "https" || is_secure_issuer(origin))
+                    if is_secure_issuer(origin)
                         && parsed.path() == "/"
                         && parsed.query().is_none()
                         && parsed.fragment().is_none()
