@@ -560,22 +560,22 @@ pub(super) async fn api_key_client_credentials(
 
 /// RFC 9449 §5: a refresh family bound to a DPoP key is refreshed only with
 /// a proof by that key; an unbound family refreshed with a proof becomes
-/// bound to it. Checked BEFORE the token rotates, so a thief without the key
+/// bound to it, by the caller ([`bind_refresh_family_to_key`]). Checked BEFORE the token rotates, so a thief without the key
 /// cannot burn the legitimate client's token.
 ///
 /// The requested `scope` is checked here too, for the same reason: a
 /// refresh refused after rotating would lose the client its token.
 ///
 /// RFC 8705 §4 likewise: a family bound to a TLS client certificate is
-/// refreshed only by a request presenting that certificate. Returns that
-/// certificate's `x5t#S256`, which the new access token is bound to.
+/// refreshed only by a request presenting that certificate, and its access
+/// tokens stay bound to it.
 pub(super) async fn check_refresh_binding(
     auth: &HekatekeyState,
     presented: &str,
     scope: Option<&str>,
     proof: Option<&VerifiedProof>,
     certificate: Option<&ClientCertificate>,
-) -> Result<(FamilyStatus, Option<String>), OAuthError> {
+) -> Result<InspectedRefreshToken, OAuthError> {
     let Some(inspected) = auth
         .tokens
         .refresh_store()
@@ -592,6 +592,11 @@ pub(super) async fn check_refresh_binding(
     if status.family.client_id != FIRST_PARTY_CLIENT_ID {
         return Err(OAuthError::invalid_grant(
             "the refresh token was issued to another client",
+        ));
+    }
+    if crate::keycloak::current().is_some_and(|realm| realm.org_id != status.family.org_id) {
+        return Err(OAuthError::invalid_grant(
+            "the refresh token was issued in another realm",
         ));
     }
     // A used token goes on, to be recognized as reused.
@@ -628,23 +633,8 @@ pub(super) async fn check_refresh_binding(
             ));
         }
     }
-    let family_id = status.family.family_id;
-    let bindings = auth.dpop.bindings();
-    let bound = match (inspected.dpop_jkt.clone(), proof) {
-        (Some(jkt), _) => Some(jkt),
-        (None, Some(proof)) => bindings
-            .bind_family(family_id, &proof.jkt)
-            .await
-            .map_err(|e| OAuthError::server("binding a refresh token", e))?,
-        (None, None) => None,
-    };
-    hekatekey_resource::dpop::check_bound_key(bound.as_deref(), proof).map_err(|_| {
-        OAuthError::dpop_required(
-            "this refresh token is DPoP-bound: send a DPoP proof signed by its key",
-        )
-    })?;
-    let bound_certificate = inspected.tls_x5t_s256.clone();
-    if let Some(x5t) = &bound_certificate {
+    check_refresh_key(inspected.dpop_jkt.as_deref(), proof)?;
+    if let Some(x5t) = &inspected.tls_x5t_s256 {
         if !certificate.is_some_and(|presented| thumbprints_match(presented.thumbprint(), x5t)) {
             return Err(OAuthError::invalid_grant(
                 "this refresh token is bound to a TLS client certificate: \
@@ -652,7 +642,43 @@ pub(super) async fn check_refresh_binding(
             ));
         }
     }
-    Ok((inspected.status, bound_certificate))
+    Ok(inspected)
+}
+
+/// Whether the request proves the key its refresh token is bound to, if any.
+pub(crate) fn check_refresh_key(
+    bound: Option<&str>,
+    proof: Option<&VerifiedProof>,
+) -> Result<(), OAuthError> {
+    // One bound to no key is bound to the proof's, last of all.
+    if bound.is_none() {
+        return Ok(());
+    }
+    hekatekey_resource::dpop::check_bound_key(bound, proof).map_err(|_| {
+        OAuthError::dpop_required(
+            "this refresh token is DPoP-bound: send a DPoP proof signed by its key",
+        )
+    })
+}
+
+/// Bind a refresh family still bound to no key to the one of `proof`. For
+/// good, so it comes after everything that can refuse the request.
+pub(crate) async fn bind_refresh_family_to_key(
+    auth: &HekatekeyState,
+    inspected: &InspectedRefreshToken,
+    proof: &VerifiedProof,
+) -> Result<(), OAuthError> {
+    if inspected.dpop_jkt.is_some() {
+        return Ok(());
+    }
+    let bound = auth
+        .dpop
+        .bindings()
+        .bind_family(inspected.status.family.family_id, &proof.jkt)
+        .await
+        .map_err(|e| OAuthError::server("binding a refresh token", e))?;
+    // Another request may have bound it first.
+    check_refresh_key(bound.as_deref(), Some(proof))
 }
 
 /// What the role of `family`'s user holds now.
@@ -790,10 +816,11 @@ pub(crate) async fn refresh_grant_with(
     bind_to: Option<String>,
 ) -> Result<Response, OAuthError> {
     let service = &auth.tokens;
-    let (status, bound) = check_refresh_binding(auth, presented, scope, proof, certificate).await?;
-    let cnf_x5t = bound.or(bind_to);
+    let inspected = check_refresh_binding(auth, presented, scope, proof, certificate).await?;
+    let status = &inspected.status;
+    let cnf_x5t = inspected.tls_x5t_s256.clone().or(bind_to);
     // Everything that can fail is read before the token rotates.
-    let used = refresh_use(auth, &status, &ClientLifetimes::default()).await?;
+    let used = refresh_use(auth, status, &ClientLifetimes::default()).await?;
     let config = org_config(auth, status.family.org_id).await?;
     let settings = auth
         .org_settings(status.family.org_id)
@@ -802,6 +829,9 @@ pub(crate) async fn refresh_grant_with(
     let role = member_in_good_standing(auth, status.family.org_id, status.family.user_id)
         .await
         .map_err(|_| OAuthError::server("checking access", "access check failed"))?;
+    if let (Some(_), Some(proof)) = (role, proof) {
+        bind_refresh_family_to_key(auth, &inspected, proof).await?;
+    }
     let next = generate_refresh_token();
     let outcome = service
         .refresh

@@ -984,7 +984,7 @@ async fn the_account_api_honors_custom_default_audience_and_excludes_resource_to
         "{resource_claims}"
     );
     let (status, _) = get_json(&account_url, resource_at).await;
-    assert_eq!(status, 403);
+    assert_eq!(status, 401);
     let update = http
         .post(&account_url)
         .bearer_auth(resource_at)
@@ -992,7 +992,7 @@ async fn the_account_api_honors_custom_default_audience_and_excludes_resource_to
         .send()
         .await
         .unwrap();
-    assert_eq!(update.status().as_u16(), 403);
+    assert_eq!(update.status().as_u16(), 401);
 
     db.cleanup().await;
 }

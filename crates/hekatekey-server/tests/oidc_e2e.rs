@@ -1199,12 +1199,15 @@ async fn resources_are_registered_and_become_the_audience() {
     .await;
     assert_eq!(status, 200, "{tokens}");
     let (_, claims) = decode_jwt(tokens["access_token"].as_str().unwrap());
-    let aud = claims["aud"].as_array().expect("several audiences");
-    assert_eq!(aud[0], "https://api.acme.test");
-    assert!(
-        aud.contains(&json!(issuer(&app))),
-        "an OpenID grant also works at UserInfo"
-    );
+    assert_eq!(claims["aud"], "https://api.acme.test");
+    // The openid scope opens UserInfo; this server's own API is not the
+    // resource.
+    let token = tokens["access_token"].as_str().unwrap();
+    assert_eq!(userinfo_status(&app, token).await, 200);
+    let whoami = reqwest::Client::new()
+        .get(app.url("/whoami"))
+        .bearer_auth(token);
+    assert_eq!(whoami.send().await.unwrap().status(), 401);
     // Without a resource, the default audience.
     let request = base.clone().set("scope", "reports:read");
     let code = code_for(&app, &browser, &user, &request).await;

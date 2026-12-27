@@ -272,13 +272,14 @@ async fn respond(
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(e) => return e.into_response(),
     };
-    // Every check this server's own API makes: signature, audience,
+    // Every check this server's own API makes: signature,
     // revocation, the family and session, the member's standing, and the
     // DPoP binding (a bound token only under `DPoP` with a proof by its
     // key; an unbound one only under `Bearer`).
     let dpop = (scheme == Scheme::Dpop).then_some((method, path, headers));
-    let resolved = match crate::auth::token_routes::principal_from_presented_token(
+    let resolved = match crate::auth::token_routes::principal_at_userinfo(
         state,
+        &config,
         token,
         dpop,
         certificate,

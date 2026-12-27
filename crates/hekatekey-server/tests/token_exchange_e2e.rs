@@ -244,6 +244,24 @@ async fn a_holder_narrows_its_own_token() {
     assert_eq!(claims["aud"], MCP);
     assert_eq!(claims["sub"], user_id(&world.owner_me));
     assert!(claims.get("act").is_none());
+    // For part of what the session may do, it is not the session: the
+    // account's own routes refuse it, applications' take it.
+    let form = [
+        ("subject_token", user.as_str()),
+        ("subject_token_type", ACCESS_TOKEN_TYPE),
+        ("scope", "reports:read"),
+    ];
+    let (status, narrowed) = exchange(app, &form, None, None).await;
+    assert_eq!(status, 200, "{narrowed}");
+    let narrowed = narrowed["access_token"].as_str().unwrap();
+    for (token, path, status) in [
+        (user.as_str(), "/auth/me", 200),
+        (narrowed, "/auth/me", 403),
+        (narrowed, "/whoami", 200),
+    ] {
+        let request = reqwest::Client::new().get(app.url(path)).bearer_auth(token);
+        assert_eq!(request.send().await.unwrap().status(), status, "{path}");
+    }
     let subject = claims_of(&user);
     assert!(claims["exp"].as_i64().unwrap() <= subject["exp"].as_i64().unwrap());
 

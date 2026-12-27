@@ -337,6 +337,7 @@ pub(super) async fn introspect_token(
             iss: Some(config.issuer.clone()),
             org_id: Some(family.org_id),
             kind: Some("user".to_string()),
+            token_type: Some("refresh_token".to_string()),
             cnf: Confirmation::of(bound, bound_certificate)
                 .and_then(|cnf| serde_json::to_value(cnf).ok()),
             ..inactive()
@@ -356,7 +357,8 @@ pub(super) async fn introspect_token(
     if claims.org_id != caller.org_id || disabled(auth, &claims.client_id).await? {
         return Ok(inactive());
     }
-    let general = claims.aud.contains(&config.audience());
+    let azp = claims.extra.get("azp").and_then(serde_json::Value::as_str);
+    let general = claims.aud.is_general(&config.audience(), azp);
     let caller_name = published(&caller.client_id).await?;
     let names_caller = claims.aud.contains(&caller.client_id) || claims.aud.contains(&caller_name);
     let authorized_caller = if let Some(resource) = &caller_resource {

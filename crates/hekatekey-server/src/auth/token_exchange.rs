@@ -118,6 +118,8 @@ struct TokenFacts {
     scopes: ScopeSet,
     /// The client it was issued to.
     client_id: String,
+    /// `azp` claim of a Keycloak-compatible access token, if any.
+    azp: Option<String>,
     aud: Audience,
     act: Option<ActorClaim>,
     may_act: Option<MayAct>,
@@ -403,7 +405,12 @@ pub(crate) async fn grant(
     outcome.extras.authorization_details = details.clone();
     let (access_token, claims) = auth
         .tokens
-        .mint_with(config.access_token_alg(), outcome.grant, outcome.extras)
+        .mint_with_downscoped(
+            config.access_token_alg(),
+            outcome.grant,
+            outcome.extras,
+            outcome.mode == "downscope",
+        )
         .await
         .map_err(|e| OAuthError::server("minting an access token", e))?;
     let jti = Uuid::parse_str(&claims.jti).map_err(|e| OAuthError::server("jti", e))?;
@@ -501,13 +508,41 @@ fn ttl_within(
 /// its `may_act` says, or for the deployment as a whole. Any other stands for
 /// its own audience, also when that is the token endpoint, registered as a
 /// resource.
+fn strip_keycloak_compat(aud: &Audience, azp: Option<&str>) -> Audience {
+    let Some(client) = azp else {
+        return aud.clone();
+    };
+    let Audience::Many(many) = aud else {
+        return aud.clone();
+    };
+    let mut filtered = many
+        .iter()
+        .filter(|a| a.as_str() != client && a.as_str() != "account")
+        .cloned();
+    match (filtered.next(), filtered.next()) {
+        (None, _) => aud.clone(),
+        (Some(only), None) => Audience::One(only),
+        (Some(first), Some(second)) => Audience::Many(
+            std::iter::once(first)
+                .chain(std::iter::once(second))
+                .chain(filtered)
+                .collect(),
+        ),
+    }
+}
+
 fn narrowing_base(config: &TokenConfig, subject: &TokenFacts) -> Audience {
-    match &subject.may_act {
+    let aud = match &subject.may_act {
         Some(may_act) if subject.aud.contains(&config.token_endpoint()) => may_act
             .aud
             .clone()
             .unwrap_or_else(|| Audience::One(config.audience())),
         _ => subject.aud.clone(),
+    };
+    if aud.is_general(&config.audience(), subject.azp.as_deref()) {
+        Audience::One(config.audience())
+    } else {
+        strip_keycloak_compat(&aud, subject.azp.as_deref())
     }
 }
 
@@ -746,7 +781,10 @@ async fn handoff(
             may_act: Some(MayAct {
                 sub: agent.agent_id.to_string(),
                 kind: Some(TokenSubjectKind::Agent),
-                aud: (!subject.aud.contains(&config.audience())).then(|| subject.aud.clone()),
+                aud: (!subject
+                    .aud
+                    .is_general(&config.audience(), subject.azp.as_deref()))
+                .then(|| strip_keycloak_compat(&subject.aud, subject.azp.as_deref())),
             }),
             agent_id: None,
             audience: Some(Audience::One(config.token_endpoint())),
@@ -861,6 +899,11 @@ async fn access_token_facts(auth: &HekatekeyState, token: &str) -> Result<TokenF
         org_id: claims.org_id,
         scopes,
         client_id: claims.client_id.clone(),
+        azp: claims
+            .extra
+            .get("azp")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         aud: claims.aud.clone(),
         act: claims.act.clone(),
         may_act: claims.may_act.clone(),
@@ -894,6 +937,9 @@ async fn refresh_token_facts(
         .await
         .map_err(|e| OAuthError::server("reading a refresh token", e))?
         .ok_or_else(|| invalid_subject("unknown refresh token"))?;
+    if crate::keycloak::current().is_some_and(|realm| realm.org_id != status.family.org_id) {
+        return Err(invalid_subject("unknown refresh token"));
+    }
     let own = lifetimes_of(auth, &status.family.client_id).await?;
     let judged = refresh_use(auth, &status, &own).await?;
     if !judged.is_active(&status, &record, Utc::now()) {
@@ -944,10 +990,7 @@ async fn family_facts(
     };
     // The audience of the grant's own access tokens.
     let mut audiences = context.map_or_else(Vec::new, |context| context.resources.clone());
-    if (audiences.is_empty()
-        || context.is_some_and(|context| context.openid && context.agent_id.is_none()))
-        && !audiences.contains(&config.audience())
-    {
+    if audiences.is_empty() {
         audiences.push(config.audience());
     }
     let bindings = auth.dpop.bindings();
@@ -966,6 +1009,7 @@ async fn family_facts(
         scopes,
         authorization_details: context.and_then(|context| context.authorization_details.clone()),
         client_id: family.client_id,
+        azp: None,
         aud: audience_of(audiences),
         act,
         may_act: None,

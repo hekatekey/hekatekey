@@ -175,6 +175,34 @@ impl Audience {
             Audience::Many(auds) => auds.iter().any(|aud| aud == wanted),
         }
     }
+
+    /// Whether `wanted` is all of it: a token for the default audience alone
+    /// is for the deployment as a whole, one that names a resource besides
+    /// is for what it names.
+    pub fn is_only(&self, wanted: &str) -> bool {
+        match self {
+            Audience::One(aud) => aud == wanted,
+            Audience::Many(auds) => !auds.is_empty() && auds.iter().all(|aud| aud == wanted),
+        }
+    }
+
+    /// Whether this audience is for the deployment as a whole: it contains
+    /// `default_audience` and any other entry is only a Keycloak
+    /// compatibility audience (`azp` or `"account"` when `azp` is present).
+    pub fn is_general(&self, default_audience: &str, azp: Option<&str>) -> bool {
+        let compat = |aud: &str| {
+            aud == default_audience || azp.is_some_and(|client| aud == client || aud == "account")
+        };
+        self.contains(default_audience)
+            && match self {
+                Audience::One(aud) => compat(aud),
+                Audience::Many(auds) => auds.iter().all(|aud| compat(aud)),
+            }
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// The payload of an access token. Field names are the wire names.
@@ -237,6 +265,10 @@ pub struct AccessTokenClaims {
     /// (those for its audience), when the grant carried any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization_details: Option<serde_json::Value>,
+    /// Whether this token was minted through RFC 8693 downscoping; stays
+    /// immutable even if the holder's role or role scopes later change.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub downscoped: bool,
     /// Further claims a profile of this server adds (the Keycloak-compatible
     /// realm routes add `typ`, `azp`, `preferred_username`, `realm_access`
     /// and `resource_access`). Empty for a plain Hekatekey token.
@@ -340,6 +372,7 @@ impl AccessTokenClaims {
             may_act: None,
             agent_id: None,
             authorization_details: None,
+            downscoped: false,
             extra: serde_json::Map::new(),
         }
     }
