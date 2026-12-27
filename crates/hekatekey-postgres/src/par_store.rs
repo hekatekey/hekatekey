@@ -110,7 +110,7 @@ impl PushedRequestStore for PgPushedRequestStore {
     ) -> Result<bool, Error> {
         let result = sqlx::query(
             "UPDATE hekatekey_pushed_requests SET consumed_at = $2 \
-             WHERE request_uri_hash = $1 AND consumed_at IS NULL",
+             WHERE request_uri_hash = $1 AND consumed_at IS NULL AND expires_at > $2",
         )
         .bind(request_uri_hash)
         .bind(now)
