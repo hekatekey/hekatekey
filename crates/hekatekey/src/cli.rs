@@ -29,7 +29,7 @@ use crate::config::{self, TelemetrySection, DEFAULT_SAMPLE_RATIO, DEFAULT_SERVIC
     version,
     about = "Hekatekey open-source identity and authentication server",
     long_about = "Hekatekey open-source identity and authentication server in Rust. Run \
-                  `hekatekey init` once against an empty PostgreSQL database, then \
+                  `hekatekey init` once against an empty PostgreSQL or MongoDB database, then \
                   `hekatekey serve`. Every runtime setting lives in the database; nothing \
                   is read from environment variables."
 )]
@@ -74,7 +74,7 @@ enum Command {
 
 #[derive(Args, Debug)]
 pub struct DatabaseArgs {
-    /// Storage URL; its scheme chooses the backend (`postgres://...`). Overrides the configuration file.
+    /// Storage URL; its scheme chooses the backend (`postgres://...`, `mongodb://...`, or `mongodb+srv://...`). Overrides the configuration file.
     #[arg(long)]
     pub database_url: Option<String>,
     /// The configuration file (`database_url` and optional `[smtp]`,

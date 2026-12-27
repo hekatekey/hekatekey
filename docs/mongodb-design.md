@@ -1,7 +1,9 @@
 # MongoDB storage backend: design
 
-Status: being built. Section 9 says what is implemented. Issues: #137 (MongoDB),
-#138 (Firestore through its MongoDB compatibility).
+Status: core backend complete and usable via `mongodb://` and `mongodb+srv://`
+(including Google Cloud Firestore Enterprise). Section 9 tracks what is wired
+and what optional integrations remain. Issues: #137 (MongoDB), #138 (Firestore
+through its MongoDB compatibility).
 
 `crates/hekatekey-mongodb` builds a `hekatekey_identity::storage::Storage`, as
 `hekatekey_postgres::storage` does. The server does not change. This document
@@ -600,17 +602,12 @@ Each is one pull request and leaves the main branch working.
    users, groups and tokens (on the consolidated layout: embedded per-domain
    `external_ids` on `scim_users` and `groups`, and group SCIM metadata on
    `groups`).
-5. Remaining stores built directly on the consolidated layout (sections 2, 4
-   and 5) so the server starts without PostgreSQL: Keycloak API and
-   import (`KeycloakStore`, `realm_settings`), sessions, admin, refresh tokens
-   (with embedded `token_binding`), logout (`logout_participants`), shared
-   signals, and LDAP directories. Existing
-   stores migrate to the consolidated layout incrementally in small,
-   contract-preserving pull requests (one group at a time: `oauth_clients`
-   secrets with inclusion projection, `external_links`, `ephemeral`,
-   `deployment`, redundant-index cleanup, and safe single-document / parallel
-   reads). `hekatekey init` and `serve` accept `mongodb://` once the core
-   stores are complete (without Keycloak routes until `KeycloakStore` lands).
+5. Core stores complete on the consolidated layout and wired into `hekatekey init`
+   and `hekatekey serve` for `mongodb://` and `mongodb+srv://` (including
+   sessions, admin, refresh tokens with embedded `token_binding`, logout
+   participants, SAML sessions, and shared signals). Optional Keycloak Admin/import
+   (`KeycloakStore`), required actions, and LDAP directories (`DirectoryStore`)
+   follow in dedicated pull requests.
 6. Benchmark against PostgreSQL, with its method, in `performance.md`.
 
 ## 10. Limitations

@@ -110,7 +110,7 @@
       return escHtml(line)
         .replace(/("(?:\\.|[^"\\])*")/g, '<span class="tok-str">$1</span>')
         .replace(/\b(use|let|mut|pub|fn|async|await|match|if|else|return|struct|enum|impl|true|false)\b/g, '<span class="tok-kw">$1</span>')
-        .replace(/\b(ResourceServer|ResourceServerConfig|Router|HekateKeyState|HybridMlKem768KeyProvider)\b/g, '<span class="tok-key">$1</span>');
+        .replace(/\b(ResourceServer|ResourceServerConfig|Router|HekatekeyState|HybridMlKem768KeyProvider)\b/g, '<span class="tok-key">$1</span>');
     }).join('\n');
   }
 

@@ -8,7 +8,7 @@
 
 <p align="center">
   <strong>Auth, delegation, and a kill switch for AI agents — and a Keycloak-compatible, post-quantum identity server in Rust.</strong><br/>
-  Single Apache-2.0 binary over PostgreSQL: AI Agent Principals (RFC 8693, CIBA/RAR, Kill Switch), Keycloak parity, OAuth 2.1, OIDC, FAPI 2.0, SCIM 2.0, SSF/CAEP, DPoP, mTLS, ML-DSA-65/87 (FIPS 204), and TLS 1.3 PQC via AWS-LC.
+  Single Apache-2.0 binary over PostgreSQL or MongoDB / Firestore Enterprise: AI Agent Principals (RFC 8693, CIBA/RAR, Kill Switch), Keycloak parity, OAuth 2.1, OIDC, FAPI 2.0, SCIM 2.0, SSF/CAEP, DPoP, mTLS, ML-DSA-65/87 (FIPS 204), and TLS 1.3 PQC via AWS-LC.
 </p>
 
 <p align="center">
@@ -43,11 +43,11 @@
   TLS 1.3 offers `X25519MLKEM768`; the library has a hybrid ML-KEM-768
   (FIPS 203) provider for sealing the root key. Classical algorithms remain
   available per client.
-- **Rust, one binary, PostgreSQL.** **0.34 s** cold start and **26–98 MiB** RAM
+- **Rust, one binary, PostgreSQL or MongoDB.** **0.34 s** cold start and **26–98 MiB** RAM
   under load vs Keycloak 26.8.4 (**40.4 s**, **650–1,009 MiB**), **67,183 req/s**
   JWKS (`3.9×`) — see full raw benchmarks in [docs/performance.md](https://github.com/hekatekey/hekatekey/blob/main/docs/performance.md).
 - **Open code, protected brand.** Apache-2.0 source code, no proprietary
-  runtime dependency; PostgreSQL is the only required service. The HekateKey
+  runtime dependency; PostgreSQL or a MongoDB-wire backend (including Google Cloud Firestore Enterprise) is the only required service. The HekateKey
   name and logos are protected under [TRADEMARK.md](https://github.com/hekatekey/hekatekey/blob/main/TRADEMARK.md).
 
 ## Status
@@ -96,7 +96,7 @@ What is post-quantum in Hekatekey, and what is not:
   aws-lc-rs provider offers `X25519MLKEM768` first, with classical X25519 /
   P-256 / P-384 fallback, on native TLS termination and outbound HTTPS, SMTP
   and PostgreSQL connections. The peer decides: a peer without ML-KEM
-  support negotiates a classical group.
+  support negotiates a classical group. (PostgreSQL and MongoDB TLS connections use `rustls` + `aws-lc-rs`.)
 - **Hybrid root-key sealing (`HybridMlKem768KeyProvider`, FIPS 203).**
   ML-KEM-768 shared secret and an Argon2id passphrase key combined with
   domain-separated SHA-256 before AES-256-GCM wraps the root key. Argon2
@@ -225,7 +225,7 @@ one (4.8 KB against 0.5 KB), which matters for cookies, headers
 
 ## Quickstart
 
-You need PostgreSQL and a recent stable Rust toolchain (or prebuilt release binaries from [GitHub Releases](https://github.com/hekatekey/hekatekey/releases); Linux `x86_64` and `aarch64` archives require **glibc 2.34 or newer**, compatible with Amazon Linux 2023, RHEL 9, Debian 12, and Ubuntu 22.04+).
+You need PostgreSQL (or MongoDB / Google Cloud Firestore Enterprise) and a recent stable Rust toolchain (or prebuilt release binaries from [GitHub Releases](https://github.com/hekatekey/hekatekey/releases); Linux `x86_64` and `aarch64` archives require **glibc 2.34 or newer**, compatible with Amazon Linux 2023, RHEL 9, Debian 12, and Ubuntu 22.04+).
 
 ```sh
 # Install from crates.io (installs the `hekatekey` binary):
@@ -234,11 +234,10 @@ cargo install hekatekey
 # Or build from source:
 cargo build --release -p hekatekey
 
-# Start local PostgreSQL + Mailpit (optional):
+# Start local PostgreSQL + Mailpit (creates user/db `hekatekey`):
 docker compose up -d
 
-createdb hekatekey
-echo 'database_url = "postgres://localhost/hekatekey"' > hekatekey.toml
+echo 'database_url = "postgres://hekatekey:hekatekey@127.0.0.1:5432/hekatekey"' > hekatekey.toml
 
 # Once: creates the first platform operator and organization, stores initial
 # settings, and seals a fresh root key under your passphrase.
@@ -251,7 +250,7 @@ hekatekey serve --bind 127.0.0.1:8080
 
 For unattended initialization, pass `hekatekey init --seed seed.toml` (see
 [docs/configuration.md](https://github.com/hekatekey/hekatekey/blob/main/docs/configuration.md)). Hekatekey reads **no environment
-variables** at runtime; every deployment setting lives in PostgreSQL and is
+variables** at runtime; every deployment setting lives in the database and is
 validated on write.
 
 ## Sealed Start
@@ -266,7 +265,7 @@ JWKS, introspection, and revocation work immediately, while token issuance and
 key rotation answer `503` until unsealed via `--unseal-passphrase-file <path>`
 or `POST /admin/unseal`.
 
-## Workspace Architecture (8 Crates)
+## Workspace Architecture (9 Crates)
 
 | Crate (`crates.io`) | Responsibility |
 |---|---|
@@ -274,7 +273,7 @@ or `POST /admin/unseal`.
 | [`hekatekey-identity`](https://crates.io/crates/hekatekey-identity) | Pure identity domain: types, rules, OAuth/OIDC/FAPI/SCIM/SSF logic, `aws-lc-rs` (JWS incl. `ML-DSA-65/87`) + RustCrypto `ml-kem` (`ML-KEM-768`) cryptography, storage traits (zero I/O). |
 | [`hekatekey-postgres`](https://crates.io/crates/hekatekey-postgres) | PostgreSQL storage implementations, schema migrations, settings, seal, and initialization. |
 | [`hekatekey-dynamodb`](https://github.com/hekatekey/hekatekey/tree/main/crates/hekatekey-dynamodb) | DynamoDB storage of the token path (optional). |
-| [`hekatekey-mongodb`](https://github.com/hekatekey/hekatekey/tree/main/crates/hekatekey-mongodb) | MongoDB storage: only its first stores so far, not usable yet. |
+| [`hekatekey-mongodb`](https://github.com/hekatekey/hekatekey/tree/main/crates/hekatekey-mongodb) | MongoDB / Google Cloud Firestore Enterprise storage backend (`mongodb://` and `mongodb+srv://`). |
 | [`hekatekey-storage-contract`](https://github.com/hekatekey/hekatekey/tree/main/crates/hekatekey-storage-contract) | The tests every storage implementation passes. |
 | [`hekatekey-resource`](https://crates.io/crates/hekatekey-resource) | Resource-server SDK (axum layer, JWT/introspection verification, DPoP, mTLS binding, RFC 9728 metadata). |
 | [`hekatekey-server`](https://crates.io/crates/hekatekey-server) | Embeddable HTTP server (`router`, `HekatekeyState`, Hekatekey hosted UI, Admin Console at `/console`, SMTP mailer). |

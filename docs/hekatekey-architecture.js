@@ -208,7 +208,7 @@
         ja: 'WebAuthn Passkeys、OIDC連携、SCIM 2.0、OIDF準拠テスト、Zero-JS画面、/console、Prometheus /metrics、Helmを環境変数ゼロで同梱。',
         zh: '内置 WebAuthn Passkeys、OIDC 联合登录、SCIM 2.0、OIDF 一致性测试、零 JS 页面、/console、Prometheus /metrics 与 Helm，零运行时环境变量。'
       },
-      file: 'crates/hekatekey-server/src/metrics.rs',
+      file: 'crates/hekatekey-server/src/telemetry.rs',
       code: 'GET /console           -> Agents, Sponsors, Kill Switch, PQC Keys\nGET /metrics           -> Native Prometheus OpenMetrics\nPOST /auth/passkeys/*  -> WebAuthn / FIDO2 on aws-lc-rs\nGET /oauth/broker/*    -> Google / Entra ID / Okta OIDC SSO'
     }
   ];

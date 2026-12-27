@@ -7,7 +7,7 @@ database are:
 
 | Input | How | Notes |
 |---|---|---|
-| Database connection | `--database-url <url>` or `database_url` in `hekatekey.toml` | `--config <path>` points at another file. The flag wins over the file. The scheme of the URL chooses the storage backend; PostgreSQL (`postgres://`) is the only one so far. |
+| Database connection | `--database-url <url>` or `database_url` in `hekatekey.toml` | `--config <path>` points at another file. The flag wins over the file. The scheme of the URL chooses the storage backend: PostgreSQL (`postgres://`) or MongoDB / Firestore Enterprise (`mongodb://`, `mongodb+srv://`). |
 | SMTP mailer | `[smtp]` in `hekatekey.toml` | Optional built-in SMTP mailer (STARTTLS, implicit TLS via `aws-lc-rs`, or plain local relay). |
 | Connections to other servers | `[outbound]` in `hekatekey.toml` | Optional: private certificate authorities, private hosts and proxies. See [Outbound connections](#outbound-connections). |
 | Listen address | `hekatekey serve --bind <addr:port>` | Default `127.0.0.1:8080`. On `SIGINT`/`SIGTERM`, the server drains connections (up to 20 seconds on both HTTP and TLS listeners) and background workers under a single 30-second shutdown budget (below the Helm chart's 45-second `terminationGracePeriodSeconds`), aborting any worker still running at the deadline with a warning naming it. |
@@ -20,7 +20,7 @@ database are:
 ## The configuration file
 
 `hekatekey.toml` (in the working directory, or `--config <path>`) holds only
-what cannot live in the database: how to reach PostgreSQL, the optional
+what cannot live in the database: how to reach PostgreSQL or MongoDB, the optional
 SMTP relay, how connections to other servers are made, and optional
 telemetry. Any other key is refused, and so is an unknown key inside a
 section.
@@ -52,13 +52,58 @@ allow_plaintext_ldap = false           # default
 
 The binary also clears libpq's `PG*` variables (`PGHOST`, `PGPASSWORD`, …) at start, so the driver cannot fill in what the URL leaves out: put host, user, password, database and `sslmode` in the URL.
 
+## Unattended initialization (`--seed`)
+
+`hekatekey init --seed seed.toml` (TOML or JSON, unknown fields rejected) provisions an empty database non-interactively in a single initialization run:
+
+```toml
+unseal_passphrase_file = "unseal.txt"  # relative to the seed file
+
+[operator]
+email = "ops@example.com"
+password_file = "op-password.txt"      # or inline `password` (prefer `password_file`)
+display_name = "Platform Operator"     # optional
+
+[organization]
+name = "Acme"
+# id = "019..."                        # optional UUID
+# members = [{ email = "ada@example.com", role = "admin" }]
+
+[settings]                             # optional initial global settings document
+issuer = "https://auth.example.com"
+publicUrl = "https://auth.example.com"
+secureCookies = true
+
+# Optional additional organizations, users, RFC 8707 resources, and OAuth clients:
+# [[organizations]]
+# name = "Secondary"
+# members = [{ email = "ops@example.com", role = "owner" }]
+# [[users]]
+# email = "ada@example.com"
+# password_file = "ada-password.txt"
+# [[resources]]
+# resource = "https://api.example.com"
+# name = "Example API"
+# [[clients]]
+# client_id = "wsc_example_client_0000001"
+# [clients.metadata]
+# client_name = "Web App"
+# redirect_uris = ["https://app.example.com/callback"]
+# grant_types = ["authorization_code", "refresh_token"]
+# response_types = ["code"]
+# token_endpoint_auth_method = "none"
+# [clients.policy]
+# firstParty = true
+# allOrganizations = true
+```
+
 ## Outbound connections
 
 Hekatekey connects to other servers for client metadata documents,
 `jwks_uri`, `request_uri`, `sector_identifier_uri`, trusted issuers'
 `jwksUri`, identity providers, LDAP directories, Shared Signals push, CIBA notifications and
 back-channel logout, and also for email, the breached-password check, the
-telemetry collector and PostgreSQL. The `[outbound]` section says how. It is
+telemetry collector, PostgreSQL, and MongoDB. The `[outbound]` section says how. It is
 read when the process starts, on every instance; it is not a setting, so no
 API can show or change it, and no administrator of a realm or an
 organization can widen it.
@@ -84,6 +129,7 @@ What applies to which connection:
 | SMTP relay of `[smtp]` | yes | no | allowed |
 | Mail server of an organization | yes | no | refused unless in `allowed_private_hosts` |
 | PostgreSQL | yes, added to the URL's own `sslrootcert`; the URL's `sslmode` decides whether the certificate is checked (`verify-ca`, `verify-full`) | no | allowed |
+| MongoDB / Firestore Enterprise | yes, merged with native system roots for `tls=true` / `mongodb+srv://` connections | no | allowed |
 
 ### Upgrading: the fields that moved here
 
@@ -239,10 +285,11 @@ organization's own (a representation read and written back would otherwise fix
 all of them), so it follows the deployment when that changes. Set it here to fix
 it.
 
-A sign-in that names no organization (`POST /auth/login`, passkeys, a client
+A sign-in that names no organization (`POST /auth/login` or a client
 of every organization outside a realm) takes the email only: user names belong
-to one organization. An account without an email signs in only where its
-organization is known.
+to one organization. Passkey sign-in (`POST /auth/passkeys/login/start`) uses
+discoverable credentials with an optional `organizationId` instead of an email.
+An account without an email signs in only where its organization is known.
 
 ### Brute-force protection
 

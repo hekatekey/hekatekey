@@ -1,6 +1,6 @@
 # HekateKey (`hekatekey.dev` · currently `hekatekey` v0.2.1 on crates.io)
 
-> Open-source identity, delegation, and kill-switch server for AI agents, MCP clients, and regulated APIs — one Apache-2.0 Rust binary over PostgreSQL, post-quantum by default.
+> Open-source identity, delegation, and kill-switch server for AI agents, MCP clients, and regulated APIs — one Apache-2.0 Rust binary over PostgreSQL or MongoDB / Firestore Enterprise, post-quantum by default.
 
 - Website: https://hekatekey.dev/ 
 - Brand & Media Kit: https://hekatekey.dev/brand.html

@@ -209,10 +209,12 @@ takes it in any case; in `/realms/{slug}` it is written as it was set.
 
 A request arriving on an organization's **custom domain** (the organization
 setting `customDomain`) behaves as if it named that organization, and the
-pages wear its theme. A name is one organization's. Hekatekey does not
-terminate TLS: point the name at the reverse proxy, give the proxy a
-certificate for it, and have the proxy pass the original `Host` header. The
-issuer, and so `iss` in tokens and responses, stays the configured one.
+pages wear its theme. A name is one organization's. While Hekatekey supports
+native TLS 1.3 (`--tls-cert`/`--tls-key` with `X25519MLKEM768` and optional
+mTLS) for a single certificate, multi-domain custom-domain deployments use a
+TLS-terminating reverse proxy that holds each domain's certificate and forwards
+the original `Host` header. The issuer, and so `iss` in tokens and responses,
+stays the configured one.
 
 ## Resources (RFC 8707)
 
