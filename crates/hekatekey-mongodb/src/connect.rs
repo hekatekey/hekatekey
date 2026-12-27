@@ -71,11 +71,15 @@ pub async fn options(url: &str, max_connections: u32) -> Result<ClientOptions, E
     options.retry_writes = Some(false);
     options.read_concern = Some(ReadConcern::majority());
     options.selection_criteria = Some(ReadPreference::Primary.into());
+    // Load-balanced endpoints (such as Firestore Enterprise with MongoDB
+    // compatibility) provide managed replicated durability under w=majority
+    // and do not document MongoDB's local journal flag (j=true).
+    let journal = (options.load_balanced != Some(true)).then_some(true);
     options.write_concern = Some(
         WriteConcern::builder()
             .w(Acknowledgment::Majority)
             .w_timeout(WRITE_TIMEOUT)
-            .journal(true)
+            .journal(journal)
             .build(),
     );
     options.max_pool_size = Some(max_connections);
@@ -174,5 +178,17 @@ mod tests {
         assert!(!has_transactions(&doc! { "isWritablePrimary": true }));
         assert!(has_transactions(&doc! { "setName": "rs0" }));
         assert!(has_transactions(&doc! { "msg": "isdbgrid" }));
+    }
+
+    #[tokio::test]
+    async fn load_balanced_connections_omit_journal() {
+        let options = options("mongodb://localhost/db?loadBalanced=true", 7)
+            .await
+            .unwrap();
+        assert_eq!(options.load_balanced, Some(true));
+        let concern = options.write_concern.unwrap();
+        assert_eq!(concern.w, Some(Acknowledgment::Majority));
+        assert_eq!(concern.w_timeout, Some(WRITE_TIMEOUT));
+        assert_eq!(concern.journal, None);
     }
 }
