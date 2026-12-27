@@ -62,7 +62,7 @@ async fn open() -> Option<(Stores, Guard)> {
         device: Arc::new(MongoDeviceAuthorizationStore::new(db())),
         backchannel: Arc::new(MongoBackchannelStore::new(db())),
         federated_identities: Arc::new(MongoFederatedIdentityStore::new(db())),
-        keycloak: None,
+        keycloak: Some(Arc::new(MongoKeycloakStore::new(db()))),
         ..hekatekey_postgres::storage(nowhere()).into()
     };
     Some((stores, Guard(test)))
@@ -214,6 +214,8 @@ async fn open_saml() -> Option<(SamlStores, Guard)> {
 }
 
 hekatekey_storage_contract::saml_contract!(open_saml);
+hekatekey_storage_contract::saml_keycloak_contract!(open_saml);
+hekatekey_storage_contract::keycloak_contract!(open);
 async fn open_webauthn() -> Option<(WebAuthnStores, Guard)> {
     let test = migrated().await?;
     let stores = WebAuthnStores {

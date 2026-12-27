@@ -1,0 +1,2751 @@
+//! Keycloak realms, client names, client scopes, roles, composites, role
+//! mappings, service accounts, and realm settings.
+//!
+//! Realm 1:1 settings (`realm_document`, `user_profile_config`, `mail_server`
+//! with its sealed password, and `client_scopes_seeded`) live in
+//! [`REALM_SETTINGS`] with zero secondary indexes, fail-closed inclusion
+//! projections, and `$set`/`$unset` partial updates only.
+//!
+//! Client Keycloak metadata (`keycloak_client_id`, `extras`,
+//! `client_scopes_initialized`) lives on [`OAUTH_CLIENTS`]; client names share
+//! `Unique { kind: "client_name" }` with OAuth client ids and SAML SP entity
+//! ids.
+//!
+//! Unbounded sets (`client_scopes`, `realm_default_scopes`,
+//! `client_scope_links`, `keycloak_roles`, `keycloak_role_composites`,
+//! `keycloak_role_mappings`, `service_accounts`, `service_account_groups`)
+//! live in their own collections. Every write to roles, composites, mappings,
+//! or service accounts bumps `authz_rev` via [`authorization_changed`], and
+//! reads that decide authorization run inside [`of_one_moment!`].
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use async_trait::async_trait;
+use futures_util::future::try_join;
+use futures_util::TryStreamExt;
+use hekatekey_core::Error;
+use hekatekey_identity::keycloak_admin_roles::{
+    broker_client_id, realm_management_client_id, AdminRole, BROKER, READ_TOKEN, REALM_MANAGEMENT,
+};
+use hekatekey_identity::keycloak_storage::{
+    BuiltinScope, ClientRefreshPolicy, ClientScopeRow, CredentialDates, KeycloakRealm,
+    KeycloakRole, KeycloakSession, KeycloakStore, RealmMailServer, RoleClaims, RoleHolder,
+    ServiceAccount, SessionPage, SessionQuery,
+};
+use hekatekey_identity::oauth_client::{ClientMetadata, ClientSource, NewOAuthClient};
+use hekatekey_identity::saml::name_id::persistent_attribute;
+use hekatekey_identity::session::SessionRule;
+use hekatekey_identity::session_lifetimes::ClientLifetimes;
+use mongodb::bson::{doc, Document};
+use serde_json::{json, Map, Value};
+use uuid::Uuid;
+
+use super::oauth_client::{create_client, name_value};
+use super::org::{authorization_changed, email_value, member_id};
+use super::signing_key::{sealed_document, sealed_from};
+use super::{
+    in_live_org, is_live_in, of_one_moment, require_org, CLIENT_SCOPES, CLIENT_SCOPE_LINKS,
+    CREDENTIALS, GROUPS, GROUP_MEMBERS, KEYCLOAK_ROLES, KEYCLOAK_ROLE_COMPOSITES,
+    KEYCLOAK_ROLE_MAPPINGS, MEMBERSHIPS, MFA, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES, ORGANIZATIONS,
+    PLATFORM_ADMINS, REALM_DEFAULT_SCOPES, REALM_SETTINGS, SAML_SERVICE_PROVIDERS,
+    SERVICE_ACCOUNTS, SERVICE_ACCOUNT_GROUPS, USERS, USER_ATTRIBUTES,
+};
+use crate::db::{db_error, micros, Db};
+use crate::transaction;
+use crate::tx::{Tx, TxError};
+use crate::unique::{hashed, Unique};
+use crate::value::{json, now, uuid, uuids, Fields};
+use crate::work::{Job, Pending};
+
+/// Collection owned by the SCIM store (`scim_users`), read here for account
+/// ownership queries.
+const SCIM_USERS_COLLECTION: &str = "scim_users";
+
+const CHUNK: usize = 500;
+const DELETED_BATCH: i64 = 50;
+
+/// Sentinel error message used inside a transaction to abort cleanly on a
+/// concurrent duplicate unique claim when the trait method returns `Ok(false)`.
+const TAKEN_SENTINEL: &str = "keycloak unique value already claimed";
+
+fn taken_error() -> Error {
+    Error::bad_request(TAKEN_SENTINEL)
+}
+
+fn map_taken(result: Result<bool, Error>) -> Result<bool, Error> {
+    match result {
+        Err(Error::Validation { ref message, .. }) if message == TAKEN_SENTINEL => Ok(false),
+        other => other,
+    }
+}
+
+/// Fail-closed inclusion projections for [`REALM_SETTINGS`]. Non-secret reads
+/// never fetch `mail_server`.
+fn realm_document_projection() -> Document {
+    doc! { "_id": 1, "realm_document": 1 }
+}
+
+fn user_profile_projection() -> Document {
+    doc! { "_id": 1, "user_profile_config": 1 }
+}
+
+fn mail_server_projection() -> Document {
+    doc! { "_id": 1, "mail_server": 1 }
+}
+
+fn id_only_projection() -> Document {
+    doc! { "_id": 1 }
+}
+
+fn scope_name_value<'a>(org_and_name: &'a [&'a str]) -> Unique<'a> {
+    Unique {
+        kind: "client_scope",
+        value: org_and_name,
+    }
+}
+
+fn service_account_client_value<'a>(client_id: &'a [&'a str]) -> Unique<'a> {
+    Unique {
+        kind: "service_account_client",
+        value: client_id,
+    }
+}
+
+fn service_account_username_value<'a>(org_and_username: &'a [&'a str]) -> Unique<'a> {
+    Unique {
+        kind: "service_account_username",
+        value: org_and_username,
+    }
+}
+
+/// Claim or release a role's unique name. Realm roles and client roles use
+/// distinct prefixes (`"realm"` vs `"client"`) so no client id can collide
+/// with a realm role.
+async fn role_name_owner(
+    tx: &mut Tx,
+    org_id: Uuid,
+    client_id: Option<&str>,
+    name: &str,
+) -> Result<Option<String>, TxError> {
+    let org = org_id.to_string();
+    match client_id {
+        None => {
+            Unique {
+                kind: "keycloak_role",
+                value: &[&org, "realm", name],
+            }
+            .owner_in(tx)
+            .await
+        }
+        Some(client) => {
+            Unique {
+                kind: "keycloak_role",
+                value: &[&org, "client", client, name],
+            }
+            .owner_in(tx)
+            .await
+        }
+    }
+}
+
+async fn claim_role_name(
+    tx: &mut Tx,
+    org_id: Uuid,
+    client_id: Option<&str>,
+    name: &str,
+    role_id: Uuid,
+) -> Result<(), TxError> {
+    let (org, owner) = (org_id.to_string(), role_id.to_string());
+    match client_id {
+        None => {
+            Unique {
+                kind: "keycloak_role",
+                value: &[&org, "realm", name],
+            }
+            .claim(tx, &owner, taken_error)
+            .await
+        }
+        Some(client) => {
+            Unique {
+                kind: "keycloak_role",
+                value: &[&org, "client", client, name],
+            }
+            .claim(tx, &owner, taken_error)
+            .await
+        }
+    }
+}
+
+async fn release_role_name(
+    tx: &mut Tx,
+    org_id: Uuid,
+    client_id: Option<&str>,
+    name: &str,
+    role_id: Uuid,
+) -> Result<(), TxError> {
+    let (org, owner) = (org_id.to_string(), role_id.to_string());
+    match client_id {
+        None => {
+            Unique {
+                kind: "keycloak_role",
+                value: &[&org, "realm", name],
+            }
+            .release(tx, &owner)
+            .await
+        }
+        Some(client) => {
+            Unique {
+                kind: "keycloak_role",
+                value: &[&org, "client", client, name],
+            }
+            .release(tx, &owner)
+            .await
+        }
+    }
+}
+
+fn default_scope_id(org_id: Uuid, scope_id: Uuid) -> String {
+    format!("{org_id}:{scope_id}")
+}
+
+fn client_scope_link_id(client_id: &str, scope_id: Uuid) -> String {
+    format!("{}:{scope_id}", hashed(&[client_id]))
+}
+
+fn composite_id(parent: Uuid, child: Uuid) -> String {
+    format!("{parent}:{child}")
+}
+
+fn holder_parts(holder: RoleHolder) -> (&'static str, &'static str, Uuid) {
+    match holder {
+        RoleHolder::User(id) => ("u", "user", id),
+        RoleHolder::ServiceAccount(id) => ("s", "service_account", id),
+        RoleHolder::Group(id) => ("g", "group", id),
+    }
+}
+
+fn role_mapping_id(holder: RoleHolder, role_id: Uuid) -> String {
+    let (prefix, _, id) = holder_parts(holder);
+    format!("{prefix}:{id}:{role_id}")
+}
+
+fn service_account_group_id(user_id: Uuid, group_id: Uuid) -> String {
+    format!("{user_id}:{group_id}")
+}
+
+fn no_client(client_id: &str) -> Error {
+    Error::not_found("Client", client_id)
+}
+
+fn no_scope(scope_id: Uuid) -> Error {
+    Error::not_found("ClientScope", scope_id.to_string())
+}
+
+fn scope_from(document: &Document) -> Result<ClientScopeRow, Error> {
+    Ok(ClientScopeRow {
+        scope_id: document.uuid("_id")?,
+        name: document.text("name")?,
+        representation: document.json("representation")?,
+    })
+}
+
+fn role_from(document: &Document) -> Result<KeycloakRole, Error> {
+    Ok(KeycloakRole {
+        role_id: document.uuid("_id")?,
+        client_id: document.opt_text("client_id")?,
+        name: document.text("name")?,
+        description: document.opt_text("description")?,
+        attributes: document.json("attributes")?,
+    })
+}
+
+fn service_account_from(document: &Document) -> Result<ServiceAccount, Error> {
+    Ok(ServiceAccount {
+        user_id: document.uuid("_id")?,
+        client_id: document.text("client_id")?,
+        username: document.text("username")?,
+        enabled: document.flag("enabled")?,
+        first_name: document.opt_text("first_name")?,
+        last_name: document.opt_text("last_name")?,
+        attributes: document.json("attributes")?,
+        created_at: document.at("created_at")?,
+    })
+}
+
+fn realm_from(document: &Document) -> Result<KeycloakRealm, Error> {
+    Ok(KeycloakRealm {
+        org_id: document.uuid("_id")?,
+        name: document.text("name")?,
+        slug: document.opt_text("slug")?,
+        suspended: document.opt_at("suspended_at")?.is_some(),
+        tokens_not_before: document.opt_at("tokens_not_before")?,
+    })
+}
+
+fn mail_server_from(document: &Document) -> Result<Option<RealmMailServer>, Error> {
+    let Some(mail) = document.opt("mail_server", |v| v.as_document().cloned())? else {
+        return Ok(None);
+    };
+    let fields: Map<String, Value> = mail.json("fields")?;
+    let password = mail
+        .opt("password", |v| v.as_document().cloned())?
+        .as_ref()
+        .map(sealed_from)
+        .transpose()?;
+    Ok(Some(RealmMailServer { fields, password }))
+}
+
+/// Apply a partial `$set` / `$unset` update to [`REALM_SETTINGS`] inside `tx`,
+/// inserting the document if absent without overwriting sibling fields.
+async fn update_realm_settings(
+    tx: &mut Tx,
+    org_id: Uuid,
+    set: Document,
+    unset: Option<Document>,
+) -> Result<(), TxError> {
+    let mut set = set;
+    set.insert("updated_at", micros(now()));
+    let existing = tx
+        .find(REALM_SETTINGS, doc! { "_id": uuid(org_id) })
+        .await?
+        .is_some();
+    if existing {
+        let mut update = doc! { "$set": set };
+        if let Some(unset) = unset {
+            update.insert("$unset", unset);
+        }
+        tx.update(REALM_SETTINGS, uuid(org_id), update).await?;
+    } else if unset.is_none() {
+        let mut document = set;
+        document.insert("_id", uuid(org_id));
+        tx.insert_missing(REALM_SETTINGS, document).await?;
+    }
+    Ok(())
+}
+
+/// Delete a role document and its unique key, composites, and role mappings
+/// inside `tx`.
+async fn delete_role_in(tx: &mut Tx, org_id: Uuid, role: &Document) -> Result<(), TxError> {
+    let role_id = role.uuid("_id")?;
+    let client_id = role.opt_text("client_id")?;
+    let name = role.text("name")?;
+    release_role_name(tx, org_id, client_id.as_deref(), &name, role_id).await?;
+    tx.delete(KEYCLOAK_ROLES, doc! { "_id": uuid(role_id) })
+        .await?;
+    tx.delete(
+        KEYCLOAK_ROLE_COMPOSITES,
+        doc! { "parent_id": uuid(role_id) },
+    )
+    .await?;
+    tx.delete(KEYCLOAK_ROLE_COMPOSITES, doc! { "child_id": uuid(role_id) })
+        .await?;
+    tx.delete(
+        KEYCLOAK_ROLE_MAPPINGS,
+        doc! { "org_id": uuid(org_id), "role_id": uuid(role_id) },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Delete a service account document and its unique keys, group memberships,
+/// and role mappings inside `tx`.
+async fn delete_service_account_in(
+    tx: &mut Tx,
+    org_id: Uuid,
+    account: &Document,
+) -> Result<(), TxError> {
+    let user_id = account.uuid("_id")?;
+    let client_id = account.text("client_id")?;
+    let username = account.text("username")?;
+    let (org, owner) = (org_id.to_string(), user_id.to_string());
+    service_account_client_value(&[&client_id])
+        .release(tx, &owner)
+        .await?;
+    service_account_username_value(&[&org, &username])
+        .release(tx, &owner)
+        .await?;
+    tx.delete(SERVICE_ACCOUNTS, doc! { "_id": uuid(user_id) })
+        .await?;
+    tx.delete(SERVICE_ACCOUNT_GROUPS, doc! { "user_id": uuid(user_id) })
+        .await?;
+    tx.delete(
+        KEYCLOAK_ROLE_MAPPINGS,
+        doc! {
+            "org_id": uuid(org_id),
+            "holder_kind": "service_account",
+            "holder_id": uuid(user_id),
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Delete a client's service account, if it has one, bumping `authz_rev` when
+/// the organization still exists. Returns whether one was deleted.
+pub(crate) async fn delete_client_service_account(
+    tx: &mut Tx,
+    org_id: Uuid,
+    client_id: &str,
+) -> Result<bool, TxError> {
+    let Some(owner) = service_account_client_value(&[client_id])
+        .owner_in(tx)
+        .await?
+    else {
+        return Ok(false);
+    };
+    let user_id = Uuid::parse_str(&owner)
+        .map_err(|_| Error::Database("the owner of a unique service_account_client".into()))?;
+    let Some(account) = tx
+        .find(
+            SERVICE_ACCOUNTS,
+            doc! { "_id": uuid(user_id), "org_id": uuid(org_id) },
+        )
+        .await?
+    else {
+        return Ok(false);
+    };
+    delete_service_account_in(tx, org_id, &account).await?;
+    let _ = authorization_changed(tx, org_id).await;
+    Ok(true)
+}
+
+/// Delete every role belonging to `client_id` (OAuth client id or
+/// `"saml:<sp_id>"`) inside `tx`. Returns whether any role was deleted.
+pub(crate) async fn delete_client_roles(
+    tx: &mut Tx,
+    org_id: Uuid,
+    client_id: &str,
+) -> Result<bool, TxError> {
+    let roles = tx
+        .list(
+            KEYCLOAK_ROLES,
+            doc! { "org_id": uuid(org_id), "client_id": client_id },
+        )
+        .await?;
+    if roles.is_empty() {
+        return Ok(false);
+    }
+    for role in &roles {
+        delete_role_in(tx, org_id, role).await?;
+    }
+    let _ = authorization_changed(tx, org_id).await;
+    Ok(true)
+}
+
+/// Delete all Keycloak records owned by an OAuth client inside the transaction
+/// that deletes the client.
+pub(crate) async fn delete_client_data(
+    tx: &mut Tx,
+    org_id: Uuid,
+    client_id: &str,
+) -> Result<(), TxError> {
+    delete_client_service_account(tx, org_id, client_id).await?;
+    tx.delete(
+        CLIENT_SCOPE_LINKS,
+        doc! { "org_id": uuid(org_id), "client_id": client_id },
+    )
+    .await?;
+    delete_client_roles(tx, org_id, client_id).await?;
+    Ok(())
+}
+
+/// Delete client scopes, roles, and service accounts of a deleted organization
+/// while releasing their `unique` documents, for [`Job::Organization`].
+pub(crate) async fn delete_org_keycloak(
+    db: &Db,
+    org_id: Uuid,
+    work: &Pending,
+) -> Result<(), Error> {
+    // 1. Client scopes.
+    loop {
+        let batch: Vec<Document> = db
+            .collection::<Document>(CLIENT_SCOPES)
+            .find(doc! { "org_id": uuid(org_id) })
+            .projection(id_only_projection())
+            .limit(DELETED_BATCH)
+            .await
+            .map_err(db_error)?
+            .try_collect()
+            .await
+            .map_err(db_error)?;
+        if batch.is_empty() {
+            break;
+        }
+        let ids: Vec<Uuid> = batch
+            .iter()
+            .map(|doc| doc.uuid("_id"))
+            .collect::<Result<_, _>>()?;
+        transaction!(db, |tx| {
+            work.require(tx).await?;
+            let org = org_id.to_string();
+            for scope_id in &ids {
+                if let Some(scope) = tx
+                    .find(CLIENT_SCOPES, doc! { "_id": uuid(*scope_id) })
+                    .await?
+                {
+                    let name = scope.text("name")?;
+                    scope_name_value(&[&org, &name])
+                        .release(tx, &scope_id.to_string())
+                        .await?;
+                    tx.delete(CLIENT_SCOPES, doc! { "_id": uuid(*scope_id) })
+                        .await?;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    // 2. Roles.
+    loop {
+        let batch: Vec<Document> = db
+            .collection::<Document>(KEYCLOAK_ROLES)
+            .find(doc! { "org_id": uuid(org_id) })
+            .projection(id_only_projection())
+            .limit(DELETED_BATCH)
+            .await
+            .map_err(db_error)?
+            .try_collect()
+            .await
+            .map_err(db_error)?;
+        if batch.is_empty() {
+            break;
+        }
+        let ids: Vec<Uuid> = batch
+            .iter()
+            .map(|doc| doc.uuid("_id"))
+            .collect::<Result<_, _>>()?;
+        transaction!(db, |tx| {
+            work.require(tx).await?;
+            for role_id in &ids {
+                if let Some(role) = tx
+                    .find(KEYCLOAK_ROLES, doc! { "_id": uuid(*role_id) })
+                    .await?
+                {
+                    delete_role_in(tx, org_id, &role).await?;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    // 3. Service accounts.
+    loop {
+        let batch: Vec<Document> = db
+            .collection::<Document>(SERVICE_ACCOUNTS)
+            .find(doc! { "org_id": uuid(org_id) })
+            .projection(id_only_projection())
+            .limit(DELETED_BATCH)
+            .await
+            .map_err(db_error)?
+            .try_collect()
+            .await
+            .map_err(db_error)?;
+        if batch.is_empty() {
+            break;
+        }
+        let ids: Vec<Uuid> = batch
+            .iter()
+            .map(|doc| doc.uuid("_id"))
+            .collect::<Result<_, _>>()?;
+        transaction!(db, |tx| {
+            work.require(tx).await?;
+            for user_id in &ids {
+                if let Some(account) = tx
+                    .find(SERVICE_ACCOUNTS, doc! { "_id": uuid(*user_id) })
+                    .await?
+                {
+                    delete_service_account_in(tx, org_id, &account).await?;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// Ensure the bearer-only client used to hold built-in realm roles exists in
+/// `org_id` and carries Keycloak client name `name`.
+async fn ensure_roles_client(
+    tx: &mut Tx,
+    org_id: Uuid,
+    client_id: &str,
+    name: &str,
+) -> Result<(), TxError> {
+    let org = org_id.to_string();
+    match tx.find(OAUTH_CLIENTS, doc! { "_id": client_id }).await? {
+        Some(existing) => {
+            if existing.uuid("org_id")? != org_id {
+                return Err(no_client(client_id).into());
+            }
+        }
+        None => {
+            let metadata = ClientMetadata::from_json(&json!({
+                "client_name": format!("${{client_{name}}}"),
+                "grant_types": [],
+                "response_types": [],
+                "token_endpoint_auth_method": "client_secret_basic"
+            }))
+            .map_err(|e| Error::Internal(format!("the {name} client: {}", e.description)))?;
+            let new = NewOAuthClient {
+                client_id: client_id.to_string(),
+                org_id,
+                metadata,
+                source: ClientSource::Admin,
+                secret_hash: None,
+                sealed_secret: None,
+                secret_expires_at: None,
+                registration_token_hash: None,
+                created_by: None,
+            };
+            create_client(tx, &new).await?;
+        }
+    }
+    let client = tx
+        .find(OAUTH_CLIENTS, doc! { "_id": client_id })
+        .await?
+        .ok_or_else(|| no_client(client_id))?;
+    if client.opt_text("keycloak_client_id")?.as_deref() != Some(name) {
+        if name != client_id {
+            let value = [org.as_str(), name];
+            if name_value(&value).owner_in(tx).await?.is_none() {
+                name_value(&value)
+                    .claim(tx, client_id, || {
+                        Error::Database(format!("the client name {name:?} is taken"))
+                    })
+                    .await?;
+            }
+        }
+        tx.update(
+            OAUTH_CLIENTS,
+            client_id,
+            doc! { "$set": { "keycloak_client_id": name } },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Expand the role ids held by `user_id` (a member or a service account) in
+/// `org_id`, inside a snapshot transaction guarded by [`of_one_moment!`].
+async fn expand_roles_in(
+    tx: &mut Tx,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<Vec<KeycloakRole>, TxError> {
+    let org_b = uuid(org_id);
+    let user_b = uuid(user_id);
+    // 1. Direct groups (member or service account).
+    let member_groups = tx
+        .list(GROUP_MEMBERS, doc! { "org_id": &org_b, "user_id": &user_b })
+        .await?;
+    let sa_groups = tx
+        .list(
+            SERVICE_ACCOUNT_GROUPS,
+            doc! { "org_id": &org_b, "user_id": &user_b },
+        )
+        .await?;
+    let mut all_groups = HashSet::new();
+    for doc in member_groups.iter().chain(&sa_groups) {
+        all_groups.insert(doc.uuid("group_id")?);
+    }
+    // 2. Ancestor groups (cycle-safe).
+    if !all_groups.is_empty() {
+        let org_groups = tx.list(GROUPS, doc! { "org_id": &org_b }).await?;
+        let mut parents: HashMap<Uuid, Option<Uuid>> = HashMap::with_capacity(org_groups.len());
+        for group in &org_groups {
+            parents.insert(group.uuid("_id")?, group.opt_uuid("parent_group_id")?);
+        }
+        let mut stack: Vec<Uuid> = all_groups.iter().copied().collect();
+        while let Some(gid) = stack.pop() {
+            if let Some(Some(parent)) = parents.get(&gid) {
+                if all_groups.insert(*parent) {
+                    stack.push(*parent);
+                }
+            }
+        }
+    }
+    // 3. Direct role mappings (user/service account + all groups).
+    let mut held = HashSet::new();
+    let direct_user = tx
+        .list(
+            KEYCLOAK_ROLE_MAPPINGS,
+            doc! {
+                "org_id": &org_b,
+                "holder_id": &user_b,
+                "holder_kind": { "$in": ["user", "service_account"] },
+            },
+        )
+        .await?;
+    for mapping in &direct_user {
+        held.insert(mapping.uuid("role_id")?);
+    }
+    if !all_groups.is_empty() {
+        let group_ids: Vec<Uuid> = all_groups.into_iter().collect();
+        for chunk in group_ids.chunks(CHUNK) {
+            let group_mappings = tx
+                .list(
+                    KEYCLOAK_ROLE_MAPPINGS,
+                    doc! {
+                        "org_id": &org_b,
+                        "holder_kind": "group",
+                        "holder_id": { "$in": uuids(chunk.iter().copied()) },
+                    },
+                )
+                .await?;
+            for mapping in &group_mappings {
+                held.insert(mapping.uuid("role_id")?);
+            }
+        }
+    }
+    if held.is_empty() {
+        return Ok(Vec::new());
+    }
+    // 4. Composite role closure (cycle-safe).
+    let edges = tx
+        .list(KEYCLOAK_ROLE_COMPOSITES, doc! { "org_id": &org_b })
+        .await?;
+    if !edges.is_empty() {
+        let mut children: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+        for edge in &edges {
+            children
+                .entry(edge.uuid("parent_id")?)
+                .or_default()
+                .push(edge.uuid("child_id")?);
+        }
+        let mut stack: Vec<Uuid> = held.iter().copied().collect();
+        while let Some(parent) = stack.pop() {
+            if let Some(kids) = children.get(&parent) {
+                for &child in kids {
+                    if held.insert(child) {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+    }
+    // 5. Fetch the roles that still exist in `org_id`.
+    let role_ids: Vec<Uuid> = held.into_iter().collect();
+    let mut roles = Vec::with_capacity(role_ids.len());
+    for chunk in role_ids.chunks(CHUNK) {
+        let docs = tx
+            .list(
+                KEYCLOAK_ROLES,
+                doc! {
+                    "_id": { "$in": uuids(chunk.iter().copied()) },
+                    "org_id": &org_b,
+                },
+            )
+            .await?;
+        for doc in &docs {
+            roles.push(role_from(doc)?);
+        }
+    }
+    Ok(roles)
+}
+
+#[derive(Clone, Debug)]
+pub struct MongoKeycloakStore {
+    db: Db,
+}
+
+impl MongoKeycloakStore {
+    pub fn new(db: Db) -> Self {
+        Self { db }
+    }
+
+    async fn org_is_live(&self, org_id: Uuid) -> Result<bool, Error> {
+        let found = self
+            .db
+            .authorizing_read_projected(ORGANIZATIONS, uuid(org_id), id_only_projection())
+            .await?;
+        Ok(found.is_some())
+    }
+}
+
+#[async_trait]
+impl KeycloakStore for MongoKeycloakStore {
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn hekatekey_client_id(
+        &self,
+        org_id: Uuid,
+        keycloak_client_id: &str,
+    ) -> Result<Option<String>, Error> {
+        let org = org_id.to_string();
+        let value = [org.as_str(), keycloak_client_id];
+        let found = name_value(&value)
+            .find_named(&self.db, OAUTH_CLIENTS, |doc| {
+                Ok(doc.uuid("org_id")? == org_id
+                    && doc.opt_text("keycloak_client_id")?.as_deref() == Some(keycloak_client_id))
+            })
+            .await?;
+        let found = in_live_org(&self.db, found).await?;
+        found.map(|doc| doc.text("_id")).transpose()
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn keycloak_client_ids(&self, org_id: Uuid) -> Result<HashMap<String, String>, Error> {
+        let (live, docs) = try_join(
+            self.org_is_live(org_id),
+            self.db.list_projected(
+                OAUTH_CLIENTS,
+                doc! { "org_id": uuid(org_id) },
+                doc! { "_id": 1, "keycloak_client_id": 1 },
+            ),
+        )
+        .await?;
+        if !live {
+            return Ok(HashMap::new());
+        }
+        let mut map = HashMap::new();
+        for doc in &docs {
+            if let Some(kc_id) = doc.opt_text("keycloak_client_id")? {
+                map.insert(doc.text("_id")?, kc_id);
+            }
+        }
+        Ok(map)
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn set_keycloak_client_id(
+        &self,
+        org_id: Uuid,
+        keycloak_client_id: &str,
+        client_id: &str,
+    ) -> Result<bool, Error> {
+        let result = transaction!(&self.db, |tx| {
+            if tx
+                .find(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
+                .await?
+                .is_none()
+            {
+                return Err(no_client(client_id).into());
+            }
+            let Some(client) = tx
+                .find(
+                    OAUTH_CLIENTS,
+                    doc! { "_id": client_id, "org_id": uuid(org_id) },
+                )
+                .await?
+            else {
+                return Err(no_client(client_id).into());
+            };
+            let old = client.opt_text("keycloak_client_id")?;
+            if old.as_deref() == Some(keycloak_client_id) {
+                return Ok(true);
+            }
+            let org = org_id.to_string();
+            if keycloak_client_id != client_id {
+                let new_val = [org.as_str(), keycloak_client_id];
+                let new_name = name_value(&new_val);
+                if let Some(owner) = new_name.owner_in(tx).await? {
+                    if owner != client_id {
+                        return Ok(false);
+                    }
+                } else {
+                    new_name.claim(tx, client_id, taken_error).await?;
+                }
+            }
+            if let Some(old_name) = old {
+                if old_name != client_id {
+                    let old_val = [org.as_str(), old_name.as_str()];
+                    name_value(&old_val).release(tx, client_id).await?;
+                }
+            }
+            tx.update(
+                OAUTH_CLIENTS,
+                client_id,
+                doc! { "$set": { "keycloak_client_id": keycloak_client_id } },
+            )
+            .await?;
+            Ok(true)
+        });
+        map_taken(result)
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %user_id))]
+    async fn role_claims(&self, org_id: Uuid, user_id: Uuid) -> Result<RoleClaims, Error> {
+        let found = of_one_moment!(&self.db, org_id, |tx| {
+            let roles = expand_roles_in(tx, org_id, user_id).await?;
+            let mut oauth_ids = Vec::new();
+            let mut saml_ids = Vec::new();
+            for role in &roles {
+                if let Some(cid) = &role.client_id {
+                    if let Some(sp_id) = cid
+                        .strip_prefix("saml:")
+                        .and_then(|rest| Uuid::parse_str(rest).ok())
+                    {
+                        saml_ids.push(sp_id);
+                    } else {
+                        oauth_ids.push(cid.clone());
+                    }
+                }
+            }
+            oauth_ids.sort();
+            oauth_ids.dedup();
+            saml_ids.sort();
+            saml_ids.dedup();
+
+            let mut client_names: HashMap<String, String> = HashMap::new();
+            for chunk in oauth_ids.chunks(CHUNK) {
+                let docs = tx
+                    .list(
+                        OAUTH_CLIENTS,
+                        doc! { "_id": { "$in": chunk }, "org_id": uuid(org_id) },
+                    )
+                    .await?;
+                for doc in &docs {
+                    if let Some(kc) = doc.opt_text("keycloak_client_id")? {
+                        client_names.insert(doc.text("_id")?, kc);
+                    }
+                }
+            }
+            for chunk in saml_ids.chunks(CHUNK) {
+                let docs = tx
+                    .list(
+                        SAML_SERVICE_PROVIDERS,
+                        doc! {
+                            "_id": { "$in": uuids(chunk.iter().copied()) },
+                            "org_id": uuid(org_id),
+                        },
+                    )
+                    .await?;
+                for doc in &docs {
+                    let sp_id = doc.uuid("_id")?;
+                    client_names.insert(format!("saml:{sp_id}"), doc.text("entity_id")?);
+                }
+            }
+            Ok((roles, client_names))
+        })?;
+        let Some((roles, client_names)) = found else {
+            return Ok(RoleClaims::default());
+        };
+        let mut realm_set = BTreeSet::new();
+        let mut client_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for role in roles {
+            match role.client_id {
+                None => {
+                    realm_set.insert(role.name);
+                }
+                Some(cid) => {
+                    let display = client_names.get(&cid).cloned().unwrap_or(cid);
+                    client_sets.entry(display).or_default().insert(role.name);
+                }
+            }
+        }
+        Ok(RoleClaims {
+            realm: realm_set.into_iter().collect(),
+            clients: client_sets
+                .into_iter()
+                .map(|(k, v)| (k, v.into_iter().collect()))
+                .collect(),
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %user_id))]
+    async fn effective_roles(&self, org_id: Uuid, user_id: Uuid) -> Result<HashSet<Uuid>, Error> {
+        let found = of_one_moment!(&self.db, org_id, |tx| {
+            expand_roles_in(tx, org_id, user_id).await
+        })?;
+        Ok(found
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.role_id)
+            .collect())
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn keycloak_client_id(
+        &self,
+        org_id: Uuid,
+        client_id: &str,
+    ) -> Result<Option<String>, Error> {
+        let (live, client) = try_join(
+            self.org_is_live(org_id),
+            self.db.authorizing_read_projected(
+                OAUTH_CLIENTS,
+                client_id,
+                doc! { "_id": 1, "org_id": 1, "keycloak_client_id": 1 },
+            ),
+        )
+        .await?;
+        let Some(client) = client.filter(|_| live) else {
+            return Ok(None);
+        };
+        if client.uuid("org_id")? != org_id {
+            return Ok(None);
+        }
+        client.opt_text("keycloak_client_id")
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %user_id))]
+    async fn group_paths(&self, org_id: Uuid, user_id: Uuid) -> Result<Vec<String>, Error> {
+        let found = of_one_moment!(&self.db, org_id, |tx| {
+            let org_b = uuid(org_id);
+            let user_b = uuid(user_id);
+            let member_groups = tx
+                .list(GROUP_MEMBERS, doc! { "org_id": &org_b, "user_id": &user_b })
+                .await?;
+            let sa_groups = tx
+                .list(
+                    SERVICE_ACCOUNT_GROUPS,
+                    doc! { "org_id": &org_b, "user_id": &user_b },
+                )
+                .await?;
+            let mut direct = HashSet::new();
+            for doc in member_groups.iter().chain(&sa_groups) {
+                direct.insert(doc.uuid("group_id")?);
+            }
+            if direct.is_empty() {
+                return Ok(Vec::new());
+            }
+            let groups = tx.list(GROUPS, doc! { "org_id": &org_b }).await?;
+            let mut by_id: HashMap<Uuid, (String, Option<Uuid>)> =
+                HashMap::with_capacity(groups.len());
+            for group in &groups {
+                by_id.insert(
+                    group.uuid("_id")?,
+                    (group.text("name")?, group.opt_uuid("parent_group_id")?),
+                );
+            }
+            let mut paths = Vec::with_capacity(direct.len());
+            for gid in direct {
+                let mut segments = Vec::new();
+                let mut visited = HashSet::new();
+                let mut current = Some(gid);
+                let mut valid = true;
+                while let Some(id) = current {
+                    if !visited.insert(id) {
+                        valid = false;
+                        break;
+                    }
+                    let Some((name, parent)) = by_id.get(&id) else {
+                        valid = false;
+                        break;
+                    };
+                    segments.push(name.as_str());
+                    current = *parent;
+                }
+                if valid && !segments.is_empty() {
+                    segments.reverse();
+                    paths.push(format!("/{}", segments.join("/")));
+                }
+            }
+            paths.sort();
+            Ok(paths)
+        })?;
+        Ok(found.unwrap_or_default())
+    }
+
+    #[tracing::instrument(skip(self))]
+    async fn client_origin_sources(
+        &self,
+        client_id: &str,
+    ) -> Result<(Vec<String>, Vec<String>), Error> {
+        let (client, policy) = try_join(
+            self.db.authorizing_read_projected(
+                OAUTH_CLIENTS,
+                client_id,
+                doc! { "_id": 1, "org_id": 1, "metadata": 1 },
+            ),
+            self.db.authorizing_read_projected(
+                OAUTH_CLIENT_POLICIES,
+                client_id,
+                doc! { "_id": 1, "web_origins": 1 },
+            ),
+        )
+        .await?;
+        let Some(client) = in_live_org(&self.db, client).await? else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let metadata: Value = client.json("metadata")?;
+        let redirects: Vec<String> = metadata
+            .get("redirect_uris")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let web_origins = match policy {
+            Some(policy) => policy
+                .opt("web_origins", |value| {
+                    value
+                        .as_array()?
+                        .iter()
+                        .map(|s| s.as_str().map(str::to_string))
+                        .collect::<Option<Vec<_>>>()
+                })?
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        Ok((redirects, web_origins))
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn realm_document(&self, org_id: Uuid) -> Result<Value, Error> {
+        let (live, settings) = try_join(
+            self.org_is_live(org_id),
+            self.db.read_projected(
+                REALM_SETTINGS,
+                doc! { "_id": uuid(org_id) },
+                realm_document_projection(),
+            ),
+        )
+        .await?;
+        let Some(settings) = settings.filter(|_| live) else {
+            return Ok(Value::Object(Map::new()));
+        };
+        Ok(settings
+            .opt_json("realm_document")?
+            .unwrap_or_else(|| Value::Object(Map::new())))
+    }
+
+    #[tracing::instrument(skip(self, document), fields(%org_id))]
+    async fn set_realm_document(&self, org_id: Uuid, document: &Value) -> Result<(), Error> {
+        let encoded = json(document)?;
+        transaction!(&self.db, |tx| {
+            require_org(tx, org_id).await?;
+            update_realm_settings(tx, org_id, doc! { "realm_document": &encoded }, None).await
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn realm_mail_server(&self, org_id: Uuid) -> Result<Option<RealmMailServer>, Error> {
+        let (live, settings) = try_join(
+            self.org_is_live(org_id),
+            self.db.authorizing_read_projected(
+                REALM_SETTINGS,
+                uuid(org_id),
+                mail_server_projection(),
+            ),
+        )
+        .await?;
+        let Some(settings) = settings.filter(|_| live) else {
+            return Ok(None);
+        };
+        mail_server_from(&settings)
+    }
+
+    #[tracing::instrument(skip(self, server), fields(%org_id))]
+    async fn set_realm_mail_server(
+        &self,
+        org_id: Uuid,
+        server: Option<&RealmMailServer>,
+    ) -> Result<(), Error> {
+        let encoded = match server {
+            Some(server) => Some(doc! {
+                "fields": json(&server.fields)?,
+                "password": server.password.as_ref().map(sealed_document),
+            }),
+            None => None,
+        };
+        transaction!(&self.db, |tx| {
+            require_org(tx, org_id).await?;
+            match &encoded {
+                Some(mail) => {
+                    update_realm_settings(tx, org_id, doc! { "mail_server": mail.clone() }, None)
+                        .await
+                }
+                None => {
+                    update_realm_settings(tx, org_id, doc! {}, Some(doc! { "mail_server": "" }))
+                        .await
+                }
+            }
+        })
+    }
+
+    #[tracing::instrument(skip(self, builtins), fields(%org_id))]
+    async fn seed_client_scopes(
+        &self,
+        org_id: Uuid,
+        builtins: &[BuiltinScope],
+    ) -> Result<(), Error> {
+        let ids: Vec<Uuid> = (0..builtins.len()).map(|_| Uuid::now_v7()).collect();
+        let encoded: Vec<String> = builtins
+            .iter()
+            .map(|scope| json(&scope.representation))
+            .collect::<Result<_, _>>()?;
+        transaction!(&self.db, |tx| {
+            require_org(tx, org_id).await?;
+            if let Some(settings) = tx
+                .find(REALM_SETTINGS, doc! { "_id": uuid(org_id) })
+                .await?
+            {
+                if settings.opt("client_scopes_seeded", mongodb::bson::Bson::as_bool)? == Some(true)
+                {
+                    return Ok(());
+                }
+            }
+            update_realm_settings(tx, org_id, doc! { "client_scopes_seeded": true }, None).await?;
+            let org = org_id.to_string();
+            let at = micros(now());
+            for ((scope, &scope_id), rep) in builtins.iter().zip(&ids).zip(&encoded) {
+                let val = [org.as_str(), scope.name];
+                let unique = scope_name_value(&val);
+                if unique.owner_in(tx).await?.is_some() {
+                    continue;
+                }
+                unique
+                    .claim(tx, &scope_id.to_string(), || {
+                        Error::Database("client scope name is taken".into())
+                    })
+                    .await?;
+                tx.insert_missing(
+                    CLIENT_SCOPES,
+                    doc! {
+                        "_id": uuid(scope_id),
+                        "org_id": uuid(org_id),
+                        "name": scope.name,
+                        "representation": rep,
+                        "created_at": at,
+                    },
+                )
+                .await?;
+                if let Some(optional) = scope.optional {
+                    let id = default_scope_id(org_id, scope_id);
+                    tx.put(
+                        REALM_DEFAULT_SCOPES,
+                        &id,
+                        doc! {
+                            "_id": &id,
+                            "org_id": uuid(org_id),
+                            "scope_id": uuid(scope_id),
+                            "optional": optional,
+                        },
+                    )
+                    .await?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn client_scopes(&self, org_id: Uuid) -> Result<Vec<ClientScopeRow>, Error> {
+        let (live, docs) = try_join(
+            self.org_is_live(org_id),
+            self.db.list(CLIENT_SCOPES, doc! { "org_id": uuid(org_id) }),
+        )
+        .await?;
+        if !live {
+            return Ok(Vec::new());
+        }
+        let mut scopes: Vec<ClientScopeRow> =
+            docs.iter().map(scope_from).collect::<Result<_, _>>()?;
+        scopes.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(scopes)
+    }
+
+    #[tracing::instrument(skip(self, scope), fields(%org_id, scope_id = %scope.scope_id))]
+    async fn create_client_scope(
+        &self,
+        org_id: Uuid,
+        scope: &ClientScopeRow,
+    ) -> Result<bool, Error> {
+        let rep = json(&scope.representation)?;
+        let result = transaction!(&self.db, |tx| {
+            require_org(tx, org_id).await?;
+            let org = org_id.to_string();
+            let val = [org.as_str(), scope.name.as_str()];
+            let unique = scope_name_value(&val);
+            if unique.owner_in(tx).await?.is_some()
+                || tx
+                    .find(CLIENT_SCOPES, doc! { "_id": uuid(scope.scope_id) })
+                    .await?
+                    .is_some()
+            {
+                return Ok(false);
+            }
+            unique
+                .claim(tx, &scope.scope_id.to_string(), taken_error)
+                .await?;
+            tx.insert_new(
+                CLIENT_SCOPES,
+                doc! {
+                    "_id": uuid(scope.scope_id),
+                    "org_id": uuid(org_id),
+                    "name": &scope.name,
+                    "representation": &rep,
+                    "created_at": micros(now()),
+                },
+                taken_error,
+            )
+            .await?;
+            Ok(true)
+        });
+        map_taken(result)
+    }
+
+    #[tracing::instrument(skip(self, scope), fields(%org_id, scope_id = %scope.scope_id))]
+    async fn update_client_scope(
+        &self,
+        org_id: Uuid,
+        scope: &ClientScopeRow,
+    ) -> Result<bool, Error> {
+        let rep = json(&scope.representation)?;
+        let result = transaction!(&self.db, |tx| {
+            require_org(tx, org_id).await?;
+            let org = org_id.to_string();
+            let owner = scope.scope_id.to_string();
+            let Some(found) = tx
+                .find(
+                    CLIENT_SCOPES,
+                    doc! { "_id": uuid(scope.scope_id), "org_id": uuid(org_id) },
+                )
+                .await?
+            else {
+                let val = [org.as_str(), scope.name.as_str()];
+                let taken = scope_name_value(&val)
+                    .owner_in(tx)
+                    .await?
+                    .is_some_and(|other| other != owner);
+                return Ok(!taken);
+            };
+            let old_name = found.text("name")?;
+            if old_name != scope.name {
+                let new_val = [org.as_str(), scope.name.as_str()];
+                let new_unique = scope_name_value(&new_val);
+                if new_unique.owner_in(tx).await?.is_some() {
+                    return Ok(false);
+                }
+                new_unique.claim(tx, &owner, taken_error).await?;
+                let old_val = [org.as_str(), old_name.as_str()];
+                scope_name_value(&old_val).release(tx, &owner).await?;
+            }
+            tx.update(
+                CLIENT_SCOPES,
+                uuid(scope.scope_id),
+                doc! { "$set": { "name": &scope.name, "representation": &rep } },
+            )
+            .await?;
+            Ok(true)
+        });
+        map_taken(result)
+    }
+
+    #[tracing::instrument(skip(self), fields(%scope_id))]
+    async fn client_scope_in_use(&self, scope_id: Uuid) -> Result<bool, Error> {
+        let scope = self
+            .db
+            .authorizing_read(CLIENT_SCOPES, uuid(scope_id))
+            .await?;
+        if in_live_org(&self.db, scope).await?.is_none() {
+            return Ok(false);
+        }
+        Ok(self
+            .db
+            .read_projected(
+                CLIENT_SCOPE_LINKS,
+                doc! { "scope_id": uuid(scope_id) },
+                id_only_projection(),
+            )
+            .await?
+            .is_some())
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %scope_id))]
+    async fn delete_client_scope(&self, org_id: Uuid, scope_id: Uuid) -> Result<(), Error> {
+        transaction!(&self.db, |tx| {
+            let Some(found) = tx
+                .find(
+                    CLIENT_SCOPES,
+                    doc! { "_id": uuid(scope_id), "org_id": uuid(org_id) },
+                )
+                .await?
+            else {
+                return Ok(());
+            };
+            let org = org_id.to_string();
+            let name = found.text("name")?;
+            scope_name_value(&[&org, &name])
+                .release(tx, &scope_id.to_string())
+                .await?;
+            tx.delete(CLIENT_SCOPES, doc! { "_id": uuid(scope_id) })
+                .await?;
+            tx.delete(REALM_DEFAULT_SCOPES, doc! { "scope_id": uuid(scope_id) })
+                .await?;
+            tx.delete(CLIENT_SCOPE_LINKS, doc! { "scope_id": uuid(scope_id) })
+                .await?;
+            Ok(())
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn realm_default_scopes(&self, org_id: Uuid) -> Result<Vec<(Uuid, bool)>, Error> {
+        let (live, docs) = try_join(
+            self.org_is_live(org_id),
+            self.db
+                .list(REALM_DEFAULT_SCOPES, doc! { "org_id": uuid(org_id) }),
+        )
+        .await?;
+        if !live {
+            return Ok(Vec::new());
+        }
+        docs.iter()
+            .map(|doc| Ok((doc.uuid("scope_id")?, doc.flag("optional")?)))
+            .collect()
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %scope_id))]
+    async fn set_realm_default_scope(
+        &self,
+        org_id: Uuid,
+        scope_id: Uuid,
+        optional: bool,
+    ) -> Result<(), Error> {
+        transaction!(&self.db, |tx| {
+            if tx
+                .find(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
+                .await?
+                .is_none()
+            {
+                return Err(no_scope(scope_id).into());
+            }
+            if tx
+                .find(
+                    CLIENT_SCOPES,
+                    doc! { "_id": uuid(scope_id), "org_id": uuid(org_id) },
+                )
+                .await?
+                .is_none()
+            {
+                return Err(no_scope(scope_id).into());
+            }
+            let id = default_scope_id(org_id, scope_id);
+            tx.put(
+                REALM_DEFAULT_SCOPES,
+                &id,
+                doc! {
+                    "_id": &id,
+                    "org_id": uuid(org_id),
+                    "scope_id": uuid(scope_id),
+                    "optional": optional,
+                },
+            )
+            .await
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %scope_id))]
+    async fn remove_realm_default_scope(
+        &self,
+        org_id: Uuid,
+        scope_id: Uuid,
+        optional: bool,
+    ) -> Result<(), Error> {
+        let id = default_scope_id(org_id, scope_id);
+        self.db
+            .collection::<Document>(REALM_DEFAULT_SCOPES)
+            .delete_one(doc! { "_id": &id, "optional": optional })
+            .await
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn client_scope_links(
+        &self,
+        org_id: Uuid,
+        client_id: &str,
+    ) -> Result<Vec<(Uuid, bool)>, Error> {
+        transaction!(&self.db, |tx| {
+            if tx
+                .find(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
+                .await?
+                .is_none()
+            {
+                return Ok(Vec::new());
+            }
+            let Some(client) = tx
+                .find(
+                    OAUTH_CLIENTS,
+                    doc! { "_id": client_id, "org_id": uuid(org_id) },
+                )
+                .await?
+            else {
+                return Ok(Vec::new());
+            };
+            let initialized = client
+                .opt("client_scopes_initialized", mongodb::bson::Bson::as_bool)?
+                == Some(true);
+            if !initialized {
+                tx.update(
+                    OAUTH_CLIENTS,
+                    client_id,
+                    doc! { "$set": { "client_scopes_initialized": true } },
+                )
+                .await?;
+                let defaults = tx
+                    .list(REALM_DEFAULT_SCOPES, doc! { "org_id": uuid(org_id) })
+                    .await?;
+                for default in &defaults {
+                    let scope_id = default.uuid("scope_id")?;
+                    let optional = default.flag("optional")?;
+                    let id = client_scope_link_id(client_id, scope_id);
+                    if tx
+                        .find(CLIENT_SCOPE_LINKS, doc! { "_id": &id })
+                        .await?
+                        .is_none()
+                    {
+                        tx.insert_missing(
+                            CLIENT_SCOPE_LINKS,
+                            doc! {
+                                "_id": &id,
+                                "org_id": uuid(org_id),
+                                "client_id": client_id,
+                                "scope_id": uuid(scope_id),
+                                "optional": optional,
+                            },
+                        )
+                        .await?;
+                    }
+                }
+            }
+            let links = tx
+                .list(
+                    CLIENT_SCOPE_LINKS,
+                    doc! { "org_id": uuid(org_id), "client_id": client_id },
+                )
+                .await?;
+            let out: Result<Vec<_>, Error> = links
+                .iter()
+                .map(|doc| Ok((doc.uuid("scope_id")?, doc.flag("optional")?)))
+                .collect();
+            Ok(out?)
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%scope_id))]
+    async fn set_client_scope_link(
+        &self,
+        client_id: &str,
+        scope_id: Uuid,
+        optional: bool,
+    ) -> Result<(), Error> {
+        transaction!(&self.db, |tx| {
+            let Some(client) = tx.find(OAUTH_CLIENTS, doc! { "_id": client_id }).await? else {
+                return Err(no_client(client_id).into());
+            };
+            if !is_live_in(tx, &client).await? {
+                return Err(no_client(client_id).into());
+            }
+            let org_id = client.uuid("org_id")?;
+            if tx
+                .find(
+                    CLIENT_SCOPES,
+                    doc! { "_id": uuid(scope_id), "org_id": uuid(org_id) },
+                )
+                .await?
+                .is_none()
+            {
+                return Err(no_scope(scope_id).into());
+            }
+            let id = client_scope_link_id(client_id, scope_id);
+            tx.put(
+                CLIENT_SCOPE_LINKS,
+                &id,
+                doc! {
+                    "_id": &id,
+                    "org_id": uuid(org_id),
+                    "client_id": client_id,
+                    "scope_id": uuid(scope_id),
+                    "optional": optional,
+                },
+            )
+            .await
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%scope_id))]
+    async fn remove_client_scope_link(
+        &self,
+        client_id: &str,
+        scope_id: Uuid,
+        optional: bool,
+    ) -> Result<(), Error> {
+        let id = client_scope_link_id(client_id, scope_id);
+        self.db
+            .collection::<Document>(CLIENT_SCOPE_LINKS)
+            .delete_one(doc! { "_id": &id, "optional": optional })
+            .await
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn user_profile_config(&self, org_id: Uuid) -> Result<Option<Value>, Error> {
+        let (live, settings) = try_join(
+            self.org_is_live(org_id),
+            self.db.read_projected(
+                REALM_SETTINGS,
+                doc! { "_id": uuid(org_id) },
+                user_profile_projection(),
+            ),
+        )
+        .await?;
+        let Some(settings) = settings.filter(|_| live) else {
+            return Ok(None);
+        };
+        settings.opt_json("user_profile_config")
+    }
+
+    #[tracing::instrument(skip(self, config), fields(%org_id))]
+    async fn set_user_profile_config(&self, org_id: Uuid, config: &Value) -> Result<(), Error> {
+        let encoded = json(config)?;
+        transaction!(&self.db, |tx| {
+            require_org(tx, org_id).await?;
+            update_realm_settings(tx, org_id, doc! { "user_profile_config": &encoded }, None).await
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn roles(
+        &self,
+        org_id: Uuid,
+        client_id: Option<&str>,
+    ) -> Result<Vec<KeycloakRole>, Error> {
+        let filter = match client_id {
+            Some(cid) => doc! { "org_id": uuid(org_id), "client_id": cid },
+            None => doc! { "org_id": uuid(org_id), "client_id": null },
+        };
+        let found = of_one_moment!(&self.db, org_id, |tx| {
+            tx.list(KEYCLOAK_ROLES, filter.clone()).await
+        })?;
+        let mut roles: Vec<KeycloakRole> = found
+            .unwrap_or_default()
+            .iter()
+            .map(role_from)
+            .collect::<Result<_, _>>()?;
+        roles.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(roles)
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn all_roles(&self, org_id: Uuid) -> Result<Vec<KeycloakRole>, Error> {
+        let found = of_one_moment!(&self.db, org_id, |tx| {
+            tx.list(KEYCLOAK_ROLES, doc! { "org_id": uuid(org_id) })
+                .await
+        })?;
+        found.unwrap_or_default().iter().map(role_from).collect()
+    }
+
+    #[tracing::instrument(skip(self, role), fields(%org_id, role_id = %role.role_id))]
+    async fn create_role(&self, org_id: Uuid, role: &KeycloakRole) -> Result<bool, Error> {
+        let attributes = json(&role.attributes)?;
+        let result = transaction!(&self.db, |tx| {
+            authorization_changed(tx, org_id).await?;
+            if let Some(client_id) = &role.client_id {
+                let is_oauth = tx
+                    .find(
+                        OAUTH_CLIENTS,
+                        doc! { "_id": client_id, "org_id": uuid(org_id) },
+                    )
+                    .await?
+                    .is_some();
+                let is_saml = if is_oauth {
+                    false
+                } else if let Some(sp_id) = client_id
+                    .strip_prefix("saml:")
+                    .and_then(|rest| Uuid::parse_str(rest).ok())
+                {
+                    tx.find(
+                        SAML_SERVICE_PROVIDERS,
+                        doc! { "_id": uuid(sp_id), "org_id": uuid(org_id) },
+                    )
+                    .await?
+                    .is_some()
+                } else {
+                    false
+                };
+                if !is_oauth && !is_saml {
+                    return Err(no_client(client_id).into());
+                }
+            }
+            if role_name_owner(tx, org_id, role.client_id.as_deref(), &role.name)
+                .await?
+                .is_some()
+                || tx
+                    .find(KEYCLOAK_ROLES, doc! { "_id": uuid(role.role_id) })
+                    .await?
+                    .is_some()
+            {
+                return Ok(false);
+            }
+            claim_role_name(
+                tx,
+                org_id,
+                role.client_id.as_deref(),
+                &role.name,
+                role.role_id,
+            )
+            .await?;
+            tx.insert_new(
+                KEYCLOAK_ROLES,
+                doc! {
+                    "_id": uuid(role.role_id),
+                    "org_id": uuid(org_id),
+                    "client_id": &role.client_id,
+                    "name": &role.name,
+                    "description": &role.description,
+                    "attributes": &attributes,
+                    "created_at": micros(now()),
+                },
+                taken_error,
+            )
+            .await?;
+            Ok(true)
+        });
+        map_taken(result)
+    }
+
+    #[tracing::instrument(skip(self, role), fields(%org_id, role_id = %role.role_id))]
+    async fn update_role(&self, org_id: Uuid, role: &KeycloakRole) -> Result<bool, Error> {
+        let attributes = json(&role.attributes)?;
+        let result = transaction!(&self.db, |tx| {
+            let Some(found) = tx
+                .find(
+                    KEYCLOAK_ROLES,
+                    doc! { "_id": uuid(role.role_id), "org_id": uuid(org_id) },
+                )
+                .await?
+            else {
+                return Ok(true);
+            };
+            authorization_changed(tx, org_id).await?;
+            let old_name = found.text("name")?;
+            let client_id = found.opt_text("client_id")?;
+            if old_name != role.name {
+                if role_name_owner(tx, org_id, client_id.as_deref(), &role.name)
+                    .await?
+                    .is_some()
+                {
+                    return Ok(false);
+                }
+                claim_role_name(tx, org_id, client_id.as_deref(), &role.name, role.role_id).await?;
+                release_role_name(tx, org_id, client_id.as_deref(), &old_name, role.role_id)
+                    .await?;
+            }
+            tx.update(
+                KEYCLOAK_ROLES,
+                uuid(role.role_id),
+                doc! {
+                    "$set": {
+                        "name": &role.name,
+                        "description": &role.description,
+                        "attributes": &attributes,
+                    }
+                },
+            )
+            .await?;
+            Ok(true)
+        });
+        map_taken(result)
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %role_id))]
+    async fn delete_role(&self, org_id: Uuid, role_id: Uuid) -> Result<(), Error> {
+        transaction!(&self.db, |tx| {
+            let Some(role) = tx
+                .find(
+                    KEYCLOAK_ROLES,
+                    doc! { "_id": uuid(role_id), "org_id": uuid(org_id) },
+                )
+                .await?
+            else {
+                return Ok(());
+            };
+            authorization_changed(tx, org_id).await?;
+            delete_role_in(tx, org_id, &role).await
+        })
+    }
+
+    #[tracing::instrument(skip(self, role_ids))]
+    async fn roles_with_composites(&self, role_ids: &[Uuid]) -> Result<HashSet<Uuid>, Error> {
+        if role_ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut parents = HashSet::new();
+        for chunk in role_ids.chunks(CHUNK) {
+            let docs = self
+                .db
+                .list_projected(
+                    KEYCLOAK_ROLE_COMPOSITES,
+                    doc! { "parent_id": { "$in": uuids(chunk.iter().copied()) } },
+                    doc! { "_id": 0, "parent_id": 1 },
+                )
+                .await?;
+            for doc in &docs {
+                parents.insert(doc.uuid("parent_id")?);
+            }
+        }
+        Ok(parents)
+    }
+
+    #[tracing::instrument(skip(self), fields(%parent))]
+    async fn composite_children(&self, parent: Uuid) -> Result<Vec<KeycloakRole>, Error> {
+        let Some(role_doc) = self
+            .db
+            .authorizing_read_projected(
+                KEYCLOAK_ROLES,
+                uuid(parent),
+                doc! { "_id": 1, "org_id": 1 },
+            )
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
+        let org_id = role_doc.uuid("org_id")?;
+        let found = of_one_moment!(&self.db, org_id, |tx| {
+            let edges = tx
+                .list(
+                    KEYCLOAK_ROLE_COMPOSITES,
+                    doc! { "org_id": uuid(org_id), "parent_id": uuid(parent) },
+                )
+                .await?;
+            let child_ids: Vec<Uuid> = edges
+                .iter()
+                .map(|edge| edge.uuid("child_id"))
+                .collect::<Result<_, _>>()?;
+            let mut roles = Vec::with_capacity(child_ids.len());
+            for chunk in child_ids.chunks(CHUNK) {
+                let docs = tx
+                    .list(
+                        KEYCLOAK_ROLES,
+                        doc! {
+                            "_id": { "$in": uuids(chunk.iter().copied()) },
+                            "org_id": uuid(org_id),
+                        },
+                    )
+                    .await?;
+                for doc in &docs {
+                    roles.push(role_from(doc)?);
+                }
+            }
+            roles.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(roles)
+        })?;
+        Ok(found.unwrap_or_default())
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn composite_edges(&self, org_id: Uuid) -> Result<Vec<(Uuid, Uuid)>, Error> {
+        let found = of_one_moment!(&self.db, org_id, |tx| {
+            tx.list(KEYCLOAK_ROLE_COMPOSITES, doc! { "org_id": uuid(org_id) })
+                .await
+        })?;
+        found
+            .unwrap_or_default()
+            .iter()
+            .map(|edge| Ok((edge.uuid("parent_id")?, edge.uuid("child_id")?)))
+            .collect()
+    }
+
+    #[tracing::instrument(skip(self), fields(%parent, %child))]
+    async fn add_composite(&self, parent: Uuid, child: Uuid) -> Result<(), Error> {
+        transaction!(&self.db, |tx| {
+            let (Some(parent_doc), Some(child_doc)) = (
+                tx.find(KEYCLOAK_ROLES, doc! { "_id": uuid(parent) })
+                    .await?,
+                tx.find(KEYCLOAK_ROLES, doc! { "_id": uuid(child) }).await?,
+            ) else {
+                return Err(Error::not_found("Role", format!("{parent}/{child}")).into());
+            };
+            let org_id = parent_doc.uuid("org_id")?;
+            if child_doc.uuid("org_id")? != org_id {
+                return Err(Error::not_found("Role", format!("{parent}/{child}")).into());
+            }
+            authorization_changed(tx, org_id).await?;
+            let id = composite_id(parent, child);
+            tx.put(
+                KEYCLOAK_ROLE_COMPOSITES,
+                &id,
+                doc! {
+                    "_id": &id,
+                    "org_id": uuid(org_id),
+                    "parent_id": uuid(parent),
+                    "child_id": uuid(child),
+                },
+            )
+            .await
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%parent, %child))]
+    async fn remove_composite(&self, parent: Uuid, child: Uuid) -> Result<(), Error> {
+        let id = composite_id(parent, child);
+        transaction!(&self.db, |tx| {
+            let Some(edge) = tx
+                .find(KEYCLOAK_ROLE_COMPOSITES, doc! { "_id": &id })
+                .await?
+            else {
+                return Ok(());
+            };
+            let org_id = edge.uuid("org_id")?;
+            let _ = authorization_changed(tx, org_id).await;
+            tx.delete(KEYCLOAK_ROLE_COMPOSITES, doc! { "_id": &id })
+                .await?;
+            Ok(())
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn held_roles(
+        &self,
+        org_id: Uuid,
+        holder: RoleHolder,
+    ) -> Result<Vec<KeycloakRole>, Error> {
+        let (_, kind, holder_id) = holder_parts(holder);
+        let found = of_one_moment!(&self.db, org_id, |tx| {
+            let mappings = tx
+                .list(
+                    KEYCLOAK_ROLE_MAPPINGS,
+                    doc! {
+                        "org_id": uuid(org_id),
+                        "holder_kind": kind,
+                        "holder_id": uuid(holder_id),
+                    },
+                )
+                .await?;
+            let role_ids: Vec<Uuid> = mappings
+                .iter()
+                .map(|m| m.uuid("role_id"))
+                .collect::<Result<_, _>>()?;
+            let mut roles = Vec::with_capacity(role_ids.len());
+            for chunk in role_ids.chunks(CHUNK) {
+                let docs = tx
+                    .list(
+                        KEYCLOAK_ROLES,
+                        doc! {
+                            "_id": { "$in": uuids(chunk.iter().copied()) },
+                            "org_id": uuid(org_id),
+                        },
+                    )
+                    .await?;
+                for doc in &docs {
+                    roles.push(role_from(doc)?);
+                }
+            }
+            roles.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(roles)
+        })?;
+        Ok(found.unwrap_or_default())
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %role_id, mapped))]
+    async fn set_role_mapping(
+        &self,
+        org_id: Uuid,
+        holder: RoleHolder,
+        role_id: Uuid,
+        mapped: bool,
+    ) -> Result<(), Error> {
+        let (_, kind, holder_id) = holder_parts(holder);
+        let id = role_mapping_id(holder, role_id);
+        transaction!(&self.db, |tx| {
+            let role_exists = tx
+                .find(
+                    KEYCLOAK_ROLES,
+                    doc! { "_id": uuid(role_id), "org_id": uuid(org_id) },
+                )
+                .await?
+                .is_some();
+            let holder_exists = match holder {
+                RoleHolder::User(uid) => tx
+                    .find(MEMBERSHIPS, doc! { "_id": member_id(org_id, uid) })
+                    .await?
+                    .is_some(),
+                RoleHolder::ServiceAccount(uid) => tx
+                    .find(
+                        SERVICE_ACCOUNTS,
+                        doc! { "_id": uuid(uid), "org_id": uuid(org_id) },
+                    )
+                    .await?
+                    .is_some(),
+                RoleHolder::Group(gid) => tx
+                    .find(GROUPS, doc! { "_id": uuid(gid), "org_id": uuid(org_id) })
+                    .await?
+                    .is_some(),
+            };
+            let org_exists = tx
+                .find(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
+                .await?
+                .is_some();
+            if !(org_exists && role_exists && holder_exists) {
+                return if mapped {
+                    Err(Error::not_found("RoleMapping", format!("{holder_id}/{role_id}")).into())
+                } else {
+                    Ok(())
+                };
+            }
+            authorization_changed(tx, org_id).await?;
+            if mapped {
+                tx.put(
+                    KEYCLOAK_ROLE_MAPPINGS,
+                    &id,
+                    doc! {
+                        "_id": &id,
+                        "org_id": uuid(org_id),
+                        "holder_kind": kind,
+                        "holder_id": uuid(holder_id),
+                        "role_id": uuid(role_id),
+                    },
+                )
+                .await?;
+            } else {
+                tx.delete(
+                    KEYCLOAK_ROLE_MAPPINGS,
+                    doc! { "_id": &id, "org_id": uuid(org_id) },
+                )
+                .await?;
+            }
+            Ok(())
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %role_id))]
+    async fn role_members(&self, org_id: Uuid, role_id: Uuid) -> Result<Vec<Uuid>, Error> {
+        let found = of_one_moment!(&self.db, org_id, |tx| {
+            tx.list(
+                KEYCLOAK_ROLE_MAPPINGS,
+                doc! {
+                    "org_id": uuid(org_id),
+                    "role_id": uuid(role_id),
+                    "holder_kind": { "$in": ["user", "service_account"] },
+                },
+            )
+            .await
+        })?;
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for doc in found.unwrap_or_default() {
+            let uid = doc.uuid("holder_id")?;
+            if seen.insert(uid) {
+                out.push(uid);
+            }
+        }
+        Ok(out)
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn realm(&self, org_id: Uuid) -> Result<Option<KeycloakRealm>, Error> {
+        let found: Option<Document> = self
+            .db
+            .authorizing_read(ORGANIZATIONS, uuid(org_id))
+            .await?;
+        found.as_ref().map(realm_from).transpose()
+    }
+
+    #[tracing::instrument(skip(self))]
+    async fn realms(&self) -> Result<Vec<KeycloakRealm>, Error> {
+        let docs = self.db.list(ORGANIZATIONS, doc! {}).await?;
+        let mut with_created: Vec<(chrono::DateTime<chrono::Utc>, KeycloakRealm)> = docs
+            .iter()
+            .map(|doc| Ok((doc.at("created_at")?, realm_from(doc)?)))
+            .collect::<Result<_, Error>>()?;
+        with_created.sort_by_key(|(created_at, realm)| (*created_at, realm.org_id));
+        Ok(with_created.into_iter().map(|(_, realm)| realm).collect())
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn owned_accounts(&self, org_id: Uuid) -> Result<Vec<Uuid>, Error> {
+        let (live, docs) = try_join(
+            self.org_is_live(org_id),
+            self.db.list_projected(
+                SCIM_USERS_COLLECTION,
+                doc! { "org_id": uuid(org_id), "owns_account": true },
+                doc! { "_id": 0, "user_id": 1 },
+            ),
+        )
+        .await?;
+        if !live {
+            return Ok(Vec::new());
+        }
+        docs.iter().map(|doc| doc.uuid("user_id")).collect()
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %user_id))]
+    async fn owns_account(&self, org_id: Uuid, user_id: Uuid) -> Result<bool, Error> {
+        let (live, found) = try_join(
+            self.org_is_live(org_id),
+            self.db.authorizing_read_projected(
+                SCIM_USERS_COLLECTION,
+                member_id(org_id, user_id),
+                doc! { "_id": 1, "owns_account": 1 },
+            ),
+        )
+        .await?;
+        let Some(found) = found.filter(|_| live) else {
+            return Ok(false);
+        };
+        Ok(found.opt("owns_account", mongodb::bson::Bson::as_bool)? == Some(true))
+    }
+
+    #[tracing::instrument(skip(self, user_ids))]
+    async fn delete_orphaned_accounts(&self, user_ids: &[Uuid]) -> Result<(), Error> {
+        let mut unique_ids = HashSet::new();
+        for &user_id in user_ids {
+            if !unique_ids.insert(user_id) {
+                continue;
+            }
+            let work = transaction!(&self.db, |tx| {
+                let Some(user) = tx.find(USERS, doc! { "_id": uuid(user_id) }).await? else {
+                    return Ok(None);
+                };
+                // Conflict with concurrent `add_member` or `grant_platform_admin`.
+                tx.touch(USERS, uuid(user_id)).await?;
+                if tx
+                    .find(MEMBERSHIPS, doc! { "user_id": uuid(user_id) })
+                    .await?
+                    .is_some()
+                    || tx
+                        .find(PLATFORM_ADMINS, doc! { "_id": uuid(user_id) })
+                        .await?
+                        .is_some()
+                {
+                    return Ok(None);
+                }
+                if let Some(email) = user.opt_text("email")? {
+                    let normalized = email.to_lowercase();
+                    email_value(&[&normalized])
+                        .release(tx, &user_id.to_string())
+                        .await?;
+                }
+                tx.delete(USERS, doc! { "_id": uuid(user_id) }).await?;
+                Ok(Some(Job::Account(user_id).leave(tx).await?))
+            })?;
+            if let Some(work) = work {
+                work.start(&self.db).await;
+            }
+        }
+        Ok(())
+    }
+
+    #[tracing::instrument(skip(self, user_ids))]
+    async fn emails_verified(&self, user_ids: &[Uuid]) -> Result<HashMap<Uuid, bool>, Error> {
+        if user_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut out = HashMap::new();
+        for chunk in user_ids.chunks(CHUNK) {
+            let docs = self
+                .db
+                .list_projected(
+                    USERS,
+                    doc! { "_id": { "$in": uuids(chunk.iter().copied()) } },
+                    doc! { "_id": 1, "email_verified": 1 },
+                )
+                .await?;
+            for doc in &docs {
+                let verified = doc
+                    .opt("email_verified", mongodb::bson::Bson::as_bool)?
+                    .unwrap_or(false);
+                out.insert(doc.uuid("_id")?, verified);
+            }
+        }
+        Ok(out)
+    }
+
+    #[tracing::instrument(skip(self, user_ids), fields(%org_id))]
+    async fn user_attributes(
+        &self,
+        org_id: Uuid,
+        user_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, Value>, Error> {
+        if user_ids.is_empty() || !self.org_is_live(org_id).await? {
+            return Ok(HashMap::new());
+        }
+        let mut out = HashMap::new();
+        for chunk in user_ids.chunks(CHUNK) {
+            let ids: Vec<String> = chunk.iter().map(|uid| member_id(org_id, *uid)).collect();
+            let docs = self
+                .db
+                .list(USER_ATTRIBUTES, doc! { "_id": { "$in": ids } })
+                .await?;
+            for doc in &docs {
+                out.insert(doc.uuid("user_id")?, doc.json("attributes")?);
+            }
+        }
+        Ok(out)
+    }
+
+    #[tracing::instrument(skip(self, attributes), fields(%org_id, %user_id))]
+    async fn set_user_attributes(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        attributes: &Value,
+    ) -> Result<(), Error> {
+        let id = member_id(org_id, user_id);
+        let prefix = persistent_attribute("");
+        transaction!(&self.db, |tx| {
+            require_org(tx, org_id).await?;
+            if !tx.touch(MEMBERSHIPS, id.as_str()).await? {
+                return Err(Error::not_found("Membership", format!("{org_id}/{user_id}")).into());
+            }
+            let mut merged = attributes.as_object().cloned().unwrap_or_default();
+            if let Some(existing) = tx.find(USER_ATTRIBUTES, doc! { "_id": &id }).await? {
+                let old: Map<String, Value> = existing.json("attributes")?;
+                for (key, value) in old {
+                    if key.starts_with(&prefix) && !merged.contains_key(&key) {
+                        merged.insert(key, value);
+                    }
+                }
+            }
+            let encoded = json(&Value::Object(merged))?;
+            tx.put(
+                USER_ATTRIBUTES,
+                &id,
+                doc! {
+                    "_id": &id,
+                    "org_id": uuid(org_id),
+                    "user_id": uuid(user_id),
+                    "attributes": encoded,
+                },
+            )
+            .await
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%user_id))]
+    async fn credential_dates(&self, user_id: Uuid) -> Result<CredentialDates, Error> {
+        let (user, cred, mfa): (Option<Document>, Option<Document>, Option<Document>) = tokio::try_join!(
+            self.db
+                .authorizing_read_projected(USERS, uuid(user_id), id_only_projection()),
+            self.db.authorizing_read_projected(
+                CREDENTIALS,
+                uuid(user_id),
+                doc! { "_id": 1, "password_hash": 1, "set_at": 1 },
+            ),
+            self.db.authorizing_read_projected(
+                MFA,
+                uuid(user_id),
+                doc! { "_id": 1, "org_id": 1, "confirmed_at": 1 },
+            ),
+        )?;
+        if user.is_none() {
+            return Ok(CredentialDates::default());
+        }
+        let password = match cred {
+            Some(doc) => match (doc.opt_text("password_hash")?, doc.opt_at("set_at")?) {
+                (Some(hash), Some(set_at)) => Some((hash, set_at)),
+                _ => None,
+            },
+            None => None,
+        };
+        let mfa = in_live_org(&self.db, mfa).await?;
+        let totp_confirmed_at = mfa
+            .map(|doc| doc.opt_at("confirmed_at"))
+            .transpose()?
+            .flatten();
+        Ok(CredentialDates {
+            password,
+            totp_confirmed_at,
+        })
+    }
+
+    #[tracing::instrument(skip(self, name), fields(%org_id, %group_id))]
+    async fn rename_group(&self, org_id: Uuid, group_id: Uuid, name: &str) -> Result<(), Error> {
+        transaction!(&self.db, |tx| {
+            let Some(group) = tx
+                .find(
+                    GROUPS,
+                    doc! { "_id": uuid(group_id), "org_id": uuid(org_id) },
+                )
+                .await?
+            else {
+                return Ok(());
+            };
+            authorization_changed(tx, org_id).await?;
+            let update = if group.get_document("scim").is_ok() {
+                doc! {
+                    "$set": { "name": name, "scim.updated_at": micros(now()) },
+                    "$inc": { "scim.revision": 1_i64 },
+                }
+            } else {
+                doc! { "$set": { "name": name } }
+            };
+            tx.update(GROUPS, uuid(group_id), update).await?;
+            Ok(())
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn group_attributes(&self, org_id: Uuid) -> Result<HashMap<Uuid, Value>, Error> {
+        let (live, docs) = try_join(
+            self.org_is_live(org_id),
+            self.db.list_projected(
+                GROUPS,
+                doc! { "org_id": uuid(org_id) },
+                doc! { "_id": 1, "attributes": 1 },
+            ),
+        )
+        .await?;
+        if !live {
+            return Ok(HashMap::new());
+        }
+        let mut out = HashMap::new();
+        for doc in &docs {
+            if let Some(attributes) = doc.opt_json("attributes")? {
+                out.insert(doc.uuid("_id")?, attributes);
+            }
+        }
+        Ok(out)
+    }
+
+    #[tracing::instrument(skip(self, attributes), fields(%org_id, %group_id))]
+    async fn set_group_attributes(
+        &self,
+        org_id: Uuid,
+        group_id: Uuid,
+        attributes: &Value,
+    ) -> Result<(), Error> {
+        let encoded = json(attributes)?;
+        transaction!(&self.db, |tx| {
+            if tx
+                .find(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
+                .await?
+                .is_none()
+                || tx
+                    .find(
+                        GROUPS,
+                        doc! { "_id": uuid(group_id), "org_id": uuid(org_id) },
+                    )
+                    .await?
+                    .is_none()
+            {
+                return Ok(());
+            }
+            tx.update(
+                GROUPS,
+                uuid(group_id),
+                doc! { "$set": { "attributes": &encoded } },
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    #[tracing::instrument(skip(self))]
+    async fn client_extras(&self, client_id: &str) -> Result<Option<Value>, Error> {
+        let found = self
+            .db
+            .authorizing_read_projected(
+                OAUTH_CLIENTS,
+                client_id,
+                doc! { "_id": 1, "org_id": 1, "extras": 1 },
+            )
+            .await?;
+        let Some(found) = in_live_org(&self.db, found).await? else {
+            return Ok(None);
+        };
+        found.opt_json("extras")
+    }
+
+    #[tracing::instrument(skip(self, extras))]
+    async fn set_client_extras(&self, client_id: &str, extras: &Value) -> Result<(), Error> {
+        let encoded = json(extras)?;
+        transaction!(&self.db, |tx| {
+            let Some(client) = tx.find(OAUTH_CLIENTS, doc! { "_id": client_id }).await? else {
+                return Err(no_client(client_id).into());
+            };
+            if !is_live_in(tx, &client).await? {
+                return Err(no_client(client_id).into());
+            }
+            tx.update(
+                OAUTH_CLIENTS,
+                client_id,
+                doc! { "$set": { "extras": &encoded } },
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn seed_realm_management(&self, org_id: Uuid) -> Result<(), Error> {
+        let client_id = realm_management_client_id(org_id);
+        let empty_attrs = json(&Value::Object(Map::new()))?;
+        transaction!(&self.db, |tx| {
+            authorization_changed(tx, org_id).await?;
+            ensure_roles_client(tx, org_id, &client_id, REALM_MANAGEMENT).await?;
+            let at = micros(now());
+            for role in AdminRole::ALL {
+                let role_id = role.id(org_id);
+                if tx
+                    .find(KEYCLOAK_ROLES, doc! { "_id": uuid(role_id) })
+                    .await?
+                    .is_none()
+                    && role_name_owner(tx, org_id, Some(&client_id), role.name())
+                        .await?
+                        .is_none()
+                {
+                    claim_role_name(tx, org_id, Some(&client_id), role.name(), role_id).await?;
+                    tx.insert_missing(
+                        KEYCLOAK_ROLES,
+                        doc! {
+                            "_id": uuid(role_id),
+                            "org_id": uuid(org_id),
+                            "client_id": &client_id,
+                            "name": role.name(),
+                            "description": format!("${{role_{}}}", role.name()),
+                            "attributes": &empty_attrs,
+                            "created_at": at,
+                        },
+                    )
+                    .await?;
+                }
+                for child in role.composites() {
+                    let child_id = child.id(org_id);
+                    let id = composite_id(role_id, child_id);
+                    tx.put(
+                        KEYCLOAK_ROLE_COMPOSITES,
+                        &id,
+                        doc! {
+                            "_id": &id,
+                            "org_id": uuid(org_id),
+                            "parent_id": uuid(role_id),
+                            "child_id": uuid(child_id),
+                        },
+                    )
+                    .await?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn seed_broker(&self, org_id: Uuid) -> Result<Uuid, Error> {
+        let candidate_role_id = Uuid::now_v7();
+        let empty_attrs = json(&Value::Object(Map::new()))?;
+        transaction!(&self.db, |tx| {
+            authorization_changed(tx, org_id).await?;
+            let org = org_id.to_string();
+            let broker_val = [org.as_str(), BROKER];
+            let existing_client = match name_value(&broker_val).owner_in(tx).await? {
+                Some(owner) => match tx
+                    .find(
+                        OAUTH_CLIENTS,
+                        doc! { "_id": &owner, "org_id": uuid(org_id) },
+                    )
+                    .await?
+                {
+                    Some(doc) if doc.opt_text("keycloak_client_id")?.as_deref() == Some(BROKER) => {
+                        Some(owner)
+                    }
+                    _ => None,
+                },
+                None => None,
+            };
+            let client_id = match existing_client {
+                Some(client_id) => client_id,
+                None => {
+                    let client_id = broker_client_id(org_id);
+                    ensure_roles_client(tx, org_id, &client_id, BROKER).await?;
+                    client_id
+                }
+            };
+            if let Some(owner) = role_name_owner(tx, org_id, Some(&client_id), READ_TOKEN).await? {
+                let role_id = Uuid::parse_str(&owner)
+                    .map_err(|_| Error::Database("the owner of a unique keycloak_role".into()))?;
+                return Ok(role_id);
+            }
+            claim_role_name(tx, org_id, Some(&client_id), READ_TOKEN, candidate_role_id).await?;
+            tx.insert_missing(
+                KEYCLOAK_ROLES,
+                doc! {
+                    "_id": uuid(candidate_role_id),
+                    "org_id": uuid(org_id),
+                    "client_id": &client_id,
+                    "name": READ_TOKEN,
+                    "description": format!("${{role_{READ_TOKEN}}}"),
+                    "attributes": &empty_attrs,
+                    "created_at": micros(now()),
+                },
+            )
+            .await?;
+            Ok(candidate_role_id)
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn service_accounts(&self, org_id: Uuid) -> Result<Vec<ServiceAccount>, Error> {
+        let found = of_one_moment!(&self.db, org_id, |tx| {
+            tx.list(SERVICE_ACCOUNTS, doc! { "org_id": uuid(org_id) })
+                .await
+        })?;
+        let mut accounts: Vec<ServiceAccount> = found
+            .unwrap_or_default()
+            .iter()
+            .map(service_account_from)
+            .collect::<Result<_, _>>()?;
+        accounts.sort_by(|a, b| a.username.cmp(&b.username));
+        Ok(accounts)
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %user_id))]
+    async fn service_account(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Option<ServiceAccount>, Error> {
+        let (live, doc): (bool, Option<Document>) = try_join(
+            self.org_is_live(org_id),
+            self.db.authorizing_read(SERVICE_ACCOUNTS, uuid(user_id)),
+        )
+        .await?;
+        let Some(doc) = doc.filter(|_| live) else {
+            return Ok(None);
+        };
+        if doc.uuid("org_id")? != org_id {
+            return Ok(None);
+        }
+        service_account_from(&doc).map(Some)
+    }
+
+    #[tracing::instrument(skip(self))]
+    async fn client_service_account(
+        &self,
+        client_id: &str,
+    ) -> Result<Option<ServiceAccount>, Error> {
+        let val = [client_id];
+        let found = service_account_client_value(&val)
+            .find(&self.db, SERVICE_ACCOUNTS, |doc| {
+                Ok(doc.text("client_id")? == client_id)
+            })
+            .await?;
+        let found = in_live_org(&self.db, found).await?;
+        found.as_ref().map(service_account_from).transpose()
+    }
+
+    #[tracing::instrument(skip(self, account), fields(%org_id, user_id = %account.user_id))]
+    async fn create_service_account(
+        &self,
+        org_id: Uuid,
+        account: &ServiceAccount,
+    ) -> Result<bool, Error> {
+        let attributes = json(&account.attributes)?;
+        let result = transaction!(&self.db, |tx| {
+            if tx
+                .find(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
+                .await?
+                .is_none()
+                || tx
+                    .find(
+                        OAUTH_CLIENTS,
+                        doc! { "_id": &account.client_id, "org_id": uuid(org_id) },
+                    )
+                    .await?
+                    .is_none()
+            {
+                return Err(no_client(&account.client_id).into());
+            }
+            let client_val = [account.client_id.as_str()];
+            let client_unique = service_account_client_value(&client_val);
+            if client_unique.owner_in(tx).await?.is_some() {
+                // ON CONFLICT (client_id) DO NOTHING -> existing stays, return true.
+                return Ok(true);
+            }
+            let org = org_id.to_string();
+            let username_val = [org.as_str(), account.username.as_str()];
+            let username_unique = service_account_username_value(&username_val);
+            if username_unique.owner_in(tx).await?.is_some()
+                || tx
+                    .find(SERVICE_ACCOUNTS, doc! { "_id": uuid(account.user_id) })
+                    .await?
+                    .is_some()
+            {
+                return Ok(false);
+            }
+            authorization_changed(tx, org_id).await?;
+            let owner = account.user_id.to_string();
+            client_unique.claim(tx, &owner, taken_error).await?;
+            username_unique.claim(tx, &owner, taken_error).await?;
+            tx.insert_new(
+                SERVICE_ACCOUNTS,
+                doc! {
+                    "_id": uuid(account.user_id),
+                    "org_id": uuid(org_id),
+                    "client_id": &account.client_id,
+                    "username": &account.username,
+                    "enabled": account.enabled,
+                    "first_name": &account.first_name,
+                    "last_name": &account.last_name,
+                    "attributes": &attributes,
+                    "created_at": micros(account.created_at),
+                },
+                taken_error,
+            )
+            .await?;
+            Ok(true)
+        });
+        map_taken(result)
+    }
+
+    #[tracing::instrument(skip(self, account), fields(user_id = %account.user_id))]
+    async fn update_service_account(&self, account: &ServiceAccount) -> Result<(), Error> {
+        let attributes = json(&account.attributes)?;
+        transaction!(&self.db, |tx| {
+            let Some(found) = tx
+                .find(SERVICE_ACCOUNTS, doc! { "_id": uuid(account.user_id) })
+                .await?
+            else {
+                return Ok(());
+            };
+            let org_id = found.uuid("org_id")?;
+            authorization_changed(tx, org_id).await?;
+            tx.update(
+                SERVICE_ACCOUNTS,
+                uuid(account.user_id),
+                doc! {
+                    "$set": {
+                        "enabled": account.enabled,
+                        "first_name": &account.first_name,
+                        "last_name": &account.last_name,
+                        "attributes": &attributes,
+                    }
+                },
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %user_id))]
+    async fn delete_service_account(&self, org_id: Uuid, user_id: Uuid) -> Result<(), Error> {
+        transaction!(&self.db, |tx| {
+            let Some(account) = tx
+                .find(
+                    SERVICE_ACCOUNTS,
+                    doc! { "_id": uuid(user_id), "org_id": uuid(org_id) },
+                )
+                .await?
+            else {
+                return Ok(());
+            };
+            authorization_changed(tx, org_id).await?;
+            delete_service_account_in(tx, org_id, &account).await
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%user_id))]
+    async fn service_account_groups(&self, user_id: Uuid) -> Result<Vec<Uuid>, Error> {
+        let Some(sa) = self
+            .db
+            .authorizing_read_projected(
+                SERVICE_ACCOUNTS,
+                uuid(user_id),
+                doc! { "_id": 1, "org_id": 1 },
+            )
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
+        let org_id = sa.uuid("org_id")?;
+        let found = of_one_moment!(&self.db, org_id, |tx| {
+            tx.list(
+                SERVICE_ACCOUNT_GROUPS,
+                doc! { "org_id": uuid(org_id), "user_id": uuid(user_id) },
+            )
+            .await
+        })?;
+        found
+            .unwrap_or_default()
+            .iter()
+            .map(|doc| doc.uuid("group_id"))
+            .collect()
+    }
+
+    #[tracing::instrument(skip(self), fields(%user_id, %group_id, member))]
+    async fn set_service_account_group(
+        &self,
+        user_id: Uuid,
+        group_id: Uuid,
+        member: bool,
+    ) -> Result<(), Error> {
+        let id = service_account_group_id(user_id, group_id);
+        transaction!(&self.db, |tx| {
+            if !member {
+                if let Some(found) = tx.find(SERVICE_ACCOUNT_GROUPS, doc! { "_id": &id }).await? {
+                    let org_id = found.uuid("org_id")?;
+                    let _ = authorization_changed(tx, org_id).await;
+                    tx.delete(SERVICE_ACCOUNT_GROUPS, doc! { "_id": &id })
+                        .await?;
+                }
+                return Ok(());
+            }
+            let Some(sa) = tx
+                .find(SERVICE_ACCOUNTS, doc! { "_id": uuid(user_id) })
+                .await?
+            else {
+                return Err(Error::not_found("Group", group_id.to_string()).into());
+            };
+            let org_id = sa.uuid("org_id")?;
+            if tx
+                .find(
+                    GROUPS,
+                    doc! { "_id": uuid(group_id), "org_id": uuid(org_id) },
+                )
+                .await?
+                .is_none()
+            {
+                return Err(Error::not_found("Group", group_id.to_string()).into());
+            }
+            authorization_changed(tx, org_id).await?;
+            tx.put(
+                SERVICE_ACCOUNT_GROUPS,
+                &id,
+                doc! {
+                    "_id": &id,
+                    "org_id": uuid(org_id),
+                    "user_id": uuid(user_id),
+                    "group_id": uuid(group_id),
+                },
+            )
+            .await
+        })
+    }
+
+    // Online and offline session queries are populated once `MongoSessionStore`
+    // and `MongoRefreshTokenStore` land.
+
+    #[tracing::instrument(skip(self, _query, _rule, _page))]
+    async fn online_sessions(
+        &self,
+        _query: &SessionQuery<'_>,
+        _rule: &SessionRule,
+        _page: SessionPage,
+    ) -> Result<Vec<KeycloakSession>, Error> {
+        Ok(Vec::new())
+    }
+
+    #[tracing::instrument(skip(self, _query, _rule))]
+    async fn online_session_counts(
+        &self,
+        _query: &SessionQuery<'_>,
+        _rule: &SessionRule,
+    ) -> Result<HashMap<String, u64>, Error> {
+        Ok(HashMap::new())
+    }
+
+    #[tracing::instrument(skip(self, _query))]
+    async fn offline_clients(
+        &self,
+        _query: &SessionQuery<'_>,
+    ) -> Result<Vec<(String, ClientLifetimes)>, Error> {
+        Ok(Vec::new())
+    }
+
+    #[tracing::instrument(skip(self, _query, _policies, _page))]
+    async fn offline_sessions(
+        &self,
+        _query: &SessionQuery<'_>,
+        _policies: &[ClientRefreshPolicy],
+        _page: SessionPage,
+    ) -> Result<Vec<KeycloakSession>, Error> {
+        Ok(Vec::new())
+    }
+
+    #[tracing::instrument(skip(self, _query, _policies))]
+    async fn offline_session_counts(
+        &self,
+        _query: &SessionQuery<'_>,
+        _policies: &[ClientRefreshPolicy],
+    ) -> Result<HashMap<String, u64>, Error> {
+        Ok(HashMap::new())
+    }
+}

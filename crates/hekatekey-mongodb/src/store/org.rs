@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use super::{
     of_one_moment, owners, password_reset, BROKER_LINKS, FEDERATED_IDENTITIES, GROUP_MEMBERS,
-    MEMBERSHIPS, ORGANIZATIONS, SAML_LINKS, USERS, USER_ATTRIBUTES,
+    KEYCLOAK_ROLE_MAPPINGS, MEMBERSHIPS, ORGANIZATIONS, SAML_LINKS, USERS, USER_ATTRIBUTES,
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
@@ -107,7 +107,7 @@ pub(crate) fn normalized(email: &str) -> String {
     email.to_lowercase()
 }
 
-fn email_value<'a>(normalized: &'a [&'a str]) -> Unique<'a> {
+pub(super) fn email_value<'a>(normalized: &'a [&'a str]) -> Unique<'a> {
     Unique {
         kind: "email",
         value: normalized,
@@ -342,8 +342,17 @@ async fn end_membership(
     if tx.delete(MEMBERSHIPS, of_member.clone()).await? == 0 {
         return Err(no_member(org_id, user_id).into());
     }
-    // Group memberships follow the membership.
+    // Group memberships and Keycloak user role mappings follow the membership.
     tx.delete(GROUP_MEMBERS, of_member.clone()).await?;
+    tx.delete(
+        KEYCLOAK_ROLE_MAPPINGS,
+        doc! {
+            "org_id": uuid(org_id),
+            "holder_kind": "user",
+            "holder_id": uuid(user_id),
+        },
+    )
+    .await?;
     let own = doc! { "_id": member_id(org_id, user_id) };
     tx.delete(USER_ATTRIBUTES, own).await?;
     for collection in [FEDERATED_IDENTITIES, BROKER_LINKS, SAML_LINKS] {

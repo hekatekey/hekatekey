@@ -24,6 +24,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::broker::{after, alias_taken, alias_value};
+use super::keycloak;
 use super::oauth_client::name_value;
 use super::org::{member_id, no_member};
 use super::{
@@ -382,6 +383,7 @@ async fn delete_service_provider(tx: &mut Tx, org_id: Uuid, id: Uuid) -> Result<
     let Some(found) = found else { return Ok(false) };
     let old = service_provider_from(&found)?;
     rename(tx, org_id, id, Some(&old), None).await?;
+    keycloak::delete_client_roles(tx, org_id, &format!("saml:{id}")).await?;
     tx.delete(SAML_SERVICE_PROVIDERS, doc! { "_id": uuid(id) })
         .await?;
     Ok(true)
