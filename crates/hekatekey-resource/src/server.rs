@@ -42,7 +42,9 @@ use hekatekey_identity::proxy::TrustedProxies;
 
 use crate::challenge::{AuthScheme, Challenge, ErrorCode};
 use crate::credentials::{extract, CredentialError};
-use crate::discovery::{Discovery, DiscoveryError};
+use crate::discovery::{
+    is_https, is_secure_for_issuer, is_valid_issuer, Discovery, DiscoveryError,
+};
 use crate::dpop::{
     proof_from_headers, DpopError, DpopPolicy, DpopVerifier, MemoryReplayCache, NonceIssuer,
     ProofRequest, ReplayCache, VerifiedProof,
@@ -179,8 +181,10 @@ impl ResourceServerConfig {
 pub enum ConfigError {
     #[error("resource must be an absolute https URL without a fragment")]
     BadResource,
-    #[error("issuer must be an absolute http(s) URL")]
+    #[error("issuer must be an https URL (http only on a loopback host)")]
     BadIssuer,
+    #[error("jwks_uri must be an https URL (http only on a loopback host)")]
+    BadJwksUri,
 }
 
 /// A request that passed [`ResourceServer::authenticate`].
@@ -304,8 +308,15 @@ impl ResourceServer {
         if !is_valid_resource(&config.resource) {
             return Err(ConfigError::BadResource);
         }
-        if !(config.issuer.starts_with("https://") || config.issuer.starts_with("http://")) {
+        if !is_valid_issuer(&config.issuer) {
             return Err(ConfigError::BadIssuer);
+        }
+        if !config
+            .jwks_uri
+            .as_deref()
+            .is_none_or(|url| is_secure_for_issuer(&config.issuer, url))
+        {
+            return Err(ConfigError::BadJwksUri);
         }
         let metadata_url =
             well_known_url(&config.resource).map_err(|_| ConfigError::BadResource)?;
@@ -313,6 +324,7 @@ impl ResourceServer {
         if let Some(jwks_uri) = &config.jwks_uri {
             discovery = discovery.with_jwks_uri(jwks_uri.clone());
         }
+        let require_https = is_https(&config.issuer);
         let introspection = match &config.verification {
             VerificationMode::Jwt => None,
             VerificationMode::Introspection {
@@ -326,6 +338,7 @@ impl ResourceServer {
                     client_secret.clone(),
                     http.clone(),
                 )
+                .with_require_https(require_https)
                 .with_cache_seconds(*cache_seconds)
                 .with_leeway_seconds(config.leeway_seconds),
             ),
@@ -381,6 +394,7 @@ impl ResourceServer {
                     client_secret.clone(),
                     self.http.clone(),
                 )
+                .with_require_https(is_https(&self.config.issuer))
                 .with_cache_seconds(*cache_seconds)
                 .with_leeway_seconds(self.config.leeway_seconds),
             );
@@ -819,6 +833,9 @@ impl ResourceServer {
                 .await
                 .map_err(|e| VerifyFailure::Server(e.to_string()))?
                 .ok_or(VerifyFailure::Token(TokenError::Inactive))?;
+            if verified.exp <= unix_now() {
+                return Err(VerifyFailure::Token(TokenError::Expired));
+            }
             if verified.iss != self.config.issuer {
                 return Err(VerifyFailure::Token(TokenError::WrongIssuer));
             }

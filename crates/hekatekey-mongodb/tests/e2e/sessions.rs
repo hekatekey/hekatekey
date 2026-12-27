@@ -209,13 +209,52 @@ async fn member_events_stay_ahead_of_a_future_organization_clock() {
         .await
         .unwrap();
 
-    // Case 1: revoke_sessions_for_user_in_org must advance sign_ins_since past
-    // the future org clock so a sign-in begun before revocation cannot finish.
+    // Case 1: revoke_sessions_for_user_in_org must both stamp an active 1h
+    // session (returning 1, not 0) and advance sign_ins_since past the future
+    // org clock so a sign-in begun before revocation cannot finish.
     let began_before_revoke = admin.access_state(Some(bob), org).await.unwrap().read_at;
-    admin
+    let active_session = sessions
+        .create_session(NewSession {
+            session_id: Uuid::new_v4(),
+            user_id: bob,
+            org_id: org,
+            limits: SessionLimits {
+                max: Duration::hours(1),
+                idle: Some(Duration::minutes(15)),
+                remember_me: false,
+            },
+            ip_address: None,
+            user_agent: None,
+            proof: Proof {
+                began_at: began_before_revoke,
+                password: None,
+                own_event: None,
+            },
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let revoked_count = admin
         .revoke_sessions_for_user_in_org(org, bob)
         .await
         .unwrap();
+    assert_eq!(
+        revoked_count, 1,
+        "active 1h session must be stamped even under +2h org clock skew"
+    );
+    let raw_after = test
+        .db
+        .collection::<Document>("sessions")
+        .find_one(doc! { "_id": hekatekey_mongodb::bson::Uuid::from_bytes(*active_session.session_id.as_bytes()) })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        raw_after
+            .get("revoked_at")
+            .is_some_and(|v| v.as_i64().is_some()),
+        "raw session must have revoked_at stamped under +2h org clock skew"
+    );
     let refused = sessions
         .create_session(NewSession {
             session_id: Uuid::new_v4(),

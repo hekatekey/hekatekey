@@ -25,7 +25,7 @@ use super::{created, object, Admin, KcError, KcResult, Realm};
 use crate::HekatekeyState;
 
 /// The realm's client scopes (seeding the built-in ones the first time).
-async fn all(state: &HekatekeyState, realm: &Realm) -> KcResult<Vec<ClientScopeRow>> {
+pub(super) async fn all(state: &HekatekeyState, realm: &Realm) -> KcResult<Vec<ClientScopeRow>> {
     state
         .keycloak()
         .seed_client_scopes(realm.org_id, &scope::builtins())
@@ -226,6 +226,21 @@ async fn realm_defaults(state: &HekatekeyState, realm: &Realm, optional: bool) -
             .map(|s| summary(s, false))
             .collect(),
     ))
+}
+
+/// Put the realm's client scopes in `out`, its representation.
+pub(super) async fn export(state: &HekatekeyState, realm: &Realm, out: &mut Value) -> KcResult<()> {
+    let scopes = all(state, realm).await?;
+    let defaults = state.keycloak().realm_default_scopes(realm.org_id).await?;
+    let names = |optional: bool| -> Value {
+        let scopes = scopes.iter();
+        let kept = scopes.filter(|scope| defaults.contains(&(scope.scope_id, optional)));
+        kept.map(|scope| json!(scope.name)).collect()
+    };
+    out["defaultDefaultClientScopes"] = names(false);
+    out["defaultOptionalClientScopes"] = names(true);
+    out["clientScopes"] = scopes.iter().map(representation).collect();
+    Ok(())
 }
 
 async fn set_realm_default(

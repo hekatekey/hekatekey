@@ -84,6 +84,7 @@ pub(crate) fn standing(
     activity: Option<&Document>,
 ) -> Result<(Option<Membership>, AccessState), Error> {
     let member = member.filter(|_| org.is_some() && user.is_some());
+    let activity = activity.filter(|_| org.is_some() && user.is_some());
     let time = |doc: Option<&Document>, field: &str| match doc {
         Some(doc) => doc.opt_at(field),
         None => Ok(None),
@@ -361,9 +362,10 @@ pub(crate) async fn stamp_revoked(db: &Db, scope: RevokeScope) -> Result<u64, Er
         .transpose()?
         .flatten()
         .unwrap_or(at);
+    let open_at = at.min(revoked_at);
     filter.insert(seen_field, doc! { "$lt": epoch });
     if open_only {
-        filter.insert("expires_at", doc! { "$gt": micros(revoked_at) });
+        filter.insert("expires_at", doc! { "$gt": micros(open_at) });
     }
     let projection = if open_only {
         doc! { "_id": 1, "idle_expires_at": 1 }
@@ -382,7 +384,7 @@ pub(crate) async fn stamp_revoked(db: &Db, scope: RevokeScope) -> Result<u64, Er
         if open_only
             && doc
                 .opt_at("idle_expires_at")?
-                .is_some_and(|idle| idle <= revoked_at)
+                .is_some_and(|idle| idle <= open_at)
         {
             continue;
         }
@@ -571,14 +573,20 @@ impl SessionStore for MongoSessionStore {
                 .transpose()?
                 .flatten();
 
-            if activity.is_some() {
+            if let Some(existing) = &activity {
+                let last_sign_in = existing
+                    .opt_at("last_sign_in_at")?
+                    .map_or(created_at, |prev| prev.max(created_at));
+                let last_seen = existing
+                    .opt_at("last_seen_at")?
+                    .map_or(created_at, |prev| prev.max(created_at));
                 tx.update(
                     SESSION_ACTIVITY,
                     &mem_id,
                     doc! {
                         "$set": {
-                            "last_sign_in_at": micros(created_at),
-                            "last_seen_at": micros(created_at),
+                            "last_sign_in_at": micros(last_sign_in),
+                            "last_seen_at": micros(last_seen),
                         },
                         "$inc": { "rev": 1_i64 },
                     },

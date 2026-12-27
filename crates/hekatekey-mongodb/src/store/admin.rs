@@ -22,14 +22,12 @@ use super::org::{
 };
 use super::owners;
 use super::session::{list_active_for_org, revoke_all, standing, RevokeScope};
-use super::{of_one_moment, MEMBERSHIPS, ORGANIZATIONS, PLATFORM_ADMINS, SESSION_ACTIVITY, USERS};
+use super::{
+    of_one_moment, MEMBERSHIPS, ORGANIZATIONS, PLATFORM_ADMINS, SCIM_USERS, SESSION_ACTIVITY, USERS,
+};
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
 use crate::value::{now, uuid, uuids, Fields};
-
-/// Collection owned by the SCIM store (`scim_users`), read here for member
-/// directory `user_name` resolution.
-const SCIM_USERS_COLLECTION: &str = "scim_users";
 
 const CHUNK: usize = 500;
 
@@ -111,8 +109,7 @@ impl UserAdminStore for MongoAdminStore {
         let (activity_docs, scim_docs) = tokio::try_join!(
             self.db
                 .list(SESSION_ACTIVITY, doc! { "org_id": uuid(org_id) }),
-            self.db
-                .list(SCIM_USERS_COLLECTION, doc! { "org_id": uuid(org_id) }),
+            self.db.list(SCIM_USERS, doc! { "org_id": uuid(org_id) }),
         )?;
         let mut activities = HashMap::with_capacity(activity_docs.len());
         for doc in activity_docs {
@@ -181,8 +178,7 @@ impl UserAdminStore for MongoAdminStore {
             self.db.authorizing_read(MEMBERSHIPS, mem_id.as_str()),
             self.db.authorizing_read(USERS, uuid(user_id)),
             self.db.authorizing_read(SESSION_ACTIVITY, mem_id.as_str()),
-            self.db
-                .authorizing_read(SCIM_USERS_COLLECTION, mem_id.as_str()),
+            self.db.authorizing_read(SCIM_USERS, mem_id.as_str()),
         )?;
         let (Some(_), Some(member), Some(user)) = (org, member, user) else {
             return Err(no_member(org_id, user_id));

@@ -19,12 +19,16 @@
 //!   SCIM or the Admin API gave the same user name): it joins the
 //!   organization, but its password, MFA and profile are left alone.
 
+mod partial;
+
 use std::collections::BTreeMap;
 
 use chrono::Utc;
 use hekatekey_core::Error;
 use hekatekey_identity::client::{hash_client_secret, verify_client_secret_hash};
-use hekatekey_identity::keycloak_admin_roles::{realm_management_client_id, REALM_MANAGEMENT};
+use hekatekey_identity::keycloak_admin_roles::{
+    broker_client_id, built_in_client_ids, realm_management_client_id, REALM_MANAGEMENT,
+};
 use hekatekey_identity::keycloak_contents::{NewScope, ScopeNames};
 use hekatekey_identity::keycloak_import::{
     AdminGrant, Finding, GeneratedSecret, ImportPlan, ImportRun, ImportSummary, NewRealm,
@@ -90,6 +94,19 @@ fn finding(summary: &mut ImportSummary, severity: Severity, subject: String, mes
     });
 }
 
+/// Take an organization for an import, or fail if it was deleted.
+async fn lock_realm(tx: &mut Transaction<'_, Postgres>, org_id: Uuid) -> Result<(), Error> {
+    // Before its row, as whoever deletes it.
+    member_names::lock_org(tx, org_id).await?;
+    sqlx::query("SELECT 1 FROM hekatekey_organizations WHERE org_id = $1 FOR NO KEY UPDATE")
+        .bind(org_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| Error::not_found("Organization", org_id.to_string()))?;
+    Ok(())
+}
+
 /// Apply `plan`. Clients are validated with `policy` (the deployment's
 /// registration policy, as the admin API validates them). Refuses a
 /// blocked plan.
@@ -105,15 +122,13 @@ pub async fn import(
             message: "the import is blocked by the errors in its report".to_string(),
         });
     }
+    if let Some(into) = &run.partial {
+        return partial::import(pool, plan, policy, run, into).await;
+    }
     // Before the transaction: a hash is slow on purpose.
     let hashes = secret_hashes(plan).await?;
     let mut tx = pool.begin().await.map_err(db_err)?;
-    // One import of a realm at a time.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('hekatekey-keycloak-import:' || $1))")
-        .bind(&plan.slug)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+    lock_import(&mut tx, &plan.slug).await?;
     let mut summary = ImportSummary {
         dry_run: run.dry_run,
         ..ImportSummary::default()
@@ -133,16 +148,7 @@ pub async fn import(
             return Ok(refused(summary, "realm", "a realm with this name exists"));
         }
         Some(org_id) => {
-            // Before its row, as whoever deletes it.
-            member_names::lock_org(&mut tx, org_id).await?;
-            sqlx::query(
-                "SELECT 1 FROM hekatekey_organizations WHERE org_id = $1 FOR NO KEY UPDATE",
-            )
-            .bind(org_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_err)?
-            .ok_or_else(|| Error::not_found("Organization", org_id.to_string()))?;
+            lock_realm(&mut tx, org_id).await?;
             sqlx::query(
                 "UPDATE hekatekey_organizations SET name = $2, updated_at = now() WHERE org_id = $1",
             )
@@ -260,13 +266,8 @@ pub async fn import(
             );
         }
     }
-    // In one order in every import, as each locks the accounts it finds; and
-    // who has an email before who only goes by it.
     let mut users: Vec<&PlannedUser> = plan.users.iter().collect();
-    users.sort_by_cached_key(|user| {
-        let email = user.email.as_deref().map(str::to_lowercase);
-        (email.is_none(), email, &user.username)
-    });
+    users.sort_by_cached_key(|user| write_order(user));
     let mut ended = Ended::default();
     for user in users {
         write_user(
@@ -277,7 +278,7 @@ pub async fn import(
             &roles,
             &clients,
             &mut ended,
-            &run.totp_seeds,
+            run,
             &mut summary,
         )
         .await?;
@@ -375,15 +376,11 @@ pub async fn import(
         summary.admin_grants = admin_grants(&mut tx, org_id).await?;
     }
     // A new realm is as it was asked for, or there is none.
-    summary.refused = run.new_realm.is_some()
-        && summary
-            .findings
-            .iter()
-            .any(|f| f.severity != Severity::Info);
+    summary.refused = run.new_realm.is_some() && stands_in_the_way(&summary);
     if run.dry_run || summary.refused {
         tx.rollback().await.map_err(db_err)?;
     } else {
-        ended.record(&mut tx).await?;
+        ended.record(&mut tx, org_id).await?;
         // A factor's row after its account's, as whoever confirms one takes them.
         if let TotpSeeds::Sealed(seeds) = &run.totp_seeds {
             seal_seeds(&mut tx, org_id, seeds).await?;
@@ -391,6 +388,29 @@ pub async fn import(
         tx.commit().await.map_err(db_err)?;
     }
     Ok(summary)
+}
+
+/// One import of a realm at a time.
+async fn lock_import(tx: &mut Transaction<'_, Postgres>, slug: &str) -> Result<(), Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('hekatekey-keycloak-import:' || $1))")
+        .bind(slug)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
+/// Users in one order in every import, as each locks the accounts it finds;
+/// and who has an email before who only goes by it.
+fn write_order(user: &PlannedUser) -> (bool, Option<String>, String) {
+    let email = user.email.as_deref().map(str::to_lowercase);
+    (email.is_none(), email, user.username.clone())
+}
+
+/// Whether anything was not written as it was planned.
+fn stands_in_the_way(summary: &ImportSummary) -> bool {
+    let mut findings = summary.findings.iter();
+    findings.any(|finding| finding.severity != Severity::Info)
 }
 
 /// Whose sign-ins in progress an import ends. It writes for as long as it
@@ -402,39 +422,87 @@ pub async fn import(
 struct Ended {
     disabled: Vec<Uuid>,
     passwords: Vec<Uuid>,
+    /// Accounts replaced in place (keeping their `user_id`), with any prior
+    /// `sign_ins_since` floor carried over before deletion.
+    replaced: Vec<(Uuid, Option<chrono::DateTime<Utc>>)>,
+    /// Members of the realm whose roles, groups or federated links were
+    /// removed by an overwrite.
+    members: Vec<Uuid>,
 }
 
 impl Ended {
-    async fn record(self, tx: &mut Transaction<'_, Postgres>) -> Result<(), Error> {
-        let everyone = [&self.disabled[..], &self.passwords[..]].concat();
-        if everyone.is_empty() {
-            return Ok(());
-        }
-        sqlx::query(
-            "SELECT 1 FROM hekatekey_users WHERE user_id = ANY($1) ORDER BY user_id FOR UPDATE",
-        )
-        .bind(everyone)
-        .execute(&mut **tx)
-        .await
-        .map_err(db_err)?;
-        for (update, accounts) in [
-            (
-                format!("hekatekey_users SET sign_ins_since = {NEXT_EVENT}"),
-                self.disabled,
-            ),
-            (
-                format!("hekatekey_credentials SET updated_at = {NEXT_PASSWORD}"),
-                self.passwords,
-            ),
-        ] {
-            if accounts.is_empty() {
-                continue;
+    async fn record(self, tx: &mut Transaction<'_, Postgres>, org_id: Uuid) -> Result<(), Error> {
+        let mut everyone: Vec<Uuid> = self
+            .disabled
+            .iter()
+            .chain(&self.passwords)
+            .copied()
+            .chain(self.replaced.iter().map(|(id, _)| *id))
+            .collect();
+        everyone.sort();
+        everyone.dedup();
+        if !everyone.is_empty() {
+            sqlx::query(
+                "SELECT 1 FROM hekatekey_users WHERE user_id = ANY($1) ORDER BY user_id FOR UPDATE",
+            )
+            .bind(&everyone)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+            for (update, accounts) in [
+                (
+                    format!("hekatekey_users SET sign_ins_since = {NEXT_EVENT}"),
+                    self.disabled,
+                ),
+                (
+                    format!("hekatekey_credentials SET updated_at = {NEXT_PASSWORD}"),
+                    self.passwords,
+                ),
+            ] {
+                if accounts.is_empty() {
+                    continue;
+                }
+                sqlx::query(&format!("UPDATE {update} WHERE user_id = ANY($1)"))
+                    .bind(accounts)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(db_err)?;
             }
-            sqlx::query(&format!("UPDATE {update} WHERE user_id = ANY($1)"))
-                .bind(accounts)
+            for (user_id, floor) in self.replaced {
+                sqlx::query(&format!(
+                    "UPDATE hekatekey_users \
+                     SET sign_ins_since = GREATEST({NEXT_EVENT}, $2 + interval '1 microsecond') \
+                     WHERE user_id = $1"
+                ))
+                .bind(user_id)
+                .bind(floor)
                 .execute(&mut **tx)
                 .await
                 .map_err(db_err)?;
+            }
+        }
+        let mut members = self.members;
+        members.sort();
+        members.dedup();
+        if !members.is_empty() {
+            sqlx::query(
+                "SELECT 1 FROM hekatekey_memberships \
+                 WHERE org_id = $1 AND user_id = ANY($2) ORDER BY user_id FOR UPDATE",
+            )
+            .bind(org_id)
+            .bind(&members)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+            sqlx::query(&format!(
+                "UPDATE hekatekey_memberships SET sign_ins_since = {NEXT_EVENT} \
+                 WHERE org_id = $1 AND user_id = ANY($2)"
+            ))
+            .bind(org_id)
+            .bind(&members)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
         }
         Ok(())
     }
@@ -1023,6 +1091,7 @@ async fn seal_seeds(
     Ok(())
 }
 
+/// Write one user; the account's id, unless they were passed over.
 #[allow(clippy::too_many_arguments)]
 async fn write_user(
     tx: &mut Transaction<'_, Postgres>,
@@ -1032,9 +1101,11 @@ async fn write_user(
     roles: &RoleIds,
     clients: &BTreeMap<&str, String>,
     ended: &mut Ended,
-    seeds: &TotpSeeds,
+    run: &ImportRun,
     summary: &mut ImportSummary,
-) -> Result<(), Error> {
+) -> Result<Option<Uuid>, Error> {
+    let seeds = &run.totp_seeds;
+    let strict = run.new_realm.is_some() || run.partial.is_some();
     let subject = format!("user:{}", user.username);
     let key = user_name_key(&user.username)
         .ok_or_else(|| Error::bad_request(format!("{subject}: blank username")))?;
@@ -1049,13 +1120,31 @@ async fn write_user(
     .fetch_optional(&mut **tx)
     .await
     .map_err(db_err)?;
-    let by_email: Option<Uuid> = sqlx::query_scalar(
-        "SELECT user_id FROM hekatekey_users WHERE lower(email) = lower($1) FOR NO KEY UPDATE",
-    )
-    .bind(&user.email)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(db_err)?;
+    let by_email: Option<Uuid> = if let Some(email) = &user.email {
+        let sql = if strict {
+            // Strict imports refuse existing accounts rather than linking them,
+            // so never lock another tenant's row.
+            "SELECT user_id FROM hekatekey_users WHERE lower(email) = lower($1)"
+        } else {
+            "SELECT user_id FROM hekatekey_users WHERE lower(email) = lower($1) FOR NO KEY UPDATE"
+        };
+        sqlx::query_scalar(sql)
+            .bind(email)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_err)?
+    } else {
+        None
+    };
+    if strict && by_email.is_some() && known.as_ref().map(|(id, ..)| *id) != by_email {
+        finding(
+            summary,
+            Severity::Error,
+            subject,
+            "an account with this email already exists".to_string(),
+        );
+        return Ok(None);
+    }
     let kept_email = match &known {
         Some((id, ..)) => member_names::lock_account(tx, *id).await?.flatten(),
         None => None,
@@ -1070,7 +1159,7 @@ async fn write_user(
                  may be two people, so nothing of the member was changed"
                     .into(),
             );
-            return Ok(());
+            return Ok(None);
         }
     }
     // The name and the email must be free, or this user's already.
@@ -1085,7 +1174,7 @@ async fn write_user(
                 subject,
                 "another member has its user name or its email".to_string(),
             );
-            return Ok(());
+            return Ok(None);
         }
     }
     // What a directory says of an email holds in the organization, not for
@@ -1311,7 +1400,7 @@ async fn write_user(
     // Only an account made for it now: a directory never gets one that was
     // there before.
     let Some(entry) = user.directory.as_ref().filter(|_| created) else {
-        return Ok(());
+        return Ok(Some(user_id));
     };
     let groups = entry.groups.iter();
     let link = Link {
@@ -1341,7 +1430,7 @@ async fn write_user(
             "another user comes from the same directory entry: imported without a password".into(),
         );
     }
-    Ok(())
+    Ok(Some(user_id))
 }
 
 /// The user's SCIM attributes.
@@ -1532,6 +1621,7 @@ async fn write_roles(
     mut ids: RoleIds,
     summary: &mut ImportSummary,
 ) -> Result<RoleIds, Error> {
+    let built_in = built_in_client_ids(org_id);
     for role in &plan.roles {
         let client_id = match role.client.as_deref() {
             None => {
@@ -1549,6 +1639,15 @@ async fn write_roles(
                 None
             }
             Some(client) => match clients.get(client) {
+                Some(id) if built_in.contains(id) => {
+                    finding(
+                        summary,
+                        Severity::Error,
+                        format!("role:{client}/{}", role.name),
+                        "a built-in client's roles cannot be changed".to_string(),
+                    );
+                    continue;
+                }
                 Some(id) => Some(id.clone()),
                 None => continue,
             },
