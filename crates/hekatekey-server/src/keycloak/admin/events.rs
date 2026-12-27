@@ -375,7 +375,17 @@ fn admin_event_type(event: &AuditEvent) -> Option<(&'static str, &'static str, S
             "USER_STORAGE_PROVIDER",
             format!("user-storage/{}/sync", named("componentId")),
         ),
+        T::BrokerIdentityLinked if named("adminAction") == "link" => (
+            "CREATE",
+            "USER",
+            format!("{}/federated-identity/{}", user(), named("alias")),
+        ),
         T::ScimUserCreated => ("CREATE", "USER", user()),
+        T::ScimUserUpdated if named("federatedIdentity") == "removed" => (
+            "DELETE",
+            "USER",
+            format!("{}/federated-identity/{}", user(), named("alias")),
+        ),
         T::ScimUserUpdated => ("UPDATE", "USER", user()),
         T::ScimUserDeleted => ("DELETE", "USER", user()),
         T::ScimGroupCreated => ("CREATE", "GROUP", group()),
