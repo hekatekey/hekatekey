@@ -15,12 +15,14 @@ use uuid::Uuid;
 
 use crate::db::{db_error, micros, Db};
 use crate::store::{
-    broker, oauth_client, org, saml, settings, webauthn, AGENTS, AUTHORIZATION_CODES,
-    BACKCHANNEL_REQUESTS, BROKER_LINKS, BROKER_STATES, CLIENTS, CONSENTS, CREDENTIALS,
-    DEVICE_AUTHORIZATIONS, FEDERATED_IDENTITIES, GROUPS, GROUP_MEMBERS, INITIAL_ACCESS_TOKENS,
-    INVITATIONS, LOCKOUTS, MEMBERSHIPS, MFA, MFA_CHALLENGES, PASSWORD_RESETS, PLATFORM_ADMINS,
-    RESOURCES, SAML_LINKS, SAML_REALM_KEYS, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS,
-    USER_ATTRIBUTES, WEBAUTHN_CHALLENGES,
+    broker, oauth_client, org, saml,
+    session::{self, RevokeScope},
+    settings, webauthn, AGENTS, AUTHORIZATION_CODES, BACKCHANNEL_REQUESTS, BROKER_LINKS,
+    BROKER_STATES, CLIENTS, CONSENTS, CREDENTIALS, DEVICE_AUTHORIZATIONS, FEDERATED_IDENTITIES,
+    GROUPS, GROUP_MEMBERS, INITIAL_ACCESS_TOKENS, INVITATIONS, LOCKOUTS, MEMBERSHIPS, MFA,
+    MFA_CHALLENGES, PASSWORD_RESETS, PLATFORM_ADMINS, RESOURCES, SAML_LINKS, SAML_REALM_KEYS,
+    SESSIONS, SESSION_ACTIVITY, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USER_ATTRIBUTES,
+    WEBAUTHN_CHALLENGES,
 };
 use crate::transaction;
 use crate::tx::{Tx, TxError};
@@ -44,6 +46,8 @@ pub(crate) enum Job {
     Links(Uuid),
     /// The tokens kept on links, of a former epoch.
     Tokens(Uuid),
+    /// Sessions revoked by advancing a revocation epoch.
+    RevokeSessions(RevokeScope),
 }
 
 impl Job {
@@ -54,21 +58,35 @@ impl Job {
             Job::Groups(_) => "groups",
             Job::Links(_) => "links",
             Job::Tokens(_) => "tokens",
+            Job::RevokeSessions(RevokeScope::User(_)) => "revoke_sessions_user",
+            Job::RevokeSessions(RevokeScope::Org(_)) => "revoke_sessions_org",
+            Job::RevokeSessions(RevokeScope::Member(_, _)) => "revoke_sessions_member",
         }
     }
 
-    fn ids(&self) -> &[Uuid] {
+    fn ids(&self) -> Vec<Uuid> {
         match self {
-            Job::Organization(id) | Job::Account(id) | Job::Links(id) | Job::Tokens(id) => {
-                std::slice::from_ref(id)
-            }
-            Job::Groups(ids) => ids,
+            Job::Organization(id)
+            | Job::Account(id)
+            | Job::Links(id)
+            | Job::Tokens(id)
+            | Job::RevokeSessions(RevokeScope::User(id) | RevokeScope::Org(id)) => vec![*id],
+            Job::RevokeSessions(RevokeScope::Member(org_id, user_id)) => vec![*org_id, *user_id],
+            Job::Groups(ids) => ids.clone(),
         }
     }
 
     fn id(&self) -> String {
-        let first = self.ids().first().copied().unwrap_or_default();
-        format!("{}:{first}", self.kind())
+        match self {
+            Job::RevokeSessions(RevokeScope::Member(org_id, user_id)) => {
+                format!("{}:{org_id}:{user_id}", self.kind())
+            }
+            _ => {
+                let ids = self.ids();
+                let first = ids.first().copied().unwrap_or_default();
+                format!("{}:{first}", self.kind())
+            }
+        }
     }
 
     fn from(document: &Document) -> Result<Self, Error> {
@@ -86,6 +104,11 @@ impl Job {
             ("groups", [_, ..]) => Ok(Job::Groups(ids)),
             ("links", [epoch]) => Ok(Job::Links(*epoch)),
             ("tokens", [epoch]) => Ok(Job::Tokens(*epoch)),
+            ("revoke_sessions_user", [id]) => Ok(Job::RevokeSessions(RevokeScope::User(*id))),
+            ("revoke_sessions_org", [id]) => Ok(Job::RevokeSessions(RevokeScope::Org(*id))),
+            ("revoke_sessions_member", [org, user]) => {
+                Ok(Job::RevokeSessions(RevokeScope::Member(*org, *user)))
+            }
             (kind, _) => Err(Error::Database(format!("unknown work {kind:?}"))),
         }
     }
@@ -97,10 +120,26 @@ impl Job {
             "_id": self.id(),
             "nonce": uuid(nonce),
             "kind": self.kind(),
-            "ids": uuids(self.ids().iter().copied()),
+            "ids": uuids(self.ids()),
             "due": micros(now() + SECOND_PASS),
         };
         tx.insert_missing(WORK, document).await?;
+        Ok(Pending { job: self, nonce })
+    }
+
+    /// Leave or refresh an idempotent sweep job (such as stamping sessions
+    /// revoked by epoch).
+    pub async fn leave_or_replace(self, tx: &mut Tx) -> Result<Pending, TxError> {
+        let nonce = Uuid::new_v4();
+        let id = self.id();
+        let document = doc! {
+            "_id": &id,
+            "nonce": uuid(nonce),
+            "kind": self.kind(),
+            "ids": uuids(self.ids()),
+            "due": micros(now() + SECOND_PASS),
+        };
+        tx.put(WORK, &id, document).await?;
         Ok(Pending { job: self, nonce })
     }
 
@@ -186,6 +225,8 @@ impl Pending {
                     FEDERATED_IDENTITIES,
                     DEVICE_AUTHORIZATIONS,
                     BACKCHANNEL_REQUESTS,
+                    SESSIONS,
+                    SESSION_ACTIVITY,
                 ] {
                     self.delete_all(db, collection, &of_org).await?;
                 }
@@ -207,6 +248,8 @@ impl Pending {
                     SAML_LINKS,
                     FEDERATED_IDENTITIES,
                     BACKCHANNEL_REQUESTS,
+                    SESSIONS,
+                    SESSION_ACTIVITY,
                 ] {
                     self.delete_all(db, collection, &of_user).await?;
                 }
@@ -245,6 +288,9 @@ impl Pending {
                     tx.update_all(BROKER_LINKS, kept, gone).await
                 })?;
             },
+            Job::RevokeSessions(scope) => {
+                session::stamp_revoked(db, *scope).await?;
+            }
         }
         Ok(())
     }

@@ -1,5 +1,6 @@
 //! The storage traits of `hekatekey-identity`.
 
+mod admin;
 mod agent;
 mod audit;
 mod authorization;
@@ -26,6 +27,7 @@ mod registration;
 mod replay;
 pub(crate) mod saml;
 mod saml_key;
+pub(crate) mod session;
 pub(crate) mod settings;
 pub(crate) mod signing_key;
 mod ui;
@@ -41,6 +43,7 @@ use crate::db::{db_error, Db};
 use crate::tx::{Tx, TxError};
 use crate::value::{date, uuid, Fields};
 
+pub use admin::MongoAdminStore;
 pub use agent::MongoAgentStore;
 pub use audit::MongoAuditStore;
 pub use authorization::MongoAuthorizationStore;
@@ -68,6 +71,7 @@ pub use rate_limit::MongoRateLimitStore;
 pub use registration::MongoInitialAccessTokenStore;
 pub use replay::{MongoJwtReplayStore, MongoSubjectSaltStore};
 pub use saml::MongoSamlStore;
+pub use session::MongoSessionStore;
 pub use settings::MongoSettingsStore;
 pub use signing_key::MongoSigningKeyStore;
 pub use ui::MongoUiStore;
@@ -173,6 +177,7 @@ pub(crate) const JWT_REPLAY: &str = "jwt_replay";
 pub(crate) const DEPLOYMENT: &str = "deployment";
 pub(crate) const EPHEMERAL: &str = "ephemeral";
 pub(crate) const SESSIONS: &str = "sessions";
+pub(crate) const SESSION_ACTIVITY: &str = "session_activity";
 
 /// How long a code or a request is kept after it expired: one presented late is
 /// then still answered as expired, denied or used, and not as unknown.

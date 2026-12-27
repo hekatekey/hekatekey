@@ -22,9 +22,9 @@ use crate::store::{
     OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES, OAUTH_CLIENT_SECRETS, ORGANIZATIONS, PASSWORD_RESETS,
     PLATFORM_ADMINS, PUSHED_REQUESTS, RATE_LIMITS, RESOURCES, SAML_ASSERTIONS,
     SAML_IDENTITY_PROVIDERS, SAML_LINKS, SAML_REALM_KEYS, SAML_REQUESTS, SAML_SERVICE_PROVIDERS,
-    SAML_SIGNING_KEYS, SEAL, SESSIONS, SETTINGS, SIGNING_KEYS, SIGNING_KEY_SECRETS, UI_ASSETS,
-    UI_CUSTOMIZATIONS, UI_VERSIONS, USERS, USER_ATTRIBUTES, WEBAUTHN_CHALLENGES,
-    WEBAUTHN_CREDENTIALS,
+    SAML_SIGNING_KEYS, SEAL, SESSIONS, SESSION_ACTIVITY, SETTINGS, SIGNING_KEYS,
+    SIGNING_KEY_SECRETS, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USERS, USER_ATTRIBUTES,
+    WEBAUTHN_CHALLENGES, WEBAUTHN_CREDENTIALS,
 };
 use crate::tx::LOCKS;
 use crate::unique::UNIQUE;
@@ -252,6 +252,16 @@ const STEPS: &[Step] = &[
             index(EPHEMERAL, &[(TTL, 1)]),
             index(OAUTH_CLIENTS, &[("redirect_origins", 1)]),
             index(OAUTH_CLIENT_POLICIES, &[("web_origins", 1)]),
+        ],
+    },
+    Step {
+        collections: &[SESSION_ACTIVITY],
+        indexes: &[
+            index(SESSIONS, &[("org_id", 1), ("user_id", 1)]),
+            index(SESSIONS, &[("user_id", 1)]),
+            index(SESSIONS, &[(TTL, 1)]),
+            index(SESSION_ACTIVITY, &[("org_id", 1)]),
+            index(SESSION_ACTIVITY, &[("user_id", 1)]),
         ],
     },
 ];
