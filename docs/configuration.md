@@ -651,10 +651,11 @@ address of return, as for all of them, is `/auth/broker/{org}/{alias}/callback`
 or `/realms/{realm}/broker/{alias}/endpoint`, whichever the sign-in started at.
 
 `settings` has the rest. A setting that means nothing to the provider is
-refused, and so is a name this server does not know. In the Admin API only
-who administers the whole realm adds a provider, changes who answers for its
-users, asks it for more (`defaultScope`, `offlineAccess`) or gives its tokens
-to more; `manage-identity-providers` alone does the rest. That API refuses an
+refused, and so is a name this server does not know. In the Admin API only an
+owner or admin adds a provider that links by email, changes who answers for a
+provider's users, asks it for more (`defaultScope`, `offlineAccess`) or gives
+its tokens to more: it may sign them in. `realm-admin` adds one that does not
+link by email; `manage-identity-providers` alone does the rest. That API refuses an
 unknown `config` name that sounds like a restriction (a domain, a tenant, a
 filter) and names the others in the `Hekatekey-Without-Effect` header.
 
@@ -776,6 +777,16 @@ register agents with any scope of the catalog, for any sponsor. Other members,
 except viewers, register agents that they sponsor themselves, with the scopes
 of their own role (`roleScopes`) and without `members`. An agent introspects
 only the tokens issued to it or that name it as audience.
+
+An agent whose sponsor is an owner or an admin holds the scopes it is
+registered with. One sponsored by any other member, whoever registered it,
+holds those of them that the sponsor's role holds now: a change of role
+applies to what it is issued, exchanges and asks a person to approve, and to
+the tokens it already has, its own and those delegated through it, as this
+server and introspection read them. The registered scopes do not change, so
+they are back with the role. While the sponsor is suspended or disabled, and
+once they have left the organization, the agent is issued nothing and its
+tokens are inactive.
 
 ### Device authorization, CIBA and rich authorization requests
 

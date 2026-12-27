@@ -476,7 +476,8 @@ pub(crate) async fn authenticate(
     signed_in: SignedIn,
     evidence: Evidence,
 ) -> Result<(), ApiError> {
-    // Whoever was signed in in it before: nothing of theirs is left.
+    // Whoever was signed in in it before: nothing of theirs is left
+    // (pending second factor, consent and offered scopes included).
     interaction.state.forget_sign_in();
     interaction.state.authenticated = Some(Authenticated {
         user_id,

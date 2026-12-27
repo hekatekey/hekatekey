@@ -88,7 +88,8 @@ pub struct Agent {
     pub name: String,
     /// What the agent is for.
     pub description: String,
-    /// The most any token of this agent may carry.
+    /// The most any token of this agent may carry; less while its sponsor's
+    /// role holds less (the server's `live_agent`).
     pub allowed_scopes: ScopeSet,
     /// Resource indicators it may get tokens for. Empty: only the
     /// deployment's default audience.

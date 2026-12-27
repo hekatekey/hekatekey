@@ -50,13 +50,6 @@ impl MongoPasswordResetStore {
     pub fn new(db: Db) -> Self {
         Self { db }
     }
-
-    /// Returns whether there was a reset with `filter`.
-    async fn update(&self, filter: Document, update: Document) -> Result<bool, Error> {
-        let resets = self.db.collection::<Document>(PASSWORD_RESETS);
-        let updated = resets.update_one(filter, update).await;
-        Ok(updated.map_err(db_error)?.matched_count == 1)
-    }
 }
 
 #[async_trait]
@@ -157,8 +150,24 @@ impl PasswordResetStore for MongoPasswordResetStore {
             "superseded_at": null,
             "expires_at": { "$gt": at },
         };
-        self.update(pending, doc! { "$set": { "used_at": at } })
+        transaction!(&self.db, |tx| {
+            let Some(found) = tx.find(PASSWORD_RESETS, pending.clone()).await? else {
+                return Ok(false);
+            };
+            if tx
+                .find(USERS, doc! { "_id": uuid(found.uuid("user_id")?) })
+                .await?
+                .is_none()
+            {
+                return Ok(false);
+            }
+            tx.update(
+                PASSWORD_RESETS,
+                found.text("_id")?,
+                doc! { "$set": { "used_at": at } },
+            )
             .await
+        })
     }
 
     #[tracing::instrument(skip(self), fields(%reset_id))]
@@ -169,7 +178,20 @@ impl PasswordResetStore for MongoPasswordResetStore {
             "superseded_at": null,
             "newest": true,
         };
-        self.update(used, doc! { "$set": { "used_at": null } })
+        transaction!(&self.db, |tx| {
+            let Some(found) = tx.find(PASSWORD_RESETS, used.clone()).await? else {
+                return Ok(false);
+            };
+            // Conflicts with creating a newer reset and with account deletion.
+            if !tx.touch(USERS, uuid(found.uuid("user_id")?)).await? {
+                return Ok(false);
+            }
+            tx.update(
+                PASSWORD_RESETS,
+                found.text("_id")?,
+                doc! { "$set": { "used_at": null } },
+            )
             .await
+        })
     }
 }

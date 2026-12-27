@@ -290,6 +290,16 @@ impl Admin {
         }
     }
 
+    /// Refuse what changes who vouches for the realm's owners and admins to
+    /// everyone else, whatever admin roles they hold: signing in through it,
+    /// they would be them.
+    pub(super) fn check_vouching(&self) -> KcResult<()> {
+        match &self.access {
+            Access::Full => Ok(()),
+            Access::Limited(_) => Err(exceeds()),
+        }
+    }
+
     /// Refuse membership roles that manage the organization to a caller who
     /// does not hold all of it.
     pub(super) fn check_membership_roles(&self, roles: &[Role]) -> KcResult<()> {

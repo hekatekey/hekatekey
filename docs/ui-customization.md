@@ -130,7 +130,7 @@ Every page receives:
 | `urls.action` | Where the page's form posts. |
 | `urls.languages` | `tag`, `label`, `href`, `current` for a language switcher. |
 | `urls.restart` | Start the sign-in again (e.g. "use another account"). |
-| `interaction`, `csrf` | Must be hidden fields of every form. |
+| `interaction`, `csrf` | Must be hidden fields of every form, as they are given: on the approval page, `csrf` also says which scopes it shows. |
 | `client` | `id`, `name`, `domain`, `uri`, `policy_uri`, `tos_uri`. |
 
 And per page:

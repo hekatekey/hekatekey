@@ -269,6 +269,7 @@ async fn check_join(tx: &mut Tx, org_id: Uuid, user_id: Uuid) -> Result<(), TxEr
         return Ok(());
     };
     if let Some(key) = user_name_key(&email) {
+        lock_login(tx, &email).await?;
         let org = org_id.to_string();
         let owner = user_name_value(&[&org, &key]).owner_in(tx).await?;
         if owner.is_some_and(|owner| owner != user_id.to_string()) {

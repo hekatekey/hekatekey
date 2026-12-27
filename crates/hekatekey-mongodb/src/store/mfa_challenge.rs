@@ -12,8 +12,9 @@ use mongodb::bson::{doc, Document};
 use mongodb::options::ReturnDocument;
 use uuid::Uuid;
 
-use super::MFA_CHALLENGES;
-use crate::db::{db_error, is_duplicate, micros, Db};
+use super::{is_live_in, live, require_account, MFA_CHALLENGES};
+use crate::db::{db_error, micros, Db};
+use crate::transaction;
 use crate::value::{date, now, uuid, Fields};
 
 #[derive(Clone, Debug)]
@@ -69,11 +70,12 @@ impl MfaChallengeStore for MongoMfaChallengeStore {
             "ttl": date(expires_at),
         };
         let challenge = challenge_from(&document)?;
-        let challenges = self.db.collection(MFA_CHALLENGES);
-        match challenges.insert_one(document).await {
-            Err(e) if is_duplicate(&e) => Err(Error::Database("the token is taken".into())),
-            created => created.map(|_| challenge).map_err(db_error),
-        }
+        transaction!(&self.db, |tx| {
+            require_account(tx, org_id, user_id).await?;
+            let taken = || Error::Database("the token is taken".into());
+            tx.insert_new(MFA_CHALLENGES, document.clone(), taken).await
+        })?;
+        Ok(challenge)
     }
 
     #[tracing::instrument(skip_all)]
@@ -83,6 +85,7 @@ impl MfaChallengeStore for MongoMfaChallengeStore {
         now: DateTime<Utc>,
     ) -> Result<Option<MfaChallenge>, Error> {
         let found: Option<Document> = self.db.authorizing_read(MFA_CHALLENGES, token_hash).await?;
+        let found = live(&self.db, found).await?;
         let challenge = found.as_ref().map(challenge_from).transpose()?;
         Ok(challenge.filter(|challenge| is_challenge_open(challenge, now)))
     }
@@ -100,9 +103,16 @@ impl MfaChallengeStore for MongoMfaChallengeStore {
             "failed_attempts": { "$lt": i64::from(MAX_MFA_CHALLENGE_ATTEMPTS) },
         };
         let consumed = doc! { "$set": { "consumed_at": micros(now) } };
-        let challenges = self.db.collection::<Document>(MFA_CHALLENGES);
-        let updated = challenges.update_one(open, consumed).await;
-        Ok(updated.map_err(db_error)?.matched_count == 1)
+        transaction!(&self.db, |tx| {
+            let Some(found) = tx.find(MFA_CHALLENGES, open.clone()).await? else {
+                return Ok(false);
+            };
+            if !is_live_in(tx, &found).await? {
+                return Ok(false);
+            }
+            tx.update(MFA_CHALLENGES, found.text("_id")?, consumed.clone())
+                .await
+        })
     }
 
     /// The limit itself burns the challenge: nothing takes one that reached it
@@ -125,7 +135,12 @@ impl MfaChallengeStore for MongoMfaChallengeStore {
 impl MfaChallengeStorage for MongoMfaChallengeStore {
     #[tracing::instrument(skip(self))]
     async fn purge_expired(&self, before: DateTime<Utc>) -> Result<u64, Error> {
-        let expired = doc! { "expires_at": { "$lt": micros(before) } };
+        // Bound the scan by the indexed `ttl` field while keeping exact
+        // microsecond comparison on `expires_at`.
+        let expired = doc! {
+            "ttl": { "$lte": date(before) },
+            "expires_at": { "$lt": micros(before) },
+        };
         let challenges = self.db.collection::<Document>(MFA_CHALLENGES);
         let deleted = challenges.delete_many(expired).await.map_err(db_error)?;
         Ok(deleted.deleted_count)

@@ -114,7 +114,8 @@ use super::params::Params;
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::routes::SignedIn;
 use crate::auth::token_routes::{
-    member_in_good_standing, token_config, within_role, OAuthError, TokenRequest,
+    live_agent, member_in_good_standing, token_config, within_live_agent, within_role, OAuthError,
+    TokenRequest,
 };
 use crate::auth::{CurrentUser, HekatekeyState};
 use crate::clients::authenticator::{
