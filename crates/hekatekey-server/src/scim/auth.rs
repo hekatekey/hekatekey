@@ -21,6 +21,7 @@
 use axum::http::{header, HeaderMap, Method, Request};
 use chrono::Utc;
 use hekatekey_identity::audit::NewAuditEvent;
+use hekatekey_identity::role::Role;
 use hekatekey_identity::scim::token::{
     hash_scim_token, looks_like_scim_token, DEFAULT_PROVISIONING_DOMAIN,
 };
@@ -29,6 +30,7 @@ use uuid::Uuid;
 
 use super::http::{internal, Failure};
 use crate::auth::admin_routes::access_blocked;
+use crate::auth::federated::acting_role;
 use crate::{HekatekeyState, Principal};
 
 /// The scope an access token or API key needs for SCIM.
@@ -53,6 +55,8 @@ pub(crate) struct Caller {
     pub domain: String,
     pub read_only: bool,
     pub actor: Actor,
+    /// The role the caller acts with on the organization's members.
+    pub acting_as: Role,
 }
 
 impl Caller {
@@ -132,6 +136,7 @@ pub(crate) async fn authenticate(
             domain: found.provisioning_domain,
             read_only: found.read_only,
             actor: Actor::Token(found.token_id),
+            acting_as: Role::Admin,
         }
     } else {
         // An access token or API key: resolved exactly as every other
@@ -154,6 +159,7 @@ pub(crate) async fn authenticate(
             }
         };
         let agents = resolved.is_agents();
+        let delegated = resolved.is_delegated();
         let principal = resolved.principal;
         if principal.org_id() != org_id {
             return Err(other_organization());
@@ -168,17 +174,29 @@ pub(crate) async fn authenticate(
         if agents {
             return Err(ScimError::forbidden("agents do not provision users").into());
         }
-        let actor = match &principal {
-            Principal::User { user_id, role, .. } => {
+        let (actor, acting_as) = match &principal {
+            Principal::User {
+                user_id,
+                role,
+                session_id,
+                ..
+            } => {
                 if !role.can_manage() {
                     return Err(ScimError::forbidden(
                         "only owners and admins provision this organization's users",
                     )
                     .into());
                 }
-                Actor::User(*user_id)
+                let acting_as = if delegated {
+                    Role::Admin
+                } else {
+                    acting_role(state, *role, *session_id)
+                        .await
+                        .map_err(|e| internal("reading the session", e.message().to_string()))?
+                };
+                (Actor::User(*user_id), acting_as)
             }
-            Principal::ApiKey { client_id, .. } => Actor::ApiKey(*client_id),
+            Principal::ApiKey { client_id, .. } => (Actor::ApiKey(*client_id), Role::Admin),
             Principal::Agent { .. } => {
                 return Err(ScimError::forbidden("agents do not provision users").into())
             }
@@ -188,6 +206,7 @@ pub(crate) async fn authenticate(
             domain: DEFAULT_PROVISIONING_DOMAIN.to_string(),
             read_only: false,
             actor,
+            acting_as,
         }
     };
     if access_blocked(state, None, org_id)

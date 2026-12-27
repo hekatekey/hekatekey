@@ -175,7 +175,7 @@ impl ScimUserRecord {
 
 /// What a write does to the email of the account itself. Only an
 /// organization that created the account and shares it with no other can
-/// change it.
+/// change it, and only an owner or a platform operator an owner's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AccountEmail {
     /// Leave it as it is.
@@ -218,6 +218,10 @@ pub struct UserWrite {
     pub keep_passwords: usize,
     pub account_email: AccountEmail,
     pub account_display_name: Option<String>,
+    /// The role this is written with. A credential, a directory and a
+    /// federated session write as [`Role::Admin`] at most: an owner's email
+    /// and password are not theirs to change (`crate::admin::acts_on`).
+    pub acting_as: Role,
 }
 
 /// What a create did.

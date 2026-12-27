@@ -18,6 +18,7 @@ use axum::Json;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::keycloak_storage::RoleHolder;
 use hekatekey_identity::ldap::component::{
     is_component_id, Component, BIND_CREDENTIAL, LDAP, STORAGE_PROVIDER,
 };
@@ -451,6 +452,9 @@ pub(super) async fn update(
     }
     let disabled =
         old.is_directory() && crate::ldap::is_disabled(&next) && !crate::ldap::is_disabled(old);
+    if disabled {
+        require_owner_for_linked_owners(&state, &admin, org_id, &id).await?;
+    }
     let details = details(&next);
     let mut changes = vec![(
         stored.revision,
@@ -520,6 +524,30 @@ async fn links(state: &HekatekeyState, org_id: Uuid, id: &str) -> KcResult<Vec<L
     Ok(links.await?)
 }
 
+/// Refuse directory actions that would sign out or unlink an organization
+/// owner unless the caller is an owner or platform operator.
+async fn require_owner_for_linked_owners(
+    state: &HekatekeyState,
+    admin: &Admin,
+    org_id: Uuid,
+    id: &str,
+) -> KcResult<()> {
+    if admin.operator || admin.acting_as == hekatekey_identity::role::Role::Owner {
+        return Ok(());
+    }
+    for link in links(state, org_id, id).await? {
+        match state.orgs.get_membership(org_id, link.user_id).await {
+            Ok(member) if member.role == hekatekey_identity::role::Role::Owner => {
+                return Err(KcError::forbidden());
+            }
+            Ok(_) => {}
+            Err(e) if e.is_not_found() => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
 /// Delete the directory's members, except owners, who are signed out: an
 /// organization is never left without one by its directory.
 async fn remove_members(
@@ -529,12 +557,20 @@ async fn remove_members(
     client: ClientContext,
     id: &str,
 ) -> KcResult<()> {
+    require_owner_for_linked_owners(state, admin, realm.org_id, id).await?;
     let ctx = admin.scim(state, realm, client).await?;
     for link in links(state, realm.org_id, id).await? {
         let user = link.user_id.to_string();
         match crate::scim::service::delete_user(&ctx, &user, None).await {
             Ok(_) => {}
             Err(e) if e.status == 404 => {}
+            Err(e)
+                if e.status == 403
+                    && !admin.operator
+                    && admin.acting_as != hekatekey_identity::role::Role::Owner =>
+            {
+                return Err(KcError::forbidden());
+            }
             Err(e) if e.status < 500 => member::sign_out(state, &link).await?,
             Err(e) => return Err(e.into()),
         }
@@ -555,6 +591,7 @@ pub(super) async fn delete(
     let org_id = realm.org_id;
     let (stored, _) = find(&state, org_id, &id).await?;
     if stored.component.is_directory() {
+        require_owner_for_linked_owners(&state, &admin, org_id, &id).await?;
         // No longer signed in with, before its members go one by one.
         let mut closed = stored.clone();
         closed.component.set("enabled", "false");
@@ -768,6 +805,7 @@ pub(super) async fn unlink(
     let realm = admin.realm(&state, &realm).await?;
     admin.check_everything()?;
     let stored = find_directory(&state, realm.org_id, &id).await?;
+    require_owner_for_linked_owners(&state, &admin, realm.org_id, &id).await?;
     for link in links(&state, realm.org_id, &id).await? {
         member::sign_out(&state, &link).await?;
     }
@@ -895,6 +933,9 @@ pub(super) async fn release_name(
     if link.gone_since.is_none() {
         return Err(KcError::conflict("the directory still has this user"));
     }
+    admin
+        .check_user(&state, &realm, RoleHolder::User(user))
+        .await?;
     let scim = &state.storage.scim;
     let current = scim.get_user(org_id, "", user).await?;
     let current = current.ok_or_else(|| KcError::not_found("User not found"))?;
@@ -915,6 +956,7 @@ pub(super) async fn release_name(
         keep_passwords: 0,
         account_email: AccountEmail::Set(None),
         account_display_name: None,
+        acting_as: admin.acting_as,
     };
     let written = scim.update_user(org_id, user, current.revision, &write);
     written.await.map_err(|e| match e {

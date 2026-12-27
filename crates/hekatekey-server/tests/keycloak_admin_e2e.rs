@@ -4,6 +4,7 @@
 //!
 //! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
 
+use hekatekey_identity::role::Role;
 use hekatekey_server::testing::scim::{send, signup, Resp, PASSWORD};
 use hekatekey_server::testing::{isolated_pool, spawn, App, TestDb};
 use serde_json::{json, Value};
@@ -924,6 +925,175 @@ async fn organization_admins_reach_only_their_own_realm() {
         get(&app, &max, "/admin/realms/blue/users").await.status,
         404
     );
+    finish(db).await;
+}
+
+/// A realm "red" whose owner Olga, admin Rose and member Max were created in
+/// it, each with [`PASSWORD`]: their ids, in that order.
+async fn staffed_realm(app: &App, ops: &reqwest::Client) -> [String; 3] {
+    let realm = post(app, ops, "/admin/realms", json!({ "realm": "red" })).await;
+    assert_eq!(realm.status, 201, "{}", realm.text);
+    let realm = get(app, ops, "/admin/realms/red").await;
+    let org = realm.body["id"].as_str().unwrap().parse().unwrap();
+    let mut ids = Vec::new();
+    for (name, role) in [
+        ("olga", Role::Owner),
+        ("rose", Role::Admin),
+        ("max", Role::Member),
+    ] {
+        let email = format!("{name}@example.test");
+        let created = post(
+            app,
+            ops,
+            "/admin/realms/red/users",
+            json!({
+                "username": email, "email": email,
+                "credentials": [{ "type": "password", "value": PASSWORD }]
+            }),
+        )
+        .await;
+        assert_eq!(created.status, 201, "{}", created.text);
+        let id = id_from_location(&created);
+        // No Admin API makes an owner.
+        let orgs = &app.state.storage().orgs;
+        let user = id.parse().unwrap();
+        orgs.change_member_role(org, user, role).await.unwrap();
+        ids.push(id);
+    }
+    ids.try_into().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_owners_and_operators_change_an_owner() {
+    let (app, db) = setup!("kc3_owner", on());
+    let ops = operator(&app).await;
+    let [olga, _, max] = staffed_realm(&app, &ops).await;
+    let owner = session_token(&app, "olga@example.test", PASSWORD).await;
+    let admin = session_token(&app, "rose@example.test", PASSWORD).await;
+    let users = "/admin/realms/red/users";
+    let olgas = format!("{users}/{olga}");
+
+    let sessions = get(&app, &admin, &format!("{olgas}/sessions")).await;
+    let session = sessions.body[0]["id"].as_str().expect("a session");
+    let credentials = get(&app, &admin, &format!("{olgas}/credentials")).await;
+    let password = credentials.body[0]["id"].as_str().expect("a password");
+    let reset = json!({ "type": "password", "value": "another horse battery staple" });
+    let refused = [
+        put(&app, &admin, &olgas, json!({ "email": "o@example.test" })).await,
+        put(&app, &admin, &olgas, json!({ "emailVerified": true })).await,
+        put(&app, &admin, &olgas, json!({ "enabled": false })).await,
+        put(&app, &admin, &format!("{olgas}/reset-password"), reset).await,
+        delete(&app, &admin, &format!("{olgas}/credentials/{password}")).await,
+        delete(
+            &app,
+            &admin,
+            &format!("/admin/realms/red/sessions/{session}"),
+        )
+        .await,
+        post(&app, &admin, &format!("{olgas}/logout"), json!({})).await,
+        delete(&app, &admin, &olgas).await,
+    ];
+    for (at, resp) in refused.iter().enumerate() {
+        assert_eq!(resp.status, 403, "{at}: {}", resp.text);
+    }
+    assert_eq!(get(&app, &owner, users).await.status, 200);
+
+    // Unlocking everyone unlocks whom the caller may unlock.
+    let attack = "/admin/realms/red/attack-detection/brute-force/users";
+    for email in ["olga@example.test", "max@example.test"] {
+        let login = json!({ "email": email, "password": "not the password at all" });
+        let login = hekatekey_server::testing::scim::browser()
+            .post(app.url("/auth/login"))
+            .json(&login);
+        assert_eq!(send(login).await.status, 401);
+    }
+    let one = delete(&app, &admin, &format!("{attack}/{olga}")).await;
+    assert_eq!(one.status, 403, "{}", one.text);
+    for (who, left) in [(&admin, 1), (&owner, 0)] {
+        assert_eq!(delete(&app, who, attack).await.status, 204);
+        for (user, failures) in [(&olga, left), (&max, 0)] {
+            let lock = get(&app, &ops, &format!("{attack}/{user}")).await;
+            assert_eq!(lock.body["numFailures"], failures, "{}", lock.text);
+        }
+    }
+
+    // A member below them is an admin's to change.
+    let maxs = format!("{users}/{max}");
+    let verified = json!({ "emailVerified": true, "email": "maxim@example.test" });
+    assert_eq!(put(&app, &admin, &maxs, verified).await.status, 204);
+    let read = get(&app, &admin, &maxs).await;
+    assert_eq!(read.body["emailVerified"], true, "{}", read.text);
+
+    for (who, email) in [(&owner, "olga@example.org"), (&ops, "olga@example.net")] {
+        let changed = put(&app, who, &olgas, json!({ "email": email })).await;
+        assert_eq!(changed.status, 204, "{}", changed.text);
+        assert_eq!(get(&app, &ops, &olgas).await.body["email"], email);
+    }
+    finish(db).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn creating_a_user_changes_nobody_who_exists() {
+    let (app, db) = setup!("kc3_create_existing", on());
+    let ops = operator(&app).await;
+    let (owner, me) = signup(&app, "owner@example.test", "Red").await;
+    let token = send(owner.post(app.url("/auth/token"))).await;
+    let owner = bearer(token.body["access_token"].as_str().unwrap());
+    let org = me["organization"]["organizationId"].as_str().unwrap();
+    let id = me["user"]["userId"].as_str().unwrap();
+    let users = format!("/admin/realms/{org}/users");
+    let before = get(&app, &ops, &format!("{users}/{id}")).await;
+    assert_eq!(before.status, 200, "{}", before.text);
+    for who in [&owner, &ops] {
+        let refused = post(
+            &app,
+            who,
+            &users,
+            json!({
+                "username": "someone", "email": "Owner@example.test", "firstName": "Someone",
+                "emailVerified": true, "attributes": { "team": ["a"] }
+            }),
+        )
+        .await;
+        assert_eq!(refused.status, 409, "{}", refused.text);
+        assert_eq!(
+            refused.body["errorMessage"],
+            "User exists with same username or email"
+        );
+    }
+    let after = get(&app, &ops, &format!("{users}/{id}")).await;
+    assert_eq!(after.body, before.body);
+    finish(db).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_is_removed_only_where_a_password_can_be_set() {
+    let (app, db) = setup!("kc3_credential", on());
+    let ops = operator(&app).await;
+    let [_, _, max] = staffed_realm(&app, &ops).await;
+    let admin = session_token(&app, "rose@example.test", PASSWORD).await;
+    let browser = hekatekey_server::testing::scim::browser();
+    let login = browser
+        .post(app.url("/auth/login"))
+        .json(&json!({ "email": "max@example.test", "password": PASSWORD }));
+    assert_eq!(send(login).await.status, 200);
+    let credentials = format!("/admin/realms/red/users/{max}/credentials");
+    let listed = get(&app, &admin, &credentials).await;
+    let password = format!("{credentials}/{}", listed.body[0]["id"].as_str().unwrap());
+
+    let operators = &app.state.storage().admin;
+    let user = max.parse().unwrap();
+    operators.grant_platform_admin(user).await.unwrap();
+    let refused = delete(&app, &admin, &password).await;
+    assert_eq!(refused.status, 403, "{}", refused.text);
+    let still = send(browser.get(app.url("/auth/me"))).await;
+    assert_eq!(still.status, 200, "{}", still.text);
+
+    operators.revoke_platform_admin(user).await.unwrap();
+    assert_eq!(delete(&app, &admin, &password).await.status, 204);
+    assert_eq!(get(&app, &admin, &credentials).await.body, json!([]));
+    let ended = send(browser.get(app.url("/auth/me"))).await;
+    assert_eq!(ended.status, 401, "{}", ended.text);
     finish(db).await;
 }
 

@@ -221,13 +221,25 @@ pub(crate) enum ResetMail {
 }
 
 /// Where a link for `user` is mailed.
-async fn address_of(auth: &HekatekeyState, user: &User) -> Result<Option<String>, ApiError> {
+pub(crate) async fn address_of(
+    auth: &HekatekeyState,
+    user: &User,
+) -> Result<Option<String>, ApiError> {
     if user.email.is_some() {
         return Ok(user.email.clone());
     }
-    super::sign_in_name::directory_email(&auth.storage, None, user.user_id)
+    // Only fall back to the directory email when the directory itself is
+    // writable; an UNSYNCED directory's SCIM document is locally editable.
+    let from_directory = link_of(auth, user.user_id)
         .await
-        .map_err(|e| internal_error("password reset: reading the email", e))
+        .map_err(|e| internal_error("password reset: directory lookup", e))?
+        .is_some();
+    if from_directory && matches!(keeper(auth, user.user_id).await?, Keeper::Directory(..)) {
+        return super::sign_in_name::directory_email(&auth.storage, None, user.user_id)
+            .await
+            .map_err(|e| internal_error("password reset: reading the email", e));
+    }
+    Ok(None)
 }
 
 /// Whether a link would still be mailed to where this one was.

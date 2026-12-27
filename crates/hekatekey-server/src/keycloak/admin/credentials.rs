@@ -18,7 +18,8 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::service_accounts::{account, account_to_change, Account};
-use super::{db, millis, Admin, KcError, KcResult, Realm};
+use super::{db, millis, Admin, KcError, KcResult};
+use crate::scim::service::end_all_sessions;
 use crate::HekatekeyState;
 
 /// Namespace of credential ids.
@@ -118,17 +119,8 @@ pub(super) async fn list(
     Ok(Json(Value::Array(representations(user.user_id, &stored))))
 }
 
-/// Whether `realm` created the account (and so may change its
-/// credentials).
-async fn owns(state: &HekatekeyState, realm: &Realm, user_id: Uuid) -> KcResult<bool> {
-    state
-        .keycloak()
-        .owns_account(realm.org_id, user_id)
-        .await
-        .map_err(db("checking who owns an account"))
-}
-
-/// `DELETE /users/{id}/credentials/{credentialId}`.
+/// `DELETE /users/{id}/credentials/{credentialId}`: refused where a password
+/// could not be set either. Whoever signed in with it signs in again.
 pub(super) async fn delete(
     State(state): State<HekatekeyState>,
     admin: Admin,
@@ -148,17 +140,19 @@ pub(super) async fn delete(
     } else {
         return Err(not_found());
     };
-    if !admin.operator && !owns(&state, &realm, user.user_id).await? {
+    let scim = &state.storage.scim;
+    if !admin.operator && !scim.may_set_password(realm.org_id, user.user_id).await? {
         return Err(KcError::new(
             StatusCode::FORBIDDEN,
-            "the account belongs to another organization as well: only the organization that \
-             created it may remove its credentials",
+            "credentials can only be removed from an account this organization created and that \
+             nothing outside it relies on",
         ));
     }
     match kind {
         "password" => state.credentials.delete_password_hash(user.user_id).await?,
         _ => state.hardening.mfa.disable_totp(user.user_id).await?,
     }
+    end_all_sessions(&state, user.user_id).await?;
     tracing::info!(org_id = %realm.org_id, user_id = %user.user_id, kind, actor = %admin.principal.audit_id(), "keycloak admin: credential removed");
     admin
         .audit(

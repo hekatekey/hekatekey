@@ -17,13 +17,14 @@ use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
 use hekatekey_identity::audit::{AuditEventType, AuditQuery};
+use hekatekey_identity::keycloak_storage::RoleHolder;
 use hekatekey_identity::lockout::{
     effective_failed_attempts, is_locked, Cleared, LockoutKey, LockoutPolicy,
 };
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::service_accounts::account;
+use super::service_accounts::{account, account_to_change};
 use super::users::all_records;
 use super::{millis, Admin, KcResult};
 use crate::HekatekeyState;
@@ -149,7 +150,9 @@ pub(super) async fn clear_user(
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
-    let user = account(&state, realm.org_id, &id).await?.user_id();
+    let user = account_to_change(&state, &admin, &realm, &id)
+        .await?
+        .user_id();
     clear(&state, &admin, realm.org_id, user).await?;
     admin
         .audit(
@@ -163,7 +166,8 @@ pub(super) async fn clear_user(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `DELETE .../brute-force/users`: unlock every member of the realm.
+/// `DELETE .../brute-force/users`: unlock every member of the realm whom the
+/// caller may unlock one by one.
 pub(super) async fn clear_all(
     State(state): State<HekatekeyState>,
     admin: Admin,
@@ -171,7 +175,16 @@ pub(super) async fn clear_all(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     for user in all_records(&state, realm.org_id).await? {
-        clear(&state, &admin, realm.org_id, user.user_id).await?;
+        let holder = RoleHolder::User(user.user_id);
+        match admin.check_user(&state, &realm, holder).await {
+            Ok(()) => clear(&state, &admin, realm.org_id, user.user_id).await?,
+            Err(refused)
+                if matches!(
+                    refused.status,
+                    StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+                ) => {}
+            Err(failed) => return Err(failed),
+        }
     }
     admin
         .audit(

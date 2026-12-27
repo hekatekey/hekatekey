@@ -377,13 +377,26 @@ fn conflict(e: KcError) -> KcError {
 /// `address`: the one the caller speaks of, if they say.
 async fn set_email_verified(
     state: &HekatekeyState,
+    admin: &Admin,
+    realm: &Realm,
     user_id: Uuid,
     address: Option<&str>,
     verified: bool,
 ) -> KcResult<()> {
-    // A member whose account another organization shares keeps what that
-    // account has: every organization's clients read this flag.
-    if state.orgs.list_organizations_for_user(user_id).await?.len() > 1 {
+    // A member whose account another organization shares, who operates the
+    // platform, or whose account was not created by this organization keeps
+    // what that account has: every organization's clients read this flag.
+    let shared = state.orgs.list_organizations_for_user(user_id).await?.len() > 1;
+    let owned = state
+        .storage
+        .scim
+        .get_user(realm.org_id, DEFAULT_PROVISIONING_DOMAIN, user_id)
+        .await?
+        .and_then(|u| u.provisioned)
+        .is_some_and(|p| p.owns_account);
+    if shared
+        || (!admin.operator && (!owned || state.storage.admin.is_platform_admin(user_id).await?))
+    {
         return Ok(());
     }
     let oidc = &state.storage.oidc;
@@ -399,13 +412,14 @@ async fn set_email_verified(
 /// What a representation sets beyond the SCIM attributes.
 async fn apply_extras(
     state: &HekatekeyState,
+    admin: &Admin,
     realm: &Realm,
     user_id: Uuid,
     body: &Map<String, Value>,
 ) -> KcResult<()> {
     if let Some(verified) = body.get("emailVerified").and_then(Value::as_bool) {
         let address = body.get("email").and_then(Value::as_str).map(str::trim);
-        set_email_verified(state, user_id, address, verified).await?;
+        set_email_verified(state, admin, realm, user_id, address, verified).await?;
     }
     if let Some(attributes) = body.get("attributes").filter(|v| !v.is_null()) {
         state
@@ -484,7 +498,14 @@ pub(super) async fn create(
         scim["name"] = Value::Object(name);
     }
     if let Some(email) = email {
-        scim["emails"] = json!([{ "value": user::email(email)?, "primary": true, "type": "work" }]);
+        let email = user::email(email)?;
+        // Creating changes nobody who exists (`UsersResource.java:187`).
+        match state.orgs.get_user_by_email(&email).await {
+            Ok(_) => return Err(conflict(KcError::conflict(""))),
+            Err(e) if e.is_not_found() => {}
+            Err(e) => return Err(e.into()),
+        }
+        scim["emails"] = json!([{ "value": email, "primary": true, "type": "work" }]);
     }
     if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
         scim["active"] = Value::Bool(enabled);
@@ -502,7 +523,7 @@ pub(super) async fn create(
         .and_then(Value::as_str)
         .and_then(|id| Uuid::parse_str(id).ok())
         .ok_or_else(|| KcError::internal("creating a user", "no id in the result"))?;
-    apply_extras(&state, &realm, user_id, &body).await?;
+    apply_extras(&state, &admin, &realm, user_id, &body).await?;
     for group in groups {
         state
             .storage
@@ -628,7 +649,7 @@ pub(super) async fn update(
         operations.insert(0, replace("userName", Value::String(current.user_name())));
     }
     patch(&ctx, current.user_id, operations, account_email).await?;
-    apply_extras(&state, &realm, current.user_id, &body).await?;
+    apply_extras(&state, &admin, &realm, current.user_id, &body).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -722,12 +743,9 @@ pub(super) async fn execute_actions_email(
         return Ok(StatusCode::NO_CONTENT);
     }
     let account = state.orgs.get_user(current.user_id).await?;
-    let storage = &state.storage;
-    let org = Some(realm.org_id);
-    if account.email.is_none()
-        && crate::auth::sign_in_name::directory_email(storage, org, account.user_id)
-            .await?
-            .is_none()
+    if crate::auth::password_reset_routes::address_of(&state, &account)
+        .await?
+        .is_none()
     {
         // `UserResource.java`, `executeActionsEmail`.
         return Err(KcError::bad_request("User email missing"));

@@ -10,6 +10,7 @@ use hekatekey_server::testing;
 
 use chrono::DateTime;
 use hekatekey_core::Error;
+use hekatekey_identity::role::Role;
 use hekatekey_server::testing::Stored as _;
 use reqwest::header::{CONTENT_TYPE, IF_MATCH, IF_NONE_MATCH};
 use serde_json::{json, Value};
@@ -613,6 +614,36 @@ async fn owners_are_out_of_scims_reach_but_roles_below_owner_are_managed() {
         .patch(&path, json!([{ "op": "remove", "path": "roles" }]))
         .await;
     assert_eq!(resp.body["roles"][0]["value"], "member", "{}", resp.text);
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owners_email_and_password_are_not_a_tokens_to_change() {
+    let (scim, db) = scim_setup!("scim_owner_account");
+    let hana = scim
+        .create_user(json!({ "userName": "hana@example.com", "password": PASSWORD }))
+        .await;
+    let id = hana["id"].as_str().unwrap();
+    let (org, user) = (scim.org.parse().unwrap(), id.parse().unwrap());
+    let orgs = &db.storage().orgs;
+    orgs.change_member_role(org, user, Role::Owner)
+        .await
+        .unwrap();
+    let (status, browser, _) = login(&scim, "hana@example.com", PASSWORD).await;
+    assert_eq!(status, 200);
+
+    let path = format!("/Users/{id}");
+    for password in ["another horse battery staple", PASSWORD] {
+        let password = json!([{ "op": "replace", "path": "password", "value": password }]);
+        scim.patch(&path, password).await.assert_error(403, None);
+    }
+    let emails = json!([{ "value": "other@example.com", "primary": true }]);
+    let emails = json!([{ "op": "replace", "path": "emails", "value": emails }]);
+    scim.patch(&path, emails).await.assert_error(403, None);
+
+    let me = send(browser.get(scim.app.url("/auth/me"))).await;
+    assert_eq!(me.status, 200, "{}", me.text);
+    assert_eq!(me.body["user"]["email"], "hana@example.com");
     db.cleanup().await;
 }
 

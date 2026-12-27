@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::http::StatusCode;
+use hekatekey_identity::admin::acts_on;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::ldap::config::EditMode;
 use hekatekey_identity::refresh::FamilyRevocationReason;
@@ -365,6 +366,7 @@ impl UserInput {
             keep_passwords: 0,
             account_email,
             account_display_name: account_display_name(self),
+            acting_as: caller.acting_as,
         }
     }
 }
@@ -403,15 +405,18 @@ async fn end_member_access(ctx: &Ctx, user_id: Uuid) -> Result<(), ScimError> {
     Ok(())
 }
 
-/// After a password was set for someone: sign them out everywhere, as a
+/// After a password was set for someone, or a credential of theirs removed: sign them out everywhere, as a
 /// password reset does.
-async fn end_all_sessions(ctx: &Ctx, user_id: Uuid) -> Result<(), ScimError> {
-    ctx.state
+pub(crate) async fn end_all_sessions(
+    state: &HekatekeyState,
+    user_id: Uuid,
+) -> Result<(), ScimError> {
+    state
         .sessions
         .revoke_all_sessions_for_user(user_id)
         .await
         .map_err(|e| internal("revoking sessions", e))?;
-    ctx.state
+    state
         .tokens
         .refresh
         .revoke_families_for_user(user_id, None)
@@ -457,7 +462,7 @@ async fn after_user_update(
         events::role_changed(state, user_id, org_id, after.role, InitiatingEntity::Admin).await;
     }
     if update.password_changed {
-        signed_out = signed_out.and(end_all_sessions(ctx, user_id).await);
+        signed_out = signed_out.and(end_all_sessions(&ctx.state, user_id).await);
         events::credential_changed(
             state,
             user_id,
@@ -609,6 +614,9 @@ async fn update_user(
         }
         if let Some(password) = next.password.clone() {
             // First, and the same whatever the password is.
+            if !acts_on(ctx.caller.acting_as, record.role) {
+                return Err(store_error(ScimStoreError::OwnerProtected));
+            }
             let may = ctx.store().may_set_password(ctx.caller.org_id, id).await;
             if !may.map_err(|e| internal("reading who may set a password", e))? {
                 return Err(store_error(ScimStoreError::Mutability(
@@ -695,7 +703,7 @@ async fn update_user(
                 .map_err(|not_set| of_directory(not_set.into()))?;
             in_directory = true;
             // Whatever comes of the rest.
-            end_all_sessions(ctx, id).await?;
+            end_all_sessions(&ctx.state, id).await?;
         }
         let mut write = next.write(&ctx.caller, password_hash, email);
         if write.password_hash.is_some() {

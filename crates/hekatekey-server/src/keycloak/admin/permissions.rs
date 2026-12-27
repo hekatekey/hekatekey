@@ -17,6 +17,7 @@
 use std::collections::HashSet;
 
 use axum::http::Method;
+use hekatekey_identity::admin::acts_on;
 use hekatekey_identity::keycloak_admin_roles::AdminRole::{self, *};
 use hekatekey_identity::keycloak_admin_roles::{
     broker_client_id, realm_management_client_id, AdminRoles, BROKER, REALM_MANAGEMENT,
@@ -310,25 +311,59 @@ impl Admin {
     }
 
     /// Refuse to change a user who holds more than the caller: an owner or
-    /// admin, a platform operator, or someone with other admin roles.
+    /// admin, a platform operator, or someone with other admin roles. A full
+    /// administrator changes everyone but an owner, whom only an owner or an
+    /// operator does.
     pub(super) async fn check_user(
         &self,
         state: &HekatekeyState,
         realm: &Realm,
         holder: RoleHolder,
     ) -> KcResult<()> {
+        let role = match holder {
+            RoleHolder::User(id) => Some(state.orgs.get_membership(realm.org_id, id).await?.role),
+            RoleHolder::ServiceAccount(_) | RoleHolder::Group(_) => None,
+        };
+        if role.is_some_and(|role| !acts_on(self.acting_as, role)) {
+            return Err(exceeds());
+        }
+        if let RoleHolder::User(id) = holder {
+            if !self.operator && state.storage.admin.is_platform_admin(id).await? {
+                return Err(exceeds());
+            }
+        }
         let Access::Limited(held) = &self.access else {
             return Ok(());
         };
         let user_id = match holder {
             RoleHolder::User(id) => {
-                let role = state.orgs.get_membership(realm.org_id, id).await?.role;
-                if role.can_manage() || state.storage.admin.is_platform_admin(id).await? {
+                if role.is_some_and(|role| role.can_manage())
+                    || state.storage.admin.is_platform_admin(id).await?
+                {
                     return Err(exceeds());
                 }
                 id
             }
-            RoleHolder::ServiceAccount(id) => id,
+            RoleHolder::ServiceAccount(id) => {
+                if let Some(account) = state
+                    .keycloak()
+                    .service_account(realm.org_id, id)
+                    .await
+                    .map_err(db("reading a service account"))?
+                {
+                    match state
+                        .oauth
+                        .store
+                        .get_in_org(realm.org_id, &account.client_id)
+                        .await
+                    {
+                        Ok(client) => self.check_client(state, realm, &client).await?,
+                        Err(e) if e.is_not_found() => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                id
+            }
             RoleHolder::Group(_) => return Ok(()),
         };
         if held.covers(&admin_roles(state, realm.org_id, user_id).await?) {
