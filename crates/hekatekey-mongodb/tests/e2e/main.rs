@@ -6,6 +6,7 @@ mod contract;
 mod foundation;
 mod grants;
 mod oidc;
+mod refresh;
 mod saml;
 mod sessions;
 mod setup;

@@ -27,15 +27,6 @@ impl Guard {
     }
 }
 
-/// What is missing here has no database behind it: a scenario that uses it
-/// fails.
-fn nowhere() -> sqlx::PgPool {
-    sqlx::postgres::PgPoolOptions::new()
-        .acquire_timeout(std::time::Duration::from_millis(100))
-        .connect_lazy("postgres://127.0.0.1:1/none")
-        .expect("pool")
-}
-
 async fn open() -> Option<(Stores, Guard)> {
     let test = migrated().await?;
     let db = || test.db.clone();
@@ -60,6 +51,8 @@ async fn open() -> Option<(Stores, Guard)> {
         agents: Arc::new(MongoAgentStore::new(db())),
         initial_access_tokens: Arc::new(MongoInitialAccessTokenStore::new(db())),
         signing_keys: Arc::new(MongoSigningKeyStore::new(db())),
+        refresh_tokens: Arc::new(MongoRefreshTokenStore::new(db())),
+        token_bindings: Arc::new(MongoTokenBindingStore::new(db())),
         authorization: Arc::new(MongoAuthorizationStore::new(db())),
         pushed_requests: Arc::new(MongoPushedRequestStore::new(db())),
         device: Arc::new(MongoDeviceAuthorizationStore::new(db())),
@@ -68,7 +61,6 @@ async fn open() -> Option<(Stores, Guard)> {
         federated_identities: Arc::new(MongoFederatedIdentityStore::new(db())),
         subject_salt: Arc::new(MongoSubjectSaltStore::new(db())),
         keycloak: None,
-        ..hekatekey_postgres::storage(nowhere()).into()
     };
     Some((stores, Guard(test)))
 }
@@ -131,10 +123,25 @@ hekatekey_storage_contract::contract_tests! { open;
     provision::an_existing_user_joins_and_a_failed_join_keeps_the_invitation_open,
     provision::an_expired_invitation_cannot_be_redeemed,
     clients::api_key_secret_rotation_and_revocation,
+    clients::api_key_token_settings,
     clients::oauth_clients_round_trip_and_deletion_removes_every_credential,
     clients::abandoned_registrations_are_swept,
     clients::initial_access_tokens_are_counted_atomically,
     clients::agents_are_disabled_once_and_go_with_their_client,
+    clients::deleting_an_organization_deletes_its_clients,
+    tokens::replaying_an_old_refresh_token_revokes_the_whole_family,
+    tokens::concurrent_exchanges_rotate_once_and_burn_the_family,
+    tokens::renewing_keeps_the_refresh_token,
+    tokens::a_limit_shortened_since_ends_what_was_issued_before,
+    tokens::rotation_is_audited_with_the_rotation,
+    tokens::ending_a_session_ends_its_families,
+    tokens::a_clients_families_are_revoked_together,
+    tokens::a_users_families_are_revoked_together,
+    tokens::a_kept_session_is_kept_by_each_of_several_calls,
+    tokens::an_organizations_families_are_revoked_together,
+    tokens::a_family_goes_with_its_organization,
+    tokens::a_family_is_bound_to_one_key_and_certificate,
+    tokens::revoking_a_token_revokes_all_exchanged_from_it,
     tokens::signing_keys_rotate_and_retire,
     tokens::a_signing_key_is_published_before_it_signs,
     grants::a_pushed_request_is_used_once,
@@ -152,6 +159,7 @@ hekatekey_storage_contract::contract_tests! { open;
     administration::no_session_starts_from_a_sign_in_that_ended,
     administration::the_session_its_user_acts_in_stays_open_and_proves_no_more,
     administration::an_event_of_its_own_hides_no_other,
+    administration::an_event_and_a_session_at_once_leave_none_open,
     administration::a_former_member_starts_over,
     administration::suspension_disable_and_org_suspension_drive_access_state_and_the_last_owner,
     administration::tokens_are_refused_by_age,
