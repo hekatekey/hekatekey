@@ -136,12 +136,19 @@ jobs:
           cache-on-failure: true
 
       # A step, not a service: a service cannot be given arguments. The tests
-      # initiate the replica set.
+      # initiate the replica set. Shorten the WiredTiger snapshot history window
+      # so dropped per-test databases reclaim `.wt` tables promptly instead of
+      # retaining ~60k tables for the 300s default.
       - name: Start MongoDB
         run: >-
-          docker run -d -p 127.0.0.1:27017:27017
+          docker run -d --name mongodb -p 127.0.0.1:27017:27017
+          --ulimit nofile=262144:262144
           mongo:9.0.9@sha256:798193aa1672bb8afd04afd2d1cca5db88e9f2f4a269215e984fbb9ecebcdee5
-          --replSet rs0 --bind_ip_all --setParameter enableTestCommands=1
+          --replSet rs0 --bind_ip_all
+          --setParameter enableTestCommands=1
+          --setParameter minSnapshotHistoryWindowInSeconds=5
+          --syncdelay 10
+          --wiredTigerCacheSizeGB 2
 
       - name: Test core, CLI, SDK, and storage backends
         env:
@@ -149,6 +156,12 @@ jobs:
           HEKATEKEY_TEST_DYNAMODB_ENDPOINT: http://127.0.0.1:8000
           HEKATEKEY_TEST_MONGODB_URL: mongodb://127.0.0.1:27017/?replicaSet=rs0
         run: cargo nextest run --profile ci --workspace --exclude hekatekey-server
+
+      - name: Dump MongoDB logs on failure
+        if: failure() || cancelled()
+        run: |
+          docker inspect mongodb --format '{{json .State}}' || true
+          docker logs mongodb --tail 200 || true
 
   rust-test-server:
     name: Rust tests (server ${{ matrix.shard }}/2)
