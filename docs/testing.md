@@ -32,14 +32,18 @@ To add a backend:
 
 1. Implement `TestBackend` for it in a file of its own next to
    `src/testing/postgres.rs`: create an empty database for one test, give its
-   `Storage`, remove it.
+   `Storage`, remove it, and make or see what no port of `Storage` can, such
+   as a code whose time has passed or a secret stored in the clear.
 2. Add its scheme to `open` in `src/testing/database.rs`, and its crate as an
    optional dependency of the `test-support` feature. The server itself
    depends on no backend.
-3. Run `cargo test -p hekatekey-server` with a URL of it. The tests that still
-   take a pool, from `isolated_pool`, say that they are skipped there.
+3. Run `cargo test -p hekatekey-server` with a URL of it. The files named in
+   `STILL_SQL`, in `src/testing/database.rs`, say that they are skipped. Any
+   other file that uses SQL fails there, so that a green run covered every
+   file not on that list.
 
-`hekatekey serve` accepts a backend when all these tests pass on it.
+`hekatekey serve` accepts a backend when all these tests pass on it and
+`STILL_SQL` is empty.
 
 The tests of `hekatekey-dynamodb` need DynamoDB Local, and are skipped
 without it:

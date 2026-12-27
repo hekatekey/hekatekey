@@ -18,6 +18,7 @@
 //! both, except `viewer`, which only reads.
 
 mod database;
+mod failing;
 pub mod grants;
 pub mod ldap;
 pub mod oauth;
@@ -42,8 +43,9 @@ use hekatekey_identity::storage::SettingsScope;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-pub use database::{database, Stored, TestDb};
-pub use postgres::{empty_database, isolated_pool};
+pub use database::{database, empty_database, Record, Stored, TestDb};
+pub use failing::{Failing, Switch};
+pub use postgres::isolated_pool;
 
 pub struct App {
     pub base: String,

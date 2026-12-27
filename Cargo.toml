@@ -103,7 +103,7 @@ http = "1"
 tower = "0.5"
 serde_urlencoded = "0.7"
 # Unified cryptographic backend (AWS-LC): constant-time JWS verification &
-# signing (RS*/PS*/ES256/ES384/EdDSA/HS*), native RSA key generation (no
+# signing (RS*/PS*/ES*/EdDSA/HS*), native RSA key generation (no
 # pure-Rust `rsa` crate / RUSTSEC-2023-0071), and TLS 1.3 post-quantum hybrid
 # key exchange (X25519MLKEM768, FIPS 203).
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "ring-io", "ring-sig-verify"] }
