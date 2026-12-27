@@ -30,7 +30,7 @@ impl MongoAuditStore {
 
 /// The event as it will be read back, and its document. The metadata is JSON
 /// text, so that no key in it can mean anything to the database.
-fn new_event(event: NewAuditEvent) -> (AuditEvent, Document) {
+pub(crate) fn new_event(event: NewAuditEvent) -> (AuditEvent, Document) {
     let event = AuditEvent {
         event_id: Uuid::now_v7(),
         event_type: event.event_type,
