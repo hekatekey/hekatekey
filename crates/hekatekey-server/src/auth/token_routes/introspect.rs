@@ -298,15 +298,18 @@ pub(super) async fn introspect_token(
         let Some(role) = standing.role_for_token(record.created_at) else {
             return Ok(inactive());
         };
-        let agent_id = family.context.as_ref().and_then(|ctx| ctx.agent_id);
-        if let Some(agent_id) = agent_id {
-            let agent = live_agent(auth, family.org_id, agent_id)
-                .await
-                .map_err(|e| OAuthError::server("introspecting a token", e.message()))?;
-            if agent.is_none() {
-                return Ok(inactive());
+        let agent = match family.context.as_ref().and_then(|ctx| ctx.agent_id) {
+            Some(agent_id) => {
+                let Some(agent) = live_agent(auth, family.org_id, agent_id)
+                    .await
+                    .map_err(|e| OAuthError::server("introspecting a token", e.message()))?
+                else {
+                    return Ok(inactive());
+                };
+                Some(agent)
             }
-        }
+            None => None,
+        };
         let bindings = auth.dpop.bindings();
         let bound = bindings
             .family_jkt(family.family_id)
@@ -319,9 +322,10 @@ pub(super) async fn introspect_token(
         let scopes = within_role(auth, family.org_id, Some(role), &family.scopes.to_stored())
             .await
             .map_err(|e| OAuthError::server("introspecting a token", e.message()))?;
-        let scopes = within_agent(auth, family.org_id, agent_id, scopes)
-            .await
-            .map_err(|e| OAuthError::server("introspecting a token", e.message()))?;
+        let scopes = match agent.as_ref() {
+            Some(agent) => within_live_agent(Some(agent), scopes),
+            None => scopes,
+        };
         return Ok(IntrospectionResponse {
             active: true,
             // What a refresh would issue now.

@@ -624,3 +624,136 @@ async fn an_agents_scopes_follow_its_sponsors_role() {
     assert_eq!(issued(&own, &[]).await.0, 200);
     db.cleanup().await;
 }
+
+/// An acting agent in `act` narrows the live scopes of agent and client
+/// subject tokens whenever its sponsor's role loses a scope.
+#[tokio::test]
+async fn acting_agent_chain_limits_agent_and_client_subject_tokens() {
+    let Some((pool, db)) = isolated_pool("agents_act_chain").await else {
+        return;
+    };
+    let roles = json!({
+        "owner": ["reports:read", "reports:write"],
+        "member": ["reports:read", "reports:write"],
+        "viewer": ["reports:read"],
+    });
+    let app = spawn(&pool, json!({ "issuer": ISSUER, "roleScopes": roles })).await;
+    let (owner, owner_me) = signup(&app, "owner@example.com", "Acme").await;
+    let (member, member_me) = add_member(&app, &owner, "member@example.com", "member").await;
+    let org = Uuid::parse_str(&org_id(&owner_me)).unwrap();
+    let sponsor = user_id(&member_me);
+    let key = DpopKey::generate();
+    let both = json!({ "scopes": ["reports:read", "reports:write"] });
+    let agent_a = create_agent(&app, &owner, &key, both.clone()).await;
+    let agent_b = create_agent(&app, &member, &key, both).await;
+    let agent_a_id = Uuid::parse_str(&id_of(&agent_a)).unwrap();
+    let agent_b_id = Uuid::parse_str(&id_of(&agent_b)).unwrap();
+
+    let (api_key, secret) =
+        create_api_key(&app, &owner, json!(["reports:read", "reports:write"])).await;
+    let api_key_id = Uuid::parse_str(&api_key).unwrap();
+    let secret = secret_of(&secret);
+
+    let (status, _, oauth_client) = call(
+        owner
+            .post(app.url(&format!("/admin/organizations/{org}/clients")))
+            .json(&json!({
+                "client_name": "Reports Worker",
+                "grant_types": ["client_credentials"],
+                "response_types": [],
+                "scope": "reports:read reports:write",
+            })),
+    )
+    .await;
+    assert_eq!(status, 201, "{oauth_client}");
+    let oauth_client_id = oauth_client["clientId"].as_str().unwrap();
+    let oauth_client_secret = oauth_client["clientSecret"].as_str().unwrap();
+    let (status, _, oauth_cc) = token_request(
+        &app,
+        &[("grant_type", "client_credentials")],
+        Some((oauth_client_id, oauth_client_secret)),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{oauth_cc}");
+    let oauth_sub = Uuid::parse_str(
+        claims_of(oauth_cc["access_token"].as_str().unwrap())["sub"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+
+    let scopes = ["reports:read", "reports:write"];
+    let agent_to_agent = mint_token_with_agent_actor(
+        &app,
+        org,
+        hekatekey_identity::token::TokenSubjectKind::Agent,
+        agent_a_id,
+        &client_of(&agent_a),
+        &scopes,
+        agent_b_id,
+    )
+    .await;
+    let api_key_to_agent = mint_token_with_agent_actor(
+        &app,
+        org,
+        hekatekey_identity::token::TokenSubjectKind::Client,
+        api_key_id,
+        &api_key,
+        &scopes,
+        agent_b_id,
+    )
+    .await;
+    let oauth_client_to_agent = mint_token_with_agent_actor(
+        &app,
+        org,
+        hekatekey_identity::token::TokenSubjectKind::Client,
+        oauth_sub,
+        oauth_client_id,
+        &scopes,
+        agent_b_id,
+    )
+    .await;
+
+    let http = reqwest::Client::new();
+    let (read, all) = ("reports:read", "reports:read reports:write");
+    for (role, held, expected_scopes, write_status) in [
+        ("member", all, json!(["reports:read", "reports:write"]), 201),
+        ("viewer", read, json!(["reports:read"]), 403),
+        ("member", all, json!(["reports:read", "reports:write"]), 201),
+    ] {
+        let done =
+            sqlx::query("UPDATE hekatekey_memberships SET role = $1 WHERE user_id::text = $2")
+                .bind(role)
+                .bind(&sponsor)
+                .execute(&pool)
+                .await;
+        assert_eq!(done.unwrap().rows_affected(), 1);
+
+        for (label, token) in [
+            ("agent->agent", &agent_to_agent),
+            ("api_key->agent", &api_key_to_agent),
+            ("oauth_client->agent", &oauth_client_to_agent),
+        ] {
+            let answer = introspect(&app, &api_key, &secret, token).await;
+            assert_eq!(answer["active"], true, "{label} ({role}): {answer}");
+            assert_eq!(answer["scope"], held, "{label} ({role}): {answer}");
+
+            let (status, _, me) = call(http.get(app.url("/whoami")).bearer_auth(token)).await;
+            assert_eq!(status, 200, "{label} ({role}): {me}");
+            let mut got = me["scopes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect::<Vec<_>>();
+            got.sort();
+            assert_eq!(json!(got), expected_scopes, "{label} ({role}): {me}");
+
+            let (status, _, body) = call(http.post(app.url("/reports")).bearer_auth(token)).await;
+            assert_eq!(status, write_status, "{label} ({role}): {body}");
+        }
+    }
+
+    db.cleanup().await;
+}

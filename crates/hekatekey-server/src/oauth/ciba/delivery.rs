@@ -67,13 +67,18 @@ pub(super) async fn session_fits(
 /// The scopes of `request` a user whose role is now `role` is asked for, and
 /// can approve: what the role, or the agent asking, lost since the client
 /// asked is left out.
-pub(super) async fn scopes_within(
+async fn scopes_within(
     state: &HekatekeyState,
     request: &BackchannelRequest,
     role: Option<Role>,
+    agent: Option<&hekatekey_identity::agent::Agent>,
 ) -> Result<Vec<String>, ApiError> {
     let scopes = within_role(state, request.org_id, role, &request.parameters.scopes).await?;
-    within_agent(state, request.org_id, request.agent_id, scopes).await
+    Ok(if request.agent_id.is_some() {
+        within_live_agent(agent, scopes)
+    } else {
+        scopes
+    })
 }
 
 /// [`scopes_within`] the role the user has now.
@@ -82,7 +87,11 @@ pub(super) async fn scopes_now(
     request: &BackchannelRequest,
 ) -> Result<Vec<String>, ApiError> {
     let role = member_in_good_standing(state, request.org_id, request.user_id).await?;
-    scopes_within(state, request, role).await
+    let agent = match request.agent_id {
+        Some(agent_id) => live_agent(state, request.org_id, agent_id).await?,
+        None => None,
+    };
+    scopes_within(state, request, role, agent.as_ref()).await
 }
 
 /// How a decision was made, for the audit log.
@@ -134,13 +143,11 @@ pub(super) async fn decide(
         .await
         .ok();
     let agent = match request.agent_id {
-        Some(agent_id) => {
-            crate::auth::token_routes::live_agent(state, request.org_id, agent_id).await?
-        }
+        Some(agent_id) => live_agent(state, request.org_id, agent_id).await?,
         None => None,
     };
     let role = member_in_good_standing(state, request.org_id, request.user_id).await?;
-    let scopes = scopes_within(state, request, role).await?;
+    let scopes = scopes_within(state, request, role, agent.as_ref()).await?;
     let still_allowed = role.is_some()
         && client.is_some()
         && (request.agent_id.is_none()

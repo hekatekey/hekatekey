@@ -4,7 +4,10 @@
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use hekatekey_identity::client::ScopeSet;
+use hekatekey_identity::delegation::DelegationChain;
 use hekatekey_identity::jose::{JwsAlgorithm, JwsSigningKey};
+use hekatekey_identity::token::{AccessTokenGrant, TokenSubjectKind};
 use reqwest::header::{HeaderMap, SET_COOKIE};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -307,4 +310,51 @@ pub fn session_from(headers: &HeaderMap) -> Option<String> {
         .filter_map(|v| v.to_str().ok())
         .find_map(|c| c.strip_prefix("hekatekey_session="))
         .map(|rest| rest.split(';').next().unwrap().to_string())
+}
+
+/// Mints a signed access token for `subject` (of `kind`) with `actor_agent`
+/// in its `act` chain.
+pub async fn mint_token_with_agent_actor(
+    app: &App,
+    org_id: Uuid,
+    kind: TokenSubjectKind,
+    subject: Uuid,
+    client_id: &str,
+    scopes: &[&str],
+    actor_agent: Uuid,
+) -> String {
+    let config = crate::auth::token_routes::token_config(&app.state, Some(org_id))
+        .await
+        .expect("token config")
+        .expect("tokens configured");
+    let stored: Vec<String> = scopes.iter().map(|s| (*s).to_string()).collect();
+    let grant = AccessTokenGrant {
+        issuer: config.issuer.clone(),
+        audience: config.audience(),
+        kind,
+        subject,
+        org_id,
+        scopes: ScopeSet::from_stored(&stored),
+        client_id: client_id.to_string(),
+        role: None,
+        family_id: None,
+        ttl: config.access_token_ttl(),
+        more_audiences: Vec::new(),
+        auth_time: None,
+        acr: None,
+        amr: None,
+    };
+    let chain = DelegationChain::extend(&actor_agent.to_string(), TokenSubjectKind::Agent, None);
+    let extras = crate::auth::token_routes::ClaimExtras {
+        act: Some(chain.act),
+        agent_id: Some(actor_agent),
+        ..Default::default()
+    };
+    let (token, _) = app
+        .state
+        .tokens
+        .mint_with(config.access_token_alg(), grant, extras)
+        .await
+        .expect("mint access token");
+    token
 }

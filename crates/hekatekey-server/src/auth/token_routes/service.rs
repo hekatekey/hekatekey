@@ -861,21 +861,32 @@ pub(crate) async fn live_agent(
     Ok(Some(agent))
 }
 
+/// `scopes` without the API scopes `agent` may not hold now (`None`: an
+/// agent that is no longer live, which holds none).
+pub(crate) fn within_live_agent(
+    agent: Option<&hekatekey_identity::agent::Agent>,
+    mut scopes: Vec<String>,
+) -> Vec<String> {
+    scopes.retain(|scope| {
+        OPENID_SCOPES.contains(&scope.as_str())
+            || agent.is_some_and(|agent| agent.allowed_scopes.allows(scope))
+    });
+    scopes
+}
+
 /// `scopes` without the API scopes agent `agent_id` may not hold now, when a
 /// grant is through an agent; an agent that is no longer live holds none.
 pub(crate) async fn within_agent(
     auth: &HekatekeyState,
     org_id: Uuid,
     agent_id: Option<Uuid>,
-    mut scopes: Vec<String>,
+    scopes: Vec<String>,
 ) -> Result<Vec<String>, ApiError> {
-    if let Some(agent_id) = agent_id {
-        let held = live_agent(auth, org_id, agent_id)
-            .await?
-            .map_or_else(ScopeSet::empty, |agent| agent.allowed_scopes);
-        scopes.retain(|scope| OPENID_SCOPES.contains(&scope.as_str()) || held.allows(scope));
-    }
-    Ok(scopes)
+    let Some(agent_id) = agent_id else {
+        return Ok(scopes);
+    };
+    let agent = live_agent(auth, org_id, agent_id).await?;
+    Ok(within_live_agent(agent.as_ref(), scopes))
 }
 
 pub(super) async fn live_principal(
@@ -989,9 +1000,7 @@ pub(super) async fn live_principal(
                 Principal::ApiKey {
                     client_id: subject,
                     org_id: claims.org_id,
-                    scopes: claims
-                        .scopes()
-                        .intersect(&crate::clients::jwt_bearer::registered_scopes(&client)),
+                    scopes: held.intersect(&crate::clients::jwt_bearer::registered_scopes(&client)),
                 },
                 None,
             ))
@@ -1009,7 +1018,7 @@ pub(super) async fn live_principal(
                 Principal::ApiKey {
                     client_id: client.client_id,
                     org_id: client.org_id,
-                    scopes: claims.scopes().intersect(&client.scopes),
+                    scopes: held.intersect(&client.scopes),
                 },
                 None,
             ))
@@ -1023,7 +1032,7 @@ pub(super) async fn live_principal(
                     agent_id: agent.agent_id,
                     org_id: agent.org_id,
                     sponsor_user_id: agent.sponsor_user_id,
-                    scopes: claims.scopes().intersect(&agent.allowed_scopes),
+                    scopes: held.intersect(&agent.allowed_scopes),
                 },
                 None,
             ))
