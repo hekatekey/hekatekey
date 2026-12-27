@@ -521,6 +521,14 @@ Provider of the organization trusts the deployment's certificate, an owner or
 administrator gives the imported key up with
 `DELETE /organizations/current/saml/signing-key`; `GET` shows its certificate.
 
+A Service Provider may say how its users sign in (`RequestedAuthnContext`). Two
+factors are asked for with `https://refeds.org/profile/mfa`,
+`http://schemas.microsoft.com/claims/multipleauthn` or `urn:hekatekey:acr:2fa`;
+one with the SAML classes `Password`, `PasswordProtectedTransport` and
+`unspecified` or `urn:hekatekey:acr:1fa`. The first class listed that is one of
+these decides, and the assertion names it. When there is none, or the user
+cannot sign in that way, the answer is `NoAuthnContext`.
+
 In the other direction, a SAML identity provider of an organization
 (`/organizations/current/saml/providers`) has a list of certificates,
 `x509CertsPem`, at most ten, and a response signed by any of them is accepted.
@@ -536,8 +544,9 @@ certificate or a new sign-on URL trusted: either is taken only from a document
 signed by a certificate the provider already uses, or by
 `metadataCertificatePem` when there is one. Any other change is left out and
 recorded as `saml_metadata_refused`. Once a document was signed that way, an
-unsigned one is not taken at all, not even its `validUntil`. After checking it, an administrator takes
-it with `POST /organizations/current/saml/providers/{id}/metadata`. Once the
+unsigned one is not taken at all, not even its `validUntil`; one signed only in
+part says what is in that part, whatever surrounds it. After checking it, an
+administrator takes it with `POST /organizations/current/saml/providers/{id}/metadata`. Once the
 document's `validUntil` has passed and no newer one could be read, nobody signs
 in through the provider.
 
@@ -910,7 +919,7 @@ the last table.
 | `clients.requestObjects.byValue` / `byReference` | bool | `true` / `true` | Accept `request` / `request_uri` (advertised as `request_parameter_supported` / `request_uri_parameter_supported`). A `request_uri` is fetched only when it is registered in the client's `request_uris`. |
 | `clients.requestObjects.requireSigned` | bool | `false` | Every authorization request must be a signed request object (`require_signed_request_object`). A client can also require it for itself with the client metadata of the same name. |
 | `clients.requestObjects.requireAudience` | bool | `false` | Refuse request objects without an `aud` naming the issuer (an `aud` that names something else is always refused). |
-| `clients.requestObjects.rejectReplayedJti` | bool | `true` | Refuse a request object whose `jti` was already used by the same client; requires `exp` on any request object carrying `jti`, bounded by `clients.assertions.maxLifetimeSeconds`. |
+| `clients.requestObjects.rejectReplayedJti` | bool | `true` | Refuse a request object whose `jti` was already used by the same client; requires `exp` on any request object carrying `jti`, bounded by `clients.assertions.maxLifetimeSeconds`. One without a `jti` can be used until it expires; the FAPI profiles require `nbf` and `exp`, at most 60 minutes apart, and leave `jti` to the client, as FAPI 2.0 Message Signing §5.3.1 does. |
 | `clients.requestObjects.fetchTimeoutMs` / `maxBytes` | integers | `5000` / `65536` | Bounds on fetching a `request_uri`. |
 | `clients.assertions.maxLifetimeSeconds` | integer 60–86400 | `3600` | How far in the future a client assertion's, JWT grant's, or request object's `exp` may be; bounds how long a used `jti` is remembered. |
 | `clients.assertions.jwksFetchTimeoutMs` | integer 100–30000 | `5000` | Timeout of fetching a client's or trusted issuer's `jwks_uri`. |

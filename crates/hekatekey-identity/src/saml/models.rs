@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
+use super::authn_context::RequestedAuthnContext;
 use super::xmldsig::{extract_public_key_from_pem, parse_x509_cert_der};
 use super::{SamlError, NAMEID_FORMAT_EMAIL};
 
@@ -453,6 +454,7 @@ pub struct ParsedAuthnRequest {
     pub protocol_binding: Option<String>,
     pub force_authn: bool,
     pub is_passive: bool,
+    pub authn_context: Option<RequestedAuthnContext>,
     pub issue_instant: Option<DateTime<Utc>>,
 }
 

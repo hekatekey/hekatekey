@@ -247,7 +247,6 @@ const STEPS: &[Step] = &[
     Step {
         collections: &[SCIM_USERS, SCIM_TOKENS],
         indexes: &[
-            index(SCIM_USERS, &[("org_id", 1), ("user_name_key", 1)]),
             index(SCIM_USERS, &[("org_id", 1), ("doc_email_lower", 1)]),
             index(SCIM_USERS, &[("user_id", 1)]),
             index(SCIM_TOKENS, &[("org_id", 1), ("token_id", 1)]),

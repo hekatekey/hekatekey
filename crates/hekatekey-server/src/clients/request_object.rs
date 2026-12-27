@@ -218,6 +218,11 @@ pub async fn verify_authorization_request_under(
                     "this client has no secret to verify an HMAC with".into(),
                 )
             })?;
+        if client.secret_expired(now) {
+            return Err(JarError::InvalidRequestObject(
+                "the client secret has expired".into(),
+            ));
+        }
         let secret = state
             .tokens
             .open_secret(&secret_label(&client.client_id), &sealed)

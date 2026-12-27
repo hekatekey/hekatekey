@@ -199,7 +199,6 @@ async fn open_webauthn() -> Option<(WebAuthnStores, Guard)> {
 }
 
 hekatekey_storage_contract::webauthn_contract!(open_webauthn);
-
 async fn open_member_names() -> Option<(MemberNameStores, Guard)> {
     let test = migrated().await?;
     let db = || test.db.clone();
