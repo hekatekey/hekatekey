@@ -41,6 +41,7 @@
 
 mod attack;
 mod authz;
+mod cache;
 mod clients;
 mod components;
 mod contents;
@@ -48,7 +49,10 @@ mod credentials;
 mod events;
 mod groups;
 mod identity_providers;
+mod initial_access;
+mod installation;
 mod keys;
+mod localization;
 mod partial;
 mod permissions;
 mod profile;
@@ -116,6 +120,35 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
         )
         .only(&format!("{r}/partialImport"), post(partial::import))
         .only(&format!("{r}/partial-export"), post(partial::export))
+        // cache clearing, localization, initial access tokens
+        .only(&format!("{r}/clear-realm-cache"), post(cache::clear_realm))
+        .only(&format!("{r}/clear-user-cache"), post(cache::clear_noop))
+        .only(&format!("{r}/clear-keys-cache"), post(cache::clear_noop))
+        .only(&format!("{r}/clear-crl-cache"), post(cache::clear_noop))
+        .at(
+            &format!("{r}/localization"),
+            get(localization::list_locales),
+        )
+        .at(
+            &format!("{r}/localization/{{locale}}"),
+            get(localization::get_locale)
+                .post(localization::upsert_locale)
+                .delete(localization::delete_locale),
+        )
+        .only(
+            &format!("{r}/localization/{{locale}}/{{key}}"),
+            get(localization::get_key)
+                .put(localization::put_key)
+                .delete(localization::delete_key),
+        )
+        .at(
+            &format!("{r}/clients-initial-access"),
+            get(initial_access::list).post(initial_access::create),
+        )
+        .only(
+            &format!("{r}/clients-initial-access/{{id}}"),
+            delete(initial_access::delete),
+        )
         // realm sessions, attack detection, keys, events
         .only(
             &format!("{r}/sessions/{{session}}"),
@@ -375,6 +408,10 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
         .at(
             &format!("{r}/clients/{{id}}/client-secret"),
             get(clients::get_secret).post(clients::regenerate_secret),
+        )
+        .only(
+            &format!("{r}/clients/{{id}}/installation/providers/{{provider_id}}"),
+            get(installation::provider),
         )
         .at(
             &format!("{r}/clients/{{id}}/certificates/{{attr}}"),

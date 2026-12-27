@@ -81,7 +81,14 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         "" if method == Method::DELETE => Need::Full,
         "" => Need::Each(&[&[ManageRealm]]),
         "/keys" => Need::Each(&[READ_REALM]),
-        "/push-revocation" => Need::Each(&[&[ManageRealm]]),
+        "/push-revocation" | "/clear-realm-cache" | "/clear-user-cache" | "/clear-keys-cache"
+        | "/clear-crl-cache" => Need::Each(&[&[ManageRealm]]),
+        "/localization" | "/localization/{locale}" | "/localization/{locale}/{key}" => {
+            either(&[READ_REALM], &[&[ManageRealm]])
+        }
+        "/clients-initial-access" | "/clients-initial-access/{id}" => {
+            either(&[READ_CLIENTS], &[&[ManageClients]])
+        }
         // The handlers ask for the whole realm (`Admin::check_everything`).
         "/partialImport" | "/partial-export" => Need::Each(&[&[ManageRealm]]),
         "/client-session-stats" => Need::Each(&[READ_REALM]),
@@ -151,6 +158,7 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         | "/clients/{id}/certificates/{attr}/generate-and-download"
         | "/clients/{id}/certificates/{attr}/download" => Need::Full,
         "/clients/{id}"
+        | "/clients/{id}/installation/providers/{provider_id}"
         | "/clients/{id}/certificates/{attr}"
         | "/clients/{id}/certificates/{attr}/upload-certificate"
         | "/clients/{id}/service-account-user"
