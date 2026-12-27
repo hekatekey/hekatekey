@@ -17,7 +17,8 @@ use crate::HekatekeyState;
 /// How often a process looks for keys whose time has come.
 const TICK: Duration = Duration::from_secs(30);
 
-/// Activate the published keys that are due. Works while sealed.
+/// Activate the published keys that are due, and retire those that no longer
+/// verify anything. Works while sealed.
 pub async fn run_once(state: &HekatekeyState) -> Result<Vec<SigningKey>, Error> {
     let config = token_config(state, None)
         .await
@@ -30,6 +31,7 @@ pub async fn run_once(state: &HekatekeyState) -> Result<Vec<SigningKey>, Error> 
     for key in &activated {
         tracing::info!(kid = %key.kid, alg = key.alg.as_str(), "signing key activated");
     }
+    state.tokens.retire_expired_keys().await?;
     Ok(activated)
 }
 

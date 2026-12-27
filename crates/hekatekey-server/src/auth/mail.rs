@@ -60,14 +60,21 @@ impl MailerKind {
 }
 
 /// A `publicUrl`/`issuer` setting, accepted only as an absolute `http(s)`
-/// URL, without a trailing slash.
+/// URL without credentials; returned without a trailing slash.
 pub(crate) fn parse_public_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
-    let valid = (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
-        && trimmed
-            .split_once("://")
-            .is_some_and(|(_, rest)| !rest.is_empty() && !rest.chars().any(|c| c.is_whitespace()));
-    valid.then(|| trimmed.to_string())
+    // A URL parser forgives these; whoever compares or concatenates the text
+    // does not.
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let spelled = !authority.is_empty()
+        && !authority.contains('@')
+        && !trimmed.contains(|c: char| c == '\\' || c.is_whitespace() || c.is_control());
+    let url = url::Url::parse(trimmed).ok().filter(|_| spelled)?;
+    let bare = url.has_host() && url.username().is_empty() && url.password().is_none();
+    bare.then(|| trimmed.to_string())
 }
 
 /// Emails an invitation link to the invitee, in the background. A no-op
@@ -132,5 +139,10 @@ mod tests {
         assert_eq!(parse_public_url("https://"), None);
         assert_eq!(parse_public_url("javascript:alert(1)"), None);
         assert_eq!(parse_public_url("https://a b.example"), None);
+        assert_eq!(parse_public_url("https://a.example@b.example"), None);
+        assert_eq!(parse_public_url("https://@example.com"), None);
+        assert_eq!(parse_public_url("https:///example.com"), None);
+        assert_eq!(parse_public_url("https://a.example\\b"), None);
+        assert_eq!(parse_public_url("https://a.example:port"), None);
     }
 }

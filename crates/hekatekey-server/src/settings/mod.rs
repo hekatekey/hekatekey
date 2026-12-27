@@ -371,7 +371,20 @@ mod tests {
         // The metadata document's endpoints are absolute URLs without a
         // fragment: an issuer with a query or fragment is refused.
         assert!(parse_global(&json!({ "issuer": "https://id.example.com/#x" })).is_err());
-        assert!(!is_secure_issuer("ftp://x"));
+        for (url, secure) in [
+            ("https://id.example.com", true),
+            ("http://LOCALHOST:8080", true),
+            ("http://127.8.0.1", true),
+            ("http://[::1]:8080", true),
+            ("http://127.example.com", false),
+            ("http://localhost.example.com", false),
+            ("http://[::2]", false),
+            ("https://id@example.com", false),
+            ("http://localhost:80@example.com", false),
+            ("ftp://x", false),
+        ] {
+            assert_eq!(is_secure_issuer(url), secure, "{url}");
+        }
     }
 
     #[test]
