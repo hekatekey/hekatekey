@@ -138,7 +138,7 @@ pub fn narrow_scopes(
 /// `requested` are the `resource` and `audience` values of the request.
 /// Each must be a registered resource or the default audience (else
 /// [`NarrowingError::UnknownTarget`], answered `invalid_target`). The
-/// subject token's audience bounds them: a token for the default audience
+/// subject token's audience bounds them: a token for the default audience alone
 /// (this deployment as a whole) may be narrowed to any registered resource;
 /// a token for specific resources may only keep a subset of them. With
 /// nothing requested the subject token's audience is kept.
@@ -156,7 +156,7 @@ pub fn narrow_audience(
     if requested.is_empty() {
         return Ok(subject_auds.into_iter().map(str::to_string).collect());
     }
-    let general = subject_auds.contains(&default_audience);
+    let general = subject.is_only(default_audience);
     let mut out: Vec<String> = Vec::new();
     for target in requested {
         let known = target == default_audience || registered.iter().any(|r| r == target);
@@ -287,6 +287,12 @@ mod tests {
         assert_eq!(
             narrow_audience(&[MCP.to_string()], &general, DEFAULT, &registered),
             Ok(vec![MCP.to_string()])
+        );
+        // The default audience next to a resource is one more it is for.
+        let two = Audience::Many(vec![MCP.to_string(), DEFAULT.to_string()]);
+        assert_eq!(
+            narrow_audience(&[DOCS.to_string()], &two, DEFAULT, &registered),
+            Err(NarrowingError::TargetWidened(DOCS.to_string()))
         );
         assert_eq!(
             narrow_audience(

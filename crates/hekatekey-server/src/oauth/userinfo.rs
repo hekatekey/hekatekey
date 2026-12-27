@@ -6,7 +6,7 @@
 //! A DPoP-bound token comes under the `DPoP` scheme with a proof for this
 //! request (RFC 9449 §7), and only so.
 //! It must be a token of an OpenID Connect grant (`openid` in its scope,
-//! issued to an OAuth client) for this deployment's audience, and still
+//! issued to an OAuth client), and still
 //! live: not revoked, its session (or offline grant) alive, the user still
 //! an active member. Failures answer RFC 6750 §3: `401` with
 //! `WWW-Authenticate: Bearer error="invalid_token"` for a bad token, `403`
@@ -272,13 +272,14 @@ async fn respond(
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(e) => return e.into_response(),
     };
-    // Every check this server's own API makes: signature, audience,
+    // Every check this server's own API makes: signature,
     // revocation, the family and session, the member's standing, and the
     // DPoP binding (a bound token only under `DPoP` with a proof by its
     // key; an unbound one only under `Bearer`).
     let dpop = (scheme == Scheme::Dpop).then_some((method, path, headers));
-    let resolved = match crate::auth::token_routes::principal_from_presented_token(
+    let resolved = match crate::auth::token_routes::principal_at_userinfo(
         state,
+        &config,
         token,
         dpop,
         certificate,

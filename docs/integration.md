@@ -229,8 +229,8 @@ POST /organizations/current/resources
 `organizationId`). A token request may narrow the resources the
 authorization granted, never add to them (`invalid_target`). Without a
 `resource`, the audience is the `tokens.audience` setting (the issuer by
-default); an OpenID Connect grant always includes the issuer too, so the
-token works at UserInfo.
+default). A token for a resource is for that resource alone; UserInfo takes it
+too when it has the `openid` scope.
 
 ## Headless sign-in
 

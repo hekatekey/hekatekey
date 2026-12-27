@@ -749,6 +749,12 @@ async fn session_refresh_tokens_are_bound_to_the_certificate() {
     assert_eq!(body["error"], "invalid_grant");
     let (status, _, _) = refresh_with(Some(&Client::self_signed("laptop")), &refresh).await;
     assert_eq!(status, 400);
+    // Nor does a refused request bind it to its DPoP key.
+    let token_url = app.url("/oauth/token");
+    let form = [("grant_type", "refresh_token"), ("refresh_token", &refresh)];
+    let proof = DpopKey::generate().proof("POST", &token_url, None, None);
+    let (status, _, body) = token_request(&app, &form, None, Some(proof)).await;
+    assert_eq!((status, &body["error"]), (400, &json!("invalid_grant")));
     let (status, _, next) = refresh_with(Some(&certificate), &refresh).await;
     assert_eq!(status, 200, "{next}");
     assert_eq!(
@@ -769,6 +775,7 @@ async fn session_refresh_tokens_are_bound_to_the_certificate() {
         described["cnf"],
         json!({ "x5t#S256": certificate.thumbprint() })
     );
+    assert_eq!(described["token_type"], "refresh_token");
     // Off: session tokens stay unbound even with a certificate.
     let (plain_pool, plain_db) = isolated_pool("mtls_refresh_off").await.unwrap();
     let plain = spawn(&plain_pool, behind_proxy(&ca)).await;
