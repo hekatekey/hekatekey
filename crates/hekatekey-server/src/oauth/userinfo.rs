@@ -349,7 +349,7 @@ async fn answer(
     let mut body: Map<String, Value> = Map::new();
     if service_account {
         body.insert("sub".into(), json!(claims.sub));
-        return render(state, config, &client, body).await;
+        return render(state, config, &client, claims.org_id, body).await;
     }
     let subjects = match state.oauth.subject_resolver().await {
         Ok(subjects) => subjects,
@@ -380,7 +380,7 @@ async fn answer(
             Err(e) => return e.into_response(),
         }
     }
-    render(state, config, &client, body).await
+    render(state, config, &client, claims.org_id, body).await
 }
 
 /// `body` as JSON, or as a JWT for a client registered for signed
@@ -389,6 +389,7 @@ async fn render(
     state: &HekatekeyState,
     config: &TokenConfig,
     client: &hekatekey_identity::oauth_client::OAuthClient,
+    org_id: uuid::Uuid,
     mut body: Map<String, Value>,
 ) -> Response {
     let mut signed = client
@@ -398,7 +399,7 @@ async fn render(
         .and_then(hekatekey_identity::signing_key::SigningAlgorithm::parse);
     // FAPI 2.0 §5.4.1: a FAPI client's signed UserInfo uses PS256 or ES256.
     if signed.is_some() {
-        match crate::fapi::profile_for(state, client).await {
+        match crate::fapi::profile_for_org(state, client, Some(org_id)).await {
             Ok(profile) if profile.is_fapi() => {
                 signed = Some(crate::fapi::fapi_signing_algorithm(signed))
             }

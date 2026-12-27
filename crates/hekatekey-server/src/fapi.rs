@@ -72,6 +72,7 @@ use hekatekey_identity::session_lifetimes::ClientLifetimes;
 use hekatekey_identity::signing_key::SigningAlgorithm;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+use uuid::Uuid;
 
 use crate::state::HekatekeyState;
 use crate::ApiError;
@@ -176,12 +177,25 @@ pub const FAPI_MAX_CODE_TTL_SECONDS: i64 = 60;
 pub const FAPI_REQUEST_OBJECT_MAX_SECONDS: i64 = 3600;
 
 /// The profile `client` is held to: the strictest of the deployment's, its
-/// organization's and its own policy's. See the module doc comment.
+/// organization's, the current realm's, and its own policy's.
 pub(crate) async fn profile_for(
     state: &HekatekeyState,
     client: &OAuthClient,
 ) -> Result<FapiProfile, ApiError> {
-    Ok(profile_and_lifetimes(state, client).await?.0)
+    profile_for_org(state, client, None).await
+}
+
+/// [`profile_for`], additionally incorporating the target `org_id`'s FAPI
+/// profile (essential for CIMD and `all_organizations` clients acting in an
+/// organization stricter than their own or global settings).
+pub(crate) async fn profile_for_org(
+    state: &HekatekeyState,
+    client: &OAuthClient,
+    org_id: Option<Uuid>,
+) -> Result<FapiProfile, ApiError> {
+    Ok(profile_and_lifetimes_for_org(state, client, org_id)
+        .await?
+        .0)
 }
 
 /// [`profile_for`], with the client's own lifetimes.
@@ -189,13 +203,29 @@ pub(crate) async fn profile_and_lifetimes(
     state: &HekatekeyState,
     client: &OAuthClient,
 ) -> Result<(FapiProfile, ClientLifetimes), ApiError> {
+    profile_and_lifetimes_for_org(state, client, None).await
+}
+
+/// [`profile_and_lifetimes`], additionally incorporating the target `org_id`
+/// (or the active Keycloak realm when `org_id` is `None`).
+pub(crate) async fn profile_and_lifetimes_for_org(
+    state: &HekatekeyState,
+    client: &OAuthClient,
+    org_id: Option<Uuid>,
+) -> Result<(FapiProfile, ClientLifetimes), ApiError> {
     let settings = match client.org_id {
         Some(org) => state.org_settings(org).await?,
         None => state.global_settings().await?,
     };
+    let target_org = org_id.or_else(|| crate::keycloak::current().map(|realm| realm.org_id));
+    let target_profile = match target_org {
+        Some(org) if Some(org) != client.org_id => state.org_settings(org).await?.fapi_profile,
+        _ => FapiProfile::None,
+    };
     let policy = crate::oauth::resources::client_policy(state, client).await?;
     let profile = settings
         .fapi_profile
+        .max(target_profile)
         .max(policy.fapi_profile.unwrap_or_default());
     Ok((profile, policy.lifetimes))
 }

@@ -437,7 +437,7 @@ async fn check_members(
     org_id: Uuid,
     members: &[Uuid],
 ) -> Result<(), ScimStoreError> {
-    let found: Vec<Uuid> = sqlx::query_scalar(
+    let found: std::collections::HashSet<Uuid> = sqlx::query_scalar(
         // Locked, so that none ends before the group has them.
         "SELECT user_id FROM hekatekey_memberships \
          WHERE org_id = $1 AND user_id = ANY($2) ORDER BY user_id FOR KEY SHARE",
@@ -446,7 +446,9 @@ async fn check_members(
     .bind(members)
     .fetch_all(&mut **tx)
     .await
-    .map_err(store_err)?;
+    .map_err(store_err)?
+    .into_iter()
+    .collect();
     if let Some(missing) = members.iter().find(|id| !found.contains(id)) {
         return Err(ScimStoreError::InvalidValue(format!(
             "member {missing} is not a User of this organization"
@@ -474,9 +476,10 @@ async fn group_name_taken(
 }
 
 fn dedup(members: &[Uuid]) -> Vec<Uuid> {
-    let mut out: Vec<Uuid> = Vec::with_capacity(members.len());
+    let mut seen = std::collections::HashSet::with_capacity(members.len());
+    let mut out = Vec::with_capacity(members.len());
     for member in members {
-        if !out.contains(member) {
+        if seen.insert(*member) {
             out.push(*member);
         }
     }

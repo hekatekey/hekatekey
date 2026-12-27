@@ -246,12 +246,6 @@ const NOT_SUPPORTED: &[(Of, &str, Asks, &str)] = &[
         "a time before which its tokens do not hold",
     ),
     (
-        Of::ClientAttributes,
-        "token.endpoint.auth.signing.max.exp",
-        holds,
-        "a limit on how long its assertions hold",
-    ),
-    (
         Of::Client,
         "authenticationFlowBindingOverrides",
         holds,

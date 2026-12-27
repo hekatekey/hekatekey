@@ -517,6 +517,36 @@ async fn after_user_update(
     signed_out
 }
 
+/// Record audit and SSF events when an external LDAP directory password write
+/// succeeded but the subsequent local user update failed.
+async fn record_directory_password_change(ctx: &Ctx, user_id: Uuid) {
+    use crate::ssf::events::{self, Audience};
+    let state = &ctx.state;
+    events::credential_changed(
+        state,
+        user_id,
+        CredentialType::Password,
+        CredentialChangeType::Update,
+        InitiatingEntity::Admin,
+        SCIM_REASON,
+    )
+    .await;
+    events::sessions_revoked(
+        state,
+        user_id,
+        Audience::AllOrganizations,
+        InitiatingEntity::Admin,
+        "Signed out everywhere: the password was set through SCIM",
+    )
+    .await;
+    ctx.audit(
+        AuditEventType::ScimUserUpdated,
+        Some(user_id),
+        serde_json::json!({ "changes": ["password"] }),
+    )
+    .await;
+}
+
 /// POST /Users.
 pub(crate) async fn create_user(ctx: &Ctx, body: &Value) -> Result<Outcome, ScimError> {
     create_user_who_must(ctx, body, &[]).await
@@ -683,6 +713,51 @@ async fn update_user(
         {
             directory_allows(ctx, id).await?;
         }
+        // Guard all protected owner mutations (password, role, active, login
+        // name, emails) before hashing or writing to an external directory so a
+        // forbidden request cannot mutate LDAP or drop sessions before storage
+        // rejects the update.
+        if !acts_on(ctx.caller.acting_as, record.role) {
+            let current_name_key = match &record.provisioned {
+                Some(p) => hekatekey_identity::scim::precis::user_name_key(&p.user_name),
+                None => record
+                    .email
+                    .as_deref()
+                    .and_then(hekatekey_identity::scim::precis::user_name_key),
+            };
+            let name_changed = current_name_key.as_deref() != Some(next.key.as_str());
+            let emails_changed = match &record.provisioned {
+                Some(p) => p.document.get("emails") != next.document.get("emails"),
+                None => {
+                    let next_emails: Option<Vec<String>> = match next.document.get("emails") {
+                        None => Some(Vec::new()),
+                        Some(Value::Array(items)) => items
+                            .iter()
+                            .map(|e| {
+                                e.get("value")
+                                    .and_then(Value::as_str)
+                                    .map(|s| s.trim().to_ascii_lowercase())
+                            })
+                            .collect(),
+                        Some(_) => None,
+                    };
+                    let expected: Vec<String> = record
+                        .email
+                        .as_deref()
+                        .map(|s| vec![s.trim().to_ascii_lowercase()])
+                        .unwrap_or_default();
+                    next_emails.as_deref() != Some(expected.as_slice())
+                }
+            };
+            if next.password.is_some()
+                || next.role != now.role
+                || next.active != current_active
+                || name_changed
+                || emails_changed
+            {
+                return Err(store_error(ScimStoreError::OwnerProtected));
+            }
+        }
         let keeper = match &next.password {
             Some(_) => keeper(&ctx.state, id).await.map_err(of_directory)?,
             None => Keeper::Here,
@@ -739,8 +814,16 @@ async fn update_user(
                 ));
             }
             Err(ScimStoreError::RevisionMismatch) => continue,
-            Err(e) => return Err(store_error(e)),
+            Err(e) => {
+                if in_directory {
+                    record_directory_password_change(ctx, id).await;
+                }
+                return Err(store_error(e));
+            }
         }
+    }
+    if in_directory {
+        record_directory_password_change(ctx, id).await;
     }
     Err(ScimError::conflict(
         "the resource kept changing; retry the request",

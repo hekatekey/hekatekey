@@ -104,7 +104,21 @@ fn organization(raw: &str) -> Result<Uuid, Failure> {
 /// Authenticate and assemble the context of an operation on `org`.
 async fn context(state: &HekatekeyState, request: &ScimRequest, org: &str) -> Result<Ctx, Failure> {
     let org_id = organization(org)?;
-    let caller = auth::authenticate(state, &request.headers, org_id).await?;
+    let global = state
+        .global_settings()
+        .await
+        .map_err(|e| internal("loading settings", e.message().to_string()))?;
+    let pre_auth_client = ClientContext {
+        ip: request
+            .peer
+            .map(|peer| client_ip(peer, &request.headers, &global.hardening.trusted_proxies)),
+        user_agent: request
+            .headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.chars().take(512).collect()),
+    };
+    let caller = auth::authenticate(state, &request.headers, org_id, &pre_auth_client).await?;
     let settings = state
         .org_settings(org_id)
         .await
@@ -112,11 +126,7 @@ async fn context(state: &HekatekeyState, request: &ScimRequest, org: &str) -> Re
     let ip = request
         .peer
         .map(|peer| client_ip(peer, &request.headers, &settings.hardening.trusted_proxies));
-    let user_agent = request
-        .headers
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.chars().take(512).collect());
+    let user_agent = pre_auth_client.user_agent;
     Ok(Ctx {
         state: state.clone(),
         base: Base::new(settings.issuer.as_deref(), org_id),

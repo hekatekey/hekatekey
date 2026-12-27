@@ -215,6 +215,17 @@ pub fn verify_request_object(
         return Err(invalid(JwsError::Encrypted));
     }
     let jws: CompactJws = single_jwt(raw).map_err(invalid)?;
+    match jws.header.typ.as_deref() {
+        None => {}
+        Some(typ)
+            if typ.eq_ignore_ascii_case("JWT")
+                || typ.eq_ignore_ascii_case("oauth-authz-req+jwt") => {}
+        Some(_) => {
+            return Err(invalid(
+                "request object typ must be JWT or oauth-authz-req+jwt",
+            ));
+        }
+    }
     let alg = jws.verify(keys, &rules.allowed_algs).map_err(invalid)?;
     let claims = jws.claims().map_err(invalid)?;
     for nested in ["request", "request_uri"] {

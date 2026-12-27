@@ -268,6 +268,9 @@ fn sign_in_again() -> ApiError {
     ApiError::sign_in_again("sign in again to change your passkeys")
 }
 
+/// Maximum passkeys allowed per account.
+const MAX_PASSKEYS_PER_ACCOUNT: usize = 32;
+
 /// Start registering a new passkey for the signed-in account.
 #[utoipa::path(
     post,
@@ -299,6 +302,12 @@ pub async fn register_passkey_start(
         .list_credentials_for_account(user.user_id)
         .await
         .map_err(|e| internal_error("listing existing passkeys", e))?;
+    if existing.len() >= MAX_PASSKEYS_PER_ACCOUNT {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("an account may register at most {MAX_PASSKEYS_PER_ACCOUNT} passkeys"),
+        ));
+    }
 
     let challenge_val = generate_challenge();
     let stored = state
@@ -361,6 +370,18 @@ pub async fn register_passkey_finish(
     let (rp, _cfg) = resolve_relying_party(&state).await?;
     let label = normalize_label(body.label.as_deref())
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let existing = state
+        .storage
+        .webauthn
+        .list_credentials_for_account(user.user_id)
+        .await
+        .map_err(|e| internal_error("listing existing passkeys", e))?;
+    if existing.len() >= MAX_PASSKEYS_PER_ACCOUNT {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("an account may register at most {MAX_PASSKEYS_PER_ACCOUNT} passkeys"),
+        ));
+    }
 
     let Some(challenge) = consume_ceremony_challenge(
         &state,
@@ -729,9 +750,19 @@ pub async fn login_passkey_finish(
             .await;
             return Err(unauthorized("invalid passkey assertion"));
         }
-        Err(_) => {
-            record_credential_failure(auth, user_id, wanted_org, FailedFactor::Password, &client)
+        Err(err) => {
+            // Only cryptographic verification failures count toward account
+            // lockout; malformed payloads cannot lock out an account for free.
+            if matches!(err, WebAuthnError::InvalidSignature) {
+                record_credential_failure(
+                    auth,
+                    user_id,
+                    wanted_org,
+                    FailedFactor::Password,
+                    &client,
+                )
                 .await;
+            }
             record(
                 auth,
                 client
@@ -745,6 +776,34 @@ pub async fn login_passkey_finish(
             .await;
             return Err(unauthorized("invalid passkey assertion"));
         }
+    };
+
+    super::admin_routes::refuse_disabled_account(auth, user_id).await?;
+
+    let organizations = active_organizations(auth, user_id).await?;
+    let chosen = wanted_org
+        .and_then(|wanted| {
+            organizations
+                .iter()
+                .find(|organization| organization.organization_id == wanted)
+        })
+        .or_else(|| organizations.first())
+        .map(|organization| organization.organization_id)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                "this account does not belong to any organization".to_string(),
+            )
+        })?;
+
+    if is_locked_at(auth, user_id, chosen, &client).await? {
+        return Err(unauthorized("invalid passkey assertion"));
+    }
+
+    // Said only to whoever has the passkey, like the rest.
+    let settled = evidence::settle(auth, &client, user_id, chosen, None, began_at);
+    let Some((evidence, held)) = settled.await? else {
+        return Err(unauthorized("invalid passkey assertion"));
     };
 
     let now = Utc::now();
@@ -775,34 +834,6 @@ pub async fn login_passkey_finish(
         .await;
         return Err(unauthorized("invalid passkey assertion"));
     }
-
-    super::admin_routes::refuse_disabled_account(auth, user_id).await?;
-
-    let organizations = active_organizations(auth, user_id).await?;
-    let chosen = wanted_org
-        .and_then(|wanted| {
-            organizations
-                .iter()
-                .find(|organization| organization.organization_id == wanted)
-        })
-        .or_else(|| organizations.first())
-        .map(|organization| organization.organization_id)
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::FORBIDDEN,
-                "this account does not belong to any organization".to_string(),
-            )
-        })?;
-
-    if is_locked_at(auth, user_id, chosen, &client).await? {
-        return Err(unauthorized("invalid passkey assertion"));
-    }
-
-    // Said only to whoever has the passkey, like the rest.
-    let settled = evidence::settle(auth, &client, user_id, chosen, None, began_at);
-    let Some((evidence, held)) = settled.await? else {
-        return Err(unauthorized("invalid passkey assertion"));
-    };
 
     // Without user verification the passkey is one factor, like a password.
     if !verified.user_verified {

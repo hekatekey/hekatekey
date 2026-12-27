@@ -126,7 +126,7 @@ pub async fn open(options: ClientOptions) -> Result<Db, Error> {
              (one member is enough for development) or a sharded cluster",
         ));
     }
-    Ok(Db::new(client, database))
+    Ok(Db::new(client, database, balanced))
 }
 
 /// Whether the server that answered `hello` belongs to a replica set or a

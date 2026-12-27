@@ -189,6 +189,26 @@ impl AuthenticatedClient {
                 .flatten()
         })
     }
+
+    /// Return a copy of this authenticated client escalated to at least the
+    /// FAPI 2.0 profile (and lifetimes when the client has no fixed org) of
+    /// `org_id`.
+    pub async fn for_org(
+        &self,
+        state: &HekatekeyState,
+        org_id: uuid::Uuid,
+    ) -> Result<AuthenticatedClient, crate::ApiError> {
+        let (org_profile, org_lifetimes) =
+            crate::fapi::profile_and_lifetimes_for_org(state, &self.client, Some(org_id)).await?;
+        let mut effective = self.clone();
+        if org_profile > effective.profile {
+            effective.profile = org_profile;
+        }
+        if effective.client.org_id.is_none() && crate::keycloak::current().is_none() {
+            effective.lifetimes = org_lifetimes;
+        }
+        Ok(effective)
+    }
 }
 
 /// Whether `client_id` belongs to this module (a registered OAuth client
@@ -674,6 +694,12 @@ async fn verify_assertion(
     } else {
         config.clock_leeway().num_seconds()
     };
+    let deployment_max = settings.clients.assertion_max_lifetime.num_seconds();
+    let max_lifetime = client
+        .metadata
+        .token_endpoint_auth_signing_max_exp
+        .filter(|&seconds| seconds > 0)
+        .map_or(deployment_max, |seconds| seconds.min(deployment_max));
     let rules = AssertionRules {
         audiences,
         allowed_algs: allowed,
@@ -681,7 +707,7 @@ async fn verify_assertion(
             now,
             leeway_seconds: leeway,
             require_exp: true,
-            max_lifetime_seconds: Some(settings.clients.assertion_max_lifetime.num_seconds()),
+            max_lifetime_seconds: Some(max_lifetime),
         },
         require_jti: true,
         audience_as_string: profile.is_fapi(),
