@@ -44,6 +44,7 @@ fn write(user_name: &str, email: Option<&str>) -> UserWrite {
         keep_passwords: 0,
         account_email: AccountEmail::Set(email.map(str::to_string)),
         account_display_name: None,
+        acting_as: Role::Admin,
     }
 }
 
@@ -317,8 +318,17 @@ async fn owners_are_protected_and_account_deletion_follows_ownership() {
         Err(ScimStoreError::Mutability(_))
     ));
 
+    assert!(matches!(
+        store
+            .create_user(acme.org_id, &write("boss", Some("OWNER@example.com")))
+            .await,
+        Err(ScimStoreError::OwnerProtected)
+    ));
+
+    let mut link_as_owner = write("boss", Some("OWNER@example.com"));
+    link_as_owner.acting_as = Role::Owner;
     let linked = store
-        .create_user(acme.org_id, &write("boss", Some("OWNER@example.com")))
+        .create_user(acme.org_id, &link_as_owner)
         .await
         .unwrap();
     assert_eq!(linked.user_id, owner.user_id);
@@ -342,6 +352,28 @@ async fn owners_are_protected_and_account_deletion_follows_ownership() {
     ));
     assert!(matches!(
         store.delete_user(acme.org_id, owner.user_id).await,
+        Err(ScimStoreError::OwnerProtected)
+    ));
+    assert!(matches!(
+        store
+            .update_user(
+                acme.org_id,
+                owner.user_id,
+                1,
+                &write("renamed-boss", Some("OWNER@example.com"))
+            )
+            .await,
+        Err(ScimStoreError::OwnerProtected)
+    ));
+    assert!(matches!(
+        store
+            .update_user(
+                acme.org_id,
+                owner.user_id,
+                1,
+                &write("boss", Some("other@example.com"))
+            )
+            .await,
         Err(ScimStoreError::OwnerProtected)
     ));
 

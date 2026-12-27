@@ -21,7 +21,7 @@ use async_trait::async_trait;
 use chrono::Duration;
 use futures_util::TryStreamExt;
 use hekatekey_core::Error;
-use hekatekey_identity::admin::first_after;
+use hekatekey_identity::admin::{acts_on, first_after};
 use hekatekey_identity::org_store::check_email;
 use hekatekey_identity::role::{normalize_role, MemberStatus, Role};
 use hekatekey_identity::scim::precis::user_name_key;
@@ -145,6 +145,45 @@ fn guard_owner(current: Option<Role>, write: &UserWrite) -> Result<(), ScimStore
         _ => {}
     }
     if is_owner && write.active == Some(false) {
+        return Err(ScimStoreError::OwnerProtected);
+    }
+    Ok(())
+}
+
+/// Protect an owner's login name and SCIM `emails` against callers without
+/// authority over owners.
+fn guard_owner_identity(
+    role: Role,
+    name_key: Option<&str>,
+    existing_doc: Option<&Map<String, Value>>,
+    account_email: Option<&str>,
+    write: &UserWrite,
+) -> Result<(), ScimStoreError> {
+    if role != Role::Owner || acts_on(write.acting_as, role) {
+        return Ok(());
+    }
+    if name_key != Some(write.user_name_key.as_str()) {
+        return Err(ScimStoreError::OwnerProtected);
+    }
+    let emails_changed = match existing_doc {
+        Some(doc) => doc.get("emails") != write.document.get("emails"),
+        None => {
+            let next_emails: Vec<String> = write
+                .document
+                .get("emails")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.get("value").and_then(Value::as_str))
+                .map(|s| s.trim().to_ascii_lowercase())
+                .collect();
+            let expected: Vec<String> = account_email
+                .map(|s| vec![s.trim().to_ascii_lowercase()])
+                .unwrap_or_default();
+            next_emails != expected
+        }
+    };
+    if emails_changed {
         return Err(ScimStoreError::OwnerProtected);
     }
     Ok(())
@@ -969,6 +1008,16 @@ impl ScimStore for MongoScimStore {
                             if let Err(err) = guard_owner(Some(role), write) {
                                 return Ok(Err(err));
                             }
+                            let current_name_key = email.and_then(user_name_key);
+                            if let Err(err) = guard_owner_identity(
+                                role,
+                                current_name_key.as_deref(),
+                                None,
+                                email,
+                                write,
+                            ) {
+                                return Ok(Err(err));
+                            }
                             apply_membership_changes(
                                 tx,
                                 org_id,
@@ -1127,13 +1176,19 @@ impl ScimStore for MongoScimStore {
             let scim_doc = tx.find(SCIM_USERS, doc! { "_id": &id }).await?;
             let current_email = user_doc.opt_text("email")?;
 
-            let (revision, owns_account, current_name_key) = match &scim_doc {
+            let (revision, owns_account, current_name_key, existing_doc) = match &scim_doc {
                 Some(scim) => (
                     scim.int("revision")?,
                     scim.flag("owns_account")?,
                     Some(scim.text("user_name_key")?),
+                    Some(scim.json::<Map<String, Value>>("document")?),
                 ),
-                None => (0, false, current_email.as_deref().and_then(user_name_key)),
+                None => (
+                    0,
+                    false,
+                    current_email.as_deref().and_then(user_name_key),
+                    None,
+                ),
             };
             if revision != expected_revision {
                 return Ok(Err(ScimStoreError::RevisionMismatch));
@@ -1141,7 +1196,19 @@ impl ScimStore for MongoScimStore {
             if let Err(err) = guard_owner(Some(role), write) {
                 return Ok(Err(err));
             }
-            let exclusive = owns_account && !relied_on_elsewhere(tx, org_id, user_id).await?;
+            if let Err(err) = guard_owner_identity(
+                role,
+                current_name_key.as_deref(),
+                existing_doc.as_ref(),
+                current_email.as_deref(),
+                write,
+            ) {
+                return Ok(Err(err));
+            }
+            let exclusive = owns_account
+                && write.acting_as.can_manage()
+                && acts_on(write.acting_as, role)
+                && !relied_on_elsewhere(tx, org_id, user_id).await?;
             let changes_email = write.account_email != AccountEmail::Keep
                 && new_email.map(normalized) != current_email.as_deref().map(normalized);
             if changes_email

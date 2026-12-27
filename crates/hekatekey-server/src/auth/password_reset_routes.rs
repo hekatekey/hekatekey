@@ -230,11 +230,7 @@ pub(crate) async fn address_of(
     }
     // Only fall back to the directory email when the directory itself is
     // writable; an UNSYNCED directory's SCIM document is locally editable.
-    let from_directory = link_of(auth, user.user_id)
-        .await
-        .map_err(|e| internal_error("password reset: directory lookup", e))?
-        .is_some();
-    if from_directory && matches!(keeper(auth, user.user_id).await?, Keeper::Directory(..)) {
+    if matches!(keeper(auth, user.user_id).await?, Keeper::Directory(..)) {
         return super::sign_in_name::directory_email(&auth.storage, None, user.user_id)
             .await
             .map_err(|e| internal_error("password reset: reading the email", e));

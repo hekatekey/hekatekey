@@ -236,9 +236,18 @@ async fn owners_are_protected_and_linked_accounts_survive_deletion() {
     .await
     .unwrap();
 
-    // Linking the owner keeps them owner; demoting or deactivating is refused.
+    // Linking the owner cannot rename them without owner authority; with it,
+    // they stay owner and demoting or deactivating is refused.
+    assert!(matches!(
+        store
+            .create_user(acme.org_id, &write("boss", "OWNER@example.com"))
+            .await,
+        Err(ScimStoreError::OwnerProtected)
+    ));
+    let mut link_as_owner = write("boss", "OWNER@example.com");
+    link_as_owner.acting_as = Role::Owner;
     let linked = store
-        .create_user(acme.org_id, &write("boss", "OWNER@example.com"))
+        .create_user(acme.org_id, &link_as_owner)
         .await
         .unwrap();
     assert_eq!(linked.user_id, owner.user_id);

@@ -833,16 +833,24 @@ async fn members_not_yet_provisioned_are_users_with_their_account_email_as_user_
         .get(&format!("/Users?filter={}", enc("active eq true")))
         .await;
     assert!(Scim::ids(&list.body).contains(&scim.owner_id));
-    // Provisioning an existing member by email links them.
-    let resp = scim
+    // A SCIM token cannot change an owner's userName when linking them, but
+    // can link them while keeping their existing login name.
+    let refused = scim
         .post(
             "/Users",
             json!({ "schemas": [USER_SCHEMA], "userName": "the.owner", "emails": [{ "value": "owner@example.com" }] }),
         )
         .await;
+    assert_eq!(refused.status, 403, "{}", refused.text);
+    let resp = scim
+        .post(
+            "/Users",
+            json!({ "schemas": [USER_SCHEMA], "userName": "owner@example.com", "emails": [{ "value": "owner@example.com" }] }),
+        )
+        .await;
     assert_eq!(resp.status, 201, "{}", resp.text);
     assert_eq!(resp.body["id"], scim.owner_id.as_str());
-    assert_eq!(resp.body["userName"], "the.owner");
+    assert_eq!(resp.body["userName"], "owner@example.com");
     assert_eq!(resp.body["roles"][0]["value"], "owner");
     db.cleanup().await;
 }

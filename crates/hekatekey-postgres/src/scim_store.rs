@@ -294,6 +294,45 @@ fn guard_owner(current: Option<Role>, write: &UserWrite) -> Result<(), ScimStore
     Ok(())
 }
 
+/// Protect an owner's login name and SCIM `emails` against callers without
+/// authority over owners.
+fn guard_owner_identity(
+    role: Role,
+    name_key: Option<&str>,
+    existing_doc: Option<&Value>,
+    account_email: Option<&str>,
+    write: &UserWrite,
+) -> Result<(), ScimStoreError> {
+    if role != Role::Owner || acts_on(write.acting_as, role) {
+        return Ok(());
+    }
+    if name_key != Some(write.user_name_key.as_str()) {
+        return Err(ScimStoreError::OwnerProtected);
+    }
+    let emails_changed = match existing_doc {
+        Some(doc) => doc.get("emails") != write.document.get("emails"),
+        None => {
+            let next_emails: Vec<String> = write
+                .document
+                .get("emails")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.get("value").and_then(Value::as_str))
+                .map(|s| s.trim().to_ascii_lowercase())
+                .collect();
+            let expected: Vec<String> = account_email
+                .map(|s| vec![s.trim().to_ascii_lowercase()])
+                .unwrap_or_default();
+            next_emails != expected
+        }
+    };
+    if emails_changed {
+        return Err(ScimStoreError::OwnerProtected);
+    }
+    Ok(())
+}
+
 async fn upsert_external_id(
     tx: &mut Transaction<'_, Postgres>,
     table: &str,
@@ -559,6 +598,14 @@ impl ScimStore for PgScimStore {
                         }
                         let role = normalize_role(&role);
                         guard_owner(Some(role), write)?;
+                        let current_name_key = email.and_then(user_name_key);
+                        guard_owner_identity(
+                            role,
+                            current_name_key.as_deref(),
+                            None,
+                            email,
+                            write,
+                        )?;
                         apply_membership_changes(&mut tx, org_id, user_id, role, write).await?;
                     }
                     None => {
@@ -670,33 +717,13 @@ impl ScimStore for PgScimStore {
             return Err(ScimStoreError::RevisionMismatch);
         }
         guard_owner(Some(role), write)?;
-        if role == Role::Owner && !acts_on(write.acting_as, role) {
-            if name_key.as_ref() != Some(&write.user_name_key) {
-                return Err(ScimStoreError::OwnerProtected);
-            }
-            let emails_changed = match &existing_doc {
-                Some(doc) => doc.get("emails") != write.document.get("emails"),
-                None => {
-                    let next_emails: Vec<String> = write
-                        .document
-                        .get("emails")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|e| e.get("value").and_then(Value::as_str))
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .collect();
-                    let expected: Vec<String> = email
-                        .as_deref()
-                        .map(|s| vec![s.trim().to_ascii_lowercase()])
-                        .unwrap_or_default();
-                    next_emails != expected
-                }
-            };
-            if emails_changed {
-                return Err(ScimStoreError::OwnerProtected);
-            }
-        }
+        guard_owner_identity(
+            role,
+            name_key.as_deref(),
+            existing_doc.as_ref(),
+            email.as_deref(),
+            write,
+        )?;
         let exclusive = owns_account
             && write.acting_as.can_manage()
             && acts_on(write.acting_as, role)

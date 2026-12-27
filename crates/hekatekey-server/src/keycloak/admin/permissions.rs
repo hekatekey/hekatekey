@@ -344,9 +344,7 @@ impl Admin {
         };
         let user_id = match holder {
             RoleHolder::User(id) => {
-                if role.is_some_and(|role| role.can_manage())
-                    || state.storage.admin.is_platform_admin(id).await?
-                {
+                if role.is_some_and(|role| role.can_manage()) {
                     return Err(exceeds());
                 }
                 id

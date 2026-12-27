@@ -254,6 +254,22 @@ const SCHEDULE: [&str; 8] = [
     "readTimeout",
 ];
 
+/// Whether `before` and `after` have the same configuration apart from
+/// [`SCHEDULE`] and `but`, and no new bind password was supplied.
+fn same_without_schedule(
+    before: &Component,
+    after: &Component,
+    new_password: bool,
+    but: &str,
+) -> bool {
+    let of = |component: &Component| {
+        let mut config = component.config.clone();
+        config.retain(|key, _| key != but && !SCHEDULE.contains(&key.as_str()));
+        config
+    };
+    !new_password && of(before) == of(after)
+}
+
 /// A directory signs in whoever it vouches for. So a caller with less than
 /// the whole realm may not add one, and only an owner or admin changes more
 /// than [`SCHEDULE`], as with identity providers.
@@ -263,14 +279,8 @@ fn check_trust(
     after: &Component,
     new_password: bool,
 ) -> KcResult<()> {
-    // The same but for its schedule and the setting `but`.
     let same = |but: &str| {
-        let of = |component: &Component| {
-            let mut config = component.config.clone();
-            config.retain(|key, _| key != but && !SCHEDULE.contains(&key.as_str()));
-            config
-        };
-        !new_password && before.is_some_and(|before| of(before) == of(after))
+        before.is_some_and(|before| same_without_schedule(before, after, new_password, but))
     };
     if before.is_some_and(Component::is_directory) && same("") {
         return Ok(());
@@ -490,8 +500,10 @@ pub(super) async fn update(
     }
     let disabled =
         old.is_directory() && crate::ldap::is_disabled(&next) && !crate::ldap::is_disabled(old);
-    if disabled {
-        require_owner_for_linked_owners(&state, &admin, org_id, &id).await?;
+    if old.is_directory()
+        && (!same_without_schedule(old, &next, password.is_some(), "") || disabled)
+    {
+        check_linked_users(&state, &admin, &realm, &id).await?;
     }
     let details = details(&next);
     let mut changes = vec![(
@@ -562,25 +574,22 @@ async fn links(state: &HekatekeyState, org_id: Uuid, id: &str) -> KcResult<Vec<L
     Ok(links.await?)
 }
 
-/// Refuse directory actions that would sign out or unlink an organization
-/// owner unless the caller is an owner or platform operator.
-async fn require_owner_for_linked_owners(
+/// Refuse directory actions when any linked member exceeds the caller's
+/// authority (for instance an owner or platform administrator).
+async fn check_linked_users(
     state: &HekatekeyState,
     admin: &Admin,
-    org_id: Uuid,
+    realm: &Realm,
     id: &str,
 ) -> KcResult<()> {
-    if admin.operator || admin.acting_as == hekatekey_identity::role::Role::Owner {
-        return Ok(());
-    }
-    for link in links(state, org_id, id).await? {
-        match state.orgs.get_membership(org_id, link.user_id).await {
-            Ok(member) if member.role == hekatekey_identity::role::Role::Owner => {
-                return Err(KcError::forbidden());
-            }
-            Ok(_) => {}
-            Err(e) if e.is_not_found() => {}
-            Err(e) => return Err(e.into()),
+    for link in links(state, realm.org_id, id).await? {
+        match admin
+            .check_user(state, realm, RoleHolder::User(link.user_id))
+            .await
+        {
+            Ok(()) => {}
+            Err(refused) if refused.status() == StatusCode::NOT_FOUND => {}
+            Err(refused) => return Err(refused),
         }
     }
     Ok(())
@@ -595,7 +604,7 @@ async fn remove_members(
     client: ClientContext,
     id: &str,
 ) -> KcResult<()> {
-    require_owner_for_linked_owners(state, admin, realm.org_id, id).await?;
+    check_linked_users(state, admin, realm, id).await?;
     let ctx = admin.scim(state, realm, client).await?;
     for link in links(state, realm.org_id, id).await? {
         let user = link.user_id.to_string();
@@ -629,7 +638,8 @@ pub(super) async fn delete(
     let org_id = realm.org_id;
     let (stored, _) = find(&state, org_id, &id).await?;
     if stored.component.is_directory() {
-        require_owner_for_linked_owners(&state, &admin, org_id, &id).await?;
+        admin.check_vouching()?;
+        check_linked_users(&state, &admin, &realm, &id).await?;
         // No longer signed in with, before its members go one by one.
         let mut closed = stored.clone();
         closed.component.set("enabled", "false");
@@ -827,6 +837,7 @@ pub(super) async fn remove_imported(
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
+    admin.check_vouching()?;
     admin.check_everything()?;
     find_directory(&state, realm.org_id, &id).await?;
     remove_members(&state, &admin, &realm, client, &id).await?;
@@ -841,9 +852,10 @@ pub(super) async fn unlink(
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
+    admin.check_vouching()?;
     admin.check_everything()?;
     let stored = find_directory(&state, realm.org_id, &id).await?;
-    require_owner_for_linked_owners(&state, &admin, realm.org_id, &id).await?;
+    check_linked_users(&state, &admin, &realm, &id).await?;
     for link in links(&state, realm.org_id, &id).await? {
         member::sign_out(&state, &link).await?;
     }
@@ -934,9 +946,11 @@ pub(super) async fn confirm_removals(
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
+    admin.check_vouching()?;
     admin.check_everything()?;
     let org_id = realm.org_id;
     let stored = find_directory(&state, org_id, &id).await?;
+    check_linked_users(&state, &admin, &realm, &id).await?;
     let sync = store(&state)?.sync_state(org_id, &id).await?;
     if sync.is_none_or(|sync| sync.held.is_none()) {
         return Err(KcError::conflict("there are no removals to confirm"));
