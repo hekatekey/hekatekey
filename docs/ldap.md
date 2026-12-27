@@ -37,9 +37,10 @@ connection before it is saved.
 
 **Whoever answers for a directory can sign in as any of its users.** So only
 a full administrator of the realm (`realm-admin`, or an owner or
-administrator of the organization) adds or deletes one, or changes where it
-points, who its users are or what its mappers give them. With `manage-realm`
-alone, only its schedule, priority, page size, timeouts and pooling can be
+administrator of the organization) adds or deletes one, or changes what its
+mappers give its users. Where it points and who its users are is changed by
+an owner or administrator of the organization only: they may be among those
+users. With `manage-realm` alone, only its schedule, priority, page size, timeouts and pooling can be
 changed.
 
 - The bind password is encrypted under the root key and never shown. It has
@@ -50,8 +51,9 @@ changed.
   that entry cannot sign in until one of the two is renamed.
 - An email a directory states is the organization's word, not the account's
   (see [Emails](#emails)). `trustEmail` changes that for the whole
-  deployment, so only a platform operator turns it on, or changes a directory
-  that has it.
+  deployment, so only a platform operator sets it, even on a directory that is
+  turned off, or changes a directory that has it or its mappers. Anyone who may
+  change the directory turns off that setting, or the directory.
 - Mappers never give a group or a role that administers the realm or the
   organization.
 - A sign-in through a directory holds in its organization only, and never as
@@ -225,6 +227,15 @@ none when the directory returns no group at all.
 Deleting a directory, or `remove-imported-users`, deletes its users from the
 organization, except its owners. `unlink-users` keeps them as members of
 Hekatekey's own, without a password.
+
+## A password changed in the directory
+
+A sign-in that is waiting at a page (a second factor, an organization, consent)
+is not finished once the account's password was changed or reset through
+Hekatekey, and a reset link sent before is no longer good. A password changed
+in the directory by other means is not known here: until the next check of the
+password, a sign-in in progress goes on, as sessions do. Sign the user out to
+end both.
 
 ## Limits
 

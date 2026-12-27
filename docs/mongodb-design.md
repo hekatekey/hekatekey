@@ -468,6 +468,13 @@ every backend:
 
 ### Revoking many things
 
+The sign-ins in progress of an account end by a time, `sign_ins_since` on the
+account. Removing its password or second factor, or replacing its backup codes,
+writes it in the same transaction, and never earlier than the last one. The step
+that adds the sessions compares it when one is created, and has the same time
+for each membership, which outlives it. No session is exempt from it, so there
+is nothing to order between the times of an account and of its memberships.
+
 Revoking many things at once (all sessions of a user, all tokens of a client)
 is `updateMany` in one transaction, as in PostgreSQL. A session created by a
 sign-in at the same moment could be missed by it. So creating a session

@@ -69,7 +69,7 @@ errors, nothing was written), `1` any other failure.
 | `standardFlowEnabled` | `authorization_code` (+ `refresh_token` unless `use.refresh.tokens` is `false`), `response_types: [code]`. |
 | `serviceAccountsEnabled` | `client_credentials`, and a service account: a user of the realm that is no account of a person (it cannot sign in and is in no member list). |
 | Service-account user (`serviceAccountClientId`) | The client's service account, with the same id (its tokens' `sub`), its attributes, groups, realm and client roles, and `enabled`. |
-| `realm-management` roles of users, groups, roles and service accounts | The same roles in Hekatekey's `realm-management` client. The ones Hekatekey does not have (`create-client`, `impersonation`, `*-authorization`, `*-organizations`) are reported and left out. Manage-identity-providers edits and deletes a provider, but adding one, changing its endpoints, keys or client id, or linking by email takes realm-admin. |
+| `realm-management` roles of users, groups, roles and service accounts | The same roles in Hekatekey's `realm-management` client. The ones Hekatekey does not have (`create-client`, `impersonation`, `*-authorization`, `*-organizations`) are reported and left out. Manage-identity-providers edits and deletes a provider, but adding one takes realm-admin, and changing its endpoints, keys or client id, or linking by email, an owner or admin. |
 | SAML client (`protocol: saml`) | A service provider of the organization, with the client's attributes: signatures, certificate, NameID format, assertion consumer and logout URLs, IdP-initiated sign-in. Its `clientId` is the entity id it sends. An attribute without effect is in the report. |
 | User attributes `saml.persistent.name.id.for.*` | The persistent NameID the user already has at a service provider. |
 | Active RS256 key of a realm with SAML clients | The key that realm signs SAML with, with its certificate, given `--unseal-passphrase-file`. Every other realm keeps the deployment's key. |
@@ -81,7 +81,7 @@ errors, nothing was written), `1` any other failure.
 | `backchannel.logout.url`, `backchannel.logout.session.required` | `backchannel_logout_uri`, `backchannel_logout_session_required`. |
 | `post.logout.redirect.uris` (`##`-separated, `+`) | `post_logout_redirect_uris`. |
 | Default and optional client scopes `profile`, `email`, `address`, `phone`, `offline_access` | `scope` (plus `openid`), filtered by the deployment's scope catalog. |
-| User `email`, `firstName`, `lastName`, `enabled` | Account email, display name (`first last`), `disabled_at`. |
+| User `email`, `firstName`, `lastName`, `enabled` | Account email, display name (`first last`), and a disabled member (`"enabled": true` at the Admin REST API brings the member back; a later import does not). |
 | User `emailVerified` | The account's `email_verified`. |
 | User `username`, `firstName`, `lastName` | The member's user name and names in the organization (`hekatekey_scim_users`): what people sign in with, `preferred_username` in tokens, the Admin API's `username` and SCIM's `userName`. |
 | `loginWithEmailAllowed`, `registrationEmailAsUsername` | The organization's settings of the same names. |
@@ -90,8 +90,48 @@ errors, nothing was written), `1` any other failure.
 | Realm membership | An active membership, role `member` unless `--map-role` says otherwise. |
 | `password` credential: `pbkdf2` (SHA-1), `pbkdf2-sha256`, `pbkdf2-sha512`, `argon2` | The same hash as a PHC string (`$pbkdf2-sha256$i=27500$…`, `$argon2id$v=19$m=7168,t=5,p=1$…`), verified in constant time and **rehashed to Hekatekey's Argon2id at the first successful sign-in**. |
 | `otp` credential (TOTP, SHA-1, 6 digits, 30 s) | Confirmed TOTP enrollment with the same secret: the user's authenticator app keeps working. Sealed as `--unseal-passphrase-file` says. |
-| Realm roles, client roles, composites | `hekatekey_keycloak_roles` and `hekatekey_keycloak_role_composites`, the same model the Admin REST API manages; a holder of a composite holds what it contains. A realm role named `owner`, `admin`, `member` or `viewer` is skipped (map it with `--map-role`); The roles of Keycloak's built-in clients are left out, except `realm-management`'s. |
+| Client `name`, `description`, `rootUrl`, `baseUrl`, `adminUrl`, other attributes | Kept as they are, shown by the Admin REST API. |
+| Realm roles, client roles, composites | `hekatekey_keycloak_roles`, with their attributes, and `hekatekey_keycloak_role_composites`, the same model the Admin REST API manages; a holder of a composite holds what it contains. A realm role named `owner`, `admin`, `member` or `viewer` is skipped (map it with `--map-role`); The roles of Keycloak's built-in clients are left out, except `realm-management`'s. |
 | Groups and sub-groups | Hekatekey groups with the same hierarchy; membership by path. Group attributes in `hekatekey_keycloak_group_attributes`, role mappings in `hekatekey_keycloak_group_roles` (members of sub-groups hold them too). |
+
+## Creating a realm over HTTP
+
+`POST /admin/realms` of the Admin REST API takes the same export, for a
+platform operator and a realm that does not exist yet. It differs from
+`hekatekey import-keycloak` in this:
+
+- **All or nothing.** Every item is one its own endpoint would create, or the
+  request is refused with the first 50 items that are not: `400` for what is
+  wrong, `409` for what exists already (an account with the same email or id
+  too), `501` for what is not supported. Nothing is left behind.
+- Not supported yet: mappers of identity providers and accounts linked to them,
+  provider settings that keep people out and have no equivalent (encrypted
+  assertions, sign-in flows of their own), required actions and temporary
+  passwords, Authorization Services, protocol mappers, `fullScopeAllowed:
+  false` and scope mappings, client policies, authentication flows other than
+  Keycloak's own or bound in place of them, `verifyEmail`, `sslRequired: all`,
+  a one-time code or passkey policy stricter than the one in force, `notBefore`
+  of a client, default groups, organizations, user federation, consents,
+  credentials other than a password and one TOTP device.
+- Identity providers of both protocols are created with their secret sealed. A
+  provider whose secret is masked in the export has none: set it again. A SAML
+  provider links nobody by email, whatever `trustEmail` says.
+- What every realm of Keycloak has (built-in clients, scopes, flows, roles) is
+  left out if it is the same as in Keycloak 26.8.4, and refused if it was
+  changed.
+- What was left out is in the audit event `organization_created` (`leftOut`)
+  and in the log, by name and without the names of users: the answer has no
+  place for it. The same event names who was given a role that administers the
+  realm (`adminGrants`). `resetPasswordAllowed: false` is one of what is left
+  out: users can ask for a new password.
+- The realm gets its own signing keys: keys in the export are not taken.
+- Seeds of TOTP devices are stored sealed. A server that is sealed creates no
+  realm and answers `503`.
+- The limits are 8 MB, 2,000 items, 20,000 names that items give one another
+  (role mappings, composites, groups of users, client scopes of clients) and
+  credentials, 200 clients, identity providers and passwords in clear
+  together, and 20 seconds to prepare those. Beyond them, use
+  `hekatekey import-keycloak`.
 
 ## Client ids
 
@@ -120,7 +160,7 @@ second realm gets a client of the same name. Point the application at
 
 Every item below appears in the report with its severity. The report does not
 yet mention everything it leaves out, such as organizations, authorization
-settings, event settings, client descriptions and role attributes: see the
+settings and event settings: see the
 import rows of the
 [parity matrix](keycloak-parity/admin-api.md) before relying on it.
 
@@ -152,7 +192,7 @@ import rows of the
   changes. Rename one of them, or give the member the email first.
 - Passwords of users of a federation provider that is not imported
   (Kerberos, custom ones), password hashes with an
-  unsupported algorithm or more than 1,000,000 PBKDF2 iterations (the user
+  unsupported algorithm or [beyond the limits](#passwords) (the user
   resets), HOTP and non-default TOTP devices (the user enrolls again), WebAuthn
   and other credential types.
 
@@ -242,7 +282,13 @@ slug and the `hekatekey_keycloak_*` tables and updated in place, with nothing
 duplicated. A re-run never undoes a password changed (or rehashed at sign-in)
 in Hekatekey since the last import: the import remembers a fingerprint of the
 hash it wrote and replaces only a credential still equal to it. An existing
-TOTP enrollment is kept. Masked secrets are not regenerated on a re-run.
+TOTP enrollment is kept, and an account a platform operator disabled stays so.
+Masked secrets are not regenerated on a re-run.
+
+Who signs in does not wait for an import, however long it takes: until it ends
+they see the accounts as they were. Only as it ends do the accounts it disables
+or gives another password wait, and sign-ins to them still in progress start
+over. Changes to the members by other means wait for the whole import.
 
 Roles follow `--map-role` on each run. When no role
 of the realm makes an owner, the owners the organization already has stay
@@ -260,6 +306,12 @@ import turns it into a PHC string without ever seeing the password:
   `aws_lc_rs::pbkdf2::verify` (constant-time comparison).
 - `argon2` (Keycloak's default since 24): `$argon2id$v=19$m=7168,t=5,p=1$…`,
   checked by the same Argon2 verifier as Hekatekey's own hashes.
+
+A hash that would make every sign-in attempt expensive is refused: more than
+1,000,000 PBKDF2 iterations (the default Keycloak has for `pbkdf2`, 1,300,000
+with SHA-1, is one of these), a hash or salt longer than 64 bytes, or Argon2
+with more than 64 MiB, 10 passes, 4 lanes, or 256 MiB in all its passes
+together.
 
 At the first successful sign-in the hash is replaced by Hekatekey's Argon2id
 (current parameters). A failed sign-in changes nothing, and an unknown name

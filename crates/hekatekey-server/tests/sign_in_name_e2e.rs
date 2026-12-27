@@ -868,6 +868,16 @@ async fn the_name_is_the_accounts_email_and_never_only_a_typed_one() {
     let tokens = world.tokens("ada@example.com").await;
     let taken = world.account(&tokens, "ceo@example.com").await;
     assert_eq!(taken.status, 409, "{}", taken.text);
+    // Links to reset the password go there: only from a sign-in that nothing
+    // ended. The rest of the profile changes as before.
+    let sessions = &world.app.state.storage().sessions;
+    let ended = sessions.end_sign_ins(ada.parse().unwrap(), None).await;
+    ended.unwrap();
+    let refused = world.account(&tokens, "ada@new.test").await;
+    assert_eq!(refused.status, 403, "{}", refused.text);
+    assert_eq!(refused.body["code"], "sign_in_again");
+    assert_eq!(world.account(&tokens, "ada@example.com").await.status, 204);
+    let tokens = world.tokens("ada@example.com").await;
     assert_eq!(world.account(&tokens, "ada@new.test").await.status, 204);
     assert_eq!(world.login("ada@new.test", PASSWORD).await.status, 200);
     let user = world.get(&format!("/users/{ada}")).await.body;

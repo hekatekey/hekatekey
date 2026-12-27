@@ -4,11 +4,14 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
+use hekatekey_identity::admin::first_after;
 use hekatekey_identity::credential::{CredentialStore, PreviousPassword};
+use hekatekey_identity::session::PasswordSeen;
 use mongodb::bson::{doc, Bson, Document};
 use uuid::Uuid;
 
-use super::{org::no_user, CREDENTIALS, USERS};
+use super::org::{end_sign_ins, no_user};
+use super::{CREDENTIALS, USERS};
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
 use crate::tx::{Tx, TxError};
@@ -35,20 +38,28 @@ pub(crate) async fn create_password(
 }
 
 /// Replace the account's password inside `tx`, keeping up to `keep` previous
-/// hashes (newest first). Fails when the account does not exist.
+/// hashes (newest first). Returns `false` when `seen` does not match the
+/// current password's `set_at`. Fails when the account does not exist.
 pub(super) async fn replace_password(
     tx: &mut Tx,
     user_id: Uuid,
     password_hash: &str,
     keep: usize,
-) -> Result<(), TxError> {
+    seen: Option<PasswordSeen>,
+) -> Result<bool, TxError> {
     // Conflicts with the deletion of the account.
     if !tx.touch(USERS, uuid(user_id)).await? {
         return Err(no_user(user_id).into());
     }
     let found = tx.find(CREDENTIALS, doc! { "_id": uuid(user_id) }).await?;
+    let set_at = found.as_ref().map(|found| found.opt_at("set_at"));
+    let current = PasswordSeen(set_at.transpose()?.flatten());
+    if seen.is_some_and(|seen| seen != current) {
+        return Ok(false);
+    }
     let Some(found) = found else {
-        return create_password(tx, user_id, password_hash).await;
+        create_password(tx, user_id, password_hash).await?;
+        return Ok(true);
     };
     let mut passwords = previous(&found)?;
     if let Some(current) = found.opt_text("password_hash")? {
@@ -62,12 +73,12 @@ pub(super) async fn replace_password(
     let changed = doc! {
         "$set": {
             "password_hash": password_hash,
-            "set_at": micros(now()),
+            // Later than the one it replaces, whatever the clock says.
+            "set_at": micros(first_after(now(), current.0)),
             "previous": passwords,
         },
     };
-    tx.update(CREDENTIALS, uuid(user_id), changed).await?;
-    Ok(())
+    tx.update(CREDENTIALS, uuid(user_id), changed).await
 }
 
 /// The stored list, the most recently retired first.
@@ -100,9 +111,10 @@ impl CredentialStore for MongoCredentialStore {
         user_id: Uuid,
         password_hash: &str,
         keep: usize,
-    ) -> Result<(), Error> {
+        seen: Option<PasswordSeen>,
+    ) -> Result<bool, Error> {
         transaction!(&self.db, |tx| {
-            replace_password(tx, user_id, password_hash, keep).await
+            replace_password(tx, user_id, password_hash, keep, seen).await
         })
     }
 
@@ -137,7 +149,15 @@ impl CredentialStore for MongoCredentialStore {
     async fn delete_password_hash(&self, user_id: Uuid) -> Result<(), Error> {
         // The previous ones stay: a new password may still not repeat them.
         let removed = doc! { "$unset": { "password_hash": "", "set_at": "" } };
-        self.update(doc! { "_id": uuid(user_id) }, removed).await
+        let set = doc! { "_id": uuid(user_id), "password_hash": { "$ne": null } };
+        transaction!(&self.db, |tx| {
+            if tx.find(CREDENTIALS, set.clone()).await?.is_some() {
+                tx.update(CREDENTIALS, uuid(user_id), removed.clone())
+                    .await?;
+                end_sign_ins(tx, user_id).await?;
+            }
+            Ok(())
+        })
     }
 
     #[tracing::instrument(skip(self), fields(%user_id))]

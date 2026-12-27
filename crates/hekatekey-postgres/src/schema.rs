@@ -1109,6 +1109,12 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "Finding the live refresh families of a user or a client",
         sql: refresh_token_store::LIVE_FAMILY_MIGRATIONS,
     },
+    Migration {
+        version: "0029_sign_ins",
+        description:
+            "When sign-ins in progress ended, and whom a password reset link was mailed to",
+        sql: crate::session_store::SIGN_IN_MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.
@@ -1342,7 +1348,15 @@ async fn backfill_legacy_resources(conn: &mut sqlx::PgConnection) -> Result<(), 
 mod tests {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
+    use sqlx::Connection;
     use uuid::Uuid;
+
+    /// As `migrate`: in one transaction.
+    async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+        let mut tx = conn.begin().await?;
+        super::run_statements(&mut tx).await?;
+        tx.commit().await
+    }
 
     #[test]
     fn migration_registry_has_unique_ordered_versions_with_sha256_checksums() {

@@ -667,6 +667,99 @@ async fn kc_action_runs_a_required_action_and_reports_its_status() {
     );
 }
 
+/// Whoever arrives signed in goes from the page of the action to the client:
+/// a new password or factor was proved there.
+// req: keycloak-kc-action
+#[tokio::test(flavor = "multi_thread")]
+async fn kc_action_in_a_live_session_asks_for_no_sign_in() {
+    let Some((pool, db)) = isolated_pool("kc_action_live").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let (user, client_id, secret) = realm(&app, "ada@example.com", "acme").await;
+    let client = (client_id.as_str(), secret.as_str());
+    let browser = Browser::new(&app);
+    let signed_in = start(
+        &app,
+        &browser,
+        "acme",
+        &user.email,
+        PASSWORD,
+        &client_id,
+        &[],
+    );
+    let (landing, _) = signed_in.await;
+    assert!(to_client(&browser, landing).await.param("code").is_some());
+    let sessions = "SELECT session_id FROM hekatekey_sessions ORDER BY created_at DESC LIMIT 1";
+    let mut live: uuid::Uuid = sqlx::query_scalar(sessions).fetch_one(&pool).await.unwrap();
+
+    let open = async |action: &str| {
+        let request = Authorize::new(&client_id, REDIRECT).set("kc_action", action);
+        let url = request
+            .url(&base(&app, "acme"))
+            .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+        (browser.open(&url).await.page(), request)
+    };
+    let new = "a brand new passphrase";
+    for action in ["UPDATE_PASSWORD", "CONFIGURE_TOTP"] {
+        let (mut page, request) = open(action).await;
+        if action == "CONFIGURE_TOTP" {
+            // The change before ended what the session proved.
+            page = browser.login(&page, &user.email, new).await.page();
+            live = sqlx::query_scalar(sessions).fetch_one(&pool).await.unwrap();
+        }
+        let shown = page.attr("#kc-action", "data-action");
+        assert_eq!(shown.as_deref(), Some(action), "{}", page.body);
+        // However long it takes to fill the page in.
+        sqlx::query("UPDATE hekatekey_sessions SET auth_time = now() - interval '6 minutes'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let done = if action == "CONFIGURE_TOTP" {
+            let secret = page.text("#totp-secret").expect("a secret");
+            let code = hekatekey_identity::mfa::generate_current_totp_code(
+                secret.trim(),
+                chrono::Utc::now(),
+            );
+            let code = code.unwrap();
+            browser.submit(&page, &[("totp", &code)], None).await
+        } else {
+            // Another page is not that one.
+            let (other, _) = open(action).await;
+            assert!(other.has("input[name=password]"), "{}", other.body);
+            let fields = [
+                ("password-new", new),
+                ("password-confirm", new),
+                ("logout-sessions", "on"),
+            ];
+            browser.submit(&page, &fields, None).await
+        };
+        let landing = to_client(&browser, done).await;
+        let status = landing.param("kc_action_status");
+        assert_eq!(status.as_deref(), Some("success"), "{action}");
+        let tokens = token(&app, "acme", client, &landing, &request).await;
+        assert!(tokens["access_token"].is_string(), "{action}: {tokens}");
+        let now: uuid::Uuid = sqlx::query_scalar(sessions).fetch_one(&pool).await.unwrap();
+        assert_eq!(now, live, "{action}: the same session goes on");
+    }
+
+    // By an identity provider's word nobody sets the account's password.
+    let vouched = "UPDATE hekatekey_sessions SET amr = '{fed}', auth_time = now(), \
+                   proved_at = clock_timestamp() WHERE session_id = $1";
+    sqlx::query(vouched)
+        .bind(live)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let request = Authorize::new(&client_id, REDIRECT).set("kc_action", "UPDATE_PASSWORD");
+    let url = request
+        .url(&base(&app, "acme"))
+        .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+    let landing = to_client(&browser, browser.open(&url).await).await;
+    assert_eq!(landing.param("kc_action_status").as_deref(), Some("error"));
+    db.cleanup().await;
+}
+
 // req: keycloak-account-api
 #[tokio::test(flavor = "multi_thread")]
 async fn the_account_api_refuses_delegated_agent_and_non_account_tokens() {

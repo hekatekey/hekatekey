@@ -16,7 +16,7 @@ use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair as _, ECDSA_P256_SHA256_ASN1_SIGNING};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::webauthn::{
     cbor, encode_cose_public_key, generate_challenge, verify_authentication, verify_registration,
@@ -183,8 +183,16 @@ async fn credential_crud_uniqueness_and_account_isolation() {
     assert!(!store.delete_credential(bob, cred.id).await.unwrap());
     assert!(store.get_credential_by_id(cred.id).await.unwrap().is_some());
 
-    // Alice deletes her credential; second delete returns false.
+    // Alice deletes her credential, which ends her sign-ins in progress;
+    // second delete returns false.
+    let since = async |user: Uuid| {
+        let since = "SELECT sign_ins_since FROM hekatekey_users WHERE user_id = $1";
+        let since = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(since);
+        since.bind(user).fetch_one(&pool).await.unwrap()
+    };
+    assert_eq!(since(alice).await, None);
     assert!(store.delete_credential(alice, cred.id).await.unwrap());
+    assert!(since(alice).await.is_some() && since(bob).await.is_none());
     assert!(!store.delete_credential(alice, cred.id).await.unwrap());
     assert!(store.get_credential_by_id(cred.id).await.unwrap().is_none());
 

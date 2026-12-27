@@ -14,6 +14,7 @@ use hekatekey_identity::rules::{validate_owner_loss, MemberStanding};
 use uuid::Uuid;
 
 use super::org::{membership_from, no_member};
+use super::session::same_mark;
 use super::{get_array, live, lost_race, member_key, org_key, org_pk, user_key, MAX_RACES};
 use crate::item::Item;
 use crate::table::Table;
@@ -91,25 +92,25 @@ pub(crate) async fn check_change(
     })
 }
 
-/// The membership's role, status and suspension are still those of `member`.
+/// The membership's role, status and suspension are still those of `member`,
+/// and no event ended its sign-ins since.
 pub(crate) fn unchanged(member: &Item) -> Result<Expr, Error> {
     let suspended = match member.opt_time("suspended_at")? {
         Some(_) => "attribute_exists(suspended_at)",
         None => "attribute_not_exists(suspended_at)",
     };
-    Ok(
-        Expr::new("member_role = :was_role AND member_status = :was_status")
-            .value(":was_role", member.str("member_role")?)
-            .value(":was_status", member.str("member_status")?)
-            .and(suspended),
-    )
+    Ok(same_mark(Some(member))?
+        .and("member_role = :was_role AND member_status = :was_status")
+        .value(":was_role", member.str("member_role")?)
+        .value(":was_status", member.str("member_status")?)
+        .and(suspended))
 }
 
 /// Update a membership by [`check_change`]'s rule. The membership as it was.
 pub(crate) async fn change_member(
     table: &Table,
     (org_id, user_id): (Uuid, Uuid),
-    update: Expr,
+    update: impl Fn(&Item) -> Result<Expr, Error>,
     next: impl Fn(MemberStanding) -> MemberStanding,
 ) -> Result<Item, Error> {
     for attempt in 0..MAX_RACES {
@@ -117,7 +118,7 @@ pub(crate) async fn change_member(
         let next = |now| Some(next(now));
         let change = check_change(table, &mut tx, (org_id, user_id), None, next).await?;
         let key = member_key(org_id, user_id);
-        tx.update(table, key, update.clone(), Some(change.unchanged));
+        tx.update(table, key, update(&change.member)?, Some(change.unchanged));
         match table.commit(tx).await {
             Ok(()) => return Ok(change.member),
             Err(TxError::Condition(_)) => backoff(attempt).await,

@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::agent::AgentStore;
 use hekatekey_identity::audit::AuditStore;
 use hekatekey_identity::backchannel::BackchannelStore;
@@ -25,13 +26,14 @@ use hekatekey_identity::password_reset::PasswordResetStore;
 use hekatekey_identity::rate_limit::RateLimitStore;
 use hekatekey_identity::rules::OrgRuleViolation;
 use hekatekey_identity::scim::store::ScimStore;
-use hekatekey_identity::session::SessionStore;
+use hekatekey_identity::session::{NewSession, Proof, SessionLimits, SessionStore};
 use hekatekey_identity::signing_key::SigningKeyStore;
 use hekatekey_identity::storage::{
     AdminStorage, AuthorizationStorage, FederatedIdentityStore, InitialAccessTokenStore,
     JwtReplayStore, MfaChallengeStorage, OAuthClientStorage, Provisioner, RefreshTokenStorage,
     Storage, SubjectSaltStore, TokenBindingStore,
 };
+use uuid::Uuid;
 
 pub mod administration;
 pub mod broker;
@@ -47,6 +49,7 @@ pub mod login_hardening;
 pub mod logout;
 pub mod member_names;
 pub mod pages;
+pub mod passkeys;
 pub mod password_reset;
 pub mod provision;
 pub mod saml;
@@ -123,6 +126,35 @@ impl From<Storage> for Stores {
     }
 }
 
+/// Later than any event of a scenario, for a sign-in that none of them ends.
+pub fn after_all() -> DateTime<Utc> {
+    Utc::now() + Duration::days(1)
+}
+
+/// A session to create, from a proof that nothing in the scenario ends.
+pub fn started<'a>(
+    session_id: Uuid,
+    user_id: Uuid,
+    org_id: Uuid,
+    limits: SessionLimits,
+    ip_address: Option<&'a str>,
+    user_agent: Option<&'a str>,
+) -> NewSession<'a> {
+    NewSession {
+        session_id,
+        user_id,
+        org_id,
+        limits,
+        ip_address,
+        user_agent,
+        proof: Proof {
+            began_at: after_all(),
+            password: None,
+            own_event: None,
+        },
+    }
+}
+
 /// The change was refused for taking the last owner away.
 pub(crate) fn last_owner<T: std::fmt::Debug>(result: Result<T, hekatekey_core::Error>) {
     let refused = OrgRuleViolation::of(&result.unwrap_err());
@@ -154,6 +186,7 @@ macro_rules! identity_contract {
             identity::links_end_with_the_membership,
             identity::authenticate_with_correct_wrong_and_unknown_credentials,
             identity::previous_passwords_are_kept_newest_first,
+            identity::a_password_is_replaced_only_as_it_was_seen,
             identity::session_created_then_revoked_is_no_longer_active,
             identity::an_idle_session_ends_and_never_comes_back,
             identity::revoke_all_sessions_for_user_signs_out_everywhere,
@@ -169,6 +202,13 @@ macro_rules! identity_contract {
             identity::deleting_an_organization_deletes_its_accounts_without_an_email,
             administration::member_directory_searches_filters_pages_and_reports_activity,
             administration::suspension_disable_and_org_suspension_drive_access_state_and_the_last_owner,
+            administration::sign_ins_in_progress_end_where_the_event_was,
+            administration::no_session_starts_from_a_sign_in_that_ended,
+            administration::a_second_factor_is_confirmed_by_the_sign_in_that_began_it,
+            administration::the_session_its_user_acts_in_stays_open_and_proves_no_more,
+            administration::an_event_of_its_own_hides_no_other,
+            administration::an_event_and_a_session_at_once_leave_none_open,
+            administration::a_former_member_starts_over,
             administration::tokens_are_refused_by_age,
             administration::platform_admin_registry_grants_and_revokes_idempotently,
             administration::session_administration_never_crosses_the_organization_boundary,
@@ -187,6 +227,8 @@ macro_rules! identity_contract {
             password_reset::requests_are_counted_per_user_within_the_window,
             password_reset::a_reset_for_an_unknown_user_is_not_found,
             password_reset::concurrent_requests_leave_exactly_one_pending_reset,
+            password_reset::a_reset_ends_when_the_account_gets_another_email,
+            password_reset::a_reset_and_another_email_at_once_leave_no_link,
             provision::signup_is_atomic_and_rejects_a_taken_email_without_leftovers,
             provision::an_organization_can_take_a_chosen_id_and_be_renamed,
             provision::an_invitation_is_redeemed_once_by_a_new_user,
@@ -276,6 +318,7 @@ macro_rules! directory_contract {
             directories::links_are_kept_per_organization,
             directories::a_member_goes_by_the_email_of_the_document,
             directories::a_suspension_has_its_reasons,
+            directories::a_suspension_ends_the_sign_ins_begun,
             directories::the_later_answer_about_a_member_stands,
             directories::a_mappers_group_is_created_once,
             directories::one_instance_synchronizes_a_directory,
@@ -295,6 +338,7 @@ macro_rules! keycloak_contract {
             keycloak::a_realm_gets_its_admin_roles_once,
             keycloak::a_realm_gets_its_broker_client_once,
             keycloak::a_realm_keeps_its_mail_server_and_password_together,
+            keycloak::a_group_keeps_its_attributes_in_its_realm,
         }
     };
 }
@@ -454,6 +498,17 @@ macro_rules! pages_contract {
             pages::one_stylesheet_of_a_scope_is_active,
             pages::one_template_of_a_page_is_active,
             pages::the_fingerprint_follows_what_is_active,
+        }
+    };
+}
+
+/// [`identity_contract!`] for passkeys; `$open` returns
+/// [`PasskeyStores`](passkeys::PasskeyStores).
+#[macro_export]
+macro_rules! passkey_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            passkeys::removing_a_passkey_ends_the_sign_ins_begun,
         }
     };
 }

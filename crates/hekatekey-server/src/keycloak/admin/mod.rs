@@ -42,6 +42,7 @@
 mod attack;
 mod clients;
 mod components;
+mod contents;
 mod credentials;
 mod events;
 mod groups;
@@ -67,7 +68,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::keycloak_representation::Refusal;
+use hekatekey_identity::keycloak_representation::{type_fields, Kind, Refusal};
 use hekatekey_identity::scim::token::DEFAULT_PROVISIONING_DOMAIN;
 use hekatekey_identity::scim::ScimError;
 use serde_json::{json, Value};
@@ -882,6 +883,13 @@ pub(crate) fn object(body: Value) -> KcResult<serde_json::Map<String, Value>> {
         Value::Object(map) => Ok(map),
         _ => Err(KcError::bad_request("the body must be a JSON object")),
     }
+}
+
+/// [`object`], its switches and numbers read as Keycloak reads them.
+pub(crate) fn typed(kind: Kind, body: Value) -> KcResult<serde_json::Map<String, Value>> {
+    let mut body = object(body)?;
+    type_fields(kind, &mut body)?;
+    Ok(body)
 }
 
 /// `GET /admin/serverinfo`: enough of Keycloak's for the tools that check

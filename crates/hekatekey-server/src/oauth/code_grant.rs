@@ -59,8 +59,8 @@ use uuid::Uuid;
 
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::token_routes::{
-    member_standing, org_config, token_response, token_type_of, within_role, ClaimExtras,
-    OAuthError, TokenConfig, TokenRequest, TokenResponse,
+    member_standing, org_config, token_response, token_type_of, within_agent, within_role,
+    ClaimExtras, OAuthError, TokenConfig, TokenRequest, TokenResponse,
 };
 use crate::auth::HekatekeyState;
 use crate::clients::authenticator::AuthenticatedClient;
@@ -603,6 +603,9 @@ async fn issue(
     let scopes = within_role(auth, family.org_id, Some(role), scopes)
         .await
         .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?;
+    let scopes = within_agent(auth, family.org_id, context.agent_id, scopes)
+        .await
+        .map_err(|_| OAuthError::server("agent lookup", "agent lookup failed"))?;
     let (audience, mut more) = match resources.split_first() {
         Some((first, rest)) => (first.clone(), rest.to_vec()),
         None => (config.audience(), Vec::new()),

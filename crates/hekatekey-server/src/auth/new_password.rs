@@ -5,6 +5,7 @@
 use chrono::Utc;
 use hekatekey_core::Error;
 use hekatekey_identity::password_rules::{PasswordOwner, PasswordRules};
+use hekatekey_identity::session::PasswordSeen;
 use uuid::Uuid;
 
 use super::routes::{bad_request, validate_password_for_policy};
@@ -37,11 +38,10 @@ pub(crate) async fn check(
             user_name,
             email,
         } => {
-            validate_password_for_policy(state, password, false).await?;
             let settings = state.org_settings(org_id).await?;
             let user_name = user_name.or(email);
             let owner = PasswordOwner { user_name, email };
-            return refused(settings.password_rules.check(password, owner));
+            return check_first(state, &settings.password_rules, owner, password).await;
         }
         Holder::Account(user_id) => user_id,
     };
@@ -75,6 +75,18 @@ pub(crate) async fn check(
         return Ok(());
     }
     not_used_before(state, user_id, password, &looking_back).await
+}
+
+/// As [`check`], for the first password of an account of `owner`'s, in an
+/// organization with these rules that may not exist yet.
+pub(crate) async fn check_first(
+    state: &HekatekeyState,
+    rules: &PasswordRules,
+    owner: PasswordOwner<'_>,
+    password: &str,
+) -> Result<(), ApiError> {
+    validate_password_for_policy(state, password, false).await?;
+    refused(rules.check(password, owner))
 }
 
 fn refused(
@@ -133,15 +145,17 @@ pub(crate) async fn keeps(state: &HekatekeyState, user_id: Uuid) -> Result<usize
 }
 
 /// Replace the password of an account with one that passed [`check`], and
-/// keep the old one for as long as the rules look back.
+/// keep the old one for as long as the rules look back. Not if another one
+/// than the one `seen` has taken its place: `false`.
 pub(crate) async fn store(
     state: &HekatekeyState,
     user_id: Uuid,
     password_hash: &str,
-) -> Result<(), ApiError> {
+    seen: PasswordSeen,
+) -> Result<bool, ApiError> {
     let keep = keeps(state, user_id).await?;
     let credentials = &state.credentials;
-    let stored = credentials.set_password_hash(user_id, password_hash, keep);
+    let stored = credentials.set_password_hash(user_id, password_hash, keep, Some(seen));
     stored
         .await
         .map_err(|e| internal_error("changing the password", e))

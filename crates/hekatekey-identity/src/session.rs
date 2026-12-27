@@ -52,6 +52,8 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::admin::AccessState;
+
 const SESSION_ID_DOMAIN: &[u8] = b"hekatekey-identity/session-id/v1\0";
 
 /// What the client of a session holds. Neither `Debug` nor `Display`: see
@@ -122,6 +124,107 @@ pub struct Session {
     /// The user asked to be remembered at sign-in: the session follows the
     /// remember-me lifetimes.
     pub remember_me: bool,
+    /// [`Proof::began_at`] of the sign-in it comes from.
+    pub proved_at: DateTime<Utc>,
+}
+
+/// When the password a sign-in saw was set
+/// ([`crate::credential::CredentialStore::password_set_at`]). Compared for
+/// equality: one that is being checked while it is replaced does not count,
+/// whatever the clocks say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasswordSeen(pub Option<DateTime<Utc>>);
+
+/// What a new session, or a step on the way to one, rests on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proof {
+    /// When the user began to prove who they are, by the storage's clock
+    /// ([`AccessState::read_at`]); of an open session, its
+    /// [`Session::proved_at`].
+    pub began_at: DateTime<Utc>,
+    /// The account's password as the sign-in found it; `None`, for an open
+    /// session: any that was set before `began_at`.
+    pub password: Option<PasswordSeen>,
+    /// When the user, in this sign-in, ended the account's others
+    /// ([`SessionStore::end_sign_ins`]); no event of the account had ended it
+    /// until then. In an organization it still counts from when it began. No
+    /// session has one.
+    #[serde(default)]
+    pub own_event: Option<DateTime<Utc>>,
+}
+
+/// What [`SessionStore::end_sign_ins`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignInsEnded {
+    /// When, by the storage's clock.
+    pub at: DateTime<Utc>,
+    /// The event of the same scope before this one, if there was any.
+    pub before: Option<DateTime<Utc>>,
+}
+
+impl Proof {
+    /// What an open session proves.
+    pub fn by_session(session: &Session) -> Self {
+        Proof {
+            began_at: session.proved_at,
+            password: None,
+            own_event: None,
+        }
+    }
+
+    /// Whether it still holds in the organization `access` is of: no event
+    /// ended the sign-ins in progress since, and the password is the one it
+    /// saw.
+    pub fn holds(&self, access: &AccessState, password_set_at: Option<DateTime<Utc>>) -> bool {
+        let same_password = match self.password {
+            Some(PasswordSeen(seen)) => seen == password_set_at,
+            None => password_set_at.is_none_or(|set_at| set_at < self.began_at),
+        };
+        same_password
+            && self.outlives(access.account_sign_ins_since)
+            && outlives(self.began_at, None, access.sign_ins_since)
+            && !access.is_stale(self.began_at)
+    }
+
+    /// Whether an account's event at `event` did not end it. At the same
+    /// instant it did.
+    pub fn outlives(&self, event: Option<DateTime<Utc>>) -> bool {
+        outlives(self.began_at, self.own_event, event)
+    }
+
+    /// [`Session::proved_at`] of a session on it, which held when the
+    /// password was from `password_set_at`: by another server's clock, or if
+    /// it was set while the sign-in began, that may be later.
+    pub fn proved_at(&self, password_set_at: Option<DateTime<Utc>>) -> DateTime<Utc> {
+        match password_set_at {
+            Some(set_at) if set_at >= self.began_at => set_at + Duration::microseconds(1),
+            _ => self.began_at,
+        }
+    }
+}
+
+fn outlives(
+    began_at: DateTime<Utc>,
+    own: Option<DateTime<Utc>>,
+    event: Option<DateTime<Utc>>,
+) -> bool {
+    event.is_none_or(|event| event < began_at || own.is_some_and(|own| event <= own))
+}
+
+/// A session to create.
+#[derive(Clone, Debug)]
+pub struct NewSession<'a> {
+    /// Of a fresh [`SessionToken`].
+    pub session_id: Uuid,
+    pub user_id: Uuid,
+    /// The active organization.
+    pub org_id: Uuid,
+    /// From now.
+    pub limits: SessionLimits,
+    /// Opaque metadata for an audit trail or a list of sessions.
+    pub ip_address: Option<&'a str>,
+    pub user_agent: Option<&'a str>,
+    pub proof: Proof,
 }
 
 /// How long a new session lasts.
@@ -259,24 +362,16 @@ pub fn is_session_active(session: &Session, rule: &SessionRule, now: DateTime<Ut
 /// storage.
 #[async_trait]
 pub trait SessionStore: Send + Sync {
-    /// Create a new active session, `session_id` (of a fresh
-    /// [`SessionToken`]), for `user_id` with `org_id` as its
-    /// active organization, lasting `limits` from now. `ip_address`/
-    /// `user_agent` are opaque metadata this trait never interprets (a
-    /// host may want them for an audit trail or a "your active sessions"
-    /// UI) — pass `None` for either if unavailable.
+    /// Create a new active session, or `None` if its proof no longer holds
+    /// ([`Proof::holds`]) or the user is blocked in the organization.
+    ///
+    /// The two are one step for every event that ends sign-ins in progress:
+    /// either the session is refused, or the event finds it. An event that
+    /// also revokes sessions therefore ends the sign-ins first.
     ///
     /// A session that takes the place of another started at an earlier
     /// sign-in counts its `max` from then: the caller shortens it.
-    async fn create_session(
-        &self,
-        session_id: Uuid,
-        user_id: Uuid,
-        org_id: Uuid,
-        limits: SessionLimits,
-        ip_address: Option<&str>,
-        user_agent: Option<&str>,
-    ) -> Result<Session, Error>;
+    async fn create_session(&self, new: NewSession<'_>) -> Result<Option<Session>, Error>;
 
     /// Errors with [`Error::NotFound`] if no session exists
     /// with this id at all.
@@ -318,8 +413,21 @@ pub trait SessionStore: Send + Sync {
     /// operation. Returns the number of sessions actually revoked by this
     /// call (already-revoked sessions are not re-counted). Never errors for
     /// "user has zero active sessions" — that's a valid, unremarkable
-    /// outcome (returns `0`).
+    /// outcome (returns `0`). Also ends their sign-ins in progress.
     async fn revoke_all_sessions_for_user(&self, user_id: Uuid) -> Result<u64, Error>;
+
+    /// End the user's sign-ins in progress in `org_id`, or everywhere
+    /// ([`crate::admin::AccessState::sign_ins_since`]). Their sessions stay, but
+    /// no longer prove enough for another one, nor does the one from which
+    /// its user asks for it.
+    ///
+    /// The sign-in in progress of whoever asked goes on with the answer as
+    /// its [`Proof::own_event`], if it outlived the event before this one.
+    async fn end_sign_ins(
+        &self,
+        user_id: Uuid,
+        org_id: Option<Uuid>,
+    ) -> Result<SignInsEnded, Error>;
 
     /// Every session belonging to `user_id` that is open
     /// ([`SessionLife::is_open`]), newest first, evaluated against the
@@ -346,7 +454,62 @@ mod tests {
             user_agent: None,
             idle_expires_at: None,
             remember_me: false,
+            proved_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn a_proof_holds_until_an_event_or_another_password() {
+        let at = DateTime::UNIX_EPOCH + Duration::days(20_000);
+        let second = Duration::seconds(1);
+        let access = |account, here| AccessState {
+            account_sign_ins_since: account,
+            sign_ins_since: here,
+            ..AccessState::default()
+        };
+        let signing_in = |seen| Proof {
+            began_at: at,
+            password: Some(PasswordSeen(seen)),
+            own_event: None,
+        };
+        let quiet = access(None, None);
+        assert!(signing_in(Some(at)).holds(&quiet, Some(at)));
+        // Another password, older or newer, one more or one less.
+        for (seen, now) in [
+            (Some(at), Some(at - second)),
+            (Some(at), Some(at + second)),
+            (Some(at), None),
+            (None, Some(at - second)),
+        ] {
+            let holds = signing_in(seen).holds(&quiet, now);
+            assert!(!holds, "{seen:?} {now:?}");
+        }
+        // Of a session only the time is known; at the same instant the
+        // event wins.
+        let mut session = sample_session(None, at + second);
+        session.proved_at = at;
+        let proof = Proof::by_session(&session);
+        assert!(proof.holds(&quiet, None));
+        assert!(proof.holds(&quiet, Some(at - second)));
+        assert!(!proof.holds(&quiet, Some(at)));
+        let (before, after) = (Some(at - second), Some(at + second));
+        assert!(proof.holds(&access(before, before), None));
+        assert!(!proof.holds(&access(Some(at), None), None));
+        assert!(!proof.holds(&access(None, Some(at)), None));
+        assert_eq!(proof.proved_at(before), at);
+        assert!(proof.proved_at(Some(at)) > at);
+
+        // Its own event does not end a sign-in, and hides none of an
+        // organization, nor a later one.
+        let own = Proof {
+            own_event: after,
+            ..signing_in(None)
+        };
+        assert!(own.holds(&access(after, None), None));
+        assert!(!own.holds(&access(after, Some(at)), None));
+        assert!(!own.holds(&access(None, after), None));
+        let later = Some(at + second * 2);
+        assert!(!own.holds(&access(later, None), None));
     }
 
     fn is_session_active(session: &Session, now: DateTime<Utc>) -> bool {

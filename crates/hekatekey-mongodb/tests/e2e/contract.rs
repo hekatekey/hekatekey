@@ -4,8 +4,11 @@
 use std::sync::Arc;
 
 use crate::support::{migrated, TestDb};
+use chrono::{DateTime, Utc};
 use hekatekey_identity::mfa::MfaStore;
+use hekatekey_mongodb::bson::{doc, Document};
 use hekatekey_mongodb::store::*;
+use hekatekey_storage_contract::administration;
 use hekatekey_storage_contract::broker::BrokerStores;
 use hekatekey_storage_contract::configuration::ConfigurationStores;
 use hekatekey_storage_contract::installation::InstallationStores;
@@ -13,6 +16,7 @@ use hekatekey_storage_contract::pages::PagesStores;
 use hekatekey_storage_contract::saml::SamlStores;
 use hekatekey_storage_contract::webauthn::WebAuthnStores;
 use hekatekey_storage_contract::{MemberNameStores, Stores};
+use uuid::Uuid;
 
 struct Guard(TestDb);
 
@@ -78,6 +82,7 @@ hekatekey_storage_contract::contract_tests! { open;
     identity::group_parent_must_belong_to_the_same_org,
     identity::authenticate_with_correct_wrong_and_unknown_credentials,
     identity::previous_passwords_are_kept_newest_first,
+    identity::a_password_is_replaced_only_as_it_was_seen,
     identity::totp_confirm_with_correct_code_activates,
     identity::totp_confirm_with_wrong_code_is_rejected_and_does_not_activate,
     identity::totp_verify_accepts_current_code_and_rejects_replay,
@@ -105,6 +110,8 @@ hekatekey_storage_contract::contract_tests! { open;
     password_reset::a_reset_is_given_back_unless_there_is_a_newer_one,
     password_reset::requests_are_counted_per_user_within_the_window,
     password_reset::a_reset_for_an_unknown_user_is_not_found,
+    password_reset::a_reset_ends_when_the_account_gets_another_email,
+    password_reset::a_reset_and_another_email_at_once_leave_no_link,
     password_reset::concurrent_requests_leave_exactly_one_pending_reset,
     provision::signup_is_atomic_and_rejects_a_taken_email_without_leftovers,
     provision::an_organization_can_take_a_chosen_id_and_be_renamed,
@@ -143,6 +150,24 @@ hekatekey_storage_contract::contract_tests! { open_configuration;
     configuration::settings_are_replaced_only_at_the_version_that_was_read,
     configuration::a_custom_domain_is_of_one_organization,
     configuration::of_writes_at_once_one_has_the_custom_domain,
+}
+
+#[tokio::test]
+async fn passwords_are_in_order_whatever_the_clock_says() {
+    let Some((stores, guard)) = open().await else {
+        return;
+    };
+    let ahead = async |user: Uuid, at: DateTime<Utc>| {
+        for (name, time) in [("users", "sign_ins_since"), ("credentials", "set_at")] {
+            let documents = guard.0.db.collection::<Document>(name);
+            let set = doc! { "$set": { time: at.timestamp_micros() } };
+            let id = doc! { "_id": hekatekey_mongodb::bson::Uuid::from_bytes(*user.as_bytes()) };
+            let set = documents.update_one(id, set).await.unwrap();
+            assert_eq!(set.matched_count, 1, "{name}");
+        }
+    };
+    administration::passwords_are_in_order_whatever_the_clock_says(&stores, ahead).await;
+    guard.cleanup().await;
 }
 
 async fn open_installation() -> Option<(InstallationStores, Guard)> {

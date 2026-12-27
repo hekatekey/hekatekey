@@ -22,7 +22,7 @@ use uuid::Uuid;
 use super::groups::{group_brief, group_paths};
 use super::roles::group_grants;
 use super::service_accounts::{self, account, account_to_change, Account};
-use super::{created, db, millis, object, page, search_term, Admin, KcError, KcResult, Realm};
+use super::{created, db, millis, page, search_term, typed, Admin, KcError, KcResult, Kind, Realm};
 use crate::auth::admin_routes::sign_out_in_org;
 use crate::auth::login_hardening::ClientContext;
 use crate::auth::password_reset_routes::{issue_password_reset, ResetMail};
@@ -374,17 +374,25 @@ fn conflict(e: KcError) -> KcError {
     }
 }
 
-async fn set_email_verified(state: &HekatekeyState, user_id: Uuid, verified: bool) -> KcResult<()> {
+/// `address`: the one the caller speaks of, if they say.
+async fn set_email_verified(
+    state: &HekatekeyState,
+    user_id: Uuid,
+    address: Option<&str>,
+    verified: bool,
+) -> KcResult<()> {
     // A member whose account another organization shares keeps what that
     // account has: every organization's clients read this flag.
     if state.orgs.list_organizations_for_user(user_id).await?.len() > 1 {
         return Ok(());
     }
-    state
-        .storage
-        .oidc
-        .set_email_verified(user_id, verified)
-        .await?;
+    let oidc = &state.storage.oidc;
+    match address.filter(|_| verified) {
+        Some(address) => {
+            oidc.verify_email(user_id, address).await?;
+        }
+        None => oidc.set_email_verified(user_id, verified).await?,
+    }
     Ok(())
 }
 
@@ -396,7 +404,8 @@ async fn apply_extras(
     body: &Map<String, Value>,
 ) -> KcResult<()> {
     if let Some(verified) = body.get("emailVerified").and_then(Value::as_bool) {
-        set_email_verified(state, user_id, verified).await?;
+        let address = body.get("email").and_then(Value::as_str).map(str::trim);
+        set_email_verified(state, user_id, address, verified).await?;
     }
     if let Some(attributes) = body.get("attributes").filter(|v| !v.is_null()) {
         state
@@ -441,7 +450,7 @@ pub(super) async fn create(
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
-    let body = object(body)?;
+    let body = typed(Kind::User, body)?;
     let email = string(&body, "email")
         .map(str::trim)
         .filter(|e| !e.is_empty());
@@ -544,7 +553,7 @@ pub(super) async fn update(
     Json(body): Json<Value>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
-    let body = object(body)?;
+    let body = typed(Kind::User, body)?;
     let current = match account_to_change(&state, &admin, &realm, &id).await? {
         Account::Member(record) => *record,
         Account::Service(account) => {

@@ -57,6 +57,7 @@ use uuid::Uuid;
 
 use crate::org_store::{OrganizationStore, User};
 use crate::secret_hash;
+use crate::session::PasswordSeen;
 
 /// Hash a plaintext password. Argon2id with a fresh random salt — see
 /// `secret_hash.rs`'s doc comment for the algorithm/parameter choice. The
@@ -175,6 +176,10 @@ pub fn password_needs_rehash(password_hash: &str) -> bool {
 /// sign-in attempt into a CPU-exhaustion lever, so it never verifies.
 pub const MAX_PBKDF2_ITERATIONS: u32 = 1_000_000;
 
+/// The longest derived key, and salt, of an imported hash: PBKDF2 repeats all
+/// its iterations for every block of the key. Keycloak derives 64 bytes.
+pub const MAX_HASH_BYTES: usize = 64;
+
 /// `$pbkdf2-<sha256|sha512>$i=<iterations>$<salt>$<hash>`, salt and hash in
 /// unpadded standard base64 (the PHC string format). Constant-time:
 /// `aws_lc_rs::pbkdf2::verify` compares the derived key without early exit.
@@ -222,6 +227,9 @@ pub(crate) fn parse_pbkdf2(password_hash: &str) -> Option<Pbkdf2Parts> {
     if parts.next().is_some() || salt.is_empty() || derived.len() < 16 {
         return None;
     }
+    if salt.len() > MAX_HASH_BYTES || derived.len() > MAX_HASH_BYTES {
+        return None;
+    }
     Some((algorithm, iterations, salt, derived))
 }
 
@@ -265,12 +273,16 @@ pub trait CredentialStore: Send + Sync {
     ///
     /// In the same step the hash it replaces joins the previous passwords,
     /// of which the newest `keep` stay and the rest is forgotten.
+    ///
+    /// Only while the password is the one that was `seen`, if that is given;
+    /// else nothing is changed and the answer is `false`.
     async fn set_password_hash(
         &self,
         user_id: Uuid,
         password_hash: &str,
         keep: usize,
-    ) -> Result<(), Error>;
+        seen: Option<PasswordSeen>,
+    ) -> Result<bool, Error>;
 
     /// Store the same password as `rehashed` if the hash is still `current`.
     /// Not an error if it is not: the password was changed while the old one
@@ -307,6 +319,8 @@ pub trait CredentialStore: Send + Sync {
     /// error) but is the right call here because callers legitimately call
     /// this defensively ("make sure this user can't password-login anymore")
     /// without first checking whether a password was ever set.
+    ///
+    /// Removing one ends the user's sign-ins in progress in the same step.
     async fn delete_password_hash(&self, user_id: Uuid) -> Result<(), Error>;
 
     /// When the password was last set. Storing the same one hashed again

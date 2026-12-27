@@ -21,6 +21,7 @@ use async_trait::async_trait;
 use chrono::Duration;
 use futures_util::TryStreamExt;
 use hekatekey_core::Error;
+use hekatekey_identity::admin::first_after;
 use hekatekey_identity::org_store::check_email;
 use hekatekey_identity::role::{normalize_role, MemberStatus, Role};
 use hekatekey_identity::scim::precis::user_name_key;
@@ -39,6 +40,7 @@ use super::org::{
     authorization_changed, email_value, find_user_by_email, lock_login, member_id, membership_from,
     no_org, normalized, user_name_value,
 };
+use super::password_reset::end_links_to_other_addresses;
 use super::{
     in_live_org, of_one_moment, BROKER_LINKS, FEDERATED_IDENTITIES, GROUPS, GROUP_MEMBERS,
     MEMBERSHIPS, ORGANIZATIONS, PLATFORM_ADMINS, SAML_LINKS, SCIM_TOKENS, SCIM_USERS, USERS,
@@ -235,6 +237,8 @@ async fn apply_membership_changes(
     match write.active {
         Some(false) if !currently_suspended => {
             changes.insert("suspended_at", micros(at));
+            let since = first_after(at, member_doc.opt_at("sign_ins_since")?);
+            changes.insert("sign_ins_since", micros(since));
             outcome.deactivated = true;
         }
         Some(true) if currently_suspended => {
@@ -1241,7 +1245,7 @@ impl ScimStore for MongoScimStore {
             let mut outcome =
                 apply_membership_changes(tx, org_id, user_id, &member_doc, role, write, at).await?;
             if let Some(hash) = &write.password_hash {
-                replace_password(tx, user_id, hash, write.keep_passwords).await?;
+                replace_password(tx, user_id, hash, write.keep_passwords, None).await?;
                 outcome.password_changed = true;
             }
             if changes_email && exclusive {
@@ -1287,6 +1291,11 @@ impl ScimStore for MongoScimStore {
                 };
                 tx.update(USERS, uuid(user_id), name_update).await?;
             }
+            let stated = write
+                .document
+                .get("emails")
+                .and_then(|emails| emails[0]["value"].as_str());
+            end_links_to_other_addresses(tx, user_id, stated).await?;
             Ok(Ok(outcome))
         })
     }

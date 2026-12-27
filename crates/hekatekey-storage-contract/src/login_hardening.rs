@@ -267,6 +267,8 @@ pub async fn mfa_challenges_are_single_use_expire_and_burn_after_too_many_wrong_
             org_id,
             &hash_challenge_token(&token),
             Duration::minutes(5),
+            crate::after_all(),
+            None,
         )
         .await
         .unwrap();
@@ -314,6 +316,8 @@ pub async fn mfa_challenges_are_single_use_expire_and_burn_after_too_many_wrong_
             org_id,
             &hash_challenge_token(&expired_token),
             Duration::minutes(5),
+            crate::after_all(),
+            None,
         )
         .await
         .unwrap();
@@ -336,6 +340,8 @@ pub async fn mfa_challenges_are_single_use_expire_and_burn_after_too_many_wrong_
             org_id,
             &hash_challenge_token(&burn_token),
             Duration::minutes(5),
+            crate::after_all(),
+            None,
         )
         .await
         .unwrap();

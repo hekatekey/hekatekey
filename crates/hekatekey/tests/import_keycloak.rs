@@ -396,8 +396,8 @@ async fn import_a_keycloak_realm_then_sign_in_with_the_original_passwords() {
     assert_eq!(
         count(
             &pool,
-            "SELECT count(*) FROM hekatekey_users WHERE email = 'erin@acme.example.test' \
-             AND disabled_at IS NOT NULL"
+            "SELECT count(*) FROM hekatekey_users u JOIN hekatekey_memberships m USING (user_id) \
+             WHERE u.email = 'erin@acme.example.test' AND m.suspended_at IS NOT NULL"
         )
         .await,
         1

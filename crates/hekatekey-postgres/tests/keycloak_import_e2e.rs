@@ -23,12 +23,17 @@ use hekatekey_identity::keycloak_import::{
 use hekatekey_identity::keycloak_import::{ImportRun, TotpSeeds};
 use hekatekey_identity::oauth_client::{RegistrationPolicy, GRANT_PASSWORD};
 use hekatekey_identity::org_store::OrganizationStore;
+use hekatekey_identity::password_reset::PasswordResetStore;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::scim::store::{AccountEmail, UserWrite};
+use hekatekey_identity::session::{SessionLimits, SessionStore};
 use hekatekey_identity::totp_seed::TotpSeedKeeper;
 use hekatekey_postgres::keycloak_import::import;
 use hekatekey_postgres::keycloak_store::{hekatekey_client_id, role_claims};
-use hekatekey_postgres::{PgCredentialStore, PgOrganizationStore};
+use hekatekey_postgres::{
+    PgCredentialStore, PgOrganizationStore, PgPasswordResetStore, PgSessionStore,
+};
+use hekatekey_storage_contract::started;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
 use uuid::Uuid;
@@ -293,7 +298,8 @@ async fn keycloak_users_sign_in_with_their_original_passwords_and_are_rehashed()
     assert_eq!(backend_members, 1, "bob is in /engineering/backend");
     let erin_disabled = count(
         &pool,
-        "SELECT count(*) FROM hekatekey_users WHERE email = 'erin@acme.example.test' AND disabled_at IS NOT NULL",
+        "SELECT count(*) FROM hekatekey_users u JOIN hekatekey_memberships m USING (user_id) \
+         WHERE u.email = 'erin@acme.example.test' AND m.suspended_at IS NOT NULL",
     )
     .await;
     assert_eq!(erin_disabled, 1);
@@ -428,6 +434,7 @@ async fn re_import_is_idempotent_and_keeps_changed_passwords() {
             carol.user_id,
             &hash_password("carol's new password").unwrap(),
             0,
+            None,
         )
         .await
         .unwrap();
@@ -448,6 +455,10 @@ async fn re_import_is_idempotent_and_keeps_changed_passwords() {
     for t in tables {
         before.push(count(&pool, &format!("SELECT count(*) FROM {t}")).await);
     }
+    // An operator disables alice, whom the export has enabled.
+    let disable = "UPDATE hekatekey_users SET disabled_at = now() \
+                   WHERE email = 'alice@acme.example.test'";
+    sqlx::query(disable).execute(&pool).await.unwrap();
     let second = import(
         &pool,
         &plan,
@@ -456,6 +467,8 @@ async fn re_import_is_idempotent_and_keeps_changed_passwords() {
     )
     .await
     .unwrap();
+    let disabled = "SELECT count(*) FROM hekatekey_users WHERE disabled_at IS NOT NULL";
+    assert_eq!(count(&pool, disabled).await, 1, "still disabled");
     let mut after = Vec::new();
     for t in tables {
         after.push(count(&pool, &format!("SELECT count(*) FROM {t}")).await);
@@ -481,6 +494,121 @@ async fn re_import_is_idempotent_and_keeps_changed_passwords() {
             .is_err(),
         "the re-import did not bring the old password back"
     );
+    db.cleanup().await;
+}
+
+/// An import writes its organization first and its users one by one, and
+/// commits at the end: meanwhile its members sign in.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_waits_for_an_import_to_sign_in() {
+    let Some((pool, db)) = isolated_pool("held").await else {
+        return;
+    };
+    let mut plan = plan(options());
+    let policy = administrator_policy();
+    let first = import(
+        &pool,
+        &plan,
+        &policy,
+        &ImportRun::new(TotpSeeds::AsTheyCame),
+    )
+    .await;
+    let org_id = first.unwrap().org_id;
+    plan.display_name = "Renamed".into();
+
+    // The import stops at its last user.
+    let mut gate = pool.begin().await.unwrap();
+    let last = plan.users.iter().rev().find_map(|user| user.email.clone());
+    let last = last.unwrap();
+    sqlx::query("SELECT 1 FROM hekatekey_users WHERE email = $1 FOR UPDATE")
+        .bind(&last)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let importer = pool.clone();
+    let importing = tokio::spawn(async move {
+        let run = ImportRun {
+            dry_run: true,
+            ..ImportRun::new(TotpSeeds::AsTheyCame)
+        };
+        import(&importer, &plan, &policy, &run).await
+    });
+    let blocked = "SELECT count(*) FROM pg_stat_activity \
+                   WHERE datname = current_database() AND wait_event_type = 'Lock'";
+    while count(&pool, blocked).await == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let orgs = PgOrganizationStore::new(pool.clone());
+    let alice = orgs.get_user_by_email("alice@acme.example.test").await;
+    let limits = SessionLimits::lasting(chrono::Duration::hours(1));
+    let sessions = PgSessionStore::new(pool.clone());
+    let user_id = alice.unwrap().user_id;
+    let new = started(Uuid::new_v4(), user_id, org_id, limits, None, None);
+    let session = tokio::select! {
+        session = sessions.create_session(new) => session.unwrap(),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => panic!("it waits"),
+    };
+    assert!(session.is_some());
+    assert!(!importing.is_finished());
+    gate.rollback().await.unwrap();
+    importing.await.unwrap().unwrap();
+    db.cleanup().await;
+}
+
+/// Whom an import disables signs in again once enabled.
+#[tokio::test]
+async fn an_import_ends_the_sign_ins_of_whom_it_disables() {
+    let Some((pool, db)) = isolated_pool("disables").await else {
+        return;
+    };
+    let mut plan = plan(options());
+    let policy = administrator_policy();
+    let summary = import(
+        &pool,
+        &plan,
+        &policy,
+        &ImportRun::new(TotpSeeds::AsTheyCame),
+    )
+    .await;
+    let org_id = summary.unwrap().org_id;
+    let orgs = PgOrganizationStore::new(pool.clone());
+    let id = async |email: &str| orgs.get_user_by_email(email).await.unwrap().user_id;
+    let alice = id("alice@acme.example.test").await;
+    let bob = id("bob@acme.example.test").await;
+    let admin = hekatekey_postgres::storage(pool.clone()).admin;
+
+    for user in &mut plan.users {
+        user.enabled &= user.username != "alice";
+    }
+    // A sign-in made while the import is still writing saw her enabled, so
+    // the event is after it: when the import ends.
+    let mut gate = pool.begin().await.unwrap();
+    let last = plan.users.iter().rev().find_map(|user| user.email.clone());
+    sqlx::query("SELECT 1 FROM hekatekey_users WHERE email = $1 FOR UPDATE")
+        .bind(last.unwrap())
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let importer = pool.clone();
+    let importing = tokio::spawn(async move {
+        let run = ImportRun::new(TotpSeeds::AsTheyCame);
+        import(&importer, &plan, &policy, &run).await
+    });
+    let blocked = "SELECT count(*) FROM pg_stat_activity \
+                   WHERE datname = current_database() AND wait_event_type = 'Lock'";
+    while count(&pool, blocked).await == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let began = admin.access_state(Some(alice), org_id).await.unwrap();
+    gate.rollback().await.unwrap();
+    importing.await.unwrap().unwrap();
+    admin.set_user_disabled(alice, false).await.unwrap();
+    for (user, ended) in [(alice, true), (bob, false)] {
+        let now = admin.access_state(Some(user), org_id).await.unwrap();
+        let since = now.account_sign_ins_since;
+        assert_eq!(since.is_some_and(|since| since >= began.read_at), ended);
+    }
     db.cleanup().await;
 }
 
@@ -712,6 +840,7 @@ async fn an_existing_account_joins_without_its_password_being_replaced() {
             existing.user_id,
             &hash_password("hekatekey password").unwrap(),
             0,
+            None,
         )
         .await
         .unwrap();
@@ -786,6 +915,41 @@ async fn a_partial_export_with_masked_secrets_gets_a_fresh_secret_once() {
         again.generated_secrets.is_empty(),
         "the secret is not rotated by a re-run"
     );
+    db.cleanup().await;
+}
+
+/// What the Admin API shows of a role and of a client is there.
+#[tokio::test]
+async fn a_role_keeps_its_attributes_and_a_client_its_notes() {
+    let Some((pool, db)) = isolated_pool("notes").await else {
+        return;
+    };
+    let mut realm: serde_json::Value = serde_json::from_slice(FIXTURE).unwrap();
+    let roles = realm["roles"]["realm"].as_array_mut().unwrap();
+    let role = roles.iter_mut().find(|role| role["name"] == "app-admin");
+    role.unwrap()["attributes"] = serde_json::json!({ "shift": ["night"] });
+    let clients = realm["clients"].as_array_mut().unwrap();
+    let webapp = clients.iter_mut().find(|c| c["clientId"] == "webapp");
+    let webapp = webapp.unwrap();
+    webapp["description"] = "The front".into();
+    webapp["attributes"]["acme.owner"] = "ops".into();
+    let export = parse_realm_export(realm.to_string().as_bytes()).unwrap();
+    let plan = plan_import(&export, &options(), &mut || "generated".to_string());
+    import(
+        &pool,
+        &plan,
+        &administrator_policy(),
+        &ImportRun::new(TotpSeeds::AsTheyCame),
+    )
+    .await
+    .unwrap();
+    let kept = "SELECT count(*) FROM hekatekey_keycloak_client_extras \
+                WHERE extras ->> 'description' = 'The front' \
+                AND extras -> 'attributes' ->> 'acme.owner' = 'ops'";
+    assert_eq!(count(&pool, kept).await, 1);
+    let kept = "SELECT count(*) FROM hekatekey_keycloak_roles \
+                WHERE name = 'app-admin' AND attributes = '{\"shift\": [\"night\"]}'";
+    assert_eq!(count(&pool, kept).await, 1);
     db.cleanup().await;
 }
 
@@ -1100,7 +1264,24 @@ async fn a_re_import_never_removes_an_email() {
         .any(|f| f.subject == "user:alice" && f.message.contains("keeps the one it has")));
     let orgs = PgOrganizationStore::new(pool.clone());
     let kept = orgs.get_user_by_email("alice@acme.example.test").await;
-    assert!(kept.is_ok());
+    let alice = kept.unwrap().user_id;
+
+    // Another one ends the reset links mailed to the first.
+    let resets = PgPasswordResetStore::new(pool.clone());
+    let hour = chrono::Duration::hours(1);
+    let link = resets.create_password_reset(alice, "alice@acme.example.test", "hash", hour);
+    let link = link.await.unwrap();
+    let export = String::from_utf8(FIXTURE.to_vec()).unwrap();
+    let export = export.replace("alice@acme.example.test", "alice@new.example.test");
+    let parsed = parse_realm_export(export.as_bytes()).unwrap();
+    let plan = plan_import(&parsed, &options(), &mut || "s".to_string());
+    import(&pool, &plan, &policy, &run).await.unwrap();
+    let moved = orgs.get_user(alice).await.unwrap().email;
+    assert_eq!(moved.as_deref(), Some("alice@new.example.test"));
+    assert!(!resets
+        .mark_password_reset_used(link.reset_id)
+        .await
+        .unwrap());
     db.cleanup().await;
 }
 
