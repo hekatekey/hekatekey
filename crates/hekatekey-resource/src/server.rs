@@ -635,11 +635,15 @@ impl ResourceServer {
         });
         match (&source.header, from_proxy) {
             (Some(name), true) => {
-                let values: Vec<&str> = headers
+                let Ok(values) = headers
                     .get_all(name.as_str())
                     .iter()
-                    .filter_map(|value| value.to_str().ok())
-                    .collect();
+                    .map(|value| value.to_str())
+                    .collect::<Result<Vec<_>, _>>()
+                else {
+                    tracing::warn!("ignoring a non-ASCII forwarded client certificate header");
+                    return None;
+                };
                 match parse_forwarded_certificate(&values, source.header_format) {
                     Ok(chain) => chain?.into_iter().next(),
                     Err(e) => {

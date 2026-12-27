@@ -264,19 +264,10 @@ impl MfaStore for PgMfaStore {
         // after an older code inside the skew window moved the counter
         // back (RFC 6238 §5.2: a code is accepted once). The single
         // statement also stops two concurrent requests replaying the same
-        // code from both returning `Ok(true)`. The seed is still the one the
-        // code was checked against, and one stored as it came is sealed now
-        // if this process has the key.
-        let sealed = match TotpSeedKeeper::is_sealed(&stored) {
-            true => stored.clone(),
-            false => self
-                .seeds
-                .seal(user_id, &stored)
-                .unwrap_or_else(|_| stored.clone()),
-        };
+        // code from both returning `Ok(true)`.
         let result = sqlx::query(
             "UPDATE hekatekey_mfa \
-             SET last_accepted_counter = $2, secret_base32 = $4, updated_at = now() \
+             SET last_accepted_counter = $2, updated_at = now() \
              WHERE user_id = $1 \
                AND confirmed_at IS NOT NULL \
                AND secret_base32 = $3 \
@@ -285,7 +276,6 @@ impl MfaStore for PgMfaStore {
         .bind(user_id)
         .bind(matched_counter as i64)
         .bind(&stored)
-        .bind(&sealed)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
