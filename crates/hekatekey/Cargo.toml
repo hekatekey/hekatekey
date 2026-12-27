@@ -43,6 +43,7 @@ toml = { workspace = true }
 serde_path_to_error = { workspace = true }
 rpassword = { workspace = true }
 rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
 mimalloc = { workspace = true }
 
 [dev-dependencies]

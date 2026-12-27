@@ -440,6 +440,19 @@ async fn ssf_streams_fanout_poll_push_and_set_keys_round_trip() {
         )
         .await
         .unwrap());
+    assert!(stores
+        .ssf
+        .enqueue(NewDelivery {
+            jti: "jti-dead-org-enqueue".into(),
+            stream_id: dead_stream.stream_id.clone(),
+            event_id: None,
+            event_type: CAEP_SESSION_REVOKED.into(),
+            control: false,
+            claims: json!({}),
+        })
+        .await
+        .unwrap_err()
+        .is_not_found());
 
     // Enqueueing onto a deleted stream fails cleanly with NotFound.
     assert!(stores

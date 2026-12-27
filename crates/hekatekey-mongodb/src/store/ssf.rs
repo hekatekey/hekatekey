@@ -158,10 +158,19 @@ async fn insert_delivery_in_tx(
     tx: &mut Tx,
     delivery: &NewDelivery,
 ) -> Result<(), TxError> {
-    // Serialize concurrent inserts on the same stream so `jti` and
-    // `(stream_id, event_id)` deduplication cannot race, and fail if the
-    // stream was concurrently deleted.
-    if !tx.touch(SSF_STREAMS, &delivery.stream_id).await? {
+    // Verify both stream and owning organization are live and serialize
+    // concurrent inserts on the same stream so `jti` and `(stream_id, event_id)`
+    // deduplication cannot race.
+    let Some(stream_doc) = tx
+        .find(SSF_STREAMS, doc! { "_id": &delivery.stream_id })
+        .await?
+    else {
+        return Err(Error::not_found("SsfStream", &delivery.stream_id).into());
+    };
+    let org_id = stream_doc.uuid("org_id")?;
+    if !tx.touch(ORGANIZATIONS, uuid(org_id)).await?
+        || !tx.touch(SSF_STREAMS, &delivery.stream_id).await?
+    {
         return Err(Error::not_found("SsfStream", &delivery.stream_id).into());
     }
     if tx
