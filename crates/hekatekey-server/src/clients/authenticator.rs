@@ -327,6 +327,27 @@ pub(crate) fn secret_label(client_id: &str) -> String {
     format!("oauth-client-secret:{client_id}")
 }
 
+/// Whether `client` is one of the realm the request came in under: its own, or
+/// one every organization shares. Any other is as unknown there as one that
+/// does not exist.
+async fn serves_this_realm(
+    state: &HekatekeyState,
+    client: &OAuthClient,
+) -> Result<bool, ClientAuthError> {
+    let Some(realm) = crate::keycloak::current() else {
+        return Ok(true);
+    };
+    if client.org_id.is_none_or(|org_id| org_id == realm.org_id) {
+        return Ok(true);
+    }
+    let policy = crate::oauth::resources::client_policy(state, client)
+        .await
+        .map_err(|e| {
+            ClientAuthError::server("loading the client's policy", e.message().to_string())
+        })?;
+    Ok(policy.all_organizations)
+}
+
 /// Authenticate the client `credentials` present. See the module doc
 /// comment.
 pub async fn authenticate(
@@ -369,8 +390,13 @@ pub async fn authenticate(
     let client_id = credentials
         .named_client_id()
         .ok_or_else(|| ClientAuthError::client("client authentication is required", via_basic))?;
-    let (client, stored_secret_hash) = match lookup_client_with_secret_hash(state, &client_id).await
-    {
+    let found = match lookup_client_with_secret_hash(state, &client_id).await {
+        Ok((client, _)) if !serves_this_realm(state, &client).await? => {
+            Err(ClientLookupError::Unknown)
+        }
+        found => found,
+    };
+    let (client, stored_secret_hash) = match found {
         Ok(found) => found,
         Err(ClientLookupError::Server(e)) => {
             return Err(ClientAuthError::server("client lookup", e))
@@ -618,28 +644,25 @@ async fn verify_assertion(
         // FAPI 2.0 §5.4.1: PS256, ES256 or EdDSA.
         allowed.retain(|alg| crate::fapi::is_fapi_algorithm(*alg));
     }
-    // RFC 7523 §3 and RFC 9126 §2: the issuer identifier, the token
-    // endpoint URL or the pushed authorization request endpoint URL (and
-    // their mTLS aliases, RFC 8705 §5).
-    let mut audiences = vec![
-        config.issuer.clone(),
-        format!("{}/oauth/token", config.issuer),
-        format!("{}{}", config.issuer, crate::oauth::par::PAR_PATH),
-        // Under a Keycloak-compatible realm route, its token and PAR
-        // endpoint URLs (the same as above outside one).
-        config.endpoint("/oauth/token"),
-        config.endpoint(crate::oauth::par::PAR_PATH),
-    ];
-    if let Some(alias) = &config.settings.mtls.base_url {
-        audiences.push(format!("{alias}/oauth/token"));
-        audiences.push(format!("{alias}{}", crate::oauth::par::PAR_PATH));
-    }
-    // CIBA Core §7.1: at the backchannel authentication endpoint, its own
-    // URL is an acceptable audience too.
-    if endpoint == AuthEndpoint::BackchannelAuthentication {
-        audiences.push(config.endpoint("/oauth/bc-authorize"));
+    // RFC 7523 §3: the issuer identifier or the token endpoint URL. RFC 9126
+    // §2 and CIBA Core §7.1 add the endpoint's own URL, there and nowhere
+    // else. Each also by its mTLS alias (RFC 8705 §5).
+    let own = match endpoint {
+        AuthEndpoint::PushedAuthorization => Some(crate::oauth::par::PAR_PATH),
+        AuthEndpoint::BackchannelAuthentication => Some("/oauth/bc-authorize"),
+        AuthEndpoint::Token
+        | AuthEndpoint::Introspection
+        | AuthEndpoint::Revocation
+        | AuthEndpoint::DeviceAuthorization => None,
+    };
+    let mut audiences = vec![config.issuer.clone()];
+    for path in std::iter::once("/oauth/token").chain(own) {
+        audiences.push(format!("{}{path}", config.issuer));
+        // Under a Keycloak-compatible realm route, the realm's own URL (the
+        // same as above outside one).
+        audiences.push(config.endpoint(path));
         if let Some(alias) = &config.settings.mtls.base_url {
-            audiences.push(format!("{alias}/oauth/bc-authorize"));
+            audiences.push(format!("{alias}{path}"));
         }
     }
     if profile.is_fapi() {

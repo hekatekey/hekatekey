@@ -18,7 +18,7 @@ use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::saml::models::{
     validate_http_url, MetadataSource, MetadataUpdate, ParsedIdpMetadata, SamlIdentityProvider,
 };
-use hekatekey_identity::saml::{metadata_is_signed_by, parse_idp_metadata};
+use hekatekey_identity::saml::{parse_idp_metadata, signed_idp_metadata};
 use serde_json::json;
 
 use super::admin::audited;
@@ -83,15 +83,27 @@ pub(super) async fn read(
         ));
     }
     let xml = String::from_utf8(response.body).map_err(|_| "it is not UTF-8".to_string())?;
-    let parsed = parse_idp_metadata(&xml).map_err(|e| e.to_string())?;
+    if let Some(pinned) = &source.certificate_pem {
+        let parsed = signed_idp_metadata(&xml, std::slice::from_ref(pinned))
+            .map_err(|e| e.to_string())?
+            .ok_or("it is not signed by the metadata certificate")?;
+        return document(xml, parsed, true, now);
+    }
     // Whoever saves the URL vouches for the certificates in it too.
-    let signed = match &source.certificate_pem {
-        Some(pinned) if !metadata_is_signed_by(&xml, std::slice::from_ref(pinned)) => {
-            return Err("it is not signed by the metadata certificate".into());
-        }
-        Some(_) => true,
-        None => metadata_is_signed_by(&xml, &parsed.x509_certs_pem),
-    };
+    let parsed = parse_idp_metadata(&xml).map_err(|e| e.to_string())?;
+    match signed_idp_metadata(&xml, &parsed.x509_certs_pem).map_err(|e| e.to_string())? {
+        Some(parsed) => document(xml, parsed, true, now),
+        None => document(xml, parsed, false, now),
+    }
+}
+
+/// `xml` and what `parsed`, read from it, is to change.
+fn document(
+    xml: String,
+    parsed: ParsedIdpMetadata,
+    signed: bool,
+    now: DateTime<Utc>,
+) -> Result<Document, String> {
     if parsed.valid_until.is_some_and(|until| until <= now) {
         return Err("it has expired".into());
     }
@@ -128,18 +140,33 @@ pub(super) async fn refresh(
     source: &MetadataSource,
     vouched: bool,
 ) -> Result<Result<Option<(SamlIdentityProvider, bool)>, String>, ApiError> {
-    let mut document = match read(state, source, Utc::now()).await {
+    let now = Utc::now();
+    let mut document = match read(state, source, now).await {
         Ok(document) => document,
         Err(reason) => return Ok(Err(reason)),
     };
+    // With a pinned certificate, `read` checked the signature.
+    let mut known = source.certificate_pem.is_some();
+    if !vouched && !known {
+        // Then the document is what a known certificate signed of it.
+        let signed = signed_idp_metadata(&document.xml, &provider.x509_certs_pem)
+            .map_err(|e| e.to_string())
+            .and_then(|signed| {
+                signed
+                    .map(|parsed| self::document(document.xml.clone(), parsed, true, now))
+                    .transpose()
+            });
+        match signed {
+            Ok(Some(signed)) => (document, known) = (signed, true),
+            Ok(None) => {}
+            Err(reason) => return Ok(Err(reason)),
+        }
+    }
     if document.parsed.entity_id != provider.entity_id {
         return Ok(Err("it describes another entityID".into()));
     }
     let changes = changes_trust(provider, &document.update);
     if !vouched {
-        // With a pinned certificate, `read` checked the signature.
-        let known = source.certificate_pem.is_some()
-            || metadata_is_signed_by(&document.xml, &provider.x509_certs_pem);
         if !known && provider.metadata_signed {
             return Ok(Err(
                 "no known certificate signed it, as one did an earlier document".into(),

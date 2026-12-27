@@ -11,6 +11,7 @@ use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use flate2::read::DeflateDecoder;
 use url::Url;
 
+use super::authn_context::RequestedAuthnContext;
 use super::c14n::{
     element_text, html_escape, parse_protocol_message, validate_unique_ids, xml_escape,
     MAX_XML_BYTES,
@@ -264,6 +265,15 @@ pub fn parse_authn_request_xml(xml: &str) -> Result<ParsedAuthnRequest, SamlErro
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    let authn_context = root
+        .children()
+        .find(|c| {
+            c.tag_name().namespace() == Some(NS_SAMLP)
+                && c.tag_name().name() == "RequestedAuthnContext"
+        })
+        .map(RequestedAuthnContext::parse)
+        .transpose()?;
+
     Ok(ParsedAuthnRequest {
         id,
         issuer,
@@ -273,6 +283,7 @@ pub fn parse_authn_request_xml(xml: &str) -> Result<ParsedAuthnRequest, SamlErro
         protocol_binding,
         force_authn,
         is_passive,
+        authn_context,
         issue_instant,
     })
 }
