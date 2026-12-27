@@ -17,7 +17,7 @@ use hekatekey_storage_contract::pages::PagesStores;
 use hekatekey_storage_contract::passkeys::PasskeyStores;
 use hekatekey_storage_contract::saml::{SamlSessionStores, SamlStores};
 use hekatekey_storage_contract::webauthn::WebAuthnStores;
-use hekatekey_storage_contract::{MemberNameStores, RequiredActionStores, Stores};
+use hekatekey_storage_contract::{DirectoryStores, MemberNameStores, RequiredActionStores, Stores};
 use uuid::Uuid;
 
 struct Guard(TestDb);
@@ -356,6 +356,21 @@ async fn open_required_actions() -> Option<(RequiredActionStores, Guard)> {
 }
 
 hekatekey_storage_contract::required_action_contract!(open_required_actions);
+
+async fn open_directories() -> Option<(DirectoryStores, Guard)> {
+    let test = migrated().await?;
+    let db = || test.db.clone();
+    let stores = DirectoryStores {
+        orgs: Arc::new(MongoOrganizationStore::new(db())),
+        groups: Arc::new(MongoGroupStore::new(db())),
+        admin: Arc::new(MongoAdminStore::new(db())),
+        scim: Arc::new(MongoScimStore::new(db())),
+        directories: Arc::new(MongoDirectoryStore::new(db())),
+    };
+    Some((stores, Guard(test)))
+}
+
+hekatekey_storage_contract::directory_contract!(open_directories);
 hekatekey_storage_contract::broker_contract!(open_broker);
 hekatekey_storage_contract::installation_contract!(open_installation);
 hekatekey_storage_contract::operator_contract!(open_operator);

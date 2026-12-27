@@ -7,6 +7,7 @@ mod authorization;
 pub(crate) mod broker;
 mod client;
 mod credential;
+pub(crate) mod directory;
 mod federated;
 mod grant;
 mod group;
@@ -60,6 +61,7 @@ pub use broker::{
 };
 pub use client::MongoClientStore;
 pub use credential::MongoCredentialStore;
+pub use directory::MongoDirectoryStore;
 pub use federated::MongoFederatedIdentityStore;
 pub use grant::{MongoBackchannelStore, MongoDeviceAuthorizationStore};
 pub use group::MongoGroupStore;
@@ -217,6 +219,10 @@ pub(crate) const SSF_DELIVERIES: &str = "ssf_deliveries";
 pub(crate) const SSF_SIGNING_KEYS: &str = "ssf_signing_keys";
 pub(crate) const REALM_REQUIRED_ACTIONS: &str = "realm_required_actions";
 pub(crate) const MEMBER_REQUIRED_ACTIONS: &str = "member_required_actions";
+pub(crate) const DIRECTORY_COMPONENTS: &str = "directory_components";
+pub(crate) const DIRECTORY_SYNC: &str = "directory_sync";
+pub(crate) const DIRECTORY_USERS: &str = "directory_users";
+pub(crate) const DIRECTORY_GROUPS: &str = "directory_groups";
 
 /// How long a code or a request is kept after it expired: one presented late is
 /// then still answered as expired, denied or used, and not as unknown.

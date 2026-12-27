@@ -17,8 +17,9 @@ use crate::lease::{Lease, LEASES};
 use crate::store::{
     AGENTS, AUDIT_EVENTS, AUTHORIZATION_CODES, BACKCHANNEL_LOGOUTS, BACKCHANNEL_REQUESTS,
     BROKER_LINKS, BROKER_STATES, CLIENTS, CLIENT_FAMILY_EPOCHS, CLIENT_SCOPES, CLIENT_SCOPE_LINKS,
-    CONSENTS, CREDENTIALS, DEPLOYMENT, DEVICE_AUTHORIZATIONS, EPHEMERAL, FEDERATED_IDENTITIES,
-    GROUPS, GROUP_MEMBERS, IDENTITY_PROVIDERS, INITIAL_ACCESS_TOKENS, INSTALLATION, INVITATIONS,
+    CONSENTS, CREDENTIALS, DEPLOYMENT, DEVICE_AUTHORIZATIONS, DIRECTORY_COMPONENTS,
+    DIRECTORY_GROUPS, DIRECTORY_SYNC, DIRECTORY_USERS, EPHEMERAL, FEDERATED_IDENTITIES, GROUPS,
+    GROUP_MEMBERS, IDENTITY_PROVIDERS, INITIAL_ACCESS_TOKENS, INSTALLATION, INVITATIONS,
     JWT_REPLAY, KEYCLOAK_ROLES, KEYCLOAK_ROLE_COMPOSITES, KEYCLOAK_ROLE_MAPPINGS, LOCKOUTS,
     LOGOUT_PARTICIPANTS, MEMBERSHIPS, MEMBER_REQUIRED_ACTIONS, MFA, MFA_CHALLENGES, OAUTH_CLIENTS,
     OAUTH_CLIENT_POLICIES, OAUTH_CLIENT_SECRETS, ORGANIZATIONS, PASSWORD_RESETS, PLATFORM_ADMINS,
@@ -412,6 +413,55 @@ const STEPS: &[Step] = &[
             index(
                 MEMBER_REQUIRED_ACTIONS,
                 &[("user_id", 1), ("has_demanded_by_someone", 1)],
+            ),
+        ],
+    },
+    Step {
+        collections: &[
+            DIRECTORY_COMPONENTS,
+            DIRECTORY_SYNC,
+            DIRECTORY_USERS,
+            DIRECTORY_GROUPS,
+        ],
+        indexes: &[
+            index(
+                DIRECTORY_COMPONENTS,
+                &[("org_id", 1), ("name", 1), ("component_id", 1)],
+            ),
+            index(
+                DIRECTORY_COMPONENTS,
+                &[("provider_type", 1), ("org_id", 1), ("component_id", 1)],
+            ),
+            index(DIRECTORY_SYNC, &[("org_id", 1)]),
+            index(
+                DIRECTORY_USERS,
+                &[("org_id", 1), ("component_id", 1), ("external_id", 1)],
+            ),
+            index(
+                DIRECTORY_USERS,
+                &[
+                    ("org_id", 1),
+                    ("component_id", 1),
+                    ("checked_at", 1),
+                    ("external_id", 1),
+                ],
+            ),
+            index(
+                DIRECTORY_USERS,
+                &[
+                    ("org_id", 1),
+                    ("component_id", 1),
+                    ("refreshed_at", 1),
+                    ("external_id", 1),
+                ],
+            ),
+            index(
+                DIRECTORY_USERS,
+                &[("org_id", 1), ("component_id", 1), ("gone_since", 1)],
+            ),
+            index(
+                DIRECTORY_GROUPS,
+                &[("org_id", 1), ("component_id", 1), ("group_id", 1)],
             ),
         ],
     },

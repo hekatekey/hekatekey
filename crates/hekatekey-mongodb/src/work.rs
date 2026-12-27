@@ -15,19 +15,20 @@ use uuid::Uuid;
 
 use crate::db::{db_error, micros, Db};
 use crate::store::{
-    broker, keycloak, oauth_client, org,
+    broker, directory, keycloak, oauth_client, org,
     refresh::{self, FamilyRevokeScope},
     saml, scim,
     session::{self, RevokeScope},
     settings, ssf, webauthn, AGENTS, AUTHORIZATION_CODES, BACKCHANNEL_LOGOUTS,
     BACKCHANNEL_REQUESTS, BROKER_LINKS, BROKER_STATES, CLIENTS, CLIENT_SCOPE_LINKS, CONSENTS,
-    CREDENTIALS, DEVICE_AUTHORIZATIONS, FEDERATED_IDENTITIES, GROUPS, GROUP_MEMBERS,
-    INITIAL_ACCESS_TOKENS, INVITATIONS, KEYCLOAK_ROLE_COMPOSITES, KEYCLOAK_ROLE_MAPPINGS, LOCKOUTS,
-    LOGOUT_PARTICIPANTS, MEMBERSHIPS, MEMBER_REQUIRED_ACTIONS, MFA, MFA_CHALLENGES,
-    PASSWORD_RESETS, PLATFORM_ADMINS, REALM_DEFAULT_SCOPES, REALM_REQUIRED_ACTIONS, REALM_SETTINGS,
-    REFRESH_FAMILIES, REFRESH_TOKENS, RESOURCES, REVOKED_ACCESS_TOKENS, SAML_LINKS,
-    SAML_REALM_KEYS, SCIM_TOKENS, SERVICE_ACCOUNT_GROUPS, SESSIONS, SESSION_ACTIVITY,
-    TOKEN_LINEAGE, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USER_ATTRIBUTES, WEBAUTHN_CHALLENGES,
+    CREDENTIALS, DEVICE_AUTHORIZATIONS, DIRECTORY_GROUPS, FEDERATED_IDENTITIES, GROUPS,
+    GROUP_MEMBERS, INITIAL_ACCESS_TOKENS, INVITATIONS, KEYCLOAK_ROLE_COMPOSITES,
+    KEYCLOAK_ROLE_MAPPINGS, LOCKOUTS, LOGOUT_PARTICIPANTS, MEMBERSHIPS, MEMBER_REQUIRED_ACTIONS,
+    MFA, MFA_CHALLENGES, PASSWORD_RESETS, PLATFORM_ADMINS, REALM_DEFAULT_SCOPES,
+    REALM_REQUIRED_ACTIONS, REALM_SETTINGS, REFRESH_FAMILIES, REFRESH_TOKENS, RESOURCES,
+    REVOKED_ACCESS_TOKENS, SAML_LINKS, SAML_REALM_KEYS, SCIM_TOKENS, SERVICE_ACCOUNT_GROUPS,
+    SESSIONS, SESSION_ACTIVITY, TOKEN_LINEAGE, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS,
+    USER_ATTRIBUTES, WEBAUTHN_CHALLENGES,
 };
 use crate::transaction;
 use crate::tx::{Tx, TxError};
@@ -258,6 +259,7 @@ impl Pending {
                 oauth_client::delete_clients(db, *org_id, self).await?;
                 settings::delete_settings(db, *org_id, self).await?;
                 ssf::delete_org_ssf(db, *org_id, self).await?;
+                directory::delete_org_directories(db, *org_id, self).await?;
                 saml::delete_saml(db, *org_id, self).await?;
                 broker::delete_providers(db, *org_id, self).await?;
                 let own = doc! { "_id": uuid(*org_id) };
@@ -310,6 +312,7 @@ impl Pending {
             Job::Account(user_id) => {
                 webauthn::delete_passkeys(db, *user_id, self).await?;
                 scim::delete_account_scim(db, *user_id, self).await?;
+                directory::delete_account_directory_link(db, *user_id, self).await?;
                 let of_user = doc! { "user_id": uuid(*user_id) };
                 for collection in [
                     MEMBERSHIPS,
@@ -376,6 +379,12 @@ impl Pending {
                     self.delete_all(db, GROUP_MEMBERS, &of_groups).await?;
                     self.delete_all(db, SERVICE_ACCOUNT_GROUPS, &of_groups)
                         .await?;
+                    self.delete_all(
+                        db,
+                        DIRECTORY_GROUPS,
+                        &doc! { "_id": { "$in": group_ids.clone() } },
+                    )
+                    .await?;
                     let role_holders = doc! {
                         "holder_id": { "$in": group_ids },
                         "holder_kind": "group",

@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use super::oidc::org_slug_value;
 use super::{
-    of_one_moment, owners, password_reset, required_actions, session, BROKER_LINKS,
+    directory, of_one_moment, owners, password_reset, required_actions, session, BROKER_LINKS,
     FEDERATED_IDENTITIES, GROUP_MEMBERS, KEYCLOAK_ROLE_MAPPINGS, MEMBERSHIPS,
     MEMBER_REQUIRED_ACTIONS, ORGANIZATIONS, SAML_LINKS, SCIM_USERS, USERS, USER_ATTRIBUTES,
 };
@@ -405,6 +405,7 @@ async fn end_membership(
     }
     tx.delete(USER_ATTRIBUTES, own.clone()).await?;
     tx.delete(MEMBER_REQUIRED_ACTIONS, own).await?;
+    directory::delete_member_link(tx, org_id, user_id).await?;
     for collection in [FEDERATED_IDENTITIES, BROKER_LINKS, SAML_LINKS] {
         tx.delete(collection, of_member.clone()).await?;
     }

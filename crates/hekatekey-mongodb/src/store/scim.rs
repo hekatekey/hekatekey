@@ -86,7 +86,7 @@ impl MongoScimStore {
     }
 }
 
-fn doc_email_lower(document: &Map<String, Value>) -> Option<String> {
+pub(crate) fn doc_email_lower(document: &Map<String, Value>) -> Option<String> {
     document
         .get("emails")?
         .as_array()?
@@ -318,8 +318,9 @@ async fn apply_membership_changes(
         let update = doc! { "$set": changes, "$inc": { "rev": 1_i64 } };
         tx.update(MEMBERSHIPS, id, update).await?;
     }
-    // Note: when DirectoryStore is added on MongoDB, update the directory
-    // suspension state here when outcome.deactivated || outcome.reactivated.
+    if outcome.deactivated || outcome.reactivated {
+        super::directory::suspended_here(tx, org_id, user_id, outcome.deactivated).await?;
+    }
     Ok(Ok(outcome))
 }
 
@@ -1444,6 +1445,7 @@ impl ScimStore for MongoScimStore {
             tx.delete(USER_ATTRIBUTES, doc! { "_id": &id }).await?;
             tx.delete(MEMBER_REQUIRED_ACTIONS, doc! { "_id": &id })
                 .await?;
+            super::directory::delete_member_link(tx, org_id, user_id).await?;
             for collection in [FEDERATED_IDENTITIES, BROKER_LINKS, SAML_LINKS] {
                 tx.delete(collection, of_member.clone()).await?;
             }
