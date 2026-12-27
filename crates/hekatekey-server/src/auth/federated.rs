@@ -13,6 +13,7 @@
 //! person in to an account of their choosing (login CSRF).
 
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use hekatekey_identity::role::Role;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -68,6 +69,19 @@ pub(crate) async fn require_direct_sign_in(
         ));
     }
     Ok(())
+}
+
+/// The role a member with `role` acts with in `session_id`: an owner whom an
+/// identity provider vouched for acts as an admin, who chose the provider.
+pub(crate) async fn acting_role(
+    state: &HekatekeyState,
+    role: Role,
+    session_id: Uuid,
+) -> Result<Role, ApiError> {
+    if role == Role::Owner && is_federated_session(state, session_id).await? {
+        return Ok(Role::Admin);
+    }
+    Ok(role)
 }
 
 /// Whether the user operates the whole deployment in this session. Never in a

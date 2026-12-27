@@ -39,6 +39,7 @@ use axum::Json;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::admin::session_ref;
 use hekatekey_identity::org_store::usable_email;
+use hekatekey_identity::role::Role;
 use hekatekey_identity::scim::store::ScimUserRecord;
 use hekatekey_identity::scim::token::DEFAULT_PROVISIONING_DOMAIN;
 use hekatekey_identity::scim::ScimType;
@@ -49,6 +50,7 @@ use uuid::Uuid;
 
 use super::Realm;
 use crate::auth::evidence::{self, Evidence};
+use crate::auth::federated::is_federated_session;
 use crate::auth::login_hardening::ClientContext;
 use crate::auth::Principal;
 use crate::cors::VerifiedClient;
@@ -142,9 +144,21 @@ async fn answer(
             };
             match serde_json::from_slice::<Value>(&bytes) {
                 Ok(Value::Object(body)) => {
+                    let federated = match is_federated_session(state, user.session_id).await {
+                        Ok(federated) => federated,
+                        Err(e) => return e.into_response(),
+                    };
+                    let acting_as = if federated { Role::Member } else { Role::Owner };
                     let session = Some(user.session_id);
-                    let updated =
-                        update_profile(state, realm.org_id, user.user_id, session, client, &body);
+                    let updated = update_profile(
+                        state,
+                        realm.org_id,
+                        user.user_id,
+                        session,
+                        acting_as,
+                        client,
+                        &body,
+                    );
                     match updated.await {
                         Ok(Ok(())) => Ok(StatusCode::NO_CONTENT.into_response()),
                         Ok(Err(errors)) => Ok(
@@ -465,11 +479,13 @@ fn errors_body(errors: Vec<FieldError>) -> Value {
     body
 }
 
-/// A SCIM context acting as the user on their own record.
+/// A SCIM context acting as the user on their own record; `acting_as` decides
+/// whether the caller may change the account's own fields.
 pub(crate) async fn self_service(
     state: &HekatekeyState,
     org_id: Uuid,
     user_id: Uuid,
+    acting_as: Role,
     client: ClientContext,
 ) -> Result<Ctx, ApiError> {
     let settings = state.org_settings(org_id).await?;
@@ -481,6 +497,7 @@ pub(crate) async fn self_service(
             domain: DEFAULT_PROVISIONING_DOMAIN.to_string(),
             read_only: false,
             actor: Actor::User(user_id),
+            acting_as,
         },
         settings,
         client,
@@ -516,6 +533,7 @@ pub(crate) async fn update_profile(
     org_id: Uuid,
     user_id: Uuid,
     session_id: Option<Uuid>,
+    acting_as: Role,
     client: ClientContext,
     body: &Map<String, Value>,
 ) -> Result<Result<(), Vec<FieldError>>, ApiError> {
@@ -584,6 +602,12 @@ pub(crate) async fn update_profile(
     if same {
         return Ok(Ok(()));
     }
+    if !acting_as.can_manage() && !same_email {
+        return Ok(Err(vec![FieldError {
+            field: "email",
+            message: "error-user-attribute-read-only",
+        }]));
+    }
     if changes_email {
         // Links to reset the password go to the account's email.
         if let Some(session_id) = session_id {
@@ -598,11 +622,13 @@ pub(crate) async fn update_profile(
     }
     operations.push(replace("name.givenName", Value::String(first)));
     operations.push(replace("name.familyName", Value::String(last)));
-    operations.push(replace(
-        "emails",
-        json!([{ "value": &email, "primary": true, "type": "work" }]),
-    ));
-    let ctx = self_service(state, org_id, user_id, client).await?;
+    if acting_as.can_manage() {
+        operations.push(replace(
+            "emails",
+            json!([{ "value": &email, "primary": true, "type": "work" }]),
+        ));
+    }
+    let ctx = self_service(state, org_id, user_id, acting_as, client).await?;
     let patch = json!({
         "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
         "Operations": operations,

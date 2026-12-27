@@ -13,6 +13,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
+use hekatekey_identity::admin::acts_on;
 use hekatekey_identity::role::{normalize_role, MemberStatus, Role};
 use hekatekey_identity::scim::precis::user_name_key;
 use hekatekey_identity::scim::store::{
@@ -294,6 +295,48 @@ fn guard_owner(current: Option<Role>, write: &UserWrite) -> Result<(), ScimStore
     Ok(())
 }
 
+/// Protect an owner's login name and SCIM `emails` against callers without
+/// authority over owners.
+fn guard_owner_identity(
+    role: Role,
+    name_key: Option<&str>,
+    existing_doc: Option<&Value>,
+    account_email: Option<&str>,
+    write: &UserWrite,
+) -> Result<(), ScimStoreError> {
+    if role != Role::Owner || acts_on(write.acting_as, role) {
+        return Ok(());
+    }
+    if name_key != Some(write.user_name_key.as_str()) {
+        return Err(ScimStoreError::OwnerProtected);
+    }
+    let emails_changed = match existing_doc {
+        Some(doc) => doc.get("emails") != write.document.get("emails"),
+        None => {
+            let next_emails: Option<Vec<String>> = match write.document.get("emails") {
+                None => Some(Vec::new()),
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .map(|e| {
+                        e.get("value")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase())
+                    })
+                    .collect(),
+                Some(_) => None,
+            };
+            let expected: Vec<String> = account_email
+                .map(|s| vec![s.trim().to_ascii_lowercase()])
+                .unwrap_or_default();
+            next_emails.as_deref() != Some(expected.as_slice())
+        }
+    };
+    if emails_changed {
+        return Err(ScimStoreError::OwnerProtected);
+    }
+    Ok(())
+}
+
 async fn upsert_external_id(
     tx: &mut Transaction<'_, Postgres>,
     table: &str,
@@ -562,6 +605,14 @@ impl ScimStore for PgScimStore {
                         }
                         let role = normalize_role(&role);
                         guard_owner(Some(role), write)?;
+                        let current_name_key = email.and_then(user_name_key);
+                        guard_owner_identity(
+                            role,
+                            current_name_key.as_deref(),
+                            None,
+                            email,
+                            write,
+                        )?;
                         apply_membership_changes(&mut tx, org_id, user_id, role, write).await?;
                     }
                     None => {
@@ -656,8 +707,8 @@ impl ScimStore for PgScimStore {
         .await
         .map_err(store_err)?;
         let role = normalize_role(&role.ok_or(ScimStoreError::NotFound)?);
-        let provisioned: Option<(i64, bool, String)> = sqlx::query_as(
-            "SELECT revision, owns_account, user_name_key FROM hekatekey_scim_users \
+        let provisioned: Option<(i64, bool, String, Value)> = sqlx::query_as(
+            "SELECT revision, owns_account, user_name_key, document FROM hekatekey_scim_users \
              WHERE org_id = $1 AND user_id = $2 FOR UPDATE",
         )
         .bind(org_id)
@@ -667,15 +718,26 @@ impl ScimStore for PgScimStore {
         .map_err(store_err)?;
         let email = email.flatten();
         // A member without a row goes by the email.
-        let by_email = || (0, false, email.as_deref().and_then(user_name_key));
-        let (revision, owns_account, name_key) =
-            provisioned.map_or_else(by_email, |(r, owns, key)| (r, owns, Some(key)));
+        let by_email = || (0, false, email.as_deref().and_then(user_name_key), None);
+        let (revision, owns_account, name_key, existing_doc) = provisioned
+            .map_or_else(by_email, |(r, owns, key, doc)| {
+                (r, owns, Some(key), Some(doc))
+            });
         if revision != expected_revision {
             return Err(ScimStoreError::RevisionMismatch);
         }
         guard_owner(Some(role), write)?;
-        let exclusive =
-            owns_account && !member_names::relied_on_elsewhere(&mut tx, org_id, user_id).await?;
+        guard_owner_identity(
+            role,
+            name_key.as_deref(),
+            existing_doc.as_ref(),
+            email.as_deref(),
+            write,
+        )?;
+        let exclusive = owns_account
+            && write.acting_as.can_manage()
+            && acts_on(write.acting_as, role)
+            && !member_names::relied_on_elsewhere(&mut tx, org_id, user_id).await?;
         let changes_email = write.account_email != AccountEmail::Keep
             && write.account_email.address().map(str::to_lowercase)
                 != email.as_deref().map(str::to_lowercase);
@@ -1044,6 +1106,20 @@ async fn apply_membership_changes(
                 > 0;
         }
         Some(true) => {
+            if current == Role::Owner && !acts_on(write.acting_as, current) {
+                let suspended: bool = sqlx::query_scalar(
+                    "SELECT suspended_at IS NOT NULL FROM hekatekey_memberships \
+                     WHERE org_id = $1 AND user_id = $2",
+                )
+                .bind(org_id)
+                .bind(user_id)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(store_err)?;
+                if suspended {
+                    return Err(ScimStoreError::OwnerProtected);
+                }
+            }
             outcome.reactivated = sqlx::query(
                 "UPDATE hekatekey_memberships SET suspended_at = NULL \
                  WHERE org_id = $1 AND user_id = $2 AND suspended_at IS NOT NULL",

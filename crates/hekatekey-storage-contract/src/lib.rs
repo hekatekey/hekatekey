@@ -296,6 +296,7 @@ macro_rules! member_name_contract {
             member_names::a_user_without_an_email_goes_with_the_membership,
             member_names::an_account_shared_with_another_organization_keeps_its_email,
             member_names::a_password_only_its_organization_may_set_is_replaced_with_its_history,
+            member_names::an_owners_email_and_password_are_changed_by_owners_only,
         }
     };
 }

@@ -393,6 +393,11 @@ impl Resolved {
             })
     }
 
+    /// Whether the credential is a user token delegated to an OAuth client.
+    pub(crate) fn is_delegated(&self) -> bool {
+        self.delegated.is_some()
+    }
+
     fn from_token(
         resolved: token_routes::ResolvedToken,
         realm: Option<crate::keycloak::Realm>,

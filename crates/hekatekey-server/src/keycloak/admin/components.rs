@@ -18,6 +18,7 @@ use axum::Json;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::keycloak_storage::RoleHolder;
 use hekatekey_identity::ldap::component::{
     is_component_id, Component, BIND_CREDENTIAL, LDAP, STORAGE_PROVIDER,
 };
@@ -253,6 +254,22 @@ const SCHEDULE: [&str; 8] = [
     "readTimeout",
 ];
 
+/// Whether `before` and `after` have the same configuration apart from
+/// [`SCHEDULE`] and `but`, and no new bind password was supplied.
+fn same_without_schedule(
+    before: &Component,
+    after: &Component,
+    new_password: bool,
+    but: &str,
+) -> bool {
+    let of = |component: &Component| {
+        let mut config = component.config.clone();
+        config.retain(|key, _| key != but && !SCHEDULE.contains(&key.as_str()));
+        config
+    };
+    !new_password && of(before) == of(after)
+}
+
 /// A directory signs in whoever it vouches for. So a caller with less than
 /// the whole realm may not add one, and only an owner or admin changes more
 /// than [`SCHEDULE`], as with identity providers.
@@ -262,14 +279,8 @@ fn check_trust(
     after: &Component,
     new_password: bool,
 ) -> KcResult<()> {
-    // The same but for its schedule and the setting `but`.
     let same = |but: &str| {
-        let of = |component: &Component| {
-            let mut config = component.config.clone();
-            config.retain(|key, _| key != but && !SCHEDULE.contains(&key.as_str()));
-            config
-        };
-        !new_password && before.is_some_and(|before| of(before) == of(after))
+        before.is_some_and(|before| same_without_schedule(before, after, new_password, but))
     };
     if before.is_some_and(Component::is_directory) && same("") {
         return Ok(());
@@ -350,7 +361,9 @@ pub(super) async fn create(
             .iter()
             .find(|stored| stored.component.is_directory() && stored.component.id == parent)
             .ok_or_else(|| KcError::bad_request("the mapper's directory does not exist"))?;
+        admin.check_vouching()?;
         check_email_trust(&admin, &parent.component)?;
+        check_linked_users(&state, &admin, &realm, &parent.component.id).await?;
         let mut mappers = plain(&existing);
         mappers.push(component.clone());
         check(
@@ -483,12 +496,19 @@ pub(super) async fn update(
         }
         let parent = old.parent_id.as_deref().unwrap_or_default();
         let (parent, _) = find(&state, org_id, parent).await?;
+        admin.check_vouching()?;
         check_email_trust(&admin, &parent.component)?;
+        check_linked_users(&state, &admin, &realm, &parent.component.id).await?;
         let has_password = parent.secret.is_some();
         check(&state, org_id, &parent.component, &mappers, has_password)?;
     }
     let disabled =
         old.is_directory() && crate::ldap::is_disabled(&next) && !crate::ldap::is_disabled(old);
+    if old.is_directory()
+        && (!same_without_schedule(old, &next, password.is_some(), "") || disabled)
+    {
+        check_linked_users(&state, &admin, &realm, &id).await?;
+    }
     let details = details(&next);
     let mut changes = vec![(
         stored.revision,
@@ -558,6 +578,27 @@ async fn links(state: &HekatekeyState, org_id: Uuid, id: &str) -> KcResult<Vec<L
     Ok(links.await?)
 }
 
+/// Refuse directory actions when any linked member exceeds the caller's
+/// authority (for instance an owner or platform administrator).
+async fn check_linked_users(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &Realm,
+    id: &str,
+) -> KcResult<()> {
+    for link in links(state, realm.org_id, id).await? {
+        match admin
+            .check_user(state, realm, RoleHolder::User(link.user_id))
+            .await
+        {
+            Ok(()) => {}
+            Err(refused) if refused.status() == StatusCode::NOT_FOUND => {}
+            Err(refused) => return Err(refused),
+        }
+    }
+    Ok(())
+}
+
 /// Delete the directory's members, except owners, who are signed out: an
 /// organization is never left without one by its directory.
 async fn remove_members(
@@ -567,12 +608,20 @@ async fn remove_members(
     client: ClientContext,
     id: &str,
 ) -> KcResult<()> {
+    check_linked_users(state, admin, realm, id).await?;
     let ctx = admin.scim(state, realm, client).await?;
     for link in links(state, realm.org_id, id).await? {
         let user = link.user_id.to_string();
         match crate::scim::service::delete_user(&ctx, &user, None).await {
             Ok(_) => {}
             Err(e) if e.status == 404 => {}
+            Err(e)
+                if e.status == 403
+                    && !admin.operator
+                    && admin.acting_as != hekatekey_identity::role::Role::Owner =>
+            {
+                return Err(KcError::forbidden());
+            }
             Err(e) if e.status < 500 => member::sign_out(state, &link).await?,
             Err(e) => return Err(e.into()),
         }
@@ -593,6 +642,8 @@ pub(super) async fn delete(
     let org_id = realm.org_id;
     let (stored, _) = find(&state, org_id, &id).await?;
     if stored.component.is_directory() {
+        admin.check_vouching()?;
+        check_linked_users(&state, &admin, &realm, &id).await?;
         // No longer signed in with, before its members go one by one.
         let mut closed = stored.clone();
         closed.component.set("enabled", "false");
@@ -604,7 +655,9 @@ pub(super) async fn delete(
         remove_members(&state, &admin, &realm, client, &id).await?;
     } else if let Some(parent) = &stored.component.parent_id {
         let (parent, _) = find(&state, org_id, parent).await?;
+        admin.check_vouching()?;
         check_email_trust(&admin, &parent.component)?;
+        check_linked_users(&state, &admin, &realm, &parent.component.id).await?;
     }
     if !store(&state)?.delete_component(org_id, &id).await? {
         return Err(not_found());
@@ -790,6 +843,7 @@ pub(super) async fn remove_imported(
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
+    admin.check_vouching()?;
     admin.check_everything()?;
     find_directory(&state, realm.org_id, &id).await?;
     remove_members(&state, &admin, &realm, client, &id).await?;
@@ -804,8 +858,10 @@ pub(super) async fn unlink(
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
+    admin.check_vouching()?;
     admin.check_everything()?;
     let stored = find_directory(&state, realm.org_id, &id).await?;
+    check_linked_users(&state, &admin, &realm, &id).await?;
     for link in links(&state, realm.org_id, &id).await? {
         member::sign_out(&state, &link).await?;
     }
@@ -896,9 +952,11 @@ pub(super) async fn confirm_removals(
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
+    admin.check_vouching()?;
     admin.check_everything()?;
     let org_id = realm.org_id;
     let stored = find_directory(&state, org_id, &id).await?;
+    check_linked_users(&state, &admin, &realm, &id).await?;
     let sync = store(&state)?.sync_state(org_id, &id).await?;
     if sync.is_none_or(|sync| sync.held.is_none()) {
         return Err(KcError::conflict("there are no removals to confirm"));
@@ -933,6 +991,9 @@ pub(super) async fn release_name(
     if link.gone_since.is_none() {
         return Err(KcError::conflict("the directory still has this user"));
     }
+    admin
+        .check_user(&state, &realm, RoleHolder::User(user))
+        .await?;
     let scim = &state.storage.scim;
     let current = scim.get_user(org_id, "", user).await?;
     let current = current.ok_or_else(|| KcError::not_found("User not found"))?;
@@ -953,6 +1014,7 @@ pub(super) async fn release_name(
         keep_passwords: 0,
         account_email: AccountEmail::Set(None),
         account_display_name: None,
+        acting_as: admin.acting_as,
         required_actions: Vec::new(),
     };
     let written = scim.update_user(org_id, user, current.revision, &write);

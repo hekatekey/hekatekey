@@ -391,14 +391,21 @@ impl UserAdminStore for PgAdminStore {
 
     #[tracing::instrument(skip(self), fields(%user_id))]
     async fn grant_platform_admin(&self, user_id: Uuid) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        sqlx::query("SELECT 1 FROM hekatekey_users WHERE user_id = $1 FOR UPDATE")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
         sqlx::query(
             "INSERT INTO hekatekey_platform_admins (user_id) VALUES ($1) \
              ON CONFLICT (user_id) DO NOTHING",
         )
         .bind(user_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(())
     }
 

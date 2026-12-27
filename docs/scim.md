@@ -151,8 +151,10 @@ account that is a member elsewhere is never deleted.
 
 SCIM acts with an administrator's authority. It cannot grant the owner role,
 and it cannot demote, deactivate or delete an owner (403) — so it can never
-leave an organization without one. An owner's other attributes are managed
-like anyone's. Transfer ownership in the application first.
+leave an organization without one. Nor does it set an owner's password,
+`userName` or `emails` (403): only an owner who signed in directly, or
+a platform operator, does. An owner's other attributes are managed like
+anyone's. Transfer ownership in the application first.
 
 ## Groups and roles
 

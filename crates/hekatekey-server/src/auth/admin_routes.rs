@@ -52,6 +52,7 @@ use serde_json::json;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::federated::require_direct_sign_in;
 use super::login_hardening::{record_action, ClientContext};
 use super::{clear_session_cookie, CurrentUser, HekatekeyState};
 use crate::{internal_error, ApiError, ErrorResponse};
@@ -279,7 +280,7 @@ async fn authorize_on_member(
     target_user: Uuid,
     action: MemberAction,
 ) -> Result<MemberRecord, ApiError> {
-    let (role, _) = actor_role(auth, user, org_id).await?;
+    let (role, operator) = actor_role(auth, user, org_id).await?;
     // Read access first, so a non-manager or outsider learns nothing about
     // whether `target_user` exists.
     authorize_admin_read(role).map_err(|denied| platform("authorizing", denied.into()))?;
@@ -291,6 +292,9 @@ async fn authorize_on_member(
         action,
     )
     .map_err(|denied| platform("authorizing", denied.into()))?;
+    if !operator && target.membership.role == Role::Owner {
+        require_direct_sign_in(auth, user).await?;
+    }
     Ok(target)
 }
 
@@ -842,7 +846,7 @@ pub async fn revoke_org_session(
     Path((org_id, wanted)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let auth = &state;
-    let (role, _) = actor_role(auth, &user, org_id).await?;
+    let (role, operator) = actor_role(auth, &user, org_id).await?;
     authorize_admin_read(role).map_err(|denied| platform("authorizing", denied.into()))?;
     let sessions = admin_store(auth)
         .list_active_sessions_for_org(org_id, None)
@@ -867,6 +871,9 @@ pub async fn revoke_org_session(
         MemberAction::RevokeSession,
     )
     .map_err(|denied| platform("authorizing", denied.into()))?;
+    if !operator && target_role == Role::Owner {
+        require_direct_sign_in(auth, &user).await?;
+    }
     auth.sessions
         .revoke_session(session.session_id)
         .await
