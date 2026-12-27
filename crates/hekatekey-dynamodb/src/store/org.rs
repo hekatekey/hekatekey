@@ -95,12 +95,19 @@ pub(crate) struct NewUser {
     pub put: usize,
     /// `None` without an email.
     pub claim: Option<usize>,
+    /// The mark that there are accounts; `None` when it is there.
+    pub accounts: Option<usize>,
 }
 
 impl NewUser {
     /// Whether the commit failed because the email is taken.
     pub fn email_taken(&self, error: &TxError) -> bool {
         self.claim.is_some_and(|claim| error.failed_at(claim))
+    }
+
+    /// Whether the commit failed because this is not the first account.
+    pub fn not_first(&self, error: &TxError) -> bool {
+        self.accounts.is_some_and(|mark| error.failed_at(mark))
     }
 }
 
@@ -110,12 +117,14 @@ pub(crate) fn accounts_key() -> Key {
     Key::new("DEPLOYMENT", "ACCOUNTS")
 }
 
+/// With `only_first`, the commit also fails if another account came first.
 pub(crate) async fn create_user(
     table: &Table,
     tx: &mut Tx,
     user_id: Uuid,
     email: Option<&str>,
     display_name: Option<&str>,
+    only_first: bool,
 ) -> Result<NewUser, Error> {
     let user = User {
         user_id,
@@ -131,10 +140,19 @@ pub(crate) async fn create_user(
     let put = tx.put(table, item, Some(Expr::absent()));
     let claim = email
         .map(|email| email_sentinel(&[&normalized(email)]).claim(table, tx, &user_id.to_string()));
-    if table.get(accounts_key()).await?.is_none() {
-        tx.put(table, Item::new(accounts_key(), "accounts"), None);
-    }
-    Ok(NewUser { user, put, claim })
+    let accounts = match table.get(accounts_key()).await? {
+        Some(_) => None,
+        None => {
+            let first = only_first.then(Expr::absent);
+            Some(tx.put(table, Item::new(accounts_key(), "accounts"), first))
+        }
+    };
+    Ok(NewUser {
+        user,
+        put,
+        claim,
+        accounts,
+    })
 }
 
 /// Create an organization; the action's condition fails when the id is
@@ -379,7 +397,8 @@ impl OrganizationStore for DynamoOrganizationStore {
         for attempt in 0..MAX_RACES {
             let mut tx = Tx::new();
             let Some(current) = self.table.get(user_key(user_id)).await? else {
-                let new = create_user(&self.table, &mut tx, user_id, email, display_name).await?;
+                let new =
+                    create_user(&self.table, &mut tx, user_id, email, display_name, false).await?;
                 match self.table.commit(tx).await {
                     Ok(()) => return Ok(new.user),
                     // Created meanwhile: update it instead.
