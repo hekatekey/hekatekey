@@ -22,14 +22,18 @@ use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
 use hekatekey_core::Error;
 use hekatekey_identity::authorization::constant_time_eq;
+use hekatekey_identity::cimd::is_metadata_document_client_id;
+use hekatekey_identity::oauth_client::looks_like_client_id;
 use hekatekey_identity::oidc::{Address, UserProfile};
 use hekatekey_identity::storage::{
     InteractionRow, OidcStore, SessionAuthentication, StoredClientPolicy,
 };
+use hekatekey_identity::token::FIRST_PARTY_CLIENT_ID;
 use mongodb::bson::{doc, Bson, Document};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::oauth_client::deleted_client_key;
 use super::org::{no_org, no_user, normalized};
 use super::{
     in_live_org, live, EPHEMERAL, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES, ORGANIZATIONS, SESSIONS,
@@ -349,23 +353,21 @@ impl OidcStore for MongoOidcStore {
         else {
             return Ok(StoredClientPolicy::default());
         };
-        let standalone = document.opt("standalone", Bson::as_bool)?.unwrap_or(false);
         let client: Option<Document> = self.db.authorizing_read(OAUTH_CLIENTS, client_id).await?;
         match client {
             Some(client) => {
                 let Some(client) = in_live_org(&self.db, Some(client)).await? else {
                     return Ok(StoredClientPolicy::default());
                 };
-                if let Some(policy_org) = document.opt_uuid("org_id")? {
-                    if client.uuid("org_id")? != policy_org {
-                        return Ok(StoredClientPolicy::default());
-                    }
+                if !policy_matches_live_client(&document, &client)? {
+                    return Ok(StoredClientPolicy::default());
                 }
             }
-            None if !standalone => {
-                return Ok(StoredClientPolicy::default());
+            None => {
+                if !policy_is_valid_standalone(client_id, &document)? {
+                    return Ok(StoredClientPolicy::default());
+                }
             }
-            None => {}
         }
         Ok(StoredClientPolicy {
             first_party: document.flag("first_party")?,
@@ -403,12 +405,19 @@ impl OidcStore for MongoOidcStore {
                     (Some(org_id), false)
                 }
                 None => {
-                    // Never turn a deleted organization-owned client's policy into a
-                    // standalone policy if a write raced with client/org deletion.
+                    // Registered `wsc_...` client IDs and recently deleted clients
+                    // must never become standalone policies when a write races with
+                    // client or organization deletion.
+                    if looks_like_client_id(client_id)
+                        || tx
+                            .find(EPHEMERAL, doc! { "_id": deleted_client_key(client_id) })
+                            .await?
+                            .is_some()
+                    {
+                        return Err(Error::not_found("OAuth client", client_id).into());
+                    }
                     if let Some(existing) = &existing {
-                        let was_standalone =
-                            existing.opt("standalone", Bson::as_bool)?.unwrap_or(false);
-                        if !was_standalone || existing.opt_uuid("org_id")?.is_some() {
+                        if !policy_is_valid_standalone(client_id, existing)? {
                             return Err(Error::not_found("OAuth client", client_id).into());
                         }
                     }
@@ -457,26 +466,21 @@ impl OidcStore for MongoOidcStore {
             if !policy.texts("web_origins")?.iter().any(|o| o == origin) {
                 continue;
             }
-            let standalone = policy.opt("standalone", Bson::as_bool)?.unwrap_or(false);
             let client: Option<Document> =
                 self.db.authorizing_read(OAUTH_CLIENTS, &client_id).await?;
-            match (client, standalone) {
-                (Some(client), _) => {
+            match client {
+                Some(client) => {
                     if let Some(client) = in_live_org(&self.db, Some(client)).await? {
-                        let org_matches = match policy.opt_uuid("org_id")? {
-                            Some(policy_org) => client.uuid("org_id")? == policy_org,
-                            None => true,
-                        };
-                        if org_matches {
+                        if policy_matches_live_client(&policy, &client)? {
                             return Ok(true);
                         }
                     }
                 }
-                (None, true) => {
-                    // Explicitly marked standalone/global policy with no oauth_clients row.
-                    return Ok(true);
+                None => {
+                    if policy_is_valid_standalone(&client_id, &policy)? {
+                        return Ok(true);
+                    }
                 }
-                (None, false) => {}
             }
         }
         // 2. Check OAuth client redirect_origins (indexed lowercase match),
@@ -634,6 +638,38 @@ impl OidcStore for MongoOidcStore {
             .map_err(db_error)?;
         Ok(deleted.deleted_count)
     }
+}
+
+/// Whether `client_id` is an inherently standalone identifier (first-party
+/// session client or metadata-document URL) so existing policies written
+/// without the `standalone` field keep working.
+fn is_legacy_standalone_id(client_id: &str) -> bool {
+    client_id == FIRST_PARTY_CLIENT_ID || is_metadata_document_client_id(client_id)
+}
+
+/// Whether a policy document without a backing `oauth_clients` row is valid.
+fn policy_is_valid_standalone(client_id: &str, policy: &Document) -> Result<bool, Error> {
+    if looks_like_client_id(client_id) || policy.opt_uuid("org_id")?.is_some() {
+        return Ok(false);
+    }
+    match policy.opt("standalone", Bson::as_bool)? {
+        Some(true) => Ok(true),
+        Some(false) => Ok(false),
+        None => Ok(is_legacy_standalone_id(client_id)),
+    }
+}
+
+/// Whether a policy document applies to a live `oauth_clients` document.
+/// Standalone policies never apply to organization-owned clients, and an
+/// organization-scoped policy only applies to its own organization.
+fn policy_matches_live_client(policy: &Document, client: &Document) -> Result<bool, Error> {
+    if policy.opt("standalone", Bson::as_bool)? == Some(true) {
+        return Ok(false);
+    }
+    if let Some(policy_org) = policy.opt_uuid("org_id")? {
+        return Ok(client.uuid("org_id")? == policy_org);
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

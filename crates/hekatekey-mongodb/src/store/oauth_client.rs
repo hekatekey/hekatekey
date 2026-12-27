@@ -19,13 +19,14 @@ use super::oidc::redirect_origins_of;
 use super::org::no_org;
 use super::signing_key::{sealed_document, sealed_from};
 use super::{
-    in_live_org, AGENTS, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES, OAUTH_CLIENT_SECRETS, ORGANIZATIONS,
+    in_live_org, AGENTS, EPHEMERAL, KEPT, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES,
+    OAUTH_CLIENT_SECRETS, ORGANIZATIONS,
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
 use crate::tx::{Tx, TxError};
-use crate::unique::Unique;
-use crate::value::{json, now, uuid, Fields};
+use crate::unique::{hashed, Unique};
+use crate::value::{date, json, now, uuid, Fields};
 use crate::work::Pending;
 
 const DYNAMIC: &str = "dynamic";
@@ -33,7 +34,7 @@ const DYNAMIC: &str = "dynamic";
 /// How many clients are looked for at once, and how many of them one
 /// transaction deletes, with everything they have.
 const FOUND: i64 = 500;
-const DELETED: usize = 50;
+const DELETED: usize = 20;
 
 #[derive(Clone, Debug)]
 pub struct MongoOAuthClientStore {
@@ -92,6 +93,12 @@ fn token_taken() -> Error {
     Error::Database("the registration token is taken".into())
 }
 
+/// Key in [`EPHEMERAL`] recording that `client_id` was deleted, so a racing or
+/// delayed `set_client_policy` cannot store it as a standalone policy.
+pub(crate) fn deleted_client_key(client_id: &str) -> String {
+    format!("deleted_client:{}", hashed(&[client_id]))
+}
+
 /// Delete a client with its credentials and its agent; with `unused_since`,
 /// only if it was last used before. Returns whether it did. Every other write
 /// to any of these also writes to the client, and so conflicts with this.
@@ -131,6 +138,17 @@ async fn delete_client(
     ] {
         tx.delete(collection, own.clone()).await?;
     }
+    let tombstone = deleted_client_key(client_id);
+    tx.put(
+        EPHEMERAL,
+        &tombstone,
+        doc! {
+            "_id": &tombstone,
+            "kind": "deleted_client",
+            "ttl": date(now() + KEPT),
+        },
+    )
+    .await?;
     Ok(true)
 }
 
@@ -204,6 +222,8 @@ pub(super) async fn create_client(
         return Err(no_org(new.org_id).into());
     }
     tx.insert_new(OAUTH_CLIENTS, document, taken).await?;
+    tx.delete(EPHEMERAL, doc! { "_id": deleted_client_key(client_id) })
+        .await?;
     let org = new.org_id.to_string();
     name_value(&[&org, client_id])
         .claim(tx, client_id, taken)
