@@ -422,7 +422,11 @@ async fn accept(
 
     // 5. Find, link or provision the account, and check its standing.
     let began_at = evidence::begin(state).await?;
-    let identity = upstream_identity(&assertion);
+    let principal = assertion.principal(&provider.settings.principal);
+    let subject = principal.ok_or_else(|| {
+        bad_request("the SAML assertion does not say in one value of a usable length which user it is about")
+    })?;
+    let identity = upstream_identity(&assertion, subject);
     let resolved = account::resolve(
         state,
         ctx,
@@ -570,11 +574,14 @@ async fn accept(
     Ok(response)
 }
 
-/// The user the assertion names. Its email is an attribute, or the NameID
+/// The user `subject` the assertion is about. Its email is an attribute, or the NameID
 /// when its format says it is one; what merely looks like one is not. SAML
 /// has no word for a verified email: whether the provider's is taken is the
 /// administrator's decision (`linkByEmail`).
-fn upstream_identity(assertion: &ValidatedSamlAssertion) -> VerifiedUpstreamIdentity {
+fn upstream_identity(
+    assertion: &ValidatedSamlAssertion,
+    subject: &str,
+) -> VerifiedUpstreamIdentity {
     let email = assertion
         .email
         .as_deref()
@@ -591,7 +598,7 @@ fn upstream_identity(assertion: &ValidatedSamlAssertion) -> VerifiedUpstreamIden
         (!names.is_empty()).then(|| names.join(" "))
     });
     VerifiedUpstreamIdentity {
-        subject: assertion.name_id.clone(),
+        subject: subject.to_string(),
         former_subject: None,
         email,
         email_verified: true,

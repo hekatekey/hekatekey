@@ -24,6 +24,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::broker::{after, alias_taken, alias_value};
+use super::keycloak;
 use super::oauth_client::name_value;
 use super::org::{member_id, no_member};
 use super::{
@@ -123,6 +124,7 @@ impl MongoSamlStore {
         &self,
         provider: &SamlIdentityProvider,
         fields: Document,
+        keeps_subjects: bool,
     ) -> Result<Option<SamlIdentityProvider>, Error> {
         let own = doc! { "_id": uuid(provider.id), "org_id": uuid(provider.org_id) };
         let epoch = Uuid::new_v4();
@@ -143,13 +145,11 @@ impl MongoSamlStore {
             }
             let mut fields = fields.clone();
             fields.insert("updated_at", micros(after(changed)));
-            // Another entity id is another provider's subjects.
-            let entity_id = fields.get("entity_id");
-            let ended = if entity_id.is_some_and(|new| Some(new) != found.get("entity_id")) {
+            let ended = if keeps_subjects {
+                None
+            } else {
                 fields.insert("epoch", uuid(epoch));
                 Some(Job::Links(found.uuid("epoch")?).leave(tx).await?)
-            } else {
-                None
             };
             found.extend(fields.clone());
             let set = doc! { "$set": fields };
@@ -265,7 +265,8 @@ impl SamlProviderStore for MongoSamlStore {
             "metadata_refresh_at": input.metadata_refresh_at.map(micros),
             "metadata_signed": input.metadata_signed,
         };
-        self.set_provider(provider, fields).await
+        self.set_provider(provider, fields, input.keeps_subjects(provider))
+            .await
     }
 
     #[tracing::instrument(skip(self))]
@@ -311,7 +312,7 @@ impl SamlProviderStore for MongoSamlStore {
             "metadata_refresh_at": micros(update.refresh_at),
             "metadata_signed": update.signed,
         };
-        self.set_provider(provider, fields).await
+        self.set_provider(provider, fields, true).await
     }
 }
 
@@ -382,6 +383,7 @@ async fn delete_service_provider(tx: &mut Tx, org_id: Uuid, id: Uuid) -> Result<
     let Some(found) = found else { return Ok(false) };
     let old = service_provider_from(&found)?;
     rename(tx, org_id, id, Some(&old), None).await?;
+    keycloak::delete_client_roles(tx, org_id, &format!("saml:{id}")).await?;
     tx.delete(SAML_SERVICE_PROVIDERS, doc! { "_id": uuid(id) })
         .await?;
     Ok(true)

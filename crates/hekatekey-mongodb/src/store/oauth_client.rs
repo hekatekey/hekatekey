@@ -15,10 +15,12 @@ use mongodb::bson::{doc, Document};
 use mongodb::options::ReturnDocument;
 use uuid::Uuid;
 
+use super::keycloak;
 use super::oidc::redirect_origins_of;
 use super::signing_key::{sealed_document, sealed_from};
 use super::{
-    in_live_org, require_org, AGENTS, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES, OAUTH_CLIENT_SECRETS,
+    in_live_org, is_live_in, require_org, AGENTS, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES,
+    OAUTH_CLIENT_SECRETS,
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
@@ -103,13 +105,20 @@ async fn delete_client(
             return Ok(false);
         }
     }
-    let org = client.uuid("org_id")?.to_string();
+    let org_id = client.uuid("org_id")?;
+    let org = org_id.to_string();
     name_value(&[&org, client_id])
         .release(tx, client_id)
         .await?;
+    if let Some(kc_id) = client.opt_text("keycloak_client_id")? {
+        if kc_id != client_id {
+            name_value(&[&org, &kc_id]).release(tx, client_id).await?;
+        }
+    }
     if let Some(token) = client.opt_text("registration_token_hash")? {
         registration_value(&[&token]).release(tx, client_id).await?;
     }
+    keycloak::delete_client_data(tx, org_id, client_id).await?;
     for collection in [
         OAUTH_CLIENT_SECRETS,
         OAUTH_CLIENT_POLICIES,
@@ -293,11 +302,47 @@ impl OAuthClientStore for MongoOAuthClientStore {
         client_id: &str,
         metadata: &ClientMetadata,
     ) -> Result<OAuthClient, Error> {
-        let changed = doc! {
-            "metadata": json(metadata)?,
-            "redirect_origins": redirect_origins_of(&metadata.redirect_uris),
-        };
-        self.set(client_id, changed).await
+        let encoded = json(metadata)?;
+        let redirect_origins = redirect_origins_of(&metadata.redirect_uris);
+        let keeps_service_account = metadata
+            .grant_types()
+            .iter()
+            .any(|grant| grant == "client_credentials");
+        if keeps_service_account {
+            return self
+                .set(
+                    client_id,
+                    doc! { "metadata": encoded, "redirect_origins": redirect_origins },
+                )
+                .await;
+        }
+        transaction!(&self.db, |tx| {
+            let Some(mut client) = tx.find(OAUTH_CLIENTS, doc! { "_id": client_id }).await? else {
+                return Err(no_client(client_id).into());
+            };
+            if !is_live_in(tx, &client).await? {
+                return Err(no_client(client_id).into());
+            }
+            let org_id = client.uuid("org_id")?;
+            let updated_at = micros(now());
+            tx.update(
+                OAUTH_CLIENTS,
+                client_id,
+                doc! {
+                    "$set": {
+                        "metadata": &encoded,
+                        "redirect_origins": &redirect_origins,
+                        "updated_at": updated_at,
+                    }
+                },
+            )
+            .await?;
+            keycloak::delete_client_service_account(tx, org_id, client_id).await?;
+            client.insert("metadata", &encoded);
+            client.insert("redirect_origins", &redirect_origins);
+            client.insert("updated_at", updated_at);
+            Ok(client_from(&client)?)
+        })
     }
 
     #[tracing::instrument(skip(self))]

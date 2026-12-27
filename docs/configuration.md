@@ -614,6 +614,7 @@ What the provider may do beyond that is off until turned on:
 |---|---|
 | `linkByEmail` | Sign in to the member who has the email the provider asserts. SAML does not say whether an email was verified. A platform operator's account is never linked by email. |
 | `allowIdpInitiated` | Accept a response to no request of this server, as from an application portal. Without it, a response is accepted only in the browser that started the sign-in. |
+| `principalType` | What tells the provider's users apart: the `subject`'s `NameID`, or the `attribute` or `friendly_attribute` whose `Name` or `FriendlyName` is `principalAttribute`. With a transient `nameIdFormat` it is one of the last two. The attribute must be one that never changes, that no two users share and that they cannot edit; an assertion without it, with a blank or very long one or with several values, is refused. A change unlinks every account of the provider, as a new entity id does: each is linked again at its next sign-in, by the rules for a new user. |
 | `groupMappings` | Pairs of `value`, a group the provider names, and `groupId`, a group here. Each sign-in puts the user in the mapped groups that are asserted and takes them out of the others. No other group is touched or made, and a group with a role that administers the realm cannot be mapped. |
 
 ### Identity providers
