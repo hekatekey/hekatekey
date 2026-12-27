@@ -67,7 +67,7 @@ use super::interaction::{self, sha256_hex};
 use super::params::Params;
 use super::resources::settings_of;
 use crate::auth::login_hardening::{self, ClientContext};
-use crate::auth::routes::{start_session, SignedIn};
+use crate::auth::routes::{try_start_session, SignedIn};
 use crate::auth::token_routes::{parse_token_form, token_config, OAuthError, TokenRequest};
 use crate::auth::{cookie_value, HekatekeyState};
 use crate::clients::authenticator::{
@@ -661,7 +661,7 @@ pub(crate) async fn outcome_page(
 }
 
 /// The user approved the device on the consent page (called by the flow
-/// in place of issuing a code).
+/// in place of issuing a code). `None` if the sign-in ended meanwhile.
 pub(crate) async fn approve(
     state: &HekatekeyState,
     headers: &HeaderMap,
@@ -669,7 +669,7 @@ pub(crate) async fn approve(
     flow: &mut Flow,
     approver: Approver,
     org_id: Uuid,
-) -> Result<Response, Rejection> {
+) -> Result<Option<Response>, Rejection> {
     let Some(device) = flow.request.device.clone() else {
         return Err(Rejection::Server(ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -685,14 +685,17 @@ pub(crate) async fn approve(
         .and_then(Value::as_array)
         .map(|entries| Value::Array(settings.grants.details.enrich(entries)));
     // Before the interaction is spent: without a session it can go on.
-    let session = start_session(
+    let Some(session) = try_start_session(
         state,
         approver.user_id,
         org_id,
         client_ctx,
         &approver.signed_in,
     )
-    .await?;
+    .await?
+    else {
+        return Ok(None);
+    };
     if let Some(interaction) = &flow.interaction {
         let completed = state
             .provider
@@ -729,10 +732,10 @@ pub(crate) async fn approve(
     if !approved {
         let _ = state.sessions.revoke_session(session.session_id).await;
         let response = outcome_page(state, Some(org_id), locale, "device", "expired", None).await;
-        return Ok(interaction::with_cookies(
+        return Ok(Some(interaction::with_cookies(
             response,
             std::mem::take(&mut flow.cookies),
-        ));
+        )));
     }
     grant_session_established(
         state,
@@ -765,10 +768,10 @@ pub(crate) async fn approve(
         Some(flow.client.display_name(Some(locale.tag())).to_string()),
     )
     .await;
-    Ok(interaction::with_cookies(
+    Ok(Some(interaction::with_cookies(
         response,
         std::mem::take(&mut flow.cookies),
-    ))
+    )))
 }
 
 /// CAEP `session-established` for a session a decoupled grant started.

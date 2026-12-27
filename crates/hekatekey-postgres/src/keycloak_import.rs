@@ -339,6 +339,9 @@ struct Ended {
 impl Ended {
     async fn record(self, tx: &mut Transaction<'_, Postgres>) -> Result<(), Error> {
         let everyone = [&self.disabled[..], &self.passwords[..]].concat();
+        if everyone.is_empty() {
+            return Ok(());
+        }
         sqlx::query(
             "SELECT 1 FROM hekatekey_users WHERE user_id = ANY($1) ORDER BY user_id FOR UPDATE",
         )
@@ -356,6 +359,9 @@ impl Ended {
                 self.passwords,
             ),
         ] {
+            if accounts.is_empty() {
+                continue;
+            }
             sqlx::query(&format!("UPDATE {update} WHERE user_id = ANY($1)"))
                 .bind(accounts)
                 .execute(&mut **tx)

@@ -549,14 +549,19 @@ pub(crate) async fn update_profile(
     // all (`DefaultAttributes.java:446`). Keycloak keeps both silently where
     // the user may not change them; here the change is refused.
     let email = email.to_ascii_lowercase();
-    let renames =
-        settings.registration_email_as_username && record.email.as_deref() != Some(email.as_str());
-    if renames {
+    let changes_email = record
+        .email
+        .as_deref()
+        .is_none_or(|current| !current.eq_ignore_ascii_case(&email));
+    if changes_email {
         // Links to reset the password go to the account's email.
         if let Some(session_id) = session_id {
             let evidence = Evidence::by_session(state, user_id, session_id).await?;
             evidence.ok_or_else(evidence::ended)?;
         }
+    }
+    let renames = settings.registration_email_as_username && changes_email;
+    if renames {
         operations.push(replace("userName", Value::String(email.clone())));
     } else if record.provisioned.is_none() {
         operations.push(replace("userName", Value::String(record.user_name())));

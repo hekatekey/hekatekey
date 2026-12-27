@@ -178,9 +178,9 @@ impl MfaStore for MongoMfaStore {
         };
         transaction!(&self.db, |tx| {
             // An event that ends sign-ins is before this or after it.
-            tx.touch(USERS, uuid(user_id)).await?;
             // Begun by a sign-in that has not ended since.
-            if since(tx, user_id).await? != begun_since
+            if !tx.touch(USERS, uuid(user_id)).await?
+                || since(tx, user_id).await? != begun_since
                 || tx.find(MFA, unchanged.clone()).await?.is_none()
             {
                 return Err(no_mfa(user_id).into());

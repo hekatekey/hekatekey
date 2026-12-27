@@ -373,11 +373,15 @@ impl SessionStore for DynamoSessionStore {
             })?;
             match self.table.commit(tx).await {
                 Ok(()) => {
-                    // Suspended meanwhile, perhaps not any more: nobody has
-                    // the session yet.
-                    let org = self.table.get(org_key(org_id)).await?;
-                    if sign_ins_since(org.as_ref())? == org_mark {
-                        return Ok(Some(session));
+                    // Suspended, deleted or marked not-before meanwhile,
+                    // perhaps not any more: nobody has the session yet.
+                    let org = live(self.table.get(org_key(org_id)).await?)?;
+                    if let Some(org) = org {
+                        let same_mark = sign_ins_since(Some(&org))? == org_mark;
+                        let (_, after) = standing([None, None, Some(org), None])?;
+                        if same_mark && !after.is_blocked() && !after.is_stale(new.proof.began_at) {
+                            return Ok(Some(session));
+                        }
                     }
                     self.revoke_session(session_id).await?;
                     return Ok(None);

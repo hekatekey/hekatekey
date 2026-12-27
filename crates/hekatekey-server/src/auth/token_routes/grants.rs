@@ -1,6 +1,6 @@
 use super::*;
 use crate::auth::evidence::{self, Evidence};
-use crate::auth::routes::{start_session, SignedIn};
+use crate::auth::routes::{try_start_session, SignedIn};
 
 // ── first pair from a session ────────────────────────────────────────────
 
@@ -1002,7 +1002,10 @@ pub(crate) async fn operator_password_grant(
         return Err(OAuthError::invalid_grant("Invalid user credentials").into());
     };
     let signed_in = SignedIn::by_password(None, held);
-    let session = start_session(auth, user.user_id, org_id, client, &signed_in).await?;
+    let Some(session) = try_start_session(auth, user.user_id, org_id, client, &signed_in).await?
+    else {
+        return Err(OAuthError::invalid_grant("Invalid user credentials").into());
+    };
     login_hardening::record_sign_in(auth, user.user_id, org_id, client, "password").await;
     let session_row = auth
         .sessions
