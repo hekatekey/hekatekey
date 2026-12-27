@@ -15,15 +15,17 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use chrono::{Duration, Utc};
 use hekatekey_identity::audit::AuditEvent;
+use hekatekey_identity::mfa::generate_current_totp_code;
 use hekatekey_identity::saml::xmldsig::sign_enveloped_xml;
 use hekatekey_identity::saml::{
     build_authn_request, build_self_signed_cert, build_signed_saml_response, encode_post_binding,
     encode_redirect_binding, generate_idp_metadata, generate_saml_id, parse_authn_request_redirect,
     parse_idp_metadata, validate_saml_response, AuthnRequestParams, SamlError,
     SamlResponseBuildParams, SamlResponseValidationParams, SamlSigningAlgorithm, SamlXmlSigner,
-    UpdateSamlServiceProvider, ValidatedSamlAssertion, DEFAULT_SAML_CLOCK_SKEW_SECONDS,
-    NAMEID_FORMAT_EMAIL, STATUS_INVALID_NAME_ID_POLICY, STATUS_NO_PASSIVE, STATUS_REQUEST_DENIED,
-    STATUS_RESPONDER,
+    UpdateSamlServiceProvider, ValidatedSamlAssertion, AUTHN_CONTEXT_MFA, AUTHN_CONTEXT_PASSWORD,
+    AUTHN_CONTEXT_PASSWORD_PROTECTED, DEFAULT_SAML_CLOCK_SKEW_SECONDS, NAMEID_FORMAT_EMAIL,
+    STATUS_INVALID_NAME_ID_POLICY, STATUS_NO_AUTHN_CONTEXT, STATUS_NO_PASSIVE,
+    STATUS_REQUEST_DENIED, STATUS_RESPONDER,
 };
 use hekatekey_identity::signing_key::{
     generate_signing_key_for, open_private_key, KeyEncryptionKey, KeyEncryptionKeyRing,
@@ -704,11 +706,30 @@ impl Acme {
         (id, xml)
     }
 
+    /// [`Self::open`] a request for one of the authentication context
+    /// `classes`.
+    async fn open_for(&self, browser: &Browser, classes: &[&str]) -> (String, Page) {
+        let (id, xml) = self.request("/saml/acme/idp/sso", &[]);
+        let classes: String = classes
+            .iter()
+            .map(|class| format!("<saml:AuthnContextClassRef>{class}</saml:AuthnContextClassRef>"))
+            .collect();
+        let requested =
+            format!("<samlp:RequestedAuthnContext>{classes}</samlp:RequestedAuthnContext>");
+        let end = "</samlp:AuthnRequest>";
+        let xml = xml.replace(end, &format!("{requested}{end}"));
+        self.open_xml(browser, id, &xml).await
+    }
+
     /// Open the request over HTTP-Redirect; returns its id and where it led.
     async fn open(&self, browser: &Browser, flags: &[&str]) -> (String, Page) {
         let (id, xml) = self.request("/saml/acme/idp/sso", flags);
+        self.open_xml(browser, id, &xml).await
+    }
+
+    async fn open_xml(&self, browser: &Browser, id: String, xml: &str) -> (String, Page) {
         let url =
-            encode_redirect_binding(&self.app.url("/saml/acme/idp/sso"), &xml, Some("deep/link"))
+            encode_redirect_binding(&self.app.url("/saml/acme/idp/sso"), xml, Some("deep/link"))
                 .unwrap();
         (id, browser.open(&url).await.page())
     }
@@ -816,6 +837,73 @@ async fn a_signed_out_browser_signs_in_and_returns_to_the_service_provider() {
     // One request, one response.
     let again = browser.login(&login, &acme.owner.email, PASSWORD).await;
     assert_eq!(again.page().status, 400);
+
+    db.cleanup().await;
+}
+
+/// The authentication context class the assertion of `page` claims.
+fn class_of(page: &Page) -> String {
+    let xml = STANDARD
+        .decode(page.attr("input[name=SAMLResponse]", "value").unwrap())
+        .unwrap();
+    let xml = String::from_utf8(xml).unwrap();
+    let (_, rest) = xml.split_once("<saml:AuthnContextClassRef>").unwrap();
+    rest.split_once('<').unwrap().0.to_string()
+}
+
+#[tokio::test]
+async fn an_assertion_has_the_authentication_context_asked_for_or_there_is_none() {
+    let Some(db) = database("saml_authn_context").await else {
+        return;
+    };
+    let acme = Acme::new(&db).await;
+    let browser = Browser::new(&acme.app);
+    let smartcard = "urn:oasis:names:tc:SAML:2.0:ac:classes:SmartcardPKI";
+
+    // Nobody signs in for what cannot be had.
+    let (id, page) = acme.open_for(&browser, &[smartcard]).await;
+    assert_refused(&acme, &page, &id, STATUS_NO_AUTHN_CONTEXT).await;
+
+    let wanted = [smartcard, AUTHN_CONTEXT_PASSWORD];
+    let (id, login) = acme.open_for(&browser, &wanted).await;
+    let done = browser.login(&login, &acme.owner.email, PASSWORD).await;
+    let done = done.page();
+    acme.assertion(&done, &id).await.unwrap();
+    assert_eq!(class_of(&done), AUTHN_CONTEXT_PASSWORD);
+    let (_, page) = acme.open(&browser, &[]).await;
+    assert_eq!(class_of(&page), AUTHN_CONTEXT_PASSWORD_PROTECTED);
+
+    // The user has no second factor: not with this session, nor another.
+    let (id, page) = acme.open_for(&browser, &[AUTHN_CONTEXT_MFA]).await;
+    assert_refused(&acme, &page, &id, STATUS_NO_AUTHN_CONTEXT).await;
+    let another = Browser::new(&acme.app);
+    let (id, login) = acme.open_for(&another, &[AUTHN_CONTEXT_MFA]).await;
+    let done = another.login(&login, &acme.owner.email, PASSWORD).await;
+    assert_refused(&acme, &done.page(), &id, STATUS_NO_AUTHN_CONTEXT).await;
+
+    // With one, it is asked for though the browser is signed in.
+    let post = async |path: &str, body: Value| {
+        let request = acme.owner.api.post(acme.app.url(path)).json(&body);
+        let answer = request.send().await.unwrap();
+        assert_eq!(answer.status().as_u16(), 200, "{path}");
+        answer.json::<Value>().await.unwrap_or_default()
+    };
+    let enrolled = post("/auth/mfa/enroll", json!({ "password": PASSWORD })).await;
+    let secret = enrolled["secret"].as_str().unwrap().to_string();
+    let code = |ahead: i64| {
+        let at = Utc::now() + Duration::seconds(ahead);
+        generate_current_totp_code(&secret, at).unwrap()
+    };
+    post("/auth/mfa/confirm", json!({ "code": code(0) })).await;
+    let (id, login) = acme.open_for(&browser, &[AUTHN_CONTEXT_MFA]).await;
+    assert!(login.has("input[name=password]"), "{}", login.url);
+    let mfa = browser.login(&login, &acme.owner.email, PASSWORD).await;
+    let mfa = mfa.page();
+    assert!(mfa.has("input[name=code]"), "{}", mfa.url);
+    let done = browser.submit(&mfa, &[("code", &code(30))], None).await;
+    let done = done.page();
+    acme.assertion(&done, &id).await.unwrap();
+    assert_eq!(class_of(&done), AUTHN_CONTEXT_MFA);
 
     db.cleanup().await;
 }
