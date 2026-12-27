@@ -1,8 +1,8 @@
 //! Runtime templates for the hosted pages.
 //!
 //! The pages are rendered by `minijinja` (a sandboxed Jinja: no file
-//! system, no network, no code execution beyond the template language,
-//! with a fuel limit against runaway loops), from templates resolved in
+//! system, no network, no code execution beyond the part of the template
+//! language in [`template_language`]), from templates resolved in
 //! three layers: an organization's overrides, then the global overrides,
 //! then the built-in templates shipped in the binary. Any page — and the
 //! `base.html` layout they all extend — can be overridden per scope without
@@ -29,15 +29,19 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use minijinja::{AutoEscape, Environment, UndefinedBehavior};
+use minijinja::{AutoEscape, Environment};
 use scraper::{Html, Selector};
 use serde_json::{json, Value};
 
 use super::css::is_local_paint;
+use super::template_language;
 
-/// Template instructions a page render may spend (loop iterations, calls);
-/// generous for any sane page, fatal for an accidental infinite loop.
-const RENDER_FUEL: u64 = 200_000;
+/// Template instructions a page render may spend; generous for any sane
+/// page, fatal for nested loops that multiply.
+const RENDER_FUEL: u64 = 50_000;
+
+/// Largest page a template may produce.
+const MAX_PAGE_BYTES: usize = 512 * 1024;
 
 /// Largest template source accepted.
 pub const MAX_TEMPLATE_BYTES: usize = 64 * 1024;
@@ -182,10 +186,8 @@ impl PageTemplates {
 
 /// Compile the templates: built-ins, then each layer in order.
 pub fn environment(layers: &[&Overrides]) -> Result<PageTemplates, String> {
-    let mut env = Environment::new();
+    let mut env = template_language::environment(RENDER_FUEL);
     env.set_auto_escape_callback(|_| AutoEscape::Html);
-    env.set_undefined_behavior(UndefinedBehavior::Lenient);
-    env.set_fuel(Some(RENDER_FUEL));
     env.set_recursion_limit(64);
     for (name, source) in BUILT_IN {
         env.add_template(name, source)
@@ -197,6 +199,7 @@ pub fn environment(layers: &[&Overrides]) -> Result<PageTemplates, String> {
             if !overridable_template(name) {
                 return Err(format!("{name} cannot be overridden"));
             }
+            template_language::check(source).map_err(|e| format!("{name}: {e}"))?;
             env.add_template_owned(name.clone(), source.clone())
                 .map_err(|e| format!("{name}: {e}"))?;
             overridden.insert(name.clone());
@@ -210,7 +213,8 @@ pub fn render(templates: &PageTemplates, page: Page, context: &Value) -> Result<
     templates
         .env
         .get_template(page.template())
-        .and_then(|template| template.render(minijinja::Value::from_serialize(context)))
+        .map_err(|e| e.to_string())
+        .and_then(|template| template_language::render(&template, context, MAX_PAGE_BYTES))
         .map_err(|e| format!("{}: {e}", page.template()))
 }
 
@@ -1124,7 +1128,7 @@ mod tests {
             // Does not compile.
             r#"{% for x in %}"#,
             // Loops forever.
-            r#"{% for i in range(100000) %}{% for j in range(100000) %}x{% endfor %}{% endfor %}"#,
+            r#"{% for a in t %}{% for b in t %}{% for c in t %}{% endfor %}{% endfor %}{% endfor %}"#,
         ];
         for source in cases {
             assert!(
@@ -1134,6 +1138,31 @@ mod tests {
         }
         assert!(validate_override(&[], ("form_post.html", "x")).is_err());
         assert!(validate_override(&[], ("../../etc/passwd", "x")).is_err());
+    }
+
+    #[test]
+    fn a_page_has_a_largest_size() {
+        let login = |filler: &str| {
+            let filled = LOGIN_FORM.replacen("<form", &format!("{filler}<form"), 1);
+            login_layer(&filled)[0].1.clone()
+        };
+        let each = |bytes: usize| {
+            let filler = "x".repeat(bytes);
+            login(&format!("{{% for a in t %}}{filler}{{% endfor %}}"))
+        };
+        validate_override(&[], ("login.html", &each(1))).unwrap();
+        let problems = validate_override(&[], ("login.html", &each(50_000))).unwrap_err();
+        assert!(
+            problems[0].contains("larger than 524288 bytes"),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn the_built_in_templates_keep_to_the_language_of_overrides() {
+        for (name, source) in BUILT_IN {
+            assert_eq!(template_language::check(source), Ok(()), "{name}");
+        }
     }
 
     #[test]
