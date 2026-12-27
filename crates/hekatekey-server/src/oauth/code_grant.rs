@@ -16,9 +16,9 @@
 //! # What is issued
 //!
 //! - an access token (RFC 9068) whose `aud` is the requested resource(s)
-//!   (RFC 8707) or, without one, the deployment's audience; an OpenID
-//!   Connect grant also gets the deployment's audience so the token works
-//!   at UserInfo. Its API scopes are those of the grant the member's role
+//!   (RFC 8707) or, without one, the deployment's audience; UserInfo accepts
+//!   any OpenID Connect access token carrying the `openid` scope. Its API
+//!   scopes are those of the grant the member's role
 //!   holds now (`roleScopes`), at issue and at every refresh: the grant
 //!   itself keeps what was approved, and `scope` in the response says what
 //!   the token carries;
@@ -899,6 +899,11 @@ pub(crate) async fn oauth_client_refresh(
         return Err(OAuthError::invalid_grant("the refresh token is invalid"));
     };
     let status = &inspected.status;
+    if crate::keycloak::current().is_some_and(|realm| realm.org_id != status.family.org_id) {
+        return Err(OAuthError::invalid_grant(
+            "the refresh token was issued in another realm",
+        ));
+    }
     if client.client_id != status.family.client_id {
         return Err(OAuthError::invalid_grant(
             "the refresh token was issued to another client",

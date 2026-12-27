@@ -854,6 +854,36 @@ async fn impersonation_is_refused_unless_enabled() {
         claims["scope"], "reports:read",
         "capped by the client's own scopes"
     );
+
+    // A downscoped token keeps its downscoped marker across impersonation.
+    let (status, narrowed) = exchange(
+        app,
+        &[
+            ("subject_token", user.as_str()),
+            ("subject_token_type", ACCESS_TOKEN_TYPE),
+            ("scope", "reports:read"),
+        ],
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{narrowed}");
+    let narrowed_at = narrowed["access_token"].as_str().unwrap();
+    assert_eq!(claims_of(narrowed_at)["downscoped"], true);
+    let (status, _, reexchanged) = token_request(
+        app,
+        &[
+            ("grant_type", TOKEN_EXCHANGE),
+            ("subject_token", narrowed_at),
+            ("subject_token_type", ACCESS_TOKEN_TYPE),
+        ],
+        Some((&client_id, &secret)),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{reexchanged}");
+    let reexchanged_claims = claims_of(reexchanged["access_token"].as_str().unwrap());
+    assert_eq!(reexchanged_claims["downscoped"], true);
     world.db.cleanup().await;
 }
 

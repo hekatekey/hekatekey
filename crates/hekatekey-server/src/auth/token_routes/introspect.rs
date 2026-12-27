@@ -276,7 +276,9 @@ pub(super) async fn introspect_token(
             return Ok(inactive());
         };
         let family = &status.family;
-        if family.org_id != caller.org_id {
+        if family.org_id != caller.org_id
+            || crate::keycloak::current().is_some_and(|realm| realm.org_id != family.org_id)
+        {
             return Ok(inactive());
         }
         let own = lifetimes_of(auth, &family.client_id).await?;
@@ -579,8 +581,10 @@ pub(super) async fn revoke_token(
             .await
             .map_err(|e| OAuthError::server("revoking a token", e))?
         {
-            // A family is revocable by the client it was issued to.
-            if revoker.may_revoke(&status.family.client_id, status.family.org_id) {
+            // A family is revocable by the client it was issued to, within its realm.
+            if crate::keycloak::current().is_none_or(|realm| realm.org_id == status.family.org_id)
+                && revoker.may_revoke(&status.family.client_id, status.family.org_id)
+            {
                 let revoked = service
                     .refresh
                     .revoke_family(status.family.family_id, FamilyRevocationReason::Revoked)

@@ -134,6 +134,8 @@ struct TokenFacts {
     /// RFC 9396: what the token was granted for; an exchanged token never
     /// carries more.
     authorization_details: Option<Value>,
+    /// Whether this token (or one it was exchanged from) was downscoped.
+    downscoped: bool,
 }
 
 fn invalid_subject(why: &str) -> OAuthError {
@@ -409,7 +411,7 @@ pub(crate) async fn grant(
             config.access_token_alg(),
             outcome.grant,
             outcome.extras,
-            outcome.mode == "downscope",
+            outcome.mode == "downscope" || subject.downscoped,
         )
         .await
         .map_err(|e| OAuthError::server("minting an access token", e))?;
@@ -914,6 +916,7 @@ async fn access_token_facts(auth: &HekatekeyState, token: &str) -> Result<TokenF
         exp: claims.exp,
         role,
         authorization_details: claims.authorization_details.clone(),
+        downscoped: claims.downscoped,
     })
 }
 
@@ -1019,6 +1022,7 @@ async fn family_facts(
         jti: None,
         exp,
         role: Some(role),
+        downscoped: false,
     })
 }
 

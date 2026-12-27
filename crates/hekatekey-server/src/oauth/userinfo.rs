@@ -6,7 +6,7 @@
 //! A DPoP-bound token comes under the `DPoP` scheme with a proof for this
 //! request (RFC 9449 §7), and only so.
 //! It must be a token of an OpenID Connect grant (`openid` in its scope,
-//! issued to an OAuth client) for this deployment's audience, and still
+//! issued to an OAuth client), and still
 //! live: not revoked, its session (or offline grant) alive, the user still
 //! an active member. Failures answer RFC 6750 §3: `401` with
 //! `WWW-Authenticate: Bearer error="invalid_token"` for a bad token, `403`
