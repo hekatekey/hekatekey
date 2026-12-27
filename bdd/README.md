@@ -1,6 +1,6 @@
 # Hekatekey BDD Test Specification Catalog
 
-This directory contains the Behavior-Driven Development (Gherkin `.feature`) specification catalog covering Hekatekey's full product surface across all 8 functional domains.
+This directory contains the Behavior-Driven Development (Gherkin `.feature`) specification catalog covering Hekatekey's full product surface across all 9 functional domains.
 
 ## Catalog Index
 
@@ -30,6 +30,6 @@ The executable Rust BDD integration suite lives in `crates/hekatekey-server/test
 cargo test -p hekatekey-server --test bdd_e2e bdd_catalog_parses_cleanly
 
 # Execute all @bdd-live scenarios against real PostgreSQL:
-HEKATEKEY_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:55433/postgres \
+HEKATEKEY_TEST_DATABASE_URL=postgres://localhost/hekatekey_test \
   cargo test -p hekatekey-server --test bdd_e2e -- --nocapture
 ```

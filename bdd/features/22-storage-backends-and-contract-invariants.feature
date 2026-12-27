@@ -61,7 +61,8 @@ Feature: Storage Backends (PostgreSQL, MongoDB / Firestore Wire, DynamoDB) and S
 
   @edge-case
   Scenario: Maintain monotonic ordering of audit events and password history regardless of wall-clock skew
-    Given consecutive audit events and password updates written while wall-clock timestamps skew backward
+    Given an organization with audit logging and password history enabled
+    When consecutive audit events and password updates are written while wall-clock timestamps skew backward
     Then storage listing and password history checks should preserve causal order
 
   @negative @cross-tenant @security

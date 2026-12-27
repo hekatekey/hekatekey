@@ -107,10 +107,26 @@ impl<W> StepRegistry<W> {
         }
         matched.ok_or_else(|| {
             format!(
-                "unbound BDD step at {}:{} -> {} {}",
-                step.line, step.line, step.raw_keyword, step.text
+                "unbound BDD step at line {} -> {} {}",
+                step.line, step.raw_keyword, step.text
             )
         })
+    }
+
+    pub fn validate_scenario(&self, scenario: &Scenario) -> Result<(), String> {
+        for step in &scenario.steps {
+            self.resolve(step).map_err(|e| {
+                format!(
+                    "[{} — {}] {}:{} {}",
+                    scenario.file.display(),
+                    scenario.name,
+                    step.line,
+                    step.raw_keyword,
+                    e
+                )
+            })?;
+        }
+        Ok(())
     }
 
     pub async fn run_scenario(&self, scenario: &Scenario, world: &mut W) -> Result<(), String> {

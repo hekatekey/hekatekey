@@ -34,7 +34,7 @@ Feature: Organizations, Invitations, Roles, Owner Protection, API Keys, and Cros
   # ── Invitations ─────────────────────────────────────────────────────────
 
   @happy-path @bdd-live
-  Scenario: Create, preview, accept as a new user, and revoke invitations
+  Scenario: Create, preview, accept as a new user, and prevent replay of invitations
     Given a signed-in "Admin" "admin@acme.test" in organization "Acme"
     When "admin@acme.test" calls POST "/organizations/current/invitations" for "newbie@acme.test" with role "member"
     Then the response status should be 201

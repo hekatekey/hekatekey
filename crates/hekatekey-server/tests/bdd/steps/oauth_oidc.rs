@@ -4,10 +4,9 @@
 //! and Dynamic Client Registration).
 
 use hekatekey_identity::audit::{AuditEventType, AuditQuery};
-use hekatekey_server::testing::{self, oauth, oidc, Stored};
+use hekatekey_server::testing::{oauth, oidc};
 use reqwest::header::{CACHE_CONTROL, LOCATION, PRAGMA};
 use serde_json::json;
-use uuid::Uuid;
 
 use crate::bdd::runner::StepRegistry;
 use crate::bdd::world::{BddWorld, RegisteredClient, DEFAULT_PASS};
@@ -560,16 +559,18 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
                     "server_unsealed" => AuditEventType::ServerUnsealed,
                     other => return Err(format!("unmapped audit event type '{other}'")),
                 };
-                let events =
-                    w.db.storage()
-                        .audit
-                        .list(&AuditQuery {
-                            event_type: Some(event_type),
-                            limit: Some(50),
-                            ..AuditQuery::default()
-                        })
-                        .await
-                        .map_err(|e| format!("audit query failed: {e}"))?;
+                let events = w
+                    .app()
+                    .state
+                    .storage()
+                    .audit
+                    .list(&AuditQuery {
+                        event_type: Some(event_type),
+                        limit: Some(50),
+                        ..AuditQuery::default()
+                    })
+                    .await
+                    .map_err(|e| format!("audit query failed: {e}"))?;
                 if events.events.is_empty() {
                     return Err(format!("expected audit event '{}', found none", args[0]));
                 }
@@ -728,7 +729,7 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
                         return Err(format!("register resource {r}: {st} {b}"));
                     }
                 }
-                let (_, key) =
+                let (cid, key) =
                     oauth::create_api_key(w.app(), &owner, json!(["reports:read"])).await;
                 let (st, _, tok) = oauth::token_request(
                     w.app(),
@@ -737,32 +738,14 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
                         ("scope", "reports:read"),
                         ("resource", &res),
                     ],
-                    Some((key.split('_').nth(2).unwrap(), &oauth::secret_of(&key))),
+                    Some((&cid, &oauth::secret_of(&key))),
                     None,
                 )
                 .await;
-                // Fallback: use client_id returned from create_api_key directly
-                let at = if st == 200 {
-                    tok["access_token"].as_str().unwrap().to_string()
-                } else {
-                    let (cid, key2) =
-                        oauth::create_api_key(w.app(), &owner, json!(["reports:read"])).await;
-                    let (st2, _, tok2) = oauth::token_request(
-                        w.app(),
-                        &[
-                            ("grant_type", "client_credentials"),
-                            ("scope", "reports:read"),
-                            ("resource", &res),
-                        ],
-                        Some((&cid, &oauth::secret_of(&key2))),
-                        None,
-                    )
-                    .await;
-                    if st2 != 200 {
-                        return Err(format!("mint AT_ACME failed: {st2} {tok2}"));
-                    }
-                    tok2["access_token"].as_str().unwrap().to_string()
-                };
+                if st != 200 {
+                    return Err(format!("mint AT_ACME failed: {st} {tok}"));
+                }
+                let at = tok["access_token"].as_str().unwrap().to_string();
                 w.strings.insert("AT_ACME".into(), at);
                 Ok(())
             })
@@ -1190,12 +1173,24 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
         |w, _| {
             Box::pin(async move {
                 let keys = w.last_body["keys"].as_array().ok_or("missing keys array")?;
+                if keys.is_empty() {
+                    return Err("JWKS keys array is empty".into());
+                }
                 for k in keys {
-                    let kid = k["kid"].as_str().unwrap_or("");
-                    if kid.is_empty() {
-                        return Err(format!("JWK missing kid: {k}"));
+                    let jwk: hekatekey_identity::signing_key::Jwk =
+                        serde_json::from_value(k.clone())
+                            .map_err(|e| format!("deserialize JWK failed: {e} ({k})"))?;
+                    let computed = hekatekey_identity::signing_key::thumbprint(&jwk)
+                        .ok_or_else(|| format!("unsupported JWK type for thumbprint: {k}"))?;
+                    if jwk.kid != computed {
+                        return Err(format!(
+                            "JWK kid `{}` does not match RFC 7638 thumbprint `{computed}` for alg={}",
+                            jwk.kid, jwk.alg
+                        ));
                     }
                 }
+                w.tokens
+                    .insert("jwks_before_seal".into(), w.last_body["keys"].clone());
                 Ok(())
             })
         },
@@ -1223,6 +1218,16 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
                     return Err(format!(
                         "expected >=5 keys while sealed, got {}",
                         keys.len()
+                    ));
+                }
+                let before = w
+                    .tokens
+                    .get("jwks_before_seal")
+                    .ok_or("missing pre-restart JWKS snapshot")?;
+                if &w.last_body["keys"] != before {
+                    return Err(format!(
+                        "sealed JWKS differed from pre-restart JWKS:\nbefore: {before}\nafter:  {}",
+                        w.last_body["keys"]
                     ));
                 }
                 Ok(())
@@ -1287,14 +1292,24 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
         |w, _| {
             Box::pin(async move {
                 let owner = w.users["owner-a@acme.test"].client.clone();
-                let url = w.app().url("/admin/resources");
-                w.send(
+                let post_url = w.app().url("/admin/resources");
+                let (post_st, _, post_body) = oauth::call(
                     owner
-                        .post(url)
+                        .post(post_url)
                         .header("sec-fetch-site", "same-origin")
                         .json(&json!({ "resource": "https://unauth.acme.test", "name": "Unauth" })),
                 )
                 .await;
+                if post_st != 403 {
+                    return Err(format!(
+                        "expected POST /admin/resources by non-operator to fail with 403, got {post_st} {post_body}"
+                    ));
+                }
+                let delete_url = w
+                    .app()
+                    .url("/admin/resources?resource=https%3A%2F%2Fglobal.acme.test%2Fapi");
+                w.send(owner.delete(delete_url).header("sec-fetch-site", "same-origin"))
+                    .await;
                 Ok(())
             })
         },
@@ -1308,6 +1323,7 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
                 let (cid, key) =
                     oauth::create_api_key(w.app(), &owner, json!(["reports:read"])).await;
                 let secret = oauth::secret_of(&key);
+                let mut issued = Vec::new();
                 for res in [&args[0], &args[1]] {
                     let (st, hdrs, tok) = oauth::token_request(
                         w.app(),
@@ -1323,12 +1339,14 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
                     if st != 200 {
                         return Err(format!("resource token for {res} failed: {st} {tok}"));
                     }
-                    let claims = oauth::claims_of(tok["access_token"].as_str().unwrap());
-                    if claims["aud"].as_str() != Some(res.as_str()) {
-                        return Err(format!("expected aud '{res}', got {:?}", claims["aud"]));
-                    }
+                    let access_token = tok["access_token"]
+                        .as_str()
+                        .ok_or("missing access_token")?
+                        .to_string();
+                    issued.push(json!({ "resource": res, "accessToken": access_token }));
                     w.record_response(st, hdrs, tok.to_string());
                 }
+                w.tokens.insert("resource_tokens".into(), json!(issued));
                 w.strings.insert("acme_key_cid".into(), cid);
                 w.strings.insert("acme_key_secret".into(), secret);
                 Ok(())
@@ -1338,7 +1356,30 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
 
     reg.then(
         r#"^the issued access token "aud" claim should match the requested resource$"#,
-        |_w, _| Box::pin(async move { Ok(()) }),
+        |w, _| {
+            Box::pin(async move {
+                let issued = w
+                    .tokens
+                    .get("resource_tokens")
+                    .and_then(|v| v.as_array())
+                    .ok_or("no issued resource tokens recorded")?;
+                if issued.is_empty() {
+                    return Err("issued resource tokens list is empty".into());
+                }
+                for entry in issued {
+                    let expected = entry["resource"].as_str().ok_or("missing resource")?;
+                    let token = entry["accessToken"].as_str().ok_or("missing accessToken")?;
+                    let claims = oauth::claims_of(token);
+                    if claims["aud"].as_str() != Some(expected) {
+                        return Err(format!(
+                            "expected aud '{expected}', got {:?}",
+                            claims["aud"]
+                        ));
+                    }
+                }
+                Ok(())
+            })
+        },
     );
 
     reg.when(
@@ -1665,8 +1706,6 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
             })
         },
     );
-
-    let _ = (testing::default_test_settings, Uuid::nil);
 }
 
 async fn complete_auth_code_flow(

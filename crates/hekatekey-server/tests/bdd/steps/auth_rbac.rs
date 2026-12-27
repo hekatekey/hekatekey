@@ -269,9 +269,16 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
                 )
                 .await;
                 if w.last_status == 200 {
+                    if let Some(tok) = oauth::session_from(&w.last_headers) {
+                        w.strings.insert(
+                            "last_session_cookie".into(),
+                            format!("hekatekey_session={tok}"),
+                        );
+                    }
                     if let Some(u) = w.users.get_mut(&email) {
                         u.client = client;
                     }
+                    w.last_user = Some(email);
                 }
                 Ok(())
             })
@@ -279,12 +286,18 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
     );
 
     reg.when(
-        r#"^"([^"]+)" requests GET "/auth/me" with the (?:revoked )?session cookie$"#,
+        r#"^"([^"]+)" requests GET "/auth/me" with the (revoked )?session cookie$"#,
         |w, args| {
             Box::pin(async move {
                 let email = args[0].clone();
+                let is_revoked = !args[1].is_empty();
                 let url = w.app().url("/auth/me");
-                if let Some(raw_cookie) = w.strings.get("revoked_cookie").cloned() {
+                if is_revoked {
+                    let raw_cookie = w
+                        .strings
+                        .get("revoked_cookie")
+                        .cloned()
+                        .ok_or("revoked_cookie was not captured before logout")?;
                     w.send(
                         reqwest::Client::new()
                             .get(url)
@@ -322,7 +335,11 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
         r#"^a request is sent to POST "/auth/logout" with the session cookie and header "Sec-Fetch-Site: cross-site"$"#,
         |w, _| {
             Box::pin(async move {
-                let client = w.users.values().next().unwrap().client.clone();
+                let email = w
+                    .last_user
+                    .clone()
+                    .ok_or("no active user recorded for CSRF logout check")?;
+                let client = w.users[&email].client.clone();
                 let url = w.app().url("/auth/logout");
                 w.send(client.post(url).header("sec-fetch-site", "cross-site"))
                     .await;
@@ -335,7 +352,11 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
         r#"^a request is sent to POST "/auth/password" with the session cookie and mismatched "Origin" and "Host" headers$"#,
         |w, _| {
             Box::pin(async move {
-                let client = w.users.values().next().unwrap().client.clone();
+                let email = w
+                    .last_user
+                    .clone()
+                    .ok_or("no active user recorded for CSRF password check")?;
+                let client = w.users[&email].client.clone();
                 let url = w.app().url("/auth/password");
                 w.send(
                     client
@@ -434,6 +455,7 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
         r#"^"([^"]+)" calls POST "/invitations/\{token\}/accept" with a valid password and displayName "([^"]+)"$"#,
         |w, args| {
             Box::pin(async move {
+                let email = args[0].clone();
                 let tok = w.strings["invitation_token"].clone();
                 let url = w.app().url(&format!("/invitations/{tok}/accept"));
                 let client = oauth::browser();
@@ -444,6 +466,23 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
                         .json(&json!({ "password": DEFAULT_PASS, "displayName": args[1] })),
                 )
                 .await;
+                if w.last_status == 200 {
+                    let uid = oauth::user_id(&w.last_body);
+                    let oid = oauth::org_id(&w.last_body);
+                    w.users.insert(
+                        email.clone(),
+                        super::super::world::UserSession {
+                            email: email.clone(),
+                            password: DEFAULT_PASS.to_string(),
+                            user_id: uid,
+                            org_id: oid,
+                            client,
+                            totp_secret: None,
+                            backup_codes: Vec::new(),
+                        },
+                    );
+                    w.last_user = Some(email);
+                }
                 Ok(())
             })
         },
@@ -853,6 +892,22 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
                     || org != Some(args[2].as_str())
                 {
                     return Err(format!("unexpected accept response: {}", w.last_body));
+                }
+                let invited_client = w
+                    .users
+                    .get(&args[0])
+                    .ok_or_else(|| format!("invited user `{}` session not stored", args[0]))?
+                    .client
+                    .clone();
+                let (st, _, profile) =
+                    oauth::call(invited_client.get(w.app().url("/auth/profile"))).await;
+                if st != 200 {
+                    return Err(format!("GET /auth/profile for invited user failed: {st} {profile}"));
+                }
+                if profile["emailVerified"].as_bool() != Some(false) {
+                    return Err(format!(
+                        "expected emailVerified=false after invitation accept, got profile: {profile}"
+                    ));
                 }
                 Ok(())
             })

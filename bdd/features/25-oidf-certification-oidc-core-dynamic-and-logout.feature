@@ -10,7 +10,7 @@ Feature: OpenID Foundation Certification — OIDC Core (Config, Basic, Form Post
 
   # ── OIDC Core Config, Basic & Form Post OP Certification Modules ────────
 
-  @happy-path @oidf-certification
+  @happy-path
   Scenario: Pass OIDC Discovery, POST /oauth/authorize, unknown parameters, alternate scope order, display, locales, login_hint, and voluntary acr_values
     When a client fetches GET "/.well-known/openid-configuration"
     Then "issuer" must match the discovery base URL exactly with no trailing slash mismatch
@@ -18,7 +18,7 @@ Feature: OpenID Foundation Certification — OIDC Core (Config, Basic, Form Post
     When a client initiates authorization via POST "/oauth/authorize" with Content-Type "application/x-www-form-urlencoded", unrecognized extra parameter "extra=foo", reversed scope order "email profile openid", "login_hint=alice@acme.test", "display=popup", "claims_locales=en-US", unsupported "ui_locales=xx-XX", and voluntary "acr_values=urn:unknown:acr"
     Then the authorization request must succeed without error and issue a valid authorization code and ID token carrying "kid" present in JWKS
 
-  @happy-path @edge-case @oidf-certification
+  @happy-path @edge-case
   Scenario: Support authorization code flow without nonce, confidential PKCE nonce exception, and reject unsolicited code_verifier
     When a client initiates GET "/oauth/authorize" with PKCE S256 and NO "nonce" parameter
     Then authorization must succeed and the issued ID token must omit the "nonce" claim
@@ -28,7 +28,7 @@ Feature: OpenID Foundation Certification — OIDC Core (Config, Basic, Form Post
     When that same client sends an unsolicited "code_verifier" for a code issued without a "code_challenge"
     Then POST "/oauth/token" must reject the downgrade attempt with 400 "invalid_grant"
 
-  @happy-path @edge-case @oidf-certification
+  @happy-path @edge-case
   Scenario: Enforce prompt=none logged-in success, prompt=login auth_time refresh, prompt=consent re-prompt, max_age=1, max_age=10000, default_max_age, and require_auth_time
     Given "alice@acme.test" has an active session with prior consent for "web-app" and auth_time T0
     When "web-app" calls GET "/oauth/authorize" with "prompt=none" and valid "id_token_hint" matching Alice
@@ -44,7 +44,7 @@ Feature: OpenID Foundation Certification — OIDC Core (Config, Basic, Form Post
     Given a client registered with "require_auth_time": true or "default_max_age": 3600
     Then every ID token issued to that client must include "auth_time"
 
-  @happy-path @oidf-certification
+  @happy-path
   Scenario: Enforce OIDC claims parameter, individual scope-to-claim mappings, POST UserInfo Bearer header, RS256 ID/UserInfo signing, and non-OIDC code flow
     Given "alice@acme.test" has profile, email, address, and phone attributes populated
     When a client requests GET "/oauth/authorize" with OIDC JSON parameter "claims" requesting essential "email" in id_token and essential "name" in userinfo plus an unknown claim
@@ -58,7 +58,7 @@ Feature: OpenID Foundation Certification — OIDC Core (Config, Basic, Form Post
     When a client completes authorization WITHOUT scope "openid"
     Then the token response must omit "id_token"
 
-  @negative @security @oidf-certification
+  @negative @security
   Scenario: Enforce OP-Response-Missing, OP-OAuth-2nd-30s replay revocation, form_post error HTML escaping, and client_secret_post auth on code redemption
     When "web-app" calls GET "/oauth/authorize" omitting "response_type"
     Then the server must redirect with error "invalid_request", echoed "state", and "iss"
@@ -72,7 +72,7 @@ Feature: OpenID Foundation Certification — OIDC Core (Config, Basic, Form Post
 
   # ── OIDC Dynamic OP & 3rd-Party Initiated Login Certification Modules ───
 
-  @happy-path @negative @oidf-certification
+  @happy-path @negative
   Scenario: Enforce OIDC Dynamic OP redirect_uri rules (missing, query OK/mismatch/added, case sensitivity, fragment rejection) and metadata URIs
     Given a client registered with redirect_uri "https://rp.acme.test/Callback?dummy1=lorem&dummy2=ipsum"
     When the client calls GET "/oauth/authorize" with that exact redirect_uri
@@ -86,7 +86,7 @@ Feature: OpenID Foundation Certification — OIDC Core (Config, Basic, Form Post
     When a client registers a non-HTTPS "initiate_login_uri" (OP-3rd_party-init-login-nohttps)
     Then registration must fail with 400 "invalid_client_metadata"
 
-  @happy-path @negative @oidf-certification
+  @happy-path @negative
   Scenario: Support remote jwks_uri with RP key rotation refetch and remote HTTPS request_uri verification
     Given a confidential client registered with HTTPS "jwks_uri" and registered "request_uris"
     When the client rotates its signing key at "jwks_uri" to a new "kid" and submits a refresh_token grant with "private_key_jwt" signed by the new key
@@ -98,7 +98,7 @@ Feature: OpenID Foundation Certification — OIDC Core (Config, Basic, Form Post
 
   # ── OIDC RP-Initiated, Front-Channel, Back-Channel Logout & Session Mgmt ─
 
-  @happy-path @negative @oidf-certification
+  @happy-path @negative
   Scenario: Pass all OIDC RP-Initiated Logout certification matrix variations including form-encoded POST logout
     Given "alice@acme.test" is signed in to "web-app" with registered post_logout_redirect_uri "https://app.acme.test/bye"
     When the browser submits form-encoded POST "/oauth/logout" with valid "id_token_hint", "post_logout_redirect_uri", and "state=p1"
@@ -110,7 +110,7 @@ Feature: OpenID Foundation Certification — OIDC Core (Config, Basic, Form Post
     When GET "/oauth/logout" is called with "post_logout_redirect_uri" and NO "id_token_hint" or "client_id", or with an extra "?query_added=1" on the URI, or with a modified/alg=none "id_token_hint"
     Then the server must NEVER redirect back to the RP
 
-  @happy-path @negative @oidf-certification
+  @happy-path @negative
   Scenario: Pass OIDC Front-Channel Logout, Back-Channel Logout, and Session Management discovery, registration, and protocol certification modules
     When a client fetches GET "/.well-known/openid-configuration"
     Then it must advertise "frontchannel_logout_supported", "frontchannel_logout_session_supported", "backchannel_logout_supported", "backchannel_logout_session_supported", and HTTPS "check_session_iframe"

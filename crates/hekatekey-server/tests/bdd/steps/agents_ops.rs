@@ -1,19 +1,34 @@
 //! Step definitions for AI agents, seal/unseal + ML-KEM-768, dedicated
 //! metrics listener, and request correlation / W3C tracing (`11`, `20`, `21`).
 
+use std::sync::Once;
+
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::seal::{HybridMlKem768KeyProvider, KeyProvider, MlKem768Keypair, RootKey};
 use hekatekey_identity::token::TokenSubjectKind;
-use hekatekey_server::telemetry::{extract_trace_context, inject_trace_context};
-use hekatekey_server::testing::oauth;
-use opentelemetry::trace::{TraceContextExt, TracerProvider as _};
+use hekatekey_server::testing::{oauth, tls};
+use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::SdkTracerProvider;
-use reqwest::header::{HeaderMap, HeaderValue, CACHE_CONTROL, CONTENT_TYPE};
+use reqwest::header::{HeaderValue, CACHE_CONTROL, CONTENT_TYPE};
 use serde_json::json;
-use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::layer::SubscriberExt;
 use uuid::Uuid;
+
+static INIT_OTEL_TRACING: Once = Once::new();
+
+fn ensure_otel_tracing_installed() {
+    INIT_OTEL_TRACING.call_once(|| {
+        opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
+        let provider = SdkTracerProvider::builder().build();
+        let tracer = provider.tracer("hekatekey-bdd");
+        let subscriber =
+            tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(tracer));
+        let _ = tracing::subscriber::set_global_default(subscriber);
+        // Keep provider alive for the test binary lifetime so spans remain valid.
+        std::mem::forget(provider);
+    });
+}
 
 use super::super::runner::StepRegistry;
 use super::super::world::{BddWorld, DEFAULT_PASS, UNSEAL_PASSPHRASE};
@@ -525,6 +540,7 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
             Box::pin(async move {
                 let metric = &args[0];
                 let audit_event = &args[1];
+                w.start_metrics_listener().await;
                 let metrics_url = format!("{}/metrics", w.metrics_base.as_ref().unwrap());
                 let metrics_text = reqwest::Client::new()
                     .get(metrics_url)
@@ -815,7 +831,16 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
 
     reg.given(
         r#"^the server runs with public listener on port P and no "--metrics-bind" configured$"#,
-        |_w, _| Box::pin(async move { Ok(()) }),
+        |w, _| {
+            Box::pin(async move {
+                if w.metrics_base.is_some() {
+                    return Err(
+                        "metrics listener should not be active before --metrics-bind".into(),
+                    );
+                }
+                Ok(())
+            })
+        },
     );
 
     reg.when(
@@ -853,20 +878,27 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
         r#"^the server runs with public listener on port P and dedicated "--metrics-bind" on loopback port M$"#,
         |w, _| {
             Box::pin(async move {
-                if w.metrics_base.is_none() {
-                    return Err("dedicated metrics listener was not started".into());
-                }
-                // Generate genuine traffic (1 token mint + 1 auth failure) so labeled metric
-                // families emit live samples and we can verify zero PII/secret leakage.
+                w.start_metrics_listener().await;
+                // Generate genuine traffic across static and parameterized routes so every
+                // metric family emits live samples and we can assert zero PII/secret/UUID leaks.
                 w.ensure_user("metrics-probe@acme.test", "MetricsOrg", DEFAULT_PASS)
                     .await;
                 let probe = w.users["metrics-probe@acme.test"].client.clone();
-                let _ = oauth::call(
+                let user_id = w.users["metrics-probe@acme.test"].user_id.clone();
+                let org_id = w.users["metrics-probe@acme.test"].org_id.clone();
+
+                let (tok_st, _, tok_body) = oauth::call(
                     probe
                         .post(w.app().url("/auth/token"))
                         .header("sec-fetch-site", "same-origin"),
                 )
                 .await;
+                if tok_st != 200 {
+                    return Err(format!("metrics probe /auth/token failed: {tok_st} {tok_body}"));
+                }
+                let access_token = tok_body["access_token"].as_str().unwrap_or("").to_string();
+                let refresh_token = tok_body["refresh_token"].as_str().unwrap_or("").to_string();
+
                 let _ = oauth::call(
                     reqwest::Client::new()
                         .post(w.app().url("/auth/login"))
@@ -877,6 +909,36 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
                         })),
                 )
                 .await;
+
+                // Exercise a parameterized route and increment the agent kill switch metric.
+                let key = oauth::DpopKey::generate();
+                let agent = oauth::create_agent(w.app(), &probe, &key, json!({})).await;
+                let agent_id = agent["agentId"].as_str().unwrap_or("").to_string();
+                let (dis_st, _, dis_body) = oauth::call(
+                    probe
+                        .post(
+                            w.app()
+                                .url(&format!("/organizations/current/agents/{agent_id}/disable")),
+                        )
+                        .header("sec-fetch-site", "same-origin")
+                        .json(&json!({ "reason": "metrics probe" })),
+                )
+                .await;
+                if dis_st != 200 {
+                    return Err(format!("metrics probe disable agent failed: {dis_st} {dis_body}"));
+                }
+
+                w.tokens.insert(
+                    "metrics_sensitive".into(),
+                    json!({
+                        "email": "metrics-probe@acme.test",
+                        "orgId": org_id,
+                        "userId": user_id,
+                        "agentId": agent_id,
+                        "accessToken": access_token,
+                        "refreshToken": refresh_token,
+                    }),
+                );
                 Ok(())
             })
         },
@@ -948,14 +1010,44 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
         |w, _| {
             Box::pin(async move {
                 let text = &w.last_text;
-                if text.contains('@')
-                    || text.contains("organization=")
-                    || text.contains("password")
-                    || text.contains("secret")
-                    || !text.ends_with("# EOF\n")
-                {
+                for expected_template in [
+                    r#"route="/auth/token""#,
+                    r#"route="/organizations/current/agents/{agent_id}/disable""#,
+                ] {
+                    if !text.contains(expected_template) {
+                        return Err(format!(
+                            "expected normalized route template `{expected_template}` in OpenMetrics output:\n{text}"
+                        ));
+                    }
+                }
+                let sensitive = w
+                    .tokens
+                    .get("metrics_sensitive")
+                    .ok_or("missing metrics_sensitive probe data")?;
+                let forbidden: Vec<(&str, &str)> = vec![
+                    ("email", sensitive["email"].as_str().unwrap_or("")),
+                    ("orgId", sensitive["orgId"].as_str().unwrap_or("")),
+                    ("userId", sensitive["userId"].as_str().unwrap_or("")),
+                    ("agentId", sensitive["agentId"].as_str().unwrap_or("")),
+                    ("accessToken", sensitive["accessToken"].as_str().unwrap_or("")),
+                    ("refreshToken", sensitive["refreshToken"].as_str().unwrap_or("")),
+                    ("refresh_prefix", "wsr_"),
+                    ("jwt_prefix", "eyJ"),
+                    ("at_sign", "@"),
+                    ("organization_label", "organization="),
+                    ("password_word", "password"),
+                    ("secret_word", "secret"),
+                ];
+                for (label, needle) in forbidden {
+                    if !needle.is_empty() && text.contains(needle) {
+                        return Err(format!(
+                            "metrics output leaked forbidden `{label}` (`{needle}`):\n{text}"
+                        ));
+                    }
+                }
+                if !text.ends_with("# EOF\n") {
                     return Err(format!(
-                        "metrics output failed hygiene/OpenMetrics check:\n{text}"
+                        "metrics output missing OpenMetrics `# EOF` terminator:\n{text}"
                     ));
                 }
                 Ok(())
@@ -1040,9 +1132,30 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
                     .unwrap_or("")
                     .to_string();
 
+                let r4 = client
+                    .get(&url)
+                    .header(
+                        "X-Request-Id",
+                        HeaderValue::from_bytes(b"bad\tcontrol").unwrap(),
+                    )
+                    .send()
+                    .await
+                    .expect("get with control-char req id");
+                let id4 = r4
+                    .headers()
+                    .get("x-request-id")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+
                 w.tokens.insert(
                     "generated_request_ids".into(),
-                    json!({ "absent": id1, "tooLong": id2, "invalid": id3, "rejectedLong": too_long }),
+                    json!({
+                        "absent": id1,
+                        "tooLong": id2,
+                        "invalidSpace": id3,
+                        "invalidControl": id4,
+                    }),
                 );
                 Ok(())
             })
@@ -1054,7 +1167,8 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
         |w, _| {
             Box::pin(async move {
                 let ids = &w.tokens["generated_request_ids"];
-                for field in ["absent", "tooLong", "invalid"] {
+                let mut seen = std::collections::HashSet::new();
+                for field in ["absent", "tooLong", "invalidSpace", "invalidControl"] {
                     let raw = ids[field].as_str().unwrap_or("");
                     let parsed = Uuid::parse_str(raw)
                         .map_err(|e| format!("{field} X-Request-Id `{raw}` is not a UUID: {e}"))?;
@@ -1064,11 +1178,11 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
                             parsed.get_version_num()
                         ));
                     }
-                }
-                if ids["absent"] == ids["tooLong"] || ids["tooLong"] == ids["invalid"] {
-                    return Err(format!(
-                        "expected distinct freshly generated UUIDv7s: {ids}"
-                    ));
+                    if !seen.insert(raw.to_string()) {
+                        return Err(format!(
+                            "expected distinct freshly generated UUIDv7s: {ids}"
+                        ));
+                    }
                 }
                 Ok(())
             })
@@ -1079,19 +1193,77 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
         r#"^a client sends a valid W3C "traceparent" header$"#,
         |w, _| {
             Box::pin(async move {
+                ensure_otel_tracing_installed();
+
+                // Spin up a real local HTTPS capture server serving a client's jwks_uri so
+                // POST /oauth/token triggers a genuine server outbound HTTPS request.
+                let capture = tls::TestHttps::start().await;
+                let client_key = oauth::DpopKey::generate();
+                let mut pub_jwk = client_key.public_jwk();
+                pub_jwk["kid"] = json!("trace-k1");
+                capture.set("/jwks", tls::Route::json(&json!({ "keys": [pub_jwk] })));
+                let jwks_url = capture.url("/jwks");
+                let outbound = capture.outbound();
+                w.start_unsealed_with_outbound(outbound).await;
+
+                w.ensure_user("trace-owner@acme.test", "TraceOrg", DEFAULT_PASS)
+                    .await;
+                let owner = w.users["trace-owner@acme.test"].client.clone();
+                let oid = w.orgs["TraceOrg"].clone();
+                let (st, _, created) = oauth::call(
+                    owner
+                        .post(w.app().url(&format!("/admin/organizations/{oid}/clients")))
+                        .header("sec-fetch-site", "same-origin")
+                        .json(&json!({
+                            "grant_types": ["client_credentials"],
+                            "response_types": [],
+                            "scope": "reports:read",
+                            "token_endpoint_auth_method": "private_key_jwt",
+                            "jwks_uri": jwks_url,
+                        })),
+                )
+                .await;
+                if st != 201 {
+                    return Err(format!("register trace client failed: {st} {created}"));
+                }
+                let client_id = created["clientId"]
+                    .as_str()
+                    .ok_or("missing clientId")?
+                    .to_string();
+                let issuer = w.app().base.clone();
+                let assertion = client_key.sign(
+                    &json!({ "alg": "ES256", "kid": "trace-k1", "typ": "JWT" }),
+                    &json!({
+                        "iss": client_id,
+                        "sub": client_id,
+                        "aud": issuer,
+                        "iat": Utc::now().timestamp(),
+                        "exp": Utc::now().timestamp() + 120,
+                        "jti": Uuid::new_v4().to_string(),
+                    }),
+                );
+
                 let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
                 let parent_span_id = "00f067aa0ba902b7";
                 let traceparent = format!("00-{trace_id}-{parent_span_id}-01");
-                let url = w.app().url("/.well-known/jwks.json");
+                let token_url = w.app().url("/oauth/token");
                 w.send(
                     reqwest::Client::new()
-                        .get(url)
+                        .post(token_url)
                         .header("traceparent", &traceparent)
-                        .header("tracestate", "vendor=hekatekey"),
+                        .header("tracestate", "vendor=hekatekey")
+                        .form(&[
+                            ("grant_type", "client_credentials"),
+                            ("scope", "reports:read"),
+                            ("client_assertion_type", oauth::JWT_BEARER),
+                            ("client_assertion", assertion.as_str()),
+                        ]),
                 )
                 .await;
                 w.strings.insert("trace_id".into(), trace_id.to_string());
-                w.strings.insert("traceparent".into(), traceparent);
+                w.strings
+                    .insert("parent_span_id".into(), parent_span_id.to_string());
+                w.capture_https = Some(capture);
                 Ok(())
             })
         },
@@ -1102,50 +1274,51 @@ pub fn register(reg: &mut StepRegistry<BddWorld>) {
         |w, _| {
             Box::pin(async move {
                 if w.last_status != 200 {
-                    return Err(format!("expected 200 on traced request, got {}", w.last_status));
-                }
-                opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
-                let trace_id = w.strings["trace_id"].clone();
-                let traceparent = w.strings["traceparent"].clone();
-
-                let mut incoming = HeaderMap::new();
-                incoming.insert("traceparent", HeaderValue::from_str(&traceparent).unwrap());
-                incoming.insert("tracestate", HeaderValue::from_static("vendor=hekatekey"));
-
-                let extracted = extract_trace_context(&incoming);
-                let extracted_span = extracted.span();
-                let sc = extracted_span.span_context();
-                if !sc.is_valid() || sc.trace_id().to_string() != trace_id {
-                    return Err(format!("failed to extract valid trace_id `{trace_id}`"));
-                }
-
-                let provider = SdkTracerProvider::builder().build();
-                let tracer = provider.tracer("hekatekey-bdd");
-                let subscriber = tracing_subscriber::registry()
-                    .with(tracing_opentelemetry::layer().with_tracer(tracer));
-
-                let mut outbound = HeaderMap::new();
-                tracing::subscriber::with_default(subscriber, || {
-                    let span = tracing::info_span!("bdd.outbound");
-                    let _ = span.set_parent(extracted.clone());
-                    let _enter = span.enter();
-                    inject_trace_context(&mut outbound);
-                });
-                let _ = provider.shutdown();
-
-                let injected = outbound
-                    .get("traceparent")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
-                if !injected.starts_with(&format!("00-{trace_id}-")) {
                     return Err(format!(
-                        "expected outbound traceparent starting with 00-{trace_id}-, got `{injected}`"
+                        "expected 200 from traced POST /oauth/token, got {} {}",
+                        w.last_status, w.last_text
                     ));
                 }
-                if outbound.get("tracestate").and_then(|v| v.to_str().ok())
-                    != Some("vendor=hekatekey")
-                {
-                    return Err("expected outbound tracestate `vendor=hekatekey`".into());
+                let capture = w
+                    .capture_https
+                    .as_ref()
+                    .ok_or("missing local HTTPS capture server")?;
+                let reqs = capture.requests("/jwks");
+                if reqs.is_empty() {
+                    return Err("expected server to perform an outbound GET /jwks request".into());
+                }
+                let trace_id = &w.strings["trace_id"];
+                let parent_span_id = &w.strings["parent_span_id"];
+                let raw_headers = &reqs[0].0;
+                let mut found_tp: Option<String> = None;
+                let mut found_ts: Option<String> = None;
+                for line in raw_headers.lines() {
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("traceparent") {
+                            found_tp = Some(value.trim().to_string());
+                        } else if name.eq_ignore_ascii_case("tracestate") {
+                            found_ts = Some(value.trim().to_string());
+                        }
+                    }
+                }
+                let tp = found_tp.ok_or_else(|| {
+                    format!("outbound GET /jwks request omitted traceparent:\n{raw_headers}")
+                })?;
+                let expected_prefix = format!("00-{trace_id}-");
+                if !tp.starts_with(&expected_prefix) {
+                    return Err(format!(
+                        "expected outbound traceparent starting with `{expected_prefix}`, got `{tp}`"
+                    ));
+                }
+                if tp == format!("00-{trace_id}-{parent_span_id}-01") {
+                    return Err(format!(
+                        "expected server to create a child span rather than echoing parent span `{tp}`"
+                    ));
+                }
+                if found_ts.as_deref() != Some("vendor=hekatekey") {
+                    return Err(format!(
+                        "expected outbound tracestate `vendor=hekatekey`, got `{found_ts:?}`"
+                    ));
                 }
                 Ok(())
             })

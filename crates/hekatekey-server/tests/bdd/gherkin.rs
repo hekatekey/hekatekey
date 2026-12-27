@@ -112,7 +112,7 @@ enum BlockKind {
 }
 
 type ExampleRow = (usize, Vec<String>);
-type ExampleTable = (usize, Vec<String>, Vec<ExampleRow>);
+type ExampleTable = (usize, Vec<String>, Vec<String>, Vec<ExampleRow>);
 
 struct ActiveBlock {
     kind: BlockKind,
@@ -198,14 +198,18 @@ fn parse_str(path: &Path, content: &str) -> Result<FeatureFile, ParseError> {
                 all_tags.extend(rule_tags.iter().cloned());
                 all_tags.extend(tags);
 
-                for (ex_line, headers, rows) in block.examples {
+                let mut example_counter = 0usize;
+                for (ex_line, ex_tags, headers, rows) in block.examples {
                     if headers.is_empty() || rows.is_empty() {
                         return Err(err(
                             ex_line,
                             &format!("scenario outline '{name}' Examples table is empty"),
                         ));
                     }
-                    for (row_idx, (row_line, values)) in rows.into_iter().enumerate() {
+                    let mut row_tags = all_tags.clone();
+                    row_tags.extend(ex_tags);
+                    for (row_line, values) in rows {
+                        example_counter += 1;
                         if values.len() != headers.len() {
                             return Err(err(
                                 row_line,
@@ -240,13 +244,13 @@ fn parse_str(path: &Path, content: &str) -> Result<FeatureFile, ParseError> {
                                 line: step.line,
                             });
                         }
-                        let expanded_name = format!("{name} [example #{}]", row_idx + 1);
+                        let expanded_name = format!("{name} [example #{example_counter}]");
                         scenarios.push(Scenario {
                             file: path.to_path_buf(),
                             feature: fname.clone(),
                             name: expanded_name,
                             line: row_line,
-                            tags: all_tags.clone(),
+                            tags: row_tags.clone(),
                             steps,
                         });
                     }
@@ -263,19 +267,6 @@ fn parse_str(path: &Path, content: &str) -> Result<FeatureFile, ParseError> {
             continue;
         }
         if trimmed.starts_with('@') {
-            if active.is_some() {
-                flush(
-                    &mut active,
-                    &feature_name,
-                    &feature_tags,
-                    &rule_tags,
-                    &mut feature_background,
-                    &mut rule_background,
-                    in_rule,
-                    &mut scenarios,
-                )?;
-                in_examples = false;
-            }
             for tag in trimmed.split_whitespace() {
                 if !tag.starts_with('@') {
                     return Err(err(line_no, &format!("invalid tag token '{tag}'")));
@@ -403,7 +394,12 @@ fn parse_str(path: &Path, content: &str) -> Result<FeatureFile, ParseError> {
                 ));
             }
             in_examples = true;
-            block.examples.push((line_no, Vec::new(), Vec::new()));
+            block.examples.push((
+                line_no,
+                std::mem::take(&mut pending_tags),
+                Vec::new(),
+                Vec::new(),
+            ));
             continue;
         }
 
@@ -413,15 +409,18 @@ fn parse_str(path: &Path, content: &str) -> Result<FeatureFile, ParseError> {
                 .as_mut()
                 .and_then(|b| b.examples.last_mut())
                 .ok_or_else(|| err(line_no, "table row without Examples header"))?;
-            if table.1.is_empty() {
-                table.1 = cols;
+            if table.2.is_empty() {
+                table.2 = cols;
             } else {
-                table.2.push((line_no, cols));
+                table.3.push((line_no, cols));
             }
             continue;
         }
 
         if let Some((kw, raw_kw, text)) = parse_step_line(trimmed, last_keyword) {
+            if in_examples {
+                return Err(err(line_no, "step cannot appear after Examples"));
+            }
             let Some(block) = active.as_mut() else {
                 return Err(err(line_no, "step outside Scenario or Background"));
             };
@@ -481,11 +480,8 @@ fn parse_step_line(line: &str, last: StepKeyword) -> Option<(StepKeyword, &'stat
 
 fn parse_table_row(line: &str) -> Vec<String> {
     let trimmed = line.trim();
-    let inner = trimmed
-        .strip_prefix('|')
-        .unwrap_or(trimmed)
-        .strip_suffix('|')
-        .unwrap_or(trimmed);
+    let after_prefix = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = after_prefix.strip_suffix('|').unwrap_or(after_prefix);
     let mut cells = Vec::new();
     let mut current = String::new();
     let mut chars = inner.chars().peekable();

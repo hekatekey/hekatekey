@@ -10,7 +10,7 @@ Feature: OpenID Foundation Certification — FAPI 2.0 Security Profile Final, Me
 
   # ── FAPI 2.0 SP & MS — JAR, PAR, PKCE, Response Modes & JARM ────────────
 
-  @happy-path @edge-case @oidf-certification
+  @happy-path @edge-case
   Scenario: Pass FAPI 2.0 positive JAR, PAR, clock skew, 64-char nonce, duplicate kid, and RAR combination certification modules
     Given a client "fapi-ms" under "fapi2-message-signing" with multi-key JWKS sharing a "kid" across keys distinguished by "use"/"alg" and "use_mtls_endpoint_aliases": true
     When "fapi-ms" pushes a signed JAR ("typ": "oauth-authz-req+jwt", "aud": ["https://id.acme.test", "https://other.example"], "nbf" 8 seconds in the future, 64-character "nonce", omitted "state", reversed scope order, and NO duplicate outer form parameters) to POST "/oauth/par"
@@ -20,7 +20,7 @@ Feature: OpenID Foundation Certification — FAPI 2.0 Security Profile Final, Me
     When the user denies consent on a FAPI 2.0 Message Signing flow
     Then "error=access_denied" must be wrapped inside the signed JARM JWT with no outer "iss" parameter
 
-  @negative @security @oidf-certification
+  @negative @security
   Scenario Outline: Enforce FAPI 2.0 JAR and PAR negative certification modules
     Given a client configured under FAPI 2.0 ("fapi2-security-profile" or "fapi2-message-signing")
     When the client triggers FAPI PAR/JAR negative case "<case>"
@@ -46,7 +46,7 @@ Feature: OpenID Foundation Certification — FAPI 2.0 Security Profile Final, Me
       | response_mode form_post.jwt when client registered only query.jwt         |
       | public client (auth method none) attempting FAPI 2.0 flow                 |
 
-  @security @edge-case @oidf-certification
+  @security @edge-case
   Scenario: Enforce outer-vs-inner JAR state/nonce isolation, no CORS on /oauth/authorize, and strict HTTP 303 redirects
     Given a FAPI 2.0 Message Signing client pushing a signed JAR request
     When "state" is sent only outside the signed JAR request object
@@ -60,7 +60,7 @@ Feature: OpenID Foundation Certification — FAPI 2.0 Security Profile Final, Me
 
   # ── FAPI 2.0 Token Endpoint, private_key_jwt, mTLS & DPoP Certification ─
 
-  @negative @security @oidf-certification
+  @negative @security
   Scenario Outline: Enforce FAPI 2.0 token endpoint, client_assertion, code TTL, and holder-of-key negative certification modules
     Given a client configured under FAPI 2.0
     When the client triggers token-endpoint negative case "<case>"
@@ -79,7 +79,7 @@ Feature: OpenID Foundation Certification — FAPI 2.0 Security Profile Final, Me
       | client_assertion with nbf more than 60 seconds in the future            |
       | mTLS-authenticated client with dpop_bound_access_tokens omitting DPoP   |
 
-  @happy-path @negative @security @oidf-certification
+  @happy-path @negative @security
   Scenario: Pass FAPI 2.0 DPoP clock skew, PAR header binding, dpop_jkt conflict, query/fragment htu rejection, and scheme case-insensitivity
     Given a FAPI 2.0 client using DPoP
     When the client sends a DPoP proof at POST "/oauth/par" without an explicit "dpop_jkt"
@@ -97,7 +97,7 @@ Feature: OpenID Foundation Certification — FAPI 2.0 Security Profile Final, Me
 
   # ── FAPI-CIBA ID1 OP Certification Modules (Poll, Ping, Push) ───────────
 
-  @happy-path @oidf-certification
+  @happy-path
   Scenario: Pass FAPI-CIBA discovery, signed JAR request (string and numeric requested_expiry), id_token_hint, acr_values, and error_description charset hygiene
     Given CIBA is enabled globally
     When a client fetches GET "/.well-known/openid-configuration"
@@ -107,7 +107,7 @@ Feature: OpenID Foundation Certification — FAPI 2.0 Security Profile Final, Me
     When any CIBA, OAuth, or OIDC endpoint returns an "error_description"
     Then every character in "error_description" must belong strictly to RFC 6749 printable ASCII (%x20-21 / %x23-5B / %x5D-7E) with no double quotes or control characters
 
-  @negative @security @oidf-certification
+  @negative @security
   Scenario Outline: Enforce FAPI-CIBA signed request, hint, client_notification_token, registration, and cross-client negative modules
     Given CIBA is enabled globally
     When a client triggers CIBA negative case "<case>"
@@ -128,7 +128,7 @@ Feature: OpenID Foundation Certification — FAPI 2.0 Security Profile Final, Me
       | another client polling Client 1's auth_req_id -> 400 invalid_grant      |
       | registering ping/push client without HTTPS notification endpoint        |
 
-  @happy-path @negative @security @oidf-certification
+  @happy-path @negative @security
   Scenario: Pass all 5 CIBA Ping notification endpoint response modules and Push rt_hash / error callback modules
     Given CIBA is enabled globally with a ping client and a push client
     When the ping client's notification endpoint returns HTTP 204 or HTTP 200 with a JSON response body

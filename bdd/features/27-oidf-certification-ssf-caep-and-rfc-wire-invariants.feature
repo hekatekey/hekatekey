@@ -9,7 +9,7 @@ Feature: OpenID Foundation SSF/CAEP Certification and Strict RFC Wire-Format Inv
 
   # ── OIDF SSF 1.0 & CAEP 1.0 Transmitter Certification Modules ───────────
 
-  @happy-path @oidf-certification
+  @happy-path
   Scenario: Pass SSF path-insertion discovery, dynamic client_credentials receiver auth, default poll creation, SET envelope, and CAEP payload schemas
     Given global setting "ssf.enabled" is true
     When an unauthenticated client fetches GET "/.well-known/ssf-configuration" (and "/.well-known/ssf-configuration/{path}" for path issuers)
@@ -20,7 +20,7 @@ Feature: OpenID Foundation SSF/CAEP Certification and Strict RFC Wire-Format Inv
     Then every SET must carry "typ": "secevent+jwt", "iss", "iat", unique "jti", "aud", "txn", top-level "sub_id", and MUST NOT contain top-level "sub" or "exp"
     And "credential-change" must include "credential_type" and "change_type", "assurance-level-change" must include "namespace"/"current_level"/"previous_level"/"change_direction", "session-established" must include "acr"/"amr", and "token-claims-change" must include "claims"
 
-  @happy-path @edge-case @oidf-certification
+  @happy-path @edge-case
   Scenario: Enforce SSF poll-only vs ack-only, push verification, paused vs disabled buffering, and PATCH/PUT stream update rules
     Given receiver R1 owns a poll stream S1 and a push stream S2
     When R1 polls S1 with "ack" omitted (poll-only)
@@ -36,7 +36,7 @@ Feature: OpenID Foundation SSF/CAEP Certification and Strict RFC Wire-Format Inv
     When R1 calls PATCH "/ssf/streams" omitting unchanged fields vs PUT "/ssf/streams" omitting optional fields
     Then PATCH must preserve omitted fields, PUT must clear omitted receiver-supplied fields, and both must reject mismatched transmitter-supplied fields ("iss", "aud", "events_delivered") with 400
 
-  @negative @security @oidf-certification
+  @negative @security
   Scenario Outline: Enforce OIDF SSF stream-control negative modules (duplicate 409, invalid token 401, unknown 404, invalid body 400, push-no-auth)
     Given global setting "ssf.enabled" is true
     When a client executes SSF negative module "<module>"

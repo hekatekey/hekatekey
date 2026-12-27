@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use hekatekey_identity::mailer::{EmailMessage, Mailer};
 use hekatekey_identity::seal::{PassphraseKdfParams, RootKey, SealedRootKey};
+use hekatekey_server::outbound::Outbound;
 use hekatekey_server::setup::{self, InitRequest};
 use hekatekey_server::testing::{self, oauth, oidc, App, Stored, TestDb};
 use hekatekey_server::HekatekeyState;
@@ -51,10 +52,13 @@ pub struct RegisteredClient {
 }
 
 pub struct BddWorld {
-    pub db: TestDb,
+    pub label: String,
+    pub db: Option<TestDb>,
     pub sealed_db: Option<TestDb>,
     pub app: Option<App>,
     pub metrics_base: Option<String>,
+    pub metrics_task: Option<tokio::task::JoinHandle<()>>,
+    pub capture_https: Option<testing::tls::TestHttps>,
     pub mailer: Arc<CapturingMailer>,
     pub root_key: RootKey,
     pub sealed_root_key: Option<SealedRootKey>,
@@ -62,6 +66,7 @@ pub struct BddWorld {
     pub settings_patch: Value,
 
     pub users: HashMap<String, UserSession>,
+    pub last_user: Option<String>,
     pub orgs: HashMap<String, String>,
     pub clients: HashMap<String, RegisteredClient>,
     pub api_keys: HashMap<String, (String, String)>,
@@ -78,18 +83,22 @@ pub struct BddWorld {
 
 impl BddWorld {
     pub async fn new(label: &str) -> Option<Self> {
-        let db = testing::database(label).await?;
+        std::env::var_os("HEKATEKEY_TEST_DATABASE_URL")?;
         Some(Self {
-            db,
+            label: label.to_string(),
+            db: None,
             sealed_db: None,
             app: None,
             metrics_base: None,
+            metrics_task: None,
+            capture_https: None,
             mailer: Arc::new(CapturingMailer::default()),
             root_key: RootKey::generate(),
             sealed_root_key: None,
             ml_kem_seed: None,
             settings_patch: json!({}),
             users: HashMap::new(),
+            last_user: None,
             orgs: HashMap::new(),
             clients: HashMap::new(),
             api_keys: HashMap::new(),
@@ -104,19 +113,69 @@ impl BddWorld {
         })
     }
 
+    pub async fn ensure_db(&mut self) -> &TestDb {
+        if self.db.is_none() {
+            let db = testing::database(&self.label)
+                .await
+                .expect("scratch database");
+            self.db = Some(db);
+        }
+        self.db.as_ref().expect("db initialized")
+    }
+
     pub async fn cleanup(self) {
+        if let Some(handle) = self.metrics_task {
+            handle.abort();
+        }
         if let Some(sdb) = self.sealed_db {
             sdb.cleanup().await;
         }
-        self.db.cleanup().await;
+        if let Some(db) = self.db {
+            db.cleanup().await;
+        }
+    }
+
+    pub async fn start_metrics_listener(&mut self) {
+        if self.metrics_base.is_some() {
+            return;
+        }
+        let state = self.app().state.clone();
+        let metrics_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind metrics port");
+        let metrics_addr = metrics_listener.local_addr().expect("metrics addr");
+        let metrics_router = hekatekey_server::metrics_router(state);
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(metrics_listener, metrics_router).await;
+        });
+        self.metrics_base = Some(format!("http://{metrics_addr}"));
+        self.metrics_task = Some(handle);
     }
 
     pub async fn start_unsealed(&mut self) {
         self.start_server(true).await;
     }
 
+    pub async fn start_unsealed_with_outbound(&mut self, outbound: Arc<Outbound>) {
+        self.ensure_db().await;
+        let db = self.db.as_ref().expect("db initialized");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind outbound server listener");
+        let base = format!("http://{}", listener.local_addr().expect("local addr"));
+        testing::store_settings(db, &testing::merged_settings(&base, &self.settings_patch)).await;
+        let state = HekatekeyState::with_storage(db.storage())
+            .with_mailer(self.mailer.clone())
+            .with_outbound(outbound);
+        let root = RootKey::from_bytes(self.root_key.as_bytes()).expect("32-byte root key");
+        state.install_root_key(&root);
+        let app = testing::serve(state, listener, base);
+        self.app = Some(app);
+    }
+
     pub async fn start_sealed(&mut self) {
-        let sdb = testing::empty_database("bdd_sealed")
+        let sdb_label = format!("{}_sealed", self.label);
+        let sdb = testing::empty_database(&sdb_label)
             .await
             .expect("empty scratch db for sealed server");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -138,18 +197,7 @@ impl BddWorld {
             .await
             .expect("init sealed database");
         let state = HekatekeyState::with_storage(sdb.storage());
-        let app = testing::serve(state.clone(), listener, base);
-        let metrics_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind metrics port");
-        let metrics_addr = metrics_listener.local_addr().expect("metrics addr");
-        let metrics_router = hekatekey_server::metrics_router(state);
-        tokio::spawn(async move {
-            axum::serve(metrics_listener, metrics_router)
-                .await
-                .expect("metrics server");
-        });
-        self.metrics_base = Some(format!("http://{metrics_addr}"));
+        let app = testing::serve(state, listener, base);
 
         let client = oauth::browser();
         let (st, _, me) = oauth::call(
@@ -172,45 +220,37 @@ impl BddWorld {
                 backup_codes: Vec::new(),
             },
         );
+        self.last_user = Some("operator".to_string());
         self.app = Some(app);
         self.sealed_db = Some(sdb);
     }
 
     pub async fn restart_sealed(&mut self) {
+        let storage = self.app().state.storage().as_ref().clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind restarted sealed listener");
         let base = format!("http://{}", listener.local_addr().expect("local addr"));
-        let state = HekatekeyState::with_storage(self.db.storage());
+        let state = HekatekeyState::with_storage(storage);
         let app = testing::serve(state, listener, base);
         self.app = Some(app);
     }
 
     async fn start_server(&mut self, unsealed: bool) {
+        self.ensure_db().await;
         let root = if unsealed {
             Some(RootKey::from_bytes(self.root_key.as_bytes()).expect("32-byte root key"))
         } else {
             None
         };
+        let db = self.db.as_ref().expect("db initialized");
         let app = testing::spawn_with(
-            &self.db,
+            db,
             self.settings_patch.clone(),
             Some(self.mailer.clone()),
             root,
         )
         .await;
-        // Also mount dedicated metrics listener on a separate ephemeral loopback port.
-        let metrics_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind metrics port");
-        let metrics_addr = metrics_listener.local_addr().expect("metrics addr");
-        let metrics_router = hekatekey_server::metrics_router(app.state.clone());
-        tokio::spawn(async move {
-            axum::serve(metrics_listener, metrics_router)
-                .await
-                .expect("metrics server");
-        });
-        self.metrics_base = Some(format!("http://{metrics_addr}"));
         self.app = Some(app);
     }
 
@@ -229,7 +269,8 @@ impl BddWorld {
             }
         }
         let merged = testing::merged_settings(&self.app().base, &self.settings_patch);
-        testing::store_settings(&self.db, &merged).await;
+        let db = self.db.as_ref().expect("db initialized");
+        testing::store_settings(db, &merged).await;
         self.app()
             .state
             .reload_settings()
@@ -257,7 +298,7 @@ impl BddWorld {
             return;
         }
         let client = oauth::browser();
-        let (status, _, me) = oauth::call(
+        let (status, headers, me) = oauth::call(
             client
                 .post(self.app().url("/auth/signup"))
                 .header("sec-fetch-site", "same-origin")
@@ -270,6 +311,12 @@ impl BddWorld {
         )
         .await;
         assert_eq!(status, 201, "ensure_user signup {email}: {me}");
+        if let Some(tok) = oauth::session_from(&headers) {
+            self.strings.insert(
+                "last_session_cookie".into(),
+                format!("hekatekey_session={tok}"),
+            );
+        }
         let uid = oauth::user_id(&me);
         let oid = oauth::org_id(&me);
         self.orgs.insert(org_name.to_string(), oid.clone());
@@ -285,6 +332,7 @@ impl BddWorld {
                 backup_codes: Vec::new(),
             },
         );
+        self.last_user = Some(email.to_string());
     }
 
     pub async fn invite_member(
