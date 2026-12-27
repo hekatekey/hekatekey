@@ -14,7 +14,7 @@ use mongodb::bson::{doc, Bson, Document};
 use uuid::Uuid;
 
 use super::org::{end_sign_ins, no_org, no_user};
-use super::{in_live_org, MFA, ORGANIZATIONS, USERS};
+use super::{MFA, ORGANIZATIONS, USERS};
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
 use crate::tx::{Tx, TxError};
@@ -78,15 +78,15 @@ impl MongoMfaStore {
         }
     }
 
-    /// The account's enrollment. It goes after the account and the
-    /// organization it was made in, so all three have to be there.
+    /// The account's enrollment. It belongs to the account and survives
+    /// deletion of the organization it was enrolled in.
     async fn current(&self, user_id: Uuid) -> Result<Option<Document>, Error> {
         let (found, user) = try_join(
             self.db.authorizing_read(MFA, uuid(user_id)),
             self.db.authorizing_read::<Document>(USERS, uuid(user_id)),
         )
         .await?;
-        in_live_org(&self.db, found.filter(|_| user.is_some())).await
+        Ok(found.filter(|_| user.is_some()))
     }
 
     /// The enrollment, if there is one and it is `confirmed` (or not).
@@ -142,9 +142,7 @@ impl MfaStore for MongoMfaStore {
             }
             pending.insert("sign_ins_since", since(tx, user_id).await?);
             if let Some(found) = tx.find(MFA, doc! { "_id": uuid(user_id) }).await? {
-                let enrolled_in = doc! { "_id": uuid(found.uuid("org_id")?) };
-                // Or it is left over from a deleted organization.
-                if is_confirmed(&found)? && tx.find(ORGANIZATIONS, enrolled_in).await?.is_some() {
+                if is_confirmed(&found)? {
                     return Err(invalid(
                         "TOTP is already enabled for this user — disable it before re-enrolling",
                     )

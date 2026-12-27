@@ -287,7 +287,7 @@ async fn an_interrupted_deletion_is_finished_later() {
     let token = "token of grace@acme.test";
     let left = w.invitations.get_invitation_by_token_hash(token).await;
     assert!(left.unwrap_err().is_not_found());
-    assert!(!w.mfa.is_totp_enabled(ada).await.unwrap());
+    assert!(w.mfa.is_totp_enabled(ada).await.unwrap());
     let again = w.orgs.create_organization_with_id(org, "Again").await;
     assert!(again.is_err(), "its members would be the old ones");
 
@@ -300,12 +300,11 @@ async fn an_interrupted_deletion_is_finished_later() {
         "group_members",
         "login_lockouts",
         "invitations",
-        "mfa",
     ] {
         assert_eq!(count(db, collection).await, 0, "{collection}");
     }
     // Those of the account that stays.
-    for collection in ["credentials", "password_resets"] {
+    for collection in ["credentials", "password_resets", "mfa"] {
         assert_eq!(count(db, collection).await, 1, "{collection}");
     }
     assert!(w.orgs.get_user(named).await.is_err());

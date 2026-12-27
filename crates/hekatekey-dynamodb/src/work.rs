@@ -16,8 +16,8 @@ use crate::key::Key;
 use crate::schema::Index;
 use crate::store::session::{session_pk, stamp_revoked, user_session_key, Scope};
 use crate::store::{
-    authorization, client, group, invitation, mfa, now, oauth_client, org, org_key, org_pk,
-    refresh, registration, time_key, user_key, user_org_key,
+    authorization, client, group, invitation, now, oauth_client, org, org_key, org_pk, refresh,
+    registration, time_key, user_key, user_org_key,
 };
 use crate::table::Table;
 use crate::tx::{Expr, Tx};
@@ -172,7 +172,6 @@ async fn sweep_organization(table: &Table, org_id: Uuid) -> Result<(), Error> {
     let mut outside = Vec::new();
     let mut sessions = Vec::new();
     let mut invitations = Vec::new();
-    let mut enrolled = Vec::new();
     let mut clients = Vec::new();
     let mut members = Vec::new();
     for item in table.query(&org_pk(org_id), "").await? {
@@ -206,7 +205,6 @@ async fn sweep_organization(table: &Table, org_id: Uuid) -> Result<(), Error> {
                 outside.push(authorization::resource_key(resource, Some(org_id)));
             }
             "IAT" => outside.push(registration::token_hash_key(item.str("token_hash")?)),
-            "MFA" => enrolled.push(item.uuid("user_id")?),
             "INVITE" => invitations.push(item.uuid("invitation_id")?),
             _ => {}
         }
@@ -221,11 +219,6 @@ async fn sweep_organization(table: &Table, org_id: Uuid) -> Result<(), Error> {
     .try_collect()
     .await?;
     outside.extend(partitions.into_iter().flatten());
-    stream::iter(enrolled.into_iter().map(Ok))
-        .try_for_each_concurrent(CONCURRENCY, |user_id| {
-            mfa::delete_enrolled_in(table, org_id, user_id)
-        })
-        .await?;
     stream::iter(clients.iter().map(Ok))
         .try_for_each_concurrent(CONCURRENCY, |client_id| async move {
             oauth_client::delete_client(table, client_id, None)
