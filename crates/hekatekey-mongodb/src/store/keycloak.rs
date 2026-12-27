@@ -2153,23 +2153,6 @@ impl KeycloakStore for MongoKeycloakStore {
         docs.iter().map(|doc| doc.uuid("user_id")).collect()
     }
 
-    #[tracing::instrument(skip(self), fields(%org_id, %user_id))]
-    async fn owns_account(&self, org_id: Uuid, user_id: Uuid) -> Result<bool, Error> {
-        let (live, found) = try_join(
-            self.org_is_live(org_id),
-            self.db.authorizing_read_projected(
-                SCIM_USERS_COLLECTION,
-                member_id(org_id, user_id),
-                doc! { "_id": 1, "owns_account": 1 },
-            ),
-        )
-        .await?;
-        let Some(found) = found.filter(|_| live) else {
-            return Ok(false);
-        };
-        Ok(found.opt("owns_account", mongodb::bson::Bson::as_bool)? == Some(true))
-    }
-
     #[tracing::instrument(skip(self, user_ids))]
     async fn delete_orphaned_accounts(&self, user_ids: &[Uuid]) -> Result<(), Error> {
         let mut unique_ids = HashSet::new();
