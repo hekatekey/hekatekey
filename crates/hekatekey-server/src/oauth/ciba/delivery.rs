@@ -56,10 +56,24 @@ pub(super) async fn session_fits(
     if !asked.is_empty() {
         return Ok(false);
     }
-    let wants_two_factor = !request.parameters.acr_values.is_empty()
-        && request.parameters.acr_values.iter().all(|value| {
-            acr_level(value).is_some() && acr_level(value) >= acr_level(ACR_TWO_FACTOR)
-        });
+    if crate::auth::federated::is_federated(&session.amr) && session.org_id != request.org_id {
+        return Ok(false);
+    }
+    if session.amr.iter().any(|m| m == "pwd")
+        && crate::auth::new_password::expired(state, request.org_id, session.user_id).await?
+    {
+        return Ok(false);
+    }
+    let known_acrs: Vec<_> = request
+        .parameters
+        .acr_values
+        .iter()
+        .filter_map(|value| acr_level(value))
+        .collect();
+    let wants_two_factor = !known_acrs.is_empty()
+        && known_acrs
+            .iter()
+            .all(|&level| level >= acr_level(ACR_TWO_FACTOR).unwrap_or(usize::MAX));
     if wants_two_factor && !session.amr.iter().any(|m| m == "mfa") {
         let enrolled = state
             .hardening
@@ -394,6 +408,14 @@ async fn mint_push_payload(
     let (profile, lifetimes) = crate::fapi::profile_and_lifetimes(state, client)
         .await
         .map_err(|e| OAuthError::server("loading the client's profile", e.message()))?;
+    if profile.is_fapi()
+        || client.metadata.requires_dpop()
+        || client.metadata.requires_certificate_bound_tokens()
+    {
+        return Err(OAuthError::unauthorized_client(
+            "sender-constrained or FAPI clients cannot receive CIBA tokens by push",
+        ));
+    }
     let authenticated = AuthenticatedClient {
         method: client.auth_method(),
         client: client.clone(),
@@ -606,9 +628,12 @@ async fn deliver_one(
                     match crate::auth::token_routes::live_agent(state, request.org_id, agent_id)
                         .await
                     {
-                        Ok(agent) => {
-                            agent.is_some_and(|a| a.may_act_for_user(request.user_id, true))
-                        }
+                        Ok(agent) => agent.is_some_and(|a| {
+                            a.may_act_for_user(request.user_id, true)
+                                && request.grant.as_ref().is_none_or(|g| {
+                                    g.resources.iter().all(|r| a.allows_resource(r))
+                                })
+                        }),
                         Err(e) => {
                             return record_retry_or_fail(
                                 state,
@@ -881,6 +906,29 @@ pub(super) async fn issue(
         .map_err(|_| OAuthError::server("reading required actions", "lookup failed"))?;
     if !asked.is_empty() {
         return Err(OAuthError::invalid_grant(NOT_SET_UP));
+    }
+    let settings = state
+        .org_settings(grant.org_id)
+        .await
+        .map_err(|e| OAuthError::server("loading organization settings", e.message()))?;
+    if !settings.grants.ciba_enabled {
+        return Err(OAuthError::unauthorized_client(
+            "backchannel authentication is not enabled for this organization",
+        ));
+    }
+    if let Some(agent_id) = grant.agent_id {
+        let agent = crate::auth::token_routes::live_agent(state, grant.org_id, agent_id)
+            .await
+            .map_err(|e| OAuthError::server("checking agent status", e.message()))?;
+        let allowed = agent.is_some_and(|agent| {
+            agent.may_act_for_user(grant.user_id, true)
+                && grant.resources.iter().all(|r| agent.allows_resource(r))
+        });
+        if !allowed {
+            return Err(OAuthError::invalid_grant(
+                "the authorization is no longer valid",
+            ));
+        }
     }
     let offline = grant.scopes.iter().any(|s| s == "offline_access");
     super::super::code_grant::issue_user_grant(
