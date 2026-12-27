@@ -27,7 +27,10 @@ pub(super) async fn jarm_response(
         .authorization_signed_response_alg
         .as_deref()
         .and_then(SigningAlgorithm::parse);
-    let alg = if crate::fapi::profile_for(state, &client).await?.is_fapi() {
+    let alg = if crate::fapi::profile_for_org(state, &client, org_id)
+        .await?
+        .is_fapi()
+    {
         crate::fapi::fapi_signing_algorithm(registered)
     } else {
         match registered {
@@ -607,6 +610,54 @@ pub(crate) async fn advance(
         });
     };
 
+    // Enforce the target organization's FAPI 2.0 profile when stricter than
+    // what was validated before organization selection (e.g. CIMD or
+    // allOrganizations clients).
+    let org_profile = crate::fapi::profile_for_org(state, &flow.client, Some(org_id)).await?;
+    if org_profile > request.fapi_profile {
+        if org_profile.is_fapi() {
+            if !crate::fapi::is_fapi_auth_method(flow.client.auth_method()) {
+                return Err(error(
+                    flow,
+                    "unauthorized_client",
+                    "this organization requires a FAPI 2.0 client authentication method",
+                ));
+            }
+            if request.pushed_request.is_none() {
+                return Err(error(
+                    flow,
+                    "invalid_request",
+                    "this organization requires pushed authorization requests (FAPI 2.0)",
+                ));
+            }
+            if request.code_challenge.is_none()
+                || request.code_challenge_method.as_deref() != Some("S256")
+            {
+                return Err(error(
+                    flow,
+                    "invalid_request",
+                    "this organization requires PKCE with S256 (FAPI 2.0)",
+                ));
+            }
+        }
+        if org_profile.signs_messages() {
+            if !request.signed_request {
+                return Err(error(
+                    flow,
+                    "invalid_request",
+                    "under FAPI 2.0 Message Signing the authorization request must be a signed request object",
+                ));
+            }
+            if !request.response_mode.is_jwt() {
+                return Err(error(
+                    flow,
+                    "invalid_request",
+                    "under FAPI 2.0 Message Signing the response_mode must be jwt, query.jwt or form_post.jwt",
+                ));
+            }
+        }
+    }
+
     // Signing in again would not help.
     if crate::auth::evidence::not_yet(state, org_id).await? {
         return Err(page("access_denied", "error.sign_in_not_yet"));
@@ -874,7 +925,10 @@ pub(crate) async fn advance(
     // per request), never on a remembered grant.
     let needs_consent = if skip_consent {
         false
-    } else if request.prompt.consent || per_request || request.fapi_profile.is_fapi() {
+    } else if request.prompt.consent
+        || per_request
+        || request.fapi_profile.max(org_profile).is_fapi()
+    {
         true
     } else {
         let grant = state
@@ -1314,7 +1368,10 @@ pub(super) async fn issue_code(
         .map(|entries| Value::Array(settings.grants.details.enrich(entries)));
     let code = generate_authorization_code();
     // FAPI 2.0 §5.3.2.1-11: at most 60 seconds.
-    let code_ttl = if request.fapi_profile.is_fapi() {
+    let effective_fapi = crate::fapi::profile_for_org(state, &flow.client, Some(org_id))
+        .await?
+        .max(request.fapi_profile);
+    let code_ttl = if effective_fapi.is_fapi() {
         settings.oauth.code_ttl.min(chrono::Duration::seconds(
             crate::fapi::FAPI_MAX_CODE_TTL_SECONDS,
         ))

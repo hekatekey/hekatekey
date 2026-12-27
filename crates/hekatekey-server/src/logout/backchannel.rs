@@ -226,7 +226,7 @@ async fn signed_logout_token(
         .id_token_signed_response_alg
         .as_deref()
         .and_then(SigningAlgorithm::parse);
-    let alg = if crate::fapi::profile_for(state, &client)
+    let alg = if crate::fapi::profile_for_org(state, &client, Some(logout.org_id))
         .await
         .map_err(|e| Error::Internal(format!("FAPI profile: {e:?}")))?
         .is_fapi()
@@ -236,11 +236,10 @@ async fn signed_logout_token(
         match registered {
             Some(alg) => alg,
             None => {
-                let effective = match client.org_id {
-                    Some(org_id) => state.org_settings(org_id).await,
-                    None => state.global_settings().await,
-                }
-                .map_err(|e| Error::Internal(format!("settings: {e:?}")))?;
+                let effective = state
+                    .org_settings(client.org_id.unwrap_or(logout.org_id))
+                    .await
+                    .map_err(|e| Error::Internal(format!("settings: {e:?}")))?;
                 effective.tokens.response_signing_algorithm
             }
         }
