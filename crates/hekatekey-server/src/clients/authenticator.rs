@@ -189,6 +189,26 @@ impl AuthenticatedClient {
                 .flatten()
         })
     }
+
+    /// Return a copy of this authenticated client escalated to at least the
+    /// FAPI 2.0 profile (and lifetimes when the client has no fixed org) of
+    /// `org_id`.
+    pub async fn for_org(
+        &self,
+        state: &HekatekeyState,
+        org_id: uuid::Uuid,
+    ) -> Result<AuthenticatedClient, crate::ApiError> {
+        let (org_profile, org_lifetimes) =
+            crate::fapi::profile_and_lifetimes_for_org(state, &self.client, Some(org_id)).await?;
+        let mut effective = self.clone();
+        if org_profile > effective.profile {
+            effective.profile = org_profile;
+        }
+        if effective.client.org_id.is_none() && crate::keycloak::current().is_none() {
+            effective.lifetimes = org_lifetimes;
+        }
+        Ok(effective)
+    }
 }
 
 /// Whether `client_id` belongs to this module (a registered OAuth client

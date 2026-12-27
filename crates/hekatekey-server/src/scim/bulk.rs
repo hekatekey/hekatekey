@@ -204,37 +204,53 @@ fn describe(operation: Option<&BulkOperation>, raw: Option<&Value>, result: &OpR
 /// one request cannot saturate Argon2id worker permits.
 const MAX_BULK_PASSWORD_OPS: usize = 16;
 
-fn operation_sets_password(op: &BulkOperation) -> bool {
-    let Some(data) = &op.data else {
-        return false;
-    };
-    if let Some(obj) = data.as_object() {
-        if obj
+const USER_CORE_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
+const QUALIFIED_PASSWORD_ATTR: &str = "urn:ietf:params:scim:schemas:core:2.0:User:password";
+
+fn get_ci<'a>(obj: &'a serde_json::Map<String, Value>, name: &str) -> Option<&'a Value> {
+    obj.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v)
+}
+
+fn is_password_attr(key: &str) -> bool {
+    let trimmed = key.trim();
+    trimmed.eq_ignore_ascii_case("password")
+        || trimmed.eq_ignore_ascii_case(QUALIFIED_PASSWORD_ATTR)
+}
+
+fn object_sets_password(obj: &serde_json::Map<String, Value>) -> bool {
+    if obj.iter().any(|(k, v)| is_password_attr(k) && !v.is_null()) {
+        return true;
+    }
+    if let Some(nested) = get_ci(obj, USER_CORE_SCHEMA).and_then(Value::as_object) {
+        if nested
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case("password") && !v.is_null())
         {
             return true;
         }
-        if let Some(ops) = obj
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("operations"))
-            .and_then(|(_, v)| v.as_array())
-        {
-            for patch_op in ops {
-                let path_is_password = patch_op
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .is_some_and(|p| p.trim().eq_ignore_ascii_case("password"));
-                let value_has_password = patch_op
-                    .get("value")
-                    .and_then(Value::as_object)
-                    .is_some_and(|m| {
-                        m.iter()
-                            .any(|(k, v)| k.eq_ignore_ascii_case("password") && !v.is_null())
-                    });
-                if path_is_password || value_has_password {
-                    return true;
-                }
+    }
+    false
+}
+
+fn operation_sets_password(op: &BulkOperation) -> bool {
+    let Some(obj) = op.data.as_ref().and_then(Value::as_object) else {
+        return false;
+    };
+    if object_sets_password(obj) {
+        return true;
+    }
+    if let Some(ops) = get_ci(obj, "operations").and_then(Value::as_array) {
+        for patch_op in ops.iter().filter_map(Value::as_object) {
+            let path_is_password = get_ci(patch_op, "path")
+                .and_then(Value::as_str)
+                .is_some_and(is_password_attr);
+            let value_has_password = get_ci(patch_op, "value")
+                .and_then(Value::as_object)
+                .is_some_and(object_sets_password);
+            if path_is_password || value_has_password {
+                return true;
             }
         }
     }
@@ -528,6 +544,70 @@ mod tests {
             })),
         };
         assert!(operation_sets_password(&patch_pw_value));
+
+        let patch_ci_keys = BulkOperation {
+            method: BulkMethod::Patch,
+            bulk_id: None,
+            version: None,
+            path: "/Users/1".into(),
+            data: Some(json!({
+                "Operations": [{ "op": "replace", "Path": "password", "Value": "secret" }]
+            })),
+        };
+        assert!(operation_sets_password(&patch_ci_keys));
+
+        let patch_qualified_path = BulkOperation {
+            method: BulkMethod::Patch,
+            bulk_id: None,
+            version: None,
+            path: "/Users/1".into(),
+            data: Some(json!({
+                "Operations": [{
+                    "op": "replace",
+                    "Path": "urn:ietf:params:scim:schemas:core:2.0:User:password",
+                    "Value": "secret"
+                }]
+            })),
+        };
+        assert!(operation_sets_password(&patch_qualified_path));
+
+        let post_qualified_attr = BulkOperation {
+            method: BulkMethod::Post,
+            bulk_id: None,
+            version: None,
+            path: "/Users".into(),
+            data: Some(json!({
+                "userName": "a",
+                "urn:ietf:params:scim:schemas:core:2.0:User:password": "secret"
+            })),
+        };
+        assert!(operation_sets_password(&post_qualified_attr));
+
+        let post_nested_schema = BulkOperation {
+            method: BulkMethod::Post,
+            bulk_id: None,
+            version: None,
+            path: "/Users".into(),
+            data: Some(json!({
+                "userName": "a",
+                "urn:ietf:params:scim:schemas:core:2.0:User": { "password": "secret" }
+            })),
+        };
+        assert!(operation_sets_password(&post_nested_schema));
+
+        let patch_nested_value = BulkOperation {
+            method: BulkMethod::Patch,
+            bulk_id: None,
+            version: None,
+            path: "/Users/1".into(),
+            data: Some(json!({
+                "Operations": [{
+                    "op": "replace",
+                    "Value": { "urn:ietf:params:scim:schemas:core:2.0:User": { "Password": "secret" } }
+                }]
+            })),
+        };
+        assert!(operation_sets_password(&patch_nested_value));
 
         let no_pw = BulkOperation {
             method: BulkMethod::Post,

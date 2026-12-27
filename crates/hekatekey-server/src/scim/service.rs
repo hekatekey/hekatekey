@@ -713,6 +713,51 @@ async fn update_user(
         {
             directory_allows(ctx, id).await?;
         }
+        // Guard all protected owner mutations (password, role, active, login
+        // name, emails) before hashing or writing to an external directory so a
+        // forbidden request cannot mutate LDAP or drop sessions before storage
+        // rejects the update.
+        if !acts_on(ctx.caller.acting_as, record.role) {
+            let current_name_key = match &record.provisioned {
+                Some(p) => hekatekey_identity::scim::precis::user_name_key(&p.user_name),
+                None => record
+                    .email
+                    .as_deref()
+                    .and_then(hekatekey_identity::scim::precis::user_name_key),
+            };
+            let name_changed = current_name_key.as_deref() != Some(next.key.as_str());
+            let emails_changed = match &record.provisioned {
+                Some(p) => p.document.get("emails") != next.document.get("emails"),
+                None => {
+                    let next_emails: Option<Vec<String>> = match next.document.get("emails") {
+                        None => Some(Vec::new()),
+                        Some(Value::Array(items)) => items
+                            .iter()
+                            .map(|e| {
+                                e.get("value")
+                                    .and_then(Value::as_str)
+                                    .map(|s| s.trim().to_ascii_lowercase())
+                            })
+                            .collect(),
+                        Some(_) => None,
+                    };
+                    let expected: Vec<String> = record
+                        .email
+                        .as_deref()
+                        .map(|s| vec![s.trim().to_ascii_lowercase()])
+                        .unwrap_or_default();
+                    next_emails.as_deref() != Some(expected.as_slice())
+                }
+            };
+            if next.password.is_some()
+                || next.role != now.role
+                || next.active != current_active
+                || name_changed
+                || emails_changed
+            {
+                return Err(store_error(ScimStoreError::OwnerProtected));
+            }
+        }
         let keeper = match &next.password {
             Some(_) => keeper(&ctx.state, id).await.map_err(of_directory)?,
             None => Keeper::Here,
@@ -735,13 +780,6 @@ async fn update_user(
             },
             None => None,
         };
-        // Guard owner role/active mutations before writing to an external
-        // directory so a forbidden request cannot partially mutate LDAP.
-        if (next.role != now.role || next.active != current_active)
-            && !acts_on(ctx.caller.acting_as, record.role)
-        {
-            return Err(store_error(ScimStoreError::OwnerProtected));
-        }
         // First, as it may be refused: nothing else is changed then.
         if let (Keeper::Directory(directory, link), Some(password), false) =
             (&keeper, &next.password, in_directory)

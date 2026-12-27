@@ -628,12 +628,21 @@ pub(crate) async fn advance(
                 ));
             }
         }
-        if org_profile.signs_messages() && !request.response_mode.is_jwt() {
-            return Err(error(
-                flow,
-                "invalid_request",
-                "under FAPI 2.0 Message Signing the response_mode must be jwt, query.jwt or form_post.jwt",
-            ));
+        if org_profile.signs_messages() {
+            if !request.signed_request {
+                return Err(error(
+                    flow,
+                    "invalid_request",
+                    "under FAPI 2.0 Message Signing the authorization request must be a signed request object",
+                ));
+            }
+            if !request.response_mode.is_jwt() {
+                return Err(error(
+                    flow,
+                    "invalid_request",
+                    "under FAPI 2.0 Message Signing the response_mode must be jwt, query.jwt or form_post.jwt",
+                ));
+            }
         }
     }
 

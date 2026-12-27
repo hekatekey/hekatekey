@@ -201,6 +201,7 @@ pub(crate) async fn parse_request(
             approval: None,
             saml: None,
             pushed_request: resolved.pushed.map(|source| source.request_uri_hash),
+            signed_request: resolved.signed,
             fapi_profile: profile,
             kc_action: oidc.kc_action,
             idp_hint: oidc.idp_hint,
