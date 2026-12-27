@@ -107,6 +107,7 @@ hekatekey_storage_contract::contract_tests! { open;
     password_reset::a_reset_for_an_unknown_user_is_not_found,
     password_reset::concurrent_requests_leave_exactly_one_pending_reset,
     provision::signup_is_atomic_and_rejects_a_taken_email_without_leftovers,
+    provision::of_several_first_accounts_one_is_created,
     provision::an_organization_can_take_a_chosen_id_and_be_renamed,
     provision::an_invitation_is_redeemed_once_by_a_new_user,
     provision::an_existing_user_joins_and_a_failed_join_keeps_the_invitation_open,
