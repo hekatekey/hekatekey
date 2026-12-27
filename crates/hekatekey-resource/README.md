@@ -76,7 +76,8 @@ crate types and return `Result<Authenticated, Rejection>`;
 `ResourceServer::new` fetches the authorization server metadata, the JWKS and
 introspection answers with a client that times out after 10 seconds and
 follows no redirect: they come from the configured URLs or not at all. A
-client given to `with_http_client` should follow none either.
+client given to `with_http_client` should follow none either. Every one of
+those URLs is `https`, or `http` on a loopback host for development.
 
 ## Mutual TLS (RFC 8705)
 

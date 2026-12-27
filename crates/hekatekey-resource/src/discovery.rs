@@ -11,6 +11,8 @@
 //!   a rotated key is picked up at once and a stream of made-up `kid`s does
 //!   not become a stream of fetches. One fetch runs at a time: who needs the
 //!   keys meanwhile waits for its outcome, success or failure.
+//! - Every URL is `https`, or `http` on a loopback host for development; an
+//!   `https` issuer's keys are never fetched over `http`.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,6 +25,8 @@ const METADATA_CACHE: Duration = Duration::from_secs(3600);
 const JWKS_DEFAULT_CACHE: Duration = Duration::from_secs(300);
 const JWKS_MIN_CACHE: Duration = Duration::from_secs(30);
 const JWKS_MAX_CACHE: Duration = Duration::from_secs(3600);
+/// How long a failure answers for what it could not fetch.
+const FAILURE_CACHE: Duration = Duration::from_secs(1);
 const FORCED_REFETCH_INTERVAL: Duration = Duration::from_secs(10);
 /// Largest metadata or JWKS document read.
 const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
@@ -32,6 +36,8 @@ const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
 pub enum DiscoveryError {
     #[error("fetching {0} failed")]
     Fetch(String),
+    #[error("{0} is not an https URL")]
+    Insecure(String),
     #[error("the document at {0} is not valid")]
     Invalid(String),
     #[error("the metadata names issuer {found}, not {expected}")]
@@ -71,6 +77,7 @@ pub fn metadata_url(issuer: &str) -> String {
 #[derive(Default)]
 struct Cache {
     metadata: Option<(Arc<AuthorizationServerMetadata>, Instant)>,
+    metadata_failed: Option<(DiscoveryError, Instant)>,
     jwks: Option<(Arc<JwkSet>, Instant, Duration)>,
     last_forced: Option<Instant>,
     /// Why and when the last fetch failed; `None` once one succeeds.
@@ -84,14 +91,25 @@ impl Cache {
         let throttled = self
             .last_forced
             .is_some_and(|at| at.elapsed() < FORCED_REFETCH_INTERVAL);
+        if !refetch {
+            if let Some((jwks, at, ttl)) = &self.jwks {
+                if *at >= asked || at.elapsed() < *ttl {
+                    return Some(Ok(jwks.clone()));
+                }
+            }
+        }
         if let Some((error, at)) = &self.failed {
             if *at >= asked || (refetch && throttled) {
                 return Some(Err(error.clone()));
             }
         }
-        let (jwks, at, ttl) = self.jwks.as_ref()?;
-        let answers = *at >= asked || (at.elapsed() < *ttl && (!refetch || throttled));
-        answers.then(|| Ok(jwks.clone()))
+        if let Some((jwks, at, ttl)) = &self.jwks {
+            if *at >= asked || (at.elapsed() < *ttl && (!refetch || throttled)) {
+                return Some(Ok(jwks.clone()));
+            }
+        }
+        let (error, at) = self.failed.as_ref()?;
+        (at.elapsed() < FAILURE_CACHE).then(|| Err(error.clone()))
     }
 }
 
@@ -103,6 +121,8 @@ pub struct Discovery {
     cache: Mutex<Cache>,
     /// Held while the keys are fetched.
     fetching: tokio::sync::Mutex<()>,
+    /// Held while the metadata is.
+    fetching_metadata: tokio::sync::Mutex<()>,
 }
 
 fn max_age(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
@@ -115,10 +135,62 @@ fn max_age(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     })
 }
 
-pub(crate) async fn fetch_json(
+/// Whether `url` is one to fetch keys from or send a token to: `https`, or
+/// `http` on a loopback host, without credentials or a fragment.
+pub(crate) fn is_secure_url(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let loopback = url.host_str().is_some_and(|host| {
+        let ip = host.trim_start_matches('[').trim_end_matches(']');
+        host == "localhost"
+            || ip
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    });
+    let bare = url.username().is_empty() && url.password().is_none() && url.fragment().is_none();
+    bare && (url.scheme() == "https" || (url.scheme() == "http" && loopback))
+}
+
+pub(crate) fn is_https(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| url.scheme() == "https")
+}
+
+/// RFC 8414 §2: an issuer identifier is a secure URL with no query or fragment.
+pub(crate) fn is_valid_issuer(url: &str) -> bool {
+    is_secure_url(url) && reqwest::Url::parse(url).is_ok_and(|url| url.query().is_none())
+}
+
+/// Whether `url` is secure and does not downgrade an `https` issuer to `http`.
+pub(crate) fn is_secure_for_issuer(issuer: &str, url: &str) -> bool {
+    is_secure_url(url) && !(is_https(issuer) && !is_https(url))
+}
+
+/// The body of `response`, unless it is longer than a document may be.
+pub(crate) async fn read_document(
+    mut response: reqwest::Response,
+) -> reqwest::Result<Option<Vec<u8>>> {
+    let announced = response.content_length();
+    if announced.is_some_and(|length| length > MAX_DOCUMENT_BYTES as u64) {
+        return Ok(None);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len().saturating_add(chunk.len()) > MAX_DOCUMENT_BYTES {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(body))
+}
+
+async fn fetch_json(
     http: &reqwest::Client,
     url: &str,
 ) -> Result<(Value, reqwest::header::HeaderMap), DiscoveryError> {
+    if !is_secure_url(url) {
+        return Err(DiscoveryError::Insecure(url.to_string()));
+    }
     let response = http
         .get(url)
         .header(reqwest::header::ACCEPT, "application/json")
@@ -129,13 +201,10 @@ pub(crate) async fn fetch_json(
         return Err(DiscoveryError::Fetch(url.to_string()));
     }
     let headers = response.headers().clone();
-    let bytes = response
-        .bytes()
+    let bytes = read_document(response)
         .await
-        .map_err(|_| DiscoveryError::Fetch(url.to_string()))?;
-    if bytes.len() > MAX_DOCUMENT_BYTES {
-        return Err(DiscoveryError::Invalid(url.to_string()));
-    }
+        .map_err(|_| DiscoveryError::Fetch(url.to_string()))?
+        .ok_or_else(|| DiscoveryError::Invalid(url.to_string()))?;
     let value =
         serde_json::from_slice(&bytes).map_err(|_| DiscoveryError::Invalid(url.to_string()))?;
     Ok((value, headers))
@@ -150,6 +219,7 @@ impl Discovery {
             http,
             cache: Mutex::new(Cache::default()),
             fetching: tokio::sync::Mutex::new(()),
+            fetching_metadata: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -165,10 +235,32 @@ impl Discovery {
 
     /// The metadata document, cached for an hour.
     pub async fn metadata(&self) -> Result<Arc<AuthorizationServerMetadata>, DiscoveryError> {
-        if let Some((metadata, at)) = &self.cache.lock().expect("discovery cache").metadata {
-            if at.elapsed() < METADATA_CACHE {
-                return Ok(metadata.clone());
+        let asked = Instant::now();
+        if let Some(answer) = self.known_metadata(asked) {
+            return answer;
+        }
+        let _fetching = self.fetching_metadata.lock().await;
+        if let Some(answer) = self.known_metadata(asked) {
+            return answer;
+        }
+        let fetched = self.fetch_metadata().await;
+        let mut cache = self.cache.lock().expect("discovery cache");
+        match fetched {
+            Ok(metadata) => {
+                cache.metadata = Some((metadata.clone(), Instant::now()));
+                cache.metadata_failed = None;
+                Ok(metadata)
             }
+            Err(error) => {
+                cache.metadata_failed = Some((error.clone(), Instant::now()));
+                Err(error)
+            }
+        }
+    }
+
+    async fn fetch_metadata(&self) -> Result<Arc<AuthorizationServerMetadata>, DiscoveryError> {
+        if !is_valid_issuer(&self.issuer) {
+            return Err(DiscoveryError::Insecure(self.issuer.clone()));
         }
         let url = metadata_url(&self.issuer);
         let (value, _) = fetch_json(&self.http, &url).await?;
@@ -188,16 +280,27 @@ impl Discovery {
                 found: issuer,
             });
         }
-        let metadata = Arc::new(AuthorizationServerMetadata {
+        Ok(Arc::new(AuthorizationServerMetadata {
             jwks_uri: get("jwks_uri"),
             introspection_endpoint: get("introspection_endpoint"),
             token_endpoint: get("token_endpoint"),
             issuer,
             document,
-        });
-        self.cache.lock().expect("discovery cache").metadata =
-            Some((metadata.clone(), Instant::now()));
-        Ok(metadata)
+        }))
+    }
+
+    fn known_metadata(
+        &self,
+        asked: Instant,
+    ) -> Option<Result<Arc<AuthorizationServerMetadata>, DiscoveryError>> {
+        let cache = self.cache.lock().expect("discovery cache");
+        if let Some((metadata, at)) = cache.metadata.as_ref() {
+            if at.elapsed() < METADATA_CACHE {
+                return Some(Ok(metadata.clone()));
+            }
+        }
+        let (error, at) = cache.metadata_failed.as_ref()?;
+        (*at >= asked || at.elapsed() < FAILURE_CACHE).then(|| Err(error.clone()))
     }
 
     /// The key set. `refetch` asks for a fresh copy (after an unknown
@@ -237,13 +340,15 @@ impl Discovery {
     async fn fetch_jwks(&self) -> Result<(Arc<JwkSet>, Duration), DiscoveryError> {
         let url = match &self.jwks_uri {
             Some(url) => url.clone(),
-            None => self
-                .metadata()
-                .await?
-                .jwks_uri
-                .clone()
-                .ok_or(DiscoveryError::Missing("jwks_uri"))?,
+            None => {
+                let metadata = self.metadata().await?;
+                let url = metadata.jwks_uri.clone();
+                url.ok_or(DiscoveryError::Missing("jwks_uri"))?
+            }
         };
+        if !is_secure_for_issuer(&self.issuer, &url) {
+            return Err(DiscoveryError::Insecure(url));
+        }
         let (value, headers) = fetch_json(&self.http, &url).await?;
         let jwks = Arc::new(
             crate::jose::parse_public_jwk_set(&value).map_err(|_| DiscoveryError::Invalid(url))?,
@@ -269,6 +374,93 @@ mod tests {
             metadata_url("https://id.example.com/tenant/"),
             "https://id.example.com/.well-known/oauth-authorization-server/tenant"
         );
+    }
+
+    #[test]
+    fn documents_come_over_https_or_from_this_machine() {
+        for (url, secure) in [
+            ("https://id.example.com/jwks", true),
+            ("http://localhost:8080", true),
+            ("http://127.0.0.1:8080/jwks", true),
+            ("http://[::1]/jwks", true),
+            ("http://id.example.com/jwks", false),
+            ("http://localhost.example.com", false),
+            ("http://127.0.0.1@id.example.com", false),
+            ("https://user@id.example.com", false),
+            ("https://id.example.com/#jwks", false),
+            ("file:///etc/passwd", false),
+            ("id.example.com", false),
+        ] {
+            assert_eq!(is_secure_url(url), secure, "{url}");
+        }
+    }
+
+    /// Fetches from a server that sends `answer` and keeps the connection.
+    async fn fetched(answer: String) -> Result<Value, DiscoveryError> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/jwks", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 4096]).await;
+            let _ = socket.write_all(answer.as_bytes()).await;
+            std::future::pending::<()>().await;
+        });
+        let http = reqwest::Client::new();
+        let fetching = tokio::time::timeout(Duration::from_secs(20), fetch_json(&http, &url));
+        let answer = fetching.await.expect("no more of the document is awaited");
+        answer.map(|(document, _)| document)
+    }
+
+    #[tokio::test]
+    async fn a_document_is_read_up_to_its_limit() {
+        let head = |length| format!("HTTP/1.1 200 OK\r\ncontent-length: {length}\r\n\r\n");
+        let largest = head(MAX_DOCUMENT_BYTES) + "{}" + &" ".repeat(MAX_DOCUMENT_BYTES - 2);
+        assert_eq!(fetched(largest).await, Ok(serde_json::json!({})));
+        let longer = " ".repeat(MAX_DOCUMENT_BYTES + 1);
+        for answer in [
+            head(MAX_DOCUMENT_BYTES + 1),
+            format!("HTTP/1.1 200 OK\r\n\r\n{longer}"),
+        ] {
+            let refused = fetched(answer).await;
+            assert!(matches!(refused, Err(DiscoveryError::Invalid(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_https_issuers_keys_are_not_fetched_over_http() {
+        let (base, served) = serving(|_| keys(&["a"])).await;
+        let discovery = Discovery::new("https://id.example.com", reqwest::Client::new());
+        let metadata = AuthorizationServerMetadata {
+            issuer: discovery.issuer().to_string(),
+            jwks_uri: Some(format!("{base}/jwks")),
+            introspection_endpoint: None,
+            token_endpoint: None,
+            document: Map::new(),
+        };
+        discovery.cache.lock().unwrap().metadata = Some((Arc::new(metadata), Instant::now()));
+        assert!(matches!(
+            discovery.jwks(false).await,
+            Err(DiscoveryError::Insecure(_))
+        ));
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failure_answers_for_a_moment() {
+        let (base, served) = serving(|n| match n {
+            0 => unavailable(),
+            _ => keys(&["a"]),
+        })
+        .await;
+        let discovery = discovery(&base);
+        for _ in 0..3 {
+            assert!(discovery.jwks(false).await.is_err());
+        }
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
+        tokio::time::sleep(FAILURE_CACHE).await;
+        assert!(discovery.jwks(false).await.is_ok());
     }
 
     /// Serves `answer(n)` to the nth request, each after a moment.
@@ -401,5 +593,18 @@ mod tests {
         assert_eq!(max_age(&headers), Some(Duration::from_secs(120)));
         headers.insert(reqwest::header::CACHE_CONTROL, "no-store".parse().unwrap());
         assert_eq!(max_age(&headers), None);
+    }
+
+    #[tokio::test]
+    async fn https_issuer_refuses_explicit_http_jwks_uri() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let d = Discovery::new("https://id.example.com", reqwest::Client::new())
+            .with_jwks_uri("http://127.0.0.1:8080/jwks");
+        assert!(matches!(
+            d.jwks(false).await,
+            Err(DiscoveryError::Insecure(_))
+        ));
+        assert!(!is_valid_issuer("https://id.example.com?foo=bar"));
+        assert!(is_valid_issuer("https://id.example.com/realms/acme"));
     }
 }
