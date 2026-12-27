@@ -24,11 +24,14 @@
 //! | `DELETE /sessions[?current=true]`         | sign out the other (or all) sessions; `204`     |
 //! | `DELETE /sessions/{id}`                   | sign out one session; `204`                     |
 //! | `GET /applications`                       | the clients the user consented to               |
-//! | `GET /linked-accounts`                    | `[]`: Hekatekey brokers no identity provider     |
+//! | `GET /linked-accounts`                    | enabled OIDC and SAML providers (linked or not) |
+//! | `DELETE /linked-accounts/{alias}`         | unlink a provider when another factor remains; `204` |
 //!
 //! Account deletion is not an endpoint, as in Keycloak: it is the
 //! `delete_account` application-initiated action
 //! (`crate::ui::required_action`).
+
+use std::collections::{HashMap, HashSet};
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{FromRequestParts, Request};
@@ -38,8 +41,11 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::admin::session_ref;
+use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::broker::{FederatedIdentityLink, IdentityProvider, ProviderPreset};
 use hekatekey_identity::org_store::usable_email;
 use hekatekey_identity::role::Role;
+use hekatekey_identity::saml::SamlIdentityProvider;
 use hekatekey_identity::scim::store::ScimUserRecord;
 use hekatekey_identity::scim::token::DEFAULT_PROVISIONING_DOMAIN;
 use hekatekey_identity::scim::ScimType;
@@ -51,7 +57,7 @@ use uuid::Uuid;
 use super::Realm;
 use crate::auth::evidence::{self, Evidence};
 use crate::auth::federated::is_federated_session;
-use crate::auth::login_hardening::ClientContext;
+use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::Principal;
 use crate::cors::VerifiedClient;
 use crate::scim::auth::{Actor, Caller};
@@ -122,15 +128,23 @@ async fn answer(
     let query = parts.uri.query().unwrap_or_default().to_string();
     let path = tail.trim_end_matches('/');
     let required_roles: &[&str] = match (&parts.method, path) {
-        (&Method::GET, "") => &["manage-account", "view-profile"],
+        (&Method::GET, "") | (&Method::GET, "/linked-accounts") => {
+            &["manage-account", "view-profile"]
+        }
         (&Method::POST, "")
         | (&Method::GET, "/credentials")
         | (&Method::GET, "/sessions")
         | (&Method::GET, "/sessions/devices")
         | (&Method::DELETE, "/sessions")
-        | (&Method::GET, "/applications")
-        | (&Method::GET, "/linked-accounts") => &["manage-account"],
+        | (&Method::GET, "/applications") => &["manage-account"],
         (&Method::DELETE, rest) if rest.starts_with("/sessions/") => &["manage-account"],
+        (&Method::DELETE, rest)
+            if rest
+                .strip_prefix("/linked-accounts/")
+                .is_some_and(|alias| !alias.is_empty() && !alias.contains('/')) =>
+        {
+            &["manage-account"]
+        }
         _ => return error(StatusCode::NOT_FOUND, "no such account resource"),
     };
     if !user.has_any_role(required_roles) {
@@ -183,7 +197,17 @@ async fn answer(
             sign_out_sessions(state, realm, user, Some(id), false).await
         }
         (&Method::GET, "/applications") => applications(state, realm, user).await,
-        (&Method::GET, "/linked-accounts") => Ok(Json(json!([])).into_response()),
+        (&Method::GET, "/linked-accounts") => linked_accounts(state, realm, user, &query).await,
+        (&Method::DELETE, rest)
+            if rest
+                .strip_prefix("/linked-accounts/")
+                .is_some_and(|alias| !alias.is_empty() && !alias.contains('/')) =>
+        {
+            let alias = rest
+                .strip_prefix("/linked-accounts/")
+                .expect("prefix checked in match guard");
+            remove_linked_account(state, realm, user, client, alias).await
+        }
         _ => return error(StatusCode::NOT_FOUND, "no such account resource"),
     };
     let mut response = result.unwrap_or_else(IntoResponse::into_response);
@@ -935,6 +959,409 @@ async fn applications(
     Ok(Json(Value::Array(body)).into_response())
 }
 
+// ── linked accounts ──────────────────────────────────────────────────────
+
+/// Largest `search` parameter accepted on `GET /linked-accounts`.
+const MAX_LINKED_SEARCH_LEN: usize = 256;
+/// Largest page size returned by `GET /linked-accounts`.
+const MAX_LINKED_PAGE_SIZE: usize = 1000;
+
+struct AccountProvider {
+    id: Uuid,
+    alias: String,
+    display_name: String,
+    social: bool,
+    enabled: bool,
+}
+
+impl AccountProvider {
+    fn from_oidc(provider: &IdentityProvider) -> Self {
+        let display_name = if provider.display_name.trim().is_empty() {
+            provider.provider_preset.display_name().to_string()
+        } else {
+            provider.display_name.clone()
+        };
+        let social = !matches!(
+            provider.provider_preset,
+            ProviderPreset::GenericOidc | ProviderPreset::GenericOauth2
+        );
+        Self {
+            id: provider.id,
+            alias: provider.alias.clone(),
+            display_name,
+            social,
+            enabled: provider.enabled,
+        }
+    }
+
+    fn from_saml(provider: &SamlIdentityProvider) -> Self {
+        let display_name = if provider.display_name.trim().is_empty() {
+            provider.alias.clone()
+        } else {
+            provider.display_name.clone()
+        };
+        Self {
+            id: provider.id,
+            alias: provider.alias.clone(),
+            display_name,
+            social: false,
+            enabled: provider.enabled,
+        }
+    }
+}
+
+async fn all_realm_providers(
+    state: &HekatekeyState,
+    org_id: Uuid,
+) -> Result<Vec<AccountProvider>, ApiError> {
+    let oidc = state
+        .storage
+        .identity_providers
+        .list(org_id)
+        .await
+        .map_err(|e| crate::internal_error("listing identity providers", e))?;
+    let saml = state
+        .saml
+        .store
+        .list_providers(org_id)
+        .await
+        .map_err(|e| crate::internal_error("listing SAML identity providers", e))?;
+    let mut out: Vec<AccountProvider> = oidc.iter().map(AccountProvider::from_oidc).collect();
+    out.extend(saml.iter().map(AccountProvider::from_saml));
+    Ok(out)
+}
+
+async fn user_federated_links(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<Vec<FederatedIdentityLink>, ApiError> {
+    let mut links = state
+        .storage
+        .broker_identities
+        .list_for_account(org_id, user_id)
+        .await
+        .map_err(|e| crate::internal_error("listing federated identities", e))?;
+    let saml = state
+        .storage
+        .saml_identities
+        .list_for_account(org_id, user_id)
+        .await
+        .map_err(|e| crate::internal_error("listing SAML federated identities", e))?;
+    links.extend(saml);
+    Ok(links)
+}
+
+/// Keycloak `LinkedAccountsResource.matchesLinkedProvider`: exact when wrapped
+/// in `"..."`, case-insensitive infix when wrapped in `*...*`, otherwise
+/// case-insensitive prefix (stripping a trailing `*`).
+fn matches_linked_search(provider: &AccountProvider, raw: Option<&str>) -> bool {
+    let Some(search) = raw.filter(|s| !s.trim().is_empty()) else {
+        return true;
+    };
+    if search.len() > 1 && search.starts_with('"') && search.ends_with('"') {
+        let exact = &search[1..search.len() - 1];
+        return provider.alias == exact || provider.display_name == exact;
+    }
+    let alias_lower = provider.alias.to_lowercase();
+    let display_lower = provider.display_name.to_lowercase();
+    if search.len() > 1 && search.starts_with('*') && search.ends_with('*') {
+        let needle = search[1..search.len() - 1].to_lowercase();
+        return alias_lower.contains(&needle) || display_lower.contains(&needle);
+    }
+    let prefix = search.strip_suffix('*').unwrap_or(search).to_lowercase();
+    alias_lower.starts_with(&prefix) || display_lower.starts_with(&prefix)
+}
+
+fn linked_account_json(provider: &AccountProvider, link: Option<&FederatedIdentityLink>) -> Value {
+    let mut rep = json!({
+        "connected": link.is_some(),
+        "social": provider.social,
+        "providerAlias": provider.alias,
+        "providerName": provider.alias,
+        "displayName": provider.display_name,
+    });
+    if let Some(link) = link {
+        let username = link
+            .external_email
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&link.external_subject);
+        rep["linkedUsername"] = Value::String(username.to_string());
+    }
+    rep
+}
+
+#[derive(Default)]
+struct LinkedAccountsQuery {
+    linked: Option<bool>,
+    search: Option<String>,
+    first: Option<usize>,
+    max: Option<usize>,
+}
+
+fn parse_linked_query(query: &str) -> Result<LinkedAccountsQuery, Response> {
+    let mut out = LinkedAccountsQuery::default();
+    for (k, v) in form_urlencoded::parse(query.as_bytes()) {
+        match k.as_ref() {
+            "linked" if !v.is_empty() => match v.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => out.linked = Some(true),
+                "false" | "0" => out.linked = Some(false),
+                _ => return Err(error(StatusCode::BAD_REQUEST, "invalid linked parameter")),
+            },
+            "search" => {
+                if v.len() > MAX_LINKED_SEARCH_LEN {
+                    return Err(error(StatusCode::BAD_REQUEST, "search parameter too long"));
+                }
+                out.search = Some(v.into_owned());
+            }
+            "first" if !v.is_empty() => {
+                let parsed: i64 = v
+                    .parse()
+                    .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid first parameter"))?;
+                out.first = Some(parsed.max(0) as usize);
+            }
+            "max" if !v.is_empty() => {
+                let parsed: i64 = v
+                    .parse()
+                    .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid max parameter"))?;
+                out.max = Some(parsed.max(0).min(MAX_LINKED_PAGE_SIZE as i64) as usize);
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn decode_path_segment(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// `GET /realms/{realm}/account/linked-accounts`
+/// (`LinkedAccountsResource.linkedAccounts`).
+async fn linked_accounts(
+    state: &HekatekeyState,
+    realm: &Realm,
+    user: &AccountUser,
+    query: &str,
+) -> Result<Response, ApiError> {
+    let q = match parse_linked_query(query) {
+        Ok(q) => q,
+        Err(resp) => return Ok(resp),
+    };
+    let providers = all_realm_providers(state, realm.org_id).await?;
+    let links = user_federated_links(state, realm.org_id, user.user_id).await?;
+    let link_by_provider: HashMap<Uuid, &FederatedIdentityLink> =
+        links.iter().map(|l| (l.provider_id, l)).collect();
+
+    let mut rows: Vec<(String, Value)> = providers
+        .iter()
+        .filter(|p| p.enabled && matches_linked_search(p, q.search.as_deref()))
+        .filter_map(|p| {
+            let link = link_by_provider.get(&p.id).copied();
+            match q.linked {
+                None => Some((p.alias.to_lowercase(), linked_account_json(p, link))),
+                Some(true) => {
+                    link.map(|l| (p.alias.to_lowercase(), linked_account_json(p, Some(l))))
+                }
+                Some(false) if link.is_none() => {
+                    Some((p.alias.to_lowercase(), linked_account_json(p, None)))
+                }
+                Some(false) => None,
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let first = q.first.unwrap_or(0);
+    let max = q.max.unwrap_or(if q.linked.is_some() {
+        100
+    } else {
+        MAX_LINKED_PAGE_SIZE
+    });
+    let items: Vec<Value> = rows
+        .into_iter()
+        .skip(first)
+        .take(max)
+        .map(|(_, v)| v)
+        .collect();
+    Ok(Json(Value::Array(items)).into_response())
+}
+
+/// `DELETE /realms/{realm}/account/linked-accounts/{providerAlias}`
+/// (`LinkedAccountsResource.removeLinkedAccount`): unlinks the provider when
+/// another viable sign-in method remains (password, passkey, directory link, or
+/// another enabled linked provider), and cascades removal of stored broker
+/// tokens.
+async fn remove_linked_account(
+    state: &HekatekeyState,
+    realm: &Realm,
+    user: &AccountUser,
+    client: ClientContext,
+    raw_alias: &str,
+) -> Result<Response, ApiError> {
+    let Some(alias) = decode_path_segment(raw_alias)
+        .filter(|a| !a.trim().is_empty() && !a.contains('/') && !a.chars().any(char::is_control))
+    else {
+        return Ok(error(
+            StatusCode::BAD_REQUEST,
+            "missingIdentityProviderMessage",
+        ));
+    };
+
+    let record = member(state, realm.org_id, user.user_id).await?;
+    if record.status != hekatekey_identity::role::MemberStatus::Active {
+        return Ok(error(StatusCode::BAD_REQUEST, "accountDisabledMessage"));
+    }
+
+    let (provider_id, canonical_alias, protocol, is_saml) = if let Some(oidc) = state
+        .storage
+        .identity_providers
+        .get_by_alias(realm.org_id, &alias)
+        .await
+        .map_err(|e| crate::internal_error("reading an identity provider", e))?
+    {
+        (oidc.id, oidc.alias, "oidc", false)
+    } else if let Some(saml) = state
+        .saml
+        .store
+        .get_provider_by_alias(realm.org_id, &alias)
+        .await
+        .map_err(|e| crate::internal_error("reading a SAML identity provider", e))?
+    {
+        (saml.id, saml.alias, "saml", true)
+    } else {
+        return Ok(error(
+            StatusCode::BAD_REQUEST,
+            "identityProviderNotFoundMessage",
+        ));
+    };
+
+    let links = user_federated_links(state, realm.org_id, user.user_id).await?;
+    if !links.iter().any(|l| l.provider_id == provider_id) {
+        return Ok(error(
+            StatusCode::BAD_REQUEST,
+            "federatedIdentityNotActiveMessage",
+        ));
+    }
+
+    // Refuse removing the last viable sign-in method so the user cannot lock
+    // themselves out of the realm.
+    let enabled_provider_ids: HashSet<Uuid> = all_realm_providers(state, realm.org_id)
+        .await?
+        .into_iter()
+        .filter(|p| p.enabled)
+        .map(|p| p.id)
+        .collect();
+    let has_other_enabled_link = links
+        .iter()
+        .any(|l| l.provider_id != provider_id && enabled_provider_ids.contains(&l.provider_id));
+    let has_password = if !has_other_enabled_link {
+        state
+            .keycloak()
+            .credential_dates(user.user_id)
+            .await
+            .map_err(|e| crate::internal_error("checking user credentials", e))?
+            .password
+            .is_some()
+    } else {
+        false
+    };
+    let has_passkey = if !(has_other_enabled_link || has_password) {
+        !state
+            .storage
+            .webauthn
+            .list_credentials_for_account(user.user_id)
+            .await
+            .map_err(|e| crate::internal_error("checking user passkeys", e))?
+            .is_empty()
+    } else {
+        false
+    };
+    let has_directory = if !(has_other_enabled_link || has_password || has_passkey) {
+        match &state.storage.directories {
+            Some(store) => match store
+                .link_of(realm.org_id, user.user_id)
+                .await
+                .map_err(|e| crate::internal_error("checking user directory link", e))?
+            {
+                Some(link) if !link.suspended && link.gone_since.is_none() => store
+                    .components(realm.org_id)
+                    .await
+                    .map_err(|e| crate::internal_error("checking directory status", e))?
+                    .iter()
+                    .any(|c| {
+                        c.component.id == link.component_id
+                            && c.component.is_directory()
+                            && (c.component.get("enabled").is_none() || c.component.flag("enabled"))
+                    }),
+                _ => false,
+            },
+            None => false,
+        }
+    } else {
+        false
+    };
+    if !(has_other_enabled_link || has_password || has_passkey || has_directory) {
+        return Ok(error(
+            StatusCode::BAD_REQUEST,
+            "federatedIdentityRemovingLastProviderMessage",
+        ));
+    }
+
+    let store = if is_saml {
+        state.storage.saml_identities.as_ref()
+    } else {
+        state.storage.broker_identities.as_ref()
+    };
+    let removed = store
+        .unlink(realm.org_id, user.user_id, provider_id)
+        .await
+        .map_err(|e| crate::internal_error("removing a federated identity", e))?;
+    if !removed {
+        return Ok(error(
+            StatusCode::BAD_REQUEST,
+            "federatedIdentityNotActiveMessage",
+        ));
+    }
+
+    login_hardening::record(
+        state,
+        client
+            .event(AuditEventType::ScimUserUpdated)
+            .org(realm.org_id)
+            .actor_user(user.user_id)
+            .target_user(user.user_id)
+            .metadata(json!({
+                "federatedIdentity": "removed",
+                "selfService": true,
+                "providerId": provider_id,
+                "alias": canonical_alias,
+                "protocol": protocol,
+            })),
+    )
+    .await;
+
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -986,5 +1413,37 @@ mod tests {
             client_id: String::new(),
         };
         assert!(!empty.has_any_role(&["manage-account", "view-profile"]));
+    }
+
+    #[test]
+    fn linked_search_and_query_parsing_follow_keycloak_rules() {
+        let provider = AccountProvider {
+            id: Uuid::nil(),
+            alias: "corp-okta".into(),
+            display_name: "Corporate Okta".into(),
+            social: false,
+            enabled: true,
+        };
+        assert!(matches_linked_search(&provider, None));
+        assert!(matches_linked_search(&provider, Some("corp")));
+        assert!(matches_linked_search(&provider, Some("corp*")));
+        assert!(!matches_linked_search(&provider, Some("okta")));
+        assert!(matches_linked_search(&provider, Some("*okta*")));
+        assert!(matches_linked_search(&provider, Some("\"corp-okta\"")));
+        assert!(!matches_linked_search(&provider, Some("\"CORP-OKTA\"")));
+        assert!(!matches_linked_search(&provider, Some("\"")));
+
+        let parsed = parse_linked_query("linked=true&search=corp&first=2&max=50").unwrap();
+        assert_eq!(parsed.linked, Some(true));
+        assert_eq!(parsed.search.as_deref(), Some("corp"));
+        assert_eq!(parsed.first, Some(2));
+        assert_eq!(parsed.max, Some(50));
+        assert!(parse_linked_query("linked=maybe").is_err());
+        assert!(parse_linked_query("max=notanumber").is_err());
+        assert_eq!(
+            decode_path_segment("corp%2Dokta").as_deref(),
+            Some("corp-okta")
+        );
+        assert_eq!(decode_path_segment("bad%2"), None);
     }
 }
