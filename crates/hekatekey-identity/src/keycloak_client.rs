@@ -25,6 +25,7 @@ const USE_JWKS_STRING: &str = "use.jwks.string";
 const USE_REFRESH_TOKENS: &str = "use.refresh.tokens";
 const CLIENT_CREDENTIALS_REFRESH: &str = "client_credentials.use_refresh_token";
 const REQUEST_OBJECT_REQUIRED: &str = "request.object.required";
+const TOKEN_ENDPOINT_AUTH_SIGNING_MAX_EXP: &str = "token.endpoint.auth.signing.max.exp";
 
 /// Attributes that are a metadata member with another name.
 const TEXT: &[(&str, &str)] = &[
@@ -227,6 +228,12 @@ pub fn attributes_of(metadata: &Map<String, Value>) -> Map<String, Value> {
     if metadata.get("require_signed_request_object") == Some(&Value::Bool(true)) {
         set(REQUEST_OBJECT_REQUIRED, "request or request_uri");
     }
+    if let Some(max_exp) = metadata
+        .get("token_endpoint_auth_signing_max_exp")
+        .and_then(Value::as_i64)
+    {
+        set(TOKEN_ENDPOINT_AUTH_SIGNING_MAX_EXP, &max_exp.to_string());
+    }
     if let Some(uri) = metadata.get("jwks_uri").and_then(Value::as_str) {
         set(JWKS_URL, uri);
         set(USE_JWKS_URL, "true");
@@ -300,6 +307,25 @@ pub fn apply_attributes(
         "require_signed_request_object",
         signed.then_some(Value::Bool(true)),
     );
+
+    let max_exp = text(attributes, TOKEN_ENDPOINT_AUTH_SIGNING_MAX_EXP)
+        .map(|raw| {
+            raw.bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| raw.parse::<i64>().ok())
+                .flatten()
+                .filter(|v| (1..=crate::oauth_client::MAX_ASSERTION_MAX_EXP_SECONDS).contains(v))
+                .map(Value::from)
+                .ok_or_else(|| {
+                    format!(
+                        "{TOKEN_ENDPOINT_AUTH_SIGNING_MAX_EXP}: must be an integer between 1 and \
+                         {} seconds",
+                        crate::oauth_client::MAX_ASSERTION_MAX_EXP_SECONDS
+                    )
+                })
+        })
+        .transpose()?;
+    put(metadata, "token_endpoint_auth_signing_max_exp", max_exp);
 
     // The URL goes first, unless it is switched off.
     let url =
@@ -444,8 +470,31 @@ mod tests {
             json!({ "pkce.code.challenge.method": "plain" }),
             json!({ "x509.allow.regex.pattern.comparison": "true" }),
             json!({ "jwks.string": "not json" }),
+            json!({ "token.endpoint.auth.signing.max.exp": "0" }),
+            json!({ "token.endpoint.auth.signing.max.exp": "-10" }),
+            json!({ "token.endpoint.auth.signing.max.exp": "abc" }),
+            json!({ "token.endpoint.auth.signing.max.exp": "86401" }),
         ] {
             assert!(apply_attributes(&map(attributes), false, &mut base()).is_err());
         }
+    }
+
+    #[test]
+    fn token_endpoint_auth_signing_max_exp_round_trips_and_clears() {
+        let attributes = map(json!({
+            "token.endpoint.auth.signing.max.exp": "45",
+        }));
+        let mut metadata = base();
+        apply_attributes(&attributes, false, &mut metadata).unwrap();
+        assert_eq!(metadata["token_endpoint_auth_signing_max_exp"], json!(45));
+        assert_eq!(
+            attributes_of(&metadata).get("token.endpoint.auth.signing.max.exp"),
+            Some(&json!("45"))
+        );
+
+        let cleared = map(json!({ "token.endpoint.auth.signing.max.exp": "" }));
+        apply_attributes(&cleared, false, &mut metadata).unwrap();
+        assert!(!metadata.contains_key("token_endpoint_auth_signing_max_exp"));
+        assert!(!attributes_of(&metadata).contains_key("token.endpoint.auth.signing.max.exp"));
     }
 }

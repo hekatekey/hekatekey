@@ -24,7 +24,7 @@ use hekatekey_identity::oauth_client::{
 use hekatekey_identity::signing_key::SealedPrivateKey;
 pub use hekatekey_identity::storage::InitialAccessToken;
 use sqlx::postgres::PgArguments;
-use sqlx::query::Query;
+use sqlx::query::QueryScalar;
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool, Postgres, Row};
 use uuid::Uuid;
@@ -195,10 +195,11 @@ impl PgOAuthClientStore {
     }
 }
 
-/// Delete the clients that `delete` says, each with its resource server.
+/// Delete the clients that `delete` says, each with its resource server and
+/// client policy.
 async fn delete_clients<'q>(
     pool: &PgPool,
-    delete: impl Fn() -> Query<'q, Postgres, PgArguments>,
+    delete: impl Fn() -> QueryScalar<'q, Postgres, String, PgArguments>,
 ) -> Result<u64, Error> {
     let deleted = |gives_way| {
         let delete = delete();
@@ -207,9 +208,17 @@ async fn delete_clients<'q>(
             if gives_way {
                 wait_briefly(&mut tx).await?;
             }
-            let deleted = delete.execute(&mut *tx).await?;
+            let client_ids = delete.fetch_all(&mut *tx).await?;
+            if !client_ids.is_empty() {
+                sqlx::query(
+                    "DELETE FROM hekatekey_oauth_client_policies WHERE client_id = ANY($1)",
+                )
+                .bind(&client_ids)
+                .execute(&mut *tx)
+                .await?;
+            }
             tx.commit().await?;
-            Ok(deleted.rows_affected())
+            Ok(client_ids.len() as u64)
         }
     };
     giving_way(deleted).await.map_err(db_err)
@@ -435,8 +444,9 @@ impl OAuthClientStore for PgOAuthClientStore {
     }
 
     async fn delete(&self, client_id: &str) -> Result<bool, Error> {
-        let delete = "DELETE FROM hekatekey_oauth_clients WHERE client_id = $1";
-        let deleted = delete_clients(&self.pool, || sqlx::query(delete).bind(client_id)).await?;
+        let delete = "DELETE FROM hekatekey_oauth_clients WHERE client_id = $1 RETURNING client_id";
+        let deleted =
+            delete_clients(&self.pool, || sqlx::query_scalar(delete).bind(client_id)).await?;
         Ok(deleted > 0)
     }
 
@@ -456,8 +466,8 @@ impl OAuthClientStore for PgOAuthClientStore {
 
     async fn purge_abandoned(&self, unused_since: DateTime<Utc>) -> Result<u64, Error> {
         let delete = "DELETE FROM hekatekey_oauth_clients WHERE source = 'dynamic' \
-                      AND coalesce(last_used_at, created_at) < $1";
-        delete_clients(&self.pool, || sqlx::query(delete).bind(unused_since)).await
+                      AND coalesce(last_used_at, created_at) < $1 RETURNING client_id";
+        delete_clients(&self.pool, || sqlx::query_scalar(delete).bind(unused_since)).await
     }
 }
 
