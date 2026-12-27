@@ -10,13 +10,14 @@ use hekatekey_postgres::PgConnectOptions;
 use hekatekey_server::outbound::{to_pem, Outbound};
 
 /// The schemes [`open`] understands.
-const SUPPORTED: &str = "postgres://";
+const SUPPORTED: &str = "postgres://, mongodb://, or mongodb+srv://";
 
 /// Connect to the backend `url` names, trusting the certificate authorities of
 /// `outbound` too. Writes nothing.
 pub async fn open(url: &str, max_connections: u32, outbound: &Outbound) -> Result<Storage, String> {
     match url.split_once("://").map(|(scheme, _)| scheme) {
         Some("postgres" | "postgresql") => postgres(url, max_connections, outbound).await,
+        Some("mongodb" | "mongodb+srv") => mongodb(url, max_connections).await,
         // The URL may carry a password: name the scheme only.
         Some(scheme) => Err(format!(
             "no storage backend for `{scheme}://`: the database URL must start with {SUPPORTED}"
@@ -67,6 +68,16 @@ async fn postgres(url: &str, max_connections: u32, outbound: &Outbound) -> Resul
     Ok(hekatekey_postgres::storage(pool))
 }
 
+async fn mongodb(url: &str, max_connections: u32) -> Result<Storage, String> {
+    let options = hekatekey_mongodb::connect::options(url, max_connections)
+        .await
+        .map_err(|e| e.to_string())?;
+    let db = hekatekey_mongodb::connect::open(options)
+        .await
+        .map_err(|e| format!("connecting to the database: {e}"))?;
+    Ok(hekatekey_mongodb::storage(db))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,6 +94,26 @@ mod tests {
         let error = open("root:hunter2@localhost", 1, &outbound)
             .await
             .unwrap_err();
+        assert!(!error.contains("hunter2"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_invalid_mongodb_url_is_refused_without_showing_the_password() {
+        let outbound = Outbound::default();
+        let error = open("mongodb://user:hunter2@localhost", 1, &outbound)
+            .await
+            .unwrap_err();
+        assert!(error.contains("name a database"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
+
+        let error = open(
+            "mongodb://user:hunter2@localhost/db?retryWrites=true",
+            1,
+            &outbound,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("retryWrites"), "{error}");
         assert!(!error.contains("hunter2"), "{error}");
     }
 }

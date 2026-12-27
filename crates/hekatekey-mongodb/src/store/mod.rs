@@ -34,6 +34,7 @@ pub(crate) mod scim;
 pub(crate) mod session;
 pub(crate) mod settings;
 pub(crate) mod signing_key;
+pub(crate) mod ssf;
 mod token_binding;
 mod ui;
 pub(crate) mod webauthn;
@@ -83,6 +84,7 @@ pub use scim::MongoScimStore;
 pub use session::MongoSessionStore;
 pub use settings::MongoSettingsStore;
 pub use signing_key::MongoSigningKeyStore;
+pub use ssf::{MongoSecurityEventSink, MongoSsfStore};
 pub use token_binding::MongoTokenBindingStore;
 pub use ui::MongoUiStore;
 pub use webauthn::MongoWebAuthnStore;
@@ -206,6 +208,11 @@ pub(crate) const REVOKED_ACCESS_TOKENS: &str = "revoked_access_tokens";
 pub(crate) const TOKEN_LINEAGE: &str = "token_lineage";
 pub(crate) const LOGOUT_PARTICIPANTS: &str = "logout_participants";
 pub(crate) const BACKCHANNEL_LOGOUTS: &str = "backchannel_logouts";
+pub(crate) const SECURITY_EVENTS: &str = "security_events";
+pub(crate) const SSF_STREAMS: &str = "ssf_streams";
+pub(crate) const SSF_STREAM_SUBJECTS: &str = "ssf_stream_subjects";
+pub(crate) const SSF_DELIVERIES: &str = "ssf_deliveries";
+pub(crate) const SSF_SIGNING_KEYS: &str = "ssf_signing_keys";
 
 /// How long a code or a request is kept after it expired: one presented late is
 /// then still answered as expired, denied or used, and not as unknown.

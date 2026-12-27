@@ -13,6 +13,7 @@ mod saml;
 mod scim;
 mod sessions;
 mod setup;
+mod ssf;
 mod stores;
 mod support;
 mod webauthn;

@@ -25,8 +25,9 @@ use crate::store::{
     RATE_LIMITS, REALM_DEFAULT_SCOPES, REALM_SETTINGS, REFRESH_FAMILIES, REFRESH_TOKENS, RESOURCES,
     REVOKED_ACCESS_TOKENS, SAML_ASSERTIONS, SAML_IDENTITY_PROVIDERS, SAML_LINKS, SAML_REALM_KEYS,
     SAML_REQUESTS, SAML_SERVICE_PROVIDERS, SAML_SIGNING_KEYS, SCIM_TOKENS, SCIM_USERS, SEAL,
-    SERVICE_ACCOUNTS, SERVICE_ACCOUNT_GROUPS, SESSIONS, SESSION_ACTIVITY, SETTINGS, SIGNING_KEYS,
-    SIGNING_KEY_SECRETS, TOKEN_LINEAGE, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USERS,
+    SECURITY_EVENTS, SERVICE_ACCOUNTS, SERVICE_ACCOUNT_GROUPS, SESSIONS, SESSION_ACTIVITY,
+    SETTINGS, SIGNING_KEYS, SIGNING_KEY_SECRETS, SSF_DELIVERIES, SSF_SIGNING_KEYS, SSF_STREAMS,
+    SSF_STREAM_SUBJECTS, TOKEN_LINEAGE, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USERS,
     USER_ATTRIBUTES, WEBAUTHN_CHALLENGES, WEBAUTHN_CREDENTIALS,
 };
 use crate::tx::LOCKS;
@@ -373,6 +374,31 @@ const STEPS: &[Step] = &[
             index(BACKCHANNEL_LOGOUTS, &[("session_id", 1)]),
             index(BACKCHANNEL_LOGOUTS, &[("org_id", 1)]),
             index(EPHEMERAL, &[("kind", 1), (TTL, 1)]),
+        ],
+    },
+    Step {
+        collections: &[
+            SECURITY_EVENTS,
+            SSF_STREAMS,
+            SSF_STREAM_SUBJECTS,
+            SSF_DELIVERIES,
+            SSF_SIGNING_KEYS,
+        ],
+        indexes: &[
+            index(SECURITY_EVENTS, &[("processed", 1), ("seq", 1)]),
+            index(SECURITY_EVENTS, &[("processed", 1), ("processed_at", 1)]),
+            index(SSF_STREAMS, &[("org_id", 1), ("receiver_id", 1)]),
+            index(SSF_STREAMS, &[("delivery_method", 1), ("status", 1)]),
+            index(SSF_STREAM_SUBJECTS, &[("stream_id", 1)]),
+            index(
+                SSF_DELIVERIES,
+                &[("stream_id", 1), ("status", 1), ("signed", 1), ("_id", 1)],
+            ),
+            index(SSF_DELIVERIES, &[("stream_id", 1), ("jti", 1)]),
+            index(SSF_DELIVERIES, &[("stream_id", 1), ("event_id", 1)]),
+            index(SSF_DELIVERIES, &[("status", 1), ("signed", 1), ("_id", 1)]),
+            index(SSF_DELIVERIES, &[("status", 1), ("created_at", 1)]),
+            index(SSF_SIGNING_KEYS, &[("state", 1)]),
         ],
     },
 ];
