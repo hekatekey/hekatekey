@@ -792,11 +792,19 @@ pub async fn auth_options(
 }
 
 async fn signup_allowed(auth: &HekatekeyState) -> Result<bool, ApiError> {
-    Ok(match auth.global_settings().await?.auth.signup {
+    Ok(match signup_policy(auth).await? {
         SignupPolicy::Open => true,
         SignupPolicy::InviteOnly => false,
         SignupPolicy::FirstAccountOnly => !any_account_exists(auth).await?,
     })
+}
+
+async fn signup_policy(auth: &HekatekeyState) -> Result<SignupPolicy, ApiError> {
+    Ok(auth.global_settings().await?.auth.signup)
+}
+
+fn signup_closed() -> ApiError {
+    forbidden("sign-up is closed; ask an organization admin for an invitation")
 }
 
 async fn any_account_exists(auth: &HekatekeyState) -> Result<bool, ApiError> {
@@ -833,9 +841,7 @@ pub async fn signup(
         return Ok(refused);
     }
     if !signup_allowed(auth).await? {
-        return Err(forbidden(
-            "sign-up is closed; ask an organization admin for an invitation",
-        ));
+        return Err(signup_closed());
     }
     let email = normalize_email(&body.email)?;
     validate_password_for_policy(auth, &body.password, false).await?;
@@ -843,19 +849,28 @@ pub async fn signup(
     let display_name = optional_display_name(body.display_name.as_deref())?;
     let password_hash = hash_secret(body.password, false).await?;
 
-    let (user, organization, _) = auth
-        .provisioner
-        .create_account_with_organization(
-            NewAccount {
-                email: &email,
-                display_name: display_name.as_deref(),
-                password_hash: &password_hash,
-            },
-            &organization_name,
-            None,
-        )
-        .await
-        .map_err(|e| platform("signing up", e))?;
+    let account = NewAccount {
+        email: &email,
+        display_name: display_name.as_deref(),
+        password_hash: &password_hash,
+    };
+    // Asked again now: hashing the password took its time.
+    let created = match signup_policy(auth).await? {
+        SignupPolicy::Open => auth
+            .provisioner
+            .create_account_with_organization(account, &organization_name, None)
+            .await
+            .map(Some),
+        SignupPolicy::FirstAccountOnly => {
+            auth.provisioner
+                .create_first_account_with_organization(account, &organization_name)
+                .await
+        }
+        SignupPolicy::InviteOnly => Ok(None),
+    };
+    let (user, organization, _) = created
+        .map_err(|e| platform("signing up", e))?
+        .ok_or_else(signup_closed)?;
     login_hardening::record(
         auth,
         client

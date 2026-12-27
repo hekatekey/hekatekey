@@ -15,8 +15,11 @@ use mongodb::bson::{doc, Document};
 use mongodb::options::ReturnDocument;
 use uuid::Uuid;
 
+use super::oidc::redirect_origins_of;
 use super::signing_key::{sealed_document, sealed_from};
-use super::{in_live_org, require_org, AGENTS, OAUTH_CLIENTS, OAUTH_CLIENT_SECRETS};
+use super::{
+    in_live_org, require_org, AGENTS, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES, OAUTH_CLIENT_SECRETS,
+};
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
 use crate::tx::{Tx, TxError};
@@ -107,7 +110,12 @@ async fn delete_client(
     if let Some(token) = client.opt_text("registration_token_hash")? {
         registration_value(&[&token]).release(tx, client_id).await?;
     }
-    for collection in [OAUTH_CLIENT_SECRETS, AGENTS, OAUTH_CLIENTS] {
+    for collection in [
+        OAUTH_CLIENT_SECRETS,
+        OAUTH_CLIENT_POLICIES,
+        AGENTS,
+        OAUTH_CLIENTS,
+    ] {
         tx.delete(collection, own.clone()).await?;
     }
     Ok(true)
@@ -159,6 +167,7 @@ pub(super) async fn create_client(
         "_id": client_id,
         "org_id": uuid(new.org_id),
         "metadata": json(&new.metadata)?,
+        "redirect_origins": redirect_origins_of(&new.metadata.redirect_uris),
         "source": match new.source {
             ClientSource::Admin => "admin",
             ClientSource::Dynamic => DYNAMIC,
@@ -284,7 +293,10 @@ impl OAuthClientStore for MongoOAuthClientStore {
         client_id: &str,
         metadata: &ClientMetadata,
     ) -> Result<OAuthClient, Error> {
-        let changed = doc! { "metadata": json(metadata)? };
+        let changed = doc! {
+            "metadata": json(metadata)?,
+            "redirect_origins": redirect_origins_of(&metadata.redirect_uris),
+        };
         self.set(client_id, changed).await
     }
 
