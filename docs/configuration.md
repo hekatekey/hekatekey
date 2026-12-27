@@ -747,6 +747,16 @@ except viewers, register agents that they sponsor themselves, with the scopes
 of their own role (`roleScopes`) and without `members`. An agent introspects
 only the tokens issued to it or that name it as audience.
 
+An agent whose sponsor is an owner or an admin holds the scopes it is
+registered with. One sponsored by any other member, whoever registered it,
+holds those of them that the sponsor's role holds now: a change of role
+applies to what it is issued, exchanges and asks a person to approve, and to
+the tokens it already has, its own and those delegated through it, as this
+server and introspection read them. The registered scopes do not change, so
+they are back with the role. While the sponsor is suspended or disabled, and
+once they have left the organization, the agent is issued nothing and its
+tokens are inactive.
+
 ### Device authorization, CIBA and rich authorization requests
 
 The Device Authorization Grant (RFC 8628), Client-Initiated Backchannel

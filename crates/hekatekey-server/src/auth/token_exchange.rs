@@ -925,7 +925,7 @@ async fn family_facts(
     let role = standing
         .role
         .ok_or_else(|| invalid_subject("the user is not a member in good standing"))?;
-    let scopes = family.scopes.intersect(
+    let mut scopes = family.scopes.intersect(
         &role_scopes(auth, family.org_id, role)
             .await
             .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?,
@@ -933,10 +933,11 @@ async fn family_facts(
     let context = family.context.as_ref();
     let act = match context.and_then(|context| context.agent_id) {
         Some(agent_id) => {
-            live_agent(auth, family.org_id, agent_id)
+            let agent = live_agent(auth, family.org_id, agent_id)
                 .await
                 .map_err(|_| OAuthError::server("agent lookup", "agent lookup failed"))?
                 .ok_or_else(|| invalid_subject("the agent it was granted to is not active"))?;
+            scopes = scopes.intersect(&agent.allowed_scopes);
             Some(DelegationChain::extend(&agent_id.to_string(), TokenSubjectKind::Agent, None).act)
         }
         None => None,
