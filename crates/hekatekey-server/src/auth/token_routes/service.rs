@@ -1025,6 +1025,17 @@ pub(super) async fn live_principal(
                 None => return Err(ApiError::invalid_token()),
             };
             let org_id = family.org_id;
+            if hekatekey_identity::oauth_client::looks_like_client_id(&claims.client_id) {
+                let client = auth
+                    .oauth
+                    .store
+                    .get(&claims.client_id)
+                    .await
+                    .map_err(|e| internal_error("token client lookup", e))?;
+                if client.is_none_or(|client| !client.enabled) {
+                    return Err(ApiError::invalid_token());
+                }
+            }
             let role = member_standing(auth, org_id, subject)
                 .await?
                 .role_for_token(issued_at(claims.iat))

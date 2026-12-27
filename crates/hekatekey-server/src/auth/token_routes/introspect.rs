@@ -28,6 +28,7 @@ pub(super) async fn caller(
     auth: &HekatekeyState,
     headers: &HeaderMap,
     principal: Option<&Principal>,
+    verified: Option<&super::super::VerifiedToken>,
     request: &TokenOperationRequest,
     certificate: &PresentedCertificate,
 ) -> Result<Option<Caller>, OAuthError> {
@@ -95,18 +96,66 @@ pub(super) async fn caller(
             signing_alg: None,
         }));
     }
-    Ok(match principal {
+    match principal {
         Some(Principal::ApiKey {
             org_id, client_id, ..
-        }) => Some(Caller {
-            org_id: *org_id,
-            api_key: Some(*client_id),
-            organization_wide: true,
-            client_id: client_id.to_string(),
-            signing_alg: None,
-        }),
-        _ => None,
-    })
+        }) => {
+            if let Some(verified) =
+                verified.filter(|v| Uuid::parse_str(&v.0.client_id).ok() != Some(*client_id))
+            {
+                if crate::keycloak::current().is_some_and(|realm| realm.org_id != *org_id) {
+                    return Err(OAuthError::invalid_client(false));
+                }
+                let client = match auth
+                    .oauth
+                    .store
+                    .get_in_org(*org_id, &verified.0.client_id)
+                    .await
+                {
+                    Ok(client) => client,
+                    Err(e) if e.is_not_found() => return Err(OAuthError::invalid_client(false)),
+                    Err(e) => return Err(OAuthError::server("client lookup", e)),
+                };
+                if !client.enabled
+                    || client.auth_method()
+                        == hekatekey_identity::oauth_client::TokenEndpointAuthMethod::None
+                {
+                    return Err(OAuthError::invalid_client(false));
+                }
+                let (profile, _) = crate::fapi::profile_and_lifetimes(auth, &client)
+                    .await
+                    .map_err(|e| OAuthError::server("loading the client's profile", e.message()))?;
+                let organization_wide = client.source == ClientSource::Admin
+                    && crate::auth::agent_routes::agent_for_client(auth, &client)
+                        .await?
+                        .is_none();
+                let registered = client
+                    .metadata
+                    .introspection_signed_response_alg
+                    .as_deref()
+                    .and_then(SigningAlgorithm::parse);
+                return Ok(Some(Caller {
+                    org_id: *org_id,
+                    api_key: None,
+                    organization_wide,
+                    client_id: client.client_id,
+                    signing_alg: if profile.is_fapi() {
+                        Some(crate::fapi::fapi_signing_algorithm(registered))
+                    } else {
+                        registered
+                    },
+                }));
+            }
+            Ok(Some(Caller {
+                org_id: *org_id,
+                api_key: Some(*client_id),
+                organization_wide: true,
+                client_id: client_id.to_string(),
+                signing_alg: None,
+            }))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// The media type (and, without `application/`, the JWT `typ`) of a
@@ -160,6 +209,7 @@ pub async fn introspect(
     certificate: PresentedCertificate,
     headers: HeaderMap,
     principal: Option<axum::Extension<Principal>>,
+    verified: Option<axum::Extension<super::super::VerifiedToken>>,
     form: Result<Form<TokenOperationRequest>, FormRejection>,
 ) -> Result<Response, TokenRouteError> {
     if let Some(refused) =
@@ -172,19 +222,26 @@ pub async fn introspect(
     let Form(request) = form.map_err(form_error)?;
     let auth = &state;
     let jwt = wants_introspection_jwt(&headers);
-    let caller = caller(auth, &headers, principal.as_deref(), &request, &certificate)
-        .await?
-        .ok_or_else(|| {
-            // RFC 9701 §5: a JWT response goes to an authenticated caller
-            // only; a request that authenticates nobody is a 400.
-            if jwt {
-                OAuthError::invalid_request(
-                    "a JWT introspection response needs the caller to authenticate",
-                )
-            } else {
-                OAuthError::invalid_client(false)
-            }
-        })?;
+    let caller = caller(
+        auth,
+        &headers,
+        principal.as_deref(),
+        verified.as_deref(),
+        &request,
+        &certificate,
+    )
+    .await?
+    .ok_or_else(|| {
+        // RFC 9701 §5: a JWT response goes to an authenticated caller
+        // only; a request that authenticates nobody is a 400.
+        if jwt {
+            OAuthError::invalid_request(
+                "a JWT introspection response needs the caller to authenticate",
+            )
+        } else {
+            OAuthError::invalid_client(false)
+        }
+    })?;
     let token = request
         .token
         .as_deref()
@@ -193,6 +250,9 @@ pub async fn introspect(
     let audience = published(&caller.client_id).await?;
     let signing_alg = caller.signing_alg;
     let caller_org_id = caller.org_id;
+    if jwt && crate::keycloak::current().is_some_and(|realm| realm.org_id != caller_org_id) {
+        return Err(OAuthError::invalid_client(false).into());
+    }
     let body = introspect_token(auth, &config, caller, token).await?;
     let mut response = if jwt {
         let alg = match signing_alg {
@@ -356,7 +416,10 @@ pub(super) async fn introspect_token(
     else {
         return Ok(inactive());
     };
-    if claims.org_id != caller.org_id || disabled(auth, &claims.client_id).await? {
+    if claims.org_id != caller.org_id
+        || crate::keycloak::current().is_some_and(|realm| realm.org_id != claims.org_id)
+        || disabled(auth, &claims.client_id).await?
+    {
         return Ok(inactive());
     }
     let azp = claims.extra.get("azp").and_then(serde_json::Value::as_str);
@@ -423,7 +486,7 @@ async fn disabled(auth: &HekatekeyState, client_id: &str) -> Result<bool, OAuthE
         .get(client_id)
         .await
         .map_err(|e| OAuthError::server("introspecting a token", e))?;
-    Ok(client.is_some_and(|client| !client.enabled))
+    Ok(client.is_none_or(|client| !client.enabled))
 }
 
 /// Who is asking to revoke (RFC 7009 §2.1).
@@ -488,6 +551,7 @@ pub async fn revoke(
     certificate: PresentedCertificate,
     headers: HeaderMap,
     principal: Option<axum::Extension<Principal>>,
+    verified: Option<axum::Extension<super::super::VerifiedToken>>,
     form: Result<Form<TokenOperationRequest>, FormRejection>,
 ) -> Result<Response, TokenRouteError> {
     if let Some(refused) =
@@ -547,10 +611,24 @@ pub async fn revoke(
             None => match principal.as_deref() {
                 Some(Principal::ApiKey {
                     client_id, org_id, ..
-                }) => Revoker::Confidential {
-                    client_id: *client_id,
-                    org_id: *org_id,
-                },
+                }) => {
+                    if let Some(verified) = verified
+                        .as_deref()
+                        .filter(|v| Uuid::parse_str(&v.0.client_id).ok() != Some(*client_id))
+                    {
+                        if crate::keycloak::current().is_some_and(|realm| realm.org_id != *org_id) {
+                            return Err(OAuthError::invalid_client(false).into());
+                        }
+                        Revoker::OAuth {
+                            client_id: verified.0.client_id.clone(),
+                        }
+                    } else {
+                        Revoker::Confidential {
+                            client_id: *client_id,
+                            org_id: *org_id,
+                        }
+                    }
+                }
                 _ => Revoker::Public,
             },
         },
@@ -632,7 +710,9 @@ pub(super) async fn revoke_token(
     let (Ok(jti), Some(expires_at)) = (Uuid::parse_str(&claims.jti), claims.expires_at()) else {
         return Ok(());
     };
-    if !revoker.may_revoke(&claims.client_id, claims.org_id) {
+    if crate::keycloak::current().is_some_and(|realm| realm.org_id != claims.org_id)
+        || !revoker.may_revoke(&claims.client_id, claims.org_id)
+    {
         return Ok(());
     }
     service
