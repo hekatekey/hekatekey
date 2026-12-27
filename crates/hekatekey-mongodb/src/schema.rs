@@ -15,17 +15,17 @@ use mongodb::IndexModel;
 use crate::db::{db_error, Db};
 use crate::lease::{Lease, LEASES};
 use crate::store::{
-    AGENTS, AUDIT_EVENTS, AUTHORIZATION_CODES, BACKCHANNEL_REQUESTS, BROKER_LINKS, BROKER_STATES,
-    CLIENTS, CLIENT_FAMILY_EPOCHS, CONSENTS, CREDENTIALS, DEPLOYMENT, DEVICE_AUTHORIZATIONS,
-    EPHEMERAL, FEDERATED_IDENTITIES, GROUPS, GROUP_MEMBERS, IDENTITY_PROVIDERS,
-    INITIAL_ACCESS_TOKENS, INSTALLATION, INVITATIONS, JWT_REPLAY, LOCKOUTS, MEMBERSHIPS, MFA,
-    MFA_CHALLENGES, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES, OAUTH_CLIENT_SECRETS, ORGANIZATIONS,
-    PASSWORD_RESETS, PLATFORM_ADMINS, PUSHED_REQUESTS, RATE_LIMITS, REFRESH_FAMILIES,
-    REFRESH_TOKENS, RESOURCES, REVOKED_ACCESS_TOKENS, SAML_ASSERTIONS, SAML_IDENTITY_PROVIDERS,
-    SAML_LINKS, SAML_REALM_KEYS, SAML_REQUESTS, SAML_SERVICE_PROVIDERS, SAML_SIGNING_KEYS, SEAL,
-    SESSIONS, SESSION_ACTIVITY, SETTINGS, SIGNING_KEYS, SIGNING_KEY_SECRETS, TOKEN_LINEAGE,
-    UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USERS, USER_ATTRIBUTES, WEBAUTHN_CHALLENGES,
-    WEBAUTHN_CREDENTIALS,
+    AGENTS, AUDIT_EVENTS, AUTHORIZATION_CODES, BACKCHANNEL_LOGOUTS, BACKCHANNEL_REQUESTS,
+    BROKER_LINKS, BROKER_STATES, CLIENTS, CLIENT_FAMILY_EPOCHS, CONSENTS, CREDENTIALS, DEPLOYMENT,
+    DEVICE_AUTHORIZATIONS, EPHEMERAL, FEDERATED_IDENTITIES, GROUPS, GROUP_MEMBERS,
+    IDENTITY_PROVIDERS, INITIAL_ACCESS_TOKENS, INSTALLATION, INVITATIONS, JWT_REPLAY, LOCKOUTS,
+    LOGOUT_PARTICIPANTS, MEMBERSHIPS, MFA, MFA_CHALLENGES, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES,
+    OAUTH_CLIENT_SECRETS, ORGANIZATIONS, PASSWORD_RESETS, PLATFORM_ADMINS, PUSHED_REQUESTS,
+    RATE_LIMITS, REFRESH_FAMILIES, REFRESH_TOKENS, RESOURCES, REVOKED_ACCESS_TOKENS,
+    SAML_ASSERTIONS, SAML_IDENTITY_PROVIDERS, SAML_LINKS, SAML_REALM_KEYS, SAML_REQUESTS,
+    SAML_SERVICE_PROVIDERS, SAML_SIGNING_KEYS, SEAL, SESSIONS, SESSION_ACTIVITY, SETTINGS,
+    SIGNING_KEYS, SIGNING_KEY_SECRETS, TOKEN_LINEAGE, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS,
+    USERS, USER_ATTRIBUTES, WEBAUTHN_CHALLENGES, WEBAUTHN_CREDENTIALS,
 };
 use crate::tx::LOCKS;
 use crate::unique::UNIQUE;
@@ -287,6 +287,51 @@ const STEPS: &[Step] = &[
             index(TOKEN_LINEAGE, &[("parent_jti", 1)]),
             index(TOKEN_LINEAGE, &[("org_id", 1)]),
             index(TOKEN_LINEAGE, &[(TTL, 1)]),
+        ],
+    },
+    Step {
+        collections: &[LOGOUT_PARTICIPANTS, BACKCHANNEL_LOGOUTS],
+        indexes: &[
+            index(
+                LOGOUT_PARTICIPANTS,
+                &[("session_id", 1), ("protocol", 1), ("created_at", 1)],
+            ),
+            index(
+                LOGOUT_PARTICIPANTS,
+                &[
+                    ("protocol", 1),
+                    ("ended", 1),
+                    ("handled", 1),
+                    ("next_attempt_at", 1),
+                    ("created_at", 1),
+                ],
+            ),
+            index(LOGOUT_PARTICIPANTS, &[("id", 1)]),
+            index(
+                LOGOUT_PARTICIPANTS,
+                &[("org_id", 1), ("sp_id", 1), ("session_index", 1)],
+            ),
+            index(
+                LOGOUT_PARTICIPANTS,
+                &[("org_id", 1), ("sp_id", 1), ("name_id", 1)],
+            ),
+            index(LOGOUT_PARTICIPANTS, &[("user_id", 1)]),
+            index(
+                LOGOUT_PARTICIPANTS,
+                &[("protocol", 1), ("handled", 1), ("finished_at", 1)],
+            ),
+            index(
+                LOGOUT_PARTICIPANTS,
+                &[("protocol", 1), ("ended", 1), ("session_expires_at", 1)],
+            ),
+            index(
+                BACKCHANNEL_LOGOUTS,
+                &[("status", 1), ("next_attempt_at", 1)],
+            ),
+            index(BACKCHANNEL_LOGOUTS, &[("status", 1), ("finished_at", 1)]),
+            index(BACKCHANNEL_LOGOUTS, &[("session_id", 1)]),
+            index(BACKCHANNEL_LOGOUTS, &[("org_id", 1)]),
+            index(EPHEMERAL, &[("kind", 1), (TTL, 1)]),
         ],
     },
 ];

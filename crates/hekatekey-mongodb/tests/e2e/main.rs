@@ -5,6 +5,7 @@ mod broker;
 mod contract;
 mod foundation;
 mod grants;
+mod logout;
 mod oidc;
 mod refresh;
 mod saml;

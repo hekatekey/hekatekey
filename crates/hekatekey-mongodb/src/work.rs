@@ -19,12 +19,13 @@ use crate::store::{
     refresh::{self, FamilyRevokeScope},
     saml,
     session::{self, RevokeScope},
-    settings, webauthn, AGENTS, AUTHORIZATION_CODES, BACKCHANNEL_REQUESTS, BROKER_LINKS,
-    BROKER_STATES, CLIENTS, CONSENTS, CREDENTIALS, DEVICE_AUTHORIZATIONS, FEDERATED_IDENTITIES,
-    GROUPS, GROUP_MEMBERS, INITIAL_ACCESS_TOKENS, INVITATIONS, LOCKOUTS, MEMBERSHIPS, MFA,
-    MFA_CHALLENGES, PASSWORD_RESETS, PLATFORM_ADMINS, REFRESH_FAMILIES, REFRESH_TOKENS, RESOURCES,
-    REVOKED_ACCESS_TOKENS, SAML_LINKS, SAML_REALM_KEYS, SESSIONS, SESSION_ACTIVITY, TOKEN_LINEAGE,
-    UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USER_ATTRIBUTES, WEBAUTHN_CHALLENGES,
+    settings, webauthn, AGENTS, AUTHORIZATION_CODES, BACKCHANNEL_LOGOUTS, BACKCHANNEL_REQUESTS,
+    BROKER_LINKS, BROKER_STATES, CLIENTS, CONSENTS, CREDENTIALS, DEVICE_AUTHORIZATIONS,
+    FEDERATED_IDENTITIES, GROUPS, GROUP_MEMBERS, INITIAL_ACCESS_TOKENS, INVITATIONS, LOCKOUTS,
+    LOGOUT_PARTICIPANTS, MEMBERSHIPS, MFA, MFA_CHALLENGES, PASSWORD_RESETS, PLATFORM_ADMINS,
+    REFRESH_FAMILIES, REFRESH_TOKENS, RESOURCES, REVOKED_ACCESS_TOKENS, SAML_LINKS,
+    SAML_REALM_KEYS, SESSIONS, SESSION_ACTIVITY, TOKEN_LINEAGE, UI_ASSETS, UI_CUSTOMIZATIONS,
+    UI_VERSIONS, USER_ATTRIBUTES, WEBAUTHN_CHALLENGES,
 };
 use crate::transaction;
 use crate::tx::{Tx, TxError};
@@ -53,6 +54,8 @@ pub(crate) enum Job {
     RevokeSessions(RevokeScope),
     /// Refresh families revoked by advancing a revocation epoch.
     RevokeFamilies(FamilyRevokeScope),
+    /// SAML logout participants of a deleted Service Provider.
+    SamlParticipants(Uuid, Uuid),
 }
 
 impl Job {
@@ -74,6 +77,7 @@ impl Job {
             Job::RevokeFamilies(FamilyRevokeScope::User(_)) => "revoke_families_user",
             Job::RevokeFamilies(FamilyRevokeScope::Org(_)) => "revoke_families_org",
             Job::RevokeFamilies(FamilyRevokeScope::OrgMember(_, _)) => "revoke_families_member",
+            Job::SamlParticipants(_, _) => "saml_participants",
         }
     }
 
@@ -91,7 +95,8 @@ impl Job {
                 | FamilyRevokeScope::Org(id),
             ) => vec![*id],
             Job::RevokeSessions(RevokeScope::Member(org_id, user_id))
-            | Job::RevokeFamilies(FamilyRevokeScope::OrgMember(org_id, user_id)) => {
+            | Job::RevokeFamilies(FamilyRevokeScope::OrgMember(org_id, user_id))
+            | Job::SamlParticipants(org_id, user_id) => {
                 vec![*org_id, *user_id]
             }
             Job::RevokeFamilies(FamilyRevokeScope::Client(_)) => Vec::new(),
@@ -109,7 +114,8 @@ impl Job {
     fn id(&self) -> String {
         match self {
             Job::RevokeSessions(RevokeScope::Member(org_id, user_id))
-            | Job::RevokeFamilies(FamilyRevokeScope::OrgMember(org_id, user_id)) => {
+            | Job::RevokeFamilies(FamilyRevokeScope::OrgMember(org_id, user_id))
+            | Job::SamlParticipants(org_id, user_id) => {
                 format!("{}:{org_id}:{user_id}", self.kind())
             }
             Job::RevokeFamilies(FamilyRevokeScope::Client(client_id)) => {
@@ -157,6 +163,7 @@ impl Job {
             ("revoke_families_member", [org, user]) => Ok(Job::RevokeFamilies(
                 FamilyRevokeScope::OrgMember(*org, *user),
             )),
+            ("saml_participants", [org, sp]) => Ok(Job::SamlParticipants(*org, *sp)),
             (kind, _) => Err(Error::Database(format!("unknown work {kind:?}"))),
         }
     }
@@ -281,6 +288,8 @@ impl Pending {
                     REFRESH_TOKENS,
                     REVOKED_ACCESS_TOKENS,
                     TOKEN_LINEAGE,
+                    LOGOUT_PARTICIPANTS,
+                    BACKCHANNEL_LOGOUTS,
                 ] {
                     self.delete_all(db, collection, &of_org).await?;
                 }
@@ -308,6 +317,31 @@ impl Pending {
                     REFRESH_TOKENS,
                 ] {
                     self.delete_all(db, collection, &of_user).await?;
+                }
+                // Deleting an account must still leave its OIDC and SAML logout
+                // participants to be delivered as ended rather than deleting them.
+                loop {
+                    let pending = ids(
+                        db,
+                        LOGOUT_PARTICIPANTS,
+                        doc! { "user_id": uuid(*user_id), "ended": false },
+                    )
+                    .await?;
+                    if pending.is_empty() {
+                        break;
+                    }
+                    transaction!(db, |tx| {
+                        self.require(tx).await?;
+                        tx.update_all(
+                            LOGOUT_PARTICIPANTS,
+                            doc! {
+                                "_id": { "$in": pending.clone() },
+                                "ended": false,
+                            },
+                            doc! { "$set": { "ended": true } },
+                        )
+                        .await
+                    })?;
                 }
                 let own = doc! { "_id": uuid(*user_id) };
                 for collection in [CREDENTIALS, MFA, PLATFORM_ADMINS] {
@@ -349,6 +383,14 @@ impl Pending {
             }
             Job::RevokeFamilies(scope) => {
                 refresh::stamp_revoked_families(db, scope).await?;
+            }
+            Job::SamlParticipants(org_id, sp_id) => {
+                let of_sp = doc! {
+                    "org_id": uuid(*org_id),
+                    "sp_id": uuid(*sp_id),
+                    "protocol": "saml",
+                };
+                self.delete_all(db, LOGOUT_PARTICIPANTS, &of_sp).await?;
             }
         }
         Ok(())

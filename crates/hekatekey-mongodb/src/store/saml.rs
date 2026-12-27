@@ -5,8 +5,10 @@
 //! `SamlStorage` is complete with who is signed in to a service provider, which
 //! comes with the sessions.
 
+use std::time::Duration as StdDuration;
+
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use futures_util::TryStreamExt;
 use hekatekey_core::Error;
 use hekatekey_identity::keycloak_admin_roles::{BROKER, REALM_MANAGEMENT};
@@ -17,19 +19,22 @@ use hekatekey_identity::saml::models::{
 };
 use hekatekey_identity::saml::name_id::persistent_attribute;
 use hekatekey_identity::saml::store::{
-    SamlNameIdStore, SamlProviderStore, SamlRequestStore, SamlServiceProviderStore,
+    NewSamlParticipant, SamlNameIdStore, SamlParticipant, SamlProviderStore, SamlRequestStore,
+    SamlServiceProviderStore, SamlSessionStore,
 };
 use mongodb::bson::{doc, Document};
+use mongodb::options::{ReadConcern, ReturnDocument};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::broker::{after, alias_taken, alias_value};
 use super::oauth_client::name_value;
 use super::org::{member_id, no_member};
+use super::session::{load_session_in_tx, resolve_session};
 use super::{
-    in_live_org, purge, require_account, require_org, KEPT, MEMBERSHIPS, ORGANIZATIONS,
-    SAML_ASSERTIONS, SAML_IDENTITY_PROVIDERS, SAML_REQUESTS, SAML_SERVICE_PROVIDERS,
-    USER_ATTRIBUTES,
+    in_live_org, purge, require_account, require_org, KEPT, LOGOUT_PARTICIPANTS, MEMBERSHIPS,
+    ORGANIZATIONS, SAML_ASSERTIONS, SAML_IDENTITY_PROVIDERS, SAML_REQUESTS, SAML_SERVICE_PROVIDERS,
+    SESSIONS, SESSION_ACTIVITY, USERS, USER_ATTRIBUTES,
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
@@ -515,9 +520,18 @@ impl SamlServiceProviderStore for MongoSamlStore {
 
     #[tracing::instrument(skip(self))]
     async fn delete_service_provider(&self, org_id: Uuid, client_id: Uuid) -> Result<bool, Error> {
-        transaction!(&self.db, |tx| {
-            delete_service_provider(tx, org_id, client_id).await
-        })
+        let pending = transaction!(&self.db, |tx| {
+            if !delete_service_provider(tx, org_id, client_id).await? {
+                return Ok(None);
+            }
+            let job = Job::SamlParticipants(org_id, client_id).leave(tx).await?;
+            Ok(Some(job))
+        })?;
+        let Some(pending) = pending else {
+            return Ok(false);
+        };
+        pending.start(&self.db).await;
+        Ok(true)
     }
 }
 
@@ -717,5 +731,475 @@ impl SamlNameIdStore for MongoSamlStore {
             tx.put(USER_ATTRIBUTES, &id, document).await?;
             Ok(candidate.to_string())
         })
+    }
+}
+
+const SAML_PROTOCOL: &str = "saml";
+const LINEARIZABLE_TIMEOUT: StdDuration = StdDuration::from_secs(5);
+
+async fn in_live_sp(db: &Db, found: Option<Document>) -> Result<Option<Document>, Error> {
+    let Some(found) = in_live_org(db, found).await? else {
+        return Ok(None);
+    };
+    let sp_id = found.uuid("sp_id")?;
+    let sp: Option<Document> = db
+        .authorizing_read(SAML_SERVICE_PROVIDERS, uuid(sp_id))
+        .await?;
+    Ok(sp.map(|_| found))
+}
+
+fn saml_participant_doc_id(session_id: Uuid, sp_id: Uuid) -> String {
+    format!("{SAML_PROTOCOL}:{session_id}:{sp_id}")
+}
+
+fn saml_participant_from(doc: &Document) -> Result<SamlParticipant, Error> {
+    Ok(SamlParticipant {
+        id: doc.uuid("id")?,
+        participant: NewSamlParticipant {
+            session_id: doc.uuid("session_id")?,
+            sp_id: doc.uuid("sp_id")?,
+            org_id: doc.uuid("org_id")?,
+            user_id: doc.uuid("user_id")?,
+            idp_entity_id: doc.text("idp_entity_id")?,
+            session_index: doc.text("session_index")?,
+            name_id: doc.text("name_id")?,
+            name_id_format: doc.text("name_id_format")?,
+        },
+        attempts: i32::try_from(doc.int("attempts")?).unwrap_or(i32::MAX),
+    })
+}
+
+async fn session_is_unrevoked(db: &Db, session_id: Uuid) -> Result<bool, Error> {
+    let Some(session_doc): Option<Document> =
+        db.authorizing_read(SESSIONS, uuid(session_id)).await?
+    else {
+        return Ok(false);
+    };
+    let (user_id, org_id) = (session_doc.uuid("user_id")?, session_doc.uuid("org_id")?);
+    let mem_id = member_id(org_id, user_id);
+    let (user, org, activity) = tokio::try_join!(
+        db.authorizing_read(USERS, uuid(user_id)),
+        db.authorizing_read(ORGANIZATIONS, uuid(org_id)),
+        db.authorizing_read(SESSION_ACTIVITY, mem_id.as_str()),
+    )?;
+    Ok(
+        resolve_session(&session_doc, user.as_ref(), org.as_ref(), activity.as_ref())?
+            .is_some_and(|session| session.revoked_at.is_none()),
+    )
+}
+
+#[async_trait]
+impl SamlSessionStore for MongoSamlStore {
+    #[tracing::instrument(skip_all, fields(org_id = %participant.org_id, sp_id = %participant.sp_id))]
+    async fn record_participant(&self, participant: &NewSamlParticipant) -> Result<(), Error> {
+        let doc_id = saml_participant_doc_id(participant.session_id, participant.sp_id);
+        // Generated outside transaction! so retries reuse the same participant id.
+        let fresh_id = Uuid::now_v7();
+        transaction!(&self.db, |tx| {
+            let Some(session) = load_session_in_tx(tx, participant.session_id).await? else {
+                return Err(Error::Database("the session does not exist".into()).into());
+            };
+            if session.org_id != participant.org_id || session.user_id != participant.user_id {
+                return Err(
+                    Error::Database("the session does not belong to that user".into()).into(),
+                );
+            }
+            if find_of_org(
+                tx,
+                SAML_SERVICE_PROVIDERS,
+                participant.org_id,
+                participant.sp_id,
+            )
+            .await?
+            .is_none()
+            {
+                return Err(Error::not_found(
+                    "SAML service provider",
+                    participant.sp_id.to_string(),
+                )
+                .into());
+            }
+            tx.touch(SESSIONS, uuid(participant.session_id)).await?;
+            tx.touch(SAML_SERVICE_PROVIDERS, uuid(participant.sp_id))
+                .await?;
+            let existing = tx
+                .find(LOGOUT_PARTICIPANTS, doc! { "_id": &doc_id })
+                .await?;
+            let (id, created_at) = match &existing {
+                Some(doc) if !doc.flag("handled")? => (doc.uuid("id")?, doc.at("created_at")?),
+                Some(doc) => (fresh_id, doc.at("created_at")?),
+                None => (fresh_id, now()),
+            };
+            let document = doc! {
+                "_id": &doc_id,
+                "protocol": SAML_PROTOCOL,
+                "id": uuid(id),
+                "session_id": uuid(participant.session_id),
+                "sp_id": uuid(participant.sp_id),
+                "org_id": uuid(participant.org_id),
+                "user_id": uuid(participant.user_id),
+                "idp_entity_id": &participant.idp_entity_id,
+                "session_index": &participant.session_index,
+                "name_id": &participant.name_id,
+                "name_id_format": &participant.name_id_format,
+                "created_at": micros(created_at),
+                "session_expires_at": micros(session.expires_at),
+                "ended": session.revoked_at.is_some(),
+                "handled": false,
+                "finished_at": null,
+                "attempts": 0_i64,
+                "next_attempt_at": 0_i64,
+                "leased_until": null,
+                "last_error": null,
+                "rev": 1_i64,
+            };
+            tx.put(LOGOUT_PARTICIPANTS, &doc_id, document).await?;
+            Ok(())
+        })
+    }
+
+    #[tracing::instrument(skip(self, session_id))]
+    async fn participants_of_session(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<SamlParticipant>, Error> {
+        let mut docs = self
+            .db
+            .list(
+                LOGOUT_PARTICIPANTS,
+                doc! {
+                    "session_id": uuid(session_id),
+                    "protocol": SAML_PROTOCOL,
+                    "handled": false,
+                },
+            )
+            .await?;
+        docs.sort_by_key(|d| {
+            (
+                d.at("created_at").unwrap_or(DateTime::UNIX_EPOCH),
+                d.uuid("id").unwrap_or_default(),
+            )
+        });
+        let mut out = Vec::with_capacity(docs.len());
+        for doc in docs {
+            if let Some(doc) = in_live_sp(&self.db, Some(doc)).await? {
+                out.push(saml_participant_from(&doc)?);
+            }
+        }
+        Ok(out)
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %sp_id))]
+    async fn participant_by_index(
+        &self,
+        org_id: Uuid,
+        sp_id: Uuid,
+        session_index: &str,
+    ) -> Result<Option<SamlParticipant>, Error> {
+        let found = self
+            .db
+            .collection::<Document>(LOGOUT_PARTICIPANTS)
+            .find_one(doc! {
+                "org_id": uuid(org_id),
+                "sp_id": uuid(sp_id),
+                "session_index": session_index,
+                "protocol": SAML_PROTOCOL,
+                "handled": false,
+            })
+            .read_concern(ReadConcern::linearizable())
+            .max_time(LINEARIZABLE_TIMEOUT)
+            .await
+            .map_err(db_error)?;
+        let Some(found) = in_live_sp(&self.db, found).await? else {
+            return Ok(None);
+        };
+        saml_participant_from(&found).map(Some)
+    }
+
+    #[tracing::instrument(skip(self, name_id), fields(%org_id, %sp_id))]
+    async fn participants_by_name_id(
+        &self,
+        org_id: Uuid,
+        sp_id: Uuid,
+        name_id: &str,
+    ) -> Result<Vec<SamlParticipant>, Error> {
+        let mut docs: Vec<Document> = self
+            .db
+            .collection::<Document>(LOGOUT_PARTICIPANTS)
+            .find(doc! {
+                "org_id": uuid(org_id),
+                "sp_id": uuid(sp_id),
+                "name_id": name_id,
+                "protocol": SAML_PROTOCOL,
+                "handled": false,
+                "ended": false,
+            })
+            .read_concern(ReadConcern::linearizable())
+            .max_time(LINEARIZABLE_TIMEOUT)
+            .await
+            .map_err(db_error)?
+            .try_collect()
+            .await
+            .map_err(db_error)?;
+        docs.sort_by_key(|d| {
+            (
+                d.at("created_at").unwrap_or(DateTime::UNIX_EPOCH),
+                d.uuid("id").unwrap_or_default(),
+            )
+        });
+        let mut out = Vec::with_capacity(docs.len());
+        for doc in docs {
+            let Some(doc) = in_live_sp(&self.db, Some(doc)).await? else {
+                continue;
+            };
+            let sid = doc.uuid("session_id")?;
+            if session_is_unrevoked(&self.db, sid).await? {
+                out.push(saml_participant_from(&doc)?);
+            }
+        }
+        Ok(out)
+    }
+
+    #[tracing::instrument(skip(self, from, to))]
+    async fn move_participants(&self, from: Uuid, to: Uuid) -> Result<(), Error> {
+        if from == to {
+            return Ok(());
+        }
+        transaction!(&self.db, |tx| {
+            let (Some(from_session), Some(to_session)) = (
+                load_session_in_tx(tx, from).await?,
+                load_session_in_tx(tx, to).await?,
+            ) else {
+                return Ok(());
+            };
+            if from_session.org_id != to_session.org_id
+                || from_session.user_id != to_session.user_id
+            {
+                return Ok(());
+            }
+            let (first, second) = (from.min(to), from.max(to));
+            tx.touch(SESSIONS, uuid(first)).await?;
+            tx.touch(SESSIONS, uuid(second)).await?;
+            let from_docs = tx
+                .list(
+                    LOGOUT_PARTICIPANTS,
+                    doc! {
+                        "session_id": uuid(from),
+                        "protocol": SAML_PROTOCOL,
+                        "handled": false,
+                    },
+                )
+                .await?;
+            for mut doc in from_docs {
+                let sp_id = doc.uuid("sp_id")?;
+                let old_id = doc.text("_id")?;
+                let new_id = saml_participant_doc_id(to, sp_id);
+                let target = tx
+                    .find(LOGOUT_PARTICIPANTS, doc! { "_id": &new_id })
+                    .await?;
+                if let Some(target) = &target {
+                    if !target.flag("handled")? {
+                        // The replacement session already has an active participant for this SP.
+                        continue;
+                    }
+                }
+                tx.delete(LOGOUT_PARTICIPANTS, doc! { "_id": &old_id })
+                    .await?;
+                doc.insert("_id", &new_id);
+                doc.insert("session_id", uuid(to));
+                doc.insert("session_expires_at", micros(to_session.expires_at));
+                doc.insert("ended", to_session.revoked_at.is_some());
+                tx.put(LOGOUT_PARTICIPANTS, &new_id, doc).await?;
+            }
+            Ok(())
+        })
+    }
+
+    #[tracing::instrument(skip(self, session_id))]
+    async fn forget_participants(&self, session_id: Uuid) -> Result<(), Error> {
+        self.db
+            .collection::<Document>(LOGOUT_PARTICIPANTS)
+            .delete_many(doc! {
+                "session_id": uuid(session_id),
+                "protocol": SAML_PROTOCOL,
+            })
+            .await
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    #[tracing::instrument(skip(self, ids))]
+    async fn defer_participants(&self, ids: &[Uuid], by: Duration) -> Result<Vec<Uuid>, Error> {
+        let mut waiting = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let at = now();
+            let until = micros(at + by);
+            let updated = self
+                .db
+                .collection::<Document>(LOGOUT_PARTICIPANTS)
+                .update_one(
+                    doc! {
+                        "id": uuid(id),
+                        "protocol": SAML_PROTOCOL,
+                        "handled": false,
+                        "$or": [
+                            { "leased_until": null },
+                            { "leased_until": { "$lte": micros(at) } },
+                        ],
+                    },
+                    doc! {
+                        "$set": {
+                            "next_attempt_at": until,
+                        }
+                    },
+                )
+                .await
+                .map_err(db_error)?;
+            if updated.matched_count == 1 {
+                waiting.push(id);
+            }
+        }
+        Ok(waiting)
+    }
+
+    #[tracing::instrument(skip(self), fields(%id))]
+    async fn finish_participant(&self, id: Uuid) -> Result<bool, Error> {
+        let updated = self
+            .db
+            .collection::<Document>(LOGOUT_PARTICIPANTS)
+            .update_one(
+                doc! {
+                    "id": uuid(id),
+                    "protocol": SAML_PROTOCOL,
+                    "handled": false,
+                },
+                doc! {
+                    "$set": {
+                        "handled": true,
+                        "finished_at": micros(now()),
+                        "leased_until": null,
+                    }
+                },
+            )
+            .await
+            .map_err(db_error)?;
+        Ok(updated.matched_count == 1)
+    }
+
+    #[tracing::instrument(skip(self))]
+    async fn claim_ended_participants(
+        &self,
+        limit: u32,
+        lease: Duration,
+    ) -> Result<Vec<SamlParticipant>, Error> {
+        let target = limit as usize;
+        let max_attempts = target.saturating_mul(10).max(50);
+        let mut claimed = Vec::with_capacity(target);
+        let mut attempts = 0;
+        while claimed.len() < target && attempts < max_attempts {
+            attempts += 1;
+            let at = now();
+            let until = micros(at + lease);
+            let found = self
+                .db
+                .collection::<Document>(LOGOUT_PARTICIPANTS)
+                .find_one_and_update(
+                    doc! {
+                        "protocol": SAML_PROTOCOL,
+                        "ended": true,
+                        "handled": false,
+                        "next_attempt_at": { "$lte": micros(at) },
+                    },
+                    doc! {
+                        "$set": {
+                            "leased_until": until,
+                            "next_attempt_at": until,
+                        }
+                    },
+                )
+                .sort(doc! { "next_attempt_at": 1, "created_at": 1 })
+                .return_document(ReturnDocument::After)
+                .await
+                .map_err(db_error)?;
+            let Some(found) = found else { break };
+            let doc_id = found.get("_id").cloned();
+            if let Some(found) = in_live_sp(&self.db, Some(found)).await? {
+                claimed.push(saml_participant_from(&found)?);
+            } else if let Some(doc_id) = doc_id {
+                let _ = self
+                    .db
+                    .collection::<Document>(LOGOUT_PARTICIPANTS)
+                    .delete_one(doc! { "_id": doc_id })
+                    .await;
+            }
+        }
+        Ok(claimed)
+    }
+
+    #[tracing::instrument(skip(self, reason), fields(%id))]
+    async fn participant_failed(
+        &self,
+        id: Uuid,
+        retry_in: Option<Duration>,
+        reason: &str,
+    ) -> Result<(), Error> {
+        let at = now();
+        let set = match retry_in {
+            Some(delay) => doc! {
+                "last_error": reason,
+                "leased_until": null,
+                "next_attempt_at": micros(at + delay),
+            },
+            None => doc! {
+                "last_error": reason,
+                "handled": true,
+                "finished_at": micros(at),
+                "leased_until": null,
+            },
+        };
+        self.db
+            .collection::<Document>(LOGOUT_PARTICIPANTS)
+            .update_one(
+                doc! {
+                    "id": uuid(id),
+                    "protocol": SAML_PROTOCOL,
+                    "handled": false,
+                },
+                doc! {
+                    "$inc": { "attempts": 1_i64 },
+                    "$set": set,
+                },
+            )
+            .await
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    #[tracing::instrument(skip(self))]
+    async fn prune_participants(&self, before: DateTime<Utc>) -> Result<u64, Error> {
+        let cutoff = micros(before);
+        let handled = self
+            .db
+            .collection::<Document>(LOGOUT_PARTICIPANTS)
+            .delete_many(doc! {
+                "protocol": SAML_PROTOCOL,
+                "handled": true,
+                "finished_at": { "$lt": cutoff },
+            })
+            .await
+            .map_err(db_error)?
+            .deleted_count;
+        let expired = self
+            .db
+            .collection::<Document>(LOGOUT_PARTICIPANTS)
+            .delete_many(doc! {
+                "protocol": SAML_PROTOCOL,
+                "ended": false,
+                "session_expires_at": { "$lt": cutoff },
+            })
+            .await
+            .map_err(db_error)?
+            .deleted_count;
+        Ok(handled + expired)
     }
 }
