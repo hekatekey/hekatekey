@@ -421,12 +421,14 @@ pub(crate) async fn record_action(
 /// The failed attempts a sign-in of `user_id` at `org_id` is held to: those
 /// at the organization, when its settings have a lockout of their own, and
 /// the account's in the whole deployment, unless it belongs to that
-/// organization alone. A sign-in that names no organization of the account's
-/// is at the only one there is, or at none.
+/// organization alone. For password failures (`all_orgs == true`), every
+/// organization the user belongs to with a `brute_force` policy is also
+/// updated because the account shares a single password across organizations.
 async fn counts(
     auth: &HekatekeyState,
     user_id: Uuid,
     org_id: Option<Uuid>,
+    all_orgs: bool,
 ) -> Result<Vec<(LockoutKey, LockoutPolicy)>, ApiError> {
     let organizations = auth.orgs.list_organizations_for_user(user_id).await;
     let organizations =
@@ -438,15 +440,38 @@ async fn counts(
     let at = org_id
         .filter(|org_id| organizations.iter().any(|org| org.org_id == *org_id))
         .or(only);
-    let own = match at {
-        Some(org_id) => auth.org_settings(org_id).await?.brute_force.clone(),
-        None => None,
-    };
-    let everywhere = own.is_none() || only.is_none();
     let mut counts = Vec::new();
-    if let (Some(org_id), Some(policy)) = (at, own.and_then(|own| own.policy())) {
-        counts.push((LockoutKey::organization(user_id, org_id), policy));
+    let mut has_only_own = false;
+    if all_orgs {
+        for org in &organizations {
+            if let Some(policy) = auth
+                .org_settings(org.org_id)
+                .await?
+                .brute_force
+                .as_ref()
+                .and_then(|own| own.policy())
+            {
+                if only == Some(org.org_id) {
+                    has_only_own = true;
+                }
+                counts.push((LockoutKey::organization(user_id, org.org_id), policy));
+            }
+        }
+    } else if let Some(org_id) = at {
+        if let Some(policy) = auth
+            .org_settings(org_id)
+            .await?
+            .brute_force
+            .as_ref()
+            .and_then(|own| own.policy())
+        {
+            if only == Some(org_id) {
+                has_only_own = true;
+            }
+            counts.push((LockoutKey::organization(user_id, org_id), policy));
+        }
     }
+    let everywhere = !has_only_own || only.is_none();
     if everywhere {
         let policy = auth.global_settings().await?.hardening.lockout;
         counts.extend(policy.map(|policy| (LockoutKey::deployment(user_id), policy)));
@@ -507,12 +532,15 @@ pub(crate) async fn record_credential_failure(
     factor: FailedFactor,
     client: &ClientContext,
 ) {
-    let counts = counts(auth, user_id, org_id).await.unwrap_or_else(|_| {
-        tracing::warn!(
-            "settings unavailable; counting the failure under the default lockout policy"
-        );
-        vec![(LockoutKey::deployment(user_id), LockoutPolicy::default())]
-    });
+    let all_orgs = matches!(factor, FailedFactor::Password);
+    let counts = counts(auth, user_id, org_id, all_orgs)
+        .await
+        .unwrap_or_else(|_| {
+            tracing::warn!(
+                "settings unavailable; counting the failure under the default lockout policy"
+            );
+            vec![(LockoutKey::deployment(user_id), LockoutPolicy::default())]
+        });
     for (key, policy) in counts {
         let lockouts = &auth.hardening.lockouts;
         let counted = lockouts.record_failed_attempt(key, &policy, factor, Utc::now());
@@ -563,7 +591,7 @@ async fn has_lock(
     org_id: Option<Uuid>,
     locks: Locks,
 ) -> Result<bool, ApiError> {
-    for (key, _) in counts(auth, user_id, org_id).await? {
+    for (key, _) in counts(auth, user_id, org_id, false).await? {
         let state = auth.hardening.lockouts.get_lockout_state(key).await;
         let state = state.map_err(|e| internal_error("reading the account lockout", e))?;
         if state.permanent || (locks == Locks::Any && is_locked(&state, Utc::now())) {
@@ -595,7 +623,8 @@ pub(crate) async fn clear_failures(
     let failed = |e: &dyn std::fmt::Display| {
         tracing::warn!(error = %e, %user_id, "could not clear failed sign-in attempts");
     };
-    let counts = match counts(auth, user_id, org_id).await {
+    let all_orgs = matches!(what, Cleared::Password | Cleared::Everything);
+    let counts = match counts(auth, user_id, org_id, all_orgs).await {
         Ok(counts) => counts,
         Err(e) => return failed(&e.message()),
     };
