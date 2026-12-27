@@ -185,8 +185,9 @@ fn pem_or_base64(value: &str) -> Result<Vec<Vec<u8>>, ForwardedCertificateError>
     Ok(vec![der])
 }
 
-/// Split `value` on `separator` outside double quotes.
-fn split_unquoted(value: &str, separator: char) -> Vec<&str> {
+/// Split `value` on `separator` outside double quotes, rejecting unclosed
+/// quotes or trailing escapes.
+fn split_unquoted(value: &str, separator: char) -> Result<Vec<&str>, ForwardedCertificateError> {
     let mut parts = Vec::new();
     let mut quoted = false;
     let mut escaped = false;
@@ -206,36 +207,56 @@ fn split_unquoted(value: &str, separator: char) -> Vec<&str> {
             _ => {}
         }
     }
+    if quoted || escaped {
+        return Err(ForwardedCertificateError::Malformed(
+            "unclosed quote in x-forwarded-client-cert",
+        ));
+    }
     parts.push(&value[start..]);
-    parts
+    Ok(parts)
 }
 
-fn unquote(value: &str) -> String {
+fn unquote(value: &str) -> Result<String, ForwardedCertificateError> {
     let value = value.trim();
-    match value
-        .strip_prefix('"')
-        .and_then(|inner| inner.strip_suffix('"'))
-    {
-        Some(inner) => {
-            let mut out = String::with_capacity(inner.len());
-            let mut chars = inner.chars();
-            while let Some(c) = chars.next() {
-                if c == '\\' {
-                    if let Some(next) = chars.next() {
-                        out.push(next);
-                    }
-                } else {
-                    out.push(c);
+    if let Some(rest) = value.strip_prefix('"') {
+        let Some(inner) = rest.strip_suffix('"') else {
+            return Err(ForwardedCertificateError::Malformed(
+                "unclosed quote in x-forwarded-client-cert value",
+            ));
+        };
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    let Some(next) = chars.next() else {
+                        return Err(ForwardedCertificateError::Malformed(
+                            "trailing escape in x-forwarded-client-cert value",
+                        ));
+                    };
+                    out.push(next);
                 }
+                '"' => {
+                    return Err(ForwardedCertificateError::Malformed(
+                        "unexpected quote in x-forwarded-client-cert value",
+                    ));
+                }
+                c => out.push(c),
             }
-            out
         }
-        None => value.to_string(),
+        Ok(out)
+    } else {
+        if value.contains('"') {
+            return Err(ForwardedCertificateError::Malformed(
+                "unexpected quote in x-forwarded-client-cert value",
+            ));
+        }
+        Ok(value.to_string())
     }
 }
 
 fn xfcc(value: &str) -> Result<Vec<Vec<u8>>, ForwardedCertificateError> {
-    let elements: Vec<&str> = split_unquoted(value, ',')
+    let elements: Vec<&str> = split_unquoted(value, ',')?
         .into_iter()
         .filter(|element| !element.trim().is_empty())
         .collect();
@@ -246,13 +267,34 @@ fn xfcc(value: &str) -> Result<Vec<Vec<u8>>, ForwardedCertificateError> {
     };
     let mut cert = None;
     let mut chain = None;
-    for pair in split_unquoted(element, ';') {
-        let Some((key, raw)) = pair.split_once('=') else {
+    for pair in split_unquoted(element, ';')? {
+        let pair = pair.trim();
+        if pair.is_empty() {
             continue;
+        }
+        let Some((key, raw)) = pair.split_once('=') else {
+            return Err(ForwardedCertificateError::Malformed(
+                "malformed field in x-forwarded-client-cert",
+            ));
         };
+        let decoded_value = unquote(raw)?;
         match key.trim().to_ascii_lowercase().as_str() {
-            "cert" => cert = Some(percent_decode(&unquote(raw))?),
-            "chain" => chain = Some(percent_decode(&unquote(raw))?),
+            "cert" => {
+                if cert.is_some() {
+                    return Err(ForwardedCertificateError::Malformed(
+                        "duplicate Cert in x-forwarded-client-cert",
+                    ));
+                }
+                cert = Some(percent_decode(&decoded_value)?);
+            }
+            "chain" => {
+                if chain.is_some() {
+                    return Err(ForwardedCertificateError::Malformed(
+                        "duplicate Chain in x-forwarded-client-cert",
+                    ));
+                }
+                chain = Some(percent_decode(&decoded_value)?);
+            }
             _ => {}
         }
     }
@@ -275,5 +317,45 @@ fn xfcc(value: &str) -> Result<Vec<Vec<u8>>, ForwardedCertificateError> {
         (None, None) => Err(ForwardedCertificateError::Malformed(
             "x-forwarded-client-cert carries no Cert (configure the proxy to forward it)",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xfcc_rejects_unclosed_quotes_appended_hops_and_duplicate_keys() {
+        let sample = "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----";
+        // Unclosed quote followed by an appended hop must be rejected.
+        let appended = format!("Cert=\"{sample}\";x=\",By=spiffe://proxy;Cert=\"{sample}\"");
+        assert!(matches!(
+            xfcc(&appended),
+            Err(ForwardedCertificateError::Malformed(_))
+        ));
+        // Unclosed quote at end of header.
+        let unclosed = format!("Cert=\"{sample}");
+        assert!(matches!(
+            xfcc(&unclosed),
+            Err(ForwardedCertificateError::Malformed(_))
+        ));
+        // Unexpected quote inside an unquoted value.
+        let mid_quote = format!("Cert=\"{sample}\";x=a\"b\"c");
+        assert!(matches!(
+            xfcc(&mid_quote),
+            Err(ForwardedCertificateError::Malformed(_))
+        ));
+        // Duplicate Cert key.
+        let dup = format!("Cert=\"{sample}\";Cert=\"{sample}\"");
+        assert!(matches!(
+            xfcc(&dup),
+            Err(ForwardedCertificateError::Malformed(_))
+        ));
+        // Pair without '='.
+        let missing_eq = format!("Cert=\"{sample}\";bare");
+        assert!(matches!(
+            xfcc(&missing_eq),
+            Err(ForwardedCertificateError::Malformed(_))
+        ));
     }
 }

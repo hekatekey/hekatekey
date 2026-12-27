@@ -77,11 +77,18 @@ pub fn resolve(
         .map(|ConnectInfo(peer)| peer.ip().to_canonical());
     let chain = match (&config.header, peer) {
         (Some(header), Some(peer)) if !trusted.is_empty() && trusted.contains(peer) => {
-            let values: Vec<&str> = headers
+            let Ok(values) = headers
                 .get_all(&header.name)
                 .iter()
-                .filter_map(|value| value.to_str().ok())
-                .collect();
+                .map(|value| value.to_str())
+                .collect::<Result<Vec<_>, _>>()
+            else {
+                tracing::warn!(
+                    header = %header.name,
+                    "ignoring a non-UTF-8 forwarded client certificate header"
+                );
+                return None;
+            };
             match parse_forwarded_certificate(&values, header.format) {
                 Ok(chain) => chain,
                 Err(e) => {
@@ -254,6 +261,23 @@ mod tests {
             &proxies(),
             &extensions("203.0.113.9", Some(b"garbage".to_vec())),
             &HeaderMap::new()
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn non_utf8_forwarded_header_fails_closed() {
+        let der = certificate_der();
+        let mut headers = header(&der);
+        headers.append(
+            "x-client-cert",
+            HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap(),
+        );
+        assert!(resolve(
+            &config(true),
+            &proxies(),
+            &extensions("10.1.2.3", None),
+            &headers,
         )
         .is_none());
     }
