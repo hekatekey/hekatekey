@@ -555,6 +555,7 @@ impl SettingsSnapshot {
 pub struct SettingsCache {
     pub(crate) store: Arc<dyn SettingsStore>,
     cached: RwLock<Option<(Arc<SettingsSnapshot>, Instant)>>,
+    reload_lock: tokio::sync::Mutex<()>,
     refresh: StdDuration,
     ignored: IgnoredFields,
 }
@@ -565,6 +566,7 @@ impl SettingsCache {
         SettingsCache {
             store: storage.settings.clone(),
             cached: RwLock::new(None),
+            reload_lock: tokio::sync::Mutex::new(()),
             refresh: SETTINGS_REFRESH,
             ignored: IgnoredFields::default(),
         }
@@ -584,11 +586,22 @@ impl SettingsCache {
                 return Ok(snapshot.clone());
             }
         }
-        self.reload().await
+        let _guard = self.reload_lock.lock().await;
+        if let Some((snapshot, loaded)) = self.cached.read().expect("settings lock").as_ref() {
+            if loaded.elapsed() < self.refresh {
+                return Ok(snapshot.clone());
+            }
+        }
+        self.reload_locked().await
     }
 
     /// Re-read now (after a write).
     pub async fn reload(&self) -> Result<Arc<SettingsSnapshot>, Error> {
+        let _guard = self.reload_lock.lock().await;
+        self.reload_locked().await
+    }
+
+    async fn reload_locked(&self) -> Result<Arc<SettingsSnapshot>, Error> {
         let rows = self.store.list().await?;
         let mut global = None;
         let mut organizations = Vec::new();
