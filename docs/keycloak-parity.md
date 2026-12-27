@@ -10,12 +10,12 @@ a row updates it and the counts here.
 | Area | Rows | Implemented | Different | Partial | Missing | Open P0 | Open P1 | Open P2 |
 |---|---|---|---|---|---|---|---|---|
 | [OAuth 2.0, OpenID Connect, tokens and client policies](keycloak-parity/oidc.md) | 222 | 46 | 29 | 69 | 78 | 11 | 48 | 88 |
-| [Admin REST API, representations and realm import](keycloak-parity/admin-api.md) | 222 | 28 | 9 | 105 | 80 | 29 | 83 | 73 |
+| [Admin REST API, representations and realm import](keycloak-parity/admin-api.md) | 222 | 28 | 9 | 106 | 79 | 29 | 83 | 73 |
 | [Sign-in, account, credentials, pages and languages](keycloak-parity/authentication.md) | 177 | 22 | 17 | 53 | 85 | 27 | 76 | 35 |
 | [SAML, identity brokering, LDAP, organizations and SCIM](keycloak-parity/federation.md) | 184 | 26 | 21 | 63 | 74 | 20 | 45 | 72 |
-| [Authorization Services, admin permissions, workflows, events and sessions](keycloak-parity/authorization.md) | 123 | 13 | 12 | 22 | 76 | 25 | 41 | 32 |
+| [Authorization Services, admin permissions, workflows, events and sessions](keycloak-parity/authorization.md) | 123 | 21 | 12 | 36 | 54 | 18 | 40 | 32 |
 | [Configuration, CLI, clustering, Kubernetes, console and extensions](keycloak-parity/operations.md) | 191 | 14 | 38 | 71 | 68 | 3 | 81 | 55 |
-| **Total** | 1119 | 149 | 126 | 383 | 461 | 115 | 374 | 355 |
+| **Total** | 1119 | 157 | 126 | 398 | 438 | 108 | 373 | 355 |
 
 A row is a feature or a tight group of them, so the counts measure work and not
 a percentage of Keycloak. A feature that two areas touch (service accounts,
@@ -109,6 +109,6 @@ P2 rows have no issue of their own; [#26](https://github.com/hekatekey/hekatekey
 | FAPI-CIBA | | `implemented` | `discovery.rs:296-318` | — | — | — |
 | SCIM 2.0 RFC 7643/7644 | Users, Groups, Bulk, filter, PATCH, discovery | `implemented`; `/Me` answers 501 | `scim_*_e2e` (6 suites) | — | — | — |
 | SSF 1.0 / CAEP / RISC | transmitter, streams, verification, push/poll | `implemented` | `ssf_e2e` | — | — | — |
-| UMA 2.0 Grant / Federated Authorization | | `missing` | — | — | P1 (Keycloak Authorization Services users) | XL |
+| UMA 2.0 Grant / Federated Authorization | | `missing` | Resource servers, policies and their evaluation exist for administrators only; no grant, ticket or Protection API | — | P1 (Keycloak Authorization Services users) | XL |
 | SAML 2.0 Web SSO | | `partial` (service provider and identity provider) | `saml2_e2e`, `saml_clients_e2e`, `saml_logout_e2e`, `saml_providers_e2e`, `saml_signing_key_e2e` | — | P1 | L |
 | OpenID4VCI | | `missing` | — | — | P2 | XL |

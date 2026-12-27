@@ -109,7 +109,7 @@ use hekatekey_identity::signing_key::{
     NewSigningKey, SealedPrivateKey, SigningAlgorithm, SigningKey, SigningKeyState,
     SigningKeyStore, TokenSigner,
 };
-use hekatekey_identity::storage::{RefreshTokenStorage, Storage};
+use hekatekey_identity::storage::{InspectedRefreshToken, RefreshTokenStorage, Storage};
 use hekatekey_identity::token::{
     is_subset, looks_like_jwt, mint_access_token, parse_scope_string, sign_jws,
     verify_access_token, AccessTokenClaims, AccessTokenGrant, ActorClaim, Audience, Confirmation,

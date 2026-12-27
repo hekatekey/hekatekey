@@ -623,3 +623,133 @@ async fn verify_email_matches_case_insensitively_and_is_idempotent() {
 
     test.drop().await;
 }
+
+#[tokio::test]
+async fn client_policy_and_cors_reject_orphaned_custom_id_clients() {
+    let Some(test) = migrated().await else {
+        return;
+    };
+    let orgs = MongoOrganizationStore::new(test.db.clone());
+    let clients = MongoOAuthClientStore::new(test.db.clone());
+    let oidc = MongoOidcStore::new(test.db.clone());
+
+    let org = orgs
+        .create_organization("CustomClients")
+        .await
+        .unwrap()
+        .org_id;
+    let custom_id = "my-keycloak-spa";
+    clients
+        .create(NewOAuthClient {
+            client_id: custom_id.into(),
+            org_id: org,
+            metadata: ClientMetadata::default(),
+            source: ClientSource::Admin,
+            created_by: None,
+            secret_hash: None,
+            sealed_secret: None,
+            secret_expires_at: None,
+            registration_token_hash: None,
+        })
+        .await
+        .unwrap();
+
+    let policy = StoredClientPolicy {
+        first_party: true,
+        web_origins: vec!["https://spa.custom.test".into()],
+        ..StoredClientPolicy::default()
+    };
+    oidc.set_client_policy(custom_id, &policy, None)
+        .await
+        .unwrap();
+    assert_eq!(oidc.client_policy(custom_id).await.unwrap(), policy);
+    assert!(oidc
+        .origin_is_registered("https://spa.custom.test")
+        .await
+        .unwrap());
+
+    // Simulate an orphaned policy whose oauth_clients document was removed
+    // without removing oauth_client_policies: custom-ID clients must NOT pass
+    // CORS or return stale policies, nor be resurrected as standalone.
+    test.db
+        .collection::<Document>("oauth_clients")
+        .delete_one(doc! { "_id": custom_id })
+        .await
+        .unwrap();
+    assert_eq!(
+        oidc.client_policy(custom_id).await.unwrap(),
+        StoredClientPolicy::default()
+    );
+    assert!(!oidc
+        .origin_is_registered("https://spa.custom.test")
+        .await
+        .unwrap());
+    assert!(oidc
+        .set_client_policy(custom_id, &policy, None)
+        .await
+        .unwrap_err()
+        .is_not_found());
+
+    // A client whose organization document was removed must fail set_client_policy
+    // and return default policy / false CORS.
+    let dead_org = orgs.create_organization("DeadOrg").await.unwrap().org_id;
+    clients
+        .create(NewOAuthClient {
+            client_id: "dead-org-spa".into(),
+            org_id: dead_org,
+            metadata: ClientMetadata::default(),
+            source: ClientSource::Admin,
+            created_by: None,
+            secret_hash: None,
+            sealed_secret: None,
+            secret_expires_at: None,
+            registration_token_hash: None,
+        })
+        .await
+        .unwrap();
+    let dead_policy = StoredClientPolicy {
+        web_origins: vec!["https://dead.custom.test".into()],
+        ..StoredClientPolicy::default()
+    };
+    oidc.set_client_policy("dead-org-spa", &dead_policy, None)
+        .await
+        .unwrap();
+    test.db
+        .collection::<Document>("organizations")
+        .delete_one(doc! { "_id": bson_uuid(dead_org) })
+        .await
+        .unwrap();
+    assert_eq!(
+        oidc.client_policy("dead-org-spa").await.unwrap(),
+        StoredClientPolicy::default()
+    );
+    assert!(!oidc
+        .origin_is_registered("https://dead.custom.test")
+        .await
+        .unwrap());
+    assert!(oidc
+        .set_client_policy("dead-org-spa", &dead_policy, None)
+        .await
+        .unwrap_err()
+        .is_not_found());
+
+    // Genuine standalone/global policies (never backed by oauth_clients) still work.
+    let standalone = StoredClientPolicy {
+        first_party: true,
+        web_origins: vec!["https://standalone.custom.test".into()],
+        ..StoredClientPolicy::default()
+    };
+    oidc.set_client_policy("standalone-console", &standalone, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        oidc.client_policy("standalone-console").await.unwrap(),
+        standalone
+    );
+    assert!(oidc
+        .origin_is_registered("https://standalone.custom.test")
+        .await
+        .unwrap());
+
+    test.drop().await;
+}

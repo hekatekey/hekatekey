@@ -7,6 +7,7 @@ mod foundation;
 mod grants;
 mod keycloak;
 mod oidc;
+mod refresh;
 mod saml;
 mod scim;
 mod sessions;

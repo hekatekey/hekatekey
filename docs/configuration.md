@@ -1077,7 +1077,7 @@ Owners and admins set, per API key, with
 | Field | Meaning |
 |---|---|
 | `dpopBoundAccessTokens` | Refuse token requests from this key's client without a DPoP proof (`400 invalid_dpop_proof`). |
-| `resource` | The registered resource this key belongs to. Introspection with this key reports tokens issued for that resource as active, and tokens issued for other resources as inactive; tokens for the default audience are visible to every key of the organization. |
+| `resource` | The registered resource this key belongs to. Introspection with a key bound to a resource reports only tokens issued for that resource as active; tokens for the default audience alone are visible to keys without a configured `resource`. |
 
 ## Not configurable yet
 

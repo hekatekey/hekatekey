@@ -7,6 +7,7 @@ use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::scim::store::{AccountEmail, UserWrite};
 use hekatekey_identity::storage::Storage;
 use hekatekey_storage_contract::administration;
+use hekatekey_storage_contract::authorization_services::AuthorizationServicesStores;
 use hekatekey_storage_contract::broker::BrokerStores;
 use hekatekey_storage_contract::configuration::ConfigurationStores;
 use hekatekey_storage_contract::installation::{InstallationStores, OperatorStores};
@@ -143,6 +144,16 @@ async fn open_configuration() -> Option<(ConfigurationStores, TestDb)> {
     Some((stores, db))
 }
 
+async fn open_authorization_services() -> Option<(AuthorizationServicesStores, TestDb)> {
+    let (storage, db) = scratch().await?;
+    let authorization_services = storage.authorization_services.clone()?;
+    let stores = AuthorizationServicesStores {
+        stores: storage.into(),
+        authorization_services,
+    };
+    Some((stores, db))
+}
+
 async fn open_installation() -> Option<(InstallationStores, TestDb)> {
     let (storage, db) = scratch().await?;
     let stores = InstallationStores {
@@ -207,6 +218,7 @@ async fn open_pages() -> Option<(PagesStores, TestDb)> {
 }
 
 hekatekey_storage_contract::identity_contract!(open);
+hekatekey_storage_contract::authorization_services_contract!(open_authorization_services);
 hekatekey_storage_contract::configuration_contract!(open_configuration);
 hekatekey_storage_contract::member_name_contract!(open_member_names);
 hekatekey_storage_contract::directory_contract!(open_directories);

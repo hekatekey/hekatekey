@@ -42,7 +42,7 @@ const PATCH_OP: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
 
 const ROLE_NAMESPACE: Uuid = Uuid::from_u128(0x2c4e_6a8b_0d1f_4a3c_8e5b_7d9f_1b3d_0a02);
 
-fn built_in_id(org_id: Uuid, role: Role) -> Uuid {
+pub(super) fn built_in_id(org_id: Uuid, role: Role) -> Uuid {
     let mut name = org_id.as_bytes().to_vec();
     name.extend_from_slice(role.as_str().as_bytes());
     Uuid::new_v5(&ROLE_NAMESPACE, &name)
@@ -160,7 +160,7 @@ pub(super) async fn all_named(
     Ok(named)
 }
 
-async fn all_stored(state: &HekatekeyState, org_id: Uuid) -> KcResult<Vec<RoleRow>> {
+pub(super) async fn all_stored(state: &HekatekeyState, org_id: Uuid) -> KcResult<Vec<RoleRow>> {
     state
         .keycloak()
         .all_roles(org_id)

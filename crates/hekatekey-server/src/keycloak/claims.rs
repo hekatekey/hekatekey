@@ -121,15 +121,6 @@ async fn profile_claims(
     Ok(claims)
 }
 
-/// Whether a token's audience targets only the realm's default audience (not
-/// a separate resource server).
-fn targets_only_default_audience(aud: &Audience, default_audience: &str) -> bool {
-    match aud {
-        Audience::One(one) => one == default_audience,
-        Audience::Many(many) => !many.is_empty() && many.iter().all(|a| a == default_audience),
-    }
-}
-
 /// Add Keycloak's claims to an access token about to be signed.
 pub(crate) async fn enrich_access_token(
     realm: &Realm,
@@ -150,7 +141,8 @@ pub(crate) async fn enrich_access_token(
     let allows_account = claims.kind == TokenSubjectKind::User
         && !is_delegated
         && !is_handoff
-        && targets_only_default_audience(&claims.aud, &realm.default_audience)
+        && !claims.downscoped
+        && claims.aud.is_only(&realm.default_audience)
         && scopes.iter().any(|s| s == "openid" || s == "profile");
     match claims.kind {
         TokenSubjectKind::User => {
@@ -368,17 +360,11 @@ mod tests {
     #[test]
     fn targets_only_default_audience_distinguishes_default_and_resource_tokens() {
         let default_aud = "https://api.acme.test";
-        assert!(targets_only_default_audience(
-            &Audience::One(default_aud.into()),
-            default_aud
-        ));
-        assert!(!targets_only_default_audience(
-            &Audience::One("https://reports.acme.test".into()),
-            default_aud
-        ));
-        assert!(!targets_only_default_audience(
-            &Audience::Many(vec!["https://reports.acme.test".into(), default_aud.into(),]),
-            default_aud
-        ));
+        assert!(Audience::One(default_aud.into()).is_only(default_aud));
+        assert!(!Audience::One("https://reports.acme.test".into()).is_only(default_aud));
+        assert!(
+            !Audience::Many(vec!["https://reports.acme.test".into(), default_aud.into(),])
+                .is_only(default_aud)
+        );
     }
 }

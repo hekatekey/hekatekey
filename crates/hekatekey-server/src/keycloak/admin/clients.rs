@@ -35,7 +35,8 @@ use hekatekey_identity::keycloak_admin_roles::{
 use hekatekey_identity::keycloak_import::hekatekey_client_id;
 use hekatekey_identity::keycloak_realm;
 use hekatekey_identity::keycloak_representation::client::{
-    apply, check_session_limits, client_uuid, is_valid_client_id, representation, ClientParts,
+    apply, authorization_services, check_session_limits, client_uuid, is_valid_client_id,
+    representation, ClientParts,
 };
 use hekatekey_identity::keycloak_representation::flag;
 use hekatekey_identity::oauth_client::{
@@ -45,12 +46,13 @@ use hekatekey_identity::saml::keycloak::is_saml;
 use hekatekey_identity::storage::StoredClientPolicy;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use tracing::Instrument;
 use uuid::Uuid;
 
 use super::permissions::check_not_built_in;
 use super::{
-    created, db, log_without_effect, page, saml_clients, service_accounts, typed, without_effect,
-    Admin, KcError, KcResult, Kind, Realm,
+    authz, created, db, log_without_effect, page, saml_clients, service_accounts, typed,
+    without_effect, Admin, KcError, KcResult, Kind, Realm,
 };
 use crate::auth::login_hardening::ClientContext;
 use crate::auth::token_routes::TokenSettings;
@@ -184,6 +186,9 @@ async fn full(
         if let Ok(Some(secret)) = current_secret(state, client).await {
             value["secret"] = Value::String(secret);
         }
+    }
+    if authz::is_enabled(state, &client.client_id).await? {
+        value["authorizationServicesEnabled"] = json!(true);
     }
     Ok(value)
 }
@@ -380,6 +385,21 @@ pub(super) async fn create(
     Path(realm): Path<String>,
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
+    // To its end, even if whoever asked goes away: a client is made with all
+    // that was asked for, or not at all.
+    let made = make(state, admin, context, realm, body).in_current_span();
+    tokio::spawn(made)
+        .await
+        .map_err(|e| KcError::internal("creating a client", e))?
+}
+
+async fn make(
+    state: HekatekeyState,
+    admin: Admin,
+    context: ClientContext,
+    realm: String,
+    body: Value,
+) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
     let body = typed(Kind::Client, body)?;
     check_fields(&body)?;
@@ -395,6 +415,9 @@ pub(super) async fn create(
         .filter(|c| !c.is_empty())
         .ok_or_else(|| KcError::bad_request("clientId is required"))?
         .to_string();
+    let mut body = body;
+    let authorization = authorization_services(&mut body, false)?;
+    let body = body;
     if !is_valid_client_id(&keycloak_id) {
         return Err(KcError::bad_request(
             "clientId: 1 to 255 characters of letters, digits and - . _ ~ :",
@@ -507,7 +530,12 @@ pub(super) async fn create(
                 .set_enabled(&client.client_id, false)
                 .await?;
         }
-        store_extras(&state, &client.client_id, extras).await
+        store_extras(&state, &client.client_id, extras).await?;
+        if authorization.enabled == Some(true) {
+            let settings = authorization.settings.as_ref();
+            authz::turn_on(&state, &admin, &realm, &client, settings).await?;
+        }
+        Ok(())
     }
     .await;
     if let Err(e) = finished {
@@ -530,7 +558,10 @@ pub(super) async fn create(
         realm.name,
         client_uuid(&client.client_id)
     );
-    let inert = keycloak_realm::client_without_effect(&body);
+    let mut inert = keycloak_realm::client_without_effect(&body);
+    if authorization.enabled == Some(true) {
+        inert.retain(|field| field != "authorizationSettings");
+    }
     log_without_effect("client", &keycloak_id, &inert);
     Ok(without_effect(created(&state, &path).await, &inert))
 }
@@ -559,6 +590,10 @@ pub(super) async fn update(
         }
     }
     let enabled = flag(&body, "enabled").unwrap_or(client.enabled);
+    let had_authorization = authz::is_enabled(&state, &client.client_id).await?;
+    let mut body = body;
+    let authorization = authorization_services(&mut body, had_authorization)?;
+    let body = body;
     let current_policy = policy(&state, &client.client_id).await?;
     let ClientParts {
         metadata: wanted,
@@ -636,6 +671,13 @@ pub(super) async fn update(
             set_secret(&state, &client.client_id, &settings, plaintext).await?;
         }
     }
+    // Keycloak drops it when the field is not given; here only when told to,
+    // like every other field of an update. Off with the metadata, which may be
+    // what does not allow it.
+    let wanted = authorization.enabled.filter(|w| *w != had_authorization);
+    if wanted == Some(false) {
+        authz::turn_off(&state, &admin, &realm, &client, &metadata).await?;
+    }
     let updated = state
         .oauth
         .store
@@ -656,6 +698,9 @@ pub(super) async fn update(
             .store
             .set_enabled(&client.client_id, enabled)
             .await?;
+    }
+    if wanted == Some(true) {
+        authz::turn_on(&state, &admin, &realm, &updated, None).await?;
     }
     // Last: the client no longer authenticates with it.
     if !wants_secret && client.has_secret {

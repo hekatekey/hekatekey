@@ -2,7 +2,7 @@
 
 mod admin;
 mod agent;
-mod audit;
+pub(crate) mod audit;
 mod authorization;
 pub(crate) mod broker;
 mod client;
@@ -24,6 +24,7 @@ mod par;
 mod password_reset;
 mod provision;
 mod rate_limit;
+pub(crate) mod refresh;
 mod registration;
 mod replay;
 pub(crate) mod saml;
@@ -32,6 +33,7 @@ pub(crate) mod scim;
 pub(crate) mod session;
 pub(crate) mod settings;
 pub(crate) mod signing_key;
+mod token_binding;
 mod ui;
 pub(crate) mod webauthn;
 
@@ -71,6 +73,7 @@ pub use par::MongoPushedRequestStore;
 pub use password_reset::MongoPasswordResetStore;
 pub use provision::MongoProvisioner;
 pub use rate_limit::MongoRateLimitStore;
+pub use refresh::MongoRefreshTokenStore;
 pub use registration::MongoInitialAccessTokenStore;
 pub use replay::{MongoJwtReplayStore, MongoSubjectSaltStore};
 pub use saml::MongoSamlStore;
@@ -78,6 +81,7 @@ pub use scim::MongoScimStore;
 pub use session::MongoSessionStore;
 pub use settings::MongoSettingsStore;
 pub use signing_key::MongoSigningKeyStore;
+pub use token_binding::MongoTokenBindingStore;
 pub use ui::MongoUiStore;
 pub use webauthn::MongoWebAuthnStore;
 
@@ -193,6 +197,11 @@ pub(crate) const KEYCLOAK_ROLE_MAPPINGS: &str = "keycloak_role_mappings";
 pub(crate) const SERVICE_ACCOUNTS: &str = "service_accounts";
 pub(crate) const SERVICE_ACCOUNT_GROUPS: &str = "service_account_groups";
 pub(crate) const SESSION_ACTIVITY: &str = "session_activity";
+pub(crate) const REFRESH_FAMILIES: &str = "refresh_families";
+pub(crate) const REFRESH_TOKENS: &str = "refresh_tokens";
+pub(crate) const CLIENT_FAMILY_EPOCHS: &str = "client_family_epochs";
+pub(crate) const REVOKED_ACCESS_TOKENS: &str = "revoked_access_tokens";
+pub(crate) const TOKEN_LINEAGE: &str = "token_lineage";
 
 /// How long a code or a request is kept after it expired: one presented late is
 /// then still answered as expired, denied or used, and not as unknown.

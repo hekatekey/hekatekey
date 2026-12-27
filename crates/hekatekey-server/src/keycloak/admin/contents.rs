@@ -289,6 +289,7 @@ async fn client(
         extras: new.parts.extras,
         scopes: new.scopes,
         enabled: new.enabled,
+        authorization: None,
     })
 }
 

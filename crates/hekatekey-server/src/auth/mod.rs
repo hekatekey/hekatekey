@@ -338,7 +338,8 @@ pub async fn middleware(
 
 /// Set on a request authenticated by a user's access token that was issued
 /// to an OAuth client (the authorization-code or JWT-bearer grant) rather
-/// than to the user's own session: the client's id. Application routes
+/// than to the user's own session, or exchanged for less than the session may
+/// do: the client's id. Application routes
 /// accept such a principal (its scopes are what the token and the role both
 /// allow); [`CurrentUser`] — this server's own account and administration
 /// routes — does not.
@@ -398,15 +399,14 @@ impl Resolved {
     }
 
     fn from_token(
-        principal: Principal,
-        claims: AccessTokenClaims,
+        resolved: token_routes::ResolvedToken,
         realm: Option<crate::keycloak::Realm>,
     ) -> Self {
-        let delegated = token_routes::delegated_client(&principal, &claims);
+        let delegated = token_routes::delegated_client(&resolved);
         Resolved {
-            principal,
+            principal: resolved.principal,
             delegated: delegated.map(DelegatedToken),
-            claims: Some(claims),
+            claims: Some(resolved.claims),
             realm,
         }
     }
@@ -448,13 +448,7 @@ async fn resolve_principal(
                 token_routes::principal_from_presented_token(auth, token, proof, certificate).await
             }
         }
-        .map(|resolved| {
-            Some(Resolved::from_token(
-                resolved.principal,
-                resolved.claims,
-                realm,
-            ))
-        });
+        .map(|resolved| Some(Resolved::from_token(resolved, realm)));
     }
     if let Some(token) = bearer_token(headers) {
         // Registration access tokens (RFC 7592) and initial access tokens
@@ -474,13 +468,7 @@ async fn resolve_principal(
                         .await
                 }
             }
-            .map(|resolved| {
-                Some(Resolved::from_token(
-                    resolved.principal,
-                    resolved.claims,
-                    realm,
-                ))
-            });
+            .map(|resolved| Some(Resolved::from_token(resolved, realm)));
         }
         let Some((org_id, client_id, secret)) = parse_api_key(token) else {
             return Err(ApiError::invalid_token());
@@ -659,7 +647,8 @@ impl<S: Send + Sync> FromRequestParts<S> for CurrentUser {
         if parts.extensions.get::<DelegatedToken>().is_some() {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
-                "this operation requires the user's own session, not a token issued to an application"
+                "this operation requires the user's own session, not a token issued to an application \
+                 or for part of what they may do"
                     .to_string(),
             ));
         }

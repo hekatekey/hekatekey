@@ -348,6 +348,56 @@ async fn a_token_of_one_realm_is_refused_under_another() {
     )
     .await;
     assert_eq!(info["active"], false, "{info}");
+    // An opaque first-party refresh token of acme is neither active nor
+    // revocable under globex, even by an API key belonging to acme.
+    let pair: Value = ada
+        .api
+        .post(app.url("/auth/token"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let opaque_refresh = pair["refresh_token"].as_str().unwrap();
+    let key_resp: Value = ada
+        .api
+        .post(app.url("/organizations/current/api-keys"))
+        .json(&json!({ "name": "acme-key", "scopes": ["reports:read"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let acme_key_id = key_resp["apiKey"]["keyId"].as_str().unwrap();
+    let acme_key_secret = key_resp["key"]
+        .as_str()
+        .unwrap()
+        .rsplit_once('_')
+        .unwrap()
+        .1;
+    let (_, info) = post(
+        &format!("{globex}/token/introspect"),
+        (acme_key_id, acme_key_secret),
+        &[("token", opaque_refresh)],
+    )
+    .await;
+    assert_eq!(info["active"], false, "{info}");
+    let (status, _) = post(
+        &format!("{globex}/revoke"),
+        (acme_key_id, acme_key_secret),
+        &[("token", opaque_refresh)],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (_, still_active) = post(
+        &app.url("/oauth/introspect"),
+        (acme_key_id, acme_key_secret),
+        &[("token", opaque_refresh)],
+    )
+    .await;
+    assert_eq!(still_active["active"], true, "{still_active}");
     // The realm's own client under the other realm: refused.
     let (status, _) = post(
         &format!("{globex}/token"),

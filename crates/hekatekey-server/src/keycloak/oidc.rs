@@ -786,7 +786,9 @@ async fn introspection_response(
         body.insert("username".into(), username);
     }
     if let Some(typ) = claims.get("typ") {
-        body.entry("token_type").or_insert(typ.clone());
+        if body.get("token_type").is_none_or(|t| t == "refresh_token") {
+            body.insert("token_type".into(), typ.clone());
+        }
     }
     for (name, value) in claims {
         body.entry(name).or_insert(value);

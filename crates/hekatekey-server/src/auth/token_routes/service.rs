@@ -298,6 +298,18 @@ impl TokenService {
         grant: AccessTokenGrant,
         extras: ClaimExtras,
     ) -> Result<(String, AccessTokenClaims), Error> {
+        self.mint_with_downscoped(alg, grant, extras, false).await
+    }
+
+    /// Like [`Self::mint_with`], marking the token as downscoped when
+    /// `downscoped` is true.
+    pub(crate) async fn mint_with_downscoped(
+        &self,
+        alg: SigningAlgorithm,
+        grant: AccessTokenGrant,
+        extras: ClaimExtras,
+        downscoped: bool,
+    ) -> Result<(String, AccessTokenClaims), Error> {
         let signer = self.signer(alg).await?;
         let mut claims = AccessTokenClaims::new(grant, Utc::now());
         claims.cnf = Confirmation::of(extras.cnf_jkt, extras.cnf_x5t);
@@ -305,6 +317,7 @@ impl TokenService {
         claims.may_act = extras.may_act;
         claims.agent_id = extras.agent_id;
         claims.authorization_details = extras.authorization_details;
+        claims.downscoped = downscoped;
         if let Some(audience) = extras.audience {
             claims.aud = audience;
         }
@@ -621,6 +634,26 @@ pub(crate) async fn principal_from_presented_token(
     Ok(resolved)
 }
 
+/// [`principal_from_presented_token`] at UserInfo. The `openid` scope is what
+/// lets a client read it, whatever resource its token is for; an agent's
+/// token is only for what it was granted.
+pub(crate) async fn principal_at_userinfo(
+    auth: &HekatekeyState,
+    config: &TokenConfig,
+    token: &str,
+    dpop: Option<(&str, &str, &HeaderMap)>,
+    certificate: &PresentedCertificate,
+) -> Result<ResolvedToken, ApiError> {
+    let resolved = resolve_access_token(auth, token, AudienceRule::Any).await?;
+    let claims = &resolved.claims;
+    let agents = claims.act.is_some() || claims.agent_id.is_some() || claims.may_act.is_some();
+    if agents && !claims.aud.contains(&config.audience()) {
+        return Err(ApiError::invalid_token());
+    }
+    check_binding(auth, claims, token, dpop, certificate).await?;
+    Ok(resolved)
+}
+
 /// [`principal_from_presented_token`] for a client's own token issued under
 /// `realm` (`{issuer}/realms/{realm}`) and presented outside it: at the
 /// Keycloak Admin API, whose clients get their token from their realm. A
@@ -714,18 +747,20 @@ async fn check_binding(
 
 /// For a user token issued to an OAuth client rather than to the user's own
 /// session (the authorization-code, JWT-bearer or token-exchange grants),
-/// or through which somebody else acts or may act: that client's id (see
+/// through which somebody else acts or may act, or for only part of what the
+/// user signed in to: that client's id (see
 /// [`super::super::DelegatedToken`]).
-pub(crate) fn delegated_client(
-    principal: &Principal,
-    claims: &AccessTokenClaims,
-) -> Option<String> {
+pub(crate) fn delegated_client(resolved: &ResolvedToken) -> Option<String> {
+    let ResolvedToken {
+        principal, claims, ..
+    } = resolved;
     match principal {
         Principal::User { .. }
             if claims.client_id != FIRST_PARTY_CLIENT_ID
                 || claims.act.is_some()
                 || claims.agent_id.is_some()
-                || claims.may_act.is_some() =>
+                || claims.may_act.is_some()
+                || resolved.is_partial =>
         {
             Some(claims.client_id.clone())
         }
@@ -750,6 +785,9 @@ pub(crate) struct ResolvedToken {
     /// The token's refresh family (its `sid`), read to check it is live —
     /// for a caller that needs more of it, such as the grant context.
     pub(crate) family: Option<RefreshFamily>,
+    /// Whether it carries less than its grant and the user's role allow: it
+    /// was exchanged for less (RFC 8693).
+    pub(crate) is_partial: bool,
 }
 
 /// Verify `token` and check that everything it speaks for is still live:
@@ -775,7 +813,11 @@ pub(crate) async fn resolve_access_token(
         }
         Err(TokenVerifyError::Server(e)) => return Err(internal_error("verifying a token", e)),
     };
-    let (principal, family) = live_principal(auth, &claims).await?;
+    let Live {
+        principal,
+        family,
+        is_partial,
+    } = live_principal(auth, &claims).await?;
     // Disabled accounts, suspended memberships and suspended organizations
     // stop their tokens at once, as they stop sessions and API keys, and an
     // organization can refuse its tokens by age. A user principal is only
@@ -799,6 +841,7 @@ pub(crate) async fn resolve_access_token(
         principal,
         claims,
         family,
+        is_partial,
     })
 }
 
@@ -911,10 +954,28 @@ pub(crate) async fn within_agent(
     Ok(within_live_agent(agent.as_ref(), scopes))
 }
 
+/// What a token's claims stand for now.
+pub(super) struct Live {
+    principal: Principal,
+    family: Option<RefreshFamily>,
+    is_partial: bool,
+}
+
+impl Live {
+    /// One of no user, so of no grant.
+    fn alone(principal: Principal) -> Self {
+        Live {
+            principal,
+            family: None,
+            is_partial: false,
+        }
+    }
+}
+
 pub(super) async fn live_principal(
     auth: &HekatekeyState,
     claims: &AccessTokenClaims,
-) -> Result<(Principal, Option<RefreshFamily>), ApiError> {
+) -> Result<Live, ApiError> {
     let service = &auth.tokens;
     let jti = Uuid::parse_str(&claims.jti).map_err(|_| ApiError::invalid_token())?;
     let subject = claims.subject_uuid().ok_or_else(ApiError::invalid_token)?;
@@ -943,7 +1004,7 @@ pub(super) async fn live_principal(
     }
     match claims.kind {
         TokenSubjectKind::User => {
-            let (org_id, session_id, family) = match claims.sid {
+            let family = match claims.sid {
                 Some(family_id) => {
                     let status = service
                         .refresh
@@ -958,11 +1019,12 @@ pub(super) async fn live_principal(
                     if !live || family.org_id != claims.org_id || family.user_id != subject {
                         return Err(ApiError::invalid_token());
                     }
-                    (family.org_id, family.session_id, Some(family))
+                    family
                 }
                 // Every user token belongs to a grant.
                 None => return Err(ApiError::invalid_token()),
             };
+            let org_id = family.org_id;
             let role = member_standing(auth, org_id, subject)
                 .await?
                 .role_for_token(issued_at(claims.iat))
@@ -970,17 +1032,20 @@ pub(super) async fn live_principal(
             // The role as of now, not as of issue: a demotion applies to
             // live tokens immediately on this server, and the scopes are
             // never more than both the token and the role allow.
-            let scopes = held.intersect(&role_scopes(auth, org_id, role).await?);
-            Ok((
-                Principal::User {
+            let role_allowed = role_scopes(auth, org_id, role).await?;
+            let scopes = held.intersect(&role_allowed);
+            Ok(Live {
+                is_partial: claims.downscoped
+                    || !family.scopes.intersect(&role_allowed).is_subset_of(&scopes),
+                principal: Principal::User {
                     user_id: subject,
                     org_id,
                     role,
-                    session_id,
+                    session_id: family.session_id,
                     scopes,
                 },
-                family,
-            ))
+                family: Some(family),
+            })
         }
         TokenSubjectKind::Client
             if hekatekey_identity::oauth_client::looks_like_client_id(&claims.client_id) =>
@@ -1018,14 +1083,11 @@ pub(super) async fn live_principal(
             if subject != expected {
                 return Err(ApiError::invalid_token());
             }
-            Ok((
-                Principal::ApiKey {
-                    client_id: subject,
-                    org_id: claims.org_id,
-                    scopes: held.intersect(&crate::clients::jwt_bearer::registered_scopes(&client)),
-                },
-                None,
-            ))
+            Ok(Live::alone(Principal::ApiKey {
+                client_id: subject,
+                org_id: claims.org_id,
+                scopes: held.intersect(&crate::clients::jwt_bearer::registered_scopes(&client)),
+            }))
         }
         TokenSubjectKind::Client => {
             let client = match auth.clients.get_client(claims.org_id, subject).await {
@@ -1036,28 +1098,22 @@ pub(super) async fn live_principal(
             if client.revoked_at.is_some() {
                 return Err(ApiError::invalid_token());
             }
-            Ok((
-                Principal::ApiKey {
-                    client_id: client.client_id,
-                    org_id: client.org_id,
-                    scopes: held.intersect(&client.scopes),
-                },
-                None,
-            ))
+            Ok(Live::alone(Principal::ApiKey {
+                client_id: client.client_id,
+                org_id: client.org_id,
+                scopes: held.intersect(&client.scopes),
+            }))
         }
         TokenSubjectKind::Agent => {
             let agent = live_agent(auth, claims.org_id, subject)
                 .await?
                 .ok_or_else(ApiError::invalid_token)?;
-            Ok((
-                Principal::Agent {
-                    agent_id: agent.agent_id,
-                    org_id: agent.org_id,
-                    sponsor_user_id: agent.sponsor_user_id,
-                    scopes: held.intersect(&agent.allowed_scopes),
-                },
-                None,
-            ))
+            Ok(Live::alone(Principal::Agent {
+                agent_id: agent.agent_id,
+                org_id: agent.org_id,
+                sponsor_user_id: agent.sponsor_user_id,
+                scopes: held.intersect(&agent.allowed_scopes),
+            }))
         }
     }
 }

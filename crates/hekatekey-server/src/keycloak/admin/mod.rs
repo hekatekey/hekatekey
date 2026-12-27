@@ -40,6 +40,7 @@
 //! Creations answer 201 with the new resource's `Location`.
 
 mod attack;
+mod authz;
 mod clients;
 mod components;
 mod contents;
@@ -418,6 +419,124 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
         .at(
             &format!("{r}/clients/{{id}}/roles/{{name}}/users"),
             get(roles::client_role_users),
+        )
+        // authorization services
+        .at(
+            &format!("{r}/clients/{{id}}/authz/resource-server"),
+            get(authz::get).put(authz::update),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/authz/resource-server/settings"),
+            get(authz::get_settings),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/authz/resource-server/import"),
+            post(authz::import),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/authz/resource-server/resource"),
+            get(authz::list_resources).post(authz::create_resource),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/authz/resource-server/resource/search"),
+            get(authz::search_resource),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/authz/resource-server/resource/{{item}}"),
+            get(authz::get_resource)
+                .put(authz::update_resource)
+                .delete(authz::delete_resource),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/authz/resource-server/resource/{{item}}/{{what}}"),
+            get(authz::of_resource),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/authz/resource-server/scope"),
+            get(authz::list_scopes).post(authz::create_scope),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/authz/resource-server/scope/search"),
+            get(authz::search_scope),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/authz/resource-server/scope/{{item}}"),
+            get(authz::get_scope)
+                .put(authz::update_scope)
+                .delete(authz::delete_scope),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/authz/resource-server/scope/{{item}}/{{what}}"),
+            get(authz::of_scope),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/authz/resource-server/policy"),
+            get(authz::list_policies::<false>).post(authz::create_policy::<false>),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/authz/resource-server/policy/search"),
+            get(authz::search_policy::<false>),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/authz/resource-server/policy/providers"),
+            get(authz::providers::<false>),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/authz/resource-server/policy/evaluate"),
+            post(authz::evaluation::evaluate),
+        )
+        // A type or an id: both are at the same place.
+        .at(
+            &format!("{r}/clients/{{id}}/authz/resource-server/policy/{{item}}"),
+            get(authz::get_policy::<false>)
+                .post(authz::create_typed::<false>)
+                .put(authz::update_policy)
+                .delete(authz::delete_policy),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/authz/resource-server/policy/{{item}}/{{what}}"),
+            get(authz::get_typed::<false>)
+                .put(authz::update_typed)
+                .delete(authz::delete_typed),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/authz/resource-server/policy/{{item}}/{{what}}/{{links}}"),
+            get(authz::of_typed),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/authz/resource-server/permission"),
+            get(authz::list_policies::<true>).post(authz::create_policy::<true>),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/authz/resource-server/permission/search"),
+            get(authz::search_policy::<true>),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/authz/resource-server/permission/providers"),
+            get(authz::providers::<true>),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/authz/resource-server/permission/evaluate"),
+            post(authz::evaluation::evaluate),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/authz/resource-server/permission/{{item}}"),
+            get(authz::get_policy::<true>)
+                .post(authz::create_typed::<true>)
+                .put(authz::update_policy)
+                .delete(authz::delete_policy),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/authz/resource-server/permission/{{item}}/{{what}}"),
+            get(authz::get_typed::<true>)
+                .put(authz::update_typed)
+                .delete(authz::delete_typed),
+        )
+        .at(
+            &format!(
+                "{r}/clients/{{id}}/authz/resource-server/permission/{{item}}/{{what}}/{{links}}"
+            ),
+            get(authz::of_typed),
         )
         // identity providers
         .at(
@@ -932,6 +1051,9 @@ pub(crate) fn object(body: Value) -> KcResult<serde_json::Map<String, Value>> {
         _ => Err(KcError::bad_request("the body must be a JSON object")),
     }
 }
+
+#[cfg(feature = "test-support")]
+pub(crate) use authz::evaluation::every_place as hold_authorization_work;
 
 /// [`object`], its switches and numbers read as Keycloak reads them.
 pub(crate) fn typed(kind: Kind, body: Value) -> KcResult<serde_json::Map<String, Value>> {

@@ -636,8 +636,9 @@ async fn a_public_client_revokes_its_refresh_token_and_a_confidential_one_cannot
 
     let described = introspect(&app, &client_id, &secret_of(&key), &refresh_token).await;
     assert_eq!(described["active"], true, "{described}");
-    // token_type (RFC 6749 §7.1 access-token types) does not apply.
-    assert!(described.get("token_type").is_none(), "{described}");
+    // Introspection names a refresh token so resource servers never accept it
+    // as an access token.
+    assert_eq!(described["token_type"], "refresh_token", "{described}");
     assert!(described["exp"].is_i64());
 
     // A confidential client of the same organization did not receive this

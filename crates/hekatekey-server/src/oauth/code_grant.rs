@@ -16,9 +16,9 @@
 //! # What is issued
 //!
 //! - an access token (RFC 9068) whose `aud` is the requested resource(s)
-//!   (RFC 8707) or, without one, the deployment's audience; an OpenID
-//!   Connect grant also gets the deployment's audience so the token works
-//!   at UserInfo. Its API scopes are those of the grant the member's role
+//!   (RFC 8707) or, without one, the deployment's audience; UserInfo accepts
+//!   any OpenID Connect access token carrying the `openid` scope. Its API
+//!   scopes are those of the grant the member's role
 //!   holds now (`roleScopes`), at issue and at every refresh: the grant
 //!   itself keeps what was approved, and `scope` in the response says what
 //!   the token carries;
@@ -59,8 +59,9 @@ use uuid::Uuid;
 
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::token_routes::{
-    member_standing, org_config, token_response, token_type_of, within_agent, within_role,
-    ClaimExtras, OAuthError, TokenConfig, TokenRequest, TokenResponse,
+    bind_refresh_family_to_key, check_refresh_key, member_standing, org_config, token_response,
+    token_type_of, within_agent, within_role, ClaimExtras, OAuthError, TokenConfig, TokenRequest,
+    TokenResponse,
 };
 use crate::auth::HekatekeyState;
 use crate::clients::authenticator::AuthenticatedClient;
@@ -606,15 +607,12 @@ async fn issue(
     let scopes = within_agent(auth, family.org_id, context.agent_id, scopes)
         .await
         .map_err(|_| OAuthError::server("agent lookup", "agent lookup failed"))?;
-    let (audience, mut more) = match resources.split_first() {
+    // UserInfo takes a token of any audience: one with a `resource` is for
+    // that resource alone (RFC 8707 §2.2).
+    let (audience, more) = match resources.split_first() {
         Some((first, rest)) => (first.clone(), rest.to_vec()),
         None => (config.audience(), Vec::new()),
     };
-    // UserInfo needs the deployment's audience; an agent gets only the
-    // resources it was granted.
-    if context.openid && context.agent_id.is_none() && audience != config.audience() {
-        more.push(config.audience());
-    }
     let grant = AccessTokenGrant {
         issuer: config.issuer.clone(),
         audience,
@@ -901,6 +899,11 @@ pub(crate) async fn oauth_client_refresh(
         return Err(OAuthError::invalid_grant("the refresh token is invalid"));
     };
     let status = &inspected.status;
+    if crate::keycloak::current().is_some_and(|realm| realm.org_id != status.family.org_id) {
+        return Err(OAuthError::invalid_grant(
+            "the refresh token was issued in another realm",
+        ));
+    }
     if client.client_id != status.family.client_id {
         return Err(OAuthError::invalid_grant(
             "the refresh token was issued to another client",
@@ -966,23 +969,10 @@ pub(crate) async fn oauth_client_refresh(
     // cannot burn the client's token. A confidential client's refresh
     // token is bound to the client by its authentication, not to a key:
     // a DPoP-bound family of it needs a proof by any key.
-    let bindings = auth.dpop.bindings();
     let public = authenticated.method == TokenEndpointAuthMethod::None;
-    let bound = inspected.dpop_jkt.clone();
+    let bound = inspected.dpop_jkt.as_deref();
     if public {
-        let bound = match (bound, proof) {
-            (Some(jkt), _) => Some(jkt),
-            (None, Some(proof)) => bindings
-                .bind_family(status.family.family_id, &proof.jkt)
-                .await
-                .map_err(|e| OAuthError::server("binding a refresh token", e))?,
-            (None, None) => None,
-        };
-        hekatekey_resource::dpop::check_bound_key(bound.as_deref(), proof).map_err(|_| {
-            OAuthError::dpop_required(
-                "this refresh token is DPoP-bound: send a DPoP proof signed by its key",
-            )
-        })?;
+        check_refresh_key(bound, proof)?;
     } else if bound.is_some() && proof.is_none() {
         return Err(OAuthError::dpop_required(
             "this refresh token is DPoP-bound: send a DPoP proof",
@@ -1068,6 +1058,9 @@ pub(crate) async fn oauth_client_refresh(
                 "jti": issued.claims.jti,
             }))
     });
+    if let Some(proof) = proof.filter(|_| public && role.is_some()) {
+        bind_refresh_family_to_key(auth, &inspected, proof).await?;
+    }
     let outcome = if rotate {
         store
             .exchange_recording(

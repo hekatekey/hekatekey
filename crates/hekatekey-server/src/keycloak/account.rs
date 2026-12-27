@@ -328,6 +328,7 @@ pub(super) async fn signed_in(
     if resolved.claims.act.is_some()
         || resolved.claims.agent_id.is_some()
         || resolved.claims.may_act.is_some()
+        || resolved.is_partial
     {
         let refusal = error(
             StatusCode::FORBIDDEN,
