@@ -6,7 +6,8 @@ use chrono::{DateTime, Utc};
 use hekatekey_identity::credential::CredentialStore;
 use hekatekey_identity::group::GroupStore;
 use hekatekey_identity::keycloak_storage::{
-    BuiltinScope, ClientScopeRow, KeycloakRole, KeycloakStore, RealmMailServer, ServiceAccount,
+    BuiltinScope, ClientScopeRow, KeycloakRole, KeycloakStore, RealmMailServer, RoleHolder,
+    ServiceAccount,
 };
 use hekatekey_identity::oauth_client::{
     client_subject_uuid, generate_client_id, ClientMetadata, ClientSource, NewOAuthClient,
@@ -329,6 +330,74 @@ async fn scopes_roles_service_accounts_and_orphans_respect_liveness_and_lineariz
     orgs.upsert_user(replacement, Some("orphan@acme.test"), None)
         .await
         .unwrap();
+
+    // 6. Deleting a group before Job::Groups completes immediately revokes
+    // its roles and removes it from service_account_groups / held_roles.
+    let role = KeycloakRole {
+        role_id: Uuid::now_v7(),
+        client_id: None,
+        name: "ops-admin".into(),
+        description: None,
+        attributes: json!({}),
+    };
+    assert!(keycloak.create_role(org, &role).await.unwrap());
+    keycloak
+        .set_role_mapping(org, RoleHolder::Group(group.group_id), role.role_id, true)
+        .await
+        .unwrap();
+    groups
+        .add_group_member(org, group.group_id, ada)
+        .await
+        .unwrap();
+    keycloak
+        .set_service_account_group(sa.user_id, group.group_id, true)
+        .await
+        .unwrap();
+    assert!(keycloak
+        .effective_roles(org, ada)
+        .await
+        .unwrap()
+        .contains(&role.role_id));
+    assert!(keycloak
+        .effective_roles(org, sa.user_id)
+        .await
+        .unwrap()
+        .contains(&role.role_id));
+    assert_eq!(
+        keycloak.service_account_groups(sa.user_id).await.unwrap(),
+        [group.group_id]
+    );
+
+    // Delete only the `groups` document to simulate delayed `Job::Groups`.
+    test.db
+        .collection::<Document>("groups")
+        .delete_one(
+            doc! { "_id": hekatekey_mongodb::bson::Uuid::from_bytes(*group.group_id.as_bytes()) },
+        )
+        .await
+        .unwrap();
+    assert!(keycloak.effective_roles(org, ada).await.unwrap().is_empty());
+    assert!(keycloak
+        .effective_roles(org, sa.user_id)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(keycloak
+        .role_claims(org, ada)
+        .await
+        .unwrap()
+        .realm
+        .is_empty());
+    assert!(keycloak
+        .held_roles(org, RoleHolder::Group(group.group_id))
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(keycloak
+        .service_account_groups(sa.user_id)
+        .await
+        .unwrap()
+        .is_empty());
 
     test.drop().await;
 }

@@ -227,7 +227,7 @@ impl Pending {
                 self.delete_all(db, INVITATIONS, &sent).await?;
                 let sponsored = doc! { "sponsor_user_id": uuid(*user_id) };
                 self.delete_all(db, AGENTS, &sponsored).await?;
-                let mapped = doc! { "holder_id": uuid(*user_id) };
+                let mapped = doc! { "holder_id": uuid(*user_id), "holder_kind": "user" };
                 self.delete_all(db, KEYCLOAK_ROLE_MAPPINGS, &mapped).await?;
             }
             Job::Groups(groups) => {
@@ -237,7 +237,10 @@ impl Pending {
                     self.delete_all(db, GROUP_MEMBERS, &of_groups).await?;
                     self.delete_all(db, SERVICE_ACCOUNT_GROUPS, &of_groups)
                         .await?;
-                    let role_holders = doc! { "holder_id": { "$in": group_ids } };
+                    let role_holders = doc! {
+                        "holder_id": { "$in": group_ids },
+                        "holder_kind": "group",
+                    };
                     self.delete_all(db, KEYCLOAK_ROLE_MAPPINGS, &role_holders)
                         .await?;
                 }

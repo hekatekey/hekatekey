@@ -273,7 +273,6 @@ const STEPS: &[Step] = &[
             index(KEYCLOAK_ROLE_MAPPINGS, &[("holder_id", 1)]),
             index(SERVICE_ACCOUNTS, &[("org_id", 1)]),
             index(SERVICE_ACCOUNT_GROUPS, &[("org_id", 1), ("user_id", 1)]),
-            index(SERVICE_ACCOUNT_GROUPS, &[("user_id", 1)]),
             index(SERVICE_ACCOUNT_GROUPS, &[("group_id", 1)]),
         ],
     },
