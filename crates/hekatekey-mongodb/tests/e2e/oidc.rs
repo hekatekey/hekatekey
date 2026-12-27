@@ -552,3 +552,74 @@ async fn oidc_session_authentication_and_linearizable_reads() {
 
     test.drop().await;
 }
+
+#[tokio::test]
+async fn verify_email_matches_case_insensitively_and_is_idempotent() {
+    let Some(test) = migrated().await else {
+        return;
+    };
+    let orgs = MongoOrganizationStore::new(test.db.clone());
+    let oidc = MongoOidcStore::new(test.db.clone());
+
+    let ada = Uuid::now_v7();
+    orgs.upsert_user(ada, Some("Ada@Acme.Test"), Some("Ada"))
+        .await
+        .unwrap();
+    let nameless = Uuid::now_v7();
+    orgs.upsert_user(nameless, None, Some("NoEmail"))
+        .await
+        .unwrap();
+
+    // Missing user, user without email, and mismatched address all return false.
+    assert!(!oidc
+        .verify_email(Uuid::now_v7(), "ada@acme.test")
+        .await
+        .unwrap());
+    assert!(!oidc.verify_email(nameless, "ada@acme.test").await.unwrap());
+    assert!(!oidc.verify_email(ada, "other@acme.test").await.unwrap());
+    assert_eq!(
+        oidc.user_profile(ada)
+            .await
+            .unwrap()
+            .unwrap()
+            .email_verified,
+        Some(false)
+    );
+
+    // Case-insensitive match verifies the email and stays true on repeat calls.
+    assert!(oidc.verify_email(ada, "ada@acme.test").await.unwrap());
+    assert_eq!(
+        oidc.user_profile(ada)
+            .await
+            .unwrap()
+            .unwrap()
+            .email_verified,
+        Some(true)
+    );
+    assert!(oidc.verify_email(ada, "ADA@ACME.TEST").await.unwrap());
+
+    // Changing the email clears verification; verifying the old address fails.
+    orgs.upsert_user(ada, Some("new@acme.test"), Some("Ada"))
+        .await
+        .unwrap();
+    assert!(!oidc.verify_email(ada, "ada@acme.test").await.unwrap());
+    assert_eq!(
+        oidc.user_profile(ada)
+            .await
+            .unwrap()
+            .unwrap()
+            .email_verified,
+        Some(false)
+    );
+    assert!(oidc.verify_email(ada, "new@acme.test").await.unwrap());
+    assert_eq!(
+        oidc.user_profile(ada)
+            .await
+            .unwrap()
+            .unwrap()
+            .email_verified,
+        Some(true)
+    );
+
+    test.drop().await;
+}

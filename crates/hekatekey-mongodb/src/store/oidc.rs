@@ -31,7 +31,7 @@ use mongodb::bson::{doc, Bson, Document};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::org::{no_org, no_user};
+use super::org::{no_org, no_user, normalized};
 use super::{
     in_live_org, live, EPHEMERAL, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES, ORGANIZATIONS, SESSIONS,
     USERS,
@@ -261,6 +261,29 @@ impl OidcStore for MongoOidcStore {
             .await
             .map_err(db_error)?;
         Ok(())
+    }
+
+    #[tracing::instrument(skip(self, address), fields(%user_id))]
+    async fn verify_email(&self, user_id: Uuid, address: &str) -> Result<bool, Error> {
+        let wanted = normalized(address);
+        transaction!(&self.db, |tx| {
+            let Some(user) = tx.find(USERS, doc! { "_id": uuid(user_id) }).await? else {
+                return Ok(false);
+            };
+            let current = user.opt_text("email")?.map(|email| normalized(&email));
+            if current.as_deref() != Some(wanted.as_str()) {
+                return Ok(false);
+            }
+            tx.update(
+                USERS,
+                uuid(user_id),
+                doc! {
+                    "$set": { "email_verified": true },
+                    "$inc": { "rev": 1_i64 },
+                },
+            )
+            .await
+        })
     }
 
     #[tracing::instrument(skip(self))]
