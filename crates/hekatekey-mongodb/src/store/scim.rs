@@ -381,6 +381,33 @@ async fn check_members(
     Ok(Ok(()))
 }
 
+/// Firestore-Enterprise-safe `$in` batch size (<= 30).
+const AUTHORITY_IN_CHUNK: usize = 30;
+
+async fn check_group_member_authority(
+    tx: &mut Tx,
+    org_id: Uuid,
+    changed: &[Uuid],
+    acting_as: Role,
+) -> Result<Result<(), ScimStoreError>, TxError> {
+    if changed.is_empty() || acts_on(acting_as, Role::Owner) {
+        return Ok(Ok(()));
+    }
+    for chunk in changed.chunks(AUTHORITY_IN_CHUNK) {
+        let member_ids: Vec<String> = chunk.iter().map(|uid| member_id(org_id, *uid)).collect();
+        let found = tx
+            .list(MEMBERSHIPS, doc! { "_id": { "$in": member_ids } })
+            .await?;
+        for member in &found {
+            let membership = membership_from(member)?;
+            if !acts_on(acting_as, membership.role) {
+                return Ok(Err(ScimStoreError::OwnerProtected));
+            }
+        }
+    }
+    Ok(Ok(()))
+}
+
 fn user_record_from(
     member_doc: &Document,
     user_doc: &Document,
@@ -1502,6 +1529,11 @@ impl ScimStore for MongoScimStore {
             if let Err(err) = check_members(tx, org_id, &members).await? {
                 return Ok(Err(err));
             }
+            if let Err(err) =
+                check_group_member_authority(tx, org_id, &members, write.acting_as).await?
+            {
+                return Ok(Err(err));
+            }
             let group_doc = doc! {
                 "_id": uuid(group_id),
                 "org_id": uuid(org_id),
@@ -1568,6 +1600,24 @@ impl ScimStore for MongoScimStore {
                 return Ok(Err(err));
             }
 
+            let existing = tx
+                .list(
+                    GROUP_MEMBERS,
+                    doc! { "org_id": uuid(org_id), "group_id": uuid(group_id) },
+                )
+                .await?;
+            let present: HashSet<Uuid> = existing
+                .iter()
+                .map(|gm| gm.uuid("user_id"))
+                .collect::<Result<_, _>>()?;
+            let desired: HashSet<Uuid> = members.iter().copied().collect();
+            let changed: Vec<Uuid> = present.symmetric_difference(&desired).copied().collect();
+            if let Err(err) =
+                check_group_member_authority(tx, org_id, &changed, write.acting_as).await?
+            {
+                return Ok(Err(err));
+            }
+
             let external_ids = set_external_id(
                 read_external_ids(&group_doc)?,
                 &write.domain,
@@ -1583,17 +1633,6 @@ impl ScimStore for MongoScimStore {
             };
             tx.update(GROUPS, uuid(group_id), update).await?;
 
-            let existing = tx
-                .list(
-                    GROUP_MEMBERS,
-                    doc! { "org_id": uuid(org_id), "group_id": uuid(group_id) },
-                )
-                .await?;
-            let present: HashSet<Uuid> = existing
-                .iter()
-                .map(|gm| gm.uuid("user_id"))
-                .collect::<Result<_, _>>()?;
-            let desired: HashSet<Uuid> = members.iter().copied().collect();
             let to_remove: Vec<String> = present
                 .difference(&desired)
                 .map(|uid| format!("{group_id}:{uid}"))
@@ -1619,7 +1658,12 @@ impl ScimStore for MongoScimStore {
     }
 
     #[tracing::instrument(skip(self), fields(%org_id, %group_id))]
-    async fn delete_group(&self, org_id: Uuid, group_id: Uuid) -> Result<(), ScimStoreError> {
+    async fn delete_group(
+        &self,
+        org_id: Uuid,
+        group_id: Uuid,
+        acting_as: Role,
+    ) -> Result<(), ScimStoreError> {
         let work = scim_transaction!(&self.db, |tx| {
             match authorization_changed(tx, org_id).await {
                 Ok(()) => {}
@@ -1649,6 +1693,23 @@ impl ScimStore for MongoScimStore {
                 return Ok(Err(ScimStoreError::Conflict(
                     "this group has sub-groups (managed outside SCIM); remove them first".into(),
                 )));
+            }
+            if !acts_on(acting_as, Role::Owner) {
+                let existing = tx
+                    .list(
+                        GROUP_MEMBERS,
+                        doc! { "org_id": uuid(org_id), "group_id": uuid(group_id) },
+                    )
+                    .await?;
+                let existing_ids: Vec<Uuid> = existing
+                    .iter()
+                    .map(|gm| gm.uuid("user_id"))
+                    .collect::<Result<_, _>>()?;
+                if let Err(err) =
+                    check_group_member_authority(tx, org_id, &existing_ids, acting_as).await?
+                {
+                    return Ok(Err(err));
+                }
             }
             tx.delete(
                 GROUPS,

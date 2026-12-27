@@ -853,7 +853,7 @@ pub(crate) async fn delete_user(
 }
 
 /// Every User of the organization, rendered.
-pub(crate) async fn all_users(ctx: &Ctx) -> Result<Vec<Value>, ScimError> {
+pub(crate) async fn all_users(ctx: &Ctx, with_version: bool) -> Result<Vec<Value>, ScimError> {
     let records = ctx
         .store()
         .list_users(ctx.caller.org_id, &ctx.caller.domain)
@@ -861,7 +861,13 @@ pub(crate) async fn all_users(ctx: &Ctx) -> Result<Vec<Value>, ScimError> {
         .map_err(|e| internal("listing users", e))?;
     Ok(records
         .iter()
-        .map(|record| render::user(&ctx.base, record).0)
+        .map(|record| {
+            if with_version {
+                render::user(&ctx.base, record).0
+            } else {
+                render::user_without_version(&ctx.base, record)
+            }
+        })
         .collect())
 }
 
@@ -943,6 +949,7 @@ impl GroupInput {
             members: self.members.clone(),
             domain: caller.domain.clone(),
             external_id: self.external_id.clone(),
+            acting_as: caller.acting_as,
         }
     }
 }
@@ -1119,7 +1126,7 @@ pub(crate) async fn delete_group(
     let (_, etag) = render::group(&ctx.base, &record);
     precondition(if_match, &etag)?;
     ctx.store()
-        .delete_group(ctx.caller.org_id, id)
+        .delete_group(ctx.caller.org_id, id, ctx.caller.acting_as)
         .await
         .map_err(store_error)?;
     ctx.audit(
@@ -1132,7 +1139,7 @@ pub(crate) async fn delete_group(
 }
 
 /// Every Group of the organization, rendered.
-pub(crate) async fn all_groups(ctx: &Ctx) -> Result<Vec<Value>, ScimError> {
+pub(crate) async fn all_groups(ctx: &Ctx, with_version: bool) -> Result<Vec<Value>, ScimError> {
     let records = ctx
         .store()
         .list_groups(ctx.caller.org_id, &ctx.caller.domain)
@@ -1140,7 +1147,13 @@ pub(crate) async fn all_groups(ctx: &Ctx) -> Result<Vec<Value>, ScimError> {
         .map_err(|e| internal("listing groups", e))?;
     Ok(records
         .iter()
-        .map(|record| render::group(&ctx.base, record).0)
+        .map(|record| {
+            if with_version {
+                render::group(&ctx.base, record).0
+            } else {
+                render::group_without_version(&ctx.base, record)
+            }
+        })
         .collect())
 }
 

@@ -10,6 +10,8 @@
 //! resource revision the caller read. Every query carries `org_id` in its
 //! own `WHERE` clause.
 
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
@@ -481,6 +483,33 @@ fn dedup(members: &[Uuid]) -> Vec<Uuid> {
     out
 }
 
+async fn check_group_member_authority(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    changed: &[Uuid],
+    acting_as: Role,
+) -> Result<(), ScimStoreError> {
+    if changed.is_empty() || acts_on(acting_as, Role::Owner) {
+        return Ok(());
+    }
+    let roles: Vec<String> = sqlx::query_scalar(
+        "SELECT role FROM hekatekey_memberships \
+         WHERE org_id = $1 AND user_id = ANY($2) ORDER BY user_id FOR KEY SHARE",
+    )
+    .bind(org_id)
+    .bind(changed)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(store_err)?;
+    if roles
+        .iter()
+        .any(|role| !acts_on(acting_as, normalize_role(role)))
+    {
+        return Err(ScimStoreError::OwnerProtected);
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl ScimStore for PgScimStore {
     async fn list_users(&self, org_id: Uuid, domain: &str) -> Result<Vec<ScimUserRecord>, Error> {
@@ -911,6 +940,7 @@ impl ScimStore for PgScimStore {
             ));
         }
         check_members(&mut tx, org_id, &members).await?;
+        check_group_member_authority(&mut tx, org_id, &members, write.acting_as).await?;
         let group_id = Uuid::now_v7();
         sqlx::query("INSERT INTO hekatekey_groups (group_id, org_id, name) VALUES ($1, $2, $3)")
             .bind(group_id)
@@ -985,6 +1015,19 @@ impl ScimStore for PgScimStore {
             ));
         }
         check_members(&mut tx, org_id, &members).await?;
+        let current: HashSet<Uuid> = sqlx::query_scalar(
+            "SELECT user_id FROM hekatekey_group_members WHERE org_id = $1 AND group_id = $2",
+        )
+        .bind(org_id)
+        .bind(group_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(store_err)?
+        .into_iter()
+        .collect();
+        let desired: HashSet<Uuid> = members.iter().copied().collect();
+        let changed: Vec<Uuid> = current.symmetric_difference(&desired).copied().collect();
+        check_group_member_authority(&mut tx, org_id, &changed, write.acting_as).await?;
         sqlx::query("UPDATE hekatekey_groups SET name = $3 WHERE org_id = $1 AND group_id = $2")
             .bind(org_id)
             .bind(group_id)
@@ -1036,7 +1079,12 @@ impl ScimStore for PgScimStore {
         Ok(())
     }
 
-    async fn delete_group(&self, org_id: Uuid, group_id: Uuid) -> Result<(), ScimStoreError> {
+    async fn delete_group(
+        &self,
+        org_id: Uuid,
+        group_id: Uuid,
+        acting_as: Role,
+    ) -> Result<(), ScimStoreError> {
         let mut tx = self.pool.begin().await.map_err(store_err)?;
         member_names::lock_org(&mut tx, org_id).await?;
         let (exists, has_children): (bool, bool) = sqlx::query_as(
@@ -1056,6 +1104,17 @@ impl ScimStore for PgScimStore {
             return Err(ScimStoreError::Conflict(
                 "this group has sub-groups (managed outside SCIM); remove them first".into(),
             ));
+        }
+        if !acts_on(acting_as, Role::Owner) {
+            let current: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT user_id FROM hekatekey_group_members WHERE org_id = $1 AND group_id = $2",
+            )
+            .bind(org_id)
+            .bind(group_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(store_err)?;
+            check_group_member_authority(&mut tx, org_id, &current, acting_as).await?;
         }
         sqlx::query("DELETE FROM hekatekey_groups WHERE org_id = $1 AND group_id = $2")
             .bind(org_id)

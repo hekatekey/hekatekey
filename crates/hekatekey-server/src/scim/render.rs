@@ -40,10 +40,9 @@ impl Base {
     }
 }
 
-/// Insert `meta` with `version` computed over everything else, and return
-/// the entity tag.
-fn finish(mut resource: Value, meta: Value) -> (Value, String) {
-    resource["meta"] = meta;
+/// Compute `meta.version` over a rendered resource that already carries `meta`
+/// without `version`, insert it, and return both the resource and entity tag.
+pub(crate) fn with_version(mut resource: Value) -> (Value, String) {
     let etag = entity_tag(&resource);
     resource["meta"]["version"] = Value::String(etag.clone());
     (resource, etag)
@@ -65,8 +64,9 @@ fn unprovisioned_document(record: &ScimUserRecord) -> Map<String, Value> {
     document
 }
 
-/// A User's full representation and its entity tag.
-pub(crate) fn user(base: &Base, record: &ScimUserRecord) -> (Value, String) {
+/// A User's representation without `meta.version` (so list queries can skip
+/// SHA-256 ETag hashing for resources outside the returned page).
+pub(crate) fn user_without_version(base: &Base, record: &ScimUserRecord) -> Value {
     let mut document = match &record.provisioned {
         Some(provisioned) => provisioned.document.clone(),
         None => unprovisioned_document(record),
@@ -138,17 +138,23 @@ pub(crate) fn user(base: &Base, record: &ScimUserRecord) -> (Value, String) {
         .max()
         .unwrap_or(updated)
         .max(created);
-    let meta = json!({
+    let mut value = Value::Object(resource);
+    value["meta"] = json!({
         "resourceType": "User",
         "created": datetime(created),
         "lastModified": datetime(last_modified),
         "location": base.resource(ResourceKind::User, record.user_id),
     });
-    finish(Value::Object(resource), meta)
+    value
 }
 
-/// A Group's full representation and its entity tag.
-pub(crate) fn group(base: &Base, record: &ScimGroupRecord) -> (Value, String) {
+/// A User's full representation and its entity tag.
+pub(crate) fn user(base: &Base, record: &ScimUserRecord) -> (Value, String) {
+    with_version(user_without_version(base, record))
+}
+
+/// A Group's representation without `meta.version` (for lazy list ETags).
+pub(crate) fn group_without_version(base: &Base, record: &ScimGroupRecord) -> Value {
     let mut resource = json!({
         "schemas": [ResourceKind::Group.schema().id],
         "id": record.group_id.to_string(),
@@ -173,11 +179,16 @@ pub(crate) fn group(base: &Base, record: &ScimGroupRecord) -> (Value, String) {
                 .collect(),
         );
     }
-    let meta = json!({
+    resource["meta"] = json!({
         "resourceType": "Group",
         "created": datetime(record.created_at),
         "lastModified": datetime(record.updated_at.max(record.created_at)),
         "location": base.resource(ResourceKind::Group, record.group_id),
     });
-    finish(resource, meta)
+    resource
+}
+
+/// A Group's full representation and its entity tag.
+pub(crate) fn group(base: &Base, record: &ScimGroupRecord) -> (Value, String) {
+    with_version(group_without_version(base, record))
 }

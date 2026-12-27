@@ -192,7 +192,8 @@ impl ListQuery {
         max_results: usize,
     ) -> (usize, Vec<(ResourceKind, Value)>) {
         if let Some(filter) = &self.filter {
-            resources.retain(|(kind, resource)| filter.matches(*kind, resource));
+            let prepared = filter.prepare();
+            resources.retain(|(kind, resource)| prepared.matches(*kind, resource));
         }
         if let Some(sort_by) = &self.sort_by {
             sort(&mut resources, sort_by, self.descending);
