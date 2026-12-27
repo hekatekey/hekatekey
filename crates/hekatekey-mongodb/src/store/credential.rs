@@ -37,6 +37,50 @@ pub(crate) async fn create_password(
     tx.insert_missing(CREDENTIALS, document).await
 }
 
+/// Replace the account's password inside `tx`, keeping up to `keep` previous
+/// hashes (newest first). Returns `false` when `seen` does not match the
+/// current password's `set_at`. Fails when the account does not exist.
+pub(super) async fn replace_password(
+    tx: &mut Tx,
+    user_id: Uuid,
+    password_hash: &str,
+    keep: usize,
+    seen: Option<PasswordSeen>,
+) -> Result<bool, TxError> {
+    // Conflicts with the deletion of the account.
+    if !tx.touch(USERS, uuid(user_id)).await? {
+        return Err(no_user(user_id).into());
+    }
+    let found = tx.find(CREDENTIALS, doc! { "_id": uuid(user_id) }).await?;
+    let set_at = found.as_ref().map(|found| found.opt_at("set_at"));
+    let current = PasswordSeen(set_at.transpose()?.flatten());
+    if seen.is_some_and(|seen| seen != current) {
+        return Ok(false);
+    }
+    let Some(found) = found else {
+        create_password(tx, user_id, password_hash).await?;
+        return Ok(true);
+    };
+    let mut passwords = previous(&found)?;
+    if let Some(current) = found.opt_text("password_hash")? {
+        let retired = doc! {
+            "password_hash": current,
+            "set_at": micros(found.at("set_at")?),
+        };
+        passwords.insert(0, retired.into());
+    }
+    passwords.truncate(keep);
+    let changed = doc! {
+        "$set": {
+            "password_hash": password_hash,
+            // Later than the one it replaces, whatever the clock says.
+            "set_at": micros(first_after(now(), current.0)),
+            "previous": passwords,
+        },
+    };
+    tx.update(CREDENTIALS, uuid(user_id), changed).await
+}
+
 /// The stored list, the most recently retired first.
 fn previous(credential: &Document) -> Result<Vec<Bson>, Error> {
     let list = credential.opt("previous", |list| list.as_array().cloned())?;
@@ -70,38 +114,7 @@ impl CredentialStore for MongoCredentialStore {
         seen: Option<PasswordSeen>,
     ) -> Result<bool, Error> {
         transaction!(&self.db, |tx| {
-            // Conflicts with the deletion of the account.
-            if !tx.touch(USERS, uuid(user_id)).await? {
-                return Err(no_user(user_id).into());
-            }
-            let found = tx.find(CREDENTIALS, doc! { "_id": uuid(user_id) }).await?;
-            let set_at = found.as_ref().map(|found| found.opt_at("set_at"));
-            let current = PasswordSeen(set_at.transpose()?.flatten());
-            if seen.is_some_and(|seen| seen != current) {
-                return Ok(false);
-            }
-            let Some(found) = found else {
-                create_password(tx, user_id, password_hash).await?;
-                return Ok(true);
-            };
-            let mut passwords = previous(&found)?;
-            if let Some(current) = found.opt_text("password_hash")? {
-                let retired = doc! {
-                    "password_hash": current,
-                    "set_at": micros(found.at("set_at")?),
-                };
-                passwords.insert(0, retired.into());
-            }
-            passwords.truncate(keep);
-            let changed = doc! {
-                "$set": {
-                    "password_hash": password_hash,
-                    // Later than the one it replaces, whatever the clock says.
-                    "set_at": micros(first_after(now(), current.0)),
-                    "previous": passwords,
-                },
-            };
-            tx.update(CREDENTIALS, uuid(user_id), changed).await
+            replace_password(tx, user_id, password_hash, keep, seen).await
         })
     }
 

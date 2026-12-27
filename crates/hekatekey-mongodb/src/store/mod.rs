@@ -26,6 +26,7 @@ mod registration;
 mod replay;
 pub(crate) mod saml;
 mod saml_key;
+pub(crate) mod scim;
 pub(crate) mod settings;
 pub(crate) mod signing_key;
 mod ui;
@@ -68,6 +69,7 @@ pub use rate_limit::MongoRateLimitStore;
 pub use registration::MongoInitialAccessTokenStore;
 pub use replay::{MongoJwtReplayStore, MongoSubjectSaltStore};
 pub use saml::MongoSamlStore;
+pub use scim::MongoScimStore;
 pub use settings::MongoSettingsStore;
 pub use signing_key::MongoSigningKeyStore;
 pub use ui::MongoUiStore;
@@ -173,6 +175,8 @@ pub(crate) const JWT_REPLAY: &str = "jwt_replay";
 pub(crate) const DEPLOYMENT: &str = "deployment";
 pub(crate) const EPHEMERAL: &str = "ephemeral";
 pub(crate) const SESSIONS: &str = "sessions";
+pub(crate) const SCIM_USERS: &str = "scim_users";
+pub(crate) const SCIM_TOKENS: &str = "scim_tokens";
 
 /// How long a code or a request is kept after it expired: one presented late is
 /// then still answered as expired, denied or used, and not as unknown.
