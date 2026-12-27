@@ -931,16 +931,29 @@ fn within(policy: &Rule, caller: &Caller) -> Option<bool> {
     if policy.settings.is_empty() {
         return None;
     }
-    if let Some(from) = setting("nbf") {
-        if now < parse_date(from)? {
-            return Some(false);
+    // Validate every key and value before deciding so a malformed bound
+    // always fails the policy (even under `Logic::Negative`).
+    for key in policy.settings.keys() {
+        let known = matches!(key.as_str(), "nbf" | "noa")
+            || TIME_PARTS.iter().any(|(part, _)| {
+                key == part
+                    || key
+                        .strip_suffix("End")
+                        .is_some_and(|prefix| prefix == *part && policy.settings.contains_key(*part))
+            });
+        if !known {
+            return None;
         }
     }
-    if let Some(until) = setting("noa") {
-        if now > parse_date(until)? {
-            return Some(false);
-        }
-    }
+    let nbf = match setting("nbf") {
+        Some(from) => Some(parse_date(from)?),
+        None => None,
+    };
+    let noa = match setting("noa") {
+        Some(until) => Some(parse_date(until)?),
+        None => None,
+    };
+    let mut ranges: Vec<(&str, i64, i64)> = Vec::new();
     for (part, _) in TIME_PARTS {
         let Some(from) = setting(part) else {
             continue;
@@ -950,6 +963,19 @@ fn within(policy: &Rule, caller: &Caller) -> Option<bool> {
             Some(until) => until.parse().ok()?,
             None => from,
         };
+        ranges.push((part, from, until));
+    }
+    if let Some(from) = nbf {
+        if now < from {
+            return Some(false);
+        }
+    }
+    if let Some(until) = noa {
+        if now > until {
+            return Some(false);
+        }
+    }
+    for (part, from, until) in ranges {
         let actual = match part {
             "dayMonth" => now.day() as i64,
             "month" => now.month() as i64,
