@@ -616,6 +616,24 @@ impl DirectoryStore for PgDirectoryStore {
         read_at: DateTime<Utc>,
     ) -> Result<Option<bool>, Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let change = |now| {
+            Some(hekatekey_identity::rules::MemberStanding {
+                suspended: true,
+                ..now
+            })
+        };
+        match crate::owners::check_change(&mut tx, link.org_id, link.user_id, change).await {
+            Ok(()) => {}
+            Err(e) if e.status_code() == 400 => {
+                tracing::warn!(
+                    org_id = %link.org_id,
+                    user_id = %link.user_id,
+                    "skipping directory suspension for the organization's last active owner"
+                );
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        }
         let Some((standing, known)) = lock_link(&mut tx, link, read_at).await? else {
             return Ok(None);
         };

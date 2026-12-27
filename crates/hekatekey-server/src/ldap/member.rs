@@ -929,6 +929,15 @@ async fn rewrite(
         Err(ScimStoreError::Uniqueness(_)) => Err(MemberError::NameTaken),
         // Written meanwhile; the next run is soon enough.
         Err(ScimStoreError::RevisionMismatch) => Ok(false),
+        // An owner's account identity is protected from directory rewrites.
+        Err(ScimStoreError::OwnerProtected) => {
+            tracing::warn!(
+                org_id = %link.org_id,
+                user_id = %link.user_id,
+                "skipping directory identity update for protected owner account"
+            );
+            Ok(false)
+        }
         Err(ScimStoreError::Storage(e)) => Err(e.into()),
         Err(e) => Err(Error::Internal(e.to_string()).into()),
     }
