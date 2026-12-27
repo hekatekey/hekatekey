@@ -12,6 +12,7 @@ use hekatekey_server::testing;
 use testing::{isolated_pool, spawn, App};
 
 use hekatekey_identity::admin::UserAdminStore;
+use hekatekey_identity::role::Role;
 use hekatekey_identity::session::SessionToken;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, COOKIE, SET_COOKIE};
 use serde_json::{json, Value};
@@ -428,6 +429,53 @@ async fn owners_and_admins_administer_members_within_their_organization_only() {
 }
 
 // ── platform operators ───────────────────────────────────────────────────
+
+/// An identity provider's word is not enough to act on an owner.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_acts_on_another_owner_only_when_signed_in_directly() {
+    let Some((pool, db)) = isolated_pool("federated_owner").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let x = seeded_org(&app, "x").await;
+    let storage = app.state.storage();
+    let (org, other) = (x.id.parse().unwrap(), x.admin_id.parse().unwrap());
+    let promoted = storage.orgs.change_member_role(org, other, Role::Owner);
+    promoted.await.unwrap();
+    let (owner, cookie) = login_with_session(&app, "owner@x.test").await;
+    let session = SessionToken::parse(&cookie).unwrap().session_id();
+    let vouched = ["fed".to_string()];
+    let vouched = storage
+        .oidc
+        .set_session_authentication(session, chrono::Utc::now(), &vouched);
+    vouched.await.unwrap();
+
+    let sessions = app.url(&format!("/admin/organizations/{}/sessions", x.id));
+    let owners = x.owner.get(&sessions).query(&[("userId", &x.admin_id)]);
+    let (status, list) = call(owners).await;
+    assert_eq!(status, 200, "{list}");
+    let owners = format!("{sessions}/{}", list[0]["sessionRef"].as_str().unwrap());
+    let member = |id: &str, action: &str| {
+        app.url(&format!("/admin/organizations/{}/users/{id}{action}", x.id))
+    };
+    for request in [
+        owner.post(member(&x.admin_id, "/suspend")),
+        owner.post(member(&x.admin_id, "/reactivate")),
+        owner.post(member(&x.admin_id, "/sign-out")),
+        owner.delete(member(&x.admin_id, "")),
+        owner.delete(&owners),
+    ] {
+        let (status, body) = call(request).await;
+        assert_eq!(status, 403, "{body}");
+    }
+    assert_eq!(status_of(x.admin.get(app.url("/auth/me"))).await, 200);
+    let member_below = owner.post(member(&x.member_id, "/sign-out"));
+    assert_eq!(status_of(member_below).await, 200);
+
+    assert_eq!(status_of(x.owner.delete(&owners)).await, 204);
+    db.cleanup().await;
+}
 
 /// While the member of a session cannot be read, nobody ends it.
 #[tokio::test(flavor = "multi_thread")]

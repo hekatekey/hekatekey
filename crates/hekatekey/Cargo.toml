@@ -18,6 +18,7 @@ path = "src/main.rs"
 [dependencies]
 hekatekey-core = { workspace = true }
 hekatekey-identity = { workspace = true }
+hekatekey-mongodb = { workspace = true }
 hekatekey-postgres = { workspace = true }
 hekatekey-server = { workspace = true }
 axum = { workspace = true }
@@ -42,6 +43,7 @@ toml = { workspace = true }
 serde_path_to_error = { workspace = true }
 rpassword = { workspace = true }
 rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
 mimalloc = { workspace = true }
 
 [dev-dependencies]

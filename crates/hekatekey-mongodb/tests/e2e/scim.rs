@@ -44,6 +44,7 @@ fn write(user_name: &str, email: Option<&str>) -> UserWrite {
         keep_passwords: 0,
         account_email: AccountEmail::Set(email.map(str::to_string)),
         account_display_name: None,
+        acting_as: Role::Admin,
         required_actions: Vec::new(),
     }
 }
@@ -318,8 +319,17 @@ async fn owners_are_protected_and_account_deletion_follows_ownership() {
         Err(ScimStoreError::Mutability(_))
     ));
 
+    assert!(matches!(
+        store
+            .create_user(acme.org_id, &write("boss", Some("OWNER@example.com")))
+            .await,
+        Err(ScimStoreError::OwnerProtected)
+    ));
+
+    let mut link_as_owner = write("boss", Some("OWNER@example.com"));
+    link_as_owner.acting_as = Role::Owner;
     let linked = store
-        .create_user(acme.org_id, &write("boss", Some("OWNER@example.com")))
+        .create_user(acme.org_id, &link_as_owner)
         .await
         .unwrap();
     assert_eq!(linked.user_id, owner.user_id);
@@ -343,6 +353,28 @@ async fn owners_are_protected_and_account_deletion_follows_ownership() {
     ));
     assert!(matches!(
         store.delete_user(acme.org_id, owner.user_id).await,
+        Err(ScimStoreError::OwnerProtected)
+    ));
+    assert!(matches!(
+        store
+            .update_user(
+                acme.org_id,
+                owner.user_id,
+                1,
+                &write("renamed-boss", Some("OWNER@example.com"))
+            )
+            .await,
+        Err(ScimStoreError::OwnerProtected)
+    ));
+    assert!(matches!(
+        store
+            .update_user(
+                acme.org_id,
+                owner.user_id,
+                1,
+                &write("boss", Some("other@example.com"))
+            )
+            .await,
         Err(ScimStoreError::OwnerProtected)
     ));
 
@@ -936,7 +968,7 @@ async fn put_user_rejects_email_colliding_with_member_user_name() {
     orgs.upsert_user(bob, Some("bob@acme.test"), Some("Bob"))
         .await
         .unwrap();
-    orgs.add_member(acme, ada, Role::Owner, MemberStatus::Active)
+    orgs.add_member(acme, ada, Role::Member, MemberStatus::Active)
         .await
         .unwrap();
     orgs.add_member(acme, bob, Role::Member, MemberStatus::Active)
@@ -959,6 +991,70 @@ async fn put_user_rejects_email_colliding_with_member_user_name() {
     orgs.upsert_user(ada, Some("shared-login@acme.test"), Some("Ada"))
         .await
         .unwrap();
+
+    // Free the global account email while Ada's SCIM user_name claim still
+    // exists in Acme, then remove the organization document directly (awaiting
+    // cleanup). A stale user_name claim in that deleted organization does not
+    // block Bob.
+    orgs.upsert_user(ada, Some("ada-new@acme.test"), Some("Ada"))
+        .await
+        .unwrap();
+    test.db
+        .collection::<Document>("organizations")
+        .delete_one(doc! { "_id": bson_uuid(acme) })
+        .await
+        .unwrap();
+    orgs.upsert_user(bob, Some("shared-login@acme.test"), Some("Bob"))
+        .await
+        .unwrap();
+
+    test.drop().await;
+}
+
+#[tokio::test]
+async fn delete_organization_removes_email_less_members_across_chunks() {
+    let Some(test) = migrated().await else {
+        return;
+    };
+    let orgs = MongoOrganizationStore::new(test.db.clone());
+    let acme = orgs.create_organization("Acme").await.unwrap().org_id;
+
+    let mut email_less = Vec::new();
+    for _ in 0..15 {
+        let user_id = Uuid::now_v7();
+        orgs.upsert_user(user_id, None, Some("NoEmail"))
+            .await
+            .unwrap();
+        orgs.add_member(acme, user_id, Role::Member, MemberStatus::Active)
+            .await
+            .unwrap();
+        email_less.push(user_id);
+    }
+    let mut with_email = Vec::new();
+    for i in 0..5 {
+        let user_id = Uuid::now_v7();
+        orgs.upsert_user(user_id, Some(&format!("user{i}@acme.test")), Some("Named"))
+            .await
+            .unwrap();
+        orgs.add_member(acme, user_id, Role::Member, MemberStatus::Active)
+            .await
+            .unwrap();
+        with_email.push(user_id);
+    }
+
+    orgs.delete_organization(acme).await.unwrap();
+
+    for user_id in email_less {
+        assert!(orgs.get_user(user_id).await.unwrap_err().is_not_found());
+    }
+    for user_id in with_email {
+        orgs.get_user(user_id).await.unwrap();
+        assert!(orgs
+            .get_membership(acme, user_id)
+            .await
+            .unwrap_err()
+            .is_not_found());
+    }
 
     test.drop().await;
 }

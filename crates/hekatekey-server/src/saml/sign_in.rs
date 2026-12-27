@@ -284,7 +284,7 @@ async fn check_first_answer(
     };
     // Past this, a copy is too old to start a sign-in, and the last one it
     // started has expired.
-    let settings = state.global_settings().await?;
+    let settings = state.org_settings(sp.org_id).await?;
     let until = Utc::now() + REPLAY_WINDOW + settings.oauth.interaction_ttl;
     let first = state
         .storage

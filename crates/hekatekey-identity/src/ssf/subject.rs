@@ -42,6 +42,17 @@ pub const COMPLEX_MEMBERS: [&str; 7] = [
     "group",
 ];
 
+/// Maximum identifiers inside an `aliases` subject identifier.
+pub const MAX_ALIASES_IDENTIFIERS: usize = 16;
+
+/// Maximum addresses inside an `ip-addresses` subject identifier.
+pub const MAX_IP_ADDRESSES: usize = 32;
+
+/// Maximum byte length of a canonical serialized subject identifier key.
+/// Keeps B-tree index entries well under PostgreSQL's page limit and caps
+/// document/index size across storage backends.
+pub const MAX_SUBJECT_KEY_BYTES: usize = 1024;
+
 /// Why a subject identifier was refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SubjectError {
@@ -62,6 +73,8 @@ pub enum SubjectError {
     InvalidValue(&'static str),
     #[error("a complex subject needs at least one member")]
     EmptyComplex,
+    #[error("subject identifier exceeds maximum size of {0} bytes")]
+    TooLarge(usize),
 }
 
 /// The members `format` requires (all strings, except where noted), and
@@ -124,7 +137,11 @@ impl SubjectIdentifier {
             return Err(SubjectError::NotAnObject);
         };
         Self::check(&map, true)?;
-        Ok(SubjectIdentifier(map))
+        let parsed = SubjectIdentifier(map);
+        if parsed.key().len() > MAX_SUBJECT_KEY_BYTES {
+            return Err(SubjectError::TooLarge(MAX_SUBJECT_KEY_BYTES));
+        }
+        Ok(parsed)
     }
 
     fn check(map: &Map<String, Value>, allow_complex: bool) -> Result<(), SubjectError> {
@@ -172,6 +189,9 @@ impl SubjectIdentifier {
                         format: format.clone(),
                         member: "identifiers",
                     })?;
+                if identifiers.len() > MAX_ALIASES_IDENTIFIERS {
+                    return Err(SubjectError::InvalidValue("identifiers"));
+                }
                 for item in identifiers {
                     let Value::Object(inner) = item else {
                         return Err(SubjectError::NotAnObject);
@@ -196,6 +216,9 @@ impl SubjectIdentifier {
                         format: format.clone(),
                         member: "ip-addresses",
                     })?;
+                if addresses.len() > MAX_IP_ADDRESSES {
+                    return Err(SubjectError::InvalidValue("ip-addresses"));
+                }
                 for address in addresses {
                     let valid = address
                         .as_str()
@@ -967,5 +990,30 @@ mod tests {
             .match_keys()
             .iter()
             .any(|k| org_candidates.contains(k)));
+    }
+
+    #[test]
+    fn oversized_subjects_and_alias_lists_are_rejected() {
+        let too_many_aliases: Vec<Value> = (0..=MAX_ALIASES_IDENTIFIERS)
+            .map(|i| json!({"format": "opaque", "id": format!("id-{i}")}))
+            .collect();
+        assert_eq!(
+            parse(json!({"format": "aliases", "identifiers": too_many_aliases})),
+            Err(SubjectError::InvalidValue("identifiers"))
+        );
+
+        let too_many_ips: Vec<Value> = (0..=MAX_IP_ADDRESSES)
+            .map(|i| json!(format!("192.0.2.{}", i % 250)))
+            .collect();
+        assert_eq!(
+            parse(json!({"format": "ip-addresses", "ip-addresses": too_many_ips})),
+            Err(SubjectError::InvalidValue("ip-addresses"))
+        );
+
+        let oversized_opaque = "x".repeat(MAX_SUBJECT_KEY_BYTES);
+        assert_eq!(
+            parse(json!({"format": "opaque", "id": oversized_opaque})),
+            Err(SubjectError::TooLarge(MAX_SUBJECT_KEY_BYTES))
+        );
     }
 }

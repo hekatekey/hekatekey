@@ -159,6 +159,32 @@ pub fn extract_public_key_from_der(der: &[u8]) -> Result<X509PublicKey, SamlErro
                     "empty RSA public key in certificate".into(),
                 ));
             }
+            let seq =
+                x509_cert::der::asn1::SequenceOf::<x509_cert::der::asn1::UintRef<'_>, 2>::from_der(
+                    &raw_key,
+                )
+                .map_err(|e| {
+                    SamlError::InvalidCertificate(format!("malformed RSA public key: {e}"))
+                })?;
+            let (Some(n), Some(e)) = (seq.get(0), seq.get(1)) else {
+                return Err(SamlError::InvalidCertificate(
+                    "incomplete RSA public key in certificate".into(),
+                ));
+            };
+            let n_bytes = n.as_bytes();
+            let leading = n_bytes.iter().take_while(|b| **b == 0).count();
+            let Some(&first) = n_bytes.get(leading) else {
+                return Err(SamlError::InvalidCertificate(
+                    "zero RSA modulus in certificate".into(),
+                ));
+            };
+            let bits = (n_bytes.len() - leading) * 8 - (first.leading_zeros() as usize);
+            if bits < crate::signing_key::MIN_RSA_BITS || e.as_bytes().is_empty() {
+                return Err(SamlError::InvalidCertificate(format!(
+                    "RSA public key must be at least {} bits (got {bits})",
+                    crate::signing_key::MIN_RSA_BITS
+                )));
+            }
             Ok(X509PublicKey::Rsa(raw_key))
         }
         OID_EC_PUBLIC_KEY => {
@@ -535,7 +561,7 @@ pub fn verify_enveloped_signature(
             "unsupported canonicalization algorithm: {c14n_alg}"
         )));
     }
-    let si_inclusive = extract_inclusive_prefixes(c14n_method);
+    let si_inclusive = extract_inclusive_prefixes(c14n_method)?;
 
     // 4. Check <ds:SignatureMethod>.
     let sig_method = direct_child(signed_info, NS_DS, "SignatureMethod")
@@ -566,8 +592,9 @@ pub fn verify_enveloped_signature(
         )));
     }
 
-    // 6. Validate Transforms (must include enveloped-signature; only exc-c14n allowed alongside).
+    // 6. Validate Transforms (must include enveloped-signature; at most one exc-c14n allowed alongside).
     let mut has_enveloped = false;
+    let mut has_c14n = false;
     let mut ref_inclusive: Vec<String> = Vec::new();
     if let Some(transforms) = direct_child(reference, NS_DS, "Transforms") {
         for transform in transforms.children().filter(|c| c.is_element()) {
@@ -581,7 +608,13 @@ pub fn verify_enveloped_signature(
             match transform.attribute("Algorithm").unwrap_or("") {
                 TRANSFORM_ENVELOPED_SIGNATURE => has_enveloped = true,
                 ALG_EXC_C14N | ALG_EXC_C14N_COMMENTS => {
-                    ref_inclusive.extend(extract_inclusive_prefixes(transform));
+                    if has_c14n {
+                        return Err(SamlError::InvalidSignature(
+                            "duplicate canonicalization transform in ds:Transforms".into(),
+                        ));
+                    }
+                    has_c14n = true;
+                    ref_inclusive = extract_inclusive_prefixes(transform)?;
                 }
                 other => {
                     return Err(SamlError::UnsupportedAlgorithm(format!(
@@ -597,7 +630,7 @@ pub fn verify_enveloped_signature(
         ));
     }
 
-    // 7. Check <ds:DigestMethod> (SHA-256 only) and verify <ds:DigestValue> in constant time.
+    // 7. Check <ds:DigestMethod> (SHA-256 only) and decode <ds:DigestValue> before verifying.
     let digest_method = direct_child(reference, NS_DS, "DigestMethod")
         .ok_or_else(|| SamlError::InvalidSignature("missing ds:DigestMethod".into()))?;
     let digest_alg = digest_method.attribute("Algorithm").unwrap_or("");
@@ -611,6 +644,23 @@ pub fn verify_enveloped_signature(
     let expected_digest = decode_xml_base64(&element_text(digest_val_node).unwrap_or_default())
         .map_err(|_| SamlError::InvalidSignature("invalid base64 in ds:DigestValue".into()))?;
 
+    // 8. Canonicalize <ds:SignedInfo> and verify <ds:SignatureValue> against the
+    //    trusted keys BEFORE canonicalizing the full target subtree.
+    let si_inc_refs: Vec<&str> = si_inclusive.iter().map(String::as_str).collect();
+    let canonical_si = canonicalize_exclusive(signed_info, None, &si_inc_refs);
+    let sig_bytes = decode_xml_base64(&element_text(sig_value_node).unwrap_or_default())
+        .map_err(|_| SamlError::InvalidSignature("invalid base64 in ds:SignatureValue".into()))?;
+
+    if !trusted_keys.iter().any(|key| {
+        key.verify(sig_alg, canonical_si.as_bytes(), &sig_bytes)
+            .is_ok()
+    }) {
+        return Err(SamlError::InvalidSignature(
+            "no trusted certificate verifies the signature".into(),
+        ));
+    }
+
+    // 9. Canonicalize target_element and verify <ds:DigestValue> in constant time.
     // Canonicalization here leaves comments out, which a signature that says
     // it covers them does not allow.
     let with_comments = signed_info
@@ -637,23 +687,7 @@ pub fn verify_enveloped_signature(
             "XML digest mismatch (content was modified or wrapped)".into(),
         ));
     }
-
-    // 8. Canonicalize <ds:SignedInfo> and verify <ds:SignatureValue> against the trusted keys.
-    let si_inc_refs: Vec<&str> = si_inclusive.iter().map(String::as_str).collect();
-    let canonical_si = canonicalize_exclusive(signed_info, None, &si_inc_refs);
-    let sig_bytes = decode_xml_base64(&element_text(sig_value_node).unwrap_or_default())
-        .map_err(|_| SamlError::InvalidSignature("invalid base64 in ds:SignatureValue".into()))?;
-
-    if trusted_keys.iter().any(|key| {
-        key.verify(sig_alg, canonical_si.as_bytes(), &sig_bytes)
-            .is_ok()
-    }) {
-        Ok(())
-    } else {
-        Err(SamlError::InvalidSignature(
-            "no trusted certificate verifies the signature".into(),
-        ))
-    }
+    Ok(())
 }
 
 fn direct_child<'a, 'input>(
@@ -666,15 +700,29 @@ fn direct_child<'a, 'input>(
     })
 }
 
-fn extract_inclusive_prefixes(parent: Node<'_, '_>) -> Vec<String> {
+const MAX_INCLUSIVE_PREFIXES: usize = 64;
+const MAX_PREFIX_LIST_BYTES: usize = 1024;
+
+fn extract_inclusive_prefixes(parent: Node<'_, '_>) -> Result<Vec<String>, SamlError> {
     let Some(inc) = direct_child(parent, NS_EC, "InclusiveNamespaces") else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    inc.attribute("PrefixList")
-        .unwrap_or("")
-        .split_whitespace()
-        .map(str::to_string)
-        .collect()
+    let raw = inc.attribute("PrefixList").unwrap_or("");
+    if raw.len() > MAX_PREFIX_LIST_BYTES {
+        return Err(SamlError::InvalidSignature(
+            "InclusiveNamespaces PrefixList exceeds maximum length".into(),
+        ));
+    }
+    let mut unique = std::collections::BTreeSet::new();
+    for token in raw.split_whitespace() {
+        unique.insert(token);
+        if unique.len() > MAX_INCLUSIVE_PREFIXES {
+            return Err(SamlError::InvalidSignature(
+                "InclusiveNamespaces PrefixList exceeds maximum prefix count".into(),
+            ));
+        }
+    }
+    Ok(unique.into_iter().map(str::to_string).collect())
 }
 
 fn decode_xml_base64(raw: &str) -> Result<Vec<u8>, base64::DecodeError> {

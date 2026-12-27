@@ -449,6 +449,7 @@ async fn a_member_goes_with_the_account_while_signing_in() {
                         keep_passwords: 0,
                         account_email: AccountEmail::Keep,
                         account_display_name: None,
+                        acting_as: hekatekey_identity::role::Role::Owner,
                         required_actions: Vec::new(),
                     };
                     stores.scim.update_user(org, user, 1, &write).await.is_ok()

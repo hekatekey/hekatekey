@@ -231,6 +231,7 @@ fn render_element(
         }
         let in_scope = if p.is_empty() {
             node.lookup_namespace_uri(None).is_some()
+                || !current_rendered_uri(rendered_ns, "").is_empty()
         } else {
             node.lookup_namespace_uri(Some(p)).is_some()
         };

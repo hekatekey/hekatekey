@@ -4311,7 +4311,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "Start a passwordless passkey sign-in ceremony.",
+        "summary": "Start a passwordless passkey sign-in ceremony. Nobody is identified yet, so\nthe answer is the same for everyone and lists no credential, as in Keycloak\n(`WebAuthnAuthenticator.java:125`).",
         "operationId": "login_passkey_start",
         "requestBody": {
           "content": {
@@ -14702,14 +14702,6 @@
       "PasskeyLoginStartRequest": {
         "type": "object",
         "properties": {
-          "email": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Optional account email for non-discoverable passkeys. Omit for\ndiscoverable (usernameless) passkey sign-in.",
-            "default": null
-          },
           "organizationId": {
             "type": [
               "string",
@@ -14798,7 +14790,7 @@
               "boolean",
               "null"
             ],
-            "description": "Request a discoverable (resident) credential from the authenticator.\nDefaults to `false` (`residentKey: \"preferred\"`).",
+            "description": "Request a discoverable (resident) credential from the authenticator.\nDefaults to `true`, as Keycloak's passwordless policy: only such a\npasskey can sign in. `false` asks for `residentKey: \"preferred\"`.",
             "default": null
           }
         }

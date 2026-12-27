@@ -609,22 +609,23 @@ impl CompactJws {
                 .decode(part)
                 .map_err(|_| JwsError::Malformed)
         };
-        let header_raw: Map<String, Value> =
-            serde_json::from_slice(&decode(header_b64)?).map_err(|_| JwsError::Malformed)?;
+        let header_raw =
+            parse_json_object_strict(&decode(header_b64)?).ok_or(JwsError::Malformed)?;
         let alg = header_raw
             .get("alg")
             .and_then(Value::as_str)
             .ok_or(JwsError::Malformed)?
             .to_string();
-        let string = |name: &str| {
-            header_raw
-                .get(name)
-                .and_then(Value::as_str)
-                .map(str::to_string)
+        let optional_string = |name: &str| -> Result<Option<String>, JwsError> {
+            match header_raw.get(name) {
+                None => Ok(None),
+                Some(Value::String(value)) => Ok(Some(value.clone())),
+                Some(_) => Err(JwsError::Malformed),
+            }
         };
         let header = JwsHeader {
-            kid: string("kid"),
-            typ: string("typ"),
+            kid: optional_string("kid")?,
+            typ: optional_string("typ")?,
             alg,
             raw: header_raw.clone(),
         };
@@ -709,7 +710,7 @@ impl CompactJws {
     /// The payload as a JSON object. Only meaningful after
     /// [`Self::verify`].
     pub fn claims(&self) -> Result<Map<String, Value>, JwsError> {
-        serde_json::from_slice(&self.payload).map_err(|_| JwsError::NotJsonObject)
+        parse_json_object_strict(&self.payload).ok_or(JwsError::NotJsonObject)
     }
 
     /// The payload as a JSON object WITHOUT verification — only to read
@@ -768,12 +769,119 @@ pub fn numeric_claim(
 ) -> Result<Option<i64>, ClaimError> {
     match claims.get(name) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => n
-            .as_i64()
-            .or_else(|| n.as_f64().map(|f| f as i64))
-            .map(Some)
-            .ok_or(ClaimError::Malformed(name)),
+        Some(Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                return Ok(Some(i));
+            }
+            let Some(f) = n.as_f64() else {
+                return Err(ClaimError::Malformed(name));
+            };
+            // i64::MAX is 2^63 - 1, which rounds up to 2^63 (9223372036854775808.0) in f64.
+            const MAX_EXCLUSIVE: f64 = 9_223_372_036_854_775_808.0;
+            if !f.is_finite() || f < (i64::MIN as f64) || f >= MAX_EXCLUSIVE {
+                return Err(ClaimError::Malformed(name));
+            }
+            Ok(Some(f.trunc() as i64))
+        }
         Some(_) => Err(ClaimError::Malformed(name)),
+    }
+}
+
+/// Deserialize a JSON object while rejecting duplicate member names anywhere in
+/// the object (RFC 7515 §4, RFC 7519 §4).
+fn parse_json_object_strict(bytes: &[u8]) -> Option<Map<String, Value>> {
+    struct StrictValue;
+
+    impl<'de> serde::de::DeserializeSeed<'de> for StrictValue {
+        type Value = Value;
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct StrictVisitor;
+
+            impl<'de> serde::de::Visitor<'de> for StrictVisitor {
+                type Value = Value;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON value without duplicate object keys")
+                }
+
+                fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+                    Ok(Value::Bool(v))
+                }
+
+                fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+                    Ok(Value::Number(v.into()))
+                }
+
+                fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+                    Ok(Value::Number(v.into()))
+                }
+
+                fn visit_f64<E>(self, v: f64) -> Result<Value, E>
+                where
+                    E: serde::de::Error,
+                {
+                    serde_json::Number::from_f64(v)
+                        .map(Value::Number)
+                        .ok_or_else(|| E::custom("non-finite JSON number"))
+                }
+
+                fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+                    Ok(Value::String(v.to_string()))
+                }
+
+                fn visit_string<E>(self, v: String) -> Result<Value, E> {
+                    Ok(Value::String(v))
+                }
+
+                fn visit_none<E>(self) -> Result<Value, E> {
+                    Ok(Value::Null)
+                }
+
+                fn visit_unit<E>(self) -> Result<Value, E> {
+                    Ok(Value::Null)
+                }
+
+                fn visit_seq<A>(self, mut seq: A) -> Result<Value, A::Error>
+                where
+                    A: serde::de::SeqAccess<'de>,
+                {
+                    let mut items = Vec::new();
+                    while let Some(item) = seq.next_element_seed(StrictValue)? {
+                        items.push(item);
+                    }
+                    Ok(Value::Array(items))
+                }
+
+                fn visit_map<A>(self, mut map: A) -> Result<Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut out = Map::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if out.contains_key(&key) {
+                            return Err(serde::de::Error::custom("duplicate JSON key"));
+                        }
+                        let value = map.next_value_seed(StrictValue)?;
+                        out.insert(key, value);
+                    }
+                    Ok(Value::Object(out))
+                }
+            }
+
+            deserializer.deserialize_any(StrictVisitor)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let value = serde::de::DeserializeSeed::deserialize(StrictValue, &mut de).ok()?;
+    de.end().ok()?;
+    match value {
+        Value::Object(map) => Some(map),
+        _ => None,
     }
 }
 
@@ -1498,7 +1606,7 @@ mod tests {
         );
         assert_eq!(
             check_times(&claims(json!({"exp": 1e300})), &rules),
-            Err(ClaimError::LifetimeTooLong)
+            Err(ClaimError::Malformed("exp"))
         );
         assert_eq!(
             check_times(&claims(json!({"exp": i64::MIN})), &rules),
@@ -1612,5 +1720,27 @@ mod tests {
                 Err(JwkError::PrivateMaterial { index: 0 })
             ));
         }
+    }
+
+    #[test]
+    fn compact_jws_rejects_duplicate_json_keys_and_non_string_header_fields() {
+        let dup_header = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256","alg":"RS256"}"#);
+        let ok_payload = URL_SAFE_NO_PAD.encode(br#"{"sub":"ada"}"#);
+        let sig = URL_SAFE_NO_PAD.encode(b"sig");
+        assert!(matches!(
+            CompactJws::parse(&format!("{dup_header}.{ok_payload}.{sig}")),
+            Err(JwsError::Malformed)
+        ));
+
+        let bad_kid = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256","kid":123}"#);
+        assert!(matches!(
+            CompactJws::parse(&format!("{bad_kid}.{ok_payload}.{sig}")),
+            Err(JwsError::Malformed)
+        ));
+
+        let ok_header = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256"}"#);
+        let dup_payload = URL_SAFE_NO_PAD.encode(br#"{"sub":"ada","sub":"bob"}"#);
+        let parsed = CompactJws::parse(&format!("{ok_header}.{dup_payload}.{sig}")).unwrap();
+        assert!(matches!(parsed.claims(), Err(JwsError::NotJsonObject)));
     }
 }

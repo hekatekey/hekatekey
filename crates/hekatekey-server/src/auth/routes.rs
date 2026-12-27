@@ -974,6 +974,9 @@ pub async fn login(
     let Some((before, held)) = settled.await? else {
         return Err(login_hardening::wrong_credentials());
     };
+    if super::new_password::expired(auth, chosen, user.user_id).await? {
+        return Err(forbidden("your password has expired; reset it to sign in"));
+    }
     let challenge =
         super::mfa_routes::begin_mfa_challenge(auth, user.user_id, chosen, &client, &before);
     if let Some(challenge) = challenge.await? {
@@ -1100,6 +1103,13 @@ pub async fn switch_organization(
         return Err(forbidden("you are not a member of that organization"));
     }
     let org_id = body.organization_id;
+    super::admin_routes::refuse_disabled_account(auth, user.user_id).await?;
+    if super::admin_routes::access_blocked(auth, Some(user.user_id), org_id).await? {
+        return Err(forbidden("organization access is suspended"));
+    }
+    if super::new_password::expired(auth, org_id, user.user_id).await? {
+        return Err(forbidden("your password has expired; reset it to sign in"));
+    }
     let session = start_session(auth, user.user_id, org_id, &client, &signed_in).await?;
     let next = crate::saml::logout::Replacement {
         user_id: user.user_id,
@@ -1596,6 +1606,9 @@ pub async fn leave_organization(
     client: ClientContext,
     user: CurrentUser,
 ) -> Result<Response, ApiError> {
+    if user.role == Role::Owner {
+        super::federated::require_direct_sign_in(&state, &user).await?;
+    }
     let federated = super::federated::is_federated_session(&state, user.session_id).await?;
     let auth = &state;
     let signed_in = SignedIn::by_session(auth, user.session_id).await?;
@@ -2006,6 +2019,15 @@ pub async fn accept_invitation(
                 Some(_) => ApiError::sign_in_again(INVITED_SIGN_IN_AGAIN),
                 None => e,
             })?;
+            super::admin_routes::refuse_disabled_account(auth, current.user_id).await?;
+            if super::admin_routes::access_blocked(auth, Some(current.user_id), invitation.org_id)
+                .await?
+            {
+                return Err(forbidden("organization access is suspended"));
+            }
+            if super::new_password::expired(auth, invitation.org_id, current.user_id).await? {
+                return Err(forbidden("your password has expired; reset it to sign in"));
+            }
             auth.provisioner
                 .join_organization_from_invitation(current.user_id, &invitation)
                 .await
@@ -2037,6 +2059,9 @@ pub async fn accept_invitation(
                 return Err(wrong());
             };
             super::admin_routes::refuse_disabled_account(auth, account_id).await?;
+            if super::new_password::expired(auth, invitation.org_id, account_id).await? {
+                return Err(forbidden("your password has expired; reset it to sign in"));
+            }
             auth.provisioner
                 .join_organization_from_invitation(account_id, &invitation)
                 .await

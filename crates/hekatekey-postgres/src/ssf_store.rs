@@ -143,7 +143,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS hekatekey_ssf_signing_keys_one_active_idx
 "#;
 
 /// The version of [`SUBJECT_KEY_MIGRATIONS`].
-pub const SUBJECT_KEY_VERSION: &str = "0032_ssf_subject_keys";
+pub const SUBJECT_KEY_VERSION: &str = "0033_ssf_subject_keys";
 
 /// The lookup keys of `complex` and `aliases` subjects, so fan-out finds the
 /// subjects an event may match by index instead of reading every subject of

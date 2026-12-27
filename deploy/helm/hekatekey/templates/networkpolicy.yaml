@@ -23,6 +23,10 @@ spec:
       ports:
         - protocol: TCP
           port: http
+        {{- if or .Values.metrics.scrape .Values.metrics.serviceMonitor.enabled }}
+        - protocol: TCP
+          port: metrics
+        {{- end }}
     {{- end }}
   {{- if .Values.networkPolicy.egress }}
   egress:

@@ -5,6 +5,8 @@
 //! happen one after the other, and none can add something to an organization
 //! that is being deleted.
 
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
 use hekatekey_core::Error;
@@ -29,7 +31,7 @@ use super::{
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
 use crate::tx::{Tx, TxError};
-use crate::unique::{hashed, Unique};
+use crate::unique::{hashed, Unique, UNIQUE};
 use crate::value::{now, uuid, uuids, Fields};
 use crate::work::{Job, Pending};
 
@@ -230,14 +232,34 @@ pub(crate) async fn put_user(
             if found.is_some() {
                 if let Some(key) = user_name_key(email) {
                     let memberships = tx.list(MEMBERSHIPS, doc! { "user_id": &id }).await?;
+                    let mut by_unique_id = HashMap::with_capacity(memberships.len());
+                    let mut unique_ids = Vec::with_capacity(memberships.len());
                     for membership in memberships {
-                        let org = membership.uuid("org_id")?.to_string();
-                        let held = user_name_value(&[&org, &key]).owner_in(tx).await?;
-                        if held.is_some_and(|held| held != owner) {
-                            return Err(Error::bad_request(
-                                "another member of this organization has this account's email as user name",
-                            )
-                            .into());
+                        let org_id = membership.uuid("org_id")?;
+                        let org = org_id.to_string();
+                        let unique_id = user_name_value(&[&org, &key]).id();
+                        if by_unique_id.insert(unique_id.clone(), org_id).is_none() {
+                            unique_ids.push(unique_id);
+                        }
+                    }
+                    for batch in unique_ids.chunks(30) {
+                        let held_docs = tx.list(UNIQUE, doc! { "_id": { "$in": batch } }).await?;
+                        for held in held_docs {
+                            if held.text("owner")? != owner {
+                                let unique_id = held.text("_id")?;
+                                if let Some(&org_id) = by_unique_id.get(unique_id.as_str()) {
+                                    if tx
+                                        .find(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
+                                        .await?
+                                        .is_some()
+                                    {
+                                        return Err(Error::bad_request(
+                                            "another member of this organization has this account's email as user name",
+                                        )
+                                        .into());
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -399,7 +421,10 @@ async fn end_membership(
 /// job `work`.
 pub(crate) async fn delete_memberships(db: &Db, org_id: Uuid, work: &Pending) -> Result<(), Error> {
     const BATCH: i64 = 500;
-    const CHUNK: usize = 20;
+    // Bounded to stay well below Firestore Enterprise's 500-write transaction
+    // limit: each member does at most 4 writes (touch user, delete membership,
+    // delete email-less user, leave account job), plus 1 for `work.require`.
+    const CHUNK: usize = 10;
     let memberships = db.collection::<Document>(MEMBERSHIPS);
     loop {
         let found: Vec<Document> = memberships
@@ -425,7 +450,8 @@ pub(crate) async fn delete_memberships(db: &Db, org_id: Uuid, work: &Pending) ->
                 let mut reachable = Vec::new();
                 for &user_id in chunk {
                     // Touching `USERS` serializes with `put_user` clearing the
-                    // email concurrently, preventing an email-less orphan account.
+                    // email concurrently and with joining another organization,
+                    // preventing an email-less orphan account.
                     let user_live = tx.touch(USERS, uuid(user_id)).await?;
                     let user = if user_live {
                         tx.find(USERS, doc! { "_id": uuid(user_id) }).await?
@@ -438,22 +464,27 @@ pub(crate) async fn delete_memberships(db: &Db, org_id: Uuid, work: &Pending) ->
                         .transpose()?
                         .unwrap_or(false);
                     if no_email {
-                        match end_membership(tx, org_id, user_id).await {
-                            Ok(Some(account)) => accounts.push(account),
-                            Ok(None) => {}
-                            Err(TxError::Answer(e)) if e.is_not_found() => {}
-                            Err(e) => return Err(e),
+                        // Child collections for this deleted organization are
+                        // cleaned in paginated batches by `Job::Organization`.
+                        let deleted = tx
+                            .delete(MEMBERSHIPS, doc! { "_id": member_id(org_id, user_id) })
+                            .await?;
+                        if deleted > 0
+                            && tx
+                                .count(MEMBERSHIPS, doc! { "user_id": uuid(user_id) })
+                                .await?
+                                == 0
+                        {
+                            tx.delete(USERS, doc! { "_id": uuid(user_id) }).await?;
+                            accounts.push(Job::Account(user_id).leave(tx).await?);
                         }
                     } else {
-                        reachable.push(user_id);
+                        reachable.push(member_id(org_id, user_id));
                     }
                 }
                 if !reachable.is_empty() {
-                    let read = doc! {
-                        "org_id": uuid(org_id),
-                        "user_id": { "$in": uuids(reachable) },
-                    };
-                    tx.delete(MEMBERSHIPS, read).await?;
+                    tx.delete(MEMBERSHIPS, doc! { "_id": { "$in": reachable } })
+                        .await?;
                 }
                 Ok(())
             })?;

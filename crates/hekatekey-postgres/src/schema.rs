@@ -965,6 +965,19 @@ pub struct AppliedMigration {
 }
 
 const AUTHORIZATION_SERVICES: &str = "0031_authorization_services";
+const MFA_ORG_ID_SET_NULL: &str = "0032_mfa_org_id_set_null";
+
+const MFA_ORG_ID_SET_NULL_SQL: &str = r#"
+ALTER TABLE hekatekey_mfa
+    ALTER COLUMN org_id DROP NOT NULL;
+
+ALTER TABLE hekatekey_mfa
+    DROP CONSTRAINT IF EXISTS hekatekey_mfa_org_id_fkey;
+
+ALTER TABLE hekatekey_mfa
+    ADD CONSTRAINT hekatekey_mfa_org_id_fkey
+    FOREIGN KEY (org_id) REFERENCES hekatekey_organizations (org_id) ON DELETE SET NULL
+"#;
 
 /// Ordered registry of every schema migration bundle owned by this crate.
 pub const ALL_MIGRATIONS: &[Migration] = &[
@@ -1126,6 +1139,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         version: AUTHORIZATION_SERVICES,
         description: "Keycloak Authorization Services: resources, scopes, policies and permissions",
         sql: crate::authorization_services_store::MIGRATIONS,
+    },
+    Migration {
+        version: MFA_ORG_ID_SET_NULL,
+        description: "Preserve account-level TOTP when the enrolling organization is deleted",
+        sql: MFA_ORG_ID_SET_NULL_SQL,
     },
     Migration {
         version: crate::ssf_store::SUBJECT_KEY_VERSION,

@@ -12,9 +12,10 @@ use hekatekey_storage_contract::administration;
 use hekatekey_storage_contract::broker::BrokerStores;
 use hekatekey_storage_contract::configuration::ConfigurationStores;
 use hekatekey_storage_contract::installation::{InstallationStores, OperatorStores};
+use hekatekey_storage_contract::logout::LogoutStores;
 use hekatekey_storage_contract::pages::PagesStores;
 use hekatekey_storage_contract::passkeys::PasskeyStores;
-use hekatekey_storage_contract::saml::SamlStores;
+use hekatekey_storage_contract::saml::{SamlSessionStores, SamlStores};
 use hekatekey_storage_contract::webauthn::WebAuthnStores;
 use hekatekey_storage_contract::{MemberNameStores, Stores};
 use uuid::Uuid;
@@ -92,7 +93,7 @@ hekatekey_storage_contract::contract_tests! { open;
     identity::totp_verify_refuses_codes_not_newer_than_the_last_accepted,
     identity::totp_backup_code_is_single_use,
     identity::totp_disable_deactivates_mfa_and_backup_codes,
-    identity::deleting_an_organization_deletes_the_second_factors_enrolled_in_it,
+    identity::deleting_an_organization_preserves_second_factors_of_active_accounts,
     identity::groups_end_with_the_membership,
     identity::links_end_with_the_membership,
     identity::the_last_owner_keeps_their_groups,
@@ -291,6 +292,31 @@ async fn open_saml() -> Option<(SamlStores, Guard)> {
 hekatekey_storage_contract::saml_contract!(open_saml);
 hekatekey_storage_contract::saml_keycloak_contract!(open_saml);
 hekatekey_storage_contract::keycloak_contract!(open);
+
+async fn open_logout() -> Option<(LogoutStores, Guard)> {
+    let test = migrated().await?;
+    let db = || test.db.clone();
+    let stores = LogoutStores {
+        orgs: Arc::new(MongoOrganizationStore::new(db())),
+        sessions: Arc::new(MongoSessionStore::new(db())),
+        refresh_tokens: Arc::new(MongoRefreshTokenStore::new(db())),
+        logout: Arc::new(MongoLogoutStore::new(db())),
+    };
+    Some((stores, Guard(test)))
+}
+
+async fn open_saml_sessions() -> Option<(SamlSessionStores, Guard)> {
+    let (stores, guard) = open().await?;
+    let db = || guard.0.db.clone();
+    let stores = SamlSessionStores {
+        saml: Arc::new(MongoSamlStore::new(db())),
+        stores,
+    };
+    Some((stores, guard))
+}
+
+hekatekey_storage_contract::logout_contract!(open_logout);
+hekatekey_storage_contract::saml_session_contract!(open_saml_sessions);
 async fn open_webauthn() -> Option<(WebAuthnStores, Guard)> {
     let test = migrated().await?;
     let stores = WebAuthnStores {

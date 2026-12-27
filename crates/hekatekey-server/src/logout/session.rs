@@ -137,9 +137,9 @@ const CHECK_SESSION_SCRIPT: &str = r#"(function () {
     }
     return "";
   }
-  var known = {};
+  var known = Object.create(null);
   function originsOf(clientId, done) {
-    if (known.hasOwnProperty(clientId)) { done(known[clientId]); return; }
+    if (Object.prototype.hasOwnProperty.call(known, clientId)) { done(known[clientId]); return; }
     var request = new XMLHttpRequest();
     request.open("GET", document.body.getAttribute("data-origins") + "?client_id=" + encodeURIComponent(clientId));
     request.onload = function () {

@@ -2,12 +2,14 @@
 //! writes, so a URL that asks for something else is refused, and so is a
 //! server without transactions.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hekatekey_core::Error;
 use mongodb::bson::{doc, Document};
+pub use mongodb::options::ClientOptions;
 use mongodb::options::{
-    Acknowledgment, ClientOptions, ReadConcern, ReadPreference, SelectionCriteria, WriteConcern,
+    Acknowledgment, ReadConcern, ReadPreference, SelectionCriteria, Tls, WriteConcern,
 };
 use mongodb::Client;
 
@@ -71,11 +73,15 @@ pub async fn options(url: &str, max_connections: u32) -> Result<ClientOptions, E
     options.retry_writes = Some(false);
     options.read_concern = Some(ReadConcern::majority());
     options.selection_criteria = Some(ReadPreference::Primary.into());
+    // Load-balanced endpoints (such as Firestore Enterprise with MongoDB
+    // compatibility) provide managed replicated durability under w=majority
+    // and do not document MongoDB's local journal flag (j=true).
+    let journal = (options.load_balanced != Some(true)).then_some(true);
     options.write_concern = Some(
         WriteConcern::builder()
             .w(Acknowledgment::Majority)
             .w_timeout(WRITE_TIMEOUT)
-            .journal(true)
+            .journal(journal)
             .build(),
     );
     options.max_pool_size = Some(max_connections);
@@ -84,6 +90,22 @@ pub async fn options(url: &str, max_connections: u32) -> Result<ClientOptions, E
         .get_or_insert(SELECTION_TIMEOUT);
     options.app_name.get_or_insert_with(|| "hekatekey".into());
     Ok(options)
+}
+
+/// If TLS is enabled on `options`, returns `Some(existing_ca_file_path)`.
+/// Returns `None` when TLS is not enabled.
+pub fn tls_ca_file(options: &ClientOptions) -> Option<Option<&Path>> {
+    match &options.tls {
+        Some(Tls::Enabled(tls)) => Some(tls.ca_file_path.as_deref()),
+        _ => None,
+    }
+}
+
+/// Override the TLS CA bundle file on `options` when TLS is enabled.
+pub fn set_tls_ca_file(options: &mut ClientOptions, ca_file_path: PathBuf) {
+    if let Some(Tls::Enabled(tls)) = &mut options.tls {
+        tls.ca_file_path = Some(ca_file_path);
+    }
 }
 
 /// Connect with what [`options`] returned. Writes nothing.
@@ -174,5 +196,17 @@ mod tests {
         assert!(!has_transactions(&doc! { "isWritablePrimary": true }));
         assert!(has_transactions(&doc! { "setName": "rs0" }));
         assert!(has_transactions(&doc! { "msg": "isdbgrid" }));
+    }
+
+    #[tokio::test]
+    async fn load_balanced_connections_omit_journal() {
+        let options = options("mongodb://localhost/db?loadBalanced=true", 7)
+            .await
+            .unwrap();
+        assert_eq!(options.load_balanced, Some(true));
+        let concern = options.write_concern.unwrap();
+        assert_eq!(concern.w, Some(Acknowledgment::Majority));
+        assert_eq!(concern.w_timeout, Some(WRITE_TIMEOUT));
+        assert_eq!(concern.journal, None);
     }
 }

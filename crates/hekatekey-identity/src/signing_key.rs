@@ -286,10 +286,9 @@ impl Jwk {
         let n = URL_SAFE_NO_PAD.decode(self.n.as_deref()?).ok()?;
         let e = URL_SAFE_NO_PAD.decode(self.e.as_deref()?).ok()?;
         let leading = n.iter().take_while(|byte| **byte == 0).count();
-        let bits = (n.len() - leading) * 8
-            - n.get(leading)
-                .map_or(8, |first| first.leading_zeros() as usize);
-        if bits < MIN_RSA_BITS || e.is_empty() {
+        let &first = n.get(leading)?;
+        let bits = (n.len() - leading) * 8 - (first.leading_zeros() as usize);
+        if bits < MIN_RSA_BITS || e.is_empty() || e.iter().all(|byte| *byte == 0) {
             return None;
         }
         Some((n, e))
@@ -349,6 +348,9 @@ impl Jwk {
     /// malformed or wrong signature. An ES256 signature must be the 64-octet
     /// `R || S` form (RFC 7518 §3.4), never DER.
     pub fn verify(&self, alg: SigningAlgorithm, message: &[u8], signature: &[u8]) -> bool {
+        if self.alg != alg.as_str() {
+            return false;
+        }
         match alg {
             SigningAlgorithm::Es256 => {
                 let Some(point) = self.ec_p256_uncompressed_point() else {
@@ -1879,5 +1881,25 @@ mod tests {
             .build()
             .unwrap()
             .block_on(future)
+    }
+
+    #[test]
+    fn rsa_components_refuses_empty_or_all_zero_modulus() {
+        for n in ["", "AA", "AAAA"] {
+            let jwk = Jwk {
+                kty: "RSA".into(),
+                use_: "sig".into(),
+                alg: "RS256".into(),
+                kid: "k1".into(),
+                crv: None,
+                x: None,
+                y: None,
+                n: Some(n.into()),
+                e: Some("AQAB".into()),
+                akp_pub: None,
+            };
+            assert!(jwk.rsa_components().is_none(), "n={n:?}");
+            assert!(jwk.spki_der().is_none(), "n={n:?}");
+        }
     }
 }

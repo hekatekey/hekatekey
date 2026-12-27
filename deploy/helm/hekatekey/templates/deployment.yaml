@@ -1,3 +1,6 @@
+{{- if and (or .Values.metrics.scrape .Values.metrics.serviceMonitor.enabled) (eq (int .Values.metrics.port) (int .Values.server.bindPort)) -}}
+{{- fail "metrics.port must differ from server.bindPort" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -17,9 +20,9 @@ spec:
       annotations:
         {{- if .Values.metrics.scrape }}
         prometheus.io/scrape: "true"
-        prometheus.io/scheme: {{ include "hekatekey.scheme" . | quote }}
+        prometheus.io/scheme: "http"
         prometheus.io/path: {{ .Values.metrics.path | quote }}
-        prometheus.io/port: {{ .Values.server.bindPort | quote }}
+        prometheus.io/port: {{ .Values.metrics.port | quote }}
         {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
@@ -75,6 +78,10 @@ spec:
             - "/etc/hekatekey/tls-ca/ca.crt"
             {{- end }}
             {{- end }}
+            {{- if or .Values.metrics.scrape .Values.metrics.serviceMonitor.enabled }}
+            - "--metrics-bind"
+            - {{ printf "0.0.0.0:%v" .Values.metrics.port | quote }}
+            {{- end }}
             {{- range .Values.server.extraArgs }}
             - {{ . | quote }}
             {{- end }}
@@ -82,6 +89,11 @@ spec:
             - name: http
               containerPort: {{ .Values.server.bindPort }}
               protocol: TCP
+            {{- if or .Values.metrics.scrape .Values.metrics.serviceMonitor.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+            {{- end }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           {{- with .Values.livenessProbe }}

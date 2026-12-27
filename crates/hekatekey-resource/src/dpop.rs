@@ -244,8 +244,9 @@ fn normalize_percent(input: &str) -> Option<String> {
             }
             i += 3;
         } else {
-            out.push(bytes[i] as char);
-            i += 1;
+            let ch = input[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
         }
     }
     Some(out)
