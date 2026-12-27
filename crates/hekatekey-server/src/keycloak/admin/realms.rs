@@ -521,11 +521,13 @@ async fn keep_fields(
     org_id: Uuid,
     body: &Map<String, Value>,
 ) -> KcResult<()> {
-    let kept = state.keycloak().realm_document(org_id).await?;
-    let document = kept_document(kept, body);
     state
         .keycloak()
-        .set_realm_document(org_id, &document)
+        .update_realm_document(org_id, &|doc| {
+            let current = std::mem::replace(doc, Value::Null);
+            *doc = kept_document(current, body);
+            Ok(())
+        })
         .await?;
     Ok(())
 }
@@ -698,6 +700,9 @@ fn check_fields(body: &Map<String, Value>) -> KcResult<()> {
         return Err(KcError::bad_request(format!(
             "Unrecognized field {field:?} (class RealmRepresentation)"
         )));
+    }
+    if let Some(texts) = body.get("localizationTexts") {
+        super::localization::validate_realm_field(texts)?;
     }
     match keycloak_realm::realm_refused(body) {
         Some(reason) => Err(KcError::bad_request(reason)),
