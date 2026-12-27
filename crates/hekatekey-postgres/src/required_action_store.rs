@@ -33,6 +33,10 @@ CREATE TABLE IF NOT EXISTS hekatekey_member_required_actions (
     PRIMARY KEY (org_id, user_id, action),
     FOREIGN KEY (org_id, user_id) REFERENCES hekatekey_memberships (org_id, user_id) ON DELETE CASCADE
 );
+
+CREATE INDEX IF NOT EXISTS hekatekey_member_required_actions_demanded_user_idx
+    ON hekatekey_member_required_actions (user_id)
+    WHERE NOT by_default;
 "#;
 
 #[derive(Clone, Debug)]
@@ -57,7 +61,10 @@ fn parse(alias: &str) -> Result<RequiredAction, Error> {
 }
 
 fn aliases(actions: &[RequiredAction]) -> Vec<&'static str> {
-    actions.iter().map(|action| action.alias()).collect()
+    let mut aliases: Vec<&'static str> = actions.iter().map(|action| action.alias()).collect();
+    aliases.sort_unstable();
+    aliases.dedup();
+    aliases
 }
 
 /// Demand the default actions of `org_id` of its new member `user_id`.
@@ -89,7 +96,8 @@ pub(crate) async fn demand(
     sqlx::query_scalar(
         "WITH written AS ( \
              INSERT INTO hekatekey_member_required_actions (org_id, user_id, action) \
-             SELECT $1, $2, unnest($3::text[]) \
+             SELECT $1, $2, action \
+             FROM (SELECT DISTINCT unnest($3::text[]) AS action ORDER BY 1) AS ordered \
              ON CONFLICT (org_id, user_id, action) DO UPDATE SET by_default = false \
              RETURNING action, xmax = 0 AS added) \
          SELECT action FROM written WHERE added",
@@ -106,7 +114,9 @@ pub(crate) async fn write_realm_actions(
     org_id: Uuid,
     actions: &[RealmAction],
 ) -> Result<(), sqlx::Error> {
-    for own in actions {
+    let mut sorted: Vec<&RealmAction> = actions.iter().collect();
+    sorted.sort_by_key(|own| own.action.alias());
+    for own in sorted {
         sqlx::query(
             "INSERT INTO hekatekey_realm_required_actions \
                  (org_id, action, name, enabled, default_action, priority) \
@@ -166,8 +176,8 @@ impl RequiredActionStore for PgRequiredActionStore {
         actions: &[RealmAction],
     ) -> Result<bool, Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        // One writer at a time, also of a first row.
-        let found = "SELECT 1 FROM hekatekey_organizations WHERE org_id = $1 FOR UPDATE";
+        // One writer at a time, also of a first row, without blocking key-share reads.
+        let found = "SELECT 1 FROM hekatekey_organizations WHERE org_id = $1 FOR NO KEY UPDATE";
         let found = sqlx::query(found).bind(org_id).fetch_optional(&mut *tx);
         if found.await.map_err(db_err)?.is_none() {
             return Err(Error::not_found("Organization", org_id.to_string()));
@@ -230,7 +240,7 @@ impl RequiredActionStore for PgRequiredActionStore {
     ) -> Result<Vec<RequiredAction>, Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let member: Option<i32> = sqlx::query_scalar(
-            "SELECT 1 FROM hekatekey_memberships WHERE org_id = $1 AND user_id = $2 FOR SHARE",
+            "SELECT 1 FROM hekatekey_memberships WHERE org_id = $1 AND user_id = $2 FOR NO KEY UPDATE",
         )
         .bind(org_id)
         .bind(user_id)

@@ -372,6 +372,23 @@ pub trait MfaStore: Send + Sync {
     /// [`verify_totp_code`](Self::verify_totp_code) a moment later.
     async fn confirm_totp_enrollment(&self, user_id: Uuid, code: &str) -> Result<(), Error>;
 
+    /// Like [`confirm_totp_enrollment`](Self::confirm_totp_enrollment), and
+    /// only while `proof` still holds in `org_id` (no password change,
+    /// sign-in invalidation, or access block since). Returns `Ok(false)` when
+    /// `proof` no longer holds without activating TOTP; `Ok(true)` when
+    /// confirmed.
+    async fn confirm_totp_enrollment_with_proof(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        code: &str,
+        proof: crate::session::Proof,
+    ) -> Result<bool, Error> {
+        let _ = (org_id, proof);
+        self.confirm_totp_enrollment(user_id, code).await?;
+        Ok(true)
+    }
+
     /// The normal login-time check, once TOTP is active. `Ok(false)` — not
     /// an error — both for a wrong code AND for a user with no ACTIVE TOTP
     /// at all (never enrolled, or enrolled but never confirmed): a caller

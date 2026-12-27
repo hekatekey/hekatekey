@@ -284,7 +284,9 @@ async fn at_action(
     };
     let cookies = std::mem::take(&mut flow.cookies);
     let interaction = flow.interaction.take().expect("an interaction flow");
-    let browser = flow.browser.filter(|session| session.user_id == user_id);
+    let browser = flow
+        .browser
+        .filter(|session| session.user_id == user_id && interaction.state.authenticated.is_none());
     let session_id = interaction
         .state
         .session_id
@@ -484,13 +486,21 @@ async fn totp_page(
         Ok(false) => {}
         Err(e) => return crate::internal_error("reading MFA status", e).into_response(),
     }
+    // Never overwrite a pending enrollment for a sign-in that has ended.
+    match evidence_of(state, &at.interaction, at.user_id, at.org_id, at.session_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return authorize::run_interaction(state, headers, client_ctx, at.interaction).await
+        }
+        Err(e) => return e.into_response(),
+    }
     let enrollment = match state.hardening.mfa.enroll_totp(at.org_id, at.user_id).await {
         Ok(enrollment) => enrollment,
         Err(e) => return crate::internal_error("starting MFA enrollment", e).into_response(),
     };
     // The secret is for the sign-in that began it: none is shown to one that
     // has ended by now.
-    match evidence_of(state, &at.interaction, at.user_id, at.session_id).await {
+    match evidence_of(state, &at.interaction, at.user_id, at.org_id, at.session_id).await {
         Ok(Some(_)) => {}
         Ok(None) => {
             return authorize::run_interaction(state, headers, client_ctx, at.interaction).await
@@ -552,6 +562,13 @@ async fn webauthn_page(
         Ok(list) => list,
         Err(e) => return crate::internal_error("listing passkeys", e).into_response(),
     };
+    match evidence_of(state, &at.interaction, user_id, org_id, at.session_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return authorize::run_interaction(state, headers, client_ctx, at.interaction).await
+        }
+        Err(e) => return e.into_response(),
+    }
     let challenge = match state
         .storage
         .webauthn
@@ -674,6 +691,7 @@ pub async fn action_submit(
                     Ok(Err(errors)) if errors.iter().any(|e| e.field == "email") => {
                         Ok(Done::Again("action.error.email"))
                     }
+                    Err(e) if e.code == Some(crate::SIGN_IN_AGAIN) => Ok(Done::Ended),
                     Ok(Err(_)) | Err(_) => Ok(Done::Again("action.error.profile")),
                 }
             }
@@ -692,8 +710,10 @@ pub async fn action_submit(
                 register_webauthn(
                     &state,
                     &client_ctx,
+                    &at.interaction,
                     user_id,
                     org_id,
+                    at.session_id,
                     &field("challenge-id"),
                     &field("credential-id"),
                     &field("client-data-json"),
@@ -714,7 +734,15 @@ pub async fn action_submit(
                 Ok(Done::Again("action.error.choose"))
             }
             RequiredAction::DeleteAccount => {
-                delete_account(&state, &client_ctx, &at.interaction, user_id, org_id).await
+                delete_account(
+                    &state,
+                    &client_ctx,
+                    &at.interaction,
+                    user_id,
+                    org_id,
+                    at.session_id,
+                )
+                .await
             }
             RequiredAction::VerifyEmail => {
                 let (code, again) = (field("code"), present("resend"));
@@ -772,6 +800,9 @@ async fn configure_totp(
     let SecondFactorCode::Totp(code) = &SecondFactorCode::classify(typed) else {
         return Ok(Done::Again("action.error.totp"));
     };
+    let Some(evidence) = evidence_of(state, interaction, user_id, org_id, session_id).await? else {
+        return Ok(Done::Ended);
+    };
     // Of the account: another sign-in does not give it more tries.
     let account = user_id.to_string();
     let limit = email_code::an_hour(TOTP_TRIES);
@@ -782,17 +813,25 @@ async fn configure_totp(
     match state
         .hardening
         .mfa
-        .confirm_totp_enrollment(user_id, code)
+        .confirm_totp_enrollment_with_proof(org_id, user_id, code, evidence.proof())
         .await
     {
-        Ok(()) => {}
-        Err(e) if matches!(e.status_code(), 403 | 404) => {
-            return Ok(Done::Again("action.error.totp"))
+        Ok(true) => {}
+        Ok(false) => return Ok(Done::Ended),
+        Err(e) if e.status_code() == 404 => {
+            if evidence_of(state, interaction, user_id, org_id, session_id)
+                .await?
+                .is_none()
+            {
+                return Ok(Done::Ended);
+            }
+            return Ok(Done::Again("action.error.totp"));
         }
+        Err(e) if e.status_code() == 403 => return Ok(Done::Again("action.error.totp")),
         Err(e) => return Err(crate::internal_error("confirming MFA enrollment", e)),
     }
     crate::auth::mfa_routes::enrolled(state, client_ctx, user_id, org_id, 0).await;
-    second_factor_added(state, interaction, user_id, session_id).await
+    second_factor_added(state, client_ctx, interaction, user_id, org_id, session_id).await
 }
 
 /// What this interaction proves, or without a sign-in of its own the session
@@ -801,15 +840,18 @@ async fn evidence_of(
     state: &HekatekeyState,
     interaction: &Interaction,
     user_id: Uuid,
+    org_id: Uuid,
     session_id: Option<Uuid>,
 ) -> Result<Option<Evidence>, crate::ApiError> {
     let done = interaction.state.authenticated.as_ref();
     match (done.and_then(|done| done.evidence), session_id) {
         (Some(evidence), _) => {
-            let holds = evidence.holds(state, user_id, None).await?;
+            let holds = evidence.holds(state, user_id, Some(org_id)).await?;
             Ok(holds.then_some(evidence))
         }
-        (None, Some(session_id)) => Evidence::by_session(state, user_id, session_id).await,
+        (None, Some(session_id)) => {
+            Evidence::by_session(state, user_id, session_id, Some(org_id)).await
+        }
         (None, None) => Ok(None),
     }
 }
@@ -818,26 +860,59 @@ async fn evidence_of(
 async fn renew(
     state: &HekatekeyState,
     interaction: &mut Interaction,
-    renewed: Option<Evidence>,
+    renewed: Evidence,
 ) -> Result<(), crate::ApiError> {
-    if let (Some(done), Some(renewed)) = (interaction.state.authenticated.as_mut(), renewed) {
+    if let Some(done) = interaction.state.authenticated.as_mut() {
         done.evidence = Some(renewed);
         interaction::save(state, interaction).await?;
     }
     Ok(())
 }
 
+/// End the sign-in this interaction was finishing, so the next step asks the
+/// user to sign in again.
+async fn end_sign_in(
+    state: &HekatekeyState,
+    interaction: &mut Interaction,
+) -> Result<(), crate::ApiError> {
+    if let Some(session_id) = interaction.state.session_id {
+        match state.sessions.revoke_session(session_id).await {
+            Err(e) if !e.is_not_found() => {
+                return Err(crate::internal_error("ending a session", e));
+            }
+            _ => {}
+        }
+    }
+    interaction.state.forget_sign_in();
+    interaction.state.signs_in_again = true;
+    interaction::save(state, interaction).await
+}
+
 /// The other sign-ins in progress did not prove the factor there is now.
 async fn second_factor_added(
     state: &HekatekeyState,
+    client_ctx: &ClientContext,
     interaction: &mut Interaction,
     user_id: Uuid,
+    org_id: Uuid,
     session_id: Option<Uuid>,
 ) -> Result<Done, crate::ApiError> {
-    let Some(evidence) = evidence_of(state, interaction, user_id, session_id).await? else {
+    let renewed = match evidence_of(state, interaction, user_id, org_id, session_id).await? {
+        Some(evidence) => evidence.end_others(state, user_id).await?,
+        None => None,
+    };
+    let Some(renewed) = renewed else {
+        required_actions::completed(
+            state,
+            client_ctx,
+            org_id,
+            user_id,
+            RequiredAction::ConfigureTotp,
+        )
+        .await?;
+        end_sign_in(state, interaction).await?;
         return Ok(Done::Ended);
     };
-    let renewed = evidence.end_others(state, user_id).await?;
     renew(state, interaction, renewed).await?;
     Ok(Done::Success)
 }
@@ -873,14 +948,14 @@ async fn update_password(
         }
         Err(e) => return Err(e),
     }
-    let Some(evidence) = evidence_of(state, interaction, user_id, session_id).await? else {
+    let Some(evidence) = evidence_of(state, interaction, user_id, org_id, session_id).await? else {
         return Ok(Done::Ended);
     };
     let renewed = match password::set(state, user_id, new.to_string(), evidence).await {
         Ok(renewed) => renewed,
         Err(e)
             if e.error.status() == StatusCode::FORBIDDEN
-                && !evidence.holds(state, user_id, None).await? =>
+                && !evidence.holds(state, user_id, Some(org_id)).await? =>
         {
             return Ok(Done::Ended)
         }
@@ -891,7 +966,6 @@ async fn update_password(
         Err(e) => return Err(e.into()),
     };
     // Changed, whether or not the sign-in goes on.
-    renew(state, interaction, renewed).await?;
     login_hardening::record(
         state,
         client_ctx
@@ -943,6 +1017,19 @@ async fn update_password(
             }
         }
     }
+    let Some(renewed) = renewed else {
+        required_actions::completed(
+            state,
+            client_ctx,
+            org_id,
+            user_id,
+            RequiredAction::UpdatePassword,
+        )
+        .await?;
+        end_sign_in(state, interaction).await?;
+        return Ok(Done::Ended);
+    };
+    renew(state, interaction, renewed).await?;
     Ok(Done::Success)
 }
 
@@ -951,8 +1038,10 @@ async fn update_password(
 async fn register_webauthn(
     state: &HekatekeyState,
     client_ctx: &ClientContext,
+    interaction: &Interaction,
     user_id: Uuid,
     org_id: Uuid,
+    session_id: Option<Uuid>,
     challenge_id: &str,
     credential_id: &str,
     client_data_json: &str,
@@ -960,6 +1049,12 @@ async fn register_webauthn(
     transports_csv: &str,
     raw_label: &str,
 ) -> Result<Done, ApiError> {
+    if evidence_of(state, interaction, user_id, org_id, session_id)
+        .await?
+        .is_none()
+    {
+        return Ok(Done::Ended);
+    }
     let Ok((rp, _cfg)) = crate::auth::webauthn_routes::resolve_relying_party(state).await else {
         return Ok(Done::Again("action.error.webauthn"));
     };
@@ -1000,6 +1095,12 @@ async fn register_webauthn(
     ) else {
         return Ok(Done::Again("action.error.webauthn"));
     };
+    if evidence_of(state, interaction, user_id, org_id, session_id)
+        .await?
+        .is_none()
+    {
+        return Ok(Done::Ended);
+    }
     let label = normalize_label(Some(raw_label)).unwrap_or_else(|_| "Passkey".to_string());
     let stored = match state
         .storage
@@ -1098,7 +1199,14 @@ async fn delete_account(
     interaction: &Interaction,
     user_id: Uuid,
     org_id: Uuid,
+    session_id: Option<Uuid>,
 ) -> Result<Done, ApiError> {
+    if evidence_of(state, interaction, user_id, org_id, session_id)
+        .await?
+        .is_none()
+    {
+        return Ok(Done::Ended);
+    }
     let ctx = account::self_service(state, org_id, user_id, client_ctx.clone()).await?;
     // `DeleteAccount.processAction`: a failure shows the confirmation page
     // again with the error (an owner, for one, must hand over first).

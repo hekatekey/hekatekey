@@ -96,7 +96,7 @@ pub async fn an_action_is_demanded_and_done_in_one_realm(stores: &Stores) {
     join(stores, globex, ada).await;
     join(stores, acme, bob).await;
 
-    let both = [UpdatePassword, ConfigureTotp];
+    let both = [UpdatePassword, UpdatePassword, ConfigureTotp];
     let added = store.change_demanded(acme, ada, &both, &[]).await.unwrap();
     assert_eq!(added.len(), 2);
     // Asked again, nothing is new.

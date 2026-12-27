@@ -586,7 +586,7 @@ pub(crate) async fn update_profile(
     if changes_email {
         // Links to reset the password go to the account's email.
         if let Some(session_id) = session_id {
-            let evidence = Evidence::by_session(state, user_id, session_id).await?;
+            let evidence = Evidence::by_session(state, user_id, session_id, Some(org_id)).await?;
             evidence.ok_or_else(evidence::ended)?;
         }
     }

@@ -1193,3 +1193,326 @@ async fn the_first_code_of_an_authenticator_is_limited_and_recorded() {
     }
     world.done().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn creating_a_user_by_existing_email_checks_membership_and_role() {
+    let Some(world) = world("ra_create_checks").await else {
+        return;
+    };
+    let ops = signup(&world.app, "ops@example.com", "Platform").await;
+    let admins = world.app.state.storage().admin.clone();
+    admins
+        .grant_platform_admin(ops.user_id.parse().unwrap())
+        .await
+        .unwrap();
+
+    // Non-member platform operator email returns 409, not 403.
+    let tenant = signup(&world.app, "eve@example.com", "Globex").await;
+    let token = send(tenant.api.post(world.app.url("/auth/token"))).await;
+    let tenant_token = token.body["access_token"].as_str().unwrap().to_string();
+    let tenant_users = world
+        .app
+        .url(&format!("/admin/realms/{}/users", tenant.org));
+    let non_member = json!({
+        "username": "ops",
+        "email": "ops@example.com",
+        "requiredActions": ["UPDATE_PROFILE"]
+    });
+    let conflict = send(
+        reqwest::Client::new()
+            .post(&tenant_users)
+            .bearer_auth(&tenant_token)
+            .json(&non_member),
+    )
+    .await;
+    assert_eq!(conflict.status, 409, "{}", conflict.text);
+
+    // A limited manage-users admin cannot link an existing owner via POST /users,
+    // even when no required actions are requested.
+    let limited_id = member(&world, "helper@example.com", json!({})).await;
+    let management = world
+        .admin(
+            Method::GET,
+            "/clients?clientId=realm-management",
+            Value::Null,
+        )
+        .await;
+    let management_id = management.body[0]["id"].as_str().unwrap();
+    let manage_users = world
+        .admin(
+            Method::GET,
+            &format!("/clients/{management_id}/roles/manage-users"),
+            Value::Null,
+        )
+        .await
+        .body;
+    let grant = world
+        .admin(
+            Method::POST,
+            &format!("/users/{limited_id}/role-mappings/clients/{management_id}"),
+            json!([manage_users]),
+        )
+        .await;
+    assert_eq!(grant.status, 204, "{}", grant.text);
+    let helper_api = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    let logged = send(helper_api.post(world.app.url("/auth/login")).json(&json!({
+        "email": "helper@example.com",
+        "password": PASSWORD,
+        "organizationId": world.owner.org,
+    })))
+    .await;
+    assert_eq!(logged.status, 200, "{}", logged.text);
+    let helper_token = send(helper_api.post(world.app.url("/auth/token")))
+        .await
+        .body["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let owner_link = json!({
+        "username": "owner-link",
+        "email": world.owner.email,
+        "enabled": false
+    });
+    let refused = send(
+        reqwest::Client::new()
+            .post(
+                world
+                    .app
+                    .url(&format!("/admin/realms/{}/users", world.owner.org)),
+            )
+            .bearer_auth(&helper_token)
+            .json(&owner_link),
+    )
+    .await;
+    assert_eq!(refused.status, 403, "{}", refused.text);
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ended_session_cannot_run_demanded_non_credential_actions_or_stale_cross_org_actions() {
+    let Some(world) = world("ra_ended_session").await else {
+        return;
+    };
+    enable(&world, "TERMS_AND_CONDITIONS", false).await;
+    let bob = member(&world, BOB, json!({})).await;
+    let bob_id: uuid::Uuid = bob.parse().unwrap();
+    let storage = world.app.state.storage();
+
+    // Sign in once to hold an active browser session.
+    let browser = Browser::new(&world.app);
+    let (landing, _) = sign_in(&world, &browser, PASSWORD).await;
+    assert!(landing.param("code").is_some());
+
+    // End the account's sign-ins and demand non-credential actions:
+    // the ended session must re-authenticate rather than executing them.
+    storage.sessions.end_sign_ins(bob_id, None).await.unwrap();
+    for action_name in ["VERIFY_EMAIL", "TERMS_AND_CONDITIONS", "UPDATE_PROFILE"] {
+        demand(&world, &bob, &[action_name]).await;
+        let (landing, _) = world.authorize(&browser, "openid").await;
+        let page = landing.page();
+        assert!(
+            page.has("input[name=password]"),
+            "{action_name} should require fresh login: {}",
+            page.body
+        );
+    }
+    demand(&world, &bob, &[]).await;
+
+    // Cross-org kc_action=UPDATE_PASSWORD with stricter target maxAuthAge must
+    // require login BEFORE revoking the origin session.
+    let second = signup(&world.app, "owner2@example.com", "Globex").await;
+    let slug = second
+        .api
+        .put(world.app.url("/organizations/current/slug"))
+        .json(&json!({ "slug": "globex" }));
+    assert_eq!(send(slug).await.status, 200);
+    let second_org: uuid::Uuid = second.org.parse().unwrap();
+    world
+        .sql(format!(
+            "INSERT INTO hekatekey_memberships (org_id, user_id, role, status) \
+             VALUES ('{second_org}', '{bob_id}', 'member', 'active')"
+        ))
+        .await;
+    let operator_token = send(world.owner.api.post(world.app.url("/auth/token")))
+        .await
+        .body["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let set_realm_policy = send(
+        reqwest::Client::new()
+            .put(world.app.url("/admin/realms/globex"))
+            .bearer_auth(&operator_token)
+            .json(&json!({ "passwordPolicy": "maxAuthAge(60)" })),
+    )
+    .await;
+    assert_eq!(set_realm_policy.status, 204, "{}", set_realm_policy.text);
+    let (second_client, _) = register(
+        &world.app,
+        &second,
+        json!({ "client_name": "GlobexApp", "redirect_uris": [REDIRECT] }),
+    )
+    .await;
+    set_policy(
+        &world.app,
+        &world.owner,
+        &second_client,
+        json!({ "firstParty": true }),
+    )
+    .await;
+
+    let browser = Browser::new(&world.app);
+    let (landing, _) = sign_in(&world, &browser, PASSWORD).await;
+    assert!(landing.param("code").is_some());
+    // Age the origin session to 120s: valid under Acme's default 300s, too old for Globex's 60s.
+    world
+        .sql(format!(
+            "UPDATE hekatekey_sessions SET auth_time = now() - interval '120 seconds' \
+             WHERE user_id = '{bob_id}' AND revoked_at IS NULL"
+        ))
+        .await;
+    let req = Authorize::new(&second_client, REDIRECT)
+        .set("scope", "openid")
+        .set("kc_action", "UPDATE_PASSWORD");
+    let url = req
+        .url(&world.app.url("/realms/globex"))
+        .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+    let landing = browser.open(&url).await;
+    let page = landing.page();
+    assert!(
+        page.has("input[name=password]"),
+        "cross-org kc_action should require fresh login under target maxAuthAge: {}",
+        page.body
+    );
+    // Origin session must still be active (not revoked before re-authentication).
+    assert!(is_signed_in(&world, &browser).await);
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fresh_login_password_update_logs_out_previous_browser_session() {
+    let Some(world) = world("ra_logout_old").await else {
+        return;
+    };
+    let bob = member(&world, BOB, json!({})).await;
+    let bob_id: uuid::Uuid = bob.parse().unwrap();
+
+    // Establish an old browser session S_OLD.
+    let browser = Browser::new(&world.app);
+    let (landing, _) = sign_in(&world, &browser, PASSWORD).await;
+    assert!(landing.param("code").is_some());
+    let live = format!(
+        "SELECT count(*) FROM hekatekey_sessions WHERE revoked_at IS NULL AND user_id = '{bob_id}'"
+    );
+    assert_eq!(world.number(&live).await, 1);
+
+    // Age S_OLD past maxAuthAge and demand UPDATE_PASSWORD so the user must
+    // do a fresh login while still holding S_OLD's cookie.
+    world
+        .sql(format!(
+            "UPDATE hekatekey_sessions SET auth_time = now() - interval '600 seconds' \
+             WHERE user_id = '{bob_id}' AND revoked_at IS NULL"
+        ))
+        .await;
+    demand(&world, &bob, &["UPDATE_PASSWORD"]).await;
+
+    let (login, _) = world.authorize(&browser, "openid").await;
+    let page = browser.login(&login.page(), BOB, PASSWORD).await.page();
+    assert_eq!(at(&page).as_deref(), Some("UPDATE_PASSWORD"));
+
+    let mut form = new_password(NEW).to_vec();
+    form.push(("logout-sessions", "on"));
+    let landing = browser.submit(&page, &form, None).await;
+    assert!(landing.param("code").is_some(), "{landing:?}");
+
+    // Only the newly created session should remain active; S_OLD must be revoked.
+    assert_eq!(world.number(&live).await, 1);
+    let old_still_live = format!(
+        "SELECT count(*) FROM hekatekey_sessions \
+         WHERE revoked_at IS NULL AND user_id = '{bob_id}' \
+           AND auth_time < now() - interval '300 seconds'"
+    );
+    assert_eq!(world.number(&old_still_live).await, 0);
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn action_emails_without_password_reset_are_rate_limited() {
+    let mailer = CapturingMailer::new();
+    let Some(world) = world_mailing("ra_mail_limit", json!({}), Some(mailer.clone())).await else {
+        return;
+    };
+    let bob = member(&world, BOB, json!({})).await;
+    let verify_path = format!("/users/{bob}/send-verify-email");
+    for sent in 1..=3 {
+        let answer = put(&world, &verify_path, Value::Null).await;
+        assert_eq!(answer.status, 204, "{}", answer.text);
+        assert_eq!(mailer.sent.lock().unwrap().len(), sent);
+    }
+    demand(&world, &bob, &[]).await;
+    let action_path = format!("/users/{bob}/execute-actions-email");
+    let limited = put(&world, &action_path, json!(["UPDATE_PROFILE"])).await;
+    assert_eq!(limited.status, 429, "{}", limited.text);
+    assert_eq!(mailer.sent.lock().unwrap().len(), 3);
+    assert_eq!(demanded(&world, &bob).await, json!([]));
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn totp_enrollment_requires_live_sign_in_proof() {
+    let Some(world) = world("ra_totp_proof").await else {
+        return;
+    };
+    let bob = member(
+        &world,
+        BOB,
+        json!({ "requiredActions": ["CONFIGURE_TOTP"] }),
+    )
+    .await;
+    let bob_id: uuid::Uuid = bob.parse().unwrap();
+    let org_id: uuid::Uuid = world.owner.org.parse().unwrap();
+    let storage = world.app.state.storage();
+
+    // Open the TOTP enrollment page during a fresh sign-in.
+    let browser = Browser::new(&world.app);
+    let (login, _) = world.authorize(&browser, "openid").await;
+    let page = browser.login(&login.page(), BOB, PASSWORD).await.page();
+    assert_eq!(at(&page).as_deref(), Some("CONFIGURE_TOTP"));
+    let secret = page.text("#totp-secret").expect("secret shown");
+    let code = generate_current_totp_code(secret.trim(), chrono::Utc::now()).unwrap();
+
+    // End the sign-in in this organization (notBefore) before confirming:
+    // confirming must redirect back to login without enabling TOTP.
+    let not_before = chrono::Utc::now().timestamp() + 1;
+    world.set(json!({ "notBefore": not_before })).await;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let next = browser.submit(&page, &[("totp", &code)], None).await.page();
+    assert!(
+        next.has("input[name=password]"),
+        "ended sign-in must not confirm TOTP: {}",
+        next.body
+    );
+    assert!(!storage.mfa.is_totp_enabled(bob_id).await.unwrap());
+
+    // Direct store check: confirm_totp_enrollment_with_proof rejects a stale Proof atomically.
+    let stale_proof = hekatekey_identity::session::Proof {
+        began_at: chrono::Utc::now() - chrono::Duration::hours(1),
+        password: None,
+        own_event: None,
+    };
+    let enrolled = storage.mfa.enroll_totp(org_id, bob_id).await.unwrap();
+    let fresh_code =
+        generate_current_totp_code(&enrolled.secret_base32, chrono::Utc::now()).unwrap();
+    let confirmed = storage
+        .mfa
+        .confirm_totp_enrollment_with_proof(org_id, bob_id, &fresh_code, stale_proof)
+        .await
+        .unwrap();
+    assert!(!confirmed);
+    assert!(!storage.mfa.is_totp_enabled(bob_id).await.unwrap());
+    world.done().await;
+}

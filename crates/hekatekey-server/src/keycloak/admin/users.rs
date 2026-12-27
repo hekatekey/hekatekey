@@ -28,16 +28,20 @@ use super::roles::group_grants;
 use super::service_accounts::{self, account, account_to_change, Account};
 use super::{created, db, millis, page, search_term, typed, Admin, KcError, KcResult, Kind, Realm};
 use crate::auth::admin_routes::sign_out_in_org;
-use crate::auth::login_hardening::ClientContext;
+use crate::auth::login_hardening::{count_request, ClientContext};
 use crate::auth::password_reset_routes::{issue_password_reset, ResetMail};
 use crate::auth::required_actions::realm_actions;
 use crate::keycloak::mail::mailer_of;
 use crate::scim::service;
+use crate::ui::email_code::an_hour;
 use crate::HekatekeyState;
 
 const USER_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
 const UPDATE_PASSWORD: &str = "UPDATE_PASSWORD";
 const PATCH_OP: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
+/// Action emails (other than password resets, which have their own cap)
+/// sent to an account within an hour.
+const ACTIONS_EMAIL_LIMIT: u32 = 3;
 
 // ── reading ──────────────────────────────────────────────────────────────
 
@@ -526,11 +530,29 @@ pub(super) async fn create(
         return Err(KcError::bad_request("VERIFY_EMAIL: the user has no email"));
     }
     // The email of a member no realm user was made for yet makes them one.
-    if let Some(email) = email.filter(|_| !demanded.is_empty()) {
+    if let Some(email) = email {
         match state.orgs.get_user_by_email(email).await {
-            Ok(there) => {
-                required_actions::check_operator(&state, &admin, there.user_id).await?;
-            }
+            Ok(there) => match state.orgs.get_membership(realm.org_id, there.user_id).await {
+                Ok(_) => {
+                    admin
+                        .check_user(&state, &realm, RoleHolder::User(there.user_id))
+                        .await?;
+                    if !demanded.is_empty() {
+                        required_actions::check_operator(&state, &admin, there.user_id).await?;
+                        required_actions::check_possible(
+                            &state,
+                            realm.org_id,
+                            there.user_id,
+                            &demanded,
+                            &[],
+                            Some(true),
+                        )
+                        .await?;
+                    }
+                }
+                Err(e) if e.is_not_found() => {}
+                Err(e) => return Err(e.into()),
+            },
             Err(e) if e.is_not_found() => {}
             Err(e) => return Err(e.into()),
         }
@@ -828,6 +850,7 @@ async fn address_of(state: &HekatekeyState, org_id: Uuid, account: &User) -> KcR
 async fn ask_by_email(
     state: &HekatekeyState,
     admin: &Admin,
+    client: &ClientContext,
     realm: &Realm,
     user_id: Uuid,
     aliases: &[String],
@@ -857,6 +880,23 @@ async fn ask_by_email(
     };
     let new_password = asked.contains(&RequiredAction::UpdatePassword);
     asked.retain(|action| *action != RequiredAction::UpdatePassword);
+    let mailer = if !new_password {
+        let mailer = mailer_of(state, org_id, &settings).await?;
+        let account_key = user_id.to_string();
+        let limit = an_hour(ACTIONS_EMAIL_LIMIT);
+        if count_request(state, "actions_email", &account_key, client, limit)
+            .await
+            .is_err()
+        {
+            return Err(KcError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "The account was sent as many action emails as it may within an hour",
+            ));
+        }
+        Some(mailer)
+    } else {
+        None
+    };
     let added = required_actions::demand(state, admin, org_id, user_id, &asked, &[]).await?;
     let names: Vec<&str> = actions
         .iter()
@@ -884,7 +924,7 @@ async fn ask_by_email(
                 )),
             };
         }
-        let mailer = mailer_of(state, org_id, &settings).await?;
+        let mailer = mailer.expect("mailer resolved when not sending a reset link");
         let message = required_actions_email(&address, &organization, &names, None);
         mailer.send(&message).await?;
         Ok(())
@@ -914,6 +954,7 @@ async fn ask_by_email(
 pub(super) async fn execute_actions_email(
     State(state): State<HekatekeyState>,
     admin: Admin,
+    client: ClientContext,
     Path((realm, id)): Path<(String, String)>,
     Query(query): Query<ActionsQuery>,
     Json(actions): Json<Vec<String>>,
@@ -921,20 +962,30 @@ pub(super) async fn execute_actions_email(
     let realm = admin.realm(&state, &realm).await?;
     let current = account_to_change(&state, &admin, &realm, &id).await?;
     let user_id = current.member()?.user_id;
-    ask_by_email(&state, &admin, &realm, user_id, &actions, query.lifespan).await
+    ask_by_email(
+        &state,
+        &admin,
+        &client,
+        &realm,
+        user_id,
+        &actions,
+        query.lifespan,
+    )
+    .await
 }
 
 /// `PUT /users/{id}/send-verify-email`: [`ask_by_email`] for `VERIFY_EMAIL`.
 pub(super) async fn send_verify_email(
     State(state): State<HekatekeyState>,
     admin: Admin,
+    client: ClientContext,
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     let current = account_to_change(&state, &admin, &realm, &id).await?;
     let user_id = current.member()?.user_id;
     let actions = [RequiredAction::VerifyEmail.alias().to_string()];
-    ask_by_email(&state, &admin, &realm, user_id, &actions, None).await
+    ask_by_email(&state, &admin, &client, &realm, user_id, &actions, None).await
 }
 
 /// `POST /users/{id}/logout`: end the member's sessions and refresh tokens

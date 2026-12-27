@@ -406,7 +406,7 @@ async fn may_run(
     {
         return Ok(false);
     }
-    let evidence = Evidence::by_session(state, session.user_id, session.session_id);
+    let evidence = Evidence::by_session(state, session.user_id, session.session_id, Some(org_id));
     Ok(evidence.await?.is_some())
 }
 
@@ -643,6 +643,30 @@ pub(crate) async fn advance(
                     ));
                 }
                 return Ok(Step::Login);
+            }
+        }
+    }
+
+    // A cross-org session running a requested action must also satisfy the
+    // destination organization's maxAuthAge and sign-in proof before it
+    // replaces the origin session.
+    let action_done = flow
+        .interaction
+        .as_ref()
+        .is_some_and(|i| i.state.kc_action_status.is_some());
+    if !identity.fresh && !action_done {
+        if let Some(action) = required_action::requested(&request) {
+            if let Some(session) = flow.browser.as_ref().filter(|b| b.org_id != org_id) {
+                if !may_run(state, action, org_id, flow.interaction.as_ref(), session).await? {
+                    if prompt_none {
+                        return Err(error(
+                            flow,
+                            "login_required",
+                            "the user must sign in again for this action",
+                        ));
+                    }
+                    return Ok(Step::Login);
+                }
             }
         }
     }
@@ -934,6 +958,19 @@ async fn demand(
             "interaction_required",
             "the user has required actions to complete",
         ));
+    }
+    if !identity.fresh {
+        let valid = match &flow.browser {
+            Some(session) => {
+                Evidence::by_session(state, session.user_id, session.session_id, Some(org_id))
+                    .await?
+                    .is_some()
+            }
+            None => false,
+        };
+        if !valid {
+            return Ok(Step::Login);
+        }
     }
     if action.changes_credentials() {
         // An identity provider's word does not set the account's credentials;

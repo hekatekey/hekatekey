@@ -304,7 +304,9 @@ mod tests {
             let path = format!("{}/tests/{file}.rs", env!("CARGO_MANIFEST_DIR"));
             let source = std::fs::read_to_string(&path).expect(&path);
             assert!(
-                source.contains("sqlx") || source.contains("isolated_pool"),
+                source.contains("sqlx")
+                    || source.contains("isolated_pool")
+                    || source.contains(".sql("),
                 "{file}"
             );
         }
