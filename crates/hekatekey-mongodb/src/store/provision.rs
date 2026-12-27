@@ -75,6 +75,30 @@ impl Provisioner for MongoProvisioner {
         })
     }
 
+    #[tracing::instrument(skip_all)]
+    async fn create_first_account_with_organization(
+        &self,
+        account: NewAccount<'_>,
+        organization_name: &str,
+    ) -> Result<Option<(User, Organization, Membership)>, Error> {
+        let (user_id, org_id) = (Uuid::now_v7(), Uuid::now_v7());
+        transaction!(&self.db, |tx| {
+            // Check before taking the lock so concurrent losers see the
+            // winner on retry and return without contending on it.
+            if tx.find(USERS, doc! {}).await?.is_some() {
+                return Ok(None);
+            }
+            // Two that read no user write the same document, and one runs
+            // again.
+            tx.lock("first-account").await?;
+            let user = create_account(tx, user_id, &account).await?;
+            let org = create_org(tx, org_id, organization_name).await?;
+            let (role, status) = (Role::Owner, MemberStatus::Active);
+            let owner = create_member(tx, org_id, user_id, role, status).await?;
+            Ok(Some((user, org, owner)))
+        })
+    }
+
     #[tracing::instrument(skip_all, fields(invitation_id = %invitation.invitation_id))]
     async fn create_account_from_invitation(
         &self,

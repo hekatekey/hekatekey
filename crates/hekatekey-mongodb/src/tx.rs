@@ -176,6 +176,19 @@ impl Tx {
         Ok(deleted.session(&mut self.session).await?.deleted_count)
     }
 
+    /// Delete one document with `filter` and return it (`findAndModify`).
+    pub(crate) async fn find_and_delete(
+        &mut self,
+        collection: &str,
+        filter: Document,
+    ) -> Result<Option<Document>, TxError> {
+        let documents = self.db.collection::<Document>(collection);
+        Ok(documents
+            .find_one_and_delete(filter)
+            .session(&mut self.session)
+            .await?)
+    }
+
     /// Create the document `id`, or replace it.
     pub(crate) async fn put(
         &mut self,

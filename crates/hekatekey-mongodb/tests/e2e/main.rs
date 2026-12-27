@@ -6,6 +6,7 @@ mod contract;
 mod foundation;
 mod grants;
 mod keycloak;
+mod oidc;
 mod saml;
 mod setup;
 mod stores;
