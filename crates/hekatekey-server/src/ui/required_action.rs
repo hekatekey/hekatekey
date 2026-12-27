@@ -680,14 +680,16 @@ pub async fn action_submit(
                 for name in ["email", "firstName", "lastName"] {
                     body.insert(name.into(), Value::String(field(name)));
                 }
-                let acting_as = match at.session_id {
+                let federated = match at.session_id {
                     Some(sid) => match is_federated_session(&state, sid).await {
-                        Ok(true) => Role::Member,
-                        Ok(false) => Role::Owner,
+                        Ok(federated) => federated,
                         Err(e) => return e.into_response(),
                     },
-                    None => Role::Member,
+                    None => at.interaction.state.authenticated.as_ref().is_none_or(|a| {
+                        a.federated_org.is_some() || crate::auth::federated::is_federated(&a.amr)
+                    }),
                 };
+                let acting_as = if federated { Role::Member } else { Role::Owner };
                 let updated = account::update_profile(
                     &state,
                     org_id,

@@ -98,6 +98,7 @@ impl PgProvisioner {
             ));
         }
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        crate::member_names::lock_org(&mut tx, invitation.org_id).await?;
         accept_in(&mut tx, invitation.invitation_id).await?;
         let user = insert_user(&mut tx, &account).await?;
         let membership =
@@ -117,6 +118,7 @@ impl PgProvisioner {
         invitation: &Invitation,
     ) -> Result<Membership, Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        crate::member_names::lock_org(&mut tx, invitation.org_id).await?;
         accept_in(&mut tx, invitation.invitation_id).await?;
         let membership =
             insert_active_membership(&mut tx, invitation.org_id, user_id, invitation.role).await?;

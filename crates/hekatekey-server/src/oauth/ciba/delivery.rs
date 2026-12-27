@@ -405,9 +405,10 @@ async fn mint_push_payload(
     auth_req_id: &str,
     client_ctx: &ClientContext,
 ) -> Result<MintedPush, OAuthError> {
-    let (profile, lifetimes) = crate::fapi::profile_and_lifetimes(state, client)
-        .await
-        .map_err(|e| OAuthError::server("loading the client's profile", e.message()))?;
+    let (profile, lifetimes) =
+        crate::fapi::profile_and_lifetimes_for_org(state, client, Some(grant.org_id))
+            .await
+            .map_err(|e| OAuthError::server("loading the client's profile", e.message()))?;
     if profile.is_fapi()
         || client.metadata.requires_dpop()
         || client.metadata.requires_certificate_bound_tokens()

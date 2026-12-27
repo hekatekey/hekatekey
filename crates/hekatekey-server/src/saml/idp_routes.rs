@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use super::sign_in::{self, Arrival, Refusal, SamlSignIn};
 use super::{effective_base_url, logout, resolve_org};
-use crate::auth::login_hardening::ClientContext;
+use crate::auth::login_hardening::{enforce_oauth_rate_limit, ClientContext};
 use crate::keycloak::Realm;
 use crate::state::HekatekeyState;
 use crate::{internal_error, ApiError, ErrorResponse};
@@ -91,16 +91,26 @@ fn idp_hint(uri: &axum::http::Uri) -> Option<String> {
         .and_then(|(_, value)| crate::broker::parse_hint(&value))
 }
 
+enum ReadMessage {
+    Ready(Message, HeaderMap, ClientContext),
+    RateLimited(Response),
+}
+
 impl Message {
-    /// Read the one message of `request`, and who sent it.
+    /// Read the one message of `request`, and who sent it, after enforcing the
+    /// OAuth/SAML endpoint rate limit.
     async fn read(
         state: &HekatekeyState,
+        rate_limit_scope: &'static str,
         request: Request,
-    ) -> Result<(Self, HeaderMap, ClientContext), ApiError> {
+    ) -> Result<ReadMessage, ApiError> {
         let (mut parts, body) = request.into_parts();
         let ctx = ClientContext::from_request_parts(&mut parts, state)
             .await
             .map_err(|_| refused("the request has no usable client address"))?;
+        if let Some(refused) = enforce_oauth_rate_limit(state, rate_limit_scope, &ctx).await {
+            return Ok(ReadMessage::RateLimited(refused));
+        }
         let (query, form) = match parts.method {
             Method::GET => (
                 Some(parts.uri.query().unwrap_or_default().to_string()),
@@ -149,7 +159,7 @@ impl Message {
             relay_state,
             idp_hint: idp_hint(&parts.uri),
         };
-        Ok((message, parts.headers, ctx))
+        Ok(ReadMessage::Ready(message, parts.headers, ctx))
     }
 
     fn received(&self) -> ReceivedRequest<'_> {
@@ -258,8 +268,11 @@ pub async fn idp_sso_get(
     Path(org): Path<String>,
     request: Request,
 ) -> Result<Response, ApiError> {
+    let (message, headers, ctx) = match Message::read(&state, "saml-idp-sso", request).await? {
+        ReadMessage::Ready(message, headers, ctx) => (message, headers, ctx),
+        ReadMessage::RateLimited(response) => return Ok(response),
+    };
     let idp = IdentityProvider::native(&state, &org).await?;
-    let (message, headers, ctx) = Message::read(&state, request).await?;
     single_sign_on(&state, &idp, &message, &headers, &ctx).await
 }
 
@@ -282,8 +295,11 @@ pub async fn idp_sso_post(
     Path(org): Path<String>,
     request: Request,
 ) -> Result<Response, ApiError> {
+    let (message, headers, ctx) = match Message::read(&state, "saml-idp-sso", request).await? {
+        ReadMessage::Ready(message, headers, ctx) => (message, headers, ctx),
+        ReadMessage::RateLimited(response) => return Ok(response),
+    };
     let idp = IdentityProvider::native(&state, &org).await?;
-    let (message, headers, ctx) = Message::read(&state, request).await?;
     single_sign_on(&state, &idp, &message, &headers, &ctx).await
 }
 
@@ -310,8 +326,11 @@ pub async fn idp_slo_get(
     Path(org): Path<String>,
     request: Request,
 ) -> Result<Response, ApiError> {
+    let (message, headers, ctx) = match Message::read(&state, "saml-idp-slo", request).await? {
+        ReadMessage::Ready(message, headers, ctx) => (message, headers, ctx),
+        ReadMessage::RateLimited(response) => return Ok(response),
+    };
     let idp = IdentityProvider::native(&state, &org).await?;
-    let (message, headers, ctx) = Message::read(&state, request).await?;
     single_logout(&state, &idp, &message, &headers, &ctx).await
 }
 
@@ -333,8 +352,11 @@ pub async fn idp_slo_post(
     Path(org): Path<String>,
     request: Request,
 ) -> Result<Response, ApiError> {
+    let (message, headers, ctx) = match Message::read(&state, "saml-idp-slo", request).await? {
+        ReadMessage::Ready(message, headers, ctx) => (message, headers, ctx),
+        ReadMessage::RateLimited(response) => return Ok(response),
+    };
     let idp = IdentityProvider::native(&state, &org).await?;
-    let (message, headers, ctx) = Message::read(&state, request).await?;
     single_logout(&state, &idp, &message, &headers, &ctx).await
 }
 
@@ -363,7 +385,10 @@ pub(crate) async fn serve_realm_idp(
 ) -> Response {
     let idp = IdentityProvider::realm(realm, realm_issuer);
     let answer = async {
-        let (message, headers, ctx) = Message::read(state, request).await?;
+        let (message, headers, ctx) = match Message::read(state, "saml-realm-idp", request).await? {
+            ReadMessage::Ready(message, headers, ctx) => (message, headers, ctx),
+            ReadMessage::RateLimited(response) => return Ok(response),
+        };
         if message.is_response() || is_logout_request(&message.xml()?).map_err(invalid)? {
             single_logout(state, &idp, &message, &headers, &ctx).await
         } else {
@@ -390,6 +415,9 @@ pub(crate) async fn serve_realm_idp_initiated(
         let ctx = ClientContext::from_request_parts(&mut parts, state)
             .await
             .map_err(|_| refused("the request has no usable client address"))?;
+        if let Some(refused) = enforce_oauth_rate_limit(state, "saml-idp-initiated", &ctx).await {
+            return Ok(refused);
+        }
         let given = form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes())
             .find(|(name, value)| name == "RelayState" && !value.is_empty())
             .map(|(_, value)| value.into_owned());
