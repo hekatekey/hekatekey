@@ -9,7 +9,7 @@ use mongodb::bson::{doc, Bson, Document};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::db::Db;
+use crate::db::{is_duplicate, Db};
 use crate::tx::{Tx, TxError};
 use crate::value::{date, uuid, Fields};
 
@@ -50,6 +50,18 @@ impl Unique<'_> {
     ) -> Result<(), TxError> {
         let document = doc! { "_id": self.id(), "owner": owner };
         tx.insert_new(UNIQUE, document, taken).await
+    }
+
+    /// Take the value for `owner`. Returns `false` when it already has one;
+    /// the caller must then abort the transaction without issuing further
+    /// operations on it.
+    pub(crate) async fn try_claim(&self, tx: &mut Tx, owner: &str) -> Result<bool, TxError> {
+        let document = doc! { "_id": self.id(), "owner": owner };
+        match tx.insert(UNIQUE, document).await {
+            Ok(()) => Ok(true),
+            Err(e) if is_duplicate(&e) => Ok(false),
+            Err(e) => Err(TxError::Driver(e)),
+        }
     }
 
     /// As [`Self::claim`], for an owner that is deleted by its `ttl`: so is the

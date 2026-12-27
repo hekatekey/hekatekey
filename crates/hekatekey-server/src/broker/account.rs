@@ -14,14 +14,18 @@ use hekatekey_identity::broker::{
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::scim::precis::user_name_key;
 use hekatekey_identity::scim::store::{AccountEmail, ScimStoreError, UserWrite};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
+use crate::auth::evidence::Evidence;
 use crate::auth::login_hardening::{self, ClientContext};
+use crate::auth::required_actions;
+use crate::auth::routes::{NewSession, SignedIn};
 use crate::auth::sign_in_name;
 use crate::oauth::authorize::AuthorizationRequest;
 use crate::oauth::interaction::{self, Authenticated, Interaction};
-use crate::ui::required_action::RequiredAction;
+use crate::ui::required_action;
 use crate::{internal_error, ApiError, HekatekeyState};
 
 /// The provisioning domain of what providers write: they use no
@@ -42,8 +46,9 @@ pub(crate) struct Voucher<'a> {
 }
 
 /// The two protocols keep their links apart.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Protocol {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocol {
     Oidc,
     Saml,
 }
@@ -259,6 +264,7 @@ async fn create_named(
             keep_passwords: 0,
             account_email: AccountEmail::Set(None),
             account_display_name: display_name.clone(),
+            required_actions: Vec::new(),
         };
         let created = state.storage.scim.create_user(voucher.org_id, &write).await;
         match created {
@@ -455,31 +461,58 @@ pub(crate) fn authenticated_since(
     request: &AuthorizationRequest,
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
-    if request.prompt.login || RequiredAction::requested(request).is_some() {
+    if request.prompt.login || required_action::requested(request).is_some() {
         return Some(now);
     }
     // An age before all time asks for nothing.
     Duration::try_seconds(request.max_age?).and_then(|age| now.checked_sub_signed(age))
 }
 
-/// Record in `interaction` that session `session_id` signed `user_id` in.
+/// Start a session for the user a provider of `org_id` vouched for. `None`
+/// while the organization asks something of them first and `interaction` has
+/// the pages for it: it starts the session after them. Without one there is
+/// nowhere to ask, and the sign-in is refused.
+pub(crate) async fn start_session(
+    state: &HekatekeyState,
+    ctx: &ClientContext,
+    org_id: Uuid,
+    user_id: Uuid,
+    signed_in: &SignedIn,
+    interaction: Option<&Interaction>,
+) -> Result<Option<NewSession>, ApiError> {
+    if interaction.is_some()
+        && !required_actions::outstanding(state, org_id, user_id)
+            .await?
+            .is_empty()
+    {
+        return Ok(None);
+    }
+    let started = crate::auth::routes::start_session(state, user_id, org_id, ctx, signed_in);
+    started.await.map(Some)
+}
+
+/// Record in `interaction` that `user_id` signed in, with the session if it
+/// has started.
 pub(crate) async fn authenticate(
     state: &HekatekeyState,
     interaction: &mut Interaction,
     org_id: Uuid,
     user_id: Uuid,
-    session_id: Uuid,
-    auth_time: DateTime<Utc>,
-    amr: Vec<String>,
+    session_id: Option<Uuid>,
+    signed_in: SignedIn,
+    evidence: Evidence,
 ) -> Result<(), ApiError> {
+    // Whoever was signed in in it before: nothing of theirs is left
+    // (pending second factor, consent and offered scopes included).
+    interaction.state.forget_sign_in();
     interaction.state.authenticated = Some(Authenticated {
         user_id,
-        auth_time,
-        amr,
+        auth_time: signed_in.auth_time,
+        amr: signed_in.amr,
         federated_org: Some(org_id),
+        evidence: Some(evidence),
     });
     interaction.state.organization_id = Some(org_id);
-    interaction.state.session_id = Some(session_id);
-    interaction.state.pending_second_factor = None;
+    interaction.state.session_id = session_id;
     interaction::save(state, interaction).await
 }

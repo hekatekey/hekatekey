@@ -6,6 +6,8 @@ use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::role::Role;
 use tracing::Instrument;
 
+use crate::auth::required_actions::{outstanding, NOT_SET_UP};
+
 /// Maximum interval between background CIBA delivery passes.
 pub const CIBA_DELIVERY_TICK: StdDuration = StdDuration::from_secs(2);
 /// Maximum due ping/push deliveries claimed per batch.
@@ -37,13 +39,21 @@ pub struct CibaDeliveryReport {
 
 /// Whether `session` satisfies what `request` asks of the approver's
 /// authentication: the right user, and a second factor when its
-/// `acr_values` ask for one and the user has one.
+/// `acr_values` ask for one and the user has one; and whether it can start the
+/// session of the approval, which `signed_in` stands for. Nobody
+/// decides before doing what the organization demands: signing in again asks
+/// for it.
 pub(super) async fn session_fits(
     state: &HekatekeyState,
     request: &BackchannelRequest,
     session: &BrowserSession,
+    signed_in: &SignedIn,
 ) -> Result<bool, ApiError> {
     if session.user_id != request.user_id {
+        return Ok(false);
+    }
+    let asked = outstanding(state, request.org_id, request.user_id).await?;
+    if !asked.is_empty() {
         return Ok(false);
     }
     let wants_two_factor = !request.parameters.acr_values.is_empty()
@@ -61,17 +71,26 @@ pub(super) async fn session_fits(
             return Ok(false);
         }
     }
-    Ok(true)
+    signed_in
+        .is_usable(state, request.user_id, request.org_id)
+        .await
 }
 
 /// The scopes of `request` a user whose role is now `role` is asked for, and
-/// can approve: what the role lost since the client asked is left out.
-pub(super) async fn scopes_within(
+/// can approve: what the role, or the agent asking, lost since the client
+/// asked is left out.
+async fn scopes_within(
     state: &HekatekeyState,
     request: &BackchannelRequest,
     role: Option<Role>,
+    agent: Option<&hekatekey_identity::agent::Agent>,
 ) -> Result<Vec<String>, ApiError> {
-    within_role(state, request.org_id, role, &request.parameters.scopes).await
+    let scopes = within_role(state, request.org_id, role, &request.parameters.scopes).await?;
+    Ok(if request.agent_id.is_some() {
+        within_live_agent(agent, scopes)
+    } else {
+        scopes
+    })
 }
 
 /// [`scopes_within`] the role the user has now.
@@ -80,20 +99,31 @@ pub(super) async fn scopes_now(
     request: &BackchannelRequest,
 ) -> Result<Vec<String>, ApiError> {
     let role = member_in_good_standing(state, request.org_id, request.user_id).await?;
-    scopes_within(state, request, role).await
+    let agent = match request.agent_id {
+        Some(agent_id) => live_agent(state, request.org_id, agent_id).await?,
+        None => None,
+    };
+    scopes_within(state, request, role, agent.as_ref()).await
 }
 
 /// How a decision was made, for the audit log.
 #[derive(Clone, Copy)]
-pub(super) enum Channel {
-    Page,
+pub(super) enum Channel<'a> {
+    /// The approval page, with the [`shown`] its form sent back.
+    Page(&'a str),
     Inbox,
 }
 
-impl Channel {
+/// What the approval page of `request` shows with `scopes`, for its form to
+/// send back: a digest that is good for this request and these scopes only.
+pub(super) fn shown(request: &BackchannelRequest, scopes: &[String]) -> String {
+    interaction::sha256_hex(&format!("{} {}", request.csrf, scopes.join(" ")))
+}
+
+impl Channel<'_> {
     fn as_str(self) -> &'static str {
         match self {
-            Channel::Page => "approval_page",
+            Channel::Page(_) => "approval_page",
             Channel::Inbox => "inbox",
         }
     }
@@ -106,6 +136,9 @@ pub(super) enum Decided {
     Denied,
     /// The request was no longer open (decided already, or expired).
     Closed,
+    /// Not decided: the page approved shows other scopes than an approval is
+    /// for now.
+    Changed,
 }
 
 /// Approve or decline `request` as `session`'s user.
@@ -114,21 +147,20 @@ pub(super) async fn decide(
     client_ctx: &ClientContext,
     request: &BackchannelRequest,
     session: &BrowserSession,
+    signed_in: &SignedIn,
     approve: bool,
-    channel: Channel,
+    channel: Channel<'_>,
 ) -> Result<Decided, ApiError> {
     let now = Utc::now();
     let client = crate::clients::lookup_client(state, &request.client_id, None)
         .await
         .ok();
     let agent = match request.agent_id {
-        Some(agent_id) => {
-            crate::auth::token_routes::live_agent(state, request.org_id, agent_id).await?
-        }
+        Some(agent_id) => live_agent(state, request.org_id, agent_id).await?,
         None => None,
     };
     let role = member_in_good_standing(state, request.org_id, request.user_id).await?;
-    let scopes = scopes_within(state, request, role).await?;
+    let scopes = scopes_within(state, request, role, agent.as_ref()).await?;
     let still_allowed = role.is_some()
         && client.is_some()
         && (request.agent_id.is_none()
@@ -174,6 +206,9 @@ pub(super) async fn decide(
         deliver_now(state, request, client_ctx.clone());
         return Ok(Decided::Denied);
     }
+    if matches!(channel, Channel::Page(seen) if seen != shown(request, &scopes)) {
+        return Ok(Decided::Changed);
+    }
     let settings = state.org_settings(request.org_id).await?;
     let details = request
         .parameters
@@ -181,16 +216,9 @@ pub(super) async fn decide(
         .as_ref()
         .and_then(Value::as_array)
         .map(|entries| Value::Array(settings.grants.details.enrich(entries)));
-    let grant_session = crate::auth::routes::start_oidc_session(
-        state,
-        request.user_id,
-        request.org_id,
-        client_ctx,
-        session.auth_time,
-        &session.amr,
-        session.remember_me,
-    )
-    .await?;
+    let (user_id, org_id) = (request.user_id, request.org_id);
+    let grant_session =
+        crate::auth::routes::start_session(state, user_id, org_id, client_ctx, signed_in).await?;
     let grant = ApprovedGrant {
         user_id: request.user_id,
         org_id: request.org_id,
@@ -847,6 +875,13 @@ pub(super) async fn issue(
         proof,
         push_auth_req_id,
     } = input;
+    // The organization may have demanded something since the approval.
+    let asked = outstanding(state, grant.org_id, grant.user_id)
+        .await
+        .map_err(|_| OAuthError::server("reading required actions", "lookup failed"))?;
+    if !asked.is_empty() {
+        return Err(OAuthError::invalid_grant(NOT_SET_UP));
+    }
     let offline = grant.scopes.iter().any(|s| s == "offline_access");
     super::super::code_grant::issue_user_grant(
         state,

@@ -43,14 +43,17 @@ mod attack;
 mod authz;
 mod clients;
 mod components;
+mod contents;
 mod credentials;
 mod events;
 mod groups;
 mod identity_providers;
 mod keys;
+mod partial;
 mod permissions;
 mod profile;
 mod realms;
+mod required_actions;
 mod roles;
 pub(crate) use roles::group_administers;
 mod saml_clients;
@@ -68,7 +71,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::keycloak_representation::Refusal;
+use hekatekey_identity::keycloak_representation::{type_fields, Kind, Refusal};
 use hekatekey_identity::scim::token::DEFAULT_PROVISIONING_DOMAIN;
 use hekatekey_identity::scim::ScimError;
 use serde_json::{json, Value};
@@ -109,6 +112,8 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             r,
             get(realms::get).put(realms::update).delete(realms::delete),
         )
+        .only(&format!("{r}/partialImport"), post(partial::import))
+        .only(&format!("{r}/partial-export"), post(partial::export))
         // realm sessions, attack detection, keys, events
         .only(
             &format!("{r}/sessions/{{session}}"),
@@ -542,6 +547,23 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
                 .put(identity_providers::update)
                 .delete(identity_providers::delete),
         )
+        // required actions
+        .at(
+            &format!("{r}/authentication/required-actions"),
+            get(required_actions::list),
+        )
+        .at(
+            &format!("{r}/authentication/required-actions/{{alias}}"),
+            get(required_actions::get).put(required_actions::update),
+        )
+        .at(
+            &format!("{r}/authentication/required-actions/{{alias}}/raise-priority"),
+            post(required_actions::raise),
+        )
+        .at(
+            &format!("{r}/authentication/required-actions/{{alias}}/lower-priority"),
+            post(required_actions::lower),
+        )
         // LDAP directories
         .at(
             &format!("{r}/components"),
@@ -641,6 +663,12 @@ impl KcError {
         }
     }
 
+    /// This error, saying what was `done` before it.
+    pub fn after(mut self, done: &str) -> Self {
+        self.message = format!("{done}: {}", self.message);
+        self
+    }
+
     /// Send `response` as the error.
     pub fn raw(response: Response) -> Self {
         KcError {
@@ -721,11 +749,16 @@ impl From<crate::ApiError> for KcError {
 
 impl From<hekatekey_core::Error> for KcError {
     fn from(e: hekatekey_core::Error) -> Self {
-        match e.status_code() {
-            400 => KcError::bad_request(e.to_string()),
-            404 => KcError::not_found(e.to_string()),
-            409 => KcError::conflict(e.to_string()),
-            _ => KcError::internal("storage", e),
+        match e {
+            hekatekey_core::Error::Forbidden(message) => {
+                KcError::new(StatusCode::FORBIDDEN, message)
+            }
+            _ => match e.status_code() {
+                400 => KcError::bad_request(e.to_string()),
+                404 => KcError::not_found(e.to_string()),
+                409 => KcError::conflict(e.to_string()),
+                _ => KcError::internal("storage", e),
+            },
         }
     }
 }
@@ -1005,6 +1038,13 @@ pub(crate) fn object(body: Value) -> KcResult<serde_json::Map<String, Value>> {
 
 #[cfg(feature = "test-support")]
 pub(crate) use authz::evaluation::every_place as hold_authorization_work;
+
+/// [`object`], its switches and numbers read as Keycloak reads them.
+pub(crate) fn typed(kind: Kind, body: Value) -> KcResult<serde_json::Map<String, Value>> {
+    let mut body = object(body)?;
+    type_fields(kind, &mut body)?;
+    Ok(body)
+}
 
 /// `GET /admin/serverinfo`: enough of Keycloak's for the tools that check
 /// the version before they talk.

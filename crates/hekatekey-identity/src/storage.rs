@@ -49,6 +49,7 @@ use crate::refresh::{
     AccessTokenDenylist, FamilyRevocationReason, FamilyStatus, RefreshExchange, RefreshRule,
     RefreshTokenRecord, RefreshTokenStore,
 };
+use crate::required_actions::RequiredActionStore;
 use crate::saml::store::SamlStorage;
 use crate::scim::store::{ScimStore, ScimTokenStore};
 use crate::seal::SealedRootKey;
@@ -286,6 +287,10 @@ pub trait OidcStore: Send + Sync {
 
     /// Mark `user_id`'s email address verified (or not).
     async fn set_email_verified(&self, user_id: Uuid, verified: bool) -> Result<(), Error>;
+
+    /// Mark `user_id`'s email address verified if it is still `address`,
+    /// whatever the case. Whether it was.
+    async fn verify_email(&self, user_id: Uuid, address: &str) -> Result<bool, Error>;
 
     /// The organization whose slug is `slug`, whatever the case, and its
     /// slug as it was written.
@@ -659,6 +664,15 @@ pub trait Provisioner: Send + Sync {
         organization_id: Option<Uuid>,
     ) -> Result<(User, Organization, Membership), Error>;
 
+    /// As [`Self::create_account_with_organization`], for the deployment's
+    /// first account: `None`, with nothing written, when there is one
+    /// already. Of several at once, one is the first.
+    async fn create_first_account_with_organization(
+        &self,
+        account: NewAccount<'_>,
+        organization_name: &str,
+    ) -> Result<Option<(User, Organization, Membership)>, Error>;
+
     /// Redeem `invitation` for someone with no account yet: create the user
     /// (with the invitation's email) and password, join the organization
     /// with the invited role, and mark the invitation accepted. Fails, and
@@ -1001,6 +1015,9 @@ pub struct Storage {
     /// LDAP directories and the members imported from them; `None` for a
     /// backend whose organizations cannot have one.
     pub directories: Option<Arc<dyn DirectoryStore>>,
+    /// Keycloak's required actions; `None` for a backend that cannot demand
+    /// any.
+    pub required_actions: Option<Arc<dyn RequiredActionStore>>,
     /// Backend health probe and optional connection-pool diagnostics.
     pub diagnostics: Arc<dyn StorageDiagnostics>,
     /// Unified background TTL / expired-row pruner.

@@ -48,6 +48,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::Realm;
+use crate::auth::evidence::{self, Evidence};
 use crate::auth::login_hardening::ClientContext;
 use crate::auth::Principal;
 use crate::cors::VerifiedClient;
@@ -141,7 +142,10 @@ async fn answer(
             };
             match serde_json::from_slice::<Value>(&bytes) {
                 Ok(Value::Object(body)) => {
-                    match update_profile(state, realm.org_id, user.user_id, client, &body).await {
+                    let session = Some(user.session_id);
+                    let updated =
+                        update_profile(state, realm.org_id, user.user_id, session, client, &body);
+                    match updated.await {
                         Ok(Ok(())) => Ok(StatusCode::NO_CONTENT.into_response()),
                         Ok(Err(errors)) => Ok(
                             (StatusCode::BAD_REQUEST, Json(errors_body(errors))).into_response()
@@ -357,11 +361,16 @@ fn document_text<'a>(record: &'a ScimUserRecord, path: &[&str]) -> Option<&'a st
     value.as_str()
 }
 
+/// The member's email in the realm.
+pub(crate) fn email(record: &ScimUserRecord) -> Option<String> {
+    super::admin::users::email(record)
+}
+
 /// The editable profile: `email`, `firstName`, `lastName` (what the
 /// `UPDATE_PROFILE` page shows).
 pub(crate) fn profile_fields(record: &ScimUserRecord) -> Value {
     json!({
-        "email": super::admin::users::email(record),
+        "email": email(record),
         "firstName": document_text(record, &["name", "givenName"]),
         "lastName": document_text(record, &["name", "familyName"]),
     })
@@ -484,15 +493,28 @@ pub(crate) fn scim_error(e: hekatekey_identity::scim::ScimError) -> ApiError {
     ApiError::new(status, e.detail)
 }
 
+/// Whether a directory of `org_id` keeps `user_id`.
+async fn is_directorys(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<bool, ApiError> {
+    let link = crate::ldap::password::link_of(state, user_id).await;
+    let link = link.map_err(|e| crate::internal_error("reading a directory's user", e))?;
+    Ok(link.is_some_and(|link| link.org_id == org_id))
+}
+
 /// Update `email`, `firstName` and `lastName` from a UserRepresentation, as
 /// Keycloak's default user profile validates them (all three required, the
 /// email well-formed); the user name is read-only (it follows the email with
 /// `registrationEmailAsUsername`) and other attributes are unmanaged, so both
-/// are ignored. `Ok(Err(…))` is a validation failure.
+/// are ignored. `Ok(Err(…))` is a validation failure. The account's email is
+/// not changed from a `session_id` whose sign-in something ended.
 pub(crate) async fn update_profile(
     state: &HekatekeyState,
     org_id: Uuid,
     user_id: Uuid,
+    session_id: Option<Uuid>,
     client: ClientContext,
     body: &Map<String, Value>,
 ) -> Result<Result<(), Vec<FieldError>>, ApiError> {
@@ -541,10 +563,33 @@ pub(crate) async fn update_profile(
     let settings = state.org_settings(org_id).await?;
     // The user name is the account's email, so it changes with it or not at
     // all (`DefaultAttributes.java:446`). Keycloak keeps both silently where
-    // the user may not change them; here the change is refused.
+    // the user may not change them; here the change is refused. A directory
+    // names its own members.
     let email = email.to_ascii_lowercase();
-    let renames =
-        settings.registration_email_as_username && record.email.as_deref() != Some(email.as_str());
+    let same_email = self::email(&record).is_some_and(|own| own.eq_ignore_ascii_case(&email));
+    let changes_email = !same_email
+        || record
+            .email
+            .as_deref()
+            .is_none_or(|current| !current.eq_ignore_ascii_case(&email));
+    let renames = settings.registration_email_as_username
+        && !same_email
+        && !is_directorys(state, org_id, user_id).await?;
+    // Confirmed as it is: a directory that keeps it takes no change, not even
+    // of the letter case.
+    let same = document_text(&record, &["name", "givenName"]) == Some(first.as_str())
+        && document_text(&record, &["name", "familyName"]) == Some(last.as_str())
+        && same_email;
+    if same {
+        return Ok(Ok(()));
+    }
+    if changes_email {
+        // Links to reset the password go to the account's email.
+        if let Some(session_id) = session_id {
+            let evidence = Evidence::by_session(state, user_id, session_id, Some(org_id)).await?;
+            evidence.ok_or_else(evidence::ended)?;
+        }
+    }
     if renames {
         operations.push(replace("userName", Value::String(email.clone())));
     } else if record.provisioned.is_none() {
@@ -786,6 +831,14 @@ async fn sign_out_sessions(
     only: Option<&str>,
     including_current: bool,
 ) -> Result<Response, ApiError> {
+    if only.is_none() {
+        let sessions = &state.sessions;
+        let ended = sessions.end_sign_ins(user.user_id, Some(realm.org_id));
+        ended
+            .await
+            .map_err(|e| crate::internal_error("ending sign-ins in progress", e))?;
+    }
+    // Listed only now: a sign-in finished before that is among them.
     let list = realm_sessions(state, realm, user).await?;
     for session in list {
         let selected = match only {

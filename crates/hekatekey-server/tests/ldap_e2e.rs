@@ -854,7 +854,10 @@ async fn a_directory_that_is_down_is_an_error_and_no_old_password_works() {
     let ana = uuid::Uuid::parse_str(&world.id_of("ana").await).unwrap();
     let credentials = world.app.state.storage().credentials.clone();
     let hash = hekatekey_identity::credential::hash_password("an old one").unwrap();
-    credentials.set_password_hash(ana, &hash, 0).await.unwrap();
+    credentials
+        .set_password_hash(ana, &hash, 0, None)
+        .await
+        .unwrap();
 
     for fault in [
         Fault::Down,
@@ -1336,6 +1339,150 @@ async fn active_directory_makes_a_user_choose_a_new_password() {
         imported["attributes"]["LDAP_ID"],
         json!(["04030201-0605-0807-090a-0b0c0d0e0f10"])
     );
+
+    // The realm asks for one too: once does for both.
+    let user = format!("/users/{}", imported["id"].as_str().unwrap());
+    let demand = async |actions: Value| {
+        let body = json!({ "requiredActions": actions });
+        let done = world.admin(Method::PUT, &user, body).await;
+        assert_eq!(done.status, 204, "{}", done.text);
+    };
+    world.ldap.set(&ana, "pwdLastSet", &["0"]);
+    world.ldap.set(&ana, "userAccountControl", &["8389152"]);
+    demand(json!(["UPDATE_PASSWORD"])).await;
+    let browser = Browser::new(&world.app);
+    let sign_in = async |password: &str| {
+        let (login, _) = world.login_page(&browser).await;
+        browser.login(&login, "ana", password).await
+    };
+    let form = sign_in("a brand new password").await.page();
+    assert!(form.has("input[name=password-new]"), "{}", form.body);
+    let fields = [
+        ("password-new", "the third password"),
+        ("password-confirm", "the third password"),
+    ];
+    let landing = browser.submit(&form, &fields, None).await;
+    let landing = match landing {
+        Landing::Page(consent) => browser.approve(&consent).await,
+        landing => landing,
+    };
+    assert!(landing.param("code").is_some());
+    let now = world.user("ana").await.unwrap();
+    assert_eq!(now["requiredActions"], json!([]));
+
+    // The realm alone, of someone signed in some time ago: only after the
+    // password itself.
+    demand(json!(["UPDATE_PASSWORD"])).await;
+    let earlier = "UPDATE hekatekey_sessions SET auth_time = auth_time - interval '1 hour'";
+    sqlx::query(earlier).execute(&world.pool).await.unwrap();
+    let (page, _) = world.login_page(&browser).await;
+    assert!(page.has("input[name=password]"), "{}", page.body);
+    let form = browser.login(&page, "ana", "the third password").await;
+    let form = form.page();
+    assert!(form.has("input[name=password-new]"), "{}", form.body);
+    let fields = [
+        ("password-new", "the fourth password"),
+        ("password-confirm", "the fourth password"),
+    ];
+    let landing = browser.submit(&form, &fields, None).await;
+    assert!(landing.param("code").is_some());
+    assert_eq!(kept("userPassword"), ["the fourth password"]);
+    let now = world.user("ana").await.unwrap();
+    assert_eq!(now["requiredActions"], json!([]));
+
+    // Nobody is asked for what the directory would refuse.
+    let path = format!("/components/{directory}");
+    let read_only = world.settings(&settings("READ_ONLY"));
+    let changed = world.admin(Method::PUT, &path, read_only).await;
+    assert_eq!(changed.status, 204, "{}", changed.text);
+    let body = json!({ "requiredActions": ["UPDATE_PASSWORD"] });
+    let refused = world.admin(Method::PUT, &user, body).await;
+    assert_eq!(refused.status, 400, "{}", refused.text);
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directorys_user_is_not_asked_for_what_they_cannot_do() {
+    let world = world!("ldap_impossible");
+    world.ldap.add_person("ana", SECRET);
+    world
+        .ldap
+        .set(&dn("ana"), "mail", &["Ana@Directory.example"]);
+    world.connect(&[]).await;
+    let actions = "/authentication/required-actions";
+    for action in ["CONFIGURE_TOTP", "UPDATE_PASSWORD", "UPDATE_PROFILE"] {
+        let path = format!("{actions}/{action}");
+        let default = world.admin(Method::PUT, &path, json!({ "defaultAction": true }));
+        let default = default.await;
+        assert_eq!(default.status, 204, "{}", default.text);
+    }
+    // Everything the profile needs is there: the page has nothing to change.
+    let browser = Browser::new(&world.app);
+    let (login, _) = world.login_page(&browser).await;
+    let page = browser.login(&login, "ana", SECRET).await.page();
+    assert_eq!(
+        page.attr("#kc-action", "data-action").as_deref(),
+        Some("UPDATE_PROFILE"),
+        "{}",
+        page.body
+    );
+    let landing = browser
+        .submit(
+            &page,
+            &[
+                ("email", "ana@directory.example"),
+                ("firstName", "ana"),
+                ("lastName", "Silva"),
+            ],
+            None,
+        )
+        .await;
+    match landing {
+        Landing::Page(page) => assert!(page.has("button#consent-approve"), "{}", page.body),
+        landing => assert!(landing.param("code").is_some()),
+    }
+    let not_asked = "SELECT count(*) FROM hekatekey_audit_events \
+                     WHERE event_type = 'required_actions_not_asked'";
+    let count: i64 = sqlx::query_scalar(not_asked)
+        .fetch_one(&world.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+
+    // Also where the email is the user name: the directory names its own.
+    let named = json!({ "registrationEmailAsUsername": true });
+    let named = world.admin(Method::PUT, "", named).await;
+    assert_eq!(named.status, 204, "{}", named.text);
+    let id = world.id_of("ana").await;
+    let body = json!({ "requiredActions": ["UPDATE_PROFILE"] });
+    let path = format!("/users/{id}");
+    let asked = world.admin(Method::PUT, &path, body).await;
+    assert_eq!(asked.status, 204, "{}", asked.text);
+    let browser = Browser::new(&world.app);
+    let (login, _) = world.login_page(&browser).await;
+    let page = browser.login(&login, "ana", SECRET).await.page();
+    let profile = [
+        ("email", "ana@directory.example"),
+        ("firstName", "ana"),
+        ("lastName", "Silva"),
+    ];
+    if let Landing::Page(page) = browser.submit(&page, &profile, None).await {
+        assert!(page.has("button#consent-approve"), "{}", page.body);
+    }
+    let now = world.user("ana").await.unwrap();
+    assert_eq!(now["requiredActions"], json!([]));
+
+    // Something is missing, and the directory takes no change.
+    let without = "UPDATE hekatekey_scim_users SET document = document #- '{name,familyName}'";
+    sqlx::query(without).execute(&world.pool).await.unwrap();
+    let lifted = json!({ "requiredActions": [] });
+    let lifted = world.admin(Method::PUT, &path, lifted).await;
+    assert_eq!(lifted.status, 204, "{}", lifted.text);
+    for action in ["UPDATE_PROFILE", "CONFIGURE_TOTP", "UPDATE_PASSWORD"] {
+        let body = json!({ "requiredActions": [action] });
+        let refused = world.admin(Method::PUT, &path, body).await;
+        assert_eq!(refused.status, 400, "{}", refused.text);
+    }
     world.done().await;
 }
 
@@ -1598,14 +1745,22 @@ async fn only_a_full_administrator_says_who_answers_for_the_users() {
         send(stranger.request(method, url).json(&body))
     };
     let trusting = world.settings(&[("trustEmail", "true")]);
-    let refused = theirs(Method::POST, "/components", trusting.clone()).await;
-    assert_eq!(refused.status, 403, "{}", refused.text);
+    let asleep = world.settings(&[("trustEmail", "true"), ("enabled", "false")]);
+    for trusting in [&trusting, &asleep] {
+        let refused = theirs(Method::POST, "/components", trusting.clone()).await;
+        assert_eq!(refused.status, 403, "{}", refused.text);
+    }
     let made = theirs(Method::POST, "/components", world.settings(&[])).await;
     assert_eq!(made.status, 201, "{}", made.text);
     let id = made.header("location").unwrap();
     let path = format!("/components/{}", id.rsplit('/').next().unwrap());
-    let refused = theirs(Method::PUT, &path, trusting.clone()).await;
-    assert_eq!(refused.status, 403, "{}", refused.text);
+    // A component's type is known without being said.
+    let mut untyped = trusting.clone();
+    untyped.as_object_mut().unwrap().remove("providerType");
+    for trusting in [&trusting, &asleep, &untyped] {
+        let refused = theirs(Method::PUT, &path, trusting.clone()).await;
+        assert_eq!(refused.status, 403, "{}", refused.text);
+    }
 
     // Nor on a directory an operator trusts, but for turning that off.
     let url = world.app.url(&format!("/admin/realms/{other}{path}"));
@@ -1625,6 +1780,35 @@ async fn only_a_full_administrator_says_who_answers_for_the_users() {
         let refused = theirs(method, path, body).await;
         assert_eq!(refused.status, 403, "{path}: {}", refused.text);
     }
+    // Turning it off changes nothing else, then or later.
+    let mut asleep = asleep;
+    asleep["config"]["bindCredential"] = json!([MASK]);
+    let mut elsewhere = asleep.clone();
+    elsewhere["config"]["connectionUrl"] = json!(["ldaps://other.example.com"]);
+    let mut others = asleep.clone();
+    others["config"]["usersDn"] = json!([GROUPS]);
+    let mut bound = asleep.clone();
+    bound["config"]["bindCredential"] = json!(["another password"]);
+    let changed = [elsewhere, others, bound];
+    for changed in &changed {
+        let refused = theirs(Method::PUT, &path, changed.clone()).await;
+        assert_eq!(refused.status, 403, "{}", refused.text);
+    }
+    let slept = theirs(Method::PUT, &path, asleep).await;
+    assert_eq!(slept.status, 204, "{}", slept.text);
+    for changed in changed {
+        let refused = theirs(Method::PUT, &path, changed).await;
+        assert_eq!(refused.status, 403, "{}", refused.text);
+    }
+    let all = theirs(Method::GET, "/components", Value::Null).await;
+    let mapper = all.body.as_array().unwrap().iter();
+    let mapper = mapper.filter(|one| one["providerType"] == MAPPER);
+    let mapper = mapper.map(|one| one["id"].as_str().unwrap()).next();
+    let mapper = format!("/components/{}", mapper.unwrap());
+    let kept = theirs(Method::DELETE, &mapper, Value::Null).await;
+    assert_eq!(kept.status, 403, "{}", kept.text);
+    let woken = theirs(Method::PUT, &path, trusting).await;
+    assert_eq!(woken.status, 403, "{}", woken.text);
     let off = theirs(Method::PUT, &path, world.settings(&[])).await;
     assert_eq!(off.status, 204, "{}", off.text);
     world.done().await;
@@ -2257,7 +2441,10 @@ impl World {
         let hash = reset::hash_password_reset_token(&token);
         let resets = &self.app.state.storage().password_resets;
         let ttl = chrono::Duration::minutes(30);
-        let made = resets.create_password_reset(user, &hash, ttl).await;
+        let address = format!("{name}@directory.example");
+        let made = resets
+            .create_password_reset(user, &address, &hash, ttl)
+            .await;
         made.unwrap();
         token
     }
@@ -2322,6 +2509,65 @@ async fn a_new_password_always_ends_sessions_and_only_then_spends_the_link() {
         if !by_admin {
             assert_eq!(world.use_reset(&token, NEW).await.status, 400);
         }
+    }
+    world.done().await;
+}
+
+/// The directory keeps the password, so nothing here says when it was set.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_password_in_the_directory_ends_the_sign_ins_in_progress() {
+    const NEW: &str = "a brand new password";
+    let world = world!("ldap_unfinished");
+    world.ldap.add_person("ana", SECRET);
+    let directory = world.connect(&[("editMode", "WRITABLE")]).await;
+    let (own, _) = world.tokens("ana", SECRET).await;
+    let session = own.post_form(&world.app.url("/auth/token"), &[]).await;
+    let session = bearer(session.json()["access_token"].as_str().unwrap());
+    let post = async |path: &str, body: Value| {
+        let done = send(session.post(world.app.url(path)).json(&body)).await;
+        assert!(done.status < 300, "{path}: {}", done.text);
+        done.body
+    };
+    let secret = post("/auth/mfa/enroll", json!({ "password": SECRET })).await;
+    let secret = secret["secret"].as_str().unwrap().to_string();
+    let code = |ahead| {
+        let at = chrono::Utc::now() + chrono::Duration::seconds(ahead);
+        hekatekey_identity::mfa::generate_current_totp_code(&secret, at).unwrap()
+    };
+    post("/auth/mfa/confirm", json!({ "code": code(0) })).await;
+
+    let browser = Browser::new(&world.app);
+    let (login, _) = world.login_page(&browser).await;
+    let page = browser.login(&login, "ana", SECRET).await.page();
+    assert!(page.has("input[name=code]"), "{}", page.body);
+    let link = world.reset_token("ana").await;
+    let changed = world.change(&own, SECRET, NEW).await;
+    assert_eq!(changed.status, 204, "{}", changed.text);
+    let fields = [("code", code(30))];
+    let fields = [(fields[0].0, fields[0].1.as_str())];
+    let page = browser.submit(&page, &fields, None).await.page();
+    assert!(page.has("input[name=password]"), "{}", page.body);
+    assert_eq!(world.use_reset(&link, SECRET).await.status, 400);
+
+    // Nor is a link good once the directory has another address.
+    let link = world.reset_token("ana").await;
+    for mail in ["ana@other.example", "ana@directory.example"] {
+        world.ldap.set(&dn("ana"), "mail", &[mail]);
+        world.full_sync(&directory).await;
+    }
+    assert_eq!(world.use_reset(&link, SECRET).await.status, 400);
+
+    // Whoever the directory no longer has was signed out, and comes back as
+    // somebody who signs in again.
+    let page = browser.login(&page, "ana", NEW).await.page();
+    assert!(page.has("input[name=code]"), "{}", page.body);
+    world.ldap.remove(&dn("ana"));
+    world.full_sync(&directory).await;
+    world.ldap.add_person("ana", NEW);
+    world.full_sync(&directory).await;
+    match browser.submit(&page, &fields, None).await {
+        Landing::Page(page) => assert!(!page.has("button#consent-approve"), "{}", page.body),
+        landing => assert!(landing.param("code").is_none()),
     }
     world.done().await;
 }

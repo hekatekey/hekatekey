@@ -18,7 +18,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::keycloak_admin_roles::AdminRoles;
+use hekatekey_identity::keycloak_admin_roles::{built_in_client_ids, AdminRoles};
 use hekatekey_identity::keycloak_representation::{client::client_uuid, role};
 use hekatekey_identity::keycloak_storage::{KeycloakRole, RoleHolder};
 use hekatekey_identity::oauth_client::OAuthClient;
@@ -32,7 +32,7 @@ use super::permissions::check_not_built_in;
 use super::service_accounts::{self, account};
 use super::users::{all_records, record, representations};
 use super::{
-    created, db, object, page, saml_clients, search_term, Admin, KcError, KcResult, Realm,
+    created, db, page, saml_clients, search_term, typed, Admin, KcError, KcResult, Kind, Realm,
 };
 use crate::auth::login_hardening::ClientContext;
 use crate::scim::service;
@@ -129,6 +129,35 @@ async fn stored_roles(
         .roles(org_id, container.client_id())
         .await
         .map_err(db("listing roles"))
+}
+
+/// Every role of the realm by name and the `clientId` it is of, the
+/// membership roles among them.
+pub(super) async fn all_named(
+    state: &HekatekeyState,
+    realm: &Realm,
+    ids: &ClientIds,
+) -> KcResult<BTreeMap<(Option<String>, String), Uuid>> {
+    let membership = role::MEMBERSHIP.into_iter();
+    let mut named: BTreeMap<_, _> = membership
+        .map(|role| {
+            let id = built_in_id(realm.org_id, role);
+            ((None, role.as_str().to_string()), id)
+        })
+        .collect();
+    let built_in = built_in_client_ids(realm.org_id);
+    for role in all_stored(state, realm.org_id).await? {
+        if role
+            .client_id
+            .as_ref()
+            .is_some_and(|id| built_in.contains(id))
+        {
+            continue;
+        }
+        let client = role.client_id.as_deref().map(|id| ids.of(id).to_string());
+        named.insert((client, role.name), role.role_id);
+    }
+    Ok(named)
 }
 
 pub(super) async fn all_stored(state: &HekatekeyState, org_id: Uuid) -> KcResult<Vec<RoleRow>> {
@@ -260,7 +289,7 @@ async fn create_role(
     body: Value,
 ) -> KcResult<(String, Uuid)> {
     check_not_built_in(realm, container.client_id())?;
-    let body = object(body)?;
+    let body = typed(Kind::Role, body)?;
     let role::Fields {
         name,
         description,
@@ -342,7 +371,7 @@ async fn update_role(
         return Err(built_in_refused());
     };
     check_not_built_in(realm, row.client_id.as_deref())?;
-    let body = object(body)?;
+    let body = typed(Kind::Role, body)?;
     let role::Fields {
         name,
         description,

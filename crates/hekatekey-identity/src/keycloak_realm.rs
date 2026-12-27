@@ -429,20 +429,6 @@ pub fn realm_without_effect(body: &Map<String, Value>) -> Vec<String> {
     out
 }
 
-/// The collections of `body` that hold something.
-pub fn realm_contents(body: &Map<String, Value>) -> Vec<String> {
-    let holds = |value: &Value| match value {
-        Value::Array(items) => !items.is_empty(),
-        Value::Object(members) => !members.is_empty(),
-        other => !other.is_null(),
-    };
-    REALM_COLLECTIONS
-        .iter()
-        .filter(|name| body.get(**name).is_some_and(holds))
-        .map(|name| name.to_string())
-        .collect()
-}
-
 /// The fields and attributes of a client that ask for something this server
 /// does not do.
 pub fn client_without_effect(body: &Map<String, Value>) -> Vec<String> {
@@ -735,8 +721,6 @@ mod tests {
         );
         assert!(realm_refused(&object(json!({ "privateKey": "x" }))).is_some());
         assert!(realm_refused(&object(json!({ "privateKey": null }))).is_none());
-        let body = object(json!({ "users": [], "clients": [{}], "roles": {} }));
-        assert_eq!(realm_contents(&body), ["clients"]);
     }
 
     #[test]

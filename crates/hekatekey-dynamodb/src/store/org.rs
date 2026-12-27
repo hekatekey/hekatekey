@@ -9,11 +9,12 @@ use hekatekey_identity::role::{normalize_role, MemberStatus, Role};
 use hekatekey_identity::rules::{validate_transfer_ownership, MemberStanding};
 use uuid::Uuid;
 
-use super::{federation, group};
+use super::session::{next_event, same_mark};
 use super::{
-    get_array, live, lost_race, member_key, now, org_key, owners, query_org, user_key,
-    user_org_key, user_pk, MAX_RACES,
+    activity_key, get_array, live, lost_race, member_key, now, org_key, owners, query_org,
+    user_key, user_org_key, user_pk, MAX_RACES,
 };
+use super::{federation, group};
 use crate::item::Item;
 use crate::key::Key;
 use crate::table::Table;
@@ -66,7 +67,7 @@ pub(crate) fn membership_from(item: &Item) -> Result<Membership, Error> {
 }
 
 /// How emails are compared.
-fn normalized(email: &str) -> String {
+pub(super) fn normalized(email: &str) -> String {
     email.to_lowercase()
 }
 
@@ -94,12 +95,19 @@ pub(crate) struct NewUser {
     pub put: usize,
     /// `None` without an email.
     pub claim: Option<usize>,
+    /// The mark that there are accounts; `None` when it is there.
+    pub accounts: Option<usize>,
 }
 
 impl NewUser {
     /// Whether the commit failed because the email is taken.
     pub fn email_taken(&self, error: &TxError) -> bool {
         self.claim.is_some_and(|claim| error.failed_at(claim))
+    }
+
+    /// Whether the commit failed because this is not the first account.
+    pub fn not_first(&self, error: &TxError) -> bool {
+        self.accounts.is_some_and(|mark| error.failed_at(mark))
     }
 }
 
@@ -109,12 +117,14 @@ pub(crate) fn accounts_key() -> Key {
     Key::new("DEPLOYMENT", "ACCOUNTS")
 }
 
+/// With `only_first`, the commit also fails if another account came first.
 pub(crate) async fn create_user(
     table: &Table,
     tx: &mut Tx,
     user_id: Uuid,
     email: Option<&str>,
     display_name: Option<&str>,
+    only_first: bool,
 ) -> Result<NewUser, Error> {
     let user = User {
         user_id,
@@ -130,10 +140,19 @@ pub(crate) async fn create_user(
     let put = tx.put(table, item, Some(Expr::absent()));
     let claim = email
         .map(|email| email_sentinel(&[&normalized(email)]).claim(table, tx, &user_id.to_string()));
-    if table.get(accounts_key()).await?.is_none() {
-        tx.put(table, Item::new(accounts_key(), "accounts"), None);
-    }
-    Ok(NewUser { user, put, claim })
+    let accounts = match table.get(accounts_key()).await? {
+        Some(_) => None,
+        None => {
+            let first = only_first.then(Expr::absent);
+            Some(tx.put(table, Item::new(accounts_key(), "accounts"), first))
+        }
+    };
+    Ok(NewUser {
+        user,
+        put,
+        claim,
+        accounts,
+    })
 }
 
 /// Create an organization; the action's condition fails when the id is
@@ -378,7 +397,8 @@ impl OrganizationStore for DynamoOrganizationStore {
         for attempt in 0..MAX_RACES {
             let mut tx = Tx::new();
             let Some(current) = self.table.get(user_key(user_id)).await? else {
-                let new = create_user(&self.table, &mut tx, user_id, email, display_name).await?;
+                let new =
+                    create_user(&self.table, &mut tx, user_id, email, display_name, false).await?;
                 match self.table.commit(tx).await {
                     Ok(()) => return Ok(new.user),
                     // Created meanwhile: update it instead.
@@ -413,6 +433,7 @@ impl OrganizationStore for DynamoOrganizationStore {
             let put = tx.update(&self.table, user_key(user_id), update, Some(unchanged));
             let mut claim = None;
             if old != new {
+                super::password_reset::end_latest(&self.table, &mut tx, user_id).await?;
                 let owner = user_id.to_string();
                 if let Some(old) = &old {
                     email_sentinel(&[old]).release(&self.table, &mut tx, &owner);
@@ -477,7 +498,8 @@ impl OrganizationStore for DynamoOrganizationStore {
             let mut checked = Some(tx);
             let tied = tied_to_member(&self.table, org_id, user_id).await?;
             // Each next to its reverse, and room for the member, the pointer
-            // to them and the count of the owners.
+            // to them, the time their sign-ins ended and the count of the
+            // owners.
             let mut chunks = tied.chunks(MAX_ACTIONS - 4).peekable();
             loop {
                 let chunk = chunks.next().unwrap_or_default();
@@ -501,6 +523,16 @@ impl OrganizationStore for DynamoOrganizationStore {
                 let unchanged = Some(unchanged.value(":at_revision", revision));
                 if last {
                     tx.delete(&self.table, user_org_key(user_id, org_id), None);
+                    // What they proved before does not count when they are
+                    // added again.
+                    let mark = activity_key(org_id, user_id);
+                    let activity = self.table.get(mark.clone()).await?;
+                    let at = next_event(activity.as_ref())?
+                        .0
+                        .max(next_event(Some(&change.member))?.0);
+                    let ended = Expr::new("SET sign_ins_since = :now").value(":now", at);
+                    let same = same_mark(activity.as_ref())?;
+                    tx.update(&self.table, mark, ended, Some(same));
                     tx.delete(&self.table, key, unchanged);
                 } else {
                     // Moved, so that of two removals only one goes on: what
@@ -511,6 +543,7 @@ impl OrganizationStore for DynamoOrganizationStore {
                 match self.table.commit(tx).await {
                     Ok(()) if last => return delete_unreachable(&self.table, user_id).await,
                     Ok(()) => revision += 1,
+                    // Another change, or another event, was first.
                     Err(TxError::Condition(_)) => {
                         backoff(attempt).await;
                         continue 'race;
@@ -537,8 +570,8 @@ impl OrganizationStore for DynamoOrganizationStore {
             role: new_role,
             ..now
         };
-        let was =
-            owners::change_member(&self.table, (org_id, user_id), set_role(new_role), next).await?;
+        let update = |_: &Item| Ok(set_role(new_role));
+        let was = owners::change_member(&self.table, (org_id, user_id), update, next).await?;
         Ok(Membership {
             role: new_role,
             ..membership_from(&was)?
@@ -562,6 +595,7 @@ impl OrganizationStore for DynamoOrganizationStore {
         }
         .value(":status", status.as_str());
         let next = |now| MemberStanding { status, ..now };
+        let update = |_: &Item| Ok(update.clone());
         let was = owners::change_member(&self.table, (org_id, user_id), update, next).await?;
         let was = membership_from(&was)?;
         let joined = (status == MemberStatus::Active).then_some(at);

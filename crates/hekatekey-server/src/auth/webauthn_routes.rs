@@ -45,12 +45,13 @@ use uuid::Uuid;
 
 use hekatekey_identity::lockout::FailedFactor;
 
+use super::evidence::{self, Evidence};
 use super::login_hardening::{
     enforce_rate_limit, is_account_locked, is_locked_at, record, record_credential_failure,
     record_sign_in, turn, ClientContext,
 };
 use super::routes::{
-    active_organizations, me_response, require_same_origin, start_oidc_session, MeResponse,
+    active_organizations, me_response, require_same_origin, start_session, MeResponse, SignedIn,
 };
 use super::{CurrentUser, HekatekeyState};
 use crate::{internal_error, ApiError, ErrorResponse};
@@ -250,12 +251,23 @@ async fn require_recent_sign_in(
                 >= chrono::Utc::now()
         });
     if !recent {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "sign in again to change your passkeys",
-        ));
+        return Err(sign_in_again());
     }
-    Ok(())
+    require_lasting_sign_in(state, user).await
+}
+
+/// And nothing may have ended the account's sign-ins since.
+async fn require_lasting_sign_in(
+    state: &HekatekeyState,
+    user: &CurrentUser,
+) -> Result<(), ApiError> {
+    let evidence =
+        Evidence::by_session(state, user.user_id, user.session_id, Some(user.org_id)).await?;
+    evidence.map(|_| ()).ok_or_else(sign_in_again)
+}
+
+fn sign_in_again() -> ApiError {
+    ApiError::sign_in_again("sign in again to change your passkeys")
 }
 
 /// Start registering a new passkey for the signed-in account.
@@ -268,7 +280,7 @@ async fn require_recent_sign_in(
         (status = 200, description = "Registration challenge and PublicKeyCredentialCreationOptions", body = PasskeyRegisterStartResponse),
         (status = 400, description = "WebAuthn relying party is not configured", body = ErrorResponse),
         (status = 401, description = "Not signed in", body = ErrorResponse),
-        (status = 403, description = "Not a recent, direct sign-in", body = ErrorResponse),
+        (status = 403, description = "Not a direct sign-in, or with the code `sign_in_again` not a recent one", body = ErrorResponse),
     )
 )]
 pub async fn register_passkey_start(
@@ -337,6 +349,7 @@ pub async fn register_passkey_start(
         (status = 201, description = "Passkey registered", body = PasskeyView),
         (status = 400, description = "Invalid attestation, duplicate credential, or expired challenge", body = ErrorResponse),
         (status = 401, description = "Not signed in", body = ErrorResponse),
+        (status = 403, description = "Not a direct sign-in, or with the code `sign_in_again` its sign-ins were ended", body = ErrorResponse),
     )
 )]
 pub async fn register_passkey_finish(
@@ -346,6 +359,7 @@ pub async fn register_passkey_finish(
     Json(body): Json<PasskeyRegisterFinishRequest>,
 ) -> Result<(StatusCode, Json<PasskeyView>), ApiError> {
     super::federated::require_direct_sign_in(&state, &user).await?;
+    require_lasting_sign_in(&state, &user).await?;
     let (rp, _cfg) = resolve_relying_party(&state).await?;
     let label = normalize_label(body.label.as_deref())
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -466,7 +480,7 @@ pub async fn list_passkeys(
     responses(
         (status = 204, description = "Passkey deleted"),
         (status = 401, description = "Not signed in", body = ErrorResponse),
-        (status = 403, description = "Not a recent, direct sign-in", body = ErrorResponse),
+        (status = 403, description = "Not a direct sign-in, or with the code `sign_in_again` not a recent one", body = ErrorResponse),
         (status = 404, description = "No such passkey on this account", body = ErrorResponse),
     )
 )]
@@ -618,7 +632,7 @@ pub async fn login_passkey_start(
     responses(
         (status = 200, description = "Signed in with passkey", body = MeResponse),
         (status = 401, description = "Invalid assertion, unknown/replayed challenge, locked account, or clone detected", body = ErrorResponse),
-        (status = 403, description = "Cross-site request, disabled account, or account has no active organization", body = ErrorResponse),
+        (status = 403, description = "Cross-site request, disabled account, or account has no active organization; with the code `sign_in_again` the sign-in was ended while it was made", body = ErrorResponse),
         (status = 429, description = "Too many requests from this address", body = ErrorResponse),
         (status = 503, description = "Rate limiter unavailable", body = ErrorResponse),
     )
@@ -652,6 +666,8 @@ pub async fn login_passkey_finish(
     let Ok(raw_cred_id) = URL_SAFE_NO_PAD.decode(body.id.trim()) else {
         return Err(unauthorized("invalid passkey assertion"));
     };
+    // Before the passkey is looked up: it may be removed meanwhile.
+    let began_at = evidence::begin(auth).await?;
     let Some(credential) = auth
         .storage
         .webauthn
@@ -805,10 +821,17 @@ pub async fn login_passkey_finish(
         return Err(unauthorized("invalid passkey assertion"));
     }
 
+    // Said only to whoever has the passkey, like the rest.
+    let settled = evidence::settle(auth, &client, user_id, chosen, None, began_at);
+    let Some((evidence, held)) = settled.await? else {
+        return Err(unauthorized("invalid passkey assertion"));
+    };
+
     // Without user verification the passkey is one factor, like a password.
     if !verified.user_verified {
         if let Some(challenge) =
-            super::mfa_routes::begin_mfa_challenge(auth, user_id, chosen, &client).await?
+            super::mfa_routes::begin_mfa_challenge(auth, user_id, chosen, &client, &evidence)
+                .await?
         {
             return Ok(challenge);
         }
@@ -816,7 +839,13 @@ pub async fn login_passkey_finish(
 
     let amr = amr_for_passkey(verified.user_verified);
     let acr = acr_for(&amr).to_string();
-    let session = start_oidc_session(auth, user_id, chosen, &client, now, &amr, false).await?;
+    let signed_in = SignedIn {
+        auth_time: now,
+        amr: amr.clone(),
+        remember_me: false,
+        proof: held,
+    };
+    let session = start_session(auth, user_id, chosen, &client, &signed_in).await?;
     record_sign_in(auth, user_id, chosen, &client, "passkey").await;
     crate::ssf::events::session_established_with_amr(
         auth,

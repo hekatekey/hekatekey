@@ -1039,6 +1039,18 @@ async fn invitations_are_accepted_by_new_and_existing_accounts_once_and_can_be_r
 
     // ── an existing account, signed in ──
     let (token, _) = invite(&app, &owner, "eve@example.com", "admin").await;
+    // They left Acme since this sign-in, which opens no way back into it. The
+    // invitation waits for a new one.
+    let (status, ended) = call(eve.post(accept_url(&token))).await;
+    assert_eq!(status, 403, "{ended}");
+    assert_eq!(ended["code"], "sign_in_again");
+    let still = call(anon.get(preview_url(&token))).await.1;
+    assert_eq!(still["state"], "pending");
+    let again = json!({
+        "email": "eve@example.com", "password": PASSWORD, "organizationId": eve_org,
+    });
+    let (status, me) = call(eve.post(app.url("/auth/login")).json(&again)).await;
+    assert_eq!(status, 200, "{me}");
     let (status, me) = call(eve.post(accept_url(&token))).await;
     assert_eq!(status, 200, "accept with no body while signed in: {me}");
     assert_eq!(me["organization"]["name"], "Acme");
@@ -1606,6 +1618,30 @@ async fn first_account_only_allows_exactly_one_signup() {
     let (_, me) = accept_as_new_account(&app, &token).await;
     assert_eq!(me["organization"]["name"], "First");
 
+    test_db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_account_is_one_even_of_several_at_once() {
+    let Some((pool, test_db)) = isolated_pool("firstofmany").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = spawn(&pool, json!({ "signup": "first-account-only" })).await;
+    let mut signups = tokio::task::JoinSet::new();
+    for n in 0..4 {
+        let request = reqwest::Client::new()
+            .post(app.url("/auth/signup"))
+            .json(&json!({
+                "email": format!("first-{n}@example.com"),
+                "password": PASSWORD,
+                "organizationName": format!("Org {n}"),
+            }));
+        signups.spawn(async move { request.send().await.unwrap().status().as_u16() });
+    }
+    let mut statuses = signups.join_all().await;
+    statuses.sort();
+    assert_eq!(statuses, [201, 403, 403, 403]);
     test_db.cleanup().await;
 }
 

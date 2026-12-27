@@ -28,6 +28,7 @@ pub async fn a_reset_is_found_by_hash_and_redeemed_exactly_once(stores: &Stores)
     let created = store
         .create_password_reset(
             user_id,
+            "ada@example.com",
             &hash_password_reset_token(&token),
             Duration::minutes(60),
         )
@@ -83,6 +84,7 @@ pub async fn a_new_reset_supersedes_the_previous_pending_one(stores: &Stores) {
     let first = store
         .create_password_reset(
             user_id,
+            "ada@example.com",
             &hash_password_reset_token("first"),
             Duration::minutes(60),
         )
@@ -91,6 +93,7 @@ pub async fn a_new_reset_supersedes_the_previous_pending_one(stores: &Stores) {
     let others = store
         .create_password_reset(
             other_user,
+            "bob@example.com",
             &hash_password_reset_token("bob"),
             Duration::minutes(60),
         )
@@ -99,6 +102,7 @@ pub async fn a_new_reset_supersedes_the_previous_pending_one(stores: &Stores) {
     let second = store
         .create_password_reset(
             user_id,
+            "ada@example.com",
             &hash_password_reset_token("second"),
             Duration::minutes(60),
         )
@@ -141,6 +145,7 @@ pub async fn an_expired_reset_cannot_be_redeemed(stores: &Stores) {
     let expired = store
         .create_password_reset(
             user_id,
+            "ada@example.com",
             &hash_password_reset_token("old"),
             Duration::seconds(-1),
         )
@@ -173,6 +178,7 @@ pub async fn requests_are_counted_per_user_within_the_window(stores: &Stores) {
         store
             .create_password_reset(
                 user_id,
+                "ada@example.com",
                 &hash_password_reset_token(&format!("t{i}")),
                 Duration::minutes(60),
             )
@@ -209,6 +215,7 @@ pub async fn a_reset_for_an_unknown_user_is_not_found(stores: &Stores) {
     let err = store
         .create_password_reset(
             Uuid::now_v7(),
+            "ada@example.com",
             &hash_password_reset_token("x"),
             Duration::minutes(60),
         )
@@ -230,6 +237,7 @@ pub async fn concurrent_requests_leave_exactly_one_pending_reset(stores: &Stores
             store
                 .create_password_reset(
                     user_id,
+                    "ada@example.com",
                     &hash_password_reset_token(&format!("c{i}")),
                     Duration::minutes(60),
                 )
@@ -260,7 +268,9 @@ pub async fn a_reset_is_given_back_unless_there_is_a_newer_one(stores: &Stores) 
         let store = store.clone();
         async move {
             let ttl = Duration::minutes(60);
-            let reset = store.create_password_reset(user_id, &hash, ttl).await;
+            let reset = store
+                .create_password_reset(user_id, "ada@example.com", &hash, ttl)
+                .await;
             reset.unwrap().reset_id
         }
     };
@@ -276,4 +286,76 @@ pub async fn a_reset_is_given_back_unless_there_is_a_newer_one(stores: &Stores) 
     assert!(store.mark_password_reset_used(second).await.unwrap());
     let unknown = store.unmark_password_reset_used(Uuid::now_v7()).await;
     assert!(!unknown.unwrap());
+}
+
+/// A link is for the address it was mailed to.
+pub async fn a_reset_ends_when_the_account_gets_another_email(stores: &Stores) {
+    let store = stores.password_resets.clone();
+    let user_id = seed_user(stores, "ada@example.com").await;
+    let hour = Duration::minutes(60);
+    let create = async |email: &str, token: &str| {
+        let hash = hash_password_reset_token(token);
+        store
+            .create_password_reset(user_id, email, &hash, hour)
+            .await
+    };
+    let becomes = async |email: Option<&str>| {
+        let written = stores.orgs.upsert_user(user_id, email, Some("Ada")).await;
+        written.unwrap();
+    };
+    let other = create("bob@example.com", "other").await.unwrap_err();
+    assert_eq!(other.status_code(), 404, "not the account's address");
+    let made = create("Ada@Example.com", "one").await.unwrap();
+    assert_eq!(made.email, "Ada@Example.com");
+
+    // Another name, or another case, is no other address.
+    becomes(Some("ada@example.com")).await;
+    becomes(Some("ADA@example.com")).await;
+    assert!(store.mark_password_reset_used(made.reset_id).await.unwrap());
+    becomes(Some("lovelace@example.com")).await;
+    // Neither the new address nor the old one again brings it back.
+    becomes(Some("ada@example.com")).await;
+    let given_back = store.unmark_password_reset_used(made.reset_id).await;
+    assert!(!given_back.unwrap());
+
+    let made = create("ada@example.com", "two").await.unwrap();
+    becomes(Some("lovelace@example.com")).await;
+    assert!(!store.mark_password_reset_used(made.reset_id).await.unwrap());
+    let found = store
+        .get_password_reset_by_token_hash(&made.token_hash)
+        .await;
+    let state = password_reset_state(&found.unwrap(), Utc::now());
+    assert_eq!(state, PasswordResetState::Superseded);
+    let made = create("lovelace@example.com", "three").await.unwrap();
+    becomes(None).await;
+    assert!(!store.mark_password_reset_used(made.reset_id).await.unwrap());
+    let made = create("ada@example.com", "four").await.unwrap();
+    assert!(store.mark_password_reset_used(made.reset_id).await.unwrap());
+}
+
+/// Whichever is first, no link to the old address is left.
+pub async fn a_reset_and_another_email_at_once_leave_no_link(stores: &Stores) {
+    for round in 0..8 {
+        let user_id = seed_user(stores, &format!("old{round}@example.com")).await;
+        let (old, new) = (
+            format!("old{round}@example.com"),
+            format!("new{round}@example.com"),
+        );
+        let hash = hash_password_reset_token(&format!("race{round}"));
+        let made = stores.password_resets.create_password_reset(
+            user_id,
+            &old,
+            &hash,
+            Duration::minutes(60),
+        );
+        let changed = stores.orgs.upsert_user(user_id, Some(&new), None);
+        let (made, changed) = tokio::join!(made, changed);
+        changed.unwrap();
+        if let Ok(made) = made {
+            let used = stores
+                .password_resets
+                .mark_password_reset_used(made.reset_id);
+            assert!(!used.await.unwrap(), "round {round}");
+        }
+    }
 }

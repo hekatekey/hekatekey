@@ -62,6 +62,21 @@ pub struct SamlProviderSettings {
     pub group_mappings: Vec<GroupMapping>,
     /// Where its metadata is read from.
     pub metadata: Option<MetadataSource>,
+    /// What tells its users apart.
+    pub principal: SamlPrincipal,
+}
+
+/// Where an assertion says which user of the provider it is about.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SamlPrincipal {
+    /// In the `NameID` of its subject.
+    #[default]
+    Subject,
+    /// In the attribute with this `Name`.
+    Attribute(String),
+    /// In the attribute with this `FriendlyName`.
+    FriendlyAttribute(String),
 }
 
 /// Members of the provider's group `value` are in group `group_id` here.
@@ -144,6 +159,16 @@ pub struct UpdateSamlIdentityProvider {
     /// When to read the metadata URL again, if there is one.
     pub metadata_refresh_at: Option<DateTime<Utc>>,
     pub metadata_signed: bool,
+}
+
+impl UpdateSamlIdentityProvider {
+    /// Whether a subject of `provider` still is the same person after this.
+    /// If not, the links are somebody else's: number 5 of one entity, or of
+    /// one attribute, is not number 5 of another.
+    pub fn keeps_subjects(&self, provider: &SamlIdentityProvider) -> bool {
+        self.entity_id == provider.entity_id
+            && self.settings.principal == provider.settings.principal
+    }
 }
 
 /// A downstream SAML 2.0 Service Provider client configured for an organization
@@ -435,12 +460,34 @@ pub struct ValidatedSamlAssertion {
     pub display_name: Option<String>,
     pub groups: Vec<String>,
     pub attributes: BTreeMap<String, Vec<String>>,
+    /// The same values by the `FriendlyName` of their attribute.
+    pub friendly_attributes: BTreeMap<String, Vec<String>>,
     /// When the provider authenticated the user, if it says so.
     pub authn_instant: Option<DateTime<Utc>>,
     pub not_on_or_after: DateTime<Utc>,
     /// Until when this very assertion passes validation, clock skew included:
     /// how long its id must be remembered.
     pub accepted_until: DateTime<Utc>,
+}
+
+/// The longest subject of an assertion. SAML gives a persistent `NameID` 256
+/// characters (Core, 8.3.7).
+pub const MAX_SUBJECT_BYTES: usize = 1024;
+
+impl ValidatedSamlAssertion {
+    /// The user, by what `principal` names. `None` when the assertion does
+    /// not have it, or has more than one value for it, and when it is blank
+    /// or longer than [`MAX_SUBJECT_BYTES`].
+    pub fn principal(&self, principal: &SamlPrincipal) -> Option<&str> {
+        let values = match principal {
+            SamlPrincipal::Subject => std::slice::from_ref(&self.name_id),
+            SamlPrincipal::Attribute(name) => self.attributes.get(name)?,
+            SamlPrincipal::FriendlyAttribute(name) => self.friendly_attributes.get(name)?,
+        };
+        let (first, rest) = values.split_first()?;
+        let usable = !first.trim().is_empty() && first.len() <= MAX_SUBJECT_BYTES;
+        (usable && rest.iter().all(|value| value == first)).then_some(first)
+    }
 }
 
 /// Parsed SAML 2.0 `<samlp:AuthnRequest>` received by HekateKey when acting as IdP.

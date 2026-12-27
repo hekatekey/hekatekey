@@ -139,6 +139,75 @@ pub fn password_reset_email(to: &str, link: &str, ttl_minutes: i64) -> EmailMess
     }
 }
 
+/// The email with the code that proves an address.
+pub fn verification_email(to: &str, code: &str, ttl_minutes: i64) -> EmailMessage {
+    let text_body = format!(
+        "Your verification code is {code}\n\n\
+         Type it on the page that asked for it. It expires in {ttl_minutes} minutes.\n\n\
+         If you did not ask for this, ignore this email."
+    );
+    let html_body = format!(
+        "<p>Your verification code is <strong>{}</strong></p>\
+         <p>Type it on the page that asked for it. It expires in {ttl_minutes} minutes.</p>\
+         <p>If you did not ask for this, ignore this email.</p>",
+        html_escape(code)
+    );
+    EmailMessage {
+        to: to.to_string(),
+        subject: "Verify your email".to_string(),
+        text_body,
+        html_body: Some(html_body),
+    }
+}
+
+/// What an organization asks of a member, `actions` as they read, when they
+/// next sign in; and a link to choose a new password, good for some minutes,
+/// if it asks for one.
+pub fn required_actions_email(
+    to: &str,
+    organization_name: &str,
+    actions: &[&str],
+    new_password: Option<(&str, i64)>,
+) -> EmailMessage {
+    let text_list: String = actions.iter().map(|a| format!("- {a}\n")).collect();
+    let html_list: String = actions
+        .iter()
+        .map(|a| format!("<li>{}</li>", html_escape(a)))
+        .collect();
+    let text_body = format!(
+        "{organization_name} asks you to complete the following the next time you sign in \
+         to one of its applications:\n\n{text_list}"
+    );
+    let html_body = format!(
+        "<p>{} asks you to complete the following the next time you sign in to one of its \
+         applications:</p><ul>{html_list}</ul>",
+        html_escape(organization_name)
+    );
+    let (text_link, html_link) = match new_password {
+        None => Default::default(),
+        Some((link, minutes)) => (
+            format!(
+                "\nIt also asks you to choose a new password here:\n{link}\n\n\
+                 This link works once and expires in {minutes} minutes. Using it signs the \
+                 account out everywhere.\n"
+            ),
+            format!(
+                "<p>It also asks you to <a href=\"{}\">choose a new password</a>.</p>\
+                 <p>This link works once and expires in {minutes} minutes. Using it signs the \
+                 account out everywhere.</p>",
+                html_escape(link)
+            ),
+        ),
+    };
+    let (text_body, html_body) = (text_body + &text_link, html_body + &html_link);
+    EmailMessage {
+        to: to.to_string(),
+        subject: "Your account needs your attention".to_string(),
+        text_body,
+        html_body: Some(html_body),
+    }
+}
+
 /// The invitation email. `link` already carries the token.
 pub fn invitation_email(
     to: &str,

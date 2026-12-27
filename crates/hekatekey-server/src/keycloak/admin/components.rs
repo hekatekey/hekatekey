@@ -116,6 +116,44 @@ fn representation(stored: &StoredComponent, org_id: Uuid) -> Value {
     value
 }
 
+/// The realm's components as an export has them: by the type of their
+/// provider, each with its own under it.
+pub(super) async fn export(state: &HekatekeyState, realm: &Realm) -> KcResult<Map<String, Value>> {
+    let mut out = Map::new();
+    let Some(store) = &state.storage.directories else {
+        return Ok(out);
+    };
+    let all = store.components(realm.org_id).await?;
+    add_exported(&mut out, &all, None, realm.org_id);
+    Ok(out)
+}
+
+fn add_exported(
+    out: &mut Map<String, Value>,
+    all: &[StoredComponent],
+    parent: Option<&str>,
+    org_id: Uuid,
+) {
+    let own = |stored: &&StoredComponent| stored.component.parent_id.as_deref() == parent;
+    for stored in all.iter().filter(own) {
+        let mut shown = representation(stored, org_id);
+        if let Some(shown) = shown.as_object_mut() {
+            shown.remove("parentId");
+            shown.remove("providerType");
+            let mut under = Map::new();
+            if parent.is_none() {
+                add_exported(&mut under, all, Some(&stored.component.id), org_id);
+            }
+            shown.insert("subComponents".into(), Value::Object(under));
+        }
+        let kind = stored.component.provider_type.clone();
+        let of_kind = out.entry(kind).or_insert_with(|| json!([]));
+        if let Some(of_kind) = of_kind.as_array_mut() {
+            of_kind.push(shown);
+        }
+    }
+}
+
 /// The directory `component` would be with `mappers`, or why not. A stored
 /// password does not have to be opened for that.
 fn check(
@@ -216,27 +254,33 @@ const SCHEDULE: [&str; 8] = [
 ];
 
 /// A directory signs in whoever it vouches for. So a caller with less than
-/// the whole realm may not add one, nor change more than [`SCHEDULE`], as
-/// with identity providers.
+/// the whole realm may not add one, and only an owner or admin changes more
+/// than [`SCHEDULE`], as with identity providers.
 fn check_trust(
     admin: &Admin,
     before: Option<&Component>,
     after: &Component,
     new_password: bool,
 ) -> KcResult<()> {
-    let of = |component: &Component| {
-        let mut config = component.config.clone();
-        config.retain(|key, _| !SCHEDULE.contains(&key.as_str()));
-        config
+    // The same but for its schedule and the setting `but`.
+    let same = |but: &str| {
+        let of = |component: &Component| {
+            let mut config = component.config.clone();
+            config.retain(|key, _| key != but && !SCHEDULE.contains(&key.as_str()));
+            config
+        };
+        !new_password && before.is_some_and(|before| of(before) == of(after))
     };
-    let trusted = before
-        .is_some_and(|before| before.is_directory() && !new_password && of(before) == of(after));
-    if trusted {
+    if before.is_some_and(Component::is_directory) && same("") {
         return Ok(());
     }
+    if before.is_some_and(Component::is_directory) {
+        admin.check_vouching()?;
+    }
     admin.check_everything()?;
-    // One that is turned off can be left as it is.
-    if after.is_directory() && !crate::ldap::is_disabled(after) {
+    // One that was trusted can be turned off, otherwise as it was.
+    let turned_off = crate::ldap::is_disabled(after) && same("enabled");
+    if after.is_directory() && !turned_off {
         check_email_trust(admin, after)?;
     }
     Ok(())
@@ -381,7 +425,6 @@ pub(super) async fn update(
     let (mut next, password) = parse(body, org_id)?;
     let password = password.filter(|password| password.as_str() != MASKED_SECRET);
     let old = &stored.component;
-    check_trust(&admin, Some(old), &next, password.is_some())?;
     let same = |new: &str, old: &str| new.is_empty() || new == old;
     if !same(&next.id, &id)
         || !same(&next.provider_id, &old.provider_id)
@@ -396,6 +439,7 @@ pub(super) async fn update(
     next.provider_id.clone_from(&old.provider_id);
     next.provider_type.clone_from(&old.provider_type);
     next.parent_id.clone_from(&old.parent_id);
+    check_trust(&admin, Some(old), &next, password.is_some())?;
     if next.name.is_empty() {
         next.name.clone_from(&old.name);
     }
@@ -558,6 +602,9 @@ pub(super) async fn delete(
             return Err(changed_meanwhile());
         }
         remove_members(&state, &admin, &realm, client, &id).await?;
+    } else if let Some(parent) = &stored.component.parent_id {
+        let (parent, _) = find(&state, org_id, parent).await?;
+        check_email_trust(&admin, &parent.component)?;
     }
     if !store(&state)?.delete_component(org_id, &id).await? {
         return Err(not_found());
@@ -906,6 +953,7 @@ pub(super) async fn release_name(
         keep_passwords: 0,
         account_email: AccountEmail::Set(None),
         account_display_name: None,
+        required_actions: Vec::new(),
     };
     let written = scim.update_user(org_id, user, current.revision, &write);
     written.await.map_err(|e| match e {

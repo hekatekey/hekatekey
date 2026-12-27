@@ -79,7 +79,9 @@ chrono-tz = { version = "0.10", default-features = false }
 base64 = "0.22"
 sha2 = "0.10"
 form_urlencoded = "1"
-minijinja = { version = "2", default-features = false, features = ["builtins", "serde", "debug", "fuel", "adjacent_loop_items", "macros", "multi_template", "std_collections"] }
+# `unstable_machinery` (the syntax tree, for `ui/template_language.rs`) may
+# change in any minor version.
+minijinja = { version = "~2.24", default-features = false, features = ["builtins", "serde", "debug", "fuel", "adjacent_loop_items", "multi_template", "std_collections", "unstable_machinery"] }
 scraper = { version = "0.24", default-features = false }
 cssparser = "0.35"
 reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "rustls-tls-webpki-roots-no-provider"] }

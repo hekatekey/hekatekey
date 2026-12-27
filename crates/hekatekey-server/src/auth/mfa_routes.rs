@@ -28,7 +28,6 @@ use chrono::{DateTime, Utc};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::mfa::{otpauth_url_for, SecondFactorCode, DEFAULT_BACKUP_CODE_COUNT};
 use hekatekey_identity::mfa_challenge::{generate_challenge_token, hash_challenge_token};
-use hekatekey_identity::role::MemberStatus;
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -36,14 +35,12 @@ use uuid::Uuid;
 
 use hekatekey_identity::lockout::FailedFactor;
 
+use super::evidence::{self, Evidence, Held};
 use super::login_hardening::{
     enforce_rate_limit, is_account_locked, record, record_credential_failure, record_sign_in, turn,
     ClientContext,
 };
-use super::routes::{
-    active_organizations, me_response, password_authentication, require_same_origin, start_session,
-    with_session,
-};
+use super::routes::{me_response, require_same_origin, start_session, with_session, SignedIn};
 use super::{CurrentUser, HekatekeyState};
 use crate::ldap::password::{self, Turn};
 use crate::{internal_error, ApiError, ErrorResponse};
@@ -242,10 +239,13 @@ async fn require_step_up(
     }))
 }
 
-async fn fresh_backup_codes(auth: &HekatekeyState, user_id: Uuid) -> Result<Vec<String>, ApiError> {
+async fn fresh_backup_codes(
+    auth: &HekatekeyState,
+    user: &CurrentUser,
+) -> Result<Vec<String>, ApiError> {
     auth.hardening
         .mfa
-        .generate_backup_codes(user_id, DEFAULT_BACKUP_CODE_COUNT)
+        .generate_backup_codes(user.user_id, DEFAULT_BACKUP_CODE_COUNT)
         .await
         .map_err(|e| internal_error("generating backup codes", e))
 }
@@ -258,6 +258,7 @@ pub(crate) async fn begin_mfa_challenge(
     user_id: Uuid,
     org_id: Uuid,
     client: &ClientContext,
+    evidence: &Evidence,
 ) -> Result<Option<Response>, ApiError> {
     let enabled = auth
         .hardening
@@ -277,6 +278,8 @@ pub(crate) async fn begin_mfa_challenge(
             org_id,
             &hash_challenge_token(&token),
             auth.org_settings(org_id).await?.hardening.mfa_challenge_ttl,
+            evidence.began_at(),
+            evidence.password().0,
         )
         .await
         .map_err(|e| internal_error("starting an MFA challenge", e))?;
@@ -309,7 +312,7 @@ pub(crate) async fn begin_mfa_challenge(
     responses(
         (status = 200, description = "Signed in", body = super::routes::MeResponse),
         (status = 401, description = "Wrong code, or the challenge is unknown, used or expired", body = ErrorResponse),
-        (status = 403, description = "Cross-site, or the account no longer belongs to any organization", body = ErrorResponse),
+        (status = 403, description = "Cross-site, or the account no longer belongs to any organization; with the code `sign_in_again` the sign-in has ended", body = ErrorResponse),
         (status = 429, description = "Too many attempts from this address or against this account", body = ErrorResponse),
         (status = 503, description = "The rate limiter is unavailable, or the server is sealed; nothing was checked", body = ErrorResponse),
     )
@@ -335,6 +338,10 @@ pub async fn verify_mfa(
         return Err(invalid());
     };
     let user_id = challenge.user_id;
+    let Some(held) = Held::by_challenge(auth, &challenge).await? else {
+        evidence::record_ended(auth, &client, user_id, Some(challenge.org_id)).await;
+        return Err(invalid());
+    };
 
     let _turn = turn(auth, user_id).await;
     if is_account_locked(auth, user_id, Some(challenge.org_id)).await? {
@@ -385,27 +392,9 @@ pub async fn verify_mfa(
         return Err(invalid());
     }
 
-    // Membership may have changed in the minutes since the password step.
-    let still_member = auth
-        .orgs
-        .get_membership(challenge.org_id, user_id)
-        .await
-        .is_ok_and(|membership| membership.status == MemberStatus::Active);
-    let org_id = if still_member {
-        challenge.org_id
-    } else {
-        active_organizations(auth, user_id)
-            .await?
-            .first()
-            .map(|organization| organization.organization_id)
-            .ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::FORBIDDEN,
-                    "this account does not belong to any organization".to_string(),
-                )
-            })?
-    };
-
+    // Where the password was accepted, and nowhere else: whoever is no longer
+    // a member there is refused with the rest.
+    let org_id = challenge.org_id;
     record(
         auth,
         client
@@ -415,15 +404,8 @@ pub async fn verify_mfa(
             .metadata(serde_json::json!({ "method": method })),
     )
     .await;
-    let session = start_session(
-        auth,
-        user_id,
-        org_id,
-        &client,
-        &password_authentication(Some(method)),
-        false,
-    )
-    .await?;
+    let signed_in = SignedIn::by_password(Some(method), held);
+    let session = start_session(auth, user_id, org_id, &client, &signed_in).await?;
     record_sign_in(auth, user_id, org_id, &client, method).await;
     crate::ssf::events::session_established(
         auth,
@@ -572,27 +554,39 @@ pub async fn confirm_mfa(
             ),
             _ => mfa_error(auth, "confirming MFA enrollment", e),
         })?;
-    let backup_codes = fresh_backup_codes(auth, user.user_id).await?;
+    let backup_codes = fresh_backup_codes(auth, &user).await?;
+    enrolled(auth, &client, user.user_id, user.org_id, backup_codes.len()).await;
+    Ok(Json(BackupCodes { backup_codes }))
+}
+
+/// Tell the audit log and the event streams that `user_id` turned on an
+/// authenticator app.
+pub(crate) async fn enrolled(
+    auth: &HekatekeyState,
+    client: &ClientContext,
+    user_id: Uuid,
+    org_id: Uuid,
+    backup_codes: usize,
+) {
     record(
         auth,
         client
             .event(AuditEventType::MfaEnrolled)
-            .org(user.org_id)
-            .actor_user(user.user_id)
-            .metadata(serde_json::json!({ "method": "totp", "backupCount": backup_codes.len() })),
+            .org(org_id)
+            .actor_user(user_id)
+            .metadata(serde_json::json!({ "method": "totp", "backupCount": backup_codes })),
     )
     .await;
     crate::ssf::events::credential_changed(
         auth,
-        user.user_id,
+        user_id,
         CredentialType::App,
         CredentialChangeType::Create,
         InitiatingEntity::User,
         "An authenticator app was enrolled",
     )
     .await;
-    crate::ssf::events::assurance_changed(auth, user.user_id, 1, 2).await;
-    Ok(Json(BackupCodes { backup_codes }))
+    crate::ssf::events::assurance_changed(auth, user_id, 1, 2).await;
 }
 
 /// Turn MFA off. Needs the current password or a current code.
@@ -678,7 +672,7 @@ pub async fn regenerate_backup_codes(
         ));
     }
     require_step_up(auth, &user, &body, &client, true).await?;
-    let backup_codes = fresh_backup_codes(auth, user.user_id).await?;
+    let backup_codes = fresh_backup_codes(auth, &user).await?;
     record(
         auth,
         client

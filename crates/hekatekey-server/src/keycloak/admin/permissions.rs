@@ -81,6 +81,8 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         "" => Need::Each(&[&[ManageRealm]]),
         "/keys" => Need::Each(&[READ_REALM]),
         "/push-revocation" => Need::Each(&[&[ManageRealm]]),
+        // The handlers ask for the whole realm (`Admin::check_everything`).
+        "/partialImport" | "/partial-export" => Need::Each(&[&[ManageRealm]]),
         "/client-session-stats" => Need::Each(&[READ_REALM]),
         "/sessions/{session}" | "/logout-all" => Need::Each(&[&[ManageUsers]]),
         "/attack-detection/brute-force/users" | "/attack-detection/brute-force/users/{id}" => {
@@ -106,7 +108,12 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
             either(&[READ_CLIENTS], &[&[ManageClients]])
         }
         // users
-        "/users/profile" | "/users/profile/metadata" => either(
+        "/authentication/required-actions"
+        | "/authentication/required-actions/{alias}"
+        | "/authentication/required-actions/{alias}/raise-priority"
+        | "/authentication/required-actions/{alias}/lower-priority"
+        | "/users/profile"
+        | "/users/profile/metadata" => either(
             &[&[ViewRealm, ManageRealm, QueryUsers, ViewUsers, ManageUsers]],
             &[&[ManageRealm]],
         ),
@@ -245,6 +252,11 @@ impl Admin {
         ))
     }
 
+    /// Whether the caller holds only `realm-management` roles, not full organization administration.
+    pub(super) fn is_limited(&self) -> bool {
+        matches!(self.access, Access::Limited(_))
+    }
+
     /// Whether the caller meets `need` in their own organization.
     pub(super) fn meets(&self, need: Need) -> bool {
         match &self.access {
@@ -300,6 +312,16 @@ impl Admin {
         match &self.access {
             Access::Full => Ok(()),
             Access::Limited(held) if held.covers_all() => Ok(()),
+            Access::Limited(_) => Err(exceeds()),
+        }
+    }
+
+    /// Refuse what changes who vouches for the realm's owners and admins to
+    /// everyone else, whatever admin roles they hold: signing in through it,
+    /// they would be them.
+    pub(super) fn check_vouching(&self) -> KcResult<()> {
+        match &self.access {
+            Access::Full => Ok(()),
             Access::Limited(_) => Err(exceeds()),
         }
     }

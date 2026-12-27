@@ -25,8 +25,10 @@
 pub mod admin;
 pub mod assets;
 pub mod css;
+pub(crate) mod email_code;
 pub mod i18n;
 pub mod render;
 pub mod required_action;
+pub(crate) mod template_language;
 pub mod templates;
 pub mod theme;

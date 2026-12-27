@@ -1,4 +1,7 @@
 use super::*;
+use crate::auth::evidence::{self, Evidence};
+use crate::auth::required_actions;
+use crate::auth::routes::{try_start_session, SignedIn};
 
 // ── first pair from a session ────────────────────────────────────────────
 
@@ -49,6 +52,7 @@ pub async fn session_token(
     if cookie_session != Some(user.session_id) {
         return Err(unauthorized().into());
     }
+    required_actions::require_none(auth, user.org_id, user.user_id).await?;
     let session = auth
         .sessions
         .get_session(user.session_id)
@@ -944,6 +948,11 @@ pub(crate) async fn operator_password_grant(
     let known = crate::auth::sign_in_name::resolve(auth, None, username)
         .await
         .map_err(TokenRouteError::Api)?;
+    let began_at = evidence::begin(auth).await?;
+    let before = match &known {
+        Some(user) => Some(Evidence::of(auth, user.user_id).await?),
+        None => None,
+    };
     let Some(user) = login_hardening::check_password(auth, username, known, None, password, client)
         .await
         .map_err(TokenRouteError::Api)?
@@ -980,8 +989,27 @@ pub(crate) async fn operator_password_grant(
         .into());
     }
     let organizations = crate::auth::routes::active_organizations(auth, user.user_id).await?;
-    let Some(org_id) = organizations.first().map(|o| o.organization_id) else {
+    if organizations.is_empty() {
         return Err(OAuthError::invalid_grant("this account belongs to no organization").into());
+    }
+    // The first that asks nothing of them: what one organization asks of its
+    // members does not keep an operator out of the deployment. Except a new
+    // password or factor that somebody told them to set.
+    let mut open = None;
+    let mut asked = Vec::new();
+    for organization in &organizations {
+        let org_id = organization.organization_id;
+        let there = required_actions::outstanding(auth, org_id, user.user_id).await?;
+        if there.is_empty() {
+            open = open.or(Some(org_id));
+        }
+        asked.extend(there.into_iter().map(|action| (org_id, action)));
+    }
+    if required_actions::credentials_demanded(auth, user.user_id, &asked).await? {
+        open = None;
+    }
+    let Some(org_id) = open else {
+        return Err(OAuthError::invalid_grant(required_actions::NOT_SET_UP).into());
     };
     let membership = auth
         .orgs
@@ -989,15 +1017,16 @@ pub(crate) async fn operator_password_grant(
         .await
         .map_err(|e| internal_error("reading a membership", e))?;
     let config = unsealed(auth, Some(org_id)).await?;
-    let session = crate::auth::routes::start_session(
-        auth,
-        user.user_id,
-        org_id,
-        client,
-        &crate::auth::routes::password_authentication(None),
-        false,
-    )
-    .await?;
+    // The password may have been replaced while it was being checked.
+    let settled = evidence::settle(auth, client, user.user_id, org_id, before, began_at);
+    let Some((_, held)) = settled.await? else {
+        return Err(OAuthError::invalid_grant("Invalid user credentials").into());
+    };
+    let signed_in = SignedIn::by_password(None, held);
+    let Some(session) = try_start_session(auth, user.user_id, org_id, client, &signed_in).await?
+    else {
+        return Err(OAuthError::invalid_grant("Invalid user credentials").into());
+    };
     login_hardening::record_sign_in(auth, user.user_id, org_id, client, "password").await;
     let session_row = auth
         .sessions

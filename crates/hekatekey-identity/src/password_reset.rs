@@ -36,6 +36,8 @@ use hekatekey_core::Error;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::session::{PasswordSeen, Proof};
+
 /// How long a reset link stays usable unless a host picks otherwise. One
 /// hour is the ceiling OWASP ASVS and NIST 800-63B guidance converge on for
 /// an emailed recovery secret.
@@ -56,6 +58,8 @@ pub const PASSWORD_RESET_TOKEN_LEN: usize = 64;
 pub struct PasswordReset {
     pub reset_id: Uuid,
     pub user_id: Uuid,
+    /// The address the link was mailed to.
+    pub email: String,
     /// SHA-256 of the token, as hex — see [`hash_password_reset_token`].
     /// Not a secret (the token has 256 bits of entropy), but also never
     /// something an API needs to return.
@@ -63,8 +67,22 @@ pub struct PasswordReset {
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub used_at: Option<DateTime<Utc>>,
-    /// Set when a newer reset was requested for the same user.
+    /// Set when a newer reset was requested for the same user, or the
+    /// account's email became another one.
     pub superseded_at: Option<DateTime<Utc>>,
+    /// When the password was set that it is to replace, if there was one.
+    pub password_set_at: Option<DateTime<Utc>>,
+}
+
+impl PasswordReset {
+    /// It holds as long as a sign-in from when it was created would.
+    pub fn proof(&self) -> Proof {
+        Proof {
+            began_at: self.created_at,
+            password: Some(PasswordSeen(self.password_set_at)),
+            own_event: None,
+        }
+    }
 }
 
 /// Where a reset is in its lifecycle as of a given instant.
@@ -164,15 +182,20 @@ pub fn password_reset_path(token: &str) -> String {
 /// [`crate::credential`]).
 #[async_trait]
 pub trait PasswordResetStore: Send + Sync {
-    /// Record a pending reset for `user_id`, valid for `ttl`, and supersede
+    /// Record a pending reset for `user_id`, mailed to `email` and valid for
+    /// `ttl`, and supersede
     /// every earlier pending reset of that user — atomically, so a user
     /// never has two usable links at once, even under concurrent requests.
     /// `token_hash` must be the output of [`hash_password_reset_token`].
-    /// Errors with [`Error::NotFound`] if the user doesn't
-    /// exist.
+    /// Errors with [`Error::NotFound`] if the user doesn't exist or has
+    /// another email by now (whatever the case; an account without one takes
+    /// any). A write that gives the account another email supersedes its
+    /// resets with it, used ones too, so that none is given back. The reset
+    /// keeps when the password it is to replace was set.
     async fn create_password_reset(
         &self,
         user_id: Uuid,
+        email: &str,
         token_hash: &str,
         ttl: Duration,
     ) -> Result<PasswordReset, Error>;
@@ -218,11 +241,13 @@ mod tests {
         PasswordReset {
             reset_id: Uuid::nil(),
             user_id: Uuid::nil(),
+            email: "a@x.test".to_string(),
             token_hash: hash_password_reset_token("t"),
             created_at: now,
             expires_at: now + expires_in,
             used_at: used.then_some(now),
             superseded_at: superseded.then_some(now),
+            password_set_at: None,
         }
     }
 

@@ -74,6 +74,7 @@ pub fn storage(pool: PgPool) -> Storage {
         keycloak_importer: Some(Arc::new(PgKeycloakImporter::new(pool.clone()))),
         installer: Arc::new(PgInstaller::new(pool.clone())),
         directories: Some(Arc::new(PgDirectoryStore::new(pool.clone()))),
+        required_actions: Some(Arc::new(PgRequiredActionStore::new(pool.clone()))),
         diagnostics: Arc::new(PgDiagnostics::new(pool.clone())),
         pruner: Arc::new(PgPruner::new(pool)),
     }
@@ -190,6 +191,10 @@ impl OidcStore for PgOidcStore {
 
     async fn set_email_verified(&self, user_id: Uuid, verified: bool) -> Result<(), Error> {
         PgOidcStore::set_email_verified(self, user_id, verified).await
+    }
+
+    async fn verify_email(&self, user_id: Uuid, address: &str) -> Result<bool, Error> {
+        PgOidcStore::verify_email(self, user_id, address).await
     }
 
     async fn organization_by_slug(&self, slug: &str) -> Result<Option<(Uuid, String)>, Error> {
@@ -574,6 +579,15 @@ impl Provisioner for PgProvisioner {
             organization_id,
         )
         .await
+    }
+
+    async fn create_first_account_with_organization(
+        &self,
+        account: NewAccount<'_>,
+        organization_name: &str,
+    ) -> Result<Option<(User, Organization, Membership)>, Error> {
+        PgProvisioner::create_first_account_with_organization(self, account, organization_name)
+            .await
     }
 
     async fn create_account_from_invitation(

@@ -23,23 +23,23 @@ use hekatekey_identity::authorization_details::{
     display_value, entry_type, flatten, parse, parse_value, DetailsError, Registry,
 };
 use hekatekey_identity::oauth_client::OAuthClient;
-use minijinja::{AutoEscape, Environment, UndefinedBehavior};
+use minijinja::Environment;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::state::HekatekeyState;
+use crate::ui::template_language;
 use crate::ApiError;
 
 /// Template instructions one title may spend.
 const TITLE_FUEL: u64 = 5_000;
 /// Longest rendered title shown.
 const MAX_TITLE_CHARS: usize = 200;
+/// Longest title a template may produce; a longer one is not shown.
+const MAX_TITLE_BYTES: usize = 64 * 1024;
 
 fn title_environment() -> Environment<'static> {
-    let mut env = Environment::new();
-    env.set_auto_escape_callback(|_| AutoEscape::None);
-    env.set_undefined_behavior(UndefinedBehavior::Lenient);
-    env.set_fuel(Some(TITLE_FUEL));
+    let mut env = template_language::environment(TITLE_FUEL);
     env.set_recursion_limit(8);
     env
 }
@@ -50,6 +50,7 @@ pub(crate) fn compile_title(source: &str) -> Result<(), String> {
         return Err("at most 1000 characters".to_string());
     }
     let env = title_environment();
+    template_language::check_inline(source)?;
     env.template_from_str(source)
         .map(|_| ())
         .map_err(|e| e.to_string())
@@ -58,11 +59,9 @@ pub(crate) fn compile_title(source: &str) -> Result<(), String> {
 /// `source` rendered over `entry`, as plain text on one line.
 fn render_title(source: &str, entry: &Value) -> Option<String> {
     let env = title_environment();
-    let rendered = env
-        .template_from_str(source)
-        .ok()?
-        .render(minijinja::Value::from_serialize(entry))
-        .ok()?;
+    template_language::check_inline(source).ok()?;
+    let template = env.template_from_str(source).ok()?;
+    let rendered = template_language::render(&template, entry, MAX_TITLE_BYTES).ok()?;
     let line: String = rendered
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -215,7 +214,18 @@ mod tests {
     fn titles_are_sandboxed_and_bounded() {
         assert!(compile_title("{{ creditorName }}").is_ok());
         assert!(compile_title("{% for x in %}").is_err());
-        let looping = "{% for i in range(100000) %}x{% endfor %}";
+        assert!(compile_title("{% extends 'base.html' %}").is_err());
+        assert!(compile_title("{% block a %}x{% endblock %}").is_err());
+        assert!(compile_title("{% for i in range(100000) %}x{% endfor %}").is_err());
+        let looping = concat!(
+            "{% for a in [0,1,2,3,4,5,6,7,8,9] %}",
+            "{% for b in [0,1,2,3,4,5,6,7,8,9] %}",
+            "{% for c in [0,1,2,3,4,5,6,7,8,9] %}",
+            "{% for d in [0,1,2,3,4,5,6,7,8,9] %}",
+            "x",
+            "{% endfor %}{% endfor %}{% endfor %}{% endfor %}",
+        );
+        assert!(compile_title(looping).is_ok());
         assert_eq!(render_title(looping, &json!({})), None, "out of fuel");
         let long = render_title("{{ a }}", &json!({"a": "y".repeat(500)})).unwrap();
         assert_eq!(long.chars().count(), MAX_TITLE_CHARS);

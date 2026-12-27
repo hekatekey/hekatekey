@@ -964,7 +964,7 @@ pub struct AppliedMigration {
     pub applied_at: DateTime<Utc>,
 }
 
-const AUTHORIZATION_SERVICES: &str = "0029_authorization_services";
+const AUTHORIZATION_SERVICES: &str = "0031_authorization_services";
 
 /// Ordered registry of every schema migration bundle owned by this crate.
 pub const ALL_MIGRATIONS: &[Migration] = &[
@@ -1110,6 +1110,17 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         version: "0028_live_refresh_families",
         description: "Finding the live refresh families of a user or a client",
         sql: refresh_token_store::LIVE_FAMILY_MIGRATIONS,
+    },
+    Migration {
+        version: "0029_sign_ins",
+        description:
+            "When sign-ins in progress ended, and whom a password reset link was mailed to",
+        sql: crate::session_store::SIGN_IN_MIGRATIONS,
+    },
+    Migration {
+        version: "0030_required_actions",
+        description: "What members must do before signing in, and the actions each realm uses",
+        sql: crate::required_action_store::MIGRATIONS,
     },
     Migration {
         version: AUTHORIZATION_SERVICES,
@@ -1354,7 +1365,15 @@ async fn backfill_legacy_resources(conn: &mut sqlx::PgConnection) -> Result<(), 
 mod tests {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
+    use sqlx::Connection;
     use uuid::Uuid;
+
+    /// As `migrate`: in one transaction.
+    async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+        let mut tx = conn.begin().await?;
+        super::run_statements(&mut tx).await?;
+        tx.commit().await
+    }
 
     #[test]
     fn migration_registry_has_unique_ordered_versions_with_sha256_checksums() {

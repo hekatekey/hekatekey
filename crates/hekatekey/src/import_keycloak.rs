@@ -253,7 +253,7 @@ pub async fn import_keycloak(args: ImportKeycloakArgs) -> Result<ExitCode, Strin
         dry_run: args.dry_run,
         apply_global_settings: args.apply_global_settings,
         kek: root.map(|root| Arc::new(root.key_encryption_key())),
-        totp_seeds,
+        ..ImportRun::new(totp_seeds)
     };
     // Each is told as soon as it is written: a new secret is shown once.
     for plan in &plans {

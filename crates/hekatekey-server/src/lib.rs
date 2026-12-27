@@ -547,7 +547,21 @@ pub fn router_with(state: HekatekeyState, extra: OpenApiRouter<HekatekeyState>) 
 #[derive(Serialize, ToSchema)]
 pub struct ErrorResponse {
     pub error: String,
+    /// What a client can act on. `sign_in_again` (403): the user is signed in,
+    /// but this needs a new sign-in, after which the same request is accepted.
+    /// `joined_action_required` (403): the user joined the organization, which
+    /// asks something of them before the first sign-in to it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
+
+/// [`ErrorResponse::code`] where the session proves no longer enough who its
+/// user is.
+pub(crate) const SIGN_IN_AGAIN: &str = "sign_in_again";
+
+/// [`ErrorResponse::code`] of an accepted invitation that starts no session
+/// yet.
+pub(crate) const JOINED_ACTION_REQUIRED: &str = "joined_action_required";
 
 /// The realm every `WWW-Authenticate` challenge names.
 pub const REALM: &str = "hekatekey";
@@ -566,6 +580,7 @@ pub struct ApiError {
     status: StatusCode,
     message: String,
     challenge: Option<String>,
+    code: Option<&'static str>,
 }
 
 /// Escape a value for a quoted-string auth-param (RFC 9110 §5.6.4).
@@ -586,6 +601,15 @@ impl ApiError {
             status,
             message: message.into(),
             challenge: None,
+            code: None,
+        }
+    }
+
+    /// 403 with [`SIGN_IN_AGAIN`].
+    pub(crate) fn sign_in_again(message: impl Into<String>) -> Self {
+        ApiError {
+            code: Some(SIGN_IN_AGAIN),
+            ..ApiError::new(StatusCode::FORBIDDEN, message)
         }
     }
 
@@ -669,6 +693,7 @@ impl IntoResponse for ApiError {
             self.status,
             Json(ErrorResponse {
                 error: self.message,
+                code: self.code.map(str::to_string),
             }),
         )
             .into_response();

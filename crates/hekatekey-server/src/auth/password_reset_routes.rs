@@ -37,13 +37,14 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{Duration, Utc};
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::mailer::{password_reset_email, public_link};
+use hekatekey_identity::mailer::{password_reset_email, public_link, EmailMessage};
 use hekatekey_identity::org_store::User;
 use hekatekey_identity::password_reset::{
     generate_password_reset_token, hash_password_reset_token, is_well_formed_password_reset_token,
     may_request_password_reset, password_reset_path, password_reset_state,
-    password_reset_token_matches, PasswordResetState, DEFAULT_MAX_PASSWORD_RESETS_PER_WINDOW,
-    DEFAULT_PASSWORD_RESET_TTL_MINUTES, PASSWORD_RESET_WINDOW_MINUTES,
+    password_reset_token_matches, PasswordReset, PasswordResetState,
+    DEFAULT_MAX_PASSWORD_RESETS_PER_WINDOW, DEFAULT_PASSWORD_RESET_TTL_MINUTES,
+    PASSWORD_RESET_WINDOW_MINUTES,
 };
 use hekatekey_identity::rate_limit::RateLimitPolicy;
 use hekatekey_identity::scim::precis::user_name_key;
@@ -51,6 +52,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::evidence::Evidence;
 use super::login_hardening::{count_request, enforce_rate_limit, record, ClientContext};
 use super::new_password::{self, Holder};
 use super::routes::normalize_email;
@@ -157,7 +159,7 @@ pub async fn forgot_password(
             super::sign_in_name::resolve(&auth, body.organization_id, &name).await
         {
             let sent = match link_ttl(&auth, body.organization_id, user.user_id).await {
-                Ok(ttl) => issue_password_reset(&auth, &user, ttl).await,
+                Ok(ttl) => issue_password_reset(&auth, &user, ttl, &password_reset_email).await,
                 Err(e) => Err(e),
             };
             match sent {
@@ -218,18 +220,33 @@ pub(crate) enum ResetMail {
     Pointless,
 }
 
-/// Everything `forgot` does after answering.
+/// Where a link for `user` is mailed.
+async fn address_of(auth: &HekatekeyState, user: &User) -> Result<Option<String>, ApiError> {
+    if user.email.is_some() {
+        return Ok(user.email.clone());
+    }
+    super::sign_in_name::directory_email(&auth.storage, None, user.user_id)
+        .await
+        .map_err(|e| internal_error("password reset: reading the email", e))
+}
+
+/// Whether a link would still be mailed to where this one was.
+async fn is_theirs(auth: &HekatekeyState, reset: &PasswordReset) -> Result<bool, ApiError> {
+    let user = auth.orgs.get_user(reset.user_id).await;
+    let user = user.map_err(|e| internal_error("password reset: reading the account", e))?;
+    let address = address_of(auth, &user).await?;
+    Ok(address.is_some_and(|address| address.to_lowercase() == reset.email.to_lowercase()))
+}
+
+/// Everything `forgot` does after answering. `message`: what to send to an
+/// address, with the link and the minutes it is good for.
 pub(crate) async fn issue_password_reset(
     auth: &HekatekeyState,
     user: &User,
     lasting: Duration,
+    message: &(dyn Fn(&str, &str, i64) -> EmailMessage + Sync),
 ) -> Result<ResetMail, ApiError> {
-    let email = match &user.email {
-        Some(email) => Some(email.clone()),
-        None => super::sign_in_name::directory_email(&auth.storage, None, user.user_id)
-            .await
-            .map_err(|e| internal_error("password reset: reading the email", e))?,
-    };
+    let email = address_of(auth, user).await?;
     let Some(email) = email.as_deref() else {
         tracing::info!(user_id = %user.user_id, "no password reset: the account has no email");
         return Ok(ResetMail::Pointless);
@@ -273,12 +290,17 @@ pub(crate) async fn issue_password_reset(
 
     let token = generate_password_reset_token();
     auth.password_resets
-        .create_password_reset(user.user_id, &hash_password_reset_token(&token), lasting)
+        .create_password_reset(
+            user.user_id,
+            email,
+            &hash_password_reset_token(&token),
+            lasting,
+        )
         .await
         .map_err(|e| internal_error("password reset: creating the token", e))?;
 
     let link = public_link(base_url, &password_reset_path(&token));
-    let message = password_reset_email(email, &link, lasting.num_minutes());
+    let message = message(email, &link, lasting.num_minutes());
     mailer
         .send(&message)
         .await
@@ -331,8 +353,13 @@ pub async fn reset_password(
         Err(e) if e.status_code() == 404 => return Err(invalid_link()),
         Err(e) => return Err(internal_error("password reset: token lookup", e)),
     };
+    let evidence = Evidence::of_reset(&reset);
     if !password_reset_token_matches(token, &reset.token_hash)
         || password_reset_state(&reset, Utc::now()) != PasswordResetState::Pending
+        || !evidence.holds(auth, reset.user_id, None).await?
+        // Whatever ended before it was created.
+        || super::admin_routes::user_disabled(auth, reset.user_id).await?
+        || !is_theirs(auth, &reset).await?
     {
         return Err(invalid_link());
     }
@@ -364,7 +391,7 @@ pub async fn reset_password(
         return Err(invalid_link());
     }
 
-    if let Err(not_set) = set(auth, reset.user_id, body.new_password).await {
+    if let Err(not_set) = set(auth, reset.user_id, body.new_password, evidence).await {
         if not_set.unchanged {
             // A directory with rules of its own: the link is for another try.
             let resets = &auth.password_resets;
@@ -372,7 +399,12 @@ pub async fn reset_password(
                 tracing::warn!(error = %e, "a password reset link that changed nothing is spent");
             }
         }
-        return Err(not_set.into());
+        let refused = ApiError::from(not_set);
+        // Another password came first: the link was for the one before it.
+        return Err(match refused.code {
+            Some(crate::SIGN_IN_AGAIN) => invalid_link(),
+            _ => refused,
+        });
     }
     // The password has changed; failing to end the old sessions is a 500,
     // not a silent success, because a stolen session might still be alive.
@@ -389,10 +421,11 @@ pub async fn reset_password(
     // A successful reset proves control of the address and ends any
     // lockout the forgotten password caused.
     super::login_hardening::clear_after_reset(auth, reset.user_id).await;
+    super::required_actions::password_reset(auth, &client, reset.user_id).await;
     if let Err(e) = auth
         .provider
         .oidc
-        .set_email_verified(reset.user_id, true)
+        .verify_email(reset.user_id, &reset.email)
         .await
     {
         tracing::warn!(error = %e, "could not mark the email verified");

@@ -66,13 +66,14 @@ impl TestBackend for Postgres {
 
     async fn set_session_times(&self, session: &Session) {
         let set = "UPDATE hekatekey_sessions SET created_at = $2, last_seen_at = $3, \
-                   expires_at = $4, idle_expires_at = $5 WHERE session_id = $1";
+                   expires_at = $4, idle_expires_at = $5, proved_at = $6 WHERE session_id = $1";
         let set = sqlx::query(set)
             .bind(session.session_id)
             .bind(session.created_at)
             .bind(session.last_seen_at)
             .bind(session.expires_at)
             .bind(session.idle_expires_at)
+            .bind(session.proved_at)
             .execute(&self.pool)
             .await
             .unwrap();
@@ -87,7 +88,7 @@ impl TestBackend for Postgres {
             Record::PushedRequests => ("hekatekey_pushed_requests", "expires_at"),
             Record::RefreshTokens => ("hekatekey_refresh_families", "absolute_expires_at"),
             Record::ScimTokens => ("hekatekey_scim_tokens", "expires_at"),
-            Record::LogoutDeliveries | Record::SamlLogoutDeliveries => {
+            Record::LogoutDeliveries | Record::Passwords | Record::SamlLogoutDeliveries => {
                 panic!("{record:?} have no end")
             }
         };
@@ -187,6 +188,7 @@ fn times_of(record: Record) -> &'static [(&'static str, &'static [&'static str])
                 "finished_at",
             ],
         )],
+        Record::Passwords => &[("hekatekey_credentials", &["updated_at"])],
         Record::PasswordResets => &[(
             "hekatekey_password_resets",
             &["created_at", "expires_at", "used_at", "superseded_at"],

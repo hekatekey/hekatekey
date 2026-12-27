@@ -32,17 +32,23 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::Engine;
+use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::broker::NewIdentityProvider;
 use crate::browser_headers::BrowserHeaders;
 use crate::brute_force::{self, BruteForce};
-use crate::credential::MAX_PBKDF2_ITERATIONS;
+use crate::credential::{MAX_HASH_BYTES, MAX_PBKDF2_ITERATIONS};
 use crate::keycloak_admin_roles::{AdminRole, REALM_MANAGEMENT};
+use crate::keycloak_contents::partial::ResourceType;
+use crate::keycloak_contents::{NewScope, ScopeNames};
 use crate::keycloak_realm;
+use crate::keycloak_representation::client::kept_fields;
+use crate::keycloak_storage::RealmMailServer;
 use crate::languages::{self, Languages};
 use crate::ldap::component::STORAGE_PROVIDER;
 use crate::ldap::import::{self, PlannedDirectory, PlannedLink};
@@ -52,15 +58,18 @@ use crate::oauth_client::{
 };
 use crate::org_store::usable_email;
 use crate::password_rules::PasswordRules;
+use crate::required_actions::{RealmAction, RealmActions, RequiredAction};
 use crate::role::Role;
 use crate::saml::keycloak as saml_client;
 use crate::saml::keycloak_key::{active_key, ExportedKey, KEY_PROVIDER};
+use crate::saml::NewSamlIdentityProvider;
 use crate::saml::UpdateSamlServiceProvider;
 use crate::session_lifetimes::{
     ClientLifetimes, LifetimeOverrides, MAX_LIFETIME_SECONDS, WHILE_SIGNED_IN,
 };
-use crate::signing_key::KeyEncryptionKey;
+use crate::signing_key::{KeyEncryptionKey, SealedPrivateKey};
 use crate::slug::{is_valid_slug, SLUG_RULE};
+use crate::storage::StoredClientPolicy;
 use crate::totp_seed::TotpSeedKeeper;
 use zeroize::Zeroizing;
 
@@ -106,6 +115,27 @@ pub struct ImportSummary {
     /// Findings only the database could tell (validation, existing data).
     pub findings: Vec<Finding>,
     pub dry_run: bool,
+    /// Who holds a role that administers the realm since this import, and
+    /// through what. Only of a new realm or a partial import.
+    pub admin_grants: Vec<AdminGrant>,
+    /// The ids a partial import gave what it wrote, by name (a group's path,
+    /// `clientId-->role` for the role of a client).
+    #[serde(skip)]
+    pub written: BTreeMap<(ResourceType, String), Uuid>,
+    /// Nothing was written: `findings` says what stands in the way of what
+    /// [`ImportRun::new_realm`] or [`ImportRun::partial`] asks for.
+    pub refused: bool,
+}
+
+/// A holder of roles of `realm-management`, by itself or through the roles
+/// mapped to it.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct AdminGrant {
+    /// `user`, `serviceAccount`, `group` or `role`.
+    pub to: String,
+    pub id: Uuid,
+    /// The roles of `realm-management` it gives.
+    pub roles: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -147,6 +177,14 @@ pub struct ImportRun {
     /// What the realm's SAML signing key is sealed with. Without it the key
     /// is reported and left out.
     pub kek: Option<Arc<KeyEncryptionKey>>,
+    /// The realm does not exist yet and is made as this says, with all of
+    /// the plan: whatever cannot be written as planned stops the import
+    /// ([`ImportSummary::refused`]).
+    pub new_realm: Option<NewRealm>,
+    /// The plan adds to a realm that is there: nothing of it is changed but
+    /// what [`PartialRun::replaced`] names, and what cannot be written as
+    /// planned stops the import, as for a new one.
+    pub partial: Option<PartialRun>,
     pub totp_seeds: TotpSeeds,
 }
 
@@ -158,8 +196,54 @@ impl ImportRun {
             apply_global_settings: false,
             kek: None,
             totp_seeds,
+            new_realm: None,
+            partial: None,
         }
     }
+}
+
+/// An import into a realm that is there already.
+#[derive(Clone, Debug)]
+pub struct PartialRun {
+    pub org_id: Uuid,
+    /// The administrator who asks for it.
+    pub actor: Option<Uuid>,
+    /// Caller holds only `realm-management` roles, not full organization administration.
+    pub limited: bool,
+    /// Caller is a platform operator.
+    pub operator: bool,
+    pub replaced: Replaced,
+}
+
+/// What an import deletes before it writes, by id: what it writes takes its
+/// place.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Replaced {
+    /// Hekatekey `client_id`s.
+    pub clients: Vec<String>,
+    pub saml_clients: Vec<Uuid>,
+    /// Roles of clients that stay, and of the realm.
+    pub roles: Vec<Uuid>,
+    /// Each with the groups under it.
+    pub groups: Vec<Uuid>,
+    /// Accounts of the realm's own, never one it shares.
+    pub users: Vec<Uuid>,
+    pub providers: Vec<Uuid>,
+}
+
+/// What a realm the Admin API creates has besides its contents.
+#[derive(Clone, Debug)]
+pub struct NewRealm {
+    pub org_id: Uuid,
+    /// The administrator who creates it.
+    pub created_by: Option<Uuid>,
+    /// The organization's settings, as they are stored.
+    pub settings: Value,
+    pub mail_server: Option<RealmMailServer>,
+    pub tokens_not_before: Option<DateTime<Utc>>,
+    pub enabled: bool,
+    /// The fields of the representation kept as they are.
+    pub document: Value,
 }
 
 /// A random secret for clients whose export masked theirs.
@@ -198,10 +282,24 @@ pub struct RealmExport {
     pub identity_providers: Vec<Value>,
     pub smtp_server: BTreeMap<String, Value>,
     pub authentication_flows: Vec<FlowExport>,
+    pub required_actions: Vec<RequiredActionExport>,
     pub components: BTreeMap<String, Vec<Value>>,
     /// Everything else, by its Keycloak name.
     #[serde(flatten)]
     pub rest: Map<String, Value>,
+}
+
+/// Keycloak's `RequiredActionProviderRepresentation`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RequiredActionExport {
+    pub alias: String,
+    pub provider_id: Option<String>,
+    pub name: Option<String>,
+    pub enabled: bool,
+    pub default_action: bool,
+    pub priority: i32,
+    pub config: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -464,7 +562,7 @@ pub struct GlobalSettingsPatch {
 }
 
 /// A client to create (or update on a re-run).
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct PlannedClient {
     /// Keycloak's `clientId`, kept as an alias.
     pub keycloak_client_id: String,
@@ -478,16 +576,26 @@ pub struct PlannedClient {
     /// Whether [`Self::secret`] was generated because the export masked
     /// Keycloak's.
     pub secret_generated: bool,
-    /// No consent screen (Keycloak's `consentRequired: false`).
-    pub first_party: bool,
-    pub require_pkce: bool,
-    /// Token and session lifetimes of its own.
-    pub lifetimes: ClientLifetimes,
-    /// CORS origins besides the redirect URIs' own.
-    pub web_origins: Vec<String>,
+    /// [`Self::secret`] made ready before the import.
+    pub issued: Option<IssuedSecret>,
+    /// Consent, PKCE, its lifetimes, and its CORS origins besides the
+    /// redirect URIs' own.
+    pub policy: StoredClientPolicy,
+    /// The fields of the representation kept as they are.
+    pub extras: Map<String, Value>,
+    /// Its client scopes; `None` for the realm's.
+    pub scopes: Option<ScopeNames>,
     pub enabled: bool,
     /// Its `authorizationSettings`, when it has Authorization Services.
     pub authorization: Option<Value>,
+}
+
+/// A client secret as it is stored.
+#[derive(Clone)]
+pub struct IssuedSecret {
+    pub hash: String,
+    pub sealed: Option<SealedPrivateKey>,
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 impl std::fmt::Debug for PlannedClient {
@@ -515,6 +623,8 @@ pub struct PlannedRole {
     pub client: Option<String>,
     pub name: String,
     pub description: Option<String>,
+    /// Attribute names to lists of values.
+    pub attributes: Value,
     /// Keycloak's composite definition, as exported.
     pub composites: Option<Value>,
 }
@@ -554,6 +664,9 @@ pub struct PlannedUser {
     pub totp_secret_base32: Option<Zeroizing<String>>,
     /// The directory entry the user comes from.
     pub directory: Option<PlannedLink>,
+    /// What the user must do before signing in, when the import makes them a
+    /// member.
+    pub required_actions: Vec<RequiredAction>,
 }
 
 impl std::fmt::Debug for PlannedUser {
@@ -584,7 +697,7 @@ pub struct PlannedServiceAccount {
 }
 
 /// Everything the import writes, and everything it reports.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ImportPlan {
     /// The realm name.
     pub realm: String,
@@ -594,6 +707,11 @@ pub struct ImportPlan {
     pub display_name: String,
     pub organization_settings: OrganizationSettingsPatch,
     pub global_settings: GlobalSettingsPatch,
+    pub required_actions: Vec<RealmAction>,
+    /// Its client scopes; `None` leaves them to the first use of the realm.
+    pub scopes: Option<Vec<NewScope>>,
+    /// The configuration of its user profile, when it is not Keycloak's.
+    pub user_profile: Option<Value>,
     pub roles: Vec<PlannedRole>,
     pub groups: Vec<PlannedGroup>,
     pub clients: Vec<PlannedClient>,
@@ -603,14 +721,18 @@ pub struct ImportPlan {
     pub saml_key: Option<ExportedKey>,
     pub users: Vec<PlannedUser>,
     pub service_accounts: Vec<PlannedServiceAccount>,
+    pub identity_providers: Vec<NewIdentityProvider>,
+    pub saml_identity_providers: Vec<NewSamlIdentityProvider>,
     pub findings: Vec<Finding>,
 }
 
-/// A Keycloak user id as a UUID, when it is one (Keycloak's default).
-fn uuid_of(keycloak_id: Option<&str>) -> Option<uuid::Uuid> {
+/// A Keycloak user id as a UUID, when it is one (Keycloak's default). Not
+/// one of the form this server derives from the id of a client
+/// ([`crate::oauth_client::client_subject_uuid`]): those are its own.
+pub(crate) fn uuid_of(keycloak_id: Option<&str>) -> Option<uuid::Uuid> {
     keycloak_id
         .and_then(|id| uuid::Uuid::parse_str(id).ok())
-        .filter(|id| !id.is_nil())
+        .filter(|id| !id.is_nil() && id.get_version() != Some(uuid::Version::Custom))
 }
 
 impl PlannedServiceAccount {
@@ -748,7 +870,16 @@ pub fn plan_import(
         );
     }
     let directories = plan_directories(export, &mut report);
-    let users = plan_users(export, options, &groups, &directories, &mut report);
+    let required_actions = plan_required_actions(export, &mut report);
+    let actions = RealmActions::new(required_actions.clone());
+    let users = plan_users(
+        export,
+        options,
+        &groups,
+        &directories,
+        &actions,
+        &mut report,
+    );
     let service_accounts = plan_service_accounts(export, &groups, &mut report);
     ImportPlan {
         realm,
@@ -756,6 +887,11 @@ pub fn plan_import(
         display_name,
         organization_settings,
         global_settings,
+        required_actions,
+        scopes: None,
+        user_profile: None,
+        identity_providers: Vec::new(),
+        saml_identity_providers: Vec::new(),
         roles,
         groups,
         clients,
@@ -1173,6 +1309,7 @@ fn plan_roles(
             client: None,
             name: role.name.clone(),
             description: role.description.clone(),
+            attributes: json!(role.attributes),
             composites: role.composites.clone(),
         });
     }
@@ -1185,6 +1322,7 @@ fn plan_roles(
                 client: Some(client.clone()),
                 name: role.name.clone(),
                 description: role.description.clone(),
+                attributes: json!(role.attributes),
                 composites: role.composites.clone(),
             });
         }
@@ -1799,17 +1937,33 @@ fn plan_client(
         );
     }
 
+    let mut body = client.rest.clone();
+    body.insert("webOrigins".into(), json!(client.web_origins));
+    if let Some(root) = client.root_url.as_deref().filter(|u| !u.starts_with("${")) {
+        body.insert("rootUrl".into(), root.into());
+    }
+    if client.frontchannel_logout {
+        body.insert("frontchannelLogout".into(), true.into());
+    }
+    let attributes = client.attributes.clone().into_iter().collect();
+    let extras = kept_fields(&body, attributes, &metadata.to_json(), Map::new());
     Some(PlannedClient {
         keycloak_client_id: client.client_id.clone(),
         client_id: hekatekey_client_id(realm, &client.client_id),
         metadata,
         secret,
         secret_generated,
-        first_party: !client.consent_required,
-        require_pkce,
-        lifetimes,
+        issued: None,
+        policy: StoredClientPolicy {
+            first_party: !client.consent_required,
+            require_pkce,
+            lifetimes,
+            web_origins,
+            ..StoredClientPolicy::default()
+        },
+        extras,
+        scopes: None,
         enabled: client.enabled != Some(false),
-        web_origins,
         authorization,
     })
 }
@@ -1933,16 +2087,254 @@ fn plan_directories(export: &RealmExport, report: &mut Report) -> Vec<PlannedDir
     directories
 }
 
+/// The realm's required actions. One this server does not have is reported:
+/// nobody will be asked for it.
+fn plan_required_actions(export: &RealmExport, report: &mut Report) -> Vec<RealmAction> {
+    const SUBJECT: &str = "realm.requiredActions";
+    let mut actions = Vec::new();
+    let mut absent = Vec::new();
+    for exported in &export.required_actions {
+        let provider = exported.provider_id.as_deref().unwrap_or(&exported.alias);
+        let known = RequiredAction::parse(&exported.alias);
+        let Some(action) = known.filter(|action| action.alias() == provider) else {
+            if exported.enabled {
+                absent.push(match exported.default_action {
+                    true => format!("{} (a default action)", exported.alias),
+                    false => exported.alias.clone(),
+                });
+            }
+            continue;
+        };
+        if !exported.config.is_empty() {
+            report.push(
+                Severity::Unmapped,
+                SUBJECT,
+                format!(
+                    "the configuration of {} is not carried over",
+                    exported.alias
+                ),
+            );
+        }
+        if exported.default_action && !action.can_be_demanded() {
+            report.push(
+                Severity::Unmapped,
+                SUBJECT,
+                format!("{} cannot be a default action here", exported.alias),
+            );
+        }
+        let initial = RealmAction::initial(action);
+        actions.push(RealmAction {
+            action,
+            name: exported.name.clone().unwrap_or(initial.name),
+            enabled: exported.enabled,
+            default_action: exported.default_action && action.can_be_demanded(),
+            priority: exported.priority,
+        });
+    }
+    if !absent.is_empty() {
+        report.push(
+            Severity::Unmapped,
+            SUBJECT,
+            format!("actions this server does not have: {}", absent.join(", ")),
+        );
+    }
+    actions
+}
+
+/// Whether `action` is one a user of `directory` can never do here: the
+/// directory keeps their credentials, and their name and email.
+fn is_directorys(
+    action: RequiredAction,
+    user: &UserExport,
+    email: Option<&str>,
+    directory: &PlannedDirectory,
+) -> bool {
+    if action.changes_credentials() {
+        return action != RequiredAction::UpdatePassword || !directory.takes_passwords;
+    }
+    let has = |text: Option<&str>| text.is_some_and(|text| !text.trim().is_empty());
+    let complete = has(email) && has(user.first_name.as_deref()) && has(user.last_name.as_deref());
+    action == RequiredAction::UpdateProfile && !directory.unsynced && !complete
+}
+
+/// What `user` must do before signing in; what is left out is reported.
+fn required_actions(
+    user: &UserExport,
+    subject: &str,
+    actions: &RealmActions,
+    email: Option<&str>,
+    directory: Option<&PlannedDirectory>,
+    report: &mut Report,
+) -> Vec<RequiredAction> {
+    let mut demanded = Vec::new();
+    let (mut left_out, mut disabled) = (Vec::new(), Vec::new());
+    let (mut impossible, mut waiting) = (Vec::new(), Vec::new());
+    let theirs = |action| directory.is_some_and(|from| is_directorys(action, user, email, from));
+    let gives_email = user.required_actions.iter().any(|alias| {
+        RequiredAction::parse(alias) == Some(RequiredAction::UpdateProfile)
+            && !theirs(RequiredAction::UpdateProfile)
+    });
+    let no_credentials = directory.is_none()
+        && !user.federated_identities.is_empty()
+        && user.credentials.iter().all(|own| own.kind != "password");
+    for alias in &user.required_actions {
+        match RequiredAction::parse(alias).filter(|action| action.can_be_demanded()) {
+            None => left_out.push(alias.as_str()),
+            Some(action) if demanded.contains(&action) => {}
+            Some(RequiredAction::VerifyEmail) if email.is_none() && !gives_email => {
+                impossible.push(alias.as_str())
+            }
+            Some(action) if theirs(action) => impossible.push(alias.as_str()),
+            Some(action) => {
+                if !actions.get(action).enabled {
+                    disabled.push(alias.as_str());
+                } else if no_credentials && action.changes_credentials() {
+                    waiting.push(alias.as_str());
+                }
+                demanded.push(action);
+            }
+        }
+    }
+    for (severity, aliases, what) in [
+        (
+            Severity::Unmapped,
+            left_out,
+            "required actions not carried over",
+        ),
+        (
+            Severity::Unmapped,
+            impossible,
+            "required actions not carried over, which the user could never do: their directory \
+             keeps what they change, or there is no email to verify",
+        ),
+        (
+            Severity::Changed,
+            disabled,
+            "required actions the realm has disabled, asked only if it enables them",
+        ),
+        (
+            Severity::Changed,
+            waiting,
+            "required actions asked once the user has a password or passkey here",
+        ),
+    ] {
+        if !aliases.is_empty() {
+            report.push(severity, subject, format!("{what}: {}", aliases.join(", ")));
+        }
+    }
+    demanded
+}
+
+/// The roles of an export that are, or contain, one of `realm-management`'s.
+/// A role is one client's, or (`None`) the realm's.
+struct AdminReach(BTreeSet<(Option<String>, String)>);
+
+impl AdminReach {
+    fn new(export: &RealmExport) -> Self {
+        let parse_composites = |value: &Value| {
+            let mut realm = Vec::new();
+            let mut client = BTreeMap::new();
+            let Some(obj) = value.as_object() else {
+                return (realm, client);
+            };
+            if let Some(arr) = obj.get("realm").and_then(Value::as_array) {
+                for name in arr.iter().filter_map(Value::as_str) {
+                    realm.push(name.to_string());
+                }
+            }
+            if let Some(map) = obj.get("client").and_then(Value::as_object) {
+                for (id, arr) in map {
+                    if let Some(arr) = arr.as_array() {
+                        let names: Vec<String> = arr
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect();
+                        if !names.is_empty() {
+                            client.insert(id.clone(), names);
+                        }
+                    }
+                }
+            }
+            (realm, client)
+        };
+        let realm = export.roles.realm.iter().map(|role| (None, role));
+        let clients = export.roles.client.iter();
+        let clients =
+            clients.flat_map(|(id, roles)| roles.iter().map(move |role| (Some(id.clone()), role)));
+        let composites: Vec<_> = realm
+            .chain(clients)
+            .filter_map(|(client, role)| {
+                let (r, c) = parse_composites(role.composites.as_ref()?);
+                Some(((client, role.name.clone()), r, c))
+            })
+            .collect();
+        let built_in = AdminRole::ALL.into_iter();
+        let mut reach = AdminReach(
+            built_in
+                .map(|role| (Some(REALM_MANAGEMENT.into()), role.name().into()))
+                .collect(),
+        );
+        // Until a round over them finds no other.
+        loop {
+            let known = reach.0.len();
+            for (role, realm_names, client_names) in &composites {
+                if reach.any(realm_names, client_names) {
+                    reach.0.insert(role.clone());
+                }
+            }
+            if reach.0.len() == known {
+                return reach;
+            }
+        }
+    }
+
+    fn has(&self, client: Option<&str>, role: &str) -> bool {
+        self.0
+            .contains(&(client.map(str::to_string), role.to_string()))
+    }
+
+    fn any(&self, realm: &[String], client: &BTreeMap<String, Vec<String>>) -> bool {
+        realm.iter().any(|role| self.has(None, role))
+            || client
+                .iter()
+                .any(|(id, roles)| roles.iter().any(|role| self.has(Some(id), role)))
+    }
+
+    /// Whether members of the group at `path` hold one of them, from it or
+    /// from a group around it.
+    fn in_group(&self, groups: &[PlannedGroup], path: &str) -> bool {
+        let mut next = Some(path);
+        while let Some(path) = next {
+            let Some(group) = groups.iter().find(|group| group.path == path) else {
+                return false;
+            };
+            if self.any(&group.realm_roles, &group.client_roles) {
+                return true;
+            }
+            next = group.parent_path.as_deref();
+        }
+        false
+    }
+}
+
 fn plan_users(
     export: &RealmExport,
     options: &ImportOptions,
     groups: &[PlannedGroup],
     directories: &[PlannedDirectory],
+    actions: &RealmActions,
     report: &mut Report,
 ) -> Vec<PlannedUser> {
     let mut users: Vec<PlannedUser> = Vec::new();
     let mut emails = BTreeSet::new();
     let group_paths: BTreeSet<&str> = groups.iter().map(|g| g.path.as_str()).collect();
+    let reach = AdminReach::new(export);
+    let admin_groups: BTreeSet<&str> = group_paths
+        .iter()
+        .copied()
+        .filter(|path| reach.in_group(groups, path))
+        .collect();
     for user in &export.users {
         let subject = format!("user:{}", user.username);
         if user.service_account_client_id.is_some() {
@@ -1976,16 +2368,6 @@ fn plan_users(
                 ),
             );
         }
-        if !user.required_actions.is_empty() {
-            report.push(
-                Severity::Unmapped,
-                subject.clone(),
-                format!(
-                    "required actions not carried over: {}",
-                    user.required_actions.join(", ")
-                ),
-            );
-        }
         if !user.federated_identities.is_empty() {
             report.push(
                 Severity::Unmapped,
@@ -1993,18 +2375,44 @@ fn plan_users(
                 "linked identity-provider accounts are not imported",
             );
         }
-        let user_groups = known_groups(user, &subject, &group_paths, report);
-        let realm_roles = mapped_realm_roles(export, user);
+        let mut user_groups = known_groups(user, &subject, &group_paths, report);
+        let mut realm_roles = mapped_realm_roles(export, user);
+        let mut client_roles = user.client_roles.clone();
         let federated = user.federation_link.as_deref();
         let directory = federated.and_then(|id| directories.iter().find(|d| d.component.id == id));
+        if directory.is_some() {
+            let mut refused = Vec::new();
+            let mut keep = |administers: bool, name: String| {
+                if administers {
+                    refused.push(name);
+                }
+                !administers
+            };
+            realm_roles.retain(|role| keep(reach.has(None, role), role.clone()));
+            for (client, roles) in &mut client_roles {
+                roles
+                    .retain(|role| keep(reach.has(Some(client), role), format!("{client}.{role}")));
+            }
+            client_roles.retain(|_, roles| !roles.is_empty());
+            user_groups.retain(|path| keep(admin_groups.contains(path.as_str()), path.clone()));
+            if !refused.is_empty() {
+                report.push(
+                    Severity::Skipped,
+                    subject.clone(),
+                    format!(
+                        "whoever answers for a directory could sign in as its users, so none \
+                         administers the realm: imported without {}",
+                        refused.join(", ")
+                    ),
+                );
+            }
+        }
         let link = directory.and_then(|directory| {
-            directory.link(
-                &user.attributes,
-                &user_groups,
-                &realm_roles,
-                &user.client_roles,
-            )
+            directory.link(&user.attributes, &user_groups, &realm_roles, &client_roles)
         });
+        let from = directory.filter(|_| link.is_some());
+        let required_actions =
+            required_actions(user, &subject, actions, email.as_deref(), from, report);
         let mut password_hash = None;
         let mut totp_secret_base32 = None;
         if federated.is_some() && link.is_none() {
@@ -2087,7 +2495,7 @@ fn plan_users(
             );
             role = Role::Member;
         }
-        report_admin_roles(&subject, &user.client_roles, report);
+        report_admin_roles(&subject, &client_roles, report);
         let display_name = match (&user.first_name, &user.last_name) {
             (Some(f), Some(l)) => Some(format!("{f} {l}")),
             (Some(n), None) | (None, Some(n)) => Some(n.clone()),
@@ -2104,12 +2512,13 @@ fn plan_users(
             display_name,
             attributes: user.attributes.clone(),
             realm_roles,
-            client_roles: user.client_roles.clone(),
+            client_roles,
             groups: user_groups,
             role,
             password_hash,
             totp_secret_base32,
             directory: link,
+            required_actions,
         });
     }
     users
@@ -2137,6 +2546,14 @@ fn decode_b64(raw: &str, what: &str) -> Result<Vec<u8>, String> {
         .map_err(|_| format!("{what} is not base64"))
 }
 
+/// The most memory (KiB), passes and lanes an imported Argon2 hash may ask
+/// for, and the most memory times passes: every sign-in attempt pays it.
+/// Keycloak's defaults are 7168 KiB, 5 passes, 1 lane.
+const MAX_ARGON2_MEMORY: u32 = 65_536;
+const MAX_ARGON2_ITERATIONS: u32 = 10;
+const MAX_ARGON2_PARALLELISM: u32 = 4;
+const MAX_ARGON2_WORK: u64 = 262_144;
+
 /// A Keycloak `password` credential as a PHC string
 /// [`crate::credential::verify_password`] accepts:
 /// `$pbkdf2-sha256$i=27500$<salt>$<hash>` for PBKDF2, `$argon2id$v=19$...`
@@ -2151,6 +2568,9 @@ pub fn password_hash_from_keycloak(credential: &CredentialExport) -> Result<Stri
     let salt = decode_b64(secret.salt.as_deref().unwrap_or(""), "the salt")?;
     if salt.is_empty() || hash.len() < 16 {
         return Err("salt or hash missing".to_string());
+    }
+    if salt.len() > MAX_HASH_BYTES || hash.len() > MAX_HASH_BYTES {
+        return Err(format!("salt or hash longer than {MAX_HASH_BYTES} bytes"));
     }
     let algorithm = data.algorithm.as_deref().unwrap_or("pbkdf2-sha256");
     let iterations = data.hash_iterations.unwrap_or(0);
@@ -2198,8 +2618,12 @@ pub fn password_hash_from_keycloak(credential: &CredentialExport) -> Result<Stri
                 .parse()
                 .map_err(|_| "Argon2 parallelism".to_string())?;
             let iterations = if iterations == 0 { 5 } else { iterations };
-            // Bounds of what the verifier is asked to spend per attempt.
-            if memory > 1_048_576 || iterations > 100 || parallelism > 16 {
+            let work = u64::from(memory) * u64::from(iterations);
+            if memory > MAX_ARGON2_MEMORY
+                || iterations > MAX_ARGON2_ITERATIONS
+                || parallelism > MAX_ARGON2_PARALLELISM
+                || work > MAX_ARGON2_WORK
+            {
                 return Err("Argon2 parameters beyond what a sign-in may cost".to_string());
             }
             let phc = format!(
@@ -2373,6 +2797,34 @@ mod tests {
         assert!(password_hash_from_keycloak(&huge).is_err());
     }
 
+    /// Every attempt to sign in pays for the hash.
+    #[test]
+    fn a_hash_costs_a_sign_in_so_much_at_most() {
+        let pbkdf2 = |salt: usize, hash: usize| {
+            let secret = json!({ "value": STANDARD.encode(vec![1u8; hash]),
+                "salt": STANDARD.encode(vec![1u8; salt]) });
+            let data = json!({ "hashIterations": 1000, "algorithm": "pbkdf2-sha256" });
+            password_hash_from_keycloak(&credential("password", secret, data)).is_ok()
+        };
+        assert!(pbkdf2(16, 64) && pbkdf2(64, 64));
+        assert!(!pbkdf2(16, 65) && !pbkdf2(65, 64));
+        let argon2 = |memory: u32, iterations: u32, parallelism: u32| {
+            let secret = json!({ "value": STANDARD.encode([1u8; 32]),
+                "salt": STANDARD.encode([1u8; 16]) });
+            let data = json!({ "hashIterations": iterations, "algorithm": "argon2",
+                "additionalParameters": { "memory": [memory.to_string()],
+                    "parallelism": [parallelism.to_string()] } });
+            password_hash_from_keycloak(&credential("password", secret, data)).is_ok()
+        };
+        // Keycloak's, and those OWASP recommends.
+        for (memory, iterations) in [(7168, 5), (9216, 4), (12288, 3), (19456, 2), (47104, 1)] {
+            assert!(argon2(memory, iterations, 1), "{memory}");
+        }
+        assert!(argon2(65_536, 4, 4) && argon2(7168, 10, 1));
+        assert!(!argon2(65_537, 1, 1) && !argon2(7168, 11, 1) && !argon2(7168, 1, 5));
+        assert!(!argon2(65_536, 5, 1));
+    }
+
     #[test]
     fn totp_secret_is_the_base32_of_keycloaks_secret_bytes() {
         let cred = credential(
@@ -2418,7 +2870,7 @@ mod tests {
             plan.clients[0].metadata.redirect_uris,
             vec!["https://spa.test/cb"]
         );
-        assert!(plan.clients[0].require_pkce);
+        assert!(plan.clients[0].policy.require_pkce);
     }
 
     #[test]
@@ -2441,7 +2893,7 @@ mod tests {
             ]
         );
         assert_eq!(c.secret.as_deref(), Some("s"));
-        assert_eq!(c.web_origins, vec!["https://other.test"]);
+        assert_eq!(c.policy.web_origins, vec!["https://other.test"]);
         assert!(c.client_id.starts_with("wsc_"));
         assert!(crate::oauth_client::looks_like_client_id(&c.client_id));
         assert_eq!(c.client_id, hekatekey_client_id("test", "web"));
@@ -2556,6 +3008,131 @@ mod tests {
         assert_eq!(plan.directories.len(), 1);
         assert!(!plan.directories[0].component.flag("trustEmail"));
         assert!(said("trustEmail") > 0);
+    }
+
+    #[test]
+    fn what_a_user_could_never_do_is_not_demanded() {
+        let user = |name: &str, more: serde_json::Value| {
+            let mut user = serde_json::json!({
+                "username": name, "email": format!("{name}@x.test"),
+                "firstName": "A", "lastName": "B",
+                "requiredActions": ["UPDATE_PASSWORD", "UPDATE_PROFILE", "VERIFY_EMAIL"],
+                "attributes": { "LDAP_ID": [name], "LDAP_ENTRY_DN": ["uid=x,dc=test"] },
+            });
+            for (key, value) in more.as_object().unwrap() {
+                user[key] = value.clone();
+            }
+            user
+        };
+        let corp = |mode: &str| {
+            serde_json::json!({ "id": mode, "name": mode, "providerId": "ldap", "config": {
+                "connectionUrl": ["ldaps://ldap.test"], "usersDn": ["dc=test"],
+                "authType": ["none"], "editMode": [mode],
+            }})
+        };
+        let provider = serde_json::json!([{ "identityProvider": "x", "userId": "1" }]);
+        let e = export(serde_json::json!({
+            "realm": "test",
+            "users": [
+                user("own", serde_json::json!({})),
+                user("read", serde_json::json!({ "federationLink": "READ_ONLY" })),
+                user("written", serde_json::json!({
+                    "federationLink": "WRITABLE", "lastName": null
+                })),
+                user("nowhere", serde_json::json!({
+                    "email": null, "requiredActions": ["VERIFY_EMAIL"]
+                })),
+                user("asked", serde_json::json!({ "email": null })),
+                user("linked", serde_json::json!({ "federatedIdentities": provider })),
+            ],
+            "components": { "org.keycloak.storage.UserStorageProvider":
+                [corp("READ_ONLY"), corp("WRITABLE")] },
+        }));
+        let plan = plan_import(&e, &ImportOptions::default(), &mut || "x".to_string());
+        use RequiredAction::{UpdatePassword, UpdateProfile, VerifyEmail};
+        let all = [UpdatePassword, UpdateProfile, VerifyEmail];
+        let demanded: Vec<_> = plan
+            .users
+            .iter()
+            .map(|u| u.required_actions.clone())
+            .collect();
+        assert_eq!(demanded[0], all);
+        assert_eq!(demanded[1], [UpdateProfile, VerifyEmail]);
+        assert_eq!(demanded[2], [UpdatePassword, VerifyEmail]);
+        assert!(demanded[3].is_empty());
+        assert_eq!(demanded[4], all);
+        assert_eq!(demanded[5], all);
+        let said = |name: &str, what: &str| {
+            let subject = format!("user:{name}");
+            let mut findings = plan.findings.iter().filter(|f| f.subject == subject);
+            findings.any(|f| f.message.contains(what))
+        };
+        for name in ["read", "written", "nowhere"] {
+            assert!(said(name, "could never do"), "{name}: {:?}", plan.findings);
+        }
+        assert!(said("linked", "once the user has a password"));
+        assert!(!said("own", "required actions"));
+    }
+
+    #[test]
+    fn a_directorys_users_are_imported_without_what_administers_the_realm() {
+        let user = |name: &str, link: Option<&str>| {
+            serde_json::json!({
+                "username": name, "federationLink": link,
+                "attributes": { "LDAP_ID": [name], "LDAP_ENTRY_DN": ["uid=x,dc=test"] },
+                "realmRoles": ["ops", "chief", "staff"],
+                "clientRoles": { "realm-management": ["manage-users"], "app": ["root", "reader"] },
+                "groups": ["/admins/night", "/readers"],
+            })
+        };
+        let e = export(serde_json::json!({
+            "realm": "test",
+            "roles": {
+                "realm": [
+                    // Listed before the role it contains.
+                    { "name": "chief", "composite": true, "composites": { "realm": ["ops"] } },
+                    { "name": "ops", "composite": true,
+                      "composites": { "client": { "realm-management": ["view-users"] } } },
+                    { "name": "staff" },
+                ],
+                "client": { "app": [
+                    { "name": "root", "composite": true, "composites": { "realm": ["chief"] } },
+                    { "name": "reader" },
+                ] },
+            },
+            "groups": [
+                { "name": "admins", "path": "/admins", "realmRoles": ["chief"],
+                  "subGroups": [{ "name": "night", "path": "/admins/night" }] },
+                { "name": "readers", "path": "/readers", "realmRoles": ["staff"] },
+            ],
+            "users": [user("a", Some("corp")), user("b", None)],
+            "components": { "org.keycloak.storage.UserStorageProvider": [{
+                "id": "corp", "name": "corp", "providerId": "ldap", "config": {
+                    "connectionUrl": ["ldaps://ldap.test"], "usersDn": ["dc=test"],
+                    "authType": ["none"], "editMode": ["READ_ONLY"],
+                },
+            }]},
+        }));
+        let plan = plan_import(&e, &ImportOptions::default(), &mut || "x".to_string());
+        let [linked, own] = &plan.users[..] else {
+            panic!("{:?}", plan.users.len())
+        };
+        assert!(linked.directory.is_some());
+        assert_eq!(linked.realm_roles, ["staff"]);
+        assert_eq!(
+            linked.client_roles,
+            BTreeMap::from([("app".to_string(), vec!["reader".to_string()])])
+        );
+        assert_eq!(linked.groups, ["/readers"]);
+        assert_eq!(own.realm_roles.len(), 3);
+        assert_eq!(own.client_roles.len(), 2);
+        assert_eq!(own.groups.len(), 2);
+        let said = "ops, chief, app.root, realm-management.manage-users, /admins/night";
+        let findings = &plan.findings;
+        assert!(
+            findings.iter().any(|f| f.message.ends_with(said)),
+            "{findings:?}"
+        );
     }
 
     #[test]

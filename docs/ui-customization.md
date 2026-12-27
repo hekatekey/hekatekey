@@ -105,7 +105,22 @@ theme sets (`--ws-primary`, `--ws-radius`, `--ws-font`, ...).
 
 Templates are [minijinja](https://docs.rs/minijinja) (Jinja syntax),
 rendered in a sandbox: no file system or network access, HTML
-auto-escaping on, and a fuel limit that stops runaway loops. Overridable:
+auto-escaping on, a limit on the instructions of a render and one of 512 KiB
+on the page it produces. A template may use:
+
+- `extends` and `block`, `if`, `for` over what the context holds or a list of
+  constants, and `{{ ... }}`;
+- comparisons, `and`, `or`, `not`, `in`, arithmetic without `*` and `**`, and
+  up to eight `~` or `+` in one expression;
+- the filters `capitalize`, `default` (`d`), `first`, `last`, `length`
+  (`count`), `lower`, `title`, `trim` (whitespace only) and `upper`;
+- the tests `defined`, `undefined`, `none`, `true`, `false`, `odd`, `even`,
+  `startingwith` and `endingwith`.
+
+Nothing else: no `set`, `with`, `macro`, `include` or `import`, no slice
+steps or argument unpacking, and no calls, `super()` among them. If an
+override layer stored by an earlier version uses them, that layer is skipped
+and the layer below it (or the built-in pages) is shown. Overridable:
 `base.html` (the layout every page extends), `login.html`, `mfa.html`,
 `organization.html`, `consent.html`, `error.html`, `logout.html` (the
 sign-out question), `logged_out.html` (signed out, or "still signed
@@ -130,7 +145,7 @@ Every page receives:
 | `urls.action` | Where the page's form posts. |
 | `urls.languages` | `tag`, `label`, `href`, `current` for a language switcher. |
 | `urls.restart` | Start the sign-in again (e.g. "use another account"). |
-| `interaction`, `csrf` | Must be hidden fields of every form. |
+| `interaction`, `csrf` | Must be hidden fields of every form, as they are given: on the approval page, `csrf` also says which scopes it shows. |
 | `client` | `id`, `name`, `domain`, `uri`, `policy_uri`, `tos_uri`. |
 
 And per page:

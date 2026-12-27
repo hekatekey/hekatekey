@@ -40,9 +40,8 @@ pub trait SamlProviderStore: Send + Sync {
     async fn list_providers(&self, org_id: Uuid) -> Result<Vec<SamlIdentityProvider>, Error>;
 
     /// Replace the settings of `provider`, unless somebody changed it since
-    /// it was read: `None` then. A new entity id is another identity
-    /// provider: the accounts linked to the subjects of the old one are not
-    /// linked any more.
+    /// it was read: `None` then. The links go when the subjects are other
+    /// people's ([`UpdateSamlIdentityProvider::keeps_subjects`]).
     async fn update_provider(
         &self,
         provider: &SamlIdentityProvider,

@@ -16,6 +16,7 @@ use hekatekey_identity::mfa::{
     check_totp_code, generate_backup_code_plaintext, generate_totp_enrollment, hash_backup_code,
     verify_backup_code_hash, MfaStore, TotpEnrollment,
 };
+use hekatekey_identity::session::Proof;
 use hekatekey_identity::totp_seed::TotpSeedKeeper;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -89,13 +90,16 @@ impl MfaStore for PgMfaStore {
         // disable_totp first.
         let row = sqlx::query(
             "INSERT INTO hekatekey_mfa \
-                (user_id, org_id, secret_base32, confirmed_at, last_accepted_counter) \
-             VALUES ($1, $2, $3, NULL, NULL) \
+                (user_id, org_id, secret_base32, confirmed_at, last_accepted_counter, \
+                 sign_ins_since) \
+             VALUES ($1, $2, $3, NULL, NULL, \
+                     (SELECT sign_ins_since FROM hekatekey_users WHERE user_id = $1)) \
              ON CONFLICT (user_id) DO UPDATE \
                 SET org_id = EXCLUDED.org_id, \
                     secret_base32 = EXCLUDED.secret_base32, \
                     confirmed_at = NULL, \
                     last_accepted_counter = NULL, \
+                    sign_ins_since = EXCLUDED.sign_ins_since, \
                     updated_at = now() \
                 WHERE hekatekey_mfa.confirmed_at IS NULL \
              RETURNING user_id",
@@ -120,12 +124,22 @@ impl MfaStore for PgMfaStore {
 
     #[tracing::instrument(skip(self, code), fields(%user_id))]
     async fn confirm_totp_enrollment(&self, user_id: Uuid, code: &str) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // An event that ends sign-ins is before this or after it.
+        sqlx::query("SELECT 1 FROM hekatekey_users WHERE user_id = $1 FOR KEY SHARE")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        // Begun by a sign-in that has not ended since.
         let row = sqlx::query(
-            "SELECT secret_base32 FROM hekatekey_mfa \
-             WHERE user_id = $1 AND confirmed_at IS NULL",
+            "SELECT m.secret_base32 FROM hekatekey_mfa m \
+             JOIN hekatekey_users u ON u.user_id = m.user_id \
+                AND u.sign_ins_since IS NOT DISTINCT FROM m.sign_ins_since \
+             WHERE m.user_id = $1 AND m.confirmed_at IS NULL FOR UPDATE OF m",
         )
         .bind(user_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?
         .ok_or_else(|| Error::not_found("Mfa", user_id.to_string()))?;
@@ -136,27 +150,87 @@ impl MfaStore for PgMfaStore {
         let matched_counter = check_totp_code(&secret_base32, code, Utc::now())?
             .ok_or_else(|| Error::Forbidden("invalid TOTP code".to_string()))?;
 
-        // Same "still pending" guard as the SELECT above, and the same seed:
-        // re-checked atomically at write time, so a concurrent call in
-        // between the SELECT and this UPDATE can't leave the row in an
-        // inconsistent state, nor have a new enrollment confirmed by a code
-        // of the one it replaced.
-        let result = sqlx::query(
+        sqlx::query(
             "UPDATE hekatekey_mfa \
              SET confirmed_at = now(), last_accepted_counter = $2, updated_at = now() \
-             WHERE user_id = $1 AND confirmed_at IS NULL AND secret_base32 = $3",
+             WHERE user_id = $1 AND confirmed_at IS NULL",
         )
         .bind(user_id)
         .bind(matched_counter as i64)
-        .bind(&stored)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)
+    }
 
-        if result.rows_affected() == 0 {
-            return Err(Error::not_found("Mfa", user_id.to_string()));
+    #[tracing::instrument(skip(self, code, proof), fields(%org_id, %user_id))]
+    async fn confirm_totp_enrollment_with_proof(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        code: &str,
+        proof: Proof,
+    ) -> Result<bool, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // Same lock order as PgSessionStore::create_session, so any event
+        // that ends sign-ins or changes the password is before this or after it.
+        let (orgs, users, members): (i64, i64, i64) = sqlx::query_as(
+            "WITH o AS (SELECT 1 FROM hekatekey_organizations WHERE org_id = $1 FOR KEY SHARE), \
+                  u AS (SELECT 1 FROM hekatekey_users WHERE user_id = $2 FOR KEY SHARE), \
+                  m AS (SELECT 1 FROM hekatekey_memberships \
+                        WHERE org_id = $1 AND user_id = $2 FOR KEY SHARE) \
+             SELECT (SELECT count(*) FROM o), (SELECT count(*) FROM u), (SELECT count(*) FROM m)",
+        )
+        .bind(org_id)
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if orgs == 0 || users == 0 || members == 0 {
+            return Ok(false);
         }
-        Ok(())
+        // Another statement: it sees what was committed while this one waited.
+        let access = crate::admin_store::access_state(&mut tx, Some(user_id), org_id).await?;
+        let password_set_at =
+            sqlx::query_scalar("SELECT updated_at FROM hekatekey_credentials WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        if access.is_blocked() || !proof.holds(&access, password_set_at) {
+            return Ok(false);
+        }
+        // Begun by a sign-in that has not ended since.
+        let row = sqlx::query(
+            "SELECT m.secret_base32 FROM hekatekey_mfa m \
+             JOIN hekatekey_users u ON u.user_id = m.user_id \
+                AND u.sign_ins_since IS NOT DISTINCT FROM m.sign_ins_since \
+             WHERE m.user_id = $1 AND m.confirmed_at IS NULL FOR UPDATE OF m",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| Error::not_found("Mfa", user_id.to_string()))?;
+
+        let stored: String = row.try_get("secret_base32").map_err(db_err)?;
+        let secret_base32 = self.seeds.open(user_id, &stored)?;
+
+        let matched_counter = check_totp_code(&secret_base32, code, Utc::now())?
+            .ok_or_else(|| Error::Forbidden("invalid TOTP code".to_string()))?;
+
+        sqlx::query(
+            "UPDATE hekatekey_mfa \
+             SET confirmed_at = now(), last_accepted_counter = $2, updated_at = now() \
+             WHERE user_id = $1 AND confirmed_at IS NULL",
+        )
+        .bind(user_id)
+        .bind(matched_counter as i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(true)
     }
 
     #[tracing::instrument(skip(self, code), fields(%user_id))]
@@ -224,11 +298,19 @@ impl MfaStore for PgMfaStore {
         // Backup codes cascade via the FK in schema.rs (they reference
         // hekatekey_mfa.user_id, not hekatekey_users) — one
         // statement is enough.
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // Before what refers to it, as whoever deletes the account does.
+        let account = crate::session_store::SignInsOf::Account(user_id);
+        account.lock(&mut tx).await.map_err(db_err)?;
         sqlx::query("DELETE FROM hekatekey_mfa WHERE user_id = $1")
             .bind(user_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+        crate::session_store::end_sign_ins(&mut tx, user_id)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         // No-op if no row existed — see the trait doc comment.
         Ok(())
     }
@@ -277,6 +359,9 @@ impl MfaStore for PgMfaStore {
 
         let mut tx = self.pool.begin().await.map_err(db_err)?;
 
+        // Before what refers to it, as whoever deletes the account does.
+        let account = crate::session_store::SignInsOf::Account(user_id);
+        account.lock(&mut tx).await.map_err(db_err)?;
         // Regenerating REPLACES the whole set outright — see the trait doc
         // comment.
         sqlx::query("DELETE FROM hekatekey_mfa_backup_codes WHERE user_id = $1")
@@ -297,6 +382,9 @@ impl MfaStore for PgMfaStore {
             .await
             .map_err(db_err)?;
         }
+        crate::session_store::end_sign_ins(&mut tx, user_id)
+            .await
+            .map_err(db_err)?;
 
         tx.commit().await.map_err(db_err)?;
 

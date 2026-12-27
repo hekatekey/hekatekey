@@ -8,16 +8,17 @@ use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::saml::xmldsig::sign_enveloped_xml;
 use hekatekey_identity::saml::{
     build_signed_saml_response, certificate_fingerprint, generate_idp_metadata, generate_saml_id,
-    parse_authn_request_redirect, ParsedAuthnRequest, SamlResponseBuildParams, SamlXmlSigner,
-    AUTHN_CONTEXT_PASSWORD_PROTECTED, NAMEID_FORMAT_EMAIL, NAMEID_FORMAT_PERSISTENT,
-    NAMEID_FORMAT_UNSPECIFIED,
+    parse_authn_request_redirect, ParsedAuthnRequest, SamlAttribute, SamlResponseBuildParams,
+    SamlXmlSigner, AUTHN_CONTEXT_PASSWORD_PROTECTED, NAMEID_FORMAT_EMAIL, NAMEID_FORMAT_PERSISTENT,
+    NAMEID_FORMAT_TRANSIENT, NAMEID_FORMAT_UNSPECIFIED,
 };
 use hekatekey_server::testing::oauth::{add_member, call};
 use hekatekey_server::testing::oidc::{
     decode_jwt, exchange, make_operator, register, signup, web_client, Authorize, Browser, Landing,
-    Page,
+    Page, PASSWORD,
 };
 use hekatekey_server::testing::saml::{signer, SamlRealm, Sp};
+use hekatekey_server::testing::scim::{bearer, send};
 use hekatekey_server::testing::tls::{Route, TestHttps};
 use hekatekey_server::testing::App;
 use serde_json::{json, Value};
@@ -73,6 +74,7 @@ impl Corp {
             ("linkByEmail", json!(false)),
             ("allowIdpInitiated", json!(false)),
             ("groupMappings", json!([])),
+            ("principalType", json!("subject")),
         ] {
             assert_eq!(audited[name], value, "{name}");
         }
@@ -128,6 +130,7 @@ impl Corp {
                 session_index: "_s",
                 email: says.email.as_deref(),
                 groups: &says.groups,
+                attributes: &says.attributes,
                 sign_response: true,
                 sign_assertion: true,
                 now: Utc::now(),
@@ -203,6 +206,7 @@ struct Says {
     name_id: String,
     format: &'static str,
     email: Option<String>,
+    attributes: Vec<SamlAttribute>,
     groups: Vec<String>,
     authenticated: DateTime<Utc>,
     no_statement: bool,
@@ -214,6 +218,7 @@ fn user(email: &str) -> Says {
         name_id: email.into(),
         format: NAMEID_FORMAT_EMAIL,
         email: Some(email.into()),
+        attributes: Vec::new(),
         groups: Vec::new(),
         authenticated: Utc::now(),
         no_statement: false,
@@ -320,6 +325,174 @@ async fn the_sign_in_page_offers_the_provider_and_resumes_the_application() {
     assert_eq!(logins[1]["resolution"], "existing_link");
     assert_eq!(logins[1]["idpInitiated"], false);
 
+    corp.realm.finish().await;
+}
+
+/// What the organization demands has its page in the application's request.
+#[tokio::test]
+async fn a_required_action_comes_before_the_session() {
+    let Some(corp) = Corp::new("saml_idp_actions").await else {
+        return;
+    };
+    let realm = &corp.realm;
+    let token = send(realm.owner.api.post(realm.app.url("/auth/token"))).await;
+    let admin = bearer(token.body["access_token"].as_str().unwrap());
+    let api = async |method: &str, path: &str, body: Value| {
+        let url = realm.app.url(&format!("/admin/realms/acme{path}"));
+        let request = admin.request(method.parse().unwrap(), url).json(&body);
+        send(request).await
+    };
+    let terms = "/authentication/required-actions/TERMS_AND_CONDITIONS";
+    let default = json!({ "enabled": true, "defaultAction": true });
+    assert_eq!(api("PUT", terms, default).await.status, 204);
+
+    let request = application(realm).await;
+    let url = authorize_url(realm, &request, AUTHORIZE[1]);
+    let through = async |email: &str| {
+        let browser = Browser::new(&realm.app);
+        let page = browser.open(&url).await.page();
+        let href = page.attr("a#idp-corp", "href").unwrap();
+        let started = browser.get(&href).await;
+        let done = corp.answer(&browser, &started, user(email)).await;
+        let landing = browser.follow(done).await;
+        (browser, landing)
+    };
+    let (browser, landing) = through("ada@acme.test").await;
+    let page = landing.page();
+    let action = page.attr("#kc-action", "data-action");
+    assert_eq!(action.as_deref(), Some("TERMS_AND_CONDITIONS"));
+    assert_eq!(browser.get("/auth/me").await.status, 401);
+    let accepted = browser.submit(&page, &[], Some(("accept", "on"))).await;
+    code(&browser, accepted).await;
+    assert_eq!(signed_in_as(&browser).await, "ada@acme.test");
+
+    // With no application there is no page for it, and no session.
+    let (other, refused) = corp.sign_in(user("eve@acme.test")).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(other.get("/auth/me").await.status, 401);
+
+    // Who has no password here is not asked for a new one, and whoever
+    // demands it is told that it waits.
+    let ada = api("GET", "/users?email=ada@acme.test", json!({})).await;
+    let ada = format!("/users/{}", ada.body[0]["id"].as_str().unwrap());
+    let demanded = json!({ "requiredActions": ["UPDATE_PASSWORD"] });
+    assert_eq!(api("PUT", &ada, demanded).await.status, 204);
+    let waiting = corp.audited("required_actions_not_asked").await;
+    assert_eq!(waiting.len(), 1);
+    let why = json!([{
+        "action": "UPDATE_PASSWORD",
+        "reason": "the user has no password or passkey here",
+    }]);
+    assert_eq!(waiting[0]["actions"], why);
+    let (browser, landing) = through("ada@acme.test").await;
+    code(&browser, landing).await;
+    let kept = api("GET", &ada, json!({})).await;
+    assert_eq!(kept.body["requiredActions"], json!(["UPDATE_PASSWORD"]));
+
+    // One made for them with the same request does not wait.
+    let bob = json!({ "username": "bob", "email": "bob@acme.test", "enabled": true });
+    let bob = api("POST", "/users", bob).await;
+    let bob = bob.header("location").unwrap();
+    let bob = format!("/users/{}", bob.rsplit('/').next().unwrap());
+    corp.configure(json!({ "linkByEmail": true })).await;
+    let (_, landing) = through("bob@acme.test").await;
+    landing.page();
+    let before = corp.audited("required_actions_not_asked").await.len();
+    let first = json!({ "type": "password", "value": PASSWORD, "temporary": true });
+    let done = api("PUT", &format!("{bob}/reset-password"), first.clone()).await;
+    assert_eq!(done.status, 204, "{}", done.text);
+    let done = api("PUT", &bob, json!({ "credentials": [first] })).await;
+    assert_eq!(done.status, 204, "{}", done.text);
+    let after = corp.audited("required_actions_not_asked").await.len();
+    assert_eq!(before, after);
+    corp.realm.finish().await;
+}
+
+/// A sign-in that waits at a page is as good as the provider that vouched for
+/// it.
+#[tokio::test]
+async fn a_sign_in_waiting_at_a_page_ends_with_its_provider() {
+    let Some(corp) = Corp::new("saml_idp_unfinished").await else {
+        return;
+    };
+    let request = application(&corp.realm).await;
+    let url = authorize_url(&corp.realm, &request, AUTHORIZE[1]);
+    let (earlier, _) = corp.sign_in(user("ada@acme.test")).await;
+    let storage = corp.realm.app.state.storage();
+    for event in ["disabled", "unlinked", "signed out"] {
+        let browser = Browser::new(&corp.realm.app);
+        let page = browser.open(&url).await.page();
+        let href = page.attr("a#idp-corp", "href").unwrap();
+        let started = browser.get(&href).await;
+        let done = corp.answer(&browser, &started, user("ada@acme.test")).await;
+        let consent = browser.follow(done).await.page();
+        assert!(consent.has("button#consent-approve"), "{}", consent.body);
+        let account = "SELECT user_id FROM hekatekey_users WHERE email = 'ada@acme.test'";
+        let account: uuid::Uuid = sqlx::query_scalar(account)
+            .fetch_one(&corp.realm.pool)
+            .await
+            .unwrap();
+        match event {
+            "disabled" => corp.configure(json!({ "enabled": false })).await,
+            "unlinked" => {
+                let unlink = "DELETE FROM hekatekey_saml_federated_identities";
+                sqlx::query(unlink).execute(&corp.realm.pool).await.unwrap();
+            }
+            _ => {
+                let ended = storage.sessions.revoke_all_sessions_for_user(account);
+                ended.await.unwrap();
+            }
+        }
+        let answer = browser.approve(&consent).await;
+        assert!(answer.param("code").is_none(), "{event}");
+        let page = answer.page();
+        assert!(page.has("input[name=password]"), "{event}: {}", page.body);
+        // The session it had started is over; one from before is not, unless
+        // that was the event.
+        assert!(signed_in_as(&browser).await.is_null(), "{event}");
+        let kept = event != "signed out";
+        assert_eq!(signed_in_as(&earlier).await.is_string(), kept, "{event}");
+        corp.configure(json!({ "linkByEmail": true })).await;
+    }
+    corp.realm.finish().await;
+}
+
+/// The provider is disabled while its answer is being read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_disabled_meanwhile_signs_nobody_in() {
+    let Some(corp) = Corp::new("saml_idp_meanwhile").await else {
+        return;
+    };
+    corp.sign_in(user("ada@acme.test")).await;
+    let request = application(&corp.realm).await;
+    let url = authorize_url(&corp.realm, &request, AUTHORIZE[1]);
+    let browser = Browser::new(&corp.realm.app);
+    let page = browser.open(&url).await.page();
+    let href = page.attr("a#idp-corp", "href").unwrap();
+    let started = browser.get(&href).await;
+
+    let mut held = corp.realm.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM hekatekey_saml_auth_requests FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let answered = corp.answer(&browser, &started, user("ada@acme.test"));
+    let disabled = async {
+        let blocked = "SELECT count(*) FROM pg_stat_activity \
+                       WHERE datname = current_database() AND wait_event_type = 'Lock'";
+        while sqlx::query_scalar::<_, i64>(blocked)
+            .fetch_one(&corp.realm.pool)
+            .await
+            .unwrap()
+            == 0
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        corp.configure(json!({ "enabled": false })).await;
+        held.rollback().await.unwrap();
+    };
+    let (_, ()) = tokio::join!(answered, disabled);
+    assert!(signed_in_as(&browser).await.is_null());
     corp.realm.finish().await;
 }
 
@@ -1605,6 +1778,73 @@ async fn a_locked_account_does_not_come_in_by_the_provider() {
     corp.realm.finish().await;
 }
 
+/// A lock that comes while a sign-in waits at a page: by a password it ends
+/// it, by the provider only a permanent one does.
+#[tokio::test]
+async fn a_lock_during_the_sign_in_counts_by_how_it_was_made() {
+    let Some(corp) = Corp::new("saml_idp_late_lock").await else {
+        return;
+    };
+    let realm = &corp.realm;
+    let app = &realm.app;
+    corp.configure(json!({ "linkByEmail": true })).await;
+    make_operator(app, &realm.owner).await;
+    for name in ["ann@acme.test", "bob@acme.test", "eve@acme.test"] {
+        add_member(app, &realm.owner.api, name, "member").await;
+    }
+    let terms = "/admin/realms/acme/authentication/required-actions/TERMS_AND_CONDITIONS";
+    let enabled = json!({ "enabled": true, "defaultAction": false });
+    assert_eq!(realm.call("PUT", terms, enabled).await.status, 204);
+    let url = authorize_url(realm, &application(realm).await, AUTHORIZE[1]);
+    for (name, permanent, by_provider, goes_on) in [
+        ("ann@acme.test", false, true, true),
+        ("bob@acme.test", true, true, false),
+        ("eve@acme.test", false, false, false),
+    ] {
+        let locks = json!({
+            "bruteForceProtected": true, "failureFactor": 2, "waitIncrementSeconds": 600,
+            "maxFailureWaitSeconds": 1200, "maxDeltaTimeSeconds": 3600,
+            "quickLoginCheckMilliSeconds": 0, "minimumQuickLoginWaitSeconds": 0,
+            "permanentLockout": permanent,
+        });
+        let set = realm.call("PUT", "/admin/realms/acme", locks).await;
+        assert_eq!(set.status, 204, "{name}: {}", set.text);
+        let query = format!("/admin/realms/acme/users?email={name}");
+        let found = realm.call("GET", &query, Value::Null).await;
+        let id = found.body[0]["id"].as_str().unwrap();
+        let demanded = json!({ "requiredActions": ["TERMS_AND_CONDITIONS"] });
+        let user_path = format!("/admin/realms/acme/users/{id}");
+        assert_eq!(realm.call("PUT", &user_path, demanded).await.status, 204);
+        let browser = Browser::new(app);
+        let login = browser.open(&url).await.page();
+        let page = if by_provider {
+            let started = browser
+                .get(&login.attr("a#idp-corp", "href").unwrap())
+                .await;
+            let done = corp.answer(&browser, &started, user(name)).await;
+            browser.follow(done).await.page()
+        } else {
+            browser.login(&login, name, PASSWORD).await.page()
+        };
+        let action = page.attr("#kc-action", "data-action");
+        assert_eq!(action.as_deref(), Some("TERMS_AND_CONDITIONS"), "{name}");
+        for _ in 0..2 {
+            let wrong = json!({ "email": name, "password": "wrong" });
+            let login = reqwest::Client::new().post(app.url("/auth/login"));
+            assert_eq!(call(login.json(&wrong)).await.0, 401);
+        }
+        let landing = browser.submit(&page, &[], Some(("accept", "on"))).await;
+        if goes_on {
+            code(&browser, landing).await;
+        } else {
+            let error = landing.param("error");
+            assert_eq!(error.as_deref(), Some("access_denied"), "{name}");
+            assert_eq!(browser.get("/auth/me").await.status, 401);
+        }
+    }
+    corp.realm.finish().await;
+}
+
 #[tokio::test]
 async fn requests_that_expired_are_deleted() {
     let Some(corp) = Corp::new("saml_idp_purge").await else {
@@ -1628,5 +1868,93 @@ async fn requests_that_expired_are_deleted() {
     app.state.run_logout_worker_once().await.unwrap();
     assert_eq!(count().await, 1);
 
+    corp.realm.finish().await;
+}
+
+#[tokio::test]
+async fn a_user_is_known_by_the_attribute_the_administrator_chose() {
+    let Some(corp) = Corp::new("saml_principal").await else {
+        return;
+    };
+    // Their NameID is another at every sign-in.
+    let employee = |email: &str, numbers: &[&str]| {
+        let mut says = user(email);
+        says.name_id = generate_saml_id();
+        says.format = NAMEID_FORMAT_TRANSIENT;
+        says.attributes = vec![SamlAttribute {
+            name: "urn:corp:number".into(),
+            friendly_name: Some("number".into()),
+            name_format: None,
+            values: numbers.iter().map(|n| n.to_string()).collect(),
+        }];
+        says
+    };
+    let named = |kind: &str, name: &str| {
+        json!({
+            "nameIdFormat": NAMEID_FORMAT_TRANSIENT,
+            "principalType": kind,
+            "principalAttribute": name,
+        })
+    };
+    for refused in [
+        json!({ "nameIdFormat": NAMEID_FORMAT_TRANSIENT }),
+        json!({ "principalType": "attribute" }),
+        json!({ "principalType": "friendly_attribute", "principalAttribute": " " }),
+        json!({ "principalAttribute": "urn:corp:number" }),
+    ] {
+        let (status, answer) = corp.put(refused).await;
+        assert_eq!(status, 400, "{answer}");
+    }
+
+    let mut resolutions = Vec::new();
+    let long = "x".repeat(1025);
+    for (kind, name, first, second) in [
+        (
+            "attribute",
+            "urn:corp:number",
+            "ada@acme.test",
+            "ada.new@acme.test",
+        ),
+        (
+            "friendly_attribute",
+            "number",
+            "grace@acme.test",
+            "grace.new@acme.test",
+        ),
+    ] {
+        corp.configure(named(kind, name)).await;
+        // The email may change: the number is the same.
+        // Switching principal drops earlier links, so the second pass
+        // does not match Ada's account with the same attribute value.
+        for email in [first, second] {
+            let (browser, done) = corp.sign_in(employee(email, &["7"])).await;
+            assert_eq!(done.status, 303, "{}", done.body);
+            assert_eq!(signed_in_as(&browser).await, first);
+        }
+        for numbers in [&[][..], &[" "], &[long.as_str()], &["7", "8"]] {
+            let (_, refused) = corp.sign_in(employee("eve@acme.test", numbers)).await;
+            assert_eq!(refused.status, 400, "{}", refused.body);
+        }
+        // One name is not the other.
+        let other = if kind == "attribute" {
+            "number"
+        } else {
+            "urn:corp:number"
+        };
+        corp.configure(named(kind, other)).await;
+        let (_, refused) = corp.sign_in(employee("ada@acme.test", &["7"])).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+    }
+    for login in corp.audited("saml_login_succeeded").await {
+        resolutions.push(login["resolution"].as_str().unwrap().to_string());
+    }
+    let linked = "existing_link";
+    assert_eq!(
+        resolutions,
+        ["jit_provisioned", linked, "jit_provisioned", linked]
+    );
+    let updated = corp.audited("saml_provider_updated").await;
+    assert_eq!(updated[0]["principalType"], "attribute");
+    assert_eq!(updated[0]["principalAttribute"], "urn:corp:number");
     corp.realm.finish().await;
 }

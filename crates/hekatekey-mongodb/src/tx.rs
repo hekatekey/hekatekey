@@ -93,7 +93,7 @@ impl Tx {
         }
     }
 
-    async fn insert(
+    pub(crate) async fn insert(
         &mut self,
         collection: &str,
         document: Document,
@@ -176,6 +176,19 @@ impl Tx {
         Ok(deleted.session(&mut self.session).await?.deleted_count)
     }
 
+    /// Delete one document with `filter` and return it (`findAndModify`).
+    pub(crate) async fn find_and_delete(
+        &mut self,
+        collection: &str,
+        filter: Document,
+    ) -> Result<Option<Document>, TxError> {
+        let documents = self.db.collection::<Document>(collection);
+        Ok(documents
+            .find_one_and_delete(filter)
+            .session(&mut self.session)
+            .await?)
+    }
+
     /// Create the document `id`, or replace it.
     pub(crate) async fn put(
         &mut self,
@@ -255,14 +268,48 @@ impl Attempts {
                 Err(error) => TxError::Driver(error),
             },
             Err(error) => {
-                // The server ends an abandoned transaction by itself: failing
-                // to abort one changes nothing.
-                if let Err(e) = self.tx.session.abort_transaction().await {
-                    tracing::debug!(error = %e, "aborting a transaction");
-                }
+                self.abort().await;
                 error
             }
         };
+        self.retry(error).await?;
+        Ok(None)
+    }
+
+    /// Commit or abort a transaction whose domain error is `E` rather than
+    /// [`Error`]. `Ok(Err(e))` aborts the transaction and returns the error
+    /// without retrying. `None` means the body has to run again.
+    pub(crate) async fn end_with<T, E>(
+        &mut self,
+        outcome: Result<Result<T, E>, TxError>,
+    ) -> Result<Option<Result<T, E>>, Error> {
+        let error = match outcome {
+            Ok(Ok(value)) => match self.commit().await {
+                Ok(()) => return Ok(Some(Ok(value))),
+                Err(error) => TxError::Driver(error),
+            },
+            Ok(Err(domain)) => {
+                self.abort().await;
+                return Ok(Some(Err(domain)));
+            }
+            Err(error) => {
+                self.abort().await;
+                error
+            }
+        };
+        self.retry(error).await?;
+        Ok(None)
+    }
+
+    async fn abort(&mut self) {
+        // The server ends an abandoned transaction by itself: failing
+        // to abort one changes nothing.
+        if let Err(e) = self.tx.session.abort_transaction().await {
+            tracing::debug!(error = %e, "aborting a transaction");
+        }
+    }
+
+    async fn retry(&mut self, error: TxError) -> Result<(), Error> {
         match error {
             TxError::Answer(error) => return Err(error),
             TxError::Raced => {}
@@ -276,7 +323,7 @@ impl Attempts {
         }
         tracing::debug!(attempt = self.made, "transaction conflict, trying again");
         backoff(self.made).await;
-        Ok(None)
+        Ok(())
     }
 
     /// Commit. While the result is unknown only the commit is repeated: the

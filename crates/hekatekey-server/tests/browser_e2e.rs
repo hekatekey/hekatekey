@@ -216,7 +216,32 @@ impl Chrome {
             tokio::time::timeout(Duration::from_secs(10), self.page.wait_for_navigation()).await;
     }
 
+    /// Wait until the current document is loaded and laid out: its URL is
+    /// known before that.
+    async fn drawn(&self) {
+        const DRAWN: &str = "document.readyState === 'complete' && \
+            document.body.getBoundingClientRect().width > 0 && \
+            document.body.getBoundingClientRect().height > 0";
+        let ready = async {
+            loop {
+                // Fails while one document takes the place of another.
+                let drawn = self.page.evaluate(DRAWN).await;
+                if drawn.is_ok_and(|drawn| drawn.into_value().unwrap_or(false)) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(30), ready)
+            .await
+            .is_err()
+        {
+            panic!("never drawn: {}", self.url().await);
+        }
+    }
+
     async fn shot(&self, name: &str) {
+        self.drawn().await;
         let path = screenshot_dir().join(format!("{name}.png"));
         self.page
             .save_screenshot(ScreenshotParams::builder().full_page(true).build(), &path)
@@ -1497,6 +1522,77 @@ async fn an_agents_payment_is_approved_on_the_approval_page() {
     chrome.click("button#deny").await;
     assert!(chrome.has("#result[data-outcome=denied]").await);
     chrome.shot("44-approve-declined-dark").await;
+    chrome.close().await;
+    db.cleanup().await;
+}
+
+/// The browser makes the passkey: the page's script asks for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_demanded_passkey_is_registered_by_the_browser() {
+    use chromiumoxide::cdp::browser_protocol::web_authn::{
+        AddVirtualAuthenticatorParams, AuthenticatorProtocol, AuthenticatorTransport, EnableParams,
+        VirtualAuthenticatorOptions,
+    };
+    use hekatekey_identity::required_actions::RequiredAction;
+
+    let Some((pool, db)) = isolated_pool("browser_passkey").await else {
+        return;
+    };
+    // An address cannot have passkeys; a name can.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    testing::store_settings(&pool, &testing::merged_settings(&base, &json!({}))).await;
+    let state =
+        hekatekey_server::HekatekeyState::with_storage(hekatekey_postgres::storage(pool.clone()));
+    state.install_root_key(&hekatekey_identity::seal::RootKey::generate());
+    let app = testing::serve(state, listener, base);
+    let user = signup(&app, "ada@example.com", "Acme").await;
+    let client_id = native_client(&app, &user).await;
+    let id = |id: &str| uuid::Uuid::parse_str(id).unwrap();
+    let actions = app.state.storage().required_actions.clone().unwrap();
+    actions
+        .change_demanded(
+            id(&user.org),
+            id(&user.user_id),
+            &[RequiredAction::WebAuthnRegister],
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let callback = Callback::start().await;
+    let chrome = Chrome::launch("passkey").await;
+    chrome.page.execute(EnableParams::default()).await.unwrap();
+    let mut device = VirtualAuthenticatorOptions::new(
+        AuthenticatorProtocol::Ctap2,
+        AuthenticatorTransport::Internal,
+    );
+    device.has_resident_key = Some(true);
+    device.has_user_verification = Some(true);
+    device.is_user_verified = Some(true);
+    device.automatic_presence_simulation = Some(true);
+    let device = AddVirtualAuthenticatorParams::new(device);
+    chrome.page.execute(device).await.unwrap();
+
+    let (url, _) = authorize(&app, &client_id, &callback, &[]);
+    chrome.goto(&url).await;
+    chrome.sign_in(&user.email, PASSWORD).await;
+    assert!(
+        chrome
+            .has("#kc-action[data-action=webauthn-register]")
+            .await
+    );
+    chrome.shot("30-passkey").await;
+    chrome.click("button#kc-submit").await;
+    chrome.wait_for_url(|u| u.contains("/consent")).await;
+    chrome.click("button#consent-approve").await;
+    chrome
+        .wait_for_url(|u| u.starts_with(&callback.uri()))
+        .await;
+    assert!(callback.param("code").is_some());
+    let passkeys = "SELECT count(*) FROM hekatekey_webauthn_credentials";
+    let passkeys: i64 = sqlx::query_scalar(passkeys).fetch_one(&pool).await.unwrap();
+    assert_eq!(passkeys, 1);
     chrome.close().await;
     db.cleanup().await;
 }

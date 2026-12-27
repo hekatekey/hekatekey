@@ -468,6 +468,13 @@ every backend:
 
 ### Revoking many things
 
+The sign-ins in progress of an account end by a time, `sign_ins_since` on the
+account. Removing its password or second factor, or replacing its backup codes,
+writes it in the same transaction, and never earlier than the last one. The step
+that adds the sessions compares it when one is created, and has the same time
+for each membership, which outlives it. No session is exempt from it, so there
+is nothing to order between the times of an account and of its memberships.
+
 Revoking many things at once (all sessions of a user, all tokens of a client)
 is `updateMany` in one transaction, as in PostgreSQL. A session created by a
 sign-in at the same moment could be missed by it. So creating a session
@@ -581,17 +588,23 @@ Each is one pull request and leaves the main branch working.
    signing keys, authorization codes, consent, resource servers, pushed requests,
    devices, CIBA, `initialize`.
 4. OpenID Connect, logout, settings, hosted pages, SAML, SCIM, shared signals.
-   Done so far: settings, hosted pages, external identity providers with the
-   accounts linked and the tokens kept, SAML except who is signed in to a service
-   provider (which comes with the sessions) and the `saml_keycloak_contract!`
-   scenarios shared with Keycloak realms (client names, SAML client roles, and
-   persistent NameIDs in user attributes, which come with `KeycloakStore` in
-   step 5).
+   Done so far: settings, hosted pages, OpenID Connect (`OidcStore`,
+   `JwtReplayStore`, `SubjectSaltStore` on the consolidated layout: `jwt_replay`
+   with `(ttl, 1)` only, `deployment` with zero secondary indexes, `ephemeral`
+   for interactions filtering by `_id` and `kind`, and `redirect_origins` /
+   `web_origins` indexes), external identity providers with the accounts linked
+   and the tokens kept, SAML except who is signed in to a service provider
+   (which comes with the sessions) and the `saml_keycloak_contract!` scenarios
+   shared with Keycloak realms (client names, SAML client roles, and persistent
+   NameIDs in user attributes, which come with `KeycloakStore` in step 5), SCIM
+   users, groups and tokens (on the consolidated layout: embedded per-domain
+   `external_ids` on `scim_users` and `groups`, and group SCIM metadata on
+   `groups`).
 5. Remaining stores built directly on the consolidated layout (sections 2, 4
-   and 5) so the server starts without PostgreSQL: SCIM, Keycloak API and
+   and 5) so the server starts without PostgreSQL: Keycloak API and
    import (`KeycloakStore`, `realm_settings`), sessions, admin, refresh tokens
-   (with embedded `token_binding`), `jwt_replay`, logout
-   (`logout_participants`), shared signals, and LDAP directories. Existing
+   (with embedded `token_binding`), logout (`logout_participants`), shared
+   signals, and LDAP directories. Existing
    stores migrate to the consolidated layout incrementally in small,
    contract-preserving pull requests (one group at a time: `oauth_clients`
    secrets with inclusion projection, `external_links`, `ephemeral`,

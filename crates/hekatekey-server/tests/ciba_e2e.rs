@@ -13,7 +13,10 @@ use serde_json::{json, Value};
 use testing::grants::{
     payment, post_form, settings, spawn_custom, CapturingMailer, CIBA_GRANT, PAYMENT,
 };
-use testing::oauth::{call, create_agent, now, DpopKey, JWT_BEARER};
+use testing::oauth::{
+    add_member, call, create_agent, create_api_key, now, secret_of, token_request, user_id,
+    DpopKey, JWT_BEARER, REFRESH_TOKEN_TYPE, TOKEN_EXCHANGE,
+};
 use testing::oidc::{
     decode_jwt, make_operator, register, set_organization, signup, Browser, User, PASSWORD,
 };
@@ -282,6 +285,106 @@ async fn an_approval_follows_its_organization_and_the_session_it_is_given_in() {
     let remembered = "SELECT count(*) FROM hekatekey_sessions WHERE remember_me \
                       AND expires_at > now() + interval '20 hours'";
     assert_eq!(number(remembered).await, 2);
+    world.db.cleanup().await;
+}
+
+/// A session that proves no more goes on, but approves nothing: its user signs
+/// in again.
+#[tokio::test]
+async fn a_session_that_proves_no_more_signs_in_again_to_approve() {
+    let Some(world) = world("ciba_again", json!({}), None).await else {
+        return;
+    };
+    let client = ciba_client(&world, "poll", json!({})).await;
+    let form = [("scope", "openid"), ("login_hint", "ada@example.com")];
+    let (status, started) = bc_authorize(&world, &client, &form).await;
+    assert_eq!(status, 200, "{started}");
+    let link = world.mailer.approve_link("ada@example.com").await;
+    let browser = Browser::new(&world.app);
+    let login = browser.open(&link).await.page();
+    let email = "ada@example.com";
+    let mut approval = browser.login(&login, email, PASSWORD).await.page();
+    assert!(approval.has("button#approve"), "{}", approval.body);
+
+    let approve = Some(("decision", "approve"));
+    for asked in [true, false] {
+        let sessions = &world.app.state.storage().sessions;
+        let user = world.user.user_id.parse().unwrap();
+        sessions.end_sign_ins(user, None).await.unwrap();
+        let login = if asked {
+            browser.submit(&approval, &[], approve).await.page()
+        } else {
+            browser.open(&link).await.page()
+        };
+        assert!(login.has("input[name=password]"), "{}", login.body);
+        approval = browser.login(&login, email, PASSWORD).await.page();
+        assert!(approval.has("button#approve"), "{}", approval.body);
+    }
+    // The inbox says so too, before and when it is decided there.
+    let listed = pending(&world).await;
+    assert_eq!(listed[0]["stepUpRequired"], true, "{listed:?}");
+    let id = listed[0]["id"].as_str().unwrap();
+    let (status, body) = inbox_decide(&world, id, "approve").await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["code"], "sign_in_again");
+
+    let done = browser.submit(&approval, &[], approve).await.page();
+    let outcome = done.attr("#result", "data-outcome");
+    assert_eq!(outcome.as_deref(), Some("approved"));
+    world.db.cleanup().await;
+}
+
+/// A password changed on the way to the approval ends every other sign-in, and
+/// this one goes to its end without another.
+#[tokio::test]
+async fn a_password_changed_on_the_way_to_an_approval_asks_for_no_other_sign_in() {
+    let Some(world) = world("ciba_expired", json!({}), None).await else {
+        return;
+    };
+    make_operator(&world.app, &world.user).await;
+    let client = ciba_client(&world, "poll", json!({})).await;
+    let policy = json!({ "passwordPolicy": "forceExpiredPasswordChange(30)" });
+    set_organization(&world.app, &world.user, policy).await;
+    let old = "UPDATE hekatekey_credentials SET updated_at = now() - interval '31 days'";
+    let form = [("scope", "openid"), ("login_hint", "ada@example.com")];
+    let mut password = PASSWORD;
+    let mut last = None;
+    for (new, decision, outcome) in [
+        ("copper lantern quiet harbor", "deny", "denied"),
+        ("silver lantern quiet harbor", "approve", "approved"),
+    ] {
+        sqlx::query(old).execute(&world.pool).await.unwrap();
+        let (status, started) = bc_authorize(&world, &client, &form).await;
+        assert_eq!(status, 200, "{started}");
+        let id: uuid::Uuid = sqlx::query_scalar(
+            "SELECT approval_id FROM hekatekey_backchannel_requests \
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .fetch_one(&world.pool)
+        .await
+        .unwrap();
+        let browser = Browser::new(&world.app);
+        let link = format!("{}/approve/{id}", world.app.base);
+        let login = browser.open(&link).await.page();
+        let page = browser.login(&login, "ada@example.com", password).await;
+        let page = page.page();
+        assert!(page.has("#password-expired"), "{}", page.body);
+        let fields = [("password-new", new), ("password-confirm", new)];
+        let approval = browser.submit(&page, &fields, None).await.page();
+        assert!(approval.has("button#approve"), "{}", approval.body);
+        // Only for the browser it happened in, and for this approval.
+        let elsewhere = Browser::new(&world.app).open(&approval.url).await.page();
+        assert!(elsewhere.has("input[name=password]"), "{}", elsewhere.body);
+        if let Some(sign_in) = last.replace(approval.url.clone()) {
+            let query = sign_in.split_once('?').expect("its sign-in").1;
+            let reused = browser.open(&format!("{link}?{query}")).await.page();
+            assert!(reused.has("input[name=password]"), "{}", reused.body);
+        }
+        let decided = browser.submit(&approval, &[], Some(("decision", decision)));
+        let decided = decided.await.page().attr("#result", "data-outcome");
+        assert_eq!(decided.as_deref(), Some(outcome));
+        password = new;
+    }
     world.db.cleanup().await;
 }
 
@@ -1713,6 +1816,119 @@ async fn a_member_without_an_email_is_asked_by_user_name() {
 }
 
 #[tokio::test]
+async fn nobody_approves_before_doing_what_the_organization_demands() {
+    let Some(world) = world("ciba_required_action", json!({}), None).await else {
+        return;
+    };
+    let demand = || {
+        sqlx::query(
+            "INSERT INTO hekatekey_member_required_actions (org_id, user_id, action) \
+             SELECT org_id, user_id, 'UPDATE_PROFILE' FROM hekatekey_memberships",
+        )
+        .execute(&world.pool)
+    };
+    let client = ciba_client(&world, "poll", json!({})).await;
+    let ask = [("scope", "openid"), ("login_hint", "ada@example.com")];
+    let (status, started) = bc_authorize(&world, &client, &ask).await;
+    assert_eq!(status, 200, "{started}");
+    let auth_req_id = started["auth_req_id"].as_str().unwrap();
+    demand().await.unwrap();
+
+    // The inbox of a session from before.
+    let requests = pending(&world).await;
+    let approval = requests[0]["id"].as_str().unwrap();
+    let (status, refused) = inbox_decide(&world, approval, "approve").await;
+    assert!(status >= 400, "{status} {refused}");
+
+    // The page: the action first.
+    let link = world.mailer.approve_link("ada@example.com").await;
+    let browser = Browser::new(&world.app);
+    let login = browser.open(&link).await.page();
+    let page = browser.login(&login, "ada@example.com", PASSWORD).await;
+    let page = page.page();
+    assert!(page.has("#kc-action"), "{}", page.body);
+    let profile = [
+        ("email", "ada@example.com"),
+        ("firstName", "Ada"),
+        ("lastName", "Lovelace"),
+    ];
+    let approval = browser.submit(&page, &profile, None).await.page();
+    assert!(approval.has("button#approve"), "{}", approval.body);
+    // Demanded again before they decide.
+    demand().await.unwrap();
+    let approve = Some(("decision", "approve"));
+    let again = browser.submit(&approval, &[], approve).await.page();
+    assert!(!again.has("#result"), "{}", again.body);
+    let (_, body) = poll(&world, &client, auth_req_id).await;
+    assert_eq!(body["error"], "authorization_pending");
+
+    // And after it, before the client asks for the tokens.
+    let lift = "DELETE FROM hekatekey_member_required_actions";
+    sqlx::query(lift).execute(&world.pool).await.unwrap();
+    let requests = pending(&world).await;
+    let approval = requests[0]["id"].as_str().unwrap();
+    let (status, approved) = inbox_decide(&world, approval, "approve").await;
+    assert_eq!(status, 200, "{approved}");
+    demand().await.unwrap();
+    let (_, body) = poll(&world, &client, auth_req_id).await;
+    assert_eq!(body["error"], "invalid_grant", "{body}");
+    world.db.cleanup().await;
+}
+
+/// A push the client did not take is prepared again: what the organization
+/// demanded meanwhile counts.
+#[tokio::test]
+async fn nothing_is_pushed_once_the_organization_demands_an_action() {
+    let receiver = TestHttps::start().await;
+    let Some(world) = world("ciba_push_action", json!({}), Some(&receiver)).await else {
+        return;
+    };
+    let failing = Route::text("unavailable", "text/plain").status(503);
+    receiver.set("/push", failing);
+    let endpoint = json!({
+        "backchannel_client_notification_endpoint": receiver.url("/push"),
+    });
+    let client = ciba_client(&world, "push", endpoint).await;
+    let ask = [
+        ("scope", "openid"),
+        ("login_hint", "ada@example.com"),
+        ("client_notification_token", "push-token"),
+    ];
+    let (status, started) = bc_authorize(&world, &client, &ask).await;
+    assert_eq!(status, 200, "{started}");
+    let approval = pending(&world).await[0]["id"].as_str().unwrap().to_string();
+    let (status, approved) = inbox_decide(&world, &approval, "approve").await;
+    assert_eq!(status, 200, "{approved}");
+    let attempts = "SELECT max(delivery_attempts) FROM hekatekey_backchannel_requests";
+    for _ in 0..200 {
+        let tried: Option<i32> = sqlx::query_scalar(attempts)
+            .fetch_one(&world.pool)
+            .await
+            .unwrap();
+        if tried >= Some(1) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    for change in [
+        "INSERT INTO hekatekey_member_required_actions (org_id, user_id, action) \
+         SELECT org_id, user_id, 'UPDATE_PROFILE' FROM hekatekey_memberships",
+        "UPDATE hekatekey_backchannel_requests \
+         SET delivery_next_attempt_at = now() - interval '1 second'",
+    ] {
+        sqlx::query(change).execute(&world.pool).await.unwrap();
+    }
+    receiver.set("/push", Route::text("{}", "application/json"));
+    let report = world.app.state.run_ciba_worker_once().await.unwrap();
+    assert_eq!(report.delivered, 1);
+    let (_, body) = receiver.requests("/push").pop().unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"], "transaction_failed", "{body}");
+    assert!(body["access_token"].is_null());
+    world.db.cleanup().await;
+}
+
+#[tokio::test]
 async fn an_approvals_api_scopes_are_those_the_users_role_holds() {
     let patch = json!({ "roleScopes": { "owner": ["reports:read"] } });
     let Some(world) = world("ciba_role_scopes", patch, None).await else {
@@ -1809,5 +2025,184 @@ async fn an_approval_is_for_the_scopes_the_users_role_holds_when_deciding() {
         assert_eq!(status, 200, "{next}");
         assert_eq!(next["scope"], "openid reports:read", "{channel}");
     }
+    world.db.cleanup().await;
+}
+
+/// The scopes shown, approved and issued are within what the agent may hold
+/// then: here, what the role of the member who sponsors it holds.
+#[tokio::test]
+async fn an_agents_approved_scopes_are_those_it_holds_when_issued() {
+    let exchange = json!({ "acceptRefreshTokens": true, "allowImpersonation": true });
+    let patch = json!({ "tokenExchange": exchange });
+    let Some(world) = world("ciba_agent_role", patch, None).await else {
+        return;
+    };
+    let (api, issuer) = (&world.user.api, &world.app.base);
+    let (_, carol) = add_member(&world.app, api, "carol@example.com", "member").await;
+    let sponsor = user_id(&carol);
+    let key = DpopKey::generate();
+    let agent = json!({ "scopes": ["reports:read", "reports:write"], "mayActFor": "members",
+                        "sponsorUserId": sponsor });
+    let agent = create_agent(&world.app, api, &key, agent).await;
+    let client = agent["clientId"].as_str().unwrap();
+    // A client that may refresh is given a refresh token; an agent is not
+    // one that refreshes.
+    sqlx::query(
+        "UPDATE hekatekey_oauth_clients SET metadata = jsonb_set(metadata, '{grant_types}', \
+         metadata->'grant_types' || '[\"refresh_token\"]') WHERE client_id = $1",
+    )
+    .bind(client)
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    let (key_id, full) =
+        create_api_key(&world.app, api, json!(["reports:read", "reports:write"])).await;
+    let secret = secret_of(&full);
+    let post = async |path: &str, form: &[(&str, &str)]| {
+        let assertion = key.assertion(client, issuer);
+        let mut all = vec![
+            ("client_assertion_type", JWT_BEARER),
+            ("client_assertion", assertion.as_str()),
+        ];
+        all.extend_from_slice(form);
+        let request = reqwest::Client::new().post(world.app.url(path)).form(&all);
+        let proof = key.proof("POST", &format!("{issuer}{path}"), None, None);
+        let (status, _, body) = call(request.header("DPoP", proof)).await;
+        (status, body)
+    };
+    let set_role = async |role: &str| {
+        sqlx::query("UPDATE hekatekey_memberships SET role = $1 WHERE user_id::text = $2")
+            .bind(role)
+            .bind(&sponsor)
+            .execute(&world.pool)
+            .await
+            .unwrap();
+    };
+    let (read, all) = ("openid reports:read", "openid reports:read reports:write");
+    // What the role changes before.
+    for before in ["deciding", "issuing", "refreshing"] {
+        set_role("member").await;
+        let ask = [("scope", all), ("login_hint", "ada@example.com")];
+        let (status, started) = post("/oauth/bc-authorize", &ask).await;
+        assert_eq!(status, 200, "{started}");
+        if before == "deciding" {
+            set_role("viewer").await;
+        }
+        let asked = pending(&world).await.remove(0);
+        let shown = if before == "deciding" { read } else { all };
+        assert_eq!(asked["scopes"], json!(shown.split(' ').collect::<Vec<_>>()));
+        inbox_decide(&world, asked["id"].as_str().unwrap(), "approve").await;
+        if before == "issuing" {
+            set_role("viewer").await;
+        }
+        let id = started["auth_req_id"].as_str().unwrap();
+        let form = [("grant_type", CIBA_GRANT), ("auth_req_id", id)];
+        let (status, tokens) = post("/oauth/token", &form).await;
+        assert_eq!(status, 200, "{before}: {tokens}");
+        let issued = if before == "refreshing" { all } else { read };
+        assert_eq!(tokens["scope"], issued, "{before}");
+        set_role("viewer").await;
+        let refresh = tokens["refresh_token"].as_str().unwrap();
+        let form = [("grant_type", "refresh_token"), ("refresh_token", refresh)];
+        let (status, body) = post("/oauth/token", &form).await;
+        assert_eq!(
+            (status, &body["error"]),
+            (400, &json!("unauthorized_client"))
+        );
+        let (_, answer) = post("/oauth/introspect", &[("token", refresh)]).await;
+        assert_eq!(answer["scope"], read, "{before}: {answer}");
+        let form = [
+            ("grant_type", TOKEN_EXCHANGE),
+            ("subject_token", refresh),
+            ("subject_token_type", REFRESH_TOKEN_TYPE),
+        ];
+        let basic = Some((key_id.as_str(), secret.as_str()));
+        let proof = key.proof("POST", &format!("{issuer}/oauth/token"), None, None);
+        let (status, _, body) = token_request(&world.app, &form, basic, Some(proof)).await;
+        assert_eq!(
+            (status, &body["scope"]),
+            (200, &json!("reports:read")),
+            "{body}"
+        );
+    }
+    // Nor is it asked for what the agent may not hold.
+    let ask = [("scope", all), ("login_hint", "ada@example.com")];
+    let (status, body) = post("/oauth/bc-authorize", &ask).await;
+    assert_eq!((status, &body["error"]), (400, &json!("invalid_scope")));
+    world.db.cleanup().await;
+}
+
+/// The page is approved for what it shows: when an approval would be for
+/// other scopes by then, it is shown again.
+#[tokio::test]
+async fn an_approval_page_is_approved_for_the_scopes_it_shows() {
+    let Some(world) = world("ciba_shown", json!({}), None).await else {
+        return;
+    };
+    let scope = "openid reports:read reports:write";
+    let client = ciba_client(&world, "poll", json!({ "scope": scope })).await;
+    let set_role = async |role: &str| {
+        sqlx::query("UPDATE hekatekey_memberships SET role = $1")
+            .bind(role)
+            .execute(&world.pool)
+            .await
+            .unwrap();
+    };
+    let ask = [("scope", scope), ("login_hint", "ada@example.com")];
+    let browser = Browser::new(&world.app);
+    let open = async |id: &str| {
+        let url = world.app.url(&format!("/approve/{id}"));
+        let page = browser.open(&url).await.page();
+        match page.has("button#approve") {
+            true => page,
+            false => browser
+                .login(&page, "ada@example.com", PASSWORD)
+                .await
+                .page(),
+        }
+    };
+    let result = |page: &testing::oidc::Page| page.attr("#result", "data-outcome");
+    set_role("viewer").await;
+    let (_, started) = bc_authorize(&world, &client, &ask).await;
+    let id = pending(&world).await[0]["id"].as_str().unwrap().to_string();
+    let page = open(&id).await;
+    assert!(!page.body.contains("reports:write"), "{}", page.body);
+    // The user was asked for what the role held then, which is all it is for.
+    set_role("owner").await;
+    let done = browser
+        .submit(&page, &[], Some(("decision", "approve")))
+        .await;
+    assert_eq!(result(&done.page()).as_deref(), Some("approved"));
+    let first = started["auth_req_id"].as_str().unwrap();
+    assert_eq!(
+        poll(&world, &client, first).await.1["scope"],
+        "openid reports:read"
+    );
+
+    // Asked for as an owner; shown to a viewer, decided as an owner again.
+    let (_, started) = bc_authorize(&world, &client, &ask).await;
+    let id = pending(&world).await[0]["id"].as_str().unwrap().to_string();
+    set_role("viewer").await;
+    let page = open(&id).await;
+    assert!(!page.body.contains("reports:write"), "{}", page.body);
+    set_role("owner").await;
+    let approve = Some(("decision", "approve"));
+    let again = browser.submit(&page, &[], approve).await.page();
+    assert!(again.has("button#approve"), "{}", again.body);
+    assert!(again.body.contains("reports:write"), "{}", again.body);
+    let request = started["auth_req_id"].as_str().unwrap();
+    let (_, waiting) = poll(&world, &client, request).await;
+    assert_eq!(waiting["error"], "authorization_pending");
+    let done = browser.submit(&again, &[], approve).await.page();
+    assert_eq!(result(&done).as_deref(), Some("approved"));
+    assert_eq!(poll(&world, &client, request).await.1["scope"], scope);
+
+    // Declining asks for nothing, whatever was shown.
+    let _ = bc_authorize(&world, &client, &ask).await;
+    let id = pending(&world).await[0]["id"].as_str().unwrap().to_string();
+    let page = open(&id).await;
+    set_role("viewer").await;
+    let done = browser.submit(&page, &[], Some(("decision", "deny"))).await;
+    assert_eq!(result(&done.page()).as_deref(), Some("denied"));
     world.db.cleanup().await;
 }

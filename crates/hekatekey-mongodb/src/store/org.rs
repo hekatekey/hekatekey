@@ -8,6 +8,7 @@
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
 use hekatekey_core::Error;
+use hekatekey_identity::admin::first_after;
 use hekatekey_identity::org_store::{
     check_email, one_organization_only, validate_timezone, Membership, Organization,
     OrganizationStore, User,
@@ -19,9 +20,11 @@ use mongodb::bson::{doc, Document};
 use mongodb::options::ReturnDocument;
 use uuid::Uuid;
 
+use super::oidc::org_slug_value;
 use super::{
-    of_one_moment, owners, BROKER_LINKS, FEDERATED_IDENTITIES, GROUP_MEMBERS, MEMBERSHIPS,
-    ORGANIZATIONS, SAML_LINKS, USERS, USER_ATTRIBUTES,
+    of_one_moment, owners, password_reset, session, BROKER_LINKS, FEDERATED_IDENTITIES,
+    GROUP_MEMBERS, KEYCLOAK_ROLE_MAPPINGS, MEMBERSHIPS, ORGANIZATIONS, SAML_LINKS, SCIM_USERS,
+    USERS, USER_ATTRIBUTES,
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
@@ -44,7 +47,7 @@ fn organization_from(document: &Document) -> Result<Organization, Error> {
     })
 }
 
-fn user_from(document: &Document) -> Result<User, Error> {
+pub(super) fn user_from(document: &Document) -> Result<User, Error> {
     Ok(User {
         user_id: document.uuid("_id")?,
         email: document.opt_text("email")?,
@@ -89,12 +92,24 @@ pub(super) fn no_member(org_id: Uuid, user_id: Uuid) -> Error {
     Error::not_found("Membership", format!("{org_id}/{user_id}"))
 }
 
+/// End the sign-ins in progress of the account, part of a transaction that
+/// takes away what they proved: they count from later. The time never moves
+/// back, whatever this server's clock says. Returns whether the account exists.
+pub(crate) async fn end_sign_ins(tx: &mut Tx, user_id: Uuid) -> Result<bool, TxError> {
+    let Some(user) = tx.find(USERS, doc! { "_id": uuid(user_id) }).await? else {
+        return Ok(false);
+    };
+    let at = first_after(now(), user.opt_at("sign_ins_since")?);
+    let ended = doc! { "$set": { "sign_ins_since": micros(at) }, "$inc": { "rev": 1_i64 } };
+    tx.update(USERS, uuid(user_id), ended).await
+}
+
 /// How emails are compared.
-fn normalized(email: &str) -> String {
+pub(crate) fn normalized(email: &str) -> String {
     email.to_lowercase()
 }
 
-fn email_value<'a>(normalized: &'a [&'a str]) -> Unique<'a> {
+pub(super) fn email_value<'a>(normalized: &'a [&'a str]) -> Unique<'a> {
     Unique {
         kind: "email",
         value: normalized,
@@ -113,7 +128,7 @@ pub(super) async fn find_user_by_email(db: &Db, email: &str) -> Result<Option<Do
 }
 
 /// The name of a member in an organization, by its [`user_name_key`].
-fn user_name_value<'a>(org_and_key: &'a [&'a str]) -> Unique<'a> {
+pub(super) fn user_name_value<'a>(org_and_key: &'a [&'a str]) -> Unique<'a> {
     Unique {
         kind: "user_name",
         value: org_and_key,
@@ -122,7 +137,7 @@ fn user_name_value<'a>(org_and_key: &'a [&'a str]) -> Unique<'a> {
 
 /// Conflict with every transaction that takes the same string, as an email or
 /// as a user name, in any organization: one may not be the other's.
-async fn lock_login(tx: &mut Tx, login: &str) -> Result<(), TxError> {
+pub(super) async fn lock_login(tx: &mut Tx, login: &str) -> Result<(), TxError> {
     match user_name_key(login) {
         Some(key) => tx.lock(&format!("login:{}", hashed(&[&key]))).await,
         // It cannot be a user name.
@@ -205,6 +220,7 @@ pub(crate) async fn put_user(
         tx.insert_missing(USERS, document).await?;
     }
     if new != old {
+        password_reset::end_newest(tx, user_id).await?;
         let owner = user_id.to_string();
         if let Some(old) = &old {
             email_value(&[old]).release(tx, &owner).await?;
@@ -255,6 +271,7 @@ async fn check_join(tx: &mut Tx, org_id: Uuid, user_id: Uuid) -> Result<(), TxEr
         return Ok(());
     };
     if let Some(key) = user_name_key(&email) {
+        lock_login(tx, &email).await?;
         let org = org_id.to_string();
         let owner = user_name_value(&[&org, &key]).owner_in(tx).await?;
         if owner.is_some_and(|owner| owner != user_id.to_string()) {
@@ -323,13 +340,31 @@ async fn end_membership(
     org_id: Uuid,
     user_id: Uuid,
 ) -> Result<Option<Pending>, TxError> {
+    session::end_former_member_sign_ins(tx, org_id, user_id).await?;
     let of_member = doc! { "org_id": uuid(org_id), "user_id": uuid(user_id) };
     if tx.delete(MEMBERSHIPS, of_member.clone()).await? == 0 {
         return Err(no_member(org_id, user_id).into());
     }
-    // Group memberships follow the membership.
+    // Group memberships, Keycloak user role mappings, and SCIM member data follow the membership.
     tx.delete(GROUP_MEMBERS, of_member.clone()).await?;
+    tx.delete(
+        KEYCLOAK_ROLE_MAPPINGS,
+        doc! {
+            "org_id": uuid(org_id),
+            "holder_kind": "user",
+            "holder_id": uuid(user_id),
+        },
+    )
+    .await?;
     let own = doc! { "_id": member_id(org_id, user_id) };
+    if let Some(scim) = tx.find(SCIM_USERS, own.clone()).await? {
+        let org = org_id.to_string();
+        let key = scim.text("user_name_key")?;
+        user_name_value(&[&org, &key])
+            .release(tx, &user_id.to_string())
+            .await?;
+        tx.delete(SCIM_USERS, own.clone()).await?;
+    }
     tx.delete(USER_ATTRIBUTES, own).await?;
     for collection in [FEDERATED_IDENTITIES, BROKER_LINKS, SAML_LINKS] {
         tx.delete(collection, of_member.clone()).await?;
@@ -493,12 +528,17 @@ impl OrganizationStore for MongoOrganizationStore {
     #[tracing::instrument(skip(self), fields(%org_id))]
     async fn delete_organization(&self, org_id: Uuid) -> Result<(), Error> {
         let work = transaction!(&self.db, |tx| {
-            if tx
-                .delete(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
+            let Some(org) = tx
+                .find_and_delete(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
                 .await?
-                == 0
-            {
+            else {
                 return Err(no_org(org_id).into());
+            };
+            if let Some(slug) = org.opt_text("slug")? {
+                let key = slug.to_lowercase();
+                org_slug_value(&[&key])
+                    .release(tx, &org_id.to_string())
+                    .await?;
             }
             Job::Organization(org_id).leave(tx).await
         })?;

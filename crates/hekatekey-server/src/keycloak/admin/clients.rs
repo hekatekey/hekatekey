@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use crate::oauth::resources::ClientPolicy;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_admin_roles::{
-    broker_client_id, realm_management_client_id, AdminRole, BROKER,
+    broker_client_id, built_in_client_ids, realm_management_client_id, AdminRole, BROKER,
 };
 use hekatekey_identity::keycloak_import::hekatekey_client_id;
 use hekatekey_identity::keycloak_realm;
@@ -51,8 +51,8 @@ use uuid::Uuid;
 
 use super::permissions::check_not_built_in;
 use super::{
-    authz, created, db, log_without_effect, object, page, saml_clients, service_accounts,
-    without_effect, Admin, KcError, KcResult, Realm,
+    authz, created, db, log_without_effect, page, saml_clients, service_accounts, typed,
+    without_effect, Admin, KcError, KcResult, Kind, Realm,
 };
 use crate::auth::login_hardening::ClientContext;
 use crate::auth::token_routes::TokenSettings;
@@ -88,6 +88,7 @@ pub(super) async fn org_clients(
 
 /// Hekatekey client id to Keycloak `clientId`, for the realm's clients of
 /// either protocol.
+#[derive(Default)]
 pub(super) struct ClientIds(HashMap<String, String>);
 
 impl ClientIds {
@@ -97,6 +98,13 @@ impl ClientIds {
             ids.insert(saml_client_id(sp.id), sp.entity_id);
         }
         Ok(Self(ids))
+    }
+
+    /// The Hekatekey client id of the client whose `clientId` is `keycloak`.
+    pub(super) fn hekatekey<'a>(&'a self, keycloak: &'a str) -> &'a str {
+        let mut ids = self.0.iter();
+        let found = ids.find(|(_, own)| *own == keycloak);
+        found.map_or(keycloak, |(id, _)| id)
     }
 
     /// The `clientId` of `client` (its Hekatekey id when it has none).
@@ -234,7 +242,7 @@ fn fapi_profile(
 
 /// Whether `admin` may change a client's policy from `current` to `wanted`,
 /// and whether that policy holds together.
-fn check_policy(
+pub(super) fn check_policy(
     admin: &Admin,
     current: &StoredClientPolicy,
     wanted: &StoredClientPolicy,
@@ -313,6 +321,39 @@ pub(super) async fn list(
     Ok(Json(Value::Array(page(out, q.first, q.max))))
 }
 
+/// The realm's clients as an export has them, but the one every realm has.
+pub(super) async fn export(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &Realm,
+) -> KcResult<Vec<Value>> {
+    let ids = ClientIds::load(state, realm).await?;
+    let scopes = super::scopes::all(state, realm).await?;
+    let built_in = built_in_client_ids(realm.org_id);
+    let mut out = Vec::new();
+    for client in org_clients(state, realm).await? {
+        if built_in.contains(&client.client_id) {
+            continue;
+        }
+        let mut shown = full(state, admin, realm, &client, ids.of(&client.client_id)).await?;
+        let store = state.keycloak();
+        let links = store.client_scope_links(realm.org_id, &client.client_id);
+        let links = links.await?;
+        let names = |optional: bool| -> Value {
+            let own = scopes
+                .iter()
+                .filter(|scope| links.contains(&(scope.scope_id, optional)));
+            own.map(|scope| json!(scope.name)).collect()
+        };
+        shown["defaultClientScopes"] = names(false);
+        shown["optionalClientScopes"] = names(true);
+        out.push(shown);
+    }
+    let saml = saml_clients::all(state, realm).await?;
+    out.extend(saml.iter().map(saml_clients::representation));
+    Ok(out)
+}
+
 pub(super) async fn get(
     State(state): State<HekatekeyState>,
     admin: Admin,
@@ -360,7 +401,7 @@ async fn make(
     body: Value,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
-    let body = object(body)?;
+    let body = typed(Kind::Client, body)?;
     check_fields(&body)?;
     if is_saml(&body) {
         let id = saml_clients::create(&state, &admin, &context, &realm, &body).await?;
@@ -533,7 +574,7 @@ pub(super) async fn update(
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
-    let body = object(body)?;
+    let body = typed(Kind::Client, body)?;
     check_fields(&body)?;
     if let Some(sp) = saml_clients::find(&state, &realm, &id).await? {
         saml_clients::update(&state, &admin, &context, &realm, &sp, &body).await?;

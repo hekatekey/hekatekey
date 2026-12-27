@@ -31,6 +31,7 @@ use zeroize::Zeroizing;
 use super::member::{self, MemberError, Realm};
 use super::password::{is_replaced, log_unavailable};
 use crate::auth::argon2_pool::authenticate_password;
+use crate::auth::evidence::{self, Evidence};
 use crate::auth::login_hardening::{
     self, is_account_locked, record, record_credential_failure, ClientContext,
 };
@@ -45,6 +46,8 @@ pub(crate) struct Verified {
     pub federated_org: Option<Uuid>,
     /// The directory wants a new password first.
     pub must_change: bool,
+    /// The account before the password was checked.
+    pub evidence: Evidence,
 }
 
 pub(crate) enum Checked {
@@ -64,6 +67,13 @@ pub(crate) async fn check(
     password: &str,
     client: &ClientContext,
 ) -> Result<Checked, ApiError> {
+    let before = Before {
+        began_at: evidence::begin(state).await?,
+        known: match &known {
+            Some(user) => Some((user.user_id, Evidence::of(state, user.user_id).await?)),
+            None => None,
+        },
+    };
     let directories = match org {
         None => Ok(Vec::new()),
         Some(org) => super::directories(state, org).await,
@@ -71,13 +81,10 @@ pub(crate) async fn check(
     let Some(org) = org.filter(|_| !directories.as_ref().is_ok_and(Vec::is_empty)) else {
         let user =
             login_hardening::check_password(state, name, known, org, password, client).await?;
-        return Ok(user.map_or(Checked::Wrong, |user| {
-            Checked::Verified(Box::new(Verified {
-                user,
-                federated_org: None,
-                must_change: false,
-            }))
-        }));
+        return match user {
+            Some(user) => verified(state, client, before, user, None, false).await,
+            None => Ok(Checked::Wrong),
+        };
     };
     let directories = directories.unwrap_or_else(|e| {
         tracing::error!(org_id = %org, error = %e, "the organization's directories cannot be used");
@@ -89,8 +96,45 @@ pub(crate) async fn check(
         directories,
         client,
     }
-    .run(name, known, password)
+    .run(name, known, before, password)
     .await
+}
+
+/// Before any password was checked.
+#[derive(Clone, Copy)]
+struct Before {
+    began_at: DateTime<Utc>,
+    /// The account the name was thought to be. If it turns out to be another
+    /// one, that is a directory's, and its password is not here.
+    known: Option<(Uuid, Evidence)>,
+}
+
+/// `Wrong` for a password that was replaced while it was being checked.
+async fn verified(
+    state: &HekatekeyState,
+    client: &ClientContext,
+    before: Before,
+    user: User,
+    federated_org: Option<Uuid>,
+    must_change: bool,
+) -> Result<Checked, ApiError> {
+    let known = before.known.filter(|(known, _)| *known == user.user_id);
+    let evidence = match known {
+        Some((_, evidence)) => evidence,
+        None => match Evidence::since(state, user.user_id, before.began_at).await? {
+            Some(evidence) => evidence,
+            None => {
+                evidence::record_ended(state, client, user.user_id, federated_org).await;
+                return Ok(Checked::Wrong);
+            }
+        },
+    };
+    Ok(Checked::Verified(Box::new(Verified {
+        user,
+        federated_org,
+        must_change,
+        evidence,
+    })))
 }
 
 struct Attempt<'a> {
@@ -124,6 +168,7 @@ impl Attempt<'_> {
         &self,
         name: &str,
         known: Option<User>,
+        before: Before,
         password: &str,
     ) -> Result<Checked, ApiError> {
         let state = self.state;
@@ -159,13 +204,10 @@ impl Attempt<'_> {
         // 1. The password kept here.
         let kept_here = known.is_some() && !foreign && (link.is_none() || replaced);
         let account = known.clone().filter(|_| kept_here);
-        let verified = authenticate_password(&state.credentials, account, password).await;
-        if let (Some(user), false) = (verified, locked) {
-            return Ok(Checked::Verified(Box::new(Verified {
-                user,
-                federated_org: link.map(|_| self.org),
-                must_change: false,
-            })));
+        let right = authenticate_password(&state.credentials, account, password).await;
+        if let (Some(user), false) = (right, locked) {
+            let federated_org = link.map(|_| self.org);
+            return verified(state, self.client, before, user, federated_org, false).await;
         }
         let ours = (kept_here && (member || replaced)) || (foreign && member);
         if ours && !locked {
@@ -211,11 +253,8 @@ impl Attempt<'_> {
                 drop(turn);
                 let refused = match self.member(directory, entry, read_at).await? {
                     Ok(user) => {
-                        return Ok(Checked::Verified(Box::new(Verified {
-                            user,
-                            federated_org: Some(self.org),
-                            must_change,
-                        })))
+                        let org = Some(self.org);
+                        return verified(state, self.client, before, user, org, must_change).await;
                     }
                     Err(refused) => refused,
                 };

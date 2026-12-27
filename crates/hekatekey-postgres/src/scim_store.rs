@@ -28,6 +28,9 @@ use uuid::Uuid;
 
 use crate::credential_store::replace_password;
 use crate::member_names;
+use crate::password_reset_store::end_links_to_other_addresses;
+use crate::required_action_store::{demand, demand_defaults};
+use crate::session_store::{SignInsOf, NEXT_EVENT};
 
 pub struct PgScimStore {
     pool: PgPool,
@@ -348,6 +351,9 @@ pub(crate) async fn insert_membership(
     .execute(&mut **tx)
     .await
     .map_err(store_err)?;
+    demand_defaults(tx, org_id, user_id)
+        .await
+        .map_err(store_err)?;
     Ok(())
 }
 
@@ -608,6 +614,9 @@ impl ScimStore for PgScimStore {
                 }
             }
         };
+        demand(&mut tx, org_id, created.user_id, &write.required_actions)
+            .await
+            .map_err(store_err)?;
         upsert_external_id(
             &mut tx,
             "hekatekey_scim_user_external_ids",
@@ -631,6 +640,12 @@ impl ScimStore for PgScimStore {
     ) -> Result<UserUpdate, ScimStoreError> {
         let mut tx = self.pool.begin().await.map_err(store_err)?;
         member_names::lock_org(&mut tx, org_id).await?;
+        if write.password_hash.is_some() {
+            // For the new password, and before the membership, as the sessions
+            // being started.
+            let account = SignInsOf::Account(user_id).lock(&mut tx).await;
+            account.map_err(store_err)?;
+        }
         let email = member_names::lock_account(&mut tx, user_id).await?;
         let role: Option<String> = sqlx::query_scalar(
             "SELECT role FROM hekatekey_memberships WHERE org_id = $1 AND user_id = $2 FOR UPDATE",
@@ -753,6 +768,13 @@ impl ScimStore for PgScimStore {
             write.external_id.as_deref(),
         )
         .await?;
+        let stated = write
+            .document
+            .get("emails")
+            .and_then(|emails| emails[0]["value"].as_str());
+        end_links_to_other_addresses(&mut tx, user_id, stated)
+            .await
+            .map_err(store_err)?;
         tx.commit().await.map_err(store_err)?;
         Ok(outcome)
     }
@@ -764,7 +786,10 @@ impl ScimStore for PgScimStore {
     ) -> Result<DeletedUser, ScimStoreError> {
         let mut tx = self.pool.begin().await.map_err(store_err)?;
         member_names::lock_org(&mut tx, org_id).await?;
-        member_names::lock_account(&mut tx, user_id).await?;
+        // It may go too, which waits for the sessions being started: before
+        // the membership, as they do.
+        let account = SignInsOf::Account(user_id).lock(&mut tx).await;
+        account.map_err(store_err)?;
         let found: Option<(String, Option<bool>)> = sqlx::query_as(
             "SELECT m.role, s.owns_account FROM hekatekey_memberships m \
              LEFT JOIN hekatekey_scim_users s ON s.org_id = m.org_id AND s.user_id = m.user_id \
@@ -779,6 +804,9 @@ impl ScimStore for PgScimStore {
         if normalize_role(&role) == Role::Owner {
             return Err(ScimStoreError::OwnerProtected);
         }
+        crate::session_store::end_former_member_sign_ins(&mut tx, org_id, user_id)
+            .await
+            .map_err(store_err)?;
         sqlx::query("DELETE FROM hekatekey_memberships WHERE org_id = $1 AND user_id = $2")
             .bind(org_id)
             .bind(user_id)
@@ -1002,10 +1030,11 @@ async fn apply_membership_changes(
     }
     match write.active {
         Some(false) => {
-            outcome.deactivated = sqlx::query(
-                "UPDATE hekatekey_memberships SET suspended_at = now() \
-                 WHERE org_id = $1 AND user_id = $2 AND suspended_at IS NULL",
-            )
+            outcome.deactivated = sqlx::query(&format!(
+                "UPDATE hekatekey_memberships \
+                 SET suspended_at = now(), sign_ins_since = {NEXT_EVENT} \
+                 WHERE org_id = $1 AND user_id = $2 AND suspended_at IS NULL"
+            ))
             .bind(org_id)
             .bind(user_id)
             .execute(&mut **tx)

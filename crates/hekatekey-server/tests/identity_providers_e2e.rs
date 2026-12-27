@@ -11,9 +11,9 @@ use hekatekey_identity::jose::{JwsAlgorithm, JwsSigningKey};
 use hekatekey_server::outbound::{Outbound, OutboundConfig, ProxyMappings};
 use hekatekey_server::testing::oauth::now;
 use hekatekey_server::testing::oidc::{
-    decode_jwt, query_params, signup, Browser, Landing, Page, PASSWORD,
+    decode_jwt, query_params, signup, Authorize, Browser, Landing, Page, PASSWORD,
 };
-use hekatekey_server::testing::realm::{world_on, world_reaching, World};
+use hekatekey_server::testing::realm::{world_on, world_reaching, World, REDIRECT};
 use hekatekey_server::testing::scim::{bearer, send, Resp};
 use hekatekey_server::testing::tls::{Route, TestHttps, TestProxy};
 use hekatekey_server::testing::{isolated_pool, serve, spawn_with_outbound};
@@ -1080,6 +1080,66 @@ async fn a_new_sign_in_is_one_the_provider_dates() {
     net.done().await;
 }
 
+/// Whoever signed in to the provider long ago has a session that lasts from
+/// now on and approves a device, and is asked again where that has to be
+/// recent.
+#[tokio::test]
+async fn an_old_sign_in_at_the_provider_starts_a_whole_session() {
+    let Some(net) = Net::new("idp_old").await else {
+        return;
+    };
+    let world = &net.world;
+    net.create("generic_oidc", json!({})).await;
+    let days = 40 * 24 * 3600;
+    let ada = json!({
+        "sub": "ada", "email": "ada@acme.test", "email_verified": true, "auth_time": now() - days,
+    });
+    let (browser, page) = net.with_claims(ada).await;
+    signed_in(&page);
+    let told = "SELECT EXTRACT(EPOCH FROM now() - auth_time)::bigint FROM hekatekey_sessions \
+                ORDER BY created_at DESC LIMIT 1";
+    assert!(world.number(told).await >= days);
+    let rest = "SELECT EXTRACT(EPOCH FROM expires_at - now())::bigint FROM hekatekey_sessions \
+                ORDER BY created_at DESC LIMIT 1";
+    let owners = "SELECT EXTRACT(EPOCH FROM expires_at - now())::bigint FROM hekatekey_sessions \
+                  ORDER BY created_at LIMIT 1";
+    let (rest, whole) = (world.number(rest).await, world.number(owners).await);
+    assert!((whole - 60..=whole + 60).contains(&rest), "{rest}, {whole}");
+    assert_eq!(browser.get("/auth/me").await.status, 200);
+    let (landing, request) = world.authorize(&browser, "openid").await;
+    assert!(landing.param("code").is_some());
+
+    let url = request.url(&world.app.url("/realms/acme"));
+    let url = url.replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+    for recent in ["max_age=3600", "kc_action=UPDATE_PROFILE"] {
+        let page = browser.open(&format!("{url}&{recent}")).await.page();
+        assert!(page.has("input[name=password]"), "{recent}: {}", page.body);
+        assert_eq!(browser.get("/auth/me").await.status, 200);
+    }
+
+    let device = json!({ "attributes": { "oauth2.device.authorization.grant.enabled": "true" } });
+    let done = world.set_client(device).await;
+    assert_eq!(done.status, 204, "{}", done.text);
+    let started = reqwest::Client::new()
+        .post(
+            world
+                .app
+                .url("/realms/acme/protocol/openid-connect/auth/device"),
+        )
+        .basic_auth("web", Some("web-secret"))
+        .form(&[("scope", "openid")]);
+    let started = send(started).await;
+    assert_eq!(started.status, 200, "{}", started.text);
+    let link = started.body["verification_uri_complete"].as_str().unwrap();
+    let code = browser.open(link).await.page();
+    let typed = [("user_code", started.body["user_code"].as_str().unwrap())];
+    let consent = browser.submit(&code, &typed, None).await.page();
+    let done = browser.approve(&consent).await.page();
+    let outcome = done.attr("#result", "data-outcome");
+    assert_eq!(outcome.as_deref(), Some("approved"), "{}", done.body);
+    net.done().await;
+}
+
 #[tokio::test]
 async fn sign_in_goes_straight_to_the_default_provider_once() {
     let Some(net) = Net::new("idp_default").await else {
@@ -1848,6 +1908,40 @@ async fn a_provider_that_changes_during_a_sign_in_links_nobody() {
     net.done().await;
 }
 
+/// A provider disabled while it answers signs nobody in, new or known.
+#[tokio::test]
+async fn a_provider_disabled_during_a_sign_in_signs_nobody_in() {
+    let Some(net) = Net::new("idp_disabled").await else {
+        return;
+    };
+    net.create("generic_oidc", json!({})).await;
+    let ada = json!({"sub": "ada", "email": "ada@acme.test"});
+    let (_, page) = net.with_claims(ada.clone()).await;
+    signed_in(&page);
+    let sessions = "SELECT count(*) FROM hekatekey_sessions";
+    let before = net.world.number(sessions).await;
+    let browser = Browser::new(&net.world.app);
+    let asked = net.start(&browser).await;
+    let id_token = net.id_token(&asked, ada);
+    let told = Arc::new(tokio::sync::Notify::new());
+    let mut held = Route::json(&json!({"access_token": "at", "id_token": id_token}));
+    held.hold = Some(told.clone());
+    let hits = net.up.hits("/token");
+    net.up.set("/token", held);
+    let change = async {
+        while net.up.hits("/token") == hits {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        net.run("UPDATE hekatekey_identity_providers SET enabled = false")
+            .await;
+        told.notify_one();
+    };
+    let (page, ()) = tokio::join!(net.answer(&browser, &asked), change);
+    refused(&browser, &page, 403).await;
+    assert_eq!(net.world.number(sessions).await, before);
+    net.done().await;
+}
+
 /// The answer to a sign-in at one organization is none at another.
 #[tokio::test]
 async fn an_answer_is_for_the_organization_that_asked() {
@@ -1906,5 +2000,32 @@ async fn a_provider_inside_the_network_is_not_asked() {
     let browser = Browser::new(&net.world.app);
     refused(&browser, &browser.get(LOGIN).await, 400).await;
     assert_eq!(net.up.connections(), 0);
+    net.done().await;
+}
+
+/// Consent already given in the sign-in is by who was signed in then.
+#[tokio::test]
+async fn a_sign_in_with_a_provider_asks_for_consent_again() {
+    let Some(net) = Net::granting("idp_consent").await else {
+        return;
+    };
+    let browser = Browser::new(&net.world.app);
+    let request = Authorize::new("web", REDIRECT)
+        .set("scope", "openid")
+        .set("prompt", "consent");
+    let url = request.url(&net.world.app.url("/realms/acme"));
+    let url = url.replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+    let login = browser.open(&url).await.page();
+    let asked = asked(&browser.get(&login.attr("a#idp-up", "href").unwrap()).await);
+    net.run(
+        "UPDATE hekatekey_interactions SET state = state \
+         || '{\"consented\": true, \"offered_scopes\": [\"openid\"]}'",
+    )
+    .await;
+    let id_token = net.id_token(&asked, json!({"sub": "ada", "email": "ada@acme.test"}));
+    net.issues(json!({ "access_token": "at", "id_token": id_token }));
+    let page = net.answer(&browser, &asked).await;
+    let page = browser.follow(page).await.page();
+    assert!(page.has("button#consent-approve"), "{}", page.body);
     net.done().await;
 }

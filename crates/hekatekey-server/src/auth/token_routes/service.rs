@@ -19,10 +19,36 @@ pub struct TokenService {
     pub(crate) refresh: Arc<dyn RefreshTokenStorage>,
     cache: Mutex<KeyCache>,
     keks: RwLock<Option<Arc<KeyEncryptionKeyRing>>>,
+    /// Held while a signing key is generated.
+    generating: Turn,
+    /// Held while a rotation request runs.
+    pub(crate) rotating: Turn,
+    /// Held while a passphrase is tried.
+    pub(crate) unsealing: Turn,
 }
+
+/// What only one task at a time does. Owned by whatever does it, which can
+/// outlive the request that asked for it.
+type Turn = Arc<tokio::sync::Mutex<()>>;
 
 pub(super) fn fresh(loaded: Instant) -> bool {
     loaded.elapsed().as_secs() < KEY_CACHE_SECONDS as u64
+}
+
+/// A new key for `alg`, made in the caller's `turn` and off the async
+/// threads: an RSA key takes a good part of a second to find.
+async fn generate(
+    turn: tokio::sync::OwnedMutexGuard<()>,
+    alg: SigningAlgorithm,
+    keks: &Arc<KeyEncryptionKeyRing>,
+) -> Result<NewSigningKey, Error> {
+    let keks = keks.clone();
+    tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        generate_signing_key_for(alg, &keks.current)
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("generating a signing key: {e}")))?
 }
 
 pub(super) fn sealed_error() -> Error {
@@ -39,6 +65,9 @@ impl TokenService {
             refresh: storage.refresh_tokens.clone(),
             cache: Mutex::new(KeyCache::default()),
             keks: RwLock::new(None),
+            generating: Turn::default(),
+            rotating: Turn::default(),
+            unsealing: Turn::default(),
         }
     }
 
@@ -72,7 +101,14 @@ impl TokenService {
         self.activate_due_keys(config).await?;
         let mut published = Vec::new();
         for alg in SigningAlgorithm::ALL {
-            let candidate = keks.current_key_generate(alg)?;
+            let turn = self.generating.clone().lock_owned().await;
+            let known = self.keys.list_keys().await?;
+            let next = |key: &&SigningKey| key.alg == alg && key.state == SigningKeyState::Next;
+            if let Some(pending) = known.iter().find(next) {
+                published.push(pending.clone());
+                continue;
+            }
+            let candidate = generate(turn, alg, &keks).await?;
             let now = Utc::now();
             let activate_after = now + config.activation_delay();
             published.push(
@@ -96,16 +132,10 @@ impl TokenService {
         let keks = self.keks()?;
         let mut replaced = Vec::new();
         for alg in SigningAlgorithm::ALL {
-            replaced.push(
-                rotate_signing_key_for(
-                    alg,
-                    self.keys.as_ref(),
-                    &keks.current,
-                    Utc::now(),
-                    config.retire_delay(),
-                )
-                .await?,
-            );
+            let turn = self.generating.clone().lock_owned().await;
+            let new_key = generate(turn, alg, &keks).await?;
+            let rotated = self.keys.rotate(new_key, Utc::now(), config.retire_delay());
+            replaced.push(rotated.await?);
         }
         self.forget_keys();
         Ok(replaced)
@@ -126,6 +156,11 @@ impl TokenService {
             self.forget_keys();
         }
         Ok(activated)
+    }
+
+    /// Retire the keys whose last token has expired. Returns how many.
+    pub async fn retire_expired_keys(&self) -> Result<u64, Error> {
+        self.keys.retire_expired(Utc::now()).await
     }
 
     fn forget_keys(&self) {
@@ -172,8 +207,12 @@ impl TokenService {
         let material = match self.keys.active_key_material(alg).await? {
             Some(material) => material,
             None => {
-                let candidate = keks.current_key_generate(alg)?;
-                self.keys.ensure_active(candidate).await?;
+                let turn = self.generating.clone().lock_owned().await;
+                // Whoever had the turn before may have made it.
+                if self.keys.active_key_material(alg).await?.is_none() {
+                    let candidate = generate(turn, alg, &keks).await?;
+                    self.keys.ensure_active(candidate).await?;
+                }
                 self.keys.active_key_material(alg).await?.ok_or_else(|| {
                     Error::Internal("no active signing key after bootstrap".to_string())
                 })?
@@ -353,23 +392,6 @@ async fn with_hekatekey_client_id(
         .await?
         .ok_or(TokenError::UnknownClient)?;
     Ok(claims)
-}
-
-/// Key generation through the ring's current key-encryption key.
-trait GenerateWithCurrent {
-    fn current_key_generate(
-        &self,
-        alg: SigningAlgorithm,
-    ) -> Result<hekatekey_identity::signing_key::NewSigningKey, Error>;
-}
-
-impl GenerateWithCurrent for KeyEncryptionKeyRing {
-    fn current_key_generate(
-        &self,
-        alg: SigningAlgorithm,
-    ) -> Result<hekatekey_identity::signing_key::NewSigningKey, Error> {
-        generate_signing_key_for(alg, &self.current)
-    }
 }
 
 impl TokenConfig {
@@ -833,25 +855,60 @@ pub(crate) async fn member_in_good_standing(
 
 /// Agent `agent_id` of `org_id`, when it is active and its sponsor is a
 /// member in good standing — the condition for any token of the agent, its
-/// own or delegated through it, to be honored.
+/// own or delegated through it, to be honored. Its `allowed_scopes` are those
+/// it may hold now: of the ones it is registered with, an agent sponsored by
+/// a member who does not manage the organization has what that member's role
+/// holds ([`within_role`]).
 pub(crate) async fn live_agent(
     auth: &HekatekeyState,
     org_id: Uuid,
     agent_id: Uuid,
 ) -> Result<Option<hekatekey_identity::agent::Agent>, ApiError> {
-    let agent = match auth.agents.get_agent(org_id, agent_id).await {
+    let mut agent = match auth.agents.get_agent(org_id, agent_id).await {
         Ok(agent) => agent,
         Err(e) if e.status_code() == 404 => return Ok(None),
         Err(e) => return Err(internal_error("agent lookup", e)),
     };
-    if !agent.is_active(Utc::now())
-        || member_in_good_standing(auth, org_id, agent.sponsor_user_id)
-            .await?
-            .is_none()
-    {
+    if !agent.is_active(Utc::now()) {
         return Ok(None);
     }
+    let Some(sponsor) = member_in_good_standing(auth, org_id, agent.sponsor_user_id).await? else {
+        return Ok(None);
+    };
+    if !sponsor.can_manage() {
+        let registered = agent.allowed_scopes.to_stored();
+        let held = within_role(auth, org_id, Some(sponsor), &registered).await?;
+        agent.allowed_scopes = ScopeSet::from_stored(&held);
+    }
     Ok(Some(agent))
+}
+
+/// `scopes` without the API scopes `agent` may not hold now (`None`: an
+/// agent that is no longer live, which holds none).
+pub(crate) fn within_live_agent(
+    agent: Option<&hekatekey_identity::agent::Agent>,
+    mut scopes: Vec<String>,
+) -> Vec<String> {
+    scopes.retain(|scope| {
+        OPENID_SCOPES.contains(&scope.as_str())
+            || agent.is_some_and(|agent| agent.allowed_scopes.allows(scope))
+    });
+    scopes
+}
+
+/// `scopes` without the API scopes agent `agent_id` may not hold now, when a
+/// grant is through an agent; an agent that is no longer live holds none.
+pub(crate) async fn within_agent(
+    auth: &HekatekeyState,
+    org_id: Uuid,
+    agent_id: Option<Uuid>,
+    scopes: Vec<String>,
+) -> Result<Vec<String>, ApiError> {
+    let Some(agent_id) = agent_id else {
+        return Ok(scopes);
+    };
+    let agent = live_agent(auth, org_id, agent_id).await?;
+    Ok(within_live_agent(agent.as_ref(), scopes))
 }
 
 pub(super) async fn live_principal(
@@ -869,15 +926,18 @@ pub(super) async fn live_principal(
     {
         return Err(ApiError::invalid_token());
     }
-    // The kill switch of any agent in the chain ends the token.
+    // The kill switch of any agent in the chain ends the token, which holds no
+    // more than each of them may now.
+    let mut held = claims.scopes();
     if let Some(act) = &claims.act {
         for actor in act.chain() {
             if actor.kind == Some(TokenSubjectKind::Agent) {
                 let agent_id =
                     Uuid::parse_str(&actor.sub).map_err(|_| ApiError::invalid_token())?;
-                if live_agent(auth, claims.org_id, agent_id).await?.is_none() {
-                    return Err(ApiError::invalid_token());
-                }
+                let agent = live_agent(auth, claims.org_id, agent_id)
+                    .await?
+                    .ok_or_else(ApiError::invalid_token)?;
+                held = held.intersect(&agent.allowed_scopes);
             }
         }
     }
@@ -910,9 +970,7 @@ pub(super) async fn live_principal(
             // The role as of now, not as of issue: a demotion applies to
             // live tokens immediately on this server, and the scopes are
             // never more than both the token and the role allow.
-            let scopes = claims
-                .scopes()
-                .intersect(&role_scopes(auth, org_id, role).await?);
+            let scopes = held.intersect(&role_scopes(auth, org_id, role).await?);
             Ok((
                 Principal::User {
                     user_id: subject,
@@ -964,9 +1022,7 @@ pub(super) async fn live_principal(
                 Principal::ApiKey {
                     client_id: subject,
                     org_id: claims.org_id,
-                    scopes: claims
-                        .scopes()
-                        .intersect(&crate::clients::jwt_bearer::registered_scopes(&client)),
+                    scopes: held.intersect(&crate::clients::jwt_bearer::registered_scopes(&client)),
                 },
                 None,
             ))
@@ -984,7 +1040,7 @@ pub(super) async fn live_principal(
                 Principal::ApiKey {
                     client_id: client.client_id,
                     org_id: client.org_id,
-                    scopes: claims.scopes().intersect(&client.scopes),
+                    scopes: held.intersect(&client.scopes),
                 },
                 None,
             ))
@@ -998,7 +1054,7 @@ pub(super) async fn live_principal(
                     agent_id: agent.agent_id,
                     org_id: agent.org_id,
                     sponsor_user_id: agent.sponsor_user_id,
-                    scopes: claims.scopes().intersect(&agent.allowed_scopes),
+                    scopes: held.intersect(&agent.allowed_scopes),
                 },
                 None,
             ))

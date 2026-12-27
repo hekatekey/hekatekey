@@ -377,8 +377,9 @@ pub async fn seal_status(
 }
 
 /// Unseal this process with the passphrase chosen at `hekatekey init`.
-/// Every instance of a deployment is unsealed separately. Platform
-/// operators only; attempts are rate limited per client address.
+/// Every instance of a deployment is unsealed separately; one that is
+/// already needs no passphrase and answers 204. Platform operators only;
+/// attempts are rate limited per client address, and made one at a time.
 #[utoipa::path(
     post,
     path = "/admin/unseal",
@@ -388,7 +389,7 @@ pub async fn seal_status(
         (status = 204, description = "Unsealed"),
         (status = 400, description = "The passphrase is too short or too long", body = ErrorResponse),
         (status = 403, description = "Not a platform operator, or a wrong passphrase", body = ErrorResponse),
-        (status = 429, description = "Too many attempts from this address", body = ErrorResponse),
+        (status = 429, description = "Too many attempts from this address, or another one is under way", body = ErrorResponse),
     )
 )]
 pub async fn unseal(
@@ -403,7 +404,29 @@ pub async fn unseal(
     }
     let provider = PassphraseKeyProvider::new(&body.passphrase)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
-    match state.unseal(&provider).await {
+    if !state.is_sealed() {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    // Trying a passphrase takes memory and time on purpose.
+    let Ok(turn) = state.tokens.unsealing.clone().try_lock_owned() else {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "another attempt to unseal is under way".to_string(),
+        ));
+    };
+    if !state.is_sealed() {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    // In a task, which keeps its turn to the end when the client leaves.
+    let attempt = {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let _turn = turn;
+            state.unseal(&provider).await
+        })
+    };
+    let outcome = attempt.await.map_err(|e| internal_error("unsealing", e))?;
+    match outcome {
         Ok(()) => {
             tracing::warn!(actor = %format!("user:{}", user.user_id), "unsealed over HTTP");
             record_action(

@@ -272,9 +272,11 @@ pub(crate) enum Step {
         org_id: Uuid,
         scopes: Vec<String>,
     },
-    /// Keycloak's application-initiated action (`kc_action`): its page.
+    /// A required action's page: the organization's (`demanded`), or
+    /// Keycloak's application-initiated one (`kc_action`).
     RequiredAction {
-        action: crate::ui::required_action::RequiredAction,
+        action: RequiredAction,
+        demanded: bool,
         user_id: Uuid,
         org_id: Uuid,
     },
@@ -294,6 +296,7 @@ pub(super) struct Identity {
     fresh: bool,
     /// The only organization a federated sign-in holds in.
     federated_org: Option<Uuid>,
+    proof: Held,
 }
 
 pub(super) fn error(flow: &Flow, error: &'static str, description: &str) -> Rejection {
@@ -328,6 +331,7 @@ pub(super) async fn needs_fresh_login(
     state: &HekatekeyState,
     client: &OAuthClient,
     request: &AuthorizationRequest,
+    interaction: Option<&Interaction>,
     session: &BrowserSession,
 ) -> Result<bool, ApiError> {
     // `max_age=0` is `prompt=login` (OpenID Connect Core §3.1.2.1); any
@@ -339,13 +343,9 @@ pub(super) async fn needs_fresh_login(
     if client.needs_reauthentication(session.auth_time, request.max_age, Utc::now()) {
         return Ok(true);
     }
-    // Keycloak's `maxAuthAge` of an application-initiated action
-    // (`RequiredActionProvider.getMaxAuthAge`, 300 s by default).
-    if let Some(action) = crate::ui::required_action::RequiredAction::requested(request) {
-        if action
-            .needs_login(state, session.org_id, session.auth_time)
-            .await?
-        {
+    let done = interaction.is_some_and(|i| i.state.kc_action_status.is_some());
+    if let Some(action) = required_action::requested(request).filter(|_| !done) {
+        if !may_run(state, action, session.org_id, interaction, session).await? {
             return Ok(true);
         }
     }
@@ -389,6 +389,27 @@ pub(super) async fn needs_fresh_login(
     Ok(false)
 }
 
+/// Whether the user of `session` may run `action` without signing in again:
+/// they did a short while ago (Keycloak's `maxAuthAge` of an action,
+/// `RequiredActionProvider.getMaxAuthAge`, 300 s by default) when its page was
+/// opened, and nothing ended their sign-ins since.
+async fn may_run(
+    state: &HekatekeyState,
+    action: RequiredAction,
+    org_id: Uuid,
+    interaction: Option<&Interaction>,
+    session: &BrowserSession,
+) -> Result<bool, ApiError> {
+    let opened = interaction.and_then(|i| i.state.action_opened);
+    if opened != Some((action, session.session_id))
+        && required_action::needs_login(state, action, org_id, session.auth_time).await?
+    {
+        return Ok(false);
+    }
+    let evidence = Evidence::by_session(state, session.user_id, session.session_id, Some(org_id));
+    Ok(evidence.await?.is_some())
+}
+
 /// Decide the next step, doing everything that needs no user input on the
 /// way (establishing the session, reading consent, issuing the code).
 pub(crate) async fn advance(
@@ -413,12 +434,18 @@ pub(crate) async fn advance(
     }
 
     // 1. Who.
+    let held = match forget_ended_sign_in(state, client_ctx, flow, None).await? {
+        InProgress::Ended => return Ok(Step::Login),
+        InProgress::Nothing => None,
+        InProgress::Held(held) => Some(held),
+    };
     let from_interaction = flow
         .interaction
         .as_ref()
         .and_then(|i| i.state.authenticated.clone());
-    let identity = if let Some(done) = from_interaction {
+    let identity = if let Some((done, proof)) = from_interaction.zip(held) {
         Identity {
+            proof,
             user_id: done.user_id,
             auth_time: done.auth_time,
             amr: done.amr,
@@ -432,8 +459,21 @@ pub(crate) async fn advance(
     {
         return Ok(Step::SecondFactor);
     } else {
-        let usable = match &flow.browser {
-            Some(session) if !needs_fresh_login(state, &flow.client, &request, session).await? => {
+        let again = flow
+            .interaction
+            .as_ref()
+            .is_some_and(|i| i.state.signs_in_again);
+        let usable = match flow.browser.as_ref().filter(|_| !again) {
+            Some(session)
+                if !needs_fresh_login(
+                    state,
+                    &flow.client,
+                    &request,
+                    flow.interaction.as_ref(),
+                    session,
+                )
+                .await? =>
+            {
                 Some(session.clone())
             }
             _ => None,
@@ -446,6 +486,7 @@ pub(crate) async fn advance(
                 fresh: false,
                 federated_org: crate::auth::federated::is_federated(&session.amr)
                     .then_some(session.org_id),
+                proof: session.proof,
             },
             None if prompt_none => {
                 return Err(error(flow, "login_required", "the user is not signed in"))
@@ -554,6 +595,15 @@ pub(crate) async fn advance(
         });
     };
 
+    // Signing in again would not help.
+    if crate::auth::evidence::not_yet(state, org_id).await? {
+        return Err(page("access_denied", "error.sign_in_not_yet"));
+    }
+    let in_progress = forget_ended_sign_in(state, client_ctx, flow, Some(org_id)).await?;
+    if matches!(in_progress, InProgress::Ended) {
+        return Ok(Step::Login);
+    }
+
     // A directory's user with an expired password has a new one first, and
     // no session until then.
     if flow
@@ -569,7 +619,8 @@ pub(crate) async fn advance(
             ));
         }
         return Ok(Step::RequiredAction {
-            action: crate::ui::required_action::RequiredAction::UpdatePassword,
+            action: RequiredAction::UpdatePassword,
+            demanded: false,
             user_id: identity.user_id,
             org_id,
         });
@@ -581,7 +632,8 @@ pub(crate) async fn advance(
         if let Some(session) = elsewhere {
             let lifetimes = &state.org_settings(org_id).await?.tokens.sessions;
             let remember_me = lifetimes.remembers(session.remember_me);
-            let limits = lifetimes.session_since(remember_me, session.auth_time, Utc::now());
+            let limits =
+                lifetimes.session_since(remember_me, session.signed_in().since(), Utc::now());
             if limits.is_none() {
                 if prompt_none {
                     return Err(error(
@@ -595,6 +647,30 @@ pub(crate) async fn advance(
         }
     }
 
+    // A cross-org session running a requested action must also satisfy the
+    // destination organization's maxAuthAge and sign-in proof before it
+    // replaces the origin session.
+    let action_done = flow
+        .interaction
+        .as_ref()
+        .is_some_and(|i| i.state.kc_action_status.is_some());
+    if !identity.fresh && !action_done {
+        if let Some(action) = required_action::requested(&request) {
+            if let Some(session) = flow.browser.as_ref().filter(|b| b.org_id != org_id) {
+                if !may_run(state, action, org_id, flow.interaction.as_ref(), session).await? {
+                    if prompt_none {
+                        return Err(error(
+                            flow,
+                            "login_required",
+                            "the user must sign in again for this action",
+                        ));
+                    }
+                    return Ok(Step::Login);
+                }
+            }
+        }
+    }
+
     // An expired password is changed before anything is granted, by someone
     // who has just used it (`UpdatePassword.evaluateTriggers`): a sign-in
     // that is too old happens again. Whoever signed in without a password, by
@@ -603,11 +679,13 @@ pub(crate) async fn advance(
     let expired = used_password
         && crate::auth::new_password::expired(state, org_id, identity.user_id).await?;
     if expired && !identity.fresh {
-        let change = crate::ui::required_action::RequiredAction::UpdatePassword;
-        if change
-            .needs_login(state, org_id, identity.auth_time)
-            .await?
-        {
+        let change = RequiredAction::UpdatePassword;
+        let interaction = flow.interaction.as_ref();
+        let may = match &flow.browser {
+            Some(session) => may_run(state, change, org_id, interaction, session).await?,
+            None => false,
+        };
+        if !may {
             if prompt_none {
                 return Err(error(
                     flow,
@@ -618,13 +696,21 @@ pub(crate) async fn advance(
             return Ok(Step::Login);
         }
     }
+    // Asked again where the sign-in ends, after the pages of its actions. A
+    // provider's was refused for any lock when it began
+    // (`IdentityBrokerService.validateUser`); a lock that passes, by wrong
+    // passwords since, does not hold it up, a permanent one does: it disables
+    // the user in Keycloak (`AuthenticationProcessor.validateUser`).
+    let locks = match crate::auth::federated::is_federated(&identity.amr) && !used_password {
+        true => login_hardening::Locks::Permanent,
+        false => login_hardening::Locks::Any,
+    };
     if identity.fresh
-        && identity.federated_org.is_none()
         && flow
             .interaction
             .as_ref()
             .is_some_and(|i| i.state.session_id.is_none())
-        && login_hardening::is_locked_at(state, identity.user_id, org_id, client_ctx).await?
+        && login_hardening::is_held_at(state, identity.user_id, org_id, locks, client_ctx).await?
     {
         return Err(error(
             flow,
@@ -633,10 +719,48 @@ pub(crate) async fn advance(
         ));
     }
 
+    let demanded = outstanding(state, org_id, identity.user_id).await?;
+    // An approval starts a session of its own, for whoever asked for it: by
+    // a session that can start no other, or that what is demanded of the user
+    // would end, the user signs in again first.
+    if !identity.fresh && (request.device.is_some() || request.approval.is_some()) {
+        let session = flow.browser.as_ref().map(|session| session.signed_in());
+        let usable = match session {
+            Some(session) if !demanded.iter().any(|action| action.changes_credentials()) => {
+                session.is_usable(state, identity.user_id, org_id).await?
+            }
+            _ => false,
+        };
+        if !usable {
+            sign_in_again(state, flow).await?;
+            return Ok(Step::Login);
+        }
+    }
+
+    // What the organization demands of the user comes before any session of
+    // theirs, whichever way they signed in and whatever they opened.
+    if let Some(action) = demanded.first() {
+        return demand(state, flow, &identity, org_id, *action).await;
+    }
+
     // 3. The session this authorization belongs to (`None` on the headless
     // API, which cannot set the cookie: the browser establishes it when it
     // resumes, after consent).
-    let session_id = establish_session(state, client_ctx, flow, &identity, org_id).await?;
+    let session_id = match establish_session(state, client_ctx, flow, &identity, org_id).await? {
+        Established::Session(session_id) => Some(session_id),
+        Established::Later => None,
+        Established::Ended if prompt_none => {
+            return Err(error(
+                flow,
+                "login_required",
+                "the user must sign in again for this organization",
+            ))
+        }
+        Established::Ended => {
+            sign_in_again(state, flow).await?;
+            return Ok(Step::Login);
+        }
+    };
 
     if expired {
         if prompt_none {
@@ -646,7 +770,7 @@ pub(crate) async fn advance(
                 "the user must change their password",
             ));
         }
-        return Ok(crate::ui::required_action::password_expired(
+        return Ok(required_action::password_expired(
             flow,
             identity.user_id,
             org_id,
@@ -690,11 +814,10 @@ pub(crate) async fn advance(
     if identity.federated_org.is_some() {
         let by_directory = crate::auth::federated::is_by_directory(&identity.amr);
         let user = by_directory.then_some(identity.user_id);
-        crate::ui::required_action::refuse_credential_change(state, flow, user).await?;
+        required_action::refuse_credential_change(state, flow, user).await?;
     }
-    if let Some(step) =
-        crate::ui::required_action::pending(flow, identity.user_id, org_id, session_id)
-    {
+    required_action::refuse_disabled(state, flow, org_id).await?;
+    if let Some(step) = required_action::pending(flow, identity.user_id, org_id, session_id) {
         return Ok(step);
     }
 
@@ -778,21 +901,28 @@ pub(crate) async fn advance(
 
     // 6. The code — or, for a device, its approval.
     if request.device.is_some() {
-        let response = super::super::device::approve(
+        let approved = super::super::device::approve(
             state,
             headers,
             client_ctx,
             flow,
             super::super::device::Approver {
                 user_id: identity.user_id,
-                auth_time: identity.auth_time,
-                amr: identity.amr.clone(),
                 acr: achieved,
-                remember_me: flow.browser.as_ref().is_some_and(|b| b.remember_me),
+                signed_in: SignedIn {
+                    auth_time: identity.auth_time,
+                    amr: identity.amr.clone(),
+                    remember_me: flow.browser.as_ref().is_some_and(|b| b.remember_me),
+                    proof: identity.proof,
+                },
             },
             org_id,
         )
         .await?;
+        let Some(response) = approved else {
+            sign_in_again(state, flow).await?;
+            return Ok(Step::Login);
+        };
         return Ok(Step::Done(response));
     }
     let Some(session_id) = session_id else {
@@ -812,6 +942,75 @@ pub(crate) async fn advance(
     )
     .await?;
     Ok(Step::Done(response))
+}
+
+/// The step for `action`, which `org_id` demands of `identity`.
+async fn demand(
+    state: &HekatekeyState,
+    flow: &Flow,
+    identity: &Identity,
+    org_id: Uuid,
+    action: RequiredAction,
+) -> Result<Step, Rejection> {
+    if flow.request.prompt.none {
+        return Err(error(
+            flow,
+            "interaction_required",
+            "the user has required actions to complete",
+        ));
+    }
+    if !identity.fresh {
+        let valid = match &flow.browser {
+            Some(session) => {
+                Evidence::by_session(state, session.user_id, session.session_id, Some(org_id))
+                    .await?
+                    .is_some()
+            }
+            None => false,
+        };
+        if !valid {
+            return Ok(Step::Login);
+        }
+    }
+    if action.changes_credentials() {
+        // An identity provider's word does not set the account's credentials;
+        // the user's own sign-in does.
+        let by_directory = crate::auth::federated::is_by_directory(&identity.amr);
+        let directory_user = by_directory.then_some(identity.user_id);
+        if identity.federated_org.is_some()
+            && !required_action::directory_password(state, action, directory_user).await?
+        {
+            if identity.fresh {
+                return Err(error(
+                    flow,
+                    "access_denied",
+                    "a required action needs the account's own credentials to sign in",
+                ));
+            }
+            return Ok(Step::Login);
+        }
+        // Set only by who has just signed in.
+        if !identity.fresh {
+            let interaction = flow.interaction.as_ref();
+            let may = match &flow.browser {
+                Some(session) => may_run(state, action, org_id, interaction, session).await?,
+                None => false,
+            };
+            if !may {
+                return Ok(Step::Login);
+            }
+        }
+    }
+    // The headless API has no page for it: the browser runs it on resume.
+    if !flow.in_browser {
+        return Ok(Step::Resume);
+    }
+    Ok(Step::RequiredAction {
+        action,
+        demanded: true,
+        user_id: identity.user_id,
+        org_id,
+    })
 }
 
 /// The organizations `user_id` may authorize this client in.
@@ -855,33 +1054,107 @@ pub(crate) async fn organizations_claim(
     ))
 }
 
+/// The sign-in an interaction is in the middle of.
+enum InProgress {
+    Nothing,
+    Ended,
+    Held(Held),
+}
+
+/// Undo the sign-in of this interaction when it may no longer be finished
+/// ([`crate::auth::evidence`]), in `org_id` once it is known, or when the
+/// session it started was ended.
+async fn forget_ended_sign_in(
+    state: &HekatekeyState,
+    client_ctx: &ClientContext,
+    flow: &mut Flow,
+    org_id: Option<Uuid>,
+) -> Result<InProgress, Rejection> {
+    let Some(interaction) = flow.interaction.as_ref() else {
+        return Ok(InProgress::Nothing);
+    };
+    let progress = &interaction.state;
+    let authenticated = progress.authenticated.as_ref();
+    let pending = progress.pending_second_factor.as_ref();
+    let Some((user_id, evidence)) = authenticated
+        .map(|done| (done.user_id, done.evidence))
+        .or_else(|| pending.map(|pending| (pending.user_id, pending.evidence)))
+    else {
+        return Ok(InProgress::Nothing);
+    };
+    let mut held = match evidence {
+        Some(evidence) => evidence.check(state, user_id, org_id).await?,
+        None => None,
+    };
+    if let Some(session_id) = progress.session_id.filter(|_| held.is_some()) {
+        let session = super::super::interaction::session_by_id(state, session_id);
+        if session.await?.is_none() {
+            held = None;
+        }
+    }
+    if let Some(held) = held {
+        return Ok(InProgress::Held(held));
+    }
+    crate::auth::evidence::record_ended(state, client_ctx, user_id, org_id).await;
+    sign_in_again(state, flow).await?;
+    Ok(InProgress::Ended)
+}
+
+/// Start the sign-in of this interaction over: the session it started ends,
+/// and one from before it does not take its place.
+async fn sign_in_again(state: &HekatekeyState, flow: &mut Flow) -> Result<(), Rejection> {
+    let Some(interaction) = flow.interaction.as_mut() else {
+        return Ok(());
+    };
+    if let Some(session_id) = interaction.state.session_id {
+        match state.sessions.revoke_session(session_id).await {
+            Err(e) if !e.is_not_found() => {
+                return Err(crate::internal_error("ending a session", e).into())
+            }
+            _ => {}
+        }
+        flow.cookies.clear();
+    }
+    interaction.state.forget_sign_in();
+    interaction.state.signs_in_again = true;
+    super::super::interaction::save(state, interaction).await?;
+    Ok(())
+}
+
+pub(super) enum Established {
+    Session(Uuid),
+    /// One is needed, but this request cannot set a cookie (headless).
+    Later,
+    /// The sign-in ended before it had one.
+    Ended,
+}
+
 /// The session for (`identity`, `org_id`): the browser's current one when it
-/// fits, else a new one (the previous revoked). `None` when a session is
-/// needed but this request cannot set a cookie (headless).
+/// fits, else a new one (the previous revoked).
 pub(super) async fn establish_session(
     state: &HekatekeyState,
     client_ctx: &ClientContext,
     flow: &mut Flow,
     identity: &Identity,
     org_id: Uuid,
-) -> Result<Option<Uuid>, Rejection> {
+) -> Result<Established, Rejection> {
     // Already established by this interaction for this organization.
     if let Some(existing) = flow.interaction.as_ref().and_then(|i| i.state.session_id) {
         if let Some(session) = super::super::interaction::session_by_id(state, existing).await? {
             if session.user_id == identity.user_id && session.org_id == org_id {
-                return Ok(Some(existing));
+                return Ok(Established::Session(existing));
             }
         }
     }
     if !identity.fresh {
         if let Some(session) = &flow.browser {
             if session.user_id == identity.user_id && session.org_id == org_id {
-                return Ok(Some(session.session_id));
+                return Ok(Established::Session(session.session_id));
             }
         }
     }
     if !flow.in_browser {
-        return Ok(None);
+        return Ok(Established::Later);
     }
     // A session that only changes organization stays remembered.
     let remember_me = if identity.fresh {
@@ -890,16 +1163,16 @@ pub(super) async fn establish_session(
     } else {
         flow.browser.as_ref().is_some_and(|b| b.remember_me)
     };
-    let new = crate::auth::routes::start_oidc_session(
-        state,
-        identity.user_id,
-        org_id,
-        client_ctx,
-        identity.auth_time,
-        &identity.amr,
+    let signed_in = SignedIn {
+        auth_time: identity.auth_time,
+        amr: identity.amr.clone(),
         remember_me,
-    )
-    .await?;
+        proof: identity.proof,
+    };
+    let started = try_start_session(state, identity.user_id, org_id, client_ctx, &signed_in);
+    let Some(new) = started.await? else {
+        return Ok(Established::Ended);
+    };
     if let Some(previous) = flow.browser.as_ref().or(flow.left.as_ref()) {
         if previous.session_id != new.session_id {
             let next = crate::saml::logout::Replacement {
@@ -952,8 +1225,12 @@ pub(super) async fn establish_session(
                 "totp"
             } else if identity.amr.iter().any(|m| m == "mfa") {
                 "backup_code"
-            } else {
+            } else if identity.amr.iter().any(|m| m == "pwd") {
                 "password"
+            } else if identity.federated_org.is_some() {
+                "federated"
+            } else {
+                "passkey"
             },
         )
         .await;
@@ -963,7 +1240,7 @@ pub(super) async fn establish_session(
         interaction::save(state, interaction).await?;
     }
     flow.browser = super::super::interaction::session_by_id(state, new.session_id).await?;
-    Ok(Some(new.session_id))
+    Ok(Established::Session(new.session_id))
 }
 
 pub(super) struct CodeSubject<'a> {

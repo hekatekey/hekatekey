@@ -180,7 +180,7 @@ normalized: trimmed, without a trailing slash.
 
 | Field | Type | Default | Scope | Meaning |
 |---|---|---|---|---|
-| `publicUrl` | URL or `null` | `null` | global | Absolute `http(s)` URL of the web application people use. Password-reset and invitation emails link here (`/reset-password?token=…`, `/invite/{token}`); links are never built from request headers. `null`: those emails are not sent (the invitation token is still returned to the inviter, to hand over). Accepting an invitation does not verify the address; a password reset by email does. |
+| `publicUrl` | URL or `null` | `null` | global | Absolute `http(s)` URL of the web application people use, without a user name or password. Password-reset and invitation emails link here (`/reset-password?token=…`, `/invite/{token}`); links are never built from request headers. `null`: those emails are not sent (the invitation token is still returned to the inviter, to hand over). Accepting an invitation does not verify the address; a password reset by email does. |
 | `signup` | string | `"invite-only"` | global | `open` (anyone may create an account and organization), `first-account-only` (only while no account exists — after `hekatekey init` this means invitation only), `invite-only` (accounts are created only by accepting an invitation). An identity provider on the internet should not let strangers create organizations; opt into `open` deliberately. |
 | `mailer` | string | `"log"` | global | `log` writes each email to the log (recipient redacted at `info`, full body only at `debug`); `none` drops them. Neither delivers. With an `[smtp]` section in `hekatekey.toml`, email goes through that relay and this setting is not used; without one, the server warns at start. A host can also plug in a provider through the library (`HekatekeyState::with_mailer`). |
 | `secureCookies` | bool | `false` | global | Add `Secure` to the session cookie. Turn on whenever the server is reached over HTTPS. |
@@ -229,7 +229,9 @@ A session that runs out tells no client: that is no logout. Signing out of it, o
 signing in again in its place, still reaches the clients it signed the user in to.
 
 A session that enters another organization counts that organization's lifetime
-from when the person signed in: once it is over, they sign in again.
+from when the person signed in: once it is over, they sign in again. A sign-in
+through an identity provider counts from here, however long ago the person signed
+in there.
 
 Over the Admin API a value equal to the deployment's is not stored as the
 organization's own (a representation read and written back would otherwise fix
@@ -413,6 +415,35 @@ there, with a warning in the log for each realm:
 - `internationalizationEnabled: false` alone is not carried over: a realm that
   was read and written back had it without anyone asking for it.
 
+### When a sign-in is asked for once more
+
+Some events end what the account's sign-ins proved: a changed password, a
+second factor added or removed, a passkey removed, new backup codes, signing
+out of the other devices. The browser it was done in stays signed in, and its
+applications go on. Before that session can lead to another one, its user signs
+in once more: to switch to or create an organization, accept an invitation, or
+approve a device or a decoupled request (CIBA). The same before it changes how
+the account signs in: a password, an authenticator or a passkey from the page an
+application opens (`kc_action`), a passkey, or the email of the account. An
+authenticator that was being added when it happened is added again.
+
+- On the hosted pages the sign-in page appears, and what was asked for is there
+  after it. A change made in the middle of a sign-in does not interrupt it.
+- The page of a `kc_action` also wants a sign-in of the last five minutes when it
+  opens; how long the user then takes at it does not matter.
+- The JSON routes answer 403 with `"code": "sign_in_again"`, always the same.
+  The request is accepted after a new sign-in; an invitation stays open. A
+  session older than the other organization allows gets the same answer, and one
+  that is not recent enough to change passkeys.
+
+### Upgrading: sign-ins in progress
+
+Stop every instance of the earlier version before migration `0029_sign_ins`:
+beside the new one, it writes sessions and second factor challenges without
+what a sign-in now has to prove. The migration forgets the challenges that wait
+for a code and the reset links that are open, so whoever is at one of these
+starts again. Sessions go on.
+
 ### Passkeys (WebAuthn)
 
 | Field | Type | Default | Scope | Meaning |
@@ -440,7 +471,7 @@ there, with a warning in the log for each realm:
 
 | Field | Type | Default | Scope | Meaning |
 |---|---|---|---|---|
-| `issuer` | URL or `null` | `null` (→ `publicUrl`) | global | `iss` of every token and the base of every URL in the metadata document: the absolute URL this server's API is reached at, including any path prefix. It must be `https` (plain `http` only on a loopback host, for development) and have no query or fragment: every endpoint URL the metadata publishes is built from it (RFC 8414 §2, RFC 7009 §2). The same applies to `publicUrl` when it stands in for a missing `issuer`. With neither `issuer` nor `publicUrl` the token routes answer 404. When it has a path (`https://id.example.com/tenant`), the RFC 8414 metadata is also served at `/.well-known/oauth-authorization-server/tenant`. |
+| `issuer` | URL or `null` | `null` (→ `publicUrl`) | global | `iss` of every token and the base of every URL in the metadata document: the absolute URL this server's API is reached at, including any path prefix. It must be `https` (plain `http` only on a loopback host, for development) and have no user name, password, query or fragment: every endpoint URL the metadata publishes is built from it (RFC 8414 §2, RFC 7009 §2). The same applies to `publicUrl` when it stands in for a missing `issuer`. With neither `issuer` nor `publicUrl` the token routes answer 404. When it has a path (`https://id.example.com/tenant`), the RFC 8414 metadata is also served at `/.well-known/oauth-authorization-server/tenant`. |
 | `tokens.audience` | string or `null` | `null` (→ issuer) | global | `aud` of every access token. |
 | `tokens.accessTokenTtlSeconds` | integer 60–3600 | `600` | global, **organization** (`accessTokenTtlSeconds`) | Access-token lifetime. An organization may shorten it, never lengthen it: a longer override is capped at the global value, because signing keys are retired on the global lifetime's schedule. |
 | `tokens.refreshIdleTimeoutSeconds` | integer 300–31536000 | `1209600` (14 days) | global, **organization** (`sessions`) | A refresh token unused this long expires. |
@@ -471,7 +502,10 @@ running at that time, the previous keys keep signing until one is.
 
 For keys that must stop signing now, use
 `POST /auth/signing-keys/rotate?immediate=true`. Clients that cached the key
-set refuse new tokens until they fetch it again.
+set refuse new tokens until they fetch it again. While 10 replaced keys of one
+algorithm still verify tokens, the answer is `409`. Both forms share the
+per-address sign-in rate limit, and a concurrent rotation request answers
+`429` while another rotation is under way.
 
 Upgrade every instance before the first rotation: earlier versions do not know
 the state `next` and fail to load a key set that has one.
@@ -564,7 +598,11 @@ and an answer with an older `AuthnInstant` is refused. `auth_time` is that
 `AuthnInstant`; an assertion without one is refused. The session here lasts from
 now on, however old the sign-in at the provider is. The provider's `NameID` is
 taken as an email only when its format is `emailAddress`. An account that is
-locked here does not come in through the provider.
+locked here does not come in through the provider, whether the provider speaks
+SAML or OpenID Connect. Where a sign-in through a provider stops at a page
+first, such as a required action, only a permanent lock ends it there: a
+temporary one comes from guesses at a password that this sign-in does not use.
+A sign-in with a password is ended by either.
 
 An alias is one provider's, OpenID Connect or SAML. Where an earlier version
 allowed the same alias for both, the upgrade warns in the log, and the sign-in
@@ -576,6 +614,7 @@ What the provider may do beyond that is off until turned on:
 |---|---|
 | `linkByEmail` | Sign in to the member who has the email the provider asserts. SAML does not say whether an email was verified. A platform operator's account is never linked by email. |
 | `allowIdpInitiated` | Accept a response to no request of this server, as from an application portal. Without it, a response is accepted only in the browser that started the sign-in. |
+| `principalType` | What tells the provider's users apart: the `subject`'s `NameID`, or the `attribute` or `friendly_attribute` whose `Name` or `FriendlyName` is `principalAttribute`. With a transient `nameIdFormat` it is one of the last two. The attribute must be one that never changes, that no two users share and that they cannot edit; an assertion without it, with a blank or very long one or with several values, is refused. A change unlinks every account of the provider, as a new entity id does: each is linked again at its next sign-in, by the rules for a new user. |
 | `groupMappings` | Pairs of `value`, a group the provider names, and `groupId`, a group here. Each sign-in puts the user in the mapped groups that are asserted and takes them out of the others. No other group is touched or made, and a group with a role that administers the realm cannot be mapped. |
 
 ### Identity providers
@@ -620,10 +659,11 @@ address of return, as for all of them, is `/auth/broker/{org}/{alias}/callback`
 or `/realms/{realm}/broker/{alias}/endpoint`, whichever the sign-in started at.
 
 `settings` has the rest. A setting that means nothing to the provider is
-refused, and so is a name this server does not know. In the Admin API only
-who administers the whole realm adds a provider, changes who answers for its
-users, asks it for more (`defaultScope`, `offlineAccess`) or gives its tokens
-to more; `manage-identity-providers` alone does the rest. That API refuses an
+refused, and so is a name this server does not know. In the Admin API only an
+owner or admin adds a provider that links by email, changes who answers for a
+provider's users, asks it for more (`defaultScope`, `offlineAccess`) or gives
+its tokens to more: it may sign them in. `realm-admin` adds one that does not
+link by email; `manage-identity-providers` alone does the rest. That API refuses an
 unknown `config` name that sounds like a restriction (a domain, a tenant, a
 filter) and names the others in the `Hekatekey-Without-Effect` header.
 
@@ -746,6 +786,16 @@ except viewers, register agents that they sponsor themselves, with the scopes
 of their own role (`roleScopes`) and without `members`. An agent introspects
 only the tokens issued to it or that name it as audience.
 
+An agent whose sponsor is an owner or an admin holds the scopes it is
+registered with. One sponsored by any other member, whoever registered it,
+holds those of them that the sponsor's role holds now: a change of role
+applies to what it is issued, exchanges and asks a person to approve, and to
+the tokens it already has, its own and those delegated through it, as this
+server and introspection read them. The registered scopes do not change, so
+they are back with the role. While the sponsor is suspended or disabled, and
+once they have left the organization, the agent is issued nothing and its
+tokens are inactive.
+
 ### Device authorization, CIBA and rich authorization requests
 
 The Device Authorization Grant (RFC 8628), Client-Initiated Backchannel
@@ -778,7 +828,7 @@ Each type is:
 | `name`, `description` | What people see: "Payment". |
 | `schema` | A JSON Schema every entry must satisfy. Supported keywords: `type`, `properties`, `required`, `additionalProperties`, `items`, `minItems`, `maxItems`, `uniqueItems`, `enum`, `const`, `minLength`, `maxLength`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, and the annotations `title`, `description`, `$comment`, `examples`, `default`, `$schema`. Any other keyword (`pattern`, `format`, `$ref`, ...) is refused when the type is stored — a constraint that would silently not be enforced is worse than none. At the top level of an entry, a field the schema does not declare is refused unless it says `"additionalProperties": true`; `type` and the common fields (`locations`, `actions`, `datatypes`, `identifier`, `privileges`) are always allowed. |
 | `locations` | The resource servers the type is for: added to a granted entry that names none, and used to give each access token only the entries for its audience. |
-| `display.title` | A one-line summary template over the entry (minijinja, sandboxed): `Pay {{ instructedAmount.currency }} {{ instructedAmount.amount }} to {{ creditorName }}`. Rendered as plain text; the pages escape it. |
+| `display.title` | A one-line summary template over the entry (minijinja, sandboxed, with the [statements and filters of a page](ui-customization.md#template-overrides)): `Pay {{ instructedAmount.currency }} {{ instructedAmount.amount }} to {{ creditorName }}`. Rendered as plain text; the pages escape it. |
 | `display.fields` | `[{label, pointer}]`: values shown under the title, by JSON Pointer (`/creditorAccount/iban`). Without a display definition, an entry is shown as its flattened fields. |
 
 A request with an unknown type, an entry that fails its schema, or a type
@@ -1006,7 +1056,9 @@ SAML signing key, signing SAML responses, the SAML identity provider metadata,
 enrolling in TOTP and checking a TOTP code answer **503** until it is unsealed, with `--unseal-passphrase-file` at start or
 `POST /admin/unseal` by a platform operator. Every instance is unsealed
 separately. A wrong passphrase is refused (403); unseal attempts share the
-per-address sign-in rate limit.
+per-address sign-in rate limit, and an instance makes one at a time (429 while
+another is under way). An instance that is already unsealed answers 204 and
+tries nothing.
 
 The passphrase cannot be recovered. Losing it means issuing no more tokens
 from the existing signing keys; re-initializing is the only way back.
