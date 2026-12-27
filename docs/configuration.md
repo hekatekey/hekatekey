@@ -229,7 +229,9 @@ A session that runs out tells no client: that is no logout. Signing out of it, o
 signing in again in its place, still reaches the clients it signed the user in to.
 
 A session that enters another organization counts that organization's lifetime
-from when the person signed in: once it is over, they sign in again.
+from when the person signed in: once it is over, they sign in again. A sign-in
+through an identity provider counts from here, however long ago the person signed
+in there.
 
 Over the Admin API a value equal to the deployment's is not stored as the
 organization's own (a representation read and written back would otherwise fix
@@ -412,6 +414,35 @@ there, with a warning in the log for each realm:
   write would refuse is left out, and named with the reason.
 - `internationalizationEnabled: false` alone is not carried over: a realm that
   was read and written back had it without anyone asking for it.
+
+### When a sign-in is asked for once more
+
+Some events end what the account's sign-ins proved: a changed password, a
+second factor added or removed, a passkey removed, new backup codes, signing
+out of the other devices. The browser it was done in stays signed in, and its
+applications go on. Before that session can lead to another one, its user signs
+in once more: to switch to or create an organization, accept an invitation, or
+approve a device or a decoupled request (CIBA). The same before it changes how
+the account signs in: a password, an authenticator or a passkey from the page an
+application opens (`kc_action`), a passkey, or the email of the account. An
+authenticator that was being added when it happened is added again.
+
+- On the hosted pages the sign-in page appears, and what was asked for is there
+  after it. A change made in the middle of a sign-in does not interrupt it.
+- The page of a `kc_action` also wants a sign-in of the last five minutes when it
+  opens; how long the user then takes at it does not matter.
+- The JSON routes answer 403 with `"code": "sign_in_again"`, always the same.
+  The request is accepted after a new sign-in; an invitation stays open. A
+  session older than the other organization allows gets the same answer, and one
+  that is not recent enough to change passkeys.
+
+### Upgrading: sign-ins in progress
+
+Stop every instance of the earlier version before migration `0029_sign_ins`:
+beside the new one, it writes sessions and second factor challenges without
+what a sign-in now has to prove. The migration forgets the challenges that wait
+for a code and the reset links that are open, so whoever is at one of these
+starts again. Sessions go on.
 
 ### Passkeys (WebAuthn)
 
@@ -747,6 +778,16 @@ register agents with any scope of the catalog, for any sponsor. Other members,
 except viewers, register agents that they sponsor themselves, with the scopes
 of their own role (`roleScopes`) and without `members`. An agent introspects
 only the tokens issued to it or that name it as audience.
+
+An agent whose sponsor is an owner or an admin holds the scopes it is
+registered with. One sponsored by any other member, whoever registered it,
+holds those of them that the sponsor's role holds now: a change of role
+applies to what it is issued, exchanges and asks a person to approve, and to
+the tokens it already has, its own and those delegated through it, as this
+server and introspection read them. The registered scopes do not change, so
+they are back with the role. While the sponsor is suspended or disabled, and
+once they have left the organization, the agent is issued nothing and its
+tokens are inactive.
 
 ### Device authorization, CIBA and rich authorization requests
 

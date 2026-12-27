@@ -26,6 +26,7 @@ use super::code_grant::{issue_user_grant, UserGrant};
 use super::interaction::sha256_hex;
 use crate::auth::federated::vouched_by_directory;
 use crate::auth::login_hardening::{self, ClientContext, OverLimit};
+use crate::auth::routes::SignedIn;
 use crate::auth::token_routes::{OAuthError, TokenRequest};
 use crate::auth::{mfa_routes, new_password, routes, sign_in_name};
 use crate::clients::authenticator::AuthenticatedClient;
@@ -98,6 +99,7 @@ pub(crate) async fn password_grant(
         user,
         federated_org,
         must_change,
+        evidence,
     } = match checked.map_err(failed)? {
         Checked::Verified(verified) => *verified,
         Checked::Wrong => return Err(wrong_credentials()),
@@ -166,21 +168,20 @@ pub(crate) async fn password_grant(
         let error = OAuthError::invalid_grant("Account is not fully set up");
         return Err(refused("password_expired", error).await);
     }
+    // The password may have been replaced while it was being checked.
+    let held = evidence.check(state, user.user_id, Some(org_id)).await;
+    let Some(held) = held.map_err(failed)? else {
+        return Err(refused("signed_out", wrong_credentials()).await);
+    };
 
-    let mut authentication = routes::password_authentication(method);
+    let mut authentication = SignedIn::by_password(method, held);
     if federated_org.is_some() {
         authentication.amr = vouched_by_directory(authentication.amr);
     }
-    let session = routes::start_session(
-        state,
-        user.user_id,
-        org_id,
-        client_ctx,
-        &authentication,
-        false,
-    )
-    .await
-    .map_err(failed)?;
+    let session =
+        routes::try_start_session(state, user.user_id, org_id, client_ctx, &authentication).await;
+    // Refused and recorded there.
+    let session = session.map_err(failed)?.ok_or_else(wrong_credentials)?;
     login_hardening::record_sign_in(
         state,
         user.user_id,

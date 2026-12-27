@@ -187,12 +187,13 @@ pub(crate) async fn taken(
 /// Lock the account's row and read its email; `None` when there is no such
 /// account. Whoever adds or removes a membership, or changes the email of an
 /// account by what memberships it has, takes it first: so an account cannot
-/// lose its email while it joins a second organization.
+/// lose its email while it joins a second organization. Who signs in does not
+/// wait for it: an import holds it until its end.
 pub(crate) async fn lock_account(
     tx: &mut Transaction<'_, Postgres>,
     user_id: Uuid,
 ) -> Result<Option<Option<String>>, Error> {
-    sqlx::query_scalar("SELECT email FROM hekatekey_users WHERE user_id = $1 FOR UPDATE")
+    sqlx::query_scalar("SELECT email FROM hekatekey_users WHERE user_id = $1 FOR NO KEY UPDATE")
         .bind(user_id)
         .fetch_optional(&mut **tx)
         .await

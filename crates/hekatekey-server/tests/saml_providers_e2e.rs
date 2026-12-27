@@ -327,6 +327,94 @@ async fn the_sign_in_page_offers_the_provider_and_resumes_the_application() {
     corp.realm.finish().await;
 }
 
+/// A sign-in that waits at a page is as good as the provider that vouched for
+/// it.
+#[tokio::test]
+async fn a_sign_in_waiting_at_a_page_ends_with_its_provider() {
+    let Some(corp) = Corp::new("saml_idp_unfinished").await else {
+        return;
+    };
+    let request = application(&corp.realm).await;
+    let url = authorize_url(&corp.realm, &request, AUTHORIZE[1]);
+    let (earlier, _) = corp.sign_in(user("ada@acme.test")).await;
+    let storage = corp.realm.app.state.storage();
+    for event in ["disabled", "unlinked", "signed out"] {
+        let browser = Browser::new(&corp.realm.app);
+        let page = browser.open(&url).await.page();
+        let href = page.attr("a#idp-corp", "href").unwrap();
+        let started = browser.get(&href).await;
+        let done = corp.answer(&browser, &started, user("ada@acme.test")).await;
+        let consent = browser.follow(done).await.page();
+        assert!(consent.has("button#consent-approve"), "{}", consent.body);
+        let account = "SELECT user_id FROM hekatekey_users WHERE email = 'ada@acme.test'";
+        let account: uuid::Uuid = sqlx::query_scalar(account)
+            .fetch_one(&corp.realm.pool)
+            .await
+            .unwrap();
+        match event {
+            "disabled" => corp.configure(json!({ "enabled": false })).await,
+            "unlinked" => {
+                let unlink = "DELETE FROM hekatekey_saml_federated_identities";
+                sqlx::query(unlink).execute(&corp.realm.pool).await.unwrap();
+            }
+            _ => {
+                let ended = storage.sessions.revoke_all_sessions_for_user(account);
+                ended.await.unwrap();
+            }
+        }
+        let answer = browser.approve(&consent).await;
+        assert!(answer.param("code").is_none(), "{event}");
+        let page = answer.page();
+        assert!(page.has("input[name=password]"), "{event}: {}", page.body);
+        // The session it had started is over; one from before is not, unless
+        // that was the event.
+        assert!(signed_in_as(&browser).await.is_null(), "{event}");
+        let kept = event != "signed out";
+        assert_eq!(signed_in_as(&earlier).await.is_string(), kept, "{event}");
+        corp.configure(json!({ "linkByEmail": true })).await;
+    }
+    corp.realm.finish().await;
+}
+
+/// The provider is disabled while its answer is being read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_disabled_meanwhile_signs_nobody_in() {
+    let Some(corp) = Corp::new("saml_idp_meanwhile").await else {
+        return;
+    };
+    corp.sign_in(user("ada@acme.test")).await;
+    let request = application(&corp.realm).await;
+    let url = authorize_url(&corp.realm, &request, AUTHORIZE[1]);
+    let browser = Browser::new(&corp.realm.app);
+    let page = browser.open(&url).await.page();
+    let href = page.attr("a#idp-corp", "href").unwrap();
+    let started = browser.get(&href).await;
+
+    let mut held = corp.realm.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM hekatekey_saml_auth_requests FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let answered = corp.answer(&browser, &started, user("ada@acme.test"));
+    let disabled = async {
+        let blocked = "SELECT count(*) FROM pg_stat_activity \
+                       WHERE datname = current_database() AND wait_event_type = 'Lock'";
+        while sqlx::query_scalar::<_, i64>(blocked)
+            .fetch_one(&corp.realm.pool)
+            .await
+            .unwrap()
+            == 0
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        corp.configure(json!({ "enabled": false })).await;
+        held.rollback().await.unwrap();
+    };
+    let (_, ()) = tokio::join!(answered, disabled);
+    assert!(signed_in_as(&browser).await.is_null());
+    corp.realm.finish().await;
+}
+
 /// `name=value` of the cookies `page` sets, and whether each is `Lax`.
 fn set_cookies(page: &Page) -> Vec<(String, bool)> {
     page.headers

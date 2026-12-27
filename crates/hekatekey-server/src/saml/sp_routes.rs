@@ -33,8 +33,10 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{audit_saml, effective_base_url, group_sync, provider_metadata, resolve_org};
+use crate::auth::evidence::{self, Evidence};
 use crate::auth::federated::{self, FederatedFlow, AMR_FEDERATED};
 use crate::auth::login_hardening::ClientContext;
+use crate::auth::routes::{start_session, SignedIn};
 use crate::broker::account::{self, Protocol, Refusal, Voucher};
 use crate::oauth::{interaction, no_store};
 use crate::state::HekatekeyState;
@@ -418,6 +420,7 @@ async fn accept(
     };
 
     // 5. Find, link or provision the account, and check its standing.
+    let began_at = evidence::begin(state).await?;
     let principal = assertion.principal(&provider.settings.principal);
     let subject = principal.ok_or_else(|| {
         bad_request("the SAML assertion does not say in one value of a usable length which user it is about")
@@ -468,37 +471,36 @@ async fn accept(
     group_sync::apply(state, ctx, provider, user_id, &assertion.groups).await?;
 
     // 7. Start the session and go on by a navigation, which carries cookies.
-    let amr = vec![AMR_FEDERATED.to_string(), "saml".to_string()];
-    let session = crate::auth::routes::start_oidc_session(
-        state,
-        user_id,
-        org_id,
-        ctx,
-        now,
-        &amr,
-        interaction.as_ref().is_some_and(|i| i.state.remember_me),
-    )
-    .await?;
+    let by_provider = Evidence::since(state, user_id, began_at)
+        .await?
+        .map(|evidence| evidence.by_provider(org_id, provider.id, Protocol::Saml));
+    let held = match by_provider {
+        Some(evidence) => evidence.check(state, user_id, Some(org_id)).await?,
+        None => None,
+    };
+    let (Some(evidence), Some(held)) = (by_provider, held) else {
+        evidence::record_ended(state, ctx, user_id, Some(org_id)).await;
+        return Err(evidence::ended().into());
+    };
+    let mut signed_in = SignedIn {
+        auth_time: now,
+        amr: vec![AMR_FEDERATED.to_string(), "saml".to_string()],
+        remember_me: interaction.as_ref().is_some_and(|i| i.state.remember_me),
+        proof: held,
+    };
+    let session = start_session(state, user_id, org_id, ctx, &signed_in).await?;
     // The session lasts from now on, but the user may have signed in to the
     // provider long before.
-    let auth_time = authn_instant.min(now);
+    signed_in.auth_time = authn_instant.min(now);
     state
         .provider
         .oidc
-        .set_session_authentication(session.session_id, auth_time, &amr)
+        .set_session_authentication(session.session_id, signed_in.auth_time, &signed_in.amr)
         .await
         .map_err(|e| internal_error("recording the session's authentication", e))?;
     if let Some(interaction) = &mut interaction {
-        account::authenticate(
-            state,
-            interaction,
-            org_id,
-            user_id,
-            session.session_id,
-            auth_time,
-            amr,
-        )
-        .await?;
+        let id = session.session_id;
+        account::authenticate(state, interaction, org_id, user_id, id, signed_in, evidence).await?;
     }
     audit_saml(
         state,

@@ -85,6 +85,7 @@ async fn resets_cascade_with_their_user() {
     let reset = store
         .create_password_reset(
             user_id,
+            "ada@example.com",
             &hash_password_reset_token("x"),
             Duration::minutes(60),
         )

@@ -20,7 +20,7 @@ use hekatekey_identity::mfa::generate_current_totp_code;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::rules::OrgRuleViolation;
 use hekatekey_identity::session::SessionLimits;
-use hekatekey_storage_contract::Stores;
+use hekatekey_storage_contract::{administration, Stores};
 use support::{drop_table, stores, test_table};
 use uuid::Uuid;
 
@@ -70,15 +70,17 @@ async fn join(stores: &Stores, org: Uuid, user: Uuid) {
 }
 
 async fn sign_in(stores: &Stores, user: Uuid, org: Uuid) -> Uuid {
-    let session = stores.sessions.create_session(
-        Uuid::new_v4(),
-        user,
-        org,
-        SessionLimits::lasting(HOUR),
-        None,
-        None,
-    );
-    session.await.unwrap().session_id
+    let session = stores
+        .sessions
+        .create_session(hekatekey_storage_contract::started(
+            Uuid::new_v4(),
+            user,
+            org,
+            SessionLimits::lasting(HOUR),
+            None,
+            None,
+        ));
+    session.await.unwrap().unwrap().session_id
 }
 
 async fn is_revoked(stores: &Stores, session: Uuid) -> bool {
@@ -580,14 +582,14 @@ async fn many_people_sign_in_to_one_organization_at_once() {
     for user in users {
         let sessions = stores.sessions.clone();
         tasks.push(tokio::spawn(async move {
-            let session = sessions.create_session(
+            let session = sessions.create_session(hekatekey_storage_contract::started(
                 Uuid::new_v4(),
                 user,
                 acme,
                 SessionLimits::lasting(HOUR),
                 None,
                 None,
-            );
+            ));
             session.await.unwrap();
         }));
     }
@@ -596,6 +598,50 @@ async fn many_people_sign_in_to_one_organization_at_once() {
     }
     let active = stores.admin.list_active_sessions_for_org(acme, None).await;
     assert_eq!(active.unwrap().len(), 40);
+    drop_table(table).await;
+}
+
+#[tokio::test]
+async fn events_are_in_order_whatever_the_clock_says() {
+    let Some(table) = test_table().await else {
+        return;
+    };
+    let stores = stores(&table);
+    let ahead = async |user: Uuid, org: Uuid, at: DateTime<Utc>| {
+        let (org_pk, user_pk) = (format!("ORG#{org}"), format!("USER#{user}"));
+        for key in [
+            Key::meta(user_pk),
+            Key::meta(org_pk.clone()),
+            Key::new(org_pk.clone(), format!("MEMBER#{user}")),
+            Key::new(org_pk, format!("ACTIVITY#{user}")),
+        ] {
+            let set = Expr::new("SET sign_ins_since = :at").value(":at", at);
+            let set = table.update(key, set, Some(Expr::exists())).await.unwrap();
+            assert!(set.is_some());
+        }
+    };
+    administration::events_are_in_order_whatever_the_clock_says(&stores, ahead).await;
+    drop_table(table).await;
+}
+
+#[tokio::test]
+async fn passwords_are_in_order_whatever_the_clock_says() {
+    let Some(table) = test_table().await else {
+        return;
+    };
+    let ahead = async |user: Uuid, at: DateTime<Utc>| {
+        let pk = format!("USER#{user}");
+        for (key, name) in [
+            (Key::meta(pk.clone()), "sign_ins_since"),
+            (Key::new(pk, "CREDENTIAL"), "set_at"),
+        ] {
+            let set = Expr::new(format!("SET {name} = :at")).value(":at", at);
+            let set = table.update(key, set, Some(Expr::exists())).await.unwrap();
+            assert!(set.is_some());
+        }
+    };
+    let stores = stores(&table);
+    administration::passwords_are_in_order_whatever_the_clock_says(&stores, ahead).await;
     drop_table(table).await;
 }
 
@@ -669,6 +715,56 @@ async fn a_disabled_owner_enabled_meanwhile_is_not_suspended_as_the_last() {
     assert_eq!(OrgRuleViolation::of(&refused), last);
     let kept = stores.admin.get_member_record(org, back).await.unwrap();
     assert!(kept.standing().is_usable_owner());
+    drop_table(table).await;
+}
+
+/// An owner is being suspended, or removed. Before it is written, another
+/// event ends their sign-ins, by a clock that is ahead: the time that stays is
+/// later than that one, and the owner goes all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_while_an_owner_goes_is_not_undone() {
+    let Some(table) = test_table().await else {
+        return;
+    };
+    let stores = stores(&table);
+    let ahead = Utc::now() + Duration::hours(1);
+    // The item the other event marks, and the one whose mark stays.
+    for (n, (removed, marked, stays)) in [
+        (false, "MEMBER", "MEMBER"),
+        (true, "MEMBER", "ACTIVITY"),
+        (true, "ACTIVITY", "ACTIVITY"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let org = org(&stores).await;
+        let (going, other) = (
+            person(&stores, 2 * n).await,
+            person(&stores, 2 * n + 1).await,
+        );
+        own(&stores, org, going).await;
+        own(&stores, org, other).await;
+        let item = |kind| Key::new(format!("ORG#{org}"), format!("{kind}#{going}"));
+
+        let (slow, reached, go) = paused(&table);
+        let gone = tokio::spawn(async move {
+            match removed {
+                true => slow.orgs.remove_member(org, going).await,
+                false => slow.admin.set_member_suspended(org, going, true).await,
+            }
+        });
+        tokio::task::block_in_place(|| reached.recv()).unwrap();
+        let set = Expr::new("SET sign_ins_since = :at").value(":at", ahead);
+        table.update(item(marked), set, None).await.unwrap();
+        go.send(()).unwrap();
+        gone.await.unwrap().unwrap();
+
+        let kept = table.get(item(stays)).await.unwrap().unwrap();
+        let since = kept.opt_time("sign_ins_since").unwrap().unwrap();
+        assert!(since > ahead, "removed: {removed}, marked: {marked}");
+        let left = stores.admin.get_member_record(org, going).await;
+        assert!(left.map_or(removed, |left| left.suspended_at.is_some()));
+    }
     drop_table(table).await;
 }
 

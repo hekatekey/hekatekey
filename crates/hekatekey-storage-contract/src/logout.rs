@@ -54,10 +54,9 @@ pub(crate) async fn sign_in_with(
     limits: SessionLimits,
 ) -> Uuid {
     let (id, from) = (Uuid::new_v4(), Some("192.0.2.7"));
-    let session = stores
-        .sessions
-        .create_session(id, member.user, member.org, limits, from, None);
-    session.await.unwrap().session_id
+    let new = crate::started(id, member.user, member.org, limits, from, None);
+    let session = stores.sessions.create_session(new).await.unwrap();
+    session.expect("nothing ended it").session_id
 }
 
 pub(crate) async fn grant(stores: &LogoutStores, member: &Member, session: Uuid, client: &str) {

@@ -35,10 +35,11 @@
 //!
 //! # Its own tokens (`client_credentials`)
 //!
-//! Scopes within the agent's `allowedScopes`; `resource` among its
-//! `allowedResources` (without `resource`: the default audience, allowed
-//! only for an agent without allowed resources); DPoP-bound unless the
-//! agent was registered with `dpopBoundAccessTokens: false`. The token has
+//! Scopes within the agent's `scopes` and, when its sponsor is neither an
+//! owner nor an admin, within what the sponsor's role holds now; `resource`
+//! among its `allowedResources` (without `resource`: the default audience,
+//! allowed only for an agent without allowed resources); DPoP-bound unless
+//! the agent was registered with `dpopBoundAccessTokens: false`. The token has
 //! `kind: agent`, `sub` = `client_id` = `agent_id` = the agent id.
 
 use axum::extract::{Path, State};
@@ -84,7 +85,8 @@ pub struct CreateAgentRequest {
     /// What the agent is for (up to 1000 characters).
     #[serde(default)]
     pub description: String,
-    /// The member accountable for the agent. Default: the caller.
+    /// The member accountable for the agent, whose role limits its scopes
+    /// unless it is owner or admin. Default: the caller.
     pub sponsor_user_id: Option<Uuid>,
     /// The most any of its tokens may carry; each in the scope catalog and,
     /// unless an owner or admin registers it, among the caller's role's.

@@ -41,7 +41,8 @@ fn db_err(e: sqlx::Error) -> Error {
 }
 
 const COLUMNS: &str =
-    "challenge_id, user_id, org_id, created_at, expires_at, failed_attempts, consumed_at";
+    "challenge_id, user_id, org_id, created_at, expires_at, failed_attempts, consumed_at, \
+     began_at, password_set_at";
 
 fn challenge_from_row(row: &sqlx::postgres::PgRow) -> Result<MfaChallenge, Error> {
     let failed_attempts: i32 = row.try_get("failed_attempts").map_err(db_err)?;
@@ -53,6 +54,8 @@ fn challenge_from_row(row: &sqlx::postgres::PgRow) -> Result<MfaChallenge, Error
         expires_at: row.try_get("expires_at").map_err(db_err)?,
         failed_attempts: failed_attempts.max(0) as u32,
         consumed_at: row.try_get("consumed_at").map_err(db_err)?,
+        began_at: row.try_get("began_at").map_err(db_err)?,
+        password_set_at: row.try_get("password_set_at").map_err(db_err)?,
     })
 }
 
@@ -65,11 +68,13 @@ impl MfaChallengeStore for PgMfaChallengeStore {
         org_id: Uuid,
         token_hash: &str,
         ttl: Duration,
+        began_at: DateTime<Utc>,
+        password_set_at: Option<DateTime<Utc>>,
     ) -> Result<MfaChallenge, Error> {
         let row = sqlx::query(&format!(
             "INSERT INTO hekatekey_mfa_challenges \
-                (challenge_id, token_hash, user_id, org_id, expires_at) \
-             VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5)) \
+                (challenge_id, token_hash, user_id, org_id, expires_at, began_at, password_set_at) \
+             VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5), $6, $7) \
              RETURNING {COLUMNS}"
         ))
         .bind(Uuid::now_v7())
@@ -77,6 +82,8 @@ impl MfaChallengeStore for PgMfaChallengeStore {
         .bind(user_id)
         .bind(org_id)
         .bind(ttl.num_milliseconds() as f64 / 1000.0)
+        .bind(began_at)
+        .bind(password_set_at)
         .fetch_one(&self.pool)
         .await
         .map_err(db_err)?;

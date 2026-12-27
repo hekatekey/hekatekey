@@ -25,15 +25,15 @@ struct Account {
 
 async fn sign_in(stores: &Stores, org: Uuid, user: Uuid) -> Uuid {
     let ttl = Duration::days(7);
-    let session = stores.sessions.create_session(
+    let session = stores.sessions.create_session(crate::started(
         Uuid::new_v4(),
         user,
         org,
         SessionLimits::lasting(ttl),
         None,
         None,
-    );
-    session.await.unwrap().session_id
+    ));
+    session.await.unwrap().unwrap().session_id
 }
 
 async fn account(stores: &Stores) -> Account {
@@ -84,6 +84,19 @@ async fn start(stores: &Stores, account: &Account, client: &str, offline: bool) 
         .await
         .unwrap();
     (family.family_id, token)
+}
+
+/// The refresh token of a new family on `session`.
+pub(crate) async fn family_of(stores: &Stores, org: Uuid, user: Uuid, session: Uuid) -> String {
+    let account = Account { org, user, session };
+    start(stores, &account, "app", false).await.1
+}
+
+pub(crate) async fn refreshes(stores: &Stores, token: &str) -> bool {
+    matches!(
+        exchange(stores, token).await.0,
+        RefreshExchange::Rotated { .. }
+    )
 }
 
 async fn exchange(stores: &Stores, presented: &str) -> (RefreshExchange, String) {
@@ -235,10 +248,14 @@ pub async fn a_limit_shortened_since_ends_what_was_issued_before(stores: &Stores
         ..long.session.regular
     };
     let session = Uuid::new_v4();
-    let remembered =
-        stores
-            .sessions
-            .create_session(session, account.user, account.org, limits, None, None);
+    let remembered = stores.sessions.create_session(crate::started(
+        session,
+        account.user,
+        account.org,
+        limits,
+        None,
+        None,
+    ));
     remembered.await.unwrap();
     let account = Account { session, ..account };
     let (_, token) = start(stores, &account, "app", false).await;

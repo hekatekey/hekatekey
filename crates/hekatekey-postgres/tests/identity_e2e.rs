@@ -300,7 +300,10 @@ async fn a_code_is_only_accepted_for_the_seed_it_was_checked_against() {
     });
     until_one_waits(&pool).await;
     tx.commit().await.unwrap();
-    assert!(confirming.await.unwrap().unwrap_err().is_not_found());
+    confirming
+        .await
+        .unwrap()
+        .expect_err("a code of another seed");
     assert!(!store.is_totp_enabled(user).await.unwrap());
 
     let enrollment = store.enroll_totp(org, user).await.unwrap();

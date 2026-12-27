@@ -19,6 +19,9 @@ PostgreSQL stays the default and the reference implementation.
 **Non-goals**
 
 - Migrating an existing PostgreSQL deployment to DynamoDB.
+- Tables created by an earlier version. No release has had this backend, so
+  what an earlier build wrote (sessions, challenges, reset links) is not read:
+  create the table again.
 - Global tables. Transactions and conditional writes are only atomic within
   one Region, so single-use codes and refresh rotation would not hold with
   writes in two Regions.
@@ -307,9 +310,11 @@ Where PostgreSQL updates many rows, this backend adds a counter to the parent:
 
 A session stores the three epochs, read just before it is created. `get_session`
 reads the parents and reports the session as revoked if an epoch has moved. So
-a session created during a revocation is born revoked, and creating one needs
-no check of its parents in the transaction: that check would make the sign-ins
-to one organization conflict with each other. Counters are used and not
+a session created during a revocation is born revoked, and creating one does not
+check its organization in the transaction: that check would make the sign-ins
+to one organization conflict with each other. The marks of its user and
+membership (next paragraphs) and the date of the password are checked in it: a
+sign-in that has ended starts no session. Counters are used and not
 timestamps, because Lambda instances' clocks differ.
 
 An organization keeps an owner who can act: active, not suspended, account not
@@ -324,6 +329,27 @@ touch the counter.
 The epoch of a user in an organization is not on the membership. A session can
 exist without one, and removing and adding a member again would reset it and
 revive revoked sessions.
+
+The sign-ins in progress of a user are ended by a time, `sign_ins_since` on the
+user, the membership, the activity item or the organization, because there is
+nothing of theirs to walk. The write is conditional on the time it read, and
+the new time is later than that one whatever the instance's clock says: a mark
+never goes back, and of two events at once each is told of the other.
+
+The database has no clock to give, so the time a sign-in began and the time of
+an event may come from two instances, and their clocks have to agree (NTP).
+What a difference between them can still do:
+
+- A sign-in that began, by a clock that is ahead, less than the difference
+  before an event of an instance that is behind can still be finished. That is
+  the difference in clocks and no more, normally milliseconds.
+- A sign-in that begins after an event of an instance that is ahead may be
+  refused once, and works when it begins again after the difference.
+
+A replaced password does not depend on it: a sign-in, a second factor challenge
+and a reset link each keep the date of the password they saw, which has to be
+the same at the end. PostgreSQL gives one clock for all, and there too a mark
+never goes back if that clock does.
 
 After the gate, the same call walks the pointers and stamps `revoked_at` on
 each item. This gives the count the trait returns, and queues back-channel

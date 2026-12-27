@@ -453,6 +453,11 @@ pub async fn revoke_other_sessions(
     user: CurrentUser,
 ) -> Result<Json<RevokedSessions>, ApiError> {
     let auth = &state;
+    let federated = crate::auth::federated::is_federated_session(auth, user.session_id).await?;
+    let only = federated.then_some(user.org_id);
+    let ended = auth.sessions.end_sign_ins(user.user_id, only).await;
+    ended.map_err(|e| internal_error("ending sign-ins in progress", e))?;
+    // Listed only now: a sign-in finished before that is among them.
     let sessions = own_sessions(&state, &user).await?;
     let mut revoked = 0;
     for session in sessions
@@ -1121,6 +1126,7 @@ mod tests {
             user_agent: None,
             idle_expires_at: None,
             remember_me: false,
+            proved_at: now,
         };
         let view = session_view(&session, session.session_id);
         assert!(view.current);

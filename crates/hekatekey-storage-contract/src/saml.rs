@@ -239,8 +239,16 @@ async fn session(stores: &Stores, org_id: Uuid, user_id: Uuid) -> Uuid {
 async fn session_with(stores: &Stores, org_id: Uuid, user_id: Uuid, limits: SessionLimits) -> Uuid {
     stores
         .sessions
-        .create_session(Uuid::new_v4(), user_id, org_id, limits, None, None)
+        .create_session(crate::started(
+            Uuid::new_v4(),
+            user_id,
+            org_id,
+            limits,
+            None,
+            None,
+        ))
         .await
+        .unwrap()
         .unwrap()
         .session_id
 }

@@ -1035,6 +1035,83 @@ async fn kc_idp_hint_redirects_directly_and_login_page_renders_idp_buttons() {
         "broker callback must resume OAuth interaction: {next_loc}"
     );
 
+    // Without its session, the sign-in is finished while the provider and
+    // its link to the account are as they were.
+    let page = next_loc.to_string();
+    let stopped = "UPDATE hekatekey_interactions SET state = state - 'session_id' \
+                   WHERE state ? 'authenticated'";
+    for (event, back) in [
+        ("SELECT 1", None),
+        (
+            "UPDATE hekatekey_identity_providers SET enabled = false",
+            Some("UPDATE hekatekey_identity_providers SET enabled = true"),
+        ),
+        ("DELETE FROM hekatekey_broker_federated_identities", None),
+    ] {
+        for sql in [
+            "UPDATE hekatekey_sessions SET revoked_at = now()",
+            stopped,
+            event,
+        ] {
+            sqlx::query(sql).execute(&server.pool).await.unwrap();
+        }
+        let kept: Value = sqlx::query_scalar(
+            "SELECT state FROM hekatekey_interactions WHERE state -> 'authenticated' <> 'null'",
+        )
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+        let answer = browser2.get(&page).send().await.unwrap();
+        let to = answer.headers().get("location");
+        let asked = to.is_some_and(|to| to.to_str().unwrap().contains("/login?"));
+        assert_eq!(asked, event != "SELECT 1", "{event}: {to:?}");
+        // As it was, for the next one.
+        sqlx::query(
+            "UPDATE hekatekey_interactions SET state = $1 WHERE state -> 'authenticated' = 'null'",
+        )
+        .bind(&kept)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+        if let Some(back) = back {
+            sqlx::query(back).execute(&server.pool).await.unwrap();
+        }
+    }
+
+    // With its session, the same: that session ends and does not take the
+    // place of the sign-in, but one the provider started before goes on.
+    let location =
+        |response: &reqwest::Response| response.headers()["location"].to_str().unwrap().to_string();
+    let authorize = server.url(&format!(
+        "/realms/acme/protocol/openid-connect/auth?client_id={client_id}&response_type=code&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&scope=openid+email&state=rp-state-4&code_challenge={challenge}&code_challenge_method=S256&kc_idp_hint=corp-sso"
+    ));
+    let through = async || {
+        let browser = server.client();
+        let auth = browser.get(&authorize).send().await.unwrap();
+        let login = browser.get(location(&auth)).send().await.unwrap();
+        let callback = upstream.simulate_authorize_redirect(&location(&login));
+        let after = browser.get(&callback).send().await.unwrap();
+        (browser, location(&after))
+    };
+    let me = async |browser: &reqwest::Client| {
+        let me = browser.get(server.url("/auth/me")).send().await;
+        me.unwrap().status()
+    };
+    let (earlier, _) = through().await;
+    let (browser, page) = through().await;
+    assert!(page.contains("/consent"), "{page}");
+    assert_eq!(me(&browser).await, StatusCode::OK);
+    for enabled in [false, true] {
+        let change = "UPDATE hekatekey_identity_providers SET enabled = $1";
+        let change = sqlx::query(change).bind(enabled).execute(&server.pool);
+        change.await.unwrap();
+        // Also once it is enabled again: that sign-in is over.
+        let answer = browser.get(&page).send().await.unwrap();
+        assert!(location(&answer).contains("/login?"), "{enabled}");
+        assert_eq!(me(&browser).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(me(&earlier).await, StatusCode::OK);
+    }
+
     // A sign-in whose authorization request has expired starts no session.
     let late = server.client();
     let auth = late

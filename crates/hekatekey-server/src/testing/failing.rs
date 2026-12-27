@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::rate_limit::RateLimitStore;
-use hekatekey_identity::session::{Session, SessionLimits, SessionStore};
+use hekatekey_identity::session::{NewSession, Session, SessionStore, SignInsEnded};
 use uuid::Uuid;
 
 /// Whether the method fails.
@@ -67,17 +67,11 @@ failing!(RateLimitStore {
 });
 
 failing!(SessionStore {
-    fn create_session(
-        session_id: Uuid,
-        user_id: Uuid,
-        org_id: Uuid,
-        limits: SessionLimits,
-        ip_address: Option<&str>,
-        user_agent: Option<&str>
-    ) -> Session;
+    fn create_session(new: NewSession<'_>) -> Option<Session>;
     fn get_session(session_id: Uuid) -> Session;
     fn touch_session(session_id: Uuid, idle: Option<Duration>) -> ();
     fn revoke_session(session_id: Uuid) -> ();
     fn revoke_all_sessions_for_user(user_id: Uuid) -> u64;
+    fn end_sign_ins(user_id: Uuid, org_id: Option<Uuid>) -> SignInsEnded;
     fn list_active_sessions_for_user(user_id: Uuid) -> Vec<Session>;
 });

@@ -252,6 +252,24 @@ pub struct AccessState {
     /// refused (a Keycloak realm's `notBefore`). It blocks nobody: signing
     /// in again is enough.
     pub tokens_not_before: Option<DateTime<Utc>>,
+    /// When this user's sign-ins in progress were last ended everywhere:
+    /// signed out everywhere, disabled, a second factor or a passkey removed.
+    /// Never moves back, like `sign_ins_since`.
+    pub account_sign_ins_since: Option<DateTime<Utc>>,
+    /// The same in this organization: signed out of it, suspended or removed
+    /// from it, or all of its members were.
+    pub sign_ins_since: Option<DateTime<Utc>>,
+    /// The time of this answer by the clock of the other times, and after
+    /// the last two ([`first_after`]).
+    pub read_at: DateTime<Utc>,
+}
+
+/// `now`, or just after `event` if a clock says that is still to come: what
+/// begins now has not ended already, and an event is never before the last.
+pub fn first_after(now: DateTime<Utc>, event: Option<DateTime<Utc>>) -> DateTime<Utc> {
+    event.map_or(now, |event| {
+        now.max(event + chrono::Duration::microseconds(1))
+    })
 }
 
 impl AccessState {
@@ -415,15 +433,16 @@ pub trait SessionAdminStore: Send + Sync {
         user_id: Option<Uuid>,
     ) -> Result<Vec<Session>, Error>;
 
-    /// Revoke every active session `user_id` has in `org_id`; returns how
-    /// many were revoked.
+    /// Revoke every active session `user_id` has in `org_id` and end their
+    /// sign-ins in progress there; returns how many sessions were revoked.
     async fn revoke_sessions_for_user_in_org(
         &self,
         org_id: Uuid,
         user_id: Uuid,
     ) -> Result<u64, Error>;
 
-    /// Revoke every active session in `org_id`; returns how many.
+    /// Revoke every active session in `org_id` and end the sign-ins in
+    /// progress there; returns how many sessions.
     async fn revoke_all_sessions_for_org(&self, org_id: Uuid) -> Result<u64, Error>;
 }
 
@@ -464,6 +483,7 @@ mod tests {
             user_agent: None,
             idle_expires_at: None,
             remember_me: false,
+            proved_at: now,
         };
         let list = vec![session.clone()];
         assert_eq!(

@@ -28,7 +28,10 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::authorize::AuthorizationRequest;
+use crate::auth::evidence::{Evidence, Held};
+use crate::auth::routes::SignedIn;
 use crate::auth::{cookie_session_id, cookie_value, HekatekeyState};
+use crate::ui::required_action::RequiredAction;
 use crate::ApiError;
 
 /// The browser-binding cookie.
@@ -57,6 +60,9 @@ pub struct Authenticated {
     /// the only one this sign-in holds in. `None` for a direct sign-in.
     #[serde(default)]
     pub federated_org: Option<Uuid>,
+    /// The account as it was then. Without it the sign-in is not finished.
+    #[serde(default)]
+    pub evidence: Option<Evidence>,
 }
 
 /// A password that checked out, waiting for the second factor.
@@ -69,6 +75,9 @@ pub struct PendingSecondFactor {
     /// See [`Authenticated::federated_org`].
     #[serde(default)]
     pub federated_org: Option<Uuid>,
+    /// See [`Authenticated::evidence`].
+    #[serde(default)]
+    pub evidence: Option<Evidence>,
 }
 
 /// What the interaction has established so far. Stored as JSON.
@@ -103,6 +112,10 @@ pub struct InteractionState {
     /// one first: there is no session until it has one.
     #[serde(default)]
     pub must_change_password: bool,
+    /// Its sign-in ended before it was finished: only a new one counts, not
+    /// a session the browser has.
+    #[serde(default)]
+    pub signs_in_again: bool,
     /// What was typed as the sign-in name last (to re-fill it after an error).
     #[serde(default)]
     pub login_name: Option<String>,
@@ -116,6 +129,24 @@ pub struct InteractionState {
     /// `error`), returned to the client as `kc_action_status`.
     #[serde(default)]
     pub kc_action_status: Option<String>,
+    /// The action whose page was opened from a session, and that session: it
+    /// was recent enough then, and is for as long as the page takes.
+    #[serde(default)]
+    pub action_opened: Option<(RequiredAction, Uuid)>,
+}
+
+impl InteractionState {
+    /// Nobody is signed in any more: what depended on who it was goes too.
+    pub(crate) fn forget_sign_in(&mut self) {
+        self.authenticated = None;
+        self.pending_second_factor = None;
+        self.organization_id = None;
+        self.session_id = None;
+        self.consented = false;
+        self.offered_scopes = None;
+        self.must_change_password = false;
+        self.signs_in_again = false;
+    }
 }
 
 /// A loaded interaction.
@@ -160,6 +191,7 @@ pub(crate) async fn create(
         locale: None,
         authenticated: None,
         pending_second_factor: None,
+        signs_in_again: false,
         must_change_password: false,
         organization_id: None,
         session_id: None,
@@ -170,6 +202,7 @@ pub(crate) async fn create(
         remember_me: false,
         flash: None,
         kc_action_status: None,
+        action_opened: None,
     };
     let expires_at = Utc::now() + ttl;
     let document = serde_json::to_value(&interaction_state)
@@ -264,6 +297,19 @@ pub struct BrowserSession {
     pub amr: Vec<String>,
     pub expires_at: DateTime<Utc>,
     pub remember_me: bool,
+    pub proof: Held,
+}
+
+impl BrowserSession {
+    /// For a session that is to start from this one.
+    pub(crate) fn signed_in(&self) -> SignedIn {
+        SignedIn {
+            auth_time: self.auth_time,
+            amr: self.amr.clone(),
+            remember_me: self.remember_me,
+            proof: self.proof,
+        }
+    }
 }
 
 pub(crate) async fn browser_session(
@@ -349,6 +395,7 @@ async fn find_session(
         amr,
         expires_at: life.ends_at(&rule),
         remember_me: session.remember_me,
+        proof: Held::by_session(&session),
     }))
 }
 
