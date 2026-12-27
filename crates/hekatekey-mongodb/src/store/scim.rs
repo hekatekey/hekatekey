@@ -46,7 +46,7 @@ use super::{
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
-use crate::tx::{Attempts, Tx, TxError};
+use crate::tx::{backoff, Attempts, Tx, TxError};
 use crate::value::{json, now, stored, uuid, uuids, Fields};
 use crate::work::{Job, Pending};
 
@@ -283,35 +283,30 @@ async fn check_members(
     if members.is_empty() {
         return Ok(Ok(()));
     }
-    let found = tx
-        .list(
-            MEMBERSHIPS,
-            doc! {
-                "org_id": uuid(org_id),
-                "user_id": { "$in": uuids(members.iter().copied()) },
-            },
-        )
-        .await?;
-    let present: HashSet<Uuid> = found
-        .iter()
-        .map(|member| member.uuid("user_id"))
-        .collect::<Result<_, _>>()?;
-    if let Some(missing) = members.iter().find(|id| !present.contains(id)) {
-        return Ok(Err(ScimStoreError::InvalidValue(format!(
-            "member {missing} is not a User of this organization"
-        ))));
+    let mut present = HashSet::with_capacity(members.len());
+    let mut live_ids = HashSet::with_capacity(members.len());
+    for chunk in members.chunks(500) {
+        let member_ids: Vec<String> = chunk.iter().map(|uid| member_id(org_id, *uid)).collect();
+        let found = tx
+            .list(MEMBERSHIPS, doc! { "_id": { "$in": member_ids } })
+            .await?;
+        for member in &found {
+            present.insert(member.uuid("user_id")?);
+        }
+        let live_users = tx
+            .list(
+                USERS,
+                doc! { "_id": { "$in": uuids(chunk.iter().copied()) } },
+            )
+            .await?;
+        for user in &live_users {
+            live_ids.insert(user.uuid("_id")?);
+        }
     }
-    let live_users = tx
-        .list(
-            USERS,
-            doc! { "_id": { "$in": uuids(members.iter().copied()) } },
-        )
-        .await?;
-    let live_ids: HashSet<Uuid> = live_users
+    if let Some(missing) = members
         .iter()
-        .map(|user| user.uuid("_id"))
-        .collect::<Result<_, _>>()?;
-    if let Some(missing) = members.iter().find(|id| !live_ids.contains(id)) {
+        .find(|id| !present.contains(id) || !live_ids.contains(id))
+    {
         return Ok(Err(ScimStoreError::InvalidValue(format!(
             "member {missing} is not a User of this organization"
         ))));
@@ -609,26 +604,39 @@ impl MongoScimStore {
             if group_members.is_empty() {
                 return Ok((groups, Vec::new(), Vec::new(), Vec::new(), Vec::new()));
             }
-            let user_ids: Vec<Uuid> = group_members
-                .iter()
-                .map(|gm| gm.uuid("user_id"))
-                .collect::<Result<_, _>>()?;
-            let id_list = uuids(user_ids.iter().copied());
-            let memberships = tx
-                .list(
-                    MEMBERSHIPS,
-                    doc! { "org_id": uuid(org_id), "user_id": { "$in": id_list.clone() } },
-                )
-                .await?;
-            let users = tx
-                .list(USERS, doc! { "_id": { "$in": id_list.clone() } })
-                .await?;
-            let scim_users = tx
-                .list(
-                    SCIM_USERS,
-                    doc! { "org_id": uuid(org_id), "user_id": { "$in": id_list } },
-                )
-                .await?;
+            let unique_ids: Vec<Uuid> = {
+                let mut seen = HashSet::new();
+                let mut out = Vec::new();
+                for gm in &group_members {
+                    let uid = gm.uuid("user_id")?;
+                    if seen.insert(uid) {
+                        out.push(uid);
+                    }
+                }
+                out
+            };
+            let mut memberships = Vec::new();
+            let mut users = Vec::new();
+            let mut scim_users = Vec::new();
+            for chunk in unique_ids.chunks(500) {
+                let member_ids: Vec<String> =
+                    chunk.iter().map(|uid| member_id(org_id, *uid)).collect();
+                memberships.extend(
+                    tx.list(MEMBERSHIPS, doc! { "_id": { "$in": member_ids.clone() } })
+                        .await?,
+                );
+                users.extend(
+                    tx.list(
+                        USERS,
+                        doc! { "_id": { "$in": uuids(chunk.iter().copied()) } },
+                    )
+                    .await?,
+                );
+                scim_users.extend(
+                    tx.list(SCIM_USERS, doc! { "_id": { "$in": member_ids } })
+                        .await?,
+                );
+            }
             Ok((groups, group_members, memberships, users, scim_users))
         })?;
         let Some((groups, group_members, memberships, users, scim_users)) = snapshot else {
@@ -822,42 +830,54 @@ impl ScimStore for MongoScimStore {
     #[tracing::instrument(skip(self), fields(%org_id, %user_id))]
     async fn may_set_password(&self, org_id: Uuid, user_id: Uuid) -> Result<bool, Error> {
         let id = member_id(org_id, user_id);
-        let (org, member, scim, admin): (
-            Option<Document>,
-            Option<Document>,
-            Option<Document>,
-            Option<Document>,
-        ) = tokio::try_join!(
-            self.db.authorizing_read(ORGANIZATIONS, uuid(org_id)),
-            self.db.authorizing_read(MEMBERSHIPS, id.clone()),
-            self.db.authorizing_read(SCIM_USERS, id),
-            self.db.authorizing_read(PLATFORM_ADMINS, uuid(user_id)),
-        )?;
-        let Some(scim) = scim.filter(|_| org.is_some() && member.is_some() && admin.is_none())
-        else {
-            return Ok(false);
-        };
-        if !scim.flag("owns_account")? {
-            return Ok(false);
-        }
-        let other = self
-            .db
-            .list(
-                MEMBERSHIPS,
-                doc! { "user_id": uuid(user_id), "org_id": { "$ne": uuid(org_id) } },
-            )
-            .await?;
-        for membership in &other {
-            let other_org = membership.uuid("org_id")?;
-            let live: Option<Document> = self
-                .db
-                .authorizing_read(ORGANIZATIONS, uuid(other_org))
-                .await?;
-            if live.is_some() {
-                return Ok(false);
+        let mut left = 5_u32;
+        loop {
+            let snapshot = transaction!(&self.db, |tx| {
+                let Some(user) = tx.find(USERS, doc! { "_id": uuid(user_id) }).await? else {
+                    return Ok(None);
+                };
+                let rev = user.opt("rev", Bson::as_i64)?.unwrap_or(0);
+                let org = tx.find(ORGANIZATIONS, doc! { "_id": uuid(org_id) }).await?;
+                let member = tx.find(MEMBERSHIPS, doc! { "_id": &id }).await?;
+                let scim = tx.find(SCIM_USERS, doc! { "_id": &id }).await?;
+                let owns = match (org, member, scim) {
+                    (Some(_), Some(_), Some(scim)) => scim.flag("owns_account")?,
+                    _ => false,
+                };
+                let allowed = owns && !relied_on_elsewhere(tx, org_id, user_id).await?;
+                Ok(Some((rev, allowed)))
+            })?;
+            // Confirm linearizably that the account did not gain another
+            // membership (check_join touches USERS.rev), was not deleted or
+            // promoted to platform admin, and the organization is still live.
+            let (user_after, org_after, admin_after): (
+                Option<Document>,
+                Option<Document>,
+                Option<Document>,
+            ) = tokio::try_join!(
+                self.db.authorizing_read(USERS, uuid(user_id)),
+                self.db.authorizing_read(ORGANIZATIONS, uuid(org_id)),
+                self.db.authorizing_read(PLATFORM_ADMINS, uuid(user_id)),
+            )?;
+            match (snapshot, user_after) {
+                (None, None) => return Ok(false),
+                (Some((rev_before, allowed)), Some(user))
+                    if user.opt("rev", Bson::as_i64)?.unwrap_or(0) == rev_before =>
+                {
+                    return Ok(allowed && org_after.is_some() && admin_after.is_none());
+                }
+                _ => {
+                    left -= 1;
+                    if left == 0 {
+                        return Err(Error::Database(
+                            "the account changed at every attempt to check password ownership"
+                                .into(),
+                        ));
+                    }
+                    backoff(5 - left).await;
+                }
             }
         }
-        Ok(true)
     }
 
     #[tracing::instrument(skip(self, write), fields(%org_id))]
@@ -1448,15 +1468,6 @@ impl ScimStore for MongoScimStore {
             };
             tx.update(GROUPS, uuid(group_id), update).await?;
 
-            tx.delete(
-                GROUP_MEMBERS,
-                doc! {
-                    "org_id": uuid(org_id),
-                    "group_id": uuid(group_id),
-                    "user_id": { "$nin": uuids(members.iter().copied()) },
-                },
-            )
-            .await?;
             let existing = tx
                 .list(
                     GROUP_MEMBERS,
@@ -1467,6 +1478,15 @@ impl ScimStore for MongoScimStore {
                 .iter()
                 .map(|gm| gm.uuid("user_id"))
                 .collect::<Result<_, _>>()?;
+            let desired: HashSet<Uuid> = members.iter().copied().collect();
+            let to_remove: Vec<String> = present
+                .difference(&desired)
+                .map(|uid| format!("{group_id}:{uid}"))
+                .collect();
+            for chunk in to_remove.chunks(500) {
+                tx.delete(GROUP_MEMBERS, doc! { "_id": { "$in": chunk } })
+                    .await?;
+            }
             for &uid in &members {
                 if !present.contains(&uid) {
                     let gm = doc! {
@@ -1576,10 +1596,30 @@ impl ScimTokenStore for MongoScimStore {
         if org.is_none() {
             return Ok(Vec::new());
         }
-        let found = self
+        // Fail-closed inclusion projection: never transmit `_id` (`token_hash`).
+        let projection = doc! {
+            "_id": 0,
+            "token_id": 1,
+            "org_id": 1,
+            "name": 1,
+            "provisioning_domain": 1,
+            "read_only": 1,
+            "created_by": 1,
+            "created_at": 1,
+            "expires_at": 1,
+            "last_used_at": 1,
+            "revoked_at": 1,
+        };
+        let found: Vec<Document> = self
             .db
-            .list(SCIM_TOKENS, doc! { "org_id": uuid(org_id) })
-            .await?;
+            .collection::<Document>(SCIM_TOKENS)
+            .find(doc! { "org_id": uuid(org_id) })
+            .projection(projection)
+            .await
+            .map_err(db_error)?
+            .try_collect()
+            .await
+            .map_err(db_error)?;
         let mut tokens: Vec<ScimToken> = found.iter().map(token_from).collect::<Result<_, _>>()?;
         tokens.sort_by_key(|token| (Reverse(token.created_at), Reverse(token.token_id)));
         Ok(tokens)

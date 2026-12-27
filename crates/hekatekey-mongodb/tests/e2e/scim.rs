@@ -763,6 +763,13 @@ async fn scim_tokens_and_member_lookups_are_read_linearizable() {
     test.sent.lock().unwrap().clear();
     assert!(store.find_token(&hash).await.unwrap().is_some());
     assert_eq!(
+        store
+            .member_named(acme, "ada@acme.test", true)
+            .await
+            .unwrap(),
+        Some(ada)
+    );
+    assert_eq!(
         store.member_named(acme, "ada", false).await.unwrap(),
         Some(ada)
     );
@@ -790,6 +797,123 @@ async fn scim_tokens_and_member_lookups_are_read_linearizable() {
         reads.iter().all(|(_, level)| *level == "linearizable"),
         "{reads:?}"
     );
+
+    // `may_set_password` confirms the snapshot linearizably against users,
+    // organizations, and platform_admins.
+    test.sent.lock().unwrap().clear();
+    assert!(store.may_set_password(acme, ada).await.unwrap());
+    let sent = test.sent.lock().unwrap().clone();
+    let confirmed: Vec<&str> = sent
+        .iter()
+        .filter(|event| event.command_name == "find")
+        .filter(|event| {
+            event
+                .command
+                .get_document("readConcern")
+                .ok()
+                .and_then(|rc| rc.get_str("level").ok())
+                == Some("linearizable")
+        })
+        .map(|event| event.command.get_str("find").unwrap())
+        .collect();
+    for expected in ["users", "organizations", "platform_admins"] {
+        assert!(
+            confirmed.contains(&expected),
+            "missing linearizable confirmation on {expected}: {confirmed:?}"
+        );
+    }
+
+    // `list_tokens` uses a fail-closed inclusion projection excluding `_id` (token_hash).
+    test.sent.lock().unwrap().clear();
+    assert_eq!(store.list_tokens(acme).await.unwrap().len(), 1);
+    let sent = test.sent.lock().unwrap().clone();
+    let token_find = sent
+        .iter()
+        .find(|event| {
+            event.command_name == "find"
+                && event.command.get_str("find").ok() == Some("scim_tokens")
+        })
+        .expect("scim_tokens find command");
+    let projection = token_find
+        .command
+        .get_document("projection")
+        .expect("list_tokens must send an inclusion projection");
+    assert_eq!(projection.get_i32("_id").ok(), Some(0));
+
+    test.drop().await;
+}
+
+#[tokio::test]
+async fn update_group_replaces_member_sets_and_adopts_non_scim_groups() {
+    let Some(test) = migrated().await else {
+        return;
+    };
+    let orgs = MongoOrganizationStore::new(test.db.clone());
+    let groups = MongoGroupStore::new(test.db.clone());
+    let store = MongoScimStore::new(test.db.clone());
+
+    let acme = orgs.create_organization("Acme").await.unwrap().org_id;
+    let u1 = store
+        .create_user(acme, &write("u1", Some("u1@acme.test")))
+        .await
+        .unwrap()
+        .user_id;
+    let u2 = store
+        .create_user(acme, &write("u2", Some("u2@acme.test")))
+        .await
+        .unwrap()
+        .user_id;
+    let u3 = store
+        .create_user(acme, &write("u3", Some("u3@acme.test")))
+        .await
+        .unwrap()
+        .user_id;
+
+    // Group created outside SCIM starts at revision 0 and can be adopted.
+    let pre = groups.create_group(acme, "Ops", None).await.unwrap();
+    groups
+        .add_group_member(acme, pre.group_id, u1)
+        .await
+        .unwrap();
+    groups
+        .add_group_member(acme, pre.group_id, u2)
+        .await
+        .unwrap();
+
+    let fetched = store
+        .get_group(acme, "default", pre.group_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched.revision, 0);
+    assert_eq!(fetched.members.len(), 2);
+
+    // Keep u2, remove u1, add u3 (diff without `$nin`).
+    store
+        .update_group(
+            acme,
+            pre.group_id,
+            0,
+            &GroupWrite {
+                display_name: "Ops Team".into(),
+                members: vec![u2, u3],
+                domain: "default".into(),
+                external_id: Some("ops-ext".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+    let updated = store
+        .get_group(acme, "default", pre.group_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.revision, 1);
+    assert_eq!(updated.name, "Ops Team");
+    assert_eq!(updated.external_id.as_deref(), Some("ops-ext"));
+    let ids: Vec<Uuid> = updated.members.iter().map(|m| m.user_id).collect();
+    assert_eq!(ids, vec![u2, u3]);
 
     test.drop().await;
 }
