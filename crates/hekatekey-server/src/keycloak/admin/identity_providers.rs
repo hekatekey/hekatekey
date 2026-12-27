@@ -5,6 +5,8 @@
 //! - `GET  /admin/realms/{realm}/identity-provider/instances/{alias}`
 //! - `PUT  /admin/realms/{realm}/identity-provider/instances/{alias}`
 //! - `DELETE /admin/realms/{realm}/identity-provider/instances/{alias}`
+//! - `GET  /admin/realms/{realm}/identity-provider/instances/{alias}/export`
+//! - `GET  /admin/realms/{realm}/identity-provider/providers/{provider_id}`
 //!
 //! Translates Keycloak's `IdentityProviderRepresentation` JSON shape onto
 //! HekateKey's [`hekatekey_identity::broker::IdentityProviderStore`]. Secrets
@@ -15,8 +17,8 @@
 
 use std::collections::BTreeMap;
 
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
@@ -27,18 +29,21 @@ use hekatekey_identity::keycloak_contents::{unmapped, Unmapped};
 use hekatekey_identity::keycloak_representation::identity_provider::{read, representation};
 use hekatekey_identity::keycloak_representation::{string, switch};
 use hekatekey_identity::saml::keycloak::certificate;
+use hekatekey_identity::saml::metadata::generate_sp_metadata;
 use hekatekey_identity::saml::xmldsig::cert_pem_to_base64_body;
 use hekatekey_identity::saml::{NewSamlIdentityProvider, SamlIdentityProvider, SamlPrincipal};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::{
-    created, db, log_without_effect, object, typed, without_effect, Admin, KcError, KcResult, Kind,
-    Realm,
+    created, db, lenient_bool, log_without_effect, object, typed, without_effect, Admin, KcError,
+    KcResult, Kind, Realm,
 };
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::broker::prepare_provider;
 use crate::saml::admin::{self as saml, SamlPrincipalType};
+use crate::saml::effective_base_url;
 use crate::HekatekeyState;
 
 /// A provider of either protocol, ready to be created.
@@ -219,14 +224,291 @@ fn warn_of_x(before: Option<&IdentityProvider>, after: &IdentityProvider) {
     }
 }
 
+/// Maximum `search` query length on `GET /identity-provider/instances`.
+const MAX_SEARCH_LEN: usize = 256;
+
+/// Keycloak's default page size (`IdentityProvidersResource.java:233`).
+const DEFAULT_MAX: usize = 100;
+
+/// Maximum page size returned in a single listing.
+const MAX_PAGE: usize = 1000;
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ListQuery {
+    #[serde(rename = "type")]
+    idp_type: Option<String>,
+    capability: Option<String>,
+    search: Option<String>,
+    #[serde(default, deserialize_with = "lenient_bool")]
+    brief_representation: Option<bool>,
+    first: Option<i64>,
+    max: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_bool")]
+    realm_only: Option<bool>,
+}
+
+/// Keycloak's `IdentityProviderType` enum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdpType {
+    Any,
+    UserAuthentication,
+    ClientAssertion,
+    TrustMaterial,
+    JwtAuthorizationGrant,
+}
+
+impl IdpType {
+    fn parse(raw: &str) -> KcResult<Self> {
+        match raw.trim() {
+            "ANY" => Ok(Self::Any),
+            "USER_AUTHENTICATION" => Ok(Self::UserAuthentication),
+            "CLIENT_ASSERTION" => Ok(Self::ClientAssertion),
+            "TRUST_MATERIAL" => Ok(Self::TrustMaterial),
+            "JWT_AUTHORIZATION_GRANT" => Ok(Self::JwtAuthorizationGrant),
+            other => Err(KcError::bad_request(format!(
+                "Invalid identity provider type: {other}"
+            ))),
+        }
+    }
+
+    fn matches_user_auth(self) -> bool {
+        matches!(self, Self::Any | Self::UserAuthentication)
+    }
+}
+
+/// Keycloak's `IdentityProviderCapability` enum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdpCapability {
+    UserLinking,
+}
+
+impl IdpCapability {
+    fn parse(raw: &str) -> KcResult<Self> {
+        match raw.trim() {
+            "USER_LINKING" => Ok(Self::UserLinking),
+            other => Err(KcError::bad_request(format!(
+                "Invalid identity provider capability: {other}"
+            ))),
+        }
+    }
+}
+
+/// Linear-time wildcard matcher for `*` patterns over ASCII/UTF-8 char slices.
+fn wildcard_matches(pattern: &[char], text: &[char]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+    while ti < text.len() {
+        if pi < pattern.len() && pattern[pi] == text[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < pattern.len() && pattern[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == '*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+/// Match `alias` or `display_name` using Keycloak's IdP `search` rules:
+/// `"exact"` for exact match, otherwise case-insensitive `*` wildcards with a
+/// default trailing `*` (prefix search).
+fn matches_search(search: &str, alias: &str, display_name: &str) -> bool {
+    if search.len() >= 2 && search.starts_with('"') && search.ends_with('"') {
+        let exact = &search[1..search.len() - 1];
+        return alias == exact || display_name == exact;
+    }
+    let mut pattern_str = search.to_lowercase();
+    if !pattern_str.ends_with('*') {
+        pattern_str.push('*');
+    }
+    let pattern: Vec<char> = pattern_str.chars().collect();
+    let alias_chars: Vec<char> = alias.to_lowercase().chars().collect();
+    let display_chars: Vec<char> = display_name.to_lowercase().chars().collect();
+    wildcard_matches(&pattern, &alias_chars) || wildcard_matches(&pattern, &display_chars)
+}
+
+/// Keycloak `ModelToRepresentation.toBriefRepresentation` for an identity
+/// provider: `internalId`, `providerId`, `alias`, `displayName`, `enabled`.
+fn brief_representation(full: &Value) -> Value {
+    json!({
+        "internalId": full.get("internalId").cloned().unwrap_or(Value::Null),
+        "providerId": full.get("providerId").cloned().unwrap_or(Value::Null),
+        "alias": full.get("alias").cloned().unwrap_or(Value::Null),
+        "displayName": full.get("displayName").cloned().unwrap_or(Value::Null),
+        "enabled": full.get("enabled").cloned().unwrap_or(Value::Bool(false)),
+    })
+}
+
+/// Keycloak `IdentityProviderFactory` summary (`{ id, name }`).
+fn provider_factory(provider_id: &str) -> Option<(&'static str, &'static str)> {
+    match provider_id {
+        SAML => Some((SAML, "SAML v2.0")),
+        "oidc" => Some(("oidc", "OpenID Connect v1.0")),
+        "keycloak-oidc" => Some(("keycloak-oidc", "Keycloak OpenID Connect")),
+        "oauth2" => Some(("oauth2", "OAuth 2.0")),
+        other => ProviderPreset::ALL
+            .into_iter()
+            .find(|preset| preset.keycloak_id() == other)
+            .map(|preset| (preset.keycloak_id(), preset.display_name())),
+    }
+}
+
 /// `GET /admin/realms/{realm}/identity-provider/instances`.
 pub(super) async fn list(
     State(state): State<HekatekeyState>,
     admin: Admin,
     Path(realm): Path<String>,
+    Query(query): Query<ListQuery>,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
-    Ok(Json(Value::Array(all(&state, realm.org_id).await?)))
+
+    let idp_type = query
+        .idp_type
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(IdpType::parse)
+        .transpose()?;
+    let capability = query
+        .capability
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(IdpCapability::parse)
+        .transpose()?;
+    let search = match query
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(term) if term.len() > MAX_SEARCH_LEN => {
+            return Err(KcError::bad_request(format!(
+                "search must be at most {MAX_SEARCH_LEN} bytes"
+            )));
+        }
+        other => other,
+    };
+    let _realm_only = query.realm_only.unwrap_or(false);
+
+    // Every OIDC/OAuth2/social/SAML provider here is a USER_AUTHENTICATION
+    // provider supporting USER_LINKING. Non-matching types answer empty.
+    if let Some(kind) = idp_type {
+        if !kind.matches_user_auth() {
+            return Ok(Json(Value::Array(Vec::new())));
+        }
+    } else if let Some(IdpCapability::UserLinking) = capability {
+        // Supported by all user-authentication providers.
+    }
+
+    let mut shown = all(&state, realm.org_id).await?;
+    shown.sort_by(|a, b| {
+        let aa = a.get("alias").and_then(Value::as_str).unwrap_or_default();
+        let ba = b.get("alias").and_then(Value::as_str).unwrap_or_default();
+        aa.cmp(ba)
+    });
+
+    if let Some(term) = search {
+        shown.retain(|item| {
+            let alias = item
+                .get("alias")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let display = item
+                .get("displayName")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            matches_search(term, alias, display)
+        });
+    }
+
+    let first = query.first.unwrap_or(0).max(0) as usize;
+    let max = match query.max {
+        None => DEFAULT_MAX,
+        Some(m) if m < 0 => MAX_PAGE,
+        Some(m) => (m as usize).min(MAX_PAGE),
+    };
+    let paged = shown.into_iter().skip(first).take(max);
+    let result: Vec<Value> = if query.brief_representation == Some(true) {
+        paged.map(|item| brief_representation(&item)).collect()
+    } else {
+        paged.collect()
+    };
+    Ok(Json(Value::Array(result)))
+}
+
+/// `GET /admin/realms/{realm}/identity-provider/providers/{provider_id}`.
+pub(super) async fn provider(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, provider_id)): Path<(String, String)>,
+) -> KcResult<Json<Value>> {
+    admin.realm(&state, &realm).await?;
+    let Some((id, name)) = provider_factory(&provider_id) else {
+        return Err(KcError::bad_request(format!(
+            "Invalid identity provider id {provider_id}"
+        )));
+    };
+    Ok(Json(json!({ "id": id, "name": name })))
+}
+
+#[derive(Default, Deserialize)]
+pub(super) struct ExportQuery {
+    format: Option<String>,
+}
+
+/// `GET /admin/realms/{realm}/identity-provider/instances/{alias}/export`.
+pub(super) async fn export(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, alias)): Path<(String, String)>,
+    Query(query): Query<ExportQuery>,
+) -> KcResult<Response> {
+    let realm = admin.realm(&state, &realm).await?;
+    if let Some(provider) = saml_provider(&state, realm.org_id, &alias).await? {
+        if let Some(fmt) = query
+            .format
+            .as_deref()
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+        {
+            if fmt != "saml-broker-sp" {
+                return Err(KcError::bad_request(format!(
+                    "Unsupported export format: {fmt}"
+                )));
+            }
+        }
+        let base = effective_base_url(&state, realm.org_id).await?;
+        let entity_id = format!("{base}/saml/{}/metadata", realm.org_id);
+        let acs_url = format!("{base}/saml/{}/{}/acs", realm.org_id, provider.alias);
+        let xml = generate_sp_metadata(&entity_id, &acs_url, &provider.name_id_format, None);
+        let mut response = (StatusCode::OK, xml).into_response();
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/xml; charset=utf-8"),
+        );
+        return Ok(response);
+    }
+    let oidc = state
+        .storage
+        .identity_providers
+        .get_by_alias(realm.org_id, &alias)
+        .await
+        .map_err(db("loading identity provider"))?;
+    if oidc.is_none() {
+        return Err(KcError::not_found("Identity provider not found"));
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// The providers of both protocols.
@@ -463,4 +745,91 @@ pub(super) async fn delete(
     login_hardening::record(&state, event).await;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idp_type_and_capability_parsing_fail_closed() {
+        assert_eq!(IdpType::parse("ANY").unwrap(), IdpType::Any);
+        assert_eq!(
+            IdpType::parse("USER_AUTHENTICATION").unwrap(),
+            IdpType::UserAuthentication
+        );
+        assert!(IdpType::UserAuthentication.matches_user_auth());
+        assert!(!IdpType::ClientAssertion.matches_user_auth());
+        assert!(!IdpType::TrustMaterial.matches_user_auth());
+        assert!(!IdpType::JwtAuthorizationGrant.matches_user_auth());
+        assert!(IdpType::parse("UNKNOWN").is_err());
+
+        assert_eq!(
+            IdpCapability::parse("USER_LINKING").unwrap(),
+            IdpCapability::UserLinking
+        );
+        assert!(IdpCapability::parse("OTHER").is_err());
+    }
+
+    #[test]
+    fn search_supports_prefix_infix_and_exact_matching() {
+        // Default prefix search (case-insensitive)
+        assert!(matches_search("corp", "corp-okta", "Corporate Okta"));
+        assert!(!matches_search("okta", "corp-okta", "My Provider"));
+        assert!(matches_search("okta", "corp-idp", "Okta Workforce"));
+
+        // Contains (*term*)
+        assert!(matches_search("*okta*", "corp-okta", "My Provider"));
+        assert!(matches_search("*OKTA*", "corp-okta", "My Provider"));
+        assert!(!matches_search("*google*", "corp-okta", "My Provider"));
+
+        // Exact ("term")
+        assert!(matches_search("\"corp-okta\"", "corp-okta", "Other"));
+        assert!(!matches_search("\"corp\"", "corp-okta", "Other"));
+        assert!(matches_search("\"Corp Okta\"", "corp-okta", "Corp Okta"));
+    }
+
+    #[test]
+    fn provider_factory_matches_known_keycloak_ids() {
+        assert_eq!(provider_factory("saml"), Some(("saml", "SAML v2.0")));
+        assert_eq!(
+            provider_factory("oidc"),
+            Some(("oidc", "OpenID Connect v1.0"))
+        );
+        assert_eq!(
+            provider_factory("keycloak-oidc"),
+            Some(("keycloak-oidc", "Keycloak OpenID Connect"))
+        );
+        assert_eq!(provider_factory("google"), Some(("google", "Google")));
+        assert_eq!(
+            provider_factory("linkedin-openid-connect"),
+            Some(("linkedin-openid-connect", "LinkedIn"))
+        );
+        assert_eq!(provider_factory("twitter"), Some(("twitter", "X")));
+        assert_eq!(provider_factory("nonexistent"), None);
+    }
+
+    #[test]
+    fn brief_representation_keeps_only_summary_fields() {
+        let full = json!({
+            "internalId": "id-1",
+            "providerId": "oidc",
+            "alias": "corp",
+            "displayName": "Corp SSO",
+            "enabled": true,
+            "trustEmail": true,
+            "config": { "clientId": "abc", "clientSecret": "**********" }
+        });
+        let brief = brief_representation(&full);
+        assert_eq!(
+            brief,
+            json!({
+                "internalId": "id-1",
+                "providerId": "oidc",
+                "alias": "corp",
+                "displayName": "Corp SSO",
+                "enabled": true,
+            })
+        );
+    }
 }
