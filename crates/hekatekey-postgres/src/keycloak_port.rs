@@ -8,8 +8,8 @@ use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::keycloak_storage::{
     BuiltinScope, ClientRefreshPolicy, ClientScopeRow, CredentialDates, KeycloakRealm,
-    KeycloakRole, KeycloakSession, KeycloakStore, RealmMailServer, RoleClaims, RoleHolder,
-    ServiceAccount, SessionPage, SessionQuery,
+    KeycloakRole, KeycloakSession, KeycloakStore, RealmDocumentMutator, RealmMailServer,
+    RoleClaims, RoleHolder, ServiceAccount, SessionPage, SessionQuery,
 };
 use hekatekey_identity::saml::name_id::persistent_attribute;
 use hekatekey_identity::session::SessionRule;
@@ -145,6 +145,14 @@ impl KeycloakStore for PgKeycloakStore {
 
     async fn set_realm_document(&self, org_id: Uuid, document: &Value) -> Result<(), Error> {
         keycloak_admin_store::set_realm_document(&self.pool, org_id, document).await
+    }
+
+    async fn update_realm_document(
+        &self,
+        org_id: Uuid,
+        mutate: RealmDocumentMutator<'_>,
+    ) -> Result<(), Error> {
+        keycloak_admin_store::update_realm_document(&self.pool, org_id, mutate).await
     }
 
     async fn realm_mail_server(&self, org_id: Uuid) -> Result<Option<RealmMailServer>, Error> {

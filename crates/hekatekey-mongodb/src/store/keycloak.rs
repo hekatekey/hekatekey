@@ -29,8 +29,8 @@ use hekatekey_identity::keycloak_admin_roles::{
 };
 use hekatekey_identity::keycloak_storage::{
     BuiltinScope, ClientRefreshPolicy, ClientScopeRow, CredentialDates, KeycloakRealm,
-    KeycloakRole, KeycloakSession, KeycloakStore, RealmMailServer, RoleClaims, RoleHolder,
-    ServiceAccount, SessionPage, SessionQuery,
+    KeycloakRole, KeycloakSession, KeycloakStore, RealmDocumentMutator, RealmMailServer,
+    RoleClaims, RoleHolder, ServiceAccount, SessionPage, SessionQuery,
 };
 use hekatekey_identity::oauth_client::{ClientMetadata, ClientSource, NewOAuthClient};
 use hekatekey_identity::saml::name_id::persistent_attribute;
@@ -1174,6 +1174,29 @@ impl KeycloakStore for MongoKeycloakStore {
         let encoded = json(document)?;
         transaction!(&self.db, |tx| {
             require_org(tx, org_id).await?;
+            update_realm_settings(tx, org_id, doc! { "realm_document": &encoded }, None).await
+        })
+    }
+
+    #[tracing::instrument(skip(self, mutate), fields(%org_id))]
+    async fn update_realm_document(
+        &self,
+        org_id: Uuid,
+        mutate: RealmDocumentMutator<'_>,
+    ) -> Result<(), Error> {
+        transaction!(&self.db, |tx| {
+            require_org(tx, org_id).await?;
+            let mut document = match tx
+                .find(REALM_SETTINGS, doc! { "_id": uuid(org_id) })
+                .await?
+            {
+                Some(settings) => settings
+                    .opt_json("realm_document")?
+                    .unwrap_or_else(|| Value::Object(Map::new())),
+                None => Value::Object(Map::new()),
+            };
+            mutate(&mut document)?;
+            let encoded = json(&document)?;
             update_realm_settings(tx, org_id, doc! { "realm_document": &encoded }, None).await
         })
     }

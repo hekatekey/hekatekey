@@ -3,7 +3,9 @@
 //!
 //! Overrides are persisted inside the realm document's `localizationTexts`
 //! map so they round-trip with `GET /admin/realms/{realm}` across all
-//! Keycloak storage backends.
+//! Keycloak storage backends, updated atomically via
+//! [`hekatekey_identity::keycloak_storage::KeycloakStore::update_realm_document`]
+//! and bounded by [`MAX_REALM_LOCALIZATION_BYTES`] in total per realm.
 
 use std::collections::BTreeMap;
 
@@ -12,6 +14,7 @@ use axum::extract::{FromRequest, Multipart, Path, Query, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use hekatekey_core::Error;
 use hekatekey_identity::audit::AuditEventType;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -26,15 +29,25 @@ const MAX_VALUE_LEN: usize = 8192;
 const MAX_LOCALES_PER_REALM: usize = 64;
 const MAX_KEYS_PER_LOCALE: usize = 2000;
 const MAX_PAYLOAD_BYTES: usize = 512 * 1024;
+/// Aggregate byte cap across all locales and entries stored in a single realm.
+pub(super) const MAX_REALM_LOCALIZATION_BYTES: usize = 512 * 1024;
+
+const RESERVED_KEYS: [&str; 3] = ["__proto__", "constructor", "prototype"];
+
+fn is_reserved_key(s: &str) -> bool {
+    RESERVED_KEYS.contains(&s)
+}
 
 fn validate_locale(locale: &str) -> KcResult<&str> {
-    let trimmed = locale.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_LOCALE_LEN {
+    if locale != locale.trim() || locale.is_empty() || locale.len() > MAX_LOCALE_LEN {
         return Err(KcError::bad_request(format!(
-            "locale must be between 1 and {MAX_LOCALE_LEN} characters"
+            "locale must be between 1 and {MAX_LOCALE_LEN} characters with no surrounding whitespace"
         )));
     }
-    if !trimmed
+    if is_reserved_key(locale) {
+        return Err(KcError::bad_request("reserved locale identifier"));
+    }
+    if !locale
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
@@ -42,7 +55,13 @@ fn validate_locale(locale: &str) -> KcResult<&str> {
             "locale may only contain ASCII letters, digits, '-' and '_'",
         ));
     }
-    Ok(trimmed)
+    if !locale
+        .split(['-', '_'])
+        .all(|subtag| !subtag.is_empty() && subtag.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return Err(KcError::bad_request("invalid locale tag"));
+    }
+    Ok(locale)
 }
 
 fn validate_key(key: &str) -> KcResult<&str> {
@@ -50,6 +69,9 @@ fn validate_key(key: &str) -> KcResult<&str> {
         return Err(KcError::bad_request(format!(
             "localization key must be between 1 and {MAX_KEY_LEN} bytes"
         )));
+    }
+    if is_reserved_key(key) {
+        return Err(KcError::bad_request("reserved localization key"));
     }
     if key.chars().any(|c| c.is_control()) {
         return Err(KcError::bad_request(
@@ -64,6 +86,90 @@ fn validate_value(value: &str) -> KcResult<()> {
         return Err(KcError::bad_request(format!(
             "localization text must be at most {MAX_VALUE_LEN} bytes"
         )));
+    }
+    if value.contains('\0') {
+        return Err(KcError::bad_request(
+            "localization text must not contain NUL bytes",
+        ));
+    }
+    Ok(())
+}
+
+fn total_bytes(texts: &BTreeMap<String, BTreeMap<String, String>>) -> usize {
+    texts.iter().fold(0usize, |acc, (locale, entries)| {
+        let locale_total = entries.iter().fold(locale.len(), |sub, (k, v)| {
+            sub.saturating_add(k.len()).saturating_add(v.len())
+        });
+        acc.saturating_add(locale_total)
+    })
+}
+
+fn check_realm_limits(texts: &BTreeMap<String, BTreeMap<String, String>>) -> Result<(), Error> {
+    if texts.len() > MAX_LOCALES_PER_REALM {
+        return Err(Error::bad_request(format!(
+            "a realm may hold at most {MAX_LOCALES_PER_REALM} localization locales"
+        )));
+    }
+    for entries in texts.values() {
+        if entries.len() > MAX_KEYS_PER_LOCALE {
+            return Err(Error::bad_request(format!(
+                "a locale may hold at most {MAX_KEYS_PER_LOCALE} localization keys"
+            )));
+        }
+    }
+    if total_bytes(texts) > MAX_REALM_LOCALIZATION_BYTES {
+        return Err(Error::bad_request(format!(
+            "realm localization texts exceed the {MAX_REALM_LOCALIZATION_BYTES}-byte limit"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a `localizationTexts` value carried in a `RealmRepresentation`
+/// (`POST /admin/realms` or `PUT /admin/realms/{realm}`).
+pub(super) fn validate_realm_field(value: &Value) -> KcResult<()> {
+    if value.is_null() {
+        return Ok(());
+    }
+    let Some(locales) = value.as_object() else {
+        return Err(KcError::bad_request(
+            "localizationTexts must be a JSON object mapping locales to key-value maps",
+        ));
+    };
+    if locales.len() > MAX_LOCALES_PER_REALM {
+        return Err(KcError::bad_request(format!(
+            "a realm may hold at most {MAX_LOCALES_PER_REALM} localization locales"
+        )));
+    }
+    let mut total = 0usize;
+    for (locale, entries_val) in locales {
+        validate_locale(locale)?;
+        let Some(entries) = entries_val.as_object() else {
+            return Err(KcError::bad_request(format!(
+                "localizationTexts.{locale} must be a JSON object"
+            )));
+        };
+        if entries.len() > MAX_KEYS_PER_LOCALE {
+            return Err(KcError::bad_request(format!(
+                "a locale may hold at most {MAX_KEYS_PER_LOCALE} localization keys"
+            )));
+        }
+        total = total.saturating_add(locale.len());
+        for (k, v) in entries {
+            validate_key(k)?;
+            let Some(text) = v.as_str() else {
+                return Err(KcError::bad_request(format!(
+                    "localizationTexts.{locale}.{k} must be a string"
+                )));
+            };
+            validate_value(text)?;
+            total = total.saturating_add(k.len()).saturating_add(text.len());
+            if total > MAX_REALM_LOCALIZATION_BYTES {
+                return Err(KcError::bad_request(format!(
+                    "realm localization texts exceed the {MAX_REALM_LOCALIZATION_BYTES}-byte limit"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -126,18 +232,7 @@ async fn load_doc(state: &HekatekeyState, realm: &Realm) -> KcResult<Value> {
         .map_err(db("reading realm localization"))
 }
 
-async fn save_doc(
-    state: &HekatekeyState,
-    admin: &Admin,
-    realm: &Realm,
-    doc: &Value,
-    locale: &str,
-) -> KcResult<()> {
-    state
-        .keycloak()
-        .set_realm_document(realm.org_id, doc)
-        .await
-        .map_err(db("storing realm localization"))?;
+async fn audit_change(state: &HekatekeyState, admin: &Admin, realm: &Realm, locale: &str) {
     admin
         .audit(
             state,
@@ -147,7 +242,6 @@ async fn save_doc(
             json!({ "changes": [FIELD], "locale": locale }),
         )
         .await;
-    Ok(())
 }
 
 /// `GET /admin/realms/{realm}/localization`.
@@ -264,29 +358,29 @@ pub(super) async fn upsert_locale(
     let incoming: BTreeMap<String, String> = serde_json::from_slice(&raw_json)
         .map_err(|_| KcError::bad_request("expected a JSON object mapping keys to strings"))?;
 
+    if incoming.is_empty() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+
     for (k, v) in &incoming {
         validate_key(k)?;
         validate_value(v)?;
     }
 
-    let mut doc = load_doc(&state, &realm).await?;
-    let mut texts = extract_texts(&doc);
-    if !texts.contains_key(&locale) && texts.len() >= MAX_LOCALES_PER_REALM {
-        return Err(KcError::bad_request(format!(
-            "a realm may hold at most {MAX_LOCALES_PER_REALM} localization locales"
-        )));
-    }
-    let entry = texts.entry(locale.clone()).or_default();
-    for (k, v) in incoming {
-        entry.insert(k, v);
-    }
-    if entry.len() > MAX_KEYS_PER_LOCALE {
-        return Err(KcError::bad_request(format!(
-            "a locale may hold at most {MAX_KEYS_PER_LOCALE} localization keys"
-        )));
-    }
-    store_texts(&mut doc, &texts);
-    save_doc(&state, &admin, &realm, &doc, &locale).await?;
+    state
+        .keycloak()
+        .update_realm_document(realm.org_id, &|doc| {
+            let mut texts = extract_texts(doc);
+            let entry = texts.entry(locale.clone()).or_default();
+            for (k, v) in &incoming {
+                entry.insert(k.clone(), v.clone());
+            }
+            check_realm_limits(&texts)?;
+            store_texts(doc, &texts);
+            Ok(())
+        })
+        .await?;
+    audit_change(&state, &admin, &realm, &locale).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -298,15 +392,18 @@ pub(super) async fn delete_locale(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     let locale = validate_locale(&locale)?.to_string();
-    let mut doc = load_doc(&state, &realm).await?;
-    let mut texts = extract_texts(&doc);
-    if texts.remove(&locale).is_none() {
-        return Err(KcError::not_found(format!(
-            "No localization texts for locale {locale} found."
-        )));
-    }
-    store_texts(&mut doc, &texts);
-    save_doc(&state, &admin, &realm, &doc, &locale).await?;
+    state
+        .keycloak()
+        .update_realm_document(realm.org_id, &|doc| {
+            let mut texts = extract_texts(doc);
+            if texts.remove(&locale).is_none() {
+                return Err(Error::not_found("Localization", &locale));
+            }
+            store_texts(doc, &texts);
+            Ok(())
+        })
+        .await?;
+    audit_change(&state, &admin, &realm, &locale).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -351,22 +448,20 @@ pub(super) async fn put_key(
         .map_err(|_| KcError::bad_request("localization text must be valid UTF-8"))?;
     validate_value(&text)?;
 
-    let mut doc = load_doc(&state, &realm).await?;
-    let mut texts = extract_texts(&doc);
-    if !texts.contains_key(&locale) && texts.len() >= MAX_LOCALES_PER_REALM {
-        return Err(KcError::bad_request(format!(
-            "a realm may hold at most {MAX_LOCALES_PER_REALM} localization locales"
-        )));
-    }
-    let entry = texts.entry(locale.clone()).or_default();
-    if !entry.contains_key(&key) && entry.len() >= MAX_KEYS_PER_LOCALE {
-        return Err(KcError::bad_request(format!(
-            "a locale may hold at most {MAX_KEYS_PER_LOCALE} localization keys"
-        )));
-    }
-    entry.insert(key, text);
-    store_texts(&mut doc, &texts);
-    save_doc(&state, &admin, &realm, &doc, &locale).await?;
+    state
+        .keycloak()
+        .update_realm_document(realm.org_id, &|doc| {
+            let mut texts = extract_texts(doc);
+            texts
+                .entry(locale.clone())
+                .or_default()
+                .insert(key.clone(), text.clone());
+            check_realm_limits(&texts)?;
+            store_texts(doc, &texts);
+            Ok(())
+        })
+        .await?;
+    audit_change(&state, &admin, &realm, &locale).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -378,21 +473,26 @@ pub(super) async fn delete_key(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     let locale = validate_locale(&locale)?.to_string();
-    let key = validate_key(&key)?;
-    let mut doc = load_doc(&state, &realm).await?;
-    let mut texts = extract_texts(&doc);
-    let removed = texts
-        .get_mut(&locale)
-        .and_then(|entries| entries.remove(key))
-        .is_some();
-    if !removed {
-        return Err(KcError::not_found("Localization text not found"));
-    }
-    if texts.get(&locale).is_some_and(BTreeMap::is_empty) {
-        texts.remove(&locale);
-    }
-    store_texts(&mut doc, &texts);
-    save_doc(&state, &admin, &realm, &doc, &locale).await?;
+    let key = validate_key(&key)?.to_string();
+    state
+        .keycloak()
+        .update_realm_document(realm.org_id, &|doc| {
+            let mut texts = extract_texts(doc);
+            let removed = texts
+                .get_mut(&locale)
+                .and_then(|entries| entries.remove(&key))
+                .is_some();
+            if !removed {
+                return Err(Error::not_found("Localization text", &key));
+            }
+            if texts.get(&locale).is_some_and(BTreeMap::is_empty) {
+                texts.remove(&locale);
+            }
+            store_texts(doc, &texts);
+            Ok(())
+        })
+        .await?;
+    audit_change(&state, &admin, &realm, &locale).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -406,13 +506,36 @@ mod tests {
         assert_eq!(validate_locale("pt-BR").unwrap(), "pt-BR");
         assert_eq!(validate_locale("zh_CN").unwrap(), "zh_CN");
         assert!(validate_locale("").is_err());
+        assert!(validate_locale(" en").is_err());
+        assert!(validate_locale("en ").is_err());
+        assert!(validate_locale("-en").is_err());
+        assert!(validate_locale("en--US").is_err());
+        assert!(validate_locale("__proto__").is_err());
+        assert!(validate_locale("constructor").is_err());
         assert!(validate_locale("../en").is_err());
         assert!(validate_locale("en/us").is_err());
         assert!(validate_locale(&"a".repeat(36)).is_err());
 
         assert_eq!(validate_key("loginTitle").unwrap(), "loginTitle");
         assert!(validate_key("").is_err());
+        assert!(validate_key("__proto__").is_err());
+        assert!(validate_key("prototype").is_err());
         assert!(validate_key("bad\nkey").is_err());
         assert!(validate_key(&"k".repeat(257)).is_err());
+
+        assert!(validate_value("hello").is_ok());
+        assert!(validate_value("has\0nul").is_err());
+    }
+
+    #[test]
+    fn aggregate_realm_localization_cap_is_enforced() {
+        let mut map = Map::new();
+        let big = "x".repeat(8000);
+        for i in 0..70 {
+            let mut inner = Map::new();
+            inner.insert("k".into(), Value::String(big.clone()));
+            map.insert(format!("l{i}"), Value::Object(inner));
+        }
+        assert!(validate_realm_field(&Value::Object(map)).is_err());
     }
 }

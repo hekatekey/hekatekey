@@ -164,6 +164,10 @@ pub struct RealmMailServer {
     pub password: Option<SealedPrivateKey>,
 }
 
+/// Pure, retry-safe transformation of a realm document.
+pub type RealmDocumentMutator<'a> =
+    &'a (dyn for<'v> Fn(&'v mut Value) -> Result<(), Error> + Send + Sync);
+
 /// The storage behind the Keycloak-compatible routes.
 #[async_trait]
 pub trait KeycloakStore: Send + Sync {
@@ -222,6 +226,15 @@ pub trait KeycloakStore: Send + Sync {
 
     /// Replace the stored fields of a realm's representation.
     async fn set_realm_document(&self, org_id: Uuid, document: &Value) -> Result<(), Error>;
+
+    /// Atomically read-modify-write the realm document under a storage
+    /// transaction or row lock. The closure may be retried on transient
+    /// transaction conflicts and must therefore be pure and deterministic.
+    async fn update_realm_document(
+        &self,
+        org_id: Uuid,
+        mutate: RealmDocumentMutator<'_>,
+    ) -> Result<(), Error>;
 
     /// The realm's mail server.
     async fn realm_mail_server(&self, org_id: Uuid) -> Result<Option<RealmMailServer>, Error>;

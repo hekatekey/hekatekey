@@ -121,6 +121,7 @@ async fn client_installation_providers_oidc_and_saml() {
         )
         .await;
     assert_eq!(res.status, 200, "{}", res.text);
+    assert_eq!(res.header("cache-control").as_deref(), Some("no-store"));
     assert_eq!(res.body["realm"], "acme");
     assert_eq!(res.body["resource"], "web");
     assert_eq!(res.body["ssl-required"], "all");
@@ -136,6 +137,40 @@ async fn client_installation_providers_oidc_and_saml() {
     .await;
     assert_eq!(status, 200, "{masked}");
     assert_eq!(masked["credentials"]["secret"], "**********");
+
+    // Limited manage-clients caller sees masked secret for a more-privileged client
+    let _priv_sa = service_account_with_roles(&world, "priv-sa", &["manage-realm"]).await;
+    let priv_list = world
+        .admin(Method::GET, "/clients?clientId=priv-sa", Value::Null)
+        .await;
+    let priv_uuid = priv_list.body[0]["id"].as_str().unwrap().to_string();
+    let limited_mgr = service_account_with_roles(&world, "limited-mgr", &["manage-clients"]).await;
+    let (status, _, masked_priv) = call(limited_mgr.get(world.app.url(&format!(
+        "/admin/realms/acme/clients/{priv_uuid}/installation/providers/keycloak-oidc-keycloak-json"
+    ))))
+    .await;
+    assert_eq!(status, 200, "{masked_priv}");
+    assert_eq!(masked_priv["credentials"]["secret"], "**********");
+
+    // Built-in client (realm-management) emits bearer-only: true with no credentials
+    let rm = world
+        .admin(
+            Method::GET,
+            "/clients?clientId=realm-management",
+            Value::Null,
+        )
+        .await;
+    let rm_uuid = rm.body[0]["id"].as_str().unwrap();
+    let rm_inst = world
+        .admin(
+            Method::GET,
+            &format!("/clients/{rm_uuid}/installation/providers/keycloak-oidc-keycloak-json"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(rm_inst.status, 200, "{}", rm_inst.text);
+    assert_eq!(rm_inst.body["bearer-only"], true);
+    assert!(rm_inst.body.get("credentials").is_none());
 
     // Public OIDC client emits public-client=true and no credentials block
     let pub_created = world
@@ -350,7 +385,7 @@ async fn localization_crud_fallback_and_multipart_upload() {
     let realm = world.realm().await;
     assert_eq!(realm["localizationTexts"]["en"]["welcome"], "Hello");
 
-    // Invalid locale fails closed (400)
+    // Invalid locale fails closed (400), including leading/trailing whitespace and NUL bytes
     let bad_locale = world
         .admin(
             Method::POST,
@@ -359,6 +394,49 @@ async fn localization_crud_fallback_and_multipart_upload() {
         )
         .await;
     assert_eq!(bad_locale.status, 400);
+    let space_locale = world
+        .admin(Method::POST, "/localization/%20en", json!({ "a": "b" }))
+        .await;
+    assert_eq!(space_locale.status, 400);
+    let nul_value = world
+        .admin(
+            Method::POST,
+            "/localization/en",
+            json!({ "bad": "a\u{0000}b" }),
+        )
+        .await;
+    assert_eq!(nul_value.status, 400);
+
+    // view-realm cannot mutate localization (403)
+    let l10n_viewer = service_account_with_roles(&world, "l10n-viewer", &["view-realm"]).await;
+    let (st, _, _) = call(
+        l10n_viewer
+            .post(world.app.url("/admin/realms/acme/localization/en"))
+            .json(&json!({ "k": "v" })),
+    )
+    .await;
+    assert_eq!(st, 403);
+    let (st, _, _) = call(
+        l10n_viewer
+            .put(world.app.url("/admin/realms/acme/localization/en/k"))
+            .body("v"),
+    )
+    .await;
+    assert_eq!(st, 403);
+    let (st, _, _) =
+        call(l10n_viewer.delete(world.app.url("/admin/realms/acme/localization/en/welcome"))).await;
+    assert_eq!(st, 403);
+
+    // Aggregate realm localization byte cap (512 KiB) enforced via PUT /admin/realms/{realm}
+    let big = "a".repeat(8000);
+    let mut oversize = serde_json::Map::new();
+    for i in 0..70 {
+        oversize.insert(format!("l{i}"), json!({ "k": big }));
+    }
+    let too_big = world
+        .admin(Method::PUT, "", json!({ "localizationTexts": oversize }))
+        .await;
+    assert_eq!(too_big.status, 400);
 
     // DELETE single key & DELETE locale
     let del_key = world
@@ -405,12 +483,12 @@ async fn initial_access_tokens_and_cache_clear_endpoints() {
         .await;
     assert_eq!(bad_cnt.status, 400);
 
-    // Create initial access token
+    // Create initial access token (accepting explicit webOrigins: null)
     let created = world
         .admin(
             Method::POST,
             "/clients-initial-access",
-            json!({ "expiration": 600, "count": 2 }),
+            json!({ "expiration": 600, "count": 2, "webOrigins": null }),
         )
         .await;
     assert_eq!(created.status, 201, "{}", created.text);
@@ -455,7 +533,22 @@ async fn initial_access_tokens_and_cache_clear_endpoints() {
         .await;
     assert_eq!(listed_after.body[0]["remainingCount"], 1);
 
-    // DELETE revokes token and removes it from listing
+    // view-clients cannot create or delete initial access tokens (403)
+    let iat_viewer = service_account_with_roles(&world, "iat-viewer", &["view-clients"]).await;
+    let (st, _, _) = call(
+        iat_viewer
+            .post(world.app.url("/admin/realms/acme/clients-initial-access"))
+            .json(&json!({ "expiration": 300, "count": 1 })),
+    )
+    .await;
+    assert_eq!(st, 403);
+    let (st, _, _) = call(iat_viewer.delete(world.app.url(&format!(
+        "/admin/realms/acme/clients-initial-access/{token_id}"
+    ))))
+    .await;
+    assert_eq!(st, 403);
+
+    // DELETE revokes token and removes it from listing; unknown id returns 404
     let deleted = world
         .admin(
             Method::DELETE,
@@ -464,14 +557,14 @@ async fn initial_access_tokens_and_cache_clear_endpoints() {
         )
         .await;
     assert_eq!(deleted.status, 204);
-    let deleted_again = world
+    let missing_iat = world
         .admin(
             Method::DELETE,
-            &format!("/clients-initial-access/{token_id}"),
+            "/clients-initial-access/00000000-0000-0000-0000-000000000000",
             Value::Null,
         )
         .await;
-    assert_eq!(deleted_again.status, 404);
+    assert_eq!(missing_iat.status, 404);
 
     // Cache-clearing endpoints: 204 for manage-realm / full admin, 403 for view-realm only
     for path in [

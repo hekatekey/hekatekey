@@ -14,14 +14,13 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use chrono::{Duration, Utc};
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_postgres::InitialAccessToken;
-use rand_core::{OsRng, RngCore as _};
+use hekatekey_identity::storage::InitialAccessToken;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{absolute, db, without_effect, Admin, KcError, KcResult};
+use crate::clients::{random_bytes, token_hash};
 use crate::{HekatekeyState, Principal};
 
 const MIN_EXPIRATION_SECONDS: i64 = 60;
@@ -33,29 +32,15 @@ const MAX_COUNT: i32 = 10_000;
 pub(super) struct CreateInitialAccess {
     expiration: Option<i64>,
     count: Option<i32>,
-    #[serde(default)]
-    web_origins: Vec<String>,
-}
-
-fn sha256_hex(raw: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(raw.as_bytes());
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
+    web_origins: Option<Vec<String>>,
 }
 
 fn representation(token: &InitialAccessToken, plaintext: Option<&str>) -> Value {
     let expiration = (token.expires_at - token.created_at).num_seconds().max(0);
-    let count = token.max_uses.unwrap_or(0);
-    let remaining = token
-        .max_uses
-        .map(|max| (max - token.uses).max(0))
-        .unwrap_or(0);
+    let (count, remaining) = match token.max_uses {
+        Some(max) => (json!(max), json!((max - token.uses).max(0))),
+        None => (Value::Null, Value::Null),
+    };
     let mut rep = json!({
         "id": token.token_id.to_string(),
         "timestamp": token.created_at.timestamp(),
@@ -130,9 +115,7 @@ pub(super) async fn create(
         }
     };
 
-    let mut random = [0u8; 32];
-    OsRng.fill_bytes(&mut random);
-    let plaintext = format!("wsi_{}", URL_SAFE_NO_PAD.encode(random));
+    let plaintext = format!("wsi_{}", URL_SAFE_NO_PAD.encode(random_bytes(32)));
     let created_by = match &admin.principal {
         Principal::User { user_id, .. } => Some(*user_id),
         Principal::ApiKey { .. } | Principal::Agent { .. } => None,
@@ -143,7 +126,7 @@ pub(super) async fn create(
         .initial_tokens
         .create(
             realm.org_id,
-            &sha256_hex(&plaintext),
+            &token_hash(&plaintext),
             Utc::now() + ttl,
             Some(count),
             created_by,
@@ -177,7 +160,11 @@ pub(super) async fn create(
     if let Ok(value) = HeaderValue::from_str(&location) {
         response.headers_mut().insert(header::LOCATION, value);
     }
-    let left_out: Vec<String> = if body.web_origins.is_empty() {
+    let left_out: Vec<String> = if body
+        .web_origins
+        .as_ref()
+        .is_none_or(std::vec::Vec::is_empty)
+    {
         Vec::new()
     } else {
         vec!["webOrigins".to_string()]
@@ -194,17 +181,6 @@ pub(super) async fn delete(
     let realm = admin.realm(&state, &realm).await?;
     let token_id =
         Uuid::parse_str(&id).map_err(|_| KcError::not_found("Initial access token not found"))?;
-    let active = state
-        .oauth
-        .initial_tokens
-        .list(realm.org_id)
-        .await
-        .map_err(db("listing initial access tokens"))?
-        .into_iter()
-        .any(|t| t.token_id == token_id && t.revoked_at.is_none());
-    if !active {
-        return Err(KcError::not_found("Initial access token not found"));
-    }
     let revoked = state
         .oauth
         .initial_tokens

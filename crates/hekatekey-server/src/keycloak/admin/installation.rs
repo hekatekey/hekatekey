@@ -12,7 +12,7 @@
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use hekatekey_identity::keycloak_admin_roles::AdminRole;
+use hekatekey_identity::keycloak_admin_roles::{built_in_client_ids, AdminRole};
 use hekatekey_identity::keycloak_representation::identity_provider::MASKED_SECRET;
 use hekatekey_identity::oauth_client::TokenEndpointAuthMethod;
 use hekatekey_identity::saml::metadata::generate_sp_metadata;
@@ -87,7 +87,9 @@ async fn oidc_keycloak_json(
     doc.insert("ssl-required".into(), json!("all"));
     doc.insert("resource".into(), json!(resource));
 
-    if client.auth_method() == TokenEndpointAuthMethod::None {
+    if built_in_client_ids(realm.org_id).contains(&client.client_id) {
+        doc.insert("bearer-only".into(), json!(true));
+    } else if client.auth_method() == TokenEndpointAuthMethod::None {
         doc.insert("public-client".into(), json!(true));
     } else if client.auth_method().uses_secret() {
         let can_see_secret = !state.is_sealed()

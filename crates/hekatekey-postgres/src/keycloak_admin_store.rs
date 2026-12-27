@@ -14,8 +14,8 @@
 
 use hekatekey_core::Error;
 use hekatekey_identity::browser_headers::BrowserHeaders;
-use hekatekey_identity::keycloak_storage::RealmMailServer;
 pub use hekatekey_identity::keycloak_storage::{BuiltinScope, ClientScopeRow};
+use hekatekey_identity::keycloak_storage::{RealmDocumentMutator, RealmMailServer};
 use hekatekey_identity::languages::{self, Languages};
 use hekatekey_identity::signing_key::SealedPrivateKey;
 use hekatekey_identity::smtp_server::SmtpServer;
@@ -254,6 +254,42 @@ pub async fn set_realm_document(
     .execute(executor)
     .await
     .map_err(db_err)?;
+    Ok(())
+}
+
+/// Atomically read-modify-write the realm document under a row lock.
+pub async fn update_realm_document(
+    pool: &PgPool,
+    org_id: Uuid,
+    mutate: RealmDocumentMutator<'_>,
+) -> Result<(), Error> {
+    let mut tx = pool.begin().await.map_err(db_err)?;
+    sqlx::query(
+        "INSERT INTO hekatekey_keycloak_realms (org_id, representation) VALUES ($1, '{}'::jsonb) \
+         ON CONFLICT (org_id) DO NOTHING",
+    )
+    .bind(org_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    let (mut doc,): (Value,) = sqlx::query_as(
+        "SELECT representation FROM hekatekey_keycloak_realms WHERE org_id = $1 FOR UPDATE",
+    )
+    .bind(org_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    mutate(&mut doc)?;
+    sqlx::query(
+        "UPDATE hekatekey_keycloak_realms SET representation = $2, updated_at = now() \
+         WHERE org_id = $1",
+    )
+    .bind(org_id)
+    .bind(&doc)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
     Ok(())
 }
 
