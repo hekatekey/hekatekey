@@ -301,7 +301,7 @@ pub(super) async fn render_approval(
         Page::Approve,
         json!({
             "interaction": request.approval_id.to_string(),
-            "csrf": request.csrf,
+            "csrf": format!("{}.{}", request.csrf, shown(request, &scopes)),
             "client": super::super::pages::client_context(&client, locale),
             "agent": agent.map(|a| json!({ "name": a.name, "description": a.description })),
             "binding_message": request.parameters.binding_message,
@@ -357,7 +357,9 @@ pub async fn approve_submit(
         }
         Err(e) => return e.into_response(),
     };
+    // The request's own, and what the page showed.
     let csrf = params.get("csrf").ok().flatten().unwrap_or_default();
+    let (csrf, seen) = csrf.split_once('.').unwrap_or((csrf, ""));
     if !hekatekey_identity::authorization::constant_time_eq(
         csrf.as_bytes(),
         request.csrf.as_bytes(),
@@ -402,10 +404,15 @@ pub async fn approve_submit(
         &session,
         &signed_in,
         approve,
-        Channel::Page,
-    );
-    let decided = decided.await;
-    if let Some(id) = query.interaction.filter(|_| decided.is_ok()) {
+        Channel::Page(seen),
+    )
+    .await;
+    if let Some(id) = query.interaction.filter(|_| {
+        matches!(
+            decided,
+            Ok(Decided::Approved | Decided::Denied | Decided::Closed)
+        )
+    }) {
         if let Ok(Some(interaction)) = interaction::load(&state, id, &headers).await {
             if interaction.state.request.approval == Some(approval_id) {
                 complete(&state, id).await;
@@ -416,6 +423,7 @@ pub async fn approve_submit(
         Ok(Decided::Approved) => outcome(&state, &request, locale, "approved").await,
         Ok(Decided::Denied) => outcome(&state, &request, locale, "denied").await,
         Ok(Decided::Closed) => outcome(&state, &request, locale, "expired").await,
+        Ok(Decided::Changed) => again,
         // The sign-in ended since it was looked at.
         Err(e) if e.code == Some(crate::SIGN_IN_AGAIN) => again,
         Err(e) => e.into_response(),
@@ -595,7 +603,7 @@ pub async fn decide_approval(
         status: match decided {
             Decided::Approved => "approved",
             Decided::Denied => "denied",
-            Decided::Closed => "closed",
+            Decided::Closed | Decided::Changed => "closed",
         }
         .to_string(),
     }))

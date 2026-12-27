@@ -19,9 +19,10 @@
 //! one endpoint of a server was replayed against another. This server
 //! accepts the issuer identifier and the token endpoint URL — the two forms
 //! deployed clients and the OpenID conformance suite send — as the string
-//! or inside an array, and nothing else (in particular not the pushed
-//! authorization request or introspection endpoint URLs); the caller
-//! passes exactly those in [`AssertionRules::audiences`].
+//! or inside an array. The pushed authorization request and backchannel
+//! authentication endpoints accept their own URL as well (RFC 9126 §2, CIBA
+//! Core §7.1), which no other endpoint does; the caller passes exactly
+//! those in [`AssertionRules::audiences`].
 //!
 //! # Replay
 //!

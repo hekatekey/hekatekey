@@ -833,25 +833,60 @@ pub(crate) async fn member_in_good_standing(
 
 /// Agent `agent_id` of `org_id`, when it is active and its sponsor is a
 /// member in good standing — the condition for any token of the agent, its
-/// own or delegated through it, to be honored.
+/// own or delegated through it, to be honored. Its `allowed_scopes` are those
+/// it may hold now: of the ones it is registered with, an agent sponsored by
+/// a member who does not manage the organization has what that member's role
+/// holds ([`within_role`]).
 pub(crate) async fn live_agent(
     auth: &HekatekeyState,
     org_id: Uuid,
     agent_id: Uuid,
 ) -> Result<Option<hekatekey_identity::agent::Agent>, ApiError> {
-    let agent = match auth.agents.get_agent(org_id, agent_id).await {
+    let mut agent = match auth.agents.get_agent(org_id, agent_id).await {
         Ok(agent) => agent,
         Err(e) if e.status_code() == 404 => return Ok(None),
         Err(e) => return Err(internal_error("agent lookup", e)),
     };
-    if !agent.is_active(Utc::now())
-        || member_in_good_standing(auth, org_id, agent.sponsor_user_id)
-            .await?
-            .is_none()
-    {
+    if !agent.is_active(Utc::now()) {
         return Ok(None);
     }
+    let Some(sponsor) = member_in_good_standing(auth, org_id, agent.sponsor_user_id).await? else {
+        return Ok(None);
+    };
+    if !sponsor.can_manage() {
+        let registered = agent.allowed_scopes.to_stored();
+        let held = within_role(auth, org_id, Some(sponsor), &registered).await?;
+        agent.allowed_scopes = ScopeSet::from_stored(&held);
+    }
     Ok(Some(agent))
+}
+
+/// `scopes` without the API scopes `agent` may not hold now (`None`: an
+/// agent that is no longer live, which holds none).
+pub(crate) fn within_live_agent(
+    agent: Option<&hekatekey_identity::agent::Agent>,
+    mut scopes: Vec<String>,
+) -> Vec<String> {
+    scopes.retain(|scope| {
+        OPENID_SCOPES.contains(&scope.as_str())
+            || agent.is_some_and(|agent| agent.allowed_scopes.allows(scope))
+    });
+    scopes
+}
+
+/// `scopes` without the API scopes agent `agent_id` may not hold now, when a
+/// grant is through an agent; an agent that is no longer live holds none.
+pub(crate) async fn within_agent(
+    auth: &HekatekeyState,
+    org_id: Uuid,
+    agent_id: Option<Uuid>,
+    scopes: Vec<String>,
+) -> Result<Vec<String>, ApiError> {
+    let Some(agent_id) = agent_id else {
+        return Ok(scopes);
+    };
+    let agent = live_agent(auth, org_id, agent_id).await?;
+    Ok(within_live_agent(agent.as_ref(), scopes))
 }
 
 pub(super) async fn live_principal(
@@ -869,15 +904,18 @@ pub(super) async fn live_principal(
     {
         return Err(ApiError::invalid_token());
     }
-    // The kill switch of any agent in the chain ends the token.
+    // The kill switch of any agent in the chain ends the token, which holds no
+    // more than each of them may now.
+    let mut held = claims.scopes();
     if let Some(act) = &claims.act {
         for actor in act.chain() {
             if actor.kind == Some(TokenSubjectKind::Agent) {
                 let agent_id =
                     Uuid::parse_str(&actor.sub).map_err(|_| ApiError::invalid_token())?;
-                if live_agent(auth, claims.org_id, agent_id).await?.is_none() {
-                    return Err(ApiError::invalid_token());
-                }
+                let agent = live_agent(auth, claims.org_id, agent_id)
+                    .await?
+                    .ok_or_else(ApiError::invalid_token)?;
+                held = held.intersect(&agent.allowed_scopes);
             }
         }
     }
@@ -910,9 +948,7 @@ pub(super) async fn live_principal(
             // The role as of now, not as of issue: a demotion applies to
             // live tokens immediately on this server, and the scopes are
             // never more than both the token and the role allow.
-            let scopes = claims
-                .scopes()
-                .intersect(&role_scopes(auth, org_id, role).await?);
+            let scopes = held.intersect(&role_scopes(auth, org_id, role).await?);
             Ok((
                 Principal::User {
                     user_id: subject,
@@ -964,9 +1000,7 @@ pub(super) async fn live_principal(
                 Principal::ApiKey {
                     client_id: subject,
                     org_id: claims.org_id,
-                    scopes: claims
-                        .scopes()
-                        .intersect(&crate::clients::jwt_bearer::registered_scopes(&client)),
+                    scopes: held.intersect(&crate::clients::jwt_bearer::registered_scopes(&client)),
                 },
                 None,
             ))
@@ -984,7 +1018,7 @@ pub(super) async fn live_principal(
                 Principal::ApiKey {
                     client_id: client.client_id,
                     org_id: client.org_id,
-                    scopes: claims.scopes().intersect(&client.scopes),
+                    scopes: held.intersect(&client.scopes),
                 },
                 None,
             ))
@@ -998,7 +1032,7 @@ pub(super) async fn live_principal(
                     agent_id: agent.agent_id,
                     org_id: agent.org_id,
                     sponsor_user_id: agent.sponsor_user_id,
-                    scopes: claims.scopes().intersect(&agent.allowed_scopes),
+                    scopes: held.intersect(&agent.allowed_scopes),
                 },
                 None,
             ))

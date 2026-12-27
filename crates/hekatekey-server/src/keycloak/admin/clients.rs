@@ -49,8 +49,8 @@ use uuid::Uuid;
 
 use super::permissions::check_not_built_in;
 use super::{
-    created, db, log_without_effect, object, page, saml_clients, service_accounts, without_effect,
-    Admin, KcError, KcResult, Realm,
+    created, db, log_without_effect, page, saml_clients, service_accounts, typed, without_effect,
+    Admin, KcError, KcResult, Kind, Realm,
 };
 use crate::auth::login_hardening::ClientContext;
 use crate::auth::token_routes::TokenSettings;
@@ -229,7 +229,7 @@ fn fapi_profile(
 
 /// Whether `admin` may change a client's policy from `current` to `wanted`,
 /// and whether that policy holds together.
-fn check_policy(
+pub(super) fn check_policy(
     admin: &Admin,
     current: &StoredClientPolicy,
     wanted: &StoredClientPolicy,
@@ -340,7 +340,7 @@ pub(super) async fn create(
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
-    let body = object(body)?;
+    let body = typed(Kind::Client, body)?;
     check_fields(&body)?;
     if is_saml(&body) {
         let id = saml_clients::create(&state, &admin, &context, &realm, &body).await?;
@@ -502,7 +502,7 @@ pub(super) async fn update(
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
-    let body = object(body)?;
+    let body = typed(Kind::Client, body)?;
     check_fields(&body)?;
     if let Some(sp) = saml_clients::find(&state, &realm, &id).await? {
         saml_clients::update(&state, &admin, &context, &realm, &sp, &body).await?;

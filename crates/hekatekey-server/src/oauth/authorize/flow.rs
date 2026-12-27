@@ -312,7 +312,7 @@ pub(super) fn error(flow: &Flow, error: &'static str, description: &str) -> Reje
     if let Some(sign_in) = &flow.request.saml {
         return Rejection::Saml {
             sign_in: Box::new(sign_in.clone()),
-            refusal: crate::saml::sign_in::Refusal::of(sign_in),
+            refusal: crate::saml::sign_in::Refusal::of(sign_in, error),
         };
     }
     Rejection::Client(ClientError {
@@ -877,7 +877,7 @@ pub(crate) async fn advance(
 
     // 6. The code — or, for a device, its approval.
     if request.device.is_some() {
-        let response = super::super::device::approve(
+        let approved = super::super::device::approve(
             state,
             headers,
             client_ctx,
@@ -895,6 +895,10 @@ pub(crate) async fn advance(
             org_id,
         )
         .await?;
+        let Some(response) = approved else {
+            sign_in_again(state, flow).await?;
+            return Ok(Step::Login);
+        };
         return Ok(Step::Done(response));
     }
     let Some(session_id) = session_id else {
@@ -1072,6 +1076,7 @@ async fn sign_in_again(state: &HekatekeyState, flow: &mut Flow) -> Result<(), Re
             }
             _ => {}
         }
+        flow.cookies.clear();
     }
     interaction.state.forget_sign_in();
     interaction.state.signs_in_again = true;

@@ -461,15 +461,22 @@ pub async fn a_replaced_session_is_no_logout(
         .await
         .unwrap();
     let signed_in = async |sp: &SamlServiceProvider, name: &str| {
-        saml.is_signed_in(acme, sp.id, name).await.unwrap()
+        let found = saml.participants_by_name_id(acme, sp.id, name).await;
+        let mut sessions: Vec<Uuid> = found
+            .unwrap()
+            .iter()
+            .map(|found| found.participant.session_id)
+            .collect();
+        sessions.sort();
+        sessions
     };
     let old = session(stores, acme, user).await;
     for sp in [&one, &two] {
         let first = participant(sp, user, old);
         saml.record_participant(&first).await.unwrap();
     }
-    assert!(signed_in(&one, "G-1").await);
-    assert!(!signed_in(&one, "G-2").await);
+    assert_eq!(signed_in(&one, "G-1").await, [old]);
+    assert!(signed_in(&one, "G-2").await.is_empty());
 
     // The new session has them, under the index they know; the one that
     // signed in to it already stays as it is.
@@ -492,9 +499,9 @@ pub async fn a_replaced_session_is_no_logout(
     stores.sessions.revoke_session(old).await.unwrap();
     let due = saml.claim_ended_participants(9, hour).await.unwrap();
     assert!(due.is_empty());
-    assert!(signed_in(&one, "G-1").await);
+    assert_eq!(signed_in(&one, "G-1").await, [new]);
     stores.sessions.revoke_session(new).await.unwrap();
-    assert!(!signed_in(&one, "G-1").await);
+    assert!(signed_in(&one, "G-1").await.is_empty());
     let due = saml.claim_ended_participants(9, hour).await.unwrap();
     assert_eq!(due.len(), 2);
 
@@ -506,7 +513,7 @@ pub async fn a_replaced_session_is_no_logout(
     let idle = session_with(stores, acme, user, limits).await;
     let left = participant(&one, user, idle);
     saml.record_participant(&left).await.unwrap();
-    assert!(!signed_in(&one, "G-1").await);
+    assert_eq!(signed_in(&one, "G-1").await, [idle]);
     let due = saml.claim_ended_participants(9, hour).await.unwrap();
     assert!(due.is_empty());
     assert_eq!(saml.participants_of_session(idle).await.unwrap().len(), 1);

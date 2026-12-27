@@ -885,3 +885,60 @@ async fn a_second_factor_removed_ends_the_sign_in_that_used_it() {
     assert!(answer.has("button#consent-approve"), "{}", answer.body);
     ann.world.done().await;
 }
+
+/// Through the Account API, a session whose sign-in ended cannot change the
+/// account's email even when the realm keeps username and email separate,
+/// while profile fields that leave the email unchanged still work.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_proves_no_more_changes_no_account_email() {
+    let Some(ann) = ann("unfinished_account_email").await else {
+        return;
+    };
+    let world = &ann.world;
+    let storage = world.app.state.storage();
+    let user: uuid::Uuid = ann.id.parse().unwrap();
+
+    let token_for = async || {
+        let browser = Browser::new(&world.app);
+        let (login, request) = world.authorize(&browser, "openid").await;
+        let mut landing = browser.login(&login.page(), EMAIL, PASSWORD).await;
+        if let Landing::Page(page) = &landing {
+            assert!(page.has("button#consent-approve"), "{}", page.body);
+            landing = browser.approve(page).await;
+        }
+        let tokens = world.redeem(&landing, &request).await;
+        bearer(tokens["access_token"].as_str().unwrap())
+    };
+    let own = token_for().await;
+    storage.sessions.end_sign_ins(user, None).await.unwrap();
+
+    let url = world.app.url("/realms/acme/account");
+    let changed = json!({
+        "email": "eve@example.com", "firstName": "Ann", "lastName": "Example",
+    });
+    let refused = send(own.post(&url).json(&changed)).await;
+    assert_eq!(refused.status, 403, "{}", refused.text);
+    assert_eq!(refused.body["code"], "sign_in_again");
+    let account = storage.orgs.get_user(user).await.unwrap();
+    assert_eq!(account.email.as_deref(), Some(EMAIL));
+
+    // Keeping the email (regardless of case) still updates the name.
+    let same = json!({
+        "email": EMAIL.to_ascii_uppercase(), "firstName": "Ann", "lastName": "Example",
+    });
+    let updated = send(own.post(&url).json(&same)).await;
+    assert_eq!(updated.status, 204, "{}", updated.text);
+    let profile = send(own.get(&url).header("accept", "application/json")).await;
+    assert_eq!(profile.status, 200, "{}", profile.text);
+    assert_eq!(profile.body["firstName"], "Ann");
+    assert_eq!(profile.body["lastName"], "Example");
+    assert_eq!(profile.body["email"], EMAIL);
+
+    // Signing in again allows changing the email.
+    let fresh = token_for().await;
+    let allowed = send(fresh.post(&url).json(&changed)).await;
+    assert_eq!(allowed.status, 204, "{}", allowed.text);
+    let account = storage.orgs.get_user(user).await.unwrap();
+    assert_eq!(account.email.as_deref(), Some("eve@example.com"));
+    ann.world.done().await;
+}

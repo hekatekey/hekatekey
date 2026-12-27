@@ -44,14 +44,15 @@ fn entity_descriptor<'a, 'input>(root: Node<'a, 'input>) -> Result<Node<'a, 'inp
     Ok(descriptor)
 }
 
-/// Whether one of the keys of `certs_pem` signed the metadata document: the
-/// whole of it, or the `<md:EntityDescriptor>` [`parse_idp_metadata`] reads.
-/// A certificate inside the document is never asked.
-pub fn metadata_is_signed_by(xml: &str, certs_pem: &[String]) -> bool {
-    signed_by(xml, certs_pem).unwrap_or(false)
-}
-
-fn signed_by(xml: &str, certs_pem: &[String]) -> Result<bool, SamlError> {
+/// What the holder of one of the keys of `certs_pem` says in the metadata
+/// document, having signed the whole of it or the `<md:EntityDescriptor>`
+/// [`parse_idp_metadata`] reads; `None` when none of them did. What is around
+/// the signed element is not part of it, and a certificate inside the
+/// document is never asked.
+pub fn signed_idp_metadata(
+    xml: &str,
+    certs_pem: &[String],
+) -> Result<Option<ParsedIdpMetadata>, SamlError> {
     let doc = parse_xml_strict(xml)?;
     validate_unique_ids(&doc)?;
     let keys = certs_pem
@@ -65,11 +66,11 @@ fn signed_by(xml: &str, certs_pem: &[String]) -> Result<bool, SamlError> {
         });
         if let (Some(signature), None) = (signatures.next(), signatures.next()) {
             if verify_enveloped_signature(element, signature, &keys).is_ok() {
-                return Ok(true);
+                return read_idp_metadata(element).map(Some);
             }
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// An `xs:duration` of days, hours, minutes and seconds. Months and years
@@ -108,8 +109,11 @@ fn parse_duration(raw: &str) -> Option<Duration> {
 /// and HTTP-POST `SingleSignOnService` URLs, every signing X.509 certificate (normalized
 /// to PEM and validated for RSA/P-256 support), and advertised `NameIDFormat`s.
 pub fn parse_idp_metadata(xml: &str) -> Result<ParsedIdpMetadata, SamlError> {
-    let doc = parse_xml_strict(xml)?;
-    let root = doc.root_element();
+    read_idp_metadata(parse_xml_strict(xml)?.root_element())
+}
+
+/// The metadata in `root` and what is inside it.
+fn read_idp_metadata(root: Node<'_, '_>) -> Result<ParsedIdpMetadata, SamlError> {
     let entity_desc = entity_descriptor(root)?;
 
     let entity_id = entity_desc
@@ -157,18 +161,13 @@ pub fn parse_idp_metadata(xml: &str) -> Result<ParsedIdpMetadata, SamlError> {
                 }
             }
             "NameIDFormat" => {
-                if let Some(fmt) = element_text(child)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                {
-                    name_id_formats.push(fmt);
-                }
+                name_id_formats.push(required_text(child)?.trim().to_string());
             }
             "KeyDescriptor" => {
                 // Without `use` the key serves both purposes (SAML Metadata
                 // §2.4.1.1).
                 if matches!(child.attribute("use"), None | Some("signing")) {
-                    if let Some(cert) = find_x509_certificate_text(child) {
+                    if let Some(cert) = find_x509_certificate_text(child)? {
                         signing_certs.push(der_to_pem(&parse_x509_cert_der(&cert)?));
                     }
                 }
@@ -216,7 +215,23 @@ pub fn parse_idp_metadata(xml: &str) -> Result<ParsedIdpMetadata, SamlError> {
     })
 }
 
-fn find_x509_certificate_text(key_descriptor: roxmltree::Node<'_, '_>) -> Option<String> {
+/// The text of `element`. Canonicalization leaves comments out, so one that
+/// splits the text is not covered by a signature: such an element is refused,
+/// not left out.
+fn required_text(element: Node<'_, '_>) -> Result<String, SamlError> {
+    element_text(element)
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| {
+            SamlError::InvalidMetadata(format!(
+                "{} must hold text and nothing else",
+                element.tag_name().name()
+            ))
+        })
+}
+
+/// The certificate of a `KeyDescriptor`; `None` when it names its key some
+/// other way.
+fn find_x509_certificate_text(key_descriptor: Node<'_, '_>) -> Result<Option<String>, SamlError> {
     key_descriptor
         .descendants()
         .find(|n| {
@@ -224,9 +239,11 @@ fn find_x509_certificate_text(key_descriptor: roxmltree::Node<'_, '_>) -> Option
                 && n.tag_name().namespace() == Some(NS_DS)
                 && n.tag_name().name() == "X509Certificate"
         })
-        .and_then(element_text)
-        .map(|t| t.chars().filter(|c| !c.is_whitespace()).collect::<String>())
-        .filter(|s| !s.is_empty())
+        .map(|certificate| {
+            let text = required_text(certificate)?;
+            Ok(text.chars().filter(|c| !c.is_whitespace()).collect())
+        })
+        .transpose()
 }
 
 /// Generate SAML 2.0 Service Provider metadata XML (`<md:EntityDescriptor>` / `<md:SPSSODescriptor>`).
@@ -353,6 +370,8 @@ mod tests {
     fn a_document_is_vouched_for_by_a_key_known_beforehand() {
         let (old, new) = (signer(), signer());
         let known = [old.cert_pem().to_string()];
+        let metadata_is_signed_by =
+            |xml: &str, certs: &[String]| matches!(signed_idp_metadata(xml, certs), Ok(Some(_)));
         let plain = document(new.cert_pem(), "");
         assert!(!metadata_is_signed_by(&plain, &known));
         let by_old = sign_enveloped_xml(&plain, "_m", &old).unwrap();
@@ -372,6 +391,75 @@ mod tests {
         );
         assert!(!metadata_is_signed_by(&both, &known));
         assert!(!metadata_is_signed_by("<not", &known));
+    }
+
+    #[test]
+    fn a_signature_speaks_for_what_it_covers() {
+        let key = signer();
+        let known = [key.cert_pem().to_string()];
+        let until = |year: &str| format!("validUntil=\"{year}-01-02T03:04:05Z\"");
+        let signed =
+            sign_enveloped_xml(&document(key.cert_pem(), &until("2099")), "_m", &key).unwrap();
+        let wrapped = format!(
+            "<md:EntitiesDescriptor xmlns:md=\"{NS_MD}\" ID=\"_all\" {} cacheDuration=\"PT1S\">{}\
+             </md:EntitiesDescriptor>",
+            until("2030"),
+            signed.split_once("?>").unwrap().1,
+        );
+        let year =
+            |parsed: &ParsedIdpMetadata| parsed.valid_until.unwrap().to_rfc3339()[..4].to_string();
+        let inner = signed_idp_metadata(&wrapped, &known).unwrap().unwrap();
+        assert_eq!(
+            (year(&inner).as_str(), inner.cache_duration),
+            ("2099", None)
+        );
+        // Whoever vouches for the whole document vouches for its limits too.
+        assert_eq!(year(&parse_idp_metadata(&wrapped).unwrap()), "2030");
+        let all = sign_enveloped_xml(&wrapped, "_all", &key).unwrap();
+        let all = signed_idp_metadata(&all, &known).unwrap().unwrap();
+        assert_eq!(year(&all), "2030");
+    }
+
+    #[test]
+    fn a_certificate_is_read_whole_or_the_document_is_refused() {
+        let (old, new) = (signer(), signer());
+        let known = [old.cert_pem().to_string()];
+        let certs = [old.cert_pem(), new.cert_pem()];
+        let both = generate_idp_metadata(
+            "https://idp.test",
+            "https://idp.test/sso",
+            None,
+            false,
+            &certs,
+        )
+        .unwrap()
+        .replace("<md:EntityDescriptor ", "<md:EntityDescriptor ID=\"_m\" ");
+        let signed = sign_enveloped_xml(&both, "_m", &old).unwrap();
+        // Comments between elements are common, and harmless.
+        let remark = signed.replacen(
+            "<md:IDPSSODescriptor",
+            "<!-- ours --><md:IDPSSODescriptor",
+            1,
+        );
+        let parsed = signed_idp_metadata(&remark, &known).unwrap().unwrap();
+        assert_eq!(parsed.x509_certs_pem.len(), 2);
+        let body = cert_pem_to_base64_body(new.cert_pem()).unwrap();
+        for (whole, split) in [
+            (
+                body.as_str(),
+                format!("{}<!---->{}", &body[..40], &body[40..]),
+            ),
+            (body.as_str(), String::new()),
+            (NAMEID_FORMAT_EMAIL, format!("<!---->{NAMEID_FORMAT_EMAIL}")),
+        ] {
+            let changed = signed.replacen(whole, &split, 1);
+            assert_ne!(changed, signed);
+            assert!(!matches!(
+                signed_idp_metadata(&changed, &known),
+                Ok(Some(_))
+            ));
+            assert!(parse_idp_metadata(&changed).is_err(), "{split}");
+        }
     }
 
     #[test]

@@ -1558,6 +1558,25 @@ async fn metadata_is_read_again_before_it_expires() {
     assert!(by_url.signs_in_with(&key).await);
     assert_eq!(by_url.server.hits(DOCUMENT), hits);
 
+    // What is around the signed descriptor sets no limit to it.
+    let next = signer("next");
+    let both = signed(&describe(IDP, SSO, &[&key, &next]), "", Some(&key));
+    let soon = Utc::now() + Duration::minutes(10);
+    by_url.publish(&format!(
+        "<md:EntitiesDescriptor xmlns:md=\"urn:oasis:names:tc:SAML:2.0:metadata\" \
+         validUntil=\"{}\">{}</md:EntitiesDescriptor>",
+        soon.format("%Y-%m-%dT%H:%M:%SZ"),
+        both.split_once("?>").unwrap().1
+    ));
+    by_url.due().await;
+    assert!(by_url.signs_in_with(&next).await);
+    assert_eq!(by_url.view().await["metadataValidUntil"], Value::Null);
+    publish(&by_url);
+    by_url.due().await;
+    by_url.start().await;
+    let hits = by_url.server.hits(DOCUMENT);
+    by_url.elapse(Duration::hours(22)).await;
+
     // Shortly before the end, though it could be kept for longer.
     publish(&by_url);
     by_url.elapse(Duration::minutes(57)).await;

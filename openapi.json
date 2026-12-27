@@ -5834,7 +5834,7 @@
             }
           },
           "403": {
-            "description": "Signed in as a different email, or the existing account is disabled; with the code `joined_action_required`, joined, and the organization asks for something before the first sign-in to it; with the code `sign_in_again` the sign-in has ended: the invitation is still valid, and is accepted after another one",
+            "description": "Signed in as a different email, or the existing account is disabled; with the code `sign_in_again` the sign-in has ended: the invitation is still valid, and is accepted after another one",
             "content": {
               "application/json": {
                 "schema": {
@@ -5960,7 +5960,7 @@
         "summary": "Submit the required action's form.",
         "operationId": "action_submit",
         "requestBody": {
-          "description": "interaction, csrf, execution (the alias of the action), its fields, or cancel-aia",
+          "description": "interaction, csrf, the action's fields, or cancel-aia",
           "content": {
             "application/x-www-form-urlencoded": {
               "schema": {
@@ -11622,7 +11622,7 @@
               "null"
             ],
             "format": "uuid",
-            "description": "The member accountable for the agent. Default: the caller."
+            "description": "The member accountable for the agent, whose role limits its scopes\nunless it is owner or admin. Default: the caller."
           }
         },
         "additionalProperties": false
@@ -12374,7 +12374,7 @@
               "string",
               "null"
             ],
-            "description": "What a client can act on. `sign_in_again` (403): the user is signed in,\nbut this needs a new sign-in, after which the same request is accepted.\n`joined_action_required` (403): the user joined the organization, which\nasks something of them before the first sign-in to it."
+            "description": "What a client can act on. `sign_in_again` (403): the user is signed in,\nbut this needs a new sign-in, after which the same request is accepted."
           },
           "error": {
             "type": "string"
@@ -13756,7 +13756,7 @@
           },
           "skipConfirmationWithIdTokenHint": {
             "type": "boolean",
-            "description": "Sign out without asking when the request carries a valid\n`id_token_hint` naming the browser's current session and user.\nOtherwise (and by default) the user always confirms.",
+            "description": "Sign out without asking when the request carries a valid\n`id_token_hint` naming the browser's current session and user, which\na Keycloak realm's endpoint always does. Otherwise (and by default)\nthe user always confirms.",
             "default": false
           }
         },

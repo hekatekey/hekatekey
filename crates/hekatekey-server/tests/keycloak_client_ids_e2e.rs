@@ -292,18 +292,18 @@ async fn a_client_that_signs_everything_uses_its_client_id_throughout() {
         .finish();
     let landing = browser.open(&format!("{oidc}/auth?{by_value}")).await;
     assert!(landing.param("code").is_some(), "{landing:?}");
-    // ... and at the end-session endpoint, alone or with `client_id`.
-    for extra in ["", "&client_id=acme-web"] {
-        let page = browser
-            .open(&format!(
-                "{oidc}/logout?id_token_hint={id_token}&post_logout_redirect_uri=https%3A%2F%2Fapp.example.test%2Fbye{extra}"
-            ))
-            .await
-            .page();
-        assert_eq!(page.status, 200, "{}", page.body);
-        assert!(page.has("button[value=confirm]"), "{}", page.body);
-        assert!(!page.body.contains("not registered"), "{}", page.body);
-    }
+    // ... and at the end-session endpoint, alone (about someone else, which
+    // is asked) or, below, with `client_id`.
+    let logout = format!(
+        "{oidc}/logout?id_token_hint={id_token}&post_logout_redirect_uri=https%3A%2F%2Fapp.example.test%2Fbye"
+    );
+    let page = browser
+        .open(&format!("{logout}&logout_hint=bob%40example.com"))
+        .await
+        .page();
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(page.has("button[value=confirm]"), "{}", page.body);
+    assert!(!page.body.contains("not registered"), "{}", page.body);
 
     // Revoked by the client it was issued to.
     let (status, _) = post(
@@ -319,6 +319,8 @@ async fn a_client_that_signs_everything_uses_its_client_id_throughout() {
     assert_eq!(status, 200);
     let info: Value = serde_json::from_str(&introspect(access, "*/*").await).unwrap();
     assert_eq!(info, json!({ "active": false }));
+    let landing = browser.open(&format!("{logout}&client_id={CLIENT}")).await;
+    assert_eq!(landing.client().0, "https://app.example.test/bye");
     db.cleanup().await;
 }
 
@@ -704,5 +706,36 @@ async fn a_client_id_names_the_client_of_its_own_realm_only() {
     );
     let (status, _) = post(&plain, Some((&acme_id, &acme_secret)), &grant).await;
     assert_eq!(status, 200, "Hekatekey's own id works there");
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_realm_authenticates_its_own_clients_and_shared_ones() {
+    let Some(db) = database("kc_ids_auth").await else {
+        return;
+    };
+    let app = spawn(&db, json!({})).await;
+    let ada = realm(&app, "ada@example.com", "acme").await;
+    realm(&app, "bob@example.com", "globex").await;
+    let (id, secret) = client(&app, &ada, CLIENT, web_client(REDIRECT)).await;
+    let secret = secret.unwrap();
+    let revoke = format!("{}/revoke", oidc(&app, "globex"));
+    let form = [("token", "anything")];
+    // As unknown there as a client that does not exist, whatever the secret.
+    let (status, unknown) = post(
+        &revoke,
+        Some(("wsc_AAAAAAAAAAAAAAAAAAAAAA", &secret)),
+        &form,
+    )
+    .await;
+    assert_eq!(status, 401, "{unknown}");
+    for presented in [secret.as_str(), "not the secret"] {
+        let answer = post(&revoke, Some((&id, presented)), &form).await;
+        assert_eq!(answer, (401, unknown.clone()));
+    }
+    make_operator(&app, &ada).await;
+    set_policy(&app, &ada, &id, json!({ "allOrganizations": true })).await;
+    let (status, body) = post(&revoke, Some((&id, &secret)), &form).await;
+    assert_eq!(status, 200, "{body}");
     db.cleanup().await;
 }

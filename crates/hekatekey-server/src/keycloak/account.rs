@@ -567,6 +567,11 @@ pub(crate) async fn update_profile(
     // names its own members.
     let email = email.to_ascii_lowercase();
     let same_email = self::email(&record).is_some_and(|own| own.eq_ignore_ascii_case(&email));
+    let changes_email = !same_email
+        || record
+            .email
+            .as_deref()
+            .is_none_or(|current| !current.eq_ignore_ascii_case(&email));
     let renames = settings.registration_email_as_username
         && !same_email
         && !is_directorys(state, org_id, user_id).await?;
@@ -578,12 +583,14 @@ pub(crate) async fn update_profile(
     if same {
         return Ok(Ok(()));
     }
-    if renames {
+    if changes_email {
         // Links to reset the password go to the account's email.
         if let Some(session_id) = session_id {
             let evidence = Evidence::by_session(state, user_id, session_id).await?;
             evidence.ok_or_else(evidence::ended)?;
         }
+    }
+    if renames {
         operations.push(replace("userName", Value::String(email.clone())));
     } else if record.provisioned.is_none() {
         operations.push(replace("userName", Value::String(record.user_name())));

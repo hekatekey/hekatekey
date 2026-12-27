@@ -18,6 +18,7 @@ use hekatekey_identity::signing_key::KeyEncryptionKeyRing;
 use hekatekey_identity::storage::{
     Provisioner, PruneReport, Storage, StorageDiagnostics, StoragePruner,
 };
+use hekatekey_identity::totp_seed::TotpSeedKeeper;
 use uuid::Uuid;
 
 use crate::auth::dpop::DpopService;
@@ -56,6 +57,9 @@ pub struct HekatekeyState {
     pub(crate) agents: Arc<dyn AgentStore>,
     /// Lockout, per-source rate limit, MFA and audit stores.
     pub(crate) hardening: Arc<LoginHardening>,
+    /// Seals the TOTP seeds of users that are imported. Has its key once
+    /// this process is unsealed.
+    pub(crate) totp_seeds: Arc<TotpSeedKeeper>,
     pub(crate) settings: Arc<SettingsCache>,
     /// The OpenID Provider: codes, consent, interactions, hosted-UI
     /// customization, and its extension seams (see [`crate::oauth`]).
@@ -126,6 +130,7 @@ impl HekatekeyState {
             dpop: Arc::new(DpopService::with_storage(&storage)),
             agents: storage.agents.clone(),
             hardening: Arc::new(LoginHardening::with_storage(&storage)),
+            totp_seeds: Arc::new(TotpSeedKeeper::default()),
             settings: Arc::new(SettingsCache::with_storage(&storage)),
             provider: Arc::new(OAuthService::with_storage(&storage)),
             oauth: Arc::new(
@@ -542,6 +547,7 @@ impl HekatekeyState {
             .install_keys(KeyEncryptionKeyRing::new(root.key_encryption_key()));
         self.dpop.install_nonce_key(root.dpop_nonce_key());
         self.hardening.mfa.install_seed_key(&root.totp_seed_key());
+        self.totp_seeds.install_key(&root.totp_seed_key());
         for consumer in self.root_key_consumers.iter() {
             consumer.install_root_key(root);
         }
