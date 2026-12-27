@@ -3,20 +3,27 @@
 //!
 //! The scheme of `database_url` chooses the backend.
 
+use std::fs::OpenOptions;
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use hekatekey_identity::storage::Storage;
 use hekatekey_postgres::PgConnectOptions;
 use hekatekey_server::outbound::{to_pem, Outbound};
+use uuid::Uuid;
 
 /// The schemes [`open`] understands.
-const SUPPORTED: &str = "postgres://";
+const SUPPORTED: &str = "postgres://, mongodb://, or mongodb+srv://";
 
 /// Connect to the backend `url` names, trusting the certificate authorities of
 /// `outbound` too. Writes nothing.
 pub async fn open(url: &str, max_connections: u32, outbound: &Outbound) -> Result<Storage, String> {
     match url.split_once("://").map(|(scheme, _)| scheme) {
         Some("postgres" | "postgresql") => postgres(url, max_connections, outbound).await,
+        Some("mongodb" | "mongodb+srv") => mongodb(url, max_connections, outbound).await,
         // The URL may carry a password: name the scheme only.
         Some(scheme) => Err(format!(
             "no storage backend for `{scheme}://`: the database URL must start with {SUPPORTED}"
@@ -67,6 +74,89 @@ async fn postgres(url: &str, max_connections: u32, outbound: &Outbound) -> Resul
     Ok(hekatekey_postgres::storage(pool))
 }
 
+struct TempCaFile(PathBuf);
+
+impl Drop for TempCaFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn mongodb_options(
+    url: &str,
+    max_connections: u32,
+    outbound: &Outbound,
+) -> Result<
+    (
+        hekatekey_mongodb::connect::ClientOptions,
+        Option<TempCaFile>,
+    ),
+    String,
+> {
+    let mut options = hekatekey_mongodb::connect::options(url, max_connections)
+        .await
+        .map_err(|e| e.to_string())?;
+    if outbound.trusted_cas().is_empty() {
+        return Ok((options, None));
+    }
+    let Some(existing_ca) = hekatekey_mongodb::connect::tls_ca_file(&options) else {
+        return Ok((options, None));
+    };
+    let mut pem = String::new();
+    match existing_ca {
+        Some(path) => {
+            let own = std::fs::read_to_string(path).map_err(|e| {
+                format!(
+                    "reading the database URL's tlsCAFile {}: {e}",
+                    path.display()
+                )
+            })?;
+            pem.push_str(&own);
+        }
+        None => {
+            // Setting `ca_file_path` on the MongoDB driver replaces its default
+            // public root store, so include the system public CA roots first.
+            let native = rustls_native_certs::load_native_certs();
+            if native.certs.is_empty() {
+                let detail = native
+                    .errors
+                    .first()
+                    .map(|e| format!(": {e}"))
+                    .unwrap_or_default();
+                return Err(format!(
+                    "loading system root certificates for MongoDB TLS{detail}"
+                ));
+            }
+            pem.push_str(&to_pem(&native.certs));
+        }
+    }
+    if !pem.is_empty() && !pem.ends_with('\n') {
+        pem.push('\n');
+    }
+    pem.push_str(&to_pem(outbound.trusted_cas()));
+
+    let temp_path = std::env::temp_dir().join(format!("hekatekey-mongo-ca-{}.pem", Uuid::new_v4()));
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    open_opts.mode(0o600);
+    let mut file = open_opts
+        .open(&temp_path)
+        .map_err(|e| format!("creating merged MongoDB CA bundle: {e}"))?;
+    file.write_all(pem.as_bytes())
+        .map_err(|e| format!("writing merged MongoDB CA bundle: {e}"))?;
+    hekatekey_mongodb::connect::set_tls_ca_file(&mut options, temp_path.clone());
+    Ok((options, Some(TempCaFile(temp_path))))
+}
+
+async fn mongodb(url: &str, max_connections: u32, outbound: &Outbound) -> Result<Storage, String> {
+    let (options, _ca_guard) = mongodb_options(url, max_connections, outbound).await?;
+    let db = hekatekey_mongodb::connect::open(options)
+        .await
+        .map_err(|e| format!("connecting to the database: {e}"))?;
+    Ok(hekatekey_mongodb::storage(db))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,5 +174,63 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!error.contains("hunter2"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_invalid_mongodb_url_is_refused_without_showing_the_password() {
+        let outbound = Outbound::default();
+        let error = open("mongodb://user:hunter2@localhost", 1, &outbound)
+            .await
+            .unwrap_err();
+        assert!(error.contains("name a database"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
+
+        let error = open(
+            "mongodb://user:hunter2@localhost/db?retryWrites=true",
+            1,
+            &outbound,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("retryWrites"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn mongodb_options_merges_public_roots_and_outbound_cas_when_tls_enabled() {
+        let (ca_der, _acceptor) = hekatekey_server::testing::tls::acceptor(&["db.internal"], false);
+        let expected_custom_pem =
+            to_pem(&[rustls::pki_types::CertificateDer::from(ca_der.clone())]);
+        let outbound = hekatekey_server::testing::tls::outbound(&ca_der, &[]);
+
+        let (options, guard) = mongodb_options("mongodb://localhost/db?tls=true", 4, &outbound)
+            .await
+            .expect("mongodb options with tls=true and outbound CA");
+        let guard = guard.expect("merged temp CA file should be created");
+        let ca_path = hekatekey_mongodb::connect::tls_ca_file(&options)
+            .expect("TLS enabled")
+            .expect("ca_file_path populated");
+        assert_eq!(ca_path, guard.0.as_path());
+
+        let merged = std::fs::read_to_string(ca_path).expect("read merged CA file");
+        let cert_count = merged.matches("-----BEGIN CERTIFICATE-----").count();
+        assert!(
+            cert_count >= 2,
+            "merged CA bundle must contain system public roots plus the custom CA, got {cert_count}"
+        );
+        assert!(
+            merged.ends_with(&expected_custom_pem),
+            "custom outbound CA must be appended after public roots"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(ca_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let path_copy = guard.0.clone();
+        drop(guard);
+        assert!(!path_copy.exists(), "temp CA file must be removed on drop");
     }
 }

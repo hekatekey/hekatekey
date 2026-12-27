@@ -751,5 +751,191 @@ async fn client_policy_and_cors_reject_orphaned_custom_id_clients() {
         .await
         .unwrap());
 
+    // A standalone policy must not apply to an organization-owned OAuth client
+    // later created with the same client_id.
+    let other_org = orgs.create_organization("Other").await.unwrap().org_id;
+    clients
+        .create(NewOAuthClient {
+            client_id: "standalone-console".into(),
+            org_id: other_org,
+            metadata: ClientMetadata::default(),
+            source: ClientSource::Admin,
+            created_by: None,
+            secret_hash: None,
+            sealed_secret: None,
+            secret_expires_at: None,
+            registration_token_hash: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        oidc.client_policy("standalone-console").await.unwrap(),
+        StoredClientPolicy::default()
+    );
+    assert!(!oidc
+        .origin_is_registered("https://standalone.custom.test")
+        .await
+        .unwrap());
+
+    // Deleting a client via OAuthClientStore::delete leaves a tombstone so a
+    // late set_client_policy cannot store it as standalone: true.
+    let raced_id = "raced-deleted-client";
+    clients
+        .create(NewOAuthClient {
+            client_id: raced_id.into(),
+            org_id: other_org,
+            metadata: ClientMetadata::default(),
+            source: ClientSource::Admin,
+            created_by: None,
+            secret_hash: None,
+            sealed_secret: None,
+            secret_expires_at: None,
+            registration_token_hash: None,
+        })
+        .await
+        .unwrap();
+    assert!(clients.delete(raced_id).await.unwrap());
+    assert!(oidc
+        .set_client_policy(raced_id, &standalone, None)
+        .await
+        .unwrap_err()
+        .is_not_found());
+    assert!(!oidc
+        .origin_is_registered("https://standalone.custom.test")
+        .await
+        .unwrap());
+
+    // Generated wsc_... IDs without a live oauth_clients row are rejected even
+    // without a tombstone and even if a standalone document exists in storage.
+    let orphan_wsc = "wsc_AAAAAAAAAAAAAAAAAAAAAA";
+    assert!(oidc
+        .set_client_policy(orphan_wsc, &standalone, None)
+        .await
+        .unwrap_err()
+        .is_not_found());
+    test.db
+        .collection::<Document>("oauth_client_policies")
+        .insert_one(doc! {
+            "_id": orphan_wsc,
+            "org_id": null,
+            "standalone": true,
+            "first_party": true,
+            "require_pkce": true,
+            "all_organizations": false,
+            "headless_login_uri": null,
+            "headless_origins": [],
+            "fapi_profile": null,
+            "web_origins": ["https://orphan-wsc.example.test"],
+            "updated_at": 1_i64,
+            "updated_by": null,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        oidc.client_policy(orphan_wsc).await.unwrap(),
+        StoredClientPolicy::default()
+    );
+    assert!(!oidc
+        .origin_is_registered("https://orphan-wsc.example.test")
+        .await
+        .unwrap());
+
+    // Existing standalone policies without `standalone`/`org_id` fields keep
+    // working for metadata-document URLs and FIRST_PARTY_CLIENT_ID, while
+    // orphaned policies for arbitrary client IDs fail closed.
+    let cimd_id = "https://cimd.example.test/client.json";
+    test.db
+        .collection::<Document>("oauth_client_policies")
+        .insert_one(doc! {
+            "_id": cimd_id,
+            "first_party": false,
+            "require_pkce": true,
+            "all_organizations": false,
+            "headless_login_uri": null,
+            "headless_origins": [],
+            "fapi_profile": null,
+            "web_origins": ["https://cimd.example.test"],
+            "updated_at": 1_i64,
+            "updated_by": null,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        oidc.client_policy(cimd_id).await.unwrap().web_origins,
+        vec!["https://cimd.example.test".to_string()]
+    );
+    assert!(oidc
+        .origin_is_registered("https://cimd.example.test")
+        .await
+        .unwrap());
+    let updated_cimd = StoredClientPolicy {
+        web_origins: vec!["https://cimd-v2.example.test".into()],
+        ..StoredClientPolicy::default()
+    };
+    oidc.set_client_policy(cimd_id, &updated_cimd, None)
+        .await
+        .unwrap();
+    assert_eq!(oidc.client_policy(cimd_id).await.unwrap(), updated_cimd);
+
+    let first_party_id = hekatekey_identity::token::FIRST_PARTY_CLIENT_ID;
+    test.db
+        .collection::<Document>("oauth_client_policies")
+        .insert_one(doc! {
+            "_id": first_party_id,
+            "first_party": true,
+            "require_pkce": true,
+            "all_organizations": false,
+            "headless_login_uri": null,
+            "headless_origins": [],
+            "fapi_profile": null,
+            "web_origins": ["https://first-party.example.test"],
+            "updated_at": 1_i64,
+            "updated_by": null,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        oidc.client_policy(first_party_id)
+            .await
+            .unwrap()
+            .web_origins,
+        vec!["https://first-party.example.test".to_string()]
+    );
+    assert!(oidc
+        .origin_is_registered("https://first-party.example.test")
+        .await
+        .unwrap());
+
+    let legacy_orphan = "legacy-deleted-spa";
+    test.db
+        .collection::<Document>("oauth_client_policies")
+        .insert_one(doc! {
+            "_id": legacy_orphan,
+            "first_party": true,
+            "require_pkce": true,
+            "all_organizations": false,
+            "headless_login_uri": null,
+            "headless_origins": [],
+            "fapi_profile": null,
+            "web_origins": ["https://legacy-orphan.test"],
+            "updated_at": 1_i64,
+            "updated_by": null,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        oidc.client_policy(legacy_orphan).await.unwrap(),
+        StoredClientPolicy::default()
+    );
+    assert!(!oidc
+        .origin_is_registered("https://legacy-orphan.test")
+        .await
+        .unwrap());
+    assert!(oidc
+        .set_client_policy(legacy_orphan, &updated_cimd, None)
+        .await
+        .unwrap_err()
+        .is_not_found());
+
     test.drop().await;
 }

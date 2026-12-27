@@ -1,0 +1,13 @@
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+[profile.ci]
+fail-fast = false
+slow-timeout = { period = "60s", terminate-after = 2 }
+
+[test-groups.mongodb-e2e]
+max-threads = 2
+
+[[profile.ci.overrides]]
+filter = "package(hekatekey-mongodb)"
+test-group = "mongodb-e2e"

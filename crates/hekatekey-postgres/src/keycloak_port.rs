@@ -544,18 +544,6 @@ impl KeycloakStore for PgKeycloakStore {
         .map_err(db_err)
     }
 
-    async fn owns_account(&self, org_id: Uuid, user_id: Uuid) -> Result<bool, Error> {
-        let owns: Option<bool> = sqlx::query_scalar(
-            "SELECT owns_account FROM hekatekey_scim_users WHERE org_id = $1 AND user_id = $2",
-        )
-        .bind(org_id)
-        .bind(user_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?;
-        Ok(owns.unwrap_or(false))
-    }
-
     async fn delete_orphaned_accounts(&self, user_ids: &[Uuid]) -> Result<(), Error> {
         sqlx::query(
             "DELETE FROM hekatekey_users u WHERE u.user_id = ANY($1) \

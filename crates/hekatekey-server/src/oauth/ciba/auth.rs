@@ -401,13 +401,14 @@ pub(super) async fn authenticate_request(
     let org_id = client.org_id.ok_or_else(|| {
         OAuthError::unauthorized_client("a client of no organization cannot use CIBA")
     })?;
-    // FAPI-CIBA §5.2.2: poll and ping only — push tokens are handed over
-    // without a token request, so they could not be sender-constrained
-    // (FAPI 2.0 §5.3.2.1-4).
+    // FAPI-CIBA §5.2.2 and RFC 9449/8705: push tokens are handed over
+    // without a token request, so they cannot be sender-constrained.
     let fapi = authenticated.profile.is_fapi();
-    if fapi && mode == DeliveryMode::Push {
+    let sender_constrained =
+        client.metadata.requires_dpop() || client.metadata.requires_certificate_bound_tokens();
+    if (fapi || sender_constrained) && mode == DeliveryMode::Push {
         return Err(OAuthError::unauthorized_client(
-            "under the FAPI profile backchannel tokens are delivered by poll or ping, not push",
+            "sender-constrained or FAPI clients must use poll or ping CIBA delivery, not push",
         ));
     }
 

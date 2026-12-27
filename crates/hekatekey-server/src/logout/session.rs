@@ -21,9 +21,11 @@
 //! development issuer, where `None` is not allowed.
 
 use axum::extract::{Query, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use hekatekey_identity::cimd::is_metadata_document_client_id;
+use hekatekey_identity::oauth_client::ApplicationType;
 use hekatekey_identity::session_management::{
     new_salt, op_browser_state, origin_of, session_state, OP_BROWSER_STATE_COOKIE,
 };
@@ -31,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::auth::login_hardening::ClientContext;
 use crate::auth::{AuthConfig, HekatekeyState};
 
 fn cookie_attributes(config: &AuthConfig) -> &'static str {
@@ -137,9 +140,9 @@ const CHECK_SESSION_SCRIPT: &str = r#"(function () {
     }
     return "";
   }
-  var known = {};
+  var known = Object.create(null);
   function originsOf(clientId, done) {
-    if (known.hasOwnProperty(clientId)) { done(known[clientId]); return; }
+    if (Object.prototype.hasOwnProperty.call(known, clientId)) { done(known[clientId]); return; }
     var request = new XMLHttpRequest();
     request.open("GET", document.body.getAttribute("data-origins") + "?client_id=" + encodeURIComponent(clientId));
     request.onload = function () {
@@ -155,7 +158,7 @@ const CHECK_SESSION_SCRIPT: &str = r#"(function () {
     for (var i = 0; i < origins.length; i++) {
       var o = origins[i];
       if (o === origin) { return true; }
-      if (o.slice(-2) === ":*" && origin.indexOf(o.slice(0, -1)) === 0 && /^[0-9]+$/.test(origin.slice(o.length - 1))) { return true; }
+      if (o.slice(-2) === ":*" && (origin === o.slice(0, -2) || (origin.indexOf(o.slice(0, -1)) === 0 && /^[0-9]+$/.test(origin.slice(o.length - 1))))) { return true; }
     }
     return false;
   }
@@ -228,17 +231,77 @@ pub struct CheckSessionOrigins {
     pub origins: Vec<String>,
 }
 
+/// The organization bound to this request via an active realm or custom domain
+/// `Host` header.
+async fn scoped_org(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+) -> Result<Option<Uuid>, crate::ApiError> {
+    if let Some(realm) = crate::keycloak::current() {
+        return Ok(Some(realm.org_id));
+    }
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return Ok(None);
+    };
+    Ok(state.settings().await?.org_for_host(host))
+}
+
 /// The redirect origins of a client, for the OP iframe.
 #[utoipa::path(get, path = "/oauth/check_session/origins", security(()), tag = "oauth",
     params(("client_id" = String, Query, description = "The client")),
     responses((status = 200, description = "The client's redirect origins", body = CheckSessionOrigins)))]
 pub async fn check_session_origins(
     State(state): State<HekatekeyState>,
+    context: ClientContext,
+    headers: HeaderMap,
     Query(query): Query<OriginsQuery>,
 ) -> Response {
-    let origins = match crate::clients::lookup_client(&state, &query.client_id, None).await {
-        Ok(client) => redirect_origins(&client.metadata.redirect_uris),
-        Err(_) => Vec::new(),
+    if let Some(limited) = crate::auth::login_hardening::enforce_oauth_rate_limit(
+        &state,
+        "check-session-origins",
+        &context,
+    )
+    .await
+    {
+        return limited;
+    }
+    let org_id = match scoped_org(&state, &headers).await {
+        Ok(org_id) => org_id,
+        Err(e) => return e.into_response(),
+    };
+    let client = if is_metadata_document_client_id(&query.client_id) {
+        let settings = match org_id {
+            Some(org) => state.org_settings(org).await,
+            None => state.global_settings().await,
+        };
+        match settings {
+            Ok(settings) => {
+                let policy = crate::clients::self_registration_policy(&settings, None);
+                state
+                    .oauth
+                    .documents
+                    .resolve_cached(
+                        &settings.clients,
+                        &policy,
+                        &settings.clients.metadata_document_domains,
+                        &query.client_id,
+                    )
+                    .ok()
+                    .flatten()
+            }
+            Err(_) => None,
+        }
+    } else {
+        crate::clients::lookup_client(&state, &query.client_id, org_id)
+            .await
+            .ok()
+    };
+    let origins = match client {
+        Some(client) => redirect_origins(
+            &client.metadata.redirect_uris,
+            client.metadata.application_type() == ApplicationType::Native,
+        ),
+        None => Vec::new(),
     };
     let mut response = Json(CheckSessionOrigins { origins }).into_response();
     response
@@ -247,22 +310,23 @@ pub async fn check_session_origins(
     response
 }
 
-/// Web origins of `redirect_uris`: a loopback IP literal without a port
-/// matches any port (RFC 8252 §7.3), as `scheme://ip:*`.
-fn redirect_origins(redirect_uris: &[String]) -> Vec<String> {
+/// Web origins of `redirect_uris`: for native apps, a loopback IP literal
+/// without a port matches any port (RFC 8252 §7.3), as `scheme://ip:*`.
+fn redirect_origins(redirect_uris: &[String], native_loopback_any_port: bool) -> Vec<String> {
     let mut origins: Vec<String> = Vec::new();
     for uri in redirect_uris {
         let Some(origin) = origin_of(uri) else {
             continue;
         };
-        let loopback_any_port = url::Url::parse(uri).is_ok_and(|url| {
-            let loopback = match url.host() {
-                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-                _ => false,
-            };
-            url.scheme() == "http" && url.port().is_none() && loopback
-        });
+        let loopback_any_port = native_loopback_any_port
+            && url::Url::parse(uri).is_ok_and(|url| {
+                let loopback = match url.host() {
+                    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                    _ => false,
+                };
+                url.scheme() == "http" && url.port().is_none() && loopback
+            });
         let origin = if loopback_any_port {
             format!("{origin}:*")
         } else {
@@ -280,18 +344,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn loopback_redirects_match_any_port_and_others_exactly() {
+    fn loopback_redirects_match_any_port_for_native_and_exact_for_web() {
+        let uris = [
+            "https://rp.example/cb".into(),
+            "https://rp.example/other".into(),
+            "http://127.0.0.1/cb".into(),
+            "http://127.0.0.1:8000/cb".into(),
+            "com.example.app:/cb".into(),
+        ];
         assert_eq!(
-            redirect_origins(&[
-                "https://rp.example/cb".into(),
-                "https://rp.example/other".into(),
-                "http://127.0.0.1/cb".into(),
-                "http://127.0.0.1:8000/cb".into(),
-                "com.example.app:/cb".into(),
-            ]),
+            redirect_origins(&uris, true),
             vec![
                 "https://rp.example",
                 "http://127.0.0.1:*",
+                "http://127.0.0.1:8000"
+            ]
+        );
+        assert_eq!(
+            redirect_origins(&uris, false),
+            vec![
+                "https://rp.example",
+                "http://127.0.0.1",
                 "http://127.0.0.1:8000"
             ]
         );

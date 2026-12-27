@@ -1606,6 +1606,9 @@ pub async fn leave_organization(
     client: ClientContext,
     user: CurrentUser,
 ) -> Result<Response, ApiError> {
+    if user.role == Role::Owner {
+        super::federated::require_direct_sign_in(&state, &user).await?;
+    }
     let federated = super::federated::is_federated_session(&state, user.session_id).await?;
     let auth = &state;
     let signed_in = SignedIn::by_session(auth, user.session_id).await?;

@@ -177,6 +177,13 @@ pub fn authorize_admin_read(actor_role: Option<Role>) -> Result<Role, AdminDenie
     }
 }
 
+/// Whether someone acting as `actor` may change how a member whose role is
+/// `target` signs in, or end what they have: only an owner or a platform
+/// operator acts on an owner. Every surface that changes members asks this.
+pub fn acts_on(actor: Role, target: Role) -> bool {
+    target != Role::Owner || matches!(actor, Role::Owner | Role::SuperAdmin)
+}
+
 /// Whether an actor with `actor_role` may take `action` on a member whose
 /// role is `target_role`.
 ///
@@ -199,7 +206,7 @@ pub fn authorize_member_action(
     if actor_is_target && action != MemberAction::RevokeSession {
         return Err(AdminDenied::SelfTarget);
     }
-    if target_role == Role::Owner && !matches!(role, Role::Owner | Role::SuperAdmin) {
+    if !acts_on(role, target_role) {
         return Err(AdminDenied::OwnerProtected);
     }
     Ok(())
