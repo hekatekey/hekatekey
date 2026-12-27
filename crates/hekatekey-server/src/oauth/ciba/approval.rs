@@ -99,18 +99,57 @@ pub(crate) async fn signed_in_for_approval(
     flow: &mut Flow,
     approval_id: Uuid,
 ) -> Result<Response, authorize::Rejection> {
-    if let Some(interaction) = &flow.interaction {
-        let _ = state
-            .provider
-            .oidc
-            .complete_interaction(interaction.id, Utc::now())
-            .await;
-    }
     let base = render::base_path(state).await;
+    let mut page = format!("{base}/approve/{approval_id}");
+    if let Some(interaction) = &flow.interaction {
+        let done = interaction.state.authenticated.as_ref();
+        if done.is_some_and(|done| done.evidence.is_some_and(|e| e.has_own_event())) {
+            // Until the decision, only the sign-in itself proves enough.
+            page = format!("{page}?interaction={}", interaction.id);
+        } else {
+            complete(state, interaction.id).await;
+        }
+    }
     Ok(interaction::with_cookies(
-        super::super::see_other(&format!("{base}/approve/{approval_id}")),
+        super::super::see_other(&page),
         std::mem::take(&mut flow.cookies),
     ))
+}
+
+async fn complete(state: &HekatekeyState, interaction_id: Uuid) {
+    let oidc = &state.provider.oidc;
+    let _ = oidc.complete_interaction(interaction_id, Utc::now()).await;
+}
+
+/// What the approver proved: the sign-in for this approval, if it is the open
+/// `interaction` of this browser, or else their session.
+async fn approver(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    approval_id: Uuid,
+    session: &BrowserSession,
+    interaction: Option<Uuid>,
+) -> Result<SignedIn, ApiError> {
+    let signed_in = session.signed_in();
+    let Some(id) = interaction else {
+        return Ok(signed_in);
+    };
+    let interaction = interaction::load(state, id, headers).await?;
+    let progress = interaction.map(|interaction| interaction.state);
+    let done = progress
+        .filter(|progress| {
+            progress.request.approval == Some(approval_id)
+                && progress.session_id == Some(session.session_id)
+        })
+        .and_then(|progress| progress.authenticated);
+    let held = match done.and_then(|done| done.evidence) {
+        Some(evidence) => evidence.check(state, session.user_id, None).await?,
+        None => None,
+    };
+    Ok(match held {
+        Some(proof) => SignedIn { proof, ..signed_in },
+        None => signed_in,
+    })
 }
 
 pub(super) async fn outcome(
@@ -146,12 +185,16 @@ pub(super) fn closed_outcome(request: &BackchannelRequest) -> &'static str {
 pub struct ApproveQuery {
     #[serde(default)]
     pub lang: Option<String>,
+    /// The sign-in that ends here.
+    #[serde(default)]
+    pub interaction: Option<Uuid>,
 }
 
 /// The approval page: what is asked, by whom, with approve and deny.
 #[utoipa::path(get, path = "/approve/{approval_id}", security(()), tag = "oauth",
     params(("approval_id" = Uuid, Path, description = "The request, as the user knows it"),
-           ("lang" = Option<String>, Query, description = "`en` or `pt-BR`")),
+           ("lang" = Option<String>, Query, description = "`en` or `pt-BR`"),
+           ("interaction" = Option<Uuid>, Query, description = "The sign-in that led here")),
     responses((status = 200, description = "The page", content_type = "text/html", body = String),
               (status = 303, description = "To sign-in first")))]
 pub async fn approve_page(
@@ -185,22 +228,29 @@ pub async fn approve_page(
         Err(e) => return e.into_response(),
     };
     let fits = match &session {
-        Some(session) => match session_fits(&state, &request, session).await {
-            Ok(fits) => fits,
-            Err(e) => return e.into_response(),
-        },
+        Some(session) => {
+            let fits = async {
+                let approver = approver(&state, &headers, approval_id, session, query.interaction);
+                session_fits(&state, &request, session, &approver.await?).await
+            };
+            match fits.await {
+                Ok(fits) => fits,
+                Err(e) => return e.into_response(),
+            }
+        }
         None => false,
     };
     if !fits {
         return sign_in_for(&state, &headers, &client_ctx, &request).await;
     }
-    render_approval(&state, &request, locale).await
+    render_approval(&state, &request, locale, query.interaction).await
 }
 
 pub(super) async fn render_approval(
     state: &HekatekeyState,
     request: &BackchannelRequest,
     locale: Locale,
+    interaction: Option<Uuid>,
 ) -> Response {
     let client = match crate::clients::lookup_client(state, &request.client_id, None).await {
         Ok(client) => client,
@@ -238,6 +288,12 @@ pub(super) async fn render_approval(
         Err(e) => return e.into_response(),
     };
     let base = render::base_path(state).await;
+    let page = format!("{base}/approve/{}", request.approval_id);
+    let sign_in = interaction.map(|id| format!("interaction={id}"));
+    let action = match &sign_in {
+        Some(sign_in) => format!("{page}?{sign_in}"),
+        None => page.clone(),
+    };
     render_page(
         state,
         Some(request.org_id),
@@ -256,9 +312,10 @@ pub(super) async fn render_approval(
             "expires_at": request.expires_at.format("%Y-%m-%d %H:%M UTC").to_string(),
             "form": { "error": null },
             "urls": {
-                "action": format!("{base}/approve/{}", request.approval_id),
+                "action": action,
                 "languages": render::language_links(locale, |option| {
-                    format!("{base}/approve/{}?lang={}", request.approval_id, option.tag())
+                    let sign_in = sign_in.iter().map(|sign_in| format!("&{sign_in}"));
+                    format!("{page}?lang={}{}", option.tag(), sign_in.collect::<String>())
                 }),
             },
         }),
@@ -269,7 +326,8 @@ pub(super) async fn render_approval(
 
 /// Approve or decline on the page.
 #[utoipa::path(post, path = "/approve/{approval_id}", security(()), tag = "oauth",
-    params(("approval_id" = Uuid, Path, description = "The request")),
+    params(("approval_id" = Uuid, Path, description = "The request"),
+           ("interaction" = Option<Uuid>, Query, description = "The sign-in that led here")),
     request_body(content = String, content_type = "application/x-www-form-urlencoded",
                  description = "interaction, csrf, decision=approve|deny"),
     responses((status = 200, description = "The outcome page", content_type = "text/html", body = String),
@@ -279,6 +337,7 @@ pub async fn approve_submit(
     client_ctx: ClientContext,
     headers: HeaderMap,
     Path(approval_id): Path<Uuid>,
+    axum::extract::Query(query): axum::extract::Query<ApproveQuery>,
     body: Bytes,
 ) -> Response {
     let locale = render::locale_for(&headers, &[], None);
@@ -327,26 +386,46 @@ pub async fn approve_submit(
         Ok(None) => return again,
         Err(e) => return e.into_response(),
     };
-    match session_fits(&state, &request, &session).await {
+    let signed_in = approver(&state, &headers, approval_id, &session, query.interaction);
+    let signed_in = match signed_in.await {
+        Ok(signed_in) => signed_in,
+        Err(e) => return e.into_response(),
+    };
+    match session_fits(&state, &request, &session, &signed_in).await {
         Ok(true) => {}
         Ok(false) => return again,
         Err(e) => return e.into_response(),
     }
     let approve = params.get("decision").ok().flatten() == Some("approve");
-    match decide(
+    let decided = decide(
         &state,
         &client_ctx,
         &request,
         &session,
+        &signed_in,
         approve,
         Channel::Page(seen),
     )
-    .await
-    {
+    .await;
+    if let Some(id) = query.interaction.filter(|_| {
+        matches!(
+            decided,
+            Ok(Decided::Approved | Decided::Denied | Decided::Closed)
+        )
+    }) {
+        if let Ok(Some(interaction)) = interaction::load(&state, id, &headers).await {
+            if interaction.state.request.approval == Some(approval_id) {
+                complete(&state, id).await;
+            }
+        }
+    }
+    match decided {
         Ok(Decided::Approved) => outcome(&state, &request, locale, "approved").await,
         Ok(Decided::Denied) => outcome(&state, &request, locale, "denied").await,
         Ok(Decided::Closed) => outcome(&state, &request, locale, "expired").await,
         Ok(Decided::Changed) => again,
+        // The sign-in ended since it was looked at.
+        Err(e) if e.code == Some(crate::SIGN_IN_AGAIN) => again,
         Err(e) => e.into_response(),
     }
 }
@@ -377,8 +456,8 @@ pub struct PendingApproval {
     #[schema(value_type = Vec<Object>)]
     pub described: Vec<Value>,
     pub acr_values: Vec<String>,
-    /// Whether approving needs a stronger sign-in than this session's (use
-    /// `approveUrl` in a browser then).
+    /// Whether approving needs a stronger or a newer sign-in than this
+    /// session's (use `approveUrl` in a browser then).
     pub step_up_required: bool,
     pub approve_url: String,
     pub created_at: chrono::DateTime<Utc>,
@@ -406,6 +485,7 @@ pub async fn list_approvals(
     user: CurrentUser,
 ) -> Result<Json<Vec<PendingApproval>>, ApiError> {
     let session = current_session(&state, &user).await?;
+    let signed_in = session.signed_in();
     let config = token_config(&state, None)
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "tokens are not configured"))?;
@@ -445,7 +525,7 @@ pub async fn list_approvals(
             authorization_details: request.parameters.authorization_details.clone(),
             described,
             acr_values: request.parameters.acr_values.clone(),
-            step_up_required: !session_fits(&state, &request, &session).await?,
+            step_up_required: !session_fits(&state, &request, &session, &signed_in).await?,
             approve_url: config.endpoint_url(&format!("/approve/{}", request.approval_id)),
             created_at: request.created_at,
             expires_at: request.expires_at,
@@ -475,7 +555,7 @@ pub struct ApprovalOutcome {
     request_body = ApprovalDecision,
     responses((status = 200, description = "Decided", body = ApprovalOutcome),
               (status = 400, description = "Not approve or deny", body = ErrorResponse),
-              (status = 403, description = "A stronger sign-in is needed (step-up), or a token issued to an application", body = ErrorResponse),
+              (status = 403, description = "With the code `sign_in_again`: a stronger or a new sign-in is needed, for which `approveUrl` asks. Or a token issued to an application", body = ErrorResponse),
               (status = 404, description = "No such request for this user", body = ErrorResponse)))]
 pub async fn decide_approval(
     State(state): State<HekatekeyState>,
@@ -499,10 +579,10 @@ pub async fn decide_approval(
         .filter(|request| request.user_id == user.user_id)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such request"))?;
     let session = current_session(&state, &user).await?;
-    if approve && !session_fits(&state, &request, &session).await? {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "step_up_required: approve this request on its approval page, with a second factor",
+    let signed_in = session.signed_in();
+    if approve && !session_fits(&state, &request, &session, &signed_in).await? {
+        return Err(ApiError::sign_in_again(
+            "approve this request on its approval page, which asks for the sign-in it needs",
         ));
     }
     let decided = if request.is_open(Utc::now()) {
@@ -511,6 +591,7 @@ pub async fn decide_approval(
             &client_ctx,
             &request,
             &session,
+            &signed_in,
             approve,
             Channel::Inbox,
         )

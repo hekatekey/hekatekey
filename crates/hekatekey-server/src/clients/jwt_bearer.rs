@@ -83,7 +83,7 @@ use hekatekey_identity::refresh::{
     NewRefreshFamily,
 };
 use hekatekey_identity::role::MemberStatus;
-use hekatekey_identity::session::{SessionLimits, SessionToken};
+use hekatekey_identity::session::{NewSession, SessionLimits, SessionToken};
 use hekatekey_identity::token::{parse_scope_string, AccessTokenGrant, TokenSubjectKind};
 use serde_json::json;
 use uuid::Uuid;
@@ -92,6 +92,7 @@ use super::authenticator::{
     authenticate, AuthEndpoint, AuthenticatedClient, ClientAuthError, PresentedCredentials,
 };
 use super::settings::{IssuerKeys, TrustedAssertionIssuer};
+use crate::auth::evidence::{self, Evidence};
 use crate::auth::federated::AMR_FEDERATED;
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::token_routes::{
@@ -553,6 +554,9 @@ async fn jwt_bearer(
         }
     }
 
+    let began_at = evidence::begin(state)
+        .await
+        .map_err(|_| OAuthError::server("reading the clock", "the storage did not answer"))?;
     // Account linking: the linked subject, else a verified email.
     let federation = &state.oauth.federation;
     let linked = federation
@@ -677,19 +681,26 @@ async fn jwt_bearer(
         .access_token_ttl_for(&client.lifetimes)
         .min(limits.idle.unwrap_or(limits.max))
         .min(limits.max);
-    let session = state
-        .sessions
-        .create_session(
-            // Nobody holds the token: this session has no browser.
-            SessionToken::generate().session_id(),
-            user_id,
-            org_id,
-            SessionLimits::lasting(ttl),
-            None,
-            Some("jwt-bearer grant"),
-        )
+    let ended = || OAuthError::invalid_grant("the user was signed out meanwhile");
+    let failed = |e: crate::ApiError| OAuthError::server("reading the account", e.message());
+    let evidence = Evidence::since(state, user_id, began_at).await;
+    let evidence = evidence.map_err(failed)?.ok_or_else(ended)?;
+    let held = evidence.check(state, user_id, Some(org_id)).await;
+    let held = held.map_err(failed)?.ok_or_else(ended)?;
+    let session = state.sessions.create_session(NewSession {
+        // Nobody holds the token: this session has no browser.
+        session_id: SessionToken::generate().session_id(),
+        user_id,
+        org_id,
+        limits: SessionLimits::lasting(ttl),
+        ip_address: None,
+        user_agent: Some("jwt-bearer grant"),
+        proof: held.proof(),
+    });
+    let session = session
         .await
-        .map_err(|e| OAuthError::server("starting a session", e))?;
+        .map_err(|e| OAuthError::server("starting a session", e))?
+        .ok_or_else(ended)?;
     state
         .provider
         .oidc

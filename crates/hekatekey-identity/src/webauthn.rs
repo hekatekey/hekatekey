@@ -1220,7 +1220,8 @@ pub trait WebAuthnStore: Send + Sync {
 
     /// Delete one credential belonging to `account_id`. Returns `true` if a
     /// row was deleted, `false` if no matching credential exists for that
-    /// account.
+    /// account. Deleting one ends the account's sign-ins in progress in the
+    /// same step ([`crate::session::SessionStore::end_sign_ins`]).
     async fn delete_credential(&self, account_id: Uuid, id: Uuid) -> Result<bool, Error>;
 }
 

@@ -14,10 +14,13 @@ use hekatekey_identity::broker::{
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::scim::precis::user_name_key;
 use hekatekey_identity::scim::store::{AccountEmail, ScimStoreError, UserWrite};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
+use crate::auth::evidence::Evidence;
 use crate::auth::login_hardening::{self, ClientContext};
+use crate::auth::routes::SignedIn;
 use crate::auth::sign_in_name;
 use crate::oauth::authorize::AuthorizationRequest;
 use crate::oauth::interaction::{self, Authenticated, Interaction};
@@ -42,8 +45,9 @@ pub(crate) struct Voucher<'a> {
 }
 
 /// The two protocols keep their links apart.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Protocol {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocol {
     Oidc,
     Saml,
 }
@@ -462,27 +466,27 @@ pub(crate) fn authenticated_since(
     Duration::try_seconds(request.max_age?).and_then(|age| now.checked_sub_signed(age))
 }
 
-/// Record in `interaction` that session `session_id` signed `user_id` in.
+/// Record in `interaction` that `session` signed `user_id` in.
 pub(crate) async fn authenticate(
     state: &HekatekeyState,
     interaction: &mut Interaction,
     org_id: Uuid,
     user_id: Uuid,
     session_id: Uuid,
-    auth_time: DateTime<Utc>,
-    amr: Vec<String>,
+    signed_in: SignedIn,
+    evidence: Evidence,
 ) -> Result<(), ApiError> {
+    // Whoever was signed in in it before: nothing of theirs is left
+    // (pending second factor, consent and offered scopes included).
+    interaction.state.forget_sign_in();
     interaction.state.authenticated = Some(Authenticated {
         user_id,
-        auth_time,
-        amr,
+        auth_time: signed_in.auth_time,
+        amr: signed_in.amr,
         federated_org: Some(org_id),
+        evidence: Some(evidence),
     });
     interaction.state.organization_id = Some(org_id);
     interaction.state.session_id = Some(session_id);
-    interaction.state.pending_second_factor = None;
-    // Consent is given by who is signed in.
-    interaction.state.consented = false;
-    interaction.state.offered_scopes = None;
     interaction::save(state, interaction).await
 }

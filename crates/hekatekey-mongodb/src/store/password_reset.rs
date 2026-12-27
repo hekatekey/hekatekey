@@ -3,13 +3,16 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
+use hekatekey_identity::admin::first_after;
 use hekatekey_identity::password_reset::{PasswordReset, PasswordResetStore};
 use mongodb::bson::{doc, Document};
 use uuid::Uuid;
 
-use super::{org::no_user, PASSWORD_RESETS, USERS};
+use super::org::{no_user, normalized};
+use super::{CREDENTIALS, PASSWORD_RESETS, USERS};
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
+use crate::tx::{Tx, TxError};
 use crate::value::{date, now, uuid, Fields};
 
 /// How long an expired reset still counts against the limit of requests.
@@ -24,12 +27,23 @@ fn reset_from(document: &Document) -> Result<PasswordReset, Error> {
     Ok(PasswordReset {
         reset_id: document.uuid("reset_id")?,
         user_id: document.uuid("user_id")?,
+        email: document.text("email")?,
         token_hash: document.text("_id")?,
         created_at: document.at("created_at")?,
         expires_at: document.at("expires_at")?,
         used_at: document.opt_at("used_at")?,
         superseded_at: document.opt_at("superseded_at")?,
+        password_set_at: document.opt_at("password_set_at")?,
     })
+}
+
+/// End the newest reset of an account whose email changes, in the transaction
+/// that changes it. A used one too: it may be given back.
+pub(crate) async fn end_newest(tx: &mut Tx, user_id: Uuid) -> Result<(), TxError> {
+    let newest = doc! { "user_id": uuid(user_id), "newest": true, "superseded_at": null };
+    let superseded = doc! { "$set": { "superseded_at": micros(now()) } };
+    tx.update_all(PASSWORD_RESETS, newest, superseded).await?;
+    Ok(())
 }
 
 impl MongoPasswordResetStore {
@@ -44,24 +58,11 @@ impl PasswordResetStore for MongoPasswordResetStore {
     async fn create_password_reset(
         &self,
         user_id: Uuid,
+        email: &str,
         token_hash: &str,
         ttl: Duration,
     ) -> Result<PasswordReset, Error> {
-        let created_at = now();
-        let expires_at = created_at + ttl;
-        let deleted_at = expires_at.max(created_at) + COUNTED;
-        let document = doc! {
-            "_id": token_hash,
-            "reset_id": uuid(Uuid::now_v7()),
-            "user_id": uuid(user_id),
-            "created_at": micros(created_at),
-            "expires_at": micros(expires_at),
-            "used_at": null,
-            "superseded_at": null,
-            "newest": true,
-            "ttl": date(deleted_at),
-        };
-        let reset = reset_from(&document)?;
+        let reset_id = Uuid::now_v7();
         let older = doc! { "user_id": uuid(user_id), "newest": true };
         let pending = doc! {
             "user_id": uuid(user_id),
@@ -74,6 +75,32 @@ impl PasswordResetStore for MongoPasswordResetStore {
             if !tx.touch(USERS, uuid(user_id)).await? {
                 return Err(no_user(user_id).into());
             }
+            let user = tx.find(USERS, doc! { "_id": uuid(user_id) }).await?;
+            let user = user.ok_or_else(|| no_user(user_id))?;
+            let theirs = user.opt_text("email")?;
+            if theirs.is_some_and(|theirs| normalized(&theirs) != normalized(email)) {
+                return Err(no_user(user_id).into());
+            }
+            let password = tx.find(CREDENTIALS, doc! { "_id": uuid(user_id) }).await?;
+            let set_at = password.map(|password| password.opt_at("set_at"));
+            let set_at = set_at.transpose()?.flatten();
+            let created_at = first_after(now(), user.opt_at("sign_ins_since")?.max(set_at));
+            let expires_at = created_at + ttl;
+            let deleted_at = expires_at.max(created_at) + COUNTED;
+            let document = doc! {
+                "_id": token_hash,
+                "reset_id": uuid(reset_id),
+                "user_id": uuid(user_id),
+                "email": email,
+                "created_at": micros(created_at),
+                "expires_at": micros(expires_at),
+                "used_at": null,
+                "superseded_at": null,
+                "password_set_at": set_at.map(micros),
+                "newest": true,
+                "ttl": date(deleted_at),
+            };
+            let reset = reset_from(&document)?;
             let superseded = doc! { "$set": { "superseded_at": micros(created_at) } };
             tx.update_all(PASSWORD_RESETS, pending.clone(), superseded)
                 .await?;
@@ -81,10 +108,9 @@ impl PasswordResetStore for MongoPasswordResetStore {
             tx.update_all(PASSWORD_RESETS, older.clone(), replaced)
                 .await?;
             let taken = || Error::Database("the reset token is taken".into());
-            tx.insert_new(PASSWORD_RESETS, document.clone(), taken)
-                .await
-        })?;
-        Ok(reset)
+            tx.insert_new(PASSWORD_RESETS, document, taken).await?;
+            Ok(reset)
+        })
     }
 
     #[tracing::instrument(skip_all)]

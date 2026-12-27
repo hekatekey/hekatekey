@@ -37,11 +37,13 @@ pub struct CibaDeliveryReport {
 
 /// Whether `session` satisfies what `request` asks of the approver's
 /// authentication: the right user, and a second factor when its
-/// `acr_values` ask for one and the user has one.
+/// `acr_values` ask for one and the user has one; and whether it can start the
+/// session of the approval, which `signed_in` stands for.
 pub(super) async fn session_fits(
     state: &HekatekeyState,
     request: &BackchannelRequest,
     session: &BrowserSession,
+    signed_in: &SignedIn,
 ) -> Result<bool, ApiError> {
     if session.user_id != request.user_id {
         return Ok(false);
@@ -61,7 +63,9 @@ pub(super) async fn session_fits(
             return Ok(false);
         }
     }
-    Ok(true)
+    signed_in
+        .is_usable(state, request.user_id, request.org_id)
+        .await
 }
 
 /// The scopes of `request` a user whose role is now `role` is asked for, and
@@ -135,6 +139,7 @@ pub(super) async fn decide(
     client_ctx: &ClientContext,
     request: &BackchannelRequest,
     session: &BrowserSession,
+    signed_in: &SignedIn,
     approve: bool,
     channel: Channel<'_>,
 ) -> Result<Decided, ApiError> {
@@ -203,16 +208,9 @@ pub(super) async fn decide(
         .as_ref()
         .and_then(Value::as_array)
         .map(|entries| Value::Array(settings.grants.details.enrich(entries)));
-    let grant_session = crate::auth::routes::start_oidc_session(
-        state,
-        request.user_id,
-        request.org_id,
-        client_ctx,
-        session.auth_time,
-        &session.amr,
-        session.remember_me,
-    )
-    .await?;
+    let (user_id, org_id) = (request.user_id, request.org_id);
+    let grant_session =
+        crate::auth::routes::start_session(state, user_id, org_id, client_ctx, signed_in).await?;
     let grant = ApprovedGrant {
         user_id: request.user_id,
         org_id: request.org_id,

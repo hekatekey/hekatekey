@@ -3191,6 +3191,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "interaction",
+            "in": "query",
+            "description": "The sign-in that led here",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
           }
         ],
         "responses": {
@@ -3224,6 +3234,16 @@
             "in": "path",
             "description": "The request",
             "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "interaction",
+            "in": "query",
+            "description": "The sign-in that led here",
+            "required": false,
             "schema": {
               "type": "string",
               "format": "uuid"
@@ -3356,7 +3376,7 @@
             }
           },
           "403": {
-            "description": "A stronger sign-in is needed (step-up), or a token issued to an application",
+            "description": "With the code `sign_in_again`: a stronger or a new sign-in is needed, for which `approveUrl` asks. Or a token issued to an application",
             "content": {
               "application/json": {
                 "schema": {
@@ -3702,7 +3722,7 @@
             }
           },
           "403": {
-            "description": "The account belongs to no organization",
+            "description": "The account belongs to no organization; with the code `sign_in_again` the sign-in was ended while it was made",
             "content": {
               "application/json": {
                 "schema": {
@@ -4122,7 +4142,7 @@
             }
           },
           "403": {
-            "description": "Cross-site, or the account no longer belongs to any organization",
+            "description": "Cross-site, or the account no longer belongs to any organization; with the code `sign_in_again` the sign-in has ended",
             "content": {
               "application/json": {
                 "schema": {
@@ -4251,7 +4271,7 @@
             }
           },
           "403": {
-            "description": "Cross-site request, disabled account, or account has no active organization",
+            "description": "Cross-site request, disabled account, or account has no active organization; with the code `sign_in_again` the sign-in was ended while it was made",
             "content": {
               "application/json": {
                 "schema": {
@@ -4407,6 +4427,16 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Not a direct sign-in, or with the code `sign_in_again` its sign-ins were ended",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -4460,7 +4490,7 @@
             }
           },
           "403": {
-            "description": "Not a recent, direct sign-in",
+            "description": "Not a direct sign-in, or with the code `sign_in_again` not a recent one",
             "content": {
               "application/json": {
                 "schema": {
@@ -4506,7 +4536,7 @@
             }
           },
           "403": {
-            "description": "Not a recent, direct sign-in",
+            "description": "Not a direct sign-in, or with the code `sign_in_again` not a recent one",
             "content": {
               "application/json": {
                 "schema": {
@@ -5375,7 +5405,7 @@
             }
           },
           "403": {
-            "description": "Not a member of that organization",
+            "description": "Not a member of that organization; with the code `sign_in_again` the session is too old or its sign-ins were ended: accepted after signing in again",
             "content": {
               "application/json": {
                 "schema": {
@@ -5804,7 +5834,7 @@
             }
           },
           "403": {
-            "description": "Signed in as a different email, or the existing account is disabled",
+            "description": "Signed in as a different email, or the existing account is disabled; with the code `sign_in_again` the sign-in has ended: the invitation is still valid, and is accepted after another one",
             "content": {
               "application/json": {
                 "schema": {
@@ -7211,6 +7241,16 @@
           },
           "400": {
             "description": "Invalid name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The session is for one organization only; with the code `sign_in_again` the session is too old or its sign-ins were ended: accepted after signing in again",
             "content": {
               "application/json": {
                 "schema": {
@@ -12329,6 +12369,13 @@
           "error"
         ],
         "properties": {
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What a client can act on. `sign_in_again` (403): the user is signed in,\nbut this needs a new sign-in, after which the same request is accepted."
+          },
           "error": {
             "type": "string"
           }
@@ -14948,7 +14995,7 @@
           },
           "stepUpRequired": {
             "type": "boolean",
-            "description": "Whether approving needs a stronger sign-in than this session's (use\n`approveUrl` in a browser then)."
+            "description": "Whether approving needs a stronger or a newer sign-in than this\nsession's (use `approveUrl` in a browser then)."
           }
         }
       },

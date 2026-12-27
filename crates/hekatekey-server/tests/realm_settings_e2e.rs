@@ -552,6 +552,9 @@ async fn a_session_enters_another_realm_with_the_age_of_its_sign_in() {
         world.signed_in_ago(&session, Duration::hours(hours)).await;
     };
 
+    // The password is older than every sign-in below.
+    world.db.age(Record::Passwords, Duration::days(1)).await;
+
     // Recent enough: a session for the rest of the time.
     let browser = Browser::new(app);
     world.sign_in(&browser, "openid").await;

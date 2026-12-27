@@ -46,6 +46,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
+use crate::auth::evidence::Evidence;
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::new_password::{self, Holder};
 use crate::auth::HekatekeyState;
@@ -162,8 +163,10 @@ pub(crate) fn pending(
     session_id: Option<Uuid>,
 ) -> Option<Step> {
     let action = RequiredAction::requested(&flow.request)?;
-    let interaction = flow.interaction.as_ref()?;
-    if interaction.state.kc_action_status.is_some()
+    // Without an interaction, a live session signed its user in: the page
+    // starts one.
+    let interaction = flow.interaction.as_ref();
+    if interaction.is_some_and(|i| i.state.kc_action_status.is_some())
         || !flow.in_browser
         || session_id.is_none()
         || flow.request.prompt.none
@@ -252,6 +255,16 @@ pub(crate) fn response_params(flow: &Flow) -> Vec<(&'static str, String)> {
 
 // ── the page ─────────────────────────────────────────────────────────────
 
+/// The action an interaction is at.
+struct At {
+    interaction: Interaction,
+    action: RequiredAction,
+    user_id: Uuid,
+    org_id: Uuid,
+    /// The session of the user this authorization runs in, if any yet.
+    session_id: Option<Uuid>,
+}
+
 /// The action the interaction is at, or the response for wherever it is
 /// instead.
 async fn at_action(
@@ -259,16 +272,7 @@ async fn at_action(
     headers: &HeaderMap,
     client_ctx: &ClientContext,
     interaction: Interaction,
-) -> Result<
-    (
-        Interaction,
-        Vec<axum::http::HeaderValue>,
-        RequiredAction,
-        Uuid,
-        Uuid,
-    ),
-    Response,
-> {
+) -> Result<(At, Vec<axum::http::HeaderValue>), Response> {
     let (mut flow, step) = pages::current_step(state, headers, client_ctx, interaction).await?;
     let Step::RequiredAction {
         action,
@@ -280,7 +284,19 @@ async fn at_action(
     };
     let cookies = std::mem::take(&mut flow.cookies);
     let interaction = flow.interaction.take().expect("an interaction flow");
-    Ok((interaction, cookies, action, user_id, org_id))
+    let browser = flow.browser.filter(|session| session.user_id == user_id);
+    let session_id = interaction
+        .state
+        .session_id
+        .or(browser.map(|session| session.session_id));
+    let at = At {
+        interaction,
+        action,
+        user_id,
+        org_id,
+        session_id,
+    };
+    Ok((at, cookies))
 }
 
 /// Record the outcome and continue the authorization.
@@ -348,11 +364,26 @@ pub async fn action_page(
         Ok(interaction) => interaction,
         Err(response) => return response,
     };
-    let (interaction, cookies, action, user_id, org_id) =
-        match at_action(&state, &headers, &client_ctx, interaction).await {
-            Ok(found) => found,
-            Err(response) => return response,
-        };
+    let (at, cookies) = match at_action(&state, &headers, &client_ctx, interaction).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let At {
+        mut interaction,
+        action,
+        user_id,
+        org_id,
+        session_id,
+    } = at;
+    let opened = session_id.filter(|_| interaction.state.authenticated.is_none());
+    if let Some(opened) = opened.map(|session_id| (action, session_id)) {
+        if interaction.state.action_opened != Some(opened) {
+            interaction.state.action_opened = Some(opened);
+            if let Err(e) = interaction::save(&state, &interaction).await {
+                return e.into_response();
+            }
+        }
+    }
     let response = match action {
         RequiredAction::VerifyEmail => {
             let verified = email_verified(&state, user_id).await.unwrap_or(false);
@@ -360,7 +391,14 @@ pub async fn action_page(
             finish(&state, &headers, &client_ctx, interaction, action, status).await
         }
         RequiredAction::ConfigureTotp => {
-            totp_page(&state, &headers, &client_ctx, interaction, user_id, org_id).await
+            let at = At {
+                interaction,
+                action,
+                user_id,
+                org_id,
+                session_id,
+            };
+            totp_page(&state, &headers, &client_ctx, at).await
         }
         RequiredAction::WebAuthnRegister => {
             webauthn_page(&state, &headers, &client_ctx, interaction, user_id, org_id).await
@@ -397,10 +435,15 @@ async fn totp_page(
     state: &HekatekeyState,
     headers: &HeaderMap,
     client_ctx: &ClientContext,
-    interaction: Interaction,
-    user_id: Uuid,
-    org_id: Uuid,
+    at: At,
 ) -> Response {
+    let At {
+        interaction,
+        user_id,
+        org_id,
+        session_id,
+        ..
+    } = at;
     match state.hardening.mfa.is_totp_enabled(user_id).await {
         Ok(true) => {
             let action = RequiredAction::ConfigureTotp;
@@ -413,6 +456,15 @@ async fn totp_page(
         Ok(enrollment) => enrollment,
         Err(e) => return crate::internal_error("starting MFA enrollment", e).into_response(),
     };
+    // The secret is for the sign-in that began it: none is shown to one that
+    // has ended by now.
+    match evidence_of(state, &interaction, user_id, session_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return authorize::run_interaction(state, headers, client_ctx, interaction).await
+        }
+        Err(e) => return e.into_response(),
+    }
     let label = match account_label(state, org_id, user_id).await {
         Ok((_, label)) => label,
         Err(e) => return e.into_response(),
@@ -539,11 +591,17 @@ pub async fn action_submit(
         Ok(interaction) => interaction,
         Err(response) => return response,
     };
-    let (mut interaction, cookies, action, user_id, org_id) =
-        match at_action(&state, &headers, &client_ctx, interaction).await {
-            Ok(found) => found,
-            Err(response) => return response,
-        };
+    let (at, cookies) = match at_action(&state, &headers, &client_ctx, interaction).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let At {
+        mut interaction,
+        action,
+        user_id,
+        org_id,
+        session_id,
+    } = at;
     let field = |name: &str| {
         params
             .get(name)
@@ -573,7 +631,8 @@ pub async fn action_submit(
                 update_password(
                     &state,
                     &client_ctx,
-                    &interaction,
+                    &mut interaction,
+                    session_id,
                     user_id,
                     org_id,
                     &field("password-new"),
@@ -587,9 +646,15 @@ pub async fn action_submit(
                 for name in ["email", "firstName", "lastName"] {
                     body.insert(name.into(), Value::String(field(name)));
                 }
-                match account::update_profile(&state, org_id, user_id, client_ctx.clone(), &body)
-                    .await
-                {
+                let updated = account::update_profile(
+                    &state,
+                    org_id,
+                    user_id,
+                    session_id.filter(|_| interaction.state.authenticated.is_none()),
+                    client_ctx.clone(),
+                    &body,
+                );
+                match updated.await {
                     Ok(Ok(())) => Ok(Done::Success),
                     Ok(Err(errors)) if errors.iter().any(|e| e.field == "email") => {
                         Ok(Done::Again("action.error.email"))
@@ -604,7 +669,9 @@ pub async fn action_submit(
                     .confirm_totp_enrollment(user_id, code)
                     .await
                 {
-                    Ok(()) => Ok(Done::Success),
+                    Ok(()) => {
+                        second_factor_added(&state, &mut interaction, user_id, session_id).await
+                    }
                     Err(e) if matches!(e.status_code(), 403 | 404) => {
                         Ok(Done::Again("action.error.totp"))
                     }
@@ -659,6 +726,9 @@ pub async fn action_submit(
                 }
                 authorize::run_interaction(&state, &headers, &client_ctx, interaction).await
             }
+            Ok(Done::Ended) => {
+                authorize::run_interaction(&state, &headers, &client_ctx, interaction).await
+            }
             Ok(Done::Deleted) => {
                 render(
                     &state,
@@ -682,13 +752,57 @@ enum Done {
     Again(&'static str),
     /// The terms were declined: `access_denied`.
     Declined,
+    /// The sign-in has ended: the user signs in again.
+    Ended,
     /// The account is gone: the "account deleted" page.
     Deleted,
 }
 
-/// The session this authorization runs in.
-fn current_session(interaction: &Interaction) -> Option<Uuid> {
-    interaction.state.session_id
+/// What this interaction proves, or without a sign-in of its own the session
+/// it runs in; `None` if that has ended.
+async fn evidence_of(
+    state: &HekatekeyState,
+    interaction: &Interaction,
+    user_id: Uuid,
+    session_id: Option<Uuid>,
+) -> Result<Option<Evidence>, crate::ApiError> {
+    let done = interaction.state.authenticated.as_ref();
+    match (done.and_then(|done| done.evidence), session_id) {
+        (Some(evidence), _) => {
+            let holds = evidence.holds(state, user_id, None).await?;
+            Ok(holds.then_some(evidence))
+        }
+        (None, Some(session_id)) => Evidence::by_session(state, user_id, session_id).await,
+        (None, None) => Ok(None),
+    }
+}
+
+/// Go on with `renewed`, if the sign-in does.
+async fn renew(
+    state: &HekatekeyState,
+    interaction: &mut Interaction,
+    renewed: Option<Evidence>,
+) -> Result<(), crate::ApiError> {
+    if let (Some(done), Some(renewed)) = (interaction.state.authenticated.as_mut(), renewed) {
+        done.evidence = Some(renewed);
+        interaction::save(state, interaction).await?;
+    }
+    Ok(())
+}
+
+/// The other sign-ins in progress did not prove the factor there is now.
+async fn second_factor_added(
+    state: &HekatekeyState,
+    interaction: &mut Interaction,
+    user_id: Uuid,
+    session_id: Option<Uuid>,
+) -> Result<Done, crate::ApiError> {
+    let Some(evidence) = evidence_of(state, interaction, user_id, session_id).await? else {
+        return Ok(Done::Ended);
+    };
+    let renewed = evidence.end_others(state, user_id).await?;
+    renew(state, interaction, renewed).await?;
+    Ok(Done::Success)
 }
 
 /// `UpdatePassword.processAction`: the two fields must match, the password
@@ -698,7 +812,8 @@ fn current_session(interaction: &Interaction) -> Option<Uuid> {
 async fn update_password(
     state: &HekatekeyState,
     client_ctx: &ClientContext,
-    interaction: &Interaction,
+    interaction: &mut Interaction,
+    session_id: Option<Uuid>,
     user_id: Uuid,
     org_id: Uuid,
     new: &str,
@@ -721,14 +836,25 @@ async fn update_password(
         }
         Err(e) => return Err(e),
     }
-    match password::set(state, user_id, new.to_string()).await {
-        Ok(()) => {}
+    let Some(evidence) = evidence_of(state, interaction, user_id, session_id).await? else {
+        return Ok(Done::Ended);
+    };
+    let renewed = match password::set(state, user_id, new.to_string(), evidence).await {
+        Ok(renewed) => renewed,
+        Err(e)
+            if e.error.status() == StatusCode::FORBIDDEN
+                && !evidence.holds(state, user_id, None).await? =>
+        {
+            return Ok(Done::Ended)
+        }
         // The directory's own policy.
         Err(e) if e.error.status() == StatusCode::BAD_REQUEST => {
             return Ok(Done::Again("action.error.password_refused"))
         }
         Err(e) => return Err(e.into()),
-    }
+    };
+    // Changed, whether or not the sign-in goes on.
+    renew(state, interaction, renewed).await?;
     login_hardening::record(
         state,
         client_ctx
@@ -749,11 +875,10 @@ async fn update_password(
     )
     .await;
     if logout_sessions {
-        let keep = current_session(interaction);
         state
             .tokens
             .refresh
-            .revoke_families_for_user(user_id, keep)
+            .revoke_families_for_user(user_id, session_id)
             .await
             .map_err(|e| crate::internal_error("revoking refresh tokens", e))?;
         let sessions = state
@@ -761,7 +886,8 @@ async fn update_password(
             .list_active_sessions_for_user(user_id)
             .await
             .map_err(|e| crate::internal_error("listing sessions", e))?;
-        for session in sessions.iter().filter(|s| Some(s.session_id) != keep) {
+        let others = sessions.iter().filter(|s| Some(s.session_id) != session_id);
+        for session in others {
             if state
                 .sessions
                 .revoke_session(session.session_id)

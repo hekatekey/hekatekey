@@ -848,6 +848,35 @@ async fn changing_passkeys_needs_a_recent_sign_in() {
     .await
     .unwrap();
     assert_eq!(start().await, 403);
+    // Recent again, until something ends the account's sign-ins. An answer to
+    // a challenge from before that adds none either.
+    sqlx::query("UPDATE hekatekey_sessions SET auth_time = now()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(start().await, fresh);
+    let sessions = &app.state.storage().sessions;
+    let ended = sessions.end_sign_ins(user.user_id.parse().unwrap(), None);
+    ended.await.unwrap();
+    assert_eq!(start().await, 403);
+    let finish = json!({ "clientDataJson": "", "attestationObject": "" });
+    let finish = user
+        .api
+        .post(app.url("/auth/passkeys/register/finish"))
+        .json(&finish);
+    let finish = finish.send().await.unwrap();
+    assert_eq!(finish.status().as_u16(), 403);
+    let refused: serde_json::Value = finish.json().await.unwrap();
+    assert_eq!(refused["code"], "sign_in_again");
+    // As before the event, for what follows.
+    sqlx::query("UPDATE hekatekey_users SET sign_ins_since = NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE hekatekey_sessions SET auth_time = now() - interval '1 hour'")
+        .execute(&pool)
+        .await
+        .unwrap();
 
     // Another organization is another session, not another sign-in.
     let created = user

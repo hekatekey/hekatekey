@@ -56,15 +56,17 @@ async fn account(stores: &Stores) -> Account {
         .upsert_user(user, Some(&email), None)
         .await
         .unwrap();
-    let session = stores.sessions.create_session(
-        Uuid::new_v4(),
-        user,
-        org,
-        SessionLimits::lasting(DAY),
-        None,
-        None,
-    );
-    let session = session.await.unwrap().session_id;
+    let session = stores
+        .sessions
+        .create_session(hekatekey_storage_contract::started(
+            Uuid::new_v4(),
+            user,
+            org,
+            SessionLimits::lasting(DAY),
+            None,
+            None,
+        ));
+    let session = session.await.unwrap().unwrap().session_id;
     Account { org, user, session }
 }
 

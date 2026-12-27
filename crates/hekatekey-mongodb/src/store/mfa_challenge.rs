@@ -31,6 +31,8 @@ fn challenge_from(document: &Document) -> Result<MfaChallenge, Error> {
         expires_at: document.at("expires_at")?,
         failed_attempts: document.count("failed_attempts")?,
         consumed_at: document.opt_at("consumed_at")?,
+        began_at: document.at("began_at")?,
+        password_set_at: document.opt_at("password_set_at")?,
     })
 }
 
@@ -49,6 +51,8 @@ impl MfaChallengeStore for MongoMfaChallengeStore {
         org_id: Uuid,
         token_hash: &str,
         ttl: Duration,
+        began_at: DateTime<Utc>,
+        password_set_at: Option<DateTime<Utc>>,
     ) -> Result<MfaChallenge, Error> {
         let created_at = now();
         let expires_at = created_at + ttl;
@@ -61,6 +65,8 @@ impl MfaChallengeStore for MongoMfaChallengeStore {
             "expires_at": micros(expires_at),
             "failed_attempts": 0_i64,
             "consumed_at": null,
+            "began_at": micros(began_at),
+            "password_set_at": password_set_at.map(micros),
             "ttl": date(expires_at),
         };
         let challenge = challenge_from(&document)?;

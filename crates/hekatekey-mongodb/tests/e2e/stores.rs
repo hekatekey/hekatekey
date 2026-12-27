@@ -136,10 +136,14 @@ impl World {
 
     /// A password and a reset of it.
     async fn password(&self, user_id: Uuid) {
-        let set = self.credentials.set_password_hash(user_id, "hash", 0);
+        let user = self.orgs.get_user(user_id).await.expect("account");
+        let email = user.email.unwrap_or("nobody@acme.test".to_string());
+        let set = self.credentials.set_password_hash(user_id, "hash", 0, None);
         set.await.expect("password");
         let (token, hour) = (format!("reset {user_id}"), Duration::hours(1));
-        let reset = self.resets.create_password_reset(user_id, &token, hour);
+        let reset = self
+            .resets
+            .create_password_reset(user_id, &email, &token, hour);
         reset.await.expect("reset");
     }
 }
@@ -531,7 +535,7 @@ async fn a_second_factor_is_accepted_once_by_several_at_once() {
 async fn a_password_keeps_its_history() {
     let Some(w) = world().await else { return };
     let ada = w.user(Some("ada@acme.test")).await;
-    let set = |hash| w.credentials.set_password_hash(ada, hash, 5);
+    let set = |hash| w.credentials.set_password_hash(ada, hash, 5, None);
     set("one").await.unwrap();
     set("two").await.unwrap();
     w.credentials
@@ -549,8 +553,40 @@ async fn a_password_keeps_its_history() {
     let previous: Vec<_> = previous.iter().map(|p| p.password_hash.as_str()).collect();
     assert_eq!(previous, ["one"]);
 
-    let nobody = w.credentials.set_password_hash(Uuid::now_v7(), "hash", 5);
+    let nobody = w
+        .credentials
+        .set_password_hash(Uuid::now_v7(), "hash", 5, None);
     assert!(nobody.await.unwrap_err().is_not_found());
+    w.test.drop().await;
+}
+
+/// Until sessions are stored here only the mark shows it: what a sign-in
+/// proved with a password or a factor ends when that goes.
+#[tokio::test]
+async fn what_takes_away_a_proof_ends_the_sign_ins_in_progress() {
+    let Some(w) = world().await else { return };
+    let (org, ada) = (w.org().await, w.user(Some("ada@acme.test")).await);
+    w.join(org, ada).await;
+    let since = async || {
+        let users = w.test.db.collection::<Document>("users");
+        let user = users.find_one(doc! { "email": "ada@acme.test" }).await;
+        user.unwrap().unwrap().get_i64("sign_ins_since").ok()
+    };
+    // There was none.
+    w.credentials.delete_password_hash(ada).await.unwrap();
+    assert_eq!(since().await, None);
+
+    w.password(ada).await;
+    w.second_factor(org, ada).await;
+    assert_eq!(since().await, None);
+    w.mfa.generate_backup_codes(ada, 2).await.unwrap();
+    let codes = since().await;
+    assert!(codes.is_some());
+    w.mfa.disable_totp(ada).await.unwrap();
+    let factor = since().await;
+    assert!(factor > codes);
+    w.credentials.delete_password_hash(ada).await.unwrap();
+    assert!(since().await > factor);
     w.test.drop().await;
 }
 
@@ -563,7 +599,8 @@ async fn reads_that_authorize_are_linearizable() {
     w.invite(org, ada, "grace@acme.test").await;
     w.second_factor(org, ada).await;
     let minute = Duration::minutes(1);
-    let challenge = w.challenges.create_challenge(ada, org, "challenge", minute);
+    let (challenges, now) = (&w.challenges, Utc::now());
+    let challenge = challenges.create_challenge(ada, org, "challenge", minute, now, None);
     challenge.await.unwrap();
     w.client(org, "client").await;
     w.agent(org, ada, "client").await.unwrap();
@@ -714,12 +751,19 @@ async fn deleted_parents_refuse_mfa_challenges_invitations_resets_and_name_ids()
     let now = Utc::now();
     let challenge = w
         .challenges
-        .create_challenge(ada, org, "mfa-live-hash", Duration::minutes(5))
+        .create_challenge(ada, org, "mfa-live-hash", Duration::minutes(5), now, None)
         .await
         .unwrap();
     let expired = w
         .challenges
-        .create_challenge(ada, org, "mfa-expired-hash", Duration::seconds(-10))
+        .create_challenge(
+            ada,
+            org,
+            "mfa-expired-hash",
+            Duration::seconds(-10),
+            now,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -744,7 +788,7 @@ async fn deleted_parents_refuse_mfa_challenges_invitations_resets_and_name_ids()
     let invite = w.invite(org, ada, "grace@acme.test").await;
     let reset = w
         .resets
-        .create_password_reset(ada, "reset-hash-1", Duration::minutes(10))
+        .create_password_reset(ada, "ada@acme.test", "reset-hash-1", Duration::minutes(10))
         .await
         .unwrap();
     assert_eq!(
@@ -763,7 +807,7 @@ async fn deleted_parents_refuse_mfa_challenges_invitations_resets_and_name_ids()
 
     assert!(w
         .challenges
-        .create_challenge(ada, org, "mfa-after-org", Duration::minutes(5))
+        .create_challenge(ada, org, "mfa-after-org", Duration::minutes(5), now, None)
         .await
         .unwrap_err()
         .is_not_found());
@@ -794,7 +838,7 @@ async fn deleted_parents_refuse_mfa_challenges_invitations_resets_and_name_ids()
     let bob = w.user(Some("bob@acme.test")).await;
     let used = w
         .resets
-        .create_password_reset(bob, "reset-hash-2", Duration::minutes(10))
+        .create_password_reset(bob, "bob@acme.test", "reset-hash-2", Duration::minutes(10))
         .await
         .unwrap();
     assert!(w
@@ -804,7 +848,7 @@ async fn deleted_parents_refuse_mfa_challenges_invitations_resets_and_name_ids()
         .unwrap());
     let fresh = w
         .resets
-        .create_password_reset(ada, "reset-hash-3", Duration::minutes(10))
+        .create_password_reset(ada, "ada@acme.test", "reset-hash-3", Duration::minutes(10))
         .await
         .unwrap();
     for uid in [ada, bob] {

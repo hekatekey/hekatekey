@@ -8,11 +8,12 @@ use hekatekey_identity::mfa::{
 use hekatekey_identity::totp_seed::TotpSeedKeeper;
 use uuid::Uuid;
 
-use super::{live, now, org_key, org_pk, user_key, user_pk};
+use super::session::{end_sign_ins, same_mark};
+use super::{live, lost_race, now, org_key, org_pk, user_key, user_pk, MAX_RACES};
 use crate::item::Item;
 use crate::key::Key;
 use crate::table::Table;
-use crate::tx::{Expr, Tx};
+use crate::tx::{backoff, Expr, Tx, TxError};
 
 /// TOTP enrollments and backup codes.
 #[derive(Debug)]
@@ -113,8 +114,11 @@ impl MfaStore for DynamoMfaStore {
 
     async fn enroll_totp(&self, org_id: Uuid, user_id: Uuid) -> Result<TotpEnrollment, Error> {
         let enrollment = generate_totp_enrollment(&user_id.to_string())?;
+        let user = self.table.get(user_key(user_id)).await?;
+        let since = user.map(|user| user.opt_time("sign_ins_since"));
         let item = Item::new(mfa_key(user_id), "mfa")
             .with("org_id", org_id)
+            .with_opt("sign_ins_since", since.transpose()?.flatten())
             .with(
                 "secret_base32",
                 self.seeds.seal(user_id, &enrollment.secret_base32)?,
@@ -156,11 +160,16 @@ impl MfaStore for DynamoMfaStore {
         // The same secret: enrolling again meanwhile replaced it.
         let unchanged = Expr::new("attribute_not_exists(confirmed_at) AND secret_base32 = :secret")
             .value(":secret", secret);
-        self.table
-            .update(mfa_key(user_id), confirm, Some(unchanged))
-            .await?
-            .map(|_| ())
-            .ok_or_else(|| no_mfa(user_id))
+        // Begun by a sign-in that has not ended since.
+        let same = same_mark(Some(&pending))?.and("attribute_exists(pk)");
+        let mut tx = Tx::new();
+        tx.check(&self.table, user_key(user_id), same);
+        tx.update(&self.table, mfa_key(user_id), confirm, Some(unchanged));
+        match self.table.commit(tx).await {
+            Ok(()) => Ok(()),
+            Err(TxError::Condition(_)) => Err(no_mfa(user_id)),
+            Err(e) => Err(e.unexpected("confirm TOTP")),
+        }
     }
 
     async fn verify_totp_code(&self, user_id: Uuid, code: &str) -> Result<bool, Error> {
@@ -184,13 +193,24 @@ impl MfaStore for DynamoMfaStore {
     }
 
     async fn disable_totp(&self, user_id: Uuid) -> Result<(), Error> {
-        let mut tx = Tx::new();
-        tx.delete(&self.table, mfa_key(user_id), None);
-        tx.delete(&self.table, codes_key(user_id), None);
-        self.table
-            .commit(tx)
-            .await
-            .map_err(|e| e.unexpected("disable TOTP"))
+        for attempt in 0..MAX_RACES {
+            let mut tx = Tx::new();
+            tx.delete(&self.table, mfa_key(user_id), None);
+            tx.delete(&self.table, codes_key(user_id), None);
+            let key = user_key(user_id);
+            let ended = end_sign_ins(&self.table, &mut tx, key).await?;
+            if ended.is_none() {
+                // Nobody has a factor without an account.
+                return Ok(());
+            }
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(()),
+                // Another event was first.
+                Err(TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("disable TOTP")),
+            }
+        }
+        Err(lost_race("second factor"))
     }
 
     async fn is_totp_enabled(&self, user_id: Uuid) -> Result<bool, Error> {
@@ -216,16 +236,22 @@ impl MfaStore for DynamoMfaStore {
         })
         .await
         .map_err(|e| Error::Internal(e.to_string()))??;
-        let mut tx = Tx::new();
-        let active = Expr::new("attribute_exists(confirmed_at)");
-        let active = tx.check(&self.table, mfa_key(user_id), active);
-        let item = Item::new(codes_key(user_id), "mfa_codes").with("code_hashes", &hashes[..]);
-        tx.put(&self.table, item, None);
-        match self.table.commit(tx).await {
-            Ok(()) => Ok(codes),
-            Err(e) if e.failed_at(active) => Err(inactive()),
-            Err(e) => Err(e.unexpected("generate backup codes")),
+        for attempt in 0..MAX_RACES {
+            let mut tx = Tx::new();
+            let active = Expr::new("attribute_exists(confirmed_at)");
+            let active = tx.check(&self.table, mfa_key(user_id), active);
+            let item = Item::new(codes_key(user_id), "mfa_codes").with("code_hashes", &hashes[..]);
+            tx.put(&self.table, item, None);
+            end_sign_ins(&self.table, &mut tx, user_key(user_id)).await?;
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(codes),
+                Err(e) if e.failed_at(active) => return Err(inactive()),
+                // Another event was first.
+                Err(TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("generate backup codes")),
+            }
         }
+        Err(lost_race("backup codes"))
     }
 
     async fn consume_backup_code(&self, user_id: Uuid, code: &str) -> Result<bool, Error> {
