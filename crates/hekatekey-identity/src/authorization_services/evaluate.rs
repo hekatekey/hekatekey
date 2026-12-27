@@ -937,9 +937,9 @@ fn within(policy: &Rule, caller: &Caller) -> Option<bool> {
         let known = matches!(key.as_str(), "nbf" | "noa")
             || TIME_PARTS.iter().any(|(part, _)| {
                 key == part
-                    || key
-                        .strip_suffix("End")
-                        .is_some_and(|prefix| prefix == *part && policy.settings.contains_key(*part))
+                    || key.strip_suffix("End").is_some_and(|prefix| {
+                        prefix == *part && policy.settings.contains_key(*part)
+                    })
             });
         if !known {
             return None;
