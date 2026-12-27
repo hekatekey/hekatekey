@@ -23,7 +23,7 @@
 //! otlp_endpoint = "http://127.0.0.1:4318/v1/traces"
 //! service_name = "hekatekey"
 //! sample_ratio = 1.0
-//! metrics_enabled = true
+//! metrics_enabled = false
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -140,7 +140,7 @@ pub struct TelemetrySection {
     /// Trace head-sampling ratio in `[0.0, 1.0]` (default `1.0`).
     #[serde(default)]
     pub sample_ratio: Option<f64>,
-    /// Whether to expose Prometheus/OpenMetrics at `GET /metrics` (default `true`).
+    /// Whether to expose Prometheus/OpenMetrics at `GET /metrics` (default `false`).
     #[serde(default)]
     pub metrics_enabled: Option<bool>,
 }
@@ -158,7 +158,7 @@ impl TelemetrySection {
     }
 
     pub fn metrics_enabled(&self) -> bool {
-        self.metrics_enabled.unwrap_or(true)
+        self.metrics_enabled.unwrap_or(false)
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -463,7 +463,7 @@ database_url = "postgres://localhost/hekatekey"
 otlp_endpoint = "https://otel.example.com/v1/traces"
 service_name = "hekatekey-prod"
 sample_ratio = 0.25
-metrics_enabled = false
+metrics_enabled = true
 "#,
         )
         .unwrap();
@@ -474,14 +474,14 @@ metrics_enabled = false
         );
         assert_eq!(t.service_name(), "hekatekey-prod");
         assert!((t.sample_ratio() - 0.25).abs() < f64::EPSILON);
-        assert!(!t.metrics_enabled());
+        assert!(t.metrics_enabled());
 
         let defaults = parse_config_file("[telemetry]\n").unwrap();
         let t = defaults.telemetry.expect("empty telemetry section");
         assert!(t.otlp_endpoint.is_none());
         assert_eq!(t.service_name(), "hekatekey");
         assert!((t.sample_ratio() - 1.0).abs() < f64::EPSILON);
-        assert!(t.metrics_enabled());
+        assert!(!t.metrics_enabled());
 
         assert!(parse_config_file("[telemetry]\nsample_ratio = 1.5\n").is_err());
         assert!(parse_config_file("[telemetry]\nsample_ratio = -0.1\n").is_err());

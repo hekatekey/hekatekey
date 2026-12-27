@@ -20,7 +20,13 @@ async fn request_id_auto_generated_preserved_and_echoed() {
     let Some(db) = database("obs_req_id").await else {
         return;
     };
-    let app = spawn(&db, json!({})).await;
+    let app = spawn_with_routes(
+        &db,
+        json!({}),
+        |state| state.with_metrics_enabled(true),
+        Default::default(),
+    )
+    .await;
     let http = reqwest::Client::new();
 
     // Absent X-Request-Id -> auto-generated UUIDv7 echoed in response.
@@ -87,7 +93,13 @@ async fn w3c_traceparent_and_prometheus_metrics_live_e2e() {
     };
     opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
 
-    let app = spawn(&db, json!({})).await;
+    let app = spawn_with_routes(
+        &db,
+        json!({}),
+        |state| state.with_metrics_enabled(true),
+        Default::default(),
+    )
+    .await;
     let http = reqwest::Client::new();
 
     // Sign up an owner and mint an API key for client_credentials.
@@ -208,17 +220,11 @@ async fn w3c_traceparent_and_prometheus_metrics_live_e2e() {
 }
 
 #[tokio::test]
-async fn metrics_endpoint_respects_metrics_enabled_false() {
+async fn metrics_endpoint_is_disabled_by_default() {
     let Some(db) = database("obs_metrics_off").await else {
         return;
     };
-    let app = spawn_with_routes(
-        &db,
-        json!({}),
-        |state| state.with_metrics_enabled(false),
-        Default::default(),
-    )
-    .await;
+    let app = spawn(&db, json!({})).await;
 
     let resp = reqwest::Client::new()
         .get(app.url("/metrics"))

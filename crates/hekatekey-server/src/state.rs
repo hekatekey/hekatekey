@@ -146,7 +146,7 @@ impl HekatekeyState {
             client_cas: Arc::new(hekatekey_identity::mtls::TrustAnchors::default()),
             root_key_consumers: Arc::new(Vec::new()),
             metrics: Arc::new(crate::telemetry::TelemetryMetrics::new()),
-            metrics_enabled: true,
+            metrics_enabled: false,
             storage: Arc::new(storage),
         }
     }

@@ -40,7 +40,7 @@ timeout_seconds = 30                   # default; for a whole send, not only for
 otlp_endpoint = "https://otel.example.com/v1/traces"  # OTLP/HTTP; without it, no trace is exported
 service_name = "hekatekey"             # default
 sample_ratio = 1.0                     # default; 0.0 to 1.0
-metrics_enabled = true                 # default; serves GET /metrics
+metrics_enabled = false                # default; set true to serve GET /metrics
 
 [outbound]                             # optional; see "Outbound connections"
 trusted_ca_paths = ["corporate-ca.pem", "ca.d"]           # relative to this file

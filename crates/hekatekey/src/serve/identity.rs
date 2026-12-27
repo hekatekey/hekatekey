@@ -73,7 +73,7 @@ pub async fn serve(
     let metrics_enabled = config
         .telemetry
         .as_ref()
-        .is_none_or(|t| t.metrics_enabled());
+        .is_some_and(|t| t.metrics_enabled());
     let mut state = HekatekeyState::with_storage(storage)
         .with_metrics_enabled(metrics_enabled)
         .with_outbound(outbound.clone());
