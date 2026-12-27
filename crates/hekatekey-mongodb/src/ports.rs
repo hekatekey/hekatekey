@@ -122,7 +122,7 @@ pub fn storage(db: Db) -> Storage {
         saml: Arc::new(MongoSamlStore::new(db.clone())),
         keycloak: Some(Arc::new(MongoKeycloakStore::new(db.clone()))),
         authorization_services: Some(Arc::new(MongoAuthorizationServicesStore::new(db.clone()))),
-        keycloak_importer: None,
+        keycloak_importer: Some(Arc::new(MongoKeycloakImporter::new(db.clone()))),
         installer: Arc::new(MongoInstaller::new(db.clone())),
         directories: Some(Arc::new(MongoDirectoryStore::new(db.clone()))),
         required_actions: Some(Arc::new(MongoRequiredActionStore::new(db.clone()))),

@@ -9,7 +9,7 @@ use hekatekey_identity::mfa::{
     check_totp_code, generate_backup_code_plaintext, generate_totp_enrollment, hash_backup_code,
     verify_backup_code_hash, MfaStore, TotpEnrollment,
 };
-use hekatekey_identity::totp_seed::TotpSeedKeeper;
+use hekatekey_identity::totp_seed::{TotpSeedKeeper, SEALED_PREFIX};
 use mongodb::bson::{doc, Bson, Document};
 use uuid::Uuid;
 
@@ -19,6 +19,7 @@ use crate::db::{db_error, micros, Db};
 use crate::transaction;
 use crate::tx::{Tx, TxError};
 use crate::value::{now, uuid, Fields};
+use futures_util::TryStreamExt;
 
 #[derive(Debug)]
 pub struct MongoMfaStore {
@@ -114,9 +115,49 @@ impl MfaStore for MongoMfaStore {
         self.seeds.install_key(key);
     }
 
-    /// Nothing to do: this store has only ever written sealed seeds.
+    /// Seal any unsealed TOTP seeds left by an offline Keycloak import.
     async fn seal_stored_seeds(&self) -> Result<u64, Error> {
-        Ok(0)
+        let mut cursor = self
+            .db
+            .collection::<Document>(MFA)
+            .find(doc! {})
+            .projection(doc! { "_id": 1, "secret_base32": 1 })
+            .await
+            .map_err(db_error)?;
+        let mut unsealed: Vec<Uuid> = Vec::new();
+        while let Some(doc) = cursor.try_next().await.map_err(db_error)? {
+            let secret = doc.text("secret_base32")?;
+            if !secret.starts_with(SEALED_PREFIX) {
+                unsealed.push(doc.uuid("_id")?);
+            }
+        }
+        let mut sealed_count = 0_u64;
+        for chunk in unsealed.chunks(30) {
+            let mut updated = 0_u64;
+            transaction!(&self.db, |tx| {
+                updated = 0;
+                for &user_id in chunk {
+                    let Some(doc) = tx.find(MFA, doc! { "_id": uuid(user_id) }).await? else {
+                        continue;
+                    };
+                    let secret = doc.text("secret_base32")?;
+                    if secret.starts_with(SEALED_PREFIX) {
+                        continue;
+                    }
+                    let sealed = self.seeds.seal(user_id, &secret)?;
+                    tx.update(
+                        MFA,
+                        uuid(user_id),
+                        doc! { "$set": { "secret_base32": sealed } },
+                    )
+                    .await?;
+                    updated += 1;
+                }
+                Ok(())
+            })?;
+            sealed_count += updated;
+        }
+        Ok(sealed_count)
     }
 
     #[tracing::instrument(skip(self), fields(%org_id, %user_id))]

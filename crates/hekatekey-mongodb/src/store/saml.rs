@@ -70,7 +70,7 @@ impl MongoSamlStore {
     }
 }
 
-fn url_name_value<'a>(org_and_name: &'a [&'a str]) -> Unique<'a> {
+pub(super) fn url_name_value<'a>(org_and_name: &'a [&'a str]) -> Unique<'a> {
     Unique {
         kind: "saml_url_name",
         value: org_and_name,
@@ -111,7 +111,11 @@ fn provider_from(document: &Document) -> Result<SamlIdentityProvider, Error> {
 }
 
 /// Delete a provider. Its links end with it. Returns their epoch.
-async fn delete_provider(tx: &mut Tx, org_id: Uuid, id: Uuid) -> Result<Option<Uuid>, TxError> {
+pub(super) async fn delete_provider(
+    tx: &mut Tx,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<Option<Uuid>, TxError> {
     let found = find_of_org(tx, SAML_IDENTITY_PROVIDERS, org_id, id).await?;
     let Some(found) = found else { return Ok(None) };
     let (org, alias) = (org_id.to_string(), found.text("alias")?.to_lowercase());
@@ -383,7 +387,109 @@ async fn rename(
     Ok(())
 }
 
-async fn delete_service_provider(tx: &mut Tx, org_id: Uuid, id: Uuid) -> Result<bool, TxError> {
+pub(super) async fn insert_provider_in_tx(
+    tx: &mut Tx,
+    input: &NewSamlIdentityProvider,
+) -> Result<SamlIdentityProvider, TxError> {
+    let (id, at) = (Uuid::now_v7(), micros(now()));
+    let document = doc! {
+        "_id": uuid(id),
+        "org_id": uuid(input.org_id),
+        "alias": &input.alias,
+        "display_name": &input.display_name,
+        "entity_id": &input.entity_id,
+        "sso_url": &input.sso_url,
+        "x509_certs_pem": &input.x509_certs_pem,
+        "name_id_format": &input.name_id_format,
+        "want_assertions_signed": input.want_assertions_signed,
+        "enabled": input.enabled,
+        "jit_provisioning": input.jit_provisioning,
+        "settings": json(&input.settings)?,
+        "metadata_valid_until": input.metadata_valid_until.map(micros),
+        "metadata_refresh_at": input.metadata_refresh_at.map(micros),
+        "metadata_signed": input.metadata_signed,
+        "epoch": uuid(Uuid::new_v4()),
+        "created_at": at,
+        "updated_at": at,
+    };
+    let created = provider_from(&document)?;
+    let (org, lower) = (input.org_id.to_string(), input.alias.to_lowercase());
+    require_org(tx, input.org_id).await?;
+    alias_value(&[&org, &lower])
+        .claim(tx, &id.to_string(), || alias_taken(&input.alias))
+        .await?;
+    let taken = || Error::bad_request("already exists: a SAML identity provider with this id");
+    tx.insert_new(SAML_IDENTITY_PROVIDERS, document, taken)
+        .await?;
+    Ok(created)
+}
+
+pub(super) async fn insert_service_provider_in_tx(
+    tx: &mut Tx,
+    input: &NewSamlServiceProvider,
+) -> Result<SamlServiceProvider, TxError> {
+    let (id, at) = (Uuid::now_v7(), micros(now()));
+    let document = doc! {
+        "_id": uuid(id),
+        "org_id": uuid(input.org_id),
+        "entity_id": &input.entity_id,
+        "acs_url": &input.acs_url,
+        "slo_url": &input.slo_url,
+        "sp_x509_cert_pem": &input.sp_x509_cert_pem,
+        "sign_response": input.sign_response,
+        "sign_assertion": input.sign_assertion,
+        "name_id_format": &input.name_id_format,
+        "enabled": input.enabled,
+        "settings": json(&input.settings)?,
+        "created_at": at,
+        "updated_at": at,
+    };
+    let created = service_provider_from(&document)?;
+    require_org(tx, input.org_id).await?;
+    rename(tx, input.org_id, id, None, Some(&created)).await?;
+    let taken = || Error::bad_request("already exists: a SAML service provider with this id");
+    tx.insert_new(SAML_SERVICE_PROVIDERS, document, taken)
+        .await?;
+    Ok(created)
+}
+
+pub(super) async fn replace_service_provider_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    client_id: Uuid,
+    input: &UpdateSamlServiceProvider,
+) -> Result<SamlServiceProvider, TxError> {
+    let fields = doc! {
+        "entity_id": &input.entity_id,
+        "acs_url": &input.acs_url,
+        "slo_url": &input.slo_url,
+        "sp_x509_cert_pem": &input.sp_x509_cert_pem,
+        "sign_response": input.sign_response,
+        "sign_assertion": input.sign_assertion,
+        "name_id_format": &input.name_id_format,
+        "enabled": input.enabled,
+        "settings": json(&input.settings)?,
+        "updated_at": micros(now()),
+    };
+    let found = find_of_org(tx, SAML_SERVICE_PROVIDERS, org_id, client_id).await?;
+    let Some(mut found) = found else {
+        return Err(Error::not_found("SAML service provider", client_id.to_string()).into());
+    };
+    let old = service_provider_from(&found)?;
+    found.extend(fields.clone());
+    let new = service_provider_from(&found)?;
+    rename(tx, org_id, client_id, Some(&old), Some(&new)).await?;
+    let set = doc! { "$set": fields, "$inc": { "rev": 1_i64 } };
+    tx.update(SAML_SERVICE_PROVIDERS, uuid(client_id), set)
+        .await?;
+    Ok(new)
+}
+
+pub(super) async fn delete_service_provider(
+    tx: &mut Tx,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<bool, TxError> {
     let found = find_of_org(tx, SAML_SERVICE_PROVIDERS, org_id, id).await?;
     let Some(found) = found else { return Ok(false) };
     let old = service_provider_from(&found)?;

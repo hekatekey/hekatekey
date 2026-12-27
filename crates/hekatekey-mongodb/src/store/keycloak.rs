@@ -322,7 +322,7 @@ fn mail_server_from(document: &Document) -> Result<Option<RealmMailServer>, Erro
 
 /// Apply a partial `$set` / `$unset` update to [`REALM_SETTINGS`] inside `tx`,
 /// inserting the document if absent without overwriting sibling fields.
-async fn update_realm_settings(
+pub(super) async fn update_realm_settings(
     tx: &mut Tx,
     org_id: Uuid,
     set: Document,
@@ -344,6 +344,501 @@ async fn update_realm_settings(
         let mut document = set;
         document.insert("_id", uuid(org_id));
         tx.insert_missing(REALM_SETTINGS, document).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn set_realm_mail_server_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    mail: Option<&RealmMailServer>,
+) -> Result<(), TxError> {
+    match mail {
+        Some(mail) => {
+            let fields = json(&Value::Object(mail.fields.clone()))?;
+            let password = mail
+                .password
+                .as_ref()
+                .map(sealed_document)
+                .map(mongodb::bson::Bson::Document)
+                .unwrap_or(mongodb::bson::Bson::Null);
+            update_realm_settings(
+                tx,
+                org_id,
+                doc! { "mail_server": { "fields": fields, "password": password } },
+                None,
+            )
+            .await
+        }
+        None => update_realm_settings(tx, org_id, doc! {}, Some(doc! { "mail_server": "" })).await,
+    }
+}
+
+/// Seed `realm-management` and its built-in admin roles inside `tx`, returning
+/// the map of role name -> role id.
+pub(super) async fn seed_realm_management_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+) -> Result<BTreeMap<&'static str, Uuid>, TxError> {
+    let client_id = realm_management_client_id(org_id);
+    let empty_attrs = json(&Value::Object(Map::new()))?;
+    ensure_roles_client(tx, org_id, &client_id, REALM_MANAGEMENT).await?;
+    let at = micros(now());
+    let mut ids: BTreeMap<&'static str, Uuid> = BTreeMap::new();
+    let mut present = HashSet::with_capacity(AdminRole::ALL.len());
+    for role in AdminRole::ALL {
+        let role_id = role.id(org_id);
+        if tx
+            .find(KEYCLOAK_ROLES, doc! { "_id": uuid(role_id) })
+            .await?
+            .is_some()
+        {
+            present.insert(role_id);
+            ids.insert(role.name(), role_id);
+        } else if let Some(owner) =
+            role_name_owner(tx, org_id, Some(&client_id), role.name()).await?
+        {
+            let existing_id = Uuid::parse_str(&owner)
+                .map_err(|_| Error::Database("the owner of a unique keycloak_role".into()))?;
+            present.insert(existing_id);
+            ids.insert(role.name(), existing_id);
+        } else {
+            claim_role_name(tx, org_id, Some(&client_id), role.name(), role_id).await?;
+            tx.insert_missing(
+                KEYCLOAK_ROLES,
+                doc! {
+                    "_id": uuid(role_id),
+                    "org_id": uuid(org_id),
+                    "client_id": &client_id,
+                    "name": role.name(),
+                    "description": format!("${{role_{}}}", role.name()),
+                    "attributes": &empty_attrs,
+                    "instance_id": uuid(Uuid::new_v4()),
+                    "created_at": at,
+                },
+            )
+            .await?;
+            present.insert(role_id);
+            ids.insert(role.name(), role_id);
+        }
+    }
+    for role in AdminRole::ALL {
+        let role_id = role.id(org_id);
+        if !present.contains(&role_id) {
+            continue;
+        }
+        for child in role.composites() {
+            let child_id = child.id(org_id);
+            if !present.contains(&child_id) {
+                continue;
+            }
+            let id = composite_id(role_id, child_id);
+            tx.put(
+                KEYCLOAK_ROLE_COMPOSITES,
+                &id,
+                doc! {
+                    "_id": &id,
+                    "org_id": uuid(org_id),
+                    "parent_id": uuid(role_id),
+                    "child_id": uuid(child_id),
+                },
+            )
+            .await?;
+        }
+    }
+    Ok(ids)
+}
+
+/// Look up the Hekatekey `client_id` for a Keycloak `clientId` inside `tx`.
+pub(super) async fn hekatekey_client_id_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    keycloak_client_id: &str,
+) -> Result<Option<String>, TxError> {
+    let org = org_id.to_string();
+    let val = [org.as_str(), keycloak_client_id];
+    let Some(owner) = name_value(&val).owner_in(tx).await? else {
+        return Ok(None);
+    };
+    if tx
+        .find(
+            OAUTH_CLIENTS,
+            doc! { "_id": &owner, "org_id": uuid(org_id) },
+        )
+        .await?
+        .is_some()
+    {
+        return Ok(Some(owner));
+    }
+    Ok(None)
+}
+
+/// Bind `keycloak_client_id` to `client_id` inside `tx`. Returns `false` if
+/// another client in `org_id` already holds that name.
+pub(super) async fn set_keycloak_client_id_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    keycloak_client_id: &str,
+    client_id: &str,
+) -> Result<bool, TxError> {
+    let Some(client) = tx
+        .find(
+            OAUTH_CLIENTS,
+            doc! { "_id": client_id, "org_id": uuid(org_id) },
+        )
+        .await?
+    else {
+        return Ok(false);
+    };
+    let old = client.opt_text("keycloak_client_id")?;
+    if old.as_deref() == Some(keycloak_client_id) {
+        return Ok(true);
+    }
+    let org = org_id.to_string();
+    if keycloak_client_id != client_id {
+        let new_val = [org.as_str(), keycloak_client_id];
+        match name_value(&new_val).owner_in(tx).await? {
+            Some(owner) if owner != client_id => return Ok(false),
+            Some(_) => {}
+            None => {
+                if !name_value(&new_val).try_claim(tx, client_id).await? {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    if let Some(old_name) = old {
+        if old_name != client_id {
+            let old_val = [org.as_str(), old_name.as_str()];
+            name_value(&old_val).release(tx, client_id).await?;
+        }
+    }
+    tx.update(
+        OAUTH_CLIENTS,
+        client_id,
+        doc! { "$set": { "keycloak_client_id": keycloak_client_id } },
+    )
+    .await?;
+    Ok(true)
+}
+
+/// Upsert a Keycloak role inside `tx`, returning its `role_id`.
+pub(super) async fn upsert_role_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    client_id: Option<&str>,
+    name: &str,
+    description: Option<&str>,
+    attributes: &Value,
+) -> Result<Uuid, TxError> {
+    let encoded_attrs = json(attributes)?;
+    if let Some(owner) = role_name_owner(tx, org_id, client_id, name).await? {
+        let role_id = Uuid::parse_str(&owner)
+            .map_err(|_| Error::Database("the owner of a unique keycloak_role".into()))?;
+        tx.update(
+            KEYCLOAK_ROLES,
+            uuid(role_id),
+            doc! { "$set": { "description": description, "attributes": &encoded_attrs } },
+        )
+        .await?;
+        return Ok(role_id);
+    }
+    let role_id = Uuid::now_v7();
+    claim_role_name(tx, org_id, client_id, name, role_id).await?;
+    tx.insert_missing(
+        KEYCLOAK_ROLES,
+        doc! {
+            "_id": uuid(role_id),
+            "org_id": uuid(org_id),
+            "client_id": client_id,
+            "name": name,
+            "description": description,
+            "attributes": &encoded_attrs,
+            "instance_id": uuid(Uuid::new_v4()),
+            "created_at": micros(now()),
+        },
+    )
+    .await?;
+    Ok(role_id)
+}
+
+/// Replace all composite children of `parent_id` inside `tx`.
+pub(super) async fn replace_role_composites_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    parent_id: Uuid,
+    children: &[Uuid],
+) -> Result<(), TxError> {
+    tx.delete(
+        KEYCLOAK_ROLE_COMPOSITES,
+        doc! { "org_id": uuid(org_id), "parent_id": uuid(parent_id) },
+    )
+    .await?;
+    for &child_id in children {
+        if child_id == parent_id {
+            continue;
+        }
+        let id = composite_id(parent_id, child_id);
+        tx.put(
+            KEYCLOAK_ROLE_COMPOSITES,
+            &id,
+            doc! {
+                "_id": &id,
+                "org_id": uuid(org_id),
+                "parent_id": uuid(parent_id),
+                "child_id": uuid(child_id),
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Add a role mapping inside `tx` (idempotent).
+pub(super) async fn put_role_mapping_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    holder: RoleHolder,
+    role_id: Uuid,
+) -> Result<(), TxError> {
+    let (_, kind, holder_id) = holder_parts(holder);
+    let id = role_mapping_id(holder, role_id);
+    tx.put(
+        KEYCLOAK_ROLE_MAPPINGS,
+        &id,
+        doc! {
+            "_id": &id,
+            "org_id": uuid(org_id),
+            "holder_kind": kind,
+            "holder_id": uuid(holder_id),
+            "role_id": uuid(role_id),
+        },
+    )
+    .await
+}
+
+/// Find the service account of `client_id` inside `tx`.
+pub(super) async fn service_account_of_client_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    client_id: &str,
+) -> Result<Option<ServiceAccount>, TxError> {
+    let val = [client_id];
+    let Some(owner) = service_account_client_value(&val).owner_in(tx).await? else {
+        return Ok(None);
+    };
+    let user_id = Uuid::parse_str(&owner)
+        .map_err(|_| Error::Database("the owner of a unique service_account_client".into()))?;
+    let Some(doc) = tx
+        .find(
+            SERVICE_ACCOUNTS,
+            doc! { "_id": uuid(user_id), "org_id": uuid(org_id) },
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(service_account_from(&doc)?))
+}
+
+/// Whether `username` is already taken by a service account in `org_id` inside `tx`.
+pub(super) async fn service_account_username_taken_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    username: &str,
+) -> Result<bool, TxError> {
+    let org = org_id.to_string();
+    let val = [org.as_str(), username];
+    Ok(service_account_username_value(&val)
+        .owner_in(tx)
+        .await?
+        .is_some())
+}
+
+/// Create a service account inside `tx`.
+pub(super) async fn create_service_account_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    account: &ServiceAccount,
+) -> Result<(), TxError> {
+    let attributes = json(&account.attributes)?;
+    let owner = account.user_id.to_string();
+    let org = org_id.to_string();
+    service_account_client_value(&[account.client_id.as_str()])
+        .claim(tx, &owner, taken_error)
+        .await?;
+    service_account_username_value(&[org.as_str(), account.username.as_str()])
+        .claim(tx, &owner, taken_error)
+        .await?;
+    tx.insert_new(
+        SERVICE_ACCOUNTS,
+        doc! {
+            "_id": uuid(account.user_id),
+            "org_id": uuid(org_id),
+            "client_id": &account.client_id,
+            "username": &account.username,
+            "enabled": account.enabled,
+            "first_name": &account.first_name,
+            "last_name": &account.last_name,
+            "attributes": &attributes,
+            "instance_id": uuid(Uuid::new_v4()),
+            "created_at": micros(account.created_at),
+        },
+        taken_error,
+    )
+    .await
+}
+
+/// Update a service account inside `tx`.
+pub(super) async fn update_service_account_in_tx(
+    tx: &mut Tx,
+    account: &ServiceAccount,
+) -> Result<(), TxError> {
+    let attributes = json(&account.attributes)?;
+    tx.update(
+        SERVICE_ACCOUNTS,
+        uuid(account.user_id),
+        doc! {
+            "$set": {
+                "enabled": account.enabled,
+                "first_name": &account.first_name,
+                "last_name": &account.last_name,
+                "attributes": &attributes,
+            }
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Add a service account to a group inside `tx`.
+pub(super) async fn add_service_account_group_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    user_id: Uuid,
+    group_id: Uuid,
+) -> Result<(), TxError> {
+    let id = service_account_group_id(user_id, group_id);
+    tx.put(
+        SERVICE_ACCOUNT_GROUPS,
+        &id,
+        doc! {
+            "_id": &id,
+            "org_id": uuid(org_id),
+            "user_id": uuid(user_id),
+            "group_id": uuid(group_id),
+        },
+    )
+    .await
+}
+
+/// Delete a role by `role_id` inside `tx`, returning `true` if deleted.
+pub(super) async fn delete_role_by_id_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    role_id: Uuid,
+) -> Result<bool, TxError> {
+    let Some(role) = tx
+        .find(
+            KEYCLOAK_ROLES,
+            doc! { "_id": uuid(role_id), "org_id": uuid(org_id) },
+        )
+        .await?
+    else {
+        return Ok(false);
+    };
+    delete_role_in(tx, org_id, &role).await?;
+    Ok(true)
+}
+
+/// Write a realm's client scopes (and mark `client_scopes_seeded = true`) inside `tx`.
+pub(super) async fn write_realm_scopes_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    scopes: &[hekatekey_identity::keycloak_contents::NewScope],
+) -> Result<(), TxError> {
+    update_realm_settings(tx, org_id, doc! { "client_scopes_seeded": true }, None).await?;
+    let org = org_id.to_string();
+    for scope in scopes {
+        let scope_id = Uuid::now_v7();
+        let val = [org.as_str(), scope.name.as_str()];
+        scope_name_value(&val)
+            .claim(tx, &scope_id.to_string(), taken_error)
+            .await?;
+        let repr = json(&scope.representation)?;
+        tx.insert_missing(
+            CLIENT_SCOPES,
+            doc! {
+                "_id": uuid(scope_id),
+                "org_id": uuid(org_id),
+                "name": &scope.name,
+                "representation": &repr,
+                "instance_id": uuid(Uuid::new_v4()),
+                "created_at": micros(now()),
+            },
+        )
+        .await?;
+        if let Some(optional) = scope.optional {
+            let id = default_scope_id(org_id, scope_id);
+            tx.put(
+                REALM_DEFAULT_SCOPES,
+                &id,
+                doc! {
+                    "_id": &id,
+                    "org_id": uuid(org_id),
+                    "scope_id": uuid(scope_id),
+                    "optional": optional,
+                },
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Link a client's scopes by name inside `tx` and mark `client_scopes_initialized = true`.
+pub(super) async fn write_client_scopes_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    client_id: &str,
+    scopes: &hekatekey_identity::keycloak_contents::ScopeNames,
+) -> Result<(), TxError> {
+    tx.update(
+        OAUTH_CLIENTS,
+        client_id,
+        doc! { "$set": { "client_scopes_initialized": true } },
+    )
+    .await?;
+    let all = tx
+        .list(CLIENT_SCOPES, doc! { "org_id": uuid(org_id) })
+        .await?;
+    let by_name: HashMap<String, Uuid> = all
+        .iter()
+        .map(|d| Ok((d.text("name")?, d.uuid("_id")?)))
+        .collect::<Result<_, Error>>()?;
+    for (names, optional) in [(&scopes.default, false), (&scopes.optional, true)] {
+        for name in names {
+            if let Some(&scope_id) = by_name.get(name) {
+                let id = client_scope_link_id(client_id, scope_id);
+                if tx
+                    .find(CLIENT_SCOPE_LINKS, doc! { "_id": &id })
+                    .await?
+                    .is_none()
+                {
+                    tx.insert_missing(
+                        CLIENT_SCOPE_LINKS,
+                        doc! {
+                            "_id": &id,
+                            "org_id": uuid(org_id),
+                            "client_id": client_id,
+                            "scope_id": uuid(scope_id),
+                            "optional": optional,
+                        },
+                    )
+                    .await?;
+                }
+            }
+        }
     }
     Ok(())
 }
