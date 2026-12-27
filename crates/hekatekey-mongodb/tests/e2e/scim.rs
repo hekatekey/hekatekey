@@ -816,7 +816,7 @@ async fn scim_tokens_and_member_lookups_are_read_linearizable() {
         })
         .map(|event| event.command.get_str("find").unwrap())
         .collect();
-    for expected in ["users", "organizations", "platform_admins"] {
+    for expected in ["users", "organizations", "memberships", "platform_admins"] {
         assert!(
             confirmed.contains(&expected),
             "missing linearizable confirmation on {expected}: {confirmed:?}"

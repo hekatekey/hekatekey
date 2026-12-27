@@ -848,15 +848,18 @@ impl ScimStore for MongoScimStore {
                 Ok(Some((rev, allowed)))
             })?;
             // Confirm linearizably that the account did not gain another
-            // membership (check_join touches USERS.rev), was not deleted or
-            // promoted to platform admin, and the organization is still live.
-            let (user_after, org_after, admin_after): (
+            // membership (check_join touches USERS.rev), was not removed from
+            // this organization, deleted or promoted to platform admin, and
+            // that the organization is still live.
+            let (user_after, org_after, member_after, admin_after): (
+                Option<Document>,
                 Option<Document>,
                 Option<Document>,
                 Option<Document>,
             ) = tokio::try_join!(
                 self.db.authorizing_read(USERS, uuid(user_id)),
                 self.db.authorizing_read(ORGANIZATIONS, uuid(org_id)),
+                self.db.authorizing_read(MEMBERSHIPS, id.as_str()),
                 self.db.authorizing_read(PLATFORM_ADMINS, uuid(user_id)),
             )?;
             match (snapshot, user_after) {
@@ -864,7 +867,10 @@ impl ScimStore for MongoScimStore {
                 (Some((rev_before, allowed)), Some(user))
                     if user.opt("rev", Bson::as_i64)?.unwrap_or(0) == rev_before =>
                 {
-                    return Ok(allowed && org_after.is_some() && admin_after.is_none());
+                    return Ok(allowed
+                        && org_after.is_some()
+                        && member_after.is_some()
+                        && admin_after.is_none());
                 }
                 _ => {
                     left -= 1;
