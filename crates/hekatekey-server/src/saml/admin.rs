@@ -278,21 +278,21 @@ pub struct UpdateSamlClientRequest {
 // ── IdP provider resolution helper ───────────────────────────────────────
 
 /// What a create or an update says about the provider.
-struct ProviderInput {
-    display_name: String,
-    metadata_xml: Option<String>,
-    entity_id: Option<String>,
-    sso_url: Option<String>,
-    x509_certs_pem: Option<Vec<String>>,
-    name_id_format: Option<String>,
-    want_assertions_signed: bool,
-    enabled: bool,
-    jit_provisioning: bool,
-    link_by_email: bool,
-    allow_idp_initiated: bool,
-    group_mappings: Vec<SamlGroupMapping>,
-    metadata_url: Option<String>,
-    metadata_certificate_pem: Option<String>,
+pub(crate) struct ProviderInput {
+    pub display_name: String,
+    pub metadata_xml: Option<String>,
+    pub entity_id: Option<String>,
+    pub sso_url: Option<String>,
+    pub x509_certs_pem: Option<Vec<String>>,
+    pub name_id_format: Option<String>,
+    pub want_assertions_signed: bool,
+    pub enabled: bool,
+    pub jit_provisioning: bool,
+    pub link_by_email: bool,
+    pub allow_idp_initiated: bool,
+    pub group_mappings: Vec<SamlGroupMapping>,
+    pub metadata_url: Option<String>,
+    pub metadata_certificate_pem: Option<String>,
 }
 
 fn given(value: Option<String>) -> Option<String> {
@@ -443,8 +443,35 @@ async fn prepare(
     })
 }
 
+/// The provider `input` describes, to create in `org_id`.
+pub(crate) async fn new_provider(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    alias: &str,
+    input: ProviderInput,
+) -> Result<NewSamlIdentityProvider, ApiError> {
+    let alias = validate_alias(alias).map_err(|e| bad_request(e.to_string()))?;
+    let fields = prepare(state, org_id, input, None).await?;
+    Ok(NewSamlIdentityProvider {
+        org_id,
+        alias,
+        display_name: fields.display_name,
+        entity_id: fields.entity_id,
+        sso_url: fields.sso_url,
+        x509_certs_pem: fields.x509_certs_pem,
+        name_id_format: fields.name_id_format,
+        want_assertions_signed: fields.want_assertions_signed,
+        enabled: fields.enabled,
+        jit_provisioning: fields.jit_provisioning,
+        settings: fields.settings,
+        metadata_valid_until: fields.metadata_valid_until,
+        metadata_refresh_at: fields.metadata_refresh_at,
+        metadata_signed: fields.metadata_signed,
+    })
+}
+
 /// What the audit log keeps of a provider: what decides who signs in.
-pub(super) fn audited(provider: &SamlIdentityProvider) -> serde_json::Value {
+pub(crate) fn audited(provider: &SamlIdentityProvider) -> serde_json::Value {
     let settings = &provider.settings;
     let certificates: Vec<String> = provider
         .x509_certs_pem
@@ -522,7 +549,7 @@ pub async fn create_saml_provider(
     Json(body): Json<CreateSamlProviderRequest>,
 ) -> Result<(StatusCode, Json<SamlProviderView>), ApiError> {
     require_saml_manager(&user)?;
-    let alias = validate_alias(&body.alias).map_err(|e| bad_request(e.to_string()))?;
+    let alias = body.alias;
     let input = ProviderInput {
         display_name: body.display_name,
         metadata_xml: body.metadata_xml,
@@ -539,26 +566,11 @@ pub async fn create_saml_provider(
         metadata_url: body.metadata_url,
         metadata_certificate_pem: body.metadata_certificate_pem,
     };
-    let fields = prepare(&state, user.org_id, input, None).await?;
+    let provider = new_provider(&state, user.org_id, &alias, input).await?;
     let created = state
         .saml
         .store
-        .create_provider(&NewSamlIdentityProvider {
-            org_id: user.org_id,
-            alias,
-            display_name: fields.display_name,
-            entity_id: fields.entity_id,
-            sso_url: fields.sso_url,
-            x509_certs_pem: fields.x509_certs_pem,
-            name_id_format: fields.name_id_format,
-            want_assertions_signed: fields.want_assertions_signed,
-            enabled: fields.enabled,
-            jit_provisioning: fields.jit_provisioning,
-            settings: fields.settings,
-            metadata_valid_until: fields.metadata_valid_until,
-            metadata_refresh_at: fields.metadata_refresh_at,
-            metadata_signed: fields.metadata_signed,
-        })
+        .create_provider(&provider)
         .await
         .map_err(|e| {
             if e.status_code() == 400 {

@@ -504,8 +504,8 @@ async fn finish_participant(state: &HekatekeyState, id: Uuid) -> Result<(), ApiE
 }
 
 /// A Service Provider's `LogoutRequest`. It ends sessions it signed the user
-/// in to, and no other: the one it names, if signed; the browser's, if named,
-/// or if signed for the user signed in there.
+/// in to, and no other: those it names, if signed, by their index or the
+/// user's name; the browser's, if named by its index.
 pub(super) async fn requested(
     state: &HekatekeyState,
     idp: &IdentityProvider,
@@ -579,10 +579,7 @@ async fn conclude(
             Here::Stays => open = true,
             // Without an index only the name says whose sessions. Who did
             // not sign learns nothing about them.
-            Here::Nobody if named.session_indexes.is_empty() => {
-                open = !named.signed || is_signed_in(state, sp, &named.name_id).await?;
-            }
-            Here::Nobody => {}
+            Here::Nobody => open |= !named.signed && named.session_indexes.is_empty(),
         }
     }
     if sessions.is_empty() {
@@ -599,18 +596,6 @@ async fn conclude(
         LogoutStatus::Success
     };
     leave(state, ctx, headers, sp, sessions, asker, status).await
-}
-
-async fn is_signed_in(
-    state: &HekatekeyState,
-    sp: &SamlServiceProvider,
-    name_id: &str,
-) -> Result<bool, ApiError> {
-    let store = &state.saml.store;
-    store
-        .is_signed_in(sp.org_id, sp.id, name_id)
-        .await
-        .map_err(|e| internal_error("looking up a SAML session", e))
 }
 
 async fn check_first_use(
@@ -633,23 +618,31 @@ async fn check_first_use(
         .ok_or_else(|| refused("this LogoutRequest was already used"))
 }
 
-/// The sessions `sp` names by an index it knows, signed out of by nobody yet.
+/// The sessions `sp` names, signed out of by nobody yet: the user's by an
+/// index it knows or, in a signed request without any, all it signed the user
+/// in to (SAML Core §3.7.3.2).
 async fn named_sessions(
     state: &HekatekeyState,
     sp: &SamlServiceProvider,
     named: &Named,
 ) -> Result<Vec<BrowserSession>, ApiError> {
-    let mut sessions: Vec<BrowserSession> = Vec::new();
+    let failed = |e| internal_error("looking up a SAML session", e);
+    let store = &state.saml.store;
+    let mut found = Vec::new();
     for index in &named.session_indexes {
-        let found = state
-            .saml
-            .store
-            .participant_by_index(sp.org_id, sp.id, index)
-            .await
-            .map_err(|e| internal_error("looking up a SAML session", e))?;
-        if let Some(found) = found {
-            let id = found.participant.session_id;
-            sessions.extend(interaction::session_to_end(state, id).await?);
+        let known = store.participant_by_index(sp.org_id, sp.id, index).await;
+        found.extend(known.map_err(failed)?);
+    }
+    if named.signed && named.session_indexes.is_empty() {
+        let known = store
+            .participants_by_name_id(sp.org_id, sp.id, &named.name_id)
+            .await;
+        found = known.map_err(failed)?;
+    }
+    let mut sessions = Vec::new();
+    for known in found.into_iter().map(|found| found.participant) {
+        if known.name_id == named.name_id {
+            sessions.extend(interaction::session_to_end(state, known.session_id).await?);
         }
     }
     Ok(sessions)
@@ -687,9 +680,10 @@ async fn session_here(
         .iter()
         .map(|found| &found.participant)
         .find(|known| known.sp_id == sp.id)
+        .filter(|known| known.name_id == named.name_id)
         .is_some_and(|known| {
             if named.session_indexes.is_empty() {
-                named.signed && known.name_id == named.name_id
+                named.signed
             } else {
                 named.session_indexes.contains(&known.session_index)
             }

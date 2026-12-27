@@ -256,7 +256,7 @@ pub fn check_session_limits(
 pub fn apply(body: &Map<String, Value>, base: ClientParts) -> Result<ClientParts, Refusal> {
     let ClientParts {
         metadata: base,
-        mut extras,
+        extras,
         mut policy,
     } = base;
     let mut attributes = attributes(&base, &extras, &policy);
@@ -412,31 +412,44 @@ pub fn apply(body: &Map<String, Value>, base: ClientParts) -> Result<ClientParts
         policy.web_origins = origins(raw).map_err(Refusal::invalid)?;
     }
 
+    let extras = kept_fields(body, attributes, &metadata, extras);
+    Ok(ClientParts {
+        metadata,
+        extras,
+        policy,
+    })
+}
+
+/// The fields of `body`, over the ones `kept` before, and those of its
+/// `attributes` that `metadata` has no place for.
+pub(crate) fn kept_fields(
+    body: &Map<String, Value>,
+    mut attributes: Map<String, Value>,
+    metadata: &Map<String, Value>,
+    mut kept: Map<String, Value>,
+) -> Map<String, Value> {
     for key in EXTRA_KEYS {
         match body.get(*key) {
             Some(Value::Null) => {
-                extras.remove(*key);
+                kept.remove(*key);
             }
             Some(value) => {
-                extras.insert((*key).to_string(), value.clone());
+                kept.insert((*key).to_string(), value.clone());
             }
             None => {}
         }
     }
+    let public = metadata.get("token_endpoint_auth_method") == Some(&json!("none"));
     // Only what has no other home, and a `+` that follows the redirect URIs.
-    let in_force = attributes_of(&metadata);
+    let in_force = attributes_of(metadata);
     attributes.retain(|name, value| match name.as_str() {
         POST_LOGOUT_REDIRECT_URIS => value.as_str().is_some_and(|v| v.contains('+')),
         PKCE_METHOD => public,
         name if keycloak_realm::is_client_lifetime(name) => false,
         _ => !in_force.contains_key(name),
     });
-    extras.insert("attributes".into(), Value::Object(attributes));
-    Ok(ClientParts {
-        metadata,
-        extras,
-        policy,
-    })
+    kept.insert("attributes".into(), Value::Object(attributes));
+    kept
 }
 
 pub fn is_valid_client_id(raw: &str) -> bool {

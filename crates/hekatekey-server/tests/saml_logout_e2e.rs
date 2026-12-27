@@ -22,7 +22,7 @@ use hekatekey_server::testing::oidc::{
 use hekatekey_server::testing::saml::{posted, signer, SamlRealm, Sp, ENDPOINT};
 use hekatekey_server::testing::scim::{provision, send};
 use hekatekey_server::testing::tls::{Route, TestHttps};
-use hekatekey_server::testing::{database, spawn, Failing, Record, Stored as _};
+use hekatekey_server::testing::{database, spawn, App, Failing, Record, Stored as _};
 use hekatekey_server::HekatekeyState;
 use serde_json::json;
 
@@ -41,6 +41,15 @@ macro_rules! realm {
 /// A form with a signed message.
 fn form(message: &SamlMessage, sp: &Sp, field: &str) -> Vec<(String, String)> {
     vec![(field.into(), message.post(&sp.key).unwrap())]
+}
+
+/// `sp`'s request for the sessions of `name`, whichever they are.
+fn nameless(sp: &Sp, app: &App, name: &str) -> SamlMessage {
+    let mut request = sp.logout_request(app, name, "x");
+    let element = "<samlp:SessionIndex>x</samlp:SessionIndex>";
+    assert!(request.xml.contains(element));
+    request.xml = request.xml.replace(element, "");
+    request
 }
 
 /// The URL a redirect sends the browser to, with its message.
@@ -261,17 +270,12 @@ async fn a_logout_request_ends_only_sessions_its_sender_signed_in_to() {
     let request = a.logout_request(app, &name, "_another");
     denied(&send(&a, &request).await, &a, &request.id);
     assert!(realm.signed_in(&browser).await);
-    // From another browser it is known by the name alone.
-    let nameless = |index: &str| {
-        let mut request = a.logout_request(app, &name, "x");
-        let element = "<samlp:SessionIndex>x</samlp:SessionIndex>";
-        assert!(request.xml.contains(element));
-        request.xml = request.xml.replace(element, index);
-        request
-    };
-    let away = nameless("");
-    let url = away.redirect(&app.url(ENDPOINT), None, &a.key).unwrap();
-    denied(&Browser::new(app).get(&url).await, &a, &away.id);
+    // An index is of the user it was given for, and a name of whom B knows.
+    let request = a.logout_request(app, "somebody@else.test", &index);
+    denied(&send(&a, &request).await, &a, &request.id);
+    let request = nameless(&b, app, &name);
+    denied(&send(&b, &request).await, &b, &request.id);
+    assert!(realm.signed_in(&browser).await);
     // The same request does not count twice.
     assert_eq!(send(&a, &request).await.status, 400);
 
@@ -285,7 +289,7 @@ async fn a_logout_request_ends_only_sessions_its_sender_signed_in_to() {
     let unsigned = encode_redirect_binding(&to, &request.xml, None).unwrap();
     denied(&here.get(&unsigned).await, &a, &request.id);
     assert!(realm.signed_in(&browser).await);
-    let unnamed = nameless("");
+    let unnamed = nameless(&a, app, &name);
     let unsigned = encode_redirect_binding(&to, &unnamed.xml, None).unwrap();
     denied(&browser.get(&unsigned).await, &a, &unnamed.id);
     assert!(realm.signed_in(&browser).await);
@@ -303,22 +307,26 @@ async fn a_logout_request_ends_only_sessions_its_sender_signed_in_to() {
     // Over is over, however often it is asked for.
     let request = a.logout_request(app, &name, &index);
     assert!(answered(&send(&a, &request).await, &a, &request.id));
-    let request = nameless("");
+    let request = nameless(&a, app, &name);
     assert!(answered(&send(&a, &request).await, &a, &request.id));
 
-    // By the user's own identifier, in their browser, once it is back with
-    // its cookie.
-    let mine = realm.sign_in(&browser, &a).await;
-    let mut request = a.logout_request(app, &mine.name_id, "x");
-    let of_session = "<samlp:SessionIndex>x</samlp:SessionIndex>";
-    assert!(request.xml.contains(of_session));
-    request.xml = request.xml.replace(of_session, "");
+    // Without an index it is about every session of the user's at A,
+    // whichever browser brings it.
+    let (elsewhere, at_b) = (Browser::new(app), Browser::new(app));
+    realm.sign_in(&browser, &a).await;
+    realm.sign_in(&elsewhere, &a).await;
+    realm.sign_in(&at_b, &b).await;
+    let request = nameless(&a, app, &name);
+    let page = send(&a, &request).await;
+    assert!(answered(&page, &a, &request.id));
+    assert!(!realm.signed_in(&browser).await);
+    assert!(!realm.signed_in(&elsewhere).await);
+    assert!(realm.signed_in(&at_b).await);
+    realm.sign_in(&browser, &a).await;
+    let request = nameless(&a, app, &name);
     let page = here
         .post_form(ENDPOINT, &form(&request, &a, "SAMLRequest"))
         .await;
-    assert_eq!(page.status, 303, "{}", page.body);
-    assert!(realm.signed_in(&browser).await);
-    let page = browser.get(&page.location().unwrap()).await;
     assert!(answered(&page, &a, &request.id));
     assert!(!realm.signed_in(&browser).await);
 

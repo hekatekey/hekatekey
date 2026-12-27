@@ -250,8 +250,14 @@ pub trait SamlSessionStore: Send + Sync {
         session_index: &str,
     ) -> Result<Option<SamlParticipant>, Error>;
 
-    /// Whether `sp_id` knows someone with an open session as `name_id`.
-    async fn is_signed_in(&self, org_id: Uuid, sp_id: Uuid, name_id: &str) -> Result<bool, Error>;
+    /// `sp_id`'s participants in the sessions of whom it knows as `name_id`
+    /// that nobody signed out of, those past their limits too.
+    async fn participants_by_name_id(
+        &self,
+        org_id: Uuid,
+        sp_id: Uuid,
+        name_id: &str,
+    ) -> Result<Vec<SamlParticipant>, Error>;
 
     /// Session `to` takes the place of `from`: its participants are now
     /// `to`'s, and keep the index they know.

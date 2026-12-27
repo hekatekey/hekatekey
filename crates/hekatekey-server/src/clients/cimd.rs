@@ -7,6 +7,8 @@
 //! - Disabled by default (`clients.metadataDocuments.enabled`).
 //! - The domain policy (global, or an organization's override) is checked
 //!   before the cache, so tightening it takes effect at once.
+//! - A `sector_identifier_uri` is fetched too and must list every redirect
+//!   URI, as at registration.
 //! - Only valid documents are cached; an error status, a timeout, a
 //!   non-JSON or invalid document is never cached, so the next request
 //!   fetches again.
@@ -25,6 +27,7 @@ use hekatekey_identity::oauth_client::{OAuthClient, RegistrationPolicy};
 use serde_json::Value;
 
 use super::fetch::{get_json, FetchError, FetchLimits, Fetcher};
+use super::registration::confirm_sector;
 use super::settings::ClientSettings;
 
 /// Past this many cached documents, expired entries are dropped, then the
@@ -75,6 +78,13 @@ impl CimdResolver {
             .await
             .map_err(|e: FetchError| CimdError::Fetch(e.to_string()))?;
         let client = validate_document(&url, &document, policy, Utc::now())?;
+        confirm_sector(
+            fetcher,
+            &client.metadata,
+            settings.metadata_document_timeout,
+        )
+        .await
+        .map_err(|e| CimdError::InvalidDocument(e.description))?;
         if let Some(lifetime) = cache_lifetime(
             response.cache_control.as_deref(),
             &settings.metadata_document_cache,

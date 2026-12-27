@@ -54,6 +54,7 @@ pub mod password_reset;
 pub mod provision;
 pub mod saml;
 pub mod tokens;
+pub mod webauthn;
 
 /// The stores the scenarios use, all of one backend.
 #[derive(Clone)]
@@ -337,6 +338,7 @@ macro_rules! keycloak_contract {
             keycloak::a_realm_gets_its_admin_roles_once,
             keycloak::a_realm_gets_its_broker_client_once,
             keycloak::a_realm_keeps_its_mail_server_and_password_together,
+            keycloak::a_group_keeps_its_attributes_in_its_realm,
         }
     };
 }
@@ -369,6 +371,20 @@ macro_rules! saml_keycloak_contract {
             saml::a_client_name_is_one_clients,
             saml::a_saml_clients_roles_are_of_its_realm,
             saml::a_persistent_name_id_is_given_once,
+        }
+    };
+}
+
+/// [`identity_contract!`] for passkeys; `$open` returns
+/// [`WebAuthnStores`](webauthn::WebAuthnStores).
+#[macro_export]
+macro_rules! webauthn_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            webauthn::a_passkey_is_one_accounts,
+            webauthn::of_registrations_at_once_one_has_the_passkey,
+            webauthn::a_passkeys_counter_only_advances,
+            webauthn::a_webauthn_challenge_is_answered_once,
         }
     };
 }

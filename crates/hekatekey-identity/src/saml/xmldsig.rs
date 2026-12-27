@@ -611,6 +611,16 @@ pub fn verify_enveloped_signature(
     let expected_digest = decode_xml_base64(&element_text(digest_val_node).unwrap_or_default())
         .map_err(|_| SamlError::InvalidSignature("invalid base64 in ds:DigestValue".into()))?;
 
+    // Canonicalization here leaves comments out, which a signature that says
+    // it covers them does not allow.
+    let with_comments = signed_info
+        .descendants()
+        .any(|n| n.attribute("Algorithm") == Some(ALG_EXC_C14N_COMMENTS));
+    if with_comments && target_element.descendants().any(|n| n.is_comment()) {
+        return Err(SamlError::InvalidSignature(
+            "comments are not supported under a signature that covers them".into(),
+        ));
+    }
     let ref_inc_refs: Vec<&str> = ref_inclusive.iter().map(String::as_str).collect();
     let canonical_target =
         canonicalize_exclusive(target_element, Some(signature_node.id()), &ref_inc_refs);

@@ -22,7 +22,8 @@ use crate::store::{
     ORGANIZATIONS, PASSWORD_RESETS, PLATFORM_ADMINS, PUSHED_REQUESTS, RATE_LIMITS, RESOURCES,
     SAML_ASSERTIONS, SAML_IDENTITY_PROVIDERS, SAML_LINKS, SAML_REALM_KEYS, SAML_REQUESTS,
     SAML_SERVICE_PROVIDERS, SAML_SIGNING_KEYS, SEAL, SETTINGS, SIGNING_KEYS, SIGNING_KEY_SECRETS,
-    UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USERS, USER_ATTRIBUTES,
+    UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USERS, USER_ATTRIBUTES, WEBAUTHN_CHALLENGES,
+    WEBAUTHN_CREDENTIALS,
 };
 use crate::tx::LOCKS;
 use crate::unique::UNIQUE;
@@ -231,6 +232,16 @@ const STEPS: &[Step] = &[
             index(SAML_LINKS, &[("user_id", 1)]),
             index(FEDERATED_IDENTITIES, &[("org_id", 1), ("user_id", 1)]),
             index(FEDERATED_IDENTITIES, &[("user_id", 1)]),
+        ],
+    },
+    Step {
+        collections: &[WEBAUTHN_CREDENTIALS, WEBAUTHN_CHALLENGES],
+        indexes: &[
+            index(WEBAUTHN_CREDENTIALS, &[("user_id", 1)]),
+            index(WEBAUTHN_CHALLENGES, &[(TTL, 1)]),
+            index(WEBAUTHN_CHALLENGES, &[("id", 1)]),
+            index(WEBAUTHN_CHALLENGES, &[("org_id", 1)]),
+            index(WEBAUTHN_CHALLENGES, &[("user_id", 1)]),
         ],
     },
 ];

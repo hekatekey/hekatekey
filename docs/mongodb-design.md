@@ -62,17 +62,93 @@ not document.
 
 ## 2. Documents
 
-One collection per PostgreSQL table, with the same name without the
-`hekatekey_` prefix. The stores stay comparable line by line, and a value that
-is unbounded (group members, sessions, tokens) is never an array.
+The layout is document-oriented within the MongoDB + Firestore common subset
+rather than a 1:1 mirror of PostgreSQL tables. Every collection and every
+index has a real cost: creating an index on Firestore Enterprise takes 45 to
+75 s (section 1), every secondary index amplifies writes on both backends, and
+WiredTiger opens file descriptors per collection and index. At the same time,
+unbounded sets (group members, sessions, refresh tokens, role mappings, audit
+events) are never embedded arrays, so no document approaches the 16 MiB limit
+or becomes a write bottleneck.
 
-Tables that only extend one row are merged into it when they are always read
-with it: a SCIM user holds its external ids, a TOTP enrollment its unused backup
-codes, of which there are at most 255, and an account's password the
-previous ones the policy keeps, newest first. The policy of an OAuth client
-stays apart: a client known by its metadata document has one and is not stored.
-Password hashes, TOTP secrets and client secrets keep collections of their own,
-so no profile query can return them.
+### Consolidation rules
+
+1. **Bounded 1:1 extensions live inside their owner document**, with
+   **fail-closed inclusion projections** (one canonical field list per
+   collection) and **partial updates only** (`$set`/`$unset`, never
+   `replace_one` on profile edits):
+   - `oauth_clients` holds `secret_hash`, `sealed` secret,
+     `registration_token_hash`, `keycloak_client_id`, and `extras`. Profile
+     reads (`get`, `list`) use an explicit inclusion projection that lists only
+     non-secret fields, so a newly added secret field can never leak until
+     explicitly included; a dedicated test stores every secret and asserts that
+     `get`/`list` never receive them from the database. Profile updates use
+     `$set`/`$unset` only (tested so editing metadata or `enabled` preserves
+     secrets, `extras`, and `keycloak_client_id`). `oauth_client_policies`
+     stays apart because a CIMD client may have a policy without being stored.
+   - `realm_settings` (`_id = uuid(org_id)`, zero secondary indexes) holds each
+     organization's 1:1 Keycloak realm fields (`realm_document`, `mail_server`
+     with its sealed password, and `user_profile_config`). Keeping it separate
+     from `organizations` adds zero Firestore index migration cost, keeps
+     `organizations` tiny for every liveness read (which projects `{ "_id": 1 }`
+     only), and avoids write conflicts between realm settings edits and
+     transactions that touch `organizations` (`authz_rev` / credential writes).
+     Reads of `realm_settings` that do not need the mail password use an
+     inclusion projection.
+   - `refresh_families` embeds `token_binding` (DPoP/mTLS key or certificate),
+     saving a collection and a round trip on every refresh rotation.
+   - `mfa` embeds unused backup codes (at most 255), and `credentials` embeds
+     the previous password hashes kept by policy; both stay separate from
+     `users` so account profile queries never touch password hashes or TOTP
+     seeds.
+   - `signing_key_secrets` stays a tiny zero-secondary-index slot collection
+     (`active:<alg>`, `next:<alg>`, `active:saml`, `next:saml`) so `_id`
+     uniqueness enforces at most one active and one next key per algorithm.
+   - **No unbounded arrays:** `client_scope_links`, `realm_default_scopes`,
+     `keycloak_role_composites`, `keycloak_role_mappings`, and
+     `service_account_groups` remain their own collections because neither
+     PostgreSQL nor the storage contract caps their size today (and a default
+     scope can belong to every client of a realm, making fan-out deletes unsafe
+     under transaction limits). They are only candidates for embedding if an
+     explicit shared bound and concurrency contract are added across all
+     backends.
+2. **Identical-shape collections share one collection** via a prefixed `_id`
+   and a `kind` discriminator, cutting index count, Firestore migration time,
+   and deletion-job loops:
+   - `external_links` consolidates `broker_federated_identities`,
+     `saml_federated_identities`, and `federated_identities` (`_id` prefixed
+     with `oidc:<epoch>:<hash>`, `saml:<epoch>:<hash>`, `jwt:<org_id>:<hash>`),
+     sharing indexes on `(org_id, user_id)`, `user_id`, `epoch`, `token.epoch`,
+     and `link_id` (5 indexes instead of 9).
+   - `ephemeral` consolidates short-lived single-use TTL documents
+     (`pushed_requests`, `broker_auth_states`, `mfa_challenges`,
+     `webauthn_challenges`, `saml_requests`, `saml_assertions`, and
+     `logout_confirmations`), keyed by `_id = "<kind>:<hash>"` with shared
+     indexes on `ttl`, `(kind, ttl)` (for per-kind `purge`), `ref_id`,
+     `org_id`, and `user_id` (1 collection and 5 indexes instead of 7+
+     collections and 16+ indexes). Every read and consumption on `ephemeral`
+     filters by both `_id` and `kind` so a token of one kind can never satisfy
+     another.
+   - `jwt_replay` stays its own collection with only `_id` and `ttl` (1 index):
+     it is the highest-volume write path (`private_key_jwt`, DPoP, JAR) and
+     must not pay the 5-index write amplification of `ephemeral`.
+   - `deployment` consolidates single-document deployment records (`schema`,
+     `installation`, `seal`, `subject_salt`) with zero secondary indexes.
+   - `logout_participants` (with sessions) consolidates OIDC and SAML logout
+     participants (`protocol`: `"oidc"` | `"saml"`,
+     `_id = "<protocol>:<session_id>:<client_key>"`) under one worker lease
+     index.
+3. **No redundant single-field indexes:** whenever a collection has a compound
+   index whose leading field is `org_id` (such as `(org_id, 1, user_id, 1)` on
+   `group_members` or `(org_id, 1, role, 1)` on `memberships`), no separate
+   `(org_id, 1)` index is added: both MongoDB and Firestore satisfy leading
+   prefix queries from the compound index.
+4. **Fail-closed projections:** reads of collections that carry secret material
+   (`oauth_clients`, `realm_settings`) use an explicit inclusion projection
+   defined in one place per collection; liveness checks on `organizations` and
+   `users` project only `{ "_id": 1 }`; asset list queries project out `bytes`.
+
+### Keys and types
 
 - `_id` is the primary key: a UUID as binary subtype 4, a hash or `client_id`
   as a string. A composite key is one string, its parts joined by `:`, with
@@ -104,7 +180,7 @@ account that has none, simply has no document, so no partial index is needed.
 | Members | user name per organization, one for SCIM and Keycloak |
 | Client names | per organization, one kind for OAuth client ids, Keycloak client ids and SAML entity ids |
 | Identity providers | alias per organization, one kind for OpenID Connect and SAML; one default provider per organization |
-| Credentials found by hash | WebAuthn challenge, SCIM token, registration token |
+| Credentials found by hash | SCIM token, registration token |
 | WebAuthn | credential id |
 | Grants | device user code; CIBA approval id |
 | SAML clients | name in the URL of an IdP-initiated sign-in, per organization |
@@ -128,7 +204,7 @@ its client, so that a rotation replaces it. A stylesheet, by scope, and a
 template, by scope and page, have one document that says which version is active
 and which is the last: so one is active at most, and each number is given once.
 
-An invitation, a password reset, an MFA challenge, an initial access token, an authorization code, a pushed request,
+An invitation, a password reset, an MFA challenge, a WebAuthn challenge, an initial access token, an authorization code, a pushed request,
 a device authorization and a CIBA request have the hash of their token, which
 never changes, so one read finds them. A password reset has no unique value for
 "one pending": the transaction that creates one increments `rev` on the account
@@ -236,6 +312,33 @@ idempotent, pruning only deletes what is expired, and a delivery may be sent
 twice. PostgreSQL also sends again after a crash; receivers deduplicate by
 `jti`.
 
+### Single-document atomic operations
+
+Multi-document transactions (`startTransaction` / `commitTransaction`) are used
+whenever an operation spans multiple documents, creates or rotates a credential
+under a live parent (requiring `tx.touch` on the parent — see section 5), or
+checks another collection atomically. A single-document atomic write
+(`insert_one`, `update_one`, or `find_one_and_update`, ACID on both MongoDB and
+Firestore) is used **only** when the operation either has no live parent to
+check or strictly revokes / records consumption:
+
+- **No live parent to check:** `create_pushed_request` (`insert_one`),
+  `jwt_replay::record` (`insert_one` / conditional `update_one` on expiry),
+  `rate_limit::hit` (`find_one_and_update` upsert), and
+  `WebAuthnStore::consume_challenge` / `consume_challenge_by_value` when
+  neither `org_id` nor `user_id` is set (conditional `find_one_and_update`
+  filtering by `_id`, `kind`, `consumed_at: null`, and `expires_at > now`).
+- **Strictly revoking or recording consumption/usage:**
+  `AuthorizationCodeStore::record_issued` (`find_one_and_update` with
+  `ReturnDocument::Before`), `mfa_challenge::{consume,record_failed_attempt}`,
+  `mfa::{confirm,verify,consume_backup_code}`, `client::revoke`,
+  `agent::disable`, `initial_access_token::revoke`, and `oauth_client::touch`.
+- **Creating or rotating credentials under a parent (`set_secret`,
+  `rotate_client_secret`, `create_client`, `create_agent`, etc.):** must run in
+  a transaction that touches the parent (`tx.touch(ORGANIZATIONS, ...)` or
+  `tx.touch(USERS, ...)`) so no credential can be created or rotated after the
+  parent is deleted, preserving the safety of parallel authorizing reads.
+
 ### Retries
 
 - `TransientTransactionError`: the whole transaction runs again, from its first
@@ -301,6 +404,29 @@ by `_id`, with a time limit. If no majority answers in time, the request fails.
 The benchmark reports it separately. It is not available inside a transaction,
 so a transaction that only reads never authorizes anything by itself.
 
+To avoid multiplying latency on the hot path (especially on remote Firestore or
+multi-AZ replica sets):
+
+- **Parallel parent checks:** whenever the caller already supplies `org_id`
+  and/or `user_id` (such as `get_client`, `get_consent`, `get_membership`,
+  `get_group`, `of_org`, or `tokens.get`), the `linearizable` reads of the
+  target document and its parent(s) (projected to `{ "_id": 1 }` on liveness
+  checks) may run concurrently (`try_join!`) in one round trip **if and only
+  if** every write that creates or rotates a credential on the target conflicts
+  with parent deletion (`tx.touch` on the parent in the same transaction). Under
+  that invariant: (1) any parent deletion finished before the read starts is
+  seen by the `linearizable` parent read, and (2) for a concurrent parent
+  deletion, any child state observed by the read was committed before the
+  parent was deleted, so there was a real instant during the call at which both
+  parent and child were live. Where a child write does not touch its parent,
+  parent liveness is read after the child or the child write is hardened to
+  touch the parent first.
+- **Re-verifying ownership after two-step lookups:** whenever a lookup first
+  queries a secondary index or `unique` with `majority` and then re-reads by
+  `_id` with `linearizable` (such as `Unique::find`, `get_agent`, or
+  `tokens.get`), it must re-check on the linearizable document that the unique
+  value and owner (`org_id`, `user_id`, `provider_id`) still match.
+
 ### Roles
 
 The roles of a caller come from many documents: groups and their parents,
@@ -325,6 +451,9 @@ not given the organization, and read it first. A write in bulk, such as a SCIM
 request with many members, changes it once.
 
 Platform administrators are one document per account, read with `linearizable`.
+
+The passkeys of an account are listed the same way, with a `passkeys_rev` on the
+account: whether it has one decides what a sign-in asks for.
 
 ### Caches in the server
 
@@ -411,7 +540,11 @@ TTL indexes only clean up, and late. Every read compares `expires_at` itself.
 
 `Installer::migrate` creates the indexes and runs numbered, idempotent steps
 under a lease; the number of the last one is stored. A binary older than the
-stored number refuses to start. `Installer::initialize` is one transaction that
+stored number refuses to start. While this crate is still unreleased (before
+`serve` accepts `mongodb://` in step 5), `STEPS` may be compacted into the
+consolidated schema of section 2 so a fresh Firestore deployment never pays to
+create abandoned indexes; once released, `STEPS` is strictly append-only.
+`Installer::initialize` is one transaction that
 inserts the installation document first: of two concurrent runs, one conflicts
 there, runs again, finds it and reports that the deployment is already
 initialized.
@@ -446,7 +579,9 @@ Each is one pull request and leaves the main branch working.
    `migrate`.
 2. Accounts, organizations, groups, sessions, second factor, lockout, audit.
    Done so far: accounts, organizations, groups, lockout, rate limits, audit,
-   passwords and their resets, invitations, sign-up, TOTP and its challenges.
+   passwords and their resets, invitations, sign-up, TOTP and its challenges,
+   passkeys and their challenges (ending sign-ins in progress on
+   `delete_credential` follows #167, with the sessions store).
 3. OAuth clients, codes, refresh tokens, agents, CIBA, devices, signing keys;
    `initialize`, which writes accounts and clients. Done so far: API keys,
    OAuth clients with their credentials, initial access tokens, agents, token
@@ -459,8 +594,17 @@ Each is one pull request and leaves the main branch working.
    scenarios shared with Keycloak realms (client names, SAML client roles, and
    persistent NameIDs in user attributes, which come with `KeycloakStore` in
    step 5).
-5. Keycloak API and import. `hekatekey init` and `serve` accept the URL from
-   step 4 on, without the Keycloak routes until this one.
+5. Remaining stores built directly on the consolidated layout (sections 2, 4
+   and 5) so the server starts without PostgreSQL: SCIM, Keycloak API and
+   import (`KeycloakStore`, `realm_settings`), sessions, admin, refresh tokens
+   (with embedded `token_binding`), `jwt_replay`, logout
+   (`logout_participants`), shared signals, and LDAP directories. Existing
+   stores migrate to the consolidated layout incrementally in small,
+   contract-preserving pull requests (one group at a time: `oauth_clients`
+   secrets with inclusion projection, `external_links`, `ephemeral`,
+   `deployment`, redundant-index cleanup, and safe single-document / parallel
+   reads). `hekatekey init` and `serve` accept `mongodb://` once the core
+   stores are complete (without Keycloak routes until `KeycloakStore` lands).
 6. Benchmark against PostgreSQL, with its method, in `performance.md`.
 
 ## 10. Limitations

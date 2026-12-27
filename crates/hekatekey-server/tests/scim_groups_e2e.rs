@@ -43,6 +43,32 @@ fn sorted(ids: &[&str]) -> Vec<String> {
     ids
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_patch_names_so_many_attributes_and_any_number_of_members() {
+    let (scim, db) = scim_setup!("scim_patch_limit");
+    let (ann, bob) = (scim.user("ann").await, scim.user("bob").await);
+    let group = json!({
+        "schemas": [GROUP_SCHEMA],
+        "displayName": "Guides",
+        "members": [{ "value": ann["id"] }, { "value": bob["id"] }],
+    });
+    let created = scim.post("/Groups", group).await;
+    let path = format!("/Groups/{}", created.body["id"].as_str().unwrap());
+    let one = |id: usize| json!({ "op": "remove", "path": format!("members[value eq \"{id}\"]") });
+    let many: Vec<serde_json::Value> = (0..300).map(one).collect();
+    scim.patch(&path, json!(many)).await.assert_error(413, None);
+
+    let mut listed: Vec<serde_json::Value> = (0..300)
+        .map(|id| json!({ "value": id.to_string() }))
+        .collect();
+    listed.push(json!({ "value": ann["id"] }));
+    let all = json!([{ "op": "remove", "path": "members", "value": listed }]);
+    let patched = scim.patch(&path, all).await;
+    assert_eq!(patched.status, 200, "{}", patched.body);
+    assert_eq!(member_ids(&patched.body), [bob["id"].as_str().unwrap()]);
+    db.cleanup().await;
+}
+
 // req: rfc7643-4.2-a, rfc7643-3.1-e, rfc7644-3.3-c, rfc7644-3.3.1-a
 #[tokio::test(flavor = "multi_thread")]
 async fn groups_are_created_with_members_and_need_a_display_name() {
