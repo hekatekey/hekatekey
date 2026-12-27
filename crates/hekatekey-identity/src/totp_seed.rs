@@ -78,13 +78,13 @@ impl TotpSeedKeeper {
         Ok(format!("{SEALED_PREFIX}{}", URL_SAFE_NO_PAD.encode(sealed)))
     }
 
-    /// The base32 seed in `stored`. One that is not sealed yet is returned
-    /// as it is.
+    /// The base32 seed in `stored`. Only sealed seeds are opened; the server
+    /// must be unsealed first.
     pub fn open(&self, user_id: Uuid, stored: &str) -> Result<Zeroizing<String>, Error> {
-        let Some(sealed) = stored.strip_prefix(SEALED_PREFIX) else {
-            return Ok(Zeroizing::new(stored.to_string()));
-        };
         let cipher = self.cipher()?;
+        let Some(sealed) = stored.strip_prefix(SEALED_PREFIX) else {
+            return Err(unreadable(user_id));
+        };
         let sealed = URL_SAFE_NO_PAD
             .decode(sealed)
             .map_err(|_| unreadable(user_id))?;
@@ -138,9 +138,11 @@ mod tests {
     }
 
     #[test]
-    fn a_seed_from_before_is_read_as_it_is() {
+    fn an_unsealed_seed_is_refused() {
         assert!(!TotpSeedKeeper::is_sealed(SEED));
-        let opened = keeper(1).open(Uuid::now_v7(), SEED).unwrap();
-        assert_eq!(opened.as_str(), SEED);
+        assert!(keeper(1).open(Uuid::now_v7(), SEED).is_err());
+        assert!(TotpSeedKeeper::default()
+            .open(Uuid::now_v7(), SEED)
+            .is_err());
     }
 }

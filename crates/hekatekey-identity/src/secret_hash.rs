@@ -104,15 +104,32 @@ pub(crate) fn hash(plaintext: &str) -> Result<String, Error> {
 /// stored hash, exactly like a wrong plaintext: a caller comparing "verified
 /// vs not" must not be able to distinguish "corrupt data" from "wrong
 /// secret" either.
+const MAX_SECRET_ARGON2_M_KIB: u32 = 256 * 1024;
+const MAX_SECRET_ARGON2_T_COST: u32 = 16;
+const MAX_SECRET_ARGON2_P_COST: u32 = 16;
+const MAX_SECRET_ARGON2_OUTPUT_LEN: usize = 64;
+
+fn params_within_bounds(parsed: &PasswordHash<'_>) -> bool {
+    let Ok(params) = argon2::Params::try_from(parsed) else {
+        return false;
+    };
+    params.m_cost() <= MAX_SECRET_ARGON2_M_KIB
+        && params.t_cost() <= MAX_SECRET_ARGON2_T_COST
+        && params.p_cost() <= MAX_SECRET_ARGON2_P_COST
+        && params
+            .output_len()
+            .is_none_or(|len| len <= MAX_SECRET_ARGON2_OUTPUT_LEN)
+}
+
 #[tracing::instrument(skip_all, name = "identity.argon2.verify")]
 pub(crate) fn verify(plaintext: &str, stored_hash: &str) -> bool {
     match PasswordHash::new(stored_hash) {
-        Ok(parsed) => bounded(|| {
+        Ok(parsed) if params_within_bounds(&parsed) => bounded(|| {
             Argon2::default()
                 .verify_password(plaintext.as_bytes(), &parsed)
                 .is_ok()
         }),
-        Err(_) => false,
+        _ => false,
     }
 }
 
@@ -122,7 +139,9 @@ pub(crate) fn verify(plaintext: &str, stored_hash: &str) -> bool {
 #[tracing::instrument(skip_all, name = "identity.argon2.verify")]
 pub(crate) fn verify_measured(plaintext: &str, stored_hash: &str) -> bool {
     match PasswordHash::new(stored_hash) {
-        Ok(parsed) if parsed.salt.is_some() && parsed.hash.is_some() => {
+        Ok(parsed)
+            if parsed.salt.is_some() && parsed.hash.is_some() && params_within_bounds(&parsed) =>
+        {
             let (matched, elapsed) = bounded(|| {
                 let started = Instant::now();
                 let ok = Argon2::default()
@@ -252,5 +271,12 @@ mod tests {
         assert!(!verify_measured("wrong password", &h));
         assert!(!verify_measured("anything", "not-a-real-phc-string"));
         assert!(!native_verify_duration().is_zero());
+    }
+
+    #[test]
+    fn verify_rejects_argon2_parameters_above_the_bounds() {
+        let oversized = "$argon2id$v=19$m=1048576,t=2,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaA";
+        assert!(!verify("password", oversized));
+        assert!(!verify_measured("password", oversized));
     }
 }

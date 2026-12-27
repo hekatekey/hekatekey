@@ -183,16 +183,34 @@ impl AccessToken {
                     .collect()
             })
             .unwrap_or_default();
-        let cnf_jkt = claims
-            .get("cnf")
-            .and_then(|cnf| cnf.get("jkt"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let cnf_x5t_s256 = claims
-            .get("cnf")
-            .and_then(|cnf| cnf.get("x5t#S256"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let (cnf_jkt, cnf_x5t_s256) = match claims.get("cnf") {
+            None | Some(Value::Null) => (None, None),
+            Some(Value::Object(map)) => {
+                let mut jkt = None;
+                let mut x5t = None;
+                for (key, value) in map {
+                    match key.as_str() {
+                        "jkt" => {
+                            let s = value
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .ok_or(TokenError::Malformed)?;
+                            jkt = Some(s.to_string());
+                        }
+                        "x5t#S256" => {
+                            let s = value
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .ok_or(TokenError::Malformed)?;
+                            x5t = Some(s.to_string());
+                        }
+                        _ => return Err(TokenError::Malformed),
+                    }
+                }
+                (jkt, x5t)
+            }
+            Some(_) => return Err(TokenError::Malformed),
+        };
         let act = match claims.get("act") {
             None => None,
             Some(value) => Some(Actor::parse(value, 0).ok_or(TokenError::Malformed)?),
@@ -270,17 +288,17 @@ pub fn verify_jwt(
     if !token.aud.contains(&validation.audience) {
         return Err(TokenError::WrongAudience);
     }
-    let leeway = validation.leeway_seconds;
-    if token.exp <= now - leeway {
+    let leeway = validation.leeway_seconds.max(0);
+    if token.exp <= now.saturating_sub(leeway) {
         return Err(TokenError::Expired);
     }
     let iat = int_claim(&token.claims, "iat").ok_or(TokenError::MissingClaim("iat"))?;
-    if iat > now + leeway {
+    if iat > now.saturating_add(leeway) {
         return Err(TokenError::NotYetValid);
     }
     if token.claims.contains_key("nbf") {
         let nbf = int_claim(&token.claims, "nbf").ok_or(TokenError::Malformed)?;
-        if nbf > now + leeway {
+        if nbf > now.saturating_add(leeway) {
             return Err(TokenError::NotYetValid);
         }
     }
@@ -454,5 +472,34 @@ mod tests {
             verify_jwt(&sign(&key, &c), &jwks, &validation(), NOW),
             Err(TokenError::Malformed)
         );
+    }
+
+    #[test]
+    fn cnf_claim_accepts_only_known_non_empty_confirmation_methods() {
+        let (key, jwks) = setup();
+        for bad in [
+            json!("not-an-object"),
+            json!(42),
+            json!({ "jkt": "" }),
+            json!({ "jkt": 123 }),
+            json!({ "x5t#S256": "" }),
+            json!({ "x5t#S256": false }),
+            json!({ "jwk": { "kty": "EC" } }),
+            json!({ "kid": "k1" }),
+        ] {
+            let mut c = claims();
+            c["cnf"] = bad.clone();
+            assert_eq!(
+                verify_jwt(&sign(&key, &c), &jwks, &validation(), NOW),
+                Err(TokenError::Malformed),
+                "bad cnf: {bad}"
+            );
+        }
+
+        let mut c = claims();
+        c["cnf"] = json!({ "jkt": "thumb", "x5t#S256": "cert" });
+        let parsed = verify_jwt(&sign(&key, &c), &jwks, &validation(), NOW).unwrap();
+        assert_eq!(parsed.cnf_jkt.as_deref(), Some("thumb"));
+        assert_eq!(parsed.cnf_x5t_s256.as_deref(), Some("cert"));
     }
 }

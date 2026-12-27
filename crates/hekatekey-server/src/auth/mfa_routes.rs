@@ -330,20 +330,31 @@ pub async fn verify_mfa(
     }
     let challenges = &auth.hardening.challenges;
     let invalid = || unauthorized("this sign-in has expired; sign in again");
+    let token_hash = hash_challenge_token(&body.challenge_token);
     let Some(challenge) = challenges
-        .find_open_challenge(&hash_challenge_token(&body.challenge_token), Utc::now())
+        .find_open_challenge(&token_hash, Utc::now())
         .await
         .map_err(|e| internal_error("reading an MFA challenge", e))?
     else {
         return Err(invalid());
     };
     let user_id = challenge.user_id;
+
+    let _turn = turn(auth, user_id).await;
+    // Re-read under the per-user lock so concurrent requests cannot race past
+    // MAX_MFA_CHALLENGE_ATTEMPTS or a completed challenge.
+    let Some(challenge) = challenges
+        .find_open_challenge(&token_hash, Utc::now())
+        .await
+        .map_err(|e| internal_error("reading an MFA challenge", e))?
+        .filter(|open| open.user_id == user_id)
+    else {
+        return Err(invalid());
+    };
     let Some(held) = Held::by_challenge(auth, &challenge).await? else {
         evidence::record_ended(auth, &client, user_id, Some(challenge.org_id)).await;
         return Err(invalid());
     };
-
-    let _turn = turn(auth, user_id).await;
     if is_account_locked(auth, user_id, Some(challenge.org_id)).await? {
         // Burn it: a locked account's pending sign-in must not survive
         // until the lock lifts.
@@ -382,6 +393,24 @@ pub async fn verify_mfa(
         return Err(unauthorized("wrong code"));
     };
 
+    // Where the password was accepted, and nowhere else: whoever is no longer
+    // a member there, disabled, suspended, or past password expiry is refused
+    // before any session is created.
+    let org_id = challenge.org_id;
+    super::admin_routes::refuse_disabled_account(auth, user_id).await?;
+    if super::admin_routes::access_blocked(auth, Some(user_id), org_id).await? {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "organization access is suspended",
+        ));
+    }
+    if super::new_password::expired(auth, org_id, user_id).await? {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "your password has expired; reset it to sign in",
+        ));
+    }
+
     // The code was right; the challenge still has to be ours to use. The
     // atomic consume is what makes two racing completions yield one session.
     if !challenges
@@ -392,9 +421,6 @@ pub async fn verify_mfa(
         return Err(invalid());
     }
 
-    // Where the password was accepted, and nowhere else: whoever is no longer
-    // a member there is refused with the rest.
-    let org_id = challenge.org_id;
     record(
         auth,
         client

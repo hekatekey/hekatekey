@@ -348,6 +348,54 @@ impl<T> Future for BlockingFuture<T> {
     }
 }
 
+/// Maximum concurrent blocking KDF threads so unseal/seal bursts cannot
+/// exhaust memory or OS threads.
+const MAX_CONCURRENT_KDF: usize = 2;
+
+struct KdfLimiter {
+    active: usize,
+    waiters: std::collections::VecDeque<Waker>,
+}
+
+static KDF_LIMITER: std::sync::LazyLock<Mutex<KdfLimiter>> = std::sync::LazyLock::new(|| {
+    Mutex::new(KdfLimiter {
+        active: 0,
+        waiters: std::collections::VecDeque::new(),
+    })
+});
+
+struct KdfPermit;
+
+impl Drop for KdfPermit {
+    fn drop(&mut self) {
+        let waiters: Vec<Waker> = {
+            let mut guard = KDF_LIMITER.lock().unwrap_or_else(|e| e.into_inner());
+            guard.active = guard.active.saturating_sub(1);
+            guard.waiters.drain(..).collect()
+        };
+        for waker in waiters {
+            waker.wake();
+        }
+    }
+}
+
+struct AcquireKdfPermit;
+
+impl Future for AcquireKdfPermit {
+    type Output = KdfPermit;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut guard = KDF_LIMITER.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.active < MAX_CONCURRENT_KDF {
+            guard.active += 1;
+            Poll::Ready(KdfPermit)
+        } else {
+            guard.waiters.push_back(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+
 /// Run a CPU- and memory-intensive KDF computation off the async executor
 /// without tying `hekatekey-identity` to a specific async runtime.
 pub(crate) async fn run_kdf_blocking<T, F>(f: F) -> Result<T, SealError>
@@ -355,6 +403,7 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, SealError> + Send + 'static,
 {
+    let permit = AcquireKdfPermit.await;
     let state = Arc::new(Mutex::new(BlockingState {
         result: None,
         waker: None,
@@ -363,6 +412,7 @@ where
     std::thread::Builder::new()
         .name("hekatekey-kdf".to_string())
         .spawn(move || {
+            let _permit = permit;
             let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
                 Ok(res) => res,
                 Err(_) => Err(SealError::Malformed("kdf worker panicked".to_string())),
