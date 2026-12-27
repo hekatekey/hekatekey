@@ -372,23 +372,34 @@ async fn render_with(
         }
     }
     let context = Value::Object(context);
-    let env = environment_for(state, org).await;
-    let html = match templates::serve(&env, page, &context) {
-        Ok(html) => html,
-        Err(problems) => {
-            tracing::error!(
-                page = page.name(),
-                scope = %scope_key(org),
-                ?problems,
-                "a customized page failed to render or breaks the contract; using the built-in one"
-            );
-            match templates::render(&templates::BUILT_IN_PAGES, page, &context) {
-                Ok(html) => html,
-                Err(e) => {
-                    tracing::error!(error = %e, "the built-in template failed to render");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
+    let built_in = || match templates::render(&templates::BUILT_IN_PAGES, page, &context) {
+        Ok(html) => Ok(html),
+        Err(e) => {
+            tracing::error!(error = %e, "the built-in template failed to render");
+            Err((StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response())
+        }
+    };
+    let html = if Page::OVERRIDABLE.contains(&page) {
+        let env = environment_for(state, org).await;
+        match templates::serve(&env, page, &context) {
+            Ok(html) => html,
+            Err(problems) => {
+                tracing::error!(
+                    page = page.name(),
+                    scope = %scope_key(org),
+                    ?problems,
+                    "a customized page failed to render or breaks the contract; using the built-in one"
+                );
+                match built_in() {
+                    Ok(html) => html,
+                    Err(response) => return response,
                 }
             }
+        }
+    } else {
+        match built_in() {
+            Ok(html) => html,
+            Err(response) => return response,
         }
     };
     // Added here, for a template cannot carry a script.

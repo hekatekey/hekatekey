@@ -174,7 +174,7 @@ impl MfaStore for PgMfaStore {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         // Same lock order as PgSessionStore::create_session, so any event
         // that ends sign-ins or changes the password is before this or after it.
-        sqlx::query(
+        let (orgs, users, members): (i64, i64, i64) = sqlx::query_as(
             "WITH o AS (SELECT 1 FROM hekatekey_organizations WHERE org_id = $1 FOR KEY SHARE), \
                   u AS (SELECT 1 FROM hekatekey_users WHERE user_id = $2 FOR KEY SHARE), \
                   m AS (SELECT 1 FROM hekatekey_memberships \
@@ -183,9 +183,12 @@ impl MfaStore for PgMfaStore {
         )
         .bind(org_id)
         .bind(user_id)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
         .map_err(db_err)?;
+        if orgs == 0 || users == 0 || members == 0 {
+            return Ok(false);
+        }
         // Another statement: it sees what was committed while this one waited.
         let access = crate::admin_store::access_state(&mut tx, Some(user_id), org_id).await?;
         let password_set_at =

@@ -1516,3 +1516,52 @@ async fn totp_enrollment_requires_live_sign_in_proof() {
     assert!(!storage.mfa.is_totp_enabled(bob_id).await.unwrap());
     world.done().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn org_base_template_override_is_not_applied_to_required_actions() {
+    let Some(world) = world("ra_no_base_override").await else {
+        return;
+    };
+    let custom_base = include_str!("../templates/base.html").replace(
+        "{% block content %}{% endblock %}",
+        "<p id=\"org-base-marker\">Custom Base</p>{% block content %}{% endblock %}",
+    );
+    let scope = format!("/admin/ui/{}/templates/base.html", world.owner.org);
+    let stored = world
+        .owner
+        .api
+        .put(world.app.url(&scope))
+        .body(custom_base)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        stored.status().as_u16(),
+        200,
+        "{}",
+        stored.text().await.unwrap()
+    );
+
+    member(
+        &world,
+        BOB,
+        json!({ "requiredActions": ["CONFIGURE_TOTP"] }),
+    )
+    .await;
+    let browser = Browser::new(&world.app);
+    let (login, _) = world.authorize(&browser, "openid").await;
+    let login_page = login.page();
+    assert!(
+        login_page.has("#org-base-marker"),
+        "overridable login page should use the organization's base.html override"
+    );
+
+    let action_page = browser.login(&login_page, BOB, PASSWORD).await.page();
+    assert_eq!(at(&action_page).as_deref(), Some("CONFIGURE_TOTP"));
+    assert!(
+        !action_page.has("#org-base-marker"),
+        "non-overridable required action page must render with built-in templates only: {}",
+        action_page.body
+    );
+    world.done().await;
+}

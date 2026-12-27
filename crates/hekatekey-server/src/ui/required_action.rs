@@ -1008,7 +1008,7 @@ async fn update_password(
                 crate::ssf::events::session_revoked(
                     state,
                     user_id,
-                    org_id,
+                    session.org_id,
                     session.session_id,
                     InitiatingEntity::User,
                     "Signed out after a password update",
