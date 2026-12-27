@@ -15,18 +15,22 @@ use uuid::Uuid;
 
 use crate::db::{db_error, micros, Db};
 use crate::store::{
-    broker, keycloak, oauth_client, org, saml, scim,
+    broker, keycloak, oauth_client, org,
+    refresh::{self, FamilyRevokeScope},
+    saml, scim,
     session::{self, RevokeScope},
     settings, webauthn, AGENTS, AUTHORIZATION_CODES, BACKCHANNEL_REQUESTS, BROKER_LINKS,
     BROKER_STATES, CLIENTS, CLIENT_SCOPE_LINKS, CONSENTS, CREDENTIALS, DEVICE_AUTHORIZATIONS,
     FEDERATED_IDENTITIES, GROUPS, GROUP_MEMBERS, INITIAL_ACCESS_TOKENS, INVITATIONS,
     KEYCLOAK_ROLE_COMPOSITES, KEYCLOAK_ROLE_MAPPINGS, LOCKOUTS, MEMBERSHIPS, MFA, MFA_CHALLENGES,
-    PASSWORD_RESETS, PLATFORM_ADMINS, REALM_DEFAULT_SCOPES, REALM_SETTINGS, RESOURCES, SAML_LINKS,
-    SAML_REALM_KEYS, SCIM_TOKENS, SERVICE_ACCOUNT_GROUPS, SESSIONS, SESSION_ACTIVITY, UI_ASSETS,
+    PASSWORD_RESETS, PLATFORM_ADMINS, REALM_DEFAULT_SCOPES, REALM_SETTINGS, REFRESH_FAMILIES,
+    REFRESH_TOKENS, RESOURCES, REVOKED_ACCESS_TOKENS, SAML_LINKS, SAML_REALM_KEYS, SCIM_TOKENS,
+    SERVICE_ACCOUNT_GROUPS, SESSIONS, SESSION_ACTIVITY, TOKEN_LINEAGE, UI_ASSETS,
     UI_CUSTOMIZATIONS, UI_VERSIONS, USER_ATTRIBUTES, WEBAUTHN_CHALLENGES,
 };
 use crate::transaction;
 use crate::tx::{Tx, TxError};
+use crate::unique::hashed;
 use crate::value::{as_uuid, now, uuid, uuids, Fields};
 
 pub(crate) const WORK: &str = "work";
@@ -49,6 +53,8 @@ pub(crate) enum Job {
     Tokens(Uuid),
     /// Sessions revoked by advancing a revocation epoch.
     RevokeSessions(RevokeScope),
+    /// Refresh families revoked by advancing a revocation epoch.
+    RevokeFamilies(FamilyRevokeScope),
 }
 
 impl Job {
@@ -62,6 +68,14 @@ impl Job {
             Job::RevokeSessions(RevokeScope::User(_)) => "revoke_sessions_user",
             Job::RevokeSessions(RevokeScope::Org(_)) => "revoke_sessions_org",
             Job::RevokeSessions(RevokeScope::Member(_, _)) => "revoke_sessions_member",
+            Job::RevokeFamilies(FamilyRevokeScope::Session(_)) => "revoke_families_session",
+            Job::RevokeFamilies(FamilyRevokeScope::OfflineSession(_)) => {
+                "revoke_offline_families_session"
+            }
+            Job::RevokeFamilies(FamilyRevokeScope::Client(_)) => "revoke_families_client",
+            Job::RevokeFamilies(FamilyRevokeScope::User(_)) => "revoke_families_user",
+            Job::RevokeFamilies(FamilyRevokeScope::Org(_)) => "revoke_families_org",
+            Job::RevokeFamilies(FamilyRevokeScope::OrgMember(_, _)) => "revoke_families_member",
         }
     }
 
@@ -71,16 +85,37 @@ impl Job {
             | Job::Account(id)
             | Job::Links(id)
             | Job::Tokens(id)
-            | Job::RevokeSessions(RevokeScope::User(id) | RevokeScope::Org(id)) => vec![*id],
-            Job::RevokeSessions(RevokeScope::Member(org_id, user_id)) => vec![*org_id, *user_id],
+            | Job::RevokeSessions(RevokeScope::User(id) | RevokeScope::Org(id))
+            | Job::RevokeFamilies(
+                FamilyRevokeScope::Session(id)
+                | FamilyRevokeScope::OfflineSession(id)
+                | FamilyRevokeScope::User(id)
+                | FamilyRevokeScope::Org(id),
+            ) => vec![*id],
+            Job::RevokeSessions(RevokeScope::Member(org_id, user_id))
+            | Job::RevokeFamilies(FamilyRevokeScope::OrgMember(org_id, user_id)) => {
+                vec![*org_id, *user_id]
+            }
+            Job::RevokeFamilies(FamilyRevokeScope::Client(_)) => Vec::new(),
             Job::Groups(ids) => ids.clone(),
+        }
+    }
+
+    fn client_id(&self) -> Option<&str> {
+        match self {
+            Job::RevokeFamilies(FamilyRevokeScope::Client(client_id)) => Some(client_id.as_str()),
+            _ => None,
         }
     }
 
     fn id(&self) -> String {
         match self {
-            Job::RevokeSessions(RevokeScope::Member(org_id, user_id)) => {
+            Job::RevokeSessions(RevokeScope::Member(org_id, user_id))
+            | Job::RevokeFamilies(FamilyRevokeScope::OrgMember(org_id, user_id)) => {
                 format!("{}:{org_id}:{user_id}", self.kind())
+            }
+            Job::RevokeFamilies(FamilyRevokeScope::Client(client_id)) => {
+                format!("{}:{}", self.kind(), hashed(&[client_id]))
             }
             _ => {
                 let ids = self.ids();
@@ -110,6 +145,20 @@ impl Job {
             ("revoke_sessions_member", [org, user]) => {
                 Ok(Job::RevokeSessions(RevokeScope::Member(*org, *user)))
             }
+            ("revoke_families_session", [id]) => {
+                Ok(Job::RevokeFamilies(FamilyRevokeScope::Session(*id)))
+            }
+            ("revoke_offline_families_session", [id]) => {
+                Ok(Job::RevokeFamilies(FamilyRevokeScope::OfflineSession(*id)))
+            }
+            ("revoke_families_client", _) => Ok(Job::RevokeFamilies(FamilyRevokeScope::Client(
+                document.text("client_id")?,
+            ))),
+            ("revoke_families_user", [id]) => Ok(Job::RevokeFamilies(FamilyRevokeScope::User(*id))),
+            ("revoke_families_org", [id]) => Ok(Job::RevokeFamilies(FamilyRevokeScope::Org(*id))),
+            ("revoke_families_member", [org, user]) => Ok(Job::RevokeFamilies(
+                FamilyRevokeScope::OrgMember(*org, *user),
+            )),
             (kind, _) => Err(Error::Database(format!("unknown work {kind:?}"))),
         }
     }
@@ -122,6 +171,7 @@ impl Job {
             "nonce": uuid(nonce),
             "kind": self.kind(),
             "ids": uuids(self.ids()),
+            "client_id": self.client_id(),
             "due": micros(now() + SECOND_PASS),
         };
         tx.insert_missing(WORK, document).await?;
@@ -138,6 +188,7 @@ impl Job {
             "nonce": uuid(nonce),
             "kind": self.kind(),
             "ids": uuids(self.ids()),
+            "client_id": self.client_id(),
             "due": micros(now() + SECOND_PASS),
         };
         tx.put(WORK, &id, document).await?;
@@ -238,6 +289,10 @@ impl Pending {
                     KEYCLOAK_ROLE_COMPOSITES,
                     KEYCLOAK_ROLE_MAPPINGS,
                     SERVICE_ACCOUNT_GROUPS,
+                    REFRESH_FAMILIES,
+                    REFRESH_TOKENS,
+                    REVOKED_ACCESS_TOKENS,
+                    TOKEN_LINEAGE,
                 ] {
                     self.delete_all(db, collection, &of_org).await?;
                 }
@@ -262,6 +317,8 @@ impl Pending {
                     BACKCHANNEL_REQUESTS,
                     SESSIONS,
                     SESSION_ACTIVITY,
+                    REFRESH_FAMILIES,
+                    REFRESH_TOKENS,
                 ] {
                     self.delete_all(db, collection, &of_user).await?;
                 }
@@ -313,6 +370,9 @@ impl Pending {
             },
             Job::RevokeSessions(scope) => {
                 session::stamp_revoked(db, *scope).await?;
+            }
+            Job::RevokeFamilies(scope) => {
+                refresh::stamp_revoked_families(db, scope).await?;
             }
         }
         Ok(())
