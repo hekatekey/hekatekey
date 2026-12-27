@@ -19,10 +19,36 @@ pub struct TokenService {
     pub(crate) refresh: Arc<dyn RefreshTokenStorage>,
     cache: Mutex<KeyCache>,
     keks: RwLock<Option<Arc<KeyEncryptionKeyRing>>>,
+    /// Held while a signing key is generated.
+    generating: Turn,
+    /// Held while a rotation request runs.
+    pub(crate) rotating: Turn,
+    /// Held while a passphrase is tried.
+    pub(crate) unsealing: Turn,
 }
+
+/// What only one task at a time does. Owned by whatever does it, which can
+/// outlive the request that asked for it.
+type Turn = Arc<tokio::sync::Mutex<()>>;
 
 pub(super) fn fresh(loaded: Instant) -> bool {
     loaded.elapsed().as_secs() < KEY_CACHE_SECONDS as u64
+}
+
+/// A new key for `alg`, made in the caller's `turn` and off the async
+/// threads: an RSA key takes a good part of a second to find.
+async fn generate(
+    turn: tokio::sync::OwnedMutexGuard<()>,
+    alg: SigningAlgorithm,
+    keks: &Arc<KeyEncryptionKeyRing>,
+) -> Result<NewSigningKey, Error> {
+    let keks = keks.clone();
+    tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        generate_signing_key_for(alg, &keks.current)
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("generating a signing key: {e}")))?
 }
 
 pub(super) fn sealed_error() -> Error {
@@ -39,6 +65,9 @@ impl TokenService {
             refresh: storage.refresh_tokens.clone(),
             cache: Mutex::new(KeyCache::default()),
             keks: RwLock::new(None),
+            generating: Turn::default(),
+            rotating: Turn::default(),
+            unsealing: Turn::default(),
         }
     }
 
@@ -72,7 +101,14 @@ impl TokenService {
         self.activate_due_keys(config).await?;
         let mut published = Vec::new();
         for alg in SigningAlgorithm::ALL {
-            let candidate = keks.current_key_generate(alg)?;
+            let turn = self.generating.clone().lock_owned().await;
+            let known = self.keys.list_keys().await?;
+            let next = |key: &&SigningKey| key.alg == alg && key.state == SigningKeyState::Next;
+            if let Some(pending) = known.iter().find(next) {
+                published.push(pending.clone());
+                continue;
+            }
+            let candidate = generate(turn, alg, &keks).await?;
             let now = Utc::now();
             let activate_after = now + config.activation_delay();
             published.push(
@@ -96,16 +132,10 @@ impl TokenService {
         let keks = self.keks()?;
         let mut replaced = Vec::new();
         for alg in SigningAlgorithm::ALL {
-            replaced.push(
-                rotate_signing_key_for(
-                    alg,
-                    self.keys.as_ref(),
-                    &keks.current,
-                    Utc::now(),
-                    config.retire_delay(),
-                )
-                .await?,
-            );
+            let turn = self.generating.clone().lock_owned().await;
+            let new_key = generate(turn, alg, &keks).await?;
+            let rotated = self.keys.rotate(new_key, Utc::now(), config.retire_delay());
+            replaced.push(rotated.await?);
         }
         self.forget_keys();
         Ok(replaced)
@@ -126,6 +156,11 @@ impl TokenService {
             self.forget_keys();
         }
         Ok(activated)
+    }
+
+    /// Retire the keys whose last token has expired. Returns how many.
+    pub async fn retire_expired_keys(&self) -> Result<u64, Error> {
+        self.keys.retire_expired(Utc::now()).await
     }
 
     fn forget_keys(&self) {
@@ -172,8 +207,12 @@ impl TokenService {
         let material = match self.keys.active_key_material(alg).await? {
             Some(material) => material,
             None => {
-                let candidate = keks.current_key_generate(alg)?;
-                self.keys.ensure_active(candidate).await?;
+                let turn = self.generating.clone().lock_owned().await;
+                // Whoever had the turn before may have made it.
+                if self.keys.active_key_material(alg).await?.is_none() {
+                    let candidate = generate(turn, alg, &keks).await?;
+                    self.keys.ensure_active(candidate).await?;
+                }
                 self.keys.active_key_material(alg).await?.ok_or_else(|| {
                     Error::Internal("no active signing key after bootstrap".to_string())
                 })?
@@ -353,23 +392,6 @@ async fn with_hekatekey_client_id(
         .await?
         .ok_or(TokenError::UnknownClient)?;
     Ok(claims)
-}
-
-/// Key generation through the ring's current key-encryption key.
-trait GenerateWithCurrent {
-    fn current_key_generate(
-        &self,
-        alg: SigningAlgorithm,
-    ) -> Result<hekatekey_identity::signing_key::NewSigningKey, Error>;
-}
-
-impl GenerateWithCurrent for KeyEncryptionKeyRing {
-    fn current_key_generate(
-        &self,
-        alg: SigningAlgorithm,
-    ) -> Result<hekatekey_identity::signing_key::NewSigningKey, Error> {
-        generate_signing_key_for(alg, &self.current)
-    }
 }
 
 impl TokenConfig {

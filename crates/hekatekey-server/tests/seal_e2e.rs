@@ -278,7 +278,10 @@ async fn a_sealed_server_refuses_to_mint_until_unsealed_and_a_restart_needs_the_
     assert_eq!(call(unseal(&anon, PASSPHRASE)).await.0, 401);
     assert_eq!(call(unseal(&ops, PASSPHRASE)).await.0, 204);
     assert!(!app.state.is_sealed());
-    assert_eq!(call(unseal(&ops, PASSPHRASE)).await.0, 204, "idempotent");
+    // Nothing is left to open, so no passphrase is tried.
+    for passphrase in [PASSPHRASE, "wrong passphrase, long enough"] {
+        assert_eq!(call(unseal(&ops, passphrase)).await.0, 204);
+    }
 
     // Unsealed: tokens work.
     let (status, _, pair) = call(ops.post(app.url("/auth/token"))).await;

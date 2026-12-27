@@ -23,7 +23,8 @@ use uuid::Uuid;
 use super::oidc::org_slug_value;
 use super::{
     of_one_moment, owners, password_reset, session, BROKER_LINKS, FEDERATED_IDENTITIES,
-    GROUP_MEMBERS, MEMBERSHIPS, ORGANIZATIONS, SAML_LINKS, SCIM_USERS, USERS, USER_ATTRIBUTES,
+    GROUP_MEMBERS, KEYCLOAK_ROLE_MAPPINGS, MEMBERSHIPS, ORGANIZATIONS, SAML_LINKS, SCIM_USERS,
+    USERS, USER_ATTRIBUTES,
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
@@ -344,8 +345,17 @@ async fn end_membership(
     if tx.delete(MEMBERSHIPS, of_member.clone()).await? == 0 {
         return Err(no_member(org_id, user_id).into());
     }
-    // Group memberships and SCIM member data follow the membership.
+    // Group memberships, Keycloak user role mappings, and SCIM member data follow the membership.
     tx.delete(GROUP_MEMBERS, of_member.clone()).await?;
+    tx.delete(
+        KEYCLOAK_ROLE_MAPPINGS,
+        doc! {
+            "org_id": uuid(org_id),
+            "holder_kind": "user",
+            "holder_id": uuid(user_id),
+        },
+    )
+    .await?;
     let own = doc! { "_id": member_id(org_id, user_id) };
     if let Some(scim) = tx.find(SCIM_USERS, own.clone()).await? {
         let org = org_id.to_string();
