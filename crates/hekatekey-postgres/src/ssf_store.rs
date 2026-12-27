@@ -739,14 +739,19 @@ impl SsfStore for PgSsfStore {
             .await
             .map_err(db_err)?;
         }
-        for (jti, error) in errors {
+        if !errors.is_empty() {
+            let (jtis, texts): (Vec<&str>, Vec<&str>) = errors
+                .iter()
+                .map(|(jti, error)| (jti.as_str(), error.as_str()))
+                .unzip();
             sqlx::query(
-                "UPDATE hekatekey_ssf_deliveries SET status = 'failed', last_error = $3 \
-                 WHERE stream_id = $1 AND jti = $2",
+                "UPDATE hekatekey_ssf_deliveries d SET status = 'failed', last_error = e.error \
+                 FROM unnest($2::text[], $3::text[]) AS e(jti, error) \
+                 WHERE d.stream_id = $1 AND d.jti = e.jti",
             )
             .bind(stream_id)
-            .bind(jti)
-            .bind(error)
+            .bind(jtis)
+            .bind(texts)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;

@@ -9,13 +9,13 @@
 
 use hekatekey_server::testing;
 
-use testing::{isolated_pool, spawn, App};
+use hekatekey_identity::audit::AuditEventType;
+use testing::{database, spawn, App, Failing, Stored as _, TestDb};
 
 use chrono::{Duration, Utc};
 use hekatekey_identity::mfa::generate_current_totp_code;
 use reqwest::header::{HeaderMap, SET_COOKIE};
 use serde_json::{json, Value};
-use sqlx::Row;
 
 const PASSWORD: &str = "correct horse battery staple";
 
@@ -100,26 +100,21 @@ fn next_step_code(secret: &str, steps_ahead: i64) -> String {
     generate_current_totp_code(secret, Utc::now() + Duration::seconds(30 * steps_ahead)).unwrap()
 }
 
-async fn audit_types(pool: &sqlx::PgPool) -> Vec<String> {
-    sqlx::query("SELECT event_type FROM hekatekey_audit_events ORDER BY created_at")
-        .fetch_all(pool)
-        .await
-        .unwrap()
-        .iter()
-        .map(|row| row.get::<String, _>("event_type"))
-        .collect()
+async fn audit_types(db: &TestDb) -> Vec<String> {
+    let events = db.audited(None).await;
+    let types = events.iter().map(|event| event.event_type.as_str());
+    types.map(str::to_string).collect()
 }
 
 // ── MFA ──────────────────────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_invitation_accepted_by_password_asks_for_the_second_factor() {
-    let Some((pool, test_db)) = isolated_pool("mfa_invitation").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    let Some(db) = database("mfa_invitation").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
-    let (ada, _) = signup(&app, "ada@example.com", "Ada").await;
+    let app = spawn(&db, json!({})).await;
+    let (ada, ada_me) = signup(&app, "ada@example.com", "Ada").await;
     let (secret, _) = enable_mfa(&app, &ada).await;
     let (owner, _) = signup(&app, "owner@example.com", "Acme").await;
     let invite = async || {
@@ -139,13 +134,12 @@ async fn an_invitation_accepted_by_password_asks_for_the_second_factor() {
     let password = json!({ "password": PASSWORD });
 
     // A disabled account does not join.
-    let disable = async |sql: &str| {
-        sqlx::query(sql).execute(&pool).await.unwrap();
-    };
-    disable("UPDATE hekatekey_users SET disabled_at = now() WHERE email = 'ada@example.com'").await;
+    let ada_id = ada_me["user"]["userId"].as_str().unwrap().parse().unwrap();
+    let admin = db.storage().admin;
+    admin.set_user_disabled(ada_id, true).await.unwrap();
     let (status, body) = call(browser().post(&accept).json(&password)).await;
     assert_eq!(status, 403, "{body}");
-    disable("UPDATE hekatekey_users SET disabled_at = NULL").await;
+    admin.set_user_disabled(ada_id, false).await.unwrap();
 
     let device = browser();
     let (status, headers, challenge) =
@@ -162,16 +156,15 @@ async fn an_invitation_accepted_by_password_asks_for_the_second_factor() {
     assert_eq!(status, 200, "{me}");
     assert_eq!(me["organization"]["name"], "Acme");
 
-    test_db.cleanup().await;
+    db.cleanup().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mfa_enrollment_two_step_sign_in_backup_codes_and_disabling() {
-    let Some((pool, test_db)) = isolated_pool("mfa").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    let Some(db) = database("mfa").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let (ada, _) = signup(&app, "ada@example.com", "Ada").await;
 
     let (status, body) = call(ada.get(app.url("/auth/mfa"))).await;
@@ -349,7 +342,7 @@ async fn mfa_enrollment_two_step_sign_in_backup_codes_and_disabling() {
     .await;
     assert_eq!(status, 200);
 
-    let types = audit_types(&pool).await;
+    let types = audit_types(&db).await;
     for expected in [
         "mfa_enrolled",
         "mfa_challenge_issued",
@@ -365,27 +358,21 @@ async fn mfa_enrollment_two_step_sign_in_backup_codes_and_disabling() {
         );
     }
     // No secret, code or token ever reaches the audit log.
-    let dump: String = sqlx::query("SELECT metadata::text AS m FROM hekatekey_audit_events")
-        .fetch_all(&pool)
-        .await
-        .unwrap()
-        .iter()
-        .map(|row| row.get::<String, _>("m"))
-        .collect();
+    let events = db.audited(None).await;
+    let dump: String = events.iter().map(|e| e.metadata.to_string()).collect();
     assert!(!dump.contains(&secret));
     assert!(!dump.contains(&backup_codes[0]));
     assert!(!dump.contains(&token));
 
-    test_db.cleanup().await;
+    db.cleanup().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn wrong_second_factors_burn_the_challenge_and_lock_the_account() {
-    let Some((pool, test_db)) = isolated_pool("mfa_lock").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    let Some(db) = database("mfa_lock").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let (ada, _) = signup(&app, "ada@example.com", "Ada").await;
     let (secret, _) = enable_mfa(&app, &ada).await;
 
@@ -424,9 +411,9 @@ async fn wrong_second_factors_burn_the_challenge_and_lock_the_account() {
     .await;
     assert_eq!(status, 401, "{body}");
     assert_eq!(body["error"], "wrong email or password");
-    assert!(audit_types(&pool).await.iter().any(|t| t == "locked_out"));
+    assert!(audit_types(&db).await.iter().any(|t| t == "locked_out"));
 
-    test_db.cleanup().await;
+    db.cleanup().await;
 }
 
 // ── rate limit ───────────────────────────────────────────────────────────
@@ -441,11 +428,10 @@ fn behind_proxy(max_requests: u32) -> Value {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sign_in_is_rate_limited_per_address_from_the_trusted_end_of_the_header() {
-    let Some((pool, test_db)) = isolated_pool("rate").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    let Some(db) = database("rate").await else {
         return;
     };
-    let app = spawn(&pool, behind_proxy(3)).await;
+    let app = spawn(&db, behind_proxy(3)).await;
     let anon = reqwest::Client::new();
     let attempt = |forwarded: &'static str| {
         anon.post(app.url("/auth/login"))
@@ -473,24 +459,23 @@ async fn sign_in_is_rate_limited_per_address_from_the_trusted_end_of_the_header(
     assert_eq!(status, 401);
 
     // One audit row for the refusals, not one per refused request.
-    let limited = audit_types(&pool)
+    let limited = audit_types(&db)
         .await
         .into_iter()
         .filter(|t| t == "rate_limited")
         .count();
     assert_eq!(limited, 1);
 
-    test_db.cleanup().await;
+    db.cleanup().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn without_trusted_proxies_a_forged_forwarded_header_buys_nothing() {
-    let Some((pool, test_db)) = isolated_pool("rate_direct").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    let Some(db) = database("rate_direct").await else {
         return;
     };
     let app = spawn(
-        &pool,
+        &db,
         json!({ "rateLimit": { "maxRequests": 2, "windowSeconds": 3600 } }),
     )
     .await;
@@ -510,34 +495,30 @@ async fn without_trusted_proxies_a_forged_forwarded_header_buys_nothing() {
         [401, 401, 429],
         "every request counted as the peer"
     );
-    let ip: String =
-        sqlx::query("SELECT ip FROM hekatekey_audit_events WHERE event_type = 'rate_limited'")
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-            .get("ip");
+    let limited = db.audited(Some(AuditEventType::RateLimited)).await;
+    assert_eq!(limited.len(), 1);
     assert_eq!(
-        ip, "127.0.0.1",
+        limited[0].ip.as_deref(),
+        Some("127.0.0.1"),
         "the audit trail records the peer, not the forgery"
     );
 
-    test_db.cleanup().await;
+    db.cleanup().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_rate_limit_fails_closed_when_its_store_is_unavailable() {
-    let Some((pool, test_db)) = isolated_pool("rate_down").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    let Some(db) = database("rate_down").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let mut storage = db.storage();
+    let (rate_limits, fails) = Failing::new(storage.rate_limits, "hit");
+    storage.rate_limits = rate_limits;
+    let app = spawn(&storage, json!({})).await;
     signup(&app, "ada@example.com", "Ada").await;
 
     // Break the limiter's storage.
-    sqlx::query("DROP TABLE hekatekey_rate_limits")
-        .execute(&pool)
-        .await
-        .unwrap();
+    fails.set(true);
 
     // Even the right password does not get through an unavailable limiter.
     let (status, headers, body) = call_with_headers(
@@ -550,18 +531,17 @@ async fn the_rate_limit_fails_closed_when_its_store_is_unavailable() {
     assert!(headers.contains_key("retry-after"));
     assert!(!sets_session(&headers));
 
-    test_db.cleanup().await;
+    db.cleanup().await;
 }
 
 // ── audit log ────────────────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread")]
 async fn owners_and_admins_read_their_own_organizations_audit_log_only() {
-    let Some((pool, test_db)) = isolated_pool("audit").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    let Some(db) = database("audit").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let (ada, ada_me) = signup(&app, "ada@example.com", "Ada").await;
     let (bob, _) = signup(&app, "bob@example.com", "Bob").await;
     let ada_id = ada_me["user"]["userId"].as_str().unwrap().to_string();
@@ -666,15 +646,8 @@ async fn owners_and_admins_read_their_own_organizations_audit_log_only() {
     assert_eq!(status, 403);
 
     // The unknown-email failure is on record, with no organization.
-    let orphan: i64 = sqlx::query(
-        "SELECT count(*) AS n FROM hekatekey_audit_events \
-         WHERE org_id IS NULL AND event_type = 'login_failed'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap()
-    .get("n");
-    assert_eq!(orphan, 1);
+    let failed = db.audited(Some(AuditEventType::LoginFailed)).await;
+    assert_eq!(failed.iter().filter(|e| e.org_id.is_none()).count(), 1);
 
-    test_db.cleanup().await;
+    db.cleanup().await;
 }

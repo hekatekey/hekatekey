@@ -5,8 +5,10 @@
 //!
 //! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
 
+use hekatekey_core::Error;
+use hekatekey_identity::audit::AuditEventType;
 use hekatekey_server::testing::scim::{bearer, mint, send, Resp};
-use hekatekey_server::testing::{isolated_pool, oidc::*, spawn, App, TestDb};
+use hekatekey_server::testing::{database, oidc::*, spawn, App, Stored as _, TestDb};
 use serde_json::{json, Value};
 
 const REDIRECT: &str = "https://app.example.test/callback";
@@ -16,7 +18,6 @@ const USER_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
 /// confidential client.
 struct World {
     app: App,
-    pool: sqlx::PgPool,
     db: TestDb,
     owner: User,
     client: (String, String),
@@ -31,18 +32,14 @@ async fn slug(app: &App, user: &User, slug: &str) {
 }
 
 async fn world(label: &str, settings: Value) -> Option<World> {
-    let Some((pool, db)) = isolated_pool(label).await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
-        return None;
-    };
-    let app = spawn(&pool, settings).await;
+    let db = database(label).await?;
+    let app = spawn(&db, settings).await;
     let owner = signup(&app, "owner@example.com", "Acme").await;
     slug(&app, &owner, "acme").await;
     make_operator(&app, &owner).await;
     let (id, secret) = register(&app, &owner, web_client(REDIRECT)).await;
     Some(World {
         app,
-        pool,
         db,
         owner,
         client: (id, secret.unwrap()),
@@ -203,7 +200,6 @@ impl World {
     }
 
     async fn done(self) {
-        self.pool.close().await;
         self.db.cleanup().await;
     }
 }
@@ -460,13 +456,16 @@ async fn a_user_name_shares_the_answers_and_the_lockout_of_its_email() {
 
     // The audit log names the account for what was its name, and nobody for
     // what was not.
-    let reasons: Vec<(Option<String>, String)> = sqlx::query_as(
-        "SELECT target_user_id::text, metadata->>'reason' FROM hekatekey_audit_events \
-         WHERE event_type = 'login_failed' ORDER BY created_at, event_id LIMIT 6",
-    )
-    .fetch_all(&world.pool)
-    .await
-    .unwrap();
+    let mut failed = world.db.audited(Some(AuditEventType::LoginFailed)).await;
+    failed.reverse();
+    let reasons = failed.iter().take(6).map(|event| {
+        let reason = event.metadata["reason"].as_str().unwrap();
+        (
+            event.target_user_id.map(|id| id.to_string()),
+            reason.to_string(),
+        )
+    });
+    let reasons: Vec<(Option<String>, String)> = reasons.collect();
     let ada = || Some(id.clone());
     let wanted = [
         (ada(), "invalid_password"),
@@ -822,13 +821,9 @@ async fn scim_creates_users_without_an_email_too() {
     let id = send(scim.get(format!("{users}?filter=userName%20eq%20%22ada%22"))).await;
     let id = id.body["Resources"][0]["id"].as_str().unwrap().to_string();
     assert_eq!(send(scim.delete(format!("{users}/{id}"))).await.status, 204);
-    let left: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM hekatekey_users WHERE user_id::text = $1")
-            .bind(&id)
-            .fetch_one(&world.pool)
-            .await
-            .unwrap();
-    assert_eq!(left, 0);
+    let gone = world.db.storage().orgs;
+    let gone = gone.get_user(id.parse().unwrap()).await;
+    assert!(matches!(gone, Err(Error::NotFound { .. })), "{gone:?}");
     world.done().await;
 }
 

@@ -12,8 +12,8 @@
 //!
 //! # Client endpoints
 //!
-//! The token, pushed authorization request, UserInfo, introspection and
-//! revocation endpoints answer an origin **allowed for the client the
+//! The token, pushed authorization request, device authorization, UserInfo,
+//! introspection and revocation endpoints answer an origin **allowed for the client the
 //! request is from**: the origins of its registered `http(s)` redirect
 //! URIs, and the `webOrigins` of its provider policy. The client is the
 //! one the request names — `client_id`, HTTP Basic or a client assertion's
@@ -89,7 +89,11 @@ fn kind(path: &str) -> Option<Kind> {
     let path = path.trim_end_matches('/');
     match path {
         "/.well-known/jwks.json" => return Some(Kind::Public),
-        "/oauth/token" | "/oauth/par" | "/oauth/introspect" | "/oauth/revoke" => {
+        "/oauth/token"
+        | "/oauth/par"
+        | "/oauth/introspect"
+        | "/oauth/revoke"
+        | "/oauth/device_authorization" => {
             return Some(Kind::Client {
                 methods: "POST, OPTIONS",
             })
@@ -482,6 +486,7 @@ mod tests {
             "/oauth/par",
             "/oauth/introspect",
             "/oauth/revoke",
+            "/oauth/device_authorization",
         ] {
             assert!(matches!(kind(path), Some(Kind::Client { .. })), "{path}");
         }
@@ -497,6 +502,7 @@ mod tests {
             "/admin/organizations",
             "/admin/realms-of-another-kind",
             "/oauth/authorize",
+            "/oauth/logout",
             "/login",
             "/consent",
             "/auth/token",

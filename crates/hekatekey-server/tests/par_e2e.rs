@@ -8,10 +8,11 @@
 use hekatekey_server::testing;
 
 use hekatekey_identity::jose::{JwsAlgorithm, JwsSigningKey};
+use hekatekey_identity::par::hash_request_uri;
 use reqwest::header::HeaderMap;
 use serde_json::{json, Value};
 use testing::oidc::*;
-use testing::{isolated_pool, spawn, App};
+use testing::{database, spawn, App, Record, Stored as _};
 
 const REDIRECT: &str = "https://app.example.test/callback";
 
@@ -76,10 +77,10 @@ fn front(app: &App, client_id: &str, request_uri: &str, extra: &str) -> String {
 // req: rfc9101-10.2-c, rfc9101-10.2-e, rfc9126-2.1-e
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pushed_request_authorizes_once_and_only_its_parameters_apply() {
-    let Some((pool, db)) = isolated_pool("par_flow").await else {
+    let Some(db) = database("par_flow").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let (user, client_id, secret) = setup(&app).await;
     let request = Authorize::new(&client_id, REDIRECT).set("state", "pushed-state");
     let (status, headers, body) = push(
@@ -143,10 +144,10 @@ async fn a_pushed_request_authorizes_once_and_only_its_parameters_apply() {
 // req: rfc9126-2.2-e, rfc9126-4-c, rfc9101-10.2-c, rfc9101-10.2-e, rfc9126-2.1-e, rfc9126-4-d
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_uri_belongs_to_its_client_and_expires() {
-    let Some((pool, db)) = isolated_pool("par_bound").await else {
+    let Some(db) = database("par_bound").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let (user, client_id, secret) = setup(&app).await;
     let (other_id, _) = register(&app, &user, web_client(REDIRECT)).await;
     let request = Authorize::new(&client_id, REDIRECT);
@@ -222,10 +223,8 @@ async fn a_request_uri_belongs_to_its_client_and_expires() {
         .await
         .unwrap();
     assert_eq!(response.status().as_u16(), 200);
-    sqlx::query("UPDATE hekatekey_pushed_requests SET expires_at = now() - interval '1 second'")
-        .execute(&pool)
-        .await
-        .unwrap();
+    db.age(Record::PushedRequests, chrono::Duration::days(1))
+        .await;
     let landing = browser
         .open(&front(&app, &client_id, &request_uri, ""))
         .await;
@@ -240,10 +239,10 @@ async fn a_request_uri_belongs_to_its_client_and_expires() {
 // req: rfc9126-2.1-a, rfc9126-2.1-c, rfc9126-2.1-d, rfc9126-2.3-a, rfc9126-2.3-d, rfc9126-7.2-a, rfc9126-2.1-b
 #[tokio::test(flavor = "multi_thread")]
 async fn pushed_requests_are_validated_like_authorization_requests() {
-    let Some((pool, db)) = isolated_pool("par_errors").await else {
+    let Some(db) = database("par_errors").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let (_, client_id, secret) = setup(&app).await;
     let base = Authorize::new(&client_id, REDIRECT);
     let basic = || Auth::Basic(&client_id, &secret);
@@ -328,10 +327,10 @@ async fn pushed_requests_are_validated_like_authorization_requests() {
 // req: rfc9126-2-c, rfc9126-3-a, rfc9126-3-c, rfc9126-3-d, rfc9126-2.3-b, rfc9126-2.3-c, rfc9126-2-d, rfc9101-10.2-d
 #[tokio::test(flavor = "multi_thread")]
 async fn request_objects_and_client_assertions_at_the_endpoint() {
-    let Some((pool, db)) = isolated_pool("par_jar").await else {
+    let Some(db) = database("par_jar").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let key = JwsSigningKey::generate_ec(JwsAlgorithm::Es256).unwrap();
     let mut metadata = web_client(REDIRECT);
@@ -387,13 +386,10 @@ async fn request_objects_and_client_assertions_at_the_endpoint() {
         )
         .await;
         assert_eq!(status, 201, "aud {aud}: {body}");
-        let stored: (sqlx::types::Json<Vec<(String, String)>>,) = sqlx::query_as(
-            "SELECT parameters FROM hekatekey_pushed_requests ORDER BY created_at DESC LIMIT 1",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        let stored = stored.0 .0;
+        let uri = hash_request_uri(body["request_uri"].as_str().unwrap());
+        let stored = db.storage().pushed_requests;
+        let stored = stored.find_pushed_request(&uri).await.unwrap();
+        let stored = stored.unwrap().parameters;
         assert!(stored.contains(&("state".into(), "inside".into())));
         assert!(stored.contains(&("scope".into(), "openid".into())));
         assert!(!stored
@@ -446,10 +442,10 @@ async fn request_objects_and_client_assertions_at_the_endpoint() {
 // req: rfc9126-4-f, rfc9126-5-a, rfc9126-6-a, rfc9126-2-b
 #[tokio::test(flavor = "multi_thread")]
 async fn pushed_requests_can_be_required_server_wide_or_per_client() {
-    let Some((pool, db)) = isolated_pool("par_required").await else {
+    let Some(db) = database("par_required").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let (user, client_id, secret) = setup(&app).await;
     let metadata: Value = reqwest::get(app.url("/.well-known/openid-configuration"))
         .await
@@ -501,7 +497,7 @@ async fn pushed_requests_can_be_required_server_wide_or_per_client() {
 
     // …until the whole server requires it.
     let app = spawn(
-        &pool,
+        &db,
         json!({ "oauth": { "requirePushedAuthorizationRequests": true } }),
     )
     .await;
@@ -531,10 +527,10 @@ async fn pushed_requests_can_be_required_server_wide_or_per_client() {
 // req: rfc9449-10.1-a, rfc9449-10.1-b, rfc9449-10.1-c, rfc9449-10.1-d
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dpop_proof_at_the_endpoint_binds_the_code() {
-    let Some((pool, db)) = isolated_pool("par_dpop").await else {
+    let Some(db) = database("par_dpop").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let (user, client_id, secret) = setup(&app).await;
     let key = testing::oauth::DpopKey::generate();
     let other = testing::oauth::DpopKey::generate();
@@ -658,11 +654,11 @@ async fn a_dpop_proof_at_the_endpoint_binds_the_code() {
 async fn a_mutual_tls_client_pushes_with_its_certificate() {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
-    let Some((pool, db)) = isolated_pool("par_mtls").await else {
+    let Some(db) = database("par_mtls").await else {
         return;
     };
     let app = spawn(
-        &pool,
+        &db,
         json!({
             "trustedProxies": ["127.0.0.1"],
             "mtls": { "enabled": true, "clientCertificateHeader": "X-Client-Cert" }

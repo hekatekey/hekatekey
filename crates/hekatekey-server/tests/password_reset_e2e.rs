@@ -14,11 +14,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hekatekey_core::Error;
-use hekatekey_identity::audit::{AuditEventType, AuditQuery, AuditStore};
+use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::mailer::{EmailMessage, Mailer};
 use reqwest::header::{HeaderMap, HeaderValue, ORIGIN, SET_COOKIE};
 use serde_json::{json, Value};
-use testing::isolated_pool;
+use testing::{database, Stored as _, TestDb};
 use uuid::Uuid;
 
 const PASSWORD: &str = "correct horse battery staple";
@@ -86,13 +86,13 @@ impl App {
     }
 }
 
-async fn spawn(pool: &sqlx::PgPool, public_url: Option<&str>) -> App {
+async fn spawn(db: &TestDb, public_url: Option<&str>) -> App {
     let mailer = Arc::new(CapturingMailer::default());
     let settings = match public_url {
         Some(url) => json!({ "publicUrl": url }),
         None => json!({}),
     };
-    let app = testing::spawn_with_mailer(pool, settings, mailer.clone()).await;
+    let app = testing::spawn_with_mailer(db, settings, mailer.clone()).await;
     App {
         base: app.base,
         mailer,
@@ -176,11 +176,10 @@ fn token_from(message: &EmailMessage) -> String {
 
 #[tokio::test]
 async fn forgot_answers_the_same_whether_or_not_the_account_exists() {
-    let Some((pool, db)) = isolated_pool("enumeration").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    let Some(db) = database("enumeration").await else {
         return;
     };
-    let app = spawn(&pool, Some(PUBLIC_URL)).await;
+    let app = spawn(&db, Some(PUBLIC_URL)).await;
     signup(&app, "ada@example.com").await;
 
     let (known_status, known_body) = forgot(&app, "Ada@Example.com").await;
@@ -206,11 +205,10 @@ async fn forgot_answers_the_same_whether_or_not_the_account_exists() {
 
 #[tokio::test]
 async fn a_reset_changes_the_password_signs_out_everywhere_and_works_once() {
-    let Some((pool, db)) = isolated_pool("flow").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    let Some(db) = database("flow").await else {
         return;
     };
-    let app = spawn(&pool, Some(PUBLIC_URL)).await;
+    let app = spawn(&db, Some(PUBLIC_URL)).await;
     let signed_in = signup(&app, "ada@example.com").await;
     assert_eq!(
         call(signed_in.get(app.url("/auth/me"))).await.0,
@@ -252,12 +250,7 @@ async fn a_reset_changes_the_password_signs_out_everywhere_and_works_once() {
             json!({ "method": "reset_link", "signedOutElsewhere": 1 }),
         ),
     ] {
-        let query = AuditQuery {
-            event_type: Some(kind),
-            ..Default::default()
-        };
-        let audit = hekatekey_postgres::PgAuditStore::new(pool.clone());
-        let events = audit.list(&query).await.unwrap().events;
+        let events = db.audited(Some(kind)).await;
         assert_eq!(events.len(), 1, "{kind:?}: {events:?}");
         assert_eq!(events[0].org_id, None);
         assert!(events[0].target_user_id.is_some());
@@ -269,11 +262,10 @@ async fn a_reset_changes_the_password_signs_out_everywhere_and_works_once() {
 
 #[tokio::test]
 async fn a_newer_request_invalidates_the_older_link() {
-    let Some((pool, db)) = isolated_pool("supersede").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    let Some(db) = database("supersede").await else {
         return;
     };
-    let app = spawn(&pool, Some(PUBLIC_URL)).await;
+    let app = spawn(&db, Some(PUBLIC_URL)).await;
     signup(&app, "ada@example.com").await;
 
     forgot(&app, "ada@example.com").await;
@@ -290,11 +282,10 @@ async fn a_newer_request_invalidates_the_older_link() {
 
 #[tokio::test]
 async fn requests_past_the_cap_still_answer_202_but_send_nothing() {
-    let Some((pool, db)) = isolated_pool("cap").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    let Some(db) = database("cap").await else {
         return;
     };
-    let app = spawn(&pool, Some(PUBLIC_URL)).await;
+    let app = spawn(&db, Some(PUBLIC_URL)).await;
     signup(&app, "ada@example.com").await;
 
     for i in 0..3 {
@@ -313,11 +304,10 @@ async fn requests_past_the_cap_still_answer_202_but_send_nothing() {
 
 #[tokio::test]
 async fn invalid_tokens_and_weak_passwords_are_refused_without_spending_the_link() {
-    let Some((pool, db)) = isolated_pool("invalid").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    let Some(db) = database("invalid").await else {
         return;
     };
-    let app = spawn(&pool, Some(PUBLIC_URL)).await;
+    let app = spawn(&db, Some(PUBLIC_URL)).await;
     signup(&app, "ada@example.com").await;
     forgot(&app, "ada@example.com").await;
     let token = token_from(&app.mailer.wait_for("ada@example.com", 1).await[0]);
@@ -339,11 +329,10 @@ async fn invalid_tokens_and_weak_passwords_are_refused_without_spending_the_link
 
 #[tokio::test]
 async fn cross_site_requests_are_refused() {
-    let Some((pool, db)) = isolated_pool("cross_site").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    let Some(db) = database("cross_site").await else {
         return;
     };
-    let app = spawn(&pool, Some(PUBLIC_URL)).await;
+    let app = spawn(&db, Some(PUBLIC_URL)).await;
     let hostile = || {
         let mut headers = HeaderMap::new();
         headers.insert(ORIGIN, HeaderValue::from_static("https://evil.example"));
@@ -372,11 +361,10 @@ async fn cross_site_requests_are_refused() {
 
 #[tokio::test]
 async fn without_a_public_url_no_link_is_sent_but_the_answer_is_the_same() {
-    let Some((pool, db)) = isolated_pool("no_url").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    let Some(db) = database("no_url").await else {
         return;
     };
-    let app = spawn(&pool, None).await;
+    let app = spawn(&db, None).await;
     let inviter = signup(&app, "ada@example.com").await;
     assert_eq!(forgot(&app, "ada@example.com").await.0, 202);
 
@@ -399,11 +387,10 @@ async fn without_a_public_url_no_link_is_sent_but_the_answer_is_the_same() {
 
 #[tokio::test]
 async fn an_invitation_is_emailed_when_a_public_url_is_set() {
-    let Some((pool, db)) = isolated_pool("invite_mail").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    let Some(db) = database("invite_mail").await else {
         return;
     };
-    let app = spawn(&pool, Some(PUBLIC_URL)).await;
+    let app = spawn(&db, Some(PUBLIC_URL)).await;
     let inviter = signup(&app, "ada@example.com").await;
     let (status, _, body) = call(
         inviter
@@ -428,16 +415,15 @@ async fn an_invitation_is_emailed_when_a_public_url_is_set() {
 /// reset must not add a password login to it.
 #[tokio::test]
 async fn accounts_without_a_password_are_never_sent_a_link() {
-    let Some((pool, db)) = isolated_pool("no_password").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    let Some(db) = database("no_password").await else {
         return;
     };
-    use hekatekey_identity::org_store::OrganizationStore;
-    hekatekey_postgres::PgOrganizationStore::new(pool.clone())
+    db.storage()
+        .orgs
         .upsert_user(Uuid::now_v7(), Some("sso@example.com"), None)
         .await
         .expect("seed a password-less user");
-    let app = spawn(&pool, Some(PUBLIC_URL)).await;
+    let app = spawn(&db, Some(PUBLIC_URL)).await;
 
     assert_eq!(forgot(&app, "sso@example.com").await.0, 202);
     settle().await;
@@ -450,11 +436,10 @@ async fn accounts_without_a_password_are_never_sent_a_link() {
 /// goes to the account's own email, and nothing is sent without one.
 #[tokio::test]
 async fn a_user_name_asks_for_the_link_where_the_organization_is_known() {
-    let Some((pool, db)) = isolated_pool("by_name").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    let Some(db) = database("by_name").await else {
         return;
     };
-    let app = spawn(&pool, Some(PUBLIC_URL)).await;
+    let app = spawn(&db, Some(PUBLIC_URL)).await;
     let owner = signup(&app, "owner@example.com").await;
     let (_, _, me) = call(owner.get(app.url("/auth/me"))).await;
     let org = &me["organization"]["organizationId"];

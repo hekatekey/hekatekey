@@ -292,18 +292,18 @@ async fn a_client_that_signs_everything_uses_its_client_id_throughout() {
         .finish();
     let landing = browser.open(&format!("{oidc}/auth?{by_value}")).await;
     assert!(landing.param("code").is_some(), "{landing:?}");
-    // ... and at the end-session endpoint, alone or with `client_id`.
-    for extra in ["", "&client_id=acme-web"] {
-        let page = browser
-            .open(&format!(
-                "{oidc}/logout?id_token_hint={id_token}&post_logout_redirect_uri=https%3A%2F%2Fapp.example.test%2Fbye{extra}"
-            ))
-            .await
-            .page();
-        assert_eq!(page.status, 200, "{}", page.body);
-        assert!(page.has("button[value=confirm]"), "{}", page.body);
-        assert!(!page.body.contains("not registered"), "{}", page.body);
-    }
+    // ... and at the end-session endpoint, alone (about someone else, which
+    // is asked) or, below, with `client_id`.
+    let logout = format!(
+        "{oidc}/logout?id_token_hint={id_token}&post_logout_redirect_uri=https%3A%2F%2Fapp.example.test%2Fbye"
+    );
+    let page = browser
+        .open(&format!("{logout}&logout_hint=bob%40example.com"))
+        .await
+        .page();
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(page.has("button[value=confirm]"), "{}", page.body);
+    assert!(!page.body.contains("not registered"), "{}", page.body);
 
     // Revoked by the client it was issued to.
     let (status, _) = post(
@@ -319,6 +319,8 @@ async fn a_client_that_signs_everything_uses_its_client_id_throughout() {
     assert_eq!(status, 200);
     let info: Value = serde_json::from_str(&introspect(access, "*/*").await).unwrap();
     assert_eq!(info, json!({ "active": false }));
+    let landing = browser.open(&format!("{logout}&client_id={CLIENT}")).await;
+    assert_eq!(landing.client().0, "https://app.example.test/bye");
     db.cleanup().await;
 }
 
