@@ -525,4 +525,14 @@ pub trait KeycloakStore: Send + Sync {
         query: &SessionQuery<'_>,
         policies: &[ClientRefreshPolicy],
     ) -> Result<HashMap<String, u64>, Error>;
+
+    /// Revoke every live offline refresh-token family of `user_id` for
+    /// `client_id` in organization `org_id`. Returns how many families were
+    /// revoked.
+    async fn revoke_client_offline_families(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        client_id: &str,
+    ) -> Result<u64, Error>;
 }

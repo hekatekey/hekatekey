@@ -184,6 +184,10 @@ pub struct AuthorizationRequest {
     /// of its `request_uri`: consumed when the code is issued.
     #[serde(default)]
     pub pushed_request: Option<String>,
+    /// Whether the authorization request was sent as a signed request object
+    /// (JAR, RFC 9101), directly or via PAR.
+    #[serde(default)]
+    pub signed_request: bool,
     /// The FAPI 2.0 profile the client was held to when the request was
     /// validated.
     #[serde(default)]

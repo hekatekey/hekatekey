@@ -15,6 +15,7 @@ use hekatekey_identity::session::{SessionLimits, SessionRule};
 use hekatekey_identity::session_lifetimes::ClientLifetimes;
 use sqlx::types::Json;
 use sqlx::{PgPool, Row};
+use uuid::Uuid;
 
 fn db_err(e: sqlx::Error) -> Error {
     Error::Database(e.to_string())
@@ -289,4 +290,25 @@ pub(crate) async fn offline_session_counts(
     .await
     .map(counts)
     .map_err(db_err)
+}
+
+pub(crate) async fn revoke_client_offline_families(
+    pool: &PgPool,
+    org_id: Uuid,
+    user_id: Uuid,
+    client_id: &str,
+) -> Result<u64, Error> {
+    let result = sqlx::query(
+        "UPDATE hekatekey_refresh_families \
+         SET revoked_at = now(), revoked_reason = 'revoked' \
+         WHERE org_id = $1 AND user_id = $2 AND client_id = $3 \
+           AND revoked_at IS NULL AND offline",
+    )
+    .bind(org_id)
+    .bind(user_id)
+    .bind(client_id)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
+    Ok(result.rows_affected())
 }
