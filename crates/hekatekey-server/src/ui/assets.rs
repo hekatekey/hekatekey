@@ -103,14 +103,20 @@ pub fn validate(kind: &str, bytes: &[u8]) -> Result<&'static str, AssetRejection
         let forbidden = [
             "<script",
             "javascript:",
+            "vbscript:",
+            "data:",
             "<foreignobject",
             "<iframe",
             "<embed",
             "<object",
+            "<animate",
+            "<set",
+            "<!entity",
+            "<!doctype",
         ];
         if forbidden.iter().any(|needle| compact.contains(needle))
             || has_event_handler(&text)
-            || has_external_reference(&text)
+            || has_external_reference(&compact)
         {
             return Err(AssetRejection(
                 "the SVG contains script, an event handler or an external reference".into(),
@@ -121,33 +127,42 @@ pub fn validate(kind: &str, bytes: &[u8]) -> Result<&'static str, AssetRejection
 }
 
 fn has_event_handler(text: &str) -> bool {
-    text.match_indices(" on")
-        .chain(text.match_indices("\ton"))
-        .chain(text.match_indices("\non"))
-        .any(|(at, _)| {
-            let rest = &text[at + 3..];
-            let name: String = rest
+    text.match_indices("on").any(|(at, _)| {
+        let preceded_by_separator = at > 0
+            && text[..at]
                 .chars()
-                .take_while(|c| c.is_ascii_alphabetic())
-                .collect();
-            !name.is_empty() && rest[name.len()..].trim_start().starts_with('=')
-        })
+                .next_back()
+                .is_some_and(|c| c.is_whitespace() || c == '/');
+        if !preceded_by_separator {
+            return false;
+        }
+        let rest = &text[at + 2..];
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect();
+        !name.is_empty() && rest[name.len()..].trim_start().starts_with('=')
+    })
 }
 
-fn has_external_reference(text: &str) -> bool {
+fn has_external_reference(compact: &str) -> bool {
     [
         "href=\"http",
         "href='http",
+        "href=http",
         "href=\"//",
         "href='//",
+        "href=//",
         "url(http",
         "url(//",
         "url('http",
         "url(\"http",
+        "url('//",
+        "url(\"//",
         "@import",
     ]
     .iter()
-    .any(|needle| text.contains(needle))
+    .any(|needle| compact.contains(needle))
 }
 
 /// Serve an asset's bytes.
@@ -209,9 +224,17 @@ mod tests {
         for bad in [
             &b"<svg><script>alert(1)</script></svg>"[..],
             b"<svg onload='alert(1)'></svg>",
+            b"<svg/onload='alert(1)'></svg>",
+            b"<svg\ronload='alert(1)'></svg>",
             b"<svg><a href=\"javascript:alert(1)\">x</a></svg>",
             b"<svg><image href=\"https://evil.example/x.png\"/></svg>",
+            b"<svg><image href = \"https://evil.example/x.png\"/></svg>",
+            b"<svg><rect style=\"fill:url ( https://evil.example/a.svg#g )\"/></svg>",
             b"<svg><foreignObject><p>x</p></foreignObject></svg>",
+            b"<svg><animate attributeName=\"href\" to=\"https://evil.example\"/></svg>",
+            b"<svg><set attributeName=\"onmouseover\" to=\"alert(1)\"/></svg>",
+            b"<?xml version=\"1.0\"?><!DOCTYPE svg [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><svg>&x;</svg>",
+            b"<svg><image href=\"data:image/svg+xml,<svg/>\"/></svg>",
             b"<svg><style>@import url(//evil.example/x.css)</style></svg>",
         ] {
             assert!(
