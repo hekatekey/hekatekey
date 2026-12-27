@@ -334,7 +334,20 @@ async fn a_setting_that_cannot_be_honoured_is_refused() {
         .call("PUT", &path, json!({ "consentRequired": false }))
         .await;
     assert_eq!(denied.status, 403, "{}", denied.text);
-    realm.put(&path, json!({ "name": "Shared" })).await;
+
+    // Nor may an admin of one realm rename it: the operator may.
+    let rename = json!({ "name": "Shared" });
+    let denied = realm.call("PUT", &path, rename.clone()).await;
+    assert_eq!(denied.status, 403, "{}", denied.text);
+    let token = send(operator.api.post(realm.app.url("/auth/token"))).await;
+    let renamed = send(
+        reqwest::Client::new()
+            .put(realm.app.url(&path))
+            .bearer_auth(token.body["access_token"].as_str().unwrap())
+            .json(&rename),
+    )
+    .await;
+    assert_eq!(renamed.status, 204, "{}", renamed.text);
     realm.db.cleanup().await;
 }
 

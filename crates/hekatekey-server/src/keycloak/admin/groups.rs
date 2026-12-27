@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::clients::ClientIds;
-use super::roles::{group_grants, group_role_view};
+use super::roles::{group_grants, group_role_view, group_subtree_grants};
 use super::service_accounts;
 use super::users::{all_records, representations};
 use super::{created, db, page, search_term, typed, Admin, KcError, KcResult, Kind, Realm};
@@ -338,6 +338,10 @@ pub(super) async fn create_child(
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
     let (_, parent) = find(&state, &realm, &id).await?;
+    admin.check_grants(
+        &realm,
+        &group_grants(&state, realm.org_id, parent.group_id).await?,
+    )?;
     let child = create_in(&state, &realm, Some(parent.group_id), body).await?;
     let event = AuditEventType::ScimGroupCreated;
     audit(&state, &admin, &context, &realm, event, child).await;
@@ -362,34 +366,39 @@ pub(super) async fn update(
     let body = typed(Kind::Group, body)?;
     let attributes = group::attributes(&body)?;
     let mut changed = attributes.is_some();
-    if body.contains_key("name") {
+    let new_name = if body.contains_key("name") {
         let name = group::name(&body)?;
-        if name != group.name {
-            // Other systems put people in a group by its name.
-            admin.check_grants(
-                &realm,
-                &group_grants(&state, realm.org_id, group.group_id).await?,
-            )?;
-            if sibling_taken(
-                &state,
-                &realm,
-                group.parent_group_id,
-                &name,
-                Some(group.group_id),
-            )
-            .await?
-            {
-                return Err(KcError::conflict(format!(
-                    "Sibling group named '{name}' already exists."
-                )));
-            }
-            state
-                .keycloak()
-                .rename_group(realm.org_id, group.group_id, &name)
-                .await
-                .map_err(db("renaming a group"))?;
-            changed = true;
+        (name != group.name).then_some(name)
+    } else {
+        None
+    };
+    if new_name.is_some() || attributes.is_some() {
+        // Other systems put people in a group by its name or attributes.
+        admin.check_grants(
+            &realm,
+            &group_subtree_grants(&state, realm.org_id, group.group_id).await?,
+        )?;
+    }
+    if let Some(name) = new_name {
+        if sibling_taken(
+            &state,
+            &realm,
+            group.parent_group_id,
+            &name,
+            Some(group.group_id),
+        )
+        .await?
+        {
+            return Err(KcError::conflict(format!(
+                "Sibling group named '{name}' already exists."
+            )));
         }
+        state
+            .keycloak()
+            .rename_group(realm.org_id, group.group_id, &name)
+            .await
+            .map_err(db("renaming a group"))?;
+        changed = true;
     }
     if let Some(attributes) = attributes {
         state
@@ -413,6 +422,10 @@ pub(super) async fn delete(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     let (_, group) = find(&state, &realm, &id).await?;
+    admin.check_grants(
+        &realm,
+        &group_subtree_grants(&state, realm.org_id, group.group_id).await?,
+    )?;
     state
         .storage
         .groups

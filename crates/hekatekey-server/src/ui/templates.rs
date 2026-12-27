@@ -49,6 +49,10 @@ pub const MAX_TEMPLATE_BYTES: usize = 64 * 1024;
 /// The built-in templates.
 pub const BUILT_IN: &[(&str, &str)] = &[
     ("base.html", include_str!("../../templates/base.html")),
+    (
+        "base_builtin.html",
+        include_str!("../../templates/base.html"),
+    ),
     ("login.html", include_str!("../../templates/login.html")),
     ("mfa.html", include_str!("../../templates/mfa.html")),
     (
@@ -178,7 +182,10 @@ impl PageTemplates {
     /// Whether an override has a part in `page`: its own template, or the
     /// layout every page that can be customized extends.
     fn customizes(&self, page: Page) -> bool {
-        let extends_layout = !matches!(page, Page::FormPost | Page::FrontchannelLogout);
+        let extends_layout = !matches!(
+            page,
+            Page::FormPost | Page::FrontchannelLogout | Page::RequiredAction
+        );
         self.overridden.contains(page.template())
             || (extends_layout && self.overridden.contains("base.html"))
     }
@@ -1034,9 +1041,7 @@ pub fn validate_override(
     all.push(&candidate_layer);
     let env = environment(&all).map_err(|e| vec![e])?;
     let pages: Vec<Page> = if name == "base.html" {
-        let mut pages = Page::OVERRIDABLE.to_vec();
-        pages.push(Page::RequiredAction);
-        pages
+        Page::OVERRIDABLE.to_vec()
     } else {
         Page::OVERRIDABLE
             .into_iter()
@@ -1226,13 +1231,17 @@ mod tests {
         validate_override(&[], ("base.html", &base)).unwrap();
         let layer: Overrides = vec![("base.html".into(), base)];
         let templates = environment(&[&layer]).unwrap();
-        for page in Page::OVERRIDABLE.into_iter().chain([Page::RequiredAction]) {
+        for page in Page::OVERRIDABLE {
             assert!(
                 serve(&templates, page, &live_context(page)).is_err(),
                 "{page:?}"
             );
         }
-        for page in [Page::FormPost, Page::FrontchannelLogout] {
+        for page in [
+            Page::FormPost,
+            Page::FrontchannelLogout,
+            Page::RequiredAction,
+        ] {
             serve(&templates, page, &live_context(page)).unwrap();
         }
     }

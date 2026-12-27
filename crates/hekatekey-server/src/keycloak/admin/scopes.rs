@@ -20,7 +20,7 @@ use hekatekey_identity::keycloak_storage::ClientScopeRow;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use super::clients::{client_by_uuid, org_clients};
+use super::clients::{client_by_uuid, client_to_change, org_clients};
 use super::{created, object, Admin, KcError, KcResult, Realm};
 use crate::HekatekeyState;
 
@@ -398,7 +398,7 @@ async fn link(
     optional: bool,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(state, &realm).await?;
-    let client = client_by_uuid(state, &realm, &client).await?;
+    let client = client_to_change(state, admin, &realm, &client).await?;
     let scope = find_or_404(state, &realm, &scope).await?;
     // The client's current scopes (the realm's, the first time).
     state

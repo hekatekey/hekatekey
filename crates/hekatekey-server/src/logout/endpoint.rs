@@ -790,6 +790,21 @@ pub(crate) fn cleared_cookies(auth: &crate::auth::AuthConfig) -> Vec<HeaderValue
     ]
 }
 
+/// `Set-Cookie`s that end the session in the browser, including the realm-scoped
+/// `KEYCLOAK_SESSION` path for `org_id` when known.
+pub(crate) async fn cleared_cookies_for_org(
+    state: &HekatekeyState,
+    auth: &crate::auth::AuthConfig,
+    org_id: Option<Uuid>,
+) -> Vec<HeaderValue> {
+    let mut cookies = vec![
+        clear_session_cookie(auth),
+        super::session::clear_browser_state_cookie(auth),
+    ];
+    cookies.extend(crate::keycloak::login_status::clear_session_cookies(state, auth, org_id).await);
+    cookies
+}
+
 /// The front-channel logout URLs of the RPs of `ended`.
 pub(crate) async fn frontchannel_urls(
     state: &HekatekeyState,
@@ -886,7 +901,10 @@ async fn finish(
     } else {
         last_page(state, request, client, org, locale).await
     };
-    interaction::with_cookies(response, cleared_cookies(&auth))
+    interaction::with_cookies(
+        response,
+        cleared_cookies_for_org(state, &auth, Some(ended.org_id)).await,
+    )
 }
 
 /// The redirect to the RP, else the signed-out page.
