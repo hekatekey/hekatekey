@@ -870,7 +870,7 @@ Global only.
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `logout.skipConfirmationWithIdTokenHint` | bool | `false` | Sign out at the end-session endpoint without asking when the request carries a valid `id_token_hint` for the browser's own session and user (and a matching `logout_hint`, if any). Otherwise the user always confirms. |
+| `logout.skipConfirmationWithIdTokenHint` | bool | `false` | Sign out at the end-session endpoint without asking when the request carries a valid `id_token_hint` for the browser's own session and user (and a matching `logout_hint`, if any). Otherwise the user always confirms. A realm's own logout endpoint (`/realms/{realm}/protocol/openid-connect/logout`) never asks for such a hint, as in Keycloak. |
 | `logout.revokeOfflineTokens` | bool | `false` | Also revoke the ended session's `offline_access` refresh tokens at the end-session endpoint. Other refresh tokens always end with their session. |
 | `logout.requestTtlSeconds` | integer 60–3600 | `600` | How long the sign-out question waits for an answer. |
 | `logout.backchannel.timeoutMs` | integer 100–60000 | `5000` | Timeout of one back-channel logout request, response included. |
