@@ -250,7 +250,7 @@ pub async fn links_go_when_the_provider_becomes_another(
     type Change = fn(&mut UpdateIdentityProvider);
     let oauth2: [(Change, bool); 8] = [
         (|p| p.issuer_url = "https://op.test/".into(), true),
-        (|p| p.token_endpoint = "https://op.test/new".into(), true),
+        (|p| p.token_endpoint = "https://op.test/new".into(), false),
         (|p| p.settings.store_tokens = true, true),
         (|p| p.issuer_url = "https://other.test".into(), false),
         (
@@ -264,16 +264,19 @@ pub async fn links_go_when_the_provider_becomes_another(
         (|p| p.provider_preset = ProviderPreset::Github, false),
         (|p| p.settings.claims.subject = Some("email".into()), false),
     ];
-    // The issuer of the ID token says whose subjects they are.
-    let oidc: [(Change, bool); 5] = [
+    // The issuer of the ID token says whose subjects they are, by the keys
+    // and at the endpoint it is asked at.
+    let oidc: [(Change, bool); 6] = [
         (|p| p.issuer_url = "https://op.test/".into(), true),
-        (|p| p.jwks_uri = Some("https://op.test/new".into()), true),
+        (|p| p.jwks_uri = Some("https://op.test/new".into()), false),
+        (|p| p.token_endpoint = "https://op.test/new".into(), false),
         (|p| p.userinfo_endpoint = None, true),
         (|p| p.issuer_url = "https://other.test".into(), false),
         (|p| p.issuer_url = "https://op.test/a".into(), false),
     ];
     // A user has one id in every tenant of one cloud.
-    let microsoft: [(Change, bool); 3] = [
+    let microsoft: [(Change, bool); 4] = [
+        (|p| p.jwks_uri = Some("https://op.test/new".into()), false),
         (|p| p.issuer_url = tenant("contoso"), true),
         (|p| p.issuer_url = tenant("organizations"), true),
         (
@@ -338,7 +341,7 @@ pub async fn a_sign_in_under_way_writes_nothing_to_a_changed_provider(
     let link = |version, subject| links.link(ada, org, version, subject, None);
     let before = link(read.version(), "1").await.unwrap().unwrap().id;
     let mut update = same(&read);
-    update.token_endpoint = "https://op.test/new".into();
+    update.authorization_endpoint = "https://op.test/new".into();
     let now = providers.update(org, "one", update).await.unwrap().provider;
     assert!(link(read.version(), "2").await.unwrap().is_none());
     // Nor does it rename a link, or remove one.
@@ -411,13 +414,12 @@ pub async fn a_token_is_kept_with_its_link(
     assert!(links.unlink(acme, ada, one).await.unwrap());
     assert!(tokens.get(acme, ada, one).await.unwrap().is_none());
 
-    // They go when they are no longer to be kept, or refreshed elsewhere or
-    // by another client.
+    // They go when they are no longer to be kept, or refreshed by another
+    // client.
     let provider = providers.get_by_id(one).await.unwrap().unwrap();
     type Change = fn(&mut UpdateIdentityProvider);
-    let changes: [(Change, bool); 4] = [
+    let changes: [(Change, bool); 3] = [
         (|p| p.display_name = "Up".into(), true),
-        (|p| p.token_endpoint = "https://op.test/new".into(), false),
         (|p| p.client_id = "other".into(), false),
         (|p| p.settings.store_tokens = false, false),
     ];
@@ -434,6 +436,16 @@ pub async fn a_token_is_kept_with_its_link(
     }
     let off = providers.get_by_id(one).await.unwrap().unwrap().version();
     assert!(!tokens.put(off, eves.id, &sealed("late")).await.unwrap());
+
+    // Refreshed elsewhere, they go with the links.
+    let back = providers.update(acme, "one", same(&provider)).await;
+    let version = back.unwrap().provider.version();
+    assert!(tokens.put(version, eves.id, &sealed("eve")).await.unwrap());
+    let mut update = same(&provider);
+    update.token_endpoint = "https://op.test/new".into();
+    let updated = providers.update(acme, "one", update).await.unwrap();
+    assert_eq!(updated.links_dropped, 1);
+    assert!(tokens.get(acme, eve, one).await.unwrap().is_none());
 }
 
 /// A refresh token may be good for one use.
