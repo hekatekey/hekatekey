@@ -22,7 +22,6 @@ use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
 use hekatekey_core::Error;
 use hekatekey_identity::authorization::constant_time_eq;
-use hekatekey_identity::oauth_client::looks_like_client_id;
 use hekatekey_identity::oidc::{Address, UserProfile};
 use hekatekey_identity::storage::{
     InteractionRow, OidcStore, SessionAuthentication, StoredClientPolicy,
@@ -350,6 +349,24 @@ impl OidcStore for MongoOidcStore {
         else {
             return Ok(StoredClientPolicy::default());
         };
+        let standalone = document.opt("standalone", Bson::as_bool)?.unwrap_or(false);
+        let client: Option<Document> = self.db.authorizing_read(OAUTH_CLIENTS, client_id).await?;
+        match client {
+            Some(client) => {
+                let Some(client) = in_live_org(&self.db, Some(client)).await? else {
+                    return Ok(StoredClientPolicy::default());
+                };
+                if let Some(policy_org) = document.opt_uuid("org_id")? {
+                    if client.uuid("org_id")? != policy_org {
+                        return Ok(StoredClientPolicy::default());
+                    }
+                }
+            }
+            None if !standalone => {
+                return Ok(StoredClientPolicy::default());
+            }
+            None => {}
+        }
         Ok(StoredClientPolicy {
             first_party: document.flag("first_party")?,
             require_pkce: document.flag("require_pkce")?,
@@ -369,8 +386,39 @@ impl OidcStore for MongoOidcStore {
         policy: &StoredClientPolicy,
         updated_by: Option<Uuid>,
     ) -> Result<(), Error> {
-        let update = doc! {
-            "$set": {
+        let lifetimes = json(&policy.lifetimes)?;
+        transaction!(&self.db, |tx| {
+            let client = tx.find(OAUTH_CLIENTS, doc! { "_id": client_id }).await?;
+            let existing = tx
+                .find(OAUTH_CLIENT_POLICIES, doc! { "_id": client_id })
+                .await?;
+            let (org_id, standalone) = match client {
+                Some(client) => {
+                    let org_id = client.uuid("org_id")?;
+                    if !tx.touch(ORGANIZATIONS, uuid(org_id)).await?
+                        || !tx.touch(OAUTH_CLIENTS, client_id).await?
+                    {
+                        return Err(Error::not_found("OAuth client", client_id).into());
+                    }
+                    (Some(org_id), false)
+                }
+                None => {
+                    // Never turn a deleted organization-owned client's policy into a
+                    // standalone policy if a write raced with client/org deletion.
+                    if let Some(existing) = &existing {
+                        let was_standalone =
+                            existing.opt("standalone", Bson::as_bool)?.unwrap_or(false);
+                        if !was_standalone || existing.opt_uuid("org_id")?.is_some() {
+                            return Err(Error::not_found("OAuth client", client_id).into());
+                        }
+                    }
+                    (None, true)
+                }
+            };
+            let document = doc! {
+                "_id": client_id,
+                "org_id": org_id.map(uuid),
+                "standalone": standalone,
                 "first_party": policy.first_party,
                 "require_pkce": policy.require_pkce,
                 "all_organizations": policy.all_organizations,
@@ -378,24 +426,18 @@ impl OidcStore for MongoOidcStore {
                 "headless_origins": &policy.headless_origins,
                 "fapi_profile": &policy.fapi_profile,
                 "web_origins": &policy.web_origins,
-                "lifetimes": json(&policy.lifetimes)?,
+                "lifetimes": &lifetimes,
                 "updated_at": micros(now()),
                 "updated_by": updated_by.map(uuid),
-            }
-        };
-        self.db
-            .collection::<Document>(OAUTH_CLIENT_POLICIES)
-            .update_one(doc! { "_id": client_id }, update)
-            .upsert(true)
-            .await
-            .map_err(db_error)?;
-        Ok(())
+            };
+            tx.put(OAUTH_CLIENT_POLICIES, client_id, document).await
+        })
     }
 
     #[tracing::instrument(skip(self))]
     async fn origin_is_registered(&self, origin: &str) -> Result<bool, Error> {
         // 1. Check client policy web_origins (indexed exact match), verifying
-        // parent organization liveness for stored OAuth clients.
+        // policy + parent client/organization liveness with linearizable reads.
         let mut policies = self
             .db
             .collection::<Document>(OAUTH_CLIENT_POLICIES)
@@ -403,21 +445,38 @@ impl OidcStore for MongoOidcStore {
             .projection(doc! { "_id": 1 })
             .await
             .map_err(db_error)?;
-        while let Some(policy) = policies.try_next().await.map_err(db_error)? {
-            let client_id = policy.text("_id")?;
+        while let Some(found) = policies.try_next().await.map_err(db_error)? {
+            let client_id = found.text("_id")?;
+            let Some(policy): Option<Document> = self
+                .db
+                .authorizing_read(OAUTH_CLIENT_POLICIES, &client_id)
+                .await?
+            else {
+                continue;
+            };
+            if !policy.texts("web_origins")?.iter().any(|o| o == origin) {
+                continue;
+            }
+            let standalone = policy.opt("standalone", Bson::as_bool)?.unwrap_or(false);
             let client: Option<Document> =
                 self.db.authorizing_read(OAUTH_CLIENTS, &client_id).await?;
-            match client {
-                Some(client) => {
-                    if in_live_org(&self.db, Some(client)).await?.is_some() {
-                        return Ok(true);
+            match (client, standalone) {
+                (Some(client), _) => {
+                    if let Some(client) = in_live_org(&self.db, Some(client)).await? {
+                        let org_matches = match policy.opt_uuid("org_id")? {
+                            Some(policy_org) => client.uuid("org_id")? == policy_org,
+                            None => true,
+                        };
+                        if org_matches {
+                            return Ok(true);
+                        }
                     }
                 }
-                None if !looks_like_client_id(&client_id) => {
-                    // Built-in / first-party / CIMD client policy with no row in oauth_clients.
+                (None, true) => {
+                    // Explicitly marked standalone/global policy with no oauth_clients row.
                     return Ok(true);
                 }
-                None => {}
+                (None, false) => {}
             }
         }
         // 2. Check OAuth client redirect_origins (indexed lowercase match),

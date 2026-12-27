@@ -11,16 +11,15 @@ use hekatekey_identity::oauth_client::{
 };
 use hekatekey_identity::signing_key::SealedPrivateKey;
 use hekatekey_identity::storage::OAuthClientStorage;
-use mongodb::bson::{doc, Document};
-use mongodb::options::ReturnDocument;
+use mongodb::bson::{doc, Bson, Document};
 use uuid::Uuid;
 
 use super::keycloak;
 use super::oidc::redirect_origins_of;
+use super::org::no_org;
 use super::signing_key::{sealed_document, sealed_from};
 use super::{
-    in_live_org, is_live_in, require_org, AGENTS, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES,
-    OAUTH_CLIENT_SECRETS,
+    in_live_org, AGENTS, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES, OAUTH_CLIENT_SECRETS, ORGANIZATIONS,
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
@@ -60,9 +59,14 @@ fn client_from(document: &Document) -> Result<OAuthClient, Error> {
     })
 }
 
-fn secret_document(client_id: &str, hash: &str, sealed: Option<&SealedPrivateKey>) -> Document {
+fn secret_document(
+    client_id: &str,
+    hash: &str,
+    sealed: Option<&SealedPrivateKey>,
+    secret_rev: i64,
+) -> Document {
     let sealed = sealed.map(sealed_document);
-    doc! { "_id": client_id, "secret_hash": hash, "sealed": sealed }
+    doc! { "_id": client_id, "secret_hash": hash, "sealed": sealed, "secret_rev": secret_rev }
 }
 
 pub(crate) fn no_client(client_id: &str) -> Error {
@@ -191,13 +195,14 @@ pub(super) async fn create_client(
         "idle_since": at,
         "has_secret": new.secret_hash.is_some(),
         "secret_expires_at": expiry.map(micros),
+        "secret_rev": if new.secret_hash.is_some() { 1_i64 } else { 0_i64 },
         "registration_token_hash": token,
     };
     let client = client_from(&document)?;
     let taken = || Error::Database("the client id is taken".into());
-    // One created while the organization is being deleted goes with the second
-    // pass of that deletion.
-    require_org(tx, new.org_id).await?;
+    if !tx.touch(ORGANIZATIONS, uuid(new.org_id)).await? {
+        return Err(no_org(new.org_id).into());
+    }
     tx.insert_new(OAUTH_CLIENTS, document, taken).await?;
     let org = new.org_id.to_string();
     name_value(&[&org, client_id])
@@ -209,7 +214,7 @@ pub(super) async fn create_client(
             .await?;
     }
     if let Some(hash) = &new.secret_hash {
-        let secret = secret_document(client_id, hash, new.sealed_secret.as_ref());
+        let secret = secret_document(client_id, hash, new.sealed_secret.as_ref(), 1);
         tx.put(OAUTH_CLIENT_SECRETS, client_id, secret).await?;
     }
     Ok(client)
@@ -225,23 +230,38 @@ impl MongoOAuthClientStore {
         in_live_org(&self.db, found).await
     }
 
-    /// The client and its secret.
+    /// The client and its secret, guaranteed tear-free and linearizable via
+    /// matching `secret_rev` across both documents.
     async fn with_secret(
         &self,
         client_id: &str,
     ) -> Result<Option<(Document, Option<Document>)>, Error> {
-        let (client, secret) = try_join(
-            self.find(client_id),
-            self.db.authorizing_read(OAUTH_CLIENT_SECRETS, client_id),
-        )
-        .await?;
-        let Some(client) = client else {
-            return Ok(None);
-        };
-        // The secret may have been removed between the two reads.
-        let has_secret = client.flag("has_secret")?;
-        let secret = secret.filter(|_| has_secret);
-        Ok(Some((client, secret)))
+        for attempt in 1..=8_u32 {
+            let (client, secret): (Option<Document>, Option<Document>) = try_join(
+                self.find(client_id),
+                self.db.authorizing_read(OAUTH_CLIENT_SECRETS, client_id),
+            )
+            .await?;
+            let Some(client) = client else {
+                return Ok(None);
+            };
+            if !client.flag("has_secret")? {
+                return Ok(Some((client, None)));
+            }
+            if let Some(secret) = secret {
+                let client_rev = client.opt("secret_rev", Bson::as_i64)?;
+                let secret_rev = secret.opt("secret_rev", Bson::as_i64)?;
+                if client_rev == secret_rev {
+                    return Ok(Some((client, Some(secret))));
+                }
+            }
+            if attempt < 8 {
+                crate::tx::backoff(attempt).await;
+            }
+        }
+        Err(Error::Database(
+            "the client secret changed at every attempt to read it".into(),
+        ))
     }
 
     async fn secret(&self, client_id: &str) -> Result<Option<Document>, Error> {
@@ -250,19 +270,24 @@ impl MongoOAuthClientStore {
     }
 
     async fn set(&self, client_id: &str, changed: Document) -> Result<OAuthClient, Error> {
-        if self.find(client_id).await?.is_none() {
-            return Err(no_client(client_id));
-        }
         let mut changed = changed;
         changed.insert("updated_at", micros(now()));
-        let updated = self
-            .db
-            .collection::<Document>(OAUTH_CLIENTS)
-            .find_one_and_update(doc! { "_id": client_id }, doc! { "$set": changed })
-            .return_document(ReturnDocument::After)
-            .await
-            .map_err(db_error)?;
-        client_from(&updated.ok_or_else(|| no_client(client_id))?)
+        transaction!(&self.db, |tx| {
+            let Some(client) = tx.find(OAUTH_CLIENTS, doc! { "_id": client_id }).await? else {
+                return Err(no_client(client_id).into());
+            };
+            let org_id = client.uuid("org_id")?;
+            if !tx.touch(ORGANIZATIONS, uuid(org_id)).await? {
+                return Err(no_client(client_id).into());
+            }
+            tx.update(OAUTH_CLIENTS, client_id, doc! { "$set": changed.clone() })
+                .await?;
+            let updated = tx
+                .find(OAUTH_CLIENTS, doc! { "_id": client_id })
+                .await?
+                .ok_or_else(|| no_client(client_id))?;
+            Ok(client_from(&updated)?)
+        })
     }
 }
 
@@ -320,10 +345,10 @@ impl OAuthClientStore for MongoOAuthClientStore {
             let Some(mut client) = tx.find(OAUTH_CLIENTS, doc! { "_id": client_id }).await? else {
                 return Err(no_client(client_id).into());
             };
-            if !is_live_in(tx, &client).await? {
+            let org_id = client.uuid("org_id")?;
+            if !tx.touch(ORGANIZATIONS, uuid(org_id)).await? {
                 return Err(no_client(client_id).into());
             }
-            let org_id = client.uuid("org_id")?;
             let updated_at = micros(now());
             tx.update(
                 OAUTH_CLIENTS,
@@ -359,24 +384,44 @@ impl OAuthClientStore for MongoOAuthClientStore {
         expires_at: Option<DateTime<Utc>>,
     ) -> Result<(), Error> {
         let expiry = expires_at.filter(|_| secret.is_some());
-        let changed = doc! { "$set": {
-            "has_secret": secret.is_some(),
-            "secret_expires_at": expiry.map(micros),
-        } };
         transaction!(&self.db, |tx| {
-            let found = tx.update(OAUTH_CLIENTS, client_id, changed.clone()).await?;
-            match secret {
-                Some(_) if !found => return Err(no_client(client_id).into()),
-                Some((hash, sealed)) => {
-                    let secret = secret_document(client_id, hash, sealed);
-                    tx.put(OAUTH_CLIENT_SECRETS, client_id, secret).await?;
-                }
-                None => {
+            let client = tx.find(OAUTH_CLIENTS, doc! { "_id": client_id }).await?;
+            match (client, secret) {
+                (None, Some(_)) => return Err(no_client(client_id).into()),
+                (None, None) => {
                     tx.delete(OAUTH_CLIENT_SECRETS, doc! { "_id": client_id })
                         .await?;
+                    return Ok(());
+                }
+                (Some(client), secret) => {
+                    let org_id = client.uuid("org_id")?;
+                    if !tx.touch(ORGANIZATIONS, uuid(org_id)).await? {
+                        return if secret.is_some() {
+                            Err(no_client(client_id).into())
+                        } else {
+                            Ok(())
+                        };
+                    }
+                    let next_rev = client.opt("secret_rev", Bson::as_i64)?.unwrap_or(0) + 1;
+                    let changed = doc! { "$set": {
+                        "has_secret": secret.is_some(),
+                        "secret_expires_at": expiry.map(micros),
+                        "secret_rev": next_rev,
+                    } };
+                    tx.update(OAUTH_CLIENTS, client_id, changed).await?;
+                    match secret {
+                        Some((hash, sealed)) => {
+                            let doc = secret_document(client_id, hash, sealed, next_rev);
+                            tx.put(OAUTH_CLIENT_SECRETS, client_id, doc).await?;
+                        }
+                        None => {
+                            tx.delete(OAUTH_CLIENT_SECRETS, doc! { "_id": client_id })
+                                .await?;
+                        }
+                    }
+                    Ok(())
                 }
             }
-            Ok(())
         })
     }
 
@@ -400,6 +445,10 @@ impl OAuthClientStore for MongoOAuthClientStore {
         transaction!(&self.db, |tx| {
             let client = tx.find(OAUTH_CLIENTS, doc! { "_id": client_id }).await?;
             let client = client.ok_or_else(|| no_client(client_id))?;
+            let org_id = client.uuid("org_id")?;
+            if !tx.touch(ORGANIZATIONS, uuid(org_id)).await? {
+                return Err(no_client(client_id).into());
+            }
             let old = client.opt_text("registration_token_hash")?;
             if old.as_deref() == Some(token_hash) {
                 return Ok(());

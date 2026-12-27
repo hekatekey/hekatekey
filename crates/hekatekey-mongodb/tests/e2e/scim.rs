@@ -918,3 +918,47 @@ async fn update_group_replaces_member_sets_and_adopts_non_scim_groups() {
 
     test.drop().await;
 }
+
+#[tokio::test]
+async fn put_user_rejects_email_colliding_with_member_user_name() {
+    let Some(test) = migrated().await else {
+        return;
+    };
+    let orgs = MongoOrganizationStore::new(test.db.clone());
+    let scim = MongoScimStore::new(test.db.clone());
+    let acme = orgs.create_organization("Acme").await.unwrap().org_id;
+
+    let ada = Uuid::now_v7();
+    let bob = Uuid::now_v7();
+    orgs.upsert_user(ada, Some("ada@acme.test"), Some("Ada"))
+        .await
+        .unwrap();
+    orgs.upsert_user(bob, Some("bob@acme.test"), Some("Bob"))
+        .await
+        .unwrap();
+    orgs.add_member(acme, ada, Role::Owner, MemberStatus::Active)
+        .await
+        .unwrap();
+    orgs.add_member(acme, bob, Role::Member, MemberStatus::Active)
+        .await
+        .unwrap();
+
+    // Give Ada a distinct SCIM userName in Acme.
+    let mut ada_write = write("shared-login@acme.test", Some("ada@acme.test"));
+    ada_write.account_email = AccountEmail::Keep;
+    scim.update_user(acme, ada, 0, &ada_write).await.unwrap();
+
+    // Bob (member of Acme) must NOT be able to change his email to Ada's userName.
+    let err = orgs
+        .upsert_user(bob, Some("SHARED-LOGIN@acme.test"), Some("Bob"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status_code(), 400);
+
+    // Ada herself CAN change her own email to match her own userName.
+    orgs.upsert_user(ada, Some("shared-login@acme.test"), Some("Ada"))
+        .await
+        .unwrap();
+
+    test.drop().await;
+}
