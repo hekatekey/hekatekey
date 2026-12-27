@@ -1107,6 +1107,9 @@ pub async fn switch_organization(
     if super::admin_routes::access_blocked(auth, Some(user.user_id), org_id).await? {
         return Err(forbidden("organization access is suspended"));
     }
+    if super::new_password::expired(auth, org_id, user.user_id).await? {
+        return Err(forbidden("your password has expired; reset it to sign in"));
+    }
     let session = start_session(auth, user.user_id, org_id, &client, &signed_in).await?;
     let next = crate::saml::logout::Replacement {
         user_id: user.user_id,
@@ -2013,6 +2016,15 @@ pub async fn accept_invitation(
                 Some(_) => ApiError::sign_in_again(INVITED_SIGN_IN_AGAIN),
                 None => e,
             })?;
+            super::admin_routes::refuse_disabled_account(auth, current.user_id).await?;
+            if super::admin_routes::access_blocked(auth, Some(current.user_id), invitation.org_id)
+                .await?
+            {
+                return Err(forbidden("organization access is suspended"));
+            }
+            if super::new_password::expired(auth, invitation.org_id, current.user_id).await? {
+                return Err(forbidden("your password has expired; reset it to sign in"));
+            }
             auth.provisioner
                 .join_organization_from_invitation(current.user_id, &invitation)
                 .await

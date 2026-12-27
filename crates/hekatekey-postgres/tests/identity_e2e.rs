@@ -282,14 +282,23 @@ async fn a_code_is_only_accepted_for_the_seed_it_was_checked_against() {
     let store = std::sync::Arc::new(PgMfaStore::new(pool.clone()));
     store.install_seed_key(&[7; 32]);
     let code = |seed: &str| generate_current_totp_code(seed, chrono::Utc::now()).unwrap();
-    // Holds the row with another seed in it, until it commits.
-    let replacing = || async {
-        let mut tx = pool.begin().await.unwrap();
-        sqlx::query("UPDATE hekatekey_mfa SET secret_base32 = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'")
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        tx
+    let keeper = hekatekey_identity::totp_seed::TotpSeedKeeper::default();
+    keeper.install_key(&[7; 32]);
+    let other_seed = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+    let sealed_other = keeper.seal(user, other_seed).unwrap();
+    // Holds the row with another sealed seed in it, until it commits.
+    let replacing = || {
+        let pool = pool.clone();
+        let sealed_other = sealed_other.clone();
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("UPDATE hekatekey_mfa SET secret_base32 = $1")
+                .bind(&sealed_other)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx
+        }
     };
 
     let enrollment = store.enroll_totp(org, user).await.unwrap();
@@ -320,22 +329,27 @@ async fn a_code_is_only_accepted_for_the_seed_it_was_checked_against() {
     tx.commit().await.unwrap();
     assert!(!verifying.await.unwrap().unwrap());
 
-    // The seed in place is read as it is, and sealed once a code of it is
-    // accepted.
-    let stored = || async {
-        sqlx::query_scalar::<_, String>("SELECT secret_base32 FROM hekatekey_mfa")
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-    };
-    let seed = stored().await;
-    assert!(!store.verify_totp_code(user, "000").await.unwrap_or(false));
-    assert_eq!(stored().await, seed);
-    assert!(store.verify_totp_code(user, &code(&seed)).await.unwrap());
-    assert!(!stored().await.contains(&seed));
-    let next = chrono::Utc::now() + chrono::Duration::seconds(30);
-    let next = generate_current_totp_code(&seed, next).unwrap();
-    assert!(store.verify_totp_code(user, &next).await.unwrap());
+    // An unsealed row in hekatekey_mfa is refused even with the seed key
+    // installed, until sealed explicitly via seal_stored_seeds.
+    sqlx::query("UPDATE hekatekey_mfa SET secret_base32 = $1")
+        .bind(other_seed)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(store
+        .verify_totp_code(user, &code(other_seed))
+        .await
+        .is_err());
+    assert_eq!(store.seal_stored_seeds().await.unwrap(), 1);
+    let stored: String = sqlx::query_scalar("SELECT secret_base32 FROM hekatekey_mfa")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(!stored.contains(other_seed));
+    assert!(store
+        .verify_totp_code(user, &code(other_seed))
+        .await
+        .unwrap());
     pool.close().await;
     db.cleanup().await;
 }

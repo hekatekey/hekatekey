@@ -390,7 +390,9 @@ impl Future for AcquireKdfPermit {
             guard.active += 1;
             Poll::Ready(KdfPermit)
         } else {
-            guard.waiters.push_back(cx.waker().clone());
+            if !guard.waiters.iter().any(|w| w.will_wake(cx.waker())) {
+                guard.waiters.push_back(cx.waker().clone());
+            }
             Poll::Pending
         }
     }

@@ -395,20 +395,26 @@ pub async fn verify_mfa(
 
     // Where the password was accepted, and nowhere else: whoever is no longer
     // a member there, disabled, suspended, or past password expiry is refused
-    // before any session is created.
+    // before any session is created, and the challenge is burned.
     let org_id = challenge.org_id;
-    super::admin_routes::refuse_disabled_account(auth, user_id).await?;
-    if super::admin_routes::access_blocked(auth, Some(user_id), org_id).await? {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "organization access is suspended",
-        ));
-    }
-    if super::new_password::expired(auth, org_id, user_id).await? {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "your password has expired; reset it to sign in",
-        ));
+    let refusal = match super::admin_routes::refuse_disabled_account(auth, user_id).await {
+        Err(err) => Some(err),
+        Ok(()) if super::admin_routes::access_blocked(auth, Some(user_id), org_id).await? => Some(
+            ApiError::new(StatusCode::FORBIDDEN, "organization access is suspended"),
+        ),
+        Ok(()) if super::new_password::expired(auth, org_id, user_id).await? => {
+            Some(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "your password has expired; reset it to sign in",
+            ))
+        }
+        Ok(()) => None,
+    };
+    if let Some(err) = refusal {
+        let _ = challenges
+            .consume_challenge(challenge.challenge_id, Utc::now())
+            .await;
+        return Err(err);
     }
 
     // The code was right; the challenge still has to be ours to use. The
