@@ -1292,7 +1292,7 @@ pub async fn totp_disable_deactivates_mfa_and_backup_codes(stores: &Stores) {
 
 /// A second factor belongs to the organization its user enrolled in, even if
 /// they are in others.
-pub async fn deleting_an_organization_deletes_the_second_factors_enrolled_in_it(stores: &Stores) {
+pub async fn deleting_an_organization_preserves_second_factors_of_active_accounts(stores: &Stores) {
     let org = stores.orgs.create_organization("Acme").await.unwrap();
     let other = stores.orgs.create_organization("Other").await.unwrap();
     let mut users = Vec::new();
@@ -1322,17 +1322,40 @@ pub async fn deleting_an_organization_deletes_the_second_factors_enrolled_in_it(
         users.push((id, codes[0].clone()));
     }
 
+    // An email-less account belongs only to `org` and is deleted with it,
+    // taking its second factor along.
+    let solo = stores
+        .orgs
+        .upsert_user(Uuid::now_v7(), None, Some("Solo"))
+        .await
+        .unwrap()
+        .user_id;
+    stores
+        .orgs
+        .add_member(org.org_id, solo, Role::Member, MemberStatus::Active)
+        .await
+        .unwrap();
+    let solo_enrollment = stores.mfa.enroll_totp(org.org_id, solo).await.unwrap();
+    let solo_code = generate_current_totp_code(&solo_enrollment.secret_base32, Utc::now()).unwrap();
+    stores
+        .mfa
+        .confirm_totp_enrollment(solo, &solo_code)
+        .await
+        .unwrap();
+
     stores.orgs.delete_organization(org.org_id).await.unwrap();
 
     let (ada, code) = &users[0];
-    assert!(!stores.mfa.is_totp_enabled(*ada).await.unwrap());
-    assert_eq!(stores.mfa.count_unused_backup_codes(*ada).await.unwrap(), 0);
-    assert!(!stores.mfa.consume_backup_code(*ada, code).await.unwrap());
-    stores.mfa.enroll_totp(other.org_id, *ada).await.unwrap();
+    assert!(stores.mfa.is_totp_enabled(*ada).await.unwrap());
+    assert_eq!(stores.mfa.count_unused_backup_codes(*ada).await.unwrap(), 2);
+    assert!(stores.mfa.consume_backup_code(*ada, code).await.unwrap());
+    assert!(stores.mfa.enroll_totp(other.org_id, *ada).await.is_err());
 
     let (bob, code) = &users[1];
     assert!(stores.mfa.is_totp_enabled(*bob).await.unwrap());
     assert!(stores.mfa.consume_backup_code(*bob, code).await.unwrap());
+
+    assert!(!stores.mfa.is_totp_enabled(solo).await.unwrap());
 }
 
 /// An account can have no email: it is then in exactly one organization, and

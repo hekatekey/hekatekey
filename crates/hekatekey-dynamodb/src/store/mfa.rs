@@ -9,7 +9,7 @@ use hekatekey_identity::totp_seed::TotpSeedKeeper;
 use uuid::Uuid;
 
 use super::session::{end_sign_ins, same_mark};
-use super::{live, lost_race, now, org_key, org_pk, user_key, user_pk, MAX_RACES};
+use super::{lost_race, now, org_key, user_key, user_pk, MAX_RACES};
 use crate::item::Item;
 use crate::key::Key;
 use crate::table::Table;
@@ -43,30 +43,6 @@ fn invalid(message: &str) -> Error {
     }
 }
 
-/// In the organization the user enrolled in: deleting it deletes the
-/// enrollment, as in PostgreSQL.
-fn org_mfa_key(org_id: Uuid, user_id: Uuid) -> Key {
-    Key::new(org_pk(org_id), format!("MFA#{user_id}"))
-}
-
-/// Delete `user_id`'s second factor if it belongs to `org_id`.
-pub(crate) async fn delete_enrolled_in(
-    table: &Table,
-    org_id: Uuid,
-    user_id: Uuid,
-) -> Result<(), Error> {
-    let mut tx = Tx::new();
-    let own = Expr::new("org_id = :org").value(":org", org_id);
-    let own = tx.delete(table, mfa_key(user_id), Some(own));
-    tx.delete(table, codes_key(user_id), None);
-    match table.commit(tx).await {
-        Ok(()) => Ok(()),
-        // Disabled, or enrolled again elsewhere.
-        Err(e) if e.failed_at(own) => Ok(()),
-        Err(e) => Err(e.unexpected("delete second factor")),
-    }
-}
-
 impl DynamoMfaStore {
     pub fn new(table: Table) -> Self {
         Self {
@@ -75,13 +51,13 @@ impl DynamoMfaStore {
         }
     }
 
-    /// The user's enrollment, unless its organization is gone.
+    /// The user's enrollment, while the account exists.
     async fn current(&self, user_id: Uuid) -> Result<Option<Item>, Error> {
         let Some(item) = self.table.get(mfa_key(user_id)).await? else {
             return Ok(None);
         };
-        let org = self.table.get(org_key(item.uuid("org_id")?)).await?;
-        Ok(live(org)?.map(|_| item))
+        let user = self.table.get(user_key(user_id)).await?;
+        Ok(user.map(|_| item))
     }
 
     /// The enrollment, if there is one and it is `confirmed` (or not).
@@ -123,18 +99,9 @@ impl MfaStore for DynamoMfaStore {
                 "secret_base32",
                 self.seeds.seal(user_id, &enrollment.secret_base32)?,
             );
-        // One left by an organization whose deletion is not finished.
-        if let Some(item) = self.table.get(mfa_key(user_id)).await? {
-            let org = item.uuid("org_id")?;
-            if live(self.table.get(org_key(org)).await?)?.is_none() {
-                delete_enrolled_in(&self.table, org, user_id).await?;
-            }
-        }
         let mut tx = Tx::new();
         tx.check(&self.table, user_key(user_id), Expr::exists());
         tx.check(&self.table, org_key(org_id), Expr::live());
-        let pointer = Item::new(org_mfa_key(org_id, user_id), "org_mfa").with("user_id", user_id);
-        tx.put(&self.table, pointer, None);
         // Also true when there is no item.
         let pending = Expr::new("attribute_not_exists(confirmed_at)");
         let put = tx.put(&self.table, item, Some(pending));

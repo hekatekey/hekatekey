@@ -92,7 +92,7 @@ hekatekey_storage_contract::contract_tests! { open;
     identity::totp_verify_refuses_codes_not_newer_than_the_last_accepted,
     identity::totp_backup_code_is_single_use,
     identity::totp_disable_deactivates_mfa_and_backup_codes,
-    identity::deleting_an_organization_deletes_the_second_factors_enrolled_in_it,
+    identity::deleting_an_organization_preserves_second_factors_of_active_accounts,
     identity::groups_end_with_the_membership,
     identity::links_end_with_the_membership,
     identity::the_last_owner_keeps_their_groups,

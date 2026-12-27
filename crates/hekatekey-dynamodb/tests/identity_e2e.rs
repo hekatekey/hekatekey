@@ -298,10 +298,11 @@ async fn a_deleted_organization_is_gone_at_once_and_leaves_nothing_behind() {
         assert!(stores.orgs.list_members(acme).await.unwrap().is_empty());
         let organizations = stores.orgs.list_organizations_for_user(ada).await.unwrap();
         assert_eq!(organizations.len(), 1);
-        assert!(!stores.mfa.is_totp_enabled(ada).await.unwrap());
+        assert!(stores.mfa.is_totp_enabled(ada).await.unwrap());
+        assert_eq!(stores.mfa.count_unused_backup_codes(ada).await.unwrap(), 2);
         let consume = stores.mfa.consume_backup_code(ada, &codes[0]);
-        assert!(!consume.await.unwrap());
-        assert_eq!(stores.mfa.count_unused_backup_codes(ada).await.unwrap(), 0);
+        assert!(consume.await.unwrap());
+        stores.mfa.disable_totp(ada).await.unwrap();
         let (member, state) = stores.admin.member_standing(acme, ada).await.unwrap();
         assert!(member.is_none() && !state.is_blocked());
         let join = stores

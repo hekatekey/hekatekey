@@ -265,7 +265,6 @@ impl Pending {
                     GROUPS,
                     LOCKOUTS,
                     INVITATIONS,
-                    MFA,
                     MFA_CHALLENGES,
                     WEBAUTHN_CHALLENGES,
                     CLIENTS,

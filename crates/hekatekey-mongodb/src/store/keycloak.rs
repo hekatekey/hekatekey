@@ -2322,7 +2322,6 @@ impl KeycloakStore for MongoKeycloakStore {
             },
             None => None,
         };
-        let mfa = in_live_org(&self.db, mfa).await?;
         let totp_confirmed_at = mfa
             .map(|doc| doc.opt_at("confirmed_at"))
             .transpose()?
