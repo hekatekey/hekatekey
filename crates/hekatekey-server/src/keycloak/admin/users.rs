@@ -2,12 +2,13 @@
 //! through the SCIM service (see the module doc comment of `super`), and
 //! its clients' service accounts ([`super::service_accounts`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
+use chrono::NaiveDate;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_representation::{string, user};
 use hekatekey_identity::keycloak_storage::RoleHolder;
@@ -203,6 +204,17 @@ pub(super) async fn representations(
     Ok(records.iter().map(|r| representation(r, &extras)).collect())
 }
 
+/// Longest `q` attribute-search string accepted on `GET /users` and `/users/count`.
+const MAX_ATTR_QUERY_LEN: usize = 1024;
+/// Maximum number of `key:value` clauses accepted in `q`.
+const MAX_ATTR_QUERY_CLAUSES: usize = 32;
+/// Longest `idpAlias` filter accepted on `GET /users`.
+const MAX_IDP_ALIAS_LEN: usize = 256;
+/// Longest `idpUserId` filter accepted on `GET /users`.
+const MAX_IDP_USER_ID_LEN: usize = 512;
+/// Largest page size returned by `GET /users`.
+const MAX_USER_PAGE_SIZE: i64 = 1000;
+
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct UserQuery {
@@ -211,10 +223,17 @@ pub(super) struct UserQuery {
     email: Option<String>,
     first_name: Option<String>,
     last_name: Option<String>,
+    q: Option<String>,
+    idp_alias: Option<String>,
+    idp_user_id: Option<String>,
+    created_after: Option<String>,
+    created_before: Option<String>,
     #[serde(default, deserialize_with = "super::lenient_bool")]
     enabled: Option<bool>,
     #[serde(default, deserialize_with = "super::lenient_bool")]
     exact: Option<bool>,
+    #[serde(default, deserialize_with = "super::lenient_bool")]
+    brief_representation: Option<bool>,
     first: Option<i64>,
     max: Option<i64>,
     #[serde(rename = "emailVerified")]
@@ -234,11 +253,216 @@ impl UserQuery {
                 || self.last_name.is_some()
                 || self.enabled.is_some()
                 || self.email_verified.is_some()
-                || self.exact.is_some())
+                || self.exact.is_some()
+                || self.q.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || self
+                    .idp_alias
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || self
+                    .idp_user_id
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || self
+                    .created_after
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || self
+                    .created_before
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()))
     }
 }
 
-fn matches(user: &Value, q: &UserQuery) -> bool {
+struct ParsedUserFilter<'a> {
+    attributes: Vec<(String, String)>,
+    idp_alias: Option<&'a str>,
+    idp_user_id: Option<&'a str>,
+    created_after_ms: Option<i64>,
+    created_before_ms: Option<i64>,
+}
+
+/// Parse Keycloak's `q` attribute query (`key1:val1 key2:"val 2"`), failing
+/// closed on malformed syntax, empty keys, oversized queries or excessive
+/// clauses.
+fn parse_attribute_query(raw: &str) -> KcResult<Vec<(String, String)>> {
+    if raw.len() > MAX_ATTR_QUERY_LEN {
+        return Err(KcError::bad_request(format!(
+            "q exceeds maximum length of {MAX_ATTR_QUERY_LEN} bytes"
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut i = 0;
+    let mut pairs = Vec::new();
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let mut key = String::new();
+        let mut in_quotes = false;
+        while i < chars.len() && (in_quotes || (chars[i] != ':' && !chars[i].is_whitespace())) {
+            if chars[i] == '\\' {
+                i += 1;
+                if i >= chars.len() {
+                    return Err(KcError::bad_request(
+                        "Invalid search query: unterminated escape sequence",
+                    ));
+                }
+                key.push(chars[i]);
+            } else if chars[i] == '"' {
+                in_quotes = !in_quotes;
+            } else {
+                key.push(chars[i]);
+            }
+            i += 1;
+        }
+        if in_quotes || i >= chars.len() || chars[i] != ':' || key.is_empty() {
+            return Err(KcError::bad_request(
+                "Invalid search query: expected key:value pairs",
+            ));
+        }
+        i += 1; // skip ':'
+        let mut value = String::new();
+        in_quotes = false;
+        while i < chars.len() && (in_quotes || !chars[i].is_whitespace()) {
+            if chars[i] == '\\' {
+                i += 1;
+                if i >= chars.len() {
+                    return Err(KcError::bad_request(
+                        "Invalid search query: unterminated escape sequence",
+                    ));
+                }
+                value.push(chars[i]);
+            } else if chars[i] == '"' {
+                in_quotes = !in_quotes;
+            } else {
+                value.push(chars[i]);
+            }
+            i += 1;
+        }
+        if in_quotes {
+            return Err(KcError::bad_request(
+                "Invalid search query: unterminated quote",
+            ));
+        }
+        if pairs.len() >= MAX_ATTR_QUERY_CLAUSES {
+            return Err(KcError::bad_request(format!(
+                "q exceeds maximum of {MAX_ATTR_QUERY_CLAUSES} clauses"
+            )));
+        }
+        pairs.push((key, value));
+    }
+    Ok(pairs)
+}
+
+/// Parse `createdAfter` (start of day for `yyyy-MM-dd`) or `createdBefore`
+/// (end of day for `yyyy-MM-dd`), or an epoch millisecond timestamp.
+fn parse_created_bound(raw: &str, name: &str, end_of_day: bool) -> KcResult<i64> {
+    let trimmed = raw.trim();
+    if let Ok(ms) = trimmed.parse::<i64>() {
+        return Ok(ms);
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        let dt = if end_of_day {
+            date.and_hms_milli_opt(23, 59, 59, 999)
+        } else {
+            date.and_hms_opt(0, 0, 0)
+        };
+        if let Some(dt) = dt {
+            return Ok(dt.and_utc().timestamp_millis());
+        }
+    }
+    Err(KcError::bad_request(format!(
+        "Invalid value for '{name}', expected format is yyyy-MM-dd or an Epoch timestamp"
+    )))
+}
+
+impl<'a> ParsedUserFilter<'a> {
+    fn parse(q: &'a UserQuery) -> KcResult<Self> {
+        let attributes = match q.q.as_deref() {
+            Some(raw) => parse_attribute_query(raw)?,
+            None => Vec::new(),
+        };
+        let idp_alias = match q
+            .idp_alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(alias)
+                if alias.len() > MAX_IDP_ALIAS_LEN || alias.chars().any(char::is_control) =>
+            {
+                return Err(KcError::bad_request("invalid idpAlias parameter"));
+            }
+            other => other,
+        };
+        let idp_user_id = match q
+            .idp_user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(uid) if uid.len() > MAX_IDP_USER_ID_LEN || uid.chars().any(char::is_control) => {
+                return Err(KcError::bad_request("invalid idpUserId parameter"));
+            }
+            other => other,
+        };
+        let created_after_ms = match q
+            .created_after
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(parse_created_bound(raw, "createdAfter", false)?),
+            None => None,
+        };
+        let created_before_ms = match q
+            .created_before
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(parse_created_bound(raw, "createdBefore", true)?),
+            None => None,
+        };
+        Ok(Self {
+            attributes,
+            idp_alias,
+            idp_user_id,
+            created_after_ms,
+            created_before_ms,
+        })
+    }
+}
+
+fn matches_attributes(user: &Value, wanted: &[(String, String)]) -> bool {
+    if wanted.is_empty() {
+        return true;
+    }
+    let Some(attrs) = user.get("attributes").and_then(Value::as_object) else {
+        return false;
+    };
+    wanted.iter().all(|(key, expected)| {
+        attrs
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|values| values.iter().any(|v| v.as_str() == Some(expected.as_str())))
+    })
+}
+
+fn matches(
+    user: &Value,
+    q: &UserQuery,
+    parsed: &ParsedUserFilter<'_>,
+    idp_matches: Option<&HashSet<Uuid>>,
+) -> bool {
     let exact = q.exact.unwrap_or(false);
     let field = |name: &str| {
         user.get(name)
@@ -281,16 +505,63 @@ fn matches(user: &Value, q: &UserQuery) -> bool {
             return false;
         }
     }
+    if let Some(after_ms) = parsed.created_after_ms {
+        let Some(ts) = user.get("createdTimestamp").and_then(Value::as_i64) else {
+            return false;
+        };
+        if ts < after_ms {
+            return false;
+        }
+    }
+    if let Some(before_ms) = parsed.created_before_ms {
+        let Some(ts) = user.get("createdTimestamp").and_then(Value::as_i64) else {
+            return false;
+        };
+        if ts > before_ms {
+            return false;
+        }
+    }
+    if !matches_attributes(user, &parsed.attributes) {
+        return false;
+    }
+    if let Some(allowed) = idp_matches {
+        let Some(uid) = user
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok())
+        else {
+            return false;
+        };
+        if !allowed.contains(&uid) {
+            return false;
+        }
+    }
     true
 }
 
-/// Keycloak's `search`: prefix by default (`foo`, `foo*`), infix with
-/// `*foo*`, exact with `"foo"` or `exact=true`, over the username, email,
-/// first and last name; also the id itself.
+/// Keycloak's `search`: `id:`, `username:`, `email:` exact lookup prefixes, or
+/// prefix by default (`foo`, `foo*`), infix with `*foo*`, exact with `"foo"` or
+/// `exact=true`, over username, email, first and last name; also the id itself.
 fn search_matches(user: &Value, raw: &str, exact: bool) -> bool {
     let raw = raw.trim();
     if raw.is_empty() || raw == "*" {
         return true;
+    }
+    for (prefix, field) in [
+        ("id:", "id"),
+        ("username:", "username"),
+        ("email:", "email"),
+    ] {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            let candidate = user.get(field).and_then(Value::as_str).unwrap_or_default();
+            return rest.split_whitespace().any(|term| {
+                if field == "id" {
+                    candidate == term
+                } else {
+                    candidate.eq_ignore_ascii_case(term)
+                }
+            });
+        }
     }
     if user["id"].as_str() == Some(raw) {
         return true;
@@ -316,17 +587,146 @@ fn search_matches(user: &Value, raw: &str, exact: bool) -> bool {
         })
 }
 
+/// Resolve the set of member user IDs in `org_id` that hold a federated
+/// identity matching `idp_alias` and/or `idp_user_id` across both OIDC and
+/// SAML providers. Returns `None` when neither filter is requested.
+async fn idp_matching_users(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    records: &[ScimUserRecord],
+    idp_alias: Option<&str>,
+    idp_user_id: Option<&str>,
+) -> KcResult<Option<HashSet<Uuid>>> {
+    if idp_alias.is_none() && idp_user_id.is_none() {
+        return Ok(None);
+    }
+    let mut matched = HashSet::new();
+    if let Some(alias) = idp_alias {
+        let provider = if let Some(oidc) = state
+            .storage
+            .identity_providers
+            .get_by_alias(org_id, alias)
+            .await
+            .map_err(db("reading an identity provider"))?
+        {
+            Some((oidc.id, state.storage.broker_identities.as_ref()))
+        } else if let Some(saml) = state
+            .saml
+            .store
+            .get_provider_by_alias(org_id, alias)
+            .await
+            .map_err(db("reading a SAML identity provider"))?
+        {
+            Some((saml.id, state.storage.saml_identities.as_ref()))
+        } else {
+            None
+        };
+        let Some((provider_id, store)) = provider else {
+            return Ok(Some(matched));
+        };
+        if let Some(subject) = idp_user_id {
+            if let Some(link) = store
+                .find_by_subject(provider_id, subject)
+                .await
+                .map_err(db("looking up federated identity"))?
+            {
+                if link.org_id == org_id {
+                    matched.insert(link.account_id);
+                }
+            }
+            return Ok(Some(matched));
+        }
+        for rec in records {
+            let links = store
+                .list_for_account(org_id, rec.user_id)
+                .await
+                .map_err(db("listing federated identities"))?;
+            if links.iter().any(|l| l.provider_id == provider_id) {
+                matched.insert(rec.user_id);
+            }
+        }
+        return Ok(Some(matched));
+    }
+
+    // Only `idpUserId` specified: match any link in this realm across OIDC and SAML.
+    let subject = idp_user_id.expect("checked above");
+    let oidc_ids: HashSet<Uuid> = state
+        .storage
+        .identity_providers
+        .list(org_id)
+        .await
+        .map_err(db("listing identity providers"))?
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    let saml_ids: HashSet<Uuid> = state
+        .saml
+        .store
+        .list_providers(org_id)
+        .await
+        .map_err(db("listing SAML identity providers"))?
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    for rec in records {
+        let oidc_links = state
+            .storage
+            .broker_identities
+            .list_for_account(org_id, rec.user_id)
+            .await
+            .map_err(db("listing federated identities"))?;
+        if oidc_links
+            .iter()
+            .any(|l| oidc_ids.contains(&l.provider_id) && l.external_subject == subject)
+        {
+            matched.insert(rec.user_id);
+            continue;
+        }
+        let saml_links = state
+            .storage
+            .saml_identities
+            .list_for_account(org_id, rec.user_id)
+            .await
+            .map_err(db("listing SAML federated identities"))?;
+        if saml_links
+            .iter()
+            .any(|l| saml_ids.contains(&l.provider_id) && l.external_subject == subject)
+        {
+            matched.insert(rec.user_id);
+        }
+    }
+    Ok(Some(matched))
+}
+
+/// Project a `UserRepresentation` to Keycloak's `briefRepresentation=true`
+/// shape (omitting custom `attributes`).
+fn to_brief(mut user: Value) -> Value {
+    if let Some(obj) = user.as_object_mut() {
+        obj.remove("attributes");
+    }
+    user
+}
+
 async fn filtered(
     state: &HekatekeyState,
     admin: &Admin,
     realm: &Realm,
     q: &UserQuery,
 ) -> KcResult<Vec<Value>> {
+    let parsed = ParsedUserFilter::parse(q)?;
     // `query-users` alone may ask, and sees nobody.
     if !admin.sees_users() {
         return Ok(Vec::new());
     }
     let records = all_records(state, realm.org_id).await?;
+    let idp_matches = idp_matching_users(
+        state,
+        realm.org_id,
+        &records,
+        parsed.idp_alias,
+        parsed.idp_user_id,
+    )
+    .await?;
     let mut users = representations(state, realm.org_id, &records).await?;
     if q.includes_service_accounts() {
         users.extend(service_accounts::representations(state, realm).await?);
@@ -337,7 +737,7 @@ async fn filtered(
                 .unwrap_or_default()
         });
     }
-    users.retain(|user| matches(user, q));
+    users.retain(|user| matches(user, q, &parsed, idp_matches.as_ref()));
     Ok(users)
 }
 
@@ -349,11 +749,12 @@ pub(super) async fn list(
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
     let users = filtered(&state, &admin, &realm, &q).await?;
-    Ok(Json(Value::Array(page(
-        users,
-        q.first,
-        q.max.or(Some(100)),
-    ))))
+    let max = q.max.map(|m| m.clamp(0, MAX_USER_PAGE_SIZE)).or(Some(100));
+    let mut paged = page(users, q.first, max);
+    if q.brief_representation.unwrap_or(false) {
+        paged = paged.into_iter().map(to_brief).collect();
+    }
+    Ok(Json(Value::Array(paged)))
 }
 
 pub(super) async fn count(
@@ -1178,4 +1579,46 @@ pub(super) async fn leave_group(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     change_membership(&state, &admin, &realm, &id, &group_id, false).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attribute_query_parser_handles_quotes_and_fails_closed() {
+        assert_eq!(parse_attribute_query("").unwrap(), vec![]);
+        assert_eq!(
+            parse_attribute_query("dept:engineering region:\"us east\" tag:\"a\\\"b\"").unwrap(),
+            vec![
+                ("dept".into(), "engineering".into()),
+                ("region".into(), "us east".into()),
+                ("tag".into(), "a\"b".into()),
+            ]
+        );
+        assert!(parse_attribute_query("baretoken").is_err());
+        assert!(parse_attribute_query(":emptykey").is_err());
+        assert!(parse_attribute_query("k:\"unterminated").is_err());
+        assert!(parse_attribute_query("k:val\\").is_err());
+        let too_long = "a:b ".repeat(300);
+        assert!(parse_attribute_query(&too_long).is_err());
+        let too_many = (0..=MAX_ATTR_QUERY_CLAUSES)
+            .map(|i| format!("k{i}:v"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(parse_attribute_query(&too_many).is_err());
+    }
+
+    #[test]
+    fn created_bounds_parse_dates_and_epoch_millis() {
+        assert_eq!(
+            parse_created_bound("1700000000000", "createdAfter", false).unwrap(),
+            1_700_000_000_000
+        );
+        let start = parse_created_bound("2025-01-01", "createdAfter", false).unwrap();
+        let end = parse_created_bound("2025-01-01", "createdBefore", true).unwrap();
+        assert_eq!(end - start, 86_399_999);
+        assert!(parse_created_bound("not-a-date", "createdAfter", false).is_err());
+        assert!(parse_created_bound("2025-13-40", "createdBefore", true).is_err());
+    }
 }
