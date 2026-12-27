@@ -596,9 +596,12 @@ Each is one pull request and leaves the main branch working.
    and the tokens kept, SAML except who is signed in to a service provider
    (which comes with the sessions) and the `saml_keycloak_contract!` scenarios
    shared with Keycloak realms (client names, SAML client roles, and persistent
-   NameIDs in user attributes, which come with `KeycloakStore` in step 5).
+   NameIDs in user attributes, which come with `KeycloakStore` in step 5), SCIM
+   users, groups and tokens (on the consolidated layout: embedded per-domain
+   `external_ids` on `scim_users` and `groups`, and group SCIM metadata on
+   `groups`).
 5. Remaining stores built directly on the consolidated layout (sections 2, 4
-   and 5) so the server starts without PostgreSQL: SCIM, Keycloak API and
+   and 5) so the server starts without PostgreSQL: Keycloak API and
    import (`KeycloakStore`, `realm_settings`), sessions, admin, refresh tokens
    (with embedded `token_binding`), logout (`logout_participants`), shared
    signals, and LDAP directories. Existing

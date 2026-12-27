@@ -7,6 +7,7 @@ mod foundation;
 mod grants;
 mod oidc;
 mod saml;
+mod scim;
 mod setup;
 mod stores;
 mod support;

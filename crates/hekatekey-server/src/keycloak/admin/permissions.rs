@@ -78,6 +78,8 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         "" => Need::Each(&[&[ManageRealm]]),
         "/keys" => Need::Each(&[READ_REALM]),
         "/push-revocation" => Need::Each(&[&[ManageRealm]]),
+        // The handlers ask for the whole realm (`Admin::check_everything`).
+        "/partialImport" | "/partial-export" => Need::Each(&[&[ManageRealm]]),
         "/client-session-stats" => Need::Each(&[READ_REALM]),
         "/sessions/{session}" | "/logout-all" => Need::Each(&[&[ManageUsers]]),
         "/attack-detection/brute-force/users" | "/attack-detection/brute-force/users/{id}" => {
@@ -234,6 +236,11 @@ impl Admin {
         Ok(Access::Limited(
             admin_roles(state, principal.org_id(), subject).await?,
         ))
+    }
+
+    /// Whether the caller holds only `realm-management` roles, not full organization administration.
+    pub(super) fn is_limited(&self) -> bool {
+        matches!(self.access, Access::Limited(_))
     }
 
     /// Whether the caller meets `need` in their own organization.

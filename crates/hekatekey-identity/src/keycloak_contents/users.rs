@@ -5,7 +5,6 @@ use crate::keycloak_import::{
     password_hash_from_keycloak, totp_secret_from_keycloak, uuid_of, CredentialExport,
 };
 use crate::keycloak_representation::user;
-use crate::keycloak_storage::service_account_username;
 use crate::oauth_client::GRANT_CLIENT_CREDENTIALS;
 use crate::role::Role;
 use crate::scim::precis::user_name_key;
