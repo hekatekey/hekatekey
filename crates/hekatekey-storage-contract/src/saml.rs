@@ -14,8 +14,9 @@ use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::saml::keys::{generate_saml_signing_key, NewSamlSigningKey};
 use hekatekey_identity::saml::models::{
     GroupMapping, MetadataSource, MetadataUpdate, NewSamlIdentityProvider, NewSamlServiceProvider,
-    SamlAuthRequestRecord, SamlClientSettings, SamlIdentityProvider, SamlProviderSettings,
-    SamlServiceProvider, UpdateSamlIdentityProvider, UpdateSamlServiceProvider,
+    SamlAuthRequestRecord, SamlClientSettings, SamlIdentityProvider, SamlPrincipal,
+    SamlProviderSettings, SamlServiceProvider, UpdateSamlIdentityProvider,
+    UpdateSamlServiceProvider,
 };
 use hekatekey_identity::saml::store::{
     KeyStepOutcome, NewSamlParticipant, SamlConfigurationStorage, SamlStorage,
@@ -698,6 +699,7 @@ pub async fn an_identity_provider_keeps_its_settings(SamlStores { saml, stores, 
             url: "https://idp.test/metadata".into(),
             certificate_pem: Some("pinned".into()),
         }),
+        principal: SamlPrincipal::Attribute("employeeNumber".into()),
     };
     let update = UpdateSamlIdentityProvider {
         display_name: plain.display_name.clone(),
@@ -813,7 +815,9 @@ pub async fn a_link_goes_with_its_provider(
         id: provider.id,
         updated_at: provider.updated_at,
     };
-    let link = |user, provider| links.link(user, org, version(provider), "subject", None);
+    let link = |user, provider: &SamlIdentityProvider| {
+        links.link(user, org, version(provider), "subject", None)
+    };
     let holder = |provider| async move {
         let found = links.find_by_subject(provider, "subject").await.unwrap();
         found.map(|link| link.account_id)
@@ -857,6 +861,20 @@ pub async fn a_link_goes_with_its_provider(
     assert_eq!(holder(one.id).await, None);
     // A sign-in that read it before the change links nobody.
     assert!(link(ada, &before).await.unwrap().is_none());
+
+    // And so is what tells its users apart.
+    let mut one = one;
+    for principal in [
+        SamlPrincipal::Attribute("number".into()),
+        SamlPrincipal::Attribute("badge".into()),
+        SamlPrincipal::FriendlyAttribute("badge".into()),
+        SamlPrincipal::Subject,
+    ] {
+        link(ada, &one).await.unwrap().unwrap();
+        update.settings.principal = principal;
+        one = saml.update_provider(&one, &update).await.unwrap().unwrap();
+        assert_eq!(holder(one.id).await, None);
+    }
 
     link(ada, &one).await.unwrap().unwrap();
     assert!(saml.delete_provider(org, one.id).await.unwrap());

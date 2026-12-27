@@ -34,13 +34,15 @@ const NOT_OF_SAML: [&str; 4] = [
 const FIRST_LOGIN: &str = "first broker login";
 
 /// `config` of a SAML provider.
-const SAML: [&str; 8] = [
+const SAML: [&str; 10] = [
     "idpEntityId",
     "singleSignOnServiceUrl",
     "signingCertificate",
     "nameIDPolicyFormat",
     "wantAssertionsSigned",
     "validateSignature",
+    "principalType",
+    "principalAttribute",
     "metadataDescriptorUrl",
     "useMetadataDescriptorUrl",
 ];
@@ -153,7 +155,6 @@ fn unread_of_saml(config: Option<&Map<String, Value>>) -> Vec<String> {
     let unread = config.filter(|(name, value)| match name.as_str() {
         // Signatures are always checked here.
         "validateSignature" => !not_supported::holds(value),
-        "principalType" if *value == "SUBJECT" => false,
         name => !SAML.contains(&name) && not_supported::holds(value),
     });
     unread.map(|(name, _)| format!("config.{name}")).collect()

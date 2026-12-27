@@ -8,9 +8,9 @@ use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::saml::xmldsig::sign_enveloped_xml;
 use hekatekey_identity::saml::{
     build_signed_saml_response, certificate_fingerprint, generate_idp_metadata, generate_saml_id,
-    parse_authn_request_redirect, ParsedAuthnRequest, SamlResponseBuildParams, SamlXmlSigner,
-    AUTHN_CONTEXT_PASSWORD_PROTECTED, NAMEID_FORMAT_EMAIL, NAMEID_FORMAT_PERSISTENT,
-    NAMEID_FORMAT_UNSPECIFIED,
+    parse_authn_request_redirect, ParsedAuthnRequest, SamlAttribute, SamlResponseBuildParams,
+    SamlXmlSigner, AUTHN_CONTEXT_PASSWORD_PROTECTED, NAMEID_FORMAT_EMAIL, NAMEID_FORMAT_PERSISTENT,
+    NAMEID_FORMAT_TRANSIENT, NAMEID_FORMAT_UNSPECIFIED,
 };
 use hekatekey_server::testing::oauth::{add_member, call};
 use hekatekey_server::testing::oidc::{
@@ -73,6 +73,7 @@ impl Corp {
             ("linkByEmail", json!(false)),
             ("allowIdpInitiated", json!(false)),
             ("groupMappings", json!([])),
+            ("principalType", json!("subject")),
         ] {
             assert_eq!(audited[name], value, "{name}");
         }
@@ -128,6 +129,7 @@ impl Corp {
                 session_index: "_s",
                 email: says.email.as_deref(),
                 groups: &says.groups,
+                attributes: &says.attributes,
                 sign_response: true,
                 sign_assertion: true,
                 now: Utc::now(),
@@ -203,6 +205,7 @@ struct Says {
     name_id: String,
     format: &'static str,
     email: Option<String>,
+    attributes: Vec<SamlAttribute>,
     groups: Vec<String>,
     authenticated: DateTime<Utc>,
     no_statement: bool,
@@ -214,6 +217,7 @@ fn user(email: &str) -> Says {
         name_id: email.into(),
         format: NAMEID_FORMAT_EMAIL,
         email: Some(email.into()),
+        attributes: Vec::new(),
         groups: Vec::new(),
         authenticated: Utc::now(),
         no_statement: false,
@@ -1716,5 +1720,93 @@ async fn requests_that_expired_are_deleted() {
     app.state.run_logout_worker_once().await.unwrap();
     assert_eq!(count().await, 1);
 
+    corp.realm.finish().await;
+}
+
+#[tokio::test]
+async fn a_user_is_known_by_the_attribute_the_administrator_chose() {
+    let Some(corp) = Corp::new("saml_principal").await else {
+        return;
+    };
+    // Their NameID is another at every sign-in.
+    let employee = |email: &str, numbers: &[&str]| {
+        let mut says = user(email);
+        says.name_id = generate_saml_id();
+        says.format = NAMEID_FORMAT_TRANSIENT;
+        says.attributes = vec![SamlAttribute {
+            name: "urn:corp:number".into(),
+            friendly_name: Some("number".into()),
+            name_format: None,
+            values: numbers.iter().map(|n| n.to_string()).collect(),
+        }];
+        says
+    };
+    let named = |kind: &str, name: &str| {
+        json!({
+            "nameIdFormat": NAMEID_FORMAT_TRANSIENT,
+            "principalType": kind,
+            "principalAttribute": name,
+        })
+    };
+    for refused in [
+        json!({ "nameIdFormat": NAMEID_FORMAT_TRANSIENT }),
+        json!({ "principalType": "attribute" }),
+        json!({ "principalType": "friendly_attribute", "principalAttribute": " " }),
+        json!({ "principalAttribute": "urn:corp:number" }),
+    ] {
+        let (status, answer) = corp.put(refused).await;
+        assert_eq!(status, 400, "{answer}");
+    }
+
+    let mut resolutions = Vec::new();
+    let long = "x".repeat(1025);
+    for (kind, name, first, second) in [
+        (
+            "attribute",
+            "urn:corp:number",
+            "ada@acme.test",
+            "ada.new@acme.test",
+        ),
+        (
+            "friendly_attribute",
+            "number",
+            "grace@acme.test",
+            "grace.new@acme.test",
+        ),
+    ] {
+        corp.configure(named(kind, name)).await;
+        // The email may change: the number is the same.
+        // Switching principal drops earlier links, so the second pass
+        // does not match Ada's account with the same attribute value.
+        for email in [first, second] {
+            let (browser, done) = corp.sign_in(employee(email, &["7"])).await;
+            assert_eq!(done.status, 303, "{}", done.body);
+            assert_eq!(signed_in_as(&browser).await, first);
+        }
+        for numbers in [&[][..], &[" "], &[long.as_str()], &["7", "8"]] {
+            let (_, refused) = corp.sign_in(employee("eve@acme.test", numbers)).await;
+            assert_eq!(refused.status, 400, "{}", refused.body);
+        }
+        // One name is not the other.
+        let other = if kind == "attribute" {
+            "number"
+        } else {
+            "urn:corp:number"
+        };
+        corp.configure(named(kind, other)).await;
+        let (_, refused) = corp.sign_in(employee("ada@acme.test", &["7"])).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+    }
+    for login in corp.audited("saml_login_succeeded").await {
+        resolutions.push(login["resolution"].as_str().unwrap().to_string());
+    }
+    let linked = "existing_link";
+    assert_eq!(
+        resolutions,
+        ["jit_provisioned", linked, "jit_provisioned", linked]
+    );
+    let updated = corp.audited("saml_provider_updated").await;
+    assert_eq!(updated[0]["principalType"], "attribute");
+    assert_eq!(updated[0]["principalAttribute"], "urn:corp:number");
     corp.realm.finish().await;
 }

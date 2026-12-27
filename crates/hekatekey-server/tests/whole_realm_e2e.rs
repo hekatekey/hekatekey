@@ -90,7 +90,8 @@ fn corp() -> Value {
     json!({ "alias": "corp", "providerId": "saml", "enabled": false, "linkOnly": true,
         "config": { "idpEntityId": "https://corp.test", "signingCertificate": certificate,
             "singleSignOnServiceUrl": "https://corp.test/sso", "validateSignature": "true",
-            "wantAssertionsSigned": "true", "principalType": "SUBJECT",
+            "wantAssertionsSigned": "true", "principalType": "FRIENDLY_ATTRIBUTE",
+            "principalAttribute": "employeeNumber",
             "nameIDPolicyFormat": "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent" } })
 }
 
@@ -492,6 +493,8 @@ async fn a_new_realm_has_its_identity_providers() {
         "signingCertificate",
         "wantAssertionsSigned",
         "nameIDPolicyFormat",
+        "principalType",
+        "principalAttribute",
     ] {
         assert_eq!(read["config"][field], corp["config"][field], "{field}");
     }
@@ -517,7 +520,16 @@ async fn a_new_realm_has_its_identity_providers() {
         assert!(refused.text.contains("config.wantAssertionsSigned"));
         assert!(!refused.text.contains("hidden"), "{}", refused.text);
     }
+    for (kind, format) in [("subject", "persistent"), ("SUBJECT", "transient")] {
+        let mut nobody = corp.clone();
+        nobody["config"]["principalType"] = json!(kind);
+        let format = format!("urn:oasis:names:tc:SAML:2.0:nameid-format:{format}");
+        nobody["config"]["nameIDPolicyFormat"] = json!(format);
+        let refused = admin.send(Method::POST, &path, &nobody).await;
+        assert_eq!(refused.status, 400, "{}", refused.text);
+    }
     let mut more = corp.clone();
+    more["config"]["principalType"] = json!("SUBJECT");
     let without_effect = [
         "addReadTokenRoleOnCreate",
         "authenticateByDefault",
@@ -535,7 +547,14 @@ async fn a_new_realm_has_its_identity_providers() {
     }
     assert_eq!(admin.send(Method::POST, &path, &corp).await.status, 409);
     let mut again = admin.read(&format!("{instances}/corp")).await;
+    assert_eq!(again["config"]["principalType"], "SUBJECT");
+    assert!(again["config"].get("principalAttribute").is_none());
     let mut read = read;
+    read["config"]["principalType"] = json!("SUBJECT");
+    read["config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("principalAttribute");
     again["internalId"] = Value::Null;
     read["internalId"] = Value::Null;
     assert_eq!(again, read);

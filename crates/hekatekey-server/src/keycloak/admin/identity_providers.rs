@@ -28,7 +28,7 @@ use hekatekey_identity::keycloak_representation::identity_provider::{read, repre
 use hekatekey_identity::keycloak_representation::{string, switch};
 use hekatekey_identity::saml::keycloak::certificate;
 use hekatekey_identity::saml::xmldsig::cert_pem_to_base64_body;
-use hekatekey_identity::saml::{NewSamlIdentityProvider, SamlIdentityProvider};
+use hekatekey_identity::saml::{NewSamlIdentityProvider, SamlIdentityProvider, SamlPrincipal};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
@@ -38,7 +38,7 @@ use super::{
 };
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::broker::prepare_provider;
-use crate::saml::admin as saml;
+use crate::saml::admin::{self as saml, SamlPrincipalType};
 use crate::HekatekeyState;
 
 /// A provider of either protocol, ready to be created.
@@ -106,6 +106,18 @@ fn saml_input(alias: &str, body: &Map<String, Value>) -> KcResult<saml::Provider
         .transpose()
         .map_err(|e| KcError::bad_request(format!("config.signingCertificate: {e}")))?;
     let flag = |key: &str| body.get(key).and_then(Value::as_bool);
+    let principal_type = match cfg_str(config, "principalType").as_deref() {
+        None | Some("SUBJECT") => SamlPrincipalType::Subject,
+        Some("ATTRIBUTE") => SamlPrincipalType::Attribute,
+        Some("FRIENDLY_ATTRIBUTE") => SamlPrincipalType::FriendlyAttribute,
+        Some(_) => {
+            let message = "config.principalType: SUBJECT, ATTRIBUTE or FRIENDLY_ATTRIBUTE";
+            return Err(KcError::bad_request(message));
+        }
+    };
+    // Keycloak keeps the attribute of a provider that went back to SUBJECT.
+    let principal_attribute = cfg_str(config, "principalAttribute")
+        .filter(|_| principal_type != SamlPrincipalType::Subject);
     Ok(saml::ProviderInput {
         display_name: string(body, "displayName")
             .filter(|name| !name.trim().is_empty())
@@ -122,6 +134,8 @@ fn saml_input(alias: &str, body: &Map<String, Value>) -> KcResult<saml::Provider
         link_by_email: false,
         allow_idp_initiated: false,
         group_mappings: Vec::new(),
+        principal_type,
+        principal_attribute,
         metadata_url,
         metadata_certificate_pem: None,
     })
@@ -138,6 +152,15 @@ fn saml_representation(p: &SamlIdentityProvider) -> Value {
         "wantAssertionsSigned": p.want_assertions_signed.to_string(),
         "validateSignature": "true",
     });
+    let (kind, attribute) = match &p.settings.principal {
+        SamlPrincipal::Subject => ("SUBJECT", None),
+        SamlPrincipal::Attribute(name) => ("ATTRIBUTE", Some(name)),
+        SamlPrincipal::FriendlyAttribute(name) => ("FRIENDLY_ATTRIBUTE", Some(name)),
+    };
+    config["principalType"] = json!(kind);
+    if let Some(name) = attribute {
+        config["principalAttribute"] = json!(name);
+    }
     if let Some(metadata) = &p.settings.metadata {
         config["metadataDescriptorUrl"] = json!(metadata.url);
         config["useMetadataDescriptorUrl"] = json!("true");
