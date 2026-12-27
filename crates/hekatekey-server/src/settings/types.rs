@@ -584,4 +584,8 @@ pub struct OrganizationSettings {
     /// user name (default `false`; Keycloak's
     /// `registrationEmailAsUsername`).
     pub registration_email_as_username: Option<bool>,
+    /// Whether members with an unverified account email must verify it before
+    /// signing in to this organization (default `false`; Keycloak's
+    /// `verifyEmail`).
+    pub verify_email: Option<bool>,
 }

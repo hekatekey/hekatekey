@@ -152,13 +152,30 @@ pub(crate) async fn demands(
         asked: Vec::new(),
         not_asked: Vec::new(),
     };
-    let Some(store) = &state.storage.required_actions else {
-        return Ok(demands);
+    let mut raw = match &state.storage.required_actions {
+        Some(store) => store
+            .demanded(org_id, &[user_id])
+            .await
+            .map_err(failed)?
+            .remove(&user_id)
+            .unwrap_or_default(),
+        None => Vec::new(),
     };
-    let demanded = store.demanded(org_id, &[user_id]).await.map_err(failed)?;
-    if let Some(demanded) = demanded.get(&user_id) {
+    if state.org_settings(org_id).await?.verify_email
+        && !raw.contains(&RequiredAction::VerifyEmail)
+        && matches!(
+            crate::ui::email_code::unverified_address(state, org_id, user_id).await?,
+            crate::ui::email_code::Unverified::Address {
+                of_account: true,
+                ..
+            }
+        )
+    {
+        raw.push(RequiredAction::VerifyEmail);
+    }
+    if !raw.is_empty() {
         let actions = realm_actions(state, org_id).await.map_err(failed)?;
-        demands.asked = actions.asked(demanded);
+        demands.asked = actions.asked(&raw);
     }
     if demands.asked.is_empty() {
         return Ok(demands);
@@ -283,14 +300,20 @@ pub(crate) async fn completed(
     user_id: Uuid,
     action: RequiredAction,
 ) -> Result<(), ApiError> {
-    let Some(store) = &state.storage.required_actions else {
-        return Ok(());
+    let demanded = match &state.storage.required_actions {
+        Some(store) => store
+            .completed(org_id, user_id, action)
+            .await
+            .map_err(|e| internal_error("completing a required action", e))?,
+        None => false,
     };
-    let demanded = store
-        .completed(org_id, user_id, action)
-        .await
-        .map_err(|e| internal_error("completing a required action", e))?;
-    if demanded {
+    let realm_demanded = !demanded
+        && action == RequiredAction::VerifyEmail
+        && state
+            .org_settings(org_id)
+            .await
+            .is_ok_and(|settings| settings.verify_email);
+    if demanded || realm_demanded {
         record(
             state,
             client

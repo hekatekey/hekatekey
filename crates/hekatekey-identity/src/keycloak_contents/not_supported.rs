@@ -121,12 +121,6 @@ const NOT_SUPPORTED: &[(Of, &str, Asks, &str)] = &[
     // What a realm asks of whoever signs in. Dropped, it would let more in.
     (
         Of::Realm,
-        "verifyEmail",
-        holds,
-        "an email verified before the first sign-in",
-    ),
-    (
-        Of::Realm,
         "sslRequired",
         |mode| {
             mode.as_str()

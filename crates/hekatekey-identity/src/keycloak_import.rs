@@ -545,6 +545,8 @@ pub struct OrganizationSettingsPatch {
     pub login_with_email_allowed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registration_email_as_username: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_email: Option<bool>,
 }
 
 /// Settings that are deployment-wide in Hekatekey (`GlobalSettings`). The
@@ -1128,6 +1130,7 @@ fn plan_settings(
     }
     org.login_with_email_allowed = export.login_with_email_allowed;
     org.registration_email_as_username = export.registration_email_as_username;
+    org.verify_email = export.verify_email;
     if let Some(allowed) = export.registration_allowed {
         global.signup = Some(if allowed { "open" } else { "invite-only" }.to_string());
     }
@@ -1148,11 +1151,6 @@ fn plan_settings(
         );
     }
     for (flag, value, message) in [
-        (
-            "verifyEmail",
-            export.verify_email == Some(true),
-            "Hekatekey does not hold sign-in until the email is verified",
-        ),
         (
             "duplicateEmailsAllowed",
             export.duplicate_emails_allowed == Some(true),
