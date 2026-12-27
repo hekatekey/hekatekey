@@ -40,8 +40,9 @@ pub(crate) const WORK: &str = "work";
 /// Longer than any transaction can last.
 const SECOND_PASS: Duration = Duration::minutes(10);
 
-/// How many documents are deleted at once.
-const BATCH: i64 = 500;
+/// How many documents are deleted at once (kept <= 30 to stay within
+/// Firestore Enterprise's `$in` filter limit and 500-write transaction cap).
+const BATCH: i64 = 30;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Job {
@@ -59,6 +60,8 @@ pub(crate) enum Job {
     RevokeFamilies(FamilyRevokeScope),
     /// SAML logout participants of a deleted Service Provider.
     SamlParticipants(Uuid, Uuid),
+    /// Child mappers, links, and group markers of a deleted directory component.
+    DirectoryComponent(Uuid, String),
 }
 
 impl Job {
@@ -81,6 +84,7 @@ impl Job {
             Job::RevokeFamilies(FamilyRevokeScope::Org(_)) => "revoke_families_org",
             Job::RevokeFamilies(FamilyRevokeScope::OrgMember(_, _)) => "revoke_families_member",
             Job::SamlParticipants(_, _) => "saml_participants",
+            Job::DirectoryComponent(_, _) => "directory_component",
         }
     }
 
@@ -90,6 +94,7 @@ impl Job {
             | Job::Account(id)
             | Job::Links(id)
             | Job::Tokens(id)
+            | Job::DirectoryComponent(id, _)
             | Job::RevokeSessions(RevokeScope::User(id) | RevokeScope::Org(id))
             | Job::RevokeFamilies(
                 FamilyRevokeScope::Session(id)
@@ -110,6 +115,7 @@ impl Job {
     fn client_id(&self) -> Option<&str> {
         match self {
             Job::RevokeFamilies(FamilyRevokeScope::Client(client_id)) => Some(client_id.as_str()),
+            Job::DirectoryComponent(_, component_id) => Some(component_id.as_str()),
             _ => None,
         }
     }
@@ -123,6 +129,9 @@ impl Job {
             }
             Job::RevokeFamilies(FamilyRevokeScope::Client(client_id)) => {
                 format!("{}:{}", self.kind(), hashed(&[client_id]))
+            }
+            Job::DirectoryComponent(org_id, component_id) => {
+                format!("{}:{org_id}:{}", self.kind(), hashed(&[component_id]))
             }
             _ => {
                 let ids = self.ids();
@@ -167,6 +176,9 @@ impl Job {
                 FamilyRevokeScope::OrgMember(*org, *user),
             )),
             ("saml_participants", [org, sp]) => Ok(Job::SamlParticipants(*org, *sp)),
+            ("directory_component", [org]) => {
+                Ok(Job::DirectoryComponent(*org, document.text("client_id")?))
+            }
             (kind, _) => Err(Error::Database(format!("unknown work {kind:?}"))),
         }
     }
@@ -426,6 +438,9 @@ impl Pending {
                     "protocol": "saml",
                 };
                 self.delete_all(db, LOGOUT_PARTICIPANTS, &of_sp).await?;
+            }
+            Job::DirectoryComponent(org_id, component_id) => {
+                directory::delete_component_data(db, *org_id, component_id, self).await?;
             }
         }
         Ok(())

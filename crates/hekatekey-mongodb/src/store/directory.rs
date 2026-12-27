@@ -11,7 +11,7 @@
 //!   uniqueness of `(org_id, component_id, external_id)`.
 //! - [`DIRECTORY_GROUPS`]: `_id = uuid(group_id)` (1:1 with `groups`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -31,12 +31,14 @@ use hekatekey_identity::scim::store::UserWrite;
 use mongodb::bson::{doc, Bson, Document};
 use uuid::Uuid;
 
-use super::org::{authorization_changed, email_value, member_id, normalized, user_name_value};
+use super::org::{
+    authorization_changed, email_value, lock_login, member_id, normalized, user_name_value,
+};
 use super::required_actions;
 use super::scim::doc_email_lower;
 use super::signing_key::{sealed_document, sealed_from};
 use super::{
-    in_live_org, DIRECTORY_COMPONENTS, DIRECTORY_GROUPS, DIRECTORY_SYNC, DIRECTORY_USERS, GROUPS,
+    of_one_moment, DIRECTORY_COMPONENTS, DIRECTORY_GROUPS, DIRECTORY_SYNC, DIRECTORY_USERS, GROUPS,
     MEMBERSHIPS, ORGANIZATIONS, SCIM_USERS, SESSION_ACTIVITY, USERS,
 };
 use crate::db::{db_error, micros, Db};
@@ -47,9 +49,13 @@ use crate::value::{as_uuid, json, now, stored, uuid, uuids, Fields};
 use crate::work::{Job, Pending};
 
 /// Batch size for unlinking directory users inside one transaction (at most
-/// 2 writes per user: delete `DIRECTORY_USERS` + release `UNIQUE`, well below
-/// Firestore Enterprise's 500-write transaction limit).
-const UNLINK_BATCH: i64 = 50;
+/// 2 writes per user: delete `DIRECTORY_USERS` + release `UNIQUE`, plus
+/// `work.require` / `authorization_changed`, staying well below Firestore
+/// Enterprise's 500-write transaction limit and `$in <= 30` filter limit).
+const UNLINK_BATCH: i64 = 25;
+
+/// Maximum `$in` array size for Firestore Enterprise compatibility.
+const IN_BATCH: usize = 30;
 
 #[derive(Clone, Debug)]
 pub struct MongoDirectoryStore {
@@ -219,12 +225,19 @@ fn group_from(document: &Document) -> Result<Group, Error> {
 }
 
 /// Insert `stored` into [`DIRECTORY_COMPONENTS`]. Returns `false` if the id is
-/// already taken or `parent_id` does not exist in `org_id`.
+/// already taken, has a pending deletion job, or `parent_id` does not exist in
+/// `org_id`.
 async fn insert_component_in_tx(
     tx: &mut Tx,
     org_id: Uuid,
     stored: &StoredComponent,
 ) -> Result<bool, TxError> {
+    if Job::DirectoryComponent(org_id, stored.component.id.clone())
+        .is_pending(tx)
+        .await?
+    {
+        return Ok(false);
+    }
     let key = component_key(org_id, &stored.component.id);
     if tx
         .find(DIRECTORY_COMPONENTS, doc! { "_id": &key })
@@ -234,6 +247,12 @@ async fn insert_component_in_tx(
         return Ok(false);
     }
     if let Some(parent_id) = &stored.component.parent_id {
+        if Job::DirectoryComponent(org_id, parent_id.clone())
+            .is_pending(tx)
+            .await?
+        {
+            return Ok(false);
+        }
         let parent_key = component_key(org_id, parent_id);
         if tx
             .find(DIRECTORY_COMPONENTS, doc! { "_id": &parent_key })
@@ -308,11 +327,13 @@ pub(crate) async fn delete_member_link(
 }
 
 /// Delete directory user links matching `filter` in bounded batches, releasing
-/// each link's `UNIQUE` claim. Optionally requires `work` inside each batch.
+/// each link's `UNIQUE` claim and re-checking `filter` inside the transaction.
+/// Optionally requires `work` or advances `authz_rev` on `authz_org`.
 async fn unlink_matching_in_batches(
     db: &Db,
     filter: &Document,
     work: Option<&Pending>,
+    authz_org: Option<Uuid>,
 ) -> Result<u64, Error> {
     let collection = db.collection::<Document>(DIRECTORY_USERS);
     let mut total = 0_u64;
@@ -336,12 +357,19 @@ async fn unlink_matching_in_batches(
             if let Some(work) = work {
                 work.require(tx).await?;
             }
+            if let Some(org_id) = authz_org {
+                match authorization_changed(tx, org_id).await {
+                    Ok(()) => {}
+                    Err(TxError::Answer(e)) if e.is_not_found() => return Ok(0),
+                    Err(e) => return Err(e),
+                }
+            }
             let mut removed = 0_u64;
             for &user_id in &user_ids {
-                let Some(doc) = tx
-                    .find(DIRECTORY_USERS, doc! { "_id": uuid(user_id) })
-                    .await?
-                else {
+                let target = doc! {
+                    "$and": [filter.clone(), doc! { "_id": uuid(user_id) }]
+                };
+                let Some(doc) = tx.find(DIRECTORY_USERS, target).await? else {
                     continue;
                 };
                 let org_str = doc.uuid("org_id")?.to_string();
@@ -357,7 +385,78 @@ async fn unlink_matching_in_batches(
             Ok(removed)
         })?;
         total += deleted;
+        if deleted == 0 {
+            return Ok(total);
+        }
     }
+}
+
+/// Delete descendant mappers, linked directory users, and mapper-created group
+/// markers belonging to a deleted directory component, for `work`.
+pub(crate) async fn delete_component_data(
+    db: &Db,
+    org_id: Uuid,
+    root_component_id: &str,
+    work: &Pending,
+) -> Result<(), Error> {
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut frontier: Vec<String> = vec![root_component_id.to_string()];
+    let mut all_ids: Vec<String> = vec![root_component_id.to_string()];
+    visited.insert(root_component_id.to_string());
+
+    // Discover and remove descendant mappers in bounded batches (<= 30 `$in`).
+    let components = db.collection::<Document>(DIRECTORY_COMPONENTS);
+    while !frontier.is_empty() {
+        let parents = std::mem::take(&mut frontier);
+        for batch in parents.chunks(IN_BATCH) {
+            loop {
+                let children: Vec<Document> = components
+                    .find(doc! {
+                        "org_id": uuid(org_id),
+                        "parent_id": { "$in": batch },
+                    })
+                    .projection(doc! { "component_id": 1 })
+                    .limit(IN_BATCH as i64)
+                    .await
+                    .map_err(db_error)?
+                    .try_collect()
+                    .await
+                    .map_err(db_error)?;
+                if children.is_empty() {
+                    break;
+                }
+                let child_ids: Vec<String> = children
+                    .iter()
+                    .map(|doc| doc.text("component_id"))
+                    .collect::<Result<_, _>>()?;
+                let keys: Vec<String> = child_ids
+                    .iter()
+                    .map(|cid| component_key(org_id, cid))
+                    .collect();
+                transaction!(db, |tx| {
+                    work.require(tx).await?;
+                    tx.delete(DIRECTORY_COMPONENTS, doc! { "_id": { "$in": &keys } })
+                        .await?;
+                    tx.delete(DIRECTORY_SYNC, doc! { "_id": { "$in": &keys } })
+                        .await?;
+                    Ok(())
+                })?;
+                for cid in child_ids {
+                    if visited.insert(cid.clone()) {
+                        all_ids.push(cid.clone());
+                        frontier.push(cid);
+                    }
+                }
+            }
+        }
+    }
+
+    for cid in &all_ids {
+        let filter = doc! { "org_id": uuid(org_id), "component_id": cid };
+        unlink_matching_in_batches(db, &filter, Some(work), None).await?;
+        work.delete_all(db, DIRECTORY_GROUPS, &filter).await?;
+    }
+    Ok(())
 }
 
 /// Delete all directory data belonging to a deleted organization, for `work`.
@@ -367,7 +466,7 @@ pub(crate) async fn delete_org_directories(
     work: &Pending,
 ) -> Result<(), Error> {
     let of_org = doc! { "org_id": uuid(org_id) };
-    unlink_matching_in_batches(db, &of_org, Some(work)).await?;
+    unlink_matching_in_batches(db, &of_org, Some(work), None).await?;
     for collection in [DIRECTORY_GROUPS, DIRECTORY_SYNC, DIRECTORY_COMPONENTS] {
         work.delete_all(db, collection, &of_org).await?;
     }
@@ -380,18 +479,88 @@ pub(crate) async fn delete_account_directory_link(
     user_id: Uuid,
     work: &Pending,
 ) -> Result<(), Error> {
-    unlink_matching_in_batches(db, &doc! { "_id": uuid(user_id) }, Some(work)).await?;
+    unlink_matching_in_batches(db, &doc! { "_id": uuid(user_id) }, Some(work), None).await?;
     Ok(())
 }
 
-/// Lock a member and their directory link inside `tx`. Returns `None` if either
-/// is gone or if the link was checked more recently than `read_at`.
+/// Verify that `doc` in `DIRECTORY_USERS` still belongs to a live organization,
+/// account, membership, and directory component via linearizable reads.
+async fn verify_live_link(db: &Db, doc: Document) -> Result<Option<Document>, Error> {
+    let org_id = doc.uuid("org_id")?;
+    let user_id = doc.uuid("user_id")?;
+    let component_id = doc.text("component_id")?;
+    let mem_id = member_id(org_id, user_id);
+    let comp_id = component_key(org_id, &component_id);
+    let id_only = || doc! { "_id": 1 };
+    let (org, user, member, component) = tokio::try_join!(
+        db.authorizing_read_projected(ORGANIZATIONS, uuid(org_id), id_only()),
+        db.authorizing_read_projected(USERS, uuid(user_id), id_only()),
+        db.authorizing_read_projected(MEMBERSHIPS, mem_id.as_str(), id_only()),
+        db.authorizing_read_projected(DIRECTORY_COMPONENTS, comp_id.as_str(), id_only()),
+    )?;
+    if org.is_some() && user.is_some() && member.is_some() && component.is_some() {
+        Ok(Some(doc))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Filter `candidates` inside `tx` to those whose `USERS` and `MEMBERSHIPS`
+/// documents still exist (using `$in` batches <= 30).
+async fn filter_live_links_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    candidates: Vec<Document>,
+) -> Result<Vec<Link>, TxError> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut parsed = Vec::with_capacity(candidates.len());
+    for doc in &candidates {
+        parsed.push(link_from(doc)?);
+    }
+    let mut live_users: HashSet<Uuid> = HashSet::new();
+    let mut live_members: HashSet<String> = HashSet::new();
+    for chunk in parsed.chunks(IN_BATCH) {
+        let user_ids: Vec<Bson> = chunk.iter().map(|l| uuid(l.user_id)).collect();
+        let mem_ids: Vec<String> = chunk.iter().map(|l| member_id(org_id, l.user_id)).collect();
+        for u in tx.list(USERS, doc! { "_id": { "$in": user_ids } }).await? {
+            live_users.insert(u.uuid("_id")?);
+        }
+        for m in tx
+            .list(MEMBERSHIPS, doc! { "_id": { "$in": mem_ids } })
+            .await?
+        {
+            live_members.insert(m.text("_id")?);
+        }
+    }
+    Ok(parsed
+        .into_iter()
+        .filter(|l| {
+            live_users.contains(&l.user_id) && live_members.contains(&member_id(org_id, l.user_id))
+        })
+        .collect())
+}
+
+/// Lock a member and their directory link inside `tx`, advancing `authz_rev` and
+/// confirming parent liveness (`ORGANIZATIONS`, `USERS`, `MEMBERSHIPS`,
+/// `DIRECTORY_COMPONENTS`). Returns `None` if any is gone or if the link was
+/// checked more recently than `read_at`.
 async fn load_link_for_status(
     tx: &mut Tx,
     link: &Link,
     read_at: DateTime<Utc>,
 ) -> Result<Option<(bool, Link, bool)>, TxError> {
-    if !tx.touch(ORGANIZATIONS, uuid(link.org_id)).await? {
+    match authorization_changed(tx, link.org_id).await {
+        Ok(()) => {}
+        Err(TxError::Answer(e)) if e.is_not_found() => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    if tx
+        .find(USERS, doc! { "_id": uuid(link.user_id) })
+        .await?
+        .is_none()
+    {
         return Ok(None);
     }
     let id = member_id(link.org_id, link.user_id);
@@ -408,6 +577,14 @@ async fn load_link_for_status(
         return Ok(None);
     }
     let known = link_from(&known_doc)?;
+    let comp_key = component_key(link.org_id, &known.component_id);
+    if tx
+        .find(DIRECTORY_COMPONENTS, doc! { "_id": &comp_key })
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
     if known.checked_at > stored(read_at) {
         return Ok(None);
     }
@@ -463,29 +640,45 @@ async fn update_membership_suspension(
     Ok(())
 }
 
+/// Remove any components whose parent chain is no longer present in `items`
+/// (hiding mappers whose root directory was just deleted before `Job` finishes).
+fn retain_connected_components(mut items: Vec<StoredComponent>) -> Vec<StoredComponent> {
+    loop {
+        let live: HashSet<String> = items.iter().map(|c| c.component.id.clone()).collect();
+        let before = items.len();
+        items.retain(|c| {
+            c.component
+                .parent_id
+                .as_ref()
+                .is_none_or(|p| live.contains(p))
+        });
+        if items.len() == before {
+            return items;
+        }
+    }
+}
+
 #[async_trait]
 impl DirectoryStore for MongoDirectoryStore {
     #[tracing::instrument(skip(self), fields(%org_id))]
     async fn components(&self, org_id: Uuid) -> Result<Vec<StoredComponent>, Error> {
-        if self
-            .db
-            .authorizing_read::<Document>(ORGANIZATIONS, uuid(org_id))
-            .await?
-            .is_none()
-        {
+        let docs = of_one_moment!(&self.db, org_id, |tx| {
+            tx.list(DIRECTORY_COMPONENTS, doc! { "org_id": uuid(org_id) })
+                .await
+        })?;
+        let Some(docs) = docs else {
             return Ok(Vec::new());
-        }
-        let docs: Vec<Document> = self
-            .db
-            .collection::<Document>(DIRECTORY_COMPONENTS)
-            .find(doc! { "org_id": uuid(org_id) })
-            .sort(doc! { "name": 1, "component_id": 1 })
-            .await
-            .map_err(db_error)?
-            .try_collect()
-            .await
-            .map_err(db_error)?;
-        docs.iter().map(component_from).collect()
+        };
+        let parsed: Vec<StoredComponent> =
+            docs.iter().map(component_from).collect::<Result<_, _>>()?;
+        let mut connected = retain_connected_components(parsed);
+        connected.sort_by(|a, b| {
+            a.component
+                .name
+                .cmp(&b.component.name)
+                .then_with(|| a.component.id.cmp(&b.component.id))
+        });
+        Ok(connected)
     }
 
     #[tracing::instrument(skip(self, components), fields(%org_id, count = components.len()))]
@@ -498,8 +691,10 @@ impl DirectoryStore for MongoDirectoryStore {
         loop {
             let tx: &mut Tx = attempts.begin().await?;
             let outcome: Result<Result<(), ()>, TxError> = async {
-                if !tx.touch(ORGANIZATIONS, uuid(org_id)).await? {
-                    return Ok(Err(()));
+                match authorization_changed(tx, org_id).await {
+                    Ok(()) => {}
+                    Err(TxError::Answer(e)) if e.is_not_found() => return Ok(Err(())),
+                    Err(e) => return Err(e),
                 }
                 for stored in components {
                     if !insert_component_in_tx(tx, org_id, stored).await? {
@@ -525,8 +720,10 @@ impl DirectoryStore for MongoDirectoryStore {
         loop {
             let tx: &mut Tx = attempts.begin().await?;
             let outcome: Result<Result<(), ()>, TxError> = async {
-                if !tx.touch(ORGANIZATIONS, uuid(org_id)).await? {
-                    return Ok(Err(()));
+                match authorization_changed(tx, org_id).await {
+                    Ok(()) => {}
+                    Err(TxError::Answer(e)) if e.is_not_found() => return Ok(Err(())),
+                    Err(e) => return Err(e),
                 }
                 for (expected, stored) in changes {
                     let key = component_key(org_id, &stored.component.id);
@@ -570,9 +767,11 @@ impl DirectoryStore for MongoDirectoryStore {
 
     #[tracing::instrument(skip(self), fields(%org_id, %component_id))]
     async fn delete_component(&self, org_id: Uuid, component_id: &str) -> Result<bool, Error> {
-        let removed_ids: Option<Vec<String>> = transaction!(&self.db, |tx| {
-            if !tx.touch(ORGANIZATIONS, uuid(org_id)).await? {
-                return Ok(None);
+        let work: Option<Pending> = transaction!(&self.db, |tx| {
+            match authorization_changed(tx, org_id).await {
+                Ok(()) => {}
+                Err(TxError::Answer(e)) if e.is_not_found() => return Ok(None),
+                Err(e) => return Err(e),
             }
             let key = component_key(org_id, component_id);
             if tx
@@ -582,80 +781,29 @@ impl DirectoryStore for MongoDirectoryStore {
             {
                 return Ok(None);
             }
-            let all = tx
-                .list(DIRECTORY_COMPONENTS, doc! { "org_id": uuid(org_id) })
+            tx.delete(DIRECTORY_COMPONENTS, doc! { "_id": &key })
                 .await?;
-            // Collect component_id and all descendant mappers (parent_id chain).
-            let mut by_parent: HashMap<String, Vec<String>> = HashMap::new();
-            for doc in &all {
-                if let Some(parent) = doc.opt_text("parent_id")? {
-                    by_parent
-                        .entry(parent)
-                        .or_default()
-                        .push(doc.text("component_id")?);
-                }
-            }
-            let mut removed = vec![component_id.to_string()];
-            let mut idx = 0;
-            while let Some(curr) = removed.get(idx).cloned() {
-                if let Some(children) = by_parent.remove(&curr) {
-                    removed.extend(children);
-                }
-                idx += 1;
-            }
-            let keys: Vec<String> = removed
-                .iter()
-                .map(|cid| component_key(org_id, cid))
-                .collect();
-            for batch in keys.chunks(100) {
-                tx.delete(DIRECTORY_COMPONENTS, doc! { "_id": { "$in": batch } })
-                    .await?;
-                tx.delete(DIRECTORY_SYNC, doc! { "_id": { "$in": batch } })
-                    .await?;
-            }
-            Ok(Some(removed))
+            tx.delete(DIRECTORY_SYNC, doc! { "_id": &key }).await?;
+            let job = Job::DirectoryComponent(org_id, component_id.to_string())
+                .leave(tx)
+                .await?;
+            Ok(Some(job))
         })?;
 
-        let Some(removed_ids) = removed_ids else {
+        let Some(work) = work else {
             return Ok(false);
         };
-
-        // Clean up linked directory users and mapper-created group markers in
-        // bounded batches outside the main transaction.
-        for cid in &removed_ids {
-            let filter = doc! { "org_id": uuid(org_id), "component_id": cid };
-            unlink_matching_in_batches(&self.db, &filter, None).await?;
-            loop {
-                let found: Vec<Document> = self
-                    .db
-                    .collection::<Document>(DIRECTORY_GROUPS)
-                    .find(filter.clone())
-                    .projection(doc! { "_id": 1 })
-                    .limit(200)
-                    .await
-                    .map_err(db_error)?
-                    .try_collect()
-                    .await
-                    .map_err(db_error)?;
-                if found.is_empty() {
-                    break;
-                }
-                let ids: Vec<Bson> = found
-                    .into_iter()
-                    .filter_map(|mut d| d.remove("_id"))
-                    .collect();
-                self.db
-                    .collection::<Document>(DIRECTORY_GROUPS)
-                    .delete_many(doc! { "_id": { "$in": ids } })
-                    .await
-                    .map_err(db_error)?;
-            }
-        }
+        work.start(&self.db).await;
         Ok(true)
     }
 
     #[tracing::instrument(skip(self, link, user), fields(org_id = %link.org_id, component_id = %link.component_id))]
     async fn import_user(&self, link: &Link, user: &UserWrite) -> Result<Uuid, ImportError> {
+        if user.role == Some(Role::SuperAdmin) {
+            return Err(ImportError::Storage(Error::bad_request(
+                "SuperAdmin cannot be persisted as an organization member",
+            )));
+        }
         let requested_email =
             check_email(user.account_email.address()).map_err(ImportError::Storage)?;
         let at = now();
@@ -668,6 +816,16 @@ impl DirectoryStore for MongoDirectoryStore {
             Error(ImportError),
             RetryEmail,
         }
+
+        // Order login locks deterministically to avoid cross-org lock inversions.
+        let mut login_locks: Vec<String> = vec![user.user_name_key.clone()];
+        if let Some(addr) = requested_email {
+            let norm = normalized(addr);
+            if norm != normalized(&user.user_name_key) {
+                login_locks.push(addr.to_string());
+            }
+        }
+        login_locks.sort_by_key(|v| normalized(v));
 
         let mut retry_count = 0_u32;
         loop {
@@ -683,6 +841,9 @@ impl DirectoryStore for MongoDirectoryStore {
 
                 let result: Result<Result<Uuid, ImportAbort>, TxError> = async {
                     authorization_changed(tx, org_id).await?;
+                    for name in &login_locks {
+                        lock_login(tx, name).await?;
+                    }
                     let comp_key = component_key(org_id, &link.component_id);
                     if tx
                         .find(DIRECTORY_COMPONENTS, doc! { "_id": &comp_key })
@@ -763,7 +924,10 @@ impl DirectoryStore for MongoDirectoryStore {
                         "display_name": user.account_display_name.as_deref(),
                         "created_at": micros(at),
                     };
-                    tx.insert_missing(USERS, user_doc).await?;
+                    tx.insert_new(USERS, user_doc, || {
+                        Error::Database("the user id is taken".into())
+                    })
+                    .await?;
 
                     let role = user.role.unwrap_or(Role::Member);
                     let suspended_at = (user.active == Some(false)).then_some(micros(at));
@@ -842,7 +1006,7 @@ impl DirectoryStore for MongoDirectoryStore {
         if found.uuid("org_id")? != org_id {
             return Ok(None);
         }
-        let Some(found) = in_live_org(&self.db, Some(found)).await? else {
+        let Some(found) = verify_live_link(&self.db, found).await? else {
             return Ok(None);
         };
         Ok(Some(link_from(&found)?))
@@ -850,11 +1014,14 @@ impl DirectoryStore for MongoDirectoryStore {
 
     #[tracing::instrument(skip(self), fields(%user_id))]
     async fn organization_of(&self, user_id: Uuid) -> Result<Option<Uuid>, Error> {
-        let found = self
+        let Some(found) = self
             .db
             .authorizing_read::<Document>(DIRECTORY_USERS, uuid(user_id))
-            .await?;
-        let Some(found) = in_live_org(&self.db, found).await? else {
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(found) = verify_live_link(&self.db, found).await? else {
             return Ok(None);
         };
         Ok(Some(found.uuid("org_id")?))
@@ -870,32 +1037,32 @@ impl DirectoryStore for MongoDirectoryStore {
         if external_ids.is_empty() {
             return Ok(Vec::new());
         }
-        if self
-            .db
-            .authorizing_read::<Document>(ORGANIZATIONS, uuid(org_id))
-            .await?
-            .is_none()
-        {
-            return Ok(Vec::new());
-        }
-        let mut out = Vec::new();
-        for batch in external_ids.chunks(30) {
-            let docs = self
-                .db
-                .list(
-                    DIRECTORY_USERS,
-                    doc! {
-                        "org_id": uuid(org_id),
-                        "component_id": component_id,
-                        "external_id": { "$in": batch },
-                    },
-                )
-                .await?;
-            for doc in &docs {
-                out.push(link_from(doc)?);
+        let comp_key = component_key(org_id, component_id);
+        let found = of_one_moment!(&self.db, org_id, |tx| {
+            if tx
+                .find(DIRECTORY_COMPONENTS, doc! { "_id": &comp_key })
+                .await?
+                .is_none()
+            {
+                return Ok(Vec::new());
             }
-        }
-        Ok(out)
+            let mut candidates = Vec::new();
+            for batch in external_ids.chunks(IN_BATCH) {
+                let docs = tx
+                    .list(
+                        DIRECTORY_USERS,
+                        doc! {
+                            "org_id": uuid(org_id),
+                            "component_id": component_id,
+                            "external_id": { "$in": batch },
+                        },
+                    )
+                    .await?;
+                candidates.extend(docs);
+            }
+            filter_live_links_in_tx(tx, org_id, candidates).await
+        })?;
+        Ok(found.unwrap_or_default())
     }
 
     #[tracing::instrument(skip(self, after), fields(%org_id, %component_id, ?seen, limit))]
@@ -911,92 +1078,110 @@ impl DirectoryStore for MongoDirectoryStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        if self
-            .db
-            .authorizing_read::<Document>(ORGANIZATIONS, uuid(org_id))
-            .await?
-            .is_none()
-        {
-            return Ok(Vec::new());
-        }
         let field = seen_field(seen);
         let before_us = micros(stored(before));
-        let collection = self.db.collection::<Document>(DIRECTORY_USERS);
-        let mut results = Vec::new();
-
-        if let Some(after) = after {
-            let after_at = match seen {
-                Seen::Checked => after.checked_at,
-                Seen::Refreshed => after.refreshed_at,
+        let comp_key = component_key(org_id, component_id);
+        let initial_cursor = after.map(|a| {
+            let at = match seen {
+                Seen::Checked => a.checked_at,
+                Seen::Refreshed => a.refreshed_at,
             };
-            let after_us = micros(stored(after_at));
-            if after_us < before_us {
-                let same_ts: Vec<Document> = collection
-                    .find(doc! {
-                        "org_id": uuid(org_id),
-                        "component_id": component_id,
-                        field: after_us,
-                        "external_id": { "$gt": &after.external_id },
-                    })
-                    .sort(doc! { "external_id": 1 })
-                    .limit(i64::from(limit))
-                    .await
-                    .map_err(db_error)?
-                    .try_collect()
-                    .await
-                    .map_err(db_error)?;
-                for doc in &same_ts {
-                    results.push(link_from(doc)?);
-                }
-                let remaining = limit.saturating_sub(results.len() as u32);
-                if remaining > 0 {
-                    let later: Vec<Document> = collection
-                        .find(doc! {
-                            "org_id": uuid(org_id),
-                            "component_id": component_id,
-                            field: { "$gt": after_us, "$lt": before_us },
-                        })
-                        .sort(doc! { field: 1, "external_id": 1 })
-                        .limit(i64::from(remaining))
-                        .await
-                        .map_err(db_error)?
-                        .try_collect()
-                        .await
-                        .map_err(db_error)?;
-                    for doc in &later {
-                        results.push(link_from(doc)?);
+            (micros(stored(at)), a.external_id.clone())
+        });
+
+        let found = of_one_moment!(&self.db, org_id, |tx| {
+            if tx
+                .find(DIRECTORY_COMPONENTS, doc! { "_id": &comp_key })
+                .await?
+                .is_none()
+            {
+                return Ok(Vec::new());
+            }
+            let mut results: Vec<Link> = Vec::new();
+            let mut cursor = initial_cursor.clone();
+
+            while results.len() < limit as usize {
+                let remaining = (limit as usize - results.len()) as i64;
+                let mut raw = Vec::new();
+                if let Some((after_us, ref after_ext)) = cursor {
+                    if after_us >= before_us {
+                        break;
                     }
+                    let same_ts = tx
+                        .list_sorted_limited(
+                            DIRECTORY_USERS,
+                            doc! {
+                                "org_id": uuid(org_id),
+                                "component_id": component_id,
+                                field: after_us,
+                                "external_id": { "$gt": after_ext },
+                            },
+                            doc! { "external_id": 1 },
+                            remaining,
+                        )
+                        .await?;
+                    raw.extend(same_ts);
+                    let still = remaining - raw.len() as i64;
+                    if still > 0 {
+                        let later = tx
+                            .list_sorted_limited(
+                                DIRECTORY_USERS,
+                                doc! {
+                                    "org_id": uuid(org_id),
+                                    "component_id": component_id,
+                                    field: { "$gt": after_us, "$lt": before_us },
+                                },
+                                doc! { field: 1, "external_id": 1 },
+                                still,
+                            )
+                            .await?;
+                        raw.extend(later);
+                    }
+                } else {
+                    raw = tx
+                        .list_sorted_limited(
+                            DIRECTORY_USERS,
+                            doc! {
+                                "org_id": uuid(org_id),
+                                "component_id": component_id,
+                                field: { "$lt": before_us },
+                            },
+                            doc! { field: 1, "external_id": 1 },
+                            remaining,
+                        )
+                        .await?;
+                }
+                if raw.is_empty() {
+                    break;
+                }
+                let fetched = raw.len();
+                let last_doc = raw.last().expect("raw is non-empty");
+                let last_at = last_doc.at(field)?;
+                let last_ext = last_doc.text("external_id")?;
+                cursor = Some((micros(last_at), last_ext));
+
+                let live = filter_live_links_in_tx(tx, org_id, raw).await?;
+                results.extend(live);
+                if (fetched as i64) < remaining {
+                    break;
                 }
             }
-        } else {
-            let docs: Vec<Document> = collection
-                .find(doc! {
-                    "org_id": uuid(org_id),
-                    "component_id": component_id,
-                    field: { "$lt": before_us },
-                })
-                .sort(doc! { field: 1, "external_id": 1 })
-                .limit(i64::from(limit))
-                .await
-                .map_err(db_error)?
-                .try_collect()
-                .await
-                .map_err(db_error)?;
-            for doc in &docs {
-                results.push(link_from(doc)?);
-            }
-        }
-        Ok(results)
+            Ok(results)
+        })?;
+        Ok(found.unwrap_or_default())
     }
 
     #[tracing::instrument(skip(self), fields(%org_id, %component_id))]
     async fn count_links(&self, org_id: Uuid, component_id: &str) -> Result<u64, Error> {
-        if self
-            .db
-            .authorizing_read::<Document>(ORGANIZATIONS, uuid(org_id))
-            .await?
-            .is_none()
-        {
+        let comp_key = component_key(org_id, component_id);
+        let id_only = || doc! { "_id": 1 };
+        let (org, comp) = tokio::try_join!(
+            self.db
+                .authorizing_read_projected(ORGANIZATIONS, uuid(org_id), id_only()),
+            self.db
+                .authorizing_read_projected(DIRECTORY_COMPONENTS, comp_key.as_str(), id_only()),
+        )?;
+        if org.is_none() || comp.is_none() {
             return Ok(0);
         }
         self.db
@@ -1016,12 +1201,15 @@ impl DirectoryStore for MongoDirectoryStore {
         component_id: &str,
         since: DateTime<Utc>,
     ) -> Result<u64, Error> {
-        if self
-            .db
-            .authorizing_read::<Document>(ORGANIZATIONS, uuid(org_id))
-            .await?
-            .is_none()
-        {
+        let comp_key = component_key(org_id, component_id);
+        let id_only = || doc! { "_id": 1 };
+        let (org, comp) = tokio::try_join!(
+            self.db
+                .authorizing_read_projected(ORGANIZATIONS, uuid(org_id), id_only()),
+            self.db
+                .authorizing_read_projected(DIRECTORY_COMPONENTS, comp_key.as_str(), id_only()),
+        )?;
+        if org.is_none() || comp.is_none() {
             return Ok(0);
         }
         self.db
@@ -1037,11 +1225,16 @@ impl DirectoryStore for MongoDirectoryStore {
 
     #[tracing::instrument(skip(self, link), fields(org_id = %link.org_id, component_id = %link.component_id))]
     async fn update_link(&self, link: &Link) -> Result<Option<Link>, Error> {
+        let comp_key = component_key(link.org_id, &link.component_id);
         transaction!(&self.db, |tx| {
             if tx
                 .find(ORGANIZATIONS, doc! { "_id": uuid(link.org_id) })
                 .await?
                 .is_none()
+                || tx
+                    .find(DIRECTORY_COMPONENTS, doc! { "_id": &comp_key })
+                    .await?
+                    .is_none()
             {
                 return Ok(None);
             }
@@ -1059,6 +1252,18 @@ impl DirectoryStore for MongoDirectoryStore {
                 return Ok(None);
             };
             let user_id = existing.uuid("_id")?;
+            let mem_id = member_id(link.org_id, user_id);
+            if tx
+                .find(USERS, doc! { "_id": uuid(user_id) })
+                .await?
+                .is_none()
+                || tx
+                    .find(MEMBERSHIPS, doc! { "_id": &mem_id })
+                    .await?
+                    .is_none()
+            {
+                return Ok(None);
+            }
             let checked = existing.at("checked_at")?.max(stored(link.checked_at));
             let refreshed = existing.at("refreshed_at")?.max(stored(link.refreshed_at));
             tx.update(
@@ -1099,7 +1304,7 @@ impl DirectoryStore for MongoDirectoryStore {
         }
         let field = seen_field(seen);
         let at_us = micros(stored(at));
-        for batch in external_ids.chunks(30) {
+        for batch in external_ids.chunks(IN_BATCH) {
             self.db
                 .collection::<Document>(DIRECTORY_USERS)
                 .update_many(
@@ -1210,9 +1415,17 @@ impl DirectoryStore for MongoDirectoryStore {
         name: &str,
     ) -> Result<(Group, bool), Error> {
         let new_group_id = Uuid::now_v7();
+        let comp_key = component_key(org_id, mapper_id);
         transaction!(&self.db, |tx| {
             // Serializes concurrent callers for the same organization.
             authorization_changed(tx, org_id).await?;
+            if tx
+                .find(DIRECTORY_COMPONENTS, doc! { "_id": &comp_key })
+                .await?
+                .is_none()
+            {
+                return Err(Error::not_found("Component", mapper_id).into());
+            }
             let existing = tx
                 .list(
                     GROUPS,
@@ -1276,28 +1489,45 @@ impl DirectoryStore for MongoDirectoryStore {
 
     #[tracing::instrument(skip(self), fields(%org_id, %mapper_id))]
     async fn groups_created(&self, org_id: Uuid, mapper_id: &str) -> Result<Vec<Uuid>, Error> {
-        if self
-            .db
-            .authorizing_read::<Document>(ORGANIZATIONS, uuid(org_id))
-            .await?
-            .is_none()
-        {
-            return Ok(Vec::new());
-        }
-        let docs: Vec<Document> = self
-            .db
-            .collection::<Document>(DIRECTORY_GROUPS)
-            .find(doc! {
-                "org_id": uuid(org_id),
-                "component_id": mapper_id,
-            })
-            .sort(doc! { "group_id": 1 })
-            .await
-            .map_err(db_error)?
-            .try_collect()
-            .await
-            .map_err(db_error)?;
-        docs.iter().map(|d| d.uuid("group_id")).collect()
+        let comp_key = component_key(org_id, mapper_id);
+        let found = of_one_moment!(&self.db, org_id, |tx| {
+            if tx
+                .find(DIRECTORY_COMPONENTS, doc! { "_id": &comp_key })
+                .await?
+                .is_none()
+            {
+                return Ok(Vec::new());
+            }
+            let docs = tx
+                .list(
+                    DIRECTORY_GROUPS,
+                    doc! {
+                        "org_id": uuid(org_id),
+                        "component_id": mapper_id,
+                    },
+                )
+                .await?;
+            let ids: Vec<Uuid> = docs
+                .iter()
+                .map(|d| d.uuid("group_id"))
+                .collect::<Result<_, _>>()?;
+            let mut live_ids = Vec::with_capacity(ids.len());
+            for chunk in ids.chunks(IN_BATCH) {
+                let batch = uuids(chunk.iter().copied());
+                let groups = tx
+                    .list(
+                        GROUPS,
+                        doc! { "_id": { "$in": batch }, "org_id": uuid(org_id) },
+                    )
+                    .await?;
+                for g in groups {
+                    live_ids.push(g.uuid("_id")?);
+                }
+            }
+            live_ids.sort_unstable();
+            Ok(live_ids)
+        })?;
+        Ok(found.unwrap_or_default())
     }
 
     #[tracing::instrument(skip(self), fields(%org_id, %component_id))]
@@ -1306,6 +1536,7 @@ impl DirectoryStore for MongoDirectoryStore {
             &self.db,
             &doc! { "org_id": uuid(org_id), "component_id": component_id },
             None,
+            Some(org_id),
         )
         .await
     }
@@ -1353,24 +1584,24 @@ impl DirectoryStore for MongoDirectoryStore {
         org_id: Uuid,
         component_id: &str,
     ) -> Result<Option<SyncState>, Error> {
-        let Some(doc) = self
-            .db
-            .authorizing_read::<Document>(DIRECTORY_SYNC, component_key(org_id, component_id))
-            .await?
-        else {
+        let key = component_key(org_id, component_id);
+        let id_only = || doc! { "_id": 1 };
+        let (doc, org, comp) = tokio::try_join!(
+            self.db
+                .authorizing_read::<Document>(DIRECTORY_SYNC, key.as_str()),
+            self.db
+                .authorizing_read_projected(ORGANIZATIONS, uuid(org_id), id_only()),
+            self.db
+                .authorizing_read_projected(DIRECTORY_COMPONENTS, key.as_str(), id_only()),
+        )?;
+        let (Some(doc), Some(_), Some(_)) = (doc, org, comp) else {
             return Ok(None);
         };
-        if self
-            .db
-            .authorizing_read::<Document>(ORGANIZATIONS, uuid(org_id))
-            .await?
-            .is_none()
-        {
-            return Ok(None);
-        }
         let held = doc
-            .opt("held_removals", Bson::as_i32)?
-            .map(i32::unsigned_abs);
+            .opt("held_removals", |v| {
+                v.as_i64().or_else(|| v.as_i32().map(i64::from))
+            })?
+            .and_then(|v| u32::try_from(v).ok());
         Ok(Some(SyncState {
             now: now(),
             created_at: doc.at("created_at")?,
@@ -1403,6 +1634,10 @@ impl DirectoryStore for MongoDirectoryStore {
                 .find(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
                 .await?
                 .is_none()
+                || tx
+                    .find(DIRECTORY_COMPONENTS, doc! { "_id": &key })
+                    .await?
+                    .is_none()
             {
                 return Ok(false);
             }
@@ -1447,6 +1682,10 @@ impl DirectoryStore for MongoDirectoryStore {
                 .find(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
                 .await?
                 .is_none()
+                || tx
+                    .find(DIRECTORY_COMPONENTS, doc! { "_id": &key })
+                    .await?
+                    .is_none()
             {
                 return Ok(false);
             }
@@ -1522,8 +1761,7 @@ impl DirectoryStore for MongoDirectoryStore {
                         SyncOutcome::Failed { held, .. } => {
                             set.insert(
                                 "held_removals",
-                                held.map(|h| i32::try_from(h).unwrap_or(i32::MAX))
-                                    .map(Bson::Int32)
+                                held.map(|h| Bson::Int64(i64::from(h)))
                                     .unwrap_or(Bson::Null),
                             );
                         }

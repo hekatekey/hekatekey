@@ -3,6 +3,7 @@
 
 mod broker;
 mod contract;
+mod directory;
 mod foundation;
 mod grants;
 mod keycloak;
