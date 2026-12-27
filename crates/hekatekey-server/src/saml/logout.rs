@@ -799,6 +799,12 @@ pub async fn continue_logout(
     headers: HeaderMap,
     Query(query): Query<ContinueQuery>,
 ) -> Result<Response, ApiError> {
+    if let Some(refused) =
+        crate::auth::login_hardening::enforce_oauth_rate_limit(&state, "saml-logout-continue", &ctx)
+            .await
+    {
+        return Ok(refused);
+    }
     match stored(&state, query.step).await? {
         // That one continues with its LogoutResponse.
         Stored::Step(step) if step.asked.is_some() => Err(expired()),

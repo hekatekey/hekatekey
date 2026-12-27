@@ -254,6 +254,20 @@ pub(crate) async fn grant(
         }
         crate::clients::jwt_bearer::require_sender_constraint(client, proof)?;
     }
+    if let TokenClient::ApiKey(api_key) = &client {
+        let settings = auth
+            .dpop
+            .bindings()
+            .client_token_settings(api_key.client_id)
+            .await
+            .map_err(|e| OAuthError::server("loading client settings", e))?
+            .unwrap_or_default();
+        if settings.dpop_bound_access_tokens && proof.is_none() {
+            return Err(OAuthError::dpop_required(
+                "this client must send a DPoP proof (dpop_bound_access_tokens)",
+            ));
+        }
+    }
     // The certificate the issued token is bound to, by the client's
     // registration or its FAPI profile.
     let client_x5t = match &client {
@@ -277,22 +291,32 @@ pub(crate) async fn grant(
         request.actor_token.as_deref(),
         request.actor_token_type.as_deref(),
     ) {
-        (Some(token), Some(kind)) => {
-            Some(actor_agent(auth, token, kind, &client, subject.org_id, proof).await?)
-        }
+        (Some(token), Some(kind)) => Some(
+            actor_agent(
+                auth,
+                token,
+                kind,
+                &client,
+                subject.org_id,
+                proof,
+                request.client_certificate.as_deref(),
+            )
+            .await?,
+        ),
         _ => None,
     };
 
     // ── the holder ──
-    let holder = match &subject.cnf_jkt {
+    let dpop_matches = match &subject.cnf_jkt {
         Some(jkt) => proof.is_some_and(|p| bool::from(p.jkt.as_bytes().ct_eq(jkt.as_bytes()))),
-        None => subject.client_id == client_id,
+        None => true,
     };
-    if subject.cnf_jkt.is_some() && !holder {
+    if subject.cnf_jkt.is_some() && !dpop_matches {
         return Err(invalid_subject(
             "it is DPoP-bound: only a proof of its key can exchange it",
         ));
     }
+    let holder = subject.client_id == client_id && dpop_matches;
     // A certificate-bound subject token: only over mutual TLS with its
     // certificate (RFC 8705 §3), whatever else the request proves.
     if let Some(x5t) = &subject.cnf_x5t {
@@ -399,11 +423,28 @@ pub(crate) async fn grant(
         outcome.extras.cnf_x5t = client_x5t;
     }
     // RFC 9396: the subject's authorization details, narrowed by the
-    // request's when it sends any.
+    // request's when it sends any, and filtered to the issued audiences (§9.1).
     let details = crate::oauth::code_grant::narrow_authorization_details(
         subject.authorization_details.as_ref(),
         request,
     )?;
+    let details = if outcome.mode == "handoff" {
+        details
+    } else {
+        let issued_audiences: Vec<String> = match &outcome.extras.audience {
+            Some(Audience::One(aud)) => vec![aud.clone()],
+            Some(Audience::Many(auds)) => auds.clone(),
+            None => vec![config.audience()],
+        };
+        details
+            .as_ref()
+            .and_then(Value::as_array)
+            .map(|entries| {
+                hekatekey_identity::authorization_details::for_audience(entries, &issued_audiences)
+            })
+            .filter(|filtered| !filtered.is_empty())
+            .map(Value::Array)
+    };
     outcome.extras.authorization_details = details.clone();
     let (access_token, claims) = auth
         .tokens
@@ -696,8 +737,27 @@ async fn downscope(
     targets: &[String],
     proof: Option<&VerifiedProof>,
 ) -> Result<Outcome, OAuthError> {
+    // The chain's current agent, if any, is still the one acting.
+    let agent_id = subject
+        .act
+        .as_ref()
+        .filter(|act| act.kind == Some(TokenSubjectKind::Agent))
+        .and_then(|act| Uuid::parse_str(&act.sub).ok())
+        .or((subject.kind == TokenSubjectKind::Agent).then_some(subject.sub));
+    let subject_agent = match agent_id {
+        Some(id) => Some(
+            live_agent(auth, subject.org_id, id)
+                .await
+                .map_err(|_| OAuthError::server("agent lookup", "agent lookup failed"))?
+                .ok_or_else(|| invalid_subject("the acting agent is no longer active"))?,
+        ),
+        None => None,
+    };
     let mut ceilings: Vec<ScopeSet> = Vec::new();
     if let Some(agent) = agent_of(client) {
+        ceilings.push(agent.allowed_scopes.clone());
+    }
+    if let Some(agent) = &subject_agent {
         ceilings.push(agent.allowed_scopes.clone());
     }
     let refs: Vec<&ScopeSet> = ceilings.iter().collect();
@@ -714,14 +774,10 @@ async fn downscope(
     if let Some(agent) = agent_of(client) {
         refuse_other_resources(config, agent, &audiences)?;
     }
+    if let Some(agent) = &subject_agent {
+        refuse_other_resources(config, agent, &audiences)?;
+    }
     let ttl = ttl_within(config, client, subject, None)?;
-    // The chain's current agent, if any, is still the one acting.
-    let agent_id = subject
-        .act
-        .as_ref()
-        .filter(|act| act.kind == Some(TokenSubjectKind::Agent))
-        .and_then(|act| Uuid::parse_str(&act.sub).ok())
-        .or((subject.kind == TokenSubjectKind::Agent).then_some(subject.sub));
     Ok(Outcome {
         mode: "downscope",
         grant: grant_for(config, subject, scopes, subject.client_id.clone(), ttl),
@@ -1149,6 +1205,7 @@ async fn actor_agent(
     client: &TokenClient,
     org_id: Uuid,
     proof: Option<&VerifiedProof>,
+    client_certificate: Option<&hekatekey_identity::mtls::ClientCertificate>,
 ) -> Result<Agent, OAuthError> {
     match InputTokenType::parse(kind) {
         Some(InputTokenType::AccessToken) | Some(InputTokenType::Jwt) => {}
@@ -1172,6 +1229,17 @@ async fn actor_agent(
         if !proof.is_some_and(|p| bool::from(p.jkt.as_bytes().ct_eq(jkt.as_bytes()))) {
             return Err(invalid_actor(
                 "it is DPoP-bound: the request's proof must be signed by its key",
+            ));
+        }
+    }
+    if let Some(x5t) = &facts.cnf_x5t {
+        let presented =
+            client_certificate.map(hekatekey_identity::mtls::ClientCertificate::thumbprint);
+        if !presented
+            .is_some_and(|presented| hekatekey_identity::mtls::thumbprints_match(presented, x5t))
+        {
+            return Err(invalid_actor(
+                "it is bound to a TLS client certificate: the request must use that certificate",
             ));
         }
     }

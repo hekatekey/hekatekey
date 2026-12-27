@@ -181,15 +181,7 @@ fn bad_request(message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, message)
 }
 
-/// The OAuth client metadata of an agent, validated like any
-/// registration under this organization's settings.
-fn agent_client_metadata(
-    settings: &crate::settings::EffectiveSettings,
-    name: &str,
-    scopes: &ScopeSet,
-    jwks: &serde_json::Value,
-    dpop_bound_access_tokens: bool,
-) -> Result<ClientMetadata, ApiError> {
+fn check_jwks_bounds(jwks: &serde_json::Value) -> Result<(), ApiError> {
     if jwks
         .get("keys")
         .and_then(serde_json::Value::as_array)
@@ -199,6 +191,19 @@ fn agent_client_metadata(
             "jwks must be a JWK Set of 1 to 10 public keys: {\"keys\": [...]}",
         ));
     }
+    Ok(())
+}
+
+/// The OAuth client metadata of an agent, validated like any
+/// registration under this organization's settings.
+fn agent_client_metadata(
+    settings: &crate::settings::EffectiveSettings,
+    name: &str,
+    scopes: &ScopeSet,
+    jwks: &serde_json::Value,
+    dpop_bound_access_tokens: bool,
+) -> Result<ClientMetadata, ApiError> {
+    check_jwks_bounds(jwks)?;
     let body = serde_json::json!({
         "client_name": name,
         "token_endpoint_auth_method": "private_key_jwt",
@@ -221,8 +226,35 @@ async fn client_of(auth: &HekatekeyState, agent: &Agent) -> Result<Option<OAuthC
         .map_err(|e| internal_error("loading an agent's client", e))
 }
 
-fn may_manage_agent(user: &CurrentUser, agent: &Agent) -> bool {
-    user.role.can_manage() || user.user_id == agent.sponsor_user_id
+async fn require_sponsor_authority(
+    auth: &HekatekeyState,
+    user: &CurrentUser,
+    sponsor_user_id: Uuid,
+) -> Result<(), ApiError> {
+    if user.user_id == sponsor_user_id {
+        return Ok(());
+    }
+    if !user.role.can_manage() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "only the sponsor, owners and admins manage this agent",
+        ));
+    }
+    match auth.orgs.get_membership(user.org_id, sponsor_user_id).await {
+        Ok(member) if member.role == Role::Owner => {
+            if !matches!(user.role, Role::Owner | Role::SuperAdmin) {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "only an owner may manage an agent sponsored by an owner",
+                ));
+            }
+            super::federated::require_direct_sign_in(auth, user).await?;
+        }
+        Ok(_) => {}
+        Err(e) if e.is_not_found() => {}
+        Err(e) => return Err(internal_error("loading the agent's sponsor", e)),
+    }
+    Ok(())
 }
 
 fn not_found() -> ApiError {
@@ -260,16 +292,15 @@ pub async fn create_agent(
 ) -> Result<Response, ApiError> {
     let auth = &state;
     let sponsor = body.sponsor_user_id.unwrap_or(user.user_id);
-    let allowed = if sponsor == user.user_id {
-        user.role != Role::Viewer
+    if sponsor == user.user_id {
+        if user.role == Role::Viewer {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "members may register agents they sponsor themselves; owners and admins may name another sponsor",
+            ));
+        }
     } else {
-        user.role.can_manage()
-    };
-    if !allowed {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "members may register agents they sponsor themselves; owners and admins may name another sponsor",
-        ));
+        require_sponsor_authority(auth, &user, sponsor).await?;
     }
     if member_in_good_standing(auth, user.org_id, sponsor)
         .await?
@@ -459,12 +490,11 @@ pub async fn rotate_agent_keys(
 ) -> Result<Json<AgentView>, ApiError> {
     let auth = &state;
     let agent = load(auth, user.org_id, agent_id).await?;
-    if !may_manage_agent(&user, &agent) {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "only the sponsor, owners and admins manage this agent",
-        ));
+    require_sponsor_authority(auth, &user, agent.sponsor_user_id).await?;
+    if !agent.is_active(Utc::now()) {
+        return Err(bad_request("an inactive agent's keys cannot be replaced"));
     }
+    check_jwks_bounds(&body.jwks)?;
     let oauth_client = client_of(auth, &agent).await?.ok_or_else(not_found)?;
     let mut metadata = oauth_client.metadata.clone();
     metadata.jwks = Some(body.jwks.clone());
@@ -519,12 +549,7 @@ pub async fn disable_agent(
 ) -> Result<Json<AgentView>, ApiError> {
     let auth = &state;
     let agent = load(auth, user.org_id, agent_id).await?;
-    if !may_manage_agent(&user, &agent) {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "only the sponsor, owners and admins manage this agent",
-        ));
-    }
+    require_sponsor_authority(auth, &user, agent.sponsor_user_id).await?;
     let reason: String = body
         .map(|Json(b)| b.reason)
         .unwrap_or_default()

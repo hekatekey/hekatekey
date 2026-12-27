@@ -258,7 +258,9 @@ impl HybridMlKem768KeyProvider {
     /// and the given [`MlKem768Keypair`].
     pub fn new(passphrase: impl Into<String>, keypair: MlKem768Keypair) -> Result<Self, SealError> {
         let passphrase = Zeroizing::new(passphrase.into());
-        if passphrase.chars().count() < 12 {
+        let chars = passphrase.chars().count();
+        if !(crate::seal::MIN_PASSPHRASE_CHARS..=crate::seal::MAX_PASSPHRASE_CHARS).contains(&chars)
+        {
             return Err(SealError::WeakPassphrase);
         }
         Ok(Self {

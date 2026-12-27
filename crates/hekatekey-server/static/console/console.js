@@ -514,7 +514,8 @@
                   text: "Rotate Secret",
                   onclick: async () => {
                     try {
-                      const r = await api(`/admin/organizations/${orgId}/clients/${c.clientId}/rotate-secret`, {
+                      const encodedClientId = encodeURIComponent(c.clientId);
+                      const r = await api(`/admin/organizations/${orgId}/clients/${encodedClientId}/rotate-secret`, {
                         method: "POST",
                       });
                       if (r && r.clientSecret) showSecret(`New secret for ${c.clientId}`, r.clientSecret);
@@ -532,7 +533,7 @@
               onclick: async () => {
                 if (!confirm(`Delete OAuth client ${c.clientId}?`)) return;
                 try {
-                  await api(`/admin/organizations/${orgId}/clients/${c.clientId}`, { method: "DELETE" });
+                  await api(`/admin/organizations/${orgId}/clients/${encodeURIComponent(c.clientId)}`, { method: "DELETE" });
                   toast("Client deleted");
                   loadClients();
                 } catch (e) {
@@ -695,7 +696,11 @@
       const html = await res.text();
       $("preview-frame").srcdoc = html;
     } catch (e) {
-      $("preview-frame").srcdoc = `<html><body><p>${e.message}</p></body></html>`;
+      const escaped = String(e && e.message ? e.message : "Preview failed").replace(
+        /[&<>"']/g,
+        (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[ch]),
+      );
+      $("preview-frame").srcdoc = `<html><body><p>${escaped}</p></body></html>`;
     }
   }
 
