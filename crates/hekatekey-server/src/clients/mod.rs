@@ -39,8 +39,9 @@ use hekatekey_core::Error;
 use hekatekey_identity::cimd::{is_metadata_document_client_id, CimdError};
 use hekatekey_identity::jose::{JwkSet, JwsAlgorithm};
 use hekatekey_identity::oauth_client::{
-    looks_like_client_id, OAuthClient, RegistrationPolicy, SubjectType, GRANT_AUTHORIZATION_CODE,
-    GRANT_CLIENT_CREDENTIALS, GRANT_JWT_BEARER, GRANT_PASSWORD, GRANT_REFRESH_TOKEN,
+    looks_like_client_id, ClientSource, OAuthClient, RegistrationPolicy, SubjectType,
+    GRANT_AUTHORIZATION_CODE, GRANT_CLIENT_CREDENTIALS, GRANT_JWT_BEARER, GRANT_PASSWORD,
+    GRANT_REFRESH_TOKEN,
 };
 use hekatekey_identity::storage::{
     FederatedIdentityStore, InitialAccessTokenStore, JwtReplayStore, OAuthClientStorage, Storage,
@@ -375,13 +376,35 @@ pub(crate) async fn lookup_client_with_secret_hash(
     usable(lookup(state, client_id, None, true).await?)
 }
 
+/// Whether `client` is allowed by `org_id`'s metadata document domain policy.
+/// Registered clients are always allowed; metadata document clients are checked
+/// against `org_settings(org_id).clients.metadata_document_domains`.
+pub(crate) async fn metadata_document_permitted_for_org(
+    state: &HekatekeyState,
+    client: &OAuthClient,
+    org_id: Uuid,
+) -> Result<bool, crate::ApiError> {
+    if client.source != ClientSource::MetadataDocument {
+        return Ok(true);
+    }
+    let settings = state.org_settings(org_id).await?;
+    let Ok(url) = hekatekey_identity::cimd::parse_client_id_url(&client.client_id) else {
+        return Ok(false);
+    };
+    Ok(settings
+        .clients
+        .metadata_document_domains
+        .permits(&url.host))
+}
+
 async fn lookup(
     state: &HekatekeyState,
     client_id: &str,
     org_id: Option<Uuid>,
     with_secret_hash: bool,
 ) -> Result<(OAuthClient, Option<String>), ClientLookupError> {
-    let settings = match org_id {
+    let effective_org = org_id.or_else(|| crate::keycloak::current().map(|realm| realm.org_id));
+    let settings = match effective_org {
         Some(org) => state.org_settings(org).await,
         None => state.global_settings().await,
     }

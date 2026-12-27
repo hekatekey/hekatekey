@@ -1127,6 +1127,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "Keycloak Authorization Services: resources, scopes, policies and permissions",
         sql: crate::authorization_services_store::MIGRATIONS,
     },
+    Migration {
+        version: crate::ssf_store::SUBJECT_KEY_VERSION,
+        description: "Lookup keys of Shared Signals stream subjects",
+        sql: crate::ssf_store::SUBJECT_KEY_MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.
@@ -1281,6 +1286,9 @@ async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error
             for note in crate::keycloak_admin_store::settle_realm_documents(&mut *conn).await? {
                 tracing::warn!("{note}");
             }
+        }
+        if migration.version == crate::ssf_store::SUBJECT_KEY_VERSION {
+            crate::ssf_store::index_existing_subject_keys(&mut *conn).await?;
         }
         if migration.version == crate::settings_store::DOMAIN_VERSION {
             for note in crate::settings_store::mark_shared_domains(&mut *conn).await? {

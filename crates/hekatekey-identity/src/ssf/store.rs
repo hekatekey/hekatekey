@@ -34,6 +34,9 @@ use super::subject::{StreamSubject, SubjectIdentifier};
 use crate::security_event::SecurityEvent;
 use crate::signing_key::SealedPrivateKey;
 
+/// Maximum distinct subject entries a single stream may store.
+pub const MAX_SUBJECTS_PER_STREAM: u32 = 10_000;
+
 /// How a stream is delivered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DeliveryMethod {
@@ -225,13 +228,16 @@ pub trait SsfStore: Send + Sync {
     // ── subjects ─────────────────────────────────────────────────────────
 
     /// Add (`included`) or remove (not `included`) `subject`, replacing any
-    /// earlier entry for the same subject.
+    /// earlier entry for the same subject. When inserting a new subject would
+    /// exceed `max_per_stream`, nothing changes and `false` is returned,
+    /// atomically. Updating an already-stored subject always succeeds.
     async fn set_subject(
         &self,
         stream_id: &str,
         subject: &SubjectIdentifier,
         included: bool,
-    ) -> Result<(), Error>;
+        max_per_stream: u32,
+    ) -> Result<bool, Error>;
 
     async fn list_subjects(&self, stream_id: &str) -> Result<Vec<StreamSubject>, Error>;
 
@@ -241,9 +247,10 @@ pub trait SsfStore: Send + Sync {
     async fn enqueue(&self, delivery: NewDelivery) -> Result<(), Error>;
 
     /// Fan out up to `limit` unprocessed outbox events with `plan`, each in
-    /// one transaction with marking it processed. Concurrent callers take
-    /// disjoint events. Returns how many events were processed.
-    async fn fan_out(&self, limit: u32, plan: &FanOutPlan) -> Result<u32, Error>;
+    /// one transaction with marking it processed. `issuer` is the transmitter's
+    /// issuer identifier, used for indexed subject lookup. Concurrent callers
+    /// take disjoint events. Returns how many events were processed.
+    async fn fan_out(&self, issuer: &str, limit: u32, plan: &FanOutPlan) -> Result<u32, Error>;
 
     /// Queued deliveries not signed yet, oldest first.
     async fn unsigned_deliveries(&self, limit: u32) -> Result<Vec<Delivery>, Error>;
