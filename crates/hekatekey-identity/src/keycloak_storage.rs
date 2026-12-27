@@ -527,16 +527,12 @@ pub trait KeycloakStore: Send + Sync {
     ) -> Result<HashMap<String, u64>, Error>;
 
     /// Revoke every live offline refresh-token family of `user_id` for
-    /// `client_id` in organization `org_id`. Returns `Ok(Some(count))` when
-    /// the backend revokes per client, or `Ok(None)` when the backend does not
-    /// implement client-scoped offline revocation directly.
+    /// `client_id` in organization `org_id`. Returns how many families were
+    /// revoked.
     async fn revoke_client_offline_families(
         &self,
         org_id: Uuid,
         user_id: Uuid,
         client_id: &str,
-    ) -> Result<Option<u64>, Error> {
-        let _ = (org_id, user_id, client_id);
-        Ok(None)
-    }
+    ) -> Result<u64, Error>;
 }

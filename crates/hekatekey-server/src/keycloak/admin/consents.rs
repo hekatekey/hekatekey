@@ -14,7 +14,7 @@ use axum::Json;
 use chrono::Utc;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_representation::client::client_uuid;
-use hekatekey_identity::keycloak_storage::{ClientRefreshPolicy, SessionPage, SessionQuery};
+use hekatekey_identity::keycloak_storage::{ClientRefreshPolicy, SessionQuery};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -192,65 +192,13 @@ pub(super) async fn revoke(
             .map_err(db("revoking user consent"))?;
     }
 
-    let mut offline_revoked: u64 = 0;
-    if had_offline {
-        match state
-            .keycloak()
-            .revoke_client_offline_families(realm.org_id, user_id, &client_id)
-            .await
-            .map_err(db("revoking offline refresh tokens"))?
-        {
-            Some(count) => offline_revoked = count,
-            None => {
-                // Fallback for backends that do not implement per-client
-                // offline revocation directly: revoke the offline sessions
-                // carrying this client.
-                let query = SessionQuery {
-                    org_id: realm.org_id,
-                    user_id: Some(user_id),
-                    reference: None,
-                    client_id: Some(&client_id),
-                    now: Utc::now(),
-                };
-                let candidates = state
-                    .keycloak()
-                    .offline_clients(&query)
-                    .await
-                    .map_err(db("reading offline clients"))?;
-                let settings = state.org_settings(realm.org_id).await?;
-                let sessions_cfg = &settings.tokens.sessions;
-                let policies: Vec<ClientRefreshPolicy> = candidates
-                    .into_iter()
-                    .map(|(cid, own)| ClientRefreshPolicy {
-                        policy: sessions_cfg.refresh(true, false, &own),
-                        client_id: cid,
-                    })
-                    .collect();
-                if !policies.is_empty() {
-                    let offline_sessions = state
-                        .keycloak()
-                        .offline_sessions(
-                            &query,
-                            &policies,
-                            SessionPage {
-                                first: 0,
-                                max: Some(1000),
-                            },
-                        )
-                        .await
-                        .map_err(db("reading offline sessions"))?;
-                    for session in offline_sessions {
-                        offline_revoked += state
-                            .logout
-                            .store
-                            .revoke_offline_families(session.session_id)
-                            .await
-                            .map_err(db("revoking offline refresh tokens"))?;
-                    }
-                }
-            }
-        }
-    }
+    // Unconditionally revoke offline families for this client to close any
+    // TOCTOU window where an offline token was issued concurrently.
+    let offline_revoked = state
+        .keycloak()
+        .revoke_client_offline_families(realm.org_id, user_id, &client_id)
+        .await
+        .map_err(db("revoking offline refresh tokens"))?;
 
     admin
         .audit(

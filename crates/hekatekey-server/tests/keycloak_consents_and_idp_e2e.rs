@@ -357,13 +357,92 @@ async fn consents_list_and_revoke_with_offline_tokens_and_isolation() {
         200
     );
 
-    // GET consents in acme now lists only app-b.
+    // GET consents in acme now lists only app-b, and Bob's online session survives.
     let (status, _, remaining) =
         call(kc.get(app.url(&format!("/admin/realms/acme/users/{bob_id}/consents")))).await;
     assert_eq!(status, 200, "{remaining}");
     let remaining_arr = remaining.as_array().unwrap();
     assert_eq!(remaining_arr.len(), 1);
     assert_eq!(remaining_arr[0]["clientId"], "app-b");
+
+    let (status, _, active_sessions) =
+        call(kc.get(app.url(&format!("/admin/realms/acme/users/{bob_id}/sessions")))).await;
+    assert_eq!(status, 200, "{active_sessions}");
+    assert!(
+        !active_sessions.as_array().unwrap().is_empty(),
+        "online session should survive consent revocation"
+    );
+
+    // Offline-only grant (consentRequired: false, offline_access) appears in GET /consents
+    // with empty grantedClientScopes and null dates, and is revoked by DELETE /consents/{client}.
+    let (st, _, b) = call(kc.post(app.url("/admin/realms/acme/clients")).json(&json!({
+        "clientId": "offline-only-app",
+        "enabled": true,
+        "publicClient": false,
+        "standardFlowEnabled": true,
+        "redirectUris": [REDIRECT],
+        "consentRequired": false,
+    })))
+    .await;
+    assert_eq!(st, 201, "{b}");
+    let (_, _, listed_oo) =
+        call(kc.get(app.url("/admin/realms/acme/clients?clientId=offline-only-app"))).await;
+    let oo_uuid = listed_oo[0]["id"].as_str().unwrap().to_string();
+    let (_, _, oo_sec) = call(kc.get(app.url(&format!(
+        "/admin/realms/acme/clients/{oo_uuid}/client-secret"
+    ))))
+    .await;
+    let oo_secret = oo_sec["value"].as_str().unwrap().to_string();
+    let oo_req = Authorize::new("offline-only-app", REDIRECT).set("scope", "openid offline_access");
+    let oo_url = oo_req.url(&app.base).replace(
+        "/oauth/authorize",
+        "/realms/acme/protocol/openid-connect/auth",
+    );
+    let oo_code = browser.open(&oo_url).await.param("code").unwrap();
+    let mut oo_form = vec![
+        ("grant_type", "authorization_code"),
+        ("code", oo_code.as_str()),
+        ("redirect_uri", REDIRECT),
+    ];
+    if let Some(v) = oo_req.verifier.as_deref() {
+        oo_form.push(("code_verifier", v));
+    }
+    let (st, _, oo_tok) = call(
+        reqwest::Client::new()
+            .post(app.url("/realms/acme/protocol/openid-connect/token"))
+            .basic_auth("offline-only-app", Some(&oo_secret))
+            .form(&oo_form),
+    )
+    .await;
+    assert_eq!(st, 200, "{oo_tok}");
+    let refresh_oo = oo_tok["refresh_token"].as_str().unwrap().to_string();
+
+    let (st, _, with_oo) =
+        call(kc.get(app.url(&format!("/admin/realms/acme/users/{bob_id}/consents")))).await;
+    assert_eq!(st, 200, "{with_oo}");
+    let oo_entry = with_oo
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["clientId"] == "offline-only-app")
+        .expect("offline-only client must appear in consents");
+    assert_eq!(oo_entry["grantedClientScopes"], json!([]));
+    assert!(oo_entry["createdDate"].is_null());
+    assert!(oo_entry["lastUpdatedDate"].is_null());
+    assert_eq!(
+        oo_entry["additionalGrants"],
+        json!([{ "client": oo_uuid, "key": "Offline Token" }])
+    );
+
+    let (st, _, _) = call(kc.delete(app.url(&format!(
+        "/admin/realms/acme/users/{bob_id}/consents/offline-only-app"
+    ))))
+    .await;
+    assert_eq!(st, 204);
+    assert_eq!(
+        try_refresh(&app, "acme", "offline-only-app", &oo_secret, &refresh_oo).await,
+        400
+    );
 }
 
 #[tokio::test]
@@ -602,6 +681,58 @@ async fn idp_list_filters_providers_and_export() {
     assert!(export_saml
         .text
         .contains(&format!("/saml/{}/corp-saml/acs", world.owner.org)));
+    assert!(!export_saml.text.contains("PRIVATE KEY"));
+    assert!(!export_saml.text.contains("alpha-secret"));
+
+    // Cross-realm export returns 404
+    let other_realm = world
+        .owner
+        .api
+        .post(world.app.url("/admin/realms"))
+        .json(&json!({ "realm": "other-realm", "enabled": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_realm.status().as_u16(), 201);
+    let token_res = world
+        .owner
+        .api
+        .post(world.app.url("/auth/token"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let op_api = bearer(token_res["access_token"].as_str().unwrap());
+    let (cross_st, _, _) = call(
+        op_api.get(
+            world
+                .app
+                .url("/admin/realms/other-realm/identity-provider/instances/corp-saml/export"),
+        ),
+    )
+    .await;
+    assert_eq!(cross_st, 404);
+
+    // Caller without view-identity-providers gets 403 on /export
+    let (sa_uuid, sa_secret) = make_kc_client(&world.app, &op_api, "acme", "no-idp-sa", true).await;
+    let (_, _, sa_u) = call(op_api.get(world.app.url(&format!(
+        "/admin/realms/acme/clients/{sa_uuid}/service-account-user"
+    ))))
+    .await;
+    let sa_uid = sa_u["id"].as_str().unwrap();
+    grant_realm_mgmt_role(&world.app, &op_api, "acme", sa_uid, "view-users").await;
+    let limited = service_account_token(&world.app, "acme", "no-idp-sa", &sa_secret).await;
+    let (denied_st, _, _) = call(
+        limited.get(
+            world
+                .app
+                .url("/admin/realms/acme/identity-provider/instances/corp-saml/export"),
+        ),
+    )
+    .await;
+    assert_eq!(denied_st, 403);
 
     let export_bad_fmt = world
         .admin(

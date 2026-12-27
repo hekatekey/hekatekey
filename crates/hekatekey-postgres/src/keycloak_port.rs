@@ -812,11 +812,10 @@ impl KeycloakStore for PgKeycloakStore {
         org_id: Uuid,
         user_id: Uuid,
         client_id: &str,
-    ) -> Result<Option<u64>, Error> {
+    ) -> Result<u64, Error> {
         keycloak_session_store::revoke_client_offline_families(
             &self.pool, org_id, user_id, client_id,
         )
         .await
-        .map(Some)
     }
 }

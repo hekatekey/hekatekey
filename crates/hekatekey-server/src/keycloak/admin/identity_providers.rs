@@ -322,15 +322,15 @@ fn wildcard_matches(pattern: &[char], text: &[char]) -> bool {
 }
 
 /// Match `alias` or `display_name` using Keycloak's IdP `search` rules:
-/// `"exact"` for exact match, otherwise case-insensitive `*` wildcards with a
-/// default trailing `*` (prefix search).
+/// `"exact"` for case-insensitive exact match, `*` wildcards when present, or
+/// default prefix search when no `*` is given.
 fn matches_search(search: &str, alias: &str, display_name: &str) -> bool {
     if search.len() >= 2 && search.starts_with('"') && search.ends_with('"') {
-        let exact = &search[1..search.len() - 1];
-        return alias == exact || display_name == exact;
+        let exact = search[1..search.len() - 1].to_lowercase();
+        return alias.to_lowercase() == exact || display_name.to_lowercase() == exact;
     }
     let mut pattern_str = search.to_lowercase();
-    if !pattern_str.ends_with('*') {
+    if !pattern_str.contains('*') {
         pattern_str.push('*');
     }
     let pattern: Vec<char> = pattern_str.chars().collect();
@@ -778,15 +778,19 @@ mod tests {
         assert!(!matches_search("okta", "corp-okta", "My Provider"));
         assert!(matches_search("okta", "corp-idp", "Okta Workforce"));
 
-        // Contains (*term*)
+        // Contains (*term*) and suffix (*term)
         assert!(matches_search("*okta*", "corp-okta", "My Provider"));
         assert!(matches_search("*OKTA*", "corp-okta", "My Provider"));
         assert!(!matches_search("*google*", "corp-okta", "My Provider"));
+        assert!(matches_search("*okta", "corp-okta", "My Provider"));
+        assert!(!matches_search("*okta", "okta-corp", "My Provider"));
 
-        // Exact ("term")
+        // Exact ("term", case-insensitive)
         assert!(matches_search("\"corp-okta\"", "corp-okta", "Other"));
+        assert!(matches_search("\"CORP-OKTA\"", "corp-okta", "Other"));
         assert!(!matches_search("\"corp\"", "corp-okta", "Other"));
         assert!(matches_search("\"Corp Okta\"", "corp-okta", "Corp Okta"));
+        assert!(matches_search("\"corp okta\"", "corp-okta", "Corp Okta"));
     }
 
     #[test]

@@ -432,4 +432,27 @@ pub async fn the_offline_sessions_listed_are_the_usable_ones(stores: &KeycloakSe
         let found = keycloak.offline_sessions(&named, &loose, EVERY).await;
         assert_eq!(found.unwrap(), wanted);
     }
+
+    // Revoking offline families for one client leaves other clients on the same
+    // session, other organizations, and online sessions intact.
+    let revoked = keycloak
+        .revoke_client_offline_families(ada.org, ada.user, "app-a")
+        .await
+        .unwrap();
+    assert!(revoked >= 2, "revoked {revoked}");
+    assert_eq!(
+        keycloak
+            .revoke_client_offline_families(ada.org, ada.user, "app-a")
+            .await
+            .unwrap(),
+        0
+    );
+    let remaining = keycloak.offline_session_counts(&all, &loose).await.unwrap();
+    assert_eq!(remaining, HashMap::from([("app-b".to_string(), 1)]));
+    let other_org = query(eve.org, start);
+    let other_counts = keycloak
+        .offline_session_counts(&other_org, &loose)
+        .await
+        .unwrap();
+    assert_eq!(other_counts, HashMap::from([("app-a".to_string(), 1)]));
 }
