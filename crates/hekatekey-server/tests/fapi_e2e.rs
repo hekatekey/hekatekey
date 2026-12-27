@@ -17,7 +17,7 @@ use reqwest::header::HeaderMap;
 use serde_json::{json, Value};
 use testing::oauth::DpopKey;
 use testing::oidc::*;
-use testing::{isolated_pool, spawn, App};
+use testing::{database, spawn, App, Record, Stored as _};
 
 const REDIRECT: &str = "https://app.example.test/callback";
 const ASSERTION_TYPE: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
@@ -186,12 +186,12 @@ async fn redeem(
 // req: fapi2-sp-5.3.2.2-g, fapi2-sp-5.3.2.2-l, fapi2-sp-5.3.2.3-a, fapi2-sp-5.4.1-b, fapi2-sp-5.3.2.1-f, fapi2-ms-5-a, fapi2-sp-5.3.2.2-m
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fapi_client_signs_in_through_par_and_gets_dpop_bound_tokens() {
-    let Some((pool, db)) = isolated_pool("fapi_flow").await else {
+    let Some(db) = database("fapi_flow").await else {
         return;
     };
     // A configured code lifetime above FAPI's 60 seconds is capped.
     let app = spawn(
-        &pool,
+        &db,
         json!({ "fapiProfile": "fapi2-security", "oauth": { "authorizationCodeTtlSeconds": 600 } }),
     )
     .await;
@@ -203,12 +203,8 @@ async fn a_fapi_client_signs_in_through_par_and_gets_dpop_bound_tokens() {
     let landing = authorize(&app, &browser, &user, &client, &request, Some(&dpop)).await;
     assert_eq!(landing.param("iss").as_deref(), Some(app.base.as_str()));
     let code = landing.param("code").expect("a code");
-    let (created, expires): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) =
-        sqlx::query_as("SELECT created_at, expires_at FROM hekatekey_authorization_codes")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert!((expires - created).num_seconds() <= 60);
+    let lasts = db.lifetimes(Record::AuthorizationCodes).await;
+    assert!(lasts[0].num_seconds() <= 60);
     let (status, _, tokens) = redeem(
         &app,
         &client,
@@ -271,10 +267,10 @@ async fn a_fapi_client_signs_in_through_par_and_gets_dpop_bound_tokens() {
 // req: fapi2-sp-5.4.1-b, fapi2-sp-5.4.1-c
 #[tokio::test(flavor = "multi_thread")]
 async fn the_profile_refuses_what_it_forbids() {
-    let Some((pool, db)) = isolated_pool("fapi_refusals").await else {
+    let Some(db) = database("fapi_refusals").await else {
         return;
     };
-    let app = spawn(&pool, json!({ "fapiProfile": "fapi2-security" })).await;
+    let app = spawn(&db, json!({ "fapiProfile": "fapi2-security" })).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let client = fapi_client(&app, &user, json!({})).await;
     let browser = Browser::new(&app);
@@ -351,14 +347,10 @@ async fn the_profile_refuses_what_it_forbids() {
     expect(push(&app, &form, &[]).await, (401, "invalid_client"));
 
     // A client registered with a secret before the switch cannot use it.
-    sqlx::query(
-        "UPDATE hekatekey_oauth_clients SET metadata = jsonb_set(metadata, \
-         '{token_endpoint_auth_method}', '\"client_secret_basic\"') WHERE client_id = $1",
-    )
-    .bind(&rs256.id)
-    .execute(&pool)
-    .await
-    .unwrap();
+    let clients = db.storage().oauth_clients;
+    let mut metadata = clients.get(&rs256.id).await.unwrap().unwrap().metadata;
+    metadata.token_endpoint_auth_method = Some("client_secret_basic".into());
+    clients.update_metadata(&rs256.id, &metadata).await.unwrap();
     let response = reqwest::Client::new()
         .post(app.url("/oauth/par"))
         .basic_auth(&rs256.id, Some("anything"))
@@ -409,11 +401,11 @@ async fn the_profile_refuses_what_it_forbids() {
 // req: fapi2-sp-5.3.2.1-e, fapi2-sp-5.3.2.1-f
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mutual_tls_client_gets_certificate_bound_tokens() {
-    let Some((pool, db)) = isolated_pool("fapi_mtls").await else {
+    let Some(db) = database("fapi_mtls").await else {
         return;
     };
     let app = spawn(
-        &pool,
+        &db,
         json!({
             "fapiProfile": "fapi2-security",
             "trustedProxies": ["127.0.0.1"],
@@ -506,10 +498,10 @@ fn request_object(app: &App, client: &Client, request: &Authorize, extra: Value)
 // req: fapi2-ms-5.6.1-a, fapi2-sp-5.3.2.1-m
 #[tokio::test(flavor = "multi_thread")]
 async fn message_signing_requires_signed_requests_and_signed_responses() {
-    let Some((pool, db)) = isolated_pool("fapi_ms").await else {
+    let Some(db) = database("fapi_ms").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     // The organization raises its own clients to Message Signing.
     make_operator(&app, &user).await;
@@ -621,10 +613,10 @@ async fn message_signing_requires_signed_requests_and_signed_responses() {
 // req: fapi2-sp-5.3.2.1-c, fapi2-sp-5.4.1-b
 #[tokio::test(flavor = "multi_thread")]
 async fn the_switch_is_the_strictest_of_deployment_organization_and_client() {
-    let Some((pool, db)) = isolated_pool("fapi_switch").await else {
+    let Some(db) = database("fapi_switch").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     make_operator(&app, &user).await;
     // Without a profile a secret client works as ever.
@@ -720,11 +712,11 @@ async fn the_switch_is_the_strictest_of_deployment_organization_and_client() {
 // req: fapi2-sp-5.3.2.1-a, fapi2-sp-5.2.2.1-a, fapi2-sp-5.2.2.1.1-a
 #[tokio::test(flavor = "multi_thread")]
 async fn the_metadata_of_a_fapi_deployment_offers_only_what_fapi_allows() {
-    let Some((pool, db)) = isolated_pool("fapi_metadata").await else {
+    let Some(db) = database("fapi_metadata").await else {
         return;
     };
     let app = spawn(
-        &pool,
+        &db,
         json!({
             "fapiProfile": "fapi2-message-signing",
             "mtls": { "enabled": true },

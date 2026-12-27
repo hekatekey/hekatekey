@@ -402,7 +402,22 @@ async fn accept(
         return Err(bad_request("SAML assertion has already been consumed"));
     }
 
-    // 4. Find, link or provision the account, and check its standing.
+    // 4. The application's request the sign-in is for must still be open. The
+    //    browser's cookie does not come with a form another site posts, but
+    //    this is the browser that request was checked against.
+    let mut interaction = match request.as_ref().and_then(|r| r.interaction_id) {
+        Some(id) => Some(
+            interaction::load_bound(state, id, None)
+                .await?
+                .filter(|interaction| account::can_continue(interaction, org_id))
+                .ok_or_else(|| {
+                    bad_request("the sign-in request has expired: start again from the application")
+                })?,
+        ),
+        None => None,
+    };
+
+    // 5. Find, link or provision the account, and check its standing.
     let identity = upstream_identity(&assertion);
     let resolved = account::resolve(
         state,
@@ -444,21 +459,6 @@ async fn accept(
             .await
             .map_err(|e| internal_error("storing a provisioned user's profile", e))?;
     }
-
-    // 5. The application's request the sign-in is for must still be open. The
-    //    browser's cookie does not come with a form another site posts, but
-    //    this is the browser that request was checked against.
-    let mut interaction = match request.as_ref().and_then(|r| r.interaction_id) {
-        Some(id) => Some(
-            interaction::load_bound(state, id, None)
-                .await?
-                .filter(|interaction| account::can_continue(interaction, org_id))
-                .ok_or_else(|| {
-                    bad_request("the sign-in request has expired: start again from the application")
-                })?,
-        ),
-        None => None,
-    };
 
     // 6. The groups the provider decides about.
     group_sync::apply(state, ctx, provider, user_id, &assertion.groups).await?;

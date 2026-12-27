@@ -8,6 +8,7 @@
 
 use hekatekey_server::testing;
 
+use hekatekey_server::testing::Stored as _;
 use serde_json::json;
 use testing::scim::*;
 
@@ -102,13 +103,9 @@ async fn an_entra_id_provisioning_cycle() {
     assert_eq!(user["roles"][0]["value"], "viewer");
     assert_eq!(user["active"], true);
     // The account follows (this organization created it, nobody else has it).
-    let email: String =
-        sqlx::query_scalar("SELECT email FROM hekatekey_users WHERE user_id = $1::uuid")
-            .bind(&id)
-            .fetch_one(&scim.pool)
-            .await
-            .unwrap();
-    assert_eq!(email, "patricia.doe@contoso.example");
+    let user = db.storage().orgs.get_user(id.parse().unwrap()).await;
+    let email = user.unwrap().email;
+    assert_eq!(email.as_deref(), Some("patricia.doe@contoso.example"));
     // 5. Remove the manager.
     let resp = scim
         .patch(

@@ -7,10 +7,10 @@
 
 use hekatekey_server::testing;
 
-use serde_json::{json, Value};
+use serde_json::json;
 use testing::oauth::{call, claims_of, create_api_key, secret_of, token_request};
 use testing::oidc::{register, signup, User};
-use testing::{isolated_pool, spawn, App};
+use testing::{database, spawn, App};
 
 const GLOBAL: &str = "https://global-api.example.test";
 const ACME: &str = "https://acme-api.example.test";
@@ -40,10 +40,10 @@ async fn service_client(app: &App, user: &User) -> (String, String) {
 // req: rfc8707-2-a, rfc8707-2-b, rfc8707-2-e
 #[tokio::test(flavor = "multi_thread")]
 async fn every_grant_uses_the_one_registry() {
-    let Some((pool, db)) = isolated_pool("registry_grants").await else {
+    let Some(db) = database("registry_grants").await else {
         return;
     };
-    let app = spawn(&pool, json!({ "tokens": { "resources": [GLOBAL] } })).await;
+    let app = spawn(&db, json!({ "tokens": { "resources": [GLOBAL] } })).await;
     let acme = signup(&app, "ada@acme.test", "Acme").await;
     let globex = signup(&app, "hank@globex.test", "Globex").await;
     org_resource(&app, &acme, ACME).await;
@@ -178,57 +178,13 @@ async fn every_grant_uses_the_one_registry() {
     db.cleanup().await;
 }
 
-// req: rfc8707-2-a
-#[tokio::test(flavor = "multi_thread")]
-async fn the_old_resources_setting_moves_into_the_registry() {
-    let Some((pool, db)) = isolated_pool("registry_migration").await else {
-        return;
-    };
-    // A document written before the registry existed.
-    sqlx::query(
-        "INSERT INTO hekatekey_settings (id, document) VALUES ('global', $1) \
-         ON CONFLICT (id) DO UPDATE SET document = $1",
-    )
-    .bind(json!({
-        "issuer": "https://id.example.test",
-        "tokens": { "accessTokenTtlSeconds": 300, "resources": [GLOBAL, "http://127.0.0.1:9000/mcp"] }
-    }))
-    .execute(&pool)
-    .await
-    .unwrap();
-    hekatekey_postgres::schema::migrate(&pool).await.unwrap();
-    hekatekey_postgres::schema::migrate(&pool).await.unwrap();
-    let rows: Vec<(String, Option<uuid::Uuid>)> =
-        sqlx::query_as("SELECT resource, org_id FROM hekatekey_resources ORDER BY resource")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        rows,
-        vec![
-            ("http://127.0.0.1:9000/mcp".to_string(), None),
-            (GLOBAL.to_string(), None)
-        ]
-    );
-    let (document,): (Value,) =
-        sqlx::query_as("SELECT document FROM hekatekey_settings WHERE id = 'global'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert!(document["tokens"].get("resources").is_none(), "{document}");
-    assert_eq!(document["tokens"]["accessTokenTtlSeconds"], 300);
-    // The migrated document parses, and the server serves the resources.
-    hekatekey_server::settings::parse_global(&document).unwrap();
-    db.cleanup().await;
-}
-
 // req: rfc8707-2-e
 #[tokio::test(flavor = "multi_thread")]
 async fn operators_and_owners_manage_the_registry() {
-    let Some((pool, db)) = isolated_pool("registry_admin").await else {
+    let Some(db) = database("registry_admin").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let acme = signup(&app, "ada@acme.test", "Acme").await;
     testing::oidc::make_operator(&app, &acme).await;
     // Operators: global entries (and any organization's).

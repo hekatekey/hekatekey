@@ -7,6 +7,7 @@
 
 use hekatekey_server::testing;
 
+use hekatekey_server::testing::Stored as _;
 use serde_json::json;
 use testing::scim::*;
 
@@ -40,6 +41,32 @@ fn sorted(ids: &[&str]) -> Vec<String> {
     let mut ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
     ids.sort();
     ids
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_patch_names_so_many_attributes_and_any_number_of_members() {
+    let (scim, db) = scim_setup!("scim_patch_limit");
+    let (ann, bob) = (scim.user("ann").await, scim.user("bob").await);
+    let group = json!({
+        "schemas": [GROUP_SCHEMA],
+        "displayName": "Guides",
+        "members": [{ "value": ann["id"] }, { "value": bob["id"] }],
+    });
+    let created = scim.post("/Groups", group).await;
+    let path = format!("/Groups/{}", created.body["id"].as_str().unwrap());
+    let one = |id: usize| json!({ "op": "remove", "path": format!("members[value eq \"{id}\"]") });
+    let many: Vec<serde_json::Value> = (0..300).map(one).collect();
+    scim.patch(&path, json!(many)).await.assert_error(413, None);
+
+    let mut listed: Vec<serde_json::Value> = (0..300)
+        .map(|id| json!({ "value": id.to_string() }))
+        .collect();
+    listed.push(json!({ "value": ann["id"] }));
+    let all = json!([{ "op": "remove", "path": "members", "value": listed }]);
+    let patched = scim.patch(&path, all).await;
+    assert_eq!(patched.status, 200, "{}", patched.body);
+    assert_eq!(member_ids(&patched.body), [bob["id"].as_str().unwrap()]);
+    db.cleanup().await;
 }
 
 // req: rfc7643-4.2-a, rfc7643-3.1-e, rfc7644-3.3-c, rfc7644-3.3.1-a
@@ -273,21 +300,11 @@ async fn okta_style_group_requests() {
 async fn groups_created_outside_scim_are_visible_and_sub_groups_protect_their_parent() {
     let (scim, db) = scim_setup!("scim_group_native");
     let org = uuid::Uuid::parse_str(&scim.org).unwrap();
-    let parent = uuid::Uuid::now_v7();
-    let child = uuid::Uuid::now_v7();
-    for (id, name, parent_id) in [
-        (parent, "Engineering", None),
-        (child, "Backend", Some(parent)),
-    ] {
-        sqlx::query("INSERT INTO hekatekey_groups (group_id, org_id, name, parent_group_id) VALUES ($1, $2, $3, $4)")
-            .bind(id)
-            .bind(org)
-            .bind(name)
-            .bind(parent_id)
-            .execute(&scim.pool)
-            .await
-            .unwrap();
-    }
+    let groups = db.storage().groups;
+    let parent = groups.create_group(org, "Engineering", None).await;
+    let parent = parent.unwrap().group_id;
+    let child = groups.create_group(org, "Backend", Some(parent)).await;
+    let child = child.unwrap().group_id;
     let list = scim.get("/Groups?sortBy=displayName").await;
     assert_eq!(
         Scim::ids(&list.body),

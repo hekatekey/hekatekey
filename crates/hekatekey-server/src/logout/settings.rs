@@ -38,8 +38,9 @@ impl Default for BackchannelSettingsDocument {
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct LogoutSettingsDocument {
     /// Sign out without asking when the request carries a valid
-    /// `id_token_hint` naming the browser's current session and user.
-    /// Otherwise (and by default) the user always confirms.
+    /// `id_token_hint` naming the browser's current session and user, which
+    /// a Keycloak realm's endpoint always does. Otherwise (and by default)
+    /// the user always confirms.
     pub skip_confirmation_with_id_token_hint: bool,
     /// Also revoke the session's `offline_access` refresh tokens (which
     /// otherwise outlive the session, as Back-Channel Logout §2.7 advises).

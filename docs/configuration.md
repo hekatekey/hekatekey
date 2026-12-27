@@ -687,7 +687,7 @@ between the clocks is accepted.
 
 | Field | Type | Default | Scope | Meaning |
 |---|---|---|---|---|
-| `dpop.signingAlgValues` | list | every asymmetric algorithm: `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `EdDSA`, `ML-DSA-65`, `ML-DSA-87` | global | Algorithms accepted on DPoP proofs (RFC 9449); advertised as `dpop_signing_alg_values_supported`. Asymmetric only — `none` and HMAC are not accepted values. (Client assertions, including agents', follow the client's registration; see the OAuth client settings.) |
+| `dpop.signingAlgValues` | list | every asymmetric algorithm: `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, `EdDSA`, `ML-DSA-65`, `ML-DSA-87` | global | Algorithms accepted on DPoP proofs (RFC 9449); advertised as `dpop_signing_alg_values_supported`. Asymmetric only — `none` and HMAC are not accepted values. (Client assertions, including agents', follow the client's registration; see the OAuth client settings.) |
 | `dpop.requireNonce` | bool | `false` | global | Require a server-provided nonce in every DPoP proof at the token endpoint. A proof without one (or with a stale one) is answered `400 use_dpop_nonce` with the nonce to use in `DPoP-Nonce`; every token-endpoint response carries a fresh one while this is on. Nonces are derived from the root key, so every unsealed instance accepts every other's. |
 | `dpop.nonceRotationSeconds` | integer 10–3600 | `120` | global | How often the nonce changes; a nonce is accepted for one to two periods. |
 | `dpop.proofMaxAgeSeconds` | integer 5–300 | `60` | global | How old a proof's `iat` may be. A proof is also single-use: its `jti` is remembered (in `hekatekey_seen_jtis`) for that long. |
@@ -807,7 +807,7 @@ by platform operators at `GET|PUT /admin/oauth-clients/{client_id}/policy`:
 | `allOrganizations` | `false` | Members of any organization may authorize the client (they choose, or the `organization` parameter names, which one). Otherwise only members of the client's own organization. |
 | `headlessLoginUri` | `null` | First-party clients only: sign-in is sent here to the client's own UI, which drives the headless interaction API (see [integration.md](integration.md#headless-sign-in)). |
 | `headlessOrigins` | `[]` | Origins allowed to call the headless API from a browser (CORS). |
-| `webOrigins` | `[]` | Origins (`https://host[:port]`, `http` only on loopback) a browser-based client may call the token, PAR, UserInfo, introspection and revocation endpoints and Keycloak's Account and Admin APIs from (CORS), besides the origins of its `http(s)` redirect URIs. |
+| `webOrigins` | `[]` | Origins (`https://host[:port]`, `http` only on loopback) a browser-based client may call the token, PAR, device authorization, UserInfo, introspection and revocation endpoints and Keycloak's Account and Admin APIs from (CORS), besides the origins of its `http(s)` redirect URIs. |
 | `fapiProfile` | `null` | Hold this client to a FAPI 2.0 profile (`fapi2-security` or `fapi2-message-signing`, see [FAPI 2.0](#fapi-20)) whatever its organization's. It can raise the client's profile, never lower the organization's or deployment's. |
 
 Resources (RFC 8707 resource indicators, which become the access token's
@@ -839,7 +839,7 @@ Global only.
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `logout.skipConfirmationWithIdTokenHint` | bool | `false` | Sign out at the end-session endpoint without asking when the request carries a valid `id_token_hint` for the browser's own session and user (and a matching `logout_hint`, if any). Otherwise the user always confirms. |
+| `logout.skipConfirmationWithIdTokenHint` | bool | `false` | Sign out at the end-session endpoint without asking when the request carries a valid `id_token_hint` for the browser's own session and user (and a matching `logout_hint`, if any). Otherwise the user always confirms. A realm's own logout endpoint (`/realms/{realm}/protocol/openid-connect/logout`) never asks for such a hint, as in Keycloak. |
 | `logout.revokeOfflineTokens` | bool | `false` | Also revoke the ended session's `offline_access` refresh tokens at the end-session endpoint. Other refresh tokens always end with their session. |
 | `logout.requestTtlSeconds` | integer 60–3600 | `600` | How long the sign-out question waits for an answer. |
 | `logout.backchannel.timeoutMs` | integer 100–60000 | `5000` | Timeout of one back-channel logout request, response included. |
@@ -976,7 +976,7 @@ overrides.
 | `ssf.push.timeoutMs` | integer 100–60000 | `10000` | Timeout of one push attempt, response included. |
 | `ssf.push.maxAttempts` | integer 1–100 | `10` | Attempts per SET (exponential backoff from 2 s, up to 10 min between attempts) before it is given up. |
 | `ssf.poll.maxEvents` | integer 1–1000 | `100` | Most SETs one poll returns, whatever `maxEvents` asks. |
-| `ssf.poll.maxWaitSeconds` | integer 0–60 | `20` | How long a poll with `"returnImmediately": false` waits for a SET before answering empty. |
+| `ssf.poll.maxWaitSeconds` | integer 0–25 | `20` | How long a poll with `"returnImmediately": false` waits for a SET before answering empty. |
 
 Receivers authenticate with a client of their organization holding the
 `ssf.manage` or `ssf.read` scope: add both to `scopeCatalog` so API keys
