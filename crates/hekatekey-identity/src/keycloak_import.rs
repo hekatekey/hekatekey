@@ -2203,6 +2203,99 @@ fn required_actions(
     demanded
 }
 
+/// The roles of an export that are, or contain, one of `realm-management`'s.
+/// A role is one client's, or (`None`) the realm's.
+struct AdminReach(BTreeSet<(Option<String>, String)>);
+
+impl AdminReach {
+    fn new(export: &RealmExport) -> Self {
+        let parse_composites = |value: &Value| {
+            let mut realm = Vec::new();
+            let mut client = BTreeMap::new();
+            let Some(obj) = value.as_object() else {
+                return (realm, client);
+            };
+            if let Some(arr) = obj.get("realm").and_then(Value::as_array) {
+                for name in arr.iter().filter_map(Value::as_str) {
+                    realm.push(name.to_string());
+                }
+            }
+            if let Some(map) = obj.get("client").and_then(Value::as_object) {
+                for (id, arr) in map {
+                    if let Some(arr) = arr.as_array() {
+                        let names: Vec<String> = arr
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect();
+                        if !names.is_empty() {
+                            client.insert(id.clone(), names);
+                        }
+                    }
+                }
+            }
+            (realm, client)
+        };
+        let realm = export.roles.realm.iter().map(|role| (None, role));
+        let clients = export.roles.client.iter();
+        let clients =
+            clients.flat_map(|(id, roles)| roles.iter().map(move |role| (Some(id.clone()), role)));
+        let composites: Vec<_> = realm
+            .chain(clients)
+            .filter_map(|(client, role)| {
+                let (r, c) = parse_composites(role.composites.as_ref()?);
+                Some(((client, role.name.clone()), r, c))
+            })
+            .collect();
+        let built_in = AdminRole::ALL.into_iter();
+        let mut reach = AdminReach(
+            built_in
+                .map(|role| (Some(REALM_MANAGEMENT.into()), role.name().into()))
+                .collect(),
+        );
+        // Until a round over them finds no other.
+        loop {
+            let known = reach.0.len();
+            for (role, realm_names, client_names) in &composites {
+                if reach.any(realm_names, client_names) {
+                    reach.0.insert(role.clone());
+                }
+            }
+            if reach.0.len() == known {
+                return reach;
+            }
+        }
+    }
+
+    fn has(&self, client: Option<&str>, role: &str) -> bool {
+        self.0
+            .contains(&(client.map(str::to_string), role.to_string()))
+    }
+
+    fn any(&self, realm: &[String], client: &BTreeMap<String, Vec<String>>) -> bool {
+        realm.iter().any(|role| self.has(None, role))
+            || client
+                .iter()
+                .any(|(id, roles)| roles.iter().any(|role| self.has(Some(id), role)))
+    }
+
+    /// Whether members of the group at `path` hold one of them, from it or
+    /// from a group around it.
+    fn in_group(&self, groups: &[PlannedGroup], path: &str) -> bool {
+        let mut next = Some(path);
+        while let Some(path) = next {
+            let Some(group) = groups.iter().find(|group| group.path == path) else {
+                return false;
+            };
+            if self.any(&group.realm_roles, &group.client_roles) {
+                return true;
+            }
+            next = group.parent_path.as_deref();
+        }
+        false
+    }
+}
+
 fn plan_users(
     export: &RealmExport,
     options: &ImportOptions,
@@ -2214,6 +2307,12 @@ fn plan_users(
     let mut users: Vec<PlannedUser> = Vec::new();
     let mut emails = BTreeSet::new();
     let group_paths: BTreeSet<&str> = groups.iter().map(|g| g.path.as_str()).collect();
+    let reach = AdminReach::new(export);
+    let admin_groups: BTreeSet<&str> = group_paths
+        .iter()
+        .copied()
+        .filter(|path| reach.in_group(groups, path))
+        .collect();
     for user in &export.users {
         let subject = format!("user:{}", user.username);
         if user.service_account_client_id.is_some() {
@@ -2254,17 +2353,40 @@ fn plan_users(
                 "linked identity-provider accounts are not imported",
             );
         }
-        let user_groups = known_groups(user, &subject, &group_paths, report);
-        let realm_roles = mapped_realm_roles(export, user);
+        let mut user_groups = known_groups(user, &subject, &group_paths, report);
+        let mut realm_roles = mapped_realm_roles(export, user);
+        let mut client_roles = user.client_roles.clone();
         let federated = user.federation_link.as_deref();
         let directory = federated.and_then(|id| directories.iter().find(|d| d.component.id == id));
+        if directory.is_some() {
+            let mut refused = Vec::new();
+            let mut keep = |administers: bool, name: String| {
+                if administers {
+                    refused.push(name);
+                }
+                !administers
+            };
+            realm_roles.retain(|role| keep(reach.has(None, role), role.clone()));
+            for (client, roles) in &mut client_roles {
+                roles
+                    .retain(|role| keep(reach.has(Some(client), role), format!("{client}.{role}")));
+            }
+            client_roles.retain(|_, roles| !roles.is_empty());
+            user_groups.retain(|path| keep(admin_groups.contains(path.as_str()), path.clone()));
+            if !refused.is_empty() {
+                report.push(
+                    Severity::Skipped,
+                    subject.clone(),
+                    format!(
+                        "whoever answers for a directory could sign in as its users, so none \
+                         administers the realm: imported without {}",
+                        refused.join(", ")
+                    ),
+                );
+            }
+        }
         let link = directory.and_then(|directory| {
-            directory.link(
-                &user.attributes,
-                &user_groups,
-                &realm_roles,
-                &user.client_roles,
-            )
+            directory.link(&user.attributes, &user_groups, &realm_roles, &client_roles)
         });
         let from = directory.filter(|_| link.is_some());
         let required_actions =
@@ -2351,7 +2473,7 @@ fn plan_users(
             );
             role = Role::Member;
         }
-        report_admin_roles(&subject, &user.client_roles, report);
+        report_admin_roles(&subject, &client_roles, report);
         let display_name = match (&user.first_name, &user.last_name) {
             (Some(f), Some(l)) => Some(format!("{f} {l}")),
             (Some(n), None) | (None, Some(n)) => Some(n.clone()),
@@ -2368,7 +2490,7 @@ fn plan_users(
             display_name,
             attributes: user.attributes.clone(),
             realm_roles,
-            client_roles: user.client_roles.clone(),
+            client_roles,
             groups: user_groups,
             role,
             password_hash,
@@ -2928,6 +3050,67 @@ mod tests {
         }
         assert!(said("linked", "once the user has a password"));
         assert!(!said("own", "required actions"));
+    }
+
+    #[test]
+    fn a_directorys_users_are_imported_without_what_administers_the_realm() {
+        let user = |name: &str, link: Option<&str>| {
+            serde_json::json!({
+                "username": name, "federationLink": link,
+                "attributes": { "LDAP_ID": [name], "LDAP_ENTRY_DN": ["uid=x,dc=test"] },
+                "realmRoles": ["ops", "chief", "staff"],
+                "clientRoles": { "realm-management": ["manage-users"], "app": ["root", "reader"] },
+                "groups": ["/admins/night", "/readers"],
+            })
+        };
+        let e = export(serde_json::json!({
+            "realm": "test",
+            "roles": {
+                "realm": [
+                    // Listed before the role it contains.
+                    { "name": "chief", "composite": true, "composites": { "realm": ["ops"] } },
+                    { "name": "ops", "composite": true,
+                      "composites": { "client": { "realm-management": ["view-users"] } } },
+                    { "name": "staff" },
+                ],
+                "client": { "app": [
+                    { "name": "root", "composite": true, "composites": { "realm": ["chief"] } },
+                    { "name": "reader" },
+                ] },
+            },
+            "groups": [
+                { "name": "admins", "path": "/admins", "realmRoles": ["chief"],
+                  "subGroups": [{ "name": "night", "path": "/admins/night" }] },
+                { "name": "readers", "path": "/readers", "realmRoles": ["staff"] },
+            ],
+            "users": [user("a", Some("corp")), user("b", None)],
+            "components": { "org.keycloak.storage.UserStorageProvider": [{
+                "id": "corp", "name": "corp", "providerId": "ldap", "config": {
+                    "connectionUrl": ["ldaps://ldap.test"], "usersDn": ["dc=test"],
+                    "authType": ["none"], "editMode": ["READ_ONLY"],
+                },
+            }]},
+        }));
+        let plan = plan_import(&e, &ImportOptions::default(), &mut || "x".to_string());
+        let [linked, own] = &plan.users[..] else {
+            panic!("{:?}", plan.users.len())
+        };
+        assert!(linked.directory.is_some());
+        assert_eq!(linked.realm_roles, ["staff"]);
+        assert_eq!(
+            linked.client_roles,
+            BTreeMap::from([("app".to_string(), vec!["reader".to_string()])])
+        );
+        assert_eq!(linked.groups, ["/readers"]);
+        assert_eq!(own.realm_roles.len(), 3);
+        assert_eq!(own.client_roles.len(), 2);
+        assert_eq!(own.groups.len(), 2);
+        let said = "ops, chief, app.root, realm-management.manage-users, /admins/night";
+        let findings = &plan.findings;
+        assert!(
+            findings.iter().any(|f| f.message.ends_with(said)),
+            "{findings:?}"
+        );
     }
 
     #[test]

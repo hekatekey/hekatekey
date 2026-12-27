@@ -2964,7 +2964,7 @@
         "tags": [
           "settings"
         ],
-        "summary": "Unseal this process with the passphrase chosen at `hekatekey init`.\nEvery instance of a deployment is unsealed separately. Platform\noperators only; attempts are rate limited per client address.",
+        "summary": "Unseal this process with the passphrase chosen at `hekatekey init`.\nEvery instance of a deployment is unsealed separately; one that is\nalready needs no passphrase and answers 204. Platform operators only;\nattempts are rate limited per client address, and made one at a time.",
         "operationId": "unseal",
         "requestBody": {
           "content": {
@@ -3001,7 +3001,7 @@
             }
           },
           "429": {
-            "description": "Too many attempts from this address",
+            "description": "Too many attempts from this address, or another one is under way",
             "content": {
               "application/json": {
                 "schema": {
@@ -5281,6 +5281,26 @@
           },
           "404": {
             "description": "Access tokens are not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Too many replaced keys still verify tokens",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests from this address, or another key rotation is under way",
             "content": {
               "application/json": {
                 "schema": {

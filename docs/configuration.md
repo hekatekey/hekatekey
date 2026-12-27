@@ -180,7 +180,7 @@ normalized: trimmed, without a trailing slash.
 
 | Field | Type | Default | Scope | Meaning |
 |---|---|---|---|---|
-| `publicUrl` | URL or `null` | `null` | global | Absolute `http(s)` URL of the web application people use. Password-reset and invitation emails link here (`/reset-password?token=…`, `/invite/{token}`); links are never built from request headers. `null`: those emails are not sent (the invitation token is still returned to the inviter, to hand over). Accepting an invitation does not verify the address; a password reset by email does. |
+| `publicUrl` | URL or `null` | `null` | global | Absolute `http(s)` URL of the web application people use, without a user name or password. Password-reset and invitation emails link here (`/reset-password?token=…`, `/invite/{token}`); links are never built from request headers. `null`: those emails are not sent (the invitation token is still returned to the inviter, to hand over). Accepting an invitation does not verify the address; a password reset by email does. |
 | `signup` | string | `"invite-only"` | global | `open` (anyone may create an account and organization), `first-account-only` (only while no account exists — after `hekatekey init` this means invitation only), `invite-only` (accounts are created only by accepting an invitation). An identity provider on the internet should not let strangers create organizations; opt into `open` deliberately. |
 | `mailer` | string | `"log"` | global | `log` writes each email to the log (recipient redacted at `info`, full body only at `debug`); `none` drops them. Neither delivers. With an `[smtp]` section in `hekatekey.toml`, email goes through that relay and this setting is not used; without one, the server warns at start. A host can also plug in a provider through the library (`HekatekeyState::with_mailer`). |
 | `secureCookies` | bool | `false` | global | Add `Secure` to the session cookie. Turn on whenever the server is reached over HTTPS. |
@@ -471,7 +471,7 @@ starts again. Sessions go on.
 
 | Field | Type | Default | Scope | Meaning |
 |---|---|---|---|---|
-| `issuer` | URL or `null` | `null` (→ `publicUrl`) | global | `iss` of every token and the base of every URL in the metadata document: the absolute URL this server's API is reached at, including any path prefix. It must be `https` (plain `http` only on a loopback host, for development) and have no query or fragment: every endpoint URL the metadata publishes is built from it (RFC 8414 §2, RFC 7009 §2). The same applies to `publicUrl` when it stands in for a missing `issuer`. With neither `issuer` nor `publicUrl` the token routes answer 404. When it has a path (`https://id.example.com/tenant`), the RFC 8414 metadata is also served at `/.well-known/oauth-authorization-server/tenant`. |
+| `issuer` | URL or `null` | `null` (→ `publicUrl`) | global | `iss` of every token and the base of every URL in the metadata document: the absolute URL this server's API is reached at, including any path prefix. It must be `https` (plain `http` only on a loopback host, for development) and have no user name, password, query or fragment: every endpoint URL the metadata publishes is built from it (RFC 8414 §2, RFC 7009 §2). The same applies to `publicUrl` when it stands in for a missing `issuer`. With neither `issuer` nor `publicUrl` the token routes answer 404. When it has a path (`https://id.example.com/tenant`), the RFC 8414 metadata is also served at `/.well-known/oauth-authorization-server/tenant`. |
 | `tokens.audience` | string or `null` | `null` (→ issuer) | global | `aud` of every access token. |
 | `tokens.accessTokenTtlSeconds` | integer 60–3600 | `600` | global, **organization** (`accessTokenTtlSeconds`) | Access-token lifetime. An organization may shorten it, never lengthen it: a longer override is capped at the global value, because signing keys are retired on the global lifetime's schedule. |
 | `tokens.refreshIdleTimeoutSeconds` | integer 300–31536000 | `1209600` (14 days) | global, **organization** (`sessions`) | A refresh token unused this long expires. |
@@ -502,7 +502,10 @@ running at that time, the previous keys keep signing until one is.
 
 For keys that must stop signing now, use
 `POST /auth/signing-keys/rotate?immediate=true`. Clients that cached the key
-set refuse new tokens until they fetch it again.
+set refuse new tokens until they fetch it again. While 10 replaced keys of one
+algorithm still verify tokens, the answer is `409`. Both forms share the
+per-address sign-in rate limit, and a concurrent rotation request answers
+`429` while another rotation is under way.
 
 Upgrade every instance before the first rotation: earlier versions do not know
 the state `next` and fail to load a key set that has one.
@@ -1052,7 +1055,9 @@ SAML signing key, signing SAML responses, the SAML identity provider metadata,
 enrolling in TOTP and checking a TOTP code answer **503** until it is unsealed, with `--unseal-passphrase-file` at start or
 `POST /admin/unseal` by a platform operator. Every instance is unsealed
 separately. A wrong passphrase is refused (403); unseal attempts share the
-per-address sign-in rate limit.
+per-address sign-in rate limit, and an instance makes one at a time (429 while
+another is under way). An instance that is already unsealed answers 204 and
+tries nothing.
 
 The passphrase cannot be recovered. Losing it means issuing no more tokens
 from the existing signing keys; re-initializing is the only way back.

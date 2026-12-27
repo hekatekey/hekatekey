@@ -307,9 +307,11 @@ by hand in Keycloak, or that administers the realm, goes away when the user is
 next read. A directory the organization already has is left as it is by a later
 import.
 
-Whoever answers for a directory can sign in as its users, so two things differ
-for them, and are reported: `--role-map` gives them no role that manages the
-organization, and `trustEmail` is off, which leaves their email in the
+Whoever answers for a directory can sign in as its users, so three things
+differ for them, and are reported: `--role-map` gives them no role that manages
+the organization; they are imported without the roles and groups that
+administer the realm (a `realm-management` role, or one that contains it);
+and `trustEmail` is off, which leaves their email in the
 organization and not on the account (see [ldap.md](ldap.md#emails)).
 
 ## Re-running

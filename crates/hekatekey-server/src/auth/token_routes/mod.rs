@@ -104,10 +104,10 @@ use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::session::SessionLife;
 use hekatekey_identity::session_lifetimes::{ClientLifetimes, SessionLifetimes};
 use hekatekey_identity::signing_key::{
-    activation_delay, generate_signing_key_for, is_due, open_private_key, open_signer,
-    publishable_jwks, retirement_delay, rotate_signing_key_for, seal_private_key, Jwks,
-    KeyEncryptionKeyRing, SealedPrivateKey, SigningAlgorithm, SigningKey, SigningKeyStore,
-    TokenSigner,
+    activation_delay, generate_signing_key_for, is_due, is_publishable, open_private_key,
+    open_signer, publishable_jwks, retirement_delay, seal_private_key, Jwks, KeyEncryptionKeyRing,
+    NewSigningKey, SealedPrivateKey, SigningAlgorithm, SigningKey, SigningKeyState,
+    SigningKeyStore, TokenSigner,
 };
 use hekatekey_identity::storage::{RefreshTokenStorage, Storage};
 use hekatekey_identity::token::{
