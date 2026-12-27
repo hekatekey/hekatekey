@@ -21,6 +21,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
 use hekatekey_core::Error;
+use hekatekey_identity::authorization::constant_time_eq;
+use hekatekey_identity::oauth_client::looks_like_client_id;
 use hekatekey_identity::oidc::{Address, UserProfile};
 use hekatekey_identity::storage::{
     InteractionRow, OidcStore, SessionAuthentication, StoredClientPolicy,
@@ -31,7 +33,8 @@ use uuid::Uuid;
 
 use super::org::{no_org, no_user};
 use super::{
-    in_live_org, EPHEMERAL, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES, ORGANIZATIONS, SESSIONS, USERS,
+    in_live_org, live, EPHEMERAL, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES, ORGANIZATIONS, SESSIONS,
+    USERS,
 };
 use crate::db::{db_error, is_duplicate, micros, Db};
 use crate::transaction;
@@ -64,7 +67,7 @@ pub(super) fn redirect_origins_of(redirect_uris: &[String]) -> Vec<String> {
         };
         let rest = &lower[scheme_end + 3..];
         let end = rest
-            .find(['/', '?'])
+            .find(['/', '?', '#'])
             .map_or(lower.len(), |idx| scheme_end + 3 + idx);
         let origin = &lower[..end];
         if origin.len() > scheme_end + 3 {
@@ -147,9 +150,8 @@ impl OidcStore for MongoOidcStore {
         &self,
         session_id: Uuid,
     ) -> Result<Option<SessionAuthentication>, Error> {
-        let Some(session): Option<Document> =
-            self.db.authorizing_read(SESSIONS, uuid(session_id)).await?
-        else {
+        let found: Option<Document> = self.db.authorizing_read(SESSIONS, uuid(session_id)).await?;
+        let Some(session) = live(&self.db, found).await? else {
             return Ok(None);
         };
         let auth_time = match session.opt_at("auth_time")? {
@@ -369,14 +371,31 @@ impl OidcStore for MongoOidcStore {
 
     #[tracing::instrument(skip(self))]
     async fn origin_is_registered(&self, origin: &str) -> Result<bool, Error> {
-        // 1. Check client policy web_origins (indexed exact match).
-        if self
+        // 1. Check client policy web_origins (indexed exact match), verifying
+        // parent organization liveness for stored OAuth clients.
+        let mut policies = self
             .db
-            .read(OAUTH_CLIENT_POLICIES, doc! { "web_origins": origin })
-            .await?
-            .is_some()
-        {
-            return Ok(true);
+            .collection::<Document>(OAUTH_CLIENT_POLICIES)
+            .find(doc! { "web_origins": origin })
+            .projection(doc! { "_id": 1 })
+            .await
+            .map_err(db_error)?;
+        while let Some(policy) = policies.try_next().await.map_err(db_error)? {
+            let client_id = policy.text("_id")?;
+            let client: Option<Document> =
+                self.db.authorizing_read(OAUTH_CLIENTS, &client_id).await?;
+            match client {
+                Some(client) => {
+                    if in_live_org(&self.db, Some(client)).await?.is_some() {
+                        return Ok(true);
+                    }
+                }
+                None if !looks_like_client_id(&client_id) => {
+                    // Built-in / first-party / CIMD client policy with no row in oauth_clients.
+                    return Ok(true);
+                }
+                None => {}
+            }
         }
         // 2. Check OAuth client redirect_origins (indexed lowercase match),
         // skipping clients whose organization has already been deleted.
@@ -461,7 +480,7 @@ impl OidcStore for MongoOidcStore {
             return Ok(None);
         }
         if let Some(expected) = browser_hash {
-            if doc.text("browser_hash")? != expected {
+            if !constant_time_eq(doc.text("browser_hash")?.as_bytes(), expected.as_bytes()) {
                 return Ok(None);
             }
         }

@@ -494,7 +494,10 @@ impl OrganizationStore for MongoOrganizationStore {
     #[tracing::instrument(skip(self), fields(%org_id))]
     async fn delete_organization(&self, org_id: Uuid) -> Result<(), Error> {
         let work = transaction!(&self.db, |tx| {
-            let Some(org) = tx.find(ORGANIZATIONS, doc! { "_id": uuid(org_id) }).await? else {
+            let Some(org) = tx
+                .find_and_delete(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
+                .await?
+            else {
                 return Err(no_org(org_id).into());
             };
             if let Some(slug) = org.opt_text("slug")? {
@@ -503,8 +506,6 @@ impl OrganizationStore for MongoOrganizationStore {
                     .release(tx, &org_id.to_string())
                     .await?;
             }
-            tx.delete(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
-                .await?;
             Job::Organization(org_id).leave(tx).await
         })?;
         work.start(&self.db).await;

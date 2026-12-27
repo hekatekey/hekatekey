@@ -274,8 +274,8 @@ async fn oidc_profiles_slugs_policies_and_origins_round_trip() {
         .await
         .unwrap());
 
-    // Direct deletion of the organization document hides its client's redirect
-    // origin immediately before Job::Organization runs.
+    // Direct deletion of the organization document hides both its client's
+    // redirect_origins and its web_origins policy before Job::Organization runs.
     let temp_org = orgs.create_organization("Temp").await.unwrap().org_id;
     let temp_meta = ClientMetadata {
         redirect_uris: vec!["https://temp.example/cb".into()],
@@ -295,8 +295,22 @@ async fn oidc_profiles_slugs_policies_and_origins_round_trip() {
         })
         .await
         .unwrap();
+    oidc.set_client_policy(
+        "cli-temp",
+        &StoredClientPolicy {
+            web_origins: vec!["https://temp-web.example".into()],
+            ..StoredClientPolicy::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
     assert!(oidc
         .origin_is_registered("https://temp.example")
+        .await
+        .unwrap());
+    assert!(oidc
+        .origin_is_registered("https://temp-web.example")
         .await
         .unwrap());
     test.db
@@ -306,6 +320,10 @@ async fn oidc_profiles_slugs_policies_and_origins_round_trip() {
         .unwrap();
     assert!(!oidc
         .origin_is_registered("https://temp.example")
+        .await
+        .unwrap());
+    assert!(!oidc
+        .origin_is_registered("https://temp-web.example")
         .await
         .unwrap());
 
@@ -438,13 +456,16 @@ async fn oidc_session_authentication_and_linearizable_reads() {
         .await
         .unwrap();
 
-    // Seed a session document to verify session_authentication defaults and updates.
+    // Seed a session document to verify session_authentication defaults,
+    // updates, and parent-liveness checks.
     let session_id = Uuid::now_v7();
     let created = Utc::now().trunc_subsecs(6);
     test.db
         .collection::<Document>("sessions")
         .insert_one(doc! {
             "_id": bson_uuid(session_id),
+            "org_id": bson_uuid(org),
+            "user_id": bson_uuid(ada),
             "created_at": created.timestamp_micros(),
         })
         .await
@@ -511,11 +532,23 @@ async fn oidc_session_authentication_and_linearizable_reads() {
         })
         .filter(|(collection, _)| *collection != "unique")
         .collect();
-    assert_eq!(reads.len(), 5, "{reads:?}");
+    assert_eq!(reads.len(), 7, "{reads:?}");
     assert!(
         reads.iter().all(|(_, level)| *level == "linearizable"),
         "{reads:?}"
     );
+
+    // Deleting the parent organization hides session_authentication immediately.
+    test.db
+        .collection::<Document>("organizations")
+        .delete_one(doc! { "_id": bson_uuid(org) })
+        .await
+        .unwrap();
+    assert!(oidc
+        .session_authentication(session_id)
+        .await
+        .unwrap()
+        .is_none());
 
     test.drop().await;
 }
