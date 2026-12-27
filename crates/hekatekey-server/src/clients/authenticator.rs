@@ -674,6 +674,12 @@ async fn verify_assertion(
     } else {
         config.clock_leeway().num_seconds()
     };
+    let deployment_max = settings.clients.assertion_max_lifetime.num_seconds();
+    let max_lifetime = client
+        .metadata
+        .token_endpoint_auth_signing_max_exp
+        .filter(|&seconds| seconds > 0)
+        .map_or(deployment_max, |seconds| seconds.min(deployment_max));
     let rules = AssertionRules {
         audiences,
         allowed_algs: allowed,
@@ -681,7 +687,7 @@ async fn verify_assertion(
             now,
             leeway_seconds: leeway,
             require_exp: true,
-            max_lifetime_seconds: Some(settings.clients.assertion_max_lifetime.num_seconds()),
+            max_lifetime_seconds: Some(max_lifetime),
         },
         require_jti: true,
         audience_as_string: profile.is_fapi(),
