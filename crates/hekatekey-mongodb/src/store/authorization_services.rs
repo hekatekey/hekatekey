@@ -6,16 +6,19 @@
 //!   (generation UUID rotated on every `enable`), `revision` (strictly
 //!   monotonically increasing `i64` from `deployment["_id": "authz_revisions"]`),
 //!   and resource server settings.
-//! - [`AUTHZ_SCOPES`]: `_id = uuid(scope_id)`, scoped by `(client_id, server_instance_id)`.
-//! - [`AUTHZ_RESOURCES`]: `_id = uuid(resource_id)`, scoped by `(client_id, server_instance_id)`,
-//!   carrying `owner_kind`, `owner_id`, and `owner_instance_id` so resources owned
-//!   by a removed member or deleted service account immediately become invisible
-//!   even if the same ID is recreated later.
-//! - [`AUTHZ_POLICIES`]: `_id = uuid(policy_id)`, scoped by `(client_id, server_instance_id)`,
-//!   embedding `had_resources`, `resources`, `scopes`, `policies`, and `references`
-//!   (each recording the target's `instance_id` so recreating a deleted client,
-//!   service account, role, group, client scope, or membership under the same ID
-//!   never resurrects a stale policy reference).
+//! - [`AUTHZ_SCOPES`]: `_id = "{server_instance_id}:{scope_id}"`, `entity_id = uuid(scope_id)`,
+//!   scoped by `(client_id, server_instance_id)`.
+//! - [`AUTHZ_RESOURCES`]: `_id = "{server_instance_id}:{resource_id}"`, `entity_id = uuid(resource_id)`,
+//!   scoped by `(client_id, server_instance_id)`, carrying `owner_kind`,
+//!   `owner_id`, and `owner_tag` so resources owned by a removed member or
+//!   deleted service account immediately become invisible even if the same ID
+//!   is recreated later.
+//! - [`AUTHZ_POLICIES`]: `_id = "{server_instance_id}:{policy_id}"`, `entity_id = uuid(policy_id)`,
+//!   scoped by `(client_id, server_instance_id)`, embedding `had_resources`,
+//!   `resources`, `scopes`, `policies`, and `references` (each recording the
+//!   target's `instance_id` so recreating a deleted client, service account,
+//!   role, group, client scope, or membership under the same ID never
+//!   resurrects a stale policy reference).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -38,7 +41,8 @@ use super::oidc::redirect_origins_of;
 use super::org::{authorization_changed, member_id};
 use super::{
     of_one_moment, AUTHZ_POLICIES, AUTHZ_RESOURCES, AUTHZ_SCOPES, AUTHZ_SERVERS, CLIENT_SCOPES,
-    DEPLOYMENT, GROUPS, KEYCLOAK_ROLES, MEMBERSHIPS, OAUTH_CLIENTS, SERVICE_ACCOUNTS, USERS,
+    DEPLOYMENT, GROUPS, KEYCLOAK_ROLES, MEMBERSHIPS, OAUTH_CLIENTS, ORGANIZATIONS,
+    SERVICE_ACCOUNTS, USERS,
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
@@ -47,7 +51,16 @@ use crate::value::{as_uuid, json, now, uuid, uuids, Fields};
 use crate::work::{Job, Pending};
 
 const IN_BATCH: usize = 30;
+/// Maximum entity writes inside a single transaction (leaves headroom below
+/// Firestore Enterprise's 500-write transaction limit; larger `apply()` deltas
+/// stage a new generation copy-on-write in <= 400-doc batches and swap
+/// atomically via `AUTHZ_SERVERS.instance_id`).
+const MAX_TX_WRITES: usize = 400;
 const REVISION_COUNTER_ID: &str = "authz_revisions";
+
+fn entity_doc_id(server_instance_id: Uuid, entity_id: Uuid) -> String {
+    format!("{server_instance_id}:{entity_id}")
+}
 
 #[derive(Clone, Debug)]
 pub struct MongoAuthorizationServicesStore {
@@ -83,7 +96,8 @@ async fn next_revision(db: &Db) -> Result<i64, Error> {
 
 /// Read the instance discriminator of a referencable document (falling back to
 /// `created_at` / `invited_at` micros as a string for pre-existing documents
-/// written before `instance_id` was stamped).
+/// written before `instance_id` was stamped). Fails closed if no discriminator
+/// field is present.
 fn doc_instance_tag(document: &Document) -> Result<String, Error> {
     if let Some(id) = document.opt_uuid("instance_id")? {
         return Ok(id.to_string());
@@ -94,7 +108,9 @@ fn doc_instance_tag(document: &Document) -> Result<String, Error> {
     if let Some(at) = document.opt_at("invited_at")? {
         return Ok(format!("i:{}", micros(at)));
     }
-    Ok(String::new())
+    Err(Error::Database(
+        "referenced document is missing an instance discriminator".into(),
+    ))
 }
 
 fn unreadable(what: &str, value: &str) -> Error {
@@ -177,7 +193,7 @@ fn server_from(
 fn scope_from(doc: &Document) -> Result<StoredScope, Error> {
     Ok(StoredScope {
         scope: Scope {
-            id: doc.uuid("_id")?,
+            id: doc.uuid("entity_id")?,
             name: doc.text("name")?,
             display_name: doc.opt_text("display_name")?,
             icon_uri: doc.opt_text("icon_uri")?,
@@ -192,7 +208,8 @@ fn scope_document(
     scope: &Scope,
 ) -> Document {
     doc! {
-        "_id": uuid(scope.id),
+        "_id": entity_doc_id(server_instance_id, scope.id),
+        "entity_id": uuid(scope.id),
         "org_id": uuid(org_id),
         "client_id": client_id,
         "server_instance_id": uuid(server_instance_id),
@@ -213,7 +230,7 @@ fn resource_from(doc: &Document) -> Result<StoredResource, Error> {
     let attributes: BTreeMap<String, Vec<String>> = doc.opt_json("attributes")?.unwrap_or_default();
     Ok(StoredResource {
         resource: Resource {
-            id: doc.uuid("_id")?,
+            id: doc.uuid("entity_id")?,
             name: doc.text("name")?,
             display_name: doc.opt_text("display_name")?,
             kind: doc.opt_text("kind")?,
@@ -240,7 +257,8 @@ fn resource_document(
     let empty = BTreeMap::<String, Vec<String>>::new();
     let attrs = r.attributes.as_ref().unwrap_or(&empty);
     Ok(doc! {
-        "_id": uuid(r.id),
+        "_id": entity_doc_id(server_instance_id, r.id),
+        "entity_id": uuid(r.id),
         "org_id": uuid(org_id),
         "client_id": client_id,
         "server_instance_id": uuid(server_instance_id),
@@ -263,23 +281,24 @@ fn policy_from(doc: &Document) -> Result<StoredPolicy, Error> {
     let logic = doc.text("logic")?;
     let strategy = doc.text("strategy")?;
     let settings: BTreeMap<String, String> = doc.opt_json("settings")?.unwrap_or_default();
-    let mut references = Vec::new();
-    if let Some(Bson::Array(arr)) = doc.get("references") {
-        for item in arr {
-            let entry = item
-                .as_document()
-                .ok_or_else(|| Error::Database("expected document in policy references".into()))?;
-            references.push(StoredRef {
-                id: entry.text("named")?,
-                flag: entry.flag("flag")?,
-                target_kind: entry.opt_text("target_kind")?,
-                target_id: entry.opt_text("target_id")?,
-                target_tag: entry.opt_text("target_tag")?,
-            });
-        }
+    let Some(Bson::Array(arr)) = doc.get("references") else {
+        return Err(Error::Database("missing policy references array".into()));
+    };
+    let mut references = Vec::with_capacity(arr.len());
+    for item in arr {
+        let entry = item
+            .as_document()
+            .ok_or_else(|| Error::Database("expected document in policy references".into()))?;
+        references.push(StoredRef {
+            id: entry.text("named")?,
+            flag: entry.flag("flag")?,
+            target_kind: entry.opt_text("target_kind")?,
+            target_id: entry.opt_text("target_id")?,
+            target_tag: entry.opt_text("target_tag")?,
+        });
     }
     Ok(StoredPolicy {
-        id: doc.uuid("_id")?,
+        id: doc.uuid("entity_id")?,
         name: doc.text("name")?,
         description: doc.opt_text("description")?,
         kind: PolicyKind::parse(&kind).ok_or_else(|| unreadable("policy type", &kind))?,
@@ -316,7 +335,8 @@ fn policy_document(
         })
         .collect();
     Ok(doc! {
-        "_id": uuid(policy.id),
+        "_id": entity_doc_id(server_instance_id, policy.id),
+        "entity_id": uuid(policy.id),
         "org_id": uuid(org_id),
         "client_id": client_id,
         "server_instance_id": uuid(server_instance_id),
@@ -613,6 +633,229 @@ struct ServerSnapshot {
     policies: Vec<Policy>,
 }
 
+/// Lightweight projection of a resource header for `settings()`, avoiding
+/// loading `uris`, `attributes`, `display_name`, and `icon_uri` for thousands
+/// of resources that `settings()` discards.
+struct ResourceHeader {
+    id: Uuid,
+    name: String,
+    owner_kind: String,
+    owner_id: Option<Uuid>,
+    owner_tag: Option<String>,
+}
+
+fn resource_header_live(targets: &LiveTargets, r: &ResourceHeader) -> bool {
+    match (r.owner_kind.as_str(), r.owner_id) {
+        ("server", _) => true,
+        ("account", Some(uid)) => targets
+            .service_accounts
+            .get(&uid)
+            .is_some_and(|tag| r.owner_tag.as_deref() == Some(tag.as_str())),
+        ("user", Some(uid)) => targets
+            .memberships
+            .get(&uid)
+            .is_some_and(|tag| r.owner_tag.as_deref() == Some(tag.as_str())),
+        _ => false,
+    }
+}
+
+/// Build [`Policy`] entries from `raw_policies`, keeping `all_policy_names`
+/// from before orphan filtering so references to pending/dangling policies stay
+/// fail-closed (`Effect::Failed`).
+fn build_policies(
+    raw_policies: Vec<StoredPolicy>,
+    live_resource_ids: &HashSet<Uuid>,
+    live_resource_names: &HashMap<Uuid, String>,
+    scope_names: &HashMap<Uuid, String>,
+    targets: &LiveTargets,
+) -> Vec<Policy> {
+    let all_policy_names: HashMap<Uuid, String> = raw_policies
+        .iter()
+        .map(|p| (p.id, p.name.clone()))
+        .collect();
+    let visible_policies: Vec<StoredPolicy> = raw_policies
+        .into_iter()
+        .filter(|p| !is_orphaned_policy(p, live_resource_ids))
+        .collect();
+
+    let mut policies: Vec<Policy> = Vec::with_capacity(visible_policies.len());
+    for stored in visible_policies {
+        let mut res_ids: Vec<Uuid> = stored
+            .resources
+            .into_iter()
+            .filter(|rid| live_resource_ids.contains(rid))
+            .collect();
+        res_ids.sort_by(|a, b| {
+            live_resource_names[a]
+                .cmp(&live_resource_names[b])
+                .then_with(|| a.cmp(b))
+        });
+
+        let mut sc_ids: Vec<Uuid> = stored
+            .scopes
+            .into_iter()
+            .filter(|sid| scope_names.contains_key(sid))
+            .collect();
+        sc_ids.sort_by(|a, b| scope_names[a].cmp(&scope_names[b]));
+
+        let mut pol_ids: Vec<Uuid> = stored
+            .policies
+            .into_iter()
+            .filter(|pid| all_policy_names.contains_key(pid))
+            .collect();
+        pol_ids.sort_by(|a, b| all_policy_names[a].cmp(&all_policy_names[b]));
+
+        let references: Vec<Reference> = stored
+            .references
+            .iter()
+            .map(|r| targets.resolve_ref(r))
+            .collect();
+
+        policies.push(Policy {
+            id: stored.id,
+            name: stored.name,
+            description: stored.description,
+            kind: stored.kind,
+            logic: stored.logic,
+            strategy: stored.strategy,
+            resource_type: stored.resource_type,
+            references,
+            settings: stored.settings,
+            resources: res_ids,
+            scopes: sc_ids,
+            policies: pol_ids,
+        });
+    }
+    policies.sort_by(|a, b| a.name.cmp(&b.name));
+    policies
+}
+
+async fn load_settings_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    client_id: &str,
+) -> Result<Option<Settings>, TxError> {
+    if tx
+        .find(
+            OAUTH_CLIENTS,
+            doc! { "_id": client_id, "org_id": uuid(org_id) },
+        )
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let Some(server_doc) = tx.find(AUTHZ_SERVERS, doc! { "_id": client_id }).await? else {
+        return Ok(None);
+    };
+    let (server, revision, server_org, server_instance_id) = server_from(client_id, &server_doc)?;
+    if server_org != org_id {
+        return Ok(None);
+    }
+    let filter = doc! {
+        "client_id": client_id,
+        "server_instance_id": uuid(server_instance_id),
+    };
+    let scope_docs = tx.list(AUTHZ_SCOPES, filter.clone()).await?;
+    let policy_docs = tx.list(AUTHZ_POLICIES, filter).await?;
+
+    let mut scopes: Vec<Scope> = scope_docs
+        .iter()
+        .map(|d| scope_from(d).map(|s| s.scope))
+        .collect::<Result<_, _>>()?;
+    scopes.sort_by(|a, b| a.name.cmp(&b.name));
+    let scope_names: HashMap<Uuid, String> =
+        scopes.iter().map(|s| (s.id, s.name.clone())).collect();
+
+    let raw_policies: Vec<StoredPolicy> = policy_docs
+        .iter()
+        .map(policy_from)
+        .collect::<Result<_, _>>()?;
+
+    let mut needed_rids: Vec<Uuid> = raw_policies
+        .iter()
+        .flat_map(|p| p.resources.iter().copied())
+        .collect();
+    needed_rids.sort_unstable();
+    needed_rids.dedup();
+    let projection = doc! {
+        "_id": 1,
+        "entity_id": 1,
+        "name": 1,
+        "owner_kind": 1,
+        "owner_id": 1,
+        "owner_tag": 1,
+    };
+    let mut headers: Vec<ResourceHeader> = Vec::with_capacity(needed_rids.len());
+    for batch in needed_rids.chunks(IN_BATCH) {
+        let doc_ids: Vec<String> = batch
+            .iter()
+            .map(|&rid| entity_doc_id(server_instance_id, rid))
+            .collect();
+        for doc in tx
+            .list_projected(
+                AUTHZ_RESOURCES,
+                doc! { "_id": { "$in": doc_ids } },
+                projection.clone(),
+            )
+            .await?
+        {
+            headers.push(ResourceHeader {
+                id: doc.uuid("entity_id")?,
+                name: doc.text("name")?,
+                owner_kind: doc.text("owner_kind")?,
+                owner_id: doc.opt_uuid("owner_id")?,
+                owner_tag: doc.opt_text("owner_tag")?,
+            });
+        }
+    }
+
+    let owner_refs: Vec<StoredResource> = headers
+        .iter()
+        .map(|h| StoredResource {
+            resource: Resource {
+                id: h.id,
+                name: String::new(),
+                display_name: None,
+                kind: None,
+                uris: Vec::new(),
+                icon_uri: None,
+                owner: Owner::Server,
+                owner_managed_access: false,
+                attributes: None,
+                scopes: Vec::new(),
+            },
+            owner_kind: h.owner_kind.clone(),
+            owner_id: h.owner_id,
+            owner_tag: h.owner_tag.clone(),
+        })
+        .collect();
+    let targets = LiveTargets::load(tx, org_id, &owner_refs, &raw_policies).await?;
+
+    let mut live_resource_ids: HashSet<Uuid> = HashSet::new();
+    let mut live_resource_names: HashMap<Uuid, String> = HashMap::new();
+    for h in headers {
+        if resource_header_live(&targets, &h) {
+            live_resource_ids.insert(h.id);
+            live_resource_names.insert(h.id, h.name);
+        }
+    }
+
+    let policies = build_policies(
+        raw_policies,
+        &live_resource_ids,
+        &live_resource_names,
+        &scope_names,
+        &targets,
+    );
+    Ok(Some(Settings {
+        revision,
+        server,
+        scopes,
+        policies,
+    }))
+}
+
 async fn load_snapshot_in_tx(
     tx: &mut Tx,
     org_id: Uuid,
@@ -681,65 +924,13 @@ async fn load_snapshot_in_tx(
     }
     live_resources.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
     let live_resource_ids: HashSet<Uuid> = live_resources.iter().map(|r| r.id).collect();
-
-    let visible_policies: Vec<StoredPolicy> = raw_policies
-        .into_iter()
-        .filter(|p| !is_orphaned_policy(p, &live_resource_ids))
-        .collect();
-    let policy_names: HashMap<Uuid, String> = visible_policies
-        .iter()
-        .map(|p| (p.id, p.name.clone()))
-        .collect();
-
-    let mut policies: Vec<Policy> = Vec::with_capacity(visible_policies.len());
-    for stored in visible_policies {
-        let mut res_ids: Vec<Uuid> = stored
-            .resources
-            .into_iter()
-            .filter(|rid| live_resource_ids.contains(rid))
-            .collect();
-        res_ids.sort_by(|a, b| {
-            live_resource_names[a]
-                .cmp(&live_resource_names[b])
-                .then_with(|| a.cmp(b))
-        });
-
-        let mut sc_ids: Vec<Uuid> = stored
-            .scopes
-            .into_iter()
-            .filter(|sid| scope_names.contains_key(sid))
-            .collect();
-        sc_ids.sort_by(|a, b| scope_names[a].cmp(&scope_names[b]));
-
-        let mut pol_ids: Vec<Uuid> = stored
-            .policies
-            .into_iter()
-            .filter(|pid| policy_names.contains_key(pid))
-            .collect();
-        pol_ids.sort_by(|a, b| policy_names[a].cmp(&policy_names[b]));
-
-        let references: Vec<Reference> = stored
-            .references
-            .iter()
-            .map(|r| targets.resolve_ref(r))
-            .collect();
-
-        policies.push(Policy {
-            id: stored.id,
-            name: stored.name,
-            description: stored.description,
-            kind: stored.kind,
-            logic: stored.logic,
-            strategy: stored.strategy,
-            resource_type: stored.resource_type,
-            references,
-            settings: stored.settings,
-            resources: res_ids,
-            scopes: sc_ids,
-            policies: pol_ids,
-        });
-    }
-    policies.sort_by(|a, b| a.name.cmp(&b.name));
+    let policies = build_policies(
+        raw_policies,
+        &live_resource_ids,
+        &live_resource_names,
+        &scope_names,
+        &targets,
+    );
 
     Ok(Some(ServerSnapshot {
         server,
@@ -751,6 +942,8 @@ async fn load_snapshot_in_tx(
 }
 
 fn filter_resources(all: &[Resource], query: &ResourceQuery) -> Vec<Resource> {
+    let name_lower = query.name.as_deref().map(str::to_lowercase);
+    let uri_lower = query.uri.as_deref().map(str::to_lowercase);
     let mut matched: Vec<Resource> = all
         .iter()
         .filter(|r| {
@@ -789,8 +982,8 @@ fn filter_resources(all: &[Resource], query: &ResourceQuery) -> Vec<Resource> {
                     return false;
                 }
             }
-            if let Some(name) = &query.name {
-                if !r.name.eq_ignore_ascii_case(name) {
+            if let Some(name) = &name_lower {
+                if r.name.to_lowercase() != *name {
                     return false;
                 }
             }
@@ -802,8 +995,8 @@ fn filter_resources(all: &[Resource], query: &ResourceQuery) -> Vec<Resource> {
                     return false;
                 }
             }
-            if let Some(uri) = &query.uri {
-                if !r.uris.iter().any(|u| u.eq_ignore_ascii_case(uri)) {
+            if let Some(uri) = &uri_lower {
+                if !r.uris.iter().any(|u| u.to_lowercase() == *uri) {
                     return false;
                 }
             }
@@ -817,10 +1010,7 @@ fn filter_resources(all: &[Resource], query: &ResourceQuery) -> Vec<Resource> {
                     return false;
                 }
             }
-            if query.with_uris && r.uris.is_empty() {
-                return false;
-            }
-            true
+            !(query.with_uris && r.uris.is_empty())
         })
         .cloned()
         .collect();
@@ -1064,6 +1254,10 @@ fn owner_name_key(owner: Owner, name: &str) -> (Uuid, String) {
     (owner_uuid, name.to_string())
 }
 
+/// Returns `true` if `id` is currently owned by a *live* resource server
+/// generation in a live organization other than `(client_id, server_instance_id)`.
+/// Stale documents awaiting `Job::AuthzServer` or `Job::Organization` cleanup
+/// are ignored so disabled/deleted servers never cause phantom conflicts.
 async fn id_taken_elsewhere(
     tx: &mut Tx,
     collection: &str,
@@ -1071,25 +1265,100 @@ async fn id_taken_elsewhere(
     client_id: &str,
     server_instance_id: Uuid,
 ) -> Result<bool, TxError> {
-    let Some(existing) = tx.find(collection, doc! { "_id": uuid(id) }).await? else {
-        return Ok(false);
-    };
-    let same_client = existing.text("client_id")? == client_id;
-    let same_instance = existing.uuid("server_instance_id")? == server_instance_id;
-    if same_client && !same_instance {
-        // Stale document from a previous disabled instance of this same client.
-        return Ok(false);
+    let existing = tx.list(collection, doc! { "entity_id": uuid(id) }).await?;
+    for doc in existing {
+        let other_client = doc.text("client_id")?;
+        let other_instance = doc.uuid("server_instance_id")?;
+        if other_client == client_id && other_instance == server_instance_id {
+            continue;
+        }
+        let other_org = doc.uuid("org_id")?;
+        let Some(server) = tx
+            .find(AUTHZ_SERVERS, doc! { "_id": &other_client })
+            .await?
+        else {
+            continue;
+        };
+        if server.uuid("instance_id")? != other_instance || server.uuid("org_id")? != other_org {
+            continue;
+        }
+        if tx
+            .find(ORGANIZATIONS, doc! { "_id": uuid(other_org) })
+            .await?
+            .is_some()
+        {
+            return Ok(true);
+        }
     }
-    Ok(true)
+    Ok(false)
+}
+
+/// Schedule and start a durable cleanup job for an aborted staging generation.
+async fn cleanup_staged_generation(db: &Db, client_id: &str, staged_instance_id: Uuid) {
+    let job = transaction!(db, |tx| {
+        Job::AuthzServer(client_id.to_string(), staged_instance_id)
+            .leave_or_replace(tx)
+            .await
+    });
+    match job {
+        Ok(pending) => pending.start(db).await,
+        Err(error) => {
+            tracing::warn!(%error, %client_id, %staged_instance_id, "failed to record staged authz cleanup job");
+        }
+    }
+}
+
+struct CowStage {
+    org_id: Uuid,
+    old_instance_id: Uuid,
+    server: ResourceServer,
+    docs: Vec<(&'static str, String, Document)>,
+    new_scope_ids: Vec<Uuid>,
+    new_resource_ids: Vec<Uuid>,
+    new_policy_ids: Vec<Uuid>,
+}
+
+enum ApplyStep {
+    Done,
+    Failed(Applied),
+    StageCow(Box<CowStage>),
 }
 
 #[async_trait]
 impl AuthorizationServicesStore for MongoAuthorizationServicesStore {
     #[tracing::instrument(skip(self, server), fields(%org_id, client_id = %server.client_id))]
     async fn enable(&self, org_id: Uuid, server: &ResourceServer) -> Result<bool, Error> {
+        let client_id = server.client_id.as_str();
+        // Fast pre-check so invalid or duplicate calls never advance the global revision counter.
+        let Some(client) = self
+            .db
+            .authorizing_read_projected(
+                OAUTH_CLIENTS,
+                client_id,
+                doc! { "_id": 1, "org_id": 1, "metadata": 1 },
+            )
+            .await?
+        else {
+            return Ok(false);
+        };
+        if client.uuid("org_id")? != org_id {
+            return Ok(false);
+        }
+        let meta: ClientMetadata = client.json("metadata")?;
+        if !meta.can_be_resource_server() {
+            return Err(Error::bad_request(NEEDS_CONFIDENTIAL));
+        }
+        if self
+            .db
+            .authorizing_read_projected(AUTHZ_SERVERS, client_id, doc! { "_id": 1 })
+            .await?
+            .is_some()
+        {
+            return Ok(false);
+        }
+
         let instance_id = Uuid::new_v4();
         let revision = next_revision(&self.db).await?;
-        let client_id = server.client_id.as_str();
         let mut attempts = Attempts::new(&self.db).await?;
         loop {
             let tx: &mut Tx = attempts.begin().await?;
@@ -1158,52 +1427,65 @@ impl AuthorizationServicesStore for MongoAuthorizationServicesStore {
                 .any(|grant| grant == "client_credentials")
         });
 
-        let (was_enabled, job): (bool, Option<Pending>) = transaction!(&self.db, |tx| {
-            let client = tx.find(OAUTH_CLIENTS, doc! { "_id": client_id }).await?;
-            let Some(client) = client else {
-                if metadata.is_some() {
-                    return Err(no_client(client_id).into());
-                }
-                return Ok((false, None));
-            };
-            let org_id = client.uuid("org_id")?;
-            match authorization_changed(tx, org_id).await {
-                Ok(()) => {}
-                Err(TxError::Answer(e)) if e.is_not_found() => {
+        let mut attempts = Attempts::new(&self.db).await?;
+        let job: Option<Pending> = loop {
+            let tx: &mut Tx = attempts.begin().await?;
+            let outcome: Result<Result<Option<Pending>, ()>, TxError> = async {
+                let client = tx.find(OAUTH_CLIENTS, doc! { "_id": client_id }).await?;
+                let Some(client) = client else {
                     if metadata.is_some() {
                         return Err(no_client(client_id).into());
                     }
-                    return Ok((false, None));
-                }
-                Err(e) => return Err(e),
-            }
-            if !tx.touch(OAUTH_CLIENTS, client_id).await? {
-                if metadata.is_some() {
-                    return Err(no_client(client_id).into());
-                }
-                return Ok((false, None));
-            }
-            let job = delete_for_client(tx, client_id).await?;
-            if let (Some(encoded), Some(origins)) = (&encoded_meta, &redirect_origins) {
-                tx.update(
-                    OAUTH_CLIENTS,
-                    client_id,
-                    doc! {
-                        "$set": {
-                            "metadata": encoded,
-                            "redirect_origins": origins,
-                            "updated_at": micros(now()),
+                    return Ok(Err(()));
+                };
+                let org_id = client.uuid("org_id")?;
+                match authorization_changed(tx, org_id).await {
+                    Ok(()) => {}
+                    Err(TxError::Answer(e)) if e.is_not_found() => {
+                        if metadata.is_some() {
+                            return Err(no_client(client_id).into());
                         }
-                    },
-                )
-                .await?;
-                if drops_service_account {
-                    keycloak::delete_client_service_account(tx, org_id, client_id).await?;
+                        return Ok(Err(()));
+                    }
+                    Err(e) => return Err(e),
                 }
+                if !tx.touch(OAUTH_CLIENTS, client_id).await? {
+                    if metadata.is_some() {
+                        return Err(no_client(client_id).into());
+                    }
+                    return Ok(Err(()));
+                }
+                let job = delete_for_client(tx, client_id).await?;
+                if job.is_none() && metadata.is_none() {
+                    // No-op: abort so authz_rev and OAUTH_CLIENTS.rev are not bumped.
+                    return Ok(Err(()));
+                }
+                if let (Some(encoded), Some(origins)) = (&encoded_meta, &redirect_origins) {
+                    tx.update(
+                        OAUTH_CLIENTS,
+                        client_id,
+                        doc! {
+                            "$set": {
+                                "metadata": encoded,
+                                "redirect_origins": origins,
+                                "updated_at": micros(now()),
+                            }
+                        },
+                    )
+                    .await?;
+                    if drops_service_account {
+                        keycloak::delete_client_service_account(tx, org_id, client_id).await?;
+                    }
+                }
+                Ok(Ok(job))
             }
-            Ok((job.is_some(), job))
-        })?;
+            .await;
+            if let Some(done) = attempts.end_with(outcome).await? {
+                break done.ok().flatten();
+            }
+        };
 
+        let was_enabled = job.is_some();
         if let Some(job) = job {
             job.start(&self.db).await;
         }
@@ -1221,14 +1503,9 @@ impl AuthorizationServicesStore for MongoAuthorizationServicesStore {
         };
         let org_id = client.uuid("org_id")?;
         let snapshot = of_one_moment!(&self.db, org_id, |tx| {
-            load_snapshot_in_tx(tx, org_id, client_id).await
+            load_settings_in_tx(tx, org_id, client_id).await
         })?;
-        Ok(snapshot.flatten().map(|s| Settings {
-            revision: s.revision,
-            server: s.server,
-            scopes: s.scopes,
-            policies: s.policies,
-        }))
+        Ok(snapshot.flatten())
     }
 
     #[tracing::instrument(skip(self, queries), fields(%client_id, queries = queries.len()))]
@@ -1295,37 +1572,50 @@ impl AuthorizationServicesStore for MongoAuthorizationServicesStore {
         revision: i64,
         changes: &[Change],
     ) -> Result<Applied, Error> {
+        // Fast pre-check so missing or stale calls do not advance the global revision counter.
+        let Some(server_pre) = self
+            .db
+            .authorizing_read_projected(AUTHZ_SERVERS, client_id, doc! { "revision": 1 })
+            .await?
+        else {
+            return Ok(Applied::Missing);
+        };
+        if server_pre.get_i64("revision").ok() != Some(revision) {
+            return Ok(Applied::Stale);
+        }
+
         let next_rev = next_revision(&self.db).await?;
+        let cow_instance_id = Uuid::new_v4();
         let mut attempts = Attempts::new(&self.db).await?;
-        loop {
+        let step = loop {
             let tx: &mut Tx = attempts.begin().await?;
-            let outcome: Result<Result<(), Applied>, TxError> = async {
+            let outcome: Result<Result<ApplyStep, ApplyStep>, TxError> = async {
                 let Some(client_doc) = tx.find(OAUTH_CLIENTS, doc! { "_id": client_id }).await?
                 else {
-                    return Ok(Err(Applied::Missing));
+                    return Ok(Err(ApplyStep::Failed(Applied::Missing)));
                 };
                 let org_id = client_doc.uuid("org_id")?;
                 match authorization_changed(tx, org_id).await {
                     Ok(()) => {}
                     Err(TxError::Answer(e)) if e.is_not_found() => {
-                        return Ok(Err(Applied::Missing));
+                        return Ok(Err(ApplyStep::Failed(Applied::Missing)));
                     }
                     Err(e) => return Err(e),
                 }
                 if !tx.touch(OAUTH_CLIENTS, client_id).await? {
-                    return Ok(Err(Applied::Missing));
+                    return Ok(Err(ApplyStep::Failed(Applied::Missing)));
                 }
                 let Some(server_doc) = tx.find(AUTHZ_SERVERS, doc! { "_id": client_id }).await?
                 else {
-                    return Ok(Err(Applied::Missing));
+                    return Ok(Err(ApplyStep::Failed(Applied::Missing)));
                 };
                 let (mut server, current_rev, server_org, server_instance_id) =
                     server_from(client_id, &server_doc)?;
                 if server_org != org_id {
-                    return Ok(Err(Applied::Missing));
+                    return Ok(Err(ApplyStep::Failed(Applied::Missing)));
                 }
                 if current_rev != revision {
-                    return Ok(Err(Applied::Stale));
+                    return Ok(Err(ApplyStep::Failed(Applied::Stale)));
                 }
 
                 let filter = doc! {
@@ -1352,43 +1642,47 @@ impl AuthorizationServicesStore for MongoAuthorizationServicesStore {
 
                 let targets = LiveTargets::load(tx, org_id, &raw_resources, &raw_policies).await?;
 
-                // Track initial IDs so we only write the delta at commit time.
+                // Track explicit vs lazy-purge delta so opportunistic purge
+                // never pushes a small apply over Firestore's 500-write cap.
                 let mut dirty_scopes: HashSet<Uuid> = HashSet::new();
                 let mut deleted_scopes: HashSet<Uuid> = HashSet::new();
                 let mut dirty_resources: HashSet<Uuid> = HashSet::new();
                 let mut deleted_resources: HashSet<Uuid> = HashSet::new();
+                let mut lazy_deleted_resources: HashSet<Uuid> = HashSet::new();
                 let mut dirty_policies: HashSet<Uuid> = HashSet::new();
+                let mut lazy_dirty_policies: HashSet<Uuid> = HashSet::new();
                 let mut deleted_policies: HashSet<Uuid> = HashSet::new();
+                let mut lazy_deleted_policies: HashSet<Uuid> = HashSet::new();
+                let mut new_scope_ids: Vec<Uuid> = Vec::new();
+                let mut new_resource_ids: Vec<Uuid> = Vec::new();
+                let mut new_policy_ids: Vec<Uuid> = Vec::new();
 
-                // Purge resources whose owner is no longer live.
                 let mut resources: HashMap<Uuid, StoredResource> =
                     HashMap::with_capacity(raw_resources.len());
                 for r in raw_resources.drain(..) {
                     if targets.resource_owner_live(&r) {
                         resources.insert(r.resource.id, r);
                     } else {
-                        deleted_resources.insert(r.resource.id);
+                        lazy_deleted_resources.insert(r.resource.id);
                     }
                 }
 
-                // Purge initially orphaned policies and prune dead resource links.
                 let live_rids: HashSet<Uuid> = resources.keys().copied().collect();
                 let mut policies: HashMap<Uuid, StoredPolicy> =
                     HashMap::with_capacity(raw_policies.len());
                 for mut p in raw_policies {
                     if is_orphaned_policy(&p, &live_rids) {
-                        deleted_policies.insert(p.id);
+                        lazy_deleted_policies.insert(p.id);
                     } else {
                         let before = p.resources.len();
                         p.resources.retain(|rid| live_rids.contains(rid));
                         if p.resources.len() != before {
-                            dirty_policies.insert(p.id);
+                            lazy_dirty_policies.insert(p.id);
                         }
                         policies.insert(p.id, p);
                     }
                 }
 
-                // Apply each requested change in order.
                 for change in changes {
                     match change {
                         Change::Server(next) => {
@@ -1410,21 +1704,22 @@ impl AuthorizationServicesStore for MongoAuthorizationServicesStore {
                                     .await?)
                                 || scopes.values().any(|s| s.name == scope.name)
                             {
-                                return Ok(Err(Applied::Conflict));
+                                return Ok(Err(ApplyStep::Failed(Applied::Conflict)));
                             }
                             scopes.insert(scope.id, scope.clone());
                             deleted_scopes.remove(&scope.id);
                             dirty_scopes.insert(scope.id);
+                            new_scope_ids.push(scope.id);
                         }
                         Change::SetScope(scope) => {
                             if !scopes.contains_key(&scope.id) {
-                                return Ok(Err(Applied::Missing));
+                                return Ok(Err(ApplyStep::Failed(Applied::Missing)));
                             }
                             if scopes
                                 .values()
                                 .any(|s| s.id != scope.id && s.name == scope.name)
                             {
-                                return Ok(Err(Applied::Conflict));
+                                return Ok(Err(ApplyStep::Failed(Applied::Conflict)));
                             }
                             scopes.insert(scope.id, scope.clone());
                             dirty_scopes.insert(scope.id);
@@ -1452,6 +1747,7 @@ impl AuthorizationServicesStore for MongoAuthorizationServicesStore {
                         Change::AddResource(resource) => {
                             if resources.contains_key(&resource.id)
                                 || (!deleted_resources.contains(&resource.id)
+                                    && !lazy_deleted_resources.contains(&resource.id)
                                     && id_taken_elsewhere(
                                         tx,
                                         AUTHZ_RESOURCES,
@@ -1461,22 +1757,22 @@ impl AuthorizationServicesStore for MongoAuthorizationServicesStore {
                                     )
                                     .await?)
                             {
-                                return Ok(Err(Applied::Conflict));
+                                return Ok(Err(ApplyStep::Failed(Applied::Conflict)));
                             }
                             let key = owner_name_key(resource.owner, &resource.name);
                             if resources
                                 .values()
                                 .any(|r| owner_name_key(r.resource.owner, &r.resource.name) == key)
                             {
-                                return Ok(Err(Applied::Conflict));
+                                return Ok(Err(ApplyStep::Failed(Applied::Conflict)));
                             }
                             if resource.scopes.iter().any(|sid| !scopes.contains_key(sid)) {
-                                return Ok(Err(Applied::Missing));
+                                return Ok(Err(ApplyStep::Failed(Applied::Missing)));
                             }
                             let Some((owner_kind, owner_id, owner_tag)) =
                                 resolve_owner_in_tx(tx, org_id, resource.owner).await?
                             else {
-                                return Ok(Err(Applied::Missing));
+                                return Ok(Err(ApplyStep::Failed(Applied::Missing)));
                             };
                             let mut saved = resource.clone();
                             if saved.attributes.is_none() {
@@ -1496,26 +1792,28 @@ impl AuthorizationServicesStore for MongoAuthorizationServicesStore {
                                 },
                             );
                             deleted_resources.remove(&resource.id);
+                            lazy_deleted_resources.remove(&resource.id);
                             dirty_resources.insert(resource.id);
+                            new_resource_ids.push(resource.id);
                         }
                         Change::SetResource(resource) => {
                             let Some(existing) = resources.get(&resource.id) else {
-                                return Ok(Err(Applied::Missing));
+                                return Ok(Err(ApplyStep::Failed(Applied::Missing)));
                             };
                             let key = owner_name_key(resource.owner, &resource.name);
                             if resources.values().any(|r| {
                                 r.resource.id != resource.id
                                     && owner_name_key(r.resource.owner, &r.resource.name) == key
                             }) {
-                                return Ok(Err(Applied::Conflict));
+                                return Ok(Err(ApplyStep::Failed(Applied::Conflict)));
                             }
                             if resource.scopes.iter().any(|sid| !scopes.contains_key(sid)) {
-                                return Ok(Err(Applied::Missing));
+                                return Ok(Err(ApplyStep::Failed(Applied::Missing)));
                             }
                             let Some((owner_kind, owner_id, owner_tag)) =
                                 resolve_owner_in_tx(tx, org_id, resource.owner).await?
                             else {
-                                return Ok(Err(Applied::Missing));
+                                return Ok(Err(ApplyStep::Failed(Applied::Missing)));
                             };
                             let mut saved = resource.clone();
                             if saved.attributes.is_none() {
@@ -1552,6 +1850,7 @@ impl AuthorizationServicesStore for MongoAuthorizationServicesStore {
                         Change::AddPolicy(policy) => {
                             if policies.contains_key(&policy.id)
                                 || (!deleted_policies.contains(&policy.id)
+                                    && !lazy_deleted_policies.contains(&policy.id)
                                     && id_taken_elsewhere(
                                         tx,
                                         AUTHZ_POLICIES,
@@ -1562,7 +1861,7 @@ impl AuthorizationServicesStore for MongoAuthorizationServicesStore {
                                     .await?)
                                 || policies.values().any(|p| p.name == policy.name)
                             {
-                                return Ok(Err(Applied::Conflict));
+                                return Ok(Err(ApplyStep::Failed(Applied::Conflict)));
                             }
                             if policy
                                 .resources
@@ -1572,15 +1871,15 @@ impl AuthorizationServicesStore for MongoAuthorizationServicesStore {
                                 || policy
                                     .policies
                                     .iter()
-                                    .any(|pid| !policies.contains_key(pid))
+                                    .any(|pid| pid != &policy.id && !policies.contains_key(pid))
                             {
-                                return Ok(Err(Applied::Missing));
+                                return Ok(Err(ApplyStep::Failed(Applied::Missing)));
                             }
                             let mut refs = Vec::with_capacity(policy.references.len());
                             for r in &policy.references {
                                 let Some(resolved) = resolve_reference_in_tx(tx, org_id, r).await?
                                 else {
-                                    return Ok(Err(Applied::Missing));
+                                    return Ok(Err(ApplyStep::Failed(Applied::Missing)));
                                 };
                                 refs.push(resolved);
                             }
@@ -1612,17 +1911,19 @@ impl AuthorizationServicesStore for MongoAuthorizationServicesStore {
                                 },
                             );
                             deleted_policies.remove(&policy.id);
+                            lazy_deleted_policies.remove(&policy.id);
                             dirty_policies.insert(policy.id);
+                            new_policy_ids.push(policy.id);
                         }
                         Change::SetPolicy(policy) => {
                             if !policies.contains_key(&policy.id) {
-                                return Ok(Err(Applied::Missing));
+                                return Ok(Err(ApplyStep::Failed(Applied::Missing)));
                             }
                             if policies
                                 .values()
                                 .any(|p| p.id != policy.id && p.name == policy.name)
                             {
-                                return Ok(Err(Applied::Conflict));
+                                return Ok(Err(ApplyStep::Failed(Applied::Conflict)));
                             }
                             if policy
                                 .resources
@@ -1632,15 +1933,15 @@ impl AuthorizationServicesStore for MongoAuthorizationServicesStore {
                                 || policy
                                     .policies
                                     .iter()
-                                    .any(|pid| !policies.contains_key(pid))
+                                    .any(|pid| pid != &policy.id && !policies.contains_key(pid))
                             {
-                                return Ok(Err(Applied::Missing));
+                                return Ok(Err(ApplyStep::Failed(Applied::Missing)));
                             }
                             let mut refs = Vec::with_capacity(policy.references.len());
                             for r in &policy.references {
                                 let Some(resolved) = resolve_reference_in_tx(tx, org_id, r).await?
                                 else {
-                                    return Ok(Err(Applied::Missing));
+                                    return Ok(Err(ApplyStep::Failed(Applied::Missing)));
                                 };
                                 refs.push(resolved);
                             }
@@ -1676,13 +1977,13 @@ impl AuthorizationServicesStore for MongoAuthorizationServicesStore {
                         Change::DeletePolicy(id) => {
                             if policies.remove(id).is_some() {
                                 dirty_policies.remove(id);
+                                lazy_dirty_policies.remove(id);
                                 deleted_policies.insert(*id);
                             }
                         }
                     }
                 }
 
-                // Final orphan pass after all deletions.
                 let final_rids: HashSet<Uuid> = resources.keys().copied().collect();
                 let orphaned_after: Vec<Uuid> = policies
                     .values()
@@ -1692,60 +1993,129 @@ impl AuthorizationServicesStore for MongoAuthorizationServicesStore {
                 for pid in orphaned_after {
                     policies.remove(&pid);
                     dirty_policies.remove(&pid);
+                    lazy_dirty_policies.remove(&pid);
                     deleted_policies.insert(pid);
                 }
 
-                // Deferred `Applied::InUse` check: no surviving policy may
-                // still apply a deleted/missing policy.
                 for p in policies.values() {
                     if p.policies.iter().any(|pid| !policies.contains_key(pid)) {
-                        return Ok(Err(Applied::InUse));
+                        return Ok(Err(ApplyStep::Failed(Applied::InUse)));
                     }
                 }
 
-                // Persist delta in bounded batches.
-                let del_scope_vec: Vec<Uuid> = deleted_scopes.into_iter().collect();
+                let explicit_writes = deleted_scopes.len()
+                    + dirty_scopes.len()
+                    + deleted_resources.len()
+                    + dirty_resources.len()
+                    + deleted_policies.len()
+                    + dirty_policies.len();
+
+                if explicit_writes > MAX_TX_WRITES {
+                    let mut docs =
+                        Vec::with_capacity(scopes.len() + resources.len() + policies.len());
+                    for scope in scopes.values() {
+                        docs.push((
+                            AUTHZ_SCOPES,
+                            entity_doc_id(cow_instance_id, scope.id),
+                            scope_document(org_id, client_id, cow_instance_id, scope),
+                        ));
+                    }
+                    for r in resources.values() {
+                        docs.push((
+                            AUTHZ_RESOURCES,
+                            entity_doc_id(cow_instance_id, r.resource.id),
+                            resource_document(org_id, client_id, cow_instance_id, r)?,
+                        ));
+                    }
+                    for p in policies.values() {
+                        docs.push((
+                            AUTHZ_POLICIES,
+                            entity_doc_id(cow_instance_id, p.id),
+                            policy_document(org_id, client_id, cow_instance_id, p)?,
+                        ));
+                    }
+                    return Ok(Err(ApplyStep::StageCow(Box::new(CowStage {
+                        org_id,
+                        old_instance_id: server_instance_id,
+                        server,
+                        docs,
+                        new_scope_ids,
+                        new_resource_ids,
+                        new_policy_ids,
+                    }))));
+                }
+
+                let mut budget = MAX_TX_WRITES - explicit_writes;
+                for rid in lazy_deleted_resources {
+                    if budget == 0 {
+                        break;
+                    }
+                    if deleted_resources.insert(rid) {
+                        budget -= 1;
+                    }
+                }
+                for pid in lazy_deleted_policies {
+                    if budget == 0 {
+                        break;
+                    }
+                    if deleted_policies.insert(pid) {
+                        budget -= 1;
+                    }
+                }
+                for pid in lazy_dirty_policies {
+                    if budget == 0 {
+                        break;
+                    }
+                    if policies.contains_key(&pid) && dirty_policies.insert(pid) {
+                        budget -= 1;
+                    }
+                }
+
+                let del_scope_vec: Vec<String> = deleted_scopes
+                    .into_iter()
+                    .map(|id| entity_doc_id(server_instance_id, id))
+                    .collect();
                 for batch in del_scope_vec.chunks(IN_BATCH) {
-                    tx.delete(
-                        AUTHZ_SCOPES,
-                        doc! { "_id": { "$in": uuids(batch.iter().copied()) } },
-                    )
-                    .await?;
+                    tx.delete(AUTHZ_SCOPES, doc! { "_id": { "$in": batch } })
+                        .await?;
                 }
                 for id in dirty_scopes {
                     if let Some(scope) = scopes.get(&id) {
+                        let doc_id = entity_doc_id(server_instance_id, id);
                         let doc = scope_document(org_id, client_id, server_instance_id, scope);
-                        tx.put(AUTHZ_SCOPES, uuid(id), doc).await?;
+                        tx.put(AUTHZ_SCOPES, doc_id, doc).await?;
                     }
                 }
 
-                let del_res_vec: Vec<Uuid> = deleted_resources.into_iter().collect();
+                let del_res_vec: Vec<String> = deleted_resources
+                    .into_iter()
+                    .map(|id| entity_doc_id(server_instance_id, id))
+                    .collect();
                 for batch in del_res_vec.chunks(IN_BATCH) {
-                    tx.delete(
-                        AUTHZ_RESOURCES,
-                        doc! { "_id": { "$in": uuids(batch.iter().copied()) } },
-                    )
-                    .await?;
+                    tx.delete(AUTHZ_RESOURCES, doc! { "_id": { "$in": batch } })
+                        .await?;
                 }
                 for id in dirty_resources {
                     if let Some(r) = resources.get(&id) {
+                        let doc_id = entity_doc_id(server_instance_id, id);
                         let doc = resource_document(org_id, client_id, server_instance_id, r)?;
-                        tx.put(AUTHZ_RESOURCES, uuid(id), doc).await?;
+                        tx.put(AUTHZ_RESOURCES, doc_id, doc).await?;
                     }
                 }
 
-                let del_pol_vec: Vec<Uuid> = deleted_policies.into_iter().collect();
+                let del_pol_vec: Vec<String> = deleted_policies
+                    .into_iter()
+                    .map(|id| entity_doc_id(server_instance_id, id))
+                    .collect();
                 for batch in del_pol_vec.chunks(IN_BATCH) {
-                    tx.delete(
-                        AUTHZ_POLICIES,
-                        doc! { "_id": { "$in": uuids(batch.iter().copied()) } },
-                    )
-                    .await?;
+                    tx.delete(AUTHZ_POLICIES, doc! { "_id": { "$in": batch } })
+                        .await?;
                 }
                 for id in dirty_policies {
                     if let Some(p) = policies.get(&id) {
+                        let doc_id = entity_doc_id(server_instance_id, id);
                         let doc = policy_document(org_id, client_id, server_instance_id, p)?;
-                        tx.put(AUTHZ_POLICIES, uuid(id), doc).await?;
+                        tx.put(AUTHZ_POLICIES, doc_id, doc).await?;
                     }
                 }
 
@@ -1762,15 +2132,123 @@ impl AuthorizationServicesStore for MongoAuthorizationServicesStore {
                     },
                 )
                 .await?;
-                Ok(Ok(()))
+                Ok(Ok(ApplyStep::Done))
             }
             .await;
 
             if let Some(done) = attempts.end_with(outcome).await? {
-                return Ok(match done {
-                    Ok(()) => Applied::Done,
-                    Err(applied) => applied,
-                });
+                break match done {
+                    Ok(step) | Err(step) => step,
+                };
+            }
+        };
+
+        let stage = match step {
+            ApplyStep::Done => return Ok(Applied::Done),
+            ApplyStep::Failed(applied) => return Ok(applied),
+            ApplyStep::StageCow(stage) => stage,
+        };
+
+        for chunk in stage.docs.chunks(MAX_TX_WRITES) {
+            let staged = transaction!(&self.db, |tx| {
+                for (collection, doc_id, doc) in chunk {
+                    tx.put(collection, doc_id.as_str(), doc.clone()).await?;
+                }
+                Ok(())
+            });
+            if let Err(err) = staged {
+                cleanup_staged_generation(&self.db, client_id, cow_instance_id).await;
+                return Err(err);
+            }
+        }
+
+        let mut cas_attempts = Attempts::new(&self.db).await?;
+        let cas_result = loop {
+            let tx: &mut Tx = cas_attempts.begin().await?;
+            let outcome: Result<Result<Pending, Applied>, TxError> = async {
+                match authorization_changed(tx, stage.org_id).await {
+                    Ok(()) => {}
+                    Err(TxError::Answer(e)) if e.is_not_found() => {
+                        return Ok(Err(Applied::Missing));
+                    }
+                    Err(e) => return Err(e),
+                }
+                if !tx.touch(OAUTH_CLIENTS, client_id).await? {
+                    return Ok(Err(Applied::Missing));
+                }
+                let Some(server_doc) = tx.find(AUTHZ_SERVERS, doc! { "_id": client_id }).await?
+                else {
+                    return Ok(Err(Applied::Missing));
+                };
+                let (_, current_rev, server_org, current_instance) =
+                    server_from(client_id, &server_doc)?;
+                if server_org != stage.org_id {
+                    return Ok(Err(Applied::Missing));
+                }
+                if current_rev != revision || current_instance != stage.old_instance_id {
+                    return Ok(Err(Applied::Stale));
+                }
+                for &sid in &stage.new_scope_ids {
+                    if id_taken_elsewhere(tx, AUTHZ_SCOPES, sid, client_id, stage.old_instance_id)
+                        .await?
+                    {
+                        return Ok(Err(Applied::Conflict));
+                    }
+                }
+                for &rid in &stage.new_resource_ids {
+                    if id_taken_elsewhere(
+                        tx,
+                        AUTHZ_RESOURCES,
+                        rid,
+                        client_id,
+                        stage.old_instance_id,
+                    )
+                    .await?
+                    {
+                        return Ok(Err(Applied::Conflict));
+                    }
+                }
+                for &pid in &stage.new_policy_ids {
+                    if id_taken_elsewhere(tx, AUTHZ_POLICIES, pid, client_id, stage.old_instance_id)
+                        .await?
+                    {
+                        return Ok(Err(Applied::Conflict));
+                    }
+                }
+                tx.update(
+                    AUTHZ_SERVERS,
+                    client_id,
+                    doc! {
+                        "$set": {
+                            "instance_id": uuid(cow_instance_id),
+                            "remote_management": stage.server.allow_remote_resource_management,
+                            "enforcement": stage.server.enforcement.as_str(),
+                            "strategy": stage.server.strategy.as_str(),
+                            "revision": next_rev,
+                        }
+                    },
+                )
+                .await?;
+                let old_job = Job::AuthzServer(client_id.to_string(), stage.old_instance_id)
+                    .leave(tx)
+                    .await?;
+                Ok(Ok(old_job))
+            }
+            .await;
+
+            if let Some(done) = cas_attempts.end_with(outcome).await? {
+                break done;
+            }
+        };
+
+        match cas_result {
+            Ok(old_job) => {
+                old_job.start(&self.db).await;
+                Ok(Applied::Done)
+            }
+            Err(applied) => {
+                cleanup_staged_generation(&self.db, client_id, cow_instance_id).await;
+                Ok(applied)
             }
         }
     }

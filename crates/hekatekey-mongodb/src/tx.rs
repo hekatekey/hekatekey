@@ -174,6 +174,23 @@ impl Tx {
         Ok(found)
     }
 
+    /// Every document with `filter`, projected to `projection`.
+    pub(crate) async fn list_projected(
+        &mut self,
+        collection: &str,
+        filter: Document,
+        projection: Document,
+    ) -> Result<Vec<Document>, TxError> {
+        let documents = self.db.collection::<Document>(collection);
+        let mut found = documents
+            .find(filter)
+            .projection(projection)
+            .session(&mut self.session)
+            .await?;
+        let found = found.stream(&mut self.session).try_collect().await?;
+        Ok(found)
+    }
+
     pub(crate) async fn count(
         &mut self,
         collection: &str,

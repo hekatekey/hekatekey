@@ -1260,6 +1260,7 @@ impl KeycloakStore for MongoKeycloakStore {
                         "org_id": uuid(org_id),
                         "name": scope.name,
                         "representation": rep,
+                        "instance_id": uuid(Uuid::new_v4()),
                         "created_at": at,
                     },
                 )
@@ -2471,6 +2472,7 @@ impl KeycloakStore for MongoKeycloakStore {
                             "name": role.name(),
                             "description": format!("${{role_{}}}", role.name()),
                             "attributes": &empty_attrs,
+                            "instance_id": uuid(Uuid::new_v4()),
                             "created_at": at,
                         },
                     )
@@ -2552,6 +2554,7 @@ impl KeycloakStore for MongoKeycloakStore {
                     "name": READ_TOKEN,
                     "description": format!("${{role_{READ_TOKEN}}}"),
                     "attributes": &empty_attrs,
+                    "instance_id": uuid(Uuid::new_v4()),
                     "created_at": micros(now()),
                 },
             )

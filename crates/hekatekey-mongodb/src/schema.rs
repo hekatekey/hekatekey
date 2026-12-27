@@ -476,14 +476,17 @@ const STEPS: &[Step] = &[
         indexes: &[
             index(AUTHZ_SERVERS, &[("org_id", 1)]),
             index(AUTHZ_SCOPES, &[("client_id", 1), ("server_instance_id", 1)]),
+            index(AUTHZ_SCOPES, &[("entity_id", 1)]),
             index(
                 AUTHZ_RESOURCES,
                 &[("client_id", 1), ("server_instance_id", 1)],
             ),
+            index(AUTHZ_RESOURCES, &[("entity_id", 1)]),
             index(
                 AUTHZ_POLICIES,
                 &[("client_id", 1), ("server_instance_id", 1)],
             ),
+            index(AUTHZ_POLICIES, &[("entity_id", 1)]),
             index(AUTHZ_SCOPES, &[("org_id", 1)]),
             index(AUTHZ_RESOURCES, &[("org_id", 1)]),
             index(AUTHZ_POLICIES, &[("org_id", 1)]),

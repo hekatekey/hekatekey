@@ -1518,6 +1518,7 @@ impl ScimStore for MongoScimStore {
                 "org_id": uuid(org_id),
                 "name": &write.display_name,
                 "parent_group_id": Bson::Null,
+                "instance_id": uuid(Uuid::new_v4()),
                 "created_at": micros(at),
                 "scim_updated_at": micros(at),
                 "scim_revision": 1_i64,

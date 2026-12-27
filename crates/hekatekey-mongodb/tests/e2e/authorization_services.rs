@@ -321,3 +321,226 @@ async fn authz_policy_validates_over_30_group_references_across_batches() {
         .iter()
         .all(|r| r.target != Some(Target::Group(group_ids[33]))));
 }
+
+#[tokio::test]
+async fn authz_unicode_queries_cross_client_uuid_reuse_client_delete_and_cow_over_500_docs() {
+    let Some(test) = migrated().await else {
+        return;
+    };
+    let orgs = MongoOrganizationStore::new(test.db.clone());
+    let clients = MongoOAuthClientStore::new(test.db.clone());
+    let authz = MongoAuthorizationServicesStore::new(test.db.clone());
+
+    let org = orgs
+        .create_organization("Authz Hardening Org")
+        .await
+        .unwrap()
+        .org_id;
+    let client_a = "authz-client-a";
+    let client_b = "authz-client-b";
+    create_confidential_client(&clients, org, client_a).await;
+    create_confidential_client(&clients, org, client_b).await;
+
+    let server_a = ResourceServer {
+        client_id: client_a.into(),
+        allow_remote_resource_management: true,
+        enforcement: Enforcement::Enforcing,
+        strategy: Strategy::Unanimous,
+    };
+    let server_b = ResourceServer {
+        client_id: client_b.into(),
+        allow_remote_resource_management: true,
+        enforcement: Enforcement::Enforcing,
+        strategy: Strategy::Unanimous,
+    };
+    assert!(authz.enable(org, &server_a).await.unwrap());
+    assert!(authz.enable(org, &server_b).await.unwrap());
+
+    // 1. Unicode exact case-insensitive matching on query.name and query.uri.
+    let shared_scope_id = Uuid::now_v7();
+    let unicode_res_id = Uuid::now_v7();
+    let rev_a = authz.settings(client_a).await.unwrap().unwrap().revision;
+    assert_eq!(
+        authz
+            .apply(
+                client_a,
+                rev_a,
+                &[
+                    Change::AddScope(Scope {
+                        id: shared_scope_id,
+                        name: "read".into(),
+                        display_name: None,
+                        icon_uri: None,
+                    }),
+                    Change::AddResource(Resource {
+                        id: unicode_res_id,
+                        name: "Café".into(),
+                        display_name: None,
+                        kind: None,
+                        uris: vec!["/Cardápio/Café".into()],
+                        icon_uri: None,
+                        owner: Owner::Server,
+                        owner_managed_access: false,
+                        scopes: vec![shared_scope_id],
+                        attributes: Some(BTreeMap::new()),
+                    }),
+                ],
+            )
+            .await
+            .unwrap(),
+        Applied::Done
+    );
+    let (_, by_name) = authz
+        .resources(
+            client_a,
+            &ResourceQuery {
+                name: Some("café".into()),
+                ..ResourceQuery::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(by_name.len(), 1);
+    assert_eq!(by_name[0].id, unicode_res_id);
+    let (_, by_uri) = authz
+        .resources(
+            client_a,
+            &ResourceQuery {
+                uri: Some("/cardápio/café".into()),
+                ..ResourceQuery::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(by_uri.len(), 1);
+    assert_eq!(by_uri[0].id, unicode_res_id);
+
+    // 2. Cross-client UUID reuse immediately after client A is disabled (even
+    // if stale docs existed before cleanup): client B must not get Conflict.
+    assert!(authz.disable(client_a, None).await.unwrap());
+    // No-op disable on already-disabled client returns false without error.
+    assert!(!authz.disable(client_a, None).await.unwrap());
+
+    let rev_b = authz.settings(client_b).await.unwrap().unwrap().revision;
+    assert_eq!(
+        authz
+            .apply(
+                client_b,
+                rev_b,
+                &[Change::AddScope(Scope {
+                    id: shared_scope_id,
+                    name: "reused-read".into(),
+                    display_name: None,
+                    icon_uri: None,
+                })],
+            )
+            .await
+            .unwrap(),
+        Applied::Done
+    );
+
+    // 3. Copy-on-write apply() with >500 resources (520 docs) and a single
+    // DeleteScope touching all 520 resources, followed by lazy purge of >500
+    // dead-owner resources on a trivial Change::Server.
+    let member_id = Uuid::now_v7();
+    orgs.upsert_user(member_id, Some("cow@acme.test"), Some("Cow"))
+        .await
+        .unwrap();
+    orgs.add_member(
+        org,
+        member_id,
+        hekatekey_identity::role::Role::Member,
+        hekatekey_identity::role::MemberStatus::Active,
+    )
+    .await
+    .unwrap();
+
+    let mut bulk_changes = Vec::with_capacity(520);
+    for i in 0..520 {
+        bulk_changes.push(Change::AddResource(Resource {
+            id: Uuid::now_v7(),
+            name: format!("res-{i}"),
+            display_name: None,
+            kind: None,
+            uris: Vec::new(),
+            icon_uri: None,
+            owner: Owner::User(member_id),
+            owner_managed_access: false,
+            scopes: vec![shared_scope_id],
+            attributes: Some(BTreeMap::new()),
+        }));
+    }
+    let rev_b = authz.settings(client_b).await.unwrap().unwrap().revision;
+    assert_eq!(
+        authz.apply(client_b, rev_b, &bulk_changes).await.unwrap(),
+        Applied::Done
+    );
+    let (_, all_res) = authz
+        .resources(client_b, &ResourceQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(all_res.len(), 520);
+
+    // Deleting the scope removes it from all 520 resources via copy-on-write.
+    let rev_b = authz.settings(client_b).await.unwrap().unwrap().revision;
+    assert_eq!(
+        authz
+            .apply(client_b, rev_b, &[Change::DeleteScope(shared_scope_id)])
+            .await
+            .unwrap(),
+        Applied::Done
+    );
+    let (_, after_scope_del) = authz
+        .resources(client_b, &ResourceQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(after_scope_del.len(), 520);
+    assert!(after_scope_del.iter().all(|r| r.scopes.is_empty()));
+
+    // Remove the owner of all 520 resources; a trivial Change::Server must
+    // still succeed cleanly (bounded lazy purge) and read 0 resources.
+    orgs.remove_member(org, member_id).await.unwrap();
+    let rev_b = authz.settings(client_b).await.unwrap().unwrap().revision;
+    assert_eq!(
+        authz
+            .apply(
+                client_b,
+                rev_b,
+                &[Change::Server(ResourceServer {
+                    enforcement: Enforcement::Permissive,
+                    ..server_b.clone()
+                })],
+            )
+            .await
+            .unwrap(),
+        Applied::Done
+    );
+    let (_, after_owner_del) = authz
+        .resources(client_b, &ResourceQuery::default())
+        .await
+        .unwrap();
+    assert!(after_owner_del.is_empty());
+
+    // 4. Deleting the OAuth client triggers Job::AuthzServer and drains all 4
+    // authz_* collections after finish_due.
+    assert!(clients.delete(client_b).await.unwrap());
+    hekatekey_mongodb::work::finish_due(&test.db, Utc::now() + Duration::minutes(30))
+        .await
+        .unwrap();
+    for collection in [
+        "authz_servers",
+        "authz_scopes",
+        "authz_resources",
+        "authz_policies",
+    ] {
+        assert_eq!(
+            test.db
+                .collection::<Document>(collection)
+                .count_documents(doc! { "client_id": client_b })
+                .await
+                .unwrap(),
+            0,
+            "{collection} must be empty after OAuthClientStore::delete + finish_due"
+        );
+    }
+}
