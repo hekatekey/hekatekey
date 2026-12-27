@@ -29,6 +29,7 @@ use uuid::Uuid;
 use crate::credential_store::replace_password;
 use crate::member_names;
 use crate::password_reset_store::end_links_to_other_addresses;
+use crate::required_action_store::{demand, demand_defaults};
 use crate::session_store::{SignInsOf, NEXT_EVENT};
 
 pub struct PgScimStore {
@@ -350,6 +351,9 @@ pub(crate) async fn insert_membership(
     .execute(&mut **tx)
     .await
     .map_err(store_err)?;
+    demand_defaults(tx, org_id, user_id)
+        .await
+        .map_err(store_err)?;
     Ok(())
 }
 
@@ -610,6 +614,9 @@ impl ScimStore for PgScimStore {
                 }
             }
         };
+        demand(&mut tx, org_id, created.user_id, &write.required_actions)
+            .await
+            .map_err(store_err)?;
         upsert_external_id(
             &mut tx,
             "hekatekey_scim_user_external_ids",

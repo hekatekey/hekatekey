@@ -83,6 +83,7 @@ fn write(user_name: &str, email: &str) -> UserWrite {
         keep_passwords: 0,
         account_email: AccountEmail::Set(Some(email.into())),
         account_display_name: None,
+        required_actions: Vec::new(),
     }
 }
 

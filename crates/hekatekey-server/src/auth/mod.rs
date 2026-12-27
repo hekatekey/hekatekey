@@ -47,6 +47,7 @@ pub mod mail;
 pub mod mfa_routes;
 pub(crate) mod new_password;
 pub mod password_reset_routes;
+pub(crate) mod required_actions;
 pub mod routes;
 pub mod settings_routes;
 pub(crate) mod sign_in_name;

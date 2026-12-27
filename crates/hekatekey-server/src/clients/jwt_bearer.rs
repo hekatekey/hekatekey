@@ -95,6 +95,7 @@ use super::settings::{IssuerKeys, TrustedAssertionIssuer};
 use crate::auth::evidence::{self, Evidence};
 use crate::auth::federated::AMR_FEDERATED;
 use crate::auth::login_hardening::{self, ClientContext};
+use crate::auth::required_actions;
 use crate::auth::token_routes::{
     org_config, role_scopes, token_response, token_type_of, ClaimExtras, OAuthError, TokenConfig,
     TokenRequest, TokenResponse,
@@ -627,6 +628,12 @@ async fn jwt_bearer(
     {
         return Err(OAuthError::invalid_grant("the account is locked"));
     }
+    let demands = required_actions::demands(state, org_id, user_id)
+        .await
+        .map_err(|_| OAuthError::server("reading required actions", "lookup failed"))?;
+    if !demands.asked.is_empty() {
+        return Err(OAuthError::invalid_grant(required_actions::NOT_SET_UP));
+    }
 
     // Scopes: the role's, narrowed by the client's registration and the
     // request.
@@ -707,6 +714,8 @@ async fn jwt_bearer(
         .set_session_authentication(session.session_id, now, &[AMR_FEDERATED.to_string()])
         .await
         .map_err(|e| OAuthError::server("recording the session's authentication", e))?;
+    required_actions::record_not_asked(state, client_ctx, org_id, user_id, &demands.not_asked)
+        .await;
     let policy = config
         .settings
         .sessions

@@ -58,6 +58,7 @@ use crate::oauth_client::{
 };
 use crate::org_store::usable_email;
 use crate::password_rules::PasswordRules;
+use crate::required_actions::{RealmAction, RealmActions, RequiredAction};
 use crate::role::Role;
 use crate::saml::keycloak as saml_client;
 use crate::saml::keycloak_key::{active_key, ExportedKey, KEY_PROVIDER};
@@ -281,10 +282,24 @@ pub struct RealmExport {
     pub identity_providers: Vec<Value>,
     pub smtp_server: BTreeMap<String, Value>,
     pub authentication_flows: Vec<FlowExport>,
+    pub required_actions: Vec<RequiredActionExport>,
     pub components: BTreeMap<String, Vec<Value>>,
     /// Everything else, by its Keycloak name.
     #[serde(flatten)]
     pub rest: Map<String, Value>,
+}
+
+/// Keycloak's `RequiredActionProviderRepresentation`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RequiredActionExport {
+    pub alias: String,
+    pub provider_id: Option<String>,
+    pub name: Option<String>,
+    pub enabled: bool,
+    pub default_action: bool,
+    pub priority: i32,
+    pub config: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -647,6 +662,9 @@ pub struct PlannedUser {
     pub totp_secret_base32: Option<Zeroizing<String>>,
     /// The directory entry the user comes from.
     pub directory: Option<PlannedLink>,
+    /// What the user must do before signing in, when the import makes them a
+    /// member.
+    pub required_actions: Vec<RequiredAction>,
 }
 
 impl std::fmt::Debug for PlannedUser {
@@ -687,6 +705,7 @@ pub struct ImportPlan {
     pub display_name: String,
     pub organization_settings: OrganizationSettingsPatch,
     pub global_settings: GlobalSettingsPatch,
+    pub required_actions: Vec<RealmAction>,
     /// Its client scopes; `None` leaves them to the first use of the realm.
     pub scopes: Option<Vec<NewScope>>,
     /// The configuration of its user profile, when it is not Keycloak's.
@@ -849,7 +868,16 @@ pub fn plan_import(
         );
     }
     let directories = plan_directories(export, &mut report);
-    let users = plan_users(export, options, &groups, &directories, &mut report);
+    let required_actions = plan_required_actions(export, &mut report);
+    let actions = RealmActions::new(required_actions.clone());
+    let users = plan_users(
+        export,
+        options,
+        &groups,
+        &directories,
+        &actions,
+        &mut report,
+    );
     let service_accounts = plan_service_accounts(export, &groups, &mut report);
     ImportPlan {
         realm,
@@ -857,6 +885,7 @@ pub fn plan_import(
         display_name,
         organization_settings,
         global_settings,
+        required_actions,
         scopes: None,
         user_profile: None,
         identity_providers: Vec::new(),
@@ -2036,6 +2065,144 @@ fn plan_directories(export: &RealmExport, report: &mut Report) -> Vec<PlannedDir
     directories
 }
 
+/// The realm's required actions. One this server does not have is reported:
+/// nobody will be asked for it.
+fn plan_required_actions(export: &RealmExport, report: &mut Report) -> Vec<RealmAction> {
+    const SUBJECT: &str = "realm.requiredActions";
+    let mut actions = Vec::new();
+    let mut absent = Vec::new();
+    for exported in &export.required_actions {
+        let provider = exported.provider_id.as_deref().unwrap_or(&exported.alias);
+        let known = RequiredAction::parse(&exported.alias);
+        let Some(action) = known.filter(|action| action.alias() == provider) else {
+            if exported.enabled {
+                absent.push(match exported.default_action {
+                    true => format!("{} (a default action)", exported.alias),
+                    false => exported.alias.clone(),
+                });
+            }
+            continue;
+        };
+        if !exported.config.is_empty() {
+            report.push(
+                Severity::Unmapped,
+                SUBJECT,
+                format!(
+                    "the configuration of {} is not carried over",
+                    exported.alias
+                ),
+            );
+        }
+        if exported.default_action && !action.can_be_demanded() {
+            report.push(
+                Severity::Unmapped,
+                SUBJECT,
+                format!("{} cannot be a default action here", exported.alias),
+            );
+        }
+        let initial = RealmAction::initial(action);
+        actions.push(RealmAction {
+            action,
+            name: exported.name.clone().unwrap_or(initial.name),
+            enabled: exported.enabled,
+            default_action: exported.default_action && action.can_be_demanded(),
+            priority: exported.priority,
+        });
+    }
+    if !absent.is_empty() {
+        report.push(
+            Severity::Unmapped,
+            SUBJECT,
+            format!("actions this server does not have: {}", absent.join(", ")),
+        );
+    }
+    actions
+}
+
+/// Whether `action` is one a user of `directory` can never do here: the
+/// directory keeps their credentials, and their name and email.
+fn is_directorys(
+    action: RequiredAction,
+    user: &UserExport,
+    email: Option<&str>,
+    directory: &PlannedDirectory,
+) -> bool {
+    if action.changes_credentials() {
+        return action != RequiredAction::UpdatePassword || !directory.takes_passwords;
+    }
+    let has = |text: Option<&str>| text.is_some_and(|text| !text.trim().is_empty());
+    let complete = has(email) && has(user.first_name.as_deref()) && has(user.last_name.as_deref());
+    action == RequiredAction::UpdateProfile && !directory.unsynced && !complete
+}
+
+/// What `user` must do before signing in; what is left out is reported.
+fn required_actions(
+    user: &UserExport,
+    subject: &str,
+    actions: &RealmActions,
+    email: Option<&str>,
+    directory: Option<&PlannedDirectory>,
+    report: &mut Report,
+) -> Vec<RequiredAction> {
+    let mut demanded = Vec::new();
+    let (mut left_out, mut disabled) = (Vec::new(), Vec::new());
+    let (mut impossible, mut waiting) = (Vec::new(), Vec::new());
+    let theirs = |action| directory.is_some_and(|from| is_directorys(action, user, email, from));
+    let gives_email = user.required_actions.iter().any(|alias| {
+        RequiredAction::parse(alias) == Some(RequiredAction::UpdateProfile)
+            && !theirs(RequiredAction::UpdateProfile)
+    });
+    let no_credentials = directory.is_none()
+        && !user.federated_identities.is_empty()
+        && user.credentials.iter().all(|own| own.kind != "password");
+    for alias in &user.required_actions {
+        match RequiredAction::parse(alias).filter(|action| action.can_be_demanded()) {
+            None => left_out.push(alias.as_str()),
+            Some(action) if demanded.contains(&action) => {}
+            Some(RequiredAction::VerifyEmail) if email.is_none() && !gives_email => {
+                impossible.push(alias.as_str())
+            }
+            Some(action) if theirs(action) => impossible.push(alias.as_str()),
+            Some(action) => {
+                if !actions.get(action).enabled {
+                    disabled.push(alias.as_str());
+                } else if no_credentials && action.changes_credentials() {
+                    waiting.push(alias.as_str());
+                }
+                demanded.push(action);
+            }
+        }
+    }
+    for (severity, aliases, what) in [
+        (
+            Severity::Unmapped,
+            left_out,
+            "required actions not carried over",
+        ),
+        (
+            Severity::Unmapped,
+            impossible,
+            "required actions not carried over, which the user could never do: their directory \
+             keeps what they change, or there is no email to verify",
+        ),
+        (
+            Severity::Changed,
+            disabled,
+            "required actions the realm has disabled, asked only if it enables them",
+        ),
+        (
+            Severity::Changed,
+            waiting,
+            "required actions asked once the user has a password or passkey here",
+        ),
+    ] {
+        if !aliases.is_empty() {
+            report.push(severity, subject, format!("{what}: {}", aliases.join(", ")));
+        }
+    }
+    demanded
+}
+
 /// The roles of an export that are, or contain, one of `realm-management`'s.
 /// A role is one client's, or (`None`) the realm's.
 struct AdminReach(BTreeSet<(Option<String>, String)>);
@@ -2134,6 +2301,7 @@ fn plan_users(
     options: &ImportOptions,
     groups: &[PlannedGroup],
     directories: &[PlannedDirectory],
+    actions: &RealmActions,
     report: &mut Report,
 ) -> Vec<PlannedUser> {
     let mut users: Vec<PlannedUser> = Vec::new();
@@ -2175,16 +2343,6 @@ fn plan_users(
                 format!(
                     "{raw} is used by another user of the realm: imported without an email, so \
                      the user signs in by user name and cannot reset the password by email"
-                ),
-            );
-        }
-        if !user.required_actions.is_empty() {
-            report.push(
-                Severity::Unmapped,
-                subject.clone(),
-                format!(
-                    "required actions not carried over: {}",
-                    user.required_actions.join(", ")
                 ),
             );
         }
@@ -2230,6 +2388,9 @@ fn plan_users(
         let link = directory.and_then(|directory| {
             directory.link(&user.attributes, &user_groups, &realm_roles, &client_roles)
         });
+        let from = directory.filter(|_| link.is_some());
+        let required_actions =
+            required_actions(user, &subject, actions, email.as_deref(), from, report);
         let mut password_hash = None;
         let mut totp_secret_base32 = None;
         if federated.is_some() && link.is_none() {
@@ -2335,6 +2496,7 @@ fn plan_users(
             password_hash,
             totp_secret_base32,
             directory: link,
+            required_actions,
         });
     }
     users
@@ -2824,6 +2986,70 @@ mod tests {
         assert_eq!(plan.directories.len(), 1);
         assert!(!plan.directories[0].component.flag("trustEmail"));
         assert!(said("trustEmail") > 0);
+    }
+
+    #[test]
+    fn what_a_user_could_never_do_is_not_demanded() {
+        let user = |name: &str, more: serde_json::Value| {
+            let mut user = serde_json::json!({
+                "username": name, "email": format!("{name}@x.test"),
+                "firstName": "A", "lastName": "B",
+                "requiredActions": ["UPDATE_PASSWORD", "UPDATE_PROFILE", "VERIFY_EMAIL"],
+                "attributes": { "LDAP_ID": [name], "LDAP_ENTRY_DN": ["uid=x,dc=test"] },
+            });
+            for (key, value) in more.as_object().unwrap() {
+                user[key] = value.clone();
+            }
+            user
+        };
+        let corp = |mode: &str| {
+            serde_json::json!({ "id": mode, "name": mode, "providerId": "ldap", "config": {
+                "connectionUrl": ["ldaps://ldap.test"], "usersDn": ["dc=test"],
+                "authType": ["none"], "editMode": [mode],
+            }})
+        };
+        let provider = serde_json::json!([{ "identityProvider": "x", "userId": "1" }]);
+        let e = export(serde_json::json!({
+            "realm": "test",
+            "users": [
+                user("own", serde_json::json!({})),
+                user("read", serde_json::json!({ "federationLink": "READ_ONLY" })),
+                user("written", serde_json::json!({
+                    "federationLink": "WRITABLE", "lastName": null
+                })),
+                user("nowhere", serde_json::json!({
+                    "email": null, "requiredActions": ["VERIFY_EMAIL"]
+                })),
+                user("asked", serde_json::json!({ "email": null })),
+                user("linked", serde_json::json!({ "federatedIdentities": provider })),
+            ],
+            "components": { "org.keycloak.storage.UserStorageProvider":
+                [corp("READ_ONLY"), corp("WRITABLE")] },
+        }));
+        let plan = plan_import(&e, &ImportOptions::default(), &mut || "x".to_string());
+        use RequiredAction::{UpdatePassword, UpdateProfile, VerifyEmail};
+        let all = [UpdatePassword, UpdateProfile, VerifyEmail];
+        let demanded: Vec<_> = plan
+            .users
+            .iter()
+            .map(|u| u.required_actions.clone())
+            .collect();
+        assert_eq!(demanded[0], all);
+        assert_eq!(demanded[1], [UpdateProfile, VerifyEmail]);
+        assert_eq!(demanded[2], [UpdatePassword, VerifyEmail]);
+        assert!(demanded[3].is_empty());
+        assert_eq!(demanded[4], all);
+        assert_eq!(demanded[5], all);
+        let said = |name: &str, what: &str| {
+            let subject = format!("user:{name}");
+            let mut findings = plan.findings.iter().filter(|f| f.subject == subject);
+            findings.any(|f| f.message.contains(what))
+        };
+        for name in ["read", "written", "nowhere"] {
+            assert!(said(name, "could never do"), "{name}: {:?}", plan.findings);
+        }
+        assert!(said("linked", "once the user has a password"));
+        assert!(!said("own", "required actions"));
     }
 
     #[test]

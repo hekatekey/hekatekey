@@ -136,21 +136,44 @@ impl Evidence {
         }))
     }
 
-    /// What the open session `session_id` of `user_id` still proves; `None`
-    /// once something ended the sign-ins its own is one of. The session goes
-    /// on, but how the account signs in is not changed from it.
+    /// What the open session `session_id` of `user_id` still proves, in its
+    /// own organization and in `target_org` when given; `None` once the
+    /// session is no longer active or something ended the sign-ins its own is
+    /// one of. The session goes on, but how the account signs in is not
+    /// changed from it.
     pub(crate) async fn by_session(
         state: &HekatekeyState,
         user_id: Uuid,
         session_id: Uuid,
+        target_org: Option<Uuid>,
     ) -> Result<Option<Self>, ApiError> {
-        let session = state.sessions.get_session(session_id).await;
-        let session = session.map_err(|e| internal_error("reading the session", e))?;
+        let session = match state.sessions.get_session(session_id).await {
+            Ok(session) => session,
+            Err(e) if e.is_not_found() => return Ok(None),
+            Err(e) => return Err(internal_error("reading the session", e)),
+        };
+        let now = Utc::now();
+        if session.user_id != user_id
+            || session.revoked_at.is_some()
+            || session.expires_at <= now
+            || session.idle_expires_at.is_some_and(|idle| idle <= now)
+        {
+            return Ok(None);
+        }
         // Read first: one set after that is an event the check below finds.
         let password_set_at = password_set_at(state, user_id).await?;
         let proof = Proof::by_session(&session);
-        let access = access(state, user_id, Some(session.org_id)).await?;
-        Ok(proof.holds(&access, password_set_at).then_some(Self {
+        let origin = access(state, user_id, Some(session.org_id)).await?;
+        if !proof.holds(&origin, password_set_at) {
+            return Ok(None);
+        }
+        if let Some(target_org) = target_org.filter(|org| *org != session.org_id) {
+            let target = access(state, user_id, Some(target_org)).await?;
+            if !proof.holds(&target, password_set_at) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Self {
             began_at: proof.began_at,
             password_set_at,
             provider: None,
@@ -184,7 +207,7 @@ impl Evidence {
         self.began_at
     }
 
-    fn proof(&self) -> Proof {
+    pub(crate) fn proof(&self) -> Proof {
         Proof {
             began_at: self.began_at,
             password: Some(self.password()),

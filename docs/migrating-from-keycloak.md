@@ -250,13 +250,19 @@ import never takes an email away.
   (there is no way to add custom claims to tokens yet).
 - Identity providers, custom authentication flows, SMTP
   settings (an export masks the password: write the realm's `smtpServer` with
-  the Admin API, see [Mail](configuration.md#mail-of-an-organization)), user required actions and linked
-  identity-provider accounts.
+  the Admin API, see [Mail](configuration.md#mail-of-an-organization)) and
+  linked identity-provider accounts.
   When you create the [identity providers](configuration.md#identity-providers)
   again: X needs OAuth 2.0 credentials, `private_key_jwt` is not offered, a
   GitHub Enterprise Server or a GitLab of your own needs `confirmsEmails` for
   its emails to link accounts, and applications that read stored tokens must be
   named in `tokenReaders`.
+- Required actions this server does not have, in the realm or on a user, and
+  the `config` of any; and on a user, one that user could never do, because
+  their directory keeps what it changes or they have no email to verify. The
+  others come with the realm: which are enabled, by
+  default and in what order, and what each new member still has to do. An
+  import again demands nothing of someone who is a member already.
 - Deployment-wide settings, unless `--apply-global-settings`.
 - Keycloak's `defaultSignatureAlgorithm` when set to an algorithm Hekatekey
   does not sign with (such as `RS512` or `ES384`); supported values (`RS256`,
@@ -317,6 +323,11 @@ in Hekatekey since the last import: the import remembers a fingerprint of the
 hash it wrote and replaces only a credential still equal to it. An existing
 TOTP enrollment is kept, and an account a platform operator disabled stays so.
 Masked secrets are not regenerated on a re-run.
+
+Who signs in does not wait for an import, however long it takes: until it ends
+they see the accounts as they were. Only as it ends do the accounts it disables
+or gives another password wait, and sign-ins to them still in progress start
+over. Changes to the members by other means wait for the whole import.
 
 Who signs in does not wait for an import, however long it takes: until it ends
 they see the accounts as they were. Only as it ends do the accounts it disables

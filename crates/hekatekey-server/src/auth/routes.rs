@@ -33,6 +33,7 @@ use hekatekey_identity::password_policy::{
     PasswordPolicyViolation,
 };
 use hekatekey_identity::refresh::FamilyRevocationReason;
+use hekatekey_identity::required_actions::RequiredAction;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::rules;
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
@@ -46,6 +47,7 @@ use uuid::Uuid;
 use super::evidence::{self, Evidence, Held};
 use super::login_hardening::{self, record_action, ClientContext};
 use super::new_password::{self, Holder};
+use super::required_actions;
 use super::{
     clear_session_cookie, cookie_session_id, format_api_key, is_same_origin, session_cookie,
     CurrentUser, HekatekeyState, Principal, SignupPolicy,
@@ -606,8 +608,8 @@ pub(crate) struct NewSession {
 
 /// Start a session for `user_id` in `org_id`, with that organization's
 /// session lifetime. It ends as if it had started when the user signed in; a
-/// sign-in too old for the organization is refused, and one that has ended
-/// ([`evidence`]).
+/// sign-in too old for the organization is refused, one that has ended
+/// ([`evidence`]), and that of a member with required actions to do there.
 pub(crate) async fn start_session(
     auth: &HekatekeyState,
     user_id: Uuid,
@@ -644,6 +646,7 @@ pub(crate) async fn try_start_session(
     let limits = lifetimes
         .session_since(remember_me, signed_in.since(), Utc::now())
         .ok_or_else(sign_in_again)?;
+    let not_asked = required_actions::require_none(auth, org_id, user_id).await?;
     // The address comes from `ClientContext`, which only believes a
     // forwarded-for header when the TCP peer is a trusted proxy — see
     // `super::client_ip`.
@@ -668,6 +671,7 @@ pub(crate) async fn try_start_session(
         .set_session_authentication(session.session_id, signed_in.auth_time, &signed_in.amr)
         .await
         .map_err(|e| platform("recording the session's authentication", e))?;
+    required_actions::record_not_asked(auth, client, org_id, user_id, &not_asked).await;
     Ok(Some(NewSession {
         session_id: session.session_id,
         cookie: session_cookie(
@@ -1231,6 +1235,8 @@ pub async fn change_password(
             }
         }
     }
+    let done = RequiredAction::UpdatePassword;
+    required_actions::completed_or_log(auth, &client, user.org_id, user.user_id, done).await;
     tracing::info!(
         user_id = %user.user_id,
         revoked_sessions = revoked,
@@ -1625,24 +1631,27 @@ pub async fn leave_organization(
     } else {
         active_organizations(auth, user.user_id).await?
     };
-    // Signed out when nothing is left, or what is left wants a new sign-in.
+    // Signed out when nothing is left, or all that is left wants something of
+    // them first.
     let mut next = None;
-    if let Some(first) = remaining.first() {
-        let lifetimes = &auth
-            .org_settings(first.organization_id)
-            .await?
-            .tokens
-            .sessions;
-        let org_id = first.organization_id;
+    for organization in &remaining {
+        let org_id = organization.organization_id;
+        let settings = auth.org_settings(org_id).await?;
+        let lifetimes = &settings.tokens.sessions;
         let usable = signed_in.require_usable(auth, user.user_id, Some(org_id), lifetimes);
         match usable.await {
-            Ok(()) => {
-                let session =
-                    try_start_session(auth, user.user_id, org_id, &client, &signed_in).await?;
-                next = session.map(|session| (org_id, session));
-            }
-            Err(refused) if refused.status() == StatusCode::FORBIDDEN => {}
+            Ok(()) => {}
+            Err(refused) if refused.status() == StatusCode::FORBIDDEN => continue,
             Err(failed) => return Err(failed),
+        }
+        let asked = required_actions::outstanding(auth, org_id, user.user_id).await?;
+        if !asked.is_empty() {
+            continue;
+        }
+        let session = try_start_session(auth, user.user_id, org_id, &client, &signed_in).await?;
+        if let Some(session) = session {
+            next = Some((org_id, session));
+            break;
         }
     }
     let Some((org_id, session)) = next else {
@@ -1948,7 +1957,7 @@ const INVITED_SIGN_IN_AGAIN: &str = "your sign-in is too old to accept \
         (status = 202, description = "Joined; a second factor is required to sign in", body = super::mfa_routes::MfaChallengeResponse),
         (status = 400, description = "Invalid, expired or already used invitation", body = ErrorResponse),
         (status = 401, description = "Wrong password for the existing account", body = ErrorResponse),
-        (status = 403, description = "Signed in as a different email, or the existing account is disabled; with the code `sign_in_again` the sign-in has ended: the invitation is still valid, and is accepted after another one", body = ErrorResponse),
+        (status = 403, description = "Signed in as a different email, or the existing account is disabled; with the code `joined_action_required`, joined, and the organization asks for something before the first sign-in to it; with the code `sign_in_again` the sign-in has ended: the invitation is still valid, and is accepted after another one", body = ErrorResponse),
     )
 )]
 pub async fn accept_invitation(
@@ -2077,6 +2086,18 @@ pub async fn accept_invitation(
     };
 
     let org_id = invitation.org_id;
+    // They joined; a session waits for what the organization asks first, and
+    // the one they have stays.
+    let asked = required_actions::outstanding(auth, org_id, user_id).await?;
+    if !asked.is_empty() {
+        let mut refused = forbidden(format!(
+            "you joined the organization. Before you sign in to it, it asks you to complete {}: \
+             sign in through one of its applications",
+            required_actions::aliases(&asked)
+        ));
+        refused.code = Some(crate::JOINED_ACTION_REQUIRED);
+        return Err(refused);
+    }
     // Asked again now that they are a member: a sign-in that ended meanwhile
     // starts no session, and they sign in again to the organization joined.
     let session = start_session(auth, user_id, org_id, &client, &signed_in_by).await?;

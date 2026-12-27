@@ -67,6 +67,7 @@ use super::interaction::{self, sha256_hex};
 use super::params::Params;
 use super::resources::settings_of;
 use crate::auth::login_hardening::{self, ClientContext};
+use crate::auth::required_actions;
 use crate::auth::routes::{try_start_session, SignedIn};
 use crate::auth::token_routes::{parse_token_form, token_config, OAuthError, TokenRequest};
 use crate::auth::{cookie_value, HekatekeyState};
@@ -919,6 +920,13 @@ pub(crate) async fn device_code_grant(
         .await
         .map_err(|e| OAuthError::server("consuming a device authorization", e))?
         .ok_or_else(|| OAuthError::invalid_grant("the device_code was already used"))?;
+    // The organization may have demanded something since the approval.
+    let asked = required_actions::outstanding(state, grant.org_id, grant.user_id)
+        .await
+        .map_err(|_| OAuthError::server("reading required actions", "lookup failed"))?;
+    if !asked.is_empty() {
+        return Err(OAuthError::invalid_grant(required_actions::NOT_SET_UP));
+    }
     let openid = grant.scopes.iter().any(|s| s == "openid");
     let offline = grant.scopes.iter().any(|s| s == "offline_access");
     let (response, _, _) = super::code_grant::issue_user_grant(

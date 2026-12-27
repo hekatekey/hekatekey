@@ -21,6 +21,7 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::password_reset_store::end_links_to_other_addresses;
+use crate::required_action_store::demand_defaults;
 use crate::session_store::SignInsOf;
 use crate::{member_names, owners};
 
@@ -405,6 +406,9 @@ impl OrganizationStore for PgOrganizationStore {
         .fetch_one(&mut *tx)
         .await
         .map_err(db_err)?;
+        demand_defaults(&mut tx, org_id, user_id)
+            .await
+            .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
 
         membership_from_row(&row)

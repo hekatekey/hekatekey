@@ -28,7 +28,7 @@ use crate::auth::federated::vouched_by_directory;
 use crate::auth::login_hardening::{self, ClientContext, OverLimit};
 use crate::auth::routes::SignedIn;
 use crate::auth::token_routes::{OAuthError, TokenRequest};
-use crate::auth::{mfa_routes, new_password, routes, sign_in_name};
+use crate::auth::{mfa_routes, new_password, required_actions, routes, sign_in_name};
 use crate::clients::authenticator::AuthenticatedClient;
 use crate::ldap::sign_in::{self, Checked, Verified};
 use crate::{ApiError, HekatekeyState};
@@ -165,7 +165,7 @@ pub(crate) async fn password_grant(
             .await
             .map_err(failed)?
     {
-        let error = OAuthError::invalid_grant("Account is not fully set up");
+        let error = OAuthError::invalid_grant(required_actions::NOT_SET_UP);
         return Err(refused("password_expired", error).await);
     }
     // The password may have been replaced while it was being checked.
@@ -173,6 +173,11 @@ pub(crate) async fn password_grant(
     let Some(held) = held.map_err(failed)? else {
         return Err(refused("signed_out", wrong_credentials()).await);
     };
+    let asked = required_actions::outstanding(state, org_id, user.user_id).await;
+    if !asked.map_err(failed)?.is_empty() {
+        let error = OAuthError::invalid_grant(required_actions::NOT_SET_UP);
+        return Err(refused("required_actions", error).await);
+    }
 
     let mut authentication = SignedIn::by_password(method, held);
     if federated_org.is_some() {

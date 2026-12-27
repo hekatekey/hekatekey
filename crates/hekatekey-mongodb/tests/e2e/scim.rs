@@ -44,6 +44,7 @@ fn write(user_name: &str, email: Option<&str>) -> UserWrite {
         keep_passwords: 0,
         account_email: AccountEmail::Set(email.map(str::to_string)),
         account_display_name: None,
+        required_actions: Vec::new(),
     }
 }
 

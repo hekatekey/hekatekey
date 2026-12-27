@@ -6,6 +6,8 @@ use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::role::Role;
 use tracing::Instrument;
 
+use crate::auth::required_actions::{outstanding, NOT_SET_UP};
+
 /// Maximum interval between background CIBA delivery passes.
 pub const CIBA_DELIVERY_TICK: StdDuration = StdDuration::from_secs(2);
 /// Maximum due ping/push deliveries claimed per batch.
@@ -38,7 +40,9 @@ pub struct CibaDeliveryReport {
 /// Whether `session` satisfies what `request` asks of the approver's
 /// authentication: the right user, and a second factor when its
 /// `acr_values` ask for one and the user has one; and whether it can start the
-/// session of the approval, which `signed_in` stands for.
+/// session of the approval, which `signed_in` stands for. Nobody
+/// decides before doing what the organization demands: signing in again asks
+/// for it.
 pub(super) async fn session_fits(
     state: &HekatekeyState,
     request: &BackchannelRequest,
@@ -46,6 +50,10 @@ pub(super) async fn session_fits(
     signed_in: &SignedIn,
 ) -> Result<bool, ApiError> {
     if session.user_id != request.user_id {
+        return Ok(false);
+    }
+    let asked = outstanding(state, request.org_id, request.user_id).await?;
+    if !asked.is_empty() {
         return Ok(false);
     }
     let wants_two_factor = !request.parameters.acr_values.is_empty()
@@ -867,6 +875,13 @@ pub(super) async fn issue(
         proof,
         push_auth_req_id,
     } = input;
+    // The organization may have demanded something since the approval.
+    let asked = outstanding(state, grant.org_id, grant.user_id)
+        .await
+        .map_err(|_| OAuthError::server("reading required actions", "lookup failed"))?;
+    if !asked.is_empty() {
+        return Err(OAuthError::invalid_grant(NOT_SET_UP));
+    }
     let offline = grant.scopes.iter().any(|s| s == "offline_access");
     super::super::code_grant::issue_user_grant(
         state,

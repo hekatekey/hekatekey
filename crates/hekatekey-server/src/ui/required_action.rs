@@ -22,12 +22,14 @@
 //!   `interruptionResponse`), and deleting the account ends on an
 //!   "account deleted" page with no redirect (`DeleteAccount.processAction`).
 //!
-//! Hekatekey has no per-realm required-action configuration: every action
-//! below is enabled, and none is enforced (a user always may cancel).
+//! An action the organization demands ([`crate::auth::required_actions`])
+//! has the same page, before there is a session and with no way to cancel;
+//! one it has disabled ends `error`.
+//!
 //! `CONFIGURE_TOTP` sets up the one authenticator a Hekatekey account has:
-//! with one already set up it ends `error`. `VERIFY_EMAIL` succeeds at
-//! once for a verified address and ends `error` otherwise (Hekatekey sends
-//! no verification email yet).
+//! with one already set up it ends `error`, or is done if it was demanded.
+//! `VERIFY_EMAIL` is done at once for a verified address; otherwise the page
+//! asks for a code sent to it, where Keycloak sends a link.
 
 use axum::body::Bytes;
 use axum::extract::{Query, State};
@@ -37,29 +39,34 @@ use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::mfa::{otpauth_url_for, SecondFactorCode};
 use hekatekey_identity::org_store::User;
+use hekatekey_identity::required_actions::RequiredAction;
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
 use hekatekey_identity::webauthn::{
     build_registration_options, generate_challenge, normalize_label, verify_registration,
     NewWebAuthnCredential, RegistrationResponse, WebAuthnChallengeKind,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use crate::auth::evidence::Evidence;
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::new_password::{self, Holder};
+use crate::auth::required_actions;
 use crate::auth::HekatekeyState;
 use crate::keycloak::account;
 use crate::ldap::password::{self, Keeper};
 use crate::oauth::authorize::{self, AuthorizationRequest, Flow, InteractionQuery, Step};
 use crate::oauth::interaction::{self, Interaction};
 use crate::oauth::pages;
+use crate::ui::email_code::{self, Unverified};
 use crate::ui::templates::Page;
 use crate::ApiError;
 
 /// Keycloak's `Constants.KC_ACTION_MAX_AGE`, in seconds.
 pub const KC_ACTION_MAX_AGE: i64 = 300;
+
+/// Tries an account has in an hour at the first code of a new authenticator.
+const TOTP_TRIES: u32 = 10;
 
 /// The page's path.
 const PATH: &str = "/login/action";
@@ -68,89 +75,30 @@ const PATH: &str = "/login/action";
 /// (`TermsAndConditions.USER_ATTRIBUTE`).
 const TERMS_ATTRIBUTE: &str = "terms_and_conditions";
 
-/// A required action a client may initiate, by its Keycloak alias.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RequiredAction {
-    UpdatePassword,
-    UpdateProfile,
-    VerifyEmail,
-    ConfigureTotp,
-    WebAuthnRegister,
-    TermsAndConditions,
-    DeleteAccount,
+/// The known action `request` initiates, if any.
+pub(crate) fn requested(request: &AuthorizationRequest) -> Option<RequiredAction> {
+    request.kc_action.as_deref().and_then(RequiredAction::parse)
 }
 
-impl RequiredAction {
-    pub const ALL: [RequiredAction; 7] = [
-        RequiredAction::UpdatePassword,
-        RequiredAction::UpdateProfile,
-        RequiredAction::VerifyEmail,
-        RequiredAction::ConfigureTotp,
-        RequiredAction::WebAuthnRegister,
-        RequiredAction::TermsAndConditions,
-        RequiredAction::DeleteAccount,
-    ];
+fn older_than(auth_time: DateTime<Utc>, max_age: i64, now: DateTime<Utc>) -> bool {
+    auth_time + Duration::seconds(max_age) < now
+}
 
-    /// Keycloak's alias (`UserModel.RequiredAction`, `DeleteAccount.PROVIDER_ID`).
-    pub fn alias(self) -> &'static str {
-        match self {
-            RequiredAction::UpdatePassword => "UPDATE_PASSWORD",
-            RequiredAction::UpdateProfile => "UPDATE_PROFILE",
-            RequiredAction::VerifyEmail => "VERIFY_EMAIL",
-            RequiredAction::ConfigureTotp => "CONFIGURE_TOTP",
-            RequiredAction::WebAuthnRegister => "webauthn-register",
-            RequiredAction::TermsAndConditions => "TERMS_AND_CONDITIONS",
-            RequiredAction::DeleteAccount => "delete_account",
-        }
+/// Whether a sign-in at `auth_time` is too old to run `action` now: Keycloak's
+/// `maxAuthAge`, which for a password change the password rules of `org_id`
+/// may set.
+pub(crate) async fn needs_login(
+    state: &HekatekeyState,
+    action: RequiredAction,
+    org_id: Uuid,
+    auth_time: DateTime<Utc>,
+) -> Result<bool, ApiError> {
+    let mut max_age = KC_ACTION_MAX_AGE;
+    if action == RequiredAction::UpdatePassword {
+        let settings = state.org_settings(org_id).await?;
+        max_age = settings.password_rules.max_auth_age().unwrap_or(max_age);
     }
-
-    /// The action an alias names (exactly, as Keycloak looks it up).
-    pub fn parse(alias: &str) -> Option<RequiredAction> {
-        Self::ALL.into_iter().find(|action| action.alias() == alias)
-    }
-
-    /// The known action `request` initiates, if any.
-    pub fn requested(request: &AuthorizationRequest) -> Option<RequiredAction> {
-        request.kc_action.as_deref().and_then(Self::parse)
-    }
-
-    /// Whether the action sets how the account signs in, which a federated
-    /// session may not do (see [`crate::auth::federated`]).
-    fn changes_credentials(self) -> bool {
-        matches!(
-            self,
-            RequiredAction::UpdatePassword
-                | RequiredAction::ConfigureTotp
-                | RequiredAction::WebAuthnRegister
-        )
-    }
-
-    /// Whether a sign-in at `auth_time` is too old to run the action now.
-    pub fn needs_recent_login(self, auth_time: DateTime<Utc>, now: DateTime<Utc>) -> bool {
-        self.older_than(auth_time, KC_ACTION_MAX_AGE, now)
-    }
-
-    fn older_than(self, auth_time: DateTime<Utc>, max_age: i64, now: DateTime<Utc>) -> bool {
-        auth_time + Duration::seconds(max_age) < now
-    }
-
-    /// [`Self::needs_recent_login`], with the `maxAuthAge` of the password
-    /// rules of `org_id` for a password change.
-    pub(crate) async fn needs_login(
-        self,
-        state: &HekatekeyState,
-        org_id: Uuid,
-        auth_time: DateTime<Utc>,
-    ) -> Result<bool, ApiError> {
-        let now = Utc::now();
-        if self == RequiredAction::UpdatePassword {
-            let settings = state.org_settings(org_id).await?;
-            if let Some(max_age) = settings.password_rules.max_auth_age() {
-                return Ok(self.older_than(auth_time, max_age, now));
-            }
-        }
-        Ok(self.needs_recent_login(auth_time, now))
-    }
+    Ok(older_than(auth_time, max_age, Utc::now()))
 }
 
 /// The action's step, while the request initiates a known one that has no
@@ -162,7 +110,7 @@ pub(crate) fn pending(
     org_id: Uuid,
     session_id: Option<Uuid>,
 ) -> Option<Step> {
-    let action = RequiredAction::requested(&flow.request)?;
+    let action = requested(&flow.request)?;
     // Without an interaction, a live session signed its user in: the page
     // starts one.
     let interaction = flow.interaction.as_ref();
@@ -175,6 +123,7 @@ pub(crate) fn pending(
     }
     Some(Step::RequiredAction {
         action,
+        demanded: false,
         user_id,
         org_id,
     })
@@ -194,35 +143,31 @@ pub(crate) fn password_expired(
     }
     Step::RequiredAction {
         action: RequiredAction::UpdatePassword,
+        demanded: false,
         user_id,
         org_id,
     }
 }
 
-/// Whether the client asked for `action`, rather than this server.
-fn initiated(interaction: &Interaction, action: RequiredAction) -> bool {
-    RequiredAction::requested(&interaction.state.request) == Some(action)
+/// Whether `action` is the one credential change open to a user signed in
+/// with a directory's password: that password, which opens no other
+/// organization.
+pub(crate) async fn directory_password(
+    state: &HekatekeyState,
+    action: RequiredAction,
+    directory_user: Option<Uuid>,
+) -> Result<bool, ApiError> {
+    match directory_user.filter(|_| action == RequiredAction::UpdatePassword) {
+        Some(user_id) => Ok(!matches!(
+            password::keeper(state, user_id).await?,
+            Keeper::ReadOnly
+        )),
+        None => Ok(false),
+    }
 }
 
-/// Answer a requested credential change with `error` instead of showing its
-/// page: the sign-in is an identity provider's word, which holds in one
-/// organization, and the account's credentials open all of them. Except the
-/// password of `directory_user`, signed in with it: that one opens no other.
-pub(crate) async fn refuse_credential_change(
-    state: &HekatekeyState,
-    flow: &mut Flow,
-    directory_user: Option<Uuid>,
-) -> Result<(), crate::ApiError> {
-    if !RequiredAction::requested(&flow.request).is_some_and(RequiredAction::changes_credentials) {
-        return Ok(());
-    }
-    if let (Some(RequiredAction::UpdatePassword), Some(user_id)) =
-        (RequiredAction::requested(&flow.request), directory_user)
-    {
-        if !matches!(password::keeper(state, user_id).await?, Keeper::ReadOnly) {
-            return Ok(());
-        }
-    }
+/// Answer the requested action with `error` instead of showing its page.
+async fn refuse(state: &HekatekeyState, flow: &mut Flow) -> Result<(), ApiError> {
     if let Some(interaction) = flow.interaction.as_mut() {
         if interaction.state.kc_action_status.is_none() {
             interaction.state.kc_action_status = Some("error".to_string());
@@ -230,6 +175,40 @@ pub(crate) async fn refuse_credential_change(
         }
     }
     Ok(())
+}
+
+/// [`refuse`] a credential change: the sign-in is an identity provider's
+/// word, which holds in one organization, and the account's credentials open
+/// all of them. Except the password of `directory_user`, signed in with it.
+pub(crate) async fn refuse_credential_change(
+    state: &HekatekeyState,
+    flow: &mut Flow,
+    directory_user: Option<Uuid>,
+) -> Result<(), ApiError> {
+    match requested(&flow.request).filter(|action| action.changes_credentials()) {
+        Some(action) if !directory_password(state, action, directory_user).await? => {
+            refuse(state, flow).await
+        }
+        _ => Ok(()),
+    }
+}
+
+/// [`refuse`] an action `org_id` has disabled.
+pub(crate) async fn refuse_disabled(
+    state: &HekatekeyState,
+    flow: &mut Flow,
+    org_id: Uuid,
+) -> Result<(), ApiError> {
+    let Some(action) = requested(&flow.request) else {
+        return Ok(());
+    };
+    let actions = required_actions::realm_actions(state, org_id)
+        .await
+        .map_err(|e| crate::internal_error("reading required actions", e))?;
+    match actions.get(action).enabled {
+        true => Ok(()),
+        false => refuse(state, flow).await,
+    }
 }
 
 /// `kc_action` and `kc_action_status` for the client's redirect.
@@ -259,10 +238,30 @@ pub(crate) fn response_params(flow: &Flow) -> Vec<(&'static str, String)> {
 struct At {
     interaction: Interaction,
     action: RequiredAction,
+    /// The organization demands it.
+    demanded: bool,
     user_id: Uuid,
     org_id: Uuid,
     /// The session of the user this authorization runs in, if any yet.
     session_id: Option<Uuid>,
+}
+
+impl At {
+    /// Whether the client asked for the action, rather than this server.
+    fn initiated(&self) -> bool {
+        requested(&self.interaction.state.request) == Some(self.action)
+    }
+
+    /// The session the user came with, if they did not sign in for this.
+    fn reused_session(&self) -> Option<Uuid> {
+        let signed_in = self.interaction.state.authenticated.is_some();
+        self.session_id.filter(|_| !signed_in)
+    }
+
+    /// Whether there is no sign-in without it.
+    fn is_enforced(&self) -> bool {
+        self.demanded || self.interaction.state.must_change_password
+    }
 }
 
 /// The action the interaction is at, or the response for wherever it is
@@ -276,6 +275,7 @@ async fn at_action(
     let (mut flow, step) = pages::current_step(state, headers, client_ctx, interaction).await?;
     let Step::RequiredAction {
         action,
+        demanded,
         user_id,
         org_id,
     } = step
@@ -284,7 +284,9 @@ async fn at_action(
     };
     let cookies = std::mem::take(&mut flow.cookies);
     let interaction = flow.interaction.take().expect("an interaction flow");
-    let browser = flow.browser.filter(|session| session.user_id == user_id);
+    let browser = flow
+        .browser
+        .filter(|session| session.user_id == user_id && interaction.state.authenticated.is_none());
     let session_id = interaction
         .state
         .session_id
@@ -292,6 +294,7 @@ async fn at_action(
     let at = At {
         interaction,
         action,
+        demanded,
         user_id,
         org_id,
         session_id,
@@ -299,23 +302,50 @@ async fn at_action(
     Ok((at, cookies))
 }
 
+/// The page is shown: who came with a session may take their time at it.
+async fn opened(state: &HekatekeyState, at: &mut At) -> Result<(), ApiError> {
+    let opened = at.reused_session().map(|session| (at.action, session));
+    if opened.is_none() || at.interaction.state.action_opened == opened {
+        return Ok(());
+    }
+    at.interaction.state.action_opened = opened;
+    interaction::save(state, &at.interaction).await
+}
+
+/// The user did the action.
+async fn done(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    client_ctx: &ClientContext,
+    at: At,
+) -> Response {
+    let (org_id, user_id) = (at.org_id, at.user_id);
+    let completed =
+        required_actions::completed(state, client_ctx, org_id, user_id, at.action).await;
+    if let Err(e) = completed {
+        return e.into_response();
+    }
+    finish(state, headers, client_ctx, at, "success").await
+}
+
 /// Record the outcome and continue the authorization.
 async fn finish(
     state: &HekatekeyState,
     headers: &HeaderMap,
     client_ctx: &ClientContext,
-    mut interaction: Interaction,
-    action: RequiredAction,
+    at: At,
     status: &str,
 ) -> Response {
     // The client is told about the action it asked for, not about one the
-    // user's directory or the password's age did.
-    let demanded = std::mem::take(&mut interaction.state.must_change_password);
-    let asked = initiated(&interaction, action);
+    // organization, the user's directory or the password's age did.
+    let asked = at.initiated();
+    let mut interaction = at.interaction;
+    let changed = at.action == RequiredAction::UpdatePassword
+        && std::mem::take(&mut interaction.state.must_change_password);
     if asked {
         interaction.state.kc_action_status = Some(status.to_string());
     }
-    if asked || demanded {
+    if asked || changed {
         if let Err(e) = interaction::save(state, &interaction).await {
             return e.into_response();
         }
@@ -323,28 +353,22 @@ async fn finish(
     authorize::run_interaction(state, headers, client_ctx, interaction).await
 }
 
-async fn render(
-    state: &HekatekeyState,
-    headers: &HeaderMap,
-    interaction: Interaction,
-    action: RequiredAction,
-    extra: Value,
-) -> Response {
-    let initiated = initiated(&interaction, action);
+async fn render(state: &HekatekeyState, headers: &HeaderMap, at: At, extra: Value) -> Response {
+    let mut context = json!({ "action": {
+        "alias": at.action.alias(),
+        "initiated": at.initiated() && !at.demanded,
+        "demanded": at.demanded,
+    } });
+    if let (Some(base), Value::Object(extra)) = (context.as_object_mut(), extra) {
+        base.extend(extra);
+    }
     pages::render_step_page(
         state,
         headers,
-        interaction,
+        at.interaction,
         Page::RequiredAction,
         PATH,
-        move |_| {
-            let mut context =
-                json!({ "action": { "alias": action.alias(), "initiated": initiated } });
-            if let (Some(base), Value::Object(extra)) = (context.as_object_mut(), extra) {
-                base.extend(extra);
-            }
-            context
-        },
+        move |_| context,
         StatusCode::OK,
     )
     .await
@@ -364,70 +388,89 @@ pub async fn action_page(
         Ok(interaction) => interaction,
         Err(response) => return response,
     };
-    let (at, cookies) = match at_action(&state, &headers, &client_ctx, interaction).await {
+    let (mut at, cookies) = match at_action(&state, &headers, &client_ctx, interaction).await {
         Ok(found) => found,
         Err(response) => return response,
     };
-    let At {
-        mut interaction,
-        action,
-        user_id,
-        org_id,
-        session_id,
-    } = at;
-    let opened = session_id.filter(|_| interaction.state.authenticated.is_none());
-    if let Some(opened) = opened.map(|session_id| (action, session_id)) {
-        if interaction.state.action_opened != Some(opened) {
-            interaction.state.action_opened = Some(opened);
-            if let Err(e) = interaction::save(&state, &interaction).await {
-                return e.into_response();
-            }
-        }
+    if let Err(e) = opened(&state, &mut at).await {
+        return e.into_response();
     }
-    let response = match action {
-        RequiredAction::VerifyEmail => {
-            let verified = email_verified(&state, user_id).await.unwrap_or(false);
-            let status = if verified { "success" } else { "error" };
-            finish(&state, &headers, &client_ctx, interaction, action, status).await
-        }
-        RequiredAction::ConfigureTotp => {
-            let at = At {
-                interaction,
-                action,
-                user_id,
-                org_id,
-                session_id,
-            };
-            totp_page(&state, &headers, &client_ctx, at).await
-        }
-        RequiredAction::WebAuthnRegister => {
-            webauthn_page(&state, &headers, &client_ctx, interaction, user_id, org_id).await
-        }
-        RequiredAction::UpdateProfile => match account::member(&state, org_id, user_id).await {
-            Ok(record) => {
-                let profile = account::profile_fields(&record);
-                render(
-                    &state,
-                    &headers,
-                    interaction,
-                    action,
-                    json!({ "profile": profile }),
-                )
-                .await
+    let response = match at.action {
+        RequiredAction::VerifyEmail => email_page(&state, &headers, &client_ctx, at).await,
+        RequiredAction::ConfigureTotp => totp_page(&state, &headers, &client_ctx, at).await,
+        RequiredAction::WebAuthnRegister => webauthn_page(&state, &headers, &client_ctx, at).await,
+        RequiredAction::UpdateProfile => {
+            match account::member(&state, at.org_id, at.user_id).await {
+                Ok(record) => {
+                    let profile = account::profile_fields(&record);
+                    render(&state, &headers, at, json!({ "profile": profile })).await
+                }
+                Err(e) => e.into_response(),
             }
-            Err(e) => e.into_response(),
-        },
-        _ => render(&state, &headers, interaction, action, json!({})).await,
+        }
+        _ => render(&state, &headers, at, json!({})).await,
     };
     interaction::with_cookies(response, cookies)
 }
 
-async fn email_verified(
+/// `VERIFY_EMAIL`: a code to the account's address, unless the address is
+/// verified already.
+async fn email_page(
     state: &HekatekeyState,
-    user_id: Uuid,
-) -> Result<bool, hekatekey_core::Error> {
-    let profile = state.storage.oidc.user_profile(user_id).await?;
-    Ok(profile.and_then(|p| p.email_verified).unwrap_or(false))
+    headers: &HeaderMap,
+    client_ctx: &ClientContext,
+    mut at: At,
+) -> Response {
+    let address = match email_code::unverified_address(state, at.org_id, at.user_id).await {
+        Ok(Unverified::Address { address, .. }) => address,
+        Ok(Unverified::Nothing) => return done(state, headers, client_ctx, at).await,
+        // Asked for by the client: nobody demands it of who has none.
+        Ok(Unverified::NoAddress) => return finish(state, headers, client_ctx, at, "error").await,
+        Err(e) => return e.into_response(),
+    };
+    if !email_code::is_waiting(&at.interaction, &address) {
+        let sent = email_code::send(state, client_ctx, &mut at.interaction, at.user_id, &address);
+        match sent.await {
+            Ok(None) => {}
+            Ok(Some(problem)) => at.interaction.state.flash = Some(problem.to_string()),
+            Err(e) => return e.into_response(),
+        }
+    }
+    let verify = json!({ "verify": { "address": address } });
+    render(state, headers, at, verify).await
+}
+
+/// The form of [`email_page`]: another code, or the one that was sent.
+async fn verify_email(
+    state: &HekatekeyState,
+    client_ctx: &ClientContext,
+    at: &mut At,
+    code: &str,
+    again: bool,
+) -> Result<Done, ApiError> {
+    let (org_id, user_id) = (at.org_id, at.user_id);
+    let unverified = email_code::unverified_address(state, org_id, user_id).await?;
+    let (address, of_account) = match unverified {
+        Unverified::Address {
+            address,
+            of_account,
+        } => (address, of_account),
+        Unverified::Nothing => return Ok(Done::Success),
+        Unverified::NoAddress => return Ok(Done::Again("action.error.email_code")),
+    };
+    let interaction = &mut at.interaction;
+    if again {
+        let sent = email_code::send(state, client_ctx, interaction, user_id, &address).await?;
+        return Ok(Done::Again(sent.unwrap_or("action.email_sent_again")));
+    }
+    if let Some(problem) = email_code::check(state, client_ctx, interaction, &address, code).await {
+        return Ok(Done::Again(problem));
+    }
+    if of_account && !email_code::verified(state, user_id, &address).await? {
+        // Changed meanwhile: the page sends a code to the new one.
+        return Ok(Done::Again("action.error.email_code"));
+    }
+    Ok(Done::Success)
 }
 
 /// `CONFIGURE_TOTP`: a new secret to add to the authenticator app.
@@ -437,35 +480,34 @@ async fn totp_page(
     client_ctx: &ClientContext,
     at: At,
 ) -> Response {
-    let At {
-        interaction,
-        user_id,
-        org_id,
-        session_id,
-        ..
-    } = at;
-    match state.hardening.mfa.is_totp_enabled(user_id).await {
-        Ok(true) => {
-            let action = RequiredAction::ConfigureTotp;
-            return finish(state, headers, client_ctx, interaction, action, "error").await;
-        }
+    match state.hardening.mfa.is_totp_enabled(at.user_id).await {
+        Ok(true) if at.demanded => return done(state, headers, client_ctx, at).await,
+        Ok(true) => return finish(state, headers, client_ctx, at, "error").await,
         Ok(false) => {}
         Err(e) => return crate::internal_error("reading MFA status", e).into_response(),
     }
-    let enrollment = match state.hardening.mfa.enroll_totp(org_id, user_id).await {
+    // Never overwrite a pending enrollment for a sign-in that has ended.
+    match evidence_of(state, &at.interaction, at.user_id, at.org_id, at.session_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return authorize::run_interaction(state, headers, client_ctx, at.interaction).await
+        }
+        Err(e) => return e.into_response(),
+    }
+    let enrollment = match state.hardening.mfa.enroll_totp(at.org_id, at.user_id).await {
         Ok(enrollment) => enrollment,
         Err(e) => return crate::internal_error("starting MFA enrollment", e).into_response(),
     };
     // The secret is for the sign-in that began it: none is shown to one that
     // has ended by now.
-    match evidence_of(state, &interaction, user_id, session_id).await {
+    match evidence_of(state, &at.interaction, at.user_id, at.org_id, at.session_id).await {
         Ok(Some(_)) => {}
         Ok(None) => {
-            return authorize::run_interaction(state, headers, client_ctx, interaction).await
+            return authorize::run_interaction(state, headers, client_ctx, at.interaction).await
         }
         Err(e) => return e.into_response(),
     }
-    let label = match account_label(state, org_id, user_id).await {
+    let label = match account_label(state, at.org_id, at.user_id).await {
         Ok((_, label)) => label,
         Err(e) => return e.into_response(),
     };
@@ -474,14 +516,8 @@ async fn totp_page(
         Err(e) => return e.into_response(),
     };
     let url = otpauth_url_for(&enrollment.secret_base32, &issuer, &label).unwrap_or_default();
-    render(
-        state,
-        headers,
-        interaction,
-        RequiredAction::ConfigureTotp,
-        json!({ "totp": { "secret": enrollment.secret_base32, "url": url } }),
-    )
-    .await
+    let totp = json!({ "totp": { "secret": enrollment.secret_base32, "url": url } });
+    render(state, headers, at, totp).await
 }
 
 /// The account, and what an authenticator calls it.
@@ -504,16 +540,14 @@ async fn webauthn_page(
     state: &HekatekeyState,
     headers: &HeaderMap,
     client_ctx: &ClientContext,
-    interaction: Interaction,
-    user_id: Uuid,
-    org_id: Uuid,
+    at: At,
 ) -> Response {
+    let (user_id, org_id) = (at.user_id, at.org_id);
     let (rp, cfg) = match crate::auth::webauthn_routes::resolve_relying_party(state).await {
         Ok(resolved) => resolved,
-        Err(_) => {
-            let action = RequiredAction::WebAuthnRegister;
-            return finish(state, headers, client_ctx, interaction, action, "error").await;
-        }
+        // Nobody can do it here, and it is not to be skipped.
+        Err(e) if at.demanded => return e.into_response(),
+        Err(_) => return finish(state, headers, client_ctx, at, "error").await,
     };
     let (user, label) = match account_label(state, org_id, user_id).await {
         Ok(found) => found,
@@ -528,6 +562,13 @@ async fn webauthn_page(
         Ok(list) => list,
         Err(e) => return crate::internal_error("listing passkeys", e).into_response(),
     };
+    match evidence_of(state, &at.interaction, user_id, org_id, at.session_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return authorize::run_interaction(state, headers, client_ctx, at.interaction).await
+        }
+        Err(e) => return e.into_response(),
+    }
     let challenge = match state
         .storage
         .webauthn
@@ -561,8 +602,7 @@ async fn webauthn_page(
     render(
         state,
         headers,
-        interaction,
-        RequiredAction::WebAuthnRegister,
+        at,
         json!({
             "webauthn": {
                 "challengeId": challenge.id,
@@ -577,7 +617,7 @@ async fn webauthn_page(
 /// Submit the required action's form.
 #[utoipa::path(post, path = "/login/action", security(()), tag = "oauth",
     request_body(content = String, content_type = "application/x-www-form-urlencoded",
-                 description = "interaction, csrf, the action's fields, or cancel-aia"),
+                 description = "interaction, csrf, execution (the alias of the action), its fields, or cancel-aia"),
     responses((status = 303, description = "To the client, or back to the form with an error"),
               (status = 200, description = "The account was deleted", content_type = "text/html", body = String)))]
 pub async fn action_submit(
@@ -591,17 +631,18 @@ pub async fn action_submit(
         Ok(interaction) => interaction,
         Err(response) => return response,
     };
-    let (at, cookies) = match at_action(&state, &headers, &client_ctx, interaction).await {
+    let (mut at, cookies) = match at_action(&state, &headers, &client_ctx, interaction).await {
         Ok(found) => found,
         Err(response) => return response,
     };
-    let At {
-        mut interaction,
-        action,
-        user_id,
-        org_id,
-        session_id,
-    } = at;
+    let (action, user_id, org_id) = (at.action, at.user_id, at.org_id);
+    // A form of another action, sent twice or from an earlier page, says
+    // nothing about this one.
+    let of = params.get("execution").ok().flatten();
+    if of != Some(action.alias()) {
+        let next = pages::to_step(&state, &at.interaction, PATH).await;
+        return interaction::with_cookies(next, cookies);
+    }
     let field = |name: &str| {
         params
             .get(name)
@@ -611,18 +652,9 @@ pub async fn action_submit(
             .to_string()
     };
     let present = |name: &str| params.get(name).ok().flatten().is_some();
-    let demanded = interaction.state.must_change_password;
     let cancelled = action != RequiredAction::TermsAndConditions && present("cancel-aia");
-    let response = if cancelled && !demanded {
-        finish(
-            &state,
-            &headers,
-            &client_ctx,
-            interaction,
-            action,
-            "cancelled",
-        )
-        .await
+    let response = if cancelled && !at.is_enforced() {
+        finish(&state, &headers, &client_ctx, at, "cancelled").await
     } else {
         let outcome = match action {
             // No sign-in without it.
@@ -631,10 +663,10 @@ pub async fn action_submit(
                 update_password(
                     &state,
                     &client_ctx,
-                    &mut interaction,
-                    session_id,
+                    &mut at.interaction,
                     user_id,
                     org_id,
+                    at.session_id,
                     &field("password-new"),
                     &field("password-confirm"),
                     present("logout-sessions"),
@@ -650,7 +682,7 @@ pub async fn action_submit(
                     &state,
                     org_id,
                     user_id,
-                    session_id.filter(|_| interaction.state.authenticated.is_none()),
+                    at.reused_session(),
                     client_ctx.clone(),
                     &body,
                 );
@@ -659,32 +691,29 @@ pub async fn action_submit(
                     Ok(Err(errors)) if errors.iter().any(|e| e.field == "email") => {
                         Ok(Done::Again("action.error.email"))
                     }
+                    Err(e) if e.code == Some(crate::SIGN_IN_AGAIN) => Ok(Done::Ended),
                     Ok(Err(_)) | Err(_) => Ok(Done::Again("action.error.profile")),
                 }
             }
-            RequiredAction::ConfigureTotp => match &SecondFactorCode::classify(&field("totp")) {
-                SecondFactorCode::Totp(code) => match state
-                    .hardening
-                    .mfa
-                    .confirm_totp_enrollment(user_id, code)
-                    .await
-                {
-                    Ok(()) => {
-                        second_factor_added(&state, &mut interaction, user_id, session_id).await
-                    }
-                    Err(e) if matches!(e.status_code(), 403 | 404) => {
-                        Ok(Done::Again("action.error.totp"))
-                    }
-                    Err(e) => Err(crate::internal_error("confirming MFA enrollment", e)),
-                },
-                SecondFactorCode::Backup(_) => Ok(Done::Again("action.error.totp")),
-            },
+            RequiredAction::ConfigureTotp => {
+                configure_totp(
+                    &state,
+                    &client_ctx,
+                    &mut at.interaction,
+                    (user_id, org_id),
+                    at.session_id,
+                    &field("totp"),
+                )
+                .await
+            }
             RequiredAction::WebAuthnRegister => {
                 register_webauthn(
                     &state,
                     &client_ctx,
+                    &at.interaction,
                     user_id,
                     org_id,
+                    at.session_id,
                     &field("challenge-id"),
                     &field("credential-id"),
                     &field("client-data-json"),
@@ -694,50 +723,51 @@ pub async fn action_submit(
                 )
                 .await
             }
-            RequiredAction::TermsAndConditions => {
-                terms(&state, org_id, user_id, !present("cancel")).await
+            RequiredAction::TermsAndConditions if present("cancel") => {
+                terms(&state, org_id, user_id, false).await
+            }
+            RequiredAction::TermsAndConditions if present("accept") => {
+                terms(&state, org_id, user_id, true).await
+            }
+            RequiredAction::TermsAndConditions => Ok(Done::Again("action.error.choose")),
+            RequiredAction::DeleteAccount if !present("confirm") => {
+                Ok(Done::Again("action.error.choose"))
             }
             RequiredAction::DeleteAccount => {
-                delete_account(&state, &client_ctx, &interaction, user_id, org_id).await
+                delete_account(
+                    &state,
+                    &client_ctx,
+                    &at.interaction,
+                    user_id,
+                    org_id,
+                    at.session_id,
+                )
+                .await
             }
-            // Resolved on the page, never posted.
-            RequiredAction::VerifyEmail => Ok(Done::Again("error.invalid_request")),
+            RequiredAction::VerifyEmail => {
+                let (code, again) = (field("code"), present("resend"));
+                verify_email(&state, &client_ctx, &mut at, &code, again).await
+            }
         };
         match outcome {
-            Ok(Done::Success) => {
-                finish(
-                    &state,
-                    &headers,
-                    &client_ctx,
-                    interaction,
-                    action,
-                    "success",
-                )
-                .await
-            }
+            Ok(Done::Success) => done(&state, &headers, &client_ctx, at).await,
             Ok(Done::Again(key)) => {
                 // CONFIGURE_TOTP: the page shows a new secret.
-                pages::back_to(&state, &mut interaction, PATH, key).await
+                pages::back_to(&state, &mut at.interaction, PATH, key).await
             }
             Ok(Done::Declined) => {
-                interaction.state.denied = true;
-                if let Err(e) = interaction::save(&state, &interaction).await {
+                at.interaction.state.denied = true;
+                if let Err(e) = interaction::save(&state, &at.interaction).await {
                     return e.into_response();
                 }
-                authorize::run_interaction(&state, &headers, &client_ctx, interaction).await
+                authorize::run_interaction(&state, &headers, &client_ctx, at.interaction).await
             }
             Ok(Done::Ended) => {
-                authorize::run_interaction(&state, &headers, &client_ctx, interaction).await
+                authorize::run_interaction(&state, &headers, &client_ctx, at.interaction).await
             }
             Ok(Done::Deleted) => {
-                render(
-                    &state,
-                    &headers,
-                    interaction,
-                    action,
-                    json!({ "action": { "alias": action.alias(), "deleted": true } }),
-                )
-                .await
+                let gone = json!({ "action": { "alias": action.alias(), "deleted": true } });
+                render(&state, &headers, at, gone).await
             }
             Err(e) => e.into_response(),
         }
@@ -758,21 +788,70 @@ enum Done {
     Deleted,
 }
 
+/// Turn on the authenticator app whose secret the page showed.
+async fn configure_totp(
+    state: &HekatekeyState,
+    client_ctx: &ClientContext,
+    interaction: &mut Interaction,
+    (user_id, org_id): (Uuid, Uuid),
+    session_id: Option<Uuid>,
+    typed: &str,
+) -> Result<Done, ApiError> {
+    let SecondFactorCode::Totp(code) = &SecondFactorCode::classify(typed) else {
+        return Ok(Done::Again("action.error.totp"));
+    };
+    let Some(evidence) = evidence_of(state, interaction, user_id, org_id, session_id).await? else {
+        return Ok(Done::Ended);
+    };
+    // Of the account: another sign-in does not give it more tries.
+    let account = user_id.to_string();
+    let limit = email_code::an_hour(TOTP_TRIES);
+    let counted = login_hardening::count_request(state, "totp_enroll", &account, client_ctx, limit);
+    if counted.await.is_err() {
+        return Ok(Done::Again("login.error.rate_limited"));
+    }
+    match state
+        .hardening
+        .mfa
+        .confirm_totp_enrollment_with_proof(org_id, user_id, code, evidence.proof())
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return Ok(Done::Ended),
+        Err(e) if e.status_code() == 404 => {
+            if evidence_of(state, interaction, user_id, org_id, session_id)
+                .await?
+                .is_none()
+            {
+                return Ok(Done::Ended);
+            }
+            return Ok(Done::Again("action.error.totp"));
+        }
+        Err(e) if e.status_code() == 403 => return Ok(Done::Again("action.error.totp")),
+        Err(e) => return Err(crate::internal_error("confirming MFA enrollment", e)),
+    }
+    crate::auth::mfa_routes::enrolled(state, client_ctx, user_id, org_id, 0).await;
+    second_factor_added(state, client_ctx, interaction, user_id, org_id, session_id).await
+}
+
 /// What this interaction proves, or without a sign-in of its own the session
 /// it runs in; `None` if that has ended.
 async fn evidence_of(
     state: &HekatekeyState,
     interaction: &Interaction,
     user_id: Uuid,
+    org_id: Uuid,
     session_id: Option<Uuid>,
 ) -> Result<Option<Evidence>, crate::ApiError> {
     let done = interaction.state.authenticated.as_ref();
     match (done.and_then(|done| done.evidence), session_id) {
         (Some(evidence), _) => {
-            let holds = evidence.holds(state, user_id, None).await?;
+            let holds = evidence.holds(state, user_id, Some(org_id)).await?;
             Ok(holds.then_some(evidence))
         }
-        (None, Some(session_id)) => Evidence::by_session(state, user_id, session_id).await,
+        (None, Some(session_id)) => {
+            Evidence::by_session(state, user_id, session_id, Some(org_id)).await
+        }
         (None, None) => Ok(None),
     }
 }
@@ -781,45 +860,78 @@ async fn evidence_of(
 async fn renew(
     state: &HekatekeyState,
     interaction: &mut Interaction,
-    renewed: Option<Evidence>,
+    renewed: Evidence,
 ) -> Result<(), crate::ApiError> {
-    if let (Some(done), Some(renewed)) = (interaction.state.authenticated.as_mut(), renewed) {
+    if let Some(done) = interaction.state.authenticated.as_mut() {
         done.evidence = Some(renewed);
         interaction::save(state, interaction).await?;
     }
     Ok(())
 }
 
+/// End the sign-in this interaction was finishing, so the next step asks the
+/// user to sign in again.
+async fn end_sign_in(
+    state: &HekatekeyState,
+    interaction: &mut Interaction,
+) -> Result<(), crate::ApiError> {
+    if let Some(session_id) = interaction.state.session_id {
+        match state.sessions.revoke_session(session_id).await {
+            Err(e) if !e.is_not_found() => {
+                return Err(crate::internal_error("ending a session", e));
+            }
+            _ => {}
+        }
+    }
+    interaction.state.forget_sign_in();
+    interaction.state.signs_in_again = true;
+    interaction::save(state, interaction).await
+}
+
 /// The other sign-ins in progress did not prove the factor there is now.
 async fn second_factor_added(
     state: &HekatekeyState,
+    client_ctx: &ClientContext,
     interaction: &mut Interaction,
     user_id: Uuid,
+    org_id: Uuid,
     session_id: Option<Uuid>,
 ) -> Result<Done, crate::ApiError> {
-    let Some(evidence) = evidence_of(state, interaction, user_id, session_id).await? else {
+    let renewed = match evidence_of(state, interaction, user_id, org_id, session_id).await? {
+        Some(evidence) => evidence.end_others(state, user_id).await?,
+        None => None,
+    };
+    let Some(renewed) = renewed else {
+        required_actions::completed(
+            state,
+            client_ctx,
+            org_id,
+            user_id,
+            RequiredAction::ConfigureTotp,
+        )
+        .await?;
+        end_sign_in(state, interaction).await?;
         return Ok(Done::Ended);
     };
-    let renewed = evidence.end_others(state, user_id).await?;
     renew(state, interaction, renewed).await?;
     Ok(Done::Success)
 }
 
 /// `UpdatePassword.processAction`: the two fields must match, the password
 /// pass the policy; "sign out from other devices" (checked by default)
-/// ends every other session of the user.
+/// ends every session of the user but `session_id`, this one.
 #[allow(clippy::too_many_arguments)]
 async fn update_password(
     state: &HekatekeyState,
     client_ctx: &ClientContext,
     interaction: &mut Interaction,
-    session_id: Option<Uuid>,
     user_id: Uuid,
     org_id: Uuid,
+    session_id: Option<Uuid>,
     new: &str,
     confirm: &str,
     logout_sessions: bool,
-) -> Result<Done, crate::ApiError> {
+) -> Result<Done, ApiError> {
     if new != confirm {
         return Ok(Done::Again("action.error.password_mismatch"));
     }
@@ -836,14 +948,14 @@ async fn update_password(
         }
         Err(e) => return Err(e),
     }
-    let Some(evidence) = evidence_of(state, interaction, user_id, session_id).await? else {
+    let Some(evidence) = evidence_of(state, interaction, user_id, org_id, session_id).await? else {
         return Ok(Done::Ended);
     };
     let renewed = match password::set(state, user_id, new.to_string(), evidence).await {
         Ok(renewed) => renewed,
         Err(e)
             if e.error.status() == StatusCode::FORBIDDEN
-                && !evidence.holds(state, user_id, None).await? =>
+                && !evidence.holds(state, user_id, Some(org_id)).await? =>
         {
             return Ok(Done::Ended)
         }
@@ -854,7 +966,6 @@ async fn update_password(
         Err(e) => return Err(e.into()),
     };
     // Changed, whether or not the sign-in goes on.
-    renew(state, interaction, renewed).await?;
     login_hardening::record(
         state,
         client_ctx
@@ -897,7 +1008,7 @@ async fn update_password(
                 crate::ssf::events::session_revoked(
                     state,
                     user_id,
-                    org_id,
+                    session.org_id,
                     session.session_id,
                     InitiatingEntity::User,
                     "Signed out after a password update",
@@ -906,6 +1017,19 @@ async fn update_password(
             }
         }
     }
+    let Some(renewed) = renewed else {
+        required_actions::completed(
+            state,
+            client_ctx,
+            org_id,
+            user_id,
+            RequiredAction::UpdatePassword,
+        )
+        .await?;
+        end_sign_in(state, interaction).await?;
+        return Ok(Done::Ended);
+    };
+    renew(state, interaction, renewed).await?;
     Ok(Done::Success)
 }
 
@@ -914,15 +1038,23 @@ async fn update_password(
 async fn register_webauthn(
     state: &HekatekeyState,
     client_ctx: &ClientContext,
+    interaction: &Interaction,
     user_id: Uuid,
     org_id: Uuid,
+    session_id: Option<Uuid>,
     challenge_id: &str,
     credential_id: &str,
     client_data_json: &str,
     attestation_object: &str,
     transports_csv: &str,
     raw_label: &str,
-) -> Result<Done, crate::ApiError> {
+) -> Result<Done, ApiError> {
+    if evidence_of(state, interaction, user_id, org_id, session_id)
+        .await?
+        .is_none()
+    {
+        return Ok(Done::Ended);
+    }
     let Ok((rp, _cfg)) = crate::auth::webauthn_routes::resolve_relying_party(state).await else {
         return Ok(Done::Again("action.error.webauthn"));
     };
@@ -963,6 +1095,12 @@ async fn register_webauthn(
     ) else {
         return Ok(Done::Again("action.error.webauthn"));
     };
+    if evidence_of(state, interaction, user_id, org_id, session_id)
+        .await?
+        .is_none()
+    {
+        return Ok(Done::Ended);
+    }
     let label = normalize_label(Some(raw_label)).unwrap_or_else(|_| "Passkey".to_string());
     let stored = match state
         .storage
@@ -1021,7 +1159,7 @@ async fn terms(
     org_id: Uuid,
     user_id: Uuid,
     accepted: bool,
-) -> Result<Done, crate::ApiError> {
+) -> Result<Done, ApiError> {
     let current = state
         .keycloak()
         .user_attributes(org_id, &[user_id])
@@ -1061,7 +1199,14 @@ async fn delete_account(
     interaction: &Interaction,
     user_id: Uuid,
     org_id: Uuid,
-) -> Result<Done, crate::ApiError> {
+    session_id: Option<Uuid>,
+) -> Result<Done, ApiError> {
+    if evidence_of(state, interaction, user_id, org_id, session_id)
+        .await?
+        .is_none()
+    {
+        return Ok(Done::Ended);
+    }
     let ctx = account::self_service(state, org_id, user_id, client_ctx.clone()).await?;
     // `DeleteAccount.processAction`: a failure shows the confirmation page
     // again with the error (an owner, for one, must hand over first).
@@ -1082,23 +1227,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn aliases_are_keycloaks_and_exact() {
-        for action in RequiredAction::ALL {
-            assert_eq!(RequiredAction::parse(action.alias()), Some(action));
-        }
-        assert_eq!(RequiredAction::parse("update_password"), None);
-        assert_eq!(RequiredAction::parse("DELETE_ACCOUNT"), None);
-        assert_eq!(
-            RequiredAction::parse("delete_account"),
-            Some(RequiredAction::DeleteAccount)
-        );
-    }
-
-    #[test]
     fn a_session_older_than_five_minutes_signs_in_again() {
         let now = Utc::now();
-        let action = RequiredAction::UpdatePassword;
-        assert!(!action.needs_recent_login(now - Duration::seconds(299), now));
-        assert!(action.needs_recent_login(now - Duration::seconds(301), now));
+        let signed_in = |ago| now - Duration::seconds(ago);
+        assert!(!older_than(signed_in(299), KC_ACTION_MAX_AGE, now));
+        assert!(older_than(signed_in(301), KC_ACTION_MAX_AGE, now));
     }
 }

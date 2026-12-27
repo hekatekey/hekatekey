@@ -63,6 +63,7 @@ use crate::member_names;
 use crate::oidc_store::put_client_policy;
 use crate::owners;
 use crate::password_reset_store::end_links_to_other_addresses;
+use crate::required_action_store::{demand, write_realm_actions};
 use crate::saml_store::{self, insert_service_provider, replace_service_provider, set_realm_key};
 use crate::session_store::NEXT_EVENT;
 use crate::settings_store::put_in;
@@ -192,6 +193,9 @@ pub async fn import(
         Some(new) => write_new_realm(&mut tx, new).await?,
         None => write_settings(&mut tx, org_id, plan, run, &mut summary).await?,
     }
+    write_realm_actions(&mut tx, org_id, &plan.required_actions)
+        .await
+        .map_err(db_err)?;
     if let Some(config) = &plan.user_profile {
         set_user_profile(&mut *tx, org_id, config).await?;
     }
@@ -1314,12 +1318,12 @@ async fn write_user(
         }
     }
 
-    let suspended: bool = sqlx::query_scalar(
+    let (joined, suspended): (bool, bool) = sqlx::query_as(
         "INSERT INTO hekatekey_memberships (org_id, user_id, role, status, joined_at, suspended_at) \
          VALUES ($1, $2, $3, 'active', now(), CASE WHEN $4 THEN NULL ELSE now() END) \
          ON CONFLICT (org_id, user_id) DO UPDATE SET role = EXCLUDED.role, \
              suspended_at = coalesce(hekatekey_memberships.suspended_at, EXCLUDED.suspended_at) \
-         RETURNING suspended_at IS NOT NULL",
+         RETURNING xmax = 0, suspended_at IS NOT NULL",
     )
     .bind(org_id)
     .bind(user_id)
@@ -1328,6 +1332,12 @@ async fn write_user(
     .fetch_one(&mut **tx)
     .await
     .map_err(db_err)?;
+    // A member from before may have done them since.
+    if joined {
+        demand(tx, org_id, user_id, &user.required_actions)
+            .await
+            .map_err(db_err)?;
+    }
     if suspended && user.enabled {
         let message = "disabled here: the member stays so until enabled at the Admin API";
         finding(summary, Severity::Changed, subject, message.into());

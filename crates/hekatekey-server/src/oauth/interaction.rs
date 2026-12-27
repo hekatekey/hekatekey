@@ -21,6 +21,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::authorization::constant_time_eq;
+use hekatekey_identity::required_actions::RequiredAction;
 use hekatekey_identity::role::MemberStatus;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -31,7 +32,6 @@ use super::authorize::AuthorizationRequest;
 use crate::auth::evidence::{Evidence, Held};
 use crate::auth::routes::SignedIn;
 use crate::auth::{cookie_session_id, cookie_value, HekatekeyState};
-use crate::ui::required_action::RequiredAction;
 use crate::ApiError;
 
 /// The browser-binding cookie.
@@ -129,23 +129,60 @@ pub struct InteractionState {
     /// `error`), returned to the client as `kc_action_status`.
     #[serde(default)]
     pub kc_action_status: Option<String>,
+    /// The code the user was mailed to prove an address.
+    #[serde(default)]
+    pub email_code: Option<EmailCode>,
     /// The action whose page was opened from a session, and that session: it
     /// was recent enough then, and is for as long as the page takes.
     #[serde(default)]
     pub action_opened: Option<(RequiredAction, Uuid)>,
 }
 
+/// A mailed code, for the interaction it was asked in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmailCode {
+    pub address: String,
+    /// SHA-256 of the code.
+    pub hash: String,
+    pub expires_at: DateTime<Utc>,
+}
+
 impl InteractionState {
-    /// Nobody is signed in any more: what depended on who it was goes too.
+    /// Nobody has signed in yet.
+    fn new(request: AuthorizationRequest, csrf: String) -> Self {
+        InteractionState {
+            request,
+            csrf,
+            locale: None,
+            authenticated: None,
+            pending_second_factor: None,
+            signs_in_again: false,
+            must_change_password: false,
+            organization_id: None,
+            session_id: None,
+            consented: false,
+            offered_scopes: None,
+            denied: false,
+            login_name: None,
+            remember_me: false,
+            flash: None,
+            kc_action_status: None,
+            action_opened: None,
+            email_code: None,
+        }
+    }
+
+    /// Nobody is signed in any more, or somebody else will be: only what does
+    /// not depend on who it was stays.
     pub(crate) fn forget_sign_in(&mut self) {
-        self.authenticated = None;
-        self.pending_second_factor = None;
-        self.organization_id = None;
-        self.session_id = None;
-        self.consented = false;
-        self.offered_scopes = None;
-        self.must_change_password = false;
-        self.signs_in_again = false;
+        let old = self.clone();
+        *self = InteractionState {
+            locale: old.locale,
+            login_name: old.login_name,
+            remember_me: old.remember_me,
+            flash: old.flash,
+            ..InteractionState::new(old.request, old.csrf)
+        };
     }
 }
 
@@ -185,25 +222,7 @@ pub(crate) async fn create(
     ttl: chrono::Duration,
 ) -> Result<Interaction, ApiError> {
     let id = Uuid::new_v4();
-    let interaction_state = InteractionState {
-        request,
-        csrf: random_token(),
-        locale: None,
-        authenticated: None,
-        pending_second_factor: None,
-        signs_in_again: false,
-        must_change_password: false,
-        organization_id: None,
-        session_id: None,
-        consented: false,
-        offered_scopes: None,
-        denied: false,
-        login_name: None,
-        remember_me: false,
-        flash: None,
-        kc_action_status: None,
-        action_opened: None,
-    };
+    let interaction_state = InteractionState::new(request, random_token());
     let expires_at = Utc::now() + ttl;
     let document = serde_json::to_value(&interaction_state)
         .map_err(|e| crate::internal_error("storing an interaction", e))?;

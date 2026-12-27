@@ -16,6 +16,7 @@ use hekatekey_identity::mfa::{
     check_totp_code, generate_backup_code_plaintext, generate_totp_enrollment, hash_backup_code,
     verify_backup_code_hash, MfaStore, TotpEnrollment,
 };
+use hekatekey_identity::session::Proof;
 use hekatekey_identity::totp_seed::TotpSeedKeeper;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -160,6 +161,76 @@ impl MfaStore for PgMfaStore {
         .await
         .map_err(db_err)?;
         tx.commit().await.map_err(db_err)
+    }
+
+    #[tracing::instrument(skip(self, code, proof), fields(%org_id, %user_id))]
+    async fn confirm_totp_enrollment_with_proof(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        code: &str,
+        proof: Proof,
+    ) -> Result<bool, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // Same lock order as PgSessionStore::create_session, so any event
+        // that ends sign-ins or changes the password is before this or after it.
+        let (orgs, users, members): (i64, i64, i64) = sqlx::query_as(
+            "WITH o AS (SELECT 1 FROM hekatekey_organizations WHERE org_id = $1 FOR KEY SHARE), \
+                  u AS (SELECT 1 FROM hekatekey_users WHERE user_id = $2 FOR KEY SHARE), \
+                  m AS (SELECT 1 FROM hekatekey_memberships \
+                        WHERE org_id = $1 AND user_id = $2 FOR KEY SHARE) \
+             SELECT (SELECT count(*) FROM o), (SELECT count(*) FROM u), (SELECT count(*) FROM m)",
+        )
+        .bind(org_id)
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if orgs == 0 || users == 0 || members == 0 {
+            return Ok(false);
+        }
+        // Another statement: it sees what was committed while this one waited.
+        let access = crate::admin_store::access_state(&mut tx, Some(user_id), org_id).await?;
+        let password_set_at =
+            sqlx::query_scalar("SELECT updated_at FROM hekatekey_credentials WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        if access.is_blocked() || !proof.holds(&access, password_set_at) {
+            return Ok(false);
+        }
+        // Begun by a sign-in that has not ended since.
+        let row = sqlx::query(
+            "SELECT m.secret_base32 FROM hekatekey_mfa m \
+             JOIN hekatekey_users u ON u.user_id = m.user_id \
+                AND u.sign_ins_since IS NOT DISTINCT FROM m.sign_ins_since \
+             WHERE m.user_id = $1 AND m.confirmed_at IS NULL FOR UPDATE OF m",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| Error::not_found("Mfa", user_id.to_string()))?;
+
+        let stored: String = row.try_get("secret_base32").map_err(db_err)?;
+        let secret_base32 = self.seeds.open(user_id, &stored)?;
+
+        let matched_counter = check_totp_code(&secret_base32, code, Utc::now())?
+            .ok_or_else(|| Error::Forbidden("invalid TOTP code".to_string()))?;
+
+        sqlx::query(
+            "UPDATE hekatekey_mfa \
+             SET confirmed_at = now(), last_accepted_counter = $2, updated_at = now() \
+             WHERE user_id = $1 AND confirmed_at IS NULL",
+        )
+        .bind(user_id)
+        .bind(matched_counter as i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(true)
     }
 
     #[tracing::instrument(skip(self, code), fields(%user_id))]

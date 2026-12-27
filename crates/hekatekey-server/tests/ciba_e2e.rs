@@ -1816,6 +1816,119 @@ async fn a_member_without_an_email_is_asked_by_user_name() {
 }
 
 #[tokio::test]
+async fn nobody_approves_before_doing_what_the_organization_demands() {
+    let Some(world) = world("ciba_required_action", json!({}), None).await else {
+        return;
+    };
+    let demand = || {
+        sqlx::query(
+            "INSERT INTO hekatekey_member_required_actions (org_id, user_id, action) \
+             SELECT org_id, user_id, 'UPDATE_PROFILE' FROM hekatekey_memberships",
+        )
+        .execute(&world.pool)
+    };
+    let client = ciba_client(&world, "poll", json!({})).await;
+    let ask = [("scope", "openid"), ("login_hint", "ada@example.com")];
+    let (status, started) = bc_authorize(&world, &client, &ask).await;
+    assert_eq!(status, 200, "{started}");
+    let auth_req_id = started["auth_req_id"].as_str().unwrap();
+    demand().await.unwrap();
+
+    // The inbox of a session from before.
+    let requests = pending(&world).await;
+    let approval = requests[0]["id"].as_str().unwrap();
+    let (status, refused) = inbox_decide(&world, approval, "approve").await;
+    assert!(status >= 400, "{status} {refused}");
+
+    // The page: the action first.
+    let link = world.mailer.approve_link("ada@example.com").await;
+    let browser = Browser::new(&world.app);
+    let login = browser.open(&link).await.page();
+    let page = browser.login(&login, "ada@example.com", PASSWORD).await;
+    let page = page.page();
+    assert!(page.has("#kc-action"), "{}", page.body);
+    let profile = [
+        ("email", "ada@example.com"),
+        ("firstName", "Ada"),
+        ("lastName", "Lovelace"),
+    ];
+    let approval = browser.submit(&page, &profile, None).await.page();
+    assert!(approval.has("button#approve"), "{}", approval.body);
+    // Demanded again before they decide.
+    demand().await.unwrap();
+    let approve = Some(("decision", "approve"));
+    let again = browser.submit(&approval, &[], approve).await.page();
+    assert!(!again.has("#result"), "{}", again.body);
+    let (_, body) = poll(&world, &client, auth_req_id).await;
+    assert_eq!(body["error"], "authorization_pending");
+
+    // And after it, before the client asks for the tokens.
+    let lift = "DELETE FROM hekatekey_member_required_actions";
+    sqlx::query(lift).execute(&world.pool).await.unwrap();
+    let requests = pending(&world).await;
+    let approval = requests[0]["id"].as_str().unwrap();
+    let (status, approved) = inbox_decide(&world, approval, "approve").await;
+    assert_eq!(status, 200, "{approved}");
+    demand().await.unwrap();
+    let (_, body) = poll(&world, &client, auth_req_id).await;
+    assert_eq!(body["error"], "invalid_grant", "{body}");
+    world.db.cleanup().await;
+}
+
+/// A push the client did not take is prepared again: what the organization
+/// demanded meanwhile counts.
+#[tokio::test]
+async fn nothing_is_pushed_once_the_organization_demands_an_action() {
+    let receiver = TestHttps::start().await;
+    let Some(world) = world("ciba_push_action", json!({}), Some(&receiver)).await else {
+        return;
+    };
+    let failing = Route::text("unavailable", "text/plain").status(503);
+    receiver.set("/push", failing);
+    let endpoint = json!({
+        "backchannel_client_notification_endpoint": receiver.url("/push"),
+    });
+    let client = ciba_client(&world, "push", endpoint).await;
+    let ask = [
+        ("scope", "openid"),
+        ("login_hint", "ada@example.com"),
+        ("client_notification_token", "push-token"),
+    ];
+    let (status, started) = bc_authorize(&world, &client, &ask).await;
+    assert_eq!(status, 200, "{started}");
+    let approval = pending(&world).await[0]["id"].as_str().unwrap().to_string();
+    let (status, approved) = inbox_decide(&world, &approval, "approve").await;
+    assert_eq!(status, 200, "{approved}");
+    let attempts = "SELECT max(delivery_attempts) FROM hekatekey_backchannel_requests";
+    for _ in 0..200 {
+        let tried: Option<i32> = sqlx::query_scalar(attempts)
+            .fetch_one(&world.pool)
+            .await
+            .unwrap();
+        if tried >= Some(1) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    for change in [
+        "INSERT INTO hekatekey_member_required_actions (org_id, user_id, action) \
+         SELECT org_id, user_id, 'UPDATE_PROFILE' FROM hekatekey_memberships",
+        "UPDATE hekatekey_backchannel_requests \
+         SET delivery_next_attempt_at = now() - interval '1 second'",
+    ] {
+        sqlx::query(change).execute(&world.pool).await.unwrap();
+    }
+    receiver.set("/push", Route::text("{}", "application/json"));
+    let report = world.app.state.run_ciba_worker_once().await.unwrap();
+    assert_eq!(report.delivered, 1);
+    let (_, body) = receiver.requests("/push").pop().unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"], "transaction_failed", "{body}");
+    assert!(body["access_token"].is_null());
+    world.db.cleanup().await;
+}
+
+#[tokio::test]
 async fn an_approvals_api_scopes_are_those_the_users_role_holds() {
     let patch = json!({ "roleScopes": { "owner": ["reports:read"] } });
     let Some(world) = world("ciba_role_scopes", patch, None).await else {
