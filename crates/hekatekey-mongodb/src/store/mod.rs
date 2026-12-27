@@ -14,6 +14,7 @@ mod install;
 mod invitation;
 pub(crate) mod keycloak;
 mod lockout;
+mod logout;
 mod mfa;
 mod mfa_challenge;
 pub(crate) mod oauth_client;
@@ -64,6 +65,7 @@ pub use install::{MongoInstaller, MongoSealStore};
 pub use invitation::MongoInvitationStore;
 pub use keycloak::MongoKeycloakStore;
 pub use lockout::MongoLockoutStore;
+pub use logout::MongoLogoutStore;
 pub use mfa::MongoMfaStore;
 pub use mfa_challenge::MongoMfaChallengeStore;
 pub use oauth_client::MongoOAuthClientStore;
@@ -202,6 +204,8 @@ pub(crate) const REFRESH_TOKENS: &str = "refresh_tokens";
 pub(crate) const CLIENT_FAMILY_EPOCHS: &str = "client_family_epochs";
 pub(crate) const REVOKED_ACCESS_TOKENS: &str = "revoked_access_tokens";
 pub(crate) const TOKEN_LINEAGE: &str = "token_lineage";
+pub(crate) const LOGOUT_PARTICIPANTS: &str = "logout_participants";
+pub(crate) const BACKCHANNEL_LOGOUTS: &str = "backchannel_logouts";
 
 /// How long a code or a request is kept after it expired: one presented late is
 /// then still answered as expired, denied or used, and not as unknown.

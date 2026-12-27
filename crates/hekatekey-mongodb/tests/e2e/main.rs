@@ -6,6 +6,7 @@ mod contract;
 mod foundation;
 mod grants;
 mod keycloak;
+mod logout;
 mod oidc;
 mod refresh;
 mod saml;
