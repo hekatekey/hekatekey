@@ -706,3 +706,34 @@ async fn a_client_id_names_the_client_of_its_own_realm_only() {
     assert_eq!(status, 200, "Hekatekey's own id works there");
     db.cleanup().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_realm_authenticates_its_own_clients_and_shared_ones() {
+    let Some(db) = database("kc_ids_auth").await else {
+        return;
+    };
+    let app = spawn(&db, json!({})).await;
+    let ada = realm(&app, "ada@example.com", "acme").await;
+    realm(&app, "bob@example.com", "globex").await;
+    let (id, secret) = client(&app, &ada, CLIENT, web_client(REDIRECT)).await;
+    let secret = secret.unwrap();
+    let revoke = format!("{}/revoke", oidc(&app, "globex"));
+    let form = [("token", "anything")];
+    // As unknown there as a client that does not exist, whatever the secret.
+    let (status, unknown) = post(
+        &revoke,
+        Some(("wsc_AAAAAAAAAAAAAAAAAAAAAA", &secret)),
+        &form,
+    )
+    .await;
+    assert_eq!(status, 401, "{unknown}");
+    for presented in [secret.as_str(), "not the secret"] {
+        let answer = post(&revoke, Some((&id, presented)), &form).await;
+        assert_eq!(answer, (401, unknown.clone()));
+    }
+    make_operator(&app, &ada).await;
+    set_policy(&app, &ada, &id, json!({ "allOrganizations": true })).await;
+    let (status, body) = post(&revoke, Some((&id, &secret)), &form).await;
+    assert_eq!(status, 200, "{body}");
+    db.cleanup().await;
+}
