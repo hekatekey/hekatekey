@@ -550,34 +550,6 @@ pub(super) async fn create(
     if email.is_none() && !asks_email && demanded.contains(&RequiredAction::VerifyEmail) {
         return Err(KcError::bad_request("VERIFY_EMAIL: the user has no email"));
     }
-    // The email of a member no realm user was made for yet makes them one.
-    if let Some(email) = email {
-        match state.orgs.get_user_by_email(email).await {
-            Ok(there) => match state.orgs.get_membership(realm.org_id, there.user_id).await {
-                Ok(_) => {
-                    admin
-                        .check_user(&state, &realm, RoleHolder::User(there.user_id))
-                        .await?;
-                    if !demanded.is_empty() {
-                        required_actions::check_operator(&state, &admin, there.user_id).await?;
-                        required_actions::check_possible(
-                            &state,
-                            realm.org_id,
-                            there.user_id,
-                            &demanded,
-                            &[],
-                            Some(true),
-                        )
-                        .await?;
-                    }
-                }
-                Err(e) if e.is_not_found() => {}
-                Err(e) => return Err(e.into()),
-            },
-            Err(e) if e.is_not_found() => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
     let ctx = admin.scim(&state, &realm, client).await?;
     let outcome = service::create_user_who_must(&ctx, &scim, &demanded)
         .await
