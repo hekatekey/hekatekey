@@ -21,11 +21,19 @@
 //!
 //! [telemetry]                         # optional OpenTelemetry & Prometheus
 //! otlp_endpoint = "http://127.0.0.1:4318/v1/traces"
+//! otlp_auth = "gcp_metadata"          # optional: gcp_metadata (requires https://)
 //! service_name = "hekatekey"
 //! sample_ratio = 1.0
 //! metrics_bind = "127.0.0.1:9090"     # optional dedicated GET /metrics listener
+//!
+//! [telemetry.otlp_headers]            # optional static headers for the OTLP collector
+//! x-goog-user-project = "my-project"
+//!
+//! [telemetry.resource_attributes]     # optional OpenTelemetry resource attributes
+//! "gcp.project_id" = "my-project"
 //! ```
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -124,17 +132,43 @@ impl OutboundSection {
     }
 }
 
+/// Optional authentication strategy for the OTLP/HTTP trace exporter.
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OtlpAuth {
+    /// Fetch short-lived OAuth 2.0 Bearer tokens from the Google Cloud
+    /// Compute / Cloud Run instance metadata server.
+    GcpMetadata,
+}
+
+const MAX_OTLP_HEADERS: usize = 32;
+const MAX_RESOURCE_ATTRIBUTES: usize = 64;
+const MAX_RESOURCE_KEY_BYTES: usize = 128;
+const MAX_RESOURCE_VALUE_BYTES: usize = 1024;
+
 /// `[telemetry]`: OpenTelemetry OTLP distributed tracing and Prometheus
 /// `/metrics` configuration. Never read from `OTEL_*` environment variables.
-#[derive(Deserialize, Debug, Clone, Default)]
+#[derive(Deserialize, Clone, Default)]
 #[serde(deny_unknown_fields)]
 pub struct TelemetrySection {
     /// Optional OTLP/HTTP trace endpoint (e.g. `http://127.0.0.1:4318/v1/traces`
-    /// or `https://otel.example.com/v1/traces`). When omitted, tracing runs
-    /// in-process with W3C `traceparent` propagation and structured log
+    /// or `https://telemetry.googleapis.com/v1/traces`). When omitted, tracing
+    /// runs in-process with W3C `traceparent` propagation and structured log
     /// correlation.
     #[serde(default)]
     pub otlp_endpoint: Option<String>,
+    /// Optional authentication strategy for `otlp_endpoint` (currently
+    /// `"gcp_metadata"`, which requires an `https://` endpoint).
+    #[serde(default)]
+    pub otlp_auth: Option<OtlpAuth>,
+    /// Optional static HTTP headers attached to every OTLP export request
+    /// (for example `x-goog-user-project`). Values are redacted in `Debug`.
+    #[serde(default)]
+    pub otlp_headers: BTreeMap<String, String>,
+    /// Optional OpenTelemetry resource attributes attached alongside
+    /// `service.name` (for example `"gcp.project_id"`).
+    #[serde(default)]
+    pub resource_attributes: BTreeMap<String, String>,
     /// OpenTelemetry `service.name` resource attribute (default `"hekatekey"`).
     #[serde(default)]
     pub service_name: Option<String>,
@@ -146,6 +180,22 @@ pub struct TelemetrySection {
     /// default; never served on the public `--bind` listener.
     #[serde(default)]
     pub metrics_bind: Option<String>,
+}
+
+impl std::fmt::Debug for TelemetrySection {
+    // `otlp_headers` may carry credentials such as API keys or bearer tokens.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let header_names: Vec<&str> = self.otlp_headers.keys().map(String::as_str).collect();
+        f.debug_struct("TelemetrySection")
+            .field("otlp_endpoint", &self.otlp_endpoint)
+            .field("otlp_auth", &self.otlp_auth)
+            .field("otlp_headers", &header_names)
+            .field("resource_attributes", &self.resource_attributes)
+            .field("service_name", &self.service_name)
+            .field("sample_ratio", &self.sample_ratio)
+            .field("metrics_bind", &self.metrics_bind)
+            .finish()
+    }
 }
 
 impl TelemetrySection {
@@ -174,13 +224,89 @@ impl TelemetrySection {
                 ));
             }
         }
-        if let Some(endpoint) = &self.otlp_endpoint {
-            let parsed = url::Url::parse(endpoint)
-                .map_err(|e| format!("invalid `telemetry.otlp_endpoint`: {e}"))?;
-            if !matches!(parsed.scheme(), "http" | "https") {
+        let parsed_endpoint = match &self.otlp_endpoint {
+            Some(endpoint) => {
+                let parsed = url::Url::parse(endpoint)
+                    .map_err(|e| format!("invalid `telemetry.otlp_endpoint`: {e}"))?;
+                if !matches!(parsed.scheme(), "http" | "https") {
+                    return Err(
+                        "`telemetry.otlp_endpoint` must use an `http://` or `https://` URL".into(),
+                    );
+                }
+                Some(parsed)
+            }
+            None => None,
+        };
+        if self.otlp_auth.is_some() {
+            match parsed_endpoint.as_ref().map(url::Url::scheme) {
+                Some("https") => {}
+                Some(_) => {
+                    return Err(
+                        "`telemetry.otlp_auth` requires an `https://` `telemetry.otlp_endpoint`"
+                            .into(),
+                    );
+                }
+                None => {
+                    return Err(
+                        "`telemetry.otlp_auth` requires `telemetry.otlp_endpoint` to be set".into(),
+                    );
+                }
+            }
+        }
+        if self.otlp_headers.len() > MAX_OTLP_HEADERS {
+            return Err(format!(
+                "`telemetry.otlp_headers` accepts at most {MAX_OTLP_HEADERS} headers"
+            ));
+        }
+        let mut seen_headers = std::collections::HashSet::new();
+        for (name, value) in &self.otlp_headers {
+            let header_name = http::header::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|e| format!("invalid header name in `telemetry.otlp_headers`: {e}"))?;
+            if !seen_headers.insert(header_name.clone()) {
+                return Err(format!(
+                    "duplicate header `{header_name}` in `telemetry.otlp_headers`"
+                ));
+            }
+            if matches!(
+                header_name.as_str(),
+                "host" | "content-length" | "transfer-encoding" | "content-type" | "connection"
+            ) {
+                return Err(format!(
+                    "`telemetry.otlp_headers` cannot override `{header_name}`"
+                ));
+            }
+            if self.otlp_auth.is_some() && header_name == http::header::AUTHORIZATION {
                 return Err(
-                    "`telemetry.otlp_endpoint` must use an `http://` or `https://` URL".into(),
+                    "`telemetry.otlp_headers` cannot set `authorization` when `telemetry.otlp_auth` is enabled"
+                        .into(),
                 );
+            }
+            http::header::HeaderValue::from_str(value).map_err(|_| {
+                format!("invalid header value for `{header_name}` in `telemetry.otlp_headers`")
+            })?;
+        }
+        if self.resource_attributes.len() > MAX_RESOURCE_ATTRIBUTES {
+            return Err(format!(
+                "`telemetry.resource_attributes` accepts at most {MAX_RESOURCE_ATTRIBUTES} entries"
+            ));
+        }
+        for (key, value) in &self.resource_attributes {
+            if key.is_empty() || key.trim() != key || key.len() > MAX_RESOURCE_KEY_BYTES {
+                return Err(
+                    "`telemetry.resource_attributes` keys must be non-empty, trimmed, and at most 128 bytes"
+                        .into(),
+                );
+            }
+            if key == "service.name" {
+                return Err(
+                    "use `telemetry.service_name` instead of `service.name` in `telemetry.resource_attributes`"
+                        .into(),
+                );
+            }
+            if value.len() > MAX_RESOURCE_VALUE_BYTES {
+                return Err(format!(
+                    "`telemetry.resource_attributes` value for `{key}` exceeds {MAX_RESOURCE_VALUE_BYTES} bytes"
+                ));
             }
         }
         if let Some(addr) = &self.metrics_bind {
@@ -501,5 +627,62 @@ metrics_bind = "127.0.0.1:9090"
         assert!(parse_config_file("[telemetry]\nmetrics_bind = \"not-an-addr\"\n").is_err());
         assert!(parse_config_file("[telemetry]\nmetrics_enabled = true\n").is_err());
         assert!(parse_config_file("[telemetry]\nunknown_key = true\n").is_err());
+
+        let direct = parse_config_file(
+            r#"
+[telemetry]
+otlp_endpoint = "https://telemetry.googleapis.com/v1/traces"
+otlp_auth = "gcp_metadata"
+service_name = "hekatekey-auth"
+
+[telemetry.otlp_headers]
+x-goog-user-project = "example-project"
+x-api-key = "super-secret-value"
+
+[telemetry.resource_attributes]
+"gcp.project_id" = "example-project"
+"deployment.environment.name" = "prod"
+"#,
+        )
+        .unwrap();
+        let t = direct.telemetry.expect("direct telemetry section");
+        assert_eq!(t.otlp_auth, Some(OtlpAuth::GcpMetadata));
+        assert_eq!(
+            t.resource_attributes
+                .get("gcp.project_id")
+                .map(String::as_str),
+            Some("example-project")
+        );
+        assert_eq!(
+            t.otlp_headers
+                .get("x-goog-user-project")
+                .map(String::as_str),
+            Some("example-project")
+        );
+        let debug = format!("{t:?}");
+        assert!(debug.contains("x-api-key"));
+        assert!(!debug.contains("super-secret-value"));
+
+        assert!(parse_config_file("[telemetry]\notlp_auth = \"gcp_metadata\"\n").is_err());
+        assert!(parse_config_file(
+            "[telemetry]\notlp_endpoint = \"http://127.0.0.1:4318/v1/traces\"\notlp_auth = \"gcp_metadata\"\n"
+        )
+        .is_err());
+        assert!(parse_config_file(
+            "[telemetry]\notlp_endpoint = \"https://otel.example.com/v1/traces\"\notlp_auth = \"gcp_metadata\"\n[telemetry.otlp_headers]\nauthorization = \"Bearer x\"\n"
+        )
+        .is_err());
+        assert!(parse_config_file(
+            "[telemetry]\n[telemetry.otlp_headers]\ncontent-type = \"text/plain\"\n"
+        )
+        .is_err());
+        assert!(parse_config_file(
+            "[telemetry]\n[telemetry.otlp_headers]\nX-Custom = \"a\"\nx-custom = \"b\"\n"
+        )
+        .is_err());
+        assert!(parse_config_file(
+            "[telemetry]\n[telemetry.resource_attributes]\n\"service.name\" = \"other\"\n"
+        )
+        .is_err());
     }
 }
