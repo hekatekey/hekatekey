@@ -768,4 +768,157 @@ mod partial_import {
         let nowhere = json!({ "roles": { "client": { "nowhere": [{ "name": "x" }] } } });
         assert!(!refused(nowhere).invalid.is_empty());
     }
+
+    #[test]
+    fn built_in_clients_never_accept_new_roles_or_grant_broker_read_token() {
+        let mut state = known();
+        state.clients.insert(
+            "realm-management".into(),
+            KnownClient {
+                id: ID(30),
+                protocol: KnownProtocol::OpenId("wsc_rm".into()),
+                service_account: None,
+            },
+        );
+        state.clients.insert(
+            "broker".into(),
+            KnownClient {
+                id: ID(31),
+                protocol: KnownProtocol::OpenId("wsc_broker".into()),
+                service_account: None,
+            },
+        );
+        state
+            .roles
+            .insert((Some("broker".into()), "read-token".into()), ID(32));
+
+        let rules = Rules {
+            realm: "bakery",
+            registration: &RegistrationPolicy::default(),
+            fapi: false,
+            email_as_username: false,
+        };
+        let injected = json!({
+            "users": [{
+                "username": "bia",
+                "clientRoles": {
+                    "realm-management": ["injected"],
+                    "broker": ["read-token", "injected"]
+                }
+            }]
+        });
+        let err = read_partial(injected.as_object().unwrap(), rules, &state, true)
+            .err()
+            .expect("injected built-in roles must be refused");
+        assert_eq!(err.unsupported.len(), 2, "{err:?}");
+
+        let read_token_only = json!({
+            "users": [{
+                "username": "bia",
+                "clientRoles": { "broker": ["read-token"] }
+            }]
+        });
+        let partial = read_partial(read_token_only.as_object().unwrap(), rules, &state, true)
+            .ok()
+            .unwrap();
+        assert!(partial.contents.roles.is_empty());
+        assert!(!partial.contents.users[0]
+            .user
+            .client_roles
+            .contains_key("broker"));
+    }
+
+    #[test]
+    fn top_level_group_path_must_match_name() {
+        let mismatched = json!({
+            "ifResourceExists": "OVERWRITE",
+            "groups": [{ "name": "ops", "path": "/staff" }]
+        });
+        let err = refused(mismatched);
+        assert_eq!(err.invalid.len(), 1, "{err:?}");
+
+        let matched = json!({
+            "ifResourceExists": "OVERWRITE",
+            "groups": [{ "name": "staff", "path": "/staff" }]
+        });
+        let partial = import(matched, true).ok().unwrap();
+        assert_eq!(partial.replaced.groups, [ID(8)]);
+    }
+
+    #[test]
+    fn replaced_account_ids_belong_only_to_their_own_identity() {
+        let mut state = known();
+        state.clients.insert(
+            "till".into(),
+            KnownClient {
+                id: ID(20),
+                protocol: KnownProtocol::OpenId("wsc_till".into()),
+                service_account: Some(ID(21)),
+            },
+        );
+        let rules = Rules {
+            realm: "bakery",
+            registration: &RegistrationPolicy::default(),
+            fapi: false,
+            email_as_username: false,
+        };
+        let body = json!({
+            "ifResourceExists": "OVERWRITE",
+            "clients": [
+                { "clientId": "shop", "serviceAccountsEnabled": true, "redirectUris": ["https://shop.example.test/cb"] },
+                { "clientId": "till", "serviceAccountsEnabled": true, "redirectUris": ["https://till.example.test/cb"] }
+            ],
+            "users": [
+                { "id": ID(10), "username": "ada" },
+                { "id": ID(10), "username": "bia" },
+                { "id": ID(21), "username": "service-account-shop", "serviceAccountClientId": "shop" },
+                { "id": ID(21), "username": "service-account-till", "serviceAccountClientId": "till" }
+            ]
+        });
+        let partial = read_partial(body.as_object().unwrap(), rules, &state, false)
+            .ok()
+            .unwrap();
+        let user_ids: Vec<(&str, Option<&str>)> = partial
+            .contents
+            .users
+            .iter()
+            .map(|u| (u.user.username.as_str(), u.user.keycloak_id.as_deref()))
+            .collect();
+        let ada_id = ID(10).to_string();
+        assert_eq!(user_ids, [("ada", Some(ada_id.as_str())), ("bia", None)]);
+
+        let sa_ids: Vec<(&str, Option<&str>)> = partial
+            .contents
+            .service_accounts
+            .iter()
+            .map(|a| (a.client.as_str(), a.keycloak_id.as_deref()))
+            .collect();
+        let till_sa = ID(21).to_string();
+        assert_eq!(sa_ids, [("shop", None), ("till", Some(till_sa.as_str()))]);
+    }
+
+    #[test]
+    fn uppercase_provider_alias_is_normalized() {
+        let body = json!({
+            "ifResourceExists": "OVERWRITE",
+            "identityProviders": [{
+                "alias": "Hub",
+                "providerId": "oidc",
+                "enabled": true,
+                "config": {
+                    "clientId": "acme",
+                    "clientSecret": "secret",
+                    "issuer": "https://hub.test",
+                    "authorizationUrl": "https://hub.test/auth",
+                    "tokenUrl": "https://hub.test/token",
+                    "jwksUrl": "https://hub.test/keys",
+                    "useJwksUrl": "true"
+                }
+            }]
+        });
+        let partial = import(body, true).ok().unwrap();
+        assert_eq!(partial.replaced.providers, [ID(11)]);
+        assert_eq!(partial.items.len(), 1);
+        assert_eq!(partial.items[0].name, "hub");
+    }
 }

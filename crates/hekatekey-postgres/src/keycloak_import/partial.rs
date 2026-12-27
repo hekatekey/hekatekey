@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use hekatekey_identity::keycloak_contents::partial::ResourceType;
-use hekatekey_identity::keycloak_import::{PartialRun, Replaced};
+use hekatekey_identity::keycloak_import::PartialRun;
 use hekatekey_identity::keycloak_representation::client::client_uuid;
 use hekatekey_identity::role::Role;
 
@@ -30,7 +30,7 @@ pub(super) async fn import(
         ..ImportSummary::default()
     };
     let before = admin_grants(&mut tx, org_id).await?;
-    delete(&mut tx, org_id, &partial.replaced, &mut summary).await?;
+    delete(&mut tx, org_id, partial, &mut summary).await?;
     let there = There::load(&mut tx, org_id).await?;
     if summary.findings.is_empty() {
         there.check(&mut tx, org_id, plan, &mut summary).await?;
@@ -122,8 +122,7 @@ async fn write(
     let mut users: Vec<&PlannedUser> = plan.users.iter().collect();
     users.sort_by_cached_key(|user| write_order(user));
     for user in users {
-        let seeds = &run.totp_seeds;
-        let made = write_user(tx, org_id, user, &groups, &roles, &clients, seeds, summary);
+        let made = write_user(tx, org_id, user, &groups, &roles, &clients, run, summary);
         if let Some(id) = made.await? {
             written(summary, ResourceType::User, &user.username, id);
         }
@@ -165,12 +164,13 @@ impl There {
             "SELECT coalesce(k.keycloak_client_id, c.client_id), c.client_id \
              FROM hekatekey_oauth_clients c \
              LEFT JOIN hekatekey_keycloak_clients k ON k.client_id = c.client_id \
-             WHERE c.org_id = $1 \
+             WHERE c.org_id = $1 AND c.client_id <> $2 \
              UNION ALL \
              SELECT entity_id, 'saml:' || id FROM hekatekey_saml_service_providers \
              WHERE org_id = $1",
         )
         .bind(org_id)
+        .bind(broker_client_id(org_id))
         .fetch_all(&mut **tx)
         .await
         .map_err(db_err)?;
@@ -271,13 +271,17 @@ impl There {
     }
 }
 
+/// Scopes that administer an organization.
+const ADMINISTRATIVE_SCOPES: [&str; 4] = ["realm-admin", "scim", "ssf:manage", "ssf:read"];
+
 /// Delete what is replaced, or say why it cannot be.
 async fn delete(
     tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
-    replaced: &Replaced,
+    partial: &PartialRun,
     summary: &mut ImportSummary,
 ) -> Result<(), Error> {
+    let replaced = &partial.replaced;
     let gone = |deleted: u64, asked: usize| match usize::try_from(deleted) == Ok(asked) {
         true => Ok(()),
         // Someone else deleted one since the plan was made.
@@ -285,7 +289,15 @@ async fn delete(
             "the realm was changed at the same time: nothing was written".to_string(),
         )),
     };
-    delete_clients(tx, org_id, &replaced.clients, summary).await?;
+    delete_clients(
+        tx,
+        org_id,
+        &replaced.clients,
+        partial.limited,
+        partial.operator,
+        summary,
+    )
+    .await?;
     let deleted = sqlx::query(
         "DELETE FROM hekatekey_saml_service_providers WHERE org_id = $1 AND id = ANY($2)",
     )
@@ -335,8 +347,54 @@ async fn delete_clients(
     tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
     clients: &[String],
+    limited: bool,
+    operator: bool,
     summary: &mut ImportSummary,
 ) -> Result<(), Error> {
+    if clients.is_empty() {
+        return Ok(());
+    }
+    let locked: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT client_id, metadata ->> 'scope' FROM hekatekey_oauth_clients \
+         WHERE org_id = $1 AND client_id = ANY($2) ORDER BY client_id FOR UPDATE",
+    )
+    .bind(org_id)
+    .bind(clients)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    if locked.len() != clients.len() {
+        return Err(Error::Conflict(
+            "the realm was changed at the same time: nothing was written".to_string(),
+        ));
+    }
+    if limited {
+        let administrative = locked.iter().any(|(_, scope)| {
+            scope
+                .as_deref()
+                .unwrap_or_default()
+                .split(' ')
+                .any(|s| ADMINISTRATIVE_SCOPES.contains(&s))
+        });
+        if administrative {
+            return Err(Error::forbidden(
+                "this would reach administration rights you do not hold",
+            ));
+        }
+    }
+    if !operator {
+        let all_orgs: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM hekatekey_oauth_client_policies \
+             WHERE client_id = ANY($1) AND all_organizations = true)",
+        )
+        .bind(clients)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        if all_orgs {
+            return Err(Error::forbidden("HTTP 403 Forbidden"));
+        }
+    }
     let agents: Vec<String> = sqlx::query_scalar(
         "SELECT coalesce(k.keycloak_client_id, a.client_id) FROM hekatekey_agents a \
          LEFT JOIN hekatekey_keycloak_clients k USING (client_id) WHERE a.client_id = ANY($1)",
@@ -345,10 +403,18 @@ async fn delete_clients(
     .fetch_all(&mut **tx)
     .await
     .map_err(db_err)?;
-    for client in agents {
-        let message = "it belongs to an agent: disable the agent instead";
-        let subject = format!("client:{client}");
-        finding(summary, Severity::Error, subject, message.to_string());
+    if !agents.is_empty() {
+        if limited {
+            return Err(Error::forbidden(
+                "this would reach administration rights you do not hold",
+            ));
+        }
+        for client in agents {
+            let message = "it belongs to an agent: disable the agent instead";
+            let subject = format!("client:{client}");
+            finding(summary, Severity::Error, subject, message.to_string());
+        }
+        return Ok(());
     }
     let deleted = sqlx::query(
         "DELETE FROM hekatekey_oauth_clients WHERE org_id = $1 AND client_id = ANY($2)",
@@ -368,6 +434,10 @@ async fn delete_clients(
         "DELETE FROM hekatekey_consents WHERE client_id = ANY($1)",
         "DELETE FROM hekatekey_authorization_codes \
          WHERE client_id = ANY($1) AND consumed_at IS NULL",
+        "DELETE FROM hekatekey_pushed_requests WHERE client_id = ANY($1)",
+        "DELETE FROM hekatekey_device_authorizations WHERE client_id = ANY($1)",
+        "DELETE FROM hekatekey_backchannel_requests WHERE client_id = ANY($1)",
+        "DELETE FROM hekatekey_session_clients WHERE client_id = ANY($1)",
         "UPDATE hekatekey_refresh_families SET revoked_at = now(), revoked_reason = 'revoked' \
          WHERE client_id = ANY($1) AND revoked_at IS NULL",
     ] {

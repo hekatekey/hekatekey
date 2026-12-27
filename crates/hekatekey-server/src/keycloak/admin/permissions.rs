@@ -233,6 +233,11 @@ impl Admin {
         ))
     }
 
+    /// Whether the caller holds only `realm-management` roles, not full organization administration.
+    pub(super) fn is_limited(&self) -> bool {
+        matches!(self.access, Access::Limited(_))
+    }
+
     /// Whether the caller meets `need` in their own organization.
     pub(super) fn meets(&self, need: Need) -> bool {
         match &self.access {

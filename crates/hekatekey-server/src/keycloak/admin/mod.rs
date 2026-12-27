@@ -606,11 +606,16 @@ impl From<crate::ApiError> for KcError {
 
 impl From<hekatekey_core::Error> for KcError {
     fn from(e: hekatekey_core::Error) -> Self {
-        match e.status_code() {
-            400 => KcError::bad_request(e.to_string()),
-            404 => KcError::not_found(e.to_string()),
-            409 => KcError::conflict(e.to_string()),
-            _ => KcError::internal("storage", e),
+        match e {
+            hekatekey_core::Error::Forbidden(message) => {
+                KcError::new(StatusCode::FORBIDDEN, message)
+            }
+            _ => match e.status_code() {
+                400 => KcError::bad_request(e.to_string()),
+                404 => KcError::not_found(e.to_string()),
+                409 => KcError::conflict(e.to_string()),
+                _ => KcError::internal("storage", e),
+            },
         }
     }
 }

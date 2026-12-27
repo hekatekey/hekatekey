@@ -26,7 +26,9 @@ use std::collections::BTreeMap;
 use chrono::Utc;
 use hekatekey_core::Error;
 use hekatekey_identity::client::{hash_client_secret, verify_client_secret_hash};
-use hekatekey_identity::keycloak_admin_roles::{realm_management_client_id, REALM_MANAGEMENT};
+use hekatekey_identity::keycloak_admin_roles::{
+    broker_client_id, built_in_client_ids, realm_management_client_id, REALM_MANAGEMENT,
+};
 use hekatekey_identity::keycloak_contents::{NewScope, ScopeNames};
 use hekatekey_identity::keycloak_import::{
     AdminGrant, Finding, GeneratedSecret, ImportPlan, ImportRun, ImportSummary, NewRealm,
@@ -271,7 +273,7 @@ pub async fn import(
             &group_ids,
             &roles,
             &clients,
-            &run.totp_seeds,
+            run,
             &mut summary,
         )
         .await?;
@@ -996,9 +998,11 @@ async fn write_user(
     group_ids: &BTreeMap<&str, Uuid>,
     roles: &RoleIds,
     clients: &BTreeMap<&str, String>,
-    seeds: &TotpSeeds,
+    run: &ImportRun,
     summary: &mut ImportSummary,
 ) -> Result<Option<Uuid>, Error> {
+    let seeds = &run.totp_seeds;
+    let strict = run.new_realm.is_some() || run.partial.is_some();
     let subject = format!("user:{}", user.username);
     let key = user_name_key(&user.username)
         .ok_or_else(|| Error::bad_request(format!("{subject}: blank username")))?;
@@ -1013,13 +1017,31 @@ async fn write_user(
     .fetch_optional(&mut **tx)
     .await
     .map_err(db_err)?;
-    let by_email: Option<Uuid> = sqlx::query_scalar(
-        "SELECT user_id FROM hekatekey_users WHERE lower(email) = lower($1) FOR UPDATE",
-    )
-    .bind(&user.email)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(db_err)?;
+    let by_email: Option<Uuid> = if let Some(email) = &user.email {
+        let sql = if strict {
+            // Strict imports refuse existing accounts rather than linking them,
+            // so never lock another tenant's row.
+            "SELECT user_id FROM hekatekey_users WHERE lower(email) = lower($1)"
+        } else {
+            "SELECT user_id FROM hekatekey_users WHERE lower(email) = lower($1) FOR UPDATE"
+        };
+        sqlx::query_scalar(sql)
+            .bind(email)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_err)?
+    } else {
+        None
+    };
+    if strict && by_email.is_some() && known.as_ref().map(|(id, ..)| *id) != by_email {
+        finding(
+            summary,
+            Severity::Error,
+            subject,
+            "an account with this email already exists".to_string(),
+        );
+        return Ok(None);
+    }
     let kept_email = match &known {
         Some((id, ..)) => member_names::lock_account(tx, *id).await?.flatten(),
         None => None,
@@ -1487,6 +1509,7 @@ async fn write_roles(
     mut ids: RoleIds,
     summary: &mut ImportSummary,
 ) -> Result<RoleIds, Error> {
+    let built_in = built_in_client_ids(org_id);
     for role in &plan.roles {
         let client_id = match role.client.as_deref() {
             None => {
@@ -1504,6 +1527,15 @@ async fn write_roles(
                 None
             }
             Some(client) => match clients.get(client) {
+                Some(id) if built_in.contains(id) => {
+                    finding(
+                        summary,
+                        Severity::Error,
+                        format!("role:{client}/{}", role.name),
+                        "a built-in client's roles cannot be changed".to_string(),
+                    );
+                    continue;
+                }
                 Some(id) => Some(id.clone()),
                 None => continue,
             },

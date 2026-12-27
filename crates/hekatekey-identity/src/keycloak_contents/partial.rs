@@ -129,6 +129,11 @@ const FIELDS: [&str; 6] = [
     "users",
 ];
 
+/// The clients every realm has of its own, as Keycloak passes over them.
+fn is_built_in_client(stock: &Stock, client: &str) -> bool {
+    client == REALM_MANAGEMENT || client.ends_with("-realm") || stock.has_client(client)
+}
+
 /// Read `body` against what the realm has. `operator`: the ids of the file
 /// are kept. Below a platform operator, an account gets an id of its own,
 /// except the one it takes the place of: a subject may be known elsewhere.
@@ -147,6 +152,7 @@ pub fn read_partial(
         clients: BTreeSet::new(),
         replaced_clients: BTreeSet::new(),
         replaced_groups: Vec::new(),
+        replaced_users: BTreeMap::new(),
         replaced: Replaced::default(),
         items: Vec::new(),
         refused: Refused::default(),
@@ -154,8 +160,10 @@ pub fn read_partial(
     };
     sorter.sort(&mut body);
     let Sorter {
+        stock,
         replaced_clients,
         replaced_groups,
+        replaced_users,
         replaced,
         mut items,
         refused,
@@ -167,7 +175,8 @@ pub fn read_partial(
     let mut reader = Reader::new(&body, rules, refused);
     reader.contents.left_out = left_out;
     reader.scopes = known.scopes.iter().map(|name| (name.clone(), 0)).collect();
-    let stay = |client: &String| !replaced_clients.contains(client);
+    let stay =
+        |client: &String| !replaced_clients.contains(client) && !is_built_in_client(&stock, client);
     reader.clients = known.clients.keys().filter(|c| stay(c)).cloned().collect();
     let roles = known.roles.iter().filter(|((client, _), id)| {
         client.as_ref().is_none_or(stay) && !replaced.roles.contains(id)
@@ -191,7 +200,7 @@ pub fn read_partial(
     }
     let mut contents = reader.contents;
     if !operator {
-        own_ids(&mut contents, known, &replaced, &replaced_clients);
+        own_ids(&mut contents, known, &replaced_users, &replaced_clients);
     }
     Ok(Partial {
         contents,
@@ -216,24 +225,26 @@ fn if_exists(body: &Map<String, Value>) -> Result<IfExists, Refused> {
     }
 }
 
-/// Leave out the ids the file gives accounts, but those of whom they replace.
+/// Leave out the ids the file gives accounts, except the id of the specific
+/// account or service account each entry replaces.
 fn own_ids(
     contents: &mut Contents,
     known: &Known,
-    replaced: &Replaced,
+    replaced_users: &BTreeMap<String, Uuid>,
     replaced_clients: &BTreeSet<String>,
 ) {
-    let accounts: BTreeSet<Uuid> = replaced_clients
-        .iter()
-        .filter_map(|client| known.clients.get(client)?.service_account)
-        .collect();
     let users = contents.users.iter_mut().map(|new| {
-        let ids = &replaced.users;
-        let own = uuid_of(new.user.keycloak_id.as_deref()).is_some_and(|id| ids.contains(&id));
+        let expected =
+            user_name_key(&new.user.username).and_then(|key| replaced_users.get(&key).copied());
+        let own = expected.is_some() && uuid_of(new.user.keycloak_id.as_deref()) == expected;
         (&mut new.user.keycloak_id, own)
     });
     let service_accounts = contents.service_accounts.iter_mut().map(|account| {
-        let own = uuid_of(account.keycloak_id.as_deref()).is_some_and(|id| accounts.contains(&id));
+        let expected = replaced_clients
+            .contains(&account.client)
+            .then(|| known.clients.get(&account.client)?.service_account)
+            .flatten();
+        let own = expected.is_some() && uuid_of(account.keycloak_id.as_deref()) == expected;
         (&mut account.keycloak_id, own)
     });
     for (id, own) in users.chain(service_accounts) {
@@ -256,6 +267,8 @@ struct Sorter<'a> {
     replaced_clients: BTreeSet<String>,
     /// By path.
     replaced_groups: Vec<String>,
+    /// Normalized username key to replaced user id.
+    replaced_users: BTreeMap<String, Uuid>,
     replaced: Replaced,
     items: Vec<Item>,
     refused: Refused,
@@ -336,7 +349,7 @@ impl Sorter<'_> {
 
     /// The clients every realm has of its own, as Keycloak passes over them.
     fn is_built_in(&self, client: &str) -> bool {
-        client == REALM_MANAGEMENT || client.ends_with("-realm") || self.stock.has_client(client)
+        is_built_in_client(&self.stock, client)
     }
 
     fn client(&mut self, body: &Map<String, Value>) -> bool {
@@ -425,31 +438,36 @@ impl Sorter<'_> {
     }
 
     fn provider(&mut self, body: &Map<String, Value>) -> bool {
-        let alias = string(body, "alias").map(str::trim).unwrap_or_default();
+        let alias = string(body, "alias")
+            .map(|alias| alias.trim().to_ascii_lowercase())
+            .unwrap_or_default();
         if alias.is_empty() {
             return true;
         }
-        let existing = self.known.providers.get(&alias.to_lowercase()).copied();
+        let existing = self.known.providers.get(&alias).copied();
         let taken = format!("Identity Provider '{alias}' already exists.");
         let resource = ResourceType::IdentityProvider;
-        let write = self.decide(resource, alias, None, existing, taken);
+        let write = self.decide(resource, &alias, None, existing, taken);
         if write {
             self.replaced.providers.extend(existing);
         }
         write
     }
 
-    /// A group at the top. Keycloak finds the one that is there by the path.
+    /// A group at the top, always at `/{name}`.
     fn group(&mut self, body: &Map<String, Value>) -> bool {
         let name = string(body, "name").map(str::trim).unwrap_or_default();
         if name.is_empty() {
             return true;
         }
-        let given = string(body, "path").filter(|path| !path.is_empty());
-        let path = match given {
-            Some(path) => format!("/{}", path.trim_start_matches('/')),
-            None => format!("/{name}"),
-        };
+        let path = format!("/{name}");
+        if let Some(given) = string(body, "path").filter(|path| !path.is_empty()) {
+            if given != path {
+                let message = format!("path must match {path}");
+                self.refused.invalid(&format!("groups {path}"), &message);
+                return false;
+            }
+        }
         let existing = self.known.groups.get(&path).copied();
         let taken = format!("Group '{path}' already exists");
         if !self.decide(ResourceType::Group, name, None, existing, taken) {
@@ -509,13 +527,14 @@ impl Sorter<'_> {
         if !self.decide(ResourceType::User, &username, None, existing, taken) {
             return false;
         }
-        let ids = &mut self.replaced.users;
-        ids.extend(
-            existing
-                .filter(|id| !ids.contains(id))
-                .into_iter()
-                .collect::<Vec<_>>(),
-        );
+        if let Some(id) = existing {
+            if !self.replaced.users.contains(&id) {
+                self.replaced.users.push(id);
+            }
+            if let Some(key) = key {
+                self.replaced_users.insert(key, id);
+            }
+        }
         true
     }
 }

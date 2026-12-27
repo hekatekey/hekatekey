@@ -207,6 +207,10 @@ pub struct PartialRun {
     pub org_id: Uuid,
     /// The administrator who asks for it.
     pub actor: Option<Uuid>,
+    /// Caller holds only `realm-management` roles, not full organization administration.
+    pub limited: bool,
+    /// Caller is a platform operator.
+    pub operator: bool,
     pub replaced: Replaced,
 }
 

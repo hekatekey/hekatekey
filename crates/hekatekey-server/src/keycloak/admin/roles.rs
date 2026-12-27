@@ -18,7 +18,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::keycloak_admin_roles::AdminRoles;
+use hekatekey_identity::keycloak_admin_roles::{built_in_client_ids, AdminRoles};
 use hekatekey_identity::keycloak_representation::{client::client_uuid, role};
 use hekatekey_identity::keycloak_storage::{KeycloakRole, RoleHolder};
 use hekatekey_identity::oauth_client::OAuthClient;
@@ -145,7 +145,15 @@ pub(super) async fn all_named(
             ((None, role.as_str().to_string()), id)
         })
         .collect();
+    let built_in = built_in_client_ids(realm.org_id);
     for role in all_stored(state, realm.org_id).await? {
+        if role
+            .client_id
+            .as_ref()
+            .is_some_and(|id| built_in.contains(id))
+        {
+            continue;
+        }
         let client = role.client_id.as_deref().map(|id| ids.of(id).to_string());
         named.insert((client, role.name), role.role_id);
     }

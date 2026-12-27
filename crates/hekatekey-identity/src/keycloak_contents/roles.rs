@@ -62,13 +62,23 @@ impl Reader<'_> {
         self.roles.contains_key(&key) || self.known_roles.contains(&key)
     }
 
-    /// Plan `role`; its place.
-    fn add_role(&mut self, role: PlannedRole) -> usize {
+    /// Plan `role`; its place, refusing any built-in client.
+    fn add_role(&mut self, role: PlannedRole) -> Option<usize> {
+        if role
+            .client
+            .as_deref()
+            .is_some_and(|c| c == REALM_MANAGEMENT || self.stock.has_client(c))
+        {
+            let subject = role_subject(role.client.as_deref(), &role.name);
+            self.refused
+                .unsupported(&subject, "a role of a built-in client");
+            return None;
+        }
         let at = self.contents.roles.len();
         self.roles
             .insert((role.client.clone(), role.name.clone()), at);
         self.contents.roles.push(role);
-        at
+        Some(at)
     }
 
     /// Plan one role; its place and the composites it is still to be given.
@@ -102,7 +112,10 @@ impl Reader<'_> {
                     .unsupported(&subject, "a built-in role, changed");
                 return None;
             }
-            None if client.is_some_and(|client| self.stock.has_client(client)) => {
+            None if client.is_some_and(|client| {
+                client == REALM_MANAGEMENT || self.stock.has_client(client)
+            }) =>
+            {
                 self.refused
                     .unsupported(&subject, "a role of a built-in client");
                 return None;
@@ -132,7 +145,7 @@ impl Reader<'_> {
             description: fields.description,
             attributes: fields.attributes.unwrap_or_else(|| json!({})),
             composites: None,
-        });
+        })?;
         match body.get("composites") {
             None | Some(Value::Null) => None,
             Some(Value::Object(composites)) => Some((at, composites)),
@@ -201,6 +214,11 @@ impl Reader<'_> {
             self.left_out(format!("{collection}: {shown}"));
             return false;
         }
+        if client.is_some_and(|c| c == REALM_MANAGEMENT || self.stock.has_client(c)) {
+            let message = format!("{shown}: a role of a built-in client");
+            self.refused.unsupported(subject, &message);
+            return false;
+        }
         if client.is_some_and(|client| !self.clients.contains(client)) {
             let message = format!("{shown}: no such client in the representation");
             self.refused.invalid(subject, &message);
@@ -217,8 +235,8 @@ impl Reader<'_> {
             description: None,
             attributes: json!({}),
             composites: None,
-        });
-        true
+        })
+        .is_some()
     }
 
     /// Refuse a role that contains itself, at any depth.

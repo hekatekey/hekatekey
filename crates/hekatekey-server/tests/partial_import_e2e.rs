@@ -284,11 +284,31 @@ async fn a_replaced_client_starts_anew() {
     let tokens = world.sign_in(&browser, "openid offline_access").await;
     let tokens = world.refresh(&tokens).await;
     assert_eq!(tokens.status, 200, "{}", tokens.text);
+    let web_client_id: String = sqlx::query_scalar(
+        "SELECT client_id FROM hekatekey_keycloak_clients WHERE keycloak_client_id = 'web'",
+    )
+    .fetch_one(&world.pool)
+    .await
+    .unwrap();
+    let sessions_before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM hekatekey_session_clients WHERE client_id = $1")
+            .bind(&web_client_id)
+            .fetch_one(&world.pool)
+            .await
+            .unwrap();
+    assert!(sessions_before > 0);
     let web = json!({ "clients": [{ "clientId": "web", "secret": "web-secret",
         "redirectUris": [REDIRECT] }] });
     admin.imported(&with("OVERWRITE", web)).await;
     let refreshed = world.refresh(&tokens.body).await;
     assert_eq!(refreshed.status, 400, "{}", refreshed.text);
+    let sessions_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM hekatekey_session_clients WHERE client_id = $1")
+            .bind(&web_client_id)
+            .fetch_one(&world.pool)
+            .await
+            .unwrap();
+    assert_eq!(sessions_after, 0);
     let web = admin.find("/acme/clients", "clientId", "web").await;
     assert_eq!(web["attributes"]["acme.owner"], Value::Null);
     world.done().await;
@@ -631,5 +651,156 @@ async fn an_export_comes_back_the_same() {
         (&skipped["added"], &skipped["overwritten"]),
         (&json!(0), &json!(0))
     );
+    world.done().await;
+}
+
+/// Overwriting an existing client respects client-level permissions: a limited
+/// caller cannot replace a client with administrative scopes, and a caller who
+/// is not a platform operator cannot replace a client open to all organizations.
+#[tokio::test(flavor = "multi_thread")]
+async fn overwrite_respects_client_permissions() {
+    let Some(world) = world("pi_client_perm").await else {
+        return;
+    };
+    let operator = Admin::of(&world, &world.owner.api).await;
+    let setup = json!({
+        "clients": [
+            { "clientId": "adm-client", "secret": "adm-secret", "redirectUris": [REDIRECT] },
+            { "clientId": "shared-app", "secret": "shared-secret", "redirectUris": [REDIRECT] }
+        ],
+        "users": [
+            { "username": "zoe", "email": "zoe@example.test", "enabled": true,
+              "clientRoles": { "realm-management": ["realm-admin"] },
+              "credentials": [{ "type": "password", "value": PASSWORD }] },
+            { "username": "orgadmin", "email": "orgadmin@example.test", "enabled": true,
+              "credentials": [{ "type": "password", "value": PASSWORD }] }
+        ]
+    });
+    operator.imported(&setup).await;
+    // Give `adm-client` an administrative scope and mark `shared-app` cross-organization.
+    world
+        .sql(
+            "UPDATE hekatekey_oauth_clients \
+             SET metadata = jsonb_set(metadata, '{scope}', '\"openid scim\"') \
+             WHERE client_id = (SELECT client_id FROM hekatekey_keycloak_clients \
+                                WHERE keycloak_client_id = 'adm-client')",
+        )
+        .await;
+    world
+        .sql(
+            "UPDATE hekatekey_oauth_client_policies SET all_organizations = true \
+             WHERE client_id = (SELECT client_id FROM hekatekey_keycloak_clients \
+                                WHERE keycloak_client_id = 'shared-app')",
+        )
+        .await;
+    // Make `orgadmin` a realm owner who is not a platform operator.
+    world
+        .sql(
+            "UPDATE hekatekey_memberships SET role = 'owner' \
+             WHERE user_id = (SELECT user_id FROM hekatekey_scim_users \
+                              WHERE user_name = 'orgadmin')",
+        )
+        .await;
+
+    let zoe_browser = signs_in(&world, "zoe@example.test", PASSWORD)
+        .await
+        .unwrap();
+    let zoe = Admin::of(&world, &zoe_browser).await;
+    let orgadmin_browser = signs_in(&world, "orgadmin@example.test", PASSWORD)
+        .await
+        .unwrap();
+    let orgadmin = Admin::of(&world, &orgadmin_browser).await;
+
+    let before = rows(&world).await;
+    let overwrite_adm = with(
+        "OVERWRITE",
+        json!({ "clients": [{ "clientId": "adm-client", "secret": "new-secret",
+            "redirectUris": [REDIRECT] }] }),
+    );
+    let res = zoe.import(&overwrite_adm).await;
+    assert_eq!(res.status, 403, "{}", res.text);
+    assert_eq!(rows(&world).await, before);
+
+    let overwrite_shared = with(
+        "OVERWRITE",
+        json!({ "clients": [{ "clientId": "shared-app", "secret": "new-secret",
+            "redirectUris": [REDIRECT] }] }),
+    );
+    let res = orgadmin.import(&overwrite_shared).await;
+    assert_eq!(res.status, 403, "{}", res.text);
+    let res = zoe.import(&overwrite_shared).await;
+    assert_eq!(res.status, 403, "{}", res.text);
+    assert_eq!(rows(&world).await, before);
+
+    world.done().await;
+}
+
+/// Built-in clients (`realm-management`, `broker`) never gain roles from
+/// partial import, `broker/read-token` is not granted, and uppercase IdP
+/// aliases return their id.
+#[tokio::test(flavor = "multi_thread")]
+async fn built_in_roles_are_guarded_and_uppercase_idp_alias_returns_id() {
+    let Some(world) = world("pi_builtin_idp").await else {
+        return;
+    };
+    let admin = Admin::of(&world, &world.owner.api).await;
+    // Seed built-in clients (broker and realm-management) in the realm.
+    let _ = admin.read("/acme/clients").await;
+
+    let before = rows(&world).await;
+    let injected = json!({
+        "users": [{
+            "username": "eve",
+            "enabled": true,
+            "clientRoles": {
+                "realm-management": ["injected"],
+                "broker": ["read-token", "injected"]
+            }
+        }]
+    });
+    let res = admin.import(&injected).await;
+    assert_eq!(res.status, 501, "{}", res.text);
+    assert_eq!(rows(&world).await, before);
+
+    let read_token = json!({
+        "users": [{
+            "username": "eve",
+            "enabled": true,
+            "clientRoles": { "broker": ["read-token"] }
+        }]
+    });
+    admin.imported(&read_token).await;
+    let eve_roles: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM hekatekey_keycloak_user_roles ur \
+         JOIN hekatekey_scim_users s ON s.user_id = ur.user_id \
+         WHERE s.user_name = 'eve'",
+    )
+    .fetch_one(&world.pool)
+    .await
+    .unwrap();
+    assert_eq!(eve_roles, 0);
+
+    let upper_idp = json!({
+        "identityProviders": [{
+            "alias": "CorpIdP",
+            "providerId": "oidc",
+            "enabled": true,
+            "config": {
+                "clientId": "acme",
+                "clientSecret": "corp-secret",
+                "issuer": "https://corp.test",
+                "authorizationUrl": "https://corp.test/auth",
+                "tokenUrl": "https://corp.test/token",
+                "jwksUrl": "https://corp.test/keys",
+                "useJwksUrl": "true"
+            }
+        }]
+    });
+    let added = admin.imported(&upper_idp).await;
+    let item = &added["results"][0];
+    assert_eq!(item["resourceType"], "IDP");
+    assert_eq!(item["resourceName"], "corpidp");
+    assert!(item["id"].is_string(), "{item}");
+
     world.done().await;
 }

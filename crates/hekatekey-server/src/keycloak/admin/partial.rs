@@ -31,7 +31,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::clients::{actor, org_clients, ClientIds};
+use super::clients::{actor, ClientIds};
 use super::{
     clients, components, contents, groups, identity_providers, object, profile, realms, roles,
     saml_clients, scopes, service_accounts, users, Admin, KcError, KcResult, Realm,
@@ -50,19 +50,48 @@ pub(super) async fn import(
     request: Request,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
-    // Before a body of that size is read.
+    // Before a body of that size is read, or anything is queried.
     admin.check_everything()?;
+    contents::totp_seeds(&state)?;
     let body = object(realms::whole_realm(&state, request).await?)?;
     let settings = state.org_settings(realm.org_id).await?;
     let known = known(&state, &realm).await?;
     let place = (realm.org_id, realm.name.as_str());
     let read = contents::partial_plan(&state, &admin, place, &settings, &body, &known).await?;
+    check_replaced_clients(&state, &admin, &realm, &read.1.replaced.clients).await?;
     // Once begun it goes on, told and all, when the caller does not wait.
     let written = tokio::spawn(write(state, admin, realm, settings, known, read));
     let answer = written
         .await
         .map_err(|e| KcError::internal("importing into a realm", e))??;
     Ok(Json(answer))
+}
+
+/// Refuse to overwrite a client the caller could not change on its own:
+/// one whose scopes, service account or agent exceed the caller, or one
+/// open to all organizations when the caller is not a platform operator.
+async fn check_replaced_clients(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &Realm,
+    clients: &[String],
+) -> KcResult<()> {
+    for client_id in clients {
+        let Some(client) = state.oauth.store.get(client_id).await? else {
+            continue;
+        };
+        if client.org_id != Some(realm.org_id) {
+            continue;
+        }
+        admin.check_client(state, realm, &client).await?;
+        if !admin.operator {
+            let policy = state.provider.oidc.client_policy(&client.client_id).await?;
+            if policy.all_organizations {
+                return Err(KcError::forbidden());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What the realm has already.
@@ -73,8 +102,12 @@ async fn known(state: &HekatekeyState, realm: &Realm) -> KcResult<Known> {
         .iter()
         .map(|account| (account.client_id.as_str(), account.user_id))
         .collect();
+    let built_in = built_in_client_ids(realm.org_id);
     let mut clients = BTreeMap::new();
-    for client in org_clients(state, realm).await? {
+    for client in state.oauth.store.list(realm.org_id).await? {
+        if built_in.contains(&client.client_id) {
+            continue;
+        }
         let known = KnownClient {
             id: client_uuid(&client.client_id),
             service_account: accounts.get(client.client_id.as_str()).copied(),
@@ -129,6 +162,8 @@ async fn write(
         partial: Some(PartialRun {
             org_id,
             actor: actor(&admin),
+            limited: admin.is_limited(),
+            operator: admin.operator,
             replaced: partial.replaced,
         }),
         ..ImportRun::new(contents::totp_seeds(&state)?)
@@ -198,6 +233,7 @@ fn id_of(item: &Item, known: &Known, summary: &ImportSummary) -> Option<Uuid> {
     }
     let name = match item.resource {
         ResourceType::Group => format!("/{}", item.name),
+        ResourceType::IdentityProvider => item.name.to_ascii_lowercase(),
         _ => item.name.clone(),
     };
     written(item.resource, name)
