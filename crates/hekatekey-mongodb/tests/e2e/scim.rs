@@ -968,7 +968,7 @@ async fn put_user_rejects_email_colliding_with_member_user_name() {
     orgs.upsert_user(bob, Some("bob@acme.test"), Some("Bob"))
         .await
         .unwrap();
-    orgs.add_member(acme, ada, Role::Owner, MemberStatus::Active)
+    orgs.add_member(acme, ada, Role::Member, MemberStatus::Active)
         .await
         .unwrap();
     orgs.add_member(acme, bob, Role::Member, MemberStatus::Active)
