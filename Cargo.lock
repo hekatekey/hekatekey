@@ -2074,6 +2074,7 @@ name = "hekatekey-storage-contract"
 version = "0.2.1"
 dependencies = [
  "chrono",
+ "futures-util",
  "hekatekey-core",
  "hekatekey-identity",
  "serde_json",

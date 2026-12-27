@@ -10,6 +10,7 @@
 //! - The signing keys and how they are rolled over ([`keys`])
 //! - Domain models & storage port traits ([`models`], [`store`])
 
+pub mod authn_context;
 pub mod c14n;
 pub mod idp;
 pub mod keycloak;
@@ -37,7 +38,7 @@ pub use logout::{
     parse_logout_response_xml, LogoutRequestParams, SamlMessage,
 };
 pub use metadata::{
-    generate_idp_metadata, generate_sp_metadata, metadata_is_signed_by, parse_idp_metadata,
+    generate_idp_metadata, generate_sp_metadata, parse_idp_metadata, signed_idp_metadata,
 };
 pub use models::{
     validate_alias, validate_entity_id, validate_http_url, validate_signing_certs,
@@ -88,12 +89,17 @@ pub const STATUS_RESPONDER: &str = "urn:oasis:names:tc:SAML:2.0:status:Responder
 pub const STATUS_NO_PASSIVE: &str = "urn:oasis:names:tc:SAML:2.0:status:NoPassive";
 /// Second level: the identity provider declines to answer the request.
 pub const STATUS_REQUEST_DENIED: &str = "urn:oasis:names:tc:SAML:2.0:status:RequestDenied";
+/// Second level: the user cannot sign in the way asked for.
+pub const STATUS_NO_AUTHN_CONTEXT: &str = "urn:oasis:names:tc:SAML:2.0:status:NoAuthnContext";
 /// Second level: no identifier of the format asked for.
 pub const STATUS_INVALID_NAME_ID_POLICY: &str =
     "urn:oasis:names:tc:SAML:2.0:status:InvalidNameIDPolicy";
 /// Second level: some participant's session may still be open.
 pub const STATUS_PARTIAL_LOGOUT: &str = "urn:oasis:names:tc:SAML:2.0:status:PartialLogout";
 pub const ATTRNAME_FORMAT_BASIC: &str = "urn:oasis:names:tc:SAML:2.0:attrname-format:basic";
+pub const AUTHN_CONTEXT_PASSWORD: &str = "urn:oasis:names:tc:SAML:2.0:ac:classes:Password";
+/// The REFEDS MFA Profile: factors of two different types.
+pub const AUTHN_CONTEXT_MFA: &str = "https://refeds.org/profile/mfa";
 pub const AUTHN_CONTEXT_PASSWORD_PROTECTED: &str =
     "urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport";
 /// Any method this list has no class for (passkeys, brokered sign-ins).

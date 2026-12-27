@@ -11,6 +11,7 @@ use axum::extract::{FromRequestParts, Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
+use hekatekey_identity::saml::authn_context::AuthnContext;
 use hekatekey_identity::saml::idp::{
     parse_authn_request_xml, verify_message_signature, ReceivedRequest,
 };
@@ -22,7 +23,7 @@ use hekatekey_identity::saml::xmldsig::extract_public_key_from_pem;
 use hekatekey_identity::saml::{SamlError, BINDING_HTTP_POST, MAX_RELAY_STATE_BYTES};
 use uuid::Uuid;
 
-use super::sign_in::{self, Arrival, SamlSignIn};
+use super::sign_in::{self, Arrival, Refusal, SamlSignIn};
 use super::{effective_base_url, logout, resolve_org};
 use crate::auth::login_hardening::ClientContext;
 use crate::keycloak::Realm;
@@ -413,6 +414,7 @@ pub(crate) async fn serve_realm_idp_initiated(
             relay_state: given.or(sp.settings.idp_initiated_relay_state),
             force_authn: false,
             is_passive: false,
+            authn_context: AuthnContext::default(),
         };
         let hint = idp_hint(&parts.uri);
         sign_in::begin(
@@ -507,6 +509,10 @@ async fn single_sign_on(
     };
     let name_id_format =
         answer_format(&sp, request.name_id_policy_format.as_deref()).map_err(invalid)?;
+    let chosen = match &request.authn_context {
+        Some(requested) => requested.choose(),
+        None => Some(AuthnContext::default()),
+    };
     let arrival = if message.is_redirect() {
         Arrival::Redirect
     } else {
@@ -524,7 +530,11 @@ async fn single_sign_on(
         relay_state: message.relay_state.clone(),
         force_authn: request.force_authn,
         is_passive: request.is_passive,
+        authn_context: chosen.clone().unwrap_or_default(),
     };
+    if chosen.is_none() {
+        return sign_in::refuse(state, ctx, &sign_in, Refusal::NoAuthnContext).await;
+    }
     let hint = message.idp_hint.clone();
     sign_in::begin(state, headers, ctx, sign_in, arrival, hint).await
 }

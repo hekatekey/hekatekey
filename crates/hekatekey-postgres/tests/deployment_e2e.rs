@@ -108,6 +108,45 @@ async fn instances_starting_together_migrate_an_empty_schema() {
     db.cleanup().await;
 }
 
+/// The resources a settings document of an old version lists move into the
+/// registry, once.
+#[tokio::test]
+async fn the_old_resources_setting_moves_into_the_registry() {
+    let Some((pool, db)) = isolated_pool("registry_migration").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let settings = PgSettingsStore::new(pool.clone());
+    let resources = ["http://127.0.0.1:9000/mcp", "https://api.example.test"];
+    let old = json!({
+        "issuer": "https://id.example.test",
+        "tokens": { "accessTokenTtlSeconds": 300, "resources": resources }
+    });
+    settings
+        .put(SettingsScope::Global, &old, None)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        hekatekey_postgres::schema::migrate(&pool).await.unwrap();
+    }
+    let rows: Vec<(String, Option<Uuid>)> =
+        sqlx::query_as("SELECT resource, org_id FROM hekatekey_resources ORDER BY resource")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, resources.map(|resource| (resource.to_string(), None)));
+    let document = settings.get(SettingsScope::Global).await.unwrap();
+    assert_eq!(
+        document.unwrap().document,
+        json!({
+            "issuer": "https://id.example.test",
+            "tokens": { "accessTokenTtlSeconds": 300 }
+        })
+    );
+    pool.close().await;
+    db.cleanup().await;
+}
+
 #[tokio::test]
 async fn migrations_are_idempotent() {
     let Some((pool, db)) = isolated_pool("remigrate").await else {

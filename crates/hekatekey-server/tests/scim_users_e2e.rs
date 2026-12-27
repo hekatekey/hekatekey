@@ -9,6 +9,8 @@
 use hekatekey_server::testing;
 
 use chrono::DateTime;
+use hekatekey_core::Error;
+use hekatekey_server::testing::Stored as _;
 use reqwest::header::{CONTENT_TYPE, IF_MATCH, IF_NONE_MATCH};
 use serde_json::{json, Value};
 use testing::scim::*;
@@ -356,13 +358,7 @@ async fn a_password_is_write_only_hashed_and_follows_the_policy() {
     let (status, _, me) = login(&scim, "carol@example.com", "Carol's long passphrase").await;
     assert_eq!(status, 200, "{me}");
     // Nothing in the database holds the cleartext.
-    let leaked: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM hekatekey_credentials WHERE password_hash LIKE '%passphrase%'",
-    )
-    .fetch_one(&scim.pool)
-    .await
-    .unwrap();
-    assert_eq!(leaked, 0);
+    assert!(!db.holds_text("long passphrase").await);
     // A password change through SCIM signs the user out everywhere.
     let (_, carol, _) = login(&scim, "carol@example.com", "Carol's long passphrase").await;
     assert_eq!(send(carol.get(scim.app.url("/auth/me"))).await.status, 200);
@@ -564,14 +560,8 @@ async fn existing_accounts_are_linked_not_taken_over() {
         .await;
     let frank_id = frank["id"].as_str().unwrap();
     assert_eq!(scim.delete(&format!("/Users/{frank_id}")).await.status, 204);
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM hekatekey_users WHERE user_id = $1::uuid)",
-    )
-    .bind(frank_id)
-    .fetch_one(&scim.pool)
-    .await
-    .unwrap();
-    assert!(!exists);
+    let gone = db.storage().orgs.get_user(frank_id.parse().unwrap()).await;
+    assert!(matches!(gone, Err(Error::NotFound { .. })), "{gone:?}");
     db.cleanup().await;
 }
 

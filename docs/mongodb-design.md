@@ -104,7 +104,7 @@ account that has none, simply has no document, so no partial index is needed.
 | Members | user name per organization, one for SCIM and Keycloak |
 | Client names | per organization, one kind for OAuth client ids, Keycloak client ids and SAML entity ids |
 | Identity providers | alias per organization, one kind for OpenID Connect and SAML; one default provider per organization |
-| Credentials found by hash | WebAuthn challenge, SCIM token, registration token |
+| Credentials found by hash | SCIM token, registration token |
 | WebAuthn | credential id |
 | Grants | device user code; CIBA approval id |
 | SAML clients | name in the URL of an IdP-initiated sign-in, per organization |
@@ -128,7 +128,7 @@ its client, so that a rotation replaces it. A stylesheet, by scope, and a
 template, by scope and page, have one document that says which version is active
 and which is the last: so one is active at most, and each number is given once.
 
-An invitation, a password reset, an MFA challenge, an initial access token, an authorization code, a pushed request,
+An invitation, a password reset, an MFA challenge, a WebAuthn challenge, an initial access token, an authorization code, a pushed request,
 a device authorization and a CIBA request have the hash of their token, which
 never changes, so one read finds them. A password reset has no unique value for
 "one pending": the transaction that creates one increments `rev` on the account
@@ -326,6 +326,9 @@ request with many members, changes it once.
 
 Platform administrators are one document per account, read with `linearizable`.
 
+The passkeys of an account are listed the same way, with a `passkeys_rev` on the
+account: whether it has one decides what a sign-in asks for.
+
 ### Caches in the server
 
 No read concern reaches a value the server already holds. This is the same on
@@ -439,7 +442,9 @@ Each is one pull request and leaves the main branch working.
    `migrate`.
 2. Accounts, organizations, groups, sessions, second factor, lockout, audit.
    Done so far: accounts, organizations, groups, lockout, rate limits, audit,
-   passwords and their resets, invitations, sign-up, TOTP and its challenges.
+   passwords and their resets, invitations, sign-up, TOTP and its challenges,
+   passkeys and their challenges (ending sign-ins in progress on
+   `delete_credential` follows #167, with the sessions store).
 3. OAuth clients, codes, refresh tokens, agents, CIBA, devices, signing keys;
    `initialize`, which writes accounts and clients. Done so far: API keys,
    OAuth clients with their credentials, initial access tokens, agents, token

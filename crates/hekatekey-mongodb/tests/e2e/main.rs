@@ -9,3 +9,4 @@ mod saml;
 mod setup;
 mod stores;
 mod support;
+mod webauthn;

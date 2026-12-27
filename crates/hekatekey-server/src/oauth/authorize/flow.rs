@@ -309,7 +309,7 @@ pub(super) fn error(flow: &Flow, error: &'static str, description: &str) -> Reje
     if let Some(sign_in) = &flow.request.saml {
         return Rejection::Saml {
             sign_in: Box::new(sign_in.clone()),
-            refusal: crate::saml::sign_in::Refusal::of(sign_in),
+            refusal: crate::saml::sign_in::Refusal::of(sign_in, error),
         };
     }
     Rejection::Client(ClientError {
