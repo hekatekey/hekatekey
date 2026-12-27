@@ -169,7 +169,10 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
             either(&[READ_AUTHORIZATION], &[MANAGE_AUTHORIZATION])
         }
         // identity providers
-        "/identity-provider/instances" | "/identity-provider/instances/{alias}" => either(
+        "/identity-provider/instances"
+        | "/identity-provider/instances/{alias}"
+        | "/identity-provider/instances/{alias}/export"
+        | "/identity-provider/providers/{provider_id}" => either(
             &[&[ViewIdentityProviders, ManageIdentityProviders]],
             &[&[ManageIdentityProviders]],
         ),
