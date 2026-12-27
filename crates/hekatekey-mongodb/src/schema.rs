@@ -428,9 +428,14 @@ const STEPS: &[Step] = &[
                 DIRECTORY_COMPONENTS,
                 &[("org_id", 1), ("name", 1), ("component_id", 1)],
             ),
+            index(DIRECTORY_COMPONENTS, &[("org_id", 1), ("parent_id", 1)]),
             index(
                 DIRECTORY_COMPONENTS,
                 &[("provider_type", 1), ("org_id", 1), ("component_id", 1)],
+            ),
+            index(
+                GROUPS,
+                &[("org_id", 1), ("name", 1), ("parent_group_id", 1)],
             ),
             index(DIRECTORY_SYNC, &[("org_id", 1)]),
             index(

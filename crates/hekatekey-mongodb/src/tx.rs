@@ -119,6 +119,26 @@ impl Tx {
             .await?)
     }
 
+    /// Up to `limit` documents matching `filter`, inside this transaction.
+    pub(crate) async fn list_limited(
+        &mut self,
+        collection: &str,
+        filter: Document,
+        limit: i64,
+    ) -> Result<Vec<Document>, TxError> {
+        let documents = self.db.collection::<Document>(collection);
+        let mut cursor = documents
+            .find(filter)
+            .limit(limit)
+            .session(&mut self.session)
+            .await?;
+        cursor
+            .stream(&mut self.session)
+            .try_collect()
+            .await
+            .map_err(TxError::Driver)
+    }
+
     /// Up to `limit` documents matching `filter`, ordered by `sort`, inside
     /// this transaction.
     pub(crate) async fn list_sorted_limited(

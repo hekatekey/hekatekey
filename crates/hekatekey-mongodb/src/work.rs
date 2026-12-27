@@ -112,6 +112,10 @@ impl Job {
         }
     }
 
+    /// Optional string identifier carried alongside [`Self::ids`] in the
+    /// persisted `"client_id"` field (holds a client id for
+    /// `RevokeFamilies(Client)` and a directory component id for
+    /// `DirectoryComponent`).
     fn client_id(&self) -> Option<&str> {
         match self {
             Job::RevokeFamilies(FamilyRevokeScope::Client(client_id)) => Some(client_id.as_str()),

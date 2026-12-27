@@ -203,7 +203,7 @@ async fn directory_reads_fail_closed_when_component_or_org_deleted_and_org_job_c
     // reads and rejects suspend/update before cleanup runs.
     test.db
         .collection::<Document>("directory_components")
-        .delete_one(doc! { "_id": format!("{org}:dir-live") })
+        .delete_one(doc! { "org_id": bson_uuid(org), "component_id": "dir-live" })
         .await
         .unwrap();
     assert_eq!(dirs.link_of(org, uid).await.unwrap(), None);
@@ -239,6 +239,202 @@ async fn directory_reads_fail_closed_when_component_or_org_deleted_and_org_job_c
             "{coll} should be empty after delete_organization"
         );
     }
+
+    test.drop().await;
+}
+
+#[tokio::test]
+async fn directory_delete_component_leaves_durable_child_jobs_and_blocks_child_recreate() {
+    let Some(test) = migrated().await else {
+        return;
+    };
+    let orgs = MongoOrganizationStore::new(test.db.clone());
+    let dirs = MongoDirectoryStore::new(test.db.clone());
+
+    let org = orgs
+        .create_organization("Acme Children")
+        .await
+        .unwrap()
+        .org_id;
+    assert!(dirs
+        .create_components(
+            org,
+            &[
+                component("root-dir", None),
+                component("child-mapper", Some("root-dir")),
+                component("grandchild-mapper", Some("child-mapper")),
+            ],
+        )
+        .await
+        .unwrap());
+    let (group, created) = dirs
+        .group_under(org, "grandchild-mapper", None, "ldap-team")
+        .await
+        .unwrap();
+    assert!(created);
+    assert_eq!(
+        dirs.groups_created(org, "grandchild-mapper").await.unwrap(),
+        vec![group.group_id]
+    );
+
+    // Deleting the root cascades durably: child and grandchild cannot be
+    // recreated until finish_due completes their second pass.
+    assert!(dirs.delete_component(org, "root-dir").await.unwrap());
+    assert!(!dirs
+        .create_components(org, &[component("child-mapper", None)])
+        .await
+        .unwrap());
+    assert!(!dirs
+        .create_components(org, &[component("grandchild-mapper", None)])
+        .await
+        .unwrap());
+
+    // Finish the second pass for root, child, and grandchild jobs.
+    let later = Utc::now() + chrono::Duration::minutes(30);
+    hekatekey_mongodb::work::finish_due(&test.db, later)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        test.db
+            .collection::<Document>("directory_groups")
+            .count_documents(doc! { "org_id": bson_uuid(org) })
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        test.db
+            .collection::<Document>("work")
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(dirs
+        .create_components(org, &[component("child-mapper", None)])
+        .await
+        .unwrap());
+
+    test.drop().await;
+}
+
+#[tokio::test]
+async fn directory_import_user_serializes_against_concurrent_upsert_user_and_unlink_all() {
+    let Some(test) = migrated().await else {
+        return;
+    };
+    let orgs = MongoOrganizationStore::new(test.db.clone());
+    let dirs = MongoDirectoryStore::new(test.db.clone());
+
+    let org = orgs.create_organization("Acme Race").await.unwrap().org_id;
+    assert!(dirs
+        .create_components(org, &[component("dir-race", None)])
+        .await
+        .unwrap());
+
+    // Concurrent import_user and upsert_user racing on the same email must
+    // serialize cleanly via lock_login: at most one owns the account email.
+    let email = "shared-race@acme.test";
+    let dir_entry = link(org, "dir-race", "ext-race");
+    let dir_write = user_write("race-user", Some(email), None);
+    let external_uid = Uuid::now_v7();
+    let (import_res, upsert_res) = tokio::join!(
+        dirs.import_user(&dir_entry, &dir_write),
+        orgs.upsert_user(external_uid, Some(email), Some("External")),
+    );
+    let imported_uid = import_res.unwrap();
+    let _ = upsert_res;
+    let email_owners = test
+        .db
+        .collection::<Document>("users")
+        .count_documents(doc! { "email": email })
+        .await
+        .unwrap();
+    assert_eq!(email_owners, 1);
+    assert!(dirs.link_of(org, imported_uid).await.unwrap().is_some());
+
+    // Populate > UNLINK_BATCH links and run unlink_all concurrently with
+    // individual remove_member calls; all links must be removed cleanly.
+    let mut ids = Vec::with_capacity(32);
+    for i in 0..32 {
+        let e = link(org, "dir-race", &format!("bulk-{i}"));
+        let uid = dirs
+            .import_user(&e, &user_write(&format!("bulk-{i}"), None, None))
+            .await
+            .unwrap();
+        ids.push(uid);
+    }
+    let orgs_bg = orgs.clone();
+    let rm_ids = ids[..10].to_vec();
+    let remover = tokio::spawn(async move {
+        for uid in rm_ids {
+            let _ = orgs_bg.remove_member(org, uid).await;
+        }
+    });
+    let _unlinked = dirs.unlink_all(org, "dir-race").await.unwrap();
+    remover.await.unwrap();
+    // A second unlink_all ensures any straggler racing with remover is gone,
+    // and verifies no premature exit left links behind.
+    let remaining = dirs.count_links(org, "dir-race").await.unwrap();
+    assert_eq!(remaining, 0);
+
+    test.drop().await;
+}
+
+#[tokio::test]
+async fn directory_suspend_linked_protects_last_active_owner() {
+    let Some(test) = migrated().await else {
+        return;
+    };
+    let orgs = MongoOrganizationStore::new(test.db.clone());
+    let dirs = MongoDirectoryStore::new(test.db.clone());
+
+    let org = orgs
+        .create_organization("Acme Owners")
+        .await
+        .unwrap()
+        .org_id;
+    assert!(dirs
+        .create_components(org, &[component("dir-owner", None)])
+        .await
+        .unwrap());
+
+    let owner1_link = link(org, "dir-owner", "owner-1");
+    let owner1 = dirs
+        .import_user(
+            &owner1_link,
+            &user_write("owner1", Some("o1@acme.test"), Some(Role::Owner)),
+        )
+        .await
+        .unwrap();
+    let read_at = owner1_link.checked_at + chrono::Duration::seconds(5);
+    // Refuses to suspend the sole active owner.
+    assert_eq!(
+        dirs.suspend_linked(&owner1_link, true, read_at)
+            .await
+            .unwrap(),
+        None
+    );
+    let stored = dirs.link_of(org, owner1).await.unwrap().unwrap();
+    assert!(!stored.suspended);
+
+    // Adding a second active owner allows suspending the first.
+    let owner2_link = link(org, "dir-owner", "owner-2");
+    dirs.import_user(
+        &owner2_link,
+        &user_write("owner2", Some("o2@acme.test"), Some(Role::Owner)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        dirs.suspend_linked(&owner1_link, true, read_at)
+            .await
+            .unwrap(),
+        Some(true)
+    );
+    let stored = dirs.link_of(org, owner1).await.unwrap().unwrap();
+    assert!(stored.suspended);
 
     test.drop().await;
 }

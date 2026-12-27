@@ -3,8 +3,8 @@
 //! ([`hekatekey_identity::ldap::store::DirectoryStore`]).
 //!
 //! Layout:
-//! - [`DIRECTORY_COMPONENTS`]: `_id = "{org_id}:{component_id}"`.
-//! - [`DIRECTORY_SYNC`]: `_id = "{org_id}:{component_id}"` (1:1 with each
+//! - [`DIRECTORY_COMPONENTS`]: `_id = "{org_id}:{hashed(component_id)}"`.
+//! - [`DIRECTORY_SYNC`]: `_id = "{org_id}:{hashed(component_id)}"` (1:1 with each
 //!   `STORAGE_PROVIDER` component).
 //! - [`DIRECTORY_USERS`]: `_id = uuid(user_id)` (enforcing one directory link
 //!   per account globally), with [`Unique`] kind `"directory_entry"` enforcing
@@ -26,6 +26,7 @@ use hekatekey_identity::ldap::store::{
 };
 use hekatekey_identity::org_store::check_email;
 use hekatekey_identity::role::{MemberStatus, Role};
+use hekatekey_identity::rules::MemberStanding;
 use hekatekey_identity::scim::precis::user_name_key;
 use hekatekey_identity::scim::store::UserWrite;
 use mongodb::bson::{doc, Bson, Document};
@@ -34,6 +35,7 @@ use uuid::Uuid;
 use super::org::{
     authorization_changed, email_value, lock_login, member_id, normalized, user_name_value,
 };
+use super::owners;
 use super::required_actions;
 use super::scim::doc_email_lower;
 use super::signing_key::{sealed_document, sealed_from};
@@ -44,7 +46,7 @@ use super::{
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
 use crate::tx::{backoff, Attempts, Tx, TxError};
-use crate::unique::Unique;
+use crate::unique::{hashed, Unique};
 use crate::value::{as_uuid, json, now, stored, uuid, uuids, Fields};
 use crate::work::{Job, Pending};
 
@@ -56,6 +58,15 @@ const UNLINK_BATCH: i64 = 25;
 
 /// Maximum `$in` array size for Firestore Enterprise compatibility.
 const IN_BATCH: usize = 30;
+
+/// Maximum components created in a single transaction (each provider writes
+/// `DIRECTORY_COMPONENTS` + `DIRECTORY_SYNC`, plus `authorization_changed`,
+/// staying below Firestore Enterprise's 500-write transaction limit).
+const MAX_CREATE_COMPONENTS: usize = 240;
+
+/// Maximum components updated in a single transaction (1 write each plus
+/// `authorization_changed`, staying below Firestore Enterprise's 500-write limit).
+const MAX_UPDATE_COMPONENTS: usize = 490;
 
 #[derive(Clone, Debug)]
 pub struct MongoDirectoryStore {
@@ -69,7 +80,7 @@ impl MongoDirectoryStore {
 }
 
 fn component_key(org_id: Uuid, component_id: &str) -> String {
-    format!("{org_id}:{component_id}")
+    format!("{org_id}:{}", hashed(&[component_id]))
 }
 
 fn directory_entry_value<'a>(parts: &'a [&'a str]) -> Unique<'a> {
@@ -224,9 +235,40 @@ fn group_from(document: &Document) -> Result<Group, Error> {
     })
 }
 
+/// Verify inside `tx` that `component_id` and every ancestor along its
+/// `parent_id` chain exist in [`DIRECTORY_COMPONENTS`] for `org_id` and have no
+/// pending [`Job::DirectoryComponent`] deletion job.
+async fn component_chain_live_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    component_id: &str,
+) -> Result<bool, TxError> {
+    let mut seen = HashSet::new();
+    let mut current = component_id.to_string();
+    loop {
+        if !seen.insert(current.clone()) {
+            return Ok(false);
+        }
+        if Job::DirectoryComponent(org_id, current.clone())
+            .is_pending(tx)
+            .await?
+        {
+            return Ok(false);
+        }
+        let key = component_key(org_id, &current);
+        let Some(doc) = tx.find(DIRECTORY_COMPONENTS, doc! { "_id": &key }).await? else {
+            return Ok(false);
+        };
+        match doc.opt_text("parent_id")? {
+            Some(parent) => current = parent,
+            None => return Ok(true),
+        }
+    }
+}
+
 /// Insert `stored` into [`DIRECTORY_COMPONENTS`]. Returns `false` if the id is
-/// already taken, has a pending deletion job, or `parent_id` does not exist in
-/// `org_id`.
+/// already taken, has a pending deletion job, or its ancestor chain does not
+/// exist live in `org_id`.
 async fn insert_component_in_tx(
     tx: &mut Tx,
     org_id: Uuid,
@@ -247,18 +289,7 @@ async fn insert_component_in_tx(
         return Ok(false);
     }
     if let Some(parent_id) = &stored.component.parent_id {
-        if Job::DirectoryComponent(org_id, parent_id.clone())
-            .is_pending(tx)
-            .await?
-        {
-            return Ok(false);
-        }
-        let parent_key = component_key(org_id, parent_id);
-        if tx
-            .find(DIRECTORY_COMPONENTS, doc! { "_id": &parent_key })
-            .await?
-            .is_none()
-        {
+        if !component_chain_live_in_tx(tx, org_id, parent_id).await? {
             return Ok(false);
         }
     }
@@ -326,52 +357,38 @@ pub(crate) async fn delete_member_link(
     Ok(())
 }
 
-/// Delete directory user links matching `filter` in bounded batches, releasing
-/// each link's `UNIQUE` claim and re-checking `filter` inside the transaction.
-/// Optionally requires `work` or advances `authz_rev` on `authz_org`.
+/// Delete directory user links matching `filter` in bounded batches, reading
+/// each batch inside the transaction so concurrent deletions can never cause a
+/// premature exit. Releases each link's `UNIQUE` claim and optionally requires
+/// `work` or advances `authz_rev` on `authz_org`.
 async fn unlink_matching_in_batches(
     db: &Db,
     filter: &Document,
     work: Option<&Pending>,
     authz_org: Option<Uuid>,
 ) -> Result<u64, Error> {
-    let collection = db.collection::<Document>(DIRECTORY_USERS);
     let mut total = 0_u64;
     loop {
-        let batch: Vec<Document> = collection
-            .find(filter.clone())
-            .limit(UNLINK_BATCH)
-            .await
-            .map_err(db_error)?
-            .try_collect()
-            .await
-            .map_err(db_error)?;
-        if batch.is_empty() {
-            return Ok(total);
-        }
-        let user_ids: Vec<Uuid> = batch
-            .iter()
-            .map(|doc| doc.uuid("user_id"))
-            .collect::<Result<_, _>>()?;
-        let deleted = transaction!(db, |tx| {
+        let removed: Option<u64> = transaction!(db, |tx| {
             if let Some(work) = work {
                 work.require(tx).await?;
+            }
+            let batch = tx
+                .list_limited(DIRECTORY_USERS, filter.clone(), UNLINK_BATCH)
+                .await?;
+            if batch.is_empty() {
+                return Ok(None);
             }
             if let Some(org_id) = authz_org {
                 match authorization_changed(tx, org_id).await {
                     Ok(()) => {}
-                    Err(TxError::Answer(e)) if e.is_not_found() => return Ok(0),
+                    Err(TxError::Answer(e)) if e.is_not_found() => return Ok(None),
                     Err(e) => return Err(e),
                 }
             }
             let mut removed = 0_u64;
-            for &user_id in &user_ids {
-                let target = doc! {
-                    "$and": [filter.clone(), doc! { "_id": uuid(user_id) }]
-                };
-                let Some(doc) = tx.find(DIRECTORY_USERS, target).await? else {
-                    continue;
-                };
+            for doc in &batch {
+                let user_id = doc.uuid("user_id")?;
                 let org_str = doc.uuid("org_id")?.to_string();
                 let component_id = doc.text("component_id")?;
                 let external_id = doc.text("external_id")?;
@@ -382,80 +399,75 @@ async fn unlink_matching_in_batches(
                     .await?;
                 removed += 1;
             }
-            Ok(removed)
+            Ok(Some(removed))
         })?;
-        total += deleted;
-        if deleted == 0 {
-            return Ok(total);
+        match removed {
+            Some(n) => total += n,
+            None => return Ok(total),
         }
     }
 }
 
-/// Delete descendant mappers, linked directory users, and mapper-created group
-/// markers belonging to a deleted directory component, for `work`.
+/// Delete direct child mappers (atomically leaving a durable child
+/// [`Job::DirectoryComponent`] for each), then delete linked directory users
+/// and mapper-created group markers belonging to `root_component_id`, for `work`.
 pub(crate) async fn delete_component_data(
     db: &Db,
     org_id: Uuid,
     root_component_id: &str,
     work: &Pending,
 ) -> Result<(), Error> {
-    let mut visited: HashSet<String> = HashSet::new();
-    let mut frontier: Vec<String> = vec![root_component_id.to_string()];
-    let mut all_ids: Vec<String> = vec![root_component_id.to_string()];
-    visited.insert(root_component_id.to_string());
-
-    // Discover and remove descendant mappers in bounded batches (<= 30 `$in`).
-    let components = db.collection::<Document>(DIRECTORY_COMPONENTS);
-    while !frontier.is_empty() {
-        let parents = std::mem::take(&mut frontier);
-        for batch in parents.chunks(IN_BATCH) {
-            loop {
-                let children: Vec<Document> = components
-                    .find(doc! {
-                        "org_id": uuid(org_id),
-                        "parent_id": { "$in": batch },
-                    })
-                    .projection(doc! { "component_id": 1 })
-                    .limit(IN_BATCH as i64)
-                    .await
-                    .map_err(db_error)?
-                    .try_collect()
-                    .await
-                    .map_err(db_error)?;
-                if children.is_empty() {
-                    break;
-                }
-                let child_ids: Vec<String> = children
-                    .iter()
-                    .map(|doc| doc.text("component_id"))
-                    .collect::<Result<_, _>>()?;
-                let keys: Vec<String> = child_ids
-                    .iter()
-                    .map(|cid| component_key(org_id, cid))
-                    .collect();
-                transaction!(db, |tx| {
-                    work.require(tx).await?;
-                    tx.delete(DIRECTORY_COMPONENTS, doc! { "_id": { "$in": &keys } })
-                        .await?;
-                    tx.delete(DIRECTORY_SYNC, doc! { "_id": { "$in": &keys } })
-                        .await?;
-                    Ok(())
-                })?;
-                for cid in child_ids {
-                    if visited.insert(cid.clone()) {
-                        all_ids.push(cid.clone());
-                        frontier.push(cid);
-                    }
-                }
+    // Delete direct child components in bounded transactions (<= 30 children,
+    // <= 91 writes per transaction), leaving a durable Job::DirectoryComponent
+    // for each child inside the same transaction so crashes or second passes
+    // never orphan grandchildren, groups, links, or unique claims.
+    loop {
+        let child_jobs: Vec<Pending> = transaction!(db, |tx| {
+            work.require(tx).await?;
+            let children = tx
+                .list_limited(
+                    DIRECTORY_COMPONENTS,
+                    doc! { "org_id": uuid(org_id), "parent_id": root_component_id },
+                    IN_BATCH as i64,
+                )
+                .await?;
+            if children.is_empty() {
+                return Ok(Vec::new());
             }
+            let child_ids: Vec<String> = children
+                .iter()
+                .map(|doc| doc.text("component_id"))
+                .collect::<Result<_, _>>()?;
+            let keys: Vec<String> = child_ids
+                .iter()
+                .map(|cid| component_key(org_id, cid))
+                .collect();
+            tx.delete(DIRECTORY_COMPONENTS, doc! { "_id": { "$in": &keys } })
+                .await?;
+            tx.delete(DIRECTORY_SYNC, doc! { "_id": { "$in": &keys } })
+                .await?;
+            let mut jobs = Vec::with_capacity(child_ids.len());
+            for cid in child_ids {
+                jobs.push(
+                    Job::DirectoryComponent(org_id, cid)
+                        .leave_or_replace(tx)
+                        .await?,
+                );
+            }
+            Ok(jobs)
+        })?;
+        if child_jobs.is_empty() {
+            break;
+        }
+        for job in child_jobs {
+            // Boxed: this function is itself called from `Pending::run`.
+            Box::pin(job.start(db)).await;
         }
     }
 
-    for cid in &all_ids {
-        let filter = doc! { "org_id": uuid(org_id), "component_id": cid };
-        unlink_matching_in_batches(db, &filter, Some(work), None).await?;
-        work.delete_all(db, DIRECTORY_GROUPS, &filter).await?;
-    }
+    let filter = doc! { "org_id": uuid(org_id), "component_id": root_component_id };
+    unlink_matching_in_batches(db, &filter, Some(work), None).await?;
+    work.delete_all(db, DIRECTORY_GROUPS, &filter).await?;
     Ok(())
 }
 
@@ -484,7 +496,7 @@ pub(crate) async fn delete_account_directory_link(
 }
 
 /// Verify that `doc` in `DIRECTORY_USERS` still belongs to a live organization,
-/// account, membership, and directory component via linearizable reads.
+/// account, membership, and live directory component chain via linearizable reads.
 async fn verify_live_link(db: &Db, doc: Document) -> Result<Option<Document>, Error> {
     let org_id = doc.uuid("org_id")?;
     let user_id = doc.uuid("user_id")?;
@@ -496,13 +508,39 @@ async fn verify_live_link(db: &Db, doc: Document) -> Result<Option<Document>, Er
         db.authorizing_read_projected(ORGANIZATIONS, uuid(org_id), id_only()),
         db.authorizing_read_projected(USERS, uuid(user_id), id_only()),
         db.authorizing_read_projected(MEMBERSHIPS, mem_id.as_str(), id_only()),
-        db.authorizing_read_projected(DIRECTORY_COMPONENTS, comp_id.as_str(), id_only()),
+        db.authorizing_read_projected(
+            DIRECTORY_COMPONENTS,
+            comp_id.as_str(),
+            doc! { "_id": 1, "parent_id": 1 },
+        ),
     )?;
-    if org.is_some() && user.is_some() && member.is_some() && component.is_some() {
-        Ok(Some(doc))
-    } else {
-        Ok(None)
+    if org.is_none() || user.is_none() || member.is_none() {
+        return Ok(None);
     }
+    let mut seen = HashSet::new();
+    seen.insert(component_id);
+    let mut parent = match component {
+        Some(c) => c.opt_text("parent_id")?,
+        None => return Ok(None),
+    };
+    while let Some(pid) = parent {
+        if !seen.insert(pid.clone()) {
+            return Ok(None);
+        }
+        let pkey = component_key(org_id, &pid);
+        let Some(pdoc) = db
+            .authorizing_read_projected(
+                DIRECTORY_COMPONENTS,
+                pkey.as_str(),
+                doc! { "_id": 1, "parent_id": 1 },
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        parent = pdoc.opt_text("parent_id")?;
+    }
+    Ok(Some(doc))
 }
 
 /// Filter `candidates` inside `tx` to those whose `USERS` and `MEMBERSHIPS`
@@ -544,8 +582,9 @@ async fn filter_live_links_in_tx(
 
 /// Lock a member and their directory link inside `tx`, advancing `authz_rev` and
 /// confirming parent liveness (`ORGANIZATIONS`, `USERS`, `MEMBERSHIPS`,
-/// `DIRECTORY_COMPONENTS`). Returns `None` if any is gone or if the link was
-/// checked more recently than `read_at`.
+/// `DIRECTORY_COMPONENTS` ancestor chain). Returns `None` if any is gone or if
+/// the link was checked more recently than `read_at`. Callers abort the
+/// transaction on `None` or no-op so `authz_rev` is never bumped unnecessarily.
 async fn load_link_for_status(
     tx: &mut Tx,
     link: &Link,
@@ -577,12 +616,7 @@ async fn load_link_for_status(
         return Ok(None);
     }
     let known = link_from(&known_doc)?;
-    let comp_key = component_key(link.org_id, &known.component_id);
-    if tx
-        .find(DIRECTORY_COMPONENTS, doc! { "_id": &comp_key })
-        .await?
-        .is_none()
-    {
+    if !component_chain_live_in_tx(tx, link.org_id, &known.component_id).await? {
         return Ok(None);
     }
     if known.checked_at > stored(read_at) {
@@ -687,6 +721,11 @@ impl DirectoryStore for MongoDirectoryStore {
         org_id: Uuid,
         components: &[StoredComponent],
     ) -> Result<bool, Error> {
+        if components.len() > MAX_CREATE_COMPONENTS {
+            return Err(Error::bad_request(format!(
+                "at most {MAX_CREATE_COMPONENTS} directory components may be created at once"
+            )));
+        }
         let mut attempts = Attempts::new(&self.db).await?;
         loop {
             let tx: &mut Tx = attempts.begin().await?;
@@ -716,6 +755,11 @@ impl DirectoryStore for MongoDirectoryStore {
         org_id: Uuid,
         changes: &[(Uuid, StoredComponent)],
     ) -> Result<bool, Error> {
+        if changes.len() > MAX_UPDATE_COMPONENTS {
+            return Err(Error::bad_request(format!(
+                "at most {MAX_UPDATE_COMPONENTS} directory components may be updated at once"
+            )));
+        }
         let mut attempts = Attempts::new(&self.db).await?;
         loop {
             let tx: &mut Tx = attempts.begin().await?;
@@ -726,6 +770,9 @@ impl DirectoryStore for MongoDirectoryStore {
                     Err(e) => return Err(e),
                 }
                 for (expected, stored) in changes {
+                    if !component_chain_live_in_tx(tx, org_id, &stored.component.id).await? {
+                        return Ok(Err(()));
+                    }
                     let key = component_key(org_id, &stored.component.id);
                     let Some(existing) =
                         tx.find(DIRECTORY_COMPONENTS, doc! { "_id": &key }).await?
@@ -767,28 +814,32 @@ impl DirectoryStore for MongoDirectoryStore {
 
     #[tracing::instrument(skip(self), fields(%org_id, %component_id))]
     async fn delete_component(&self, org_id: Uuid, component_id: &str) -> Result<bool, Error> {
-        let work: Option<Pending> = transaction!(&self.db, |tx| {
-            match authorization_changed(tx, org_id).await {
-                Ok(()) => {}
-                Err(TxError::Answer(e)) if e.is_not_found() => return Ok(None),
-                Err(e) => return Err(e),
+        let mut attempts = Attempts::new(&self.db).await?;
+        let work: Option<Pending> = loop {
+            let tx: &mut Tx = attempts.begin().await?;
+            let outcome: Result<Result<Pending, ()>, TxError> = async {
+                match authorization_changed(tx, org_id).await {
+                    Ok(()) => {}
+                    Err(TxError::Answer(e)) if e.is_not_found() => return Ok(Err(())),
+                    Err(e) => return Err(e),
+                }
+                if !component_chain_live_in_tx(tx, org_id, component_id).await? {
+                    return Ok(Err(()));
+                }
+                let key = component_key(org_id, component_id);
+                tx.delete(DIRECTORY_COMPONENTS, doc! { "_id": &key })
+                    .await?;
+                tx.delete(DIRECTORY_SYNC, doc! { "_id": &key }).await?;
+                let job = Job::DirectoryComponent(org_id, component_id.to_string())
+                    .leave(tx)
+                    .await?;
+                Ok(Ok(job))
             }
-            let key = component_key(org_id, component_id);
-            if tx
-                .find(DIRECTORY_COMPONENTS, doc! { "_id": &key })
-                .await?
-                .is_none()
-            {
-                return Ok(None);
+            .await;
+            if let Some(done) = attempts.end_with(outcome).await? {
+                break done.ok();
             }
-            tx.delete(DIRECTORY_COMPONENTS, doc! { "_id": &key })
-                .await?;
-            tx.delete(DIRECTORY_SYNC, doc! { "_id": &key }).await?;
-            let job = Job::DirectoryComponent(org_id, component_id.to_string())
-                .leave(tx)
-                .await?;
-            Ok(Some(job))
-        })?;
+        };
 
         let Some(work) = work else {
             return Ok(false);
@@ -844,12 +895,7 @@ impl DirectoryStore for MongoDirectoryStore {
                     for name in &login_locks {
                         lock_login(tx, name).await?;
                     }
-                    let comp_key = component_key(org_id, &link.component_id);
-                    if tx
-                        .find(DIRECTORY_COMPONENTS, doc! { "_id": &comp_key })
-                        .await?
-                        .is_none()
-                    {
+                    if !component_chain_live_in_tx(tx, org_id, &link.component_id).await? {
                         return Err(Error::not_found("Component", &link.component_id).into());
                     }
                     if tx
@@ -1037,13 +1083,8 @@ impl DirectoryStore for MongoDirectoryStore {
         if external_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let comp_key = component_key(org_id, component_id);
         let found = of_one_moment!(&self.db, org_id, |tx| {
-            if tx
-                .find(DIRECTORY_COMPONENTS, doc! { "_id": &comp_key })
-                .await?
-                .is_none()
-            {
+            if !component_chain_live_in_tx(tx, org_id, component_id).await? {
                 return Ok(Vec::new());
             }
             let mut candidates = Vec::new();
@@ -1080,7 +1121,6 @@ impl DirectoryStore for MongoDirectoryStore {
         }
         let field = seen_field(seen);
         let before_us = micros(stored(before));
-        let comp_key = component_key(org_id, component_id);
         let initial_cursor = after.map(|a| {
             let at = match seen {
                 Seen::Checked => a.checked_at,
@@ -1088,13 +1128,8 @@ impl DirectoryStore for MongoDirectoryStore {
             };
             (micros(stored(at)), a.external_id.clone())
         });
-
         let found = of_one_moment!(&self.db, org_id, |tx| {
-            if tx
-                .find(DIRECTORY_COMPONENTS, doc! { "_id": &comp_key })
-                .await?
-                .is_none()
-            {
+            if !component_chain_live_in_tx(tx, org_id, component_id).await? {
                 return Ok(Vec::new());
             }
             let mut results: Vec<Link> = Vec::new();
@@ -1173,25 +1208,20 @@ impl DirectoryStore for MongoDirectoryStore {
 
     #[tracing::instrument(skip(self), fields(%org_id, %component_id))]
     async fn count_links(&self, org_id: Uuid, component_id: &str) -> Result<u64, Error> {
-        let comp_key = component_key(org_id, component_id);
-        let id_only = || doc! { "_id": 1 };
-        let (org, comp) = tokio::try_join!(
-            self.db
-                .authorizing_read_projected(ORGANIZATIONS, uuid(org_id), id_only()),
-            self.db
-                .authorizing_read_projected(DIRECTORY_COMPONENTS, comp_key.as_str(), id_only()),
-        )?;
-        if org.is_none() || comp.is_none() {
-            return Ok(0);
-        }
-        self.db
-            .collection::<Document>(DIRECTORY_USERS)
-            .count_documents(doc! {
-                "org_id": uuid(org_id),
-                "component_id": component_id,
-            })
+        let counted = of_one_moment!(&self.db, org_id, |tx| {
+            if !component_chain_live_in_tx(tx, org_id, component_id).await? {
+                return Ok(0);
+            }
+            tx.count(
+                DIRECTORY_USERS,
+                doc! {
+                    "org_id": uuid(org_id),
+                    "component_id": component_id,
+                },
+            )
             .await
-            .map_err(db_error)
+        })?;
+        Ok(counted.unwrap_or(0))
     }
 
     #[tracing::instrument(skip(self), fields(%org_id, %component_id))]
@@ -1201,93 +1231,93 @@ impl DirectoryStore for MongoDirectoryStore {
         component_id: &str,
         since: DateTime<Utc>,
     ) -> Result<u64, Error> {
-        let comp_key = component_key(org_id, component_id);
-        let id_only = || doc! { "_id": 1 };
-        let (org, comp) = tokio::try_join!(
-            self.db
-                .authorizing_read_projected(ORGANIZATIONS, uuid(org_id), id_only()),
-            self.db
-                .authorizing_read_projected(DIRECTORY_COMPONENTS, comp_key.as_str(), id_only()),
-        )?;
-        if org.is_none() || comp.is_none() {
-            return Ok(0);
-        }
-        self.db
-            .collection::<Document>(DIRECTORY_USERS)
-            .count_documents(doc! {
-                "org_id": uuid(org_id),
-                "component_id": component_id,
-                "gone_since": { "$gte": micros(stored(since)) },
-            })
+        let since_us = micros(stored(since));
+        let counted = of_one_moment!(&self.db, org_id, |tx| {
+            if !component_chain_live_in_tx(tx, org_id, component_id).await? {
+                return Ok(0);
+            }
+            tx.count(
+                DIRECTORY_USERS,
+                doc! {
+                    "org_id": uuid(org_id),
+                    "component_id": component_id,
+                    "gone_since": { "$gte": since_us },
+                },
+            )
             .await
-            .map_err(db_error)
+        })?;
+        Ok(counted.unwrap_or(0))
     }
 
     #[tracing::instrument(skip(self, link), fields(org_id = %link.org_id, component_id = %link.component_id))]
     async fn update_link(&self, link: &Link) -> Result<Option<Link>, Error> {
-        let comp_key = component_key(link.org_id, &link.component_id);
-        transaction!(&self.db, |tx| {
-            if tx
-                .find(ORGANIZATIONS, doc! { "_id": uuid(link.org_id) })
-                .await?
-                .is_none()
-                || tx
-                    .find(DIRECTORY_COMPONENTS, doc! { "_id": &comp_key })
+        let mut attempts = Attempts::new(&self.db).await?;
+        loop {
+            let tx: &mut Tx = attempts.begin().await?;
+            let outcome: Result<Result<Link, ()>, TxError> = async {
+                match authorization_changed(tx, link.org_id).await {
+                    Ok(()) => {}
+                    Err(TxError::Answer(e)) if e.is_not_found() => return Ok(Err(())),
+                    Err(e) => return Err(e),
+                }
+                if !component_chain_live_in_tx(tx, link.org_id, &link.component_id).await? {
+                    return Ok(Err(()));
+                }
+                let Some(existing) = tx
+                    .find(
+                        DIRECTORY_USERS,
+                        doc! {
+                            "org_id": uuid(link.org_id),
+                            "component_id": &link.component_id,
+                            "external_id": &link.external_id,
+                        },
+                    )
+                    .await?
+                else {
+                    return Ok(Err(()));
+                };
+                let user_id = existing.uuid("_id")?;
+                let mem_id = member_id(link.org_id, user_id);
+                if tx
+                    .find(USERS, doc! { "_id": uuid(user_id) })
                     .await?
                     .is_none()
-            {
-                return Ok(None);
-            }
-            let Some(existing) = tx
-                .find(
+                    || tx
+                        .find(MEMBERSHIPS, doc! { "_id": &mem_id })
+                        .await?
+                        .is_none()
+                {
+                    return Ok(Err(()));
+                }
+                let checked = existing.at("checked_at")?.max(stored(link.checked_at));
+                let refreshed = existing.at("refreshed_at")?.max(stored(link.refreshed_at));
+                tx.update(
                     DIRECTORY_USERS,
+                    uuid(user_id),
                     doc! {
-                        "org_id": uuid(link.org_id),
-                        "component_id": &link.component_id,
-                        "external_id": &link.external_id,
+                        "$set": {
+                            "dn": &link.dn,
+                            "groups": uuids(link.groups.iter().copied()),
+                            "roles": uuids(link.roles.iter().copied()),
+                            "checked_at": micros(checked),
+                            "refreshed_at": micros(refreshed),
+                        }
                     },
                 )
-                .await?
-            else {
-                return Ok(None);
-            };
-            let user_id = existing.uuid("_id")?;
-            let mem_id = member_id(link.org_id, user_id);
-            if tx
-                .find(USERS, doc! { "_id": uuid(user_id) })
-                .await?
-                .is_none()
-                || tx
-                    .find(MEMBERSHIPS, doc! { "_id": &mem_id })
-                    .await?
-                    .is_none()
-            {
-                return Ok(None);
+                .await?;
+                let mut updated = link_from(&existing)?;
+                updated.dn = link.dn.clone();
+                updated.groups = link.groups.clone();
+                updated.roles = link.roles.clone();
+                updated.checked_at = checked;
+                updated.refreshed_at = refreshed;
+                Ok(Ok(updated))
             }
-            let checked = existing.at("checked_at")?.max(stored(link.checked_at));
-            let refreshed = existing.at("refreshed_at")?.max(stored(link.refreshed_at));
-            tx.update(
-                DIRECTORY_USERS,
-                uuid(user_id),
-                doc! {
-                    "$set": {
-                        "dn": &link.dn,
-                        "groups": uuids(link.groups.iter().copied()),
-                        "roles": uuids(link.roles.iter().copied()),
-                        "checked_at": micros(checked),
-                        "refreshed_at": micros(refreshed),
-                    }
-                },
-            )
-            .await?;
-            let mut updated = link_from(&existing)?;
-            updated.dn = link.dn.clone();
-            updated.groups = link.groups.clone();
-            updated.roles = link.roles.clone();
-            updated.checked_at = checked;
-            updated.refreshed_at = refreshed;
-            Ok(Some(updated))
-        })
+            .await;
+            if let Some(done) = attempts.end_with(outcome).await? {
+                return Ok(done.ok());
+            }
+        }
     }
 
     #[tracing::instrument(skip(self, external_ids), fields(%org_id, %component_id, ?seen, count = external_ids.len()))]
@@ -1305,18 +1335,46 @@ impl DirectoryStore for MongoDirectoryStore {
         let field = seen_field(seen);
         let at_us = micros(stored(at));
         for batch in external_ids.chunks(IN_BATCH) {
-            self.db
-                .collection::<Document>(DIRECTORY_USERS)
-                .update_many(
-                    doc! {
-                        "org_id": uuid(org_id),
-                        "component_id": component_id,
-                        "external_id": { "$in": batch },
-                    },
-                    doc! { "$max": { field: at_us } },
-                )
-                .await
-                .map_err(db_error)?;
+            let mut attempts = Attempts::new(&self.db).await?;
+            let alive = loop {
+                let tx: &mut Tx = attempts.begin().await?;
+                let outcome: Result<Result<(), bool>, TxError> = async {
+                    match authorization_changed(tx, org_id).await {
+                        Ok(()) => {}
+                        Err(TxError::Answer(e)) if e.is_not_found() => return Ok(Err(false)),
+                        Err(e) => return Err(e),
+                    }
+                    if !component_chain_live_in_tx(tx, org_id, component_id).await? {
+                        return Ok(Err(false));
+                    }
+                    let matched = tx
+                        .update_all(
+                            DIRECTORY_USERS,
+                            doc! {
+                                "org_id": uuid(org_id),
+                                "component_id": component_id,
+                                "external_id": { "$in": batch },
+                            },
+                            doc! { "$max": { field: at_us } },
+                        )
+                        .await?;
+                    if matched == 0 {
+                        // Nothing matched; abort so authz_rev is not bumped unnecessarily.
+                        return Ok(Err(true));
+                    }
+                    Ok(Ok(()))
+                }
+                .await;
+                if let Some(done) = attempts.end_with(outcome).await? {
+                    break match done {
+                        Ok(()) => true,
+                        Err(still_alive) => still_alive,
+                    };
+                }
+            };
+            if !alive {
+                return Ok(());
+            }
         }
         Ok(())
     }
@@ -1328,82 +1386,148 @@ impl DirectoryStore for MongoDirectoryStore {
         gone: bool,
         read_at: DateTime<Utc>,
     ) -> Result<Option<bool>, Error> {
-        transaction!(&self.db, |tx| {
-            let Some((standing, known, prev_here)) =
-                load_link_for_status(tx, link, read_at).await?
-            else {
-                return Ok(None);
-            };
-            let new_here = prev_here || (!standing && !known.suspended);
-            let new_gone = if gone {
-                Some(known.gone_since.unwrap_or_else(now))
-            } else {
-                None
-            };
-            let new_sign_out = known.sign_out_due || standing;
-            tx.update(
-                DIRECTORY_USERS,
-                uuid(link.user_id),
-                doc! {
-                    "$set": {
-                        "suspended": true,
-                        "suspended_here": new_here,
-                        "gone_since": new_gone.map(micros),
-                        "sign_out_due": new_sign_out,
-                        "checked_at": micros(stored(read_at)),
+        let mut attempts = Attempts::new(&self.db).await?;
+        loop {
+            let tx: &mut Tx = attempts.begin().await?;
+            let outcome: Result<Result<bool, ()>, TxError> = async {
+                let Some((standing, known, prev_here)) =
+                    load_link_for_status(tx, link, read_at).await?
+                else {
+                    return Ok(Err(()));
+                };
+                if standing {
+                    match owners::check_change(tx, link.org_id, link.user_id, |current| {
+                        Some(MemberStanding {
+                            suspended: true,
+                            ..current
+                        })
+                    })
+                    .await
+                    {
+                        Ok(()) => {}
+                        Err(TxError::Answer(e)) if e.status_code() == 400 => {
+                            tracing::warn!(
+                                org_id = %link.org_id,
+                                user_id = %link.user_id,
+                                "directory sync did not suspend the organization's last active owner"
+                            );
+                            return Ok(Err(()));
+                        }
+                        Err(e) => return Err(e),
                     }
-                },
-            )
-            .await?;
-            if standing {
-                update_membership_suspension(tx, link.org_id, link.user_id, true).await?;
+                }
+                let new_here = prev_here || (!standing && !known.suspended);
+                let new_gone = if gone {
+                    Some(known.gone_since.unwrap_or_else(now))
+                } else {
+                    None
+                };
+                let new_sign_out = known.sign_out_due || standing;
+                tx.update(
+                    DIRECTORY_USERS,
+                    uuid(link.user_id),
+                    doc! {
+                        "$set": {
+                            "suspended": true,
+                            "suspended_here": new_here,
+                            "gone_since": new_gone.map(micros),
+                            "sign_out_due": new_sign_out,
+                            "checked_at": micros(stored(read_at)),
+                        }
+                    },
+                )
+                .await?;
+                if standing {
+                    update_membership_suspension(tx, link.org_id, link.user_id, true).await?;
+                }
+                Ok(Ok(standing))
             }
-            Ok(Some(standing))
-        })
+            .await;
+            if let Some(done) = attempts.end_with(outcome).await? {
+                return Ok(done.ok());
+            }
+        }
     }
 
     #[tracing::instrument(skip(self, link), fields(org_id = %link.org_id, user_id = %link.user_id))]
     async fn signed_out(&self, link: &Link) -> Result<(), Error> {
-        self.db
-            .collection::<Document>(DIRECTORY_USERS)
-            .update_one(
-                doc! { "_id": uuid(link.user_id), "org_id": uuid(link.org_id) },
-                doc! { "$set": { "sign_out_due": false } },
-            )
-            .await
-            .map_err(db_error)?;
-        Ok(())
+        let mut attempts = Attempts::new(&self.db).await?;
+        loop {
+            let tx: &mut Tx = attempts.begin().await?;
+            let outcome: Result<Result<(), ()>, TxError> = async {
+                match authorization_changed(tx, link.org_id).await {
+                    Ok(()) => {}
+                    Err(TxError::Answer(e)) if e.is_not_found() => return Ok(Err(())),
+                    Err(e) => return Err(e),
+                }
+                let Some(doc) = tx
+                    .find(
+                        DIRECTORY_USERS,
+                        doc! { "_id": uuid(link.user_id), "org_id": uuid(link.org_id) },
+                    )
+                    .await?
+                else {
+                    return Ok(Err(()));
+                };
+                if !doc.flag("sign_out_due")? {
+                    return Ok(Err(()));
+                }
+                let component_id = doc.text("component_id")?;
+                if !component_chain_live_in_tx(tx, link.org_id, &component_id).await? {
+                    return Ok(Err(()));
+                }
+                tx.update(
+                    DIRECTORY_USERS,
+                    uuid(link.user_id),
+                    doc! { "$set": { "sign_out_due": false } },
+                )
+                .await?;
+                Ok(Ok(()))
+            }
+            .await;
+            if attempts.end_with(outcome).await?.is_some() {
+                return Ok(());
+            }
+        }
     }
 
     #[tracing::instrument(skip(self, link), fields(org_id = %link.org_id, user_id = %link.user_id))]
     async fn restore_linked(&self, link: &Link, read_at: DateTime<Utc>) -> Result<bool, Error> {
-        transaction!(&self.db, |tx| {
-            let Some((standing, known, kept)) = load_link_for_status(tx, link, read_at).await?
-            else {
-                return Ok(false);
-            };
-            if !known.suspended {
-                return Ok(false);
+        let mut attempts = Attempts::new(&self.db).await?;
+        loop {
+            let tx: &mut Tx = attempts.begin().await?;
+            let outcome: Result<Result<bool, ()>, TxError> = async {
+                let Some((standing, known, kept)) = load_link_for_status(tx, link, read_at).await?
+                else {
+                    return Ok(Err(()));
+                };
+                if !known.suspended {
+                    return Ok(Err(()));
+                }
+                tx.update(
+                    DIRECTORY_USERS,
+                    uuid(link.user_id),
+                    doc! {
+                        "$set": {
+                            "suspended": false,
+                            "gone_since": Bson::Null,
+                            "sign_out_due": false,
+                            "checked_at": micros(stored(read_at)),
+                        }
+                    },
+                )
+                .await?;
+                let restored = !standing && !kept;
+                if restored {
+                    update_membership_suspension(tx, link.org_id, link.user_id, false).await?;
+                }
+                Ok(Ok(restored))
             }
-            tx.update(
-                DIRECTORY_USERS,
-                uuid(link.user_id),
-                doc! {
-                    "$set": {
-                        "suspended": false,
-                        "gone_since": Bson::Null,
-                        "sign_out_due": false,
-                        "checked_at": micros(stored(read_at)),
-                    }
-                },
-            )
-            .await?;
-            let restored = !standing && !kept;
-            if restored {
-                update_membership_suspension(tx, link.org_id, link.user_id, false).await?;
+            .await;
+            if let Some(done) = attempts.end_with(outcome).await? {
+                return Ok(done.unwrap_or(false));
             }
-            Ok(restored)
-        })
+        }
     }
 
     #[tracing::instrument(skip(self, name), fields(%org_id, %mapper_id, ?parent))]
@@ -1415,15 +1539,10 @@ impl DirectoryStore for MongoDirectoryStore {
         name: &str,
     ) -> Result<(Group, bool), Error> {
         let new_group_id = Uuid::now_v7();
-        let comp_key = component_key(org_id, mapper_id);
         transaction!(&self.db, |tx| {
             // Serializes concurrent callers for the same organization.
             authorization_changed(tx, org_id).await?;
-            if tx
-                .find(DIRECTORY_COMPONENTS, doc! { "_id": &comp_key })
-                .await?
-                .is_none()
-            {
+            if !component_chain_live_in_tx(tx, org_id, mapper_id).await? {
                 return Err(Error::not_found("Component", mapper_id).into());
             }
             let existing = tx
@@ -1489,13 +1608,8 @@ impl DirectoryStore for MongoDirectoryStore {
 
     #[tracing::instrument(skip(self), fields(%org_id, %mapper_id))]
     async fn groups_created(&self, org_id: Uuid, mapper_id: &str) -> Result<Vec<Uuid>, Error> {
-        let comp_key = component_key(org_id, mapper_id);
         let found = of_one_moment!(&self.db, org_id, |tx| {
-            if tx
-                .find(DIRECTORY_COMPONENTS, doc! { "_id": &comp_key })
-                .await?
-                .is_none()
-            {
+            if !component_chain_live_in_tx(tx, org_id, mapper_id).await? {
                 return Ok(Vec::new());
             }
             let docs = tx
@@ -1634,10 +1748,7 @@ impl DirectoryStore for MongoDirectoryStore {
                 .find(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
                 .await?
                 .is_none()
-                || tx
-                    .find(DIRECTORY_COMPONENTS, doc! { "_id": &key })
-                    .await?
-                    .is_none()
+                || !component_chain_live_in_tx(tx, org_id, component_id).await?
             {
                 return Ok(false);
             }
@@ -1682,10 +1793,7 @@ impl DirectoryStore for MongoDirectoryStore {
                 .find(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
                 .await?
                 .is_none()
-                || tx
-                    .find(DIRECTORY_COMPONENTS, doc! { "_id": &key })
-                    .await?
-                    .is_none()
+                || !component_chain_live_in_tx(tx, org_id, component_id).await?
             {
                 return Ok(false);
             }
@@ -1725,6 +1833,7 @@ impl DirectoryStore for MongoDirectoryStore {
                 .find(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
                 .await?
                 .is_none()
+                || !component_chain_live_in_tx(tx, org_id, component_id).await?
             {
                 return Ok(());
             }
