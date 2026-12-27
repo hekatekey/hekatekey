@@ -6,8 +6,9 @@ use hekatekey_identity::client::{Client, ClientStore, ScopeSet};
 use mongodb::bson::{doc, Document};
 use uuid::Uuid;
 
-use super::{in_live_org, require_org, CLIENTS};
-use crate::db::{db_error, micros, Db};
+use super::org::no_org;
+use super::{in_live_org, CLIENTS, ORGANIZATIONS};
+use crate::db::{micros, Db};
 use crate::transaction;
 use crate::value::{now, uuid, Fields};
 
@@ -49,18 +50,6 @@ impl MongoClientStore {
             _ => Err(no_client(client_id)),
         }
     }
-
-    /// Returns whether the key was [`usable`].
-    async fn update(
-        &self,
-        org_id: Uuid,
-        client_id: Uuid,
-        changed: Document,
-    ) -> Result<bool, Error> {
-        let clients = self.db.collection::<Document>(CLIENTS);
-        let updated = clients.update_one(usable(org_id, client_id), doc! { "$set": changed });
-        Ok(updated.await.map_err(db_error)?.matched_count == 1)
-    }
 }
 
 #[async_trait]
@@ -86,7 +75,9 @@ impl ClientStore for MongoClientStore {
         };
         let client = client_from(&document)?;
         transaction!(&self.db, |tx| {
-            require_org(tx, org_id).await?;
+            if !tx.touch(ORGANIZATIONS, uuid(org_id)).await? {
+                return Err(no_org(org_id).into());
+            }
             tx.insert_missing(CLIENTS, document.clone()).await
         })?;
         Ok(client)
@@ -114,24 +105,49 @@ impl ClientStore for MongoClientStore {
         new_secret_hash: &str,
     ) -> Result<(), Error> {
         let rotated = doc! {
-            "secret_hash": new_secret_hash,
-            "secret_rotated_at": micros(now()),
+            "$set": {
+                "secret_hash": new_secret_hash,
+                "secret_rotated_at": micros(now()),
+            }
         };
-        if self.update(org_id, client_id, rotated).await? {
+        transaction!(&self.db, |tx| {
+            if !tx.touch(ORGANIZATIONS, uuid(org_id)).await? {
+                return Err(no_client(client_id).into());
+            }
+            if tx
+                .update_all(CLIENTS, usable(org_id, client_id), rotated.clone())
+                .await?
+                == 0
+            {
+                return Err(no_client(client_id).into());
+            }
             Ok(())
-        } else {
-            Err(no_client(client_id))
-        }
+        })
     }
 
     #[tracing::instrument(skip(self), fields(%org_id, %client_id))]
     async fn revoke_client(&self, org_id: Uuid, client_id: Uuid) -> Result<(), Error> {
-        let revoked = doc! { "revoked_at": micros(now()) };
-        if !self.update(org_id, client_id, revoked).await? {
-            // Revoked already, or not a key of this organization.
-            self.find(org_id, client_id).await?;
-        }
-        Ok(())
+        let revoked = doc! { "$set": { "revoked_at": micros(now()) } };
+        transaction!(&self.db, |tx| {
+            if !tx.touch(ORGANIZATIONS, uuid(org_id)).await? {
+                return Err(no_client(client_id).into());
+            }
+            if tx
+                .update_all(CLIENTS, usable(org_id, client_id), revoked.clone())
+                .await?
+                == 0
+                && tx
+                    .find(
+                        CLIENTS,
+                        doc! { "_id": uuid(client_id), "org_id": uuid(org_id) },
+                    )
+                    .await?
+                    .is_none()
+            {
+                return Err(no_client(client_id).into());
+            }
+            Ok(())
+        })
     }
 
     #[tracing::instrument(skip(self), fields(%org_id))]

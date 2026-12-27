@@ -227,6 +227,21 @@ pub(crate) async fn put_user(
         }
         if let (Some(new), Some(email)) = (&new, email) {
             lock_login(tx, email).await?;
+            if found.is_some() {
+                if let Some(key) = user_name_key(email) {
+                    let memberships = tx.list(MEMBERSHIPS, doc! { "user_id": &id }).await?;
+                    for membership in memberships {
+                        let org = membership.uuid("org_id")?.to_string();
+                        let held = user_name_value(&[&org, &key]).owner_in(tx).await?;
+                        if held.is_some_and(|held| held != owner) {
+                            return Err(Error::bad_request(
+                                "another member of this organization has this account's email as user name",
+                            )
+                            .into());
+                        }
+                    }
+                }
+            }
             email_value(&[new]).claim(tx, &owner, taken).await?;
         }
     }
@@ -383,6 +398,7 @@ async fn end_membership(
 /// job `work`.
 pub(crate) async fn delete_memberships(db: &Db, org_id: Uuid, work: &Pending) -> Result<(), Error> {
     const BATCH: i64 = 500;
+    const CHUNK: usize = 20;
     let memberships = db.collection::<Document>(MEMBERSHIPS);
     loop {
         let found: Vec<Document> = memberships
@@ -400,37 +416,51 @@ pub(crate) async fn delete_memberships(db: &Db, org_id: Uuid, work: &Pending) ->
             .iter()
             .map(|member| member.uuid("user_id"))
             .collect::<Result<Vec<_>, _>>()?;
-        let unreachable: Vec<Document> = db
-            .collection::<Document>(USERS)
-            .find(doc! { "_id": { "$in": uuids(members.iter().copied()) }, "email": null })
-            .await
-            .map_err(db_error)?
-            .try_collect()
-            .await
-            .map_err(db_error)?;
-        for user in &unreachable {
-            let user_id = user.uuid("_id")?;
-            let ended: Result<_, Error> = transaction!(db, |tx| {
+        for chunk in members.chunks(CHUNK) {
+            let mut accounts = Vec::new();
+            transaction!(db, |tx| {
                 work.require(tx).await?;
-                end_membership(tx, org_id, user_id).await
-            });
-            match ended {
+                accounts.clear();
+                let mut reachable = Vec::new();
+                for &user_id in chunk {
+                    // Touching `USERS` serializes with `put_user` clearing the
+                    // email concurrently, preventing an email-less orphan account.
+                    let user_live = tx.touch(USERS, uuid(user_id)).await?;
+                    let user = if user_live {
+                        tx.find(USERS, doc! { "_id": uuid(user_id) }).await?
+                    } else {
+                        None
+                    };
+                    let no_email = user
+                        .as_ref()
+                        .map(|u| u.opt_text("email").map(|e| e.is_none()))
+                        .transpose()?
+                        .unwrap_or(false);
+                    if no_email {
+                        match end_membership(tx, org_id, user_id).await {
+                            Ok(Some(account)) => accounts.push(account),
+                            Ok(None) => {}
+                            Err(TxError::Answer(e)) if e.is_not_found() => {}
+                            Err(e) => return Err(e),
+                        }
+                    } else {
+                        reachable.push(user_id);
+                    }
+                }
+                if !reachable.is_empty() {
+                    let read = doc! {
+                        "org_id": uuid(org_id),
+                        "user_id": { "$in": uuids(reachable) },
+                    };
+                    tx.delete(MEMBERSHIPS, read).await?;
+                }
+                Ok(())
+            })?;
+            for account in accounts {
                 // Boxed: this function is itself part of a job.
-                Ok(Some(account)) => Box::pin(account.start(db)).await,
-                Ok(None) => {}
-                // Another instance did it.
-                Err(e) if e.is_not_found() => {}
-                Err(e) => return Err(e),
+                Box::pin(account.start(db)).await;
             }
         }
-        let read = doc! {
-            "org_id": uuid(org_id),
-            "user_id": { "$in": uuids(members) },
-        };
-        transaction!(db, |tx| {
-            work.require(tx).await?;
-            tx.delete(MEMBERSHIPS, read.clone()).await
-        })?;
     }
 }
 

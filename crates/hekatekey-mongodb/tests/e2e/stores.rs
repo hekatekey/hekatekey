@@ -877,3 +877,120 @@ async fn deleted_parents_refuse_mfa_challenges_invitations_resets_and_name_ids()
 
     w.test.drop().await;
 }
+
+#[tokio::test]
+async fn client_writes_check_org_liveness_and_secret_rotation_tracks_secret_rev() {
+    let Some(w) = world().await else { return };
+    let api_keys = MongoClientStore::new(w.test.db.clone());
+    let org = w.org().await;
+
+    let api_key = api_keys
+        .create_client(org, "backend", "hash-1", ScopeSet::default())
+        .await
+        .unwrap();
+    let oauth_id = "oauth-liveness-client";
+    w.clients
+        .create(NewOAuthClient {
+            client_id: oauth_id.into(),
+            org_id: org,
+            metadata: ClientMetadata::default(),
+            source: ClientSource::Admin,
+            created_by: None,
+            secret_hash: Some("secret-v1".into()),
+            sealed_secret: None,
+            secret_expires_at: None,
+            registration_token_hash: None,
+        })
+        .await
+        .unwrap();
+
+    // Rotating secret increments secret_rev atomically on both documents.
+    w.clients
+        .set_secret(oauth_id, Some(("secret-v2", None)), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        w.clients.secret_hash(oauth_id).await.unwrap().as_deref(),
+        Some("secret-v2")
+    );
+    let client_doc = w
+        .test
+        .db
+        .collection::<Document>("oauth_clients")
+        .find_one(doc! { "_id": oauth_id })
+        .await
+        .unwrap()
+        .unwrap();
+    let secret_doc = w
+        .test
+        .db
+        .collection::<Document>("oauth_client_secrets")
+        .find_one(doc! { "_id": oauth_id })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(client_doc.get_i64("secret_rev").unwrap(), 2);
+    assert_eq!(secret_doc.get_i64("secret_rev").unwrap(), 2);
+
+    // Delete only the organization document (before Job::Organization runs):
+    // every mutating client/OAuth-client write must fail with NotFound.
+    let org_bin = Bson::from(BsonUuid::from_bytes(*org.as_bytes()));
+    w.test
+        .db
+        .collection::<Document>("organizations")
+        .delete_one(doc! { "_id": org_bin })
+        .await
+        .unwrap();
+
+    assert!(api_keys
+        .create_client(org, "after-delete", "hash-2", ScopeSet::default())
+        .await
+        .unwrap_err()
+        .is_not_found());
+    assert!(api_keys
+        .rotate_client_secret(org, api_key.client_id, "hash-rotated")
+        .await
+        .unwrap_err()
+        .is_not_found());
+    assert!(api_keys
+        .revoke_client(org, api_key.client_id)
+        .await
+        .unwrap_err()
+        .is_not_found());
+    assert!(w
+        .clients
+        .create(NewOAuthClient {
+            client_id: "after-delete-oauth".into(),
+            org_id: org,
+            metadata: ClientMetadata::default(),
+            source: ClientSource::Admin,
+            created_by: None,
+            secret_hash: None,
+            sealed_secret: None,
+            secret_expires_at: None,
+            registration_token_hash: None,
+        })
+        .await
+        .unwrap_err()
+        .is_not_found());
+    assert!(w
+        .clients
+        .set_secret(oauth_id, Some(("secret-v3", None)), None)
+        .await
+        .unwrap_err()
+        .is_not_found());
+    assert!(w
+        .clients
+        .set_registration_token(oauth_id, "reg-token-hash")
+        .await
+        .unwrap_err()
+        .is_not_found());
+    assert!(w
+        .clients
+        .set_enabled(oauth_id, false)
+        .await
+        .unwrap_err()
+        .is_not_found());
+
+    w.test.drop().await;
+}
