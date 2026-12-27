@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use crate::oauth::resources::ClientPolicy;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_admin_roles::{
-    broker_client_id, realm_management_client_id, AdminRole, BROKER,
+    broker_client_id, built_in_client_ids, realm_management_client_id, AdminRole, BROKER,
 };
 use hekatekey_identity::keycloak_import::hekatekey_client_id;
 use hekatekey_identity::keycloak_realm;
@@ -86,6 +86,7 @@ pub(super) async fn org_clients(
 
 /// Hekatekey client id to Keycloak `clientId`, for the realm's clients of
 /// either protocol.
+#[derive(Default)]
 pub(super) struct ClientIds(HashMap<String, String>);
 
 impl ClientIds {
@@ -95,6 +96,13 @@ impl ClientIds {
             ids.insert(saml_client_id(sp.id), sp.entity_id);
         }
         Ok(Self(ids))
+    }
+
+    /// The Hekatekey client id of the client whose `clientId` is `keycloak`.
+    pub(super) fn hekatekey<'a>(&'a self, keycloak: &'a str) -> &'a str {
+        let mut ids = self.0.iter();
+        let found = ids.find(|(_, own)| *own == keycloak);
+        found.map_or(keycloak, |(id, _)| id)
     }
 
     /// The `clientId` of `client` (its Hekatekey id when it has none).
@@ -306,6 +314,39 @@ pub(super) async fn list(
         }
     }
     Ok(Json(Value::Array(page(out, q.first, q.max))))
+}
+
+/// The realm's clients as an export has them, but the one every realm has.
+pub(super) async fn export(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &Realm,
+) -> KcResult<Vec<Value>> {
+    let ids = ClientIds::load(state, realm).await?;
+    let scopes = super::scopes::all(state, realm).await?;
+    let built_in = built_in_client_ids(realm.org_id);
+    let mut out = Vec::new();
+    for client in org_clients(state, realm).await? {
+        if built_in.contains(&client.client_id) {
+            continue;
+        }
+        let mut shown = full(state, admin, realm, &client, ids.of(&client.client_id)).await?;
+        let store = state.keycloak();
+        let links = store.client_scope_links(realm.org_id, &client.client_id);
+        let links = links.await?;
+        let names = |optional: bool| -> Value {
+            let own = scopes
+                .iter()
+                .filter(|scope| links.contains(&(scope.scope_id, optional)));
+            own.map(|scope| json!(scope.name)).collect()
+        };
+        shown["defaultClientScopes"] = names(false);
+        shown["optionalClientScopes"] = names(true);
+        out.push(shown);
+    }
+    let saml = saml_clients::all(state, realm).await?;
+    out.extend(saml.iter().map(saml_clients::representation));
+    Ok(out)
 }
 
 pub(super) async fn get(

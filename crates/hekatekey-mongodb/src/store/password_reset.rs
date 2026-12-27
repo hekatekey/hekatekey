@@ -46,6 +46,38 @@ pub(crate) async fn end_newest(tx: &mut Tx, user_id: Uuid) -> Result<(), TxError
     Ok(())
 }
 
+/// End every open password reset of `user_id` sent to an address other than
+/// their current account email (or `stated` when the account has no email).
+/// A used one too: it may be given back.
+pub(crate) async fn end_links_to_other_addresses(
+    tx: &mut Tx,
+    user_id: Uuid,
+    stated: Option<&str>,
+) -> Result<(), TxError> {
+    let Some(user) = tx.find(USERS, doc! { "_id": uuid(user_id) }).await? else {
+        return Ok(());
+    };
+    let effective = user
+        .opt_text("email")?
+        .or_else(|| stated.map(str::to_string))
+        .map(|email| normalized(&email));
+    let open = tx
+        .list(
+            PASSWORD_RESETS,
+            doc! { "user_id": uuid(user_id), "superseded_at": null },
+        )
+        .await?;
+    let superseded = doc! { "$set": { "superseded_at": micros(now()) } };
+    for reset in open {
+        let sent_to = normalized(&reset.text("email")?);
+        if effective.as_deref() != Some(sent_to.as_str()) {
+            let id = reset.text("_id")?;
+            tx.update(PASSWORD_RESETS, id, superseded.clone()).await?;
+        }
+    }
+    Ok(())
+}
+
 impl MongoPasswordResetStore {
     pub fn new(db: Db) -> Self {
         Self { db }

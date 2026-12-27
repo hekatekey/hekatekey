@@ -8,6 +8,7 @@ mod grants;
 mod keycloak;
 mod oidc;
 mod saml;
+mod scim;
 mod setup;
 mod stores;
 mod support;
