@@ -268,6 +268,19 @@ impl Pending {
         }
     }
 
+    /// Cancel this job inside `tx` if and only if it is still present with the
+    /// same nonce and no cleanup pass has started touching it yet (`rev` unset).
+    pub async fn cancel_if_untouched(&self, tx: &mut Tx) -> Result<bool, TxError> {
+        let Some(doc) = tx.find(WORK, self.filter()).await? else {
+            return Ok(false);
+        };
+        if doc.get("rev").is_some() {
+            return Ok(false);
+        }
+        tx.delete(WORK, self.filter()).await?;
+        Ok(true)
+    }
+
     /// The first pass. What it does not finish is left for the second one: the
     /// parent is gone, so its children no longer count.
     pub async fn start(&self, db: &Db) {
