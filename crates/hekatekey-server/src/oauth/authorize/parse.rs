@@ -772,6 +772,7 @@ async fn parse_organization(
     headers: &HeaderMap,
     target: &RequestTarget,
 ) -> Result<Option<RequestedOrganization>, Rejection> {
+    let scoped_org = host_org(state, headers).await?;
     let organization = match get_param(params, "organization") {
         Some(raw) => {
             let org_id = match Uuid::parse_str(&raw) {
@@ -786,14 +787,20 @@ async fn parse_organization(
                         Rejection::Server(crate::internal_error("organization lookup", e))
                     })?,
             };
+            if let Some(host_org_id) = scoped_org {
+                if org_id != Some(host_org_id) {
+                    return Err(target.error(
+                        "invalid_request",
+                        "organization does not match this realm or domain",
+                    ));
+                }
+            }
             Some(RequestedOrganization { raw, org_id })
         }
-        None => host_org(state, headers)
-            .await?
-            .map(|org_id| RequestedOrganization {
-                raw: "custom-domain".to_string(),
-                org_id: Some(org_id),
-            }),
+        None => scoped_org.map(|org_id| RequestedOrganization {
+            raw: "custom-domain".to_string(),
+            org_id: Some(org_id),
+        }),
     };
     if let (Some(client_org), Some(requested), false) =
         (client.org_id, &organization, policy.all_organizations)

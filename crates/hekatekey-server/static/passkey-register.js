@@ -6,9 +6,16 @@
     const base64 = text.replace(/-/g, "+").replace(/_/g, "/");
     return Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
   };
-  const text = (buffer) =>
-    btoa(String.fromCharCode(...new Uint8Array(buffer)))
+  const text = (buffer) => {
+    const view = new Uint8Array(buffer);
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < view.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, view.subarray(i, i + chunk));
+    }
+    return btoa(binary)
       .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  };
   const fill = (id, value) => { document.getElementById(id).value = value; };
   let ready = false;
   form.addEventListener("submit", async (event) => {

@@ -529,10 +529,22 @@ pub(crate) async fn advance(
     }
 
     // 2. Which organization.
-    let only_org = flow
+    let scoped_org = super::host_org(state, headers).await?;
+    let client_org = flow
         .client
         .org_id
         .filter(|_| !flow.policy.all_organizations);
+    let only_org = match (client_org, scoped_org) {
+        (Some(client_org), Some(scoped_org)) if client_org != scoped_org => {
+            return Err(error(
+                flow,
+                "access_denied",
+                "this client does not belong to this realm or domain",
+            ));
+        }
+        (Some(org), _) | (None, Some(org)) => Some(org),
+        (None, None) => None,
+    };
     let mut choices = eligible_organizations(state, identity.user_id, only_org).await?;
     if let Some(org) = identity.federated_org {
         choices.retain(|choice| choice.id == org);
