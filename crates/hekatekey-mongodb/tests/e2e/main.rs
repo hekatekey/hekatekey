@@ -9,6 +9,7 @@ mod keycloak;
 mod oidc;
 mod saml;
 mod scim;
+mod sessions;
 mod setup;
 mod stores;
 mod support;

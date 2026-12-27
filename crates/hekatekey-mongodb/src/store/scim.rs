@@ -43,8 +43,8 @@ use super::org::{
 use super::password_reset::end_links_to_other_addresses;
 use super::{
     in_live_org, of_one_moment, BROKER_LINKS, FEDERATED_IDENTITIES, GROUPS, GROUP_MEMBERS,
-    MEMBERSHIPS, ORGANIZATIONS, PLATFORM_ADMINS, SAML_LINKS, SCIM_TOKENS, SCIM_USERS, USERS,
-    USER_ATTRIBUTES,
+    MEMBERSHIPS, ORGANIZATIONS, PLATFORM_ADMINS, SAML_LINKS, SCIM_TOKENS, SCIM_USERS,
+    SESSION_ACTIVITY, USERS, USER_ATTRIBUTES,
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
@@ -233,11 +233,30 @@ async fn apply_membership_changes(
         changes.insert("role", role.as_str());
         outcome.role_changed = true;
     }
+    let id = member_id(org_id, user_id);
     let currently_suspended = member_doc.opt_at("suspended_at")?.is_some();
     match write.active {
         Some(false) if !currently_suspended => {
             changes.insert("suspended_at", micros(at));
-            let since = first_after(at, member_doc.opt_at("sign_ins_since")?);
+            let org_since = tx
+                .find(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
+                .await?
+                .map(|d| d.opt_at("sign_ins_since"))
+                .transpose()?
+                .flatten();
+            let activity_since = tx
+                .find(SESSION_ACTIVITY, doc! { "_id": &id })
+                .await?
+                .map(|d| d.opt_at("sign_ins_since"))
+                .transpose()?
+                .flatten();
+            let since = first_after(
+                at,
+                member_doc
+                    .opt_at("sign_ins_since")?
+                    .max(activity_since)
+                    .max(org_since),
+            );
             changes.insert("sign_ins_since", micros(since));
             outcome.deactivated = true;
         }
@@ -247,7 +266,6 @@ async fn apply_membership_changes(
         }
         _ => {}
     }
-    let id = member_id(org_id, user_id);
     if changes.is_empty() {
         tx.touch(MEMBERSHIPS, id).await?;
     } else {
@@ -1330,6 +1348,7 @@ impl ScimStore for MongoScimStore {
                 None => false,
             };
             let of_member = doc! { "org_id": uuid(org_id), "user_id": uuid(user_id) };
+            super::session::end_former_member_sign_ins(tx, org_id, user_id).await?;
             tx.delete(MEMBERSHIPS, of_member.clone()).await?;
             tx.delete(GROUP_MEMBERS, of_member.clone()).await?;
             if let Some(scim) = &scim_doc {
