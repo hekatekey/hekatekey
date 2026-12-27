@@ -28,8 +28,8 @@ use crate::store::{
     SAML_SIGNING_KEYS, SCIM_TOKENS, SCIM_USERS, SEAL, SECURITY_EVENTS, SERVICE_ACCOUNTS,
     SERVICE_ACCOUNT_GROUPS, SESSIONS, SESSION_ACTIVITY, SETTINGS, SIGNING_KEYS,
     SIGNING_KEY_SECRETS, SSF_DELIVERIES, SSF_SIGNING_KEYS, SSF_STREAMS, SSF_STREAM_SUBJECTS,
-    TOKEN_LINEAGE, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USERS, USER_ATTRIBUTES,
-    WEBAUTHN_CHALLENGES, WEBAUTHN_CREDENTIALS,
+    SSF_STREAM_SUBJECT_KEYS, TOKEN_LINEAGE, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USERS,
+    USER_ATTRIBUTES, WEBAUTHN_CHALLENGES, WEBAUTHN_CREDENTIALS,
 };
 use crate::tx::LOCKS;
 use crate::unique::UNIQUE;
@@ -415,6 +415,13 @@ const STEPS: &[Step] = &[
             ),
         ],
     },
+    Step {
+        collections: &[SSF_STREAM_SUBJECT_KEYS],
+        indexes: &[index(
+            SSF_STREAM_SUBJECT_KEYS,
+            &[("stream_id", 1), ("match_key", 1)],
+        )],
+    },
 ];
 
 /// The version this binary brings a database to.
@@ -507,6 +514,10 @@ async fn run(db: &Db, lease: &Lease) -> Result<(), Error> {
                 create_collection_indexes(db, collection, &indexes).await?;
                 keep(lease).await?;
             }
+        }
+        if step.collections.contains(&SSF_STREAM_SUBJECT_KEYS) {
+            keep(lease).await?;
+            crate::store::ssf::index_existing_subject_keys(db).await?;
         }
         // `$max`: a slow instance never takes the version back.
         db.collection::<Document>(SCHEMA)

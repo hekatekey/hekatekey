@@ -42,6 +42,17 @@ pub const COMPLEX_MEMBERS: [&str; 7] = [
     "group",
 ];
 
+/// Maximum identifiers inside an `aliases` subject identifier.
+pub const MAX_ALIASES_IDENTIFIERS: usize = 16;
+
+/// Maximum addresses inside an `ip-addresses` subject identifier.
+pub const MAX_IP_ADDRESSES: usize = 32;
+
+/// Maximum byte length of a canonical serialized subject identifier key.
+/// Keeps B-tree index entries well under PostgreSQL's page limit and caps
+/// document/index size across storage backends.
+pub const MAX_SUBJECT_KEY_BYTES: usize = 1024;
+
 /// Why a subject identifier was refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SubjectError {
@@ -62,6 +73,8 @@ pub enum SubjectError {
     InvalidValue(&'static str),
     #[error("a complex subject needs at least one member")]
     EmptyComplex,
+    #[error("subject identifier exceeds maximum size of {0} bytes")]
+    TooLarge(usize),
 }
 
 /// The members `format` requires (all strings, except where noted), and
@@ -124,7 +137,11 @@ impl SubjectIdentifier {
             return Err(SubjectError::NotAnObject);
         };
         Self::check(&map, true)?;
-        Ok(SubjectIdentifier(map))
+        let parsed = SubjectIdentifier(map);
+        if parsed.key().len() > MAX_SUBJECT_KEY_BYTES {
+            return Err(SubjectError::TooLarge(MAX_SUBJECT_KEY_BYTES));
+        }
+        Ok(parsed)
     }
 
     fn check(map: &Map<String, Value>, allow_complex: bool) -> Result<(), SubjectError> {
@@ -172,6 +189,9 @@ impl SubjectIdentifier {
                         format: format.clone(),
                         member: "identifiers",
                     })?;
+                if identifiers.len() > MAX_ALIASES_IDENTIFIERS {
+                    return Err(SubjectError::InvalidValue("identifiers"));
+                }
                 for item in identifiers {
                     let Value::Object(inner) = item else {
                         return Err(SubjectError::NotAnObject);
@@ -196,6 +216,9 @@ impl SubjectIdentifier {
                         format: format.clone(),
                         member: "ip-addresses",
                     })?;
+                if addresses.len() > MAX_IP_ADDRESSES {
+                    return Err(SubjectError::InvalidValue("ip-addresses"));
+                }
                 for address in addresses {
                     let valid = address
                         .as_str()
@@ -290,6 +313,40 @@ impl SubjectIdentifier {
     /// identifiers naming the same subject have the same key.
     pub fn key(&self) -> String {
         canonical(&Value::Object(self.0.clone())).to_string()
+    }
+
+    /// Every canonical lookup key that can match this subject identifier in an
+    /// indexed lookup against [`EventAliases::candidate_keys`]:
+    ///
+    /// - simple identifiers produce `[self.key()]`;
+    /// - `aliases` identifiers produce each inner identifier's `key()`;
+    /// - `complex` identifiers produce `"{member}:{key}"` for every present
+    ///   member (expanding inner `aliases` members).
+    pub fn match_keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        if self.format() == "aliases" {
+            for alias in self.aliases() {
+                keys.push(alias.key());
+            }
+        } else if self.is_complex() {
+            for name in COMPLEX_MEMBERS {
+                let Some(member) = self.member(name) else {
+                    continue;
+                };
+                if member.format() == "aliases" {
+                    for alias in member.aliases() {
+                        keys.push(format!("{name}:{}", alias.key()));
+                    }
+                } else {
+                    keys.push(format!("{name}:{}", member.key()));
+                }
+            }
+        } else {
+            keys.push(self.key());
+        }
+        keys.sort();
+        keys.dedup();
+        keys
     }
 
     /// Whether two simple identifiers name the same subject (emails
@@ -484,6 +541,34 @@ impl EventAliases {
             _ => return None,
         };
         (!list.is_empty()).then_some(list.as_slice())
+    }
+
+    /// Every canonical lookup key that may match a stream's stored subjects
+    /// ([`SubjectIdentifier::match_keys`]). Any subject for which
+    /// [`Self::matches`] returns `true` shares at least one key with this list.
+    pub fn candidate_keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        let primary = [&self.user, &self.application, &self.tenant]
+            .into_iter()
+            .find(|aliases| !aliases.is_empty())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        for alias in primary {
+            keys.push(alias.key());
+        }
+        for (name, list) in [
+            ("user", &self.user),
+            ("application", &self.application),
+            ("session", &self.session),
+            ("tenant", &self.tenant),
+        ] {
+            for alias in list {
+                keys.push(format!("{name}:{}", alias.key()));
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        keys
     }
 
     /// Whether `wanted` (a subject a receiver added or removed) selects this
@@ -825,5 +910,110 @@ mod tests {
         let round: SubjectIdentifier = serde_json::from_value(b.as_value()).unwrap();
         assert_eq!(round, b);
         assert!(serde_json::from_value::<SubjectIdentifier>(json!({"format": "x"})).is_err());
+    }
+
+    #[test]
+    fn candidate_keys_intersect_match_keys_for_every_matching_subject() {
+        let user_id = Uuid::from_u128(1);
+        let org_id = Uuid::from_u128(5);
+        let session_id = Uuid::from_u128(9);
+        let event = EventAliases::of(
+            &EventSubject::user(user_id, Some("Ada@Example.com"))
+                .with_session_ref(session_id)
+                .in_org(org_id),
+            ISS,
+        );
+        let candidates = event.candidate_keys();
+        let intersects =
+            |sub: &SubjectIdentifier| sub.match_keys().iter().any(|key| candidates.contains(key));
+
+        let matching = [
+            SubjectIdentifier::email("ADA@EXAMPLE.COM"),
+            SubjectIdentifier::iss_sub(ISS, &user_id.to_string()),
+            SubjectIdentifier::opaque(&user_id.to_string()),
+            parse(json!({
+                "format": "aliases",
+                "identifiers": [
+                    {"format": "opaque", "id": "other"},
+                    {"format": "email", "email": "ada@example.com"}
+                ]
+            }))
+            .unwrap(),
+            SubjectIdentifier::complex([
+                ("user", SubjectIdentifier::email("ADA@example.com")),
+                ("tenant", SubjectIdentifier::opaque(&org_id.to_string())),
+            ]),
+            SubjectIdentifier::complex([(
+                "session",
+                SubjectIdentifier::opaque(&session_id.to_string()),
+            )]),
+            SubjectIdentifier::complex([(
+                "user",
+                parse(json!({
+                    "format": "aliases",
+                    "identifiers": [{"format": "email", "email": "ada@example.com"}]
+                }))
+                .unwrap(),
+            )]),
+        ];
+        for subject in &matching {
+            assert!(event.matches(subject), "{subject:?}");
+            assert!(intersects(subject), "missing candidate key for {subject:?}");
+        }
+
+        let unrelated = [
+            SubjectIdentifier::email("bob@example.com"),
+            SubjectIdentifier::iss_sub("https://other.example", &user_id.to_string()),
+            SubjectIdentifier::complex([("device", SubjectIdentifier::opaque("laptop"))]),
+        ];
+        for subject in &unrelated {
+            assert!(!event.matches(subject), "{subject:?}");
+            assert!(!intersects(subject), "unexpected overlap for {subject:?}");
+        }
+
+        // Agent and organization-wide events also produce matching candidate keys.
+        let agent_id = Uuid::from_u128(42);
+        let agent_event = EventAliases::of(&EventSubject::agent(agent_id).in_org(org_id), ISS);
+        let agent_candidates = agent_event.candidate_keys();
+        let agent_complex = SubjectIdentifier::complex([(
+            "application",
+            SubjectIdentifier::iss_sub(ISS, &agent_id.to_string()),
+        )]);
+        assert!(agent_complex
+            .match_keys()
+            .iter()
+            .any(|k| agent_candidates.contains(k)));
+
+        let org_event = EventAliases::of(&EventSubject::organization(org_id), ISS);
+        let org_candidates = org_event.candidate_keys();
+        assert!(SubjectIdentifier::opaque(&org_id.to_string())
+            .match_keys()
+            .iter()
+            .any(|k| org_candidates.contains(k)));
+    }
+
+    #[test]
+    fn oversized_subjects_and_alias_lists_are_rejected() {
+        let too_many_aliases: Vec<Value> = (0..=MAX_ALIASES_IDENTIFIERS)
+            .map(|i| json!({"format": "opaque", "id": format!("id-{i}")}))
+            .collect();
+        assert_eq!(
+            parse(json!({"format": "aliases", "identifiers": too_many_aliases})),
+            Err(SubjectError::InvalidValue("identifiers"))
+        );
+
+        let too_many_ips: Vec<Value> = (0..=MAX_IP_ADDRESSES)
+            .map(|i| json!(format!("192.0.2.{}", i % 250)))
+            .collect();
+        assert_eq!(
+            parse(json!({"format": "ip-addresses", "ip-addresses": too_many_ips})),
+            Err(SubjectError::InvalidValue("ip-addresses"))
+        );
+
+        let oversized_opaque = "x".repeat(MAX_SUBJECT_KEY_BYTES);
+        assert_eq!(
+            parse(json!({"format": "opaque", "id": oversized_opaque})),
+            Err(SubjectError::TooLarge(MAX_SUBJECT_KEY_BYTES))
+        );
     }
 }

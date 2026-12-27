@@ -63,7 +63,7 @@ use hekatekey_identity::mtls::{
     registered_certificate_matches, verify_client_chain, ClientCertificate,
 };
 use hekatekey_identity::oauth_client::{
-    looks_like_client_id, OAuthClient, TokenEndpointAuthMethod,
+    looks_like_client_id, ClientSource, OAuthClient, TokenEndpointAuthMethod,
 };
 use hekatekey_identity::session_lifetimes::ClientLifetimes;
 
@@ -357,6 +357,13 @@ async fn serves_this_realm(
     let Some(realm) = crate::keycloak::current() else {
         return Ok(true);
     };
+    if client.source == ClientSource::MetadataDocument {
+        return super::metadata_document_permitted_for_org(state, client, realm.org_id)
+            .await
+            .map_err(|e| {
+                ClientAuthError::server("loading the realm's settings", e.message().to_string())
+            });
+    }
     if client.org_id.is_none_or(|org_id| org_id == realm.org_id) {
         return Ok(true);
     }
@@ -532,6 +539,7 @@ pub async fn authenticate(
     {
         let _ = state.oauth.store.touch(&client.client_id).await;
     }
+    crate::cors::record_authenticated_client(&client);
     Ok(AuthenticatedClient {
         method: registered,
         client,

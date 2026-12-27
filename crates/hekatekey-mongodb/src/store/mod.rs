@@ -213,6 +213,7 @@ pub(crate) const BACKCHANNEL_LOGOUTS: &str = "backchannel_logouts";
 pub(crate) const SECURITY_EVENTS: &str = "security_events";
 pub(crate) const SSF_STREAMS: &str = "ssf_streams";
 pub(crate) const SSF_STREAM_SUBJECTS: &str = "ssf_stream_subjects";
+pub(crate) const SSF_STREAM_SUBJECT_KEYS: &str = "ssf_stream_subject_keys";
 pub(crate) const SSF_DELIVERIES: &str = "ssf_deliveries";
 pub(crate) const SSF_SIGNING_KEYS: &str = "ssf_signing_keys";
 pub(crate) const REALM_REQUIRED_ACTIONS: &str = "realm_required_actions";

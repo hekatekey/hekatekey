@@ -98,7 +98,10 @@ pub async fn run_once(state: &HekatekeyState) -> Result<PassReport, Error> {
         plan_delivery(&planner, event, stream, subjects)
     };
     loop {
-        let processed = service.store.fan_out(BATCH, &plan).await?;
+        let processed = service
+            .store
+            .fan_out(&transmitter.issuer, BATCH, &plan)
+            .await?;
         report.fanned_out += processed;
         if processed < BATCH {
             break;

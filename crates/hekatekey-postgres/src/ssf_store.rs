@@ -12,6 +12,8 @@
 //! worker leases a stream's head delivery (`lease_until`) — so any number
 //! of instances may run the delivery worker at once.
 
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
@@ -23,7 +25,7 @@ use hekatekey_identity::ssf::store::{
     StreamProperties,
 };
 use hekatekey_identity::ssf::stream::StreamStatus;
-use hekatekey_identity::ssf::subject::{StreamSubject, SubjectIdentifier};
+use hekatekey_identity::ssf::subject::{EventAliases, StreamSubject, SubjectIdentifier};
 use serde_json::Value;
 use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, Row, Transaction};
@@ -139,6 +141,59 @@ CREATE TABLE IF NOT EXISTS hekatekey_ssf_signing_keys (
 CREATE UNIQUE INDEX IF NOT EXISTS hekatekey_ssf_signing_keys_one_active_idx
     ON hekatekey_ssf_signing_keys (state) WHERE state = 'active';
 "#;
+
+/// The version of [`SUBJECT_KEY_MIGRATIONS`].
+pub const SUBJECT_KEY_VERSION: &str = "0033_ssf_subject_keys";
+
+/// The lookup keys of `complex` and `aliases` subjects, so fan-out finds the
+/// subjects an event may match by index instead of reading every subject of
+/// a stream. Simple subjects are found by their own `subject_key`. Rows that
+/// existed before this table are indexed by [`index_existing_subject_keys`].
+pub const SUBJECT_KEY_MIGRATIONS: &str = r#"
+CREATE TABLE IF NOT EXISTS hekatekey_ssf_stream_subject_keys (
+    stream_id    TEXT NOT NULL,
+    subject_key  TEXT NOT NULL,
+    match_key    TEXT NOT NULL,
+    PRIMARY KEY (stream_id, match_key, subject_key),
+    FOREIGN KEY (stream_id, subject_key)
+        REFERENCES hekatekey_ssf_stream_subjects (stream_id, subject_key)
+        ON DELETE CASCADE
+)
+"#;
+
+/// Index the lookup keys of every `complex` or `aliases` subject already
+/// stored (idempotent). Run once with [`SUBJECT_KEY_MIGRATIONS`].
+pub(crate) async fn index_existing_subject_keys(
+    conn: &mut sqlx::PgConnection,
+) -> Result<u64, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT stream_id, subject_key, subject FROM hekatekey_ssf_stream_subjects \
+         WHERE subject->>'format' IN ('complex', 'aliases')",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut indexed = 0;
+    for row in rows {
+        let stream_id: String = row.try_get("stream_id")?;
+        let subject_key: String = row.try_get("subject_key")?;
+        let Json(subject): Json<Value> = row.try_get("subject")?;
+        let Ok(subject) = SubjectIdentifier::parse(subject) else {
+            continue;
+        };
+        let done = sqlx::query(
+            "INSERT INTO hekatekey_ssf_stream_subject_keys (stream_id, subject_key, match_key) \
+             SELECT $1, $2, k FROM unnest($3::text[]) AS k \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&stream_id)
+        .bind(&subject_key)
+        .bind(subject.match_keys())
+        .execute(&mut *conn)
+        .await?;
+        indexed += done.rows_affected();
+    }
+    Ok(indexed)
+}
 
 /// Serializes SET key installation — distinct from every other lock key.
 const SET_KEY_LOCK_KEY: i64 = 0x5353_464b_4559_5321;
@@ -321,6 +376,81 @@ impl PgSsfStore {
                 }))
             })
             .collect()
+    }
+
+    async fn matching_subjects(
+        tx: &mut Transaction<'_, Postgres>,
+        stream_ids: &[String],
+        candidate_keys: &[String],
+    ) -> Result<HashMap<String, Vec<StreamSubject>>, Error> {
+        if stream_ids.is_empty() || candidate_keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = sqlx::query(
+            "SELECT s.stream_id, s.subject, s.included \
+             FROM hekatekey_ssf_stream_subjects s \
+             JOIN ( \
+                 SELECT stream_id, subject_key \
+                 FROM hekatekey_ssf_stream_subjects \
+                 WHERE stream_id = ANY($1) AND subject_key = ANY($2) \
+                 UNION \
+                 SELECT stream_id, subject_key \
+                 FROM hekatekey_ssf_stream_subject_keys \
+                 WHERE stream_id = ANY($1) AND match_key = ANY($2) \
+             ) m ON m.stream_id = s.stream_id AND m.subject_key = s.subject_key",
+        )
+        .bind(stream_ids)
+        .bind(candidate_keys)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        let mut by_stream: HashMap<String, Vec<StreamSubject>> = HashMap::new();
+        for row in &rows {
+            let Ok(stream_id) = row.try_get::<String, _>("stream_id") else {
+                continue;
+            };
+            let Ok(Json(subject)) = row.try_get::<Json<Value>, _>("subject") else {
+                continue;
+            };
+            let Ok(subject) = SubjectIdentifier::parse(subject) else {
+                continue;
+            };
+            let Ok(included) = row.try_get::<bool, _>("included") else {
+                continue;
+            };
+            by_stream
+                .entry(stream_id)
+                .or_default()
+                .push(StreamSubject { subject, included });
+        }
+        Ok(by_stream)
+    }
+
+    async fn index_subject_keys(
+        tx: &mut Transaction<'_, Postgres>,
+        stream_id: &str,
+        subject_key: &str,
+        subject: &SubjectIdentifier,
+    ) -> Result<(), Error> {
+        if !subject.is_complex() && subject.format() != "aliases" {
+            return Ok(());
+        }
+        let keys = subject.match_keys();
+        if keys.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "INSERT INTO hekatekey_ssf_stream_subject_keys (stream_id, subject_key, match_key) \
+             SELECT $1, $2, k FROM unnest($3::text[]) AS k \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(stream_id)
+        .bind(subject_key)
+        .bind(&keys)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        Ok(())
     }
 }
 
@@ -522,22 +652,57 @@ impl SsfStore for PgSsfStore {
         stream_id: &str,
         subject: &SubjectIdentifier,
         included: bool,
-    ) -> Result<(), Error> {
-        sqlx::query(
-            "INSERT INTO hekatekey_ssf_stream_subjects (stream_id, subject_key, subject, included) \
-             VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (stream_id, subject_key) \
-             DO UPDATE SET included = EXCLUDED.included, subject = EXCLUDED.subject, \
-                           updated_at = now()",
+        max_per_stream: u32,
+    ) -> Result<bool, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // Serialize subject mutations per stream so the cap holds under races.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 1))")
+            .bind(stream_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let key = subject.key();
+        let updated = sqlx::query(
+            "UPDATE hekatekey_ssf_stream_subjects \
+             SET included = $3, subject = $4, updated_at = now() \
+             WHERE stream_id = $1 AND subject_key = $2",
         )
         .bind(stream_id)
-        .bind(subject.key())
-        .bind(Json(subject.as_value()))
+        .bind(&key)
         .bind(included)
-        .execute(&self.pool)
+        .bind(Json(subject.as_value()))
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        Ok(())
+        if updated.rows_affected() > 0 {
+            Self::index_subject_keys(&mut tx, stream_id, &key, subject).await?;
+            tx.commit().await.map_err(db_err)?;
+            return Ok(true);
+        }
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM hekatekey_ssf_stream_subjects WHERE stream_id = $1",
+        )
+        .bind(stream_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if count >= i64::from(max_per_stream) {
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO hekatekey_ssf_stream_subjects (stream_id, subject_key, subject, included) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(stream_id)
+        .bind(&key)
+        .bind(Json(subject.as_value()))
+        .bind(included)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        Self::index_subject_keys(&mut tx, stream_id, &key, subject).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(true)
     }
 
     async fn list_subjects(&self, stream_id: &str) -> Result<Vec<StreamSubject>, Error> {
@@ -554,7 +719,7 @@ impl SsfStore for PgSsfStore {
         Ok(())
     }
 
-    async fn fan_out(&self, limit: u32, plan: &FanOutPlan) -> Result<u32, Error> {
+    async fn fan_out(&self, issuer: &str, limit: u32, plan: &FanOutPlan) -> Result<u32, Error> {
         let mut processed = 0;
         for _ in 0..limit {
             let mut tx = self.pool.begin().await.map_err(db_err)?;
@@ -572,7 +737,7 @@ impl SsfStore for PgSsfStore {
             let raw: Json<Value> = row.try_get("event").map_err(db_err)?;
             match serde_json::from_value::<SecurityEvent>(raw.0) {
                 Ok(event) => {
-                    let streams = sqlx::query(&format!(
+                    let rows = sqlx::query(&format!(
                         "SELECT {STREAM_COLUMNS} FROM hekatekey_ssf_streams \
                          WHERE org_id = ANY($1) AND status <> 'disabled' \
                            AND $2 = ANY(events_delivered) \
@@ -583,11 +748,20 @@ impl SsfStore for PgSsfStore {
                     .fetch_all(&mut *tx)
                     .await
                     .map_err(db_err)?;
-                    for stream in streams.iter().map(stream_from_row) {
-                        let stream = stream?;
-                        let subjects = Self::subjects_of(&mut tx, &stream.stream_id).await?;
-                        if let Some(delivery) = plan(&event, &stream, &subjects) {
-                            insert_delivery(&mut tx, &delivery).await?;
+                    let streams: Vec<Stream> =
+                        rows.iter().map(stream_from_row).collect::<Result<_, _>>()?;
+                    if !streams.is_empty() {
+                        let stream_ids: Vec<String> =
+                            streams.iter().map(|s| s.stream_id.clone()).collect();
+                        let candidate_keys =
+                            EventAliases::of(&event.subject, issuer).candidate_keys();
+                        let mut by_stream =
+                            Self::matching_subjects(&mut tx, &stream_ids, &candidate_keys).await?;
+                        for stream in &streams {
+                            let subjects = by_stream.remove(&stream.stream_id).unwrap_or_default();
+                            if let Some(delivery) = plan(&event, stream, &subjects) {
+                                insert_delivery(&mut tx, &delivery).await?;
+                            }
                         }
                     }
                 }
