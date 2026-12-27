@@ -11,7 +11,7 @@
 //! ([`super::permissions`]): a caller gives and takes only the ones they
 //! hold, whether named directly or inside a composite.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -271,14 +271,52 @@ async fn resolve(
             (None, Some(name), None) => by_name(state, realm, &Container::Realm, name).await?,
             (None, None, _) => return Err(KcError::bad_request("a role needs an id or a name")),
         };
-        if let (Some(container), AnyRole::Stored(row)) = (container, &role) {
-            if row.client_id.as_deref() != container.client_id() {
-                return Err(role_not_found());
+        if let Some(container) = container {
+            match &role {
+                AnyRole::Stored(row) if row.client_id.as_deref() != container.client_id() => {
+                    return Err(role_not_found());
+                }
+                AnyRole::BuiltIn(_) if container.client_id().is_some() => {
+                    return Err(role_not_found());
+                }
+                _ => {}
             }
         }
         out.push(role);
     }
     Ok(out)
+}
+
+async fn check_role_client(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &Realm,
+    client_id: Option<&str>,
+) -> KcResult<()> {
+    let Some(client_id) = client_id else {
+        return Ok(());
+    };
+    check_not_built_in(realm, Some(client_id))?;
+    if let Some(client) = state
+        .oauth
+        .store
+        .get(client_id)
+        .await
+        .map_err(db("reading a client"))?
+    {
+        admin.check_client(state, realm, &client).await?;
+        if !admin.operator
+            && state
+                .provider
+                .oidc
+                .client_policy(&client.client_id)
+                .await?
+                .all_organizations
+        {
+            return Err(KcError::forbidden());
+        }
+    }
+    Ok(())
 }
 
 async fn create_role(
@@ -288,7 +326,7 @@ async fn create_role(
     container: &Container,
     body: Value,
 ) -> KcResult<(String, Uuid)> {
-    check_not_built_in(realm, container.client_id())?;
+    check_role_client(state, admin, realm, container.client_id()).await?;
     let body = typed(Kind::Role, body)?;
     let role::Fields {
         name,
@@ -370,7 +408,8 @@ async fn update_role(
     let AnyRole::Stored(row) = role else {
         return Err(built_in_refused());
     };
-    check_not_built_in(realm, row.client_id.as_deref())?;
+    check_role_client(state, admin, realm, row.client_id.as_deref()).await?;
+    check_roles(state, admin, realm, std::slice::from_ref(role)).await?;
     let body = typed(Kind::Role, body)?;
     let role::Fields {
         name,
@@ -424,7 +463,8 @@ async fn delete_role(
     let AnyRole::Stored(row) = role else {
         return Err(built_in_refused());
     };
-    check_not_built_in(realm, row.client_id.as_deref())?;
+    check_role_client(state, admin, realm, row.client_id.as_deref()).await?;
+    check_roles(state, admin, realm, std::slice::from_ref(role)).await?;
     state
         .keycloak()
         .delete_role(realm.org_id, row.role_id)
@@ -622,6 +662,46 @@ async fn group_chain(state: &HekatekeyState, org_id: Uuid, group_id: Uuid) -> Kc
             .and_then(|g| g.parent_group_id);
     }
     Ok(chain)
+}
+
+/// The roles a member of `group_id` or any of its descendant sub-groups gets
+/// (including inherited ancestor roles and composites).
+pub(super) async fn group_subtree_grants(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    group_id: Uuid,
+) -> KcResult<HashSet<Uuid>> {
+    let groups = state.storage.groups.list_groups_for_org(org_id).await?;
+    let parent_of: HashMap<Uuid, Option<Uuid>> = groups
+        .iter()
+        .map(|g| (g.group_id, g.parent_group_id))
+        .collect();
+    let mut seen = HashSet::new();
+    let mut cursor = Some(group_id);
+    while let Some(id) = cursor {
+        if !seen.insert(id) {
+            break;
+        }
+        cursor = parent_of.get(&id).copied().flatten();
+    }
+    let mut queue = vec![group_id];
+    while let Some(parent) = queue.pop() {
+        for group in &groups {
+            if group.parent_group_id == Some(parent) && seen.insert(group.group_id) {
+                queue.push(group.group_id);
+            }
+        }
+    }
+    let mut ids = Vec::new();
+    for id in seen {
+        ids.extend(
+            direct(state, org_id, RoleHolder::Group(id))
+                .await?
+                .into_iter()
+                .map(|r| r.role_id),
+        );
+    }
+    closure(state, org_id, &ids).await
 }
 
 /// The roles a member of the group gets: its own and its parents', with
@@ -1508,7 +1588,8 @@ async fn change_composites(
     let AnyRole::Stored(row) = role else {
         return Err(composites_refused());
     };
-    check_not_built_in(realm, row.client_id.as_deref())?;
+    check_role_client(state, admin, realm, row.client_id.as_deref()).await?;
+    check_roles(state, admin, realm, std::slice::from_ref(role)).await?;
     let roles = resolve(state, realm, None, body).await?;
     check_roles(state, admin, realm, &roles).await?;
     if add {

@@ -146,7 +146,7 @@ pub(super) async fn client_by_uuid(
 
 /// The client whose representation id is `raw`, to change or to see the
 /// secret of ([`Admin::check_client`]).
-async fn client_to_change(
+pub(super) async fn client_to_change(
     state: &HekatekeyState,
     admin: &Admin,
     realm: &Realm,
@@ -155,6 +155,9 @@ async fn client_to_change(
     let client = client_by_uuid(state, realm, raw).await?;
     check_not_built_in(realm, Some(&client.client_id))?;
     admin.check_client(state, realm, &client).await?;
+    if !admin.operator && policy(state, &client.client_id).await?.all_organizations {
+        return Err(KcError::forbidden());
+    }
     Ok(client)
 }
 
@@ -181,6 +184,7 @@ async fn full(
     if client.auth_method().uses_secret()
         && !state.is_sealed()
         && admin.holds(&[AdminRole::ManageClients])
+        && (admin.operator || !policy.all_organizations)
         && admin.check_client(state, realm, client).await.is_ok()
     {
         if let Ok(Some(secret)) = current_secret(state, client).await {
@@ -217,7 +221,10 @@ async fn store_extras(
         .map_err(db("storing client extras"))
 }
 
-async fn policy(state: &HekatekeyState, client_id: &str) -> KcResult<StoredClientPolicy> {
+pub(super) async fn policy(
+    state: &HekatekeyState,
+    client_id: &str,
+) -> KcResult<StoredClientPolicy> {
     Ok(state.provider.oidc.client_policy(client_id).await?)
 }
 
