@@ -77,9 +77,15 @@ fn sealed_document(sealed: &SealedRootKey) -> Result<Document, Error> {
     })
 }
 
-fn policy_document(client_id: &str, policy: &StoredClientPolicy) -> Result<Document, Error> {
+fn policy_document(
+    org_id: Uuid,
+    client_id: &str,
+    policy: &StoredClientPolicy,
+) -> Result<Document, Error> {
     Ok(doc! {
         "_id": client_id,
+        "org_id": uuid(org_id),
+        "standalone": false,
         "first_party": policy.first_party,
         "require_pkce": policy.require_pkce,
         "all_organizations": policy.all_organizations,
@@ -186,7 +192,7 @@ async fn provision(
     }
     for (client, policy) in &seed.clients {
         oauth_client::create_client(tx, client).await?;
-        let policy = policy_document(&client.client_id, policy)?;
+        let policy = policy_document(client.org_id, &client.client_id, policy)?;
         tx.put(OAUTH_CLIENT_POLICIES, &client.client_id, policy)
             .await?;
     }
