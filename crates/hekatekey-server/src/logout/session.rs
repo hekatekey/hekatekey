@@ -21,9 +21,10 @@
 //! development issuer, where `None` is not allowed.
 
 use axum::extract::{Query, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use hekatekey_identity::cimd::is_metadata_document_client_id;
 use hekatekey_identity::oauth_client::ApplicationType;
 use hekatekey_identity::session_management::{
     new_salt, op_browser_state, origin_of, session_state, OP_BROWSER_STATE_COOKIE,
@@ -230,6 +231,21 @@ pub struct CheckSessionOrigins {
     pub origins: Vec<String>,
 }
 
+/// The organization bound to this request via an active realm or custom domain
+/// `Host` header.
+async fn scoped_org(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+) -> Result<Option<Uuid>, crate::ApiError> {
+    if let Some(realm) = crate::keycloak::current() {
+        return Ok(Some(realm.org_id));
+    }
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return Ok(None);
+    };
+    Ok(state.settings().await?.org_for_host(host))
+}
+
 /// The redirect origins of a client, for the OP iframe.
 #[utoipa::path(get, path = "/oauth/check_session/origins", security(()), tag = "oauth",
     params(("client_id" = String, Query, description = "The client")),
@@ -237,6 +253,7 @@ pub struct CheckSessionOrigins {
 pub async fn check_session_origins(
     State(state): State<HekatekeyState>,
     context: ClientContext,
+    headers: HeaderMap,
     Query(query): Query<OriginsQuery>,
 ) -> Response {
     if let Some(limited) = crate::auth::login_hardening::enforce_oauth_rate_limit(
@@ -248,13 +265,43 @@ pub async fn check_session_origins(
     {
         return limited;
     }
-    let realm_org = crate::keycloak::current().map(|realm| realm.org_id);
-    let origins = match crate::clients::lookup_client(&state, &query.client_id, realm_org).await {
-        Ok(client) => redirect_origins(
+    let org_id = match scoped_org(&state, &headers).await {
+        Ok(org_id) => org_id,
+        Err(e) => return e.into_response(),
+    };
+    let client = if is_metadata_document_client_id(&query.client_id) {
+        let settings = match org_id {
+            Some(org) => state.org_settings(org).await,
+            None => state.global_settings().await,
+        };
+        match settings {
+            Ok(settings) => {
+                let policy = crate::clients::self_registration_policy(&settings, None);
+                state
+                    .oauth
+                    .documents
+                    .resolve_cached(
+                        &settings.clients,
+                        &policy,
+                        &settings.clients.metadata_document_domains,
+                        &query.client_id,
+                    )
+                    .ok()
+                    .flatten()
+            }
+            Err(_) => None,
+        }
+    } else {
+        crate::clients::lookup_client(&state, &query.client_id, org_id)
+            .await
+            .ok()
+    };
+    let origins = match client {
+        Some(client) => redirect_origins(
             &client.metadata.redirect_uris,
             client.metadata.application_type() == ApplicationType::Native,
         ),
-        Err(_) => Vec::new(),
+        None => Vec::new(),
     };
     let mut response = Json(CheckSessionOrigins { origins }).into_response();
     response
