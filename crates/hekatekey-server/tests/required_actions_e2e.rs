@@ -841,7 +841,7 @@ async fn an_operator_answers_to_operators_only() {
         "requiredActions": ["UPDATE_PROFILE"]
     });
     let refused = as_tenant(Method::POST, "", new).await;
-    assert_eq!(refused.status, 403, "{}", refused.text);
+    assert_eq!(refused.status, 409, "{}", refused.text);
     let own = as_tenant(Method::PUT, &tenant.user_id, actions).await;
     assert_eq!(own.status, 204, "{}", own.text);
 
@@ -1288,7 +1288,7 @@ async fn creating_a_user_by_existing_email_checks_membership_and_role() {
             .json(&owner_link),
     )
     .await;
-    assert_eq!(refused.status, 403, "{}", refused.text);
+    assert_eq!(refused.status, 409, "{}", refused.text);
     world.done().await;
 }
 
