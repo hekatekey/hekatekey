@@ -458,18 +458,43 @@ async fn run(db: &Db, lease: &Lease) -> Result<(), Error> {
         for collection in step.collections {
             create(db, collection).await?;
         }
-        let mut creating = tokio::task::JoinSet::new();
-        let mut remaining = step.indexes.iter();
-        for idx in remaining.by_ref().take(MAX_CONCURRENT_INDEXES) {
-            let db = db.clone();
-            creating.spawn(async move { create_index(&db, idx).await });
-        }
-        while let Some(joined) = creating.join_next().await {
-            joined.map_err(|e| Error::Internal(format!("index creation task failed: {e}")))??;
-            keep(lease).await?;
-            if let Some(idx) = remaining.next() {
+        if db.is_load_balanced() {
+            // Managed load-balanced endpoints (such as Firestore Enterprise)
+            // execute each single-index creation remotely, so bounded
+            // concurrency cuts migration time substantially.
+            let mut creating = tokio::task::JoinSet::new();
+            let mut remaining = step.indexes.iter();
+            for idx in remaining.by_ref().take(MAX_CONCURRENT_INDEXES) {
                 let db = db.clone();
                 creating.spawn(async move { create_index(&db, idx).await });
+            }
+            while let Some(joined) = creating.join_next().await {
+                joined
+                    .map_err(|e| Error::Internal(format!("index creation task failed: {e}")))??;
+                keep(lease).await?;
+                if let Some(idx) = remaining.next() {
+                    let db = db.clone();
+                    creating.spawn(async move { create_index(&db, idx).await });
+                }
+            }
+        } else {
+            // Standard MongoDB servers contend on the catalog lock when many
+            // concurrent createIndexes commands hit the same server; batching
+            // indexes per collection sequentially avoids lock contention.
+            let mut by_collection: Vec<(&'static str, Vec<&Index>)> = Vec::new();
+            for idx in step.indexes {
+                if let Some((_, list)) = by_collection
+                    .iter_mut()
+                    .find(|(name, _)| *name == idx.collection)
+                {
+                    list.push(idx);
+                } else {
+                    by_collection.push((idx.collection, vec![idx]));
+                }
+            }
+            for (collection, indexes) in by_collection {
+                create_collection_indexes(db, collection, &indexes).await?;
+                keep(lease).await?;
             }
         }
         // `$max`: a slow instance never takes the version back.
@@ -492,8 +517,7 @@ async fn keep(lease: &Lease) -> Result<(), Error> {
     ))
 }
 
-async fn create_index(db: &Db, index: &Index) -> Result<(), Error> {
-    const INDEX_ALREADY_EXISTS: i32 = 68;
+fn index_model(index: &Index) -> IndexModel {
     let keys: Document = index
         .keys
         .iter()
@@ -503,7 +527,40 @@ async fn create_index(db: &Db, index: &Index) -> Result<(), Error> {
     let options = IndexOptions::builder()
         .expire_after(expires.then_some(Duration::ZERO))
         .build();
-    let model = IndexModel::builder().keys(keys).options(options).build();
+    IndexModel::builder().keys(keys).options(options).build()
+}
+
+async fn create_collection_indexes(
+    db: &Db,
+    collection: &str,
+    indexes: &[&Index],
+) -> Result<(), Error> {
+    const INDEX_ALREADY_EXISTS: i32 = 68;
+    let models: Vec<IndexModel> = indexes.iter().map(|idx| index_model(idx)).collect();
+    match db
+        .collection::<Document>(collection)
+        .create_indexes(models)
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind.as_ref(),
+                ErrorKind::Command(c) if c.code == INDEX_ALREADY_EXISTS
+            ) =>
+        {
+            for idx in indexes {
+                create_index(db, idx).await?;
+            }
+            Ok(())
+        }
+        Err(e) => Err(db_error(e)),
+    }
+}
+
+async fn create_index(db: &Db, index: &Index) -> Result<(), Error> {
+    const INDEX_ALREADY_EXISTS: i32 = 68;
+    let model = index_model(index);
     match db
         .collection::<Document>(index.collection)
         .create_index(model)
