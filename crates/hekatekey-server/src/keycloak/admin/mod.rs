@@ -48,6 +48,7 @@ mod consents;
 mod contents;
 mod credentials;
 mod events;
+mod federated_identity;
 mod groups;
 mod identity_providers;
 mod initial_access;
@@ -258,6 +259,18 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
         .only(
             &format!("{r}/users/{{id}}/credentials/{{credential}}"),
             delete(credentials::delete),
+        )
+        .at(
+            &format!("{r}/users/{{id}}/federated-identity"),
+            get(federated_identity::list),
+        )
+        .only(
+            &format!("{r}/users/{{id}}/federated-identity/{{provider}}"),
+            post(federated_identity::add).delete(federated_identity::remove),
+        )
+        .at(
+            &format!("{r}/users/{{id}}/federated-identity-links"),
+            get(federated_identity::links),
         )
         .at(&format!("{r}/users"), get(users::list).post(users::create))
         .at(&format!("{r}/users/count"), get(users::count))
