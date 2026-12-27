@@ -408,7 +408,7 @@ async fn a_reset_link_follows_the_policy_and_ends_only_what_a_password_locked() 
         let hash = hash_password_reset_token(&token);
         let resets = &world.app.state.storage().password_resets;
         let hour = chrono::Duration::hours(1);
-        let made = resets.create_password_reset(ann.parse().unwrap(), &hash, hour);
+        let made = resets.create_password_reset(ann.parse().unwrap(), email, &hash, hour);
         made.await.unwrap();
         token
     };

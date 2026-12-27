@@ -30,7 +30,8 @@ pub(super) async fn import(
         ..ImportSummary::default()
     };
     let before = admin_grants(&mut tx, org_id).await?;
-    delete(&mut tx, org_id, partial, &mut summary).await?;
+    let mut ended = Ended::default();
+    delete(&mut tx, org_id, partial, &mut ended, &mut summary).await?;
     let there = There::load(&mut tx, org_id).await?;
     if summary.findings.is_empty() {
         there.check(&mut tx, org_id, plan, &mut summary).await?;
@@ -41,7 +42,17 @@ pub(super) async fn import(
         summary.refused = true;
         return Ok(summary);
     }
-    write(&mut tx, plan, policy, run, &there, &hashes, &mut summary).await?;
+    write(
+        &mut tx,
+        plan,
+        policy,
+        run,
+        &there,
+        &hashes,
+        &mut ended,
+        &mut summary,
+    )
+    .await?;
 
     let grants = admin_grants(&mut tx, org_id).await?.into_iter();
     summary.admin_grants = grants.filter(|grant| !before.contains(grant)).collect();
@@ -49,11 +60,13 @@ pub(super) async fn import(
     if run.dry_run || summary.refused {
         tx.rollback().await.map_err(db_err)?;
     } else {
+        ended.record(&mut tx, org_id).await?;
         tx.commit().await.map_err(db_err)?;
     }
     Ok(summary)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write(
     tx: &mut Transaction<'_, Postgres>,
     plan: &ImportPlan,
@@ -61,6 +74,7 @@ async fn write(
     run: &ImportRun,
     there: &There,
     hashes: &BTreeMap<String, String>,
+    ended: &mut Ended,
     summary: &mut ImportSummary,
 ) -> Result<(), Error> {
     let org_id = summary.org_id;
@@ -122,7 +136,9 @@ async fn write(
     let mut users: Vec<&PlannedUser> = plan.users.iter().collect();
     users.sort_by_cached_key(|user| write_order(user));
     for user in users {
-        let made = write_user(tx, org_id, user, &groups, &roles, &clients, run, summary);
+        let made = write_user(
+            tx, org_id, user, &groups, &roles, &clients, ended, run, summary,
+        );
         if let Some(id) = made.await? {
             written(summary, ResourceType::User, &user.username, id);
         }
@@ -279,6 +295,7 @@ async fn delete(
     tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
     partial: &PartialRun,
+    ended: &mut Ended,
     summary: &mut ImportSummary,
 ) -> Result<(), Error> {
     let replaced = &partial.replaced;
@@ -289,6 +306,32 @@ async fn delete(
             "the realm was changed at the same time: nothing was written".to_string(),
         )),
     };
+    let mut deleted_client_ids: Vec<String> = replaced.clients.clone();
+    deleted_client_ids.extend(replaced.saml_clients.iter().map(|id| format!("saml:{id}")));
+    if !replaced.roles.is_empty() || !deleted_client_ids.is_empty() {
+        let role_holders: Vec<Uuid> = sqlx::query_scalar(
+            "WITH RECURSIVE affected (role_id) AS ( \
+                 SELECT role_id FROM hekatekey_keycloak_roles \
+                 WHERE org_id = $1 AND (role_id = ANY($2) OR client_id = ANY($3)) \
+                 UNION \
+                 SELECT c.parent_id FROM hekatekey_keycloak_role_composites c \
+                 JOIN affected a ON a.role_id = c.child_id \
+             ) \
+             SELECT DISTINCT user_id FROM hekatekey_keycloak_user_roles \
+             WHERE org_id = $1 AND role_id IN (SELECT role_id FROM affected) \
+             UNION \
+             SELECT DISTINCT gm.user_id FROM hekatekey_group_members gm \
+             JOIN hekatekey_keycloak_group_roles gr ON gr.group_id = gm.group_id \
+             WHERE gm.org_id = $1 AND gr.role_id IN (SELECT role_id FROM affected)",
+        )
+        .bind(org_id)
+        .bind(&replaced.roles)
+        .bind(&deleted_client_ids)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        ended.members.extend(role_holders);
+    }
     delete_clients(
         tx,
         org_id,
@@ -320,6 +363,21 @@ async fn delete(
     .map_err(db_err)?;
     gone(deleted.rows_affected(), replaced.roles.len())?;
 
+    if !replaced.providers.is_empty() {
+        let linked: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT account_id FROM hekatekey_broker_federated_identities \
+             WHERE org_id = $1 AND provider_id = ANY($2) \
+             UNION \
+             SELECT DISTINCT account_id FROM hekatekey_saml_federated_identities \
+             WHERE org_id = $1 AND provider_id = ANY($2)",
+        )
+        .bind(org_id)
+        .bind(&replaced.providers)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        ended.members.extend(linked);
+    }
     let mut deleted = 0;
     for table in ["identity_providers", "saml_identity_providers"] {
         let sql = format!("DELETE FROM hekatekey_{table} WHERE org_id = $1 AND id = ANY($2)");
@@ -333,10 +391,10 @@ async fn delete(
     }
     gone(deleted, replaced.providers.len())?;
 
-    delete_groups(tx, org_id, &replaced.groups).await?;
+    delete_groups(tx, org_id, &replaced.groups, ended).await?;
     // In one order, as each is locked.
     for user in BTreeSet::from_iter(&replaced.users) {
-        delete_user(tx, org_id, *user, summary).await?;
+        delete_user(tx, org_id, *user, ended, summary).await?;
     }
     Ok(())
 }
@@ -455,6 +513,7 @@ async fn delete_groups(
     tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
     groups: &[Uuid],
+    ended: &mut Ended,
 ) -> Result<(), Error> {
     let found: Vec<Uuid> = sqlx::query_scalar(
         "WITH RECURSIVE under (group_id) AS ( \
@@ -473,6 +532,18 @@ async fn delete_groups(
             "the realm was changed at the same time: nothing was written".to_string(),
         ));
     }
+    if !found.is_empty() {
+        let group_members: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT user_id FROM hekatekey_group_members \
+             WHERE org_id = $1 AND group_id = ANY($2)",
+        )
+        .bind(org_id)
+        .bind(&found)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        ended.members.extend(group_members);
+    }
     sqlx::query("DELETE FROM hekatekey_groups WHERE org_id = $1 AND group_id = ANY($2)")
         .bind(org_id)
         .bind(&found)
@@ -488,15 +559,31 @@ async fn delete_user(
     tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
     user_id: Uuid,
+    ended: &mut Ended,
     summary: &mut ImportSummary,
 ) -> Result<(), Error> {
-    member_names::lock_account(tx, user_id).await?;
-    let member: Option<(String, String, bool, bool, bool, bool)> = sqlx::query_as(
+    // Lock the account FOR UPDATE before its membership, in the order sign-ins take.
+    sqlx::query("SELECT 1 FROM hekatekey_users WHERE user_id = $1 FOR UPDATE")
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+    type ReplacedMember = (
+        String,
+        String,
+        bool,
+        bool,
+        bool,
+        bool,
+        Option<chrono::DateTime<Utc>>,
+    );
+    let member: Option<ReplacedMember> = sqlx::query_as(
         "SELECT m.role, coalesce(s.user_name, u.email, u.user_id::text), \
                 coalesce(s.owns_account, false), \
                 u.disabled_at IS NOT NULL, \
                 EXISTS (SELECT 1 FROM hekatekey_directory_users d WHERE d.user_id = u.user_id), \
-                EXISTS (SELECT 1 FROM hekatekey_agents a WHERE a.sponsor_user_id = u.user_id) \
+                EXISTS (SELECT 1 FROM hekatekey_agents a WHERE a.sponsor_user_id = u.user_id), \
+                GREATEST(u.sign_ins_since, m.sign_ins_since) \
          FROM hekatekey_memberships m \
          JOIN hekatekey_users u ON u.user_id = m.user_id \
          LEFT JOIN hekatekey_scim_users s ON s.org_id = m.org_id AND s.user_id = m.user_id \
@@ -507,7 +594,7 @@ async fn delete_user(
     .fetch_optional(&mut **tx)
     .await
     .map_err(db_err)?;
-    let Some((role, name, owned, disabled, directory, sponsor)) = member else {
+    let Some((role, name, owned, disabled, directory, sponsor, prev_since)) = member else {
         return Err(Error::Conflict(
             "the realm was changed at the same time: nothing was written".to_string(),
         ));
@@ -524,6 +611,7 @@ async fn delete_user(
     } else if sponsor {
         "it answers for an agent: change the user instead"
     } else {
+        ended.replaced.push((user_id, prev_since));
         sqlx::query("DELETE FROM hekatekey_users WHERE user_id = $1")
             .bind(user_id)
             .execute(&mut **tx)

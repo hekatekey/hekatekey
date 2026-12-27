@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::credential::{CredentialStore, PreviousPassword};
+use hekatekey_identity::session::PasswordSeen;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -55,7 +56,26 @@ impl PgCredentialStore {
     }
 }
 
+/// When a password that replaces another one is set: now, but later than that
+/// one, whatever the clock says.
+pub(crate) const NEXT_PASSWORD: &str = "GREATEST(clock_timestamp(), \
+     hekatekey_credentials.updated_at + interval '1 microsecond')";
+
+/// Lock the account for a change of its password: when that was set.
+async fn lock_password(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: Uuid,
+) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+    let account = crate::session_store::SignInsOf::Account(user_id);
+    account.lock(tx).await?;
+    sqlx::query_scalar("SELECT updated_at FROM hekatekey_credentials WHERE user_id = $1 FOR UPDATE")
+        .bind(user_id)
+        .fetch_optional(&mut **tx)
+        .await
+}
+
 /// Set the password, and keep the one it replaces among the `keep` previous.
+/// The account's row is locked first: a session is created with it.
 pub(crate) async fn replace_password(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: Uuid,
@@ -63,10 +83,7 @@ pub(crate) async fn replace_password(
     keep: usize,
 ) -> Result<(), sqlx::Error> {
     // Two changes at once: the second retires what the first one set.
-    sqlx::query("SELECT 1 FROM hekatekey_credentials WHERE user_id = $1 FOR UPDATE")
-        .bind(user_id)
-        .execute(&mut **tx)
-        .await?;
+    lock_password(tx, user_id).await?;
     sqlx::query(
         "INSERT INTO hekatekey_previous_passwords (user_id, password_hash, set_at) \
          SELECT user_id, password_hash, updated_at FROM hekatekey_credentials \
@@ -85,12 +102,12 @@ pub(crate) async fn replace_password(
     .bind(i64::try_from(keep).unwrap_or(i64::MAX))
     .execute(&mut **tx)
     .await?;
-    sqlx::query(
-        "INSERT INTO hekatekey_credentials (user_id, password_hash) \
-         VALUES ($1, $2) \
+    sqlx::query(&format!(
+        "INSERT INTO hekatekey_credentials (user_id, password_hash, updated_at) \
+         VALUES ($1, $2, clock_timestamp()) \
          ON CONFLICT (user_id) DO UPDATE \
-            SET password_hash = EXCLUDED.password_hash, updated_at = now()",
-    )
+            SET password_hash = EXCLUDED.password_hash, updated_at = {NEXT_PASSWORD}"
+    ))
     .bind(user_id)
     .bind(password_hash)
     .execute(&mut **tx)
@@ -110,12 +127,18 @@ impl CredentialStore for PgCredentialStore {
         user_id: Uuid,
         password_hash: &str,
         keep: usize,
-    ) -> Result<(), Error> {
+        seen: Option<PasswordSeen>,
+    ) -> Result<bool, Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let set_at = lock_password(&mut tx, user_id).await.map_err(db_err)?;
+        if seen.is_some_and(|seen| seen != PasswordSeen(set_at)) {
+            return Ok(false);
+        }
         replace_password(&mut tx, user_id, password_hash, keep)
             .await
             .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)
+        tx.commit().await.map_err(db_err)?;
+        Ok(true)
     }
 
     #[tracing::instrument(skip(self, current, rehashed), fields(%user_id))]
@@ -152,13 +175,20 @@ impl CredentialStore for PgCredentialStore {
 
     #[tracing::instrument(skip(self), fields(%user_id))]
     async fn delete_password_hash(&self, user_id: Uuid) -> Result<(), Error> {
-        sqlx::query("DELETE FROM hekatekey_credentials WHERE user_id = $1")
-            .bind(user_id)
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let removed = lock_password(&mut tx, user_id).await.map_err(db_err)?;
         // No-op if no row existed — see the trait doc comment.
-        Ok(())
+        if removed.is_some() {
+            sqlx::query("DELETE FROM hekatekey_credentials WHERE user_id = $1")
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            crate::session_store::end_sign_ins(&mut tx, user_id)
+                .await
+                .map_err(db_err)?;
+        }
+        tx.commit().await.map_err(db_err)
     }
 
     #[tracing::instrument(skip(self), fields(%user_id))]

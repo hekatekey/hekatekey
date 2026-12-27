@@ -804,3 +804,162 @@ async fn built_in_roles_are_guarded_and_uppercase_idp_alias_returns_id() {
 
     world.done().await;
 }
+
+/// Overwriting a user (even with the same id), a role, a group, or an identity
+/// provider ends sign-ins in progress for the affected accounts.
+#[tokio::test(flavor = "multi_thread")]
+async fn overwrite_ends_sign_ins_for_replaced_users_links_and_roles() {
+    let Some(world) = world("pi_end_sign_ins").await else {
+        return;
+    };
+    let admin = Admin::of(&world, &world.owner.api).await;
+    let export = include_str!("../../hekatekey-postgres/tests/fixtures/keycloak/acme-realm.json");
+    let export: Value = serde_json::from_str(export).unwrap();
+    let dave_src = export["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|user| user["username"] == "dave")
+        .unwrap();
+    let dave_creds = &dave_src["credentials"];
+
+    let mut setup = items("one");
+    setup["users"].as_array_mut().unwrap().extend([
+        json!({
+            "username": "dave",
+            "enabled": true,
+            "email": dave_src["email"],
+            "credentials": dave_creds,
+        }),
+        json!({
+            "username": "bia",
+            "enabled": true,
+            "email": "bia@example.test",
+            "realmRoles": ["baker"],
+            "credentials": [{ "type": "password", "value": PASSWORD }],
+        }),
+        json!({
+            "username": "carl",
+            "enabled": true,
+            "email": "carl@example.test",
+            "credentials": [{ "type": "password", "value": PASSWORD }],
+        }),
+        json!({
+            "username": "eva",
+            "enabled": true,
+            "email": "eva@example.test",
+            "credentials": [{ "type": "password", "value": PASSWORD }],
+        }),
+    ]);
+    admin.imported(&setup).await;
+
+    let dave = admin.find("/acme/users", "username", "dave").await;
+    let dave_id: uuid::Uuid = dave["id"].as_str().unwrap().parse().unwrap();
+    let bia = admin.find("/acme/users", "username", "bia").await;
+    let bia_id: uuid::Uuid = bia["id"].as_str().unwrap().parse().unwrap();
+    let carl = admin.find("/acme/users", "username", "carl").await;
+    let carl_id: uuid::Uuid = carl["id"].as_str().unwrap().parse().unwrap();
+    let eva = admin.find("/acme/users", "username", "eva").await;
+    let eva_id: uuid::Uuid = eva["id"].as_str().unwrap().parse().unwrap();
+
+    // Link `carl` to the `hub` identity provider so overwriting `hub` removes the link.
+    sqlx::query(
+        "INSERT INTO hekatekey_broker_federated_identities \
+             (id, account_id, org_id, provider_id, external_subject) \
+         SELECT gen_random_uuid(), $1, org_id, id, 'ext-carl' \
+         FROM hekatekey_identity_providers WHERE alias = 'hub'",
+    )
+    .bind(carl_id)
+    .execute(&world.pool)
+    .await
+    .unwrap();
+
+    // Start a pending MFA sign-in for `dave` before overwriting him with the same id.
+    let browser = reqwest::Client::new();
+    let post = |path: &str, body: Value| send(browser.post(world.app.url(path)).json(&body));
+    let asked = post(
+        "/auth/login",
+        json!({ "email": dave_src["email"], "password": "Dave-Totp-Passw0rd!" }),
+    )
+    .await;
+    assert_eq!(asked.status, 202, "{}", asked.text);
+    let challenge = asked.body["challengeToken"].clone();
+
+    let before: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&world.pool)
+        .await
+        .unwrap();
+
+    // Overwrite `dave` (keeping his UUID and TOTP), role `baker` (held by `bia`),
+    // and IdP `hub` (linked to `carl`). Leave `eva` untouched.
+    let overwrite = with(
+        "OVERWRITE",
+        json!({
+            "roles": { "realm": [{ "name": "baker", "description": "two" }] },
+            "identityProviders": [{
+                "alias": "hub",
+                "providerId": "oidc",
+                "enabled": true,
+                "displayName": "two",
+                "config": {
+                    "clientId": "acme",
+                    "clientSecret": "hub-secret-2",
+                    "issuer": "https://hub.test",
+                    "authorizationUrl": "https://hub.test/auth",
+                    "tokenUrl": "https://hub.test/token",
+                    "jwksUrl": "https://hub.test/keys",
+                    "useJwksUrl": "true"
+                }
+            }],
+            "users": [{
+                "id": dave_id,
+                "username": "dave",
+                "enabled": true,
+                "email": dave_src["email"],
+                "credentials": dave_creds,
+            }]
+        }),
+    );
+    admin.imported(&overwrite).await;
+
+    // The MFA challenge started before `dave` was overwritten cannot finish.
+    let mut held = dave_creds.as_array().unwrap().clone();
+    held.retain(|credential| credential["type"] == "otp");
+    let seed = serde_json::from_value(held.remove(0)).unwrap();
+    let seed = totp_secret_from_keycloak(&seed).unwrap();
+    let code = generate_current_totp_code(&seed, chrono::Utc::now()).unwrap();
+    let finish = post(
+        "/auth/mfa/verify",
+        json!({ "challengeToken": challenge, "code": code }),
+    )
+    .await;
+    assert_ne!(finish.status, 200, "{}", finish.text);
+
+    // `dave` has account-level `sign_ins_since` set even though his UUID was preserved.
+    let dave_since: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT sign_ins_since FROM hekatekey_users WHERE user_id = $1")
+            .bind(dave_id)
+            .fetch_one(&world.pool)
+            .await
+            .unwrap();
+    assert!(dave_since.is_some_and(|t| t >= before), "{dave_since:?}");
+
+    // `bia` (lost role `baker`) and `carl` (lost link to `hub`) have membership
+    // `sign_ins_since` set, while unaffected `eva` does not.
+    for (uid, expected) in [(bia_id, true), (carl_id, true), (eva_id, false)] {
+        let member_since: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+            "SELECT sign_ins_since FROM hekatekey_memberships WHERE user_id = $1",
+        )
+        .bind(uid)
+        .fetch_one(&world.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            member_since.is_some_and(|t| t >= before),
+            expected,
+            "user {uid}: {member_since:?}"
+        );
+    }
+
+    world.done().await;
+}

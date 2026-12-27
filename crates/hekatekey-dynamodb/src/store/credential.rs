@@ -1,11 +1,14 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
+use hekatekey_identity::admin::first_after;
 use hekatekey_identity::credential::{CredentialStore, PreviousPassword};
+use hekatekey_identity::session::PasswordSeen;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{lost_race, user_key, user_pk, MAX_RACES};
+use super::session::end_sign_ins;
+use super::{lost_race, now, user_key, user_pk, MAX_RACES};
 use crate::item::{Item, REVISION};
 use crate::key::Key;
 use crate::tx::{backoff, Expr, Tx, TxError};
@@ -15,21 +18,25 @@ store! {
     DynamoCredentialStore
 }
 
-fn credential_key(user_id: Uuid) -> Key {
+pub(super) fn credential_key(user_id: Uuid) -> Key {
     Key::new(user_pk(user_id), "CREDENTIAL")
 }
 
-pub(crate) fn credential_item(user_id: Uuid, password_hash: &str) -> Item {
+/// A password set now, but later than the one it replaces, from `before`,
+/// whatever this server's clock says.
+pub(crate) fn credential_item(
+    user_id: Uuid,
+    password_hash: &str,
+    before: Option<DateTime<Utc>>,
+) -> Item {
     Item::new(credential_key(user_id), "credential")
         .with("password_hash", password_hash)
-        .with("set_at", Utc::now())
+        .with("set_at", first_after(now(), before))
 }
 
-/// When a password was set; the epoch for an item from before that was kept.
-fn set_at(credential: &Item) -> Result<DateTime<Utc>, Error> {
-    Ok(credential
-        .opt_time("set_at")?
-        .unwrap_or(DateTime::UNIX_EPOCH))
+/// When a password was set.
+pub(super) fn set_at(credential: &Item) -> Result<DateTime<Utc>, Error> {
+    credential.time("set_at")
 }
 
 fn previous_key(user_id: Uuid) -> Key {
@@ -52,18 +59,24 @@ impl CredentialStore for DynamoCredentialStore {
         user_id: Uuid,
         password_hash: &str,
         keep: usize,
-    ) -> Result<(), Error> {
+        seen: Option<PasswordSeen>,
+    ) -> Result<bool, Error> {
         for attempt in 0..MAX_RACES {
             let current = self.table.get(credential_key(user_id)).await?;
+            let found = PasswordSeen(current.as_ref().map(set_at).transpose()?);
+            if seen.is_some_and(|seen| seen != found) {
+                return Ok(false);
+            }
             let stored = self.table.get(previous_key(user_id)).await?;
             let mut tx = Tx::new();
             let user = tx.check(&self.table, user_key(user_id), Expr::exists());
             let unchanged = match &current {
-                Some(item) => Expr::new("password_hash = :current")
-                    .value(":current", item.str("password_hash")?),
+                Some(item) => Expr::new("password_hash = :current AND set_at = :set_at")
+                    .value(":current", item.str("password_hash")?)
+                    .value(":set_at", set_at(item)?),
                 None => Expr::absent(),
             };
-            let item = credential_item(user_id, password_hash);
+            let item = credential_item(user_id, password_hash, found.0);
             tx.put(&self.table, item, Some(unchanged));
 
             let mut passwords = previous(stored.as_ref())?;
@@ -85,7 +98,7 @@ impl CredentialStore for DynamoCredentialStore {
                 tx.put(&self.table, item, Some(condition));
             }
             match self.table.commit(tx).await {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(true),
                 Err(e) if e.failed_at(user) => {
                     return Err(e.unexpected("the user does not exist"));
                 }
@@ -117,7 +130,19 @@ impl CredentialStore for DynamoCredentialStore {
     }
 
     async fn delete_password_hash(&self, user_id: Uuid) -> Result<(), Error> {
-        self.table.delete_many(&[credential_key(user_id)]).await
+        for attempt in 0..MAX_RACES {
+            let mut tx = Tx::new();
+            let set = tx.delete(&self.table, credential_key(user_id), Some(Expr::exists()));
+            end_sign_ins(&self.table, &mut tx, user_key(user_id)).await?;
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(()),
+                Err(e) if e.failed_at(set) => return Ok(()),
+                // Another event was first.
+                Err(TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("remove a password")),
+            }
+        }
+        Err(lost_race("password"))
     }
 
     async fn password_set_at(&self, user_id: Uuid) -> Result<Option<DateTime<Utc>>, Error> {

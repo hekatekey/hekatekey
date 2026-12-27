@@ -15,7 +15,7 @@ use hekatekey_identity::webauthn::{
 use mongodb::bson::{doc, Document};
 use uuid::Uuid;
 
-use super::org::no_user;
+use super::org::{end_sign_ins, no_user};
 use super::{
     is_live_in, live, purge, require_org, KEPT, USERS, WEBAUTHN_CHALLENGES, WEBAUTHN_CREDENTIALS,
 };
@@ -371,6 +371,7 @@ impl WebAuthnStore for MongoWebAuthnStore {
                 return Ok(false);
             }
             delete_passkey(tx, &found).await?;
+            end_sign_ins(tx, account_id).await?;
             Ok(true)
         })
     }

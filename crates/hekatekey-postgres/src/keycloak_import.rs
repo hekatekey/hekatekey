@@ -54,6 +54,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::broker_store;
+use crate::credential_store::NEXT_PASSWORD;
 use crate::directory_store;
 use crate::keycloak_admin_store::{set_realm_document, set_realm_mail_server, set_user_profile};
 use crate::keycloak_service_account_store;
@@ -61,7 +62,9 @@ use crate::keycloak_store;
 use crate::member_names;
 use crate::oidc_store::put_client_policy;
 use crate::owners;
+use crate::password_reset_store::end_links_to_other_addresses;
 use crate::saml_store::{self, insert_service_provider, replace_service_provider, set_realm_key};
+use crate::session_store::NEXT_EVENT;
 use crate::settings_store::put_in;
 
 /// Hekatekey's membership roles, realm roles of every realm already.
@@ -265,6 +268,7 @@ pub async fn import(
     }
     let mut users: Vec<&PlannedUser> = plan.users.iter().collect();
     users.sort_by_cached_key(|user| write_order(user));
+    let mut ended = Ended::default();
     for user in users {
         write_user(
             &mut tx,
@@ -273,13 +277,11 @@ pub async fn import(
             &group_ids,
             &roles,
             &clients,
+            &mut ended,
             run,
             &mut summary,
         )
         .await?;
-    }
-    if let TotpSeeds::Sealed(seeds) = &run.totp_seeds {
-        seal_seeds(&mut tx, org_id, seeds).await?;
     }
     for client in &plan.clients {
         if let Some(client_id) = clients.get(client.keycloak_client_id.as_str()) {
@@ -378,6 +380,11 @@ pub async fn import(
     if run.dry_run || summary.refused {
         tx.rollback().await.map_err(db_err)?;
     } else {
+        ended.record(&mut tx, org_id).await?;
+        // A factor's row after its account's, as whoever confirms one takes them.
+        if let TotpSeeds::Sealed(seeds) = &run.totp_seeds {
+            seal_seeds(&mut tx, org_id, seeds).await?;
+        }
         tx.commit().await.map_err(db_err)?;
     }
     Ok(summary)
@@ -404,6 +411,101 @@ fn write_order(user: &PlannedUser) -> (bool, Option<String>, String) {
 fn stands_in_the_way(summary: &ImportSummary) -> bool {
     let mut findings = summary.findings.iter();
     findings.any(|finding| finding.severity != Severity::Info)
+}
+
+/// Whose sign-ins in progress an import ends. It writes for as long as it
+/// takes, and what it changes holds from its end: a sign-in made meanwhile saw
+/// the account as it was before, so the times are of the last moment, and only
+/// then do sign-ins wait. With the accounts' rows held, a session being started
+/// is there before the event, or finds it.
+#[derive(Default)]
+struct Ended {
+    disabled: Vec<Uuid>,
+    passwords: Vec<Uuid>,
+    /// Accounts replaced in place (keeping their `user_id`), with any prior
+    /// `sign_ins_since` floor carried over before deletion.
+    replaced: Vec<(Uuid, Option<chrono::DateTime<Utc>>)>,
+    /// Members of the realm whose roles, groups or federated links were
+    /// removed by an overwrite.
+    members: Vec<Uuid>,
+}
+
+impl Ended {
+    async fn record(self, tx: &mut Transaction<'_, Postgres>, org_id: Uuid) -> Result<(), Error> {
+        let mut everyone: Vec<Uuid> = self
+            .disabled
+            .iter()
+            .chain(&self.passwords)
+            .copied()
+            .chain(self.replaced.iter().map(|(id, _)| *id))
+            .collect();
+        everyone.sort();
+        everyone.dedup();
+        if !everyone.is_empty() {
+            sqlx::query(
+                "SELECT 1 FROM hekatekey_users WHERE user_id = ANY($1) ORDER BY user_id FOR UPDATE",
+            )
+            .bind(&everyone)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+            for (update, accounts) in [
+                (
+                    format!("hekatekey_users SET sign_ins_since = {NEXT_EVENT}"),
+                    self.disabled,
+                ),
+                (
+                    format!("hekatekey_credentials SET updated_at = {NEXT_PASSWORD}"),
+                    self.passwords,
+                ),
+            ] {
+                if accounts.is_empty() {
+                    continue;
+                }
+                sqlx::query(&format!("UPDATE {update} WHERE user_id = ANY($1)"))
+                    .bind(accounts)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(db_err)?;
+            }
+            for (user_id, floor) in self.replaced {
+                sqlx::query(&format!(
+                    "UPDATE hekatekey_users \
+                     SET sign_ins_since = GREATEST({NEXT_EVENT}, $2 + interval '1 microsecond') \
+                     WHERE user_id = $1"
+                ))
+                .bind(user_id)
+                .bind(floor)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_err)?;
+            }
+        }
+        let mut members = self.members;
+        members.sort();
+        members.dedup();
+        if !members.is_empty() {
+            sqlx::query(
+                "SELECT 1 FROM hekatekey_memberships \
+                 WHERE org_id = $1 AND user_id = ANY($2) ORDER BY user_id FOR UPDATE",
+            )
+            .bind(org_id)
+            .bind(&members)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+            sqlx::query(&format!(
+                "UPDATE hekatekey_memberships SET sign_ins_since = {NEXT_EVENT} \
+                 WHERE org_id = $1 AND user_id = ANY($2)"
+            ))
+            .bind(org_id)
+            .bind(&members)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+        }
+        Ok(())
+    }
 }
 
 /// Whoever a role of `realm-management` was mapped to in `org_id`, itself or
@@ -998,6 +1100,7 @@ async fn write_user(
     group_ids: &BTreeMap<&str, Uuid>,
     roles: &RoleIds,
     clients: &BTreeMap<&str, String>,
+    ended: &mut Ended,
     run: &ImportRun,
     summary: &mut ImportSummary,
 ) -> Result<Option<Uuid>, Error> {
@@ -1023,7 +1126,7 @@ async fn write_user(
             // so never lock another tenant's row.
             "SELECT user_id FROM hekatekey_users WHERE lower(email) = lower($1)"
         } else {
-            "SELECT user_id FROM hekatekey_users WHERE lower(email) = lower($1) FOR UPDATE"
+            "SELECT user_id FROM hekatekey_users WHERE lower(email) = lower($1) FOR NO KEY UPDATE"
         };
         sqlx::query_scalar(sql)
             .bind(email)
@@ -1153,6 +1256,10 @@ async fn write_user(
         .await
         .map_err(db_err)?;
 
+        if !user.enabled {
+            ended.disabled.push(user_id);
+        }
+
         if let Some(hash) = &user.password_hash {
             let current: Option<String> = sqlx::query_scalar(
                 "SELECT password_hash FROM hekatekey_credentials WHERE user_id = $1",
@@ -1168,10 +1275,9 @@ async fn write_user(
             };
             if replace {
                 // The same one again is not a password set today.
-                sqlx::query(
+                let set = sqlx::query(
                     "INSERT INTO hekatekey_credentials (user_id, password_hash) VALUES ($1, $2) \
-                     ON CONFLICT (user_id) DO UPDATE SET password_hash = EXCLUDED.password_hash, \
-                         updated_at = now() \
+                     ON CONFLICT (user_id) DO UPDATE SET password_hash = EXCLUDED.password_hash \
                      WHERE hekatekey_credentials.password_hash <> EXCLUDED.password_hash",
                 )
                 .bind(user_id)
@@ -1179,6 +1285,9 @@ async fn write_user(
                 .execute(&mut **tx)
                 .await
                 .map_err(db_err)?;
+                if set.rows_affected() > 0 {
+                    ended.passwords.push(user_id);
+                }
                 new_fingerprint = Some(fingerprint(hash));
                 summary.passwords_imported += 1;
             } else {
@@ -1263,6 +1372,9 @@ async fn write_user(
     .execute(&mut **tx)
     .await
     .map_err(db_err)?;
+    end_links_to_other_addresses(tx, user_id, user.email.as_deref())
+        .await
+        .map_err(db_err)?;
     sqlx::query(
         "INSERT INTO hekatekey_keycloak_user_attributes (org_id, user_id, attributes) \
          VALUES ($1, $2, $3) ON CONFLICT (org_id, user_id) DO UPDATE \

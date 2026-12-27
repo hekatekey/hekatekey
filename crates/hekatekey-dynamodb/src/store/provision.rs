@@ -31,7 +31,11 @@ async fn create_account(
         account.display_name,
     )
     .await?;
-    tx.put(table, credential_item(user_id, account.password_hash), None);
+    tx.put(
+        table,
+        credential_item(user_id, account.password_hash, None),
+        None,
+    );
     Ok(new)
 }
 

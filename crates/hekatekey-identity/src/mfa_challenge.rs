@@ -44,6 +44,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::session::{PasswordSeen, Proof};
+
 /// How long a challenge stays usable.
 pub const DEFAULT_MFA_CHALLENGE_TTL_SECS: i64 = 5 * 60;
 /// Wrong codes one challenge tolerates before it is burned.
@@ -61,6 +63,19 @@ pub struct MfaChallenge {
     pub failed_attempts: u32,
     /// Set once — by a successful completion or by burning.
     pub consumed_at: Option<DateTime<Utc>>,
+    /// What the first factor proved: the sign-in rests on it to its end.
+    pub began_at: DateTime<Utc>,
+    pub password_set_at: Option<DateTime<Utc>>,
+}
+
+impl MfaChallenge {
+    pub fn proof(&self) -> Proof {
+        Proof {
+            began_at: self.began_at,
+            password: Some(PasswordSeen(self.password_set_at)),
+            own_event: None,
+        }
+    }
 }
 
 /// Whether `challenge` can still complete a sign-in at `now`.
@@ -89,13 +104,16 @@ pub fn hash_challenge_token(token: &str) -> String {
 #[async_trait]
 pub trait MfaChallengeStore: Send + Sync {
     /// Persist a new open challenge for `user_id` signing into `org_id`,
-    /// identified by `token_hash`, expiring `ttl` from now.
+    /// identified by `token_hash`, expiring `ttl` from now. The first factor
+    /// began at `began_at` and found a password set at `password_set_at`.
     async fn create_challenge(
         &self,
         user_id: Uuid,
         org_id: Uuid,
         token_hash: &str,
         ttl: Duration,
+        began_at: DateTime<Utc>,
+        password_set_at: Option<DateTime<Utc>>,
     ) -> Result<MfaChallenge, Error>;
 
     /// The challenge `token_hash` names, if it is still open at `now`
@@ -135,6 +153,8 @@ mod tests {
             expires_at: now + Duration::seconds(DEFAULT_MFA_CHALLENGE_TTL_SECS),
             failed_attempts: 0,
             consumed_at: None,
+            began_at: now,
+            password_set_at: None,
         }
     }
 

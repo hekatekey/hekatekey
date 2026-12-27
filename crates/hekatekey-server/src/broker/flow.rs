@@ -32,8 +32,10 @@ use uuid::Uuid;
 
 use super::account::{self, Protocol, Voucher};
 use super::{client, freshness, resolve_org_id, token};
+use crate::auth::evidence::{self, Evidence};
 use crate::auth::federated::{self, FederatedFlow, AMR_FEDERATED};
 use crate::auth::login_hardening::{self, ClientContext};
+use crate::auth::routes::{start_session, SignedIn};
 use crate::oauth::authorize;
 use crate::oauth::interaction;
 use crate::saml::sp_routes;
@@ -527,7 +529,9 @@ async fn complete(
         }
     };
 
-    // 5. Resolve, link, or JIT-provision the local account, and check its standing.
+    // 5. Resolve, link, or JIT-provision the local account, and check its
+    // standing. Nothing about it is looked at before `began_at`.
+    let began_at = evidence::begin(state).await?;
     let resolved = match account::resolve(
         state,
         client_ctx,
@@ -575,23 +579,31 @@ async fn complete(
         }
     }
 
-    let amr = vec![AMR_FEDERATED.to_string()];
-    let session = crate::auth::routes::start_oidc_session(
-        state,
-        user_id,
-        org_id,
-        client_ctx,
-        now,
-        &amr,
-        interaction.as_ref().is_some_and(|i| i.state.remember_me),
-    )
-    .await?;
+    let by_provider = Evidence::since(state, user_id, began_at)
+        .await?
+        .map(|evidence| evidence.by_provider(org_id, provider.id, Protocol::Oidc));
+    let held = match by_provider {
+        Some(evidence) => evidence.check(state, user_id, Some(org_id)).await?,
+        None => None,
+    };
+    let (Some(evidence), Some(held)) = (by_provider, held) else {
+        failed("sign_in_ended").await;
+        return Err(evidence::ended());
+    };
+    let mut signed_in = SignedIn {
+        auth_time: now,
+        amr: vec![AMR_FEDERATED.to_string()],
+        remember_me: interaction.as_ref().is_some_and(|i| i.state.remember_me),
+        proof: held,
+    };
+    let session = start_session(state, user_id, org_id, client_ctx, &signed_in).await?;
     // The session lasts from now on, but the user may have signed in to the
     // provider long before.
+    signed_in.auth_time = auth_time;
     state
         .provider
         .oidc
-        .set_session_authentication(session.session_id, auth_time, &amr)
+        .set_session_authentication(session.session_id, signed_in.auth_time, &signed_in.amr)
         .await
         .map_err(|e| internal_error("recording the session's authentication", e))?;
 
@@ -625,8 +637,8 @@ async fn complete(
             org_id,
             user_id,
             session.session_id,
-            auth_time,
-            amr,
+            signed_in,
+            evidence,
         )
         .await?;
         let response = if posted {

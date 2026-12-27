@@ -46,6 +46,7 @@ const STILL_SQL: &[&str] = &[
     "token_e2e",
     "token_exchange_e2e",
     "ui_e2e",
+    "unfinished_sign_in_e2e",
     "webauthn_e2e",
 ];
 
@@ -59,6 +60,8 @@ pub enum Record {
     /// Back-channel logout requests to send.
     LogoutDeliveries,
     PasswordResets,
+    /// When they were set.
+    Passwords,
     PushedRequests,
     /// Refresh tokens, and the family that limits them.
     RefreshTokens,
@@ -128,7 +131,7 @@ impl TestDb {
     }
 
     /// Give the stored session the times of `session`: when it was created,
-    /// was last seen and ends.
+    /// was last seen, ends and was proved.
     pub async fn set_session_times(&self, session: &Session) {
         self.backend.set_session_times(session).await;
     }

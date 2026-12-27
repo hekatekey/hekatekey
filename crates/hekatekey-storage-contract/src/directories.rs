@@ -404,6 +404,48 @@ pub async fn a_suspension_has_its_reasons(stores: &Stores) {
     assert!(!store.restore_linked(&ada, ada.checked_at).await.unwrap());
 }
 
+/// Whoever suspends a member, a directory or provisioning, ends the sign-ins
+/// in progress there.
+pub async fn a_suspension_ends_the_sign_ins_begun(stores: &Stores) {
+    let store = &stores.directories;
+    let acme = with_directory(stores, "Acme").await;
+    let ada = link(acme, "1");
+    let id = store.import_user(&ada, &user("ada", None)).await.unwrap();
+    let state = async || stores.admin.access_state(Some(id), acme).await.unwrap();
+    for by in ["directory", "provisioning"] {
+        let suspend = async |suspended: bool| match (by, suspended) {
+            ("directory", true) => {
+                let done = store.suspend_linked(&ada, false, ada.checked_at).await;
+                assert_eq!(done.unwrap(), Some(true));
+            }
+            ("directory", false) => {
+                assert!(store.restore_linked(&ada, ada.checked_at).await.unwrap());
+            }
+            _ => {
+                let write = UserWrite {
+                    active: Some(!suspended),
+                    ..user("ada", None)
+                };
+                let known = stores.scim.get_user(acme, "ldap", id).await.unwrap();
+                let revision = known.unwrap().revision;
+                let done = stores.scim.update_user(acme, id, revision, &write).await;
+                let done = done.unwrap();
+                assert_eq!(done.deactivated, suspended);
+            }
+        };
+        let began = state().await.read_at;
+        suspend(true).await;
+        let ended = state().await.sign_ins_since;
+        assert!(ended.is_some_and(|at| began <= at), "{by}: {ended:?}");
+        // Letting them in again does not take it back, and a sign-in begun
+        // now goes on.
+        suspend(false).await;
+        let after = state().await;
+        assert_eq!(after.sign_ins_since, ended, "{by}");
+        assert!(ended.is_some_and(|at| at < after.read_at), "{by}");
+    }
+}
+
 /// Two runs ask a directory at once: what it said last counts, whichever run
 /// comes to write it down first.
 pub async fn the_later_answer_about_a_member_stands(stores: &Stores) {

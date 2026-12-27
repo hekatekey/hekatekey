@@ -80,7 +80,7 @@ that the role of the person approving does not hold.
 ## 2. Register the agent
 
 An owner, admin or member registers an agent they sponsor, with its public
-key and its ceiling, which for a member is their own role's scopes (see [configuration.md](configuration.md#token-exchange-and-agents)):
+key and its ceiling, which for a member is their own role's scopes, then and later (see [configuration.md](configuration.md#token-exchange-and-agents)):
 
 ```http
 POST /organizations/current/agents
@@ -169,8 +169,10 @@ client, `exp`, `iat`, `nbf`, `jti`).
   Only Ada's own session can decide — a token issued to an application
   (the agent's delegated token included) is refused, so an agent can
   never approve its own request. When the request asks for a stronger
-  sign-in (`acr_values=urn:hekatekey:acr:2fa`) than the session has,
-  `stepUpRequired` is true and approval happens on the page.
+  sign-in (`acr_values=urn:hekatekey:acr:2fa`) than the session has, or the
+  session [needs a new one](configuration.md#when-a-sign-in-is-asked-for-once-more),
+  `stepUpRequired` is true and approval happens on the page: deciding here
+  answers 403 with `"code": "sign_in_again"`.
 
 ## 5. The approval page
 
@@ -178,7 +180,11 @@ client, `exp`, `iat`, `nbf`, `jti`).
 `acr_values` asks for one and she has one) and then shows who asks (the
 client, and the agent with its purpose), the binding message to compare
 with what the agent shows, the payment in words, and the scopes, with
-**Approve** and **Decline**. See the screenshots `41-approve.png` and
+**Approve** and **Decline**. The scopes are those that Ada's role and the
+agent hold at that moment, and approving is for the ones the page shows: if
+they changed since it was opened, nothing is decided and the page is shown
+again. The inbox API has no such check: an approval there is for the scopes
+held when it is made. See the screenshots `41-approve.png` and
 `43-approve-dark.png` from the browser tests
 ([testing.md](testing.md#the-hosted-pages-in-a-browser)).
 

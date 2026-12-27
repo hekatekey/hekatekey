@@ -163,7 +163,14 @@ async fn expired_mfa_challenges_are_purged() {
     let store = PgMfaChallengeStore::new(pool.clone());
     for (hash, minutes) in [("expired", -1), ("open", 5)] {
         store
-            .create_challenge(user.user_id, org.org_id, hash, Duration::minutes(minutes))
+            .create_challenge(
+                user.user_id,
+                org.org_id,
+                hash,
+                Duration::minutes(minutes),
+                Utc::now(),
+                None,
+            )
             .await
             .unwrap();
     }

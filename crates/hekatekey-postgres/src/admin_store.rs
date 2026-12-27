@@ -14,14 +14,16 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::admin::{
-    AccessState, MemberQuery, MemberRecord, SessionAdminStore, UserAdminStore, MAX_MEMBER_PAGE,
+    first_after, AccessState, MemberQuery, MemberRecord, SessionAdminStore, UserAdminStore,
+    MAX_MEMBER_PAGE,
 };
 use hekatekey_identity::org_store::{Membership, User};
 use hekatekey_identity::rules::MemberStanding;
 use hekatekey_identity::session::Session;
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
+use crate::session_store::{SignInsOf, ACCOUNT_SIGN_INS_SINCE, NEXT_EVENT, SIGN_INS_SINCE};
 use crate::store::membership_from_row;
 
 pub struct PgAdminStore {
@@ -42,7 +44,7 @@ impl PgAdminStore {
         org_id: Uuid,
         user_id: Uuid,
     ) -> Result<(Option<Membership>, AccessState), Error> {
-        let row = sqlx::query(
+        let row = sqlx::query(&format!(
             "SELECT m.org_id, m.user_id, m.role, m.status, m.invited_at, m.joined_at, \
                m.suspended_at AS membership_suspended_at, \
                (SELECT suspended_at FROM hekatekey_organizations \
@@ -50,10 +52,13 @@ impl PgAdminStore {
                (SELECT tokens_not_before FROM hekatekey_organizations \
                   WHERE org_id = $1) AS tokens_not_before, \
                (SELECT disabled_at FROM hekatekey_users \
-                  WHERE user_id = $2) AS user_disabled_at \
+                  WHERE user_id = $2) AS user_disabled_at, \
+               {ACCOUNT_SIGN_INS_SINCE} AS account_sign_ins_since, \
+               {SIGN_INS_SINCE} AS sign_ins_since, \
+               clock_timestamp() AS read_at \
              FROM (SELECT 1) AS one \
              LEFT JOIN hekatekey_memberships m ON m.org_id = $1 AND m.user_id = $2",
-        )
+        ))
         .bind(org_id)
         .bind(user_id)
         .fetch_one(&self.pool)
@@ -64,17 +69,7 @@ impl PgAdminStore {
             Some(_) => Some(membership_from_row(&row)?),
             None => None,
         };
-        Ok((
-            membership,
-            AccessState {
-                user_disabled_at: row.try_get("user_disabled_at").map_err(db_err)?,
-                membership_suspended_at: row.try_get("membership_suspended_at").map_err(db_err)?,
-                organization_suspended_at: row
-                    .try_get("organization_suspended_at")
-                    .map_err(db_err)?,
-                tokens_not_before: row.try_get("tokens_not_before").map_err(db_err)?,
-            },
-        ))
+        Ok((membership, access_from(&row)?))
     }
 }
 
@@ -127,11 +122,12 @@ fn member_record_from_row(row: &sqlx::postgres::PgRow) -> Result<MemberRecord, E
     })
 }
 
-const SESSION_COLUMNS: &str = "session_id, user_id, org_id, created_at, last_seen_at, \
+pub(crate) const SESSION_COLUMNS: &str = "session_id, user_id, org_id, created_at, last_seen_at, \
                                expires_at, revoked_at, ip_address, user_agent, \
-                               idle_expires_at, remember_me";
+                               idle_expires_at, remember_me, \
+                               COALESCE(proved_at, created_at) AS proved_at";
 
-fn session_from_row(row: &sqlx::postgres::PgRow) -> Result<Session, Error> {
+pub(crate) fn session_from_row(row: &sqlx::postgres::PgRow) -> Result<Session, Error> {
     Ok(Session {
         session_id: row.try_get("session_id").map_err(db_err)?,
         user_id: row.try_get("user_id").map_err(db_err)?,
@@ -144,6 +140,55 @@ fn session_from_row(row: &sqlx::postgres::PgRow) -> Result<Session, Error> {
         user_agent: row.try_get("user_agent").map_err(db_err)?,
         idle_expires_at: row.try_get("idle_expires_at").map_err(db_err)?,
         remember_me: row.try_get("remember_me").map_err(db_err)?,
+        proved_at: row.try_get("proved_at").map_err(db_err)?,
+    })
+}
+
+/// [`UserAdminStore::access_state`], also inside a transaction.
+pub(crate) async fn access_state(
+    conn: &mut PgConnection,
+    user_id: Option<Uuid>,
+    org_id: Uuid,
+) -> Result<AccessState, Error> {
+    // One round trip; every lookup is by primary key. With no user,
+    // the two user-level sub-selects read NULL.
+    let row = sqlx::query(&format!(
+        "SELECT \
+           (SELECT suspended_at FROM hekatekey_organizations \
+              WHERE org_id = $1) AS organization_suspended_at, \
+           (SELECT tokens_not_before FROM hekatekey_organizations \
+              WHERE org_id = $1) AS tokens_not_before, \
+           (SELECT suspended_at FROM hekatekey_memberships \
+              WHERE org_id = $1 AND user_id = $2) AS membership_suspended_at, \
+           (SELECT disabled_at FROM hekatekey_users \
+              WHERE user_id = $2) AS user_disabled_at, \
+           {ACCOUNT_SIGN_INS_SINCE} AS account_sign_ins_since, \
+               {SIGN_INS_SINCE} AS sign_ins_since, \
+           clock_timestamp() AS read_at",
+    ))
+    .bind(org_id)
+    .bind(user_id)
+    .fetch_one(conn)
+    .await
+    .map_err(db_err)?;
+    access_from(&row)
+}
+
+fn access_from(row: &sqlx::postgres::PgRow) -> Result<AccessState, Error> {
+    let time = |name: &str| {
+        row.try_get::<Option<DateTime<Utc>>, _>(name)
+            .map_err(db_err)
+    };
+    let (account, here) = (time("account_sign_ins_since")?, time("sign_ins_since")?);
+    let read_at = row.try_get("read_at").map_err(db_err)?;
+    Ok(AccessState {
+        user_disabled_at: time("user_disabled_at")?,
+        membership_suspended_at: time("membership_suspended_at")?,
+        organization_suspended_at: time("organization_suspended_at")?,
+        tokens_not_before: time("tokens_not_before")?,
+        account_sign_ins_since: account,
+        sign_ins_since: here,
+        read_at: first_after(read_at, account.max(here)),
     })
 }
 
@@ -226,11 +271,14 @@ impl UserAdminStore for PgAdminStore {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let change = |now| Some(MemberStanding { suspended, ..now });
         crate::owners::check_change(&mut tx, org_id, user_id, change).await?;
-        let result = sqlx::query(
+        let member = SignInsOf::Member { org_id, user_id };
+        member.lock(&mut tx).await.map_err(db_err)?;
+        let result = sqlx::query(&format!(
             "UPDATE hekatekey_memberships \
-             SET suspended_at = CASE WHEN $3 THEN COALESCE(suspended_at, now()) ELSE NULL END \
-             WHERE org_id = $1 AND user_id = $2",
-        )
+             SET suspended_at = CASE WHEN $3 THEN COALESCE(suspended_at, now()) ELSE NULL END, \
+                 sign_ins_since = CASE WHEN $3 THEN {NEXT_EVENT} ELSE sign_ins_since END \
+             WHERE org_id = $1 AND user_id = $2"
+        ))
         .bind(org_id)
         .bind(user_id)
         .bind(suspended)
@@ -249,40 +297,48 @@ impl UserAdminStore for PgAdminStore {
 
     #[tracing::instrument(skip(self), fields(%user_id))]
     async fn set_user_disabled(&self, user_id: Uuid, disabled: bool) -> Result<(), Error> {
-        let result = sqlx::query(
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let account = SignInsOf::Account(user_id);
+        account.lock(&mut tx).await.map_err(db_err)?;
+        let result = sqlx::query(&format!(
             "UPDATE hekatekey_users \
              SET disabled_at = CASE WHEN $2 THEN COALESCE(disabled_at, now()) ELSE NULL END, \
+                 sign_ins_since = CASE WHEN $2 THEN {NEXT_EVENT} ELSE sign_ins_since END, \
                  updated_at = now() \
-             WHERE user_id = $1",
-        )
+             WHERE user_id = $1"
+        ))
         .bind(user_id)
         .bind(disabled)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
         if result.rows_affected() == 0 {
             return Err(Error::not_found("User", user_id.to_string()));
         }
-        Ok(())
+        tx.commit().await.map_err(db_err)
     }
 
     #[tracing::instrument(skip(self), fields(%org_id))]
     async fn set_organization_suspended(&self, org_id: Uuid, suspended: bool) -> Result<(), Error> {
-        let result = sqlx::query(
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let organization = SignInsOf::Organization(org_id);
+        organization.lock(&mut tx).await.map_err(db_err)?;
+        let result = sqlx::query(&format!(
             "UPDATE hekatekey_organizations \
              SET suspended_at = CASE WHEN $2 THEN COALESCE(suspended_at, now()) ELSE NULL END, \
+                 sign_ins_since = CASE WHEN $2 THEN {NEXT_EVENT} ELSE sign_ins_since END, \
                  updated_at = now() \
-             WHERE org_id = $1",
-        )
+             WHERE org_id = $1"
+        ))
         .bind(org_id)
         .bind(suspended)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
         if result.rows_affected() == 0 {
             return Err(Error::not_found("Organization", org_id.to_string()));
         }
-        Ok(())
+        tx.commit().await.map_err(db_err)
     }
 
     #[tracing::instrument(skip(self), fields(%org_id))]
@@ -291,19 +347,22 @@ impl UserAdminStore for PgAdminStore {
         org_id: Uuid,
         not_before: Option<DateTime<Utc>>,
     ) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let organization = SignInsOf::Organization(org_id);
+        organization.lock(&mut tx).await.map_err(db_err)?;
         let result = sqlx::query(
             "UPDATE hekatekey_organizations SET tokens_not_before = $2, updated_at = now() \
              WHERE org_id = $1",
         )
         .bind(org_id)
         .bind(not_before)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
         if result.rows_affected() == 0 {
             return Err(Error::not_found("Organization", org_id.to_string()));
         }
-        Ok(())
+        tx.commit().await.map_err(db_err)
     }
 
     #[tracing::instrument(skip(self), fields(%org_id))]
@@ -312,30 +371,8 @@ impl UserAdminStore for PgAdminStore {
         user_id: Option<Uuid>,
         org_id: Uuid,
     ) -> Result<AccessState, Error> {
-        // One round trip; every lookup is by primary key. With no user,
-        // the two user-level sub-selects read NULL.
-        let row = sqlx::query(
-            "SELECT \
-               (SELECT suspended_at FROM hekatekey_organizations \
-                  WHERE org_id = $1) AS organization_suspended_at, \
-               (SELECT tokens_not_before FROM hekatekey_organizations \
-                  WHERE org_id = $1) AS tokens_not_before, \
-               (SELECT suspended_at FROM hekatekey_memberships \
-                  WHERE org_id = $1 AND user_id = $2) AS membership_suspended_at, \
-               (SELECT disabled_at FROM hekatekey_users \
-                  WHERE user_id = $2) AS user_disabled_at",
-        )
-        .bind(org_id)
-        .bind(user_id)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(db_err)?;
-        Ok(AccessState {
-            user_disabled_at: row.try_get("user_disabled_at").map_err(db_err)?,
-            membership_suspended_at: row.try_get("membership_suspended_at").map_err(db_err)?,
-            organization_suspended_at: row.try_get("organization_suspended_at").map_err(db_err)?,
-            tokens_not_before: row.try_get("tokens_not_before").map_err(db_err)?,
-        })
+        let mut conn = self.pool.acquire().await.map_err(db_err)?;
+        access_state(&mut conn, user_id, org_id).await
     }
 
     #[tracing::instrument(skip(self), fields(%user_id))]
@@ -405,6 +442,10 @@ impl SessionAdminStore for PgAdminStore {
         org_id: Uuid,
         user_id: Uuid,
     ) -> Result<u64, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        crate::session_store::end_member_sign_ins(&mut tx, org_id, user_id)
+            .await
+            .map_err(db_err)?;
         let result = sqlx::query(
             "UPDATE hekatekey_sessions SET revoked_at = now() \
              WHERE org_id = $1 AND user_id = $2 AND revoked_at IS NULL AND expires_at > now() \
@@ -412,23 +453,36 @@ impl SessionAdminStore for PgAdminStore {
         )
         .bind(org_id)
         .bind(user_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(result.rows_affected())
     }
 
     #[tracing::instrument(skip(self), fields(%org_id))]
     async fn revoke_all_sessions_for_org(&self, org_id: Uuid) -> Result<u64, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let organization = SignInsOf::Organization(org_id);
+        organization.lock(&mut tx).await.map_err(db_err)?;
+        sqlx::query(&format!(
+            "UPDATE hekatekey_organizations SET sign_ins_since = {NEXT_EVENT} \
+             WHERE org_id = $1"
+        ))
+        .bind(org_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
         let result = sqlx::query(
             "UPDATE hekatekey_sessions SET revoked_at = now() \
              WHERE org_id = $1 AND revoked_at IS NULL AND expires_at > now() \
                AND (idle_expires_at IS NULL OR idle_expires_at > now())",
         )
         .bind(org_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(result.rows_affected())
     }
 }

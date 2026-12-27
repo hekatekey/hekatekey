@@ -36,14 +36,14 @@ use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::rules;
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
-use hekatekey_identity::session::SessionToken;
+use hekatekey_identity::session::{self, SessionToken};
 use hekatekey_identity::session_lifetimes::SessionLifetimes;
 use hekatekey_identity::storage::NewAccount;
-use hekatekey_identity::storage::SessionAuthentication;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::evidence::{self, Evidence, Held};
 use super::login_hardening::{self, record_action, ClientContext};
 use super::new_password::{self, Holder};
 use super::{
@@ -457,71 +457,86 @@ fn require_manager(user: &CurrentUser) -> Result<(), ApiError> {
     }
 }
 
-/// A session just started, and the `Set-Cookie` value that hands it to the
-/// browser.
-pub(crate) struct NewSession {
-    cookie: HeaderValue,
-    /// The new session (for security events; never sent anywhere).
-    pub(crate) session_id: Uuid,
+/// How the user of a session that is to start signed in. For a session that
+/// replaces another it is that session's ([`SignedIn::by_session`]), so moving
+/// between organizations never counts as signing in again.
+pub(crate) struct SignedIn {
+    pub auth_time: DateTime<Utc>,
+    pub amr: Vec<String>,
+    /// The user asked for it; it counts only where the organization offers it.
+    pub remember_me: bool,
+    pub proof: Held,
 }
 
-/// Start a session for `user_id` in `org_id`, with that organization's
-/// session lifetime. `authentication` is when and how the user signed in: for
-/// a session that replaces another, that session's
-/// ([`session_authentication`]), so moving between organizations never counts
-/// as signing in again.
-pub(crate) async fn start_session(
-    auth: &HekatekeyState,
-    user_id: Uuid,
-    org_id: Uuid,
-    client: &ClientContext,
-    authentication: &SessionAuthentication,
-    remember_me: bool,
-) -> Result<NewSession, ApiError> {
-    let session = start_oidc_session(
-        auth,
-        user_id,
-        org_id,
-        client,
-        authentication.auth_time,
-        &authentication.amr,
-        remember_me,
-    )
-    .await?;
-    Ok(NewSession {
-        cookie: session.cookie,
-        session_id: session.session_id,
-    })
-}
-
-/// A password sign-in now, with the second factor used, if any (`totp`, or
-/// another method such as a backup code).
-pub(crate) fn password_authentication(second_factor: Option<&str>) -> SessionAuthentication {
-    SessionAuthentication {
-        auth_time: Utc::now(),
-        amr: amr_for(second_factor),
+impl SignedIn {
+    /// With a password, now, and the second factor used, if any (`totp`, or
+    /// another method such as a backup code).
+    pub(crate) fn by_password(second_factor: Option<&str>, proof: Held) -> Self {
+        SignedIn {
+            auth_time: Utc::now(),
+            amr: amr_for(second_factor),
+            remember_me: false,
+            proof,
+        }
     }
-}
 
-/// Whether the user of this session asked to be remembered.
-async fn remembered(auth: &HekatekeyState, session_id: Uuid) -> Result<bool, ApiError> {
-    let session = auth.sessions.get_session(session_id).await;
-    session
-        .map(|session| session.remember_me)
-        .map_err(|e| platform("reading the session", e))
-}
+    /// As the user of this open session did.
+    async fn by_session(auth: &HekatekeyState, session_id: Uuid) -> Result<Self, ApiError> {
+        let session = auth.sessions.get_session(session_id).await;
+        let session = session.map_err(|e| platform("reading the session", e))?;
+        let authentication = auth.provider.oidc.session_authentication(session_id).await;
+        let authentication = authentication
+            .map_err(|e| platform("reading the session's authentication", e))?
+            .ok_or_else(super::unauthorized)?;
+        Ok(SignedIn {
+            auth_time: authentication.auth_time,
+            amr: authentication.amr,
+            remember_me: session.remember_me,
+            proof: Held::by_session(&session),
+        })
+    }
 
-/// When and how the user of this session signed in.
-async fn session_authentication(
-    auth: &HekatekeyState,
-    session_id: Uuid,
-) -> Result<SessionAuthentication, ApiError> {
-    auth.provider
-        .oidc
-        .session_authentication(session_id)
-        .await
-        .map_err(|e| platform("reading the session's authentication", e))?
-        .ok_or_else(super::unauthorized)
+    /// When the user signed in here. At an identity provider it may have been
+    /// long before, which `auth_time` tells and no session's end counts from.
+    pub(crate) fn since(&self) -> DateTime<Utc> {
+        self.auth_time.max(self.proof.proof().began_at)
+    }
+
+    /// Whether it can still start a session in `org_id`.
+    pub(crate) async fn is_usable(
+        &self,
+        auth: &HekatekeyState,
+        user_id: Uuid,
+        org_id: Uuid,
+    ) -> Result<bool, ApiError> {
+        let lifetimes = &auth.org_settings(org_id).await?.tokens.sessions;
+        let remember_me = lifetimes.remembers(self.remember_me);
+        let limits = lifetimes.session_since(remember_me, self.since(), Utc::now());
+        Ok(limits.is_some() && self.proof.holds(auth, user_id, Some(org_id)).await?)
+    }
+
+    /// 403 unless it can still start a session: under `lifetimes`, and in
+    /// `org_id` if that is there already. Asked before something is done
+    /// that cannot be undone when no session follows.
+    async fn require_usable(
+        &self,
+        auth: &HekatekeyState,
+        user_id: Uuid,
+        org_id: Option<Uuid>,
+        lifetimes: &SessionLifetimes,
+    ) -> Result<(), ApiError> {
+        let remember_me = lifetimes.remembers(self.remember_me);
+        lifetimes
+            .session_since(remember_me, self.since(), Utc::now())
+            .ok_or_else(sign_in_again)?;
+        if self.proof.holds(auth, user_id, org_id).await? {
+            return Ok(());
+        }
+        Err(match org_id {
+            Some(org_id) => refusal(auth, org_id).await?,
+            None => evidence::ended(),
+        })
+    }
 }
 
 /// `body` as JSON with `status`, setting the session cookie.
@@ -570,80 +585,101 @@ pub(super) async fn me_response(
     })
 }
 
-/// A session started for the OpenID Provider, and its cookie.
-pub(crate) struct OidcSession {
+/// With the password of an account made just now.
+async fn first_sign_in(
+    auth: &HekatekeyState,
+    user_id: Uuid,
+    org_id: Uuid,
+) -> Result<SignedIn, ApiError> {
+    let evidence = Evidence::of(auth, user_id).await?;
+    let held = evidence.check(auth, user_id, Some(org_id)).await?;
+    let held = held.ok_or_else(evidence::ended)?;
+    Ok(SignedIn::by_password(None, held))
+}
+
+/// A session just started, and the `Set-Cookie` value that hands it to the
+/// browser.
+pub(crate) struct NewSession {
     pub session_id: Uuid,
     pub cookie: HeaderValue,
 }
 
-/// Start a session for `user_id` in `org_id` that authenticated at
-/// `auth_time` with `amr` (an organization switch keeps the original
-/// authentication's time and methods). `remember_me`: the user asked for it;
-/// it counts only where the organization offers it. The session ends as if
-/// it had started at `auth_time`; a sign-in too old for the organization is
-/// refused.
-pub(crate) async fn start_oidc_session(
+/// Start a session for `user_id` in `org_id`, with that organization's
+/// session lifetime. It ends as if it had started when the user signed in; a
+/// sign-in too old for the organization is refused, and one that has ended
+/// ([`evidence`]).
+pub(crate) async fn start_session(
     auth: &HekatekeyState,
     user_id: Uuid,
     org_id: Uuid,
     client: &ClientContext,
-    auth_time: DateTime<Utc>,
-    amr: &[String],
-    remember_me: bool,
-) -> Result<OidcSession, ApiError> {
+    signed_in: &SignedIn,
+) -> Result<NewSession, ApiError> {
+    if let Some(session) = try_start_session(auth, user_id, org_id, client, signed_in).await? {
+        return Ok(session);
+    }
+    Err(refusal(auth, org_id).await?)
+}
+
+/// Why a sign-in that has ended starts no session in `org_id`.
+async fn refusal(auth: &HekatekeyState, org_id: Uuid) -> Result<ApiError, ApiError> {
+    Ok(if evidence::not_yet(auth, org_id).await? {
+        forbidden("this organization does not accept sign-ins yet")
+    } else {
+        evidence::ended()
+    })
+}
+
+/// [`start_session`], with `None` for a sign-in that has ended.
+pub(crate) async fn try_start_session(
+    auth: &HekatekeyState,
+    user_id: Uuid,
+    org_id: Uuid,
+    client: &ClientContext,
+    signed_in: &SignedIn,
+) -> Result<Option<NewSession>, ApiError> {
     let settings = auth.org_settings(org_id).await?;
     let lifetimes = &settings.tokens.sessions;
-    let remember_me = lifetimes.remembers(remember_me);
+    let remember_me = lifetimes.remembers(signed_in.remember_me);
     let limits = lifetimes
-        .session_since(remember_me, auth_time, Utc::now())
+        .session_since(remember_me, signed_in.since(), Utc::now())
         .ok_or_else(sign_in_again)?;
     // The address comes from `ClientContext`, which only believes a
     // forwarded-for header when the TCP peer is a trusted proxy — see
     // `super::client_ip`.
     let token = SessionToken::generate();
-    let session = auth
-        .sessions
-        .create_session(
-            token.session_id(),
-            user_id,
-            org_id,
-            limits,
-            client.ip_string().as_deref(),
-            client.user_agent.as_deref(),
-        )
-        .await
-        .map_err(|e| platform("starting a session", e))?;
+    let ip_address = client.ip_string();
+    let session = auth.sessions.create_session(session::NewSession {
+        session_id: token.session_id(),
+        user_id,
+        org_id,
+        limits,
+        ip_address: ip_address.as_deref(),
+        user_agent: client.user_agent.as_deref(),
+        proof: signed_in.proof.proof(),
+    });
+    let session = session.await;
+    let Some(session) = session.map_err(|e| platform("starting a session", e))? else {
+        evidence::record_ended(auth, client, user_id, Some(org_id)).await;
+        return Ok(None);
+    };
     auth.provider
         .oidc
-        .set_session_authentication(session.session_id, auth_time, amr)
+        .set_session_authentication(session.session_id, signed_in.auth_time, &signed_in.amr)
         .await
         .map_err(|e| platform("recording the session's authentication", e))?;
-    Ok(OidcSession {
+    Ok(Some(NewSession {
         session_id: session.session_id,
         cookie: session_cookie(
             &settings.auth,
             &token,
             lifetimes.cookie(remember_me).map(|_| limits.max),
         ),
-    })
+    }))
 }
 
 fn sign_in_again() -> ApiError {
-    forbidden("you signed in too long ago for that organization: sign in again")
-}
-
-/// 403 unless a sign-in as old as `authentication` can still start a session
-/// under `lifetimes`.
-fn require_recent_sign_in(
-    lifetimes: &SessionLifetimes,
-    authentication: &SessionAuthentication,
-    remember_me: bool,
-) -> Result<(), ApiError> {
-    let remember_me = lifetimes.remembers(remember_me);
-    lifetimes
-        .session_since(remember_me, authentication.auth_time, Utc::now())
-        .map(|_| ())
-        .ok_or_else(sign_in_again)
+    ApiError::sign_in_again("you signed in too long ago for that organization: sign in again")
 }
 
 /// 404 unless organization `org_id` exists.
@@ -829,15 +865,9 @@ pub async fn signup(
             .metadata(serde_json::json!({ "name": organization_name })),
     )
     .await;
-    let session = start_session(
-        auth,
-        user.user_id,
-        organization.org_id,
-        &client,
-        &password_authentication(None),
-        false,
-    )
-    .await?;
+    let (user_id, org_id) = (user.user_id, organization.org_id);
+    let signed_in = first_sign_in(auth, user_id, org_id).await?;
+    let session = start_session(auth, user_id, org_id, &client, &signed_in).await?;
     crate::ssf::events::session_established(
         auth,
         user.user_id,
@@ -870,7 +900,7 @@ pub async fn signup(
         (status = 200, description = "Signed in", body = MeResponse),
         (status = 202, description = "Password accepted; a second factor is required", body = super::mfa_routes::MfaChallengeResponse),
         (status = 401, description = "Wrong email or password (also a locked account)", body = ErrorResponse),
-        (status = 403, description = "The account belongs to no organization", body = ErrorResponse),
+        (status = 403, description = "The account belongs to no organization; with the code `sign_in_again` the sign-in was ended while it was made", body = ErrorResponse),
         (status = 429, description = "Too many requests from this address; see Retry-After", body = ErrorResponse),
         (status = 503, description = "The rate limiter is unavailable; nothing was checked", body = ErrorResponse),
     )
@@ -889,6 +919,11 @@ pub async fn login(
         return Ok(refused);
     }
     let known = super::sign_in_name::resolve(auth, None, &body.email).await?;
+    let began_at = evidence::begin(auth).await?;
+    let before = match &known {
+        Some(user) => Some(Evidence::of(auth, user.user_id).await?),
+        None => None,
+    };
     let (name, wanted) = (&body.email, body.organization_id);
     let checked =
         login_hardening::check_password(auth, name, known, wanted, &body.password, &client);
@@ -915,20 +950,18 @@ pub async fn login(
         auth.metrics.record_auth_failure("login_failed");
         return Err(login_hardening::wrong_credentials());
     }
-    if let Some(challenge) =
-        super::mfa_routes::begin_mfa_challenge(auth, user.user_id, chosen, &client).await?
-    {
+    // The password may have been replaced while it was being checked.
+    let settled = evidence::settle(auth, &client, user.user_id, chosen, before, began_at);
+    let Some((before, held)) = settled.await? else {
+        return Err(login_hardening::wrong_credentials());
+    };
+    let challenge =
+        super::mfa_routes::begin_mfa_challenge(auth, user.user_id, chosen, &client, &before);
+    if let Some(challenge) = challenge.await? {
         return Ok(challenge);
     }
-    let session = start_session(
-        auth,
-        user.user_id,
-        chosen,
-        &client,
-        &password_authentication(None),
-        false,
-    )
-    .await?;
+    let signed_in = SignedIn::by_password(None, held);
+    let session = start_session(auth, user.user_id, chosen, &client, &signed_in).await?;
     login_hardening::record_sign_in(auth, user.user_id, chosen, &client, "password").await;
     crate::ssf::events::session_established(auth, user.user_id, chosen, session.session_id, None)
         .await;
@@ -1027,7 +1060,7 @@ pub async fn me(
     request_body = SwitchOrganizationRequest,
     responses(
         (status = 200, description = "Switched", body = MeResponse),
-        (status = 403, description = "Not a member of that organization", body = ErrorResponse),
+        (status = 403, description = "Not a member of that organization; with the code `sign_in_again` the session is too old or its sign-ins were ended: accepted after signing in again", body = ErrorResponse),
     )
 )]
 pub async fn switch_organization(
@@ -1038,8 +1071,7 @@ pub async fn switch_organization(
 ) -> Result<Response, ApiError> {
     super::federated::require_direct_sign_in(&state, &user).await?;
     let auth = &state;
-    let authentication = session_authentication(auth, user.session_id).await?;
-    let remembered = remembered(auth, user.session_id).await?;
+    let signed_in = SignedIn::by_session(auth, user.session_id).await?;
     let member = auth
         .orgs
         .get_membership(body.organization_id, user.user_id)
@@ -1048,15 +1080,8 @@ pub async fn switch_organization(
     if !member {
         return Err(forbidden("you are not a member of that organization"));
     }
-    let session = start_session(
-        auth,
-        user.user_id,
-        body.organization_id,
-        &client,
-        &authentication,
-        remembered,
-    )
-    .await?;
+    let org_id = body.organization_id;
+    let session = start_session(auth, user.user_id, org_id, &client, &signed_in).await?;
     let next = crate::saml::logout::Replacement {
         user_id: user.user_id,
         org_id: body.organization_id,
@@ -1118,6 +1143,7 @@ pub async fn change_password(
     if let Some(refused) = login_hardening::enforce_rate_limit(auth, "password", &client).await {
         return Ok(refused);
     }
+    let before = Evidence::of(auth, user.user_id).await?;
     // The account lockout, not a separate counter: a wrong current password
     // here is a password guess like any other.
     let _turn = crate::ldap::password::turn(auth, user.user_id).await?;
@@ -1150,7 +1176,7 @@ pub async fn change_password(
             "the new password must be different from the current one",
         ));
     }
-    crate::ldap::password::set(auth, user.user_id, body.new_password).await?;
+    crate::ldap::password::set(auth, user.user_id, body.new_password, before).await?;
 
     // The password has changed; a failure from here on is a 500 rather than
     // a silent success, because other sessions might still be alive.
@@ -1227,6 +1253,7 @@ pub async fn change_password(
     responses(
         (status = 201, description = "Created and switched to", body = MeResponse),
         (status = 400, description = "Invalid name", body = ErrorResponse),
+        (status = 403, description = "The session is for one organization only; with the code `sign_in_again` the session is too old or its sign-ins were ended: accepted after signing in again", body = ErrorResponse),
     )
 )]
 pub async fn create_organization(
@@ -1237,11 +1264,12 @@ pub async fn create_organization(
 ) -> Result<Response, ApiError> {
     super::federated::require_direct_sign_in(&state, &user).await?;
     let auth = &state;
-    let authentication = session_authentication(auth, user.session_id).await?;
-    let remembered = remembered(auth, user.session_id).await?;
+    let signed_in = SignedIn::by_session(auth, user.session_id).await?;
     let name = validate_name(&body.name, "organization name")?;
     let lifetimes = &auth.global_settings().await?.tokens.sessions;
-    require_recent_sign_in(lifetimes, &authentication, remembered)?;
+    signed_in
+        .require_usable(auth, user.user_id, None, lifetimes)
+        .await?;
     let organization = auth
         .orgs
         .create_organization(&name)
@@ -1261,15 +1289,19 @@ pub async fn create_organization(
         let _ = auth.orgs.delete_organization(organization.org_id).await;
         return Err(platform("adding the organization owner", e));
     }
-    let session = start_session(
-        auth,
-        user.user_id,
-        organization.org_id,
-        &client,
-        &authentication,
-        remembered,
-    )
-    .await?;
+    let org_id = organization.org_id;
+    let started = try_start_session(auth, user.user_id, org_id, &client, &signed_in);
+    let session = match started.await {
+        Ok(Some(session)) => session,
+        // The sign-in ended just now: made again after another one, there
+        // would be two.
+        refused => {
+            if let Err(e) = auth.orgs.delete_organization(org_id).await {
+                tracing::warn!(%org_id, error = %e, "could not undo a new organization");
+            }
+            return Err(refused.err().unwrap_or_else(evidence::ended));
+        }
+    };
     let next = crate::saml::logout::Replacement {
         user_id: user.user_id,
         org_id: organization.org_id,
@@ -1545,8 +1577,7 @@ pub async fn leave_organization(
 ) -> Result<Response, ApiError> {
     let federated = super::federated::is_federated_session(&state, user.session_id).await?;
     let auth = &state;
-    let authentication = session_authentication(auth, user.session_id).await?;
-    let remembered = remembered(auth, user.session_id).await?;
+    let signed_in = SignedIn::by_session(auth, user.session_id).await?;
     let leaving = crate::ssf::events::LeavingMember::read(auth, user.user_id, user.org_id).await;
     auth.orgs
         .remove_member(user.org_id, user.user_id)
@@ -1587,11 +1618,19 @@ pub async fn leave_organization(
             .await?
             .tokens
             .sessions;
-        if require_recent_sign_in(lifetimes, &authentication, remembered).is_ok() {
-            next = Some(first);
+        let org_id = first.organization_id;
+        let usable = signed_in.require_usable(auth, user.user_id, Some(org_id), lifetimes);
+        match usable.await {
+            Ok(()) => {
+                let session =
+                    try_start_session(auth, user.user_id, org_id, &client, &signed_in).await?;
+                next = session.map(|session| (org_id, session));
+            }
+            Err(refused) if refused.status() == StatusCode::FORBIDDEN => {}
+            Err(failed) => return Err(failed),
         }
     }
-    let Some(next) = next else {
+    let Some((org_id, session)) = next else {
         let mut response = StatusCode::NO_CONTENT.into_response();
         response.headers_mut().append(
             header::SET_COOKIE,
@@ -1599,16 +1638,6 @@ pub async fn leave_organization(
         );
         return Ok(response);
     };
-    let org_id = next.organization_id;
-    let session = start_session(
-        auth,
-        user.user_id,
-        org_id,
-        &client,
-        &authentication,
-        remembered,
-    )
-    .await?;
     let me = me_response(auth, user.user_id, org_id).await?;
     Ok(with_session(session, StatusCode::OK, me))
 }
@@ -1882,6 +1911,10 @@ async fn joined(
     .await;
 }
 
+/// The invitation stays open: a client signs its user in and accepts it again.
+const INVITED_SIGN_IN_AGAIN: &str = "your sign-in is too old to accept \
+     this invitation, which is still valid: sign in again and it can be accepted";
+
 /// Accept an invitation and sign in to its organization: as the signed-in
 /// user (whose email must match), with the existing account's password, or
 /// by creating the account with a new password. An existing account with MFA
@@ -1900,7 +1933,7 @@ async fn joined(
         (status = 202, description = "Joined; a second factor is required to sign in", body = super::mfa_routes::MfaChallengeResponse),
         (status = 400, description = "Invalid, expired or already used invitation", body = ErrorResponse),
         (status = 401, description = "Wrong password for the existing account", body = ErrorResponse),
-        (status = 403, description = "Signed in as a different email, or the existing account is disabled", body = ErrorResponse),
+        (status = 403, description = "Signed in as a different email, or the existing account is disabled; with the code `sign_in_again` the sign-in has ended: the invitation is still valid, and is accepted after another one", body = ErrorResponse),
     )
 )]
 pub async fn accept_invitation(
@@ -1923,18 +1956,10 @@ pub async fn accept_invitation(
     }
     let existing = auth.orgs.get_user_by_email(&invitation.email).await.ok();
 
-    let authentication = match &signed_in {
-        Some(current) => session_authentication(auth, current.session_id).await?,
-        None => password_authentication(None),
-    };
-    let remember_me = match &signed_in {
-        Some(current) => remembered(auth, current.session_id).await?,
-        None => false,
-    };
     let lifetimes = &auth.org_settings(invitation.org_id).await?.tokens.sessions;
-    require_recent_sign_in(lifetimes, &authentication, remember_me)?;
-    let user_id = match (signed_in, existing) {
+    let (user_id, signed_in_by) = match (signed_in, existing) {
         (Some(current), _) => {
+            let by_session = SignedIn::by_session(auth, current.session_id).await?;
             let profile = auth
                 .orgs
                 .get_user(current.user_id)
@@ -1947,12 +1972,22 @@ pub async fn accept_invitation(
                     invitation.email
                 )));
             }
+            let usable = by_session.require_usable(
+                auth,
+                current.user_id,
+                Some(invitation.org_id),
+                lifetimes,
+            );
+            usable.await.map_err(|e| match e.code {
+                Some(_) => ApiError::sign_in_again(INVITED_SIGN_IN_AGAIN),
+                None => e,
+            })?;
             auth.provisioner
                 .join_organization_from_invitation(current.user_id, &invitation)
                 .await
                 .map_err(|e| platform("accepting the invitation", e))?;
             joined(auth, &client, &invitation, current.user_id).await;
-            current.user_id
+            (current.user_id, by_session)
         }
         (None, Some(account)) => {
             let password = body
@@ -1966,30 +2001,35 @@ pub async fn accept_invitation(
                 return Ok(refused);
             }
             let (name, org_id) = (&invitation.email, Some(invitation.org_id));
+            let before = Evidence::of(auth, account.user_id).await?;
             let known = Some(account);
             let checked =
                 login_hardening::check_password(auth, name, known, org_id, password, &client);
-            let Some(verified) = checked.await? else {
-                return Err(ApiError::new(
-                    StatusCode::UNAUTHORIZED,
-                    "wrong password".to_string(),
-                ));
+            let wrong = || ApiError::new(StatusCode::UNAUTHORIZED, "wrong password".to_string());
+            let account_id = checked.await?.ok_or_else(wrong)?.user_id;
+            // It may have been replaced while it was being checked.
+            let Some(held) = before.check(auth, account_id, org_id).await? else {
+                evidence::record_ended(auth, &client, account_id, org_id).await;
+                return Err(wrong());
             };
-            let account_id = verified.user_id;
             super::admin_routes::refuse_disabled_account(auth, account_id).await?;
             auth.provisioner
                 .join_organization_from_invitation(account_id, &invitation)
                 .await
                 .map_err(|e| platform("accepting the invitation", e))?;
             joined(auth, &client, &invitation, account_id).await;
-            if let Some(challenge) =
-                super::mfa_routes::begin_mfa_challenge(auth, account_id, invitation.org_id, &client)
-                    .await?
-            {
+            let challenge = super::mfa_routes::begin_mfa_challenge(
+                auth,
+                account_id,
+                invitation.org_id,
+                &client,
+                &before,
+            );
+            if let Some(challenge) = challenge.await? {
                 return Ok(challenge);
             }
             login_hardening::clear_failures(auth, account_id, org_id, Cleared::Password).await;
-            account_id
+            (account_id, SignedIn::by_password(None, held))
         }
         (None, None) => {
             let password = body
@@ -2016,15 +2056,20 @@ pub async fn accept_invitation(
                 .await
                 .map_err(|e| platform("accepting the invitation", e))?;
             joined(auth, &client, &invitation, user.user_id).await;
-            user.user_id
+            let signed_in = first_sign_in(auth, user.user_id, invitation.org_id).await?;
+            (user.user_id, signed_in)
         }
     };
 
+    let org_id = invitation.org_id;
+    // Asked again now that they are a member: a sign-in that ended meanwhile
+    // starts no session, and they sign in again to the organization joined.
+    let session = start_session(auth, user_id, org_id, &client, &signed_in_by).await?;
     if let Some(current) = signed_in {
         let next = crate::saml::logout::Replacement {
             user_id,
             org_id: invitation.org_id,
-            session_id: None,
+            session_id: Some(session.session_id),
         };
         let ended = (current.session_id, current.user_id, current.org_id);
         crate::saml::logout::replaced(auth, ended, next).await;
@@ -2042,15 +2087,6 @@ pub async fn accept_invitation(
             .await;
         }
     }
-    let session = start_session(
-        auth,
-        user_id,
-        invitation.org_id,
-        &client,
-        &authentication,
-        remember_me,
-    )
-    .await?;
     crate::ssf::events::session_established(
         auth,
         user_id,
