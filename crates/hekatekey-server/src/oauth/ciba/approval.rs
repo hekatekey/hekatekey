@@ -73,6 +73,7 @@ pub(super) async fn sign_in_for(
         saml: None,
         // A sign-in only: no code comes of it, nothing pushed.
         pushed_request: None,
+        signed_request: false,
         kc_action: None,
         idp_hint: None,
         fapi_profile: crate::fapi::FapiProfile::None,

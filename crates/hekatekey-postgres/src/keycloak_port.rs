@@ -553,16 +553,29 @@ impl KeycloakStore for PgKeycloakStore {
     }
 
     async fn delete_orphaned_accounts(&self, user_ids: &[Uuid]) -> Result<(), Error> {
+        if user_ids.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // Lock candidate accounts first so concurrent membership or platform-admin
+        // inserts serialize cleanly before evaluating NOT EXISTS.
+        sqlx::query(
+            "SELECT 1 FROM hekatekey_users WHERE user_id = ANY($1) ORDER BY user_id FOR UPDATE",
+        )
+        .bind(user_ids)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
         sqlx::query(
             "DELETE FROM hekatekey_users u WHERE u.user_id = ANY($1) \
              AND NOT EXISTS (SELECT 1 FROM hekatekey_memberships m WHERE m.user_id = u.user_id) \
              AND NOT EXISTS (SELECT 1 FROM hekatekey_platform_admins p WHERE p.user_id = u.user_id)",
         )
         .bind(user_ids)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        Ok(())
+        tx.commit().await.map_err(db_err)
     }
 
     async fn emails_verified(&self, user_ids: &[Uuid]) -> Result<HashMap<Uuid, bool>, Error> {

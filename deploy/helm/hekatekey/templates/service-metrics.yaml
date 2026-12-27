@@ -1,0 +1,19 @@
+{{- if or .Values.metrics.scrape .Values.metrics.serviceMonitor.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ printf "%s-metrics" (include "hekatekey.fullname" .) | trunc 63 | trimSuffix "-" }}
+  labels:
+    {{- include "hekatekey.labels" . | nindent 4 }}
+    app.kubernetes.io/component: metrics
+spec:
+  type: ClusterIP
+  ports:
+    - port: {{ .Values.metrics.port }}
+      targetPort: metrics
+      protocol: TCP
+      name: metrics
+      appProtocol: http
+  selector:
+    {{- include "hekatekey.selectorLabels" . | nindent 4 }}
+{{- end }}

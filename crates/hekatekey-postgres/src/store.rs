@@ -253,6 +253,14 @@ impl OrganizationStore for PgOrganizationStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(db_err)?;
+        sqlx::query(
+            "DELETE FROM hekatekey_oauth_client_policies \
+             WHERE client_id IN (SELECT client_id FROM hekatekey_oauth_clients WHERE org_id = $1)",
+        )
+        .bind(org_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
         // Memberships cascade via the FK in schema.rs.
         let result = sqlx::query("DELETE FROM hekatekey_organizations WHERE org_id = $1")
             .bind(org_id)

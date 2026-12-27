@@ -250,6 +250,10 @@ pub const LOCALIZABLE_FIELDS: [&str; 5] = [
 
 // ── metadata ─────────────────────────────────────────────────────────────
 
+/// Maximum per-client `token_endpoint_auth_signing_max_exp` (24 hours,
+/// matching the deployment assertion lifetime cap).
+pub const MAX_ASSERTION_MAX_EXP_SECONDS: i64 = 86_400;
+
 /// Client metadata, in the wire form registration requests and responses
 /// use. Every field is optional on input; [`validate_metadata`] fills in the
 /// defaults. Unknown members are dropped on parsing ([`ClientMetadata::from_json`]),
@@ -263,6 +267,12 @@ pub struct ClientMetadata {
     pub token_endpoint_auth_method: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_endpoint_auth_signing_alg: Option<String>,
+    /// Maximum lifetime (seconds) of a client authentication JWT (`exp - now`)
+    /// for `private_key_jwt` and `client_secret_jwt` (Keycloak
+    /// `token.endpoint.auth.signing.max.exp`). Only tightens the deployment's
+    /// assertion lifetime cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint_auth_signing_max_exp: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_types: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -670,10 +680,11 @@ impl ClientMetadata {
 }
 
 /// Every metadata member [`ClientMetadata`] understands.
-const KNOWN_MEMBERS: [&str; 56] = [
+const KNOWN_MEMBERS: [&str; 57] = [
     "redirect_uris",
     "token_endpoint_auth_method",
     "token_endpoint_auth_signing_alg",
+    "token_endpoint_auth_signing_max_exp",
     "grant_types",
     "response_types",
     "client_name",

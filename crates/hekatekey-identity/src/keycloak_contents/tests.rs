@@ -213,10 +213,6 @@ fn each_unsupported_part_is_named_without_its_value() {
             "minimum.acr.value",
         ),
         (client(json!({ "notBefore": 1_700_000_000 })), "notBefore"),
-        (
-            client(json!({ "attributes": { "token.endpoint.auth.signing.max.exp": "60" } })),
-            "token.endpoint.auth.signing.max.exp",
-        ),
     ];
     for (body, named) in cases {
         let refused = refused(body);
