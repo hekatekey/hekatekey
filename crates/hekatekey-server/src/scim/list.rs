@@ -14,10 +14,20 @@ use hekatekey_identity::scim::schema::ResourceKind;
 use hekatekey_identity::scim::{ScimError, ScimType};
 use serde_json::Value;
 
+use super::render;
 use super::service::{all_groups, all_users, Ctx};
 
 fn names_password(path: &AttrPath) -> bool {
     path.attr.eq_ignore_ascii_case("password")
+}
+
+fn names_meta_version(path: &AttrPath) -> bool {
+    path.attr.eq_ignore_ascii_case("meta")
+        && (path.sub.is_none()
+            || path
+                .sub
+                .as_deref()
+                .is_some_and(|sub| sub.eq_ignore_ascii_case("version")))
 }
 
 /// Run `query` over the organization's resources of `kinds`.
@@ -37,11 +47,16 @@ pub(crate) async fn run(
         }
         filter.validate(kinds)?;
     }
+    let needs_version_upfront = query
+        .filter
+        .as_ref()
+        .is_some_and(|filter| filter.mentions(&names_meta_version))
+        || query.sort_by.as_ref().is_some_and(names_meta_version);
     let mut resources: Vec<(ResourceKind, Value)> = Vec::new();
     for kind in kinds {
         let rendered = match kind {
-            ResourceKind::User => all_users(ctx).await?,
-            ResourceKind::Group => all_groups(ctx).await?,
+            ResourceKind::User => all_users(ctx, needs_version_upfront).await?,
+            ResourceKind::Group => all_groups(ctx, needs_version_upfront).await?,
         };
         resources.extend(rendered.into_iter().map(|resource| (*kind, resource)));
     }
@@ -58,7 +73,14 @@ pub(crate) async fn run(
     }
     let resources = page
         .into_iter()
-        .map(|(kind, resource)| query.projection.apply(kind, &resource))
+        .map(|(kind, resource)| {
+            let resource = if needs_version_upfront {
+                resource
+            } else {
+                render::with_version(resource).0
+            };
+            query.projection.apply(kind, &resource)
+        })
         .collect();
     Ok(list_response(total, query.start_index, resources))
 }

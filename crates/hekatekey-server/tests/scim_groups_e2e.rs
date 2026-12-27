@@ -332,3 +332,105 @@ async fn groups_created_outside_scim_are_visible_and_sub_groups_protect_their_pa
     assert_eq!(scim.delete(&format!("/Groups/{parent}")).await.status, 204);
     db.cleanup().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn owner_group_membership_is_protected_and_list_etags_match_single_get() {
+    let (scim, db) = scim_setup!("scim_group_owner_bounds");
+    let org = uuid::Uuid::parse_str(&scim.org).unwrap();
+    let owner_id = uuid::Uuid::parse_str(&scim.owner_id).unwrap();
+    let member = scim.user("kim").await;
+    let member_id = member["id"].as_str().unwrap();
+
+    // SCIM token (Admin authority) cannot create a group containing an owner.
+    scim.post(
+        "/Groups",
+        json!({
+            "schemas": [GROUP_SCHEMA],
+            "displayName": "Founders",
+            "members": [{ "value": scim.owner_id }],
+        }),
+    )
+    .await
+    .assert_error(403, None);
+
+    // Create a group containing the owner via the native store.
+    let groups = db.storage().groups;
+    let founders = groups.create_group(org, "Founders", None).await.unwrap();
+    groups
+        .add_group_member(org, founders.group_id, owner_id)
+        .await
+        .unwrap();
+    let path = format!("/Groups/{}", founders.group_id);
+
+    // Lazy list ETag matches single GET, and filtering on meta.version works.
+    let single = scim.get(&path).await;
+    assert_eq!(single.status, 200, "{}", single.text);
+    let version = single.body["meta"]["version"].as_str().unwrap().to_string();
+    let list = scim.get("/Groups").await;
+    assert_eq!(list.status, 200, "{}", list.text);
+    assert_eq!(list.body["Resources"][0]["meta"]["version"], version);
+    let escaped_version = serde_json::to_string(&version).unwrap();
+    let by_version = scim
+        .get(&format!(
+            "/Groups?filter={}",
+            enc(&format!("meta.version eq {escaped_version}"))
+        ))
+        .await;
+    assert_eq!(by_version.body["totalResults"], 1, "{}", by_version.text);
+
+    // Oversized filters via POST /.search are rejected with 400 invalidFilter.
+    let huge_filter = format!(r#"displayName eq "{}""#, "x".repeat(20_000));
+    scim.post(
+        "/Groups/.search",
+        json!({ "schemas": [SEARCH_REQUEST], "filter": huge_filter }),
+    )
+    .await
+    .assert_error(400, Some("invalidFilter"));
+
+    // SCIM token may add/remove regular members and rename while keeping the owner untouched.
+    let added = scim
+        .patch(
+            &path,
+            json!([
+                { "op": "replace", "path": "displayName", "value": "Founders & Staff" },
+                { "op": "add", "path": "members", "value": [{ "value": member_id }] }
+            ]),
+        )
+        .await;
+    assert_eq!(added.status, 200, "{}", added.text);
+    assert_eq!(
+        member_ids(&added.body),
+        sorted(&[scim.owner_id.as_str(), member_id])
+    );
+
+    // SCIM token cannot remove the owner via PATCH or PUT, nor delete the group.
+    scim.patch(
+        &path,
+        json!([{ "op": "remove", "path": format!("members[value eq \"{}\"]", scim.owner_id) }]),
+    )
+    .await
+    .assert_error(403, None);
+    scim.put(
+        &path,
+        json!({
+            "schemas": [GROUP_SCHEMA],
+            "displayName": "Founders & Staff",
+            "members": [{ "value": member_id }],
+        }),
+    )
+    .await
+    .assert_error(403, None);
+    scim.delete(&path).await.assert_error(403, None);
+
+    // Empty group: SCIM token cannot add the owner to it via PATCH either.
+    let other = scim.group("General", &[member_id]).await;
+    let other_path = format!("/Groups/{}", other["id"].as_str().unwrap());
+    scim.patch(
+        &other_path,
+        json!([{ "op": "add", "path": "members", "value": [{ "value": scim.owner_id }] }]),
+    )
+    .await
+    .assert_error(403, None);
+
+    db.cleanup().await;
+}

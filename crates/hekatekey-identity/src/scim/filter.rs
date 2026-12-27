@@ -228,6 +228,11 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ScimError> {
 
 // ── parser ───────────────────────────────────────────────────────────────
 
+/// Longest filter expression accepted, in bytes. `POST /.search` accepts
+/// JSON bodies up to 1 MiB, so without a length cap one request could feed
+/// a large literal into the tokenizer and evaluator.
+pub const MAX_FILTER_BYTES: usize = 16 * 1024;
+
 /// Deepest grouping (`(`, `not (`, `[`) a filter may nest. Parsing,
 /// validation, evaluation and drop all recurse once per level, so an
 /// unbounded depth lets one request overflow the stack and abort the server.
@@ -410,6 +415,11 @@ fn describe(token: &Token) -> String {
 }
 
 fn parse_with(input: &str, in_brackets: bool) -> Result<Filter, ScimError> {
+    if input.len() > MAX_FILTER_BYTES {
+        return Err(ScimError::invalid_filter(format!(
+            "filter exceeds maximum length of {MAX_FILTER_BYTES} bytes"
+        )));
+    }
     let tokens = tokenize(input)?;
     if tokens.is_empty() {
         return Err(ScimError::invalid_filter("empty filter"));
@@ -687,7 +697,213 @@ fn evaluate(filter: &Filter, scope: Scope, node: &Value) -> bool {
     }
 }
 
+/// A [`CompValue`] with its constant string normalizations computed once,
+/// so evaluating a filter across many resources avoids re-running Unicode
+/// preparation and RFC 3339 parsing for every resource.
+#[derive(Clone, Debug)]
+enum PreparedValue {
+    Null,
+    Bool(bool),
+    Number(Option<f64>),
+    String {
+        folded_ci: String,
+        folded_cs: String,
+        parsed_dt: Option<DateTime<FixedOffset>>,
+        parsed_bool: Option<bool>,
+    },
+}
+
+impl PreparedValue {
+    fn from_comp(value: &CompValue) -> Self {
+        match value {
+            CompValue::Null => Self::Null,
+            CompValue::Bool(b) => Self::Bool(*b),
+            CompValue::Number(n) => Self::Number(n.as_f64()),
+            CompValue::String(s) => Self::String {
+                folded_ci: fold(s, false),
+                folded_cs: fold(s, true),
+                parsed_dt: parse_datetime(s),
+                parsed_bool: if s.eq_ignore_ascii_case("true") {
+                    Some(true)
+                } else if s.eq_ignore_ascii_case("false") {
+                    Some(false)
+                } else {
+                    None
+                },
+            },
+        }
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            Self::String { parsed_bool, .. } => *parsed_bool,
+            _ => None,
+        }
+    }
+}
+
+/// A [`Filter`] prepared for repeated evaluation across a collection of
+/// resources (constant comparison operands are folded once).
+#[derive(Clone, Debug)]
+pub struct PreparedFilter {
+    root: PreparedNode,
+}
+
+#[derive(Clone, Debug)]
+enum PreparedNode {
+    Present(AttrPath),
+    Compare(AttrPath, CompareOp, PreparedValue),
+    Complex(AttrPath, Box<PreparedNode>),
+    Not(Box<PreparedNode>),
+    And(Box<PreparedNode>, Box<PreparedNode>),
+    Or(Box<PreparedNode>, Box<PreparedNode>),
+}
+
+impl PreparedNode {
+    fn from_filter(filter: &Filter) -> Self {
+        match filter {
+            Filter::Present(path) => Self::Present(path.clone()),
+            Filter::Compare(path, op, value) => {
+                Self::Compare(path.clone(), *op, PreparedValue::from_comp(value))
+            }
+            Filter::Complex(path, inner) => {
+                Self::Complex(path.clone(), Box::new(Self::from_filter(inner)))
+            }
+            Filter::Not(inner) => Self::Not(Box::new(Self::from_filter(inner))),
+            Filter::And(left, right) => Self::And(
+                Box::new(Self::from_filter(left)),
+                Box::new(Self::from_filter(right)),
+            ),
+            Filter::Or(left, right) => Self::Or(
+                Box::new(Self::from_filter(left)),
+                Box::new(Self::from_filter(right)),
+            ),
+        }
+    }
+}
+
+fn compare_prepared(
+    op: CompareOp,
+    def: Option<&AttrDef>,
+    actual: &Value,
+    expected: &PreparedValue,
+) -> bool {
+    let ty = def.map(|d| d.ty).unwrap_or(AttrType::String);
+    let case_exact = def.is_some_and(|d| d.case_exact);
+    match ty {
+        AttrType::Boolean => match (as_bool(actual), expected.as_bool()) {
+            (Some(a), Some(b)) => op == CompareOp::Eq && a == b,
+            _ => false,
+        },
+        AttrType::Integer | AttrType::Decimal => match (actual.as_f64(), expected) {
+            (Some(a), PreparedValue::Number(Some(b))) => a
+                .partial_cmp(b)
+                .is_some_and(|ordering| ordered(op, ordering)),
+            _ => false,
+        },
+        AttrType::DateTime if !op.is_substring() => {
+            let (
+                Some(a),
+                PreparedValue::String {
+                    parsed_dt: Some(b), ..
+                },
+            ) = (actual.as_str(), expected)
+            else {
+                return false;
+            };
+            match parse_datetime(a) {
+                Some(a) => ordered(op, a.cmp(b)),
+                None => false,
+            }
+        }
+        _ => {
+            let (
+                Some(a),
+                PreparedValue::String {
+                    folded_ci,
+                    folded_cs,
+                    ..
+                },
+            ) = (actual.as_str(), expected)
+            else {
+                return false;
+            };
+            let a = fold(a, case_exact);
+            let b = if case_exact { folded_cs } else { folded_ci };
+            match op {
+                CompareOp::Co => a.contains(b.as_str()),
+                CompareOp::Sw => a.starts_with(b.as_str()),
+                CompareOp::Ew => a.ends_with(b.as_str()),
+                other => ordered(other, a.as_str().cmp(b.as_str())),
+            }
+        }
+    }
+}
+
+fn evaluate_prepared(filter: &PreparedNode, scope: Scope, node: &Value) -> bool {
+    match filter {
+        PreparedNode::And(left, right) => {
+            evaluate_prepared(left, scope, node) && evaluate_prepared(right, scope, node)
+        }
+        PreparedNode::Or(left, right) => {
+            evaluate_prepared(left, scope, node) || evaluate_prepared(right, scope, node)
+        }
+        PreparedNode::Not(inner) => !evaluate_prepared(inner, scope, node),
+        PreparedNode::Present(path) => {
+            let (_, values) = raw_values(node, scope, path);
+            values.iter().any(|value| !is_empty_value(value))
+        }
+        PreparedNode::Complex(path, inner) => {
+            let (def, values) = raw_values(node, scope, path);
+            let Some(def) = def.filter(|def| def.is_complex()) else {
+                return false;
+            };
+            values
+                .into_iter()
+                .filter(|value| value.is_object())
+                .any(|element| evaluate_prepared(inner, Scope::Element(def), element))
+        }
+        PreparedNode::Compare(path, op, expected) => {
+            let Ok((def, values)) = comparable_values(node, scope, path) else {
+                return false;
+            };
+            if matches!(expected, PreparedValue::Null) {
+                let present = values.iter().any(|value| !is_empty_value(value));
+                return match op {
+                    CompareOp::Eq => !present,
+                    CompareOp::Ne => present,
+                    _ => false,
+                };
+            }
+            match op {
+                CompareOp::Ne => !values
+                    .iter()
+                    .any(|value| compare_prepared(CompareOp::Eq, def, value, expected)),
+                op => values
+                    .iter()
+                    .any(|value| compare_prepared(*op, def, value, expected)),
+            }
+        }
+    }
+}
+
+impl PreparedFilter {
+    /// Whether the resource `node` (of type `kind`) matches.
+    pub fn matches(&self, kind: ResourceKind, node: &Value) -> bool {
+        evaluate_prepared(&self.root, Scope::Resource(kind), node)
+    }
+}
+
 impl Filter {
+    /// Prepare this filter for evaluating many resources by normalizing its
+    /// constant comparison operands once.
+    pub fn prepare(&self) -> PreparedFilter {
+        PreparedFilter {
+            root: PreparedNode::from_filter(self),
+        }
+    }
+
     /// Whether the resource `node` (of type `kind`) matches. Call
     /// [`Filter::validate`] first: evaluation itself never fails, and a
     /// comparison the schema does not allow simply does not match.
@@ -1180,6 +1396,51 @@ mod tests {
             r#"((userName eq "a")) and ((title pr) or (nickName pr))"#,
         ] {
             assert_eq!(parse(variant).unwrap(), canonical, "{variant}");
+        }
+    }
+
+    #[test]
+    fn rejects_filters_exceeding_max_bytes() {
+        let huge = format!(r#"userName eq "{}""#, "a".repeat(MAX_FILTER_BYTES));
+        let err = parse(&huge).expect_err("oversized filter must be rejected");
+        assert_eq!(err.status, 400);
+        let err = parse_value_filter(&huge).expect_err("oversized value filter must be rejected");
+        assert_eq!(err.status, 400);
+    }
+
+    #[test]
+    fn prepared_filter_matches_identically_to_filter() {
+        let samples = [
+            serde_json::json!({
+                "userName": "Ünïcödé",
+                "active": true,
+                "meta": { "created": "2026-01-02T03:04:05Z" },
+                "emails": [{ "value": "Work@Example.COM", "type": "work" }]
+            }),
+            serde_json::json!({
+                "userName": "other",
+                "active": false,
+                "meta": { "created": "2025-01-01T00:00:00Z" },
+                "emails": [{ "value": "home@example.com", "type": "home" }]
+            }),
+        ];
+        for expr in [
+            r#"userName eq "ünïcödé""#,
+            r#"userName co "NÏC""#,
+            r#"active eq true"#,
+            r#"meta.created gt "2025-06-01T00:00:00Z""#,
+            r#"emails[type eq "work" and value ew "@example.com"]"#,
+            r#"not (userName eq "other")"#,
+        ] {
+            let filter = parse(expr).unwrap();
+            let prepared = filter.prepare();
+            for sample in &samples {
+                assert_eq!(
+                    prepared.matches(ResourceKind::User, sample),
+                    filter.matches(ResourceKind::User, sample),
+                    "mismatch for {expr} on {sample}"
+                );
+            }
         }
     }
 }
