@@ -340,7 +340,6 @@ const CLIENT_ATTRIBUTES: Inert = &[
         "standard.token.exchange.enableRefreshRequestedTokenType",
         &["\"\"", "\"NO\""],
     ),
-    ("token.endpoint.auth.signing.max.exp", EMPTY),
     ("token.response.type.bearer.lower-case", OFF),
 ];
 
