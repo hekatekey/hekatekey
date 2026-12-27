@@ -41,6 +41,7 @@ use super::error::ScimError;
 use super::filter::{CompValue, CompareOp, Filter};
 use super::path::{AttrPath, PatchPath};
 use super::precis::fold;
+use super::resource::check_value_count;
 use super::schema::{resolve, AttrDef, AttrType, Mutability, Resolved, ResourceKind};
 use super::PATCH_OP_SCHEMA;
 
@@ -48,6 +49,37 @@ use super::PATCH_OP_SCHEMA;
 /// or a key of an object value, each. Adding or removing many values takes
 /// one operation.
 pub const MAX_PATCH_TARGETS: usize = 256;
+
+/// Most memory one request may fill by giving a value to many elements.
+const MAX_COPIED_BYTES: usize = 8 * 1024 * 1024;
+
+/// What is left of [`MAX_COPIED_BYTES`].
+struct Room(usize);
+
+impl Room {
+    /// Take what `count` copies of `value` fill.
+    fn take(&mut self, count: usize, value: &Value) -> Result<(), ScimError> {
+        let left = self.0.checked_sub(count.saturating_mul(size_of(value)));
+        self.0 = left.ok_or_else(|| {
+            ScimError::payload_too_large("a PATCH gives too large a value to too many elements")
+        })?;
+        Ok(())
+    }
+}
+
+/// About how much memory `value` fills.
+fn size_of(value: &Value) -> usize {
+    let inner = match value {
+        Value::String(text) => text.len(),
+        Value::Array(items) => items.iter().map(size_of).sum(),
+        Value::Object(object) => object
+            .iter()
+            .map(|(key, value)| std::mem::size_of::<String>() + key.len() + size_of(value))
+            .sum(),
+        _ => 0,
+    };
+    std::mem::size_of::<Value>() + inner
+}
 
 /// `add`, `remove` or `replace`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,14 +212,18 @@ pub fn apply(
     if !resource.is_object() {
         return Err(ScimError::internal());
     }
+    let mut room = Room(MAX_COPIED_BYTES);
     for operation in operations {
         match &operation.path {
-            Some(path) => apply_at(kind, resource, operation.op, path, operation.value.as_ref())?,
+            Some(path) => {
+                let value = operation.value.as_ref();
+                apply_at(kind, resource, operation.op, path, value, &mut room)?;
+            }
             None => {
                 let value = operation.value.as_ref().ok_or_else(|| {
                     ScimError::invalid_value("add and replace operations need a \"value\"")
                 })?;
-                apply_without_path(kind, resource, operation.op, value)?;
+                apply_without_path(kind, resource, operation.op, value, &mut room)?;
             }
         }
     }
@@ -200,6 +236,7 @@ fn apply_without_path(
     resource: &mut Value,
     op: OpKind,
     value: &Value,
+    room: &mut Room,
 ) -> Result<(), ScimError> {
     let object = value.as_object().ok_or_else(|| {
         ScimError::invalid_value("without a path, \"value\" must be an object of attributes")
@@ -215,7 +252,7 @@ fn apply_without_path(
             return Err(ScimError::mutability("id is read-only"));
         }
         if key.eq_ignore_ascii_case(kind.schema().id) {
-            apply_without_path(kind, resource, op, item)?;
+            apply_without_path(kind, resource, op, item, room)?;
             continue;
         }
         let attr = AttrPath::parse(key)
@@ -225,7 +262,7 @@ fn apply_without_path(
             filter: None,
             sub: None,
         };
-        apply_at(kind, resource, op, &path, Some(item))?;
+        apply_at(kind, resource, op, &path, Some(item), room)?;
     }
     Ok(())
 }
@@ -443,9 +480,10 @@ fn apply_at(
     op: OpKind,
     path: &PatchPath,
     value: Option<&Value>,
+    room: &mut Room,
 ) -> Result<(), ScimError> {
     if path.attr.is_schema_only() {
-        return apply_extension_object(kind, resource, op, path, value);
+        return apply_extension_object(kind, resource, op, path, value, room);
     }
 
     let target = resolve_target(kind, path)?;
@@ -456,11 +494,15 @@ fn apply_at(
     let value = value.ok_or_else(|| ScimError::invalid_value("the operation needs a value"))?;
     let root = container(resource, target.container, true).ok_or_else(ScimError::internal)?;
 
-    match op {
-        OpKind::Add => apply_add(root, &target, path.filter.as_ref(), value),
-        OpKind::Replace => apply_replace(root, &target, path.filter.as_ref(), value),
+    let changed = match op {
+        OpKind::Add => apply_add(root, &target, path.filter.as_ref(), value, room),
+        OpKind::Replace => apply_replace(root, &target, path.filter.as_ref(), value, room),
         OpKind::Remove => Ok(()),
+    };
+    if let Some(Value::Array(items)) = root.get(target.attr.name) {
+        check_value_count(kind, target.attr, items.len())?;
     }
+    changed
 }
 
 /// Apply an operation targeting a bare extension URN (the whole extension object).
@@ -470,6 +512,7 @@ fn apply_extension_object(
     op: OpKind,
     path: &PatchPath,
     value: Option<&Value>,
+    room: &mut Room,
 ) -> Result<(), ScimError> {
     let urn = path.attr.schema.as_deref().unwrap_or_default();
     let extension = kind.extension(urn).ok_or_else(|| {
@@ -500,7 +543,7 @@ fn apply_extension_object(
             filter: None,
             sub: None,
         };
-        apply_at(kind, resource, op, &inner, Some(item))?;
+        apply_at(kind, resource, op, &inner, Some(item), room)?;
     }
     Ok(())
 }
@@ -555,12 +598,13 @@ fn apply_add(
     target: &ResolvedTarget,
     filter: Option<&Filter>,
     value: &Value,
+    room: &mut Room,
 ) -> Result<(), ScimError> {
     if let Some(filter) = filter {
-        return apply_filtered(root, OpKind::Add, target, filter, value);
+        return apply_filtered(root, OpKind::Add, target, filter, value, room);
     }
     if let Some(sub) = target.sub {
-        return apply_sub_attribute(root, target.attr, sub, value);
+        return apply_sub_attribute(root, target.attr, sub, value, room);
     }
     if target.attr.multi_valued {
         return add_multi_valued(root, target.attr, value);
@@ -576,12 +620,13 @@ fn apply_replace(
     target: &ResolvedTarget,
     filter: Option<&Filter>,
     value: &Value,
+    room: &mut Room,
 ) -> Result<(), ScimError> {
     if let Some(filter) = filter {
-        return apply_filtered(root, OpKind::Replace, target, filter, value);
+        return apply_filtered(root, OpKind::Replace, target, filter, value, room);
     }
     if let Some(sub) = target.sub {
-        return apply_sub_attribute(root, target.attr, sub, value);
+        return apply_sub_attribute(root, target.attr, sub, value, room);
     }
     if target.attr.multi_valued {
         return replace_multi_valued(root, target.attr, value);
@@ -599,6 +644,7 @@ fn apply_filtered(
     target: &ResolvedTarget,
     filter: &Filter,
     value: &Value,
+    room: &mut Room,
 ) -> Result<(), ScimError> {
     let items = ensure_array_mut(root, target.attr.name)?;
     let matching: Vec<usize> = items
@@ -617,6 +663,7 @@ fn apply_filtered(
         return create_filtered_element(items, target.attr, target.sub, filter, value);
     }
 
+    room.take(matching.len(), value)?;
     let mut primaries = Vec::new();
     for index in matching {
         let element = items[index]
@@ -692,7 +739,9 @@ fn apply_sub_attribute(
     attr: &AttrDef,
     sub: &AttrDef,
     value: &Value,
+    room: &mut Room,
 ) -> Result<(), ScimError> {
+    let label = format!("{}.{}", attr.name, sub.name);
     if attr.multi_valued {
         // Every existing value (or a new one when there is none).
         let items = ensure_array_mut(root, attr.name)?;
@@ -702,13 +751,14 @@ fn apply_sub_attribute(
             items.push(Value::Object(created));
             return Ok(());
         }
+        room.take(items.len(), value)?;
         for item in items.iter_mut().filter_map(Value::as_object_mut) {
+            check_immutable(item.get(sub.name), sub, value, &label)?;
             item.insert(sub.name.to_string(), value.clone());
         }
         return Ok(());
     }
     let object = ensure_object_mut(root, attr.name)?;
-    let label = format!("{}.{}", attr.name, sub.name);
     check_immutable(object.get(sub.name), sub, value, &label)?;
     object.insert(sub.name.to_string(), value.clone());
     Ok(())
@@ -995,6 +1045,61 @@ mod tests {
             "active": true,
             "meta": { "resourceType": "User" }
         })
+    }
+
+    #[test]
+    fn a_value_is_not_copied_without_end() {
+        let member = |n: usize| json!({ "value": n.to_string() });
+        let members: Vec<Value> = (0..20_000).map(member).collect();
+        let group = json!({ "displayName": "g", "members": members });
+        let patched = |operations: Value| {
+            let body = json!({ "schemas": [PATCH_OP_SCHEMA], "Operations": operations });
+            let mut copy = group.clone();
+            apply(ResourceKind::Group, &mut copy, &parse_request(&body)?)?;
+            Ok::<_, ScimError>(copy)
+        };
+        let long = "x".repeat(10_000);
+        for (path, value) in [
+            ("members.type", json!(long)),
+            ("members[value pr].type", json!(long)),
+            ("members[value pr]", json!({ "other": long })),
+        ] {
+            let operation = json!({ "op": "replace", "path": path, "value": value });
+            let refused = patched(json!([operation])).unwrap_err();
+            assert_eq!(refused.status, 413, "{path}");
+        }
+        // Many operations have no more room than one.
+        let some = |n: usize| {
+            let value = json!({ format!("other{n}"): "x".repeat(100) });
+            json!({ "op": "replace", "path": "members[value pr]", "value": value })
+        };
+        assert!(patched(json!([some(0)])).is_ok());
+        let many: Vec<Value> = (0..50).map(some).collect();
+        assert_eq!(patched(json!(many)).unwrap_err().status, 413);
+
+        let typed = json!([{ "op": "replace", "path": "members.type", "value": "User" }]);
+        let typed = patched(typed).unwrap();
+        assert_eq!(typed["members"][19_999]["type"], "User");
+        let renamed = json!([{ "op": "replace", "path": "members.value", "value": "1" }]);
+        let refused = patched(renamed).unwrap_err();
+        assert_eq!(refused.scim_type, Some(ScimType::Mutability));
+    }
+
+    #[test]
+    fn a_user_never_has_more_values_than_it_may_keep() {
+        let emails: Vec<Value> = (0..1001)
+            .map(|n| json!({ "value": n.to_string() }))
+            .collect();
+        for op in ["add", "replace"] {
+            let refused = patch(
+                &user(),
+                json!([
+                    { "op": op, "path": "emails", "value": emails },
+                    { "op": "remove", "path": "emails" }
+                ]),
+            );
+            assert_eq!(refused.unwrap_err().scim_type, Some(ScimType::InvalidValue));
+        }
     }
 
     fn patch(resource: &Value, operations: Value) -> Result<Value, ScimError> {

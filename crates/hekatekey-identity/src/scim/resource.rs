@@ -179,12 +179,7 @@ fn normalize_value(
         Value::Array(items) => items.iter().collect(),
         other => vec![other],
     };
-    if kind == ResourceKind::User && items.len() > MAX_USER_VALUES {
-        return Err(ScimError::invalid_value(format!(
-            "{} has at most {MAX_USER_VALUES} values",
-            def.name
-        )));
-    }
+    check_value_count(kind, def, items.len())?;
     let mut out: Vec<Value> = Vec::new();
     let mut positions: HashMap<Identity, usize> = HashMap::new();
     for item in items {
@@ -219,6 +214,21 @@ fn normalize_value(
 /// Most values of one attribute of a User. A Group has as many members as
 /// it has.
 const MAX_USER_VALUES: usize = 1000;
+
+/// Refuse more values of `def` than a `kind` may have.
+pub(super) fn check_value_count(
+    kind: ResourceKind,
+    def: &AttrDef,
+    count: usize,
+) -> Result<(), ScimError> {
+    if kind == ResourceKind::User && count > MAX_USER_VALUES {
+        return Err(ScimError::invalid_value(format!(
+            "{} has at most {MAX_USER_VALUES} values",
+            def.name
+        )));
+    }
+    Ok(())
+}
 
 /// Two values of one multi-valued attribute are the same when their
 /// `value` (compared per its case exactness) and `type` agree, or, for
