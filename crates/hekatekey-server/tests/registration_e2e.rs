@@ -9,10 +9,11 @@
 use hekatekey_server::testing;
 
 use hekatekey_identity::jose::{JwsAlgorithm, JwsSigningKey};
+use hekatekey_identity::storage::SettingsScope;
 use reqwest::header::{HeaderMap, ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, WWW_AUTHENTICATE};
 use serde_json::{json, Value};
 use testing::tls::{Route, TestHttps};
-use testing::{isolated_pool, spawn, spawn_with_fetcher, App};
+use testing::{database, spawn, spawn_with_fetcher, App, Stored as _};
 
 const ISSUER: &str = "https://issuer.example.test";
 const PASSWORD: &str = "correct horse battery staple";
@@ -94,10 +95,10 @@ fn issuer_patch() -> Value {
 // req: rfc7591-3-a, rfc7591-3-c, rfc7591-3.2.1-a, rfc7591-3.2.1-b, rfc7591-3.2.1-e, rfc7591-3.2.1-f, rfc7591-3.2.1-g, rfc7591-2-o, rfc7591-2-a, oidc-registration-3-a, oidc-registration-3-e, oidc-registration-3.2-b, oidc-registration-3.2-c, oidc-registration-3.2-d, oidc-registration-3.2-e, oidc-registration-3.2-h, oidc-registration-3.2-i, oidc-registration-3.2-j, oidc-registration-3.2-k, rfc7592-3-a, rfc7592-3-b, rfc7592-3-c, rfc7592-7-d, rfc7592-7-e, rfc7592-7-f, oidc-registration-4.1-a, oidc-registration-4.1-b, oidc-registration-4.1-c, oidc-registration-4-a
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_registers_with_an_initial_access_token() {
-    let Some((pool, db)) = isolated_pool("register").await else {
+    let Some(db) = database("register").await else {
         return;
     };
-    let app = spawn(&pool, issuer_patch()).await;
+    let app = spawn(&db, issuer_patch()).await;
     let (owner, org) = owner(&app, "ada@example.com").await;
 
     // The default policy wants an initial access token.
@@ -158,10 +159,10 @@ async fn a_client_registers_with_an_initial_access_token() {
 // req: rfc7591-3.2.2-a, rfc7591-3.2.2-c, rfc7591-3.2.2-d, oidc-registration-3.3-b, oidc-registration-7-a, rfc7591-3.2.2-b, oidc-registration-3.3-a
 #[tokio::test(flavor = "multi_thread")]
 async fn invalid_metadata_is_refused_with_the_rfc_7591_codes_and_nothing_is_kept() {
-    let Some((pool, db)) = isolated_pool("register_errors").await else {
+    let Some(db) = database("register_errors").await else {
         return;
     };
-    let app = spawn(&pool, issuer_patch()).await;
+    let app = spawn(&db, issuer_patch()).await;
     let (owner, org) = owner(&app, "ada@example.com").await;
     let token = initial_token(&app, &owner, &org, json!({})).await;
     for (body, code) in [
@@ -206,10 +207,10 @@ async fn invalid_metadata_is_refused_with_the_rfc_7591_codes_and_nothing_is_kept
 // req: rfc7591-3.2.1-c, rfc7591-3.2.1-d, oidc-registration-3.2-f, oidc-registration-3.2-g, rfc7591-5-o
 #[tokio::test(flavor = "multi_thread")]
 async fn every_registration_gets_its_own_id_and_secret() {
-    let Some((pool, db)) = isolated_pool("register_unique").await else {
+    let Some(db) = database("register_unique").await else {
         return;
     };
-    let app = spawn(&pool, issuer_patch()).await;
+    let app = spawn(&db, issuer_patch()).await;
     let (owner, org) = owner(&app, "ada@example.com").await;
     let token = initial_token(&app, &owner, &org, json!({})).await;
     let mut ids = std::collections::HashSet::new();
@@ -226,13 +227,13 @@ async fn every_registration_gets_its_own_id_and_secret() {
 // req: rfc7591-3-d, oidc-registration-3-c, rfc7591-3-e, oidc-registration-3-d
 #[tokio::test(flavor = "multi_thread")]
 async fn open_registration_is_a_policy_and_is_rate_limited() {
-    let Some((pool, db)) = isolated_pool("register_open").await else {
+    let Some(db) = database("register_open").await else {
         return;
     };
-    let app = spawn(&pool, issuer_patch()).await;
+    let app = spawn(&db, issuer_patch()).await;
     let (owner, org) = owner(&app, "ada@example.com").await;
     testing::store_settings(
-        &pool,
+        &db,
         &json!({
             "issuer": ISSUER,
             "scopeCatalog": ["reports:read", "reports:write"],
@@ -259,13 +260,13 @@ async fn open_registration_is_a_policy_and_is_rate_limited() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn open_registration_refuses_non_interactive_grants() {
-    let Some((pool, db)) = isolated_pool("register_open_grants").await else {
+    let Some(db) = database("register_open_grants").await else {
         return;
     };
-    let app = spawn(&pool, issuer_patch()).await;
+    let app = spawn(&db, issuer_patch()).await;
     let (owner, org) = owner(&app, "ada@example.com").await;
     testing::store_settings(
-        &pool,
+        &db,
         &json!({
             "issuer": ISSUER,
             "scopeCatalog": ["reports:read", "reports:write"],
@@ -322,9 +323,10 @@ async fn open_registration_refuses_non_interactive_grants() {
 
     // Switching the organization off open registration does not let an
     // existing dynamic client add non-interactive grants via PUT either.
-    hekatekey_postgres::PgSettingsStore::new(pool.clone())
+    db.storage()
+        .settings
         .put(
-            hekatekey_postgres::SettingsScope::Organization(org.parse().unwrap()),
+            SettingsScope::Organization(org.parse().unwrap()),
             &json!({ "registrationPolicy": "initial-access-token" }),
             None,
         )
@@ -404,15 +406,16 @@ async fn open_registration_refuses_non_interactive_grants() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_organization_can_disable_registration() {
-    let Some((pool, db)) = isolated_pool("register_disabled").await else {
+    let Some(db) = database("register_disabled").await else {
         return;
     };
-    let app = spawn(&pool, issuer_patch()).await;
+    let app = spawn(&db, issuer_patch()).await;
     let (owner, org) = owner(&app, "ada@example.com").await;
     let token = initial_token(&app, &owner, &org, json!({})).await;
-    hekatekey_postgres::PgSettingsStore::new(pool.clone())
+    db.storage()
+        .settings
         .put(
-            hekatekey_postgres::SettingsScope::Organization(org.parse().unwrap()),
+            SettingsScope::Organization(org.parse().unwrap()),
             &json!({ "registrationPolicy": "disabled" }),
             None,
         )
@@ -427,12 +430,12 @@ async fn an_organization_can_disable_registration() {
 // req: rfc7591-2-q, rfc7591-3.1.1-b, rfc7591-3.2.1-i, rfc7591-5-l, rfc7591-2.3-a
 #[tokio::test(flavor = "multi_thread")]
 async fn a_trusted_software_statement_wins_over_the_body() {
-    let Some((pool, db)) = isolated_pool("register_statement").await else {
+    let Some(db) = database("register_statement").await else {
         return;
     };
     let vendor = JwsSigningKey::generate_ec(JwsAlgorithm::Es256).unwrap();
     let app = spawn(
-        &pool,
+        &db,
         json!({ "issuer": ISSUER, "clients": { "registration": {
             "softwareStatementIssuers": [{
                 "issuer": "https://vendor.example",
@@ -477,7 +480,7 @@ async fn a_trusted_software_statement_wins_over_the_body() {
 // req: oidc-registration-5-b, oidc-registration-5-c, oidc-registration-5-a
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sector_identifier_is_fetched_and_must_list_every_redirect_uri() {
-    let Some((pool, db)) = isolated_pool("register_sector").await else {
+    let Some(db) = database("register_sector").await else {
         return;
     };
     let web = TestHttps::start().await;
@@ -488,7 +491,7 @@ async fn a_sector_identifier_is_fetched_and_must_list_every_redirect_uri() {
             "https://b.example.com/cb"
         ])),
     );
-    let app = spawn_with_fetcher(&pool, issuer_patch(), web.fetcher()).await;
+    let app = spawn_with_fetcher(&db, issuer_patch(), web.fetcher()).await;
     let (owner, org) = owner(&app, "ada@example.com").await;
     let token = initial_token(&app, &owner, &org, json!({})).await;
     let body = json!({
@@ -516,10 +519,10 @@ async fn a_sector_identifier_is_fetched_and_must_list_every_redirect_uri() {
 // req: oidc-registration-3-b, oidc-registration-4-c
 #[tokio::test(flavor = "multi_thread")]
 async fn the_registration_endpoints_answer_cors() {
-    let Some((pool, db)) = isolated_pool("register_cors").await else {
+    let Some(db) = database("register_cors").await else {
         return;
     };
-    let app = spawn(&pool, issuer_patch()).await;
+    let app = spawn(&db, issuer_patch()).await;
     let preflight = reqwest::Client::new()
         .request(reqwest::Method::OPTIONS, app.url("/oauth/register"))
         .header("origin", "https://app.example.com")
@@ -567,10 +570,10 @@ fn with_token(token: &str) -> reqwest::Client {
 // req: rfc7592-2-c, rfc7592-2.1-a, rfc7592-2.1-c, rfc7592-7-a, rfc7592-5-e, oidc-registration-4-b, oidc-registration-4.2-a, oidc-registration-4.3-a, oidc-registration-4.3-b, oidc-registration-4.3-c
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_reads_its_registration_with_its_registration_access_token() {
-    let Some((pool, db)) = isolated_pool("register_read").await else {
+    let Some(db) = database("register_read").await else {
         return;
     };
-    let app = spawn(&pool, issuer_patch()).await;
+    let app = spawn(&db, issuer_patch()).await;
     let (info, _) = registered(&app).await;
     let uri = info["registration_client_uri"]
         .as_str()
@@ -603,10 +606,10 @@ async fn a_client_reads_its_registration_with_its_registration_access_token() {
 // req: rfc7592-2.1-d, rfc7592-2.1-e, rfc7592-2.1-g, rfc7592-7-g, oidc-registration-4.1-d, oidc-registration-4.4-a, oidc-registration-4.4-b, oidc-registration-4.4-c, oidc-registration-4.4-d
 #[tokio::test(flavor = "multi_thread")]
 async fn the_configuration_endpoint_matches_the_token_to_the_client() {
-    let Some((pool, db)) = isolated_pool("register_scope").await else {
+    let Some(db) = database("register_scope").await else {
         return;
     };
-    let app = spawn(&pool, issuer_patch()).await;
+    let app = spawn(&db, issuer_patch()).await;
     let (a, owner) = registered(&app).await;
     let org_token = {
         let (_, _, me) = call(owner.get(app.url("/auth/me"))).await;
@@ -639,13 +642,42 @@ async fn the_configuration_endpoint_matches_the_token_to_the_client() {
     db.cleanup().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disabled_clients_registration_is_an_administrators_to_change() {
+    let Some(db) = database("register_disabled").await else {
+        return;
+    };
+    let app = spawn(&db, issuer_patch()).await;
+    let (info, _owner) = registered(&app).await;
+    let id = info["client_id"].as_str().unwrap();
+    let api = with_token(info["registration_access_token"].as_str().unwrap());
+    let url = app.url(&format!("/oauth/register/{id}"));
+    let mut replacement = web_client();
+    replacement["client_id"] = json!(id);
+    let clients = db.storage().oauth_clients;
+    clients.set_enabled(id, false).await.unwrap();
+    for request in [
+        api.get(&url),
+        api.put(&url).json(&replacement),
+        api.delete(&url),
+    ] {
+        let (status, _, error) = call(request).await;
+        assert_eq!(status, 403, "{error}");
+        assert_eq!(error["error"], "access_denied");
+    }
+    clients.set_enabled(id, true).await.unwrap();
+    let (status, _, read) = call(api.get(&url)).await;
+    assert_eq!(status, 200, "{read}");
+    db.cleanup().await;
+}
+
 // req: rfc7592-5-a, rfc7592-2.2-a, rfc7592-2.2-b, rfc7592-2.2-c, rfc7592-2.2-e, rfc7592-2.2-f, rfc7592-2.2-g, rfc7592-2.2-h, rfc7592-2.2-i, rfc7592-2.2-j, rfc7592-2.2-k, rfc7592-2.2-l, rfc7592-2.2-m
 #[tokio::test(flavor = "multi_thread")]
 async fn an_update_replaces_the_registration() {
-    let Some((pool, db)) = isolated_pool("register_update").await else {
+    let Some(db) = database("register_update").await else {
         return;
     };
-    let app = spawn(&pool, issuer_patch()).await;
+    let app = spawn(&db, issuer_patch()).await;
     let (info, owner) = registered(&app).await;
     let id = info["client_id"].as_str().unwrap();
     let rat = info["registration_access_token"].as_str().unwrap();
@@ -740,10 +772,10 @@ async fn an_update_replaces_the_registration() {
 // req: rfc7592-2.1-f, rfc7592-2.3-a, rfc7592-2.3-c, rfc7592-2.3-e, rfc7592-2.3-f, rfc7592-2.3-g, rfc7592-5-f, rfc7592-5-g, rfc7592-2-b, rfc7592-2.3-b
 #[tokio::test(flavor = "multi_thread")]
 async fn deleting_a_client_invalidates_everything_about_it() {
-    let Some((pool, db)) = isolated_pool("register_delete").await else {
+    let Some(db) = database("register_delete").await else {
         return;
     };
-    let app = spawn(&pool, issuer_patch()).await;
+    let app = spawn(&db, issuer_patch()).await;
     let (owner, org) = owner(&app, "ada@example.com").await;
     let iat = initial_token(&app, &owner, &org, json!({})).await;
     let (status, _, info) = register(
@@ -815,10 +847,10 @@ async fn deleting_a_client_invalidates_everything_about_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn initial_access_tokens_expire_and_can_be_single_use_or_revoked() {
-    let Some((pool, db)) = isolated_pool("register_iat").await else {
+    let Some(db) = database("register_iat").await else {
         return;
     };
-    let app = spawn(&pool, issuer_patch()).await;
+    let app = spawn(&db, issuer_patch()).await;
     let (owner, org) = owner(&app, "ada@example.com").await;
     let once = initial_token(&app, &owner, &org, json!({"maxUses": 1})).await;
     assert_eq!(register(&app, Some(&once), &web_client()).await.0, 201);
@@ -851,10 +883,10 @@ async fn initial_access_tokens_expire_and_can_be_single_use_or_revoked() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn administrators_manage_clients_and_every_change_is_audited() {
-    let Some((pool, db)) = isolated_pool("clients_admin").await else {
+    let Some(db) = database("clients_admin").await else {
         return;
     };
-    let app = spawn(&pool, issuer_patch()).await;
+    let app = spawn(&db, issuer_patch()).await;
     let (owner, org) = owner(&app, "ada@example.com").await;
     let base = app.url(&format!("/admin/organizations/{org}/clients"));
     let (status, _, created) = call(owner.post(&base).json(&json!({

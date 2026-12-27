@@ -239,7 +239,7 @@ async fn polling_acknowledges_records_errors_and_pages() {
         DeliveryMethod::Poll,
     )
     .await;
-    for i in 0..3 {
+    for i in 0..4 {
         sink.emit(revoked(org, &format!("u{i}@a.test")))
             .await
             .unwrap();
@@ -261,16 +261,37 @@ async fn polling_acknowledges_records_errors_and_pages() {
     let (again, _) = store.poll(&s.stream_id, &[], &[], 2).await.unwrap();
     assert_eq!(again[0].jti, first[0].jti);
     assert_eq!(again[0].set_jwt, first[0].set_jwt);
-    // Ack one, report an error on the other: both leave the queue.
+    // Ack one, report an error on others: they leave the queue, each with
+    // its own reason.
+    let (all, _) = store.poll(&s.stream_id, &[], &[], 10).await.unwrap();
     let (rest, more) = store
         .poll(
             &s.stream_id,
             &[first[0].jti.clone()],
-            &[(first[1].jti.clone(), "invalid_key".into())],
+            &[
+                (first[1].jti.clone(), "invalid_key".into()),
+                (all[2].jti.clone(), "invalid_issuer".into()),
+                ("unknown".into(), "invalid_audience".into()),
+            ],
             10,
         )
         .await
         .unwrap();
+    let recorded: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT jti, status, last_error FROM hekatekey_ssf_deliveries \
+         WHERE last_error IS NOT NULL ORDER BY seq",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let failed = |jti: &str, error: &str| (jti.to_string(), "failed".into(), error.to_string());
+    assert_eq!(
+        recorded,
+        [
+            failed(&first[1].jti, "invalid_key"),
+            failed(&all[2].jti, "invalid_issuer"),
+        ]
+    );
     assert_eq!(rest.len(), 1);
     assert!(!more);
     // maxEvents 0 only acknowledges.

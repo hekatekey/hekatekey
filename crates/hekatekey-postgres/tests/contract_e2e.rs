@@ -11,6 +11,7 @@ use hekatekey_storage_contract::keycloak_sessions::KeycloakSessionStores;
 use hekatekey_storage_contract::logout::LogoutStores;
 use hekatekey_storage_contract::pages::PagesStores;
 use hekatekey_storage_contract::saml::{SamlSessionStores, SamlStores};
+use hekatekey_storage_contract::webauthn::WebAuthnStores;
 use hekatekey_storage_contract::{DirectoryStores, MemberNameStores, Stores};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
@@ -102,6 +103,15 @@ async fn open_saml_sessions() -> Option<(SamlSessionStores, TestDb)> {
     Some((storage.into(), db))
 }
 
+async fn open_webauthn() -> Option<(WebAuthnStores, TestDb)> {
+    let (storage, db) = scratch().await?;
+    let stores = WebAuthnStores {
+        orgs: storage.orgs,
+        webauthn: storage.webauthn,
+    };
+    Some((stores, db))
+}
+
 async fn open_broker() -> Option<(BrokerStores, TestDb)> {
     let (storage, db) = scratch().await?;
     Some((storage.into(), db))
@@ -182,6 +192,7 @@ hekatekey_storage_contract::pages_contract!(open_pages);
 hekatekey_storage_contract::saml_contract!(open_saml);
 hekatekey_storage_contract::saml_keycloak_contract!(open_saml);
 hekatekey_storage_contract::saml_session_contract!(open_saml_sessions);
+hekatekey_storage_contract::webauthn_contract!(open_webauthn);
 hekatekey_storage_contract::broker_contract!(open_broker);
 
 /// Over what is there, two groups of one name included.

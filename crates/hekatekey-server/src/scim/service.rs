@@ -4,6 +4,7 @@
 //! and — when a member is deactivated or removed — the end of their
 //! sessions, refresh-token families and access tokens in the organization.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::http::StatusCode;
@@ -860,6 +861,7 @@ fn group_input(mut document: Map<String, Value>) -> Result<GroupInput, ScimError
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ScimError::invalid_value("displayName is required"))?;
     let mut members = Vec::new();
+    let mut named = HashSet::new();
     for member in document
         .remove("members")
         .and_then(|v| v.as_array().cloned())
@@ -890,7 +892,7 @@ fn group_input(mut document: Map<String, Value>) -> Result<GroupInput, ScimError
                 "member {value:?} is not a User of this organization"
             ))
         })?;
-        if !members.contains(&id) {
+        if named.insert(id) {
             members.push(id);
         }
     }

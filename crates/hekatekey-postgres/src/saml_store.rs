@@ -1220,20 +1220,25 @@ impl SamlSessionStore for PgSamlStore {
         row.as_ref().map(participant_from_row).transpose()
     }
 
-    async fn is_signed_in(&self, org_id: Uuid, sp_id: Uuid, name_id: &str) -> Result<bool, Error> {
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM hekatekey_saml_session_participants p \
+    async fn participants_by_name_id(
+        &self,
+        org_id: Uuid,
+        sp_id: Uuid,
+        name_id: &str,
+    ) -> Result<Vec<SamlParticipant>, Error> {
+        let rows = sqlx::query(
+            "SELECT p.* FROM hekatekey_saml_session_participants p \
              JOIN hekatekey_sessions s ON s.session_id = p.session_id \
              WHERE p.org_id = $1 AND p.sp_id = $2 AND p.name_id = $3 AND p.finished_at IS NULL \
-               AND s.revoked_at IS NULL AND s.expires_at > now() \
-               AND (s.idle_expires_at IS NULL OR s.idle_expires_at > now()))",
+               AND s.revoked_at IS NULL",
         )
         .bind(org_id)
         .bind(sp_id)
         .bind(name_id)
-        .fetch_one(&self.pool)
+        .fetch_all(&self.pool)
         .await
-        .map_err(db_err)
+        .map_err(db_err)?;
+        rows.iter().map(participant_from_row).collect()
     }
 
     async fn move_participants(&self, from: Uuid, to: Uuid) -> Result<(), Error> {

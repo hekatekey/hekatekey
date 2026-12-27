@@ -22,6 +22,7 @@ use hekatekey_server::testing::oidc::{
 use hekatekey_server::testing::saml::{posted, signer, SamlRealm, Sp, ENDPOINT};
 use hekatekey_server::testing::scim::{provision, send};
 use hekatekey_server::testing::tls::{Route, TestHttps};
+use hekatekey_server::testing::{database, spawn, App, Failing, Record, Stored as _};
 use hekatekey_server::HekatekeyState;
 use serde_json::json;
 
@@ -40,6 +41,15 @@ macro_rules! realm {
 /// A form with a signed message.
 fn form(message: &SamlMessage, sp: &Sp, field: &str) -> Vec<(String, String)> {
     vec![(field.into(), message.post(&sp.key).unwrap())]
+}
+
+/// `sp`'s request for the sessions of `name`, whichever they are.
+fn nameless(sp: &Sp, app: &App, name: &str) -> SamlMessage {
+    let mut request = sp.logout_request(app, name, "x");
+    let element = "<samlp:SessionIndex>x</samlp:SessionIndex>";
+    assert!(request.xml.contains(element));
+    request.xml = request.xml.replace(element, "");
+    request
 }
 
 /// The URL a redirect sends the browser to, with its message.
@@ -84,10 +94,8 @@ fn denied(page: &Page, sp: &Sp, request: &str) {
 
 /// Make every logout request due.
 async fn due(realm: &SamlRealm) {
-    sqlx::query("UPDATE hekatekey_saml_session_participants SET next_attempt_at = now()")
-        .execute(&realm.pool)
-        .await
-        .unwrap();
+    let by = Duration::days(1);
+    realm.db.age(Record::SamlLogoutDeliveries, by).await;
 }
 
 /// `sp`'s client, told by POST at `path` of `server` when nobody has a
@@ -156,8 +164,7 @@ async fn a_logout_takes_the_browser_to_every_service_provider() {
     assert!(posted(&page, "SAMLResponse").contains("PartialLogout"));
 
     // Everyone was told: the worker has nothing left.
-    let due = "UPDATE hekatekey_saml_session_participants SET next_attempt_at = now()";
-    sqlx::query(due).execute(&realm.pool).await.unwrap();
+    due(&realm).await;
     let report = app.state.run_logout_worker_once().await.unwrap();
     assert_eq!((report.delivered, report.failures), (0, 0));
     realm.finish().await;
@@ -263,17 +270,12 @@ async fn a_logout_request_ends_only_sessions_its_sender_signed_in_to() {
     let request = a.logout_request(app, &name, "_another");
     denied(&send(&a, &request).await, &a, &request.id);
     assert!(realm.signed_in(&browser).await);
-    // From another browser it is known by the name alone.
-    let nameless = |index: &str| {
-        let mut request = a.logout_request(app, &name, "x");
-        let element = "<samlp:SessionIndex>x</samlp:SessionIndex>";
-        assert!(request.xml.contains(element));
-        request.xml = request.xml.replace(element, index);
-        request
-    };
-    let away = nameless("");
-    let url = away.redirect(&app.url(ENDPOINT), None, &a.key).unwrap();
-    denied(&Browser::new(app).get(&url).await, &a, &away.id);
+    // An index is of the user it was given for, and a name of whom B knows.
+    let request = a.logout_request(app, "somebody@else.test", &index);
+    denied(&send(&a, &request).await, &a, &request.id);
+    let request = nameless(&b, app, &name);
+    denied(&send(&b, &request).await, &b, &request.id);
+    assert!(realm.signed_in(&browser).await);
     // The same request does not count twice.
     assert_eq!(send(&a, &request).await.status, 400);
 
@@ -287,7 +289,7 @@ async fn a_logout_request_ends_only_sessions_its_sender_signed_in_to() {
     let unsigned = encode_redirect_binding(&to, &request.xml, None).unwrap();
     denied(&here.get(&unsigned).await, &a, &request.id);
     assert!(realm.signed_in(&browser).await);
-    let unnamed = nameless("");
+    let unnamed = nameless(&a, app, &name);
     let unsigned = encode_redirect_binding(&to, &unnamed.xml, None).unwrap();
     denied(&browser.get(&unsigned).await, &a, &unnamed.id);
     assert!(realm.signed_in(&browser).await);
@@ -305,22 +307,26 @@ async fn a_logout_request_ends_only_sessions_its_sender_signed_in_to() {
     // Over is over, however often it is asked for.
     let request = a.logout_request(app, &name, &index);
     assert!(answered(&send(&a, &request).await, &a, &request.id));
-    let request = nameless("");
+    let request = nameless(&a, app, &name);
     assert!(answered(&send(&a, &request).await, &a, &request.id));
 
-    // By the user's own identifier, in their browser, once it is back with
-    // its cookie.
-    let mine = realm.sign_in(&browser, &a).await;
-    let mut request = a.logout_request(app, &mine.name_id, "x");
-    let of_session = "<samlp:SessionIndex>x</samlp:SessionIndex>";
-    assert!(request.xml.contains(of_session));
-    request.xml = request.xml.replace(of_session, "");
+    // Without an index it is about every session of the user's at A,
+    // whichever browser brings it.
+    let (elsewhere, at_b) = (Browser::new(app), Browser::new(app));
+    realm.sign_in(&browser, &a).await;
+    realm.sign_in(&elsewhere, &a).await;
+    realm.sign_in(&at_b, &b).await;
+    let request = nameless(&a, app, &name);
+    let page = send(&a, &request).await;
+    assert!(answered(&page, &a, &request.id));
+    assert!(!realm.signed_in(&browser).await);
+    assert!(!realm.signed_in(&elsewhere).await);
+    assert!(realm.signed_in(&at_b).await);
+    realm.sign_in(&browser, &a).await;
+    let request = nameless(&a, app, &name);
     let page = here
         .post_form(ENDPOINT, &form(&request, &a, "SAMLRequest"))
         .await;
-    assert_eq!(page.status, 303, "{}", page.body);
-    assert!(realm.signed_in(&browser).await);
-    let page = browser.get(&page.location().unwrap()).await;
     assert!(answered(&page, &a, &request.id));
     assert!(!realm.signed_in(&browser).await);
 
@@ -437,7 +443,7 @@ async fn a_session_that_ends_without_a_browser_is_told_by_the_server() {
     worker().await.unwrap();
     assert_eq!(server.requests("/soap").len(), 0, "while the session lives");
 
-    provision(app, &realm.owner, "leaver", None).await;
+    let leaver = provision(app, &realm.owner, "leaver", None).await;
     // An administrator signs the user out: nobody has a browser to use.
     let logout = format!("/admin/realms/acme/users/{}/logout", realm.owner.user_id);
     assert_eq!(realm.call("POST", &logout, json!({})).await.status, 204);
@@ -516,10 +522,11 @@ async fn a_session_that_ends_without_a_browser_is_told_by_the_server() {
         .await
         .page();
     realm.assertion(&page, &soap, Some(&id)).await;
-    let gone = "DELETE FROM hekatekey_users WHERE user_id IN \
-                (SELECT user_id FROM hekatekey_scim_users WHERE user_name = 'leaver')";
-    let gone = sqlx::query(gone).execute(&realm.pool).await.unwrap();
-    assert_eq!(gone.rows_affected(), 1);
+    let org = realm.owner.org.parse().unwrap();
+    let scim = realm.db.storage().scim;
+    scim.delete_user(org, leaver.parse().unwrap())
+        .await
+        .unwrap();
     assert_eq!(worker().await.unwrap().delivered, 1);
     let (_, body) = server.requests("/soap").remove(2);
     assert!(String::from_utf8(body).unwrap().contains(">leaver<"));
@@ -665,7 +672,7 @@ async fn service_providers_are_told_without_a_global_issuer() {
     assert_eq!(page.attr("form", "action"), Some(sp.acs()), "{}", page.body);
     let settings = json!({ "issuer": null, "publicUrl": null });
     let settings = hekatekey_server::testing::merged_settings(&app.base, &settings);
-    hekatekey_server::testing::store_settings(&realm.pool, &settings).await;
+    hekatekey_server::testing::store_settings(&realm.db, &settings).await;
     app.state.reload_settings().await.unwrap();
     let settings = app
         .state
@@ -693,7 +700,7 @@ async fn a_sealed_server_tells_the_service_providers_later() {
     // Another process over the same storage, still without its key.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let sealed_base = format!("http://{}", listener.local_addr().unwrap());
-    let sealed = HekatekeyState::with_storage(hekatekey_postgres::storage(realm.pool.clone()));
+    let sealed = HekatekeyState::with_storage(realm.db.storage());
     let sealed = hekatekey_server::testing::serve(sealed, listener, sealed_base);
 
     // A Service Provider that asks is not answered, and nothing ends.
@@ -765,7 +772,13 @@ async fn a_browser_that_does_not_arrive_is_replaced_by_the_server() {
 /// An error in storage ends nothing, and is not a logout.
 #[tokio::test]
 async fn a_session_that_could_not_be_ended_is_not_reported_ended() {
-    let realm = realm!("saml_slo_error");
+    let Some(db) = database("saml_slo_error").await else {
+        return;
+    };
+    let mut storage = db.storage();
+    let (sessions, fails) = Failing::new(storage.sessions, "revoke_session");
+    storage.sessions = sessions;
+    let realm = SamlRealm::on(spawn(&storage, json!({})).await, db).await;
     let app = &realm.app;
     let sp = Sp::new("sp");
     realm.client(sp.client(json!({}))).await;
@@ -777,15 +790,7 @@ async fn a_session_that_could_not_be_ended_is_not_reported_ended() {
         let url = request.redirect(&app.url(ENDPOINT), None, &sp.key).unwrap();
         (browser.get(&url).await, request.id)
     };
-    sqlx::raw_sql(
-        "CREATE FUNCTION no_logout() RETURNS trigger LANGUAGE plpgsql \
-         AS $$ BEGIN RAISE EXCEPTION 'read only'; END $$; \
-         CREATE TRIGGER no_logout BEFORE UPDATE OF revoked_at ON hekatekey_sessions \
-         FOR EACH ROW EXECUTE FUNCTION no_logout()",
-    )
-    .execute(&realm.pool)
-    .await
-    .unwrap();
+    fails.set(true);
     let (page, _) = ask().await;
     assert_eq!(page.status, 500, "{}", page.body);
     assert!(!page.has("input[name=SAMLResponse]"));
@@ -797,10 +802,7 @@ async fn a_session_that_could_not_be_ended_is_not_reported_ended() {
     assert_eq!(page.status, 500, "{}", page.body);
     assert!(realm.signed_in(&browser).await);
 
-    sqlx::raw_sql("DROP TRIGGER no_logout ON hekatekey_sessions")
-        .execute(&realm.pool)
-        .await
-        .unwrap();
+    fails.set(false);
     let (page, id) = ask().await;
     assert!(answered(&page, &sp, &id));
     assert!(!realm.signed_in(&browser).await);
@@ -826,12 +828,7 @@ async fn a_redirect_only_client_is_not_counted_as_told() {
     browser.post_form("/auth/logout", &[]).await;
     let report = app.state.run_logout_worker_once().await.unwrap();
     assert_eq!((report.delivered, report.failures), (0, 1));
-    let reasons: Vec<String> = sqlx::query_scalar(
-        "SELECT last_error FROM hekatekey_saml_session_participants WHERE last_error IS NOT NULL",
-    )
-    .fetch_all(&realm.pool)
-    .await
-    .unwrap();
+    let reasons = realm.db.saml_logout_errors().await;
     assert_eq!(reasons.len(), 1);
     assert!(reasons[0].contains("redirect"), "{reasons:?}");
     realm.finish().await;
@@ -848,10 +845,12 @@ async fn an_idle_session_still_reaches_its_service_providers() {
     realm.client(told_at(&a, &server, "/a")).await;
     realm.client(told_at(&b, &server, "/b")).await;
     let idle = async || {
-        sqlx::query("UPDATE hekatekey_sessions SET idle_expires_at = now() - interval '1 second'")
-            .execute(&realm.pool)
-            .await
-            .unwrap();
+        let user = realm.owner.user_id.parse().unwrap();
+        let open = realm.db.storage().sessions;
+        for mut open in open.list_active_sessions_for_user(user).await.unwrap() {
+            open.idle_expires_at = Some(Utc::now() - Duration::seconds(1));
+            realm.db.set_session_times(&open).await;
+        }
     };
 
     // Asked by one of them, the other is told.

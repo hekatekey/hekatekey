@@ -26,8 +26,9 @@
 //!
 //! A browser with a session is asked whether to sign out (§2: "the OP
 //! SHOULD ask the End-User whether to log out of the OP"), unless the
-//! operator enabled `logout.skipConfirmationWithIdTokenHint` and the
-//! request carries a valid `id_token_hint` whose `sid` and `sub` are this
+//! request came through a Keycloak realm's endpoint (as in Keycloak,
+//! `LogoutEndpoint.java:172`) or the operator enabled
+//! `logout.skipConfirmationWithIdTokenHint`, and it carries a valid `id_token_hint` whose `sid` and `sub` are this
 //! browser's session and user (and a matching `logout_hint`, if any). The
 //! pending request is stored, bound to the browser (the `hekatekey_browser`
 //! cookie), with its own CSRF token, and single-use. A browser without a
@@ -407,9 +408,9 @@ async fn present(
         // Nothing to end.
         return finish(state, config, &request, client.as_ref(), None, locale).await;
     };
-    if settings.logout.skip_confirmation_with_id_token_hint
-        && hint_names_session(state, &request, &session).await
-    {
+    let hint_is_enough = settings.logout.skip_confirmation_with_id_token_hint
+        || crate::keycloak::current().is_some();
+    if hint_is_enough && hint_names_session(state, &request, &session).await {
         let ended = end_session(
             state,
             client_ctx,

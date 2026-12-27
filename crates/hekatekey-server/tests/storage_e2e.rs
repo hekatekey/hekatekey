@@ -3,7 +3,8 @@
 //! `PgPool`.
 
 use hekatekey_identity::seal::RootKey;
-use hekatekey_server::testing::{database, serve, spawn, Stored as _};
+use hekatekey_identity::storage::SettingsScope;
+use hekatekey_server::testing::{database, empty_database, serve, spawn, Stored as _};
 use hekatekey_server::HekatekeyState;
 use serde_json::{json, Value};
 
@@ -87,5 +88,31 @@ async fn keycloak_routes_exist_only_when_the_storage_has_them() {
         assert_eq!(get("/realms/none").await.unwrap().status(), 404);
         assert_eq!(get("/auth/me").await.unwrap().status(), 401);
     }
+    db.cleanup().await;
+}
+
+/// The tests rely on these to say that something is *not* stored.
+#[tokio::test]
+async fn the_test_database_finds_what_is_stored() {
+    let Some(db) = empty_database("storage_found").await else {
+        return;
+    };
+    let storage = db.storage();
+    assert!(db.is_untouched().await);
+    storage.installer.migrate().await.unwrap();
+    assert!(db.is_untouched().await, "a schema is no record");
+    assert!(!db.holds_text("needle").await);
+
+    let settings = json!({ "nested": { "field": "a needle in it" } });
+    let settings = storage.settings.put(SettingsScope::Global, &settings, None);
+    settings.await.unwrap();
+    assert!(!db.is_untouched().await);
+    assert!(db.holds_text("needle").await, "as text");
+    assert!(!db.holds_text("pin").await);
+    let asset = storage
+        .ui
+        .create_asset("global", "logo", "image/png", "0", b"a pin", None);
+    asset.await.unwrap();
+    assert!(db.holds_text("pin").await, "as bytes");
     db.cleanup().await;
 }

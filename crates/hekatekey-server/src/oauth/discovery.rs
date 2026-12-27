@@ -576,6 +576,7 @@ mod tests {
                 "PS512",
                 "ES256",
                 "ES384",
+                "ES512",
                 "EdDSA",
                 "ML-DSA-65",
                 "ML-DSA-87"

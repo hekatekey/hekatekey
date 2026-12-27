@@ -169,16 +169,17 @@ async fn saml_provider(
 }
 
 /// An identity provider signs in whoever it vouches for, administrators
-/// included, and its tokens are its users'. So a caller with less than the
-/// whole realm may not add one, nor widen what an existing one is trusted
-/// with ([`IdentityProvider::widened_by`]).
+/// included, and its tokens are its users'. So only an owner or admin widens
+/// what an existing one is trusted with ([`IdentityProvider::widened_by`]), or
+/// adds one that finds accounts by email; one that does not, whoever holds
+/// the whole realm.
 fn check_trust(
     admin: &Admin,
     before: &IdentityProvider,
     after: &UpdateIdentityProvider,
 ) -> KcResult<()> {
     if before.widened_by(after) {
-        admin.check_everything()?;
+        admin.check_vouching()?;
     }
     Ok(())
 }
@@ -250,6 +251,9 @@ pub(super) async fn create(
     }
     let body = object(body)?;
     let (input, unread) = read(&body, None)?;
+    if input.link_by_verified_email {
+        admin.check_vouching()?;
+    }
     let id = Uuid::now_v7();
     let prepared = prepare_provider(&state, realm.org_id, id, input, None).await?;
     if crate::broker::alias_taken(&state, realm.org_id, &prepared.alias).await? {

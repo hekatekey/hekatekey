@@ -410,6 +410,24 @@ async fn dynamic_registration_is_served_at_keycloaks_path() {
     let status = read.status().as_u16();
     let body = read.text().await.unwrap();
     assert_eq!(status, 200, "{body}");
+    // Another realm registers no client of this one, nor configures it.
+    realm(&app, "bob@example.com", "globex").await;
+    let elsewhere = app.url("/realms/globex/clients-registrations/openid-connect");
+    let response = http
+        .post(&elsewhere)
+        .bearer_auth(token)
+        .json(&json!({ "redirect_uris": [REDIRECT] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 401);
+    let response = http
+        .get(format!("{elsewhere}/{client_id}"))
+        .bearer_auth(created["registration_access_token"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 401);
     // Hekatekey's path is not served under the realm: one URL per endpoint.
     let hekatekey = http
         .post(format!("{base}/oauth/register"))

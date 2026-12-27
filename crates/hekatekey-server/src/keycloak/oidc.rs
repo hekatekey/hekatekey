@@ -336,6 +336,12 @@ async fn handle(
     route: &str,
     request: Request,
 ) -> Response {
+    // A page of another origin signs out with its refresh token, which is a
+    // revocation (below).
+    let route = match route {
+        "/oauth/logout" if crate::cors::is_preflight(&request) => "/oauth/revoke",
+        route => route,
+    };
     let (mut parts, body) = request.into_parts();
     resolve_basic_client_id(&mut parts).await;
     // The endpoints a client calls itself read no browser session, as
@@ -404,6 +410,8 @@ async fn handle(
         {
             back_channel_logout = true;
             route = "/oauth/revoke".to_string();
+            // A client's own call too, as above.
+            parts.headers.remove(header::COOKIE);
             fields = fields
                 .into_iter()
                 .filter_map(|(name, value)| match name.as_str() {
@@ -476,11 +484,14 @@ async fn handle(
         Err(never) => match never {},
     };
     if back_channel_logout {
-        return if response.status().is_success() {
-            StatusCode::NO_CONTENT.into_response()
-        } else {
-            response
-        };
+        if !response.status().is_success() {
+            return response;
+        }
+        let (mut parts, _) = response.into_parts();
+        parts.status = StatusCode::NO_CONTENT;
+        parts.headers.remove(header::CONTENT_LENGTH);
+        parts.headers.remove(header::CONTENT_TYPE);
+        return Response::from_parts(parts, Body::empty());
     }
     if !response.status().is_success() {
         return response;

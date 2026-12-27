@@ -254,27 +254,33 @@ const SCHEDULE: [&str; 8] = [
 ];
 
 /// A directory signs in whoever it vouches for. So a caller with less than
-/// the whole realm may not add one, nor change more than [`SCHEDULE`], as
-/// with identity providers.
+/// the whole realm may not add one, and only an owner or admin changes more
+/// than [`SCHEDULE`], as with identity providers.
 fn check_trust(
     admin: &Admin,
     before: Option<&Component>,
     after: &Component,
     new_password: bool,
 ) -> KcResult<()> {
-    let of = |component: &Component| {
-        let mut config = component.config.clone();
-        config.retain(|key, _| !SCHEDULE.contains(&key.as_str()));
-        config
+    // The same but for its schedule and the setting `but`.
+    let same = |but: &str| {
+        let of = |component: &Component| {
+            let mut config = component.config.clone();
+            config.retain(|key, _| key != but && !SCHEDULE.contains(&key.as_str()));
+            config
+        };
+        !new_password && before.is_some_and(|before| of(before) == of(after))
     };
-    let trusted = before
-        .is_some_and(|before| before.is_directory() && !new_password && of(before) == of(after));
-    if trusted {
+    if before.is_some_and(Component::is_directory) && same("") {
         return Ok(());
     }
+    if before.is_some_and(Component::is_directory) {
+        admin.check_vouching()?;
+    }
     admin.check_everything()?;
-    // One that is turned off can be left as it is.
-    if after.is_directory() && !crate::ldap::is_disabled(after) {
+    // One that was trusted can be turned off, otherwise as it was.
+    let turned_off = crate::ldap::is_disabled(after) && same("enabled");
+    if after.is_directory() && !turned_off {
         check_email_trust(admin, after)?;
     }
     Ok(())
@@ -419,7 +425,6 @@ pub(super) async fn update(
     let (mut next, password) = parse(body, org_id)?;
     let password = password.filter(|password| password.as_str() != MASKED_SECRET);
     let old = &stored.component;
-    check_trust(&admin, Some(old), &next, password.is_some())?;
     let same = |new: &str, old: &str| new.is_empty() || new == old;
     if !same(&next.id, &id)
         || !same(&next.provider_id, &old.provider_id)
@@ -434,6 +439,7 @@ pub(super) async fn update(
     next.provider_id.clone_from(&old.provider_id);
     next.provider_type.clone_from(&old.provider_type);
     next.parent_id.clone_from(&old.parent_id);
+    check_trust(&admin, Some(old), &next, password.is_some())?;
     if next.name.is_empty() {
         next.name.clone_from(&old.name);
     }
@@ -596,6 +602,9 @@ pub(super) async fn delete(
             return Err(changed_meanwhile());
         }
         remove_members(&state, &admin, &realm, client, &id).await?;
+    } else if let Some(parent) = &stored.component.parent_id {
+        let (parent, _) = find(&state, org_id, parent).await?;
+        check_email_trust(&admin, &parent.component)?;
     }
     if !store(&state)?.delete_component(org_id, &id).await? {
         return Err(not_found());

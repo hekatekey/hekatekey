@@ -521,6 +521,14 @@ Provider of the organization trusts the deployment's certificate, an owner or
 administrator gives the imported key up with
 `DELETE /organizations/current/saml/signing-key`; `GET` shows its certificate.
 
+A Service Provider may say how its users sign in (`RequestedAuthnContext`). Two
+factors are asked for with `https://refeds.org/profile/mfa`,
+`http://schemas.microsoft.com/claims/multipleauthn` or `urn:hekatekey:acr:2fa`;
+one with the SAML classes `Password`, `PasswordProtectedTransport` and
+`unspecified` or `urn:hekatekey:acr:1fa`. The first class listed that is one of
+these decides, and the assertion names it. When there is none, or the user
+cannot sign in that way, the answer is `NoAuthnContext`.
+
 In the other direction, a SAML identity provider of an organization
 (`/organizations/current/saml/providers`) has a list of certificates,
 `x509CertsPem`, at most ten, and a response signed by any of them is accepted.
@@ -536,8 +544,9 @@ certificate or a new sign-on URL trusted: either is taken only from a document
 signed by a certificate the provider already uses, or by
 `metadataCertificatePem` when there is one. Any other change is left out and
 recorded as `saml_metadata_refused`. Once a document was signed that way, an
-unsigned one is not taken at all, not even its `validUntil`. After checking it, an administrator takes
-it with `POST /organizations/current/saml/providers/{id}/metadata`. Once the
+unsigned one is not taken at all, not even its `validUntil`; one signed only in
+part says what is in that part, whatever surrounds it. After checking it, an
+administrator takes it with `POST /organizations/current/saml/providers/{id}/metadata`. Once the
 document's `validUntil` has passed and no newer one could be read, nobody signs
 in through the provider.
 
@@ -611,10 +620,11 @@ address of return, as for all of them, is `/auth/broker/{org}/{alias}/callback`
 or `/realms/{realm}/broker/{alias}/endpoint`, whichever the sign-in started at.
 
 `settings` has the rest. A setting that means nothing to the provider is
-refused, and so is a name this server does not know. In the Admin API only
-who administers the whole realm adds a provider, changes who answers for its
-users, asks it for more (`defaultScope`, `offlineAccess`) or gives its tokens
-to more; `manage-identity-providers` alone does the rest. That API refuses an
+refused, and so is a name this server does not know. In the Admin API only an
+owner or admin adds a provider that links by email, changes who answers for a
+provider's users, asks it for more (`defaultScope`, `offlineAccess`) or gives
+its tokens to more: it may sign them in. `realm-admin` adds one that does not
+link by email; `manage-identity-providers` alone does the rest. That API refuses an
 unknown `config` name that sounds like a restriction (a domain, a tenant, a
 filter) and names the others in the `Hekatekey-Without-Effect` header.
 
@@ -687,7 +697,7 @@ between the clocks is accepted.
 
 | Field | Type | Default | Scope | Meaning |
 |---|---|---|---|---|
-| `dpop.signingAlgValues` | list | every asymmetric algorithm: `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `EdDSA`, `ML-DSA-65`, `ML-DSA-87` | global | Algorithms accepted on DPoP proofs (RFC 9449); advertised as `dpop_signing_alg_values_supported`. Asymmetric only — `none` and HMAC are not accepted values. (Client assertions, including agents', follow the client's registration; see the OAuth client settings.) |
+| `dpop.signingAlgValues` | list | every asymmetric algorithm: `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, `EdDSA`, `ML-DSA-65`, `ML-DSA-87` | global | Algorithms accepted on DPoP proofs (RFC 9449); advertised as `dpop_signing_alg_values_supported`. Asymmetric only — `none` and HMAC are not accepted values. (Client assertions, including agents', follow the client's registration; see the OAuth client settings.) |
 | `dpop.requireNonce` | bool | `false` | global | Require a server-provided nonce in every DPoP proof at the token endpoint. A proof without one (or with a stale one) is answered `400 use_dpop_nonce` with the nonce to use in `DPoP-Nonce`; every token-endpoint response carries a fresh one while this is on. Nonces are derived from the root key, so every unsealed instance accepts every other's. |
 | `dpop.nonceRotationSeconds` | integer 10–3600 | `120` | global | How often the nonce changes; a nonce is accepted for one to two periods. |
 | `dpop.proofMaxAgeSeconds` | integer 5–300 | `60` | global | How old a proof's `iat` may be. A proof is also single-use: its `jti` is remembered (in `hekatekey_seen_jtis`) for that long. |
@@ -807,7 +817,7 @@ by platform operators at `GET|PUT /admin/oauth-clients/{client_id}/policy`:
 | `allOrganizations` | `false` | Members of any organization may authorize the client (they choose, or the `organization` parameter names, which one). Otherwise only members of the client's own organization. |
 | `headlessLoginUri` | `null` | First-party clients only: sign-in is sent here to the client's own UI, which drives the headless interaction API (see [integration.md](integration.md#headless-sign-in)). |
 | `headlessOrigins` | `[]` | Origins allowed to call the headless API from a browser (CORS). |
-| `webOrigins` | `[]` | Origins (`https://host[:port]`, `http` only on loopback) a browser-based client may call the token, PAR, UserInfo, introspection and revocation endpoints and Keycloak's Account and Admin APIs from (CORS), besides the origins of its `http(s)` redirect URIs. |
+| `webOrigins` | `[]` | Origins (`https://host[:port]`, `http` only on loopback) a browser-based client may call the token, PAR, device authorization, UserInfo, introspection and revocation endpoints and Keycloak's Account and Admin APIs from (CORS), besides the origins of its `http(s)` redirect URIs. |
 | `fapiProfile` | `null` | Hold this client to a FAPI 2.0 profile (`fapi2-security` or `fapi2-message-signing`, see [FAPI 2.0](#fapi-20)) whatever its organization's. It can raise the client's profile, never lower the organization's or deployment's. |
 
 Resources (RFC 8707 resource indicators, which become the access token's
@@ -839,7 +849,7 @@ Global only.
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `logout.skipConfirmationWithIdTokenHint` | bool | `false` | Sign out at the end-session endpoint without asking when the request carries a valid `id_token_hint` for the browser's own session and user (and a matching `logout_hint`, if any). Otherwise the user always confirms. |
+| `logout.skipConfirmationWithIdTokenHint` | bool | `false` | Sign out at the end-session endpoint without asking when the request carries a valid `id_token_hint` for the browser's own session and user (and a matching `logout_hint`, if any). Otherwise the user always confirms. A realm's own logout endpoint (`/realms/{realm}/protocol/openid-connect/logout`) never asks for such a hint, as in Keycloak. |
 | `logout.revokeOfflineTokens` | bool | `false` | Also revoke the ended session's `offline_access` refresh tokens at the end-session endpoint. Other refresh tokens always end with their session. |
 | `logout.requestTtlSeconds` | integer 60–3600 | `600` | How long the sign-out question waits for an answer. |
 | `logout.backchannel.timeoutMs` | integer 100–60000 | `5000` | Timeout of one back-channel logout request, response included. |
@@ -910,7 +920,7 @@ the last table.
 | `clients.requestObjects.byValue` / `byReference` | bool | `true` / `true` | Accept `request` / `request_uri` (advertised as `request_parameter_supported` / `request_uri_parameter_supported`). A `request_uri` is fetched only when it is registered in the client's `request_uris`. |
 | `clients.requestObjects.requireSigned` | bool | `false` | Every authorization request must be a signed request object (`require_signed_request_object`). A client can also require it for itself with the client metadata of the same name. |
 | `clients.requestObjects.requireAudience` | bool | `false` | Refuse request objects without an `aud` naming the issuer (an `aud` that names something else is always refused). |
-| `clients.requestObjects.rejectReplayedJti` | bool | `true` | Refuse a request object whose `jti` was already used by the same client; requires `exp` on any request object carrying `jti`, bounded by `clients.assertions.maxLifetimeSeconds`. |
+| `clients.requestObjects.rejectReplayedJti` | bool | `true` | Refuse a request object whose `jti` was already used by the same client; requires `exp` on any request object carrying `jti`, bounded by `clients.assertions.maxLifetimeSeconds`. One without a `jti` can be used until it expires; the FAPI profiles require `nbf` and `exp`, at most 60 minutes apart, and leave `jti` to the client, as FAPI 2.0 Message Signing §5.3.1 does. |
 | `clients.requestObjects.fetchTimeoutMs` / `maxBytes` | integers | `5000` / `65536` | Bounds on fetching a `request_uri`. |
 | `clients.assertions.maxLifetimeSeconds` | integer 60–86400 | `3600` | How far in the future a client assertion's, JWT grant's, or request object's `exp` may be; bounds how long a used `jti` is remembered. |
 | `clients.assertions.jwksFetchTimeoutMs` | integer 100–30000 | `5000` | Timeout of fetching a client's or trusted issuer's `jwks_uri`. |
@@ -976,7 +986,7 @@ overrides.
 | `ssf.push.timeoutMs` | integer 100–60000 | `10000` | Timeout of one push attempt, response included. |
 | `ssf.push.maxAttempts` | integer 1–100 | `10` | Attempts per SET (exponential backoff from 2 s, up to 10 min between attempts) before it is given up. |
 | `ssf.poll.maxEvents` | integer 1–1000 | `100` | Most SETs one poll returns, whatever `maxEvents` asks. |
-| `ssf.poll.maxWaitSeconds` | integer 0–60 | `20` | How long a poll with `"returnImmediately": false` waits for a SET before answering empty. |
+| `ssf.poll.maxWaitSeconds` | integer 0–25 | `20` | How long a poll with `"returnImmediately": false` waits for a SET before answering empty. |
 
 Receivers authenticate with a client of their organization holding the
 `ssf.manage` or `ssf.read` scope: add both to `scopeCatalog` so API keys
