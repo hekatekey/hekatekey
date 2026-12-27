@@ -521,6 +521,14 @@ Provider of the organization trusts the deployment's certificate, an owner or
 administrator gives the imported key up with
 `DELETE /organizations/current/saml/signing-key`; `GET` shows its certificate.
 
+A Service Provider may say how its users sign in (`RequestedAuthnContext`). Two
+factors are asked for with `https://refeds.org/profile/mfa`,
+`http://schemas.microsoft.com/claims/multipleauthn` or `urn:hekatekey:acr:2fa`;
+one with the SAML classes `Password`, `PasswordProtectedTransport` and
+`unspecified` or `urn:hekatekey:acr:1fa`. The first class listed that is one of
+these decides, and the assertion names it. When there is none, or the user
+cannot sign in that way, the answer is `NoAuthnContext`.
+
 In the other direction, a SAML identity provider of an organization
 (`/organizations/current/saml/providers`) has a list of certificates,
 `x509CertsPem`, at most ten, and a response signed by any of them is accepted.
@@ -536,8 +544,9 @@ certificate or a new sign-on URL trusted: either is taken only from a document
 signed by a certificate the provider already uses, or by
 `metadataCertificatePem` when there is one. Any other change is left out and
 recorded as `saml_metadata_refused`. Once a document was signed that way, an
-unsigned one is not taken at all, not even its `validUntil`. After checking it, an administrator takes
-it with `POST /organizations/current/saml/providers/{id}/metadata`. Once the
+unsigned one is not taken at all, not even its `validUntil`; one signed only in
+part says what is in that part, whatever surrounds it. After checking it, an
+administrator takes it with `POST /organizations/current/saml/providers/{id}/metadata`. Once the
 document's `validUntil` has passed and no newer one could be read, nobody signs
 in through the provider.
 
