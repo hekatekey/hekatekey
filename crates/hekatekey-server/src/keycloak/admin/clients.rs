@@ -52,6 +52,7 @@ use tracing::Instrument;
 use uuid::Uuid;
 
 use super::permissions::check_not_built_in;
+use super::roles::check_default_role;
 use super::{
     authz, created, db, log_without_effect, page, saml_clients, scopes, service_accounts, typed,
     without_effect, Admin, KcError, KcResult, Kind, Realm,
@@ -551,6 +552,9 @@ async fn make(
     };
     service_accounts::check_name(&keycloak_id)?;
     service_accounts::check(&state, &realm, &keycloak_id, &metadata).await?;
+    if service_accounts::is_enabled(&metadata) {
+        check_default_role(&state, &admin, &realm).await?;
+    }
     let client = state
         .oauth
         .store
@@ -741,6 +745,9 @@ pub(super) async fn update(
     .map_err(|reply| KcError::raw(reply.into_response()))?;
     // Before anything is written.
     service_accounts::check(&state, &realm, ids.of(&client.client_id), &metadata).await?;
+    if service_accounts::is_enabled(&metadata) && !service_accounts::is_enabled(&client.metadata) {
+        check_default_role(&state, &admin, &realm).await?;
+    }
     let wants_secret = metadata.auth_method().uses_secret();
     let given = body
         .get("secret")

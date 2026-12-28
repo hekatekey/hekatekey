@@ -19,8 +19,9 @@ use axum::response::Response;
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_admin_roles::{built_in_client_ids, AdminRoles};
+use hekatekey_identity::keycloak_default_roles::default_role_id;
 use hekatekey_identity::keycloak_representation::{client::client_uuid, role};
-use hekatekey_identity::keycloak_storage::{KeycloakRole, RoleHolder};
+use hekatekey_identity::keycloak_storage::{KeycloakRole, KeycloakStore, RoleHolder};
 use hekatekey_identity::oauth_client::OAuthClient;
 use hekatekey_identity::role::Role;
 use serde::Deserialize;
@@ -32,7 +33,8 @@ use super::permissions::check_not_built_in;
 use super::service_accounts::{self, account};
 use super::users::{all_records, record, representations};
 use super::{
-    created, db, page, saml_clients, search_term, typed, Admin, KcError, KcResult, Kind, Realm,
+    created, db, page, saml_clients, scopes, search_term, typed, Admin, KcError, KcResult, Kind,
+    Realm,
 };
 use crate::auth::login_hardening::ClientContext;
 use crate::scim::service;
@@ -133,6 +135,47 @@ pub(super) fn brief(mut role: Value) -> Value {
     role
 }
 
+// ── the default role ─────────────────────────────────────────────────────
+
+/// Give the realm its built-in client scopes and its default role, the first
+/// time: `offline_access` goes in the scope of the one of that name.
+pub(crate) async fn seed_defaults(
+    store: &dyn KeycloakStore,
+    org_id: Uuid,
+) -> Result<(), hekatekey_core::Error> {
+    scopes::seed(store, org_id).await?;
+    store.seed_default_roles(org_id).await
+}
+
+async fn defaults(state: &HekatekeyState, org_id: Uuid) -> KcResult<()> {
+    seed_defaults(state.keycloak(), org_id)
+        .await
+        .map_err(db("creating the default roles"))
+}
+
+/// The realm's default role, as its representation names it.
+pub(super) async fn default_role(state: &HekatekeyState, realm: &Realm) -> KcResult<Value> {
+    let id = default_role_id(realm.org_id).to_string();
+    let role = by_id(state, realm, &id).await?;
+    let shown = render(state, realm, &[role]).await?.pop();
+    Ok(shown.map(brief).unwrap_or_default())
+}
+
+/// Refuse to add a user or a service account, who get the default role, to a
+/// caller who does not hold the admin roles that gives.
+pub(super) async fn check_default_role(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &Realm,
+) -> KcResult<()> {
+    if !admin.is_limited() {
+        return Ok(());
+    }
+    defaults(state, realm.org_id).await?;
+    let gives = closure(state, realm.org_id, &[default_role_id(realm.org_id)]).await?;
+    admin.check_grants(realm, &gives)
+}
+
 // ── storage ──────────────────────────────────────────────────────────────
 
 async fn stored_roles(
@@ -140,6 +183,7 @@ async fn stored_roles(
     org_id: Uuid,
     container: &Container,
 ) -> KcResult<Vec<RoleRow>> {
+    defaults(state, org_id).await?;
     state
         .keycloak()
         .roles(org_id, container.client_id())
@@ -177,6 +221,7 @@ pub(super) async fn all_named(
 }
 
 pub(super) async fn all_stored(state: &HekatekeyState, org_id: Uuid) -> KcResult<Vec<RoleRow>> {
+    defaults(state, org_id).await?;
     state
         .keycloak()
         .all_roles(org_id)
@@ -374,6 +419,7 @@ async fn create_role(
         None => Vec::new(),
     };
     check_roles(state, admin, realm, &children).await?;
+    defaults(state, realm.org_id).await?;
     let id = Uuid::now_v7();
     let role = KeycloakRole {
         role_id: id,
@@ -483,6 +529,13 @@ async fn delete_role(
     let AnyRole::Stored(row) = role else {
         return Err(built_in_refused());
     };
+    // `RoleContainerResource.java:301`, `RoleByIdResource.java:136`.
+    if row.role_id == default_role_id(realm.org_id) {
+        return Err(KcError::bad_request(format!(
+            "{} is default role of the realm and cannot be removed.",
+            row.name
+        )));
+    }
     check_role_client(state, admin, realm, row.client_id.as_deref()).await?;
     check_roles(state, admin, realm, std::slice::from_ref(role)).await?;
     state
@@ -598,6 +651,7 @@ async fn direct(
     org_id: Uuid,
     holder: RoleHolder,
 ) -> KcResult<Vec<RoleRow>> {
+    defaults(state, org_id).await?;
     state
         .keycloak()
         .held_roles(org_id, holder)
@@ -1033,6 +1087,7 @@ async fn effective(
     user: RoleHolder,
     container: &Container,
 ) -> KcResult<Vec<AnyRole>> {
+    defaults(state, realm.org_id).await?;
     let held = match user {
         RoleHolder::User(id) | RoleHolder::ServiceAccount(id) => state
             .keycloak()
