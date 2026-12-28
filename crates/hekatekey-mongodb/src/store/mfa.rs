@@ -9,12 +9,14 @@ use hekatekey_identity::mfa::{
     check_totp_code, generate_backup_code_plaintext, generate_totp_enrollment, hash_backup_code,
     verify_backup_code_hash, MfaStore, TotpEnrollment,
 };
+use hekatekey_identity::session::Proof;
 use hekatekey_identity::totp_seed::{TotpSeedKeeper, SEALED_PREFIX};
 use mongodb::bson::{doc, Bson, Document};
 use uuid::Uuid;
 
-use super::org::{end_sign_ins, no_org, no_user};
-use super::{MFA, ORGANIZATIONS, USERS};
+use super::org::{end_sign_ins, member_id, no_org, no_user};
+use super::session::standing;
+use super::{CREDENTIALS, MEMBERSHIPS, MFA, ORGANIZATIONS, SESSION_ACTIVITY, USERS};
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
 use crate::tx::{Tx, TxError};
@@ -96,6 +98,32 @@ impl MongoMfaStore {
             Some(found) if is_confirmed(&found)? == confirmed => Ok(Some(found)),
             _ => Ok(None),
         }
+    }
+
+    /// Confirm the enrollment that a sign-in began which has not ended since.
+    /// `tx` has written to the account.
+    async fn confirm(&self, tx: &mut Tx, user_id: Uuid, code: &str) -> Result<(), TxError> {
+        let pending = tx.find(MFA, doc! { "_id": uuid(user_id) }).await?;
+        let Some(pending) = pending else {
+            return Err(no_mfa(user_id).into());
+        };
+        let begun_since = pending.get("sign_ins_since").cloned();
+        if is_confirmed(&pending)?
+            || begun_since.unwrap_or(Bson::Null) != since(tx, user_id).await?
+        {
+            return Err(no_mfa(user_id).into());
+        }
+        let seed = self.seeds.open(user_id, &pending.text("secret_base32")?)?;
+        let accepted = check_totp_code(&seed, code, Utc::now())?
+            .ok_or_else(|| Error::Forbidden("invalid TOTP code".to_string()))?;
+        let confirmed = doc! {
+            "$set": {
+                "confirmed_at": micros(now()),
+                "last_accepted_counter": counter(accepted)?,
+            },
+        };
+        tx.update(MFA, uuid(user_id), confirmed).await?;
+        Ok(())
     }
 
     /// Returns whether there was an enrollment with `filter`.
@@ -198,34 +226,50 @@ impl MfaStore for MongoMfaStore {
 
     #[tracing::instrument(skip(self, code), fields(%user_id))]
     async fn confirm_totp_enrollment(&self, user_id: Uuid, code: &str) -> Result<(), Error> {
-        let pending = self.enrollment(user_id, false).await?;
-        let pending = pending.ok_or_else(|| no_mfa(user_id))?;
-        let secret = pending.text("secret_base32")?;
-        let seed = self.seeds.open(user_id, &secret)?;
-        let accepted = check_totp_code(&seed, code, Utc::now())?
-            .ok_or_else(|| Error::Forbidden("invalid TOTP code".to_string()))?;
-        // The same secret: enrolling again meanwhile replaced it.
-        let unchanged = doc! {
-            "_id": uuid(user_id), "confirmed_at": null, "secret_base32": secret,
-        };
-        let begun_since = pending.get("sign_ins_since").cloned().unwrap_or(Bson::Null);
-        let confirmed = doc! {
-            "$set": {
-                "confirmed_at": micros(now()),
-                "last_accepted_counter": counter(accepted)?,
-            },
-        };
         transaction!(&self.db, |tx| {
             // An event that ends sign-ins is before this or after it.
-            // Begun by a sign-in that has not ended since.
-            if !tx.touch(USERS, uuid(user_id)).await?
-                || since(tx, user_id).await? != begun_since
-                || tx.find(MFA, unchanged.clone()).await?.is_none()
-            {
+            if !tx.touch(USERS, uuid(user_id)).await? {
                 return Err(no_mfa(user_id).into());
             }
-            tx.update(MFA, uuid(user_id), confirmed.clone()).await?;
-            Ok(())
+            self.confirm(tx, user_id, code).await
+        })
+    }
+
+    #[tracing::instrument(skip(self, code, proof), fields(%org_id, %user_id))]
+    async fn confirm_totp_enrollment_with_proof(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        code: &str,
+        proof: Proof,
+    ) -> Result<bool, Error> {
+        let member = member_id(org_id, user_id);
+        transaction!(&self.db, |tx| {
+            // Each event that ends the proof writes to one of these, so it is
+            // before this or after it.
+            if !tx.touch(ORGANIZATIONS, uuid(org_id)).await?
+                || !tx.touch(USERS, uuid(user_id)).await?
+                || !tx.touch(MEMBERSHIPS, member.as_str()).await?
+            {
+                return Ok(false);
+            }
+            let org = tx.find(ORGANIZATIONS, doc! { "_id": uuid(org_id) }).await?;
+            let user = tx.find(USERS, doc! { "_id": uuid(user_id) }).await?;
+            let membership = tx.find(MEMBERSHIPS, doc! { "_id": &member }).await?;
+            let activity = tx.find(SESSION_ACTIVITY, doc! { "_id": &member }).await?;
+            let password = tx.find(CREDENTIALS, doc! { "_id": uuid(user_id) }).await?;
+            let (_, access) = standing(
+                membership.as_ref(),
+                user.as_ref(),
+                org.as_ref(),
+                activity.as_ref(),
+            )?;
+            let set_at = password.map(|found| found.opt_at("set_at")).transpose()?;
+            if access.is_blocked() || !proof.holds(&access, set_at.flatten()) {
+                return Ok(false);
+            }
+            self.confirm(tx, user_id, code).await?;
+            Ok(true)
         })
     }
 

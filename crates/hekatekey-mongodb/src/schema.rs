@@ -519,6 +519,34 @@ const STEPS: &[Step] = &[
             index(LOGOUT_PARTICIPANTS, &[("client_id", 1)]),
         ],
     },
+    // The sessions of a realm, each query in the order of an index. Those of
+    // one user are few, and use that of the user.
+    Step {
+        collections: &[],
+        indexes: &[
+            index(SESSIONS, &[("org_id", 1), ("created_at", -1), ("_id", 1)]),
+            index(
+                REFRESH_FAMILIES,
+                &[
+                    ("org_id", 1),
+                    ("offline", 1),
+                    ("created_at", -1),
+                    ("session_id", 1),
+                    ("_id", 1),
+                ],
+            ),
+            index(
+                REFRESH_FAMILIES,
+                &[
+                    ("org_id", 1),
+                    ("offline", 1),
+                    ("client_id", 1),
+                    ("session_id", 1),
+                ],
+            ),
+            index(REFRESH_TOKENS, &[("family_id", 1), ("used_at", 1)]),
+        ],
+    },
 ];
 
 /// The version this binary brings a database to.

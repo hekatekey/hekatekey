@@ -34,7 +34,7 @@ use crate::db::{db_error, micros, Db};
 use crate::transaction;
 use crate::tx::{Tx, TxError};
 use crate::unique::{hashed, Unique, UNIQUE};
-use crate::value::{now, uuid, uuids, Fields};
+use crate::value::{now, uuid, uuids, Fields, IN};
 use crate::work::{Job, Pending};
 
 #[derive(Clone, Debug)]
@@ -834,8 +834,11 @@ impl OrganizationStore for MongoOrganizationStore {
         let of_user = doc! { "user_id": uuid(user_id) };
         let memberships = self.db.list(MEMBERSHIPS, of_user).await?;
         let ids: Result<Vec<_>, _> = memberships.iter().map(|m| m.uuid("org_id")).collect();
-        let theirs = doc! { "_id": { "$in": uuids(ids?) } };
-        let found = self.db.list(ORGANIZATIONS, theirs).await?;
+        let mut found = Vec::with_capacity(memberships.len());
+        for ids in ids?.chunks(IN) {
+            let theirs = doc! { "_id": { "$in": uuids(ids.iter().copied()) } };
+            found.extend(self.db.list(ORGANIZATIONS, theirs).await?);
+        }
         let organizations: Result<Vec<_>, _> = found.iter().map(organization_from).collect();
         let mut organizations = organizations?;
         organizations.sort_by_key(|org| (org.created_at, org.org_id));

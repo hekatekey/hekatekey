@@ -30,8 +30,7 @@ async fn standings(
     };
     let members = tx.list(MEMBERSHIPS, wanted).await?;
     let ids: Result<Vec<_>, _> = members.iter().map(|m| m.uuid("user_id")).collect();
-    let theirs = doc! { "_id": { "$in": uuids(ids?) } };
-    let accounts = tx.list(USERS, theirs).await?;
+    let accounts = tx.list_by_id(USERS, &ids?).await?;
     let read = |member: &Document| {
         let membership = membership_from(member)?;
         let mut disabled = false;

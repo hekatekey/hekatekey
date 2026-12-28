@@ -40,7 +40,7 @@ use crate::unique::hashed;
 use crate::value::{date, json, now, uuid, uuids, Fields};
 use crate::work::{Job, Pending};
 
-const CHUNK: usize = 500;
+const CHUNK: usize = 30;
 const FAMILY_RETENTION: Duration = Duration::days(1);
 const DENY_RETENTION: Duration = Duration::hours(1);
 
@@ -135,7 +135,7 @@ fn revoked_with_user(
     revoked_by_epoch(user, seen)
 }
 
-fn family_from(document: &Document) -> Result<RefreshFamily, Error> {
+pub(super) fn family_from(document: &Document) -> Result<RefreshFamily, Error> {
     let reason = document.opt_text("revoked_reason")?;
     Ok(RefreshFamily {
         family_id: document.uuid("_id")?,
@@ -153,7 +153,7 @@ fn family_from(document: &Document) -> Result<RefreshFamily, Error> {
     })
 }
 
-fn token_from(document: &Document) -> Result<RefreshTokenRecord, Error> {
+pub(super) fn token_from(document: &Document) -> Result<RefreshTokenRecord, Error> {
     let created_at = document.at("created_at")?;
     Ok(RefreshTokenRecord {
         family_id: document.uuid("family_id")?,
@@ -169,7 +169,7 @@ fn garbage_at(absolute_expires_at: DateTime<Utc>) -> DateTime<Utc> {
     absolute_expires_at + FAMILY_RETENTION
 }
 
-fn resolve_family(
+pub(super) fn resolve_family(
     family_doc: &Document,
     session_doc: Option<&Document>,
     user_doc: Option<&Document>,

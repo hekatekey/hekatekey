@@ -43,7 +43,7 @@ use crate::work::Pending;
 const EVENT_SEQ_ID: &str = "seq:security_events";
 const DELIVERY_SEQ_ID: &str = "seq:ssf_deliveries";
 const SET_KEY_LOCK: &str = "ssf_signing_keys";
-const DELETE_BATCH: i64 = 200;
+const DELETE_BATCH: i64 = IN_CHUNK as i64;
 const IN_CHUNK: usize = 30;
 
 async fn delete_in_batches(db: &Db, collection: &str, filter: &Document) -> Result<(), Error> {
@@ -728,12 +728,15 @@ impl SsfStore for MongoSsfStore {
                 let seq = row.int("seq")?;
                 match row.json::<SecurityEvent>("event") {
                     Ok(event) => {
-                        let stream_docs = tx
-                            .list(
-                                SSF_STREAMS,
-                                doc! { "org_id": { "$in": uuids(event.org_ids.iter().copied()) } },
-                            )
-                            .await?;
+                        let mut org_ids = event.org_ids.clone();
+                        org_ids.sort_unstable();
+                        org_ids.dedup();
+                        let mut stream_docs = Vec::new();
+                        for org_ids in org_ids.chunks(IN_CHUNK) {
+                            let theirs =
+                                doc! { "org_id": { "$in": uuids(org_ids.iter().copied()) } };
+                            stream_docs.extend(tx.list(SSF_STREAMS, theirs).await?);
+                        }
                         let mut streams: Vec<Stream> = stream_docs
                             .iter()
                             .map(stream_from)
@@ -956,7 +959,7 @@ impl SsfStore for MongoSsfStore {
         max: u32,
     ) -> Result<(Vec<Delivery>, bool), Error> {
         transaction!(&self.db, |tx| {
-            if !ack.is_empty() {
+            for ack in ack.chunks(IN_CHUNK) {
                 tx.delete(
                     SSF_DELIVERIES,
                     doc! { "stream_id": stream_id, "jti": { "$in": ack } },

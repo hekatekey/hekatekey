@@ -17,9 +17,11 @@ use mongodb::error::{TRANSIENT_TRANSACTION_ERROR, UNKNOWN_TRANSACTION_COMMIT_RES
 use mongodb::options::ReadConcern;
 use mongodb::ClientSession;
 use rand_core::{OsRng, RngCore};
+use uuid::Uuid;
 
 use crate::db::{db_error, is_duplicate, Db};
 use crate::plan::Plan;
+use crate::value::{uuids, IN};
 
 /// How many times a transaction that keeps losing to others is tried.
 pub(crate) const MAX_ATTEMPTS: u32 = 8;
@@ -217,6 +219,20 @@ impl Tx {
         let documents = self.db.collection::<Document>(collection);
         let mut found = documents.find(filter).session(&mut self.session).await?;
         let found = found.stream(&mut self.session).try_collect().await?;
+        Ok(found)
+    }
+
+    /// The documents of `ids`, [`IN`] at a time.
+    pub(crate) async fn list_by_id(
+        &mut self,
+        collection: &str,
+        ids: &[Uuid],
+    ) -> Result<Vec<Document>, TxError> {
+        let mut found = Vec::with_capacity(ids.len());
+        for ids in ids.chunks(IN) {
+            let these = doc! { "_id": { "$in": uuids(ids.iter().copied()) } };
+            found.extend(self.list(collection, these).await?);
+        }
         Ok(found)
     }
 

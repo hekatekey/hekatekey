@@ -10,7 +10,7 @@ use hekatekey_server::testing;
 use serde_json::{json, Value};
 use testing::oauth::{add_member, call, claims_of, introspect, now};
 use testing::oidc::*;
-use testing::{isolated_pool, spawn, App, TestDb};
+use testing::{database, spawn, App, TestDb};
 
 const REDIRECT: &str = "https://app.example.test/callback";
 const OFFLINE: &str = "openid offline_access";
@@ -71,11 +71,8 @@ async fn org(app: &App, email: &str, slug: &str) -> Org {
 }
 
 async fn world(label: &str) -> Option<World> {
-    let Some((pool, db)) = isolated_pool(label).await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
-        return None;
-    };
-    let app = spawn(&pool, json!({ "keycloakAdmin": { "passwordGrant": true } })).await;
+    let db = database(label).await?;
+    let app = spawn(&db, json!({ "keycloakAdmin": { "passwordGrant": true } })).await;
     let ops = signup(&app, "ops@example.com", "Platform").await;
     make_operator(&app, &ops).await;
     let (status, _, token) = call(
