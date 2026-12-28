@@ -1,15 +1,16 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use hekatekey_core::Error;
 use hekatekey_identity::keycloak_storage::{
-    BuiltinScope, ClientScopeRow, MapperContainer, MapperWrite,
+    BuiltinScope, ClientScopeRow, MapperContainer, MapperWrite, TokenConfiguration, TokenScope,
 };
+use hekatekey_identity::oauth_client::{looks_like_client_id, ClientMetadata};
 use hekatekey_identity::protocol_mapper::{check_count, validate, ProtocolMapper, MAX_MAPPERS};
 use uuid::Uuid;
 
 use super::super::oauth_client::client_key;
 use super::super::{
-    from_json, in_live_org, lost_race, org_key, org_pk, query_org, to_json, MAX_RACES,
+    from_json, in_live_org, lost_race, now, org_key, org_pk, query_org, to_json, MAX_RACES,
 };
 use super::DynamoKeycloakStore;
 use crate::item::{Item, REVISION};
@@ -92,6 +93,13 @@ fn scope_from(item: &Item) -> Result<ClientScopeRow, Error> {
 fn scope_name<'a>(value: &'a [&'a str; 2]) -> Unique<'a> {
     Unique {
         kind: "KC_SCOPE_NAME",
+        value,
+    }
+}
+
+fn keycloak_client_name<'a>(value: &'a [&'a str; 2]) -> Unique<'a> {
+    Unique {
+        kind: "KC_CLIENT_NAME",
         value,
     }
 }
@@ -998,5 +1006,255 @@ impl DynamoKeycloakStore {
             }
         }
         Err(lost_race("replace Keycloak protocol mappers"))
+    }
+}
+
+impl DynamoKeycloakStore {
+    async fn realm_client_items(&self, org_id: Uuid) -> Result<Vec<Item>, Error> {
+        let pointers = query_org(&self.table, org_id, "CLIENT#").await?;
+        let keys = pointers
+            .iter()
+            .map(|pointer| Ok(client_key(pointer.str("client_id")?)))
+            .collect::<Result<Vec<_>, Error>>()?;
+        Ok(self
+            .table
+            .get_many(&keys)
+            .await?
+            .into_iter()
+            .flatten()
+            .collect())
+    }
+
+    pub async fn hekatekey_client_id(
+        &self,
+        org_id: Uuid,
+        keycloak_client_id: &str,
+    ) -> Result<Option<String>, Error> {
+        let org = org_id.to_string();
+        let value = [org.as_str(), keycloak_client_id];
+        let unique = keycloak_client_name(&value);
+        if let Some(owner) = unique.owner(&self.table).await? {
+            let client = self.live_client(org_id, &owner).await?;
+            if client.as_ref().is_some_and(|item| {
+                item.opt_str("keycloak_client_id").ok().flatten() == Some(keycloak_client_id)
+            }) {
+                return Ok(Some(owner));
+            }
+            return Ok(None);
+        }
+        let client = self.live_client(org_id, keycloak_client_id).await?;
+        if client.is_some_and(|item| {
+            item.opt_str("keycloak_client_id")
+                .ok()
+                .flatten()
+                .unwrap_or(keycloak_client_id)
+                == keycloak_client_id
+        }) {
+            return Ok(Some(keycloak_client_id.to_string()));
+        }
+        Ok(None)
+    }
+
+    pub async fn keycloak_client_ids(
+        &self,
+        org_id: Uuid,
+    ) -> Result<HashMap<String, String>, Error> {
+        let mut ids = HashMap::new();
+        for item in self.realm_client_items(org_id).await? {
+            if let Some(name) = item.opt_str("keycloak_client_id")? {
+                ids.insert(item.str("client_id")?.to_string(), name.to_string());
+            }
+        }
+        Ok(ids)
+    }
+
+    pub async fn keycloak_client_id(
+        &self,
+        org_id: Uuid,
+        client_id: &str,
+    ) -> Result<Option<String>, Error> {
+        let Some(client) = self.live_client(org_id, client_id).await? else {
+            return Ok(None);
+        };
+        Ok(client.opt_str("keycloak_client_id")?.map(str::to_string))
+    }
+
+    pub async fn set_keycloak_client_id(
+        &self,
+        org_id: Uuid,
+        keycloak_client_id: &str,
+        client_id: &str,
+    ) -> Result<bool, Error> {
+        for attempt in 0..MAX_RACES {
+            let Some(client) = self.live_client(org_id, client_id).await? else {
+                return Err(no_client(client_id));
+            };
+            let previous = client.opt_str("keycloak_client_id")?;
+            if previous == Some(keycloak_client_id) {
+                return Ok(true);
+            }
+            let org = org_id.to_string();
+            let new_value = [org.as_str(), keycloak_client_id];
+            let new_name = keycloak_client_name(&new_value);
+            let old_value = [org.as_str(), previous.unwrap_or(client_id)];
+            let old_name = keycloak_client_name(&old_value);
+            let update =
+                Expr::new("SET v = v + :one, keycloak_client_id = :name, updated_at = :now")
+                    .value(":one", 1)
+                    .value(":name", keycloak_client_id)
+                    .value(":now", now());
+            let mut tx = Tx::new();
+            let changed = tx.update(
+                &self.table,
+                client_key(client_id),
+                update,
+                Some(Expr::at_revision(client.revision()?)),
+            );
+            let mut claim = None;
+            if keycloak_client_id != client_id {
+                claim = Some(new_name.claim(&self.table, &mut tx, client_id));
+            }
+            if previous.is_some_and(|old| old != client_id) {
+                old_name.release(&self.table, &mut tx, client_id);
+            }
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(true),
+                Err(e) if claim.is_some_and(|index| e.failed_at(index)) => return Ok(false),
+                Err(e) if e.failed_at(changed) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("set Keycloak client id")),
+            }
+        }
+        Err(lost_race("Keycloak client id"))
+    }
+
+    pub async fn token_configuration(
+        &self,
+        org_id: Uuid,
+        client_id: &str,
+    ) -> Result<TokenConfiguration, Error> {
+        let client = self.table.get(client_key(client_id)).await?;
+        let client = in_live_org(&self.table, client).await?;
+        let of_realm = client
+            .as_ref()
+            .is_some_and(|item| item.opt_uuid("org_id").ok().flatten() == Some(org_id));
+        let links = match &client {
+            Some(item) if of_realm && item.flag("client_scopes_initialized")? => {
+                let items = query_org(&self.table, org_id, &client_link_prefix(client_id)).await?;
+                items
+                    .iter()
+                    .map(|item| Ok((item.uuid("scope_id")?, item.flag("optional")?)))
+                    .collect::<Result<BTreeMap<_, _>, Error>>()?
+            }
+            _ => self
+                .realm_default_scopes(org_id)
+                .await?
+                .into_iter()
+                .collect(),
+        };
+
+        let mut scopes = Vec::new();
+        for (scope_id, optional) in links {
+            let Some(item) = in_live_org(
+                &self.table,
+                self.table.get(scope_key(org_id, scope_id)).await?,
+            )
+            .await?
+            else {
+                continue;
+            };
+            let scope = scope_from(&item)?;
+            let mut representation = scope.representation;
+            let attributes = match representation["attributes"].take() {
+                serde_json::Value::Object(attributes) => attributes,
+                _ => serde_json::Map::new(),
+            };
+            let container = MapperContainer::Scope(scope_id);
+            scopes.push(TokenScope {
+                scope_id,
+                name: scope.name,
+                optional,
+                attributes,
+                mappers: self.protocol_mappers(org_id, &container).await?,
+                roles: Vec::new(),
+                api: false,
+            });
+        }
+        scopes.sort_by(|a, b| a.name.cmp(&b.name));
+        let own_container = MapperContainer::Client(client_id.to_string());
+        let own_mappers = self.protocol_mappers(org_id, &own_container).await?;
+        let named: BTreeSet<String> = scopes
+            .iter()
+            .flat_map(|scope| &scope.mappers)
+            .chain(&own_mappers)
+            .filter_map(|mapper| mapper.config.get("included.client.audience"))
+            .cloned()
+            .collect();
+        let realm_clients = self.realm_client_items(org_id).await?;
+        let mut known_audiences = Vec::new();
+        for name in named {
+            if realm_clients.iter().any(|item| {
+                let id = item.str("client_id").unwrap_or_default();
+                item.opt_str("keycloak_client_id")
+                    .ok()
+                    .flatten()
+                    .unwrap_or(id)
+                    == name
+            }) {
+                known_audiences.push(name);
+            }
+        }
+
+        let seeded = self
+            .table
+            .get(seeded_key(org_id))
+            .await?
+            .is_some_and(|item| item.flag("done").unwrap_or(false));
+        let default_roles = in_live_org(
+            &self.table,
+            self.table
+                .get(super::role_key(
+                    org_id,
+                    hekatekey_identity::keycloak_default_roles::default_role_id(org_id),
+                ))
+                .await?,
+        )
+        .await?
+        .is_some();
+        let extras = client
+            .as_ref()
+            .map(|item| item.opt_json("extras"))
+            .transpose()?
+            .flatten();
+        let restricted = extras.is_some_and(|extras| match &extras["fullScopeAllowed"] {
+            serde_json::Value::Bool(allowed) => !allowed,
+            serde_json::Value::String(allowed) => allowed.eq_ignore_ascii_case("false"),
+            _ => false,
+        });
+        let (stored_name, redirect_uris) = match &client {
+            Some(item) => {
+                let metadata: ClientMetadata = from_json(item, "metadata")?;
+                (
+                    item.opt_str("keycloak_client_id")?.filter(|_| of_realm),
+                    metadata.redirect_uris,
+                )
+            }
+            None => (None, Vec::new()),
+        };
+        let name = stored_name
+            .filter(|name| !looks_like_client_id(name))
+            .unwrap_or(client_id);
+        Ok(TokenConfiguration {
+            seeded,
+            default_roles,
+            client_id: name.to_string(),
+            scopes,
+            mappers: own_mappers,
+            restricted,
+            roles: Vec::new(),
+            redirect_uris,
+            web_origins: Vec::new(),
+            asks_consent: true,
+            known_audiences,
+        })
     }
 }
