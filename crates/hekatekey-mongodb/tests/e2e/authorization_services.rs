@@ -544,3 +544,256 @@ async fn authz_unicode_queries_cross_client_uuid_reuse_client_delete_and_cow_ove
         );
     }
 }
+
+#[tokio::test]
+async fn authz_cow_concurrency_stale_cleanup_missing_owner_and_cross_org_uuid_uniqueness() {
+    let Some(test) = migrated().await else {
+        return;
+    };
+    let orgs = MongoOrganizationStore::new(test.db.clone());
+    let clients = MongoOAuthClientStore::new(test.db.clone());
+    let authz = MongoAuthorizationServicesStore::new(test.db.clone());
+
+    let org_a = orgs.create_organization("Cow Org A").await.unwrap().org_id;
+    let org_b = orgs.create_organization("Cow Org B").await.unwrap().org_id;
+    let client_a = "cow-client-a";
+    let client_b = "cow-client-b";
+    create_confidential_client(&clients, org_a, client_a).await;
+    create_confidential_client(&clients, org_b, client_b).await;
+
+    let server_a = ResourceServer {
+        client_id: client_a.into(),
+        allow_remote_resource_management: true,
+        enforcement: Enforcement::Enforcing,
+        strategy: Strategy::Unanimous,
+    };
+    let server_b = ResourceServer {
+        client_id: client_b.into(),
+        allow_remote_resource_management: true,
+        enforcement: Enforcement::Enforcing,
+        strategy: Strategy::Unanimous,
+    };
+    assert!(authz.enable(org_a, &server_a).await.unwrap());
+    assert!(authz.enable(org_b, &server_b).await.unwrap());
+
+    // 1. Cross-organization concurrent apply() inserting the exact same scope
+    // UUID must produce exactly 1 Done and 1 Conflict (no write-skew).
+    for _ in 0..4 {
+        let shared_id = Uuid::now_v7();
+        let rev_a = authz.settings(client_a).await.unwrap().unwrap().revision;
+        let rev_b = authz.settings(client_b).await.unwrap().unwrap().revision;
+        let scope = |name: &str| {
+            vec![Change::AddScope(Scope {
+                id: shared_id,
+                name: name.into(),
+                display_name: None,
+                icon_uri: None,
+            })]
+        };
+        let s_a = scope(&format!("s-a-{shared_id}"));
+        let s_b = scope(&format!("s-b-{shared_id}"));
+        let (r1, r2) = tokio::join!(
+            authz.apply(client_a, rev_a, &s_a),
+            authz.apply(client_b, rev_b, &s_b),
+        );
+        let outcomes = [r1.unwrap(), r2.unwrap()];
+        assert_eq!(
+            outcomes.iter().filter(|o| **o == Applied::Done).count(),
+            1,
+            "exactly one org may claim UUID {shared_id}: {outcomes:?}"
+        );
+        assert_eq!(
+            outcomes.iter().filter(|o| **o == Applied::Conflict).count(),
+            1,
+            "the racing org must receive Conflict for UUID {shared_id}: {outcomes:?}"
+        );
+    }
+
+    // 2. Concurrent CoW apply (>400 writes) racing with a small apply on the
+    // same client: exactly one wins, the loser gets Stale, and zero orphan
+    // staged documents remain after finish_due.
+    let rev_a = authz.settings(client_a).await.unwrap().unwrap().revision;
+    let cow_changes: Vec<Change> = (0..450)
+        .map(|i| {
+            Change::AddResource(Resource {
+                id: Uuid::now_v7(),
+                name: format!("race-res-{i}"),
+                display_name: None,
+                kind: None,
+                uris: Vec::new(),
+                icon_uri: None,
+                owner: Owner::Server,
+                owner_managed_access: false,
+                scopes: Vec::new(),
+                attributes: Some(BTreeMap::new()),
+            })
+        })
+        .collect();
+    let small_change = vec![Change::Server(ResourceServer {
+        enforcement: Enforcement::Permissive,
+        ..server_a.clone()
+    })];
+    let (cow_res, small_res) = tokio::join!(authz.apply(client_a, rev_a, &cow_changes), async {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        authz.apply(client_a, rev_a, &small_change).await
+    });
+    let results = [cow_res.unwrap(), small_res.unwrap()];
+    assert_eq!(
+        results.iter().filter(|o| **o == Applied::Done).count(),
+        1,
+        "exactly one concurrent apply may commit: {results:?}"
+    );
+    assert_eq!(
+        results.iter().filter(|o| **o == Applied::Stale).count(),
+        1,
+        "the losing apply must receive Stale: {results:?}"
+    );
+    hekatekey_mongodb::work::finish_due(&test.db, Utc::now() + Duration::minutes(30))
+        .await
+        .unwrap();
+    let live_count = authz
+        .resources(client_a, &ResourceQuery::default())
+        .await
+        .unwrap()
+        .1
+        .len();
+    let stored_count = test
+        .db
+        .collection::<Document>("authz_resources")
+        .count_documents(doc! { "client_id": client_a })
+        .await
+        .unwrap() as usize;
+    assert_eq!(
+        stored_count, live_count,
+        "no orphan staged resources may remain after CoW race + finish_due"
+    );
+
+    // 3. CoW apply racing with removal of the owner of all staged resources:
+    // if remove_member wins before Phase 3 CAS, apply returns Missing (never
+    // committing dead owners) and leaves 0 orphan staged docs; if apply wins
+    // first, reading after remove_member yields 0 resources.
+    let member_id = Uuid::now_v7();
+    orgs.upsert_user(member_id, Some("race-owner@acme.test"), Some("Owner"))
+        .await
+        .unwrap();
+    orgs.add_member(
+        org_b,
+        member_id,
+        hekatekey_identity::role::Role::Member,
+        hekatekey_identity::role::MemberStatus::Active,
+    )
+    .await
+    .unwrap();
+    let rev_b = authz.settings(client_b).await.unwrap().unwrap().revision;
+    let owner_cow: Vec<Change> = (0..450)
+        .map(|i| {
+            Change::AddResource(Resource {
+                id: Uuid::now_v7(),
+                name: format!("owned-res-{i}"),
+                display_name: None,
+                kind: None,
+                uris: Vec::new(),
+                icon_uri: None,
+                owner: Owner::User(member_id),
+                owner_managed_access: false,
+                scopes: Vec::new(),
+                attributes: Some(BTreeMap::new()),
+            })
+        })
+        .collect();
+    let (apply_outcome, remove_outcome) =
+        tokio::join!(authz.apply(client_b, rev_b, &owner_cow), async {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            orgs.remove_member(org_b, member_id).await
+        });
+    remove_outcome.unwrap();
+    let apply_outcome = apply_outcome.unwrap();
+    assert!(
+        matches!(apply_outcome, Applied::Missing | Applied::Done),
+        "expected Missing or Done, got {apply_outcome:?}"
+    );
+    hekatekey_mongodb::work::finish_due(&test.db, Utc::now() + Duration::minutes(30))
+        .await
+        .unwrap();
+    let (_, after_race) = authz
+        .resources(client_b, &ResourceQuery::default())
+        .await
+        .unwrap();
+    assert!(after_race.is_empty());
+    if apply_outcome == Applied::Missing {
+        assert_eq!(
+            test.db
+                .collection::<Document>("authz_resources")
+                .count_documents(doc! { "client_id": client_b })
+                .await
+                .unwrap(),
+            0,
+            "aborted CoW apply must leave zero orphan resources after finish_due"
+        );
+    }
+}
+
+/// The cleanup of a generation that is still being staged leaves nothing
+/// behind, whichever of the two comes first.
+#[tokio::test]
+async fn authz_cow_staging_races_with_its_own_cleanup() {
+    let Some(test) = migrated().await else {
+        return;
+    };
+    let orgs = MongoOrganizationStore::new(test.db.clone());
+    let clients = MongoOAuthClientStore::new(test.db.clone());
+    let authz = MongoAuthorizationServicesStore::new(test.db.clone());
+    let org = orgs.create_organization("Swept").await.unwrap().org_id;
+    let client = "swept-client";
+    create_confidential_client(&clients, org, client).await;
+    let server = ResourceServer {
+        client_id: client.into(),
+        allow_remote_resource_management: true,
+        enforcement: Enforcement::Enforcing,
+        strategy: Strategy::Unanimous,
+    };
+    assert!(authz.enable(org, &server).await.unwrap());
+
+    for round in 0..4 {
+        let revision = authz.settings(client).await.unwrap().unwrap().revision;
+        let changes: Vec<Change> = (0..1300)
+            .map(|i| {
+                Change::AddScope(Scope {
+                    id: Uuid::now_v7(),
+                    name: format!("scope-{round}-{i}"),
+                    display_name: None,
+                    icon_uri: None,
+                })
+            })
+            .collect();
+        let later = || Utc::now() + Duration::minutes(30);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (applied, ()) = tokio::join!(
+            async {
+                let applied = authz.apply(client, revision, &changes).await;
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+                applied
+            },
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(15 * round)).await;
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    let _ = hekatekey_mongodb::work::finish_due(&test.db, later()).await;
+                }
+            }
+        );
+        let applied = applied.unwrap();
+        assert!(
+            matches!(applied, Applied::Done | Applied::Stale),
+            "{applied:?}"
+        );
+        for _ in 0..2 {
+            hekatekey_mongodb::work::finish_due(&test.db, later())
+                .await
+                .unwrap();
+        }
+        let stored = test.db.collection::<Document>("authz_scopes");
+        let stored = stored.count_documents(doc! { "client_id": client }).await;
+        let live = authz.settings(client).await.unwrap().unwrap().scopes.len();
+        assert_eq!(stored.unwrap() as usize, live, "round {round}: {applied:?}");
+    }
+}

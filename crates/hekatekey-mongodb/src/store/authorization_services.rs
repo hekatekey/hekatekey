@@ -23,6 +23,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use async_trait::async_trait;
+use futures_util::future::try_join;
 use hekatekey_core::Error;
 use hekatekey_identity::authorization_services::{
     Applied, AuthorizationServicesStore, Change, Enforcement, Logic, Owner, Policy, PolicyKind,
@@ -1254,10 +1255,90 @@ fn owner_name_key(owner: Owner, name: &str) -> (Uuid, String) {
     (owner_uuid, name.to_string())
 }
 
-/// Returns `true` if `id` is currently owned by a *live* resource server
-/// generation in a live organization other than `(client_id, server_instance_id)`.
-/// Stale documents awaiting `Job::AuthzServer` or `Job::Organization` cleanup
-/// are ignored so disabled/deleted servers never cause phantom conflicts.
+/// Lock deterministic, ascending buckets in `LOCKS` (at most 32 writes) to
+/// serialize concurrent cross-organization inserts of the same entity UUID.
+async fn lock_entity_id_buckets(tx: &mut Tx, ids: &[Uuid]) -> Result<(), TxError> {
+    let mut buckets: Vec<u8> = ids.iter().map(|id| id.as_bytes()[0] & 0x1f).collect();
+    buckets.sort_unstable();
+    buckets.dedup();
+    for b in buckets {
+        tx.lock(&format!("authz_id_bucket:{b:02x}")).await?;
+    }
+    Ok(())
+}
+
+/// Returns `true` if any UUID in `ids` is currently owned by a *live* resource
+/// server generation in a live organization other than `(client_id, ignored_instances)`.
+/// Stale documents awaiting `Job::AuthzServer` or `Job::Organization` cleanup,
+/// and resources whose owner is no longer live (awaiting lazy purge), are
+/// ignored so deleted servers or members never cause spurious conflicts.
+async fn any_id_taken_elsewhere(
+    tx: &mut Tx,
+    collection: &str,
+    ids: &[Uuid],
+    client_id: &str,
+    ignored_instances: &[Uuid],
+) -> Result<bool, TxError> {
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let mut live_servers: HashMap<(String, Uuid, Uuid), bool> = HashMap::new();
+    for batch in ids.chunks(IN_BATCH) {
+        let existing = tx
+            .list(
+                collection,
+                doc! { "entity_id": { "$in": uuids(batch.iter().copied()) } },
+            )
+            .await?;
+        for doc in existing {
+            let other_client = doc.text("client_id")?;
+            let other_instance = doc.uuid("server_instance_id")?;
+            if other_client == client_id && ignored_instances.contains(&other_instance) {
+                continue;
+            }
+            let other_org = doc.uuid("org_id")?;
+            let key = (other_client.clone(), other_instance, other_org);
+            let is_live = match live_servers.get(&key) {
+                Some(&live) => live,
+                None => {
+                    let live = match tx
+                        .find(AUTHZ_SERVERS, doc! { "_id": &other_client })
+                        .await?
+                    {
+                        Some(server)
+                            if server.uuid("instance_id")? == other_instance
+                                && server.uuid("org_id")? == other_org =>
+                        {
+                            tx.find(ORGANIZATIONS, doc! { "_id": uuid(other_org) })
+                                .await?
+                                .is_some()
+                        }
+                        _ => false,
+                    };
+                    live_servers.insert(key, live);
+                    live
+                }
+            };
+            if !is_live {
+                continue;
+            }
+            if collection == AUTHZ_RESOURCES {
+                let stored = resource_from(&doc)?;
+                if stored.owner_kind != "server" {
+                    let targets =
+                        LiveTargets::load(tx, other_org, std::slice::from_ref(&stored), &[])
+                            .await?;
+                    if !targets.resource_owner_live(&stored) {
+                        continue;
+                    }
+                }
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 async fn id_taken_elsewhere(
     tx: &mut Tx,
     collection: &str,
@@ -1265,57 +1346,20 @@ async fn id_taken_elsewhere(
     client_id: &str,
     server_instance_id: Uuid,
 ) -> Result<bool, TxError> {
-    let existing = tx.list(collection, doc! { "entity_id": uuid(id) }).await?;
-    for doc in existing {
-        let other_client = doc.text("client_id")?;
-        let other_instance = doc.uuid("server_instance_id")?;
-        if other_client == client_id && other_instance == server_instance_id {
-            continue;
-        }
-        let other_org = doc.uuid("org_id")?;
-        let Some(server) = tx
-            .find(AUTHZ_SERVERS, doc! { "_id": &other_client })
-            .await?
-        else {
-            continue;
-        };
-        if server.uuid("instance_id")? != other_instance || server.uuid("org_id")? != other_org {
-            continue;
-        }
-        if tx
-            .find(ORGANIZATIONS, doc! { "_id": uuid(other_org) })
-            .await?
-            .is_some()
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Schedule and start a durable cleanup job for an aborted staging generation.
-async fn cleanup_staged_generation(db: &Db, client_id: &str, staged_instance_id: Uuid) {
-    let job = transaction!(db, |tx| {
-        Job::AuthzServer(client_id.to_string(), staged_instance_id)
-            .leave_or_replace(tx)
-            .await
-    });
-    match job {
-        Ok(pending) => pending.start(db).await,
-        Err(error) => {
-            tracing::warn!(%error, %client_id, %staged_instance_id, "failed to record staged authz cleanup job");
-        }
-    }
+    any_id_taken_elsewhere(tx, collection, &[id], client_id, &[server_instance_id]).await
 }
 
 struct CowStage {
     org_id: Uuid,
+    org_authz_rev: Uuid,
     old_instance_id: Uuid,
     server: ResourceServer,
     docs: Vec<(&'static str, String, Document)>,
     new_scope_ids: Vec<Uuid>,
     new_resource_ids: Vec<Uuid>,
     new_policy_ids: Vec<Uuid>,
+    checked_resources: Vec<StoredResource>,
+    checked_policies: Vec<StoredPolicy>,
 }
 
 enum ApplyStep {
@@ -1330,15 +1374,17 @@ impl AuthorizationServicesStore for MongoAuthorizationServicesStore {
     async fn enable(&self, org_id: Uuid, server: &ResourceServer) -> Result<bool, Error> {
         let client_id = server.client_id.as_str();
         // Fast pre-check so invalid or duplicate calls never advance the global revision counter.
-        let Some(client) = self
-            .db
-            .authorizing_read_projected(
+        let (client, org) = try_join(
+            self.db.authorizing_read_projected(
                 OAUTH_CLIENTS,
                 client_id,
                 doc! { "_id": 1, "org_id": 1, "metadata": 1 },
-            )
-            .await?
-        else {
+            ),
+            self.db
+                .authorizing_read_projected(ORGANIZATIONS, uuid(org_id), doc! { "_id": 1 }),
+        )
+        .await?;
+        let (Some(client), Some(_)) = (client, org) else {
             return Ok(false);
         };
         if client.uuid("org_id")? != org_id {
@@ -1595,16 +1641,9 @@ impl AuthorizationServicesStore for MongoAuthorizationServicesStore {
                     return Ok(Err(ApplyStep::Failed(Applied::Missing)));
                 };
                 let org_id = client_doc.uuid("org_id")?;
-                match authorization_changed(tx, org_id).await {
-                    Ok(()) => {}
-                    Err(TxError::Answer(e)) if e.is_not_found() => {
-                        return Ok(Err(ApplyStep::Failed(Applied::Missing)));
-                    }
-                    Err(e) => return Err(e),
-                }
-                if !tx.touch(OAUTH_CLIENTS, client_id).await? {
+                let Some(org_authz_rev) = super::revision_in(tx, org_id).await? else {
                     return Ok(Err(ApplyStep::Failed(Applied::Missing)));
-                }
+                };
                 let Some(server_doc) = tx.find(AUTHZ_SERVERS, doc! { "_id": client_id }).await?
                 else {
                     return Ok(Err(ApplyStep::Failed(Applied::Missing)));
@@ -2003,6 +2042,16 @@ impl AuthorizationServicesStore for MongoAuthorizationServicesStore {
                     }
                 }
 
+                new_scope_ids.retain(|id| scopes.contains_key(id));
+                new_scope_ids.sort_unstable();
+                new_scope_ids.dedup();
+                new_resource_ids.retain(|id| resources.contains_key(id));
+                new_resource_ids.sort_unstable();
+                new_resource_ids.dedup();
+                new_policy_ids.retain(|id| policies.contains_key(id));
+                new_policy_ids.sort_unstable();
+                new_policy_ids.dedup();
+
                 let explicit_writes = deleted_scopes.len()
                     + dirty_scopes.len()
                     + deleted_resources.len()
@@ -2034,15 +2083,85 @@ impl AuthorizationServicesStore for MongoAuthorizationServicesStore {
                             policy_document(org_id, client_id, cow_instance_id, p)?,
                         ));
                     }
+                    let mut checked_res_ids: HashSet<Uuid> = dirty_resources
+                        .iter()
+                        .copied()
+                        .filter(|id| resources.contains_key(id))
+                        .collect();
+                    let mut checked_policies: Vec<StoredPolicy> = Vec::new();
+                    for pid in &dirty_policies {
+                        if let Some(p) = policies.get(pid) {
+                            for &rid in &p.resources {
+                                if resources.contains_key(&rid) {
+                                    checked_res_ids.insert(rid);
+                                }
+                            }
+                            checked_policies.push(p.clone());
+                        }
+                    }
+                    let checked_resources: Vec<StoredResource> = checked_res_ids
+                        .into_iter()
+                        .filter_map(|rid| resources.get(&rid).cloned())
+                        .collect();
                     return Ok(Err(ApplyStep::StageCow(Box::new(CowStage {
                         org_id,
+                        org_authz_rev,
                         old_instance_id: server_instance_id,
                         server,
                         docs,
                         new_scope_ids,
                         new_resource_ids,
                         new_policy_ids,
+                        checked_resources,
+                        checked_policies,
                     }))));
+                }
+
+                match authorization_changed(tx, org_id).await {
+                    Ok(()) => {}
+                    Err(TxError::Answer(e)) if e.is_not_found() => {
+                        return Ok(Err(ApplyStep::Failed(Applied::Missing)));
+                    }
+                    Err(e) => return Err(e),
+                }
+                if !tx.touch(OAUTH_CLIENTS, client_id).await? {
+                    return Ok(Err(ApplyStep::Failed(Applied::Missing)));
+                }
+                let mut all_new_ids = Vec::with_capacity(
+                    new_scope_ids.len() + new_resource_ids.len() + new_policy_ids.len(),
+                );
+                all_new_ids.extend_from_slice(&new_scope_ids);
+                all_new_ids.extend_from_slice(&new_resource_ids);
+                all_new_ids.extend_from_slice(&new_policy_ids);
+                if !all_new_ids.is_empty() {
+                    lock_entity_id_buckets(tx, &all_new_ids).await?;
+                    if any_id_taken_elsewhere(
+                        tx,
+                        AUTHZ_SCOPES,
+                        &new_scope_ids,
+                        client_id,
+                        &[server_instance_id],
+                    )
+                    .await?
+                        || any_id_taken_elsewhere(
+                            tx,
+                            AUTHZ_RESOURCES,
+                            &new_resource_ids,
+                            client_id,
+                            &[server_instance_id],
+                        )
+                        .await?
+                        || any_id_taken_elsewhere(
+                            tx,
+                            AUTHZ_POLICIES,
+                            &new_policy_ids,
+                            client_id,
+                            &[server_instance_id],
+                        )
+                        .await?
+                    {
+                        return Ok(Err(ApplyStep::Failed(Applied::Conflict)));
+                    }
                 }
 
                 let mut budget = MAX_TX_WRITES - explicit_writes;
@@ -2149,106 +2268,186 @@ impl AuthorizationServicesStore for MongoAuthorizationServicesStore {
             ApplyStep::StageCow(stage) => stage,
         };
 
-        for chunk in stage.docs.chunks(MAX_TX_WRITES) {
-            let staged = transaction!(&self.db, |tx| {
-                for (collection, doc_id, doc) in chunk {
-                    tx.put(collection, doc_id.as_str(), doc.clone()).await?;
-                }
-                Ok(())
-            });
-            if let Err(err) = staged {
-                cleanup_staged_generation(&self.db, client_id, cow_instance_id).await;
-                return Err(err);
-            }
-        }
+        // Persist a durable cleanup job BEFORE staging any copy-on-write
+        // documents so a crash or transient error never leaks orphaned docs.
+        let cow_job = transaction!(&self.db, |tx| {
+            Job::AuthzServer(client_id.to_string(), cow_instance_id)
+                .leave(tx)
+                .await
+        })?;
 
-        let mut cas_attempts = Attempts::new(&self.db).await?;
-        let cas_result = loop {
-            let tx: &mut Tx = cas_attempts.begin().await?;
-            let outcome: Result<Result<Pending, Applied>, TxError> = async {
-                match authorization_changed(tx, stage.org_id).await {
-                    Ok(()) => {}
-                    Err(TxError::Answer(e)) if e.is_not_found() => {
-                        return Ok(Err(Applied::Missing));
+        let run_cow: Result<Result<Pending, Applied>, Error> = async {
+            for chunk in stage.docs.chunks(MAX_TX_WRITES) {
+                let staged = transaction!(&self.db, |tx| {
+                    if !cow_job.put_off(tx).await? {
+                        return Ok(false);
                     }
-                    Err(e) => return Err(e),
-                }
-                if !tx.touch(OAUTH_CLIENTS, client_id).await? {
-                    return Ok(Err(Applied::Missing));
-                }
-                let Some(server_doc) = tx.find(AUTHZ_SERVERS, doc! { "_id": client_id }).await?
-                else {
-                    return Ok(Err(Applied::Missing));
-                };
-                let (_, current_rev, server_org, current_instance) =
-                    server_from(client_id, &server_doc)?;
-                if server_org != stage.org_id {
-                    return Ok(Err(Applied::Missing));
-                }
-                if current_rev != revision || current_instance != stage.old_instance_id {
+                    for (collection, doc_id, doc) in chunk {
+                        tx.put(collection, doc_id.as_str(), doc.clone()).await?;
+                    }
+                    Ok(true)
+                })?;
+                if !staged {
                     return Ok(Err(Applied::Stale));
                 }
-                for &sid in &stage.new_scope_ids {
-                    if id_taken_elsewhere(tx, AUTHZ_SCOPES, sid, client_id, stage.old_instance_id)
+            }
+
+            let ignored = [stage.old_instance_id, cow_instance_id];
+            let mut all_new_ids = Vec::with_capacity(
+                stage.new_scope_ids.len()
+                    + stage.new_resource_ids.len()
+                    + stage.new_policy_ids.len(),
+            );
+            all_new_ids.extend_from_slice(&stage.new_scope_ids);
+            all_new_ids.extend_from_slice(&stage.new_resource_ids);
+            all_new_ids.extend_from_slice(&stage.new_policy_ids);
+
+            let mut cas_attempts = Attempts::new(&self.db).await?;
+            loop {
+                let tx: &mut Tx = cas_attempts.begin().await?;
+                let outcome: Result<Result<Pending, Applied>, TxError> = async {
+                    let Some(client_doc) = tx
+                        .find(
+                            OAUTH_CLIENTS,
+                            doc! { "_id": client_id, "org_id": uuid(stage.org_id) },
+                        )
                         .await?
-                    {
-                        return Ok(Err(Applied::Conflict));
+                    else {
+                        return Ok(Err(Applied::Missing));
+                    };
+                    let meta: ClientMetadata = client_doc.json("metadata")?;
+                    if !meta.can_be_resource_server() {
+                        return Ok(Err(Applied::Missing));
                     }
-                }
-                for &rid in &stage.new_resource_ids {
-                    if id_taken_elsewhere(
-                        tx,
-                        AUTHZ_RESOURCES,
-                        rid,
-                        client_id,
-                        stage.old_instance_id,
-                    )
-                    .await?
-                    {
-                        return Ok(Err(Applied::Conflict));
-                    }
-                }
-                for &pid in &stage.new_policy_ids {
-                    if id_taken_elsewhere(tx, AUTHZ_POLICIES, pid, client_id, stage.old_instance_id)
-                        .await?
-                    {
-                        return Ok(Err(Applied::Conflict));
-                    }
-                }
-                tx.update(
-                    AUTHZ_SERVERS,
-                    client_id,
-                    doc! {
-                        "$set": {
-                            "instance_id": uuid(cow_instance_id),
-                            "remote_management": stage.server.allow_remote_resource_management,
-                            "enforcement": stage.server.enforcement.as_str(),
-                            "strategy": stage.server.strategy.as_str(),
-                            "revision": next_rev,
+                    let Some(current_authz_rev) = super::revision_in(tx, stage.org_id).await?
+                    else {
+                        return Ok(Err(Applied::Missing));
+                    };
+                    match authorization_changed(tx, stage.org_id).await {
+                        Ok(()) => {}
+                        Err(TxError::Answer(e)) if e.is_not_found() => {
+                            return Ok(Err(Applied::Missing));
                         }
-                    },
-                )
-                .await?;
-                let old_job = Job::AuthzServer(client_id.to_string(), stage.old_instance_id)
-                    .leave(tx)
+                        Err(e) => return Err(e),
+                    }
+                    if !tx.touch(OAUTH_CLIENTS, client_id).await? {
+                        return Ok(Err(Applied::Missing));
+                    }
+                    let Some(server_doc) =
+                        tx.find(AUTHZ_SERVERS, doc! { "_id": client_id }).await?
+                    else {
+                        return Ok(Err(Applied::Missing));
+                    };
+                    let (_, current_rev, server_org, current_instance) =
+                        server_from(client_id, &server_doc)?;
+                    if server_org != stage.org_id {
+                        return Ok(Err(Applied::Missing));
+                    }
+                    if current_rev != revision || current_instance != stage.old_instance_id {
+                        return Ok(Err(Applied::Stale));
+                    }
+                    // Ensure no background pass has started sweeping the staged generation.
+                    if !cow_job.cancel_if_untouched(tx).await? {
+                        return Ok(Err(Applied::Stale));
+                    }
+                    // Fast path O(1) when org authz_rev did not change during staging;
+                    // otherwise revalidate touched resource owners and policy references.
+                    if current_authz_rev != stage.org_authz_rev
+                        && (!stage.checked_resources.is_empty()
+                            || !stage.checked_policies.is_empty())
+                    {
+                        let targets = LiveTargets::load(
+                            tx,
+                            stage.org_id,
+                            &stage.checked_resources,
+                            &stage.checked_policies,
+                        )
+                        .await?;
+                        if stage
+                            .checked_resources
+                            .iter()
+                            .any(|r| !targets.resource_owner_live(r))
+                        {
+                            return Ok(Err(Applied::Missing));
+                        }
+                        if stage.checked_policies.iter().any(|p| {
+                            p.references.iter().any(|rf| {
+                                rf.target_kind.is_some() && targets.resolve_ref(rf).target.is_none()
+                            })
+                        }) {
+                            return Ok(Err(Applied::Missing));
+                        }
+                    }
+                    if !all_new_ids.is_empty() {
+                        lock_entity_id_buckets(tx, &all_new_ids).await?;
+                        if any_id_taken_elsewhere(
+                            tx,
+                            AUTHZ_SCOPES,
+                            &stage.new_scope_ids,
+                            client_id,
+                            &ignored,
+                        )
+                        .await?
+                            || any_id_taken_elsewhere(
+                                tx,
+                                AUTHZ_RESOURCES,
+                                &stage.new_resource_ids,
+                                client_id,
+                                &ignored,
+                            )
+                            .await?
+                            || any_id_taken_elsewhere(
+                                tx,
+                                AUTHZ_POLICIES,
+                                &stage.new_policy_ids,
+                                client_id,
+                                &ignored,
+                            )
+                            .await?
+                        {
+                            return Ok(Err(Applied::Conflict));
+                        }
+                    }
+                    tx.update(
+                        AUTHZ_SERVERS,
+                        client_id,
+                        doc! {
+                            "$set": {
+                                "instance_id": uuid(cow_instance_id),
+                                "remote_management": stage.server.allow_remote_resource_management,
+                                "enforcement": stage.server.enforcement.as_str(),
+                                "strategy": stage.server.strategy.as_str(),
+                                "revision": next_rev,
+                            }
+                        },
+                    )
                     .await?;
-                Ok(Ok(old_job))
-            }
-            .await;
+                    let old_job = Job::AuthzServer(client_id.to_string(), stage.old_instance_id)
+                        .leave(tx)
+                        .await?;
+                    Ok(Ok(old_job))
+                }
+                .await;
 
-            if let Some(done) = cas_attempts.end_with(outcome).await? {
-                break done;
+                if let Some(done) = cas_attempts.end_with(outcome).await? {
+                    return Ok(done);
+                }
             }
-        };
+        }
+        .await;
 
-        match cas_result {
-            Ok(old_job) => {
+        match run_cow {
+            Ok(Ok(old_job)) => {
                 old_job.start(&self.db).await;
                 Ok(Applied::Done)
             }
-            Err(applied) => {
-                cleanup_staged_generation(&self.db, client_id, cow_instance_id).await;
+            Ok(Err(applied)) => {
+                cow_job.start(&self.db).await;
                 Ok(applied)
+            }
+            Err(err) => {
+                cow_job.start(&self.db).await;
+                Err(err)
             }
         }
     }

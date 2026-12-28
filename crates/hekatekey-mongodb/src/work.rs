@@ -268,6 +268,31 @@ impl Pending {
         }
     }
 
+    /// Put this job off inside `tx`, which writes what the job would delete,
+    /// unless it has ended or a pass has begun. Of `tx` and the end of a pass
+    /// that saw nothing to delete, only one takes effect.
+    pub async fn put_off(&self, tx: &mut Tx) -> Result<bool, TxError> {
+        match tx.find(WORK, self.filter()).await? {
+            Some(document) if document.get("rev").is_none() => {}
+            _ => return Ok(false),
+        }
+        let due = doc! { "$set": { "due": micros(now() + SECOND_PASS) } };
+        tx.update(WORK, self.job.id(), due).await
+    }
+
+    /// Cancel this job inside `tx` if and only if it is still present with the
+    /// same nonce and no cleanup pass has started touching it yet (`rev` unset).
+    pub async fn cancel_if_untouched(&self, tx: &mut Tx) -> Result<bool, TxError> {
+        let Some(doc) = tx.find(WORK, self.filter()).await? else {
+            return Ok(false);
+        };
+        if doc.get("rev").is_some() {
+            return Ok(false);
+        }
+        tx.delete(WORK, self.filter()).await?;
+        Ok(true)
+    }
+
     /// The first pass. What it does not finish is left for the second one: the
     /// parent is gone, so its children no longer count.
     pub async fn start(&self, db: &Db) {
@@ -537,9 +562,12 @@ async fn postpone(db: &Db, document: &Document, due: DateTime<Utc>) -> Result<()
 async fn finish(db: &Db, document: &Document) -> Result<u64, Error> {
     let pending = Pending::from(document)?;
     pending.run(db).await?;
+    // Not when it was put off meanwhile: there is more to delete.
+    let mut read = pending.filter();
+    read.insert("due", document.get("due"));
     let deleted = db
         .collection::<Document>(WORK)
-        .delete_one(pending.filter())
+        .delete_one(read)
         .await
         .map_err(db_error)?;
     Ok(deleted.deleted_count)
