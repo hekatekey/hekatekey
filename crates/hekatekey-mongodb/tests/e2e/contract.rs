@@ -18,7 +18,9 @@ use hekatekey_storage_contract::pages::PagesStores;
 use hekatekey_storage_contract::passkeys::PasskeyStores;
 use hekatekey_storage_contract::saml::{SamlSessionStores, SamlStores};
 use hekatekey_storage_contract::webauthn::WebAuthnStores;
-use hekatekey_storage_contract::{DirectoryStores, MemberNameStores, RequiredActionStores, Stores};
+use hekatekey_storage_contract::{
+    DirectoryStores, ImportStores, MemberNameStores, RequiredActionStores, Stores,
+};
 use uuid::Uuid;
 
 struct Guard(TestDb);
@@ -357,6 +359,17 @@ async fn open_required_actions() -> Option<(RequiredActionStores, Guard)> {
 }
 
 hekatekey_storage_contract::required_action_contract!(open_required_actions);
+
+async fn open_keycloak_import() -> Option<(ImportStores, Guard)> {
+    let test = migrated().await?;
+    let stores = ImportStores {
+        importer: Arc::new(MongoKeycloakImporter::new(test.db.clone())),
+        keycloak: Arc::new(MongoKeycloakStore::new(test.db.clone())),
+    };
+    Some((stores, Guard(test)))
+}
+
+hekatekey_storage_contract::keycloak_import_contract!(open_keycloak_import);
 
 async fn open_directories() -> Option<(DirectoryStores, Guard)> {
     let test = migrated().await?;

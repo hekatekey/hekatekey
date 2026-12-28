@@ -274,23 +274,34 @@ pub(super) async fn replace_mappers(
         if !touch(tx, org_id, container).await? {
             return Err(missing(container).into());
         }
-        let present = mappers_in(tx, org_id, container).await?;
-        for old in &present {
-            if !mappers.iter().any(|mapper| same_name(mapper, old)) {
-                tx.delete(PROTOCOL_MAPPERS, doc! { "_id": uuid(old.id) })
-                    .await?;
-            }
-        }
-        for mapper in mappers {
-            let mut mapper = mapper.clone();
-            if let Some(old) = present.iter().find(|old| same_name(old, &mapper)) {
-                mapper.id = old.id;
-            }
-            let document = mapper_document(org_id, container, &mapper)?;
-            tx.put(PROTOCOL_MAPPERS, uuid(mapper.id), document).await?;
-        }
-        Ok(())
+        replace_mappers_in(tx, org_id, container, mappers).await
     })
+}
+
+/// Make `mappers` the container's only ones. One it has by the same name
+/// keeps its id.
+pub(super) async fn replace_mappers_in(
+    tx: &mut Tx,
+    org_id: Uuid,
+    container: &MapperContainer,
+    mappers: &[ProtocolMapper],
+) -> Result<(), TxError> {
+    let present = mappers_in(tx, org_id, container).await?;
+    for old in &present {
+        if !mappers.iter().any(|mapper| same_name(mapper, old)) {
+            tx.delete(PROTOCOL_MAPPERS, doc! { "_id": uuid(old.id) })
+                .await?;
+        }
+    }
+    for mapper in mappers {
+        let mut mapper = mapper.clone();
+        if let Some(old) = present.iter().find(|old| same_name(old, &mapper)) {
+            mapper.id = old.id;
+        }
+        let document = mapper_document(org_id, container, &mapper)?;
+        tx.put(PROTOCOL_MAPPERS, uuid(mapper.id), document).await?;
+    }
+    Ok(())
 }
 
 // ── role scope mappings ──────────────────────────────────────────────────
@@ -314,22 +325,20 @@ pub(super) async fn scope_mappings(
     Ok(mappings)
 }
 
-pub(super) async fn change_scope_mappings(
-    db: &Db,
+/// The documents of `mappings` by their ids: one role is in a container once.
+pub(super) fn scope_mapping_documents(
     org_id: Uuid,
     container: &MapperContainer,
     mappings: &ScopeMappings,
-    add: bool,
-) -> Result<(), Error> {
+) -> BTreeMap<String, Document> {
     let container_key = key(container);
-    // The document of each, by its id: one role is in a container once.
     let of_role = |role_id: &Uuid| (role_id.to_string(), doc! { "role_id": uuid(*role_id) });
     let roles = mappings.roles.iter().map(of_role);
     let membership = mappings.membership.iter().map(|role| {
         let name = role.as_str();
         (name.to_string(), doc! { "membership_role": name })
     });
-    let wanted: BTreeMap<String, Document> = roles
+    roles
         .chain(membership)
         .map(|(role, mut document)| {
             let id = format!("{}:{role}", hashed(&[&container_key]));
@@ -338,7 +347,30 @@ pub(super) async fn change_scope_mappings(
             document.insert("container", &container_key);
             (id, document)
         })
-        .collect();
+        .collect()
+}
+
+/// The ids of the scope mappings the container has.
+pub(super) async fn scope_mapping_ids(
+    tx: &mut Tx,
+    org_id: Uuid,
+    container: &MapperContainer,
+) -> Result<BTreeSet<String>, TxError> {
+    let found = tx
+        .list(SCOPE_MAPPINGS, in_container(org_id, container))
+        .await?;
+    let ids = found.iter().map(|document| document.text("_id"));
+    Ok(ids.collect::<Result<_, _>>()?)
+}
+
+pub(super) async fn change_scope_mappings(
+    db: &Db,
+    org_id: Uuid,
+    container: &MapperContainer,
+    mappings: &ScopeMappings,
+    add: bool,
+) -> Result<(), Error> {
+    let wanted = scope_mapping_documents(org_id, container, mappings);
     let wanted: Vec<(String, Document)> = wanted.into_iter().collect();
     for part in wanted.chunks(MAPPINGS) {
         transaction!(db, |tx| {

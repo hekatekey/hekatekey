@@ -33,13 +33,15 @@ const STILL_SQL: &[&str] = &[
     "keycloak_authorization_services_e2e",
     "keycloak_authorization_work_e2e",
     "keycloak_claims_e2e",
+    "keycloak_client_jwt_max_exp_e2e",
     "keycloak_clients_e2e",
+    "keycloak_consents_and_idp_e2e",
+    "keycloak_mappers_e2e",
     "keycloak_oidc_e2e",
     "keycloak_service_accounts_e2e",
     "ldap_e2e",
     "mtls_e2e",
     "oidc_e2e",
-    "partial_import_e2e",
     "password_grant_e2e",
     "realm_policies_e2e",
     "required_actions_e2e",
@@ -52,7 +54,6 @@ const STILL_SQL: &[&str] = &[
     "ui_e2e",
     "unfinished_sign_in_e2e",
     "webauthn_e2e",
-    "whole_realm_e2e",
 ];
 
 /// What a test can make older ([`TestDb::age`]) or ask how long it lasts
@@ -106,6 +107,9 @@ pub(super) trait TestBackend: Send + Sync {
 
     /// See [`TestDb::is_untouched`].
     async fn is_untouched(&self) -> bool;
+
+    /// See [`TestDb::realm_records`].
+    async fn realm_records(&self) -> String;
 
     /// For the files of [`STILL_SQL`].
     fn pool(&self) -> Option<sqlx::PgPool> {
@@ -176,6 +180,12 @@ impl TestDb {
     /// and its indexes do not count.
     pub async fn is_untouched(&self) -> bool {
         self.backend.is_untouched().await
+    }
+
+    /// A digest of each kind of record that realms are made of, to tell that
+    /// nothing changed.
+    pub async fn realm_records(&self) -> String {
+        self.backend.realm_records().await
     }
 
     /// The audit log, the newest event first; of `kind` alone unless `None`.

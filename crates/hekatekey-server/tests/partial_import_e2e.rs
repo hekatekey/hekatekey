@@ -3,16 +3,20 @@
 //!
 //! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
 
+use hekatekey_identity::agent::{DelegationScope, NewAgent};
+use hekatekey_identity::client::ScopeSet;
 use hekatekey_identity::keycloak_import::totp_secret_from_keycloak;
+use hekatekey_identity::keycloak_storage::RoleHolder;
 use hekatekey_identity::mfa::generate_current_totp_code;
-use hekatekey_identity::totp_seed::TotpSeedKeeper;
+use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_server::testing::oidc::{signup, Browser};
 use hekatekey_server::testing::realm::{world, World, REDIRECT};
 use hekatekey_server::testing::scim::{bearer, send, Resp};
-use hekatekey_server::testing::serve;
+use hekatekey_server::testing::{serve, Stored as _};
 use hekatekey_server::HekatekeyState;
 use reqwest::Method;
 use serde_json::{json, Map, Value};
+use uuid::Uuid;
 
 const PASSWORD: &str = "a long enough password";
 
@@ -138,37 +142,26 @@ async fn about(admin: &Admin<'_>) -> Vec<Value> {
     ]
 }
 
-/// Everything there is of a realm, to tell that nothing changed.
-async fn rows(world: &World) -> String {
-    let mut all = String::new();
-    for table in [
-        "users",
-        "memberships",
-        "credentials",
-        "oauth_clients",
-        "oauth_client_policies",
-        "saml_service_providers",
-        "keycloak_roles",
-        "keycloak_user_roles",
-        "keycloak_group_roles",
-        "groups",
-        "group_members",
-        "scim_users",
-        "identity_providers",
-        "consents",
-        "refresh_families",
-    ] {
-        let sql = format!(
-            "SELECT md5(coalesce(string_agg(t::text, ',' ORDER BY t::text), '')) \
-             FROM hekatekey_{table} t"
-        );
-        let sum: String = sqlx::query_scalar(&sql)
-            .fetch_one(&world.pool)
-            .await
-            .unwrap();
-        all.push_str(&format!("{table} {sum}\n"));
-    }
-    all
+/// The account of a member of `acme`, and `acme`.
+async fn account(world: &World, username: &str) -> (Uuid, Uuid) {
+    let storage = world.db.storage();
+    let realm = storage.oidc.organization_by_slug("acme").await.unwrap();
+    let org_id = realm.unwrap().0;
+    let found = storage
+        .scim
+        .member_named(org_id, username, false)
+        .await
+        .unwrap();
+    (found.unwrap(), org_id)
+}
+
+/// The Hekatekey id of a client of `acme`.
+async fn client_id(world: &World, name: &str) -> String {
+    let storage = world.db.storage();
+    let realm = storage.oidc.organization_by_slug("acme").await.unwrap();
+    let keycloak = storage.keycloak.unwrap();
+    let found = keycloak.hekatekey_client_id(realm.unwrap().0, name).await;
+    found.unwrap().unwrap()
 }
 
 async fn signs_in(world: &World, email: &str, password: &str) -> Option<reqwest::Client> {
@@ -210,7 +203,7 @@ async fn items_are_added_skipped_or_replaced() {
     };
     assert_eq!(id_of(&added, "USER"), ada["id"]);
 
-    let before = rows(&world).await;
+    let before = world.db.realm_records().await;
     let refused = admin.import(&with("FAIL", items("two"))).await;
     assert_eq!(refused.status, 409, "{}", refused.text);
     for named in [
@@ -224,12 +217,12 @@ async fn items_are_added_skipped_or_replaced() {
         let said = refused.body["errorMessage"].as_str().unwrap();
         assert!(said.contains(named), "{said}");
     }
-    assert_eq!(rows(&world).await, before);
+    assert_eq!(world.db.realm_records().await, before);
 
     let skipped = admin.imported(&with("SKIP", items("two"))).await;
     assert_eq!(results(&skipped), all("SKIPPED"));
     assert_eq!(id_of(&skipped, "USER"), ada["id"]);
-    assert_eq!(rows(&world).await, before);
+    assert_eq!(world.db.realm_records().await, before);
 
     // Someone else's hold on what is replaced goes with it, as in Keycloak.
     let bia = json!({ "users": [{ "username": "bia", "enabled": true, "groups": ["/staff"],
@@ -284,31 +277,27 @@ async fn a_replaced_client_starts_anew() {
     let tokens = world.sign_in(&browser, "openid offline_access").await;
     let tokens = world.refresh(&tokens).await;
     assert_eq!(tokens.status, 200, "{}", tokens.text);
-    let web_client_id: String = sqlx::query_scalar(
-        "SELECT client_id FROM hekatekey_keycloak_clients WHERE keycloak_client_id = 'web'",
-    )
-    .fetch_one(&world.pool)
-    .await
-    .unwrap();
-    let sessions_before: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM hekatekey_session_clients WHERE client_id = $1")
-            .bind(&web_client_id)
-            .fetch_one(&world.pool)
-            .await
-            .unwrap();
-    assert!(sessions_before > 0);
+    let web_id = client_id(&world, "web").await;
+    let logout = world.db.storage().logout;
+    let sessions = world.sessions().await;
+    let mut signed_in = Vec::new();
+    for session in &sessions {
+        let clients = logout.clients_of_session(session.session_id).await;
+        if clients.unwrap().contains(&web_id) {
+            signed_in.push(session.session_id);
+        }
+    }
+    assert!(!signed_in.is_empty());
     let web = json!({ "clients": [{ "clientId": "web", "secret": "web-secret",
         "redirectUris": [REDIRECT] }] });
     admin.imported(&with("OVERWRITE", web)).await;
     let refreshed = world.refresh(&tokens.body).await;
     assert_eq!(refreshed.status, 400, "{}", refreshed.text);
-    let sessions_after: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM hekatekey_session_clients WHERE client_id = $1")
-            .bind(&web_client_id)
-            .fetch_one(&world.pool)
-            .await
-            .unwrap();
-    assert_eq!(sessions_after, 0);
+    assert_eq!(client_id(&world, "web").await, web_id);
+    for session_id in signed_in {
+        let clients = logout.clients_of_session(session_id).await.unwrap();
+        assert!(!clients.contains(&web_id));
+    }
     let web = admin.find("/acme/clients", "clientId", "web").await;
     assert_eq!(web["attributes"]["acme.owner"], Value::Null);
     world.done().await;
@@ -333,27 +322,22 @@ async fn one_time_codes_go_on_working_and_their_seeds_are_sealed() {
             "credentials": held }] }),
     );
 
-    let state = HekatekeyState::with_storage(hekatekey_postgres::storage(world.pool.clone()));
+    let state = HekatekeyState::with_storage(world.db.storage());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let sealed = serve(state, listener, base);
-    let before = rows(&world).await;
+    let before = world.db.realm_records().await;
     let path = sealed.url("/admin/realms/acme/partialImport");
     let refused = send(admin.api.post(path).json(&body)).await;
     assert_eq!(refused.status, 503, "{}", refused.text);
-    assert_eq!(rows(&world).await, before);
+    assert_eq!(world.db.realm_records().await, before);
 
     admin.imported(&body).await;
-    let stored: String = sqlx::query_scalar("SELECT secret_base32 FROM hekatekey_mfa")
-        .fetch_one(&world.pool)
-        .await
-        .unwrap();
     let mut held = held.as_array().unwrap().clone();
     held.retain(|credential| credential["type"] == "otp");
     let seed = serde_json::from_value(held.remove(0)).unwrap();
     let seed = totp_secret_from_keycloak(&seed).unwrap();
-    assert!(TotpSeedKeeper::is_sealed(&stored));
-    assert!(!stored.contains(seed.as_str()));
+    assert!(!world.db.holds_text(seed.as_str()).await);
 
     let browser = reqwest::Client::new();
     let post = |path: &str, body: Value| send(browser.post(world.app.url(path)).json(&body));
@@ -379,12 +363,14 @@ async fn an_import_with_one_item_refused_changes_nothing() {
     admin.imported(&items("one")).await;
     // An account of another realm, who is a member of this one too.
     let other = signup(&world.app, "carl@example.test", "Other").await;
-    let join = "INSERT INTO hekatekey_memberships (org_id, user_id, role, status, joined_at) \
-                SELECT o.org_id, u.user_id, 'member', 'active', now() \
-                FROM hekatekey_organizations o, hekatekey_users u \
-                WHERE o.slug = 'acme' AND u.email = 'carl@example.test'";
-    world.sql(join).await;
-    let before = rows(&world).await;
+    let storage = world.db.storage();
+    let (ada, acme) = account(&world, "ada").await;
+    let carl = other.user_id.parse().unwrap();
+    let joined = storage
+        .orgs
+        .add_member(acme, carl, Role::Member, MemberStatus::Active);
+    joined.await.unwrap();
+    let before = world.db.realm_records().await;
     let refusals: [Refusal; 15] = [
         (400, "ifResourceExists", |body| {
             body["ifResourceExists"] = json!("REPLACE");
@@ -444,40 +430,42 @@ async fn an_import_with_one_item_refused_changes_nothing() {
             // Of an account outside this realm.
             body["users"] = json!([{ "username": "dora", "email": "eva@example.test" }]);
         }),
-        (409, "client:shop: it belongs to an agent", |_| {}),
         (409, "user:ada: it cannot be replaced: a platform", |_| {}),
+        (409, "client:shop: it belongs to an agent", |_| {}),
     ];
     signup(&world.app, "eva@example.test", "Eva").await;
-    let before_eva = rows(&world).await;
+    let before_eva = world.db.realm_records().await;
     assert_ne!(before, before_eva);
     for (status, named, change) in refusals {
-        let account = "(SELECT user_id FROM hekatekey_scim_users WHERE user_name = 'ada')";
-        let shop = "(SELECT client_id FROM hekatekey_keycloak_clients \
-                     WHERE keycloak_client_id = 'shop')";
-        let (set, unset) = match named {
+        match named {
             // An operator, whom the platform relies on.
-            "user:ada: it cannot be replaced: its account" => (
-                format!("INSERT INTO hekatekey_platform_admins (user_id) VALUES ({account})"),
-                format!("DELETE FROM hekatekey_platform_admins WHERE user_id = {account}"),
-            ),
-            "client:shop: it belongs to an agent" => (
-                format!(
-                    "INSERT INTO hekatekey_agents \
-                         (agent_id, client_id, org_id, sponsor_user_id, created_by, name) \
-                     SELECT gen_random_uuid(), {shop}, org_id, user_id, user_id, 'helper' \
-                     FROM hekatekey_memberships WHERE role = 'owner' AND org_id = \
-                         (SELECT org_id FROM hekatekey_organizations WHERE slug = 'acme')"
-                ),
-                "DELETE FROM hekatekey_agents".to_string(),
-            ),
-            "user:ada: it cannot be replaced: a platform" => (
-                format!("UPDATE hekatekey_users SET disabled_at = now() WHERE user_id = {account}"),
-                format!("UPDATE hekatekey_users SET disabled_at = NULL WHERE user_id = {account}"),
-            ),
-            _ => ("SELECT 1".to_string(), "SELECT 1".to_string()),
-        };
-        world.sql(&set).await;
-        let before = rows(&world).await;
+            "user:ada: it cannot be replaced: its account" => {
+                storage.admin.grant_platform_admin(ada).await.unwrap();
+            }
+            "user:ada: it cannot be replaced: a platform" => {
+                storage.admin.revoke_platform_admin(ada).await.unwrap();
+                storage.admin.set_user_disabled(ada, true).await.unwrap();
+            }
+            "client:shop: it belongs to an agent" => {
+                storage.admin.set_user_disabled(ada, false).await.unwrap();
+                let owner = world.owner.user_id.parse().unwrap();
+                let agent = storage.agents.create_agent(NewAgent {
+                    client_id: client_id(&world, "shop").await,
+                    org_id: acme,
+                    sponsor_user_id: owner,
+                    name: "helper".to_string(),
+                    description: String::new(),
+                    allowed_scopes: ScopeSet::default(),
+                    allowed_resources: Vec::new(),
+                    may_act_for: DelegationScope::Sponsor,
+                    created_by: owner,
+                    expires_at: None,
+                });
+                agent.await.unwrap();
+            }
+            _ => {}
+        }
+        let before = world.db.realm_records().await;
         let mut body = with("OVERWRITE", items("two"));
         change(&mut body);
         if body.get("ifResourceExists").is_none() {
@@ -490,8 +478,7 @@ async fn an_import_with_one_item_refused_changes_nothing() {
         for value in ["hub-secret", "a-secret-of-the-shop", PASSWORD, "eva@"] {
             assert!(!said.contains(value), "{said}");
         }
-        assert_eq!(rows(&world).await, before, "{named}");
-        world.sql(&unset).await;
+        assert_eq!(world.db.realm_records().await, before, "{named}");
     }
     assert_eq!(about(&admin).await, vec!["one"; 6]);
     drop(other);
@@ -516,13 +503,9 @@ async fn part_of_the_realm_is_not_enough() {
     mia["id"] = json!(id);
     let made = json!({ "users": [mia, person("zoe", "realm-admin")] });
     operator.imported(&made).await;
-    let told: Value = sqlx::query_scalar(
-        "SELECT metadata FROM hekatekey_audit_events WHERE metadata ? 'partialImport' \
-         ORDER BY event_id DESC LIMIT 1",
-    )
-    .fetch_one(&world.pool)
-    .await
-    .unwrap();
+    let events = world.db.audited(None).await.into_iter();
+    let mut imports = events.filter(|event| event.metadata.get("partialImport").is_some());
+    let told = imports.next().unwrap().metadata;
     assert_eq!(told["adminGrants"].as_array().unwrap().len(), 2, "{told}");
     let mia = operator.find("/acme/users", "username", "mia").await;
     assert_eq!(mia["id"], json!(id));
@@ -540,12 +523,12 @@ async fn part_of_the_realm_is_not_enough() {
             "users": [{ "id": id, "username": "ada" }] })
     };
     let mia = of("mia").await;
-    let before = rows(&world).await;
+    let before = world.db.realm_records().await;
     assert_eq!(mia.import(&role(None)).await.status, 403);
     let export = "/acme/partial-export";
     let refused = mia.send(Method::POST, export, &Value::Null).await;
     assert_eq!(refused.status, 403);
-    assert_eq!(rows(&world).await, before);
+    assert_eq!(world.db.realm_records().await, before);
 
     let zoe = of("zoe").await;
     let id = uuid::Uuid::new_v4();
@@ -720,31 +703,24 @@ async fn overwrite_respects_client_permissions() {
     });
     operator.imported(&setup).await;
     // Give `adm-client` an administrative scope and mark `shared-app` cross-organization.
+    let storage = world.db.storage();
     for (client, scope) in [("adm-client", "scim"), ("ssf-client", "ssf.manage")] {
-        world
-            .sql(&format!(
-                "UPDATE hekatekey_oauth_clients \
-                 SET metadata = jsonb_set(metadata, '{{scope}}', '\"openid {scope}\"') \
-                 WHERE client_id = (SELECT client_id FROM hekatekey_keycloak_clients \
-                                    WHERE keycloak_client_id = '{client}')"
-            ))
-            .await;
+        let id = client_id(&world, client).await;
+        let found = storage.oauth_clients.get(&id).await.unwrap();
+        let mut metadata = found.unwrap().metadata;
+        metadata.scope = Some(format!("openid {scope}"));
+        let updated = storage.oauth_clients.update_metadata(&id, &metadata);
+        updated.await.unwrap();
     }
-    world
-        .sql(
-            "UPDATE hekatekey_oauth_client_policies SET all_organizations = true \
-             WHERE client_id = (SELECT client_id FROM hekatekey_keycloak_clients \
-                                WHERE keycloak_client_id = 'shared-app')",
-        )
-        .await;
+    let shared = client_id(&world, "shared-app").await;
+    let mut policy = storage.oidc.client_policy(&shared).await.unwrap();
+    policy.all_organizations = true;
+    let updated = storage.oidc.set_client_policy(&shared, &policy, None);
+    updated.await.unwrap();
     // Make `orgadmin` a realm owner who is not a platform operator.
-    world
-        .sql(
-            "UPDATE hekatekey_memberships SET role = 'owner' \
-             WHERE user_id = (SELECT user_id FROM hekatekey_scim_users \
-                              WHERE user_name = 'orgadmin')",
-        )
-        .await;
+    let (orgadmin, acme) = account(&world, "orgadmin").await;
+    let owner = storage.orgs.change_member_role(acme, orgadmin, Role::Owner);
+    owner.await.unwrap();
 
     let zoe_browser = signs_in(&world, "zoe@example.test", PASSWORD)
         .await
@@ -755,7 +731,7 @@ async fn overwrite_respects_client_permissions() {
         .unwrap();
     let orgadmin = Admin::of(&world, &orgadmin_browser).await;
 
-    let before = rows(&world).await;
+    let before = world.db.realm_records().await;
     for client in ["adm-client", "ssf-client"] {
         let overwrite = with(
             "OVERWRITE",
@@ -764,7 +740,7 @@ async fn overwrite_respects_client_permissions() {
         );
         let res = zoe.import(&overwrite).await;
         assert_eq!(res.status, 403, "{client}: {}", res.text);
-        assert_eq!(rows(&world).await, before);
+        assert_eq!(world.db.realm_records().await, before);
     }
 
     let overwrite_shared = with(
@@ -776,7 +752,7 @@ async fn overwrite_respects_client_permissions() {
     assert_eq!(res.status, 403, "{}", res.text);
     let res = zoe.import(&overwrite_shared).await;
     assert_eq!(res.status, 403, "{}", res.text);
-    assert_eq!(rows(&world).await, before);
+    assert_eq!(world.db.realm_records().await, before);
 
     world.done().await;
 }
@@ -793,7 +769,7 @@ async fn built_in_roles_are_guarded_and_uppercase_idp_alias_returns_id() {
     // Seed built-in clients (broker and realm-management) in the realm.
     let _ = admin.read("/acme/clients").await;
 
-    let before = rows(&world).await;
+    let before = world.db.realm_records().await;
     let injected = json!({
         "users": [{
             "username": "eve",
@@ -806,7 +782,7 @@ async fn built_in_roles_are_guarded_and_uppercase_idp_alias_returns_id() {
     });
     let res = admin.import(&injected).await;
     assert_eq!(res.status, 501, "{}", res.text);
-    assert_eq!(rows(&world).await, before);
+    assert_eq!(world.db.realm_records().await, before);
 
     let read_token = json!({
         "users": [{
@@ -816,15 +792,10 @@ async fn built_in_roles_are_guarded_and_uppercase_idp_alias_returns_id() {
         }]
     });
     admin.imported(&read_token).await;
-    let eve_roles: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM hekatekey_keycloak_user_roles ur \
-         JOIN hekatekey_scim_users s ON s.user_id = ur.user_id \
-         WHERE s.user_name = 'eve'",
-    )
-    .fetch_one(&world.pool)
-    .await
-    .unwrap();
-    assert_eq!(eve_roles, 0);
+    let (eve, acme) = account(&world, "eve").await;
+    let keycloak = world.db.storage().keycloak.unwrap();
+    let held = keycloak.held_roles(acme, RoleHolder::User(eve)).await;
+    assert_eq!(held.unwrap(), []);
 
     let upper_idp = json!({
         "identityProviders": [{
@@ -909,16 +880,14 @@ async fn overwrite_ends_sign_ins_for_replaced_users_links_and_roles() {
     let eva_id: uuid::Uuid = eva["id"].as_str().unwrap().parse().unwrap();
 
     // Link `carl` to the `hub` identity provider so overwriting `hub` removes the link.
-    sqlx::query(
-        "INSERT INTO hekatekey_broker_federated_identities \
-             (id, account_id, org_id, provider_id, external_subject) \
-         SELECT gen_random_uuid(), $1, org_id, id, 'ext-carl' \
-         FROM hekatekey_identity_providers WHERE alias = 'hub'",
-    )
-    .bind(carl_id)
-    .execute(&world.pool)
-    .await
-    .unwrap();
+    let storage = world.db.storage();
+    let (_, acme) = account(&world, "carl").await;
+    let hub = storage.identity_providers.get_by_alias(acme, "hub").await;
+    let hub = hub.unwrap().unwrap().version();
+    let link = storage
+        .broker_identities
+        .link(carl_id, acme, hub, "ext-carl", None);
+    assert!(link.await.unwrap().is_some());
 
     // Start a pending MFA sign-in for `dave` before overwriting him with the same id.
     let browser = reqwest::Client::new();
@@ -931,10 +900,11 @@ async fn overwrite_ends_sign_ins_for_replaced_users_links_and_roles() {
     assert_eq!(asked.status, 202, "{}", asked.text);
     let challenge = asked.body["challengeToken"].clone();
 
-    let before: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
-        .fetch_one(&world.pool)
-        .await
-        .unwrap();
+    let state = |user_id| {
+        let admin = storage.admin.clone();
+        async move { admin.access_state(Some(user_id), acme).await.unwrap() }
+    };
+    let before = state(dave_id).await.read_at;
 
     // Overwrite `dave` (keeping his UUID and TOTP), role `baker` (held by `bia`),
     // and IdP `hub` (linked to `carl`). Leave `eva` untouched.
@@ -982,24 +952,13 @@ async fn overwrite_ends_sign_ins_for_replaced_users_links_and_roles() {
     assert_ne!(finish.status, 200, "{}", finish.text);
 
     // `dave` has account-level `sign_ins_since` set even though his UUID was preserved.
-    let dave_since: Option<chrono::DateTime<chrono::Utc>> =
-        sqlx::query_scalar("SELECT sign_ins_since FROM hekatekey_users WHERE user_id = $1")
-            .bind(dave_id)
-            .fetch_one(&world.pool)
-            .await
-            .unwrap();
+    let dave_since = state(dave_id).await.account_sign_ins_since;
     assert!(dave_since.is_some_and(|t| t >= before), "{dave_since:?}");
 
     // `bia` (lost role `baker`) and `carl` (lost link to `hub`) have membership
     // `sign_ins_since` set, while unaffected `eva` does not.
     for (uid, expected) in [(bia_id, true), (carl_id, true), (eva_id, false)] {
-        let member_since: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
-            "SELECT sign_ins_since FROM hekatekey_memberships WHERE user_id = $1",
-        )
-        .bind(uid)
-        .fetch_one(&world.pool)
-        .await
-        .unwrap();
+        let member_since = state(uid).await.sign_ins_since;
         assert_eq!(
             member_since.is_some_and(|t| t >= before),
             expected,

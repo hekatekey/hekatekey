@@ -362,6 +362,13 @@ What fits in one batch is atomic. Otherwise:
   is written about an owner comes last, when the new owners are there. When the
   import fails between two batches, the first ones stay, and running it again
   does the rest. PostgreSQL would have written nothing.
+  What clients may put in tokens is written in this order: each client with its
+  mappers and its full scope flag, without the client scopes and role scope
+  mappings it loses; the roles, without the composites they lose; each client
+  scope with its mappers and mappings; and only then what is added to clients
+  and roles. So between two batches no client has more than it had or than the
+  export gives it. A client scope without a mapping is for every user:
+  its last old mapping goes in the batch that writes the first new one.
 - **A partial import** writes all it replaces, except users, in one batch, and
   each user it replaces in one batch. If it fails after that, it answers with
   `Error::Conflict` and says that a part was written. Consents, codes, sessions

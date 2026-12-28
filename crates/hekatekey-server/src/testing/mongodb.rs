@@ -13,6 +13,7 @@ use hekatekey_mongodb::bson::{doc, Binary, Bson, Document};
 use hekatekey_mongodb::{connect, Db};
 use mongodb::options::{ClientOptions, WriteConcern};
 use mongodb::Client;
+use sha2::{Digest as _, Sha256};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
@@ -345,6 +346,50 @@ impl TestBackend for Mongo {
             }
         }
         true
+    }
+
+    async fn realm_records(&self) -> String {
+        let collections = [
+            "client_scopes",
+            "consents",
+            "credentials",
+            "group_members",
+            "groups",
+            "identity_providers",
+            "keycloak_role_mappings",
+            "keycloak_roles",
+            "memberships",
+            "mfa",
+            "oauth_client_policies",
+            "oauth_clients",
+            "organizations",
+            "protocol_mappers",
+            "realm_settings",
+            "refresh_families",
+            "saml_identity_providers",
+            "saml_service_providers",
+            "scim_users",
+            "scope_mappings",
+            "settings",
+            "users",
+        ];
+        let mut records = String::new();
+        for collection in collections {
+            let documents = self.db.collection::<Document>(collection);
+            let found = documents.find(doc! {}).await.unwrap();
+            let found: Vec<Document> = found.try_collect().await.unwrap();
+            // These marks say that someone wrote, not what.
+            let text = |mut document: Document| {
+                document.remove("rev");
+                document.remove("authz_rev");
+                document.to_string()
+            };
+            let mut found: Vec<String> = found.into_iter().map(text).collect();
+            found.sort_unstable();
+            let digest = Sha256::digest(found.join(","));
+            records.push_str(&format!("{collection} {digest:x}\n"));
+        }
+        records
     }
 }
 
