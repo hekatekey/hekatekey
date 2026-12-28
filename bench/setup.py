@@ -4,6 +4,9 @@
   setup.py hekatekey --base http://127.0.0.1:18085 --out bench/out/hekatekey.json
   setup.py keycloak --base http://127.0.0.1:18084 --out bench/out/keycloak.json
 
+The passwords are the local run's fixed ones unless BENCH_USER_PASSWORD and
+KC_ADMIN_PASSWORD say otherwise (bench/aws generates them on the target host).
+
 Both targets get the same shape: one confidential client (client secret,
 HTTP Basic) allowed authorization_code + PKCE, refresh_token and
 client_credentials, redirecting to REDIRECT_URI, and one user with a
@@ -19,6 +22,7 @@ from __future__ import annotations
 import argparse
 import http.cookiejar
 import json
+import os
 import secrets
 import sys
 import urllib.error
@@ -27,7 +31,8 @@ import urllib.request
 
 REDIRECT_URI = "https://app.example.test/callback"
 USER_EMAIL = "bench@example.com"
-USER_PASSWORD = "bench operator password 1"
+USER_PASSWORD = os.environ.get("BENCH_USER_PASSWORD", "bench operator password 1")
+KC_ADMIN_PASSWORD = os.environ.get("KC_ADMIN_PASSWORD", "admin")
 INTERNAL = "http://127.0.0.1:8080"
 
 
@@ -92,7 +97,7 @@ def keycloak(base: str) -> dict:
     _, tok, _ = admin(
         "POST",
         "/realms/master/protocol/openid-connect/token",
-        form={"grant_type": "password", "client_id": "admin-cli", "username": "admin", "password": "admin"},
+        form={"grant_type": "password", "client_id": "admin-cli", "username": "admin", "password": KC_ADMIN_PASSWORD},
     )
     admin.headers["authorization"] = f"Bearer {tok['access_token']}"
     admin("DELETE", "/admin/realms/bench", expect=(204, 404))

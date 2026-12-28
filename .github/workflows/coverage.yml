@@ -5,6 +5,11 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# Only the newest commit of a branch is measured.
+concurrency:
+  group: coverage-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -21,6 +26,8 @@ jobs:
   coverage:
     name: Workspace Line Coverage (cargo-llvm-cov)
     runs-on: ubuntu-latest
+    # Usually about 30 minutes; a test that hangs must not hold the runner.
+    timeout-minutes: 60
     services:
       postgres:
         image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
