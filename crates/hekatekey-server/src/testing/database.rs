@@ -41,7 +41,6 @@ const STILL_SQL: &[&str] = &[
     "oidc_e2e",
     "partial_import_e2e",
     "password_grant_e2e",
-    "realm_pages_and_mail_e2e",
     "realm_policies_e2e",
     "required_actions_e2e",
     "revocation_e2e",
