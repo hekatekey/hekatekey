@@ -1,6 +1,6 @@
 //! Outbound email: the [`Mailer`] trait boundary a host implements over its
-//! own delivery provider, a [`LogMailer`] for development, and the plain
-//! templates identity flows send (password reset, invitation).
+//! own delivery provider, a [`LogMailer`] for development, and [`compose`],
+//! which lays out what the identity flows send.
 //!
 //! **Why a trait and not a provider.** Which service actually delivers mail
 //! (an SMTP relay, a transactional-email HTTP API, a queue another process
@@ -126,153 +126,111 @@ pub fn public_link(base_url: &str, path: &str) -> String {
     )
 }
 
-/// The password-reset email. `link` already carries the token.
-pub fn password_reset_email(to: &str, link: &str, ttl_minutes: i64) -> EmailMessage {
-    let text_body = format!(
-        "Someone asked to reset the password of this account.\n\n\
-         Choose a new password here:\n{link}\n\n\
-         This link works once and expires in {ttl_minutes} minutes. Using it \
-         signs the account out everywhere.\n\n\
-         If you did not ask for this, ignore this email: your password stays \
-         the same."
-    );
-    let html_link = html_escape(link);
-    let html_body = format!(
-        "<p>Someone asked to reset the password of this account.</p>\
-         <p><a href=\"{html_link}\">Choose a new password</a></p>\
-         <p>This link works once and expires in {ttl_minutes} minutes. Using it \
-         signs the account out everywhere.</p>\
-         <p>If you did not ask for this, ignore this email: your password stays \
-         the same.</p>"
-    );
-    EmailMessage {
-        to: to.to_string(),
-        subject: "Reset your password".to_string(),
-        text_body,
-        html_body: Some(html_body),
+/// How a message looks: whose it is, in which language, and its colors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Look {
+    /// The BCP 47 tag of the language it is written in.
+    pub language: String,
+    /// Shown at the top, and instead of the logo where images are off.
+    pub name: String,
+    /// An absolute URL.
+    pub logo_url: Option<String>,
+    /// The button and the text on it: `#rrggbb`.
+    pub primary: String,
+    pub on_primary: String,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Look {
+            language: "en".to_string(),
+            name: "Hekatekey".to_string(),
+            logo_url: None,
+            primary: "#1f3f8f".to_string(),
+            on_primary: "#ffffff".to_string(),
+        }
     }
 }
 
-/// The link with which an administrator gives an account its first password.
-pub fn first_password_email(
-    to: &str,
-    organization_name: &str,
-    link: &str,
-    ttl_minutes: i64,
-) -> EmailMessage {
-    let text_body = format!(
-        "{organization_name} has an account for you.\n\n\
-         Choose its password here:\n{link}\n\n\
-         This link works once and expires in {ttl_minutes} minutes."
-    );
-    let html_body = format!(
-        "<p>{} has an account for you.</p>\
-         <p><a href=\"{}\">Choose its password</a></p>\
-         <p>This link works once and expires in {ttl_minutes} minutes.</p>",
-        html_escape(organization_name),
-        html_escape(link)
-    );
-    EmailMessage {
-        to: to.to_string(),
-        subject: "Choose the password of your account".to_string(),
-        text_body,
-        html_body: Some(html_body),
-    }
+/// A part of a message, in plain text: [`compose`] escapes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Part {
+    Text(String),
+    /// A link to press; in the text message, the label and the whole link.
+    Link {
+        label: String,
+        url: String,
+    },
+    /// A code to type.
+    Code(String),
+    List(Vec<String>),
 }
 
-/// The email with the code that proves an address.
-pub fn verification_email(to: &str, code: &str, ttl_minutes: i64) -> EmailMessage {
-    let text_body = format!(
-        "Your verification code is {code}\n\n\
-         Type it on the page that asked for it. It expires in {ttl_minutes} minutes.\n\n\
-         If you did not ask for this, ignore this email."
-    );
-    let html_body = format!(
-        "<p>Your verification code is <strong>{}</strong></p>\
-         <p>Type it on the page that asked for it. It expires in {ttl_minutes} minutes.</p>\
-         <p>If you did not ask for this, ignore this email.</p>",
-        html_escape(code)
-    );
-    EmailMessage {
-        to: to.to_string(),
-        subject: "Verify your email".to_string(),
-        text_body,
-        html_body: Some(html_body),
+/// The message to `to` that says `parts`, in text and in HTML that loads
+/// nothing but the logo.
+pub fn compose(to: &str, look: &Look, subject: &str, parts: &[Part]) -> EmailMessage {
+    let mut text = Vec::new();
+    let mut html = String::new();
+    for part in parts {
+        match part {
+            Part::Text(said) => {
+                text.push(said.clone());
+                html += &format!("<p style=\"margin:0 0 16px\">{}</p>", html_escape(said));
+            }
+            Part::Link { label, url } => {
+                text.push(format!("{label}:\n{url}"));
+                html += &format!(
+                    "<p style=\"margin:24px 0\"><a href=\"{}\" style=\"display:inline-block;\
+                     padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:600;\
+                     background:{};color:{}\">{}</a></p>",
+                    html_escape(url),
+                    html_escape(&look.primary),
+                    html_escape(&look.on_primary),
+                    html_escape(label)
+                );
+            }
+            Part::Code(code) => {
+                text.push(code.clone());
+                html += &format!(
+                    "<p style=\"margin:24px 0;font-size:24px;letter-spacing:4px\">\
+                     <strong>{}</strong></p>",
+                    html_escape(code)
+                );
+            }
+            Part::List(items) => {
+                let lines: Vec<String> = items.iter().map(|item| format!("- {item}")).collect();
+                text.push(lines.join("\n"));
+                let items = items.iter().map(|item| html_escape(item));
+                let items: String = items.map(|item| format!("<li>{item}</li>")).collect();
+                html += &format!("<ul style=\"margin:0 0 16px;padding-left:20px\">{items}</ul>");
+            }
+        }
     }
-}
-
-/// What an organization asks of a member, `actions` as they read, when they
-/// next sign in; and a link to choose a new password, good for some minutes,
-/// if it asks for one.
-pub fn required_actions_email(
-    to: &str,
-    organization_name: &str,
-    actions: &[&str],
-    new_password: Option<(&str, i64)>,
-) -> EmailMessage {
-    let text_list: String = actions.iter().map(|a| format!("- {a}\n")).collect();
-    let html_list: String = actions
-        .iter()
-        .map(|a| format!("<li>{}</li>", html_escape(a)))
-        .collect();
-    let text_body = format!(
-        "{organization_name} asks you to complete the following the next time you sign in \
-         to one of its applications:\n\n{text_list}"
-    );
-    let html_body = format!(
-        "<p>{} asks you to complete the following the next time you sign in to one of its \
-         applications:</p><ul>{html_list}</ul>",
-        html_escape(organization_name)
-    );
-    let (text_link, html_link) = match new_password {
-        None => Default::default(),
-        Some((link, minutes)) => (
-            format!(
-                "\nIt also asks you to choose a new password here:\n{link}\n\n\
-                 This link works once and expires in {minutes} minutes. Using it signs the \
-                 account out everywhere.\n"
-            ),
-            format!(
-                "<p>It also asks you to <a href=\"{}\">choose a new password</a>.</p>\
-                 <p>This link works once and expires in {minutes} minutes. Using it signs the \
-                 account out everywhere.</p>",
-                html_escape(link)
-            ),
+    let name = html_escape(&look.name);
+    let header = match &look.logo_url {
+        Some(logo) => format!(
+            "<img src=\"{}\" alt=\"{name}\" height=\"40\" style=\"height:40px;border:0\">",
+            html_escape(logo)
         ),
+        None => format!("<strong>{name}</strong>"),
     };
-    let (text_body, html_body) = (text_body + &text_link, html_body + &html_link);
-    EmailMessage {
-        to: to.to_string(),
-        subject: "Your account needs your attention".to_string(),
-        text_body,
-        html_body: Some(html_body),
-    }
-}
-
-/// The invitation email. `link` already carries the token.
-pub fn invitation_email(
-    to: &str,
-    organization_name: &str,
-    link: &str,
-    ttl_days: i64,
-) -> EmailMessage {
-    let text_body = format!(
-        "You have been invited to join {organization_name}.\n\n\
-         Accept the invitation here:\n{link}\n\n\
-         This invitation expires in {ttl_days} days."
-    );
-    let html_body = format!(
-        "<p>You have been invited to join {}.</p>\
-         <p><a href=\"{}\">Accept the invitation</a></p>\
-         <p>This invitation expires in {ttl_days} days.</p>",
-        html_escape(organization_name),
-        html_escape(link),
+    let html = format!(
+        "<!doctype html><html lang=\"{}\"><head><meta charset=\"utf-8\"><title>{}</title></head>\
+         <body style=\"margin:0;padding:24px;font-family:system-ui,'Segoe UI',Roboto,Arial,\
+         sans-serif;font-size:16px;line-height:1.5\"><div style=\"max-width:560px;margin:0 auto\">\
+         <p style=\"margin:0 0 24px\">{header}</p>{html}</div></body></html>",
+        html_escape(&look.language),
+        html_escape(subject)
     );
     EmailMessage {
         to: to.to_string(),
-        subject: format!("You have been invited to join {organization_name}"),
-        text_body,
-        html_body: Some(html_body),
+        // One line: a subject is a header.
+        subject: subject
+            .split(|c: char| c.is_control())
+            .collect::<Vec<_>>()
+            .join(" "),
+        text_body: text.join("\n\n"),
+        html_body: Some(html),
     }
 }
 
@@ -315,31 +273,68 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_reset_email_carries_the_link_in_both_bodies() {
-        let message = password_reset_email("ada@example.com", "https://a.example/r#token=t", 60);
-        assert_eq!(message.to, "ada@example.com");
-        assert!(message.text_body.contains("https://a.example/r#token=t"));
-        assert!(message.text_body.contains("60 minutes"));
-        assert!(message
-            .html_body
-            .as_deref()
-            .unwrap()
-            .contains("https://a.example/r#token=t"));
+    fn parts() -> Vec<Part> {
+        vec![
+            Part::Text("<Acme & Co> has an account for you.".to_string()),
+            Part::Link {
+                label: "Open \"it\"".to_string(),
+                url: "https://a.example/r?a=1&token=t".to_string(),
+            },
+            Part::Code("ABCD".to_string()),
+            Part::List(vec!["<one>".to_string(), "two".to_string()]),
+        ]
     }
 
     #[test]
-    fn the_invitation_email_escapes_the_organization_name_in_html() {
-        let message = invitation_email("b@example.com", "<Acme & Co>", "https://a.example/i", 7);
+    fn a_message_says_the_same_in_text_and_in_html() {
+        let message = compose("ada@example.com", &Look::default(), "Hello", &parts());
+        assert_eq!(
+            (&*message.to, &*message.subject),
+            ("ada@example.com", "Hello")
+        );
+        assert_eq!(
+            message.text_body,
+            "<Acme & Co> has an account for you.\n\nOpen \"it\":\nhttps://a.example/r?a=1&token=t\
+             \n\nABCD\n\n- <one>\n- two"
+        );
         let html = message.html_body.unwrap();
-        assert!(html.contains("&lt;Acme &amp; Co&gt;"));
-        assert!(!html.contains("<Acme"));
-        assert!(message.text_body.contains("<Acme & Co>"));
+        for said in [
+            "&lt;Acme &amp; Co&gt; has",
+            "href=\"https://a.example/r?a=1&amp;token=t\"",
+            "Open &quot;it&quot;</a>",
+            "<strong>ABCD</strong>",
+            "<li>&lt;one&gt;</li><li>two</li>",
+            "<strong>Hekatekey</strong>",
+        ] {
+            assert!(html.contains(said), "{said}: {html}");
+        }
+        assert!(!html.contains("<Acme") && !html.contains("<img"));
+    }
+
+    #[test]
+    fn a_message_has_its_senders_look() {
+        let look = Look {
+            language: "pt-BR".to_string(),
+            name: "Acme \"&\"".to_string(),
+            logo_url: Some("https://id.example/ui/assets/1".to_string()),
+            primary: "#123456".to_string(),
+            on_primary: "#fedcba".to_string(),
+        };
+        let message = compose("a@b.test", &look, "One\r\nBcc: x@y.test", &parts());
+        assert!(!message.subject.contains(['\r', '\n']));
+        let html = message.html_body.unwrap();
+        for said in [
+            "<html lang=\"pt-BR\">",
+            "src=\"https://id.example/ui/assets/1\" alt=\"Acme &quot;&amp;&quot;\"",
+            "background:#123456;color:#fedcba",
+        ] {
+            assert!(html.contains(said), "{said}: {html}");
+        }
     }
 
     #[tokio::test]
     async fn the_log_and_noop_mailers_accept_every_message() {
-        let message = password_reset_email("ada@example.com", "https://a.example/r", 60);
+        let message = compose("ada@example.com", &Look::default(), "Hello", &parts());
         LogMailer.send(&message).await.unwrap();
         NoopMailer.send(&message).await.unwrap();
     }

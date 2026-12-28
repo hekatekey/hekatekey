@@ -188,22 +188,43 @@ pub(crate) async fn mailer_of(
     })
 }
 
-/// Who delivers mail about `user_id`'s account, which is not always one
-/// organization's: a link that changes the password opens the account in all
-/// of its organizations, and the whole platform when it is an operator's.
-/// Then none of their servers may see it.
+/// Whether `org_id` has a mail server of its own.
+pub(crate) async fn has_own(state: &HekatekeyState, org_id: Uuid) -> bool {
+    let Some(store) = state.storage.keycloak.as_deref() else {
+        return false;
+    };
+    let kept = store.realm_mail_server(org_id).await;
+    kept.is_ok_and(|kept| kept.is_some())
+}
+
+/// The organization that writes about `user_id`'s account, which is not
+/// always one organization's: a link that changes the password opens the
+/// account in all of its organizations, and the whole platform when it is an
+/// operator's. Then the deployment does (`None`), and none of them may see or
+/// say what it writes.
+pub(crate) async fn sender_about(
+    state: &HekatekeyState,
+    user_id: Uuid,
+) -> Result<Option<Uuid>, Error> {
+    if state.storage.admin.is_platform_admin(user_id).await? {
+        return Ok(None);
+    }
+    let organizations = state.orgs.list_organizations_for_user(user_id).await?;
+    Ok(match organizations.as_slice() {
+        [only] => Some(only.org_id),
+        _ => None,
+    })
+}
+
+/// Who delivers mail about `user_id`'s account, as [`sender_about`] says.
 pub(crate) async fn mailer_of_account(
     state: &HekatekeyState,
     user_id: Uuid,
     settings: &EffectiveSettings,
 ) -> Result<Arc<dyn Mailer>, Error> {
-    if state.storage.admin.is_platform_admin(user_id).await? {
-        return Ok(state.mailer(settings));
-    }
-    let organizations = state.orgs.list_organizations_for_user(user_id).await?;
-    match organizations.as_slice() {
-        [only] => mailer_of(state, only.org_id, settings).await,
-        _ => Ok(state.mailer(settings)),
+    match sender_about(state, user_id).await? {
+        Some(org_id) => mailer_of(state, org_id, settings).await,
+        None => Ok(state.mailer(settings)),
     }
 }
 

@@ -11,11 +11,11 @@ a row updates it and the counts here.
 |---|---|---|---|---|---|---|---|---|
 | [OAuth 2.0, OpenID Connect, tokens and client policies](keycloak-parity/oidc.md) | 222 | 65 | 28 | 63 | 66 | 2 | 43 | 84 |
 | [Admin REST API, representations and realm import](keycloak-parity/admin-api.md) | 222 | 43 | 9 | 108 | 62 | 24 | 77 | 69 |
-| [Sign-in, account, credentials, pages and languages](keycloak-parity/authentication.md) | 177 | 23 | 17 | 53 | 84 | 26 | 76 | 35 |
+| [Sign-in, account, credentials, pages and languages](keycloak-parity/authentication.md) | 177 | 26 | 17 | 52 | 82 | 23 | 76 | 35 |
 | [SAML, identity brokering, LDAP, organizations and SCIM](keycloak-parity/federation.md) | 184 | 30 | 21 | 63 | 70 | 19 | 42 | 72 |
 | [Authorization Services, admin permissions, workflows, events and sessions](keycloak-parity/authorization.md) | 123 | 21 | 12 | 36 | 54 | 18 | 40 | 32 |
 | [Configuration, CLI, clustering, Kubernetes, console and extensions](keycloak-parity/operations.md) | 191 | 14 | 38 | 72 | 67 | 3 | 81 | 55 |
-| **Total** | 1119 | 196 | 125 | 395 | 403 | 92 | 359 | 347 |
+| **Total** | 1119 | 199 | 125 | 394 | 401 | 89 | 359 | 347 |
 
 A row is a feature or a tight group of them, so the counts measure work and not
 a percentage of Keycloak. A feature that two areas touch (service accounts,
