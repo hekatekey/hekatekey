@@ -6,7 +6,9 @@ use std::sync::Arc;
 use hekatekey_dynamodb::store::{
     DynamoKeycloakStore, DynamoOAuthClientStore, DynamoOrganizationStore,
 };
-use hekatekey_identity::keycloak_storage::{BuiltinScope, ClientScopeRow, MapperContainer};
+use hekatekey_identity::keycloak_storage::{
+    BuiltinScope, ClientScopeRow, MapperContainer, MapperWrite,
+};
 use hekatekey_identity::oauth_client::{
     ClientMetadata, ClientSource, NewOAuthClient, OAuthClientStore,
 };
@@ -209,6 +211,83 @@ async fn scopes_defaults_links_and_mappers_stay_in_their_realm() {
 
     let all = store.all_protocol_mappers(acme).await.unwrap();
     assert_eq!(all.len(), 3);
+
+    let scope = MapperContainer::Scope(billing.scope_id);
+    let web = MapperContainer::Client("web".to_string());
+    let more = [mapper("a"), mapper("charge")];
+    assert_eq!(
+        store
+            .add_protocol_mappers(acme, &scope, &more)
+            .await
+            .unwrap(),
+        MapperWrite::NameTaken
+    );
+    assert_eq!(store.protocol_mappers(acme, &scope).await.unwrap(), first);
+    assert_eq!(
+        store.add_protocol_mappers(acme, &web, &more).await.unwrap(),
+        MapperWrite::Written
+    );
+    let mut taken = more[0].clone();
+    taken.name = "charge".to_string();
+    assert_eq!(
+        store
+            .update_protocol_mapper(acme, &web, &taken)
+            .await
+            .unwrap(),
+        MapperWrite::NameTaken
+    );
+    let mut changed = more[0].clone();
+    changed.name = "c".to_string();
+    assert_eq!(
+        store
+            .update_protocol_mapper(acme, &scope, &changed)
+            .await
+            .unwrap(),
+        MapperWrite::Missing
+    );
+    assert_eq!(
+        store
+            .update_protocol_mapper(acme, &web, &changed)
+            .await
+            .unwrap(),
+        MapperWrite::Written
+    );
+
+    let many = |prefix: &str| -> Vec<ProtocolMapper> {
+        (0..32).map(|i| mapper(&format!("{prefix}{i}"))).collect()
+    };
+    let (left, right) = (many("l"), many("r"));
+    let (left, right) = tokio::join!(
+        store.add_protocol_mappers(acme, &scope, &left),
+        store.add_protocol_mappers(acme, &scope, &right)
+    );
+    let mut outcomes = [left.unwrap(), right.unwrap()];
+    outcomes.sort_by_key(|outcome| *outcome != MapperWrite::Written);
+    assert_eq!(outcomes, [MapperWrite::Written, MapperWrite::TooMany]);
+
+    let wanted = [mapper("c"), mapper("d")];
+    store
+        .replace_protocol_mappers(acme, &web, &wanted)
+        .await
+        .unwrap();
+    let found = store.protocol_mappers(acme, &web).await.unwrap();
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].id, changed.id);
+    assert_eq!(found[0].config, wanted[0].config);
+    assert!(!store
+        .delete_protocol_mapper(acme, &scope, changed.id)
+        .await
+        .unwrap());
+    assert!(store
+        .delete_protocol_mapper(acme, &web, changed.id)
+        .await
+        .unwrap());
+    assert!(!store
+        .delete_protocol_mapper(acme, &web, changed.id)
+        .await
+        .unwrap());
+    assert_eq!(store.all_protocol_mappers(acme).await.unwrap().len(), 4);
+
     store
         .delete_client_scope(acme, billing.scope_id)
         .await

@@ -1,8 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
 use hekatekey_core::Error;
-use hekatekey_identity::keycloak_storage::{BuiltinScope, ClientScopeRow, MapperContainer};
-use hekatekey_identity::protocol_mapper::{check_count, validate, ProtocolMapper};
+use hekatekey_identity::keycloak_storage::{
+    BuiltinScope, ClientScopeRow, MapperContainer, MapperWrite,
+};
+use hekatekey_identity::protocol_mapper::{check_count, validate, ProtocolMapper, MAX_MAPPERS};
 use uuid::Uuid;
 
 use super::super::oauth_client::client_key;
@@ -54,6 +56,13 @@ fn mapper_prefix(container: &MapperContainer) -> String {
     format!("KC#MAP#{}#N#", hashed(&[kind, &id]))
 }
 
+fn mapper_container_key(org_id: Uuid, container: &MapperContainer) -> Key {
+    match container {
+        MapperContainer::Scope(scope_id) => scope_key(org_id, *scope_id),
+        MapperContainer::Client(client_id) => client_key(client_id),
+    }
+}
+
 fn mapper_key(org_id: Uuid, container: &MapperContainer, name: &str) -> Key {
     Key::new(
         org_pk(org_id),
@@ -93,6 +102,13 @@ fn no_scope(scope_id: Uuid) -> Error {
 
 fn no_client(client_id: &str) -> Error {
     Error::not_found("Client", client_id.to_string())
+}
+
+fn no_container(container: &MapperContainer) -> Error {
+    match container {
+        MapperContainer::Scope(scope_id) => no_scope(*scope_id),
+        MapperContainer::Client(client_id) => no_client(client_id),
+    }
 }
 
 fn validate_mappers(mappers: &[ProtocolMapper]) -> Result<(), Error> {
@@ -763,5 +779,224 @@ impl DynamoKeycloakStore {
             }
         }
         Ok(all)
+    }
+}
+
+impl DynamoKeycloakStore {
+    async fn mapper_state(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+    ) -> Result<Option<(Item, i64, Vec<(Item, ProtocolMapper)>)>, Error> {
+        let Some(container_item) = self.container_item(org_id, container).await? else {
+            return Ok(None);
+        };
+        let generation = container_item.opt_int("mg")?.unwrap_or(0);
+        let items = query_org(&self.table, org_id, &mapper_prefix(container)).await?;
+        let mut mappers = Vec::new();
+        for item in items {
+            if item.int("mg")? == generation {
+                let mapper = mapper_from(&item)?;
+                mappers.push((item, mapper));
+            }
+        }
+        Ok(Some((container_item, generation, mappers)))
+    }
+
+    pub async fn add_protocol_mappers(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+        mappers: &[ProtocolMapper],
+    ) -> Result<MapperWrite, Error> {
+        validate_mappers(mappers)?;
+        for attempt in 0..MAX_RACES {
+            let Some((container_item, generation, existing)) =
+                self.mapper_state(org_id, container).await?
+            else {
+                return Ok(MapperWrite::Missing);
+            };
+            let names: HashSet<_> = existing.iter().map(|(_, mapper)| &mapper.name).collect();
+            if mappers.iter().any(|mapper| names.contains(&mapper.name)) {
+                return Ok(MapperWrite::NameTaken);
+            }
+            if existing.len() + mappers.len() > MAX_MAPPERS {
+                return Ok(MapperWrite::TooMany);
+            }
+            let mut tx = Tx::new();
+            let changed = tx.update(
+                &self.table,
+                mapper_container_key(org_id, container),
+                bump(),
+                Some(Expr::at_revision(container_item.revision()?)),
+            );
+            for mapper in mappers {
+                tx.put(
+                    &self.table,
+                    mapper_item(org_id, container, mapper, generation)?,
+                    None,
+                );
+            }
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(MapperWrite::Written),
+                Err(e) if e.failed_at(changed) => backoff(attempt).await,
+                Err(crate::TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("add Keycloak protocol mappers")),
+            }
+        }
+        Err(lost_race("add Keycloak protocol mappers"))
+    }
+
+    pub async fn update_protocol_mapper(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+        mapper: &ProtocolMapper,
+    ) -> Result<MapperWrite, Error> {
+        validate_mappers(std::slice::from_ref(mapper))?;
+        for attempt in 0..MAX_RACES {
+            let Some((container_item, generation, existing)) =
+                self.mapper_state(org_id, container).await?
+            else {
+                return Ok(MapperWrite::Missing);
+            };
+            let Some((old_item, old_mapper)) =
+                existing.iter().find(|(_, current)| current.id == mapper.id)
+            else {
+                return Ok(MapperWrite::Missing);
+            };
+            if existing
+                .iter()
+                .any(|(_, current)| current.id != mapper.id && current.name == mapper.name)
+            {
+                return Ok(MapperWrite::NameTaken);
+            }
+            let mut tx = Tx::new();
+            let changed = tx.update(
+                &self.table,
+                mapper_container_key(org_id, container),
+                bump(),
+                Some(Expr::at_revision(container_item.revision()?)),
+            );
+            if old_mapper.name != mapper.name {
+                tx.delete(&self.table, old_item.key()?, None);
+            }
+            tx.put(
+                &self.table,
+                mapper_item(org_id, container, mapper, generation)?,
+                None,
+            );
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(MapperWrite::Written),
+                Err(e) if e.failed_at(changed) => backoff(attempt).await,
+                Err(crate::TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("update Keycloak protocol mapper")),
+            }
+        }
+        Err(lost_race("update Keycloak protocol mapper"))
+    }
+
+    pub async fn delete_protocol_mapper(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+        mapper_id: Uuid,
+    ) -> Result<bool, Error> {
+        for attempt in 0..MAX_RACES {
+            let Some((container_item, _, existing)) = self.mapper_state(org_id, container).await?
+            else {
+                return Ok(false);
+            };
+            let Some((old_item, _)) = existing.iter().find(|(_, mapper)| mapper.id == mapper_id)
+            else {
+                return Ok(false);
+            };
+            let mut tx = Tx::new();
+            let changed = tx.update(
+                &self.table,
+                mapper_container_key(org_id, container),
+                bump(),
+                Some(Expr::at_revision(container_item.revision()?)),
+            );
+            tx.delete(&self.table, old_item.key()?, None);
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(true),
+                Err(e) if e.failed_at(changed) => backoff(attempt).await,
+                Err(crate::TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("delete Keycloak protocol mapper")),
+            }
+        }
+        Err(lost_race("delete Keycloak protocol mapper"))
+    }
+
+    pub async fn replace_protocol_mappers(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+        mappers: &[ProtocolMapper],
+    ) -> Result<(), Error> {
+        validate_mappers(mappers)?;
+        for attempt in 0..MAX_RACES {
+            let Some((container_item, generation, existing)) =
+                self.mapper_state(org_id, container).await?
+            else {
+                return Err(no_container(container));
+            };
+            let mut next = Vec::new();
+            let mut ids = HashSet::new();
+            for mapper in mappers {
+                let mut mapper = mapper.clone();
+                if let Some((_, old)) = existing
+                    .iter()
+                    .find(|(_, old)| old.name == mapper.name && old.protocol == mapper.protocol)
+                {
+                    mapper.id = old.id;
+                }
+                if !ids.insert(mapper.id) {
+                    mapper.id = Uuid::now_v7();
+                    ids.insert(mapper.id);
+                }
+                next.push(mapper);
+            }
+            let next_generation = generation + 1;
+            let rotate = Expr::new("SET v = v + :one, mg = if_not_exists(mg, :zero) + :one")
+                .value(":one", 1)
+                .value(":zero", 0_i64);
+            let mut tx = Tx::new();
+            let changed = tx.update(
+                &self.table,
+                mapper_container_key(org_id, container),
+                rotate,
+                Some(Expr::at_revision(container_item.revision()?)),
+            );
+            for mapper in &next {
+                tx.put(
+                    &self.table,
+                    mapper_item(org_id, container, mapper, next_generation)?,
+                    None,
+                );
+            }
+            match self.table.commit(tx).await {
+                Ok(()) => {
+                    let stored = query_org(&self.table, org_id, &mapper_prefix(container)).await?;
+                    let stale: Vec<Key> = stored
+                        .into_iter()
+                        .filter(|item| {
+                            item.opt_int("mg")
+                                .ok()
+                                .flatten()
+                                .is_some_and(|mg| mg + 1 < next_generation)
+                        })
+                        .map(|item| item.key())
+                        .collect::<Result<_, Error>>()?;
+                    let _ = self.table.delete_many(&stale).await;
+                    return Ok(());
+                }
+                Err(e) if e.failed_at(changed) => backoff(attempt).await,
+                Err(crate::TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("replace Keycloak protocol mappers")),
+            }
+        }
+        Err(lost_race("replace Keycloak protocol mappers"))
     }
 }
