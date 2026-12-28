@@ -1,6 +1,7 @@
 //! Keycloak client scopes and their initial protocol mappers on DynamoDB.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use hekatekey_dynamodb::store::{
     DynamoKeycloakStore, DynamoOAuthClientStore, DynamoOrganizationStore,
@@ -82,10 +83,20 @@ async fn scopes_defaults_links_and_mappers_stay_in_their_realm() {
         .await
         .unwrap();
 
-    let builtins = builtins();
-    for _ in 0..2 {
-        store.seed_client_scopes(acme, &builtins).await.unwrap();
+    let builtins = Arc::new(builtins());
+    let mut seeds = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let store = store.clone();
+        let builtins = builtins.clone();
+        seeds.spawn(async move { store.seed_client_scopes(acme, builtins.as_slice()).await });
     }
+    while let Some(result) = seeds.join_next().await {
+        result.unwrap().unwrap();
+    }
+    store
+        .seed_client_scopes(acme, builtins.as_slice())
+        .await
+        .unwrap();
     let seeded = store.client_scopes(acme).await.unwrap();
     assert_eq!(seeded.len(), 3);
     assert!(store.client_scopes(other).await.unwrap().is_empty());
@@ -136,6 +147,14 @@ async fn scopes_defaults_links_and_mappers_stay_in_their_realm() {
     conflict.name = "profile".to_string();
     assert!(!store.update_client_scope(acme, &conflict).await.unwrap());
 
+    let mut initialized = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let store = store.clone();
+        initialized.spawn(async move { store.client_scope_links(acme, "web").await });
+    }
+    while let Some(result) = initialized.join_next().await {
+        assert_eq!(result.unwrap().unwrap().len(), 2);
+    }
     let defaults = store.client_scope_links(acme, "web").await.unwrap();
     assert_eq!(defaults.len(), 2);
     store
