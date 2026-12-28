@@ -391,3 +391,120 @@ async fn stale_targets_and_owners_never_become_live_again() {
 
     support::drop_table(table).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_changes_are_atomic_and_permissions_never_widen() {
+    let Some(table) = support::test_table().await else {
+        return;
+    };
+    let orgs = DynamoOrganizationStore::new(table.clone());
+    let clients = DynamoOAuthClientStore::new(table.clone());
+    let store = DynamoAuthorizationServicesStore::new(table.clone());
+    let org_id = orgs.create_organization("Acme").await.unwrap().org_id;
+    let client_id = format!("wsc_{}", Uuid::now_v7().simple());
+    clients
+        .create(NewOAuthClient {
+            client_id: client_id.clone(),
+            org_id,
+            metadata: ClientMetadata::from_json(&json!({
+                "redirect_uris": ["https://app.test/cb"],
+                "grant_types": ["client_credentials"]
+            }))
+            .unwrap(),
+            source: ClientSource::Admin,
+            secret_hash: Some("hash".into()),
+            sealed_secret: None,
+            secret_expires_at: None,
+            registration_token_hash: None,
+            created_by: None,
+        })
+        .await
+        .unwrap();
+    store
+        .enable(org_id, &ResourceServer::new(&client_id))
+        .await
+        .unwrap();
+    let view = scope("view");
+    let album = resource("album", &[&view]);
+    let hours = policy("hours");
+    let apply = |changes: Vec<Change>| {
+        let store = store.clone();
+        let client_id = client_id.clone();
+        async move {
+            let revision = store.settings(&client_id).await.unwrap().unwrap().revision;
+            store.apply(&client_id, revision, &changes).await.unwrap()
+        }
+    };
+    assert_eq!(
+        apply(vec![
+            Change::AddScope(view.clone()),
+            Change::AddResource(album.clone()),
+            Change::AddPolicy(hours.clone()),
+        ])
+        .await,
+        Applied::Done
+    );
+    let before = store.settings(&client_id).await.unwrap().unwrap();
+
+    let unsaved = scope("unsaved");
+    let mut missing_resource = policy("missing-resource");
+    missing_resource.resources = vec![Uuid::now_v7()];
+    for (change, expected) in [
+        (Change::AddScope(scope("view")), Applied::Conflict),
+        (
+            Change::AddResource(resource("album", &[])),
+            Applied::Conflict,
+        ),
+        (Change::AddPolicy(policy("hours")), Applied::Conflict),
+        (Change::SetScope(scope("new")), Applied::Missing),
+        (
+            Change::AddResource(resource("new", &[&unsaved])),
+            Applied::Missing,
+        ),
+        (Change::AddPolicy(missing_resource), Applied::Missing),
+    ] {
+        assert_eq!(
+            apply(vec![Change::AddScope(scope("extra")), change.clone()]).await,
+            expected,
+            "{change:?}"
+        );
+        assert_eq!(store.settings(&client_id).await.unwrap().unwrap(), before);
+    }
+
+    let mut aggregate = policy("aggregate");
+    aggregate.kind = PolicyKind::Aggregate;
+    aggregate.policies = vec![hours.id];
+    assert_eq!(
+        apply(vec![Change::AddPolicy(aggregate)]).await,
+        Applied::Done
+    );
+    assert_eq!(
+        apply(vec![Change::DeletePolicy(hours.id)]).await,
+        Applied::InUse
+    );
+
+    let mut permission = policy("album-permission");
+    permission.kind = PolicyKind::Resource;
+    permission.resources = vec![album.id];
+    assert_eq!(
+        apply(vec![Change::AddPolicy(permission.clone())]).await,
+        Applied::Done
+    );
+    assert_eq!(
+        apply(vec![Change::DeleteResource(album.id)]).await,
+        Applied::Done
+    );
+    let settings = store.settings(&client_id).await.unwrap().unwrap();
+    assert!(!settings
+        .policies
+        .iter()
+        .any(|policy| policy.id == permission.id));
+    assert!(store
+        .resources(&client_id, &ResourceQuery::default())
+        .await
+        .unwrap()
+        .1
+        .is_empty());
+
+    support::drop_table(table).await;
+}
