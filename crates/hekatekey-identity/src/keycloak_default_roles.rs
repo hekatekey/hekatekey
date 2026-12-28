@@ -33,7 +33,10 @@ pub fn default_role_names(realm: &str) -> impl Iterator<Item = String> {
 
 /// What Keycloak's own realm role `name` says of itself.
 pub fn description(name: &str) -> String {
-    format!("${{role_{name}}}")
+    match name {
+        OFFLINE_ACCESS => "${role_offline-access}".to_string(),
+        _ => format!("${{role_{name}}}"),
+    }
 }
 
 pub const DEFAULT_ROLE_DESCRIPTION: &str = "${role_default-roles}";
@@ -54,6 +57,6 @@ mod tests {
             "default-roles-acme-2",
         ];
         assert_eq!(names, expected);
-        assert_eq!(description(OFFLINE_ACCESS), "${role_offline_access}");
+        assert_eq!(description(OFFLINE_ACCESS), "${role_offline-access}");
     }
 }
