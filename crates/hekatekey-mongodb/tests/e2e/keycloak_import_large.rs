@@ -6,6 +6,9 @@ use std::sync::Arc;
 
 use chrono::{Duration, Utc};
 use hekatekey_identity::admin::UserAdminStore;
+use hekatekey_identity::authorization::{
+    AuthorizationCode, AuthorizationCodeStore, CodeRedemption,
+};
 use hekatekey_identity::authorization_services::AuthorizationServicesStore;
 use hekatekey_identity::client::ScopeSet;
 use hekatekey_identity::invitation::InvitationStore;
@@ -27,9 +30,10 @@ use hekatekey_identity::totp_seed::TotpSeedKeeper;
 use hekatekey_identity::webauthn::{CoseAlgorithm, NewWebAuthnCredential, WebAuthnStore};
 use hekatekey_mongodb::bson::{self, doc, Bson, Document};
 use hekatekey_mongodb::store::{
-    MongoAdminStore, MongoAuthorizationServicesStore, MongoInvitationStore, MongoKeycloakImporter,
-    MongoKeycloakStore, MongoMfaStore, MongoOAuthClientStore, MongoOidcStore,
-    MongoOrganizationStore, MongoRefreshTokenStore, MongoSessionStore, MongoWebAuthnStore,
+    MongoAdminStore, MongoAuthorizationServicesStore, MongoAuthorizationStore,
+    MongoInvitationStore, MongoKeycloakImporter, MongoKeycloakStore, MongoMfaStore,
+    MongoOAuthClientStore, MongoOidcStore, MongoOrganizationStore, MongoRefreshTokenStore,
+    MongoSessionStore, MongoWebAuthnStore,
 };
 use hekatekey_mongodb::{work, Db};
 use serde_json::{json, Value};
@@ -502,6 +506,36 @@ async fn a_replaced_client_keeps_nothing_of_the_old_one() {
     let hash = hash_refresh_token("old");
     let family = refresh.create_family(family, &hash, expires).await.unwrap();
 
+    // Issued as one is, not only as this test would store it.
+    let authorization = MongoAuthorizationStore::new(test.db.clone());
+    let at = Utc::now();
+    let code = AuthorizationCode {
+        code_hash: "in-flight".to_string(),
+        client_id: client_id.clone(),
+        redirect_uri: None,
+        effective_redirect_uri: "https://replace.test/cb".to_string(),
+        user_id,
+        org_id,
+        session_id: session.session_id,
+        scopes: Vec::new(),
+        resources: Vec::new(),
+        code_challenge: None,
+        code_challenge_method: None,
+        nonce: None,
+        auth_time: at,
+        acr: None,
+        amr: Vec::new(),
+        claims: None,
+        openid: true,
+        offline_access: false,
+        dpop_jkt: None,
+        authorization_details: None,
+        created_at: at,
+        expires_at: at + Duration::minutes(5),
+        consumed_at: None,
+    };
+    authorization.create_code(&code).await.unwrap();
+
     let replaced = Replaced {
         clients: vec![client_id.clone()],
         ..Replaced::default()
@@ -519,6 +553,8 @@ async fn a_replaced_client_keeps_nothing_of_the_old_one() {
             "{collection}"
         );
     }
+    let redeemed = authorization.redeem_code("in-flight", Utc::now()).await;
+    assert!(matches!(redeemed.unwrap(), CodeRedemption::Unknown));
     let status = refresh.family_status(family.family_id).await.unwrap();
     assert!(status.unwrap().family.revoked_at.is_some());
     assert_eq!(
