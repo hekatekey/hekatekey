@@ -16,18 +16,26 @@ use hekatekey_server::outbound::{to_pem, Outbound};
 use uuid::Uuid;
 
 /// The schemes [`open`] understands.
-const SUPPORTED: &str = "postgres://, mongodb://, or mongodb+srv://";
+const SUPPORTED: &str = "postgres://, mongodb://, mongodb+srv://, or firestore://";
 
 /// Connect to the backend `url` names, trusting the certificate authorities of
 /// `outbound` too. Writes nothing.
 pub async fn open(url: &str, max_connections: u32, outbound: &Outbound) -> Result<Storage, String> {
-    match url.split_once("://").map(|(scheme, _)| scheme) {
-        Some("postgres" | "postgresql") => postgres(url, max_connections, outbound).await,
-        Some("mongodb" | "mongodb+srv") => mongodb(url, max_connections, outbound).await,
+    match url
+        .split_once("://")
+        .map(|(scheme, _)| scheme.to_ascii_lowercase())
+    {
+        Some(scheme) if matches!(scheme.as_str(), "postgres" | "postgresql") => {
+            postgres(url, max_connections, outbound).await
+        }
+        Some(scheme) if matches!(scheme.as_str(), "mongodb" | "mongodb+srv" | "firestore") => {
+            mongodb(url, max_connections, outbound).await
+        }
         // The URL may carry a password: name the scheme only.
         Some(scheme) => Err(format!(
             "no storage backend for `{scheme}://`: the database URL must start with {SUPPORTED}"
         )),
+
         None => Err(format!(
             "the database URL has no scheme: it must start with {SUPPORTED}"
         )),
@@ -174,6 +182,30 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!error.contains("hunter2"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn firestore_urls_are_dispatched_without_leaking_passwords() {
+        let outbound = Outbound::default();
+        let error = open(
+            "firestore://user:hunter2@uid.us-central1.firestore.goog:443/db?retryWrites=true",
+            1,
+            &outbound,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("retryWrites"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
+
+        let error = open(
+            "firestore://uid.us-central1.firestore.goog:443/",
+            1,
+            &outbound,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("database ID"), "{error}");
+        assert!(!error.contains("firestore.goog"), "{error}");
     }
 
     #[tokio::test]

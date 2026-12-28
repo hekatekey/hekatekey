@@ -21,12 +21,69 @@ use super::database::{Record, TestBackend};
 
 pub(super) struct Mongo {
     db: Db,
+    firestore: bool,
+    _firestore_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+fn firestore_lock() -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    static LOCK: std::sync::OnceLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
+        std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// Remove every document except the schema version marker, keeping collections
+/// and their indexes (Firestore index builds take about a minute each).
+pub async fn wipe_firestore_collections(db: &Db) {
+    let mut names: Vec<String> = db
+        .database()
+        .list_collection_names()
+        .await
+        .expect("list Firestore collections");
+    for extra in hekatekey_mongodb::schema::all_collections() {
+        if !names.iter().any(|n| n == extra) {
+            names.push(extra.to_string());
+        }
+    }
+    let mut pending = names.into_iter().filter(|name| name != "schema");
+    let mut jobs = tokio::task::JoinSet::new();
+    loop {
+        for name in pending.by_ref().take(16) {
+            let db = db.clone();
+            jobs.spawn(async move {
+                db.collection::<Document>(&name)
+                    .delete_many(doc! {})
+                    .await
+                    .expect("delete Firestore collection documents");
+            });
+        }
+        let Some(joined) = jobs.join_next().await else {
+            break;
+        };
+        joined.expect("collection wipe task");
+    }
 }
 
 /// An empty scratch database, not migrated.
 pub(super) async fn create(url: &str, label: &str) -> Mongo {
     static INITIATED: OnceCell<()> = OnceCell::const_new();
     INITIATED.get_or_init(|| maybe_initiate(url)).await;
+
+    if hekatekey_mongodb::firestore::is_firestore_url(url) {
+        let guard = firestore_lock().lock_owned().await;
+        let options = connect::options(url, 20)
+            .await
+            .expect("valid Firestore URL");
+        let db = connect::open(options)
+            .await
+            .expect("connect to Firestore database");
+        wipe_firestore_collections(&db).await;
+        return Mongo {
+            db,
+            firestore: true,
+            _firestore_guard: Some(guard),
+        };
+    }
 
     let name = scratch_db_name(label);
     let scratch_url = with_database(url, &name);
@@ -36,7 +93,11 @@ pub(super) async fn create(url: &str, label: &str) -> Mongo {
     let db = connect::open(options)
         .await
         .expect("connect to MongoDB test database");
-    Mongo { db }
+    Mongo {
+        db,
+        firestore: false,
+        _firestore_guard: None,
+    }
 }
 
 /// Build a valid MongoDB database name (<= 63 bytes).
@@ -74,6 +135,7 @@ fn with_database(url: &str, db_name: &str) -> String {
 async fn maybe_initiate(url: &str) {
     if url.to_ascii_lowercase().starts_with("mongodb+srv://")
         || url.to_ascii_lowercase().contains("loadbalanced=true")
+        || hekatekey_mongodb::firestore::is_firestore_url(url)
     {
         return;
     }
@@ -136,6 +198,10 @@ impl TestBackend for Mongo {
     }
 
     async fn remove(&self) {
+        if self.firestore {
+            wipe_firestore_collections(&self.db).await;
+            return;
+        }
         let _ = self
             .db
             .database()

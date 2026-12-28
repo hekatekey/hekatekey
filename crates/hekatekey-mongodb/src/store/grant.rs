@@ -29,7 +29,7 @@ use crate::unique::Unique;
 use crate::value::{date, json, now, uuid, Fields};
 
 /// The most pending requests a user is shown.
-const MAX_PENDING: i64 = 100;
+const MAX_PENDING: usize = 100;
 
 const PENDING: &str = "pending";
 
@@ -400,18 +400,24 @@ impl BackchannelStore for MongoBackchannelStore {
             "status": PENDING,
             "expires_at": { "$gt": micros(now) },
         };
-        let found: Vec<Document> = self
+        let mut found = self
             .db
             .collection::<Document>(BACKCHANNEL_REQUESTS)
             .find(open)
             .sort(doc! { "created_at": -1, "approval_id": -1 })
-            .limit(MAX_PENDING)
-            .await
-            .map_err(db_error)?
-            .try_collect()
             .await
             .map_err(db_error)?;
-        found.iter().map(request_from).collect()
+        let mut pending = Vec::new();
+        while let Some(document) = found.try_next().await.map_err(db_error)? {
+            let Some(document) = live(&self.db, Some(document)).await? else {
+                continue;
+            };
+            pending.push(request_from(&document)?);
+            if pending.len() >= MAX_PENDING {
+                break;
+            }
+        }
+        Ok(pending)
     }
 
     #[tracing::instrument(skip_all)]

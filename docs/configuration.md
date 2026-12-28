@@ -7,7 +7,7 @@ database are:
 
 | Input | How | Notes |
 |---|---|---|
-| Database connection | `--database-url <url>` or `database_url` in `hekatekey.toml` | `--config <path>` points at another file. The flag wins over the file. The scheme of the URL chooses the storage backend; PostgreSQL (`postgres://`) is the only one so far. |
+| Database connection | `--database-url <url>` or `database_url` in `hekatekey.toml` | `--config <path>` points at another file. The flag wins over the file. The scheme of the URL chooses the storage backend: `postgres://` (`postgresql://`), `mongodb://` (`mongodb+srv://`), or Firestore Enterprise with MongoDB compatibility via `mongodb://` on a `*.firestore.goog` host, the `firestore://` alias, or `firestoreCompatibility=true`. |
 | SMTP mailer | `[smtp]` in `hekatekey.toml` | Optional built-in SMTP mailer (STARTTLS, implicit TLS via `aws-lc-rs`, or plain local relay). |
 | Connections to other servers | `[outbound]` in `hekatekey.toml` | Optional: private certificate authorities, private hosts and proxies. See [Outbound connections](#outbound-connections). |
 | Listen address | `hekatekey serve --bind <addr:port>` | Default `127.0.0.1:8080`. On `SIGINT`/`SIGTERM`, the server drains connections (up to 20 seconds on both HTTP and TLS listeners) and background workers under a single 30-second shutdown budget (below the Helm chart's 45-second `terminationGracePeriodSeconds`), aborting any worker still running at the deadline with a warning naming it. |
@@ -51,6 +51,63 @@ allow_plaintext_ldap = false           # default
 ```
 
 The binary also clears libpq's `PG*` variables (`PGHOST`, `PGPASSWORD`, …) at start, so the driver cannot fill in what the URL leaves out: put host, user, password, database and `sslmode` in the URL.
+
+### MongoDB and Firestore database URLs
+
+Both MongoDB and Firestore Enterprise (with MongoDB compatibility enabled)
+share the `hekatekey-mongodb` storage backend (`docs/mongodb-design.md`).
+
+- Standard MongoDB: `mongodb://host/db?replicaSet=rs0` or
+  `mongodb+srv://host/db`. The URL path must name a database.
+- Firestore Enterprise: the URL path must be the **Firestore database ID**
+  (Firestore rejects any other database name). Hekatekey recognizes a Firestore
+  URL by its `*.firestore.goog` host, by the `firestore://` alias scheme
+  (rewritten to `mongodb://`), or by `firestoreCompatibility=true` in the query.
+
+```toml
+# Local development against Firestore, IAM via Application Default Credentials:
+database_url = "mongodb://<uid>.us-central1.firestore.goog:443/hekatekey-dev-mongo?loadBalanced=true&tls=true&retryWrites=false&firestoreAuth=adc"
+
+# Equivalent alias (custom parameters are stripped before the driver parses the URL):
+# database_url = "firestore://<uid>.us-central1.firestore.goog:443/hekatekey-dev-mongo?firestoreAuth=adc"
+
+# On Cloud Run / Compute Engine (runtime service account from metadata server):
+# database_url = "mongodb://<uid>.us-central1.firestore.goog:443/hekatekey-prod?loadBalanced=true&tls=true&retryWrites=false&firestoreAuth=metadata"
+```
+
+Rules and behavior for Firestore URLs:
+
+- `loadBalanced=true` and `tls=true` are always enforced (added if absent);
+  `loadBalanced=false`, `tls=false`/`ssl=false`, `directConnection=true`,
+  `retryWrites=true`, `w` other than `majority`, and `mongodb+srv://` on a
+  Firestore host are refused at startup with an error that never includes the
+  URL or userinfo.
+- Without URL credentials, Hekatekey authenticates with `MONGODB-OIDC` using the
+  MongoDB 3.11 machine OIDC callback (`authSource=$external`, no password or
+  username stored in configuration). Each new driver login gets a fresh Google
+  OAuth 2.0 access token for scope `https://www.googleapis.com/auth/datastore`,
+  cached in memory only until 60 s before expiry inside a token-only mutex;
+  when the server rejects an expired cached token on a new connection, the
+  driver calls the callback again and gets a fresh token.
+- `firestoreAuth` (alias `authSourceMode`) selects where tokens come from:
+  - `adc` (default): Google Application Default Credentials, from
+    `GOOGLE_APPLICATION_CREDENTIALS` (if set), else
+    `$CLOUDSDK_CONFIG/application_default_credentials.json` (if `CLOUDSDK_CONFIG`
+    is set), else `~/.config/gcloud/application_default_credentials.json`.
+    Supports `type: "authorized_user"` (`refresh_token` exchanged at
+    `https://oauth2.googleapis.com/token`) and `type: "service_account"`
+    (RS256 JWT-bearer assertion signed in memory with `aws-lc-rs`).
+  - `metadata`: fetches an OAuth 2.0 access token from the GCE / Cloud Run
+    metadata server
+    (`http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token`
+    with `Metadata-Flavor: Google`, never through a proxy, 5 s timeout).
+- On Firestore, index builds take about a minute per batch; migration creates
+  up to 8 indexes concurrently per step on Firestore, renews the migration lease after each
+  index, and also renews it on a 30 s background timer while migrating.
+- The first `hekatekey init` runs the numbered schema migration before sealing
+  the root key and writing the initial operator, organization, resources and
+  clients from `--seed`; later `hekatekey serve` starts skip already-applied
+  schema steps and unseal from the shared Firestore seal slot.
 
 ## Outbound connections
 

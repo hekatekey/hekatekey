@@ -28,11 +28,16 @@ fn refused(message: impl Into<String>) -> Error {
 }
 
 /// The driver's options for `url`, with this crate's own settings. Connects to
-/// nothing, except that `mongodb+srv://` is looked up in DNS.
+/// nothing, except that `mongodb+srv://` is looked up in DNS. On a Firestore
+/// endpoint (a `*.firestore.goog` host, a `firestore://` URL, or
+/// `firestoreCompatibility=true`), enforces `loadBalanced=true` and `tls=true`
+/// and authenticates with Google IAM over `MONGODB-OIDC` unless the URL gives
+/// credentials of its own.
 pub async fn options(url: &str, max_connections: u32) -> Result<ClientOptions, Error> {
+    let (driver_url, firestore) = crate::firestore::prepare(url)?;
     // The driver's message may repeat parts of the URL, and with it the
     // password.
-    let mut options = ClientOptions::parse(url).await.map_err(|_| {
+    let mut options = ClientOptions::parse(&driver_url).await.map_err(|_| {
         refused(
             "the database URL is not a valid mongodb:// URL, or its mongodb+srv:// name \
              could not be looked up",
@@ -70,6 +75,9 @@ pub async fn options(url: &str, max_connections: u32) -> Result<ClientOptions, E
         return conflict("readPreference", "the primary");
     }
 
+    if let Some(fs) = firestore {
+        crate::firestore::apply_client_options(&mut options, fs)?;
+    }
     options.retry_writes = Some(false);
     options.read_concern = Some(ReadConcern::majority());
     options.selection_criteria = Some(ReadPreference::Primary.into());
@@ -111,6 +119,13 @@ pub fn set_tls_ca_file(options: &mut ClientOptions, ca_file_path: PathBuf) {
 /// Connect with what [`options`] returned. Writes nothing.
 pub async fn open(options: ClientOptions) -> Result<Db, Error> {
     let balanced = options.load_balanced == Some(true);
+    let firestore = options.hosts.iter().any(|address| {
+        let address = address.to_string();
+        let host = address
+            .rsplit_once(':')
+            .map_or(address.as_str(), |(host, _)| host);
+        host == "firestore.goog" || host.ends_with(".firestore.goog")
+    });
     let client = Client::with_options(options).map_err(db_error)?;
     let database = client
         .default_database()
@@ -126,7 +141,7 @@ pub async fn open(options: ClientOptions) -> Result<Db, Error> {
              (one member is enough for development) or a sharded cluster",
         ));
     }
-    Ok(Db::new(client, database, balanced))
+    Ok(Db::new(client, database, balanced, firestore))
 }
 
 /// Whether the server that answered `hello` belongs to a replica set or a
@@ -208,5 +223,94 @@ mod tests {
         assert_eq!(concern.w, Some(Acknowledgment::Majority));
         assert_eq!(concern.w_timeout, Some(WRITE_TIMEOUT));
         assert_eq!(concern.journal, None);
+    }
+
+    #[tokio::test]
+    async fn firestore_urls_enable_load_balanced_tls_and_oidc() {
+        use mongodb::options::Tls;
+
+        for url in [
+            "mongodb://uid.us-central1.firestore.goog:443/fs-db?firestoreAuth=metadata",
+            "firestore://uid.us-central1.firestore.goog:443/fs-db?firestoreAuth=metadata",
+            "mongodb://uid.us-central1.firestore.goog:443/fs-db?firestoreCompatibility=true&firestoreAuth=metadata",
+            "mongodb://localhost:443/fs-db?firestoreCompatibility=true&authMechanism=MONGODB-OIDC&firestoreAuth=metadata",
+        ] {
+            let options = options(url, 9).await.unwrap();
+            assert_eq!(options.load_balanced, Some(true), "{url}");
+            assert!(matches!(options.tls, Some(Tls::Enabled(_))), "{url}");
+            assert_eq!(options.retry_writes, Some(false));
+            assert_eq!(options.default_database.as_deref(), Some("fs-db"));
+            let credential = options.credential.unwrap();
+            assert_eq!(
+                credential.mechanism,
+                Some(mongodb::options::AuthMechanism::MongoDbOidc)
+            );
+            assert_eq!(credential.source.as_deref(), Some("$external"));
+            assert!(credential.username.is_none());
+            assert!(credential.password.is_none());
+        }
+
+        let fs_opts = options(
+            "firestore://uid.us-central1.firestore.goog:443/fs-db?firestoreAuth=metadata",
+            4,
+        )
+        .await
+        .unwrap();
+        let concern = fs_opts.write_concern.unwrap();
+        assert_eq!(concern.journal, None);
+        assert_eq!(concern.w, Some(Acknowledgment::Majority));
+        assert_eq!(
+            fs_opts.server_selection_timeout,
+            Some(std::time::Duration::from_secs(30))
+        );
+
+        let custom = options(
+            "firestore://uid.us-central1.firestore.goog:443/fs-db?serverSelectionTimeoutMS=45000&firestoreAuth=metadata",
+            4,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            custom.server_selection_timeout,
+            Some(std::time::Duration::from_millis(45000))
+        );
+    }
+
+    #[tokio::test]
+    async fn firestore_rejects_weakened_options_without_leaking_secrets() {
+        for query in [
+            "retryWrites=true",
+            "loadBalanced=false",
+            "tls=false",
+            "ssl=false",
+            "directConnection=true",
+            "w=1",
+            "journal=false",
+            "readPreference=secondary",
+        ] {
+            let url =
+                format!("mongodb://user:hunter2@uid.us-central1.firestore.goog:443/fs-db?{query}");
+            let err = options(&url, 4).await.unwrap_err().to_string();
+            assert!(!err.contains("hunter2"), "{query}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn firestore_url_errors_never_repeat_userinfo_or_custom_values() {
+        let err = options(
+            "mongodb://user:hunter2@uid.us-central1.firestore.goog:443/fs-db?firestoreAuth=bogus-secret",
+            1,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(!err.contains("hunter2"), "{err}");
+        assert!(!err.contains("bogus-secret"), "{err}");
+
+        let err = options("firestore://uid.us-central1.firestore.goog:443/", 1)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("database ID"), "{err}");
     }
 }

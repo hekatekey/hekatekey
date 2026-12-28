@@ -235,12 +235,27 @@ pub(super) async fn create_client(
     };
     let client = client_from(&document)?;
     let taken = || Error::Database("the client id is taken".into());
+    let tombstone = deleted_client_key(client_id);
+    let was_deleted = tx
+        .find(EPHEMERAL, doc! { "_id": &tombstone })
+        .await?
+        .is_some();
     if !tx.touch(ORGANIZATIONS, uuid(new.org_id)).await? {
         return Err(no_org(new.org_id).into());
     }
     tx.insert_new(OAUTH_CLIENTS, document, taken).await?;
-    tx.delete(EPHEMERAL, doc! { "_id": deleted_client_key(client_id) })
+    if was_deleted {
+        tx.put(
+            EPHEMERAL,
+            &tombstone,
+            doc! {
+                "_id": &tombstone,
+                "kind": "active_client",
+                "ttl": date(now() + KEPT),
+            },
+        )
         .await?;
+    }
     let org = new.org_id.to_string();
     name_value(&[&org, client_id])
         .claim(tx, client_id, taken)

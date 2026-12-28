@@ -24,9 +24,15 @@ or is about how DynamoDB is used, stays with its backend.
 
 The end-to-end tests of `hekatekey-server` get their database from
 `hekatekey_server::testing::database`. The scheme of
-`HEKATEKEY_TEST_DATABASE_URL` chooses the backend, today only `postgres://`,
-and an unknown one is an error. Without the variable a test says on standard
-error that it is skipped; in CI it fails.
+`HEKATEKEY_TEST_DATABASE_URL` chooses the backend (`postgres://`,
+`mongodb://`/`mongodb+srv://`, or a Firestore URL such as
+`mongodb://<uid>.us-central1.firestore.goog:443/<db-id>?firestoreAuth=adc` or
+`firestore://...`), and an unknown one is an error. On Firestore the database
+name is fixed by Firestore, so each test wipes non-schema documents under a
+process-wide lock instead of dropping the database, keeping the schema version
+and indexes; files in `STILL_SQL` (which call `.pool()`) skip on non-SQL
+backends. Without the variable a test says on standard error that it is
+skipped; in CI it fails.
 
 To add a backend:
 
@@ -75,6 +81,16 @@ initiate the set themselves:
 mongod --dbpath "$(mktemp -d)" --bind_ip 127.0.0.1 --replSet rs0 \
   --setParameter enableTestCommands=1
 export HEKATEKEY_TEST_MONGODB_URL='mongodb://127.0.0.1:27017/?replicaSet=rs0'
+```
+
+On a real Firestore Enterprise database, `tests/firestore_contract.rs` runs
+the complete contract (all twenty contract macros and the clock-order
+scenarios) with no scenario skipped, sequentially:
+
+```sh
+export GOOGLE_APPLICATION_CREDENTIALS=/path/to/adc.json
+export HEKATEKEY_TEST_FIRESTORE_URL='mongodb://<uid>.us-central1.firestore.goog:443/hekatekey-dev-mongo?loadBalanced=true&tls=true&retryWrites=false&firestoreAuth=adc'
+cargo test -p hekatekey-mongodb --test firestore_contract -- --test-threads=1
 ```
 
 ## CLI & binary tests
