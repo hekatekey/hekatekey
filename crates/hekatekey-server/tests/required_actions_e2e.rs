@@ -645,6 +645,10 @@ async fn only_the_address_that_was_proved_is_verified() {
                   AND email_verified";
     for verified in [true, false] {
         world.sql(account(verified)).await;
+        // The realm keeps that its own address was proved, until it is not.
+        let forgotten = json!({ "emailVerified": false });
+        let forgotten = put(&world, &format!("/users/{bob}"), forgotten).await;
+        assert_eq!(forgotten.status, 204, "{}", forgotten.text);
         demand(&world, &bob, &["VERIFY_EMAIL"]).await;
         let browser = Browser::new(&world.app);
         let (login, _) = world.authorize(&browser, "openid").await;

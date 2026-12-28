@@ -212,6 +212,10 @@ async fn what_is_wrong_is_answered_as_keycloak_does() {
         "invalid_grant",
         "Account is not fully set up",
     );
+    // The administrator's own password is that one: no new token until then.
+    world
+        .sql("UPDATE hekatekey_credentials SET updated_at = now()")
+        .await;
     world.set(json!({ "passwordPolicy": "" })).await;
 
     // Disabled in the realm is no longer of the realm; disabled everywhere

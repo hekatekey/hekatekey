@@ -1080,7 +1080,11 @@ async fn demand(
         // the user's own sign-in does.
         let by_directory = crate::auth::federated::is_by_directory(&identity.amr);
         let directory_user = by_directory.then_some(identity.user_id);
+        // One that has expired is kept here, in place of the directory's: it
+        // is what they signed in with, and what they change.
+        let changes_own = by_directory && why == Why::Expired;
         if identity.federated_org.is_some()
+            && !changes_own
             && !required_action::directory_password(state, action, directory_user).await?
         {
             if identity.fresh {

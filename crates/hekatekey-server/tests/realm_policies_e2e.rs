@@ -10,7 +10,7 @@ use hekatekey_server::testing::grants::{post_form, DEVICE_GRANT};
 use hekatekey_server::testing::oauth::{add_member, user_id};
 use hekatekey_server::testing::oidc::*;
 use hekatekey_server::testing::realm::{world, world_with, World};
-use hekatekey_server::testing::saml::Sp;
+use hekatekey_server::testing::saml::{posted, Sp};
 use hekatekey_server::testing::scim::{bearer, send};
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -153,13 +153,14 @@ async fn earlier_passwords_are_refused_and_old_ones_replaced_at_sign_in() {
     // Signed in before the password expired, or signing in after.
     let browser = Browser::new(&world.app);
     world.sign_in(&browser, "openid").await;
-    world
-        .sql(&format!(
-            "UPDATE hekatekey_credentials SET updated_at = now() - interval '31 days' \
+    let aged = |days: u32| {
+        world.sql(format!(
+            "UPDATE hekatekey_credentials SET updated_at = now() - interval '{days} days' \
              WHERE user_id = '{}'",
             world.owner.user_id
         ))
-        .await;
+    };
+    aged(31).await;
     let quiet = Authorize::new("web", hekatekey_server::testing::realm::REDIRECT)
         .set("scope", "openid")
         .set("prompt", "none");
@@ -184,7 +185,11 @@ async fn earlier_passwords_are_refused_and_old_ones_replaced_at_sign_in() {
     let expires = "forceExpiredPasswordChange(30) and passwordHistory(3)";
     let within = async |rule: &str| {
         let policy = format!("{expires}{rule}");
+        // The administrator's own password is that one, and an expired one
+        // opens no new token.
+        aged(0).await;
         world.set(json!({ "passwordPolicy": policy })).await;
+        aged(31).await;
         let (landing, _) = world.authorize(&browser, "openid").await;
         landing
     };
@@ -258,7 +263,7 @@ async fn an_expired_password_starts_no_session() {
     let verification = started["verification_uri_complete"].as_str().unwrap();
     let web = world.authorize(&Browser::new(&world.app), "openid").await.0;
     assert!(web.page().has("input[name=password]"));
-    let mut last = None;
+    let mut waiting = Vec::new();
     for start in [
         sp.redirect(&world.app, &xml, None),
         verification.to_string(),
@@ -266,17 +271,22 @@ async fn an_expired_password_starts_no_session() {
         let browser = Browser::new(&world.app);
         let mut page = browser.open(&start).await.page();
         if !page.has("input[name=password]") {
-            page = browser.submit(&page, &[], None).await.page();
+            let code = [("user_code", started["user_code"].as_str().unwrap())];
+            page = browser.submit(&page, &code, None).await.page();
         }
         let page = browser.login(&page, email, PASSWORD).await.page();
         assert!(page.has("#password-expired"), "{}", page.body);
-        // Nobody can put it off.
         assert!(!page.has("#cancel-aia"));
-        let put_off = browser.submit(&page, &[], Some(("cancel-aia", "true")));
-        assert!(put_off.await.page().has("input[name=password-new]"));
         assert_eq!(browser.get("/auth/me").await.status, 401);
-        last = Some((browser, page));
+        waiting.push((browser, page));
     }
+    // Nobody can put it off: to decline ends the sign-in.
+    let (browser, page) = waiting.remove(0);
+    let declined = browser.submit(&page, &[], Some(("cancel-aia", "true")));
+    let answer = posted(&declined.await.page(), "SAMLResponse");
+    assert!(answer.contains("status:RequestDenied"), "{answer}");
+    assert!(!answer.contains("Assertion"), "{answer}");
+    assert_eq!(browser.get("/auth/me").await.status, 401);
     assert_eq!(world.number(sessions).await, open);
 
     // What was open goes on, as in Keycloak, until an application asks again.
@@ -286,7 +296,7 @@ async fn an_expired_password_starts_no_session() {
     let asked = world.authorize(&before, "openid").await.0.page();
     assert!(asked.has("#password-expired"));
 
-    let (browser, page) = last.unwrap();
+    let (browser, page) = waiting.remove(0);
     let new = "copper lantern quiet harbor";
     let fields = [("password-new", new), ("password-confirm", new)];
     let consent = browser.submit(&page, &fields, None).await.page();
