@@ -81,13 +81,15 @@ futures-util = { workspace = true }
 # ephemeral port, OAuth/OIDC/SCIM helpers, a local HTTPS server). Nothing
 # in the library uses these: the server knows its storage only through
 # `hekatekey_identity::storage`.
+hekatekey-mongodb = { workspace = true, optional = true }
 hekatekey-postgres = { workspace = true, optional = true }
+mongodb = { workspace = true, optional = true }
 rcgen = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true }
 
 [features]
 browser-tests = ["dep:chromiumoxide"]
-test-support = ["dep:hekatekey-postgres", "dep:rcgen", "dep:sqlx"]
+test-support = ["dep:hekatekey-mongodb", "dep:hekatekey-postgres", "dep:mongodb", "dep:rcgen", "dep:sqlx"]
 
 [[test]]
 name = "browser_e2e"
