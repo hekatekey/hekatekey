@@ -156,6 +156,7 @@ async fn writes_check_the_revision_scope_and_external_id_domains() {
                 members: vec![created.user_id, created.user_id],
                 domain: "entra.prod".into(),
                 external_id: Some("grp-1".into()),
+                acting_as: Role::Admin,
             },
         )
         .await
@@ -179,6 +180,7 @@ async fn writes_check_the_revision_scope_and_external_id_domains() {
                 members: vec![],
                 domain: "default".into(),
                 external_id: None,
+                acting_as: Role::Admin,
             },
         )
         .await;
@@ -193,6 +195,7 @@ async fn writes_check_the_revision_scope_and_external_id_domains() {
                 members: vec![created.user_id],
                 domain: "default".into(),
                 external_id: None,
+                acting_as: Role::Admin,
             },
         )
         .await;
@@ -212,6 +215,7 @@ async fn writes_check_the_revision_scope_and_external_id_domains() {
                 members: vec![],
                 domain: "okta.prod".into(),
                 external_id: Some("grp-okta".into()),
+                acting_as: Role::Admin,
             },
         )
         .await
@@ -227,6 +231,7 @@ async fn writes_check_the_revision_scope_and_external_id_domains() {
                     members: vec![],
                     domain: "default".into(),
                     external_id: None,
+                    acting_as: Role::Admin,
                 },
             )
             .await,
@@ -248,14 +253,17 @@ async fn writes_check_the_revision_scope_and_external_id_domains() {
         .await
         .unwrap();
     assert!(matches!(
-        store.delete_group(acme.org_id, group).await,
+        store.delete_group(acme.org_id, group, Role::Admin).await,
         Err(ScimStoreError::Conflict(_))
     ));
     groups
         .delete_group(acme.org_id, child.group_id)
         .await
         .unwrap();
-    store.delete_group(acme.org_id, group).await.unwrap();
+    store
+        .delete_group(acme.org_id, group, Role::Admin)
+        .await
+        .unwrap();
     assert!(store
         .get_group(acme.org_id, "default", group)
         .await
@@ -932,8 +940,103 @@ async fn update_group_replaces_member_sets_and_adopts_non_scim_groups() {
                 members: vec![u2, u3],
                 domain: "default".into(),
                 external_id: Some("ops-ext".into()),
+                acting_as: Role::Admin,
             },
         )
+        .await
+        .unwrap();
+
+    // Owner group membership requires owner authority.
+    let owner = orgs
+        .upsert_user(Uuid::now_v7(), Some("owner-grp@example.com"), None)
+        .await
+        .unwrap();
+    orgs.add_member(acme, owner.user_id, Role::Owner, MemberStatus::Active)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .create_group(
+                acme,
+                &GroupWrite {
+                    display_name: "Owners".into(),
+                    members: vec![owner.user_id],
+                    domain: "default".into(),
+                    external_id: None,
+                    acting_as: Role::Admin,
+                },
+            )
+            .await,
+        Err(ScimStoreError::OwnerProtected)
+    ));
+    let owners_group = store
+        .create_group(
+            acme,
+            &GroupWrite {
+                display_name: "Owners".into(),
+                members: vec![owner.user_id],
+                domain: "default".into(),
+                external_id: None,
+                acting_as: Role::Owner,
+            },
+        )
+        .await
+        .unwrap();
+    // Admin may add/remove non-owners while keeping the owner untouched.
+    store
+        .update_group(
+            acme,
+            owners_group,
+            1,
+            &GroupWrite {
+                display_name: "Core Owners".into(),
+                members: vec![owner.user_id, u2],
+                domain: "default".into(),
+                external_id: None,
+                acting_as: Role::Admin,
+            },
+        )
+        .await
+        .unwrap();
+    // Admin cannot remove the owner or delete the group while the owner is in it.
+    assert!(matches!(
+        store
+            .update_group(
+                acme,
+                owners_group,
+                2,
+                &GroupWrite {
+                    display_name: "Core Owners".into(),
+                    members: vec![u2],
+                    domain: "default".into(),
+                    external_id: None,
+                    acting_as: Role::Admin,
+                },
+            )
+            .await,
+        Err(ScimStoreError::OwnerProtected)
+    ));
+    assert!(matches!(
+        store.delete_group(acme, owners_group, Role::Admin).await,
+        Err(ScimStoreError::OwnerProtected)
+    ));
+    store
+        .update_group(
+            acme,
+            owners_group,
+            2,
+            &GroupWrite {
+                display_name: "Core Owners".into(),
+                members: vec![u2],
+                domain: "default".into(),
+                external_id: None,
+                acting_as: Role::Owner,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .delete_group(acme, owners_group, Role::Admin)
         .await
         .unwrap();
 

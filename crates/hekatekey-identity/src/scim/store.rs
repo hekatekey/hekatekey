@@ -283,6 +283,9 @@ pub struct GroupWrite {
     pub members: Vec<Uuid>,
     pub domain: String,
     pub external_id: Option<String>,
+    /// The role this is written with. Only an owner or a platform operator
+    /// may add or remove an owner from a group (`crate::admin::acts_on`).
+    pub acting_as: Role,
 }
 
 /// SCIM Users and Groups of an organization. See the module doc comment.
@@ -361,8 +364,15 @@ pub trait ScimStore: Send + Sync {
     ) -> Result<(), ScimStoreError>;
 
     /// Delete a group. Refused ([`ScimStoreError::Conflict`]) while it has
-    /// sub-groups, which SCIM cannot see.
-    async fn delete_group(&self, org_id: Uuid, group_id: Uuid) -> Result<(), ScimStoreError>;
+    /// sub-groups, which SCIM cannot see, and
+    /// ([`ScimStoreError::OwnerProtected`]) when deleting it would remove an
+    /// owner the caller may not act on.
+    async fn delete_group(
+        &self,
+        org_id: Uuid,
+        group_id: Uuid,
+        acting_as: Role,
+    ) -> Result<(), ScimStoreError>;
 }
 
 /// SCIM tokens.

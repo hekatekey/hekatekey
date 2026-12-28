@@ -162,6 +162,7 @@ async fn writes_check_the_revision_and_stay_in_their_organization() {
                 members: vec![created.user_id],
                 domain: "default".into(),
                 external_id: None,
+                acting_as: Role::Admin,
             },
         )
         .await
@@ -179,6 +180,7 @@ async fn writes_check_the_revision_and_stay_in_their_organization() {
                 members: vec![created.user_id],
                 domain: "default".into(),
                 external_id: None,
+                acting_as: Role::Admin,
             },
         )
         .await;
@@ -279,6 +281,98 @@ async fn owners_are_protected_and_linked_accounts_survive_deletion() {
         store.create_user(acme.org_id, &promote).await,
         Err(ScimStoreError::Forbidden(_))
     ));
+
+    // Group membership changes on an owner require owner authority.
+    let member = store
+        .create_user(acme.org_id, &write("mem", "mem@example.com"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .create_group(
+                acme.org_id,
+                &GroupWrite {
+                    display_name: "Leadership".into(),
+                    members: vec![owner.user_id],
+                    domain: "default".into(),
+                    external_id: None,
+                    acting_as: Role::Admin,
+                },
+            )
+            .await,
+        Err(ScimStoreError::OwnerProtected)
+    ));
+    let group = store
+        .create_group(
+            acme.org_id,
+            &GroupWrite {
+                display_name: "Leadership".into(),
+                members: vec![owner.user_id],
+                domain: "default".into(),
+                external_id: None,
+                acting_as: Role::Owner,
+            },
+        )
+        .await
+        .unwrap();
+    // Admin may rename and add/remove non-owners while keeping the owner untouched.
+    store
+        .update_group(
+            acme.org_id,
+            group,
+            1,
+            &GroupWrite {
+                display_name: "Core".into(),
+                members: vec![owner.user_id, member.user_id],
+                domain: "default".into(),
+                external_id: None,
+                acting_as: Role::Admin,
+            },
+        )
+        .await
+        .unwrap();
+    // Admin cannot remove the owner or delete the group while the owner is in it.
+    assert!(matches!(
+        store
+            .update_group(
+                acme.org_id,
+                group,
+                2,
+                &GroupWrite {
+                    display_name: "Core".into(),
+                    members: vec![member.user_id],
+                    domain: "default".into(),
+                    external_id: None,
+                    acting_as: Role::Admin,
+                },
+            )
+            .await,
+        Err(ScimStoreError::OwnerProtected)
+    ));
+    assert!(matches!(
+        store.delete_group(acme.org_id, group, Role::Admin).await,
+        Err(ScimStoreError::OwnerProtected)
+    ));
+    // Owner can remove themselves from the group, and then an Admin can delete it.
+    store
+        .update_group(
+            acme.org_id,
+            group,
+            2,
+            &GroupWrite {
+                display_name: "Core".into(),
+                members: vec![member.user_id],
+                domain: "default".into(),
+                external_id: None,
+                acting_as: Role::Owner,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .delete_group(acme.org_id, group, Role::Admin)
+        .await
+        .unwrap();
 
     // Another organization cannot link an existing account through SCIM
     // until the user is already a member (e.g. after accepting an invitation).
