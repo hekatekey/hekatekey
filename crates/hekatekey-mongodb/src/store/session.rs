@@ -41,7 +41,7 @@ use crate::work::Job;
 /// expired rather than missing until pruned.
 const SESSION_RETENTION: Duration = Duration::days(30);
 
-const CHUNK: usize = 500;
+const CHUNK: usize = 30;
 
 #[derive(Clone, Debug)]
 pub struct MongoSessionStore {
@@ -405,9 +405,7 @@ pub(crate) async fn stamp_revoked(db: &Db, scope: RevokeScope) -> Result<u64, Er
         .await
         .map_err(db_error)?;
     let mut stamped = 0_u64;
-    // Keep atomic multi-collection stamping batches small for Firestore Enterprise.
-    const STAMP_BATCH: usize = 100;
-    let mut batch = Vec::with_capacity(STAMP_BATCH);
+    let mut batch = Vec::with_capacity(CHUNK);
     while let Some(doc) = cursor.try_next().await.map_err(db_error)? {
         if open_only
             && doc
@@ -417,7 +415,7 @@ pub(crate) async fn stamp_revoked(db: &Db, scope: RevokeScope) -> Result<u64, Er
             continue;
         }
         batch.push(doc.uuid("_id")?);
-        if batch.len() >= STAMP_BATCH {
+        if batch.len() >= CHUNK {
             stamped += stamp_batch(db, &batch, seen_field, epoch, revoked_at).await?;
             batch.clear();
         }

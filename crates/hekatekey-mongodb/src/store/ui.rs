@@ -17,7 +17,7 @@ use super::{UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS};
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
 use crate::unique::hashed;
-use crate::value::{bytes as binary, now, uuid, Fields};
+use crate::value::{bytes as binary, now, uuid, Fields, IN};
 
 #[derive(Clone, Debug)]
 pub struct MongoUiStore {
@@ -308,13 +308,12 @@ impl UiStore for MongoUiStore {
                 templates.push((id, page, version));
             }
         }
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let found = self.db.list(UI_VERSIONS, doc! { "_id": { "$in": ids } });
         let mut sources = HashMap::new();
-        for version in found.await? {
-            sources.insert(version.text("_id")?, version.text("source")?);
+        for ids in ids.chunks(IN) {
+            let found = self.db.list(UI_VERSIONS, doc! { "_id": { "$in": ids } });
+            for version in found.await? {
+                sources.insert(version.text("_id")?, version.text("source")?);
+            }
         }
         Ok(templates
             .into_iter()

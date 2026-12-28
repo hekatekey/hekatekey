@@ -38,10 +38,7 @@ use crate::db::Db;
 use crate::transaction;
 use crate::tx::{Tx, TxError};
 use crate::unique::hashed;
-use crate::value::{json, uuid, uuids, Fields};
-
-/// The most values of an `$in` on Firestore.
-pub(super) const IN: usize = 30;
+use crate::value::{json, uuid, uuids, Fields, IN};
 
 /// Scope mappings written by one transaction: Firestore takes 400 writes.
 const MAPPINGS: usize = 300;
