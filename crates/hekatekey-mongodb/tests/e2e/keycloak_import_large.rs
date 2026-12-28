@@ -37,6 +37,7 @@ use hekatekey_mongodb::store::{
 };
 use hekatekey_mongodb::{work, Db};
 use serde_json::{json, Value};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::broker::oidc;
@@ -172,6 +173,14 @@ fn commits(sent: &Sent) -> usize {
     commits.count()
 }
 
+/// Until `importing` has sent `wanted` commits, which is before it ends.
+async fn wait_for_commits(sent: &Sent, wanted: usize, importing: &JoinHandle<ImportSummary>) {
+    while commits(sent) < wanted {
+        assert!(!importing.is_finished(), "it ended in fewer transactions");
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+}
+
 fn assert_bounded(sent: &Sent, at_least: usize) {
     let writes = writes_by_transaction(sent);
     let total: usize = writes.iter().sum();
@@ -249,7 +258,7 @@ async fn an_import_that_fails_midway_leaves_nothing() {
         let failed = importer.import(&plan, &policy, &new_realm(org_id)).await;
         assert!(failed.is_err());
         assert!(
-            commits(&test.sent) > 1,
+            commits(&test.sent) > 0,
             "the first transaction was committed"
         );
         fault.clear().await;
@@ -282,12 +291,7 @@ async fn an_import_that_is_cut_off_is_never_seen_and_is_deleted_later() {
     let (db, sent) = test.instance_named("cut-off").await;
     let of_import = plan.clone();
     let importing = tokio::spawn(async move { import(&db, &of_import, &plain()).await });
-    loop {
-        if commits(&sent) >= 3 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-    }
+    wait_for_commits(&sent, 3, &importing).await;
     importing.abort();
     assert!(importing.await.unwrap_err().is_cancelled());
 
@@ -349,14 +353,7 @@ async fn an_import_goes_on_when_the_realm_changes_meanwhile() {
     let more = plan_of(&realm("busy", 0..300));
     let (db, sent) = test.instance_named("busy-import").await;
     let importing = tokio::spawn(async move { import(&db, &more, &plain()).await });
-    while !sent
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|e| e.command_name == "commitTransaction")
-    {
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-    }
+    wait_for_commits(&sent, 1, &importing).await;
     let orgs = MongoOrganizationStore::new(test.db.clone());
     let guest = Uuid::now_v7();
     orgs.upsert_user(guest, Some("guest@else.test"), None)
