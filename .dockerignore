@@ -2,3 +2,7 @@ target
 **/target
 .git
 conformance/results
+bench/aws/node_modules
+bench/aws/cdk.out
+bench/aws/.work
+bench/aws/results

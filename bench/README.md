@@ -4,6 +4,8 @@ A reproducible load test of Hekatekey against Keycloak on the same machine,
 under the same limits. Results and methodology are in
 [`docs/performance.md`](../docs/performance.md).
 
+[`aws/`](aws/README.md) runs the same scenarios on two EC2 hosts.
+
 ## What runs
 
 Everything runs in Docker, one target at a time:
