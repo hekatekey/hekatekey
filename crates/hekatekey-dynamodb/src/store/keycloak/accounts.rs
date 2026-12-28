@@ -221,7 +221,10 @@ impl DynamoKeycloakStore {
                 return Ok(());
             };
             let revision = current.revision()?;
-            let item = account_item(org_id, account).with(REVISION, revision + 1);
+            let mut item = account_item(org_id, account).with(REVISION, revision + 1);
+            if let Some(default_role) = current.opt_bool("default_role")? {
+                item = item.with("default_role", default_role);
+            }
             let mut tx = Tx::new();
             let changed = tx.put(&self.table, item, Some(Expr::at_revision(revision)));
             match self.table.commit(tx).await {
