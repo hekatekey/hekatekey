@@ -65,32 +65,13 @@ const SCIM_USERS_COLLECTION: &str = "scim_users";
 const CHUNK: usize = 500;
 const DELETED_BATCH: i64 = 50;
 
-/// Sentinel error message used inside a transaction to abort cleanly on a
-/// concurrent duplicate unique claim when the trait method returns `Ok(false)`.
-const TAKEN_SENTINEL: &str = "keycloak unique value already claimed";
-
-fn taken_error() -> Error {
-    Error::bad_request(TAKEN_SENTINEL)
-}
-
-fn map_taken(result: Result<bool, Error>) -> Result<bool, Error> {
-    match result {
-        Err(Error::Validation { ref message, .. }) if message == TAKEN_SENTINEL => Ok(false),
-        other => other,
-    }
-}
-
-/// Claim a unique value inside an idempotent seed transaction; a concurrent
-/// claim aborts and retries the transaction (`TxError::Raced`) so the next
-/// attempt observes the existing owner.
+/// Claim a value this transaction found free. When another has taken it since,
+/// the transaction runs again and finds the owner.
 async fn claim_or_race(unique: &Unique<'_>, tx: &mut Tx, owner: &str) -> Result<(), TxError> {
-    match unique.claim(tx, owner, taken_error).await {
-        Err(TxError::Answer(Error::Validation { ref message, .. }))
-            if message == TAKEN_SENTINEL =>
-        {
-            Err(TxError::Raced)
-        }
-        other => other,
+    if unique.try_claim(tx, owner).await? {
+        Ok(())
+    } else {
+        Err(TxError::Raced)
     }
 }
 
@@ -184,19 +165,25 @@ async fn claim_role_name(
     let (org, owner) = (org_id.to_string(), role_id.to_string());
     match client_id {
         None => {
-            Unique {
-                kind: "keycloak_role",
-                value: &[&org, "realm", name],
-            }
-            .claim(tx, &owner, taken_error)
+            claim_or_race(
+                &Unique {
+                    kind: "keycloak_role",
+                    value: &[&org, "realm", name],
+                },
+                tx,
+                &owner,
+            )
             .await
         }
         Some(client) => {
-            Unique {
-                kind: "keycloak_role",
-                value: &[&org, "client", client, name],
-            }
-            .claim(tx, &owner, taken_error)
+            claim_or_race(
+                &Unique {
+                    kind: "keycloak_role",
+                    value: &[&org, "client", client, name],
+                },
+                tx,
+                &owner,
+            )
             .await
         }
     }
@@ -461,17 +448,13 @@ pub(super) async fn hekatekey_client_id_in_tx(
     let Some(owner) = name_value(&val).owner_in(tx).await? else {
         return Ok(None);
     };
-    if tx
-        .find(
-            OAUTH_CLIENTS,
-            doc! { "_id": &owner, "org_id": uuid(org_id) },
-        )
-        .await?
-        .is_some()
-    {
-        return Ok(Some(owner));
-    }
-    Ok(None)
+    let own = doc! { "_id": &owner, "org_id": uuid(org_id) };
+    let Some(client) = tx.find(OAUTH_CLIENTS, own).await? else {
+        return Ok(None);
+    };
+    // The name may also be the id of a client that Keycloak's API never named.
+    let named = client.opt_text("keycloak_client_id")?;
+    Ok((named.as_deref() == Some(keycloak_client_id)).then_some(owner))
 }
 
 /// Bind `keycloak_client_id` to `client_id` inside `tx`. Returns `false` if
@@ -642,18 +625,16 @@ pub(super) async fn service_account_of_client_in_tx(
     Ok(Some(service_account_from(&doc)?))
 }
 
-/// Whether `username` is already taken by a service account in `org_id` inside `tx`.
-pub(super) async fn service_account_username_taken_in_tx(
+/// The service account called `username` in `org_id`.
+pub(super) async fn service_account_by_username_in_tx(
     tx: &mut Tx,
     org_id: Uuid,
     username: &str,
-) -> Result<bool, TxError> {
+) -> Result<Option<Uuid>, TxError> {
     let org = org_id.to_string();
     let val = [org.as_str(), username];
-    Ok(service_account_username_value(&val)
-        .owner_in(tx)
-        .await?
-        .is_some())
+    let owner = service_account_username_value(&val).owner_in(tx).await?;
+    Ok(owner.and_then(|owner| Uuid::parse_str(&owner).ok()))
 }
 
 /// Create a service account inside `tx`.
@@ -665,13 +646,19 @@ pub(super) async fn create_service_account_in_tx(
     let attributes = json(&account.attributes)?;
     let owner = account.user_id.to_string();
     let org = org_id.to_string();
-    service_account_client_value(&[account.client_id.as_str()])
-        .claim(tx, &owner, taken_error)
-        .await?;
-    service_account_username_value(&[org.as_str(), account.username.as_str()])
-        .claim(tx, &owner, taken_error)
-        .await?;
-    tx.insert_new(
+    claim_or_race(
+        &service_account_client_value(&[account.client_id.as_str()]),
+        tx,
+        &owner,
+    )
+    .await?;
+    claim_or_race(
+        &service_account_username_value(&[org.as_str(), account.username.as_str()]),
+        tx,
+        &owner,
+    )
+    .await?;
+    tx.insert_missing(
         SERVICE_ACCOUNTS,
         doc! {
             "_id": uuid(account.user_id),
@@ -685,7 +672,6 @@ pub(super) async fn create_service_account_in_tx(
             "instance_id": uuid(Uuid::new_v4()),
             "created_at": micros(account.created_at),
         },
-        taken_error,
     )
     .await
 }
@@ -761,11 +747,10 @@ pub(super) async fn write_realm_scopes_in_tx(
     update_realm_settings(tx, org_id, doc! { "client_scopes_seeded": true }, None).await?;
     let org = org_id.to_string();
     for scope in scopes {
+        tx.part();
         let scope_id = Uuid::now_v7();
         let val = [org.as_str(), scope.name.as_str()];
-        scope_name_value(&val)
-            .claim(tx, &scope_id.to_string(), taken_error)
-            .await?;
+        claim_or_race(&scope_name_value(&val), tx, &scope_id.to_string()).await?;
         let repr = json(&scope.representation)?;
         tx.insert_missing(
             CLIENT_SCOPES,
@@ -1382,7 +1367,7 @@ impl KeycloakStore for MongoKeycloakStore {
         keycloak_client_id: &str,
         client_id: &str,
     ) -> Result<bool, Error> {
-        let result = transaction!(&self.db, |tx| {
+        transaction!(&self.db, |tx| {
             if tx
                 .find(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
                 .await?
@@ -1412,7 +1397,7 @@ impl KeycloakStore for MongoKeycloakStore {
                         return Ok(false);
                     }
                 } else {
-                    new_name.claim(tx, client_id, taken_error).await?;
+                    claim_or_race(&new_name, tx, client_id).await?;
                 }
             }
             if let Some(old_name) = old {
@@ -1428,8 +1413,7 @@ impl KeycloakStore for MongoKeycloakStore {
             )
             .await?;
             Ok(true)
-        });
-        map_taken(result)
+        })
     }
 
     #[tracing::instrument(skip(self), fields(%org_id, %user_id))]
@@ -1826,7 +1810,7 @@ impl KeycloakStore for MongoKeycloakStore {
         scope: &ClientScopeRow,
     ) -> Result<bool, Error> {
         let rep = json(&scope.representation)?;
-        let result = transaction!(&self.db, |tx| {
+        transaction!(&self.db, |tx| {
             require_org(tx, org_id).await?;
             let org = org_id.to_string();
             let val = [org.as_str(), scope.name.as_str()];
@@ -1839,10 +1823,8 @@ impl KeycloakStore for MongoKeycloakStore {
             {
                 return Ok(false);
             }
-            unique
-                .claim(tx, &scope.scope_id.to_string(), taken_error)
-                .await?;
-            tx.insert_new(
+            claim_or_race(&unique, tx, &scope.scope_id.to_string()).await?;
+            tx.insert_missing(
                 CLIENT_SCOPES,
                 doc! {
                     "_id": uuid(scope.scope_id),
@@ -1852,12 +1834,10 @@ impl KeycloakStore for MongoKeycloakStore {
                     "instance_id": uuid(Uuid::new_v4()),
                     "created_at": micros(now()),
                 },
-                taken_error,
             )
             .await?;
             Ok(true)
-        });
-        map_taken(result)
+        })
     }
 
     #[tracing::instrument(skip(self, scope), fields(%org_id, scope_id = %scope.scope_id))]
@@ -1867,7 +1847,7 @@ impl KeycloakStore for MongoKeycloakStore {
         scope: &ClientScopeRow,
     ) -> Result<bool, Error> {
         let rep = json(&scope.representation)?;
-        let result = transaction!(&self.db, |tx| {
+        transaction!(&self.db, |tx| {
             require_org(tx, org_id).await?;
             let org = org_id.to_string();
             let owner = scope.scope_id.to_string();
@@ -1892,7 +1872,7 @@ impl KeycloakStore for MongoKeycloakStore {
                 if new_unique.owner_in(tx).await?.is_some() {
                     return Ok(false);
                 }
-                new_unique.claim(tx, &owner, taken_error).await?;
+                claim_or_race(&new_unique, tx, &owner).await?;
                 let old_val = [org.as_str(), old_name.as_str()];
                 scope_name_value(&old_val).release(tx, &owner).await?;
             }
@@ -1903,8 +1883,7 @@ impl KeycloakStore for MongoKeycloakStore {
             )
             .await?;
             Ok(true)
-        });
-        map_taken(result)
+        })
     }
 
     #[tracing::instrument(skip(self), fields(%scope_id))]
@@ -2223,7 +2202,7 @@ impl KeycloakStore for MongoKeycloakStore {
     #[tracing::instrument(skip(self, role), fields(%org_id, role_id = %role.role_id))]
     async fn create_role(&self, org_id: Uuid, role: &KeycloakRole) -> Result<bool, Error> {
         let attributes = json(&role.attributes)?;
-        let result = transaction!(&self.db, |tx| {
+        transaction!(&self.db, |tx| {
             authorization_changed(tx, org_id).await?;
             if let Some(client_id) = &role.client_id {
                 let is_oauth = tx
@@ -2273,7 +2252,7 @@ impl KeycloakStore for MongoKeycloakStore {
                 role.role_id,
             )
             .await?;
-            tx.insert_new(
+            tx.insert_missing(
                 KEYCLOAK_ROLES,
                 doc! {
                     "_id": uuid(role.role_id),
@@ -2285,18 +2264,16 @@ impl KeycloakStore for MongoKeycloakStore {
                     "instance_id": uuid(Uuid::new_v4()),
                     "created_at": micros(now()),
                 },
-                taken_error,
             )
             .await?;
             Ok(true)
-        });
-        map_taken(result)
+        })
     }
 
     #[tracing::instrument(skip(self, role), fields(%org_id, role_id = %role.role_id))]
     async fn update_role(&self, org_id: Uuid, role: &KeycloakRole) -> Result<bool, Error> {
         let attributes = json(&role.attributes)?;
-        let result = transaction!(&self.db, |tx| {
+        transaction!(&self.db, |tx| {
             let Some(found) = tx
                 .find(
                     KEYCLOAK_ROLES,
@@ -2333,8 +2310,7 @@ impl KeycloakStore for MongoKeycloakStore {
             )
             .await?;
             Ok(true)
-        });
-        map_taken(result)
+        })
     }
 
     #[tracing::instrument(skip(self), fields(%org_id, %role_id))]
@@ -3139,7 +3115,7 @@ impl KeycloakStore for MongoKeycloakStore {
         account: &ServiceAccount,
     ) -> Result<bool, Error> {
         let attributes = json(&account.attributes)?;
-        let result = transaction!(&self.db, |tx| {
+        transaction!(&self.db, |tx| {
             if tx
                 .find(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
                 .await?
@@ -3174,9 +3150,9 @@ impl KeycloakStore for MongoKeycloakStore {
             }
             authorization_changed(tx, org_id).await?;
             let owner = account.user_id.to_string();
-            client_unique.claim(tx, &owner, taken_error).await?;
-            username_unique.claim(tx, &owner, taken_error).await?;
-            tx.insert_new(
+            claim_or_race(&client_unique, tx, &owner).await?;
+            claim_or_race(&username_unique, tx, &owner).await?;
+            tx.insert_missing(
                 SERVICE_ACCOUNTS,
                 doc! {
                     "_id": uuid(account.user_id),
@@ -3190,12 +3166,10 @@ impl KeycloakStore for MongoKeycloakStore {
                     "instance_id": uuid(Uuid::new_v4()),
                     "created_at": micros(account.created_at),
                 },
-                taken_error,
             )
             .await?;
             Ok(true)
-        });
-        map_taken(result)
+        })
     }
 
     #[tracing::instrument(skip(self, account), fields(user_id = %account.user_id))]

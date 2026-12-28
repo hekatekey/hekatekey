@@ -1,13 +1,18 @@
 //! Migration from Keycloak: MongoDB/Firestore implementation of
 //! [`hekatekey_identity::keycloak_import::KeycloakImporter`].
 //!
-//! Applies an [`ImportPlan`] atomically inside one transaction: organization
-//! (by slug), settings, required actions, user profile, client scopes, OIDC
-//! and SAML clients, identity providers, roles and composites, groups, LDAP
-//! directories, users with passwords/TOTP/attributes/memberships, service
-//! accounts, and Authorization Services settings. Dry runs and refused imports
-//! abort the transaction cleanly via [`Attempts::end_with`] without persisting
-//! any writes.
+//! An import is [planned](crate::plan) in memory, from what the realm has, and
+//! then written. A dry run and an import that is refused end before the second
+//! part, so they write nothing. One that fits in a transaction is atomic. Of a
+//! larger one:
+//!
+//! - a new realm is built without its organization, so that nothing of it can
+//!   be used, and gets it in the last transaction. Until then [`Job::Import`]
+//!   is there to delete it, and its name is taken;
+//! - into a realm that exists, each client, role, group, user or service
+//!   account is written whole, with what ends the sign-ins it changes, and so
+//!   are the authorization settings of a client. The realm always has an owner
+//!   who can act. If something fails, running the import again does the rest.
 
 mod partial;
 
@@ -68,11 +73,12 @@ use super::{
     PLATFORM_ADMINS, SAML_REALM_KEYS, SAML_SERVICE_PROVIDERS, SCIM_USERS, SERVICE_ACCOUNTS,
     SETTINGS, USERS, USER_ATTRIBUTES,
 };
-use crate::db::{micros, Db};
-use crate::tx::{Attempts, Tx, TxError};
+use crate::db::{db_error, micros, Db};
+use crate::plan::Applied;
+use crate::tx::{backoff, Tx, TxError, MAX_ATTEMPTS};
 use crate::unique::hashed;
 use crate::value::{json, now, uuid, Fields};
-use crate::work::Job;
+use crate::work::{Job, Pending};
 
 /// Hekatekey's membership roles, realm roles of every realm already.
 const MEMBERSHIP_ROLES: [&str; 4] = ["owner", "admin", "member", "viewer"];
@@ -108,380 +114,433 @@ impl KeycloakImporter for MongoKeycloakImporter {
         if let Some(into) = &run.partial {
             return partial::import(&self.db, plan, policy, run, into).await;
         }
-        // Hash client secrets outside the transaction (intentionally slow).
         let hashes = secret_hashes(plan).await?;
-        let authz_clients = plan
-            .clients
-            .iter()
-            .filter(|c| c.authorization.is_some())
-            .count() as i64;
-        let base_rev =
-            authorization_services::reserve_revisions(&self.db, authz_clients * 2).await?;
-
-        let mut attempts = Attempts::new(&self.db).await?;
-        loop {
-            let tx: &mut Tx = attempts.begin().await?;
-            let mut next_rev = base_rev;
-            let outcome: Result<Result<ImportSummary, ImportSummary>, TxError> = async {
-                lock_import(tx, &plan.slug).await?;
-                let mut summary = ImportSummary {
-                    dry_run: run.dry_run,
-                    ..ImportSummary::default()
-                };
-
-                // Find or create the organization by slug.
-                let slug_lower = plan.slug.to_lowercase();
-                let slug_parts = [slug_lower.as_str()];
-                let slug_unique = org_slug_value(&slug_parts);
-                let existing = match slug_unique.owner_in(tx).await? {
-                    Some(owner) => match Uuid::parse_str(&owner) {
-                        Ok(id)
-                            if tx
-                                .find(ORGANIZATIONS, doc! { "_id": uuid(id) })
-                                .await?
-                                .is_some() =>
-                        {
-                            Some(id)
-                        }
-                        _ => None,
-                    },
-                    None => None,
-                };
-
-                let org_id = match existing {
-                    Some(_) if run.new_realm.is_some() => {
-                        return Ok(Err(refused(
-                            summary,
-                            "realm",
-                            "a realm with this name exists",
-                        )));
-                    }
-                    Some(org_id) => {
-                        authorization_changed(tx, org_id).await?;
-                        tx.update(
-                            ORGANIZATIONS,
-                            uuid(org_id),
-                            doc! {
-                                "$set": {
-                                    "name": &plan.display_name,
-                                    "updated_at": micros(now()),
-                                },
-                                "$inc": { "rev": 1_i64 },
-                            },
-                        )
-                        .await?;
-                        org_id
-                    }
-                    None => {
-                        let new = run.new_realm.as_ref();
-                        let org_id = new.map_or_else(Uuid::now_v7, |n| n.org_id);
-                        if Job::Organization(org_id).is_pending(tx).await?
-                            || tx
-                                .find(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
-                                .await?
-                                .is_some()
-                        {
-                            return Ok(Err(refused(
-                                summary,
-                                "realm",
-                                "a realm with this name exists",
-                            )));
-                        }
-                        if !slug_unique.try_claim(tx, &org_id.to_string()).await? {
-                            return Ok(Err(refused(
-                                summary,
-                                "realm",
-                                "a realm with this name exists",
-                            )));
-                        }
-                        let at = micros(now());
-                        let suspended_at = if new.is_none_or(|n| n.enabled) {
-                            Bson::Null
-                        } else {
-                            Bson::Int64(at)
-                        };
-                        let tnb = new
-                            .and_then(|n| n.tokens_not_before)
-                            .map(micros)
-                            .map(Bson::Int64)
-                            .unwrap_or(Bson::Null);
-                        tx.insert_missing(
-                            ORGANIZATIONS,
-                            doc! {
-                                "_id": uuid(org_id),
-                                "name": &plan.display_name,
-                                "timezone": "UTC",
-                                "slug": &plan.slug,
-                                "tokens_not_before": tnb,
-                                "suspended_at": suspended_at,
-                                "created_at": at,
-                                "updated_at": at,
-                                "authz_rev": uuid(Uuid::new_v4()),
-                            },
-                        )
-                        .await?;
-                        summary.organization_created = true;
-                        org_id
-                    }
-                };
-                summary.org_id = org_id;
-
-                match &run.new_realm {
-                    Some(new) => write_new_realm(tx, new).await?,
-                    None => write_settings(tx, org_id, plan, run, &mut summary).await?,
-                }
-                required_actions::write_realm_actions(tx, org_id, &plan.required_actions).await?;
-                if let Some(config) = &plan.user_profile {
-                    let encoded = json(config)?;
-                    keycloak::update_realm_settings(
-                        tx,
-                        org_id,
-                        doc! { "user_profile_config": encoded },
-                        None,
-                    )
-                    .await?;
-                }
-                if let Some(scopes) = &plan.scopes {
-                    keycloak::write_realm_scopes_in_tx(tx, org_id, scopes).await?;
-                }
-
-                let mut client_policy = policy.clone();
-                if let Some(alg) = plan.organization_settings.signing_algorithm.as_deref() {
-                    if let Some(pos) = client_policy.id_token_algs.iter().position(|a| a == alg) {
-                        client_policy.id_token_algs[..=pos].rotate_right(1);
-                    }
-                }
-
-                let mut clients: BTreeMap<&str, String> = BTreeMap::new();
-                for client in &plan.clients {
-                    if let Some(id) = write_client(
-                        tx,
-                        org_id,
-                        client,
-                        &client_policy,
-                        run,
-                        &hashes,
-                        &mut summary,
-                    )
-                    .await?
-                    {
-                        clients.insert(client.keycloak_client_id.as_str(), id);
-                    }
-                }
-                for client in &plan.saml_clients {
-                    if let Some(id) = write_saml_client(tx, org_id, client, &mut summary).await? {
-                        clients.insert(client.keycloak_client_id.as_str(), id);
-                    }
-                }
-                if let Some(key) = &plan.saml_key {
-                    write_saml_key(tx, org_id, key, run, &mut summary).await?;
-                }
-                for provider in &plan.identity_providers {
-                    let mut p = provider.clone();
-                    p.org_id = org_id;
-                    broker::insert_provider_in_tx(tx, &p).await?;
-                }
-                for provider in &plan.saml_identity_providers {
-                    let mut p = provider.clone();
-                    p.org_id = org_id;
-                    saml::insert_provider_in_tx(tx, &p).await?;
-                }
-
-                let (could_act, could_not) = owners::active_owners_in_tx(tx, org_id).await?;
-                let admin_roles = keycloak::seed_realm_management_in_tx(tx, org_id).await?;
-                clients.insert(REALM_MANAGEMENT, realm_management_client_id(org_id));
-
-                let roles = write_roles(
-                    tx,
-                    org_id,
-                    plan,
-                    &clients,
-                    RoleIds::of_client(&clients[REALM_MANAGEMENT], admin_roles),
-                    &mut summary,
-                )
-                .await?;
-                let group_ids =
-                    write_groups(tx, org_id, plan, &roles, &clients, &mut summary).await?;
-
-                for directory in &plan.directories {
-                    if directory::import_directory_in_tx(tx, org_id, directory).await? {
-                        summary.directories_created += 1;
-                    } else {
-                        finding(
-                            &mut summary,
-                            Severity::Info,
-                            format!("userFederation:{}", directory.component.name),
-                            "the organization has this directory already: it was left as it is"
-                                .to_string(),
-                        );
-                    }
-                }
-
-                let mut users: Vec<&PlannedUser> = plan.users.iter().collect();
-                users.sort_by_cached_key(|user| write_order(user));
-                let mut ended = Ended::default();
-                {
-                    let mut ctx = UserWriteCtx {
-                        org_id,
-                        group_ids: &group_ids,
-                        roles: &roles,
-                        clients: &clients,
-                        ended: &mut ended,
-                        run,
-                        summary: &mut summary,
-                    };
-                    for user in users {
-                        write_user(tx, user, &mut ctx).await?;
-                    }
-                }
-
-                for client in &plan.clients {
-                    if let Some(client_id) = clients.get(client.keycloak_client_id.as_str()) {
-                        let exported = plan
-                            .service_accounts
-                            .iter()
-                            .find(|a| a.client == client.keycloak_client_id);
-                        let mut ctx = ServiceAccountCtx {
-                            org_id,
-                            group_ids: &group_ids,
-                            roles: &roles,
-                            clients: &clients,
-                            summary: &mut summary,
-                        };
-                        write_service_account(tx, client, client_id, exported, &mut ctx).await?;
-                    }
-                }
-
-                // Last: policies name clients, roles, groups, and users.
-                for client in &plan.clients {
-                    let written = clients.get(client.keycloak_client_id.as_str());
-                    if let (Some(client_id), Some(exported)) = (written, &client.authorization) {
-                        let refused_why = authorization_services::import_in_tx(
-                            tx,
-                            org_id,
-                            client_id,
-                            exported,
-                            &mut next_rev,
-                        )
-                        .await?;
-                        if let Some(why) = refused_why {
-                            finding(
-                                &mut summary,
-                                Severity::Unmapped,
-                                format!("client:{}", client.keycloak_client_id),
-                                format!(
-                                    "none of its authorization settings are imported, so that no \
-                                     decision is made on part of them: {why}"
-                                ),
-                            );
-                        }
-                    }
-                }
-
-                for account in &plan.service_accounts {
-                    if !plan.clients.iter().any(|c| {
-                        c.keycloak_client_id == account.client && uses_client_credentials(c)
-                    }) {
-                        finding(
-                            &mut summary,
-                            Severity::Skipped,
-                            format!("user:{}", service_account_username(&account.client)),
-                            format!(
-                                "service account of {}, which is not imported with \
-                                 client_credentials",
-                                account.client
-                            ),
-                        );
-                    }
-                }
-
-                let (mut left, _) = owners::active_owners_in_tx(tx, org_id).await?;
-                let had = if could_act.is_empty() {
-                    &could_not
-                } else {
-                    &could_act
-                };
-                if left.is_empty() && !had.is_empty() {
-                    let mut restored = 0_u64;
-                    for &uid in had {
-                        let mid = member_id(org_id, uid);
-                        if let Some(member) = tx.find(MEMBERSHIPS, doc! { "_id": &mid }).await? {
-                            if member.text("role")? != Role::Owner.as_str() {
-                                tx.update(
-                                    MEMBERSHIPS,
-                                    &mid,
-                                    doc! {
-                                        "$set": { "role": Role::Owner.as_str() },
-                                        "$inc": { "rev": 1_i64 },
-                                    },
-                                )
-                                .await?;
-                                restored += 1;
-                            }
-                        }
-                    }
-                    (left, _) = owners::active_owners_in_tx(tx, org_id).await?;
-                    if left.is_empty() && !could_act.is_empty() {
-                        return Err(Error::bad_request(
-                            "the import would leave the organization without an owner who can \
-                             act: the realm disables the ones it has",
-                        )
-                        .into());
-                    }
-                    if restored > 0 {
-                        finding(
-                            &mut summary,
-                            Severity::Changed,
-                            "organization".to_string(),
-                            "no role of the realm makes an owner, so the organization's owners \
-                             stay owners"
-                                .to_string(),
-                        );
-                    }
-                }
-                if left.is_empty() && !had.is_empty() {
-                    finding(
-                        &mut summary,
-                        Severity::Info,
-                        "organization".to_string(),
-                        "the organization's owners are suspended or disabled: none of them can \
-                         act"
-                        .to_string(),
-                    );
-                } else if left.is_empty() && run.new_realm.is_none() {
-                    finding(
-                        &mut summary,
-                        Severity::Info,
-                        "organization".to_string(),
-                        "the organization has no owner: map a realm role to owner (--map-role) \
-                         or have a platform operator assign one"
-                            .to_string(),
-                    );
-                }
-
-                if run.new_realm.is_some() {
-                    summary.admin_grants = admin_grants_in_tx(tx, org_id).await?;
-                }
-                summary.refused = run.new_realm.is_some() && stands_in_the_way(&summary);
-                if run.dry_run || summary.refused {
-                    return Ok(Err(summary));
-                }
-
-                ended.record(tx, org_id).await?;
-                if let TotpSeeds::Sealed(seeds) = &run.totp_seeds {
-                    seal_seeds_in_tx(tx, org_id, seeds).await?;
-                }
-                Ok(Ok(summary))
+        let mut told: Option<ImportSummary> = None;
+        for attempt in 1..=MAX_ATTEMPTS {
+            let mut tx = Tx::planning(&self.db).await?;
+            let planned = plan_import(&mut tx, plan, policy, run, &hashes).await;
+            let Some((summary, jobs)) = planned_or_raced(planned)? else {
+                backoff(attempt).await;
+                continue;
+            };
+            if summary.refused {
+                return Ok(summary);
             }
-            .await;
+            let applied = if run.dry_run {
+                tx.check_size()?
+            } else {
+                tx.apply().await?
+            };
+            match applied {
+                Applied::Done => {
+                    for job in jobs {
+                        job.start(&self.db).await;
+                    }
+                    // The first plan says what was new, the last only what was
+                    // left of it.
+                    return Ok(told.unwrap_or(summary));
+                }
+                Applied::Stale => {}
+                Applied::Interrupted => {
+                    told.get_or_insert(summary);
+                }
+                Applied::TooLarge(writes) => return Err(too_large(writes)),
+            }
+            backoff(attempt).await;
+        }
+        Err(changed_meanwhile())
+    }
+}
 
-            if let Some(done) = attempts.end_with(outcome).await? {
-                return Ok(match done {
-                    Ok(summary) | Err(summary) => summary,
-                });
+/// What was planned, or `None` to plan it again.
+fn planned_or_raced<T>(planned: Result<T, TxError>) -> Result<Option<T>, Error> {
+    match planned {
+        Ok(planned) => Ok(Some(planned)),
+        Err(TxError::Raced) => Ok(None),
+        Err(TxError::Answer(error)) => Err(error),
+        Err(TxError::Driver(error)) => Err(db_error(error)),
+    }
+}
+
+fn too_large(writes: usize) -> Error {
+    Error::bad_request(format!(
+        "one of its items needs {writes} writes at once, more than a transaction can have: \
+         import it in parts"
+    ))
+}
+
+fn changed_meanwhile() -> Error {
+    Error::Conflict("the realm was changed at the same time: import it again".to_string())
+}
+
+/// Write `plan` to `tx`, a transaction that only plans. Returns what is to be
+/// started when it is written.
+async fn plan_import(
+    tx: &mut Tx,
+    plan: &ImportPlan,
+    policy: &RegistrationPolicy,
+    run: &ImportRun,
+    hashes: &BTreeMap<String, String>,
+) -> Result<(ImportSummary, Vec<Pending>), TxError> {
+    lock_import(tx, &plan.slug).await?;
+    let mut summary = ImportSummary {
+        dry_run: run.dry_run,
+        ..ImportSummary::default()
+    };
+
+    // Find or create the organization by slug.
+    let slug_lower = plan.slug.to_lowercase();
+    let slug_parts = [slug_lower.as_str()];
+    let slug_unique = org_slug_value(&slug_parts);
+    let existing = match slug_unique.owner_in(tx).await? {
+        Some(owner) => match Uuid::parse_str(&owner) {
+            Ok(id)
+                if tx
+                    .find(ORGANIZATIONS, doc! { "_id": uuid(id) })
+                    .await?
+                    .is_some() =>
+            {
+                Some(id)
+            }
+            _ => None,
+        },
+        None => None,
+    };
+
+    let org_id = match existing {
+        Some(_) if run.new_realm.is_some() => {
+            return Ok((
+                refused(summary, "realm", "a realm with this name exists"),
+                Vec::new(),
+            ));
+        }
+        Some(org_id) => {
+            tx.changes_rights_in(org_id)?;
+            authorization_changed(tx, org_id).await?;
+            tx.update(
+                ORGANIZATIONS,
+                uuid(org_id),
+                doc! {
+                    "$set": {
+                        "name": &plan.display_name,
+                        "updated_at": micros(now()),
+                    },
+                    "$inc": { "rev": 1_i64 },
+                },
+            )
+            .await?;
+            org_id
+        }
+        None => {
+            let new = run.new_realm.as_ref();
+            let org_id = new.map_or_else(Uuid::now_v7, |n| n.org_id);
+            let import = Job::Import(org_id, slug_lower.clone());
+            if Job::Organization(org_id).is_pending(tx).await?
+                || import.is_pending(tx).await?
+                || tx
+                    .find(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
+                    .await?
+                    .is_some()
+            {
+                return Ok((
+                    refused(summary, "realm", "a realm with this name exists"),
+                    Vec::new(),
+                ));
+            }
+            tx.begin_build(import);
+            if !slug_unique.try_claim(tx, &org_id.to_string()).await? {
+                return Ok((
+                    refused(summary, "realm", "a realm with this name exists"),
+                    Vec::new(),
+                ));
+            }
+            let at = micros(now());
+            let suspended_at = if new.is_none_or(|n| n.enabled) {
+                Bson::Null
+            } else {
+                Bson::Int64(at)
+            };
+            let tnb = new
+                .and_then(|n| n.tokens_not_before)
+                .map(micros)
+                .map(Bson::Int64)
+                .unwrap_or(Bson::Null);
+            tx.insert_missing(
+                ORGANIZATIONS,
+                doc! {
+                    "_id": uuid(org_id),
+                    "name": &plan.display_name,
+                    "timezone": "UTC",
+                    "slug": &plan.slug,
+                    "tokens_not_before": tnb,
+                    "suspended_at": suspended_at,
+                    "created_at": at,
+                    "updated_at": at,
+                    "authz_rev": uuid(Uuid::new_v4()),
+                },
+            )
+            .await?;
+            summary.organization_created = true;
+            org_id
+        }
+    };
+    summary.org_id = org_id;
+
+    match &run.new_realm {
+        Some(new) => write_new_realm(tx, new).await?,
+        None => write_settings(tx, org_id, plan, run, &mut summary).await?,
+    }
+    required_actions::write_realm_actions(tx, org_id, &plan.required_actions).await?;
+    if let Some(config) = &plan.user_profile {
+        let encoded = json(config)?;
+        keycloak::update_realm_settings(tx, org_id, doc! { "user_profile_config": encoded }, None)
+            .await?;
+    }
+    if let Some(scopes) = &plan.scopes {
+        keycloak::write_realm_scopes_in_tx(tx, org_id, scopes).await?;
+    }
+
+    let mut client_policy = policy.clone();
+    if let Some(alg) = plan.organization_settings.signing_algorithm.as_deref() {
+        if let Some(pos) = client_policy.id_token_algs.iter().position(|a| a == alg) {
+            client_policy.id_token_algs[..=pos].rotate_right(1);
+        }
+    }
+
+    let mut clients: BTreeMap<&str, String> = BTreeMap::new();
+    for client in &plan.clients {
+        tx.part();
+        if let Some(id) = write_client(
+            tx,
+            org_id,
+            client,
+            &client_policy,
+            run,
+            hashes,
+            &mut summary,
+        )
+        .await?
+        {
+            clients.insert(client.keycloak_client_id.as_str(), id);
+        }
+    }
+    for client in &plan.saml_clients {
+        tx.part();
+        if let Some(id) = write_saml_client(tx, org_id, client, &mut summary).await? {
+            clients.insert(client.keycloak_client_id.as_str(), id);
+        }
+    }
+    tx.part();
+    if let Some(key) = &plan.saml_key {
+        write_saml_key(tx, org_id, key, run, &mut summary).await?;
+    }
+    for provider in &plan.identity_providers {
+        tx.part();
+        let mut p = provider.clone();
+        p.org_id = org_id;
+        broker::insert_provider_in_tx(tx, &p).await?;
+    }
+    for provider in &plan.saml_identity_providers {
+        tx.part();
+        let mut p = provider.clone();
+        p.org_id = org_id;
+        saml::insert_provider_in_tx(tx, &p).await?;
+    }
+
+    tx.part();
+    let (could_act, could_not) = owners::active_owners_in_tx(tx, org_id).await?;
+    let admin_roles = keycloak::seed_realm_management_in_tx(tx, org_id).await?;
+    clients.insert(REALM_MANAGEMENT, realm_management_client_id(org_id));
+
+    let roles = write_roles(
+        tx,
+        org_id,
+        plan,
+        &clients,
+        RoleIds::of_client(&clients[REALM_MANAGEMENT], admin_roles),
+        &mut summary,
+    )
+    .await?;
+    let group_ids = write_groups(tx, org_id, plan, &roles, &clients, &mut summary).await?;
+
+    for directory in &plan.directories {
+        tx.part();
+        if directory::import_directory_in_tx(tx, org_id, directory).await? {
+            summary.directories_created += 1;
+        } else {
+            finding(
+                &mut summary,
+                Severity::Info,
+                format!("userFederation:{}", directory.component.name),
+                "the organization has this directory already: it was left as it is".to_string(),
+            );
+        }
+    }
+
+    let mut users: Vec<&PlannedUser> = plan.users.iter().collect();
+    users.sort_by_cached_key(|user| write_order(user));
+    let mut ended = Ended::default();
+    {
+        let mut ctx = UserWriteCtx {
+            org_id,
+            group_ids: &group_ids,
+            roles: &roles,
+            clients: &clients,
+            owners: &could_act,
+            ended: &mut ended,
+            run,
+            summary: &mut summary,
+        };
+        for user in users {
+            tx.part();
+            write_user(tx, user, &mut ctx).await?;
+        }
+    }
+
+    for client in &plan.clients {
+        tx.part();
+        if let Some(client_id) = clients.get(client.keycloak_client_id.as_str()) {
+            let exported = plan
+                .service_accounts
+                .iter()
+                .find(|a| a.client == client.keycloak_client_id);
+            let mut ctx = ServiceAccountCtx {
+                org_id,
+                group_ids: &group_ids,
+                roles: &roles,
+                clients: &clients,
+                summary: &mut summary,
+            };
+            write_service_account(tx, client, client_id, exported, &mut ctx).await?;
+        }
+    }
+
+    // Last: policies name clients, roles, groups, and users.
+    let mut jobs = Vec::new();
+    for client in &plan.clients {
+        let written = clients.get(client.keycloak_client_id.as_str());
+        if let (Some(client_id), Some(exported)) = (written, &client.authorization) {
+            tx.part();
+            let refused_why = authorization_services::import_in_tx(
+                tx,
+                org_id,
+                client_id,
+                exported,
+                run.dry_run,
+                &mut jobs,
+            )
+            .await?;
+            if let Some(why) = refused_why {
+                finding(
+                    &mut summary,
+                    Severity::Unmapped,
+                    format!("client:{}", client.keycloak_client_id),
+                    format!(
+                        "none of its authorization settings are imported, so that no \
+                         decision is made on part of them: {why}"
+                    ),
+                );
             }
         }
     }
+
+    for account in &plan.service_accounts {
+        if !plan
+            .clients
+            .iter()
+            .any(|c| c.keycloak_client_id == account.client && uses_client_credentials(c))
+        {
+            finding(
+                &mut summary,
+                Severity::Skipped,
+                format!("user:{}", service_account_username(&account.client)),
+                format!(
+                    "service account of {}, which is not imported with \
+                     client_credentials",
+                    account.client
+                ),
+            );
+        }
+    }
+
+    let (mut left, _) = owners::active_owners_in_tx(tx, org_id).await?;
+    let had = if could_act.is_empty() {
+        &could_not
+    } else {
+        &could_act
+    };
+    if left.is_empty() && !had.is_empty() {
+        let mut restored = 0_u64;
+        for &uid in had {
+            tx.part();
+            let mid = member_id(org_id, uid);
+            if let Some(member) = tx.find(MEMBERSHIPS, doc! { "_id": &mid }).await? {
+                if member.text("role")? != Role::Owner.as_str() {
+                    tx.update(
+                        MEMBERSHIPS,
+                        &mid,
+                        doc! {
+                            "$set": { "role": Role::Owner.as_str() },
+                            "$inc": { "rev": 1_i64 },
+                        },
+                    )
+                    .await?;
+                    restored += 1;
+                }
+            }
+        }
+        (left, _) = owners::active_owners_in_tx(tx, org_id).await?;
+        if left.is_empty() && !could_act.is_empty() {
+            return Err(Error::bad_request(
+                "the import would leave the organization without an owner who can \
+                 act: the realm disables the ones it has",
+            )
+            .into());
+        }
+        if restored > 0 {
+            finding(
+                &mut summary,
+                Severity::Changed,
+                "organization".to_string(),
+                "no role of the realm makes an owner, so the organization's owners \
+                 stay owners"
+                    .to_string(),
+            );
+        }
+    }
+    if left.is_empty() && !had.is_empty() {
+        finding(
+            &mut summary,
+            Severity::Info,
+            "organization".to_string(),
+            "the organization's owners are suspended or disabled: none of them can \
+             act"
+            .to_string(),
+        );
+    } else if left.is_empty() && run.new_realm.is_none() {
+        finding(
+            &mut summary,
+            Severity::Info,
+            "organization".to_string(),
+            "the organization has no owner: map a realm role to owner (--map-role) \
+             or have a platform operator assign one"
+                .to_string(),
+        );
+    }
+
+    if run.new_realm.is_some() {
+        summary.admin_grants = admin_grants_in_tx(tx, org_id).await?;
+    }
+    summary.refused = run.new_realm.is_some() && stands_in_the_way(&summary);
+    if summary.refused {
+        return Ok((summary, jobs));
+    }
+
+    ended.record(tx).await?;
+    if let TotpSeeds::Sealed(seeds) = &run.totp_seeds {
+        seal_seeds_in_tx(tx, org_id, seeds).await?;
+    }
+    Ok((summary, jobs))
 }
 
 fn fingerprint(hash: &str) -> String {
@@ -535,11 +594,12 @@ struct Ended {
 }
 
 impl Ended {
-    async fn record(self, tx: &mut Tx, org_id: Uuid) -> Result<(), TxError> {
+    async fn record(self, tx: &mut Tx) -> Result<(), TxError> {
         let mut disabled = self.disabled;
         disabled.sort();
         disabled.dedup();
         for uid in disabled {
+            tx.part();
             if let Some(user) = tx.find(USERS, doc! { "_id": uuid(uid) }).await? {
                 let at = first_after(now(), user.opt_at("sign_ins_since")?);
                 tx.update(
@@ -558,6 +618,7 @@ impl Ended {
         passwords.sort();
         passwords.dedup();
         for uid in passwords {
+            tx.part();
             if let Some(cred) = tx.find(CREDENTIALS, doc! { "_id": uuid(uid) }).await? {
                 let at = first_after(now(), cred.opt_at("set_at")?);
                 tx.update(
@@ -570,6 +631,7 @@ impl Ended {
         }
 
         for (uid, floor) in self.replaced {
+            tx.part();
             if let Some(user) = tx.find(USERS, doc! { "_id": uuid(uid) }).await? {
                 let prev = user.opt_at("sign_ins_since")?.max(floor);
                 let at = first_after(now(), prev);
@@ -585,10 +647,21 @@ impl Ended {
             }
         }
 
-        let mut members = self.members;
+        Ok(())
+    }
+
+    /// End the sign-ins of members who lose what they had, with what they lose
+    /// if so many can be written at once, else right after.
+    async fn end_members(&mut self, tx: &mut Tx, org_id: Uuid) -> Result<(), TxError> {
+        const AT_ONCE: usize = 200;
+        let mut members = std::mem::take(&mut self.members);
         members.sort();
         members.dedup();
+        let apart = members.len() > AT_ONCE;
         for uid in members {
+            if apart {
+                tx.part();
+            }
             let mid = member_id(org_id, uid);
             if let Some(member) = tx.find(MEMBERSHIPS, doc! { "_id": &mid }).await? {
                 let at = first_after(now(), member.opt_at("sign_ins_since")?);
@@ -756,6 +829,14 @@ async fn secret_hashes(plan: &ImportPlan) -> Result<BTreeMap<String, String>, Er
     hashed.await.map_err(|e| Error::Internal(e.to_string()))?
 }
 
+async fn is_secret_of(secret: &str, hash: Option<String>) -> Result<bool, Error> {
+    let Some(hash) = hash else { return Ok(false) };
+    let secret = secret.to_string();
+    // Slow on purpose: off the async workers.
+    let same = tokio::task::spawn_blocking(move || verify_client_secret_hash(&secret, &hash));
+    same.await.map_err(|e| Error::Internal(e.to_string()))
+}
+
 async fn write_new_realm(tx: &mut Tx, new: &NewRealm) -> Result<(), TxError> {
     if new.settings.as_object().is_some_and(|s| !s.is_empty()) {
         settings::put(
@@ -847,13 +928,19 @@ async fn saml_client_id_in_tx(
     org_id: Uuid,
     entity_id: &str,
 ) -> Result<Option<Uuid>, TxError> {
-    let found = tx
-        .find(
-            SAML_SERVICE_PROVIDERS,
-            doc! { "org_id": uuid(org_id), "entity_id": entity_id },
-        )
+    let org = org_id.to_string();
+    let owner = oauth_client::name_value(&[&org, entity_id])
+        .owner_in(tx)
         .await?;
-    Ok(found.map(|d| d.uuid("_id")).transpose()?)
+    // That of an OAuth client is not an id of ours.
+    let Some(Ok(id)) = owner.map(|owner| Uuid::parse_str(&owner)) else {
+        return Ok(None);
+    };
+    let own = doc! { "_id": uuid(id), "org_id": uuid(org_id) };
+    let Some(found) = tx.find(SAML_SERVICE_PROVIDERS, own).await? else {
+        return Ok(None);
+    };
+    Ok((found.text("entity_id")? == entity_id).then_some(id))
 }
 
 async fn write_client(
@@ -969,7 +1056,7 @@ async fn write_client(
                     .find(OAUTH_CLIENT_SECRETS, doc! { "_id": &client_id })
                     .await?;
                 let stored_hash = stored.map(|s| s.text("secret_hash")).transpose()?;
-                if !stored_hash.is_some_and(|h| verify_client_secret_hash(secret, &h)) {
+                if !is_secret_of(secret, stored_hash).await? {
                     if let Some(hash) = secret_hash {
                         let next_rev = doc.opt("secret_rev", Bson::as_i64)?.unwrap_or(0) + 1;
                         tx.update(
@@ -1185,6 +1272,7 @@ async fn seal_seeds_in_tx(
         if secret.starts_with(SEALED_PREFIX) {
             continue;
         }
+        tx.part();
         let user_id = doc.uuid("_id")?;
         let sealed = seeds.seal(user_id, &secret)?;
         tx.update(
@@ -1246,14 +1334,8 @@ async fn name_or_email_taken_in_tx(
         return Ok(true);
     }
     let lower = normalized(key);
-    if email_value(&[&lower])
-        .owner_in(tx)
-        .await?
-        .is_some_and(|owner| except_str.as_deref() != Some(owner.as_str()))
-    {
-        return Ok(true);
-    }
-    Ok(false)
+    let owner = email_value(&[&lower]).owner_in(tx).await?;
+    Ok(owner.is_some_and(|owner| except_str.as_deref() != Some(owner.as_str())))
 }
 
 struct UserWriteCtx<'a> {
@@ -1261,6 +1343,9 @@ struct UserWriteCtx<'a> {
     group_ids: &'a BTreeMap<&'a str, Uuid>,
     roles: &'a RoleIds,
     clients: &'a BTreeMap<&'a str, String>,
+    /// The owners who can act: what may take that from them is written last,
+    /// when the new ones are there.
+    owners: &'a [Uuid],
     ended: &'a mut Ended,
     run: &'a ImportRun,
     summary: &'a mut ImportSummary,
@@ -1422,7 +1507,7 @@ async fn write_user(
                 let id = kept.unwrap_or_else(Uuid::now_v7);
                 if let Some(addr) = account_email {
                     let lower = normalized(addr);
-                    let taken = || Error::Database("the email is taken".into());
+                    let taken = || Error::Conflict("the email is taken".into());
                     email_value(&[&lower])
                         .claim(tx, &id.to_string(), taken)
                         .await?;
@@ -1446,6 +1531,9 @@ async fn write_user(
         },
     };
 
+    if ctx.owners.contains(&user_id) {
+        tx.write_late();
+    }
     let created = owned && known_member.is_none();
     let mut new_fingerprint = last_hash.clone();
     if owned {
@@ -1456,12 +1544,13 @@ async fn write_user(
             if let Some(new_addr) = account_email {
                 if old_norm != new_norm {
                     if let Some(old) = &old_norm {
+                        lock_login(tx, old).await?;
                         email_value(&[old])
                             .release(tx, &user_id.to_string())
                             .await?;
                     }
                     let lower = normalized(new_addr);
-                    let taken = || Error::Database("the email is taken".into());
+                    let taken = || Error::Conflict("the email is taken".into());
                     email_value(&[&lower])
                         .claim(tx, &user_id.to_string(), taken)
                         .await?;
@@ -1546,7 +1635,7 @@ async fn write_user(
                         "org_id": uuid(org_id),
                         "secret_base32": stored,
                         "confirmed_at": at,
-                        "last_accepted_counter": Bson::Null,
+                        "last_accepted_counter": -1_i64,
                         "backup_codes": [],
                     },
                 )
@@ -1640,7 +1729,7 @@ async fn write_user(
     let owner_str = user_id.to_string();
     match existing_scim {
         None => {
-            let taken = || Error::Database("the user name is taken".into());
+            let taken = || Error::Conflict("the user name is taken".into());
             user_name_value(&[&org_str, &key])
                 .claim(tx, &owner_str, taken)
                 .await?;
@@ -1674,7 +1763,7 @@ async fn write_user(
                 user_name_value(&[&org_str, &old_key])
                     .release(tx, &owner_str)
                     .await?;
-                let taken = || Error::Database("the user name is taken".into());
+                let taken = || Error::Conflict("the user name is taken".into());
                 user_name_value(&[&org_str, &key])
                     .claim(tx, &owner_str, taken)
                     .await?;
@@ -1846,7 +1935,10 @@ async fn write_service_account(
                 None => None,
             };
             let username = service_account_username(&client.keycloak_client_id);
-            if keycloak::service_account_username_taken_in_tx(tx, org_id, &username).await? {
+            if keycloak::service_account_by_username_in_tx(tx, org_id, &username)
+                .await?
+                .is_some()
+            {
                 finding(
                     ctx.summary,
                     Severity::Skipped,
@@ -1989,6 +2081,7 @@ async fn write_roles(
                 None => continue,
             },
         };
+        tx.part();
         let role_id = keycloak::upsert_role_in_tx(
             tx,
             org_id,
@@ -2027,6 +2120,7 @@ async fn write_roles(
                 client_names.insert(client.clone(), names(Some(list)));
             }
         }
+        tx.part();
         let children = ids.mapped(&realm_names, &client_names, clients);
         keycloak::replace_role_composites_in_tx(tx, org_id, parent, &children).await?;
     }
@@ -2043,6 +2137,7 @@ async fn write_groups<'p>(
 ) -> Result<BTreeMap<&'p str, Uuid>, TxError> {
     let mut group_ids: BTreeMap<&str, Uuid> = BTreeMap::new();
     for group in &plan.groups {
+        tx.part();
         let parent = group
             .parent_path
             .as_deref()

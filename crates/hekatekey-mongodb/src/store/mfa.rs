@@ -240,12 +240,17 @@ impl MfaStore for MongoMfaStore {
             return Ok(false);
         };
         let accepted = counter(accepted)?;
-        // Confirming set the first counter, so there always is one.
+        // `$lt` never matches a null, which an enrollment nothing was yet
+        // verified with may have.
+        let last = match active.opt("last_accepted_counter", Bson::as_i64)? {
+            Some(_) => doc! { "$lt": accepted }.into(),
+            None => Bson::Null,
+        };
         let newer = doc! {
             "_id": uuid(user_id),
             "confirmed_at": { "$ne": null },
             "secret_base32": secret,
-            "last_accepted_counter": { "$lt": accepted },
+            "last_accepted_counter": last,
         };
         let accept = doc! { "$set": { "last_accepted_counter": accepted } };
         self.update(newer, accept).await

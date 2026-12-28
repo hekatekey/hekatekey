@@ -1,6 +1,7 @@
 //! Partial import into an existing realm: deletes only what `PartialRun::replaced`
 //! names, checks that nothing in the plan was created concurrently, and writes
-//! the new items atomically.
+//! the new items. What does not fit in one transaction is written in several:
+//! first all that is replaced but for users, whole, then each other item.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -14,30 +15,33 @@ use hekatekey_identity::keycloak_representation::client::client_uuid;
 use hekatekey_identity::oauth_client::RegistrationPolicy;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::scim::precis::user_name_key;
-use mongodb::bson::doc;
+use mongodb::bson::{doc, Bson, Document};
 use uuid::Uuid;
 
 use super::{
-    admin_grants_in_tx, finding, lock_import, relied_on_elsewhere_in_tx, secret_hashes,
-    stands_in_the_way, write_client, write_groups, write_order, write_roles, write_saml_client,
-    write_service_account, write_user, Ended, RoleIds, ServiceAccountCtx, UserWriteCtx, IN_BATCH,
+    admin_grants_in_tx, changed_meanwhile, finding, lock_import, planned_or_raced,
+    relied_on_elsewhere_in_tx, secret_hashes, stands_in_the_way, too_large, write_client,
+    write_groups, write_order, write_roles, write_saml_client, write_service_account, write_user,
+    Ended, RoleIds, ServiceAccountCtx, UserWriteCtx, IN_BATCH,
 };
-use crate::db::{micros, Db};
+use crate::db::Db;
+use crate::plan::Applied;
 use crate::store::org::{
     authorization_changed, email_value, member_id, no_org, normalized, user_name_value,
 };
 use crate::store::{
-    broker, keycloak, oauth_client, saml, AGENTS, AUTHORIZATION_CODES, BACKCHANNEL_REQUESTS,
-    BROKER_LINKS, CONSENTS, CREDENTIALS, DEVICE_AUTHORIZATIONS, DIRECTORY_USERS,
-    FEDERATED_IDENTITIES, GROUPS, GROUP_MEMBERS, KEYCLOAK_ROLES, KEYCLOAK_ROLE_COMPOSITES,
-    KEYCLOAK_ROLE_MAPPINGS, LOCKOUTS, LOGOUT_PARTICIPANTS, MEMBERSHIPS, MEMBER_REQUIRED_ACTIONS,
-    MFA, MFA_CHALLENGES, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES, ORGANIZATIONS, PASSWORD_RESETS,
-    PUSHED_REQUESTS, REFRESH_FAMILIES, REFRESH_TOKENS, SAML_LINKS, SAML_SERVICE_PROVIDERS,
-    SCIM_USERS, SESSIONS, SESSION_ACTIVITY, USERS, USER_ATTRIBUTES, WEBAUTHN_CHALLENGES,
-    WEBAUTHN_CREDENTIALS,
+    broker, keycloak, oauth_client, refresh, saml, webauthn, AGENTS, AUTHORIZATION_CODES,
+    BACKCHANNEL_REQUESTS, BROKER_LINKS, CONSENTS, CREDENTIALS, DEVICE_AUTHORIZATIONS,
+    DIRECTORY_USERS, FEDERATED_IDENTITIES, GROUPS, GROUP_MEMBERS, INVITATIONS, KEYCLOAK_ROLES,
+    KEYCLOAK_ROLE_COMPOSITES, KEYCLOAK_ROLE_MAPPINGS, LOCKOUTS, LOGOUT_PARTICIPANTS, MEMBERSHIPS,
+    MEMBER_REQUIRED_ACTIONS, MFA, MFA_CHALLENGES, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES,
+    ORGANIZATIONS, PASSWORD_RESETS, PUSHED_REQUESTS, REFRESH_FAMILIES, REFRESH_TOKENS, SAML_LINKS,
+    SAML_SERVICE_PROVIDERS, SCIM_USERS, SESSIONS, SESSION_ACTIVITY, USERS, USER_ATTRIBUTES,
+    WEBAUTHN_CHALLENGES,
 };
-use crate::tx::{Attempts, Tx, TxError};
-use crate::value::{now, uuid, uuids, Fields};
+use crate::transaction;
+use crate::tx::{backoff, Tx, TxError, MAX_ATTEMPTS};
+use crate::value::{uuid, uuids, Fields};
 use crate::work::{Job, Pending};
 
 /// Scopes that administer an organization.
@@ -50,68 +54,146 @@ pub(super) async fn import(
     run: &ImportRun,
     partial: &PartialRun,
 ) -> Result<ImportSummary, Error> {
-    let org_id = partial.org_id;
     let hashes = secret_hashes(plan).await?;
-
-    let mut attempts = Attempts::new(db).await?;
-    let outcome = loop {
-        let tx: &mut Tx = attempts.begin().await?;
-        let result: Result<Result<(ImportSummary, Vec<Pending>), ImportSummary>, TxError> = async {
-            lock_import(tx, &plan.slug).await?;
-            authorization_changed(tx, org_id).await?;
-            let mut summary = ImportSummary {
-                org_id,
-                dry_run: run.dry_run,
-                ..ImportSummary::default()
-            };
-            let before = admin_grants_in_tx(tx, org_id).await?;
-            let mut ended = Ended::default();
-            let mut jobs = Vec::new();
-            delete(tx, org_id, partial, &mut ended, &mut jobs, &mut summary).await?;
-            let there = There::load(tx, org_id).await?;
-            if summary.findings.is_empty() {
-                there.check(tx, org_id, plan, &mut summary).await?;
-            }
-            if !summary.findings.is_empty() {
-                summary.refused = true;
-                return Ok(Err(summary));
-            }
-            let mut wctx = PartialWriteCtx {
-                plan,
-                policy,
-                run,
-                there: &there,
-                hashes: &hashes,
-                ended: &mut ended,
-                summary: &mut summary,
-            };
-            write(tx, &mut wctx).await?;
-
-            let grants = admin_grants_in_tx(tx, org_id).await?.into_iter();
-            summary.admin_grants = grants.filter(|g| !before.contains(g)).collect();
-            summary.refused = stands_in_the_way(&summary);
-            if run.dry_run || summary.refused {
-                return Ok(Err(summary));
-            }
-            ended.record(tx, org_id).await?;
-            Ok(Ok((summary, jobs)))
+    let mut purged = false;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let mut tx = Tx::planning(db).await?;
+        let mut replaced = Leftovers::default();
+        let planned = plan_partial(&mut tx, plan, policy, run, partial, &hashes, &mut replaced);
+        let Some(summary) = planned_or_raced(planned.await)? else {
+            backoff(attempt).await;
+            continue;
+        };
+        if summary.refused {
+            return Ok(summary);
         }
-        .await;
-
-        if let Some(done) = attempts.end_with(result).await? {
-            break done;
-        }
-    };
-
-    match outcome {
-        Ok((summary, jobs)) => {
-            for job in jobs {
-                job.start(db).await;
+        let applied = if run.dry_run {
+            tx.check_size()?
+        } else {
+            tx.apply().await?
+        };
+        match applied {
+            Applied::Done => {
+                for job in replaced.jobs {
+                    job.start(db).await;
+                }
+                return Ok(summary);
             }
-            Ok(summary)
+            Applied::Stale => {}
+            Applied::Interrupted => {
+                return Err(Error::Conflict(
+                    "the realm was changed at the same time: a part of the import was written, \
+                     import the rest again"
+                        .to_string(),
+                ));
+            }
+            Applied::TooLarge(_) if run.dry_run && !replaced.expendable.is_empty() => {
+                return Ok(summary);
+            }
+            Applied::TooLarge(_) if !purged && !replaced.expendable.is_empty() => {
+                for (collection, filter) in &replaced.expendable {
+                    purge(db, collection, filter).await?;
+                }
+                purged = true;
+            }
+            Applied::TooLarge(writes) => return Err(too_large(writes)),
         }
-        Err(summary) => Ok(summary),
+        backoff(attempt).await;
     }
+    Err(changed_meanwhile())
+}
+
+/// What goes with the items that are replaced.
+#[derive(Default)]
+struct Leftovers {
+    ended: Ended,
+    jobs: Vec<Pending>,
+    /// Sessions, tokens and consents, of which there may be any number. When
+    /// they do not fit in the transaction they go before it: at worst someone
+    /// signs in or consents again.
+    expendable: Vec<(&'static str, Document)>,
+}
+
+impl Leftovers {
+    async fn delete(
+        &mut self,
+        tx: &mut Tx,
+        collection: &'static str,
+        filter: Document,
+    ) -> Result<(), TxError> {
+        if tx.delete(collection, filter.clone()).await? > 0 {
+            self.expendable.push((collection, filter));
+        }
+        Ok(())
+    }
+}
+
+/// Delete what has `filter`, a few at a time.
+async fn purge(db: &Db, collection: &str, filter: &Document) -> Result<(), Error> {
+    const BATCH: i64 = 300;
+    loop {
+        let deleted = transaction!(db, |tx| {
+            let found = tx.list_limited(collection, filter.clone(), BATCH).await?;
+            let ids: Vec<&Bson> = found.iter().filter_map(|d| d.get("_id")).collect();
+            for ids in ids.chunks(IN_BATCH) {
+                tx.delete(collection, doc! { "_id": { "$in": ids } })
+                    .await?;
+            }
+            Ok(ids.len())
+        })?;
+        if deleted == 0 {
+            return Ok(());
+        }
+    }
+}
+
+/// Write `plan` to `tx`, a transaction that only plans.
+async fn plan_partial(
+    tx: &mut Tx,
+    plan: &ImportPlan,
+    policy: &RegistrationPolicy,
+    run: &ImportRun,
+    partial: &PartialRun,
+    hashes: &BTreeMap<String, String>,
+    replaced: &mut Leftovers,
+) -> Result<ImportSummary, TxError> {
+    let org_id = partial.org_id;
+    tx.changes_rights_in(org_id)?;
+    lock_import(tx, &plan.slug).await?;
+    authorization_changed(tx, org_id).await?;
+    let mut summary = ImportSummary {
+        org_id,
+        dry_run: run.dry_run,
+        ..ImportSummary::default()
+    };
+    let before = admin_grants_in_tx(tx, org_id).await?;
+    delete(tx, org_id, partial, replaced, &mut summary).await?;
+    let there = There::load(tx, org_id).await?;
+    if summary.findings.is_empty() {
+        there.check(tx, org_id, plan, &mut summary).await?;
+    }
+    if !summary.findings.is_empty() {
+        summary.refused = true;
+        return Ok(summary);
+    }
+    let mut ctx = PartialWriteCtx {
+        plan,
+        policy,
+        run,
+        there: &there,
+        hashes,
+        ended: &mut replaced.ended,
+        summary: &mut summary,
+    };
+    write(tx, &mut ctx).await?;
+
+    let grants = admin_grants_in_tx(tx, org_id).await?.into_iter();
+    summary.admin_grants = grants.filter(|g| !before.contains(g)).collect();
+    summary.refused = stands_in_the_way(&summary);
+    if !summary.refused {
+        std::mem::take(&mut replaced.ended).record(tx).await?;
+    }
+    Ok(summary)
 }
 
 struct PartialWriteCtx<'a> {
@@ -136,6 +218,7 @@ async fn write(tx: &mut Tx, ctx: &mut PartialWriteCtx<'_>) -> Result<(), TxError
         .map(|(name, id)| (name.as_str(), id.clone()))
         .collect();
     for client in &ctx.plan.clients {
+        tx.part();
         let made = write_client(
             tx,
             org_id,
@@ -153,6 +236,7 @@ async fn write(tx: &mut Tx, ctx: &mut PartialWriteCtx<'_>) -> Result<(), TxError
         }
     }
     for client in &ctx.plan.saml_clients {
+        tx.part();
         if let Some(id) = write_saml_client(tx, org_id, client, ctx.summary).await? {
             let name = client.keycloak_client_id.as_str();
             written(ctx.summary, ResourceType::Client, name, client_uuid(&id));
@@ -160,6 +244,7 @@ async fn write(tx: &mut Tx, ctx: &mut PartialWriteCtx<'_>) -> Result<(), TxError
         }
     }
     for provider in &ctx.plan.identity_providers {
+        tx.part();
         let mut p = provider.clone();
         p.org_id = org_id;
         let made = broker::insert_provider_in_tx(tx, &p).await?;
@@ -171,6 +256,7 @@ async fn write(tx: &mut Tx, ctx: &mut PartialWriteCtx<'_>) -> Result<(), TxError
         );
     }
     for provider in &ctx.plan.saml_identity_providers {
+        tx.part();
         let mut p = provider.clone();
         p.org_id = org_id;
         let made = saml::insert_provider_in_tx(tx, &p).await?;
@@ -212,12 +298,15 @@ async fn write(tx: &mut Tx, ctx: &mut PartialWriteCtx<'_>) -> Result<(), TxError
     let mut users: Vec<&PlannedUser> = ctx.plan.users.iter().collect();
     users.sort_by_cached_key(|user| write_order(user));
     for user in users {
+        tx.part();
         let made = {
             let mut uctx = UserWriteCtx {
                 org_id,
                 group_ids: &groups,
                 roles: &roles,
                 clients: &clients,
+                // Who can be replaced is not one, and nobody else is changed.
+                owners: &[],
                 ended: ctx.ended,
                 run: ctx.run,
                 summary: ctx.summary,
@@ -230,6 +319,7 @@ async fn write(tx: &mut Tx, ctx: &mut PartialWriteCtx<'_>) -> Result<(), TxError
     }
 
     for client in &ctx.plan.clients {
+        tx.part();
         let name = client.keycloak_client_id.as_str();
         let Some(client_id) = clients.get(name).cloned() else {
             continue;
@@ -396,20 +486,15 @@ impl There {
                 there(format!("client:{}", client.keycloak_client_id));
             }
         }
-        let keys: Vec<String> = plan
-            .users
-            .iter()
-            .filter_map(|u| user_name_key(&u.username))
-            .collect();
-        for batch in keys.chunks(IN_BATCH) {
-            for doc in tx
-                .list(
-                    SCIM_USERS,
-                    doc! { "org_id": uuid(org_id), "user_name_key": { "$in": batch } },
-                )
-                .await?
-            {
-                there(format!("user:{}", doc.text("user_name")?));
+        let org = org_id.to_string();
+        for key in plan.users.iter().filter_map(|u| user_name_key(&u.username)) {
+            let owner = user_name_value(&[&org, &key]).owner_in(tx).await?;
+            let Some(Ok(id)) = owner.map(|owner| Uuid::parse_str(&owner)) else {
+                continue;
+            };
+            let member = doc! { "_id": member_id(org_id, id) };
+            if let Some(member) = tx.find(SCIM_USERS, member).await? {
+                there(format!("user:{}", member.text("user_name")?));
             }
         }
         Ok(())
@@ -425,13 +510,13 @@ async fn delete(
     tx: &mut Tx,
     org_id: Uuid,
     partial: &PartialRun,
-    ended: &mut Ended,
-    jobs: &mut Vec<Pending>,
+    left: &mut Leftovers,
     summary: &mut ImportSummary,
 ) -> Result<(), TxError> {
     let replaced = &partial.replaced;
     let org_b = uuid(org_id);
 
+    tx.part();
     let mut deleted_client_ids: Vec<String> = replaced.clients.clone();
     deleted_client_ids.extend(replaced.saml_clients.iter().map(|id| format!("saml:{id}")));
     if !replaced.roles.is_empty() || !deleted_client_ids.is_empty() {
@@ -472,7 +557,7 @@ async fn delete(
             {
                 if affected.contains(&doc.uuid("role_id")?) {
                     match doc.text("holder_kind")?.as_str() {
-                        "user" => ended.members.push(doc.uuid("holder_id")?),
+                        "user" => left.ended.members.push(doc.uuid("holder_id")?),
                         "group" => {
                             affected_groups.insert(doc.uuid("holder_id")?);
                         }
@@ -485,14 +570,11 @@ async fn delete(
                 for gm in tx
                     .list(
                         GROUP_MEMBERS,
-                        doc! {
-                            "org_id": &org_b,
-                            "group_id": { "$in": uuids(batch.iter().copied()) },
-                        },
+                        doc! { "group_id": { "$in": uuids(batch.iter().copied()) } },
                     )
                     .await?
                 {
-                    ended.members.push(gm.uuid("user_id")?);
+                    left.ended.members.push(gm.uuid("user_id")?);
                 }
             }
         }
@@ -504,7 +586,7 @@ async fn delete(
         &replaced.clients,
         partial.limited,
         partial.operator,
-        jobs,
+        left,
         summary,
     )
     .await?;
@@ -513,7 +595,8 @@ async fn delete(
         if !saml::delete_service_provider(tx, org_id, sp_id).await? {
             return Err(conflict());
         }
-        jobs.push(Job::SamlParticipants(org_id, sp_id).leave(tx).await?);
+        left.jobs
+            .push(Job::SamlParticipants(org_id, sp_id).leave(tx).await?);
     }
 
     let rm_client = realm_management_client_id(org_id);
@@ -536,20 +619,6 @@ async fn delete(
     }
 
     if !replaced.providers.is_empty() {
-        for batch in replaced.providers.chunks(IN_BATCH) {
-            let p_ids = uuids(batch.iter().copied());
-            for collection in [BROKER_LINKS, SAML_LINKS] {
-                for doc in tx
-                    .list(
-                        collection,
-                        doc! { "org_id": &org_b, "provider_id": { "$in": p_ids.clone() } },
-                    )
-                    .await?
-                {
-                    ended.members.push(doc.uuid("user_id")?);
-                }
-            }
-        }
         for &provider_id in &replaced.providers {
             let epoch = match broker::delete_provider_by_id_in_tx(tx, org_id, provider_id).await? {
                 Some(epoch) => epoch,
@@ -558,13 +627,21 @@ async fn delete(
                     None => return Err(conflict()),
                 },
             };
-            jobs.push(Job::Links(epoch).leave(tx).await?);
+            // An earlier epoch of the same provider linked nobody any more.
+            for collection in [BROKER_LINKS, SAML_LINKS] {
+                for link in tx.list(collection, doc! { "epoch": uuid(epoch) }).await? {
+                    left.ended.members.push(link.uuid("user_id")?);
+                }
+            }
+            left.jobs.push(Job::Links(epoch).leave(tx).await?);
         }
     }
 
-    delete_groups(tx, org_id, &replaced.groups, ended, jobs).await?;
+    delete_groups(tx, org_id, &replaced.groups, left).await?;
+    left.ended.end_members(tx, org_id).await?;
     for &user_id in &BTreeSet::from_iter(replaced.users.iter().copied()) {
-        delete_user(tx, org_id, user_id, ended, summary).await?;
+        tx.part();
+        delete_user(tx, org_id, user_id, left, summary).await?;
     }
     Ok(())
 }
@@ -575,7 +652,7 @@ async fn delete_clients(
     clients: &[String],
     limited: bool,
     operator: bool,
-    jobs: &mut Vec<Pending>,
+    left: &mut Leftovers,
     summary: &mut ImportSummary,
 ) -> Result<(), TxError> {
     if clients.is_empty() {
@@ -614,15 +691,11 @@ async fn delete_clients(
     }
     if !operator {
         for batch in sorted.chunks(IN_BATCH) {
-            if tx
-                .find(
-                    OAUTH_CLIENT_POLICIES,
-                    doc! { "_id": { "$in": batch }, "all_organizations": true },
-                )
-                .await?
-                .is_some()
-            {
-                return Err(Error::forbidden("HTTP 403 Forbidden").into());
+            let these = doc! { "_id": { "$in": batch } };
+            for policy in tx.list(OAUTH_CLIENT_POLICIES, these).await? {
+                if policy.flag("all_organizations")? {
+                    return Err(Error::forbidden("HTTP 403 Forbidden").into());
+                }
             }
         }
     }
@@ -652,15 +725,15 @@ async fn delete_clients(
         return Ok(());
     }
 
-    let at = micros(now());
     for &cid in &sorted {
         let (deleted, authz_job) = oauth_client::delete_client(tx, cid, None).await?;
         if !deleted {
             return Err(conflict());
         }
         if let Some(job) = authz_job {
-            jobs.push(job);
+            left.jobs.push(job);
         }
+        let of_client = doc! { "client_id": cid };
         for collection in [
             CONSENTS,
             PUSHED_REQUESTS,
@@ -668,19 +741,13 @@ async fn delete_clients(
             BACKCHANNEL_REQUESTS,
             LOGOUT_PARTICIPANTS,
         ] {
-            tx.delete(collection, doc! { "client_id": cid }).await?;
+            left.delete(tx, collection, of_client.clone()).await?;
         }
-        tx.delete(
-            AUTHORIZATION_CODES,
-            doc! { "client_id": cid, "consumed_at": mongodb::bson::Bson::Null },
-        )
-        .await?;
-        tx.update_all(
-            REFRESH_FAMILIES,
-            doc! { "client_id": cid, "revoked_at": mongodb::bson::Bson::Null },
-            doc! { "$set": { "revoked_at": at, "revoked_reason": "revoked" } },
-        )
-        .await?;
+        // A used one stays, to be known when it is used again.
+        let unused = doc! { "client_id": cid, "consumed_at": Bson::Null };
+        left.delete(tx, AUTHORIZATION_CODES, unused).await?;
+        let families = refresh::revoke_client_families_in_tx(tx, cid).await?;
+        left.jobs.push(families);
     }
     Ok(())
 }
@@ -689,8 +756,7 @@ async fn delete_groups(
     tx: &mut Tx,
     org_id: Uuid,
     groups: &[Uuid],
-    ended: &mut Ended,
-    jobs: &mut Vec<Pending>,
+    left: &mut Leftovers,
 ) -> Result<(), TxError> {
     if groups.is_empty() {
         return Ok(());
@@ -724,18 +790,14 @@ async fn delete_groups(
     for batch in under.chunks(IN_BATCH) {
         let ids = uuids(batch.iter().copied());
         for gm in tx
-            .list(
-                GROUP_MEMBERS,
-                doc! { "org_id": &org_b, "group_id": { "$in": ids.clone() } },
-            )
+            .list(GROUP_MEMBERS, doc! { "group_id": { "$in": ids.clone() } })
             .await?
         {
-            ended.members.push(gm.uuid("user_id")?);
+            left.ended.members.push(gm.uuid("user_id")?);
         }
-        tx.delete(GROUPS, doc! { "org_id": &org_b, "_id": { "$in": ids } })
-            .await?;
+        tx.delete(GROUPS, doc! { "_id": { "$in": ids } }).await?;
     }
-    jobs.push(Job::Groups(under).leave(tx).await?);
+    left.jobs.push(Job::Groups(under).leave(tx).await?);
     Ok(())
 }
 
@@ -743,7 +805,7 @@ async fn delete_user(
     tx: &mut Tx,
     org_id: Uuid,
     user_id: Uuid,
-    ended: &mut Ended,
+    left: &mut Leftovers,
     summary: &mut ImportSummary,
 ) -> Result<(), TxError> {
     if !tx.touch(USERS, uuid(user_id)).await? {
@@ -794,7 +856,7 @@ async fn delete_user(
     } else if sponsor {
         "it answers for an agent: change the user instead"
     } else {
-        ended.replaced.push((user_id, prev_since));
+        left.ended.replaced.push((user_id, prev_since));
         if let Some(email) = user_doc.opt_text("email")? {
             let lower = normalized(&email);
             email_value(&[&lower])
@@ -820,7 +882,6 @@ async fn delete_user(
             PASSWORD_RESETS,
             MFA_CHALLENGES,
             WEBAUTHN_CHALLENGES,
-            WEBAUTHN_CREDENTIALS,
             AUTHORIZATION_CODES,
             CONSENTS,
             USER_ATTRIBUTES,
@@ -828,14 +889,16 @@ async fn delete_user(
             SAML_LINKS,
             FEDERATED_IDENTITIES,
             BACKCHANNEL_REQUESTS,
-            SESSIONS,
-            SESSION_ACTIVITY,
-            REFRESH_FAMILIES,
-            REFRESH_TOKENS,
             MEMBER_REQUIRED_ACTIONS,
         ] {
             tx.delete(collection, of_user.clone()).await?;
         }
+        for collection in [SESSIONS, SESSION_ACTIVITY, REFRESH_FAMILIES, REFRESH_TOKENS] {
+            left.delete(tx, collection, of_user.clone()).await?;
+        }
+        webauthn::delete_user_passkeys_in_tx(tx, user_id).await?;
+        let invited = doc! { "invited_by": uuid(user_id) };
+        tx.delete(INVITATIONS, invited).await?;
         tx.delete(
             KEYCLOAK_ROLE_MAPPINGS,
             doc! { "holder_id": uuid(user_id), "holder_kind": "user" },

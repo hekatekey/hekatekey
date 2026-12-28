@@ -37,6 +37,7 @@ use hekatekey_identity::authorization_services::{
 use hekatekey_identity::keycloak_representation::client::client_uuid;
 use hekatekey_identity::oauth_client::ClientMetadata;
 use hekatekey_identity::role::normalize_role;
+use hekatekey_identity::scim::precis::user_name_key;
 use mongodb::bson::{doc, Bson, Document};
 use mongodb::options::ReturnDocument;
 use serde_json::Value;
@@ -45,13 +46,14 @@ use uuid::Uuid;
 use super::keycloak;
 use super::oauth_client::no_client;
 use super::oidc::redirect_origins_of;
-use super::org::{authorization_changed, member_id};
+use super::org::{authorization_changed, member_id, user_name_value};
 use super::{
     of_one_moment, AUTHZ_POLICIES, AUTHZ_RESOURCES, AUTHZ_SCOPES, AUTHZ_SERVERS, CLIENT_SCOPES,
     DEPLOYMENT, GROUPS, KEYCLOAK_ROLES, MEMBERSHIPS, OAUTH_CLIENTS, ORGANIZATIONS, SCIM_USERS,
     SERVICE_ACCOUNTS, USERS,
 };
 use crate::db::{db_error, micros, Db};
+use crate::plan::{ID_BUCKET, MAX_WRITES};
 use crate::transaction;
 use crate::tx::{Attempts, Tx, TxError};
 use crate::value::{as_uuid, json, now, uuid, uuids, Fields};
@@ -62,7 +64,9 @@ const IN_BATCH: usize = 30;
 /// Firestore Enterprise's 500-write transaction limit; larger `apply()` deltas
 /// stage a new generation copy-on-write in <= 400-doc batches and swap
 /// atomically via `AUTHZ_SERVERS.instance_id`).
-const MAX_TX_WRITES: usize = 400;
+const MAX_TX_WRITES: usize = MAX_WRITES;
+/// Up to this many, an import changes a generation where it is.
+const MAX_REPLACED: usize = 300;
 const REVISION_COUNTER_ID: &str = "authz_revisions";
 
 fn entity_doc_id(server_instance_id: Uuid, entity_id: Uuid) -> String {
@@ -1079,16 +1083,17 @@ fn filter_resources(all: &[Resource], query: &ResourceQuery) -> Vec<Resource> {
     matched
 }
 
-/// Import a client's Keycloak `authorizationSettings` inside an existing
-/// transaction, all or nothing. Because `Draft::import` and all pre-write
-/// checks run in memory before any write, returning `Ok(Some(reason))` leaves
-/// `tx` untouched.
+/// Import a client's Keycloak `authorizationSettings` in a transaction that is
+/// [planned](crate::plan), all or nothing. Because `Draft::import` and all
+/// checks run before any write, returning `Ok(Some(reason))` leaves `tx`
+/// without one. What is to be started after it goes to `jobs`.
 pub(super) async fn import_in_tx(
     tx: &mut Tx,
     org_id: Uuid,
     client_id: &str,
     exported: &Value,
-    next_rev: &mut i64,
+    dry_run: bool,
+    jobs: &mut Vec<Pending>,
 ) -> Result<Option<String>, TxError> {
     let Some(client_doc) = tx
         .find(
@@ -1138,16 +1143,14 @@ pub(super) async fn import_in_tx(
             )
         }
         None => {
-            let rev = *next_rev;
-            *next_rev += 1;
             let rs = ResourceServer::new(client_id);
             let settings = Settings {
-                revision: rev,
+                revision: 0,
                 server: rs.clone(),
                 scopes: Vec::new(),
                 policies: Vec::new(),
             };
-            (true, rs, Uuid::new_v4(), rev, settings, Vec::new())
+            (true, rs, Uuid::new_v4(), 0, settings, Vec::new())
         }
     };
 
@@ -1166,6 +1169,28 @@ pub(super) async fn import_in_tx(
     let mut draft = Draft::new(current_settings, known, &directory);
     if let Err(refusal) = draft.import(exported) {
         return Ok(Some(refusal.message));
+    }
+
+    let (mut new_scopes, mut new_resources, mut new_policies) = (vec![], vec![], vec![]);
+    for change in &draft.changes {
+        match change {
+            Change::AddScope(scope) => new_scopes.push(scope.id),
+            Change::AddResource(resource) => new_resources.push(resource.id),
+            Change::AddPolicy(policy) => new_policies.push(policy.id),
+            _ => {}
+        }
+    }
+    let new_ids = [&new_scopes[..], &new_resources, &new_policies].concat();
+    lock_entity_id_buckets(tx, &new_ids).await?;
+    let ours = [server_instance_id];
+    for (collection, ids) in [
+        (AUTHZ_SCOPES, &new_scopes),
+        (AUTHZ_RESOURCES, &new_resources),
+        (AUTHZ_POLICIES, &new_policies),
+    ] {
+        if any_id_taken_elsewhere(tx, collection, ids, client_id, &ours).await? {
+            return Ok(Some("an id is another resource server's already".into()));
+        }
     }
 
     let (scope_docs, resource_docs, policy_docs) = if created_server {
@@ -1235,18 +1260,7 @@ pub(super) async fn import_in_tx(
                 server.strategy = next.strategy;
             }
             Change::AddScope(scope) => {
-                if scopes.contains_key(&scope.id)
-                    || (!deleted_scopes.contains(&scope.id)
-                        && id_taken_elsewhere(
-                            tx,
-                            AUTHZ_SCOPES,
-                            scope.id,
-                            client_id,
-                            server_instance_id,
-                        )
-                        .await?)
-                    || scopes.values().any(|s| s.name == scope.name)
-                {
+                if scopes.contains_key(&scope.id) || scopes.values().any(|s| s.name == scope.name) {
                     return Ok(Some("an id is another resource server's already".into()));
                 }
                 scopes.insert(scope.id, scope.clone());
@@ -1287,17 +1301,7 @@ pub(super) async fn import_in_tx(
                 }
             }
             Change::AddResource(resource) => {
-                if resources.contains_key(&resource.id)
-                    || (!deleted_resources.contains(&resource.id)
-                        && id_taken_elsewhere(
-                            tx,
-                            AUTHZ_RESOURCES,
-                            resource.id,
-                            client_id,
-                            server_instance_id,
-                        )
-                        .await?)
-                {
+                if resources.contains_key(&resource.id) {
                     return Ok(Some("an id is another resource server's already".into()));
                 }
                 let key = owner_name_key(resource.owner, &resource.name);
@@ -1388,15 +1392,6 @@ pub(super) async fn import_in_tx(
             }
             Change::AddPolicy(policy) => {
                 if policies.contains_key(&policy.id)
-                    || (!deleted_policies.contains(&policy.id)
-                        && id_taken_elsewhere(
-                            tx,
-                            AUTHZ_POLICIES,
-                            policy.id,
-                            client_id,
-                            server_instance_id,
-                        )
-                        .await?)
                     || policies.values().any(|p| p.name == policy.name)
                 {
                     return Ok(Some("an id is another resource server's already".into()));
@@ -1534,68 +1529,80 @@ pub(super) async fn import_in_tx(
         }
     }
 
-    let apply_rev = if created_server {
-        current_rev
+    // Reserved after the current one was read, so it is larger. If another is
+    // written meanwhile, this transaction does not take effect.
+    let revision = if dry_run {
+        current_rev + 1
     } else {
-        let rev = *next_rev;
-        *next_rev += 1;
-        rev
+        reserve_revisions(&tx.db, 1).await?
     };
+    let writes = deleted_scopes.len()
+        + dirty_scopes.len()
+        + deleted_resources.len()
+        + dirty_resources.len()
+        + deleted_policies.len()
+        + dirty_policies.len();
+    // Too much to replace at once: a new generation, seen when the server
+    // names it. That of a new server is not seen before either.
+    let replaced = !created_server && writes > MAX_REPLACED;
+    let instance_id = if replaced {
+        Uuid::new_v4()
+    } else {
+        server_instance_id
+    };
+    if replaced {
+        dirty_scopes = scopes.keys().copied().collect();
+        dirty_resources = resources.keys().copied().collect();
+        dirty_policies = policies.keys().copied().collect();
+    } else {
+        for (collection, deleted) in [
+            (AUTHZ_SCOPES, deleted_scopes),
+            (AUTHZ_RESOURCES, deleted_resources),
+            (AUTHZ_POLICIES, deleted_policies),
+        ] {
+            let deleted = deleted.into_iter();
+            let deleted: Vec<String> = deleted.map(|id| entity_doc_id(instance_id, id)).collect();
+            for batch in deleted.chunks(IN_BATCH) {
+                tx.delete(collection, doc! { "_id": { "$in": batch } })
+                    .await?;
+            }
+        }
+    }
+    let built = (created_server || replaced)
+        && tx.begin_build(Job::AuthzServer(client_id.to_string(), instance_id));
+    for scope in dirty_scopes.iter().filter_map(|id| scopes.get(id)) {
+        let document = scope_document(org_id, client_id, instance_id, scope);
+        let id = entity_doc_id(instance_id, scope.id);
+        tx.put(AUTHZ_SCOPES, id, document).await?;
+    }
+    for resource in dirty_resources.iter().filter_map(|id| resources.get(id)) {
+        let document = resource_document(org_id, client_id, instance_id, resource)?;
+        let id = entity_doc_id(instance_id, resource.resource.id);
+        tx.put(AUTHZ_RESOURCES, id, document).await?;
+    }
+    for policy in dirty_policies.iter().filter_map(|id| policies.get(id)) {
+        let document = policy_document(org_id, client_id, instance_id, policy)?;
+        let id = entity_doc_id(instance_id, policy.id);
+        tx.put(AUTHZ_POLICIES, id, document).await?;
+    }
+    if built {
+        tx.publish();
+        // Nobody else takes one of the ids until this generation is seen.
+        lock_entity_id_buckets(tx, &new_ids).await?;
+    }
     let server_doc = doc! {
         "_id": client_id,
         "org_id": uuid(org_id),
-        "instance_id": uuid(server_instance_id),
+        "instance_id": uuid(instance_id),
         "remote_management": server.allow_remote_resource_management,
         "enforcement": server.enforcement.as_str(),
         "strategy": server.strategy.as_str(),
-        "revision": apply_rev,
+        "revision": revision,
     };
     tx.put(AUTHZ_SERVERS, client_id, server_doc).await?;
-
-    let del_scope_vec: Vec<String> = deleted_scopes
-        .into_iter()
-        .map(|id| entity_doc_id(server_instance_id, id))
-        .collect();
-    for batch in del_scope_vec.chunks(IN_BATCH) {
-        tx.delete(AUTHZ_SCOPES, doc! { "_id": { "$in": batch } })
-            .await?;
-    }
-    for id in dirty_scopes {
-        if let Some(scope) = scopes.get(&id) {
-            let doc = scope_document(org_id, client_id, server_instance_id, scope);
-            let doc_id = entity_doc_id(server_instance_id, id);
-            tx.put(AUTHZ_SCOPES, doc_id, doc).await?;
-        }
-    }
-    let del_res_vec: Vec<String> = deleted_resources
-        .into_iter()
-        .map(|id| entity_doc_id(server_instance_id, id))
-        .collect();
-    for batch in del_res_vec.chunks(IN_BATCH) {
-        tx.delete(AUTHZ_RESOURCES, doc! { "_id": { "$in": batch } })
-            .await?;
-    }
-    for id in dirty_resources {
-        if let Some(r) = resources.get(&id) {
-            let doc = resource_document(org_id, client_id, server_instance_id, r)?;
-            let doc_id = entity_doc_id(server_instance_id, id);
-            tx.put(AUTHZ_RESOURCES, doc_id, doc).await?;
-        }
-    }
-    let del_pol_vec: Vec<String> = deleted_policies
-        .into_iter()
-        .map(|id| entity_doc_id(server_instance_id, id))
-        .collect();
-    for batch in del_pol_vec.chunks(IN_BATCH) {
-        tx.delete(AUTHZ_POLICIES, doc! { "_id": { "$in": batch } })
-            .await?;
-    }
-    for id in dirty_policies {
-        if let Some(p) = policies.get(&id) {
-            let doc = policy_document(org_id, client_id, server_instance_id, p)?;
-            let doc_id = entity_doc_id(server_instance_id, id);
-            tx.put(AUTHZ_POLICIES, doc_id, doc).await?;
-        }
+    if replaced {
+        let old = Job::AuthzServer(client_id.to_string(), server_instance_id);
+        jobs.push(old.leave(tx).await?);
     }
     Ok(None)
 }
@@ -1687,26 +1694,30 @@ async fn import_directory_snapshot(
         .map(|d| Ok((d.uuid("_id")?, d.text("name")?)))
         .collect::<Result<_, Error>>()?;
 
-    let wanted: HashSet<String> = users.iter().map(|u| u.to_lowercase()).collect();
+    let org = org_id.to_string();
     let mut resolved_users: Vec<(Uuid, String)> = Vec::new();
-    if !wanted.is_empty() {
-        let mut seen_uids = HashSet::new();
-        for doc in tx.list(SCIM_USERS, doc! { "org_id": &org_b }).await? {
-            let uid = doc.uuid("user_id")?;
-            let uname = doc.text("user_name")?;
-            if (wanted.contains(&uname.to_lowercase()) || wanted.contains(&uid.to_string()))
-                && seen_uids.insert(uid)
-            {
-                resolved_users.push((uid, uname));
-            }
+    for user in users {
+        // Either may be meant, by name or by id.
+        let mut ids: Vec<Uuid> = Uuid::parse_str(user).into_iter().collect();
+        if let Some(key) = user_name_key(user) {
+            let owner = user_name_value(&[&org, &key]).owner_in(tx).await?;
+            ids.extend(owner.and_then(|owner| Uuid::parse_str(&owner).ok()));
         }
-        for doc in tx.list(SERVICE_ACCOUNTS, doc! { "org_id": &org_b }).await? {
-            let uid = doc.uuid("_id")?;
-            let uname = doc.text("username")?;
-            if (wanted.contains(&uname.to_lowercase()) || wanted.contains(&uid.to_string()))
-                && seen_uids.insert(uid)
-            {
-                resolved_users.push((uid, uname));
+        let account =
+            keycloak::service_account_by_username_in_tx(tx, org_id, &user.to_lowercase()).await?;
+        ids.extend(account);
+        for id in ids {
+            if resolved_users.iter().any(|(known, _)| *known == id) {
+                continue;
+            }
+            let member = doc! { "_id": member_id(org_id, id) };
+            if let Some(member) = tx.find(SCIM_USERS, member).await? {
+                resolved_users.push((id, member.text("user_name")?));
+                continue;
+            }
+            let account = doc! { "_id": uuid(id), "org_id": &org_b };
+            if let Some(account) = tx.find(SERVICE_ACCOUNTS, account).await? {
+                resolved_users.push((id, account.text("username")?));
             }
         }
     }
@@ -1919,7 +1930,7 @@ async fn lock_entity_id_buckets(tx: &mut Tx, ids: &[Uuid]) -> Result<(), TxError
     buckets.sort_unstable();
     buckets.dedup();
     for b in buckets {
-        tx.lock(&format!("authz_id_bucket:{b:02x}")).await?;
+        tx.lock(&format!("{ID_BUCKET}{b:02x}")).await?;
     }
     Ok(())
 }

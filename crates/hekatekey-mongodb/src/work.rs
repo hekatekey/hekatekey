@@ -47,6 +47,9 @@ const BATCH: i64 = 30;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Job {
     Organization(Uuid),
+    /// What an import of several transactions has written of a new
+    /// organization, before there is one, and the slug it took for it.
+    Import(Uuid, String),
     Account(Uuid),
     /// A group and all below it, the group first.
     Groups(Vec<Uuid>),
@@ -70,6 +73,7 @@ impl Job {
     fn kind(&self) -> &'static str {
         match self {
             Job::Organization(_) => "organization",
+            Job::Import(_, _) => "import",
             Job::Account(_) => "account",
             Job::Groups(_) => "groups",
             Job::Links(_) => "links",
@@ -94,6 +98,7 @@ impl Job {
     fn ids(&self) -> Vec<Uuid> {
         match self {
             Job::Organization(id)
+            | Job::Import(id, _)
             | Job::Account(id)
             | Job::Links(id)
             | Job::Tokens(id)
@@ -118,13 +123,14 @@ impl Job {
 
     /// Optional string identifier carried alongside [`Self::ids`] in the
     /// persisted `"client_id"` field (holds a client id for
-    /// `RevokeFamilies(Client)` and a directory component id for
-    /// `DirectoryComponent`).
+    /// `RevokeFamilies(Client)`, a directory component id for
+    /// `DirectoryComponent` and a slug for `Import`).
     fn client_id(&self) -> Option<&str> {
         match self {
             Job::RevokeFamilies(FamilyRevokeScope::Client(client_id)) => Some(client_id.as_str()),
             Job::DirectoryComponent(_, component_id) => Some(component_id.as_str()),
             Job::AuthzServer(client_id, _) => Some(client_id.as_str()),
+            Job::Import(_, slug) => Some(slug.as_str()),
             _ => None,
         }
     }
@@ -164,6 +170,7 @@ impl Job {
             .unwrap_or_default();
         match (document.text("kind")?.as_str(), ids.as_slice()) {
             ("organization", [id]) => Ok(Job::Organization(*id)),
+            ("import", [id]) => Ok(Job::Import(*id, document.text("client_id")?)),
             ("account", [id]) => Ok(Job::Account(*id)),
             ("groups", [_, ..]) => Ok(Job::Groups(ids)),
             ("links", [epoch]) => Ok(Job::Links(*epoch)),
@@ -296,74 +303,30 @@ impl Pending {
     /// The first pass. What it does not finish is left for the second one: the
     /// parent is gone, so its children no longer count.
     pub async fn start(&self, db: &Db) {
-        if let Err(error) = self.run(db).await {
+        if let Err(error) = self.first_pass(db).await {
             tracing::warn!(%error, job = self.job.id(), "a deletion will be finished later");
         }
     }
 
+    async fn first_pass(&self, db: &Db) -> Result<(), Error> {
+        self.run(db).await?;
+        // Nobody else knew of this organization, and the import itself writes
+        // nothing once a pass has begun. The next one may have the same id.
+        if matches!(self.job, Job::Import(_, _)) {
+            let jobs = db.collection::<Document>(WORK);
+            jobs.delete_one(self.filter()).await.map_err(db_error)?;
+        }
+        Ok(())
+    }
+
     async fn run(&self, db: &Db) -> Result<(), Error> {
         match &self.job {
-            Job::Organization(org_id) => {
-                let of_org = doc! { "org_id": uuid(*org_id) };
-                org::delete_memberships(db, *org_id, self).await?;
-                keycloak::delete_org_keycloak(db, *org_id, self).await?;
-                scim::delete_org_scim(db, *org_id, self).await?;
-                oauth_client::delete_clients(db, *org_id, self).await?;
-                settings::delete_settings(db, *org_id, self).await?;
-                ssf::delete_org_ssf(db, *org_id, self).await?;
-                directory::delete_org_directories(db, *org_id, self).await?;
-                saml::delete_saml(db, *org_id, self).await?;
-                broker::delete_providers(db, *org_id, self).await?;
-                let own = doc! { "_id": uuid(*org_id) };
-                for collection in [SAML_REALM_KEYS, REALM_SETTINGS, REALM_REQUIRED_ACTIONS] {
-                    self.delete_all(db, collection, &own).await?;
-                }
-                let pages = doc! { "scope": SettingsScope::Organization(*org_id).id() };
-                for collection in [UI_ASSETS, UI_VERSIONS, UI_CUSTOMIZATIONS] {
-                    self.delete_all(db, collection, &pages).await?;
-                }
-                for collection in [
-                    GROUP_MEMBERS,
-                    GROUPS,
-                    LOCKOUTS,
-                    INVITATIONS,
-                    MFA_CHALLENGES,
-                    WEBAUTHN_CHALLENGES,
-                    CLIENTS,
-                    AGENTS,
-                    INITIAL_ACCESS_TOKENS,
-                    AUTHORIZATION_CODES,
-                    CONSENTS,
-                    RESOURCES,
-                    USER_ATTRIBUTES,
-                    BROKER_STATES,
-                    BROKER_LINKS,
-                    SAML_LINKS,
-                    FEDERATED_IDENTITIES,
-                    SCIM_TOKENS,
-                    DEVICE_AUTHORIZATIONS,
-                    BACKCHANNEL_REQUESTS,
-                    SESSIONS,
-                    SESSION_ACTIVITY,
-                    REALM_DEFAULT_SCOPES,
-                    CLIENT_SCOPE_LINKS,
-                    KEYCLOAK_ROLE_COMPOSITES,
-                    KEYCLOAK_ROLE_MAPPINGS,
-                    SERVICE_ACCOUNT_GROUPS,
-                    REFRESH_FAMILIES,
-                    REFRESH_TOKENS,
-                    REVOKED_ACCESS_TOKENS,
-                    TOKEN_LINEAGE,
-                    LOGOUT_PARTICIPANTS,
-                    BACKCHANNEL_LOGOUTS,
-                    MEMBER_REQUIRED_ACTIONS,
-                    AUTHZ_SERVERS,
-                    AUTHZ_SCOPES,
-                    AUTHZ_RESOURCES,
-                    AUTHZ_POLICIES,
-                ] {
-                    self.delete_all(db, collection, &of_org).await?;
-                }
+            Job::Organization(org_id) => self.delete_organization(db, *org_id).await?,
+            Job::Import(org_id, slug) => {
+                org::delete_imported_members(db, *org_id, self).await?;
+                self.delete_organization(db, *org_id).await?;
+                // Last: until then another import finds it taken.
+                org::release_slug(db, *org_id, slug, self).await?;
             }
             Job::Account(user_id) => {
                 webauthn::delete_passkeys(db, *user_id, self).await?;
@@ -490,6 +453,71 @@ impl Pending {
                 authorization_services::delete_server_data(db, client_id, *instance_id, self)
                     .await?;
             }
+        }
+        Ok(())
+    }
+
+    /// What an organization has.
+    async fn delete_organization(&self, db: &Db, org_id: Uuid) -> Result<(), Error> {
+        let of_org = doc! { "org_id": uuid(org_id) };
+        org::delete_memberships(db, org_id, self).await?;
+        keycloak::delete_org_keycloak(db, org_id, self).await?;
+        scim::delete_org_scim(db, org_id, self).await?;
+        oauth_client::delete_clients(db, org_id, self).await?;
+        settings::delete_settings(db, org_id, self).await?;
+        ssf::delete_org_ssf(db, org_id, self).await?;
+        directory::delete_org_directories(db, org_id, self).await?;
+        saml::delete_saml(db, org_id, self).await?;
+        broker::delete_providers(db, org_id, self).await?;
+        let own = doc! { "_id": uuid(org_id) };
+        for collection in [SAML_REALM_KEYS, REALM_SETTINGS, REALM_REQUIRED_ACTIONS] {
+            self.delete_all(db, collection, &own).await?;
+        }
+        let pages = doc! { "scope": SettingsScope::Organization(org_id).id() };
+        for collection in [UI_ASSETS, UI_VERSIONS, UI_CUSTOMIZATIONS] {
+            self.delete_all(db, collection, &pages).await?;
+        }
+        for collection in [
+            GROUP_MEMBERS,
+            GROUPS,
+            LOCKOUTS,
+            INVITATIONS,
+            MFA_CHALLENGES,
+            WEBAUTHN_CHALLENGES,
+            CLIENTS,
+            AGENTS,
+            INITIAL_ACCESS_TOKENS,
+            AUTHORIZATION_CODES,
+            CONSENTS,
+            RESOURCES,
+            USER_ATTRIBUTES,
+            BROKER_STATES,
+            BROKER_LINKS,
+            SAML_LINKS,
+            FEDERATED_IDENTITIES,
+            SCIM_TOKENS,
+            DEVICE_AUTHORIZATIONS,
+            BACKCHANNEL_REQUESTS,
+            SESSIONS,
+            SESSION_ACTIVITY,
+            REALM_DEFAULT_SCOPES,
+            CLIENT_SCOPE_LINKS,
+            KEYCLOAK_ROLE_COMPOSITES,
+            KEYCLOAK_ROLE_MAPPINGS,
+            SERVICE_ACCOUNT_GROUPS,
+            REFRESH_FAMILIES,
+            REFRESH_TOKENS,
+            REVOKED_ACCESS_TOKENS,
+            TOKEN_LINEAGE,
+            LOGOUT_PARTICIPANTS,
+            BACKCHANNEL_LOGOUTS,
+            MEMBER_REQUIRED_ACTIONS,
+            AUTHZ_SERVERS,
+            AUTHZ_SCOPES,
+            AUTHZ_RESOURCES,
+            AUTHZ_POLICIES,
+        ] {
+            self.delete_all(db, collection, &of_org).await?;
         }
         Ok(())
     }

@@ -1202,13 +1202,14 @@ impl SamlSessionStore for MongoSamlStore {
     ) -> Result<Vec<SamlParticipant>, Error> {
         let target = limit as usize;
         let max_attempts = target.saturating_mul(10).max(50);
-        let cutoff = micros(now());
+        let cutoff = now();
         let mut seen = std::collections::HashSet::with_capacity(target);
         let mut claimed = Vec::with_capacity(target);
         let mut attempts = 0;
         while claimed.len() < target && attempts < max_attempts {
             attempts += 1;
-            let until = micros(now() + lease);
+            // Later than `cutoff`, so that no lease is claimed twice here.
+            let until = micros(now().max(cutoff) + lease.max(Duration::microseconds(1)));
             let found = self
                 .db
                 .collection::<Document>(LOGOUT_PARTICIPANTS)
@@ -1217,7 +1218,7 @@ impl SamlSessionStore for MongoSamlStore {
                         "protocol": SAML_PROTOCOL,
                         "ended": true,
                         "handled": false,
-                        "next_attempt_at": { "$lte": cutoff },
+                        "next_attempt_at": { "$lte": micros(cutoff) },
                     },
                     doc! {
                         "$set": {

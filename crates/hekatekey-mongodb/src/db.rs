@@ -159,6 +159,10 @@ pub(crate) fn is_duplicate(error: &mongodb::error::Error) -> bool {
     const DUPLICATE_KEY: i32 = 11000;
     match error.kind.as_ref() {
         ErrorKind::Write(WriteFailure::WriteError(e)) => e.code == DUPLICATE_KEY,
+        ErrorKind::InsertMany(e) => {
+            let mut errors = e.write_errors.iter().flatten();
+            errors.any(|e| e.code == DUPLICATE_KEY)
+        }
         ErrorKind::Command(e) => e.code == DUPLICATE_KEY,
         _ => false,
     }

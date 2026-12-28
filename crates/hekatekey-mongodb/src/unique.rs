@@ -9,7 +9,7 @@ use mongodb::bson::{doc, Bson, Document};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::db::{is_duplicate, Db};
+use crate::db::Db;
 use crate::tx::{Tx, TxError};
 use crate::value::{date, uuid, Fields};
 
@@ -57,11 +57,7 @@ impl Unique<'_> {
     /// operations on it.
     pub(crate) async fn try_claim(&self, tx: &mut Tx, owner: &str) -> Result<bool, TxError> {
         let document = doc! { "_id": self.id(), "owner": owner };
-        match tx.insert(UNIQUE, document).await {
-            Ok(()) => Ok(true),
-            Err(e) if is_duplicate(&e) => Ok(false),
-            Err(e) => Err(TxError::Driver(e)),
-        }
+        tx.insert(UNIQUE, document).await
     }
 
     /// As [`Self::claim`], for an owner that is deleted by its `ttl`: so is the
@@ -79,13 +75,8 @@ impl Unique<'_> {
 
     /// Give up the value that `owner` has.
     pub async fn release(&self, tx: &mut Tx, owner: &str) -> Result<(), TxError> {
-        let deleted = tx
-            .db
-            .collection::<Document>(UNIQUE)
-            .delete_one(doc! { "_id": self.id(), "owner": owner })
-            .session(&mut tx.session)
-            .await?;
-        if deleted.deleted_count == 1 {
+        let own = doc! { "_id": self.id(), "owner": owner };
+        if tx.delete(UNIQUE, own).await? == 1 {
             Ok(())
         } else {
             Err(TxError::Answer(Error::Internal(format!(
