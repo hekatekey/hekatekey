@@ -9,6 +9,7 @@ use hekatekey_identity::keycloak_contents::partial::ResourceType;
 use hekatekey_identity::keycloak_import::PartialRun;
 use hekatekey_identity::keycloak_representation::client::client_uuid;
 use hekatekey_identity::role::Role;
+use hekatekey_identity::ssf::{SCOPE_MANAGE, SCOPE_READ};
 
 use super::*;
 
@@ -292,7 +293,7 @@ impl There {
 }
 
 /// Scopes that administer an organization.
-const ADMINISTRATIVE_SCOPES: [&str; 4] = ["realm-admin", "scim", "ssf:manage", "ssf:read"];
+const ADMINISTRATIVE_SCOPES: [&str; 4] = ["realm-admin", "scim", SCOPE_MANAGE, SCOPE_READ];
 
 /// Delete what is replaced, or say why it cannot be.
 async fn delete(
