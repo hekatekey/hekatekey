@@ -1081,6 +1081,13 @@ pub async fn me(
     Ok(Json(me))
 }
 
+fn locked_there() -> ApiError {
+    ApiError::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        "too many failed sign-in attempts; try again in a few minutes",
+    )
+}
+
 /// Act in another of the user's organizations: ends this session and starts
 /// one in that organization.
 #[utoipa::path(
@@ -1091,6 +1098,7 @@ pub async fn me(
     responses(
         (status = 200, description = "Switched", body = MeResponse),
         (status = 403, description = "Not a member of that organization; with the code `sign_in_again` the session is too old or its sign-ins were ended: accepted after signing in again", body = ErrorResponse),
+        (status = 429, description = "The account is locked in that organization after too many failed sign-ins", body = ErrorResponse),
     )
 )]
 pub async fn switch_organization(
@@ -1114,6 +1122,10 @@ pub async fn switch_organization(
     super::admin_routes::refuse_disabled_account(auth, user.user_id).await?;
     if super::admin_routes::access_blocked(auth, Some(user.user_id), org_id).await? {
         return Err(forbidden("organization access is suspended"));
+    }
+    // Each organization counts failed sign-ins of its own members.
+    if login_hardening::is_locked_at(auth, user.user_id, org_id, &client).await? {
+        return Err(locked_there());
     }
     if signed_in.used_password() && super::new_password::expired(auth, org_id, user.user_id).await?
     {
@@ -1157,7 +1169,7 @@ pub async fn switch_organization(
         (status = 204, description = "Changed; the user's other sessions are signed out"),
         (status = 400, description = "The new password is invalid or the same as the current one", body = ErrorResponse),
         (status = 401, description = "Not signed in, or wrong current password", body = ErrorResponse),
-        (status = 403, description = "Called with an API key, or cross-site", body = ErrorResponse),
+        (status = 403, description = "Called with an API key, or cross-site, or signed in through an identity provider that does not keep the password", body = ErrorResponse),
         (status = 429, description = "Too many failed attempts, or requests from this address; try again later", body = ErrorResponse),
         (status = 502, description = "The user's directory did not confirm the password: it may hold, and every session is signed out", body = ErrorResponse),
         (status = 503, description = "The rate limiter or the user's directory cannot be reached; nothing was changed", body = ErrorResponse),
@@ -1173,6 +1185,7 @@ pub async fn change_password(
     // cookie session, and `authenticate` refuses cross-site writes carrying
     // one before this handler runs.
     let auth = &state;
+    super::federated::require_own_password(auth, &user).await?;
     let account = auth
         .orgs
         .get_user(user.user_id)
@@ -1294,6 +1307,7 @@ pub async fn change_password(
         (status = 201, description = "Created and switched to", body = MeResponse),
         (status = 400, description = "Invalid name", body = ErrorResponse),
         (status = 403, description = "The session is for one organization only; with the code `sign_in_again` the session is too old or its sign-ins were ended: accepted after signing in again", body = ErrorResponse),
+        (status = 429, description = "The account is locked after failed sign-in attempts", body = ErrorResponse),
     )
 )]
 pub async fn create_organization(
@@ -1310,6 +1324,9 @@ pub async fn create_organization(
     signed_in
         .require_usable(auth, user.user_id, None, lifetimes)
         .await?;
+    if login_hardening::is_locked_on_joining(auth, user.user_id, None, &client).await? {
+        return Err(locked_there());
+    }
     let organization = auth
         .orgs
         .create_organization(&name)
@@ -1665,6 +1682,9 @@ pub async fn leave_organization(
             Ok(()) => {}
             Err(refused) if refused.status() == StatusCode::FORBIDDEN => continue,
             Err(failed) => return Err(failed),
+        }
+        if login_hardening::is_locked_at(auth, user.user_id, org_id, &client).await? {
+            continue;
         }
         let asked = required_actions::outstanding(auth, org_id, user.user_id).await?;
         if !asked.is_empty() {
@@ -2034,6 +2054,12 @@ pub async fn accept_invitation(
             {
                 return Err(forbidden("organization access is suspended"));
             }
+            let joining = Some(invitation.org_id);
+            if login_hardening::is_locked_on_joining(auth, current.user_id, joining, &client)
+                .await?
+            {
+                return Err(locked_there());
+            }
             if by_session.used_password()
                 && super::new_password::expired(auth, invitation.org_id, current.user_id).await?
             {
@@ -2064,6 +2090,10 @@ pub async fn accept_invitation(
                 login_hardening::check_password(auth, name, known, org_id, password, &client);
             let wrong = || ApiError::new(StatusCode::UNAUTHORIZED, "wrong password".to_string());
             let account_id = checked.await?.ok_or_else(wrong)?.user_id;
+            // Nor does having left there end a lock.
+            if login_hardening::is_locked_on_joining(auth, account_id, org_id, &client).await? {
+                return Err(wrong());
+            }
             // It may have been replaced while it was being checked.
             let Some(held) = before.check(auth, account_id, org_id).await? else {
                 evidence::record_ended(auth, &client, account_id, org_id).await;

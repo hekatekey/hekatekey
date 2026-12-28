@@ -651,3 +651,223 @@ async fn owners_and_admins_read_their_own_organizations_audit_log_only() {
 
     db.cleanup().await;
 }
+
+// ── where a sign-in counts ───────────────────────────────────────────────
+
+fn id_of(me: &Value, what: &str) -> uuid::Uuid {
+    let found = match what {
+        "user" => &me["user"]["userId"],
+        _ => &me["organization"]["organizationId"],
+    };
+    found.as_str().expect(what).parse().expect("an id")
+}
+
+/// An organization's identity provider vouches for its members there, not
+/// for how their accounts sign in everywhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_federated_session_changes_neither_the_second_factor_nor_the_password() {
+    let Some(db) = database("mfa_federated").await else {
+        return;
+    };
+    let app = spawn(&db, json!({})).await;
+    let (ada, me) = signup(&app, "ada@example.com", "Acme").await;
+    enable_mfa(&app, &ada).await;
+    let (user, org) = (id_of(&me, "user"), id_of(&me, "organization"));
+    let storage = db.storage();
+    let sessions = storage.admin.list_active_sessions_for_org(org, Some(user));
+    let session = sessions.await.unwrap()[0].session_id;
+    let vouched = async |amr: &[&str]| {
+        let amr: Vec<String> = amr.iter().map(|method| method.to_string()).collect();
+        let set = storage
+            .oidc
+            .set_session_authentication(session, Utc::now(), &amr);
+        set.await.unwrap();
+    };
+    let password = json!({ "password": PASSWORD });
+    let change = json!({ "currentPassword": PASSWORD, "newPassword": "another battery staple" });
+    let attempts = [
+        ("/auth/mfa/enroll", &password),
+        ("/auth/mfa/confirm", &json!({ "code": "123456" })),
+        ("/auth/mfa/backup-codes", &password),
+        ("/auth/mfa/disable", &password),
+        ("/auth/password", &change),
+    ];
+    // Nor does a directory the account does not come from.
+    for amr in [&["fed"][..], &["pwd", "fed"]] {
+        vouched(amr).await;
+        for (path, body) in &attempts {
+            let (status, answer) = call(ada.post(app.url(path)).json(body)).await;
+            assert_eq!(status, 403, "{amr:?} {path}: {answer}");
+        }
+    }
+    assert!(storage.mfa.is_totp_enabled(user).await.unwrap());
+
+    vouched(&["pwd", "otp"]).await;
+    let (status, answer) = call(ada.post(app.url("/auth/mfa/disable")).json(&password)).await;
+    assert_eq!(status, 204, "{answer}");
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_locked_account_does_not_move_to_another_organization() {
+    let Some(db) = database("lock_switch").await else {
+        return;
+    };
+    let app = spawn(&db, json!({})).await;
+    let (ada, me) = signup(&app, "ada@example.com", "Acme").await;
+    let (_, other) = signup(&app, "owner@example.com", "Other").await;
+    let (user, target) = (id_of(&me, "user"), id_of(&other, "organization"));
+    use hekatekey_identity::role::{MemberStatus, Role};
+    let storage = db.storage();
+    let joined = storage
+        .orgs
+        .add_member(target, user, Role::Member, MemberStatus::Active);
+    joined.await.unwrap();
+
+    let wrong = json!({ "email": "ada@example.com", "password": "not her password" });
+    for _ in 0..12 {
+        call(browser().post(app.url("/auth/login")).json(&wrong)).await;
+    }
+    let right = json!({ "email": "ada@example.com", "password": PASSWORD });
+    let (status, _) = call(browser().post(app.url("/auth/login")).json(&right)).await;
+    assert_ne!(status, 200, "the account is locked");
+
+    let switch = || {
+        ada.post(app.url("/auth/switch-organization"))
+            .json(&json!({ "organizationId": target }))
+    };
+    let (status, headers, answer) = call_with_headers(switch()).await;
+    assert_eq!(status, 429, "{answer}");
+    assert!(!sets_session(&headers));
+    let new = ada
+        .post(app.url("/organizations"))
+        .json(&json!({ "name": "New" }));
+    let (status, headers, answer) = call_with_headers(new).await;
+    assert_eq!(status, 429, "{answer}");
+    assert!(!sets_session(&headers));
+
+    use hekatekey_identity::lockout::{Cleared, LockoutKey};
+    let ended = storage
+        .lockouts
+        .clear(LockoutKey::deployment(user), Cleared::Everything);
+    ended.await.unwrap();
+    let (status, answer) = call(switch()).await;
+    assert_eq!(status, 200, "{answer}");
+    db.cleanup().await;
+}
+
+/// Who joins an organization is held to the locks that count there: one from
+/// before they left it, not one of where they come from.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invitation_is_held_to_the_locks_of_its_organization() {
+    use hekatekey_identity::lockout::{Cleared, FailedFactor, LockoutKey, LockoutPolicy};
+    let Some(db) = database("lock_invitation").await else {
+        return;
+    };
+    let app = spawn(&db, json!({})).await;
+    let (ada, me) = signup(&app, "ada@example.com", "Acme").await;
+    let (owner, other) = signup(&app, "owner@example.com", "Other").await;
+    let (user, home) = (id_of(&me, "user"), id_of(&me, "organization"));
+    let target = id_of(&other, "organization");
+    let storage = db.storage();
+    let operator = id_of(&other, "user");
+    let granted = storage.admin.grant_platform_admin(operator);
+    granted.await.unwrap();
+    for org in [home, target] {
+        let url = app.url(&format!("/admin/organizations/{org}/settings"));
+        let own = json!({ "bruteForce": { "failureFactor": 5 } });
+        let (status, answer) = call(owner.put(url).json(&own)).await;
+        assert_eq!(status, 200, "{answer}");
+    }
+    let policy = LockoutPolicy::default();
+    let lock = async |org| {
+        for _ in 0..50 {
+            let failed = storage.lockouts.record_failed_attempt(
+                LockoutKey::organization(user, org),
+                &policy,
+                FailedFactor::Password,
+                Utc::now(),
+            );
+            failed.await.unwrap();
+        }
+    };
+    let invite = json!({ "email": "ada@example.com", "role": "member" });
+    let invited = owner
+        .post(app.url("/organizations/current/invitations"))
+        .json(&invite);
+    let (status, created) = call(invited).await;
+    assert_eq!(status, 201, "{created}");
+    let token = created["token"].as_str().unwrap();
+    let accept = app.url(&format!("/invitations/{token}/accept"));
+
+    lock(home).await;
+    lock(target).await;
+    let (status, answer) = call(ada.post(&accept).json(&json!({}))).await;
+    assert_eq!(status, 429, "{answer}");
+    let there = LockoutKey::organization(user, target);
+    let ended = storage
+        .lockouts
+        .clear(LockoutKey::organization(user, home), Cleared::Everything);
+    ended.await.unwrap();
+    let password = json!({ "password": PASSWORD });
+    let (status, answer) = call(browser().post(&accept).json(&password)).await;
+    assert_eq!(status, 401, "{answer}");
+    let kept = storage.lockouts.get_lockout_state(there).await.unwrap();
+    assert!(kept.locked_until.is_some());
+
+    lock(home).await;
+    let ended = storage.lockouts.clear(there, Cleared::Everything);
+    ended.await.unwrap();
+    let (status, answer) = call(ada.post(&accept).json(&json!({}))).await;
+    assert!((200..300).contains(&status), "{status} {answer}");
+    db.cleanup().await;
+}
+
+/// Checking an API key is slow on purpose, and anyone may send one to any
+/// route.
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_api_keys_are_limited_per_address_and_known_ones_go_on() {
+    let Some(db) = database("api_key_flood").await else {
+        return;
+    };
+    let mut settings = behind_proxy(1000);
+    settings["oauthRateLimit"] = json!({ "maxRequests": 3, "windowSeconds": 3600 });
+    let app = spawn(&db, settings).await;
+    let (ada, _) = signup(&app, "ada@example.com", "Acme").await;
+    let created = ada
+        .post(app.url("/organizations/current/api-keys"))
+        .json(&json!({ "name": "ci", "scopes": [] }));
+    let (status, created) = call(created).await;
+    assert_eq!(status, 201, "{created}");
+    let key = created["key"].as_str().unwrap();
+    let (id, secret) = key.rsplit_once('_').unwrap();
+    let anyone = reqwest::Client::new();
+    let ask = |key: String, from: &'static str| {
+        call(
+            anyone
+                .get(app.url("/auth/options"))
+                .bearer_auth(key)
+                .header("x-forwarded-for", from),
+        )
+    };
+    // The first check of a good key counts, the ones after it do not.
+    for _ in 0..6 {
+        let (status, answer) = ask(key.to_string(), "203.0.113.7").await;
+        assert_eq!(status, 200, "{answer}");
+    }
+    let wrong = format!("{id}_{}", secret.chars().rev().collect::<String>());
+    for expected in [401, 401, 429, 429] {
+        let (status, answer) = ask(wrong.clone(), "203.0.113.7").await;
+        assert_eq!(status, expected, "{answer}");
+    }
+    let over = anyone
+        .get(app.url("/auth/options"))
+        .bearer_auth(&wrong)
+        .header("x-forwarded-for", "203.0.113.7");
+    let (status, headers, _) = call_with_headers(over).await;
+    assert!(status == 429 && headers.contains_key("retry-after"));
+    // Wrong ones neither stop the good one nor another address.
+    assert_eq!(ask(key.to_string(), "203.0.113.7").await.0, 200);
+    assert_eq!(ask(wrong, "203.0.113.8").await.0, 401);
+    db.cleanup().await;
+}

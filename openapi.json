@@ -3884,6 +3884,16 @@
               }
             }
           },
+          "403": {
+            "description": "Signed in through an identity provider, which does not decide the account's second factor",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "429": {
             "description": "Too many failed attempts",
             "content": {
@@ -3937,6 +3947,16 @@
           },
           "400": {
             "description": "Wrong code",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Signed in through an identity provider, which does not decide the account's second factor",
             "content": {
               "application/json": {
                 "schema": {
@@ -4009,6 +4029,16 @@
               }
             }
           },
+          "403": {
+            "description": "Signed in through an identity provider, which does not decide the account's second factor",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "429": {
             "description": "Too many failed attempts",
             "content": {
@@ -4072,6 +4102,16 @@
           },
           "401": {
             "description": "Wrong password",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Signed in through an identity provider, which does not decide the account's second factor",
             "content": {
               "application/json": {
                 "schema": {
@@ -4600,7 +4640,7 @@
             }
           },
           "403": {
-            "description": "Called with an API key, or cross-site",
+            "description": "Called with an API key, or cross-site, or signed in through an identity provider that does not keep the password",
             "content": {
               "application/json": {
                 "schema": {
@@ -5426,6 +5466,16 @@
           },
           "403": {
             "description": "Not a member of that organization; with the code `sign_in_again` the session is too old or its sign-ins were ended: accepted after signing in again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "The account is locked in that organization after too many failed sign-ins",
             "content": {
               "application/json": {
                 "schema": {
@@ -7271,6 +7321,16 @@
           },
           "403": {
             "description": "The session is for one organization only; with the code `sign_in_again` the session is too old or its sign-ins were ended: accepted after signing in again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "The account is locked after failed sign-in attempts",
             "content": {
               "application/json": {
                 "schema": {

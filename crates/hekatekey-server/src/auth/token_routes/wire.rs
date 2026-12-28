@@ -538,7 +538,7 @@ pub(super) async fn authenticate_client(
     } else {
         presented.secret.as_str()
     };
-    let scopes = verify_api_key(auth, org_id, client_id, secret)
+    let scopes = verify_api_key(auth, org_id, client_id, secret, None)
         .await
         .map_err(|_| OAuthError::server("client verification", "api key verification failed"))?;
     match scopes {

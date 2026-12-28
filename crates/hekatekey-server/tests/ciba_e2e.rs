@@ -288,6 +288,43 @@ async fn an_approval_follows_its_organization_and_the_session_it_is_given_in() {
     world.db.cleanup().await;
 }
 
+/// A session of another organization approves nothing here while the account
+/// is locked.
+#[tokio::test]
+async fn a_locked_account_approves_nothing_from_another_organization() {
+    use hekatekey_identity::lockout::{Cleared, FailedFactor, LockoutKey, LockoutPolicy};
+    let Some(world) = world("ciba_locked", json!({}), None).await else {
+        return;
+    };
+    let client = ciba_client(&world, "poll", json!({})).await;
+    let form = [("scope", "openid"), ("login_hint", "ada@example.com")];
+    let (status, started) = bc_authorize(&world, &client, &form).await;
+    assert_eq!(status, 200, "{started}");
+    let new = world.user.api.post(world.app.url("/organizations"));
+    let (status, _, moved) = call(new.json(&json!({ "name": "Beta" }))).await;
+    assert_eq!(status, 201, "{moved}");
+    let user: Uuid = moved["user"]["userId"].as_str().unwrap().parse().unwrap();
+
+    let lockouts = world.app.state.storage().lockouts.clone();
+    let key = LockoutKey::deployment(user);
+    for _ in 0..50 {
+        let policy = LockoutPolicy::default();
+        let now = chrono::Utc::now();
+        let failed = lockouts.record_failed_attempt(key, &policy, FailedFactor::Password, now);
+        failed.await.unwrap();
+    }
+    let asked = pending(&world).await;
+    let approval = asked[0]["id"].as_str().unwrap();
+    assert_eq!(asked[0]["stepUpRequired"], true, "{asked:?}");
+    let (status, answer) = inbox_decide(&world, approval, "approve").await;
+    assert_eq!(status, 403, "{answer}");
+
+    lockouts.clear(key, Cleared::Everything).await.unwrap();
+    let (status, answer) = inbox_decide(&world, approval, "approve").await;
+    assert_eq!(status, 200, "{answer}");
+    world.db.cleanup().await;
+}
+
 /// A session that proves no more goes on, but approves nothing: its user signs
 /// in again.
 #[tokio::test]

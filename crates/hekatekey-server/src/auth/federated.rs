@@ -71,6 +71,82 @@ pub(crate) async fn require_direct_sign_in(
     Ok(())
 }
 
+/// `403` for a federated session about to change how the account signs in
+/// everywhere, unless the account is the directory's own: it signs in with
+/// the password of this organization's directory, belongs to no other
+/// organization and does not operate the deployment, so there is nobody else
+/// to protect from the directory.
+pub(crate) async fn require_own_second_factor(
+    state: &HekatekeyState,
+    user: &CurrentUser,
+) -> Result<(), ApiError> {
+    if is_directorys_session(state, user).await? {
+        let organizations = state
+            .orgs
+            .list_organizations_for_user(user.user_id)
+            .await
+            .map_err(|e| crate::internal_error("listing the account's organizations", e))?;
+        let only_here = organizations.iter().all(|org| org.org_id == user.org_id);
+        let admin = &state.storage.admin;
+        let operates = admin.is_platform_admin(user.user_id).await;
+        if only_here
+            && !operates.map_err(|e| crate::internal_error("checking platform operator", e))?
+        {
+            return Ok(());
+        }
+    }
+    require_direct_sign_in(state, user).await
+}
+
+/// `403` for a federated session about to change the account's password,
+/// unless it is kept in this organization's directory, or was and the account
+/// is the directory's own ([`require_own_second_factor`]).
+pub(crate) async fn require_own_password(
+    state: &HekatekeyState,
+    user: &CurrentUser,
+) -> Result<(), ApiError> {
+    use crate::ldap::password::{keeper, Keeper};
+    if !is_directorys_session(state, user).await? {
+        return require_direct_sign_in(state, user).await;
+    }
+    if !matches!(keeper(state, user.user_id).await?, Keeper::Here) {
+        return Ok(());
+    }
+    // A direct sign-in is not open to them: say what is.
+    let refused = |e: ApiError| match e.status() {
+        StatusCode::FORBIDDEN => ApiError::new(
+            StatusCode::FORBIDDEN,
+            "you signed in through your organization's directory, and this account is not its \
+             alone; reset the password by email or ask an administrator",
+        ),
+        _ => e,
+    };
+    let own = require_own_second_factor(state, user).await;
+    own.map_err(refused)
+}
+
+/// Whether the user signed in with the password of the directory their
+/// account comes from, in the organization of that directory.
+async fn is_directorys_session(
+    state: &HekatekeyState,
+    user: &CurrentUser,
+) -> Result<bool, ApiError> {
+    let by_directory = state
+        .provider
+        .oidc
+        .session_authentication(user.session_id)
+        .await
+        .map_err(|e| crate::internal_error("reading the session's authentication", e))?
+        .is_some_and(|authentication| is_by_directory(&authentication.amr));
+    if !by_directory {
+        return Ok(false);
+    }
+    let link = crate::ldap::password::link_of(state, user.user_id)
+        .await
+        .map_err(|e| crate::internal_error("reading the account's directory", e))?;
+    Ok(link.is_some_and(|link| link.org_id == user.org_id))
+}
+
 /// The role a member with `role` acts with in `session_id`: an owner whom an
 /// identity provider vouched for acts as an admin, who chose the provider.
 pub(crate) async fn acting_role(
