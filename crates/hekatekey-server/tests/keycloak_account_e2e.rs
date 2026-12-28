@@ -3,11 +3,15 @@
 //! (`kc_action`, `Constants.java:119`) over real HTTP, as Keycloak answers
 //! them. Skipped without `HEKATEKEY_TEST_DATABASE_URL`.
 
+use hekatekey_identity::broker::ProviderVersion;
+use hekatekey_identity::saml::xmldsig::cert_pem_to_base64_body;
+use hekatekey_identity::signing_key::SealedPrivateKey;
 use hekatekey_server::testing;
 
 use serde_json::{json, Value};
 use testing::oidc::*;
-use testing::{isolated_pool, spawn, App};
+use testing::{isolated_pool, spawn, App, Stored as _};
+use uuid::Uuid;
 
 const REDIRECT: &str = "https://app.example.test/callback";
 
@@ -1027,6 +1031,307 @@ async fn the_account_api_honors_custom_default_audience_and_excludes_resource_to
         .await
         .unwrap();
     assert_eq!(update.status().as_u16(), 401);
+
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_linked_accounts_lists_and_unlinks_with_lockout_guard() {
+    let Some((pool, db)) = isolated_pool("kc_account_linked").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let (user, client_id, secret) = realm(&app, "ada@example.com", "acme").await;
+    let org_id: Uuid = user.org.parse().unwrap();
+    let user_id: Uuid = user.user_id.parse().unwrap();
+
+    // Create enabled OIDC social, enabled SAML, and disabled OIDC providers.
+    let admin_token = user
+        .api
+        .post(app.url("/auth/token"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let http = reqwest::Client::new();
+
+    for payload in [
+        json!({
+            "alias": "google",
+            "displayName": "Google Workspace",
+            "providerId": "google",
+            "enabled": true,
+            "storeToken": true,
+            "config": { "clientId": "g-cid", "clientSecret": "g-sec" }
+        }),
+        json!({
+            "alias": "disabled-idp",
+            "displayName": "Disabled IdP",
+            "providerId": "oidc",
+            "enabled": false,
+            "config": {
+                "clientId": "d-cid",
+                "clientSecret": "d-sec",
+                "authorizationUrl": "https://disabled.example.test/authorize",
+                "tokenUrl": "https://disabled.example.test/token",
+                "jwksUrl": "https://disabled.example.test/jwks",
+                "issuer": "https://disabled.example.test"
+            }
+        }),
+    ] {
+        let created = http
+            .post(app.url("/admin/realms/acme/identity-provider/instances"))
+            .bearer_auth(&admin_token)
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status().as_u16(), 201);
+    }
+
+    let cert = rcgen::generate_simple_self_signed(vec!["saml.example.test".into()]).unwrap();
+    let cert_b64 = cert_pem_to_base64_body(&cert.cert.pem()).unwrap();
+    let saml_created = http
+        .post(app.url("/admin/realms/acme/identity-provider/instances"))
+        .bearer_auth(&admin_token)
+        .json(&json!({
+            "alias": "okta-saml",
+            "displayName": "Okta SAML",
+            "providerId": "saml",
+            "enabled": true,
+            "config": {
+                "idpEntityId": "https://saml.example.test/okta",
+                "singleSignOnServiceUrl": "https://saml.example.test/okta/sso",
+                "signingCertificate": cert_b64
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saml_created.status().as_u16(), 201);
+
+    // Link Google (OIDC), disabled-idp (OIDC), and attach a sealed broker token on Google.
+    let storage = db.storage();
+    let google = storage
+        .identity_providers
+        .get_by_alias(org_id, "google")
+        .await
+        .unwrap()
+        .unwrap();
+    let google_link = storage
+        .broker_identities
+        .link(
+            user_id,
+            org_id,
+            ProviderVersion {
+                id: google.id,
+                updated_at: google.updated_at,
+            },
+            "google-sub-ada",
+            Some("ada@gmail.com"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let sealed = SealedPrivateKey {
+        kek_id: "test-kek".into(),
+        wrapped_dek: vec![1; 32],
+        dek_nonce: vec![2; 12],
+        ciphertext: vec![3; 32],
+        nonce: vec![4; 12],
+    };
+    assert!(storage
+        .broker_tokens
+        .put(
+            ProviderVersion {
+                id: google.id,
+                updated_at: google.updated_at,
+            },
+            google_link.id,
+            &sealed,
+        )
+        .await
+        .unwrap());
+
+    let disabled = storage
+        .identity_providers
+        .get_by_alias(org_id, "disabled-idp")
+        .await
+        .unwrap()
+        .unwrap();
+    storage
+        .broker_identities
+        .link(
+            user_id,
+            org_id,
+            ProviderVersion {
+                id: disabled.id,
+                updated_at: disabled.updated_at,
+            },
+            "disabled-sub-ada",
+            Some("ada@disabled.example"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Obtain a direct Account API access token for Ada.
+    let token = access_token(&app, "acme", &user, (&client_id, &secret)).await;
+
+    // 1. GET /linked-accounts without `linked` lists all enabled providers (omitting disabled-idp).
+    let (status, all) = get_json(&account(&app, "acme", "/linked-accounts"), &token).await;
+    assert_eq!(status, 200, "{all}");
+    assert_eq!(
+        all,
+        json!([
+            {
+                "connected": true,
+                "social": true,
+                "providerAlias": "google",
+                "providerName": "google",
+                "displayName": "Google Workspace",
+                "linkedUsername": "ada@gmail.com"
+            },
+            {
+                "connected": false,
+                "social": false,
+                "providerAlias": "okta-saml",
+                "providerName": "okta-saml",
+                "displayName": "Okta SAML"
+            }
+        ])
+    );
+
+    // 2. Filtering by linked=true, linked=false, search, and pagination.
+    let (status, only_linked) = get_json(
+        &account(&app, "acme", "/linked-accounts?linked=true"),
+        &token,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(only_linked.as_array().unwrap().len(), 1);
+    assert_eq!(only_linked[0]["providerAlias"], "google");
+
+    let (status, available) = get_json(
+        &account(&app, "acme", "/linked-accounts?linked=false&search=*SAML*"),
+        &token,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(available.as_array().unwrap().len(), 1);
+    assert_eq!(available[0]["providerAlias"], "okta-saml");
+
+    let (status, bad_query) = get_json(
+        &account(&app, "acme", "/linked-accounts?linked=invalid"),
+        &token,
+    )
+    .await;
+    assert_eq!(status, 400, "{bad_query}");
+
+    // 3. DELETE unknown or unlinked provider returns 400 with Keycloak message keys.
+    let unknown = http
+        .delete(account(&app, "acme", "/linked-accounts/no-such-idp"))
+        .bearer_auth(&token)
+        .header("accept", "application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status().as_u16(), 400);
+    assert_eq!(
+        unknown.json::<Value>().await.unwrap()["error"],
+        "identityProviderNotFoundMessage"
+    );
+
+    let unlinked = http
+        .delete(account(&app, "acme", "/linked-accounts/okta-saml"))
+        .bearer_auth(&token)
+        .header("accept", "application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unlinked.status().as_u16(), 400);
+    assert_eq!(
+        unlinked.json::<Value>().await.unwrap()["error"],
+        "federatedIdentityNotActiveMessage"
+    );
+
+    // 4. Remove Ada's password: only Google (enabled) and disabled-idp (disabled) remain.
+    //    Unlinking Google MUST be refused so Ada cannot lock herself out.
+    storage
+        .credentials
+        .delete_password_hash(user_id)
+        .await
+        .unwrap();
+    let last_provider = http
+        .delete(account(&app, "acme", "/linked-accounts/google"))
+        .bearer_auth(&token)
+        .header("accept", "application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(last_provider.status().as_u16(), 400);
+    assert_eq!(
+        last_provider.json::<Value>().await.unwrap()["error"],
+        "federatedIdentityRemovingLastProviderMessage"
+    );
+
+    // 5. Link okta-saml (enabled) as a second viable factor: now unlinking Google succeeds (204)
+    //    and clears the stored broker token.
+    let saml = storage
+        .saml
+        .get_provider_by_alias(org_id, "okta-saml")
+        .await
+        .unwrap()
+        .unwrap();
+    storage
+        .saml_identities
+        .link(
+            user_id,
+            org_id,
+            ProviderVersion {
+                id: saml.id,
+                updated_at: saml.updated_at,
+            },
+            "saml-ada",
+            Some("ada@okta.example"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let removed = http
+        .delete(account(&app, "acme", "/linked-accounts/google"))
+        .bearer_auth(&token)
+        .header("accept", "application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status().as_u16(), 204);
+    assert!(storage
+        .broker_tokens
+        .get(org_id, user_id, google.id)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Now okta-saml is the sole enabled factor, so unlinking it is refused.
+    let last_saml = http
+        .delete(account(&app, "acme", "/linked-accounts/okta-saml"))
+        .bearer_auth(&token)
+        .header("accept", "application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(last_saml.status().as_u16(), 400);
+    assert_eq!(
+        last_saml.json::<Value>().await.unwrap()["error"],
+        "federatedIdentityRemovingLastProviderMessage"
+    );
 
     db.cleanup().await;
 }

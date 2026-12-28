@@ -29,6 +29,7 @@ use hekatekey_identity::rules::OrgRuleViolation;
 use hekatekey_identity::scim::store::ScimStore;
 use hekatekey_identity::session::{NewSession, Proof, SessionLimits, SessionStore};
 use hekatekey_identity::signing_key::SigningKeyStore;
+use hekatekey_identity::ssf::store::SsfStore;
 use hekatekey_identity::storage::{
     AdminStorage, AuthorizationStorage, FederatedIdentityStore, InitialAccessTokenStore,
     JwtReplayStore, MfaChallengeStorage, OAuthClientStorage, OidcStore, Provisioner,
@@ -56,6 +57,7 @@ pub mod password_reset;
 pub mod provision;
 pub mod required_actions;
 pub mod saml;
+pub mod ssf_streams;
 pub mod tokens;
 pub mod webauthn;
 
@@ -297,6 +299,27 @@ macro_rules! member_name_contract {
             member_names::an_account_shared_with_another_organization_keeps_its_email,
             member_names::a_password_only_its_organization_may_set_is_replaced_with_its_history,
             member_names::an_owners_email_and_password_are_changed_by_owners_only,
+        }
+    };
+}
+
+/// What the [`ssf_streams`] scenarios use.
+#[derive(Clone)]
+pub struct SsfStores {
+    pub orgs: Arc<dyn OrganizationStore>,
+    pub ssf: Arc<dyn SsfStore>,
+}
+
+/// [`identity_contract!`] for a backend that has an `SsfStore`; `$open`
+/// returns [`SsfStores`].
+#[macro_export]
+macro_rules! ssf_stream_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            ssf_streams::a_receiver_never_resumes_a_stream_an_administrator_stopped,
+            ssf_streams::a_receiver_and_an_administrator_at_once_leave_the_stream_stopped,
+            ssf_streams::a_stream_names_a_bounded_number_of_subjects,
+            ssf_streams::subjects_added_at_once_stay_within_the_limit,
         }
     };
 }

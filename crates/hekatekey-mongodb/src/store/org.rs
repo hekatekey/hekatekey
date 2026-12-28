@@ -24,9 +24,9 @@ use uuid::Uuid;
 
 use super::oidc::org_slug_value;
 use super::{
-    of_one_moment, owners, password_reset, session, BROKER_LINKS, FEDERATED_IDENTITIES,
-    GROUP_MEMBERS, KEYCLOAK_ROLE_MAPPINGS, MEMBERSHIPS, ORGANIZATIONS, SAML_LINKS, SCIM_USERS,
-    USERS, USER_ATTRIBUTES,
+    of_one_moment, owners, password_reset, required_actions, session, BROKER_LINKS,
+    FEDERATED_IDENTITIES, GROUP_MEMBERS, KEYCLOAK_ROLE_MAPPINGS, MEMBERSHIPS,
+    MEMBER_REQUIRED_ACTIONS, ORGANIZATIONS, SAML_LINKS, SCIM_USERS, USERS, USER_ATTRIBUTES,
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
@@ -355,6 +355,7 @@ pub(crate) async fn create_member(
     };
     let already = || Error::Database("the account is a member already".into());
     tx.insert_new(MEMBERSHIPS, document, already).await?;
+    required_actions::demand_defaults(tx, org_id, user_id).await?;
     Ok(membership)
 }
 
@@ -402,7 +403,8 @@ async fn end_membership(
             .await?;
         tx.delete(SCIM_USERS, own.clone()).await?;
     }
-    tx.delete(USER_ATTRIBUTES, own).await?;
+    tx.delete(USER_ATTRIBUTES, own.clone()).await?;
+    tx.delete(MEMBER_REQUIRED_ACTIONS, own).await?;
     for collection in [FEDERATED_IDENTITIES, BROKER_LINKS, SAML_LINKS] {
         tx.delete(collection, of_member.clone()).await?;
     }

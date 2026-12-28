@@ -527,6 +527,55 @@ async fn a_metadata_document_client_is_fetched_validated_and_cached() {
     db.cleanup().await;
 }
 
+/// CORS on a client endpoint uses the client the endpoint authenticated:
+/// the document is fetched once per request, and a rate-limited request
+/// fetches nothing and is not readable cross-origin.
+#[tokio::test(flavor = "multi_thread")]
+async fn cors_never_fetches_a_metadata_document_for_a_refused_request() {
+    let Some((pool, db)) = isolated_pool("cimd_cors").await else {
+        return;
+    };
+    let web = TestHttps::start().await;
+    let url = web.url("/client.json");
+    web.set(
+        "/client.json",
+        Route::json(&document(&url)).with_header("cache-control", "no-store"),
+    );
+    let mut settings = cimd_settings();
+    settings["oauthRateLimit"] = json!({ "maxRequests": 2, "windowSeconds": 300 });
+    let app = spawn_with_fetcher(&pool, settings, web.fetcher()).await;
+    let revoke = || {
+        reqwest::Client::new()
+            .post(app.url("/oauth/revoke"))
+            .header("origin", "https://app.example.com")
+            .form(&[("token", "anything"), ("client_id", url.as_str())])
+    };
+    for expected_hits in [1, 2] {
+        let (status, headers, body) = call(revoke()).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            headers
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://app.example.com")
+        );
+        assert_eq!(
+            web.hits("/client.json"),
+            expected_hits,
+            "one fetch per request"
+        );
+    }
+    let (status, headers, _) = call(revoke()).await;
+    assert_eq!(status, 429);
+    assert!(headers.get("access-control-allow-origin").is_none());
+    assert_eq!(
+        web.hits("/client.json"),
+        2,
+        "nothing fetched for a refused request"
+    );
+    db.cleanup().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_metadata_documents_sector_must_list_its_redirect_uris() {
     let Some((pool, db)) = isolated_pool("cimd_sector").await else {

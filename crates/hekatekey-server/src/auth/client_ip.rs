@@ -33,8 +33,8 @@ pub use hekatekey_identity::proxy::{Cidr, TrustedProxies};
 pub const FORWARDED_FOR: &str = "x-forwarded-for";
 
 /// An address as a proxy writes it: bare, `[v6]:port` or `v4:port`.
-fn parse_entry(entry: &str) -> Option<IpAddr> {
-    let entry = entry.trim();
+fn parse_entry(entry: &[u8]) -> Option<IpAddr> {
+    let entry = std::str::from_utf8(entry).ok()?.trim();
     entry
         .parse::<IpAddr>()
         .ok()
@@ -50,12 +50,13 @@ pub fn client_ip(peer: SocketAddr, headers: &HeaderMap, trusted: &TrustedProxies
     if trusted.is_empty() || !trusted.contains(peer) {
         return peer;
     }
-    // Several header lines are one list, in order (RFC 9110 §5.3).
-    let entries: Vec<&str> = headers
+    // Several header lines are one list, in order (RFC 9110 §5.3). Split as
+    // bytes: a line is never skipped for what the client wrote in it, since
+    // what our proxy appended is on the same line.
+    let entries: Vec<&[u8]> = headers
         .get_all(FORWARDED_FOR)
         .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
         .collect();
     let mut last_trusted = peer;
     for entry in entries.iter().rev() {
@@ -127,6 +128,26 @@ mod tests {
             client_ip(peer("10.0.0.3"), &map, &trusted("10.0.0.0/8")),
             ip("203.0.113.50"),
             "never the leftmost, client-written entry"
+        );
+    }
+
+    #[test]
+    fn bytes_that_are_not_text_do_not_hide_what_the_proxy_appended() {
+        let mut map = headers(&["192.0.2.66"]);
+        let line = HeaderValue::from_bytes(b"\x80\xff, 203.0.113.50").unwrap();
+        map.append(FORWARDED_FOR, line);
+        assert_eq!(
+            client_ip(peer("10.0.0.3"), &map, &trusted("10.0.0.0/8")),
+            ip("203.0.113.50")
+        );
+
+        // On its own such an entry ends the walk, like any other garbage.
+        let mut map = headers(&["192.0.2.66"]);
+        let line = HeaderValue::from_bytes(b"\x80, 10.0.0.2").unwrap();
+        map.append(FORWARDED_FOR, line);
+        assert_eq!(
+            client_ip(peer("10.0.0.3"), &map, &trusted("10.0.0.0/8")),
+            ip("10.0.0.2")
         );
     }
 

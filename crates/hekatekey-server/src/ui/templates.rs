@@ -1180,6 +1180,20 @@ mod tests {
         validate_override(&[], ("base.html", good)).unwrap();
     }
 
+    #[test]
+    fn required_action_keeps_the_built_in_layout() {
+        let base = r#"<!doctype html><html><body>CUSTOM_LAYOUT {{ totp.secret }}<main>{% block content %}{% endblock %}</main></body></html>"#;
+        let layer = vec![("base.html".to_string(), base.to_string())];
+        let env = environment(&[&layer]).unwrap();
+        assert!(!env.customizes(Page::RequiredAction));
+        let mut ctx = fixture_context(Page::Login);
+        ctx["action"] = json!({ "alias": "UPDATE_PASSWORD", "initiated": true, "deleted": false });
+        ctx["totp"] = json!({ "secret": "JBSWY3DPEHPK3PXP" });
+        let html = serve(&env, Page::RequiredAction, &ctx).unwrap();
+        assert!(!html.contains("CUSTOM_LAYOUT"));
+        assert!(!html.contains("JBSWY3DPEHPK3PXP"));
+    }
+
     /// The sign-in page with `form` in it, as one layer of overrides.
     fn login_layer(form: &str) -> Overrides {
         let source =

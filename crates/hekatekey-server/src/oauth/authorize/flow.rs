@@ -549,6 +549,29 @@ pub(crate) async fn advance(
     if let Some(org) = identity.federated_org {
         choices.retain(|choice| choice.id == org);
     }
+    let requested = request.organization.clone();
+    if flow.client.source == hekatekey_identity::oauth_client::ClientSource::MetadataDocument {
+        if let Some(req_org) = requested.as_ref().and_then(|req| req.org_id) {
+            if !crate::clients::metadata_document_permitted_for_org(state, &flow.client, req_org)
+                .await?
+            {
+                return Err(error(
+                    flow,
+                    "access_denied",
+                    "client ID metadata documents from this host are not accepted by this organization",
+                ));
+            }
+        }
+        let had_memberships = !choices.is_empty();
+        choices = filter_metadata_document_orgs(state, &flow.client, choices).await?;
+        if choices.is_empty() && had_memberships {
+            return Err(error(
+                flow,
+                "access_denied",
+                "client ID metadata documents from this host are not accepted by this organization",
+            ));
+        }
+    }
     if choices.is_empty() {
         return Err(error(
             flow,
@@ -562,7 +585,6 @@ pub(crate) async fn advance(
         .interaction
         .as_ref()
         .and_then(|i| i.state.organization_id);
-    let requested = request.organization.clone();
     let org_id = if let Some(org) = picked.filter(|org| eligible(*org)) {
         org
     } else if let Some(requested) = &requested {
@@ -609,6 +631,16 @@ pub(crate) async fn advance(
             not_member: false,
         });
     };
+
+    // Re-check per-organization metadata document domain policy once the
+    // target organization is selected.
+    if !crate::clients::metadata_document_permitted_for_org(state, &flow.client, org_id).await? {
+        return Err(error(
+            flow,
+            "access_denied",
+            "client ID metadata documents from this host are not accepted by this organization",
+        ));
+    }
 
     // Enforce the target organization's FAPI 2.0 profile when stricter than
     // what was validated before organization selection (e.g. CIMD or
@@ -707,6 +739,21 @@ pub(crate) async fn advance(
                 }
                 return Ok(Step::Login);
             }
+            // It signs in here as any other sign-in does.
+            let user_id = identity.user_id;
+            // Clients renew silently all the time: that is no attempt to record.
+            let locked = if prompt_none {
+                login_hardening::is_account_locked(state, user_id, Some(org_id)).await?
+            } else {
+                login_hardening::is_locked_at(state, user_id, org_id, client_ctx).await?
+            };
+            if locked {
+                return Err(error(
+                    flow,
+                    "access_denied",
+                    "the user cannot sign in to this organization now",
+                ));
+            }
         }
     }
 
@@ -769,10 +816,9 @@ pub(crate) async fn advance(
         false => login_hardening::Locks::Any,
     };
     if identity.fresh
-        && flow
-            .interaction
-            .as_ref()
-            .is_some_and(|i| i.state.session_id.is_none())
+        && session_here(state, flow, identity.user_id, org_id)
+            .await?
+            .is_none()
         && login_hardening::is_held_at(state, identity.user_id, org_id, locks, client_ctx).await?
     {
         return Err(error(
@@ -1097,6 +1143,25 @@ pub(crate) async fn eligible_organizations(
         .collect())
 }
 
+/// Retain only organizations whose metadata document domain policy permits
+/// `client`.
+async fn filter_metadata_document_orgs(
+    state: &HekatekeyState,
+    client: &OAuthClient,
+    choices: Vec<OrganizationChoice>,
+) -> Result<Vec<OrganizationChoice>, ApiError> {
+    if client.source != hekatekey_identity::oauth_client::ClientSource::MetadataDocument {
+        return Ok(choices);
+    }
+    let mut allowed = Vec::with_capacity(choices.len());
+    for choice in choices {
+        if crate::clients::metadata_document_permitted_for_org(state, client, choice.id).await? {
+            allowed.push(choice);
+        }
+    }
+    Ok(allowed)
+}
+
 /// The `organizations` claim for `user_id` at `client`: the organizations
 /// the user may authorize this client in (see
 /// `hekatekey_identity::oidc::ORGANIZATIONS`).
@@ -1108,6 +1173,7 @@ pub(crate) async fn organizations_claim(
     let policy = super::super::resources::client_policy(state, client).await?;
     let only_org = client.org_id.filter(|_| !policy.all_organizations);
     let choices = eligible_organizations(state, user_id, only_org).await?;
+    let choices = filter_metadata_document_orgs(state, client, choices).await?;
     Ok(hekatekey_identity::oidc::organizations_claim(
         choices
             .into_iter()
@@ -1195,6 +1261,24 @@ pub(super) enum Established {
     Ended,
 }
 
+/// The session this interaction already started for the user in `org_id`. One
+/// in another organization, chosen before, is not: the sign-in goes on here.
+async fn session_here(
+    state: &HekatekeyState,
+    flow: &Flow,
+    user_id: Uuid,
+    org_id: Uuid,
+) -> Result<Option<Uuid>, ApiError> {
+    let started = flow.interaction.as_ref().and_then(|i| i.state.session_id);
+    let Some(session_id) = started else {
+        return Ok(None);
+    };
+    let session = super::super::interaction::session_by_id(state, session_id).await?;
+    Ok(session
+        .filter(|session| session.user_id == user_id && session.org_id == org_id)
+        .map(|_| session_id))
+}
+
 /// The session for (`identity`, `org_id`): the browser's current one when it
 /// fits, else a new one (the previous revoked).
 pub(super) async fn establish_session(
@@ -1204,13 +1288,8 @@ pub(super) async fn establish_session(
     identity: &Identity,
     org_id: Uuid,
 ) -> Result<Established, Rejection> {
-    // Already established by this interaction for this organization.
-    if let Some(existing) = flow.interaction.as_ref().and_then(|i| i.state.session_id) {
-        if let Some(session) = super::super::interaction::session_by_id(state, existing).await? {
-            if session.user_id == identity.user_id && session.org_id == org_id {
-                return Ok(Established::Session(existing));
-            }
-        }
+    if let Some(existing) = session_here(state, flow, identity.user_id, org_id).await? {
+        return Ok(Established::Session(existing));
     }
     if !identity.fresh {
         if let Some(session) = &flow.browser {

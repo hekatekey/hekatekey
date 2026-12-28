@@ -14,11 +14,10 @@
 //!
 //! The token, pushed authorization request, device authorization, UserInfo,
 //! introspection and revocation endpoints answer an origin **allowed for the client the
-//! request is from**: the origins of its registered `http(s)` redirect
-//! URIs, and the `webOrigins` of its provider policy. The client is the
-//! one the request names — `client_id`, HTTP Basic or a client assertion's
-//! `sub` — and the endpoint itself authenticates it as always; the CORS decision only
-//! decides whether the page may read the answer. The allowed origin is
+//! request authenticated as**: the origins of its registered `http(s)` redirect
+//! URIs, and the `webOrigins` of its provider policy. Rejected or rate-limited
+//! requests that did not authenticate a client never trigger a client lookup
+//! or metadata document fetch. The allowed origin is
 //! echoed (`Vary: Origin`) with `Access-Control-Expose-Headers` for
 //! `DPoP-Nonce` and `WWW-Authenticate`. No cookies are involved, so
 //! `Access-Control-Allow-Credentials` is never sent.
@@ -50,17 +49,33 @@
 //! sends no cookie there for a page of another origin. The Account API takes
 //! no cookie, and sends it.
 
-use axum::body::{Body, Bytes};
+use std::sync::{Arc, Mutex};
+
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use base64::Engine;
+use hekatekey_identity::oauth_client::OAuthClient;
 
 use crate::keycloak::oidc::is_admin_api;
 use crate::keycloak::Realm;
-use crate::oauth::params::Params;
 use crate::state::HekatekeyState;
+
+tokio::task_local! {
+    /// OAuth client authenticated by the current request's endpoint handler.
+    static AUTHENTICATED_CLIENT: Arc<Mutex<Option<OAuthClient>>>;
+}
+
+/// Record the authenticated OAuth client for the in-flight request so the
+/// CORS middleware can check its allowed origins without repeating lookups
+/// or performing lookups on rejected requests.
+pub(crate) fn record_authenticated_client(client: &OAuthClient) {
+    let _ = AUTHENTICATED_CLIENT.try_with(|slot| {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(client.clone());
+        }
+    });
+}
 
 /// The headers a page may send.
 const ALLOW_HEADERS: &str = "authorization, content-type, dpop";
@@ -70,9 +85,6 @@ const API_METHODS: &str = "GET, POST, PUT, DELETE, OPTIONS";
 
 /// How long a browser may cache a preflight.
 const PREFLIGHT_MAX_AGE: &str = "600";
-
-/// Largest body read to find the client (the router's own limit).
-const MAX_BODY: usize = 1024 * 1024;
 
 /// Which CORS a path gets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,15 +142,12 @@ fn origin_of(uri: &str) -> Option<String> {
     canonical_origin(&origin)
 }
 
-/// Whether `origin` may read answers to `client_id`'s requests.
-pub(crate) async fn origin_allowed_for(
+/// Whether `origin` may read answers to `client`'s requests.
+async fn origin_allowed_for_client(
     state: &HekatekeyState,
-    client_id: &str,
+    client: &OAuthClient,
     origin: &str,
 ) -> bool {
-    let Ok(client) = crate::clients::lookup_client(state, client_id, None).await else {
-        return false;
-    };
     if client
         .metadata
         .redirect_uris
@@ -148,7 +157,7 @@ pub(crate) async fn origin_allowed_for(
     {
         return true;
     }
-    crate::oauth::resources::client_policy(state, &client)
+    crate::oauth::resources::client_policy(state, client)
         .await
         .is_ok_and(|policy| {
             policy
@@ -156,6 +165,18 @@ pub(crate) async fn origin_allowed_for(
                 .iter()
                 .any(|allowed| allowed.eq_ignore_ascii_case(origin))
         })
+}
+
+/// Whether `origin` may read answers to `client_id`'s requests.
+pub(crate) async fn origin_allowed_for(
+    state: &HekatekeyState,
+    client_id: &str,
+    origin: &str,
+) -> bool {
+    let Ok(client) = crate::clients::lookup_client(state, client_id, None).await else {
+        return false;
+    };
+    origin_allowed_for_client(state, &client, origin).await
 }
 
 /// Under a Keycloak realm, `Access-Control-Allow-Credentials: true` with
@@ -167,40 +188,6 @@ fn keycloak_credentials(headers: &mut HeaderMap) {
     if crate::keycloak::current().is_some() {
         insert(headers, header::ACCESS_CONTROL_ALLOW_CREDENTIALS, "true");
     }
-}
-
-/// The `client_id` a JWT names in its (unverified) payload.
-fn jwt_claim(token: &str, claim: &str) -> Option<String> {
-    let payload = token.split('.').nth(1)?;
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload)
-        .ok()?;
-    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    claims.get(claim)?.as_str().map(str::to_string)
-}
-
-/// The client a client-endpoint request is from, as it names itself.
-fn named_client(headers: &HeaderMap, body: &[u8]) -> Option<String> {
-    let form = Params::parse(body);
-    let authorization = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split_once(' '));
-    if let Some((scheme, encoded)) = authorization {
-        if scheme.eq_ignore_ascii_case("basic") {
-            let decoded = base64::engine::general_purpose::STANDARD
-                .decode(encoded.trim())
-                .ok()?;
-            let decoded = String::from_utf8(decoded).ok()?;
-            let (id, _) = decoded.split_once(':')?;
-            return crate::auth::token_routes::form_decode(id);
-        }
-    }
-    if let Ok(Some(id)) = form.get("client_id") {
-        return Some(id.to_string());
-    }
-    let assertion = form.get("client_assertion").ok().flatten()?;
-    jwt_claim(assertion, "sub")
 }
 
 fn insert(headers: &mut HeaderMap, name: header::HeaderName, value: &str) {
@@ -233,7 +220,7 @@ async fn client_preflight(state: &HekatekeyState, origin: &str, methods: &'stati
 }
 
 /// Let a page of `origin` read `response` if `client`, whose request it was,
-/// allows it.
+/// allows it. Skips client lookups on rate-limited responses.
 async fn allow_client(
     state: &HekatekeyState,
     response: &mut Response,
@@ -242,11 +229,58 @@ async fn allow_client(
 ) {
     let headers = response.headers_mut();
     vary_origin(headers);
+    if response.status() == StatusCode::TOO_MANY_REQUESTS {
+        return;
+    }
     let (Some(origin), Some(client)) = (canonical_origin(origin), client) else {
         return;
     };
     if origin_allowed_for(state, &client, &origin).await {
-        readable_by(headers, &origin);
+        readable_by(response.headers_mut(), &origin);
+    }
+}
+
+/// Let a page of `origin` read a client-endpoint `response` using only the
+/// client already authenticated by the handler (never triggering DB/CIMD
+/// lookups on rate-limited or unauthenticated rejected responses).
+async fn allow_authenticated_client(
+    state: &HekatekeyState,
+    response: &mut Response,
+    origin: &str,
+    client: Option<&OAuthClient>,
+    had_dpop: bool,
+) {
+    vary_origin(response.headers_mut());
+    let status = response.status();
+    if status == StatusCode::TOO_MANY_REQUESTS
+        || status == StatusCode::UNAUTHORIZED
+        || status.is_server_error()
+    {
+        return;
+    }
+    let Some(origin) = canonical_origin(origin) else {
+        return;
+    };
+    if let Some(client) = client {
+        if origin_allowed_for_client(state, client, &origin).await {
+            readable_by(response.headers_mut(), &origin);
+        }
+        return;
+    }
+    // A DPoP nonce challenge (`400 use_dpop_nonce`) happens before client
+    // authentication; allow registered browser origins to read `DPoP-Nonce`
+    // without resolving or fetching unverified client identifiers.
+    if status == StatusCode::BAD_REQUEST
+        && had_dpop
+        && response.headers().contains_key("dpop-nonce")
+        && state
+            .provider
+            .oidc
+            .origin_is_registered(&origin)
+            .await
+            .unwrap_or(false)
+    {
+        readable_by(response.headers_mut(), &origin);
     }
 }
 
@@ -335,7 +369,9 @@ async fn allow_api(state: &HekatekeyState, request: &HeaderMap, response: &mut R
     let (Some(client), Some(origin)) = (client, origin) else {
         return false;
     };
-    if response.status() == StatusCode::UNAUTHORIZED {
+    if response.status() == StatusCode::UNAUTHORIZED
+        || response.status() == StatusCode::TOO_MANY_REQUESTS
+    {
         return false;
     }
     let decision = origin_allowed_for(state, &client.client_id, &origin);
@@ -448,15 +484,20 @@ pub async fn middleware(
             response
         }
         (Kind::Client { .. }, false) => {
-            let (parts, body) = request.into_parts();
-            let bytes: Bytes = match axum::body::to_bytes(body, MAX_BODY).await {
-                Ok(bytes) => bytes,
-                Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
-            };
-            let client = named_client(&parts.headers, &bytes);
-            let request = Request::from_parts(parts, Body::from(bytes));
-            let mut response = next.run(request).await;
-            allow_client(&state, &mut response, &origin, client).await;
+            let had_dpop = request.headers().contains_key("dpop");
+            let slot = Arc::new(Mutex::new(None));
+            let mut response = AUTHENTICATED_CLIENT
+                .scope(slot.clone(), next.run(request))
+                .await;
+            let authenticated = slot.lock().ok().and_then(|mut guard| guard.take());
+            allow_authenticated_client(
+                &state,
+                &mut response,
+                &origin,
+                authenticated.as_ref(),
+                had_dpop,
+            )
+            .await;
             response
         }
     }

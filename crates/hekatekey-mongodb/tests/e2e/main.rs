@@ -9,6 +9,7 @@ mod keycloak;
 mod logout;
 mod oidc;
 mod refresh;
+mod required_actions;
 mod saml;
 mod scim;
 mod sessions;

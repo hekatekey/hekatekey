@@ -163,6 +163,23 @@ pub struct ClientContext {
 }
 
 impl ClientContext {
+    /// That of a request with `headers` on a connection from `peer`.
+    pub(crate) async fn at(
+        state: &HekatekeyState,
+        peer: SocketAddr,
+        headers: &HeaderMap,
+    ) -> Result<Self, ApiError> {
+        let settings = state.global_settings().await?;
+        Ok(ClientContext {
+            ip: Some(client_ip(
+                peer,
+                headers,
+                &settings.hardening.trusted_proxies,
+            )),
+            user_agent: user_agent(headers),
+        })
+    }
+
     pub(crate) fn ip_string(&self) -> Option<String> {
         self.ip.map(|ip| ip.to_canonical().to_string())
     }
@@ -186,24 +203,19 @@ impl FromRequestParts<HekatekeyState> for ClientContext {
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|ConnectInfo(peer)| *peer);
-        let ip = match peer {
-            Some(peer) => {
-                let settings = state.global_settings().await?;
-                Some(client_ip(
-                    peer,
-                    &parts.headers,
-                    &settings.hardening.trusted_proxies,
-                ))
-            }
-            None => None,
-        };
-        let user_agent = parts
-            .headers
-            .get(header::USER_AGENT)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string);
-        Ok(ClientContext { ip, user_agent })
+        match peer {
+            Some(peer) => ClientContext::at(state, peer, &parts.headers).await,
+            None => Ok(ClientContext {
+                ip: None,
+                user_agent: user_agent(&parts.headers),
+            }),
+        }
     }
+}
+
+fn user_agent(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(header::USER_AGENT)?;
+    value.to_str().ok().map(str::to_string)
 }
 
 // ── rate limit ───────────────────────────────────────────────────────────
@@ -573,6 +585,56 @@ async fn has_lock(
     Ok(false)
 }
 
+/// Whether `user_id` is locked for the sign-in that starts in an organization
+/// they are joining: `org_id`, or a new one. The locks are the ones that hold
+/// for a member of it, what they left there before included, not those of the
+/// organizations they come from. Recorded as [`is_locked_at`] does.
+pub(crate) async fn is_locked_on_joining(
+    auth: &HekatekeyState,
+    user_id: Uuid,
+    org_id: Option<Uuid>,
+    client: &ClientContext,
+) -> Result<bool, ApiError> {
+    let mut keys = Vec::new();
+    if auth.global_settings().await?.hardening.lockout.is_some() {
+        keys.push(LockoutKey::deployment(user_id));
+    }
+    if let Some(org_id) = org_id {
+        let settings = auth.org_settings(org_id).await?;
+        if settings
+            .brute_force
+            .as_ref()
+            .is_some_and(|own| own.policy().is_some())
+        {
+            keys.push(LockoutKey::organization(user_id, org_id));
+        }
+    }
+    for key in keys {
+        let state = auth.hardening.lockouts.get_lockout_state(key).await;
+        let state = state.map_err(|e| internal_error("reading the account lockout", e))?;
+        if state.permanent || is_locked(&state, Utc::now()) {
+            record_locked(auth, user_id, org_id, client).await;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Record that a lock refused a sign-in whose credentials were right.
+async fn record_locked(
+    auth: &HekatekeyState,
+    user_id: Uuid,
+    org_id: Option<Uuid>,
+    client: &ClientContext,
+) {
+    let event = client
+        .event(AuditEventType::LoginFailed)
+        .maybe_org(org_id)
+        .target_user(user_id)
+        .metadata(serde_json::json!({ "reason": "locked", "credentialsMatched": true }));
+    record(auth, event).await;
+}
+
 /// End what a forgotten password locked, everywhere, once its owner set
 /// another. A permanent lock is an administrator's to end, and wrong second
 /// factors still count.
@@ -710,15 +772,7 @@ pub(crate) async fn is_held_at(
 ) -> Result<bool, ApiError> {
     let locked = has_lock(auth, user_id, Some(org_id), locks).await?;
     if locked {
-        record(
-            auth,
-            client
-                .event(AuditEventType::LoginFailed)
-                .org(org_id)
-                .target_user(user_id)
-                .metadata(serde_json::json!({ "reason": "locked", "credentialsMatched": true })),
-        )
-        .await;
+        record_locked(auth, user_id, Some(org_id), client).await;
     }
     Ok(locked)
 }

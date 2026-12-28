@@ -184,14 +184,17 @@ impl IdentityProvider {
             return false;
         }
         let same_issuer = same_issuer(&self.issuer_url, &update.issuer_url);
+        let same_endpoints =
+            self.jwks_uri == update.jwks_uri && self.token_endpoint == update.token_endpoint;
         if preset == ProviderPreset::Microsoft {
-            return microsoft::same_cloud(&self.issuer_url, &update.issuer_url);
+            return microsoft::same_cloud(&self.issuer_url, &update.issuer_url) && same_endpoints;
         }
         if preset.signs_id_tokens() {
-            return same_issuer;
+            return same_issuer && same_endpoints;
         }
         // Whoever answers there says who the user is, whatever the issuer.
         same_issuer
+            && self.token_endpoint == update.token_endpoint
             && self.userinfo_endpoint == update.userinfo_endpoint
             && self.settings.same_place(&update.settings)
             && self.settings.claims.subject == update.settings.claims.subject
@@ -883,6 +886,11 @@ pub fn verify_upstream_id_token(
         ));
     }
     let azp = claims.get("azp");
+    if aud.len() > 1 && azp.is_none() {
+        return Err(BrokerError::InvalidClaims(
+            "multi-audience ID token must include authorized party (azp)".into(),
+        ));
+    }
     if azp.is_some_and(|azp| azp.as_str() != Some(expected_client_id)) {
         return Err(BrokerError::InvalidClaims(
             "authorized party (azp) does not match client_id".into(),

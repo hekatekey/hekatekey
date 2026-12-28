@@ -92,7 +92,10 @@ Owners and admins of an organization (and platform operators):
   `{"status": "paused" | "disabled" | "enabled", "reason": "..."}` — the
   transmitter pausing or disabling a misbehaving receiver's stream. The
   receiver is told with a stream-updated event, sent even though the new
-  status stops the stream.
+  status stops the stream. Only an administrator resumes a stream an
+  administrator stopped: until then the receiver's `POST /ssf/status`
+  answers 403. The receiver can still create another stream; to stop a
+  receiver altogether, revoke its credential.
 
 Platform operators rotate the SET key with
 `POST /admin/ssf/signing-keys/rotate` (list with `GET /admin/ssf/signing-keys`).
@@ -183,7 +186,17 @@ The rest of the API is SSF 1.0 §8.1 as written: `GET /ssf/streams`
 (`?stream_id=` for one, none for all of yours), `PATCH` (change what you
 name), `PUT` (replace everything you supply), `DELETE ?stream_id=`,
 `GET`/`POST /ssf/status` (`enabled`, `paused` — events are held — or
-`disabled` — events are dropped), and `POST /ssf/subjects/add|remove`.
+`disabled` — events are dropped; 403 while an administrator has the
+stream stopped), and `POST /ssf/subjects/add|remove` (409 beyond
+`ssf.maxSubjectsPerStream`).
+
+A removed subject keeps its place in that count, since it says what the stream
+leaves out. A receiver whose subjects come and go for long enough reaches the
+limit: raise `ssf.maxSubjectsPerStream`, or replace the stream with a new one.
+
+A stream an administrator stopped before the version that tells their stops
+from the receiver's counts as stopped by the receiver, who may resume it. Stop
+it again after the upgrade to hold it.
 
 ### 3. Verify the stream
 

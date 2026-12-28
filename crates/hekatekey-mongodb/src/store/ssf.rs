@@ -7,6 +7,8 @@
 //! Firestore's 20-level nesting limit), and monotonic sequence counters stored
 //! in [`DEPLOYMENT`].
 
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use futures_util::TryStreamExt;
@@ -15,11 +17,11 @@ use hekatekey_identity::security_event::{SecurityEvent, SecurityEventSink};
 use hekatekey_identity::signing_key::{SealedPrivateKey, SigningKeyState};
 use hekatekey_identity::ssf::keys::SetSigningKey;
 use hekatekey_identity::ssf::store::{
-    Delivery, DeliveryMethod, FanOutPlan, NewDelivery, NewStream, SsfStore, Stream,
+    Delivery, DeliveryMethod, FanOutPlan, NewDelivery, NewStream, SsfStore, StatusActor, Stream,
     StreamProperties,
 };
 use hekatekey_identity::ssf::stream::StreamStatus;
-use hekatekey_identity::ssf::subject::{StreamSubject, SubjectIdentifier};
+use hekatekey_identity::ssf::subject::{EventAliases, StreamSubject, SubjectIdentifier};
 use mongodb::bson::{doc, Bson, Document};
 use mongodb::options::ReturnDocument;
 use serde_json::Value;
@@ -29,7 +31,7 @@ use super::org::no_org;
 use super::signing_key::{sealed_document, sealed_from};
 use super::{
     in_live_org, DEPLOYMENT, ORGANIZATIONS, SECURITY_EVENTS, SSF_DELIVERIES, SSF_SIGNING_KEYS,
-    SSF_STREAMS, SSF_STREAM_SUBJECTS,
+    SSF_STREAMS, SSF_STREAM_SUBJECTS, SSF_STREAM_SUBJECT_KEYS,
 };
 use crate::db::{db_error, is_duplicate, micros, Db};
 use crate::transaction;
@@ -42,6 +44,7 @@ const EVENT_SEQ_ID: &str = "seq:security_events";
 const DELIVERY_SEQ_ID: &str = "seq:ssf_deliveries";
 const SET_KEY_LOCK: &str = "ssf_signing_keys";
 const DELETE_BATCH: i64 = 200;
+const IN_CHUNK: usize = 30;
 
 async fn delete_in_batches(db: &Db, collection: &str, filter: &Document) -> Result<(), Error> {
     let coll = db.collection::<Document>(collection);
@@ -89,6 +92,117 @@ fn subject_doc_id(stream_id: &str, subject_key: &str) -> String {
     format!("{}:{}", hashed(&[stream_id]), hashed(&[subject_key]))
 }
 
+fn subject_match_key_doc_id(stream_id: &str, match_key: &str, subject_id: &str) -> String {
+    format!(
+        "{}:{}:{}",
+        hashed(&[stream_id]),
+        hashed(&[match_key]),
+        subject_id
+    )
+}
+
+async fn write_subject_match_keys(
+    tx: &mut Tx,
+    stream_id: &str,
+    subject_id: &str,
+    subject: &SubjectIdentifier,
+) -> Result<(), TxError> {
+    if !subject.is_complex() && subject.format() != "aliases" {
+        return Ok(());
+    }
+    for match_key in subject.match_keys() {
+        let key_doc_id = subject_match_key_doc_id(stream_id, &match_key, subject_id);
+        let document = doc! {
+            "_id": &key_doc_id,
+            "stream_id": stream_id,
+            "match_key": &match_key,
+            "subject_id": subject_id,
+        };
+        tx.put(SSF_STREAM_SUBJECT_KEYS, &key_doc_id, document)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Index lookup keys for any `complex` or `aliases` subjects already stored
+/// before [`SSF_STREAM_SUBJECT_KEYS`] existed (idempotent).
+pub(crate) async fn index_existing_subject_keys(db: &Db) -> Result<(), Error> {
+    let mut cursor = db
+        .collection::<Document>(SSF_STREAM_SUBJECTS)
+        .find(doc! {})
+        .await
+        .map_err(db_error)?;
+    let keys_coll = db.collection::<Document>(SSF_STREAM_SUBJECT_KEYS);
+    while let Some(row) = cursor.try_next().await.map_err(db_error)? {
+        let Ok(subject_id) = row.text("_id") else {
+            continue;
+        };
+        let Ok(stream_id) = row.text("stream_id") else {
+            continue;
+        };
+        let Ok(value) = row.json::<Value>("subject") else {
+            continue;
+        };
+        let Ok(subject) = SubjectIdentifier::parse(value) else {
+            continue;
+        };
+        if !subject.is_complex() && subject.format() != "aliases" {
+            continue;
+        }
+        for match_key in subject.match_keys() {
+            let key_doc_id = subject_match_key_doc_id(&stream_id, &match_key, &subject_id);
+            let document = doc! {
+                "_id": &key_doc_id,
+                "stream_id": &stream_id,
+                "match_key": &match_key,
+                "subject_id": &subject_id,
+            };
+            match keys_coll.insert_one(document).await {
+                Ok(_) => {}
+                Err(e) if is_duplicate(&e) => {}
+                Err(e) => return Err(db_error(e)),
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn matching_subjects_in_tx(
+    tx: &mut Tx,
+    stream_id: &str,
+    candidate_keys: &[String],
+) -> Result<Vec<StreamSubject>, TxError> {
+    if candidate_keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut subject_ids: HashSet<String> = candidate_keys
+        .iter()
+        .map(|k| subject_doc_id(stream_id, k))
+        .collect();
+    for chunk in candidate_keys.chunks(IN_CHUNK) {
+        let key_docs = tx
+            .list(
+                SSF_STREAM_SUBJECT_KEYS,
+                doc! { "stream_id": stream_id, "match_key": { "$in": chunk } },
+            )
+            .await?;
+        for kdoc in key_docs {
+            if let Ok(sid) = kdoc.text("subject_id") {
+                subject_ids.insert(sid);
+            }
+        }
+    }
+    let ids: Vec<String> = subject_ids.into_iter().collect();
+    let mut docs = Vec::new();
+    for chunk in ids.chunks(IN_CHUNK) {
+        let found = tx
+            .list(SSF_STREAM_SUBJECTS, doc! { "_id": { "$in": chunk } })
+            .await?;
+        docs.extend(found);
+    }
+    Ok(subjects_from(docs))
+}
+
 fn stream_from(document: &Document) -> Result<Stream, Error> {
     let method = document.text("delivery_method")?;
     let status = document.text("status")?;
@@ -111,6 +225,10 @@ fn stream_from(document: &Document) -> Result<Stream, Error> {
         status: StreamStatus::parse(&status)
             .ok_or_else(|| Error::Internal(format!("stream with status {status:?}")))?,
         status_reason: document.opt_text("status_reason")?,
+        // Absent from streams stored before administrators' stops held.
+        stopped_by_administrator: document
+            .get_bool("stopped_by_administrator")
+            .unwrap_or(false),
         created_at: document.at("created_at")?,
         updated_at: document.at("updated_at")?,
         last_verification_at: document.opt_at("last_verification_at")?,
@@ -320,6 +438,7 @@ impl SsfStore for MongoSsfStore {
                 "description": &p.description,
                 "status": StreamStatus::Enabled.as_str(),
                 "status_reason": null,
+                "stopped_by_administrator": false,
                 "created_at": micros(at),
                 "updated_at": micros(at),
                 "last_verification_at": null,
@@ -414,6 +533,7 @@ impl SsfStore for MongoSsfStore {
         })?;
         if existed {
             let of_stream = doc! { "stream_id": stream_id };
+            delete_in_batches(&self.db, SSF_STREAM_SUBJECT_KEYS, &of_stream).await?;
             delete_in_batches(&self.db, SSF_STREAM_SUBJECTS, &of_stream).await?;
             delete_in_batches(&self.db, SSF_DELIVERIES, &of_stream).await?;
         }
@@ -426,8 +546,10 @@ impl SsfStore for MongoSsfStore {
         stream_id: &str,
         status: StreamStatus,
         reason: Option<String>,
+        by: StatusActor,
         announce: Option<NewDelivery>,
-    ) -> Result<Stream, Error> {
+    ) -> Result<Option<Stream>, Error> {
+        let by_administrator = by == StatusActor::Administrator;
         let updated = transaction!(&self.db, |tx| {
             let Some(mut doc) = tx.find(SSF_STREAMS, doc! { "_id": stream_id }).await? else {
                 return Err(Error::not_found("SsfStream", stream_id).into());
@@ -436,10 +558,14 @@ impl SsfStore for MongoSsfStore {
             if !tx.touch(ORGANIZATIONS, uuid(org_id)).await? {
                 return Err(Error::not_found("SsfStream", stream_id).into());
             }
+            if !by_administrator && stream_from(&doc)?.stopped_by_administrator {
+                return Ok(None);
+            }
             let at = micros(now());
             let update = doc! {
                 "status": status.as_str(),
                 "status_reason": &reason,
+                "stopped_by_administrator": by_administrator && status != StreamStatus::Enabled,
                 "updated_at": at,
             };
             tx.update(SSF_STREAMS, stream_id, doc! { "$set": update.clone() })
@@ -450,9 +576,9 @@ impl SsfStore for MongoSsfStore {
             for (k, v) in update {
                 doc.insert(k, v);
             }
-            Ok(stream_from(&doc)?)
+            Ok(Some(stream_from(&doc)?))
         })?;
-        if status == StreamStatus::Disabled {
+        if updated.is_some() && status == StreamStatus::Disabled {
             delete_in_batches(
                 &self.db,
                 SSF_DELIVERIES,
@@ -508,10 +634,12 @@ impl SsfStore for MongoSsfStore {
         stream_id: &str,
         subject: &SubjectIdentifier,
         included: bool,
-    ) -> Result<(), Error> {
+        max_per_stream: u32,
+    ) -> Result<bool, Error> {
         let key = subject.key();
         let doc_id = subject_doc_id(stream_id, &key);
         let subject_json = json(&subject.as_value())?;
+        let lock = format!("ssf_subjects:{stream_id}");
         transaction!(&self.db, |tx| {
             let Some(stream_doc) = tx.find(SSF_STREAMS, doc! { "_id": stream_id }).await? else {
                 return Err(Error::not_found("SsfStream", stream_id).into());
@@ -519,6 +647,18 @@ impl SsfStore for MongoSsfStore {
             let org_id = stream_doc.uuid("org_id")?;
             if !tx.touch(ORGANIZATIONS, uuid(org_id)).await? {
                 return Err(Error::not_found("SsfStream", stream_id).into());
+            }
+            tx.lock(&lock).await?;
+            let existing = tx
+                .find(SSF_STREAM_SUBJECTS, doc! { "_id": &doc_id })
+                .await?;
+            if existing.is_none() {
+                let count = tx
+                    .count(SSF_STREAM_SUBJECTS, doc! { "stream_id": stream_id })
+                    .await?;
+                if count >= u64::from(max_per_stream) {
+                    return Ok(false);
+                }
             }
             let document = doc! {
                 "_id": &doc_id,
@@ -528,7 +668,9 @@ impl SsfStore for MongoSsfStore {
                 "included": included,
                 "updated_at": micros(now()),
             };
-            tx.put(SSF_STREAM_SUBJECTS, &doc_id, document).await
+            tx.put(SSF_STREAM_SUBJECTS, &doc_id, document).await?;
+            write_subject_match_keys(tx, stream_id, &doc_id, subject).await?;
+            Ok(true)
         })
     }
 
@@ -552,7 +694,7 @@ impl SsfStore for MongoSsfStore {
     }
 
     #[tracing::instrument(skip(self, plan), fields(limit))]
-    async fn fan_out(&self, limit: u32, plan: &FanOutPlan) -> Result<u32, Error> {
+    async fn fan_out(&self, issuer: &str, limit: u32, plan: &FanOutPlan) -> Result<u32, Error> {
         if limit == 0 {
             return Ok(0);
         }
@@ -603,6 +745,8 @@ impl SsfStore for MongoSsfStore {
                             })
                             .collect();
                         streams.sort_by(|a, b| a.stream_id.cmp(&b.stream_id));
+                        let candidate_keys =
+                            EventAliases::of(&event.subject, issuer).candidate_keys();
                         for stream in &streams {
                             if tx
                                 .find(ORGANIZATIONS, doc! { "_id": uuid(stream.org_id) })
@@ -611,10 +755,9 @@ impl SsfStore for MongoSsfStore {
                             {
                                 continue;
                             }
-                            let subject_docs = tx
-                                .list(SSF_STREAM_SUBJECTS, doc! { "stream_id": &stream.stream_id })
-                                .await?;
-                            let subjects = subjects_from(subject_docs);
+                            let subjects =
+                                matching_subjects_in_tx(tx, &stream.stream_id, &candidate_keys)
+                                    .await?;
                             if let Some(delivery) = plan(&event, stream, &subjects) {
                                 insert_delivery_in_tx(&self.db, tx, &delivery).await?;
                             }
@@ -1024,6 +1167,8 @@ pub(crate) async fn delete_org_ssf(db: &Db, org_id: Uuid, job: &Pending) -> Resu
     for stream in streams {
         let stream_id = stream.text("_id")?;
         let of_stream = doc! { "stream_id": &stream_id };
+        job.delete_all(db, SSF_STREAM_SUBJECT_KEYS, &of_stream)
+            .await?;
         job.delete_all(db, SSF_STREAM_SUBJECTS, &of_stream).await?;
         job.delete_all(db, SSF_DELIVERIES, &of_stream).await?;
         transaction!(db, |tx| {

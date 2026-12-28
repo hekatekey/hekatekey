@@ -16,7 +16,9 @@
 //! needs proof beyond the session cookie: enrolling asks for the current
 //! password; disabling and regenerating backup codes ask for the current
 //! password or a current code. A wrong answer counts toward the lockout,
-//! like a wrong password at sign-in. Confirming enrollment returns the
+//! like a wrong password at sign-in. A session an identity provider vouched
+//! for changes none of it, except that of an account which is its
+//! directory's alone (see `super::federated`). Confirming enrollment returns the
 //! first set of backup codes — the only time they are shown, as with every
 //! regeneration.
 
@@ -497,6 +499,7 @@ pub async fn mfa_status(
         (status = 200, description = "The new secret and its otpauth URL", body = MfaEnrollment),
         (status = 400, description = "MFA is already on; disable it first", body = ErrorResponse),
         (status = 401, description = "Wrong password", body = ErrorResponse),
+        (status = 403, description = "Signed in through an identity provider, which does not decide the account's second factor", body = ErrorResponse),
         (status = 429, description = "Too many failed attempts", body = ErrorResponse),
         (status = 503, description = "The server is sealed", body = ErrorResponse),
     )
@@ -508,6 +511,7 @@ pub async fn enroll_mfa(
     Json(body): Json<MfaEnrollRequest>,
 ) -> Result<Json<MfaEnrollment>, ApiError> {
     let auth = &state;
+    super::federated::require_own_second_factor(auth, &user).await?;
     let step_up = MfaStepUpRequest {
         password: Some(body.password),
         code: None,
@@ -550,6 +554,7 @@ pub async fn enroll_mfa(
     responses(
         (status = 200, description = "MFA is on; the backup codes", body = BackupCodes),
         (status = 400, description = "Wrong code", body = ErrorResponse),
+        (status = 403, description = "Signed in through an identity provider, which does not decide the account's second factor", body = ErrorResponse),
         (status = 404, description = "No enrollment in progress", body = ErrorResponse),
         (status = 503, description = "The server is sealed", body = ErrorResponse),
     )
@@ -561,6 +566,7 @@ pub async fn confirm_mfa(
     Json(body): Json<MfaCodeRequest>,
 ) -> Result<Json<BackupCodes>, ApiError> {
     let auth = &state;
+    super::federated::require_own_second_factor(auth, &user).await?;
     let classified = SecondFactorCode::classify(&body.code);
     let code = match &classified {
         SecondFactorCode::Totp(code) => code.as_str(),
@@ -631,6 +637,7 @@ pub(crate) async fn enrolled(
         (status = 204, description = "MFA is off; the secret and backup codes are deleted"),
         (status = 400, description = "Neither a password nor a code was given", body = ErrorResponse),
         (status = 401, description = "Wrong password or code", body = ErrorResponse),
+        (status = 403, description = "Signed in through an identity provider, which does not decide the account's second factor", body = ErrorResponse),
         (status = 429, description = "Too many failed attempts", body = ErrorResponse),
         (status = 503, description = "The server is sealed", body = ErrorResponse),
     )
@@ -642,6 +649,7 @@ pub async fn disable_mfa(
     Json(body): Json<MfaStepUpRequest>,
 ) -> Result<StatusCode, ApiError> {
     let auth = &state;
+    super::federated::require_own_second_factor(auth, &user).await?;
     require_step_up(auth, &user, &body, &client, true).await?;
     auth.hardening
         .mfa
@@ -680,6 +688,7 @@ pub async fn disable_mfa(
         (status = 200, description = "The new backup codes; the old ones no longer work", body = BackupCodes),
         (status = 400, description = "MFA is off, or neither a password nor a code was given", body = ErrorResponse),
         (status = 401, description = "Wrong password or code", body = ErrorResponse),
+        (status = 403, description = "Signed in through an identity provider, which does not decide the account's second factor", body = ErrorResponse),
         (status = 429, description = "Too many failed attempts", body = ErrorResponse),
         (status = 503, description = "The server is sealed", body = ErrorResponse),
     )
@@ -691,6 +700,7 @@ pub async fn regenerate_backup_codes(
     Json(body): Json<MfaStepUpRequest>,
 ) -> Result<Json<BackupCodes>, ApiError> {
     let auth = &state;
+    super::federated::require_own_second_factor(auth, &user).await?;
     let enabled = auth
         .hardening
         .mfa

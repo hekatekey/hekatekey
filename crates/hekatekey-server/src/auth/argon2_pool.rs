@@ -10,6 +10,10 @@
 //! the hash/verify closure onto [`tokio::task::spawn_blocking`]. Waiting
 //! callers remain lightweight async futures while active Argon2id evaluations
 //! stay strictly bounded off the async executor.
+//!
+//! Secrets of API keys and OAuth clients queue in a lane of their own, which
+//! takes at most half of those permits: however many of them are waiting,
+//! people signing in with a password find the other half.
 
 use std::sync::{Arc, LazyLock};
 
@@ -37,6 +41,14 @@ pub fn max_concurrency() -> usize {
 static ARGON2_SEMAPHORE: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(max_concurrency())));
 
+/// How many of the permits client secrets may hold at once.
+fn client_secret_concurrency() -> usize {
+    max_concurrency() / 2
+}
+
+static CLIENT_SECRET_LANE: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(client_secret_concurrency())));
+
 /// Number of Argon2id concurrency permits currently available.
 pub fn available_permits() -> usize {
     ARGON2_SEMAPHORE.available_permits()
@@ -62,6 +74,24 @@ where
     .map_err(|e| Error::Internal(format!("argon2 blocking task failed: {e}")))
 }
 
+/// [`run_bounded`], in the lane of client secrets.
+async fn run_in_client_lane<T, F>(f: F) -> Result<T, Error>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let place = Arc::clone(&CLIENT_SECRET_LANE)
+        .acquire_owned()
+        .await
+        .map_err(|e| Error::Internal(format!("client secret semaphore closed: {e}")))?;
+    // Held by the work itself, which outlives a caller that hangs up.
+    run_bounded(move || {
+        let _place = place;
+        f()
+    })
+    .await
+}
+
 /// Hash a user password off the async executor under the Argon2id semaphore.
 pub async fn hash_password(plaintext: String) -> Result<String, Error> {
     run_bounded(move || sync_hash_password(&plaintext)).await?
@@ -85,7 +115,7 @@ pub async fn verify_client_secret_hash(
     plaintext: String,
     stored_hash: String,
 ) -> Result<bool, Error> {
-    run_bounded(move || sync_verify_client_secret_hash(&plaintext, &stored_hash)).await
+    run_in_client_lane(move || sync_verify_client_secret_hash(&plaintext, &stored_hash)).await
 }
 
 /// Verify a presented client secret against `stored` when present, or burn the
@@ -96,7 +126,7 @@ pub async fn verify_client_secret_or_dummy(
     presented: String,
     dummy_hash: &'static str,
 ) -> Result<bool, Error> {
-    run_bounded(move || match stored {
+    run_in_client_lane(move || match stored {
         Some(hash) => sync_verify_client_secret_hash(&presented, &hash),
         None => {
             let _ = sync_verify_client_secret_hash(&presented, dummy_hash);
@@ -205,6 +235,35 @@ mod tests {
     fn max_concurrency_is_clamped_between_2_and_16() {
         let limit = max_concurrency();
         assert!((2..=16).contains(&limit), "unexpected limit: {limit}");
+    }
+
+    /// However many client secrets wait, a password is checked.
+    #[tokio::test]
+    async fn client_secrets_leave_permits_for_passwords() {
+        assert!(client_secret_concurrency() >= 1);
+        assert!(client_secret_concurrency() < max_concurrency());
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Arc::new(std::sync::Mutex::new(held));
+        let flood: Vec<_> = (0..max_concurrency() * 4)
+            .map(|_| {
+                let held = Arc::clone(&held);
+                tokio::spawn(run_in_client_lane(move || {
+                    // Until the sender is gone.
+                    let _ = held.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                }))
+            })
+            .collect();
+        tokio::task::yield_now().await;
+        let hashed = tokio::time::timeout(
+            Duration::from_secs(20),
+            hash_password("correct-horse-battery-staple".to_string()),
+        )
+        .await;
+        drop(release);
+        for one in flood {
+            one.await.expect("flood task").expect("client lane");
+        }
+        hashed.expect("a password got a permit").expect("hash");
     }
 
     #[tokio::test]

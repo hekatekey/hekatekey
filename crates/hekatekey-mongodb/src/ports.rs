@@ -125,7 +125,7 @@ pub fn storage(db: Db) -> Storage {
         keycloak_importer: None,
         installer: Arc::new(MongoInstaller::new(db.clone())),
         directories: None,
-        required_actions: None,
+        required_actions: Some(Arc::new(MongoRequiredActionStore::new(db.clone()))),
         diagnostics: Arc::new(MongoDiagnostics::new(db.clone())),
         pruner: Arc::new(MongoPruner::new(db)),
     }

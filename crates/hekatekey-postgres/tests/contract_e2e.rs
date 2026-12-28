@@ -17,7 +17,9 @@ use hekatekey_storage_contract::pages::PagesStores;
 use hekatekey_storage_contract::passkeys::PasskeyStores;
 use hekatekey_storage_contract::saml::{SamlSessionStores, SamlStores};
 use hekatekey_storage_contract::webauthn::WebAuthnStores;
-use hekatekey_storage_contract::{DirectoryStores, MemberNameStores, RequiredActionStores, Stores};
+use hekatekey_storage_contract::{
+    DirectoryStores, MemberNameStores, RequiredActionStores, SsfStores, Stores,
+};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
 use uuid::Uuid;
@@ -217,6 +219,15 @@ async fn open_pages() -> Option<(PagesStores, TestDb)> {
     Some((PagesStores { ui: storage.ui }, db))
 }
 
+async fn open_ssf() -> Option<(SsfStores, TestDb)> {
+    let (storage, db) = scratch().await?;
+    let stores = SsfStores {
+        orgs: storage.orgs,
+        ssf: storage.ssf,
+    };
+    Some((stores, db))
+}
+
 hekatekey_storage_contract::identity_contract!(open);
 hekatekey_storage_contract::authorization_services_contract!(open_authorization_services);
 hekatekey_storage_contract::configuration_contract!(open_configuration);
@@ -235,6 +246,7 @@ hekatekey_storage_contract::saml_keycloak_contract!(open_saml);
 hekatekey_storage_contract::saml_session_contract!(open_saml_sessions);
 hekatekey_storage_contract::webauthn_contract!(open_webauthn);
 hekatekey_storage_contract::broker_contract!(open_broker);
+hekatekey_storage_contract::ssf_stream_contract!(open_ssf);
 
 /// Over what is there, two groups of one name included.
 #[tokio::test]

@@ -142,13 +142,18 @@ impl PasswordResetStore for DynamoPasswordResetStore {
             );
             if let Some(latest) = &latest {
                 let key = reset_key(latest.uuid("reset_id")?);
-                // Used, or deleted by its TTL: nothing to supersede.
+                // Deleted by its TTL, or already superseded: nothing to
+                // supersede. Even a used reset is superseded so a concurrent or
+                // delayed unmark can never reactivate it after a newer link is
+                // issued.
                 let previous = self.table.get(key.clone()).await?;
                 let previous = previous.map(|item| reset_from(&item)).transpose()?;
-                if previous.is_some_and(|p| p.used_at.is_none() && p.superseded_at.is_none()) {
+                if previous.is_some_and(|p| p.superseded_at.is_none()) {
                     let superseded =
                         Expr::new("SET superseded_at = :now").value(":now", created_at);
-                    tx.update(&self.table, key, superseded, Some(Expr::new(PENDING)));
+                    let still =
+                        Expr::new("attribute_exists(pk) AND attribute_not_exists(superseded_at)");
+                    tx.update(&self.table, key, superseded, Some(still));
                 }
             }
             match self.table.commit(tx).await {

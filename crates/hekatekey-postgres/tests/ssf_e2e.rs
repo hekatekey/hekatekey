@@ -14,7 +14,7 @@ use hekatekey_identity::security_event::{
 };
 use hekatekey_identity::signing_key::SealedPrivateKey;
 use hekatekey_identity::ssf::store::{
-    DeliveryMethod, NewDelivery, NewStream, SsfStore, Stream, StreamProperties,
+    DeliveryMethod, NewDelivery, NewStream, SsfStore, StatusActor, Stream, StreamProperties,
 };
 use hekatekey_identity::ssf::stream::StreamStatus;
 use hekatekey_identity::ssf::subject::{DefaultSubjects, SubjectFormat, SubjectIdentifier};
@@ -127,13 +127,17 @@ fn revoked(org: Uuid, email: &str) -> SecurityEvent {
 }
 
 async fn fan_out(store: &PgSsfStore) -> u32 {
-    let t = transmitter();
+    fan_out_with(store, transmitter()).await
+}
+
+async fn fan_out_with(store: &PgSsfStore, t: Transmitter) -> u32 {
+    let issuer = t.issuer.clone();
     let plan = move |event: &SecurityEvent,
                      stream: &Stream,
                      subjects: &[hekatekey_identity::ssf::subject::StreamSubject]| {
         plan_delivery(&t, event, stream, subjects)
     };
-    store.fan_out(100, &plan).await.unwrap()
+    store.fan_out(&issuer, 100, &plan).await.unwrap()
 }
 
 async fn sign_all(store: &PgSsfStore) {
@@ -338,9 +342,11 @@ async fn paused_streams_hold_disabled_streams_drop_and_announcements_still_go_ou
             &s.stream_id,
             StreamStatus::Paused,
             Some("maint".into()),
+            StatusActor::Administrator,
             Some(announce),
         )
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(paused.status, StreamStatus::Paused);
     assert_eq!(paused.status_reason.as_deref(), Some("maint"));
@@ -361,7 +367,13 @@ async fn paused_streams_hold_disabled_streams_drop_and_announcements_still_go_ou
     // Re-enabled: the held events come out in the order they happened.
     let announce = stream_updated_delivery(&transmitter(), &s, StreamStatus::Enabled, None);
     store
-        .set_status(&s.stream_id, StreamStatus::Enabled, None, Some(announce))
+        .set_status(
+            &s.stream_id,
+            StreamStatus::Enabled,
+            None,
+            StatusActor::Administrator,
+            Some(announce),
+        )
         .await
         .unwrap();
     sign_all(&store).await;
@@ -386,7 +398,13 @@ async fn paused_streams_hold_disabled_streams_drop_and_announcements_still_go_ou
     fan_out(&store).await;
     let announce = stream_updated_delivery(&transmitter(), &s, StreamStatus::Disabled, None);
     store
-        .set_status(&s.stream_id, StreamStatus::Disabled, None, Some(announce))
+        .set_status(
+            &s.stream_id,
+            StreamStatus::Disabled,
+            None,
+            StatusActor::Administrator,
+            Some(announce),
+        )
         .await
         .unwrap();
     sink.emit(revoked(org, "four@a.test")).await.unwrap();
@@ -528,11 +546,11 @@ async fn streams_are_limited_per_receiver_and_subjects_upsert() {
         .is_empty());
 
     let email = SubjectIdentifier::email("Ada@A.test");
-    store.set_subject("s1", &email, true).await.unwrap();
-    store
-        .set_subject("s1", &SubjectIdentifier::email("ada@a.test"), false)
+    assert!(store.set_subject("s1", &email, true, 1).await.unwrap());
+    assert!(store
+        .set_subject("s1", &SubjectIdentifier::email("ada@a.test"), false, 1)
         .await
-        .unwrap();
+        .unwrap());
     let subjects = store.list_subjects("s1").await.unwrap();
     assert_eq!(subjects.len(), 1, "same subject, one entry");
     assert!(!subjects[0].included);
@@ -594,6 +612,227 @@ async fn streams_are_limited_per_receiver_and_subjects_upsert() {
         store.unsigned_deliveries(10).await.unwrap().is_empty(),
         "queue went with it"
     );
+    db.cleanup().await;
+}
+
+// A stream holds at most `max_per_stream` subjects, also when receivers add
+// them concurrently; changing a stored subject is always possible.
+#[tokio::test]
+async fn subjects_per_stream_are_capped_atomically() {
+    let Some((pool, db)) = isolated_pool("subject_cap").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let org = PgOrganizationStore::new(pool.clone())
+        .create_organization("A")
+        .await
+        .unwrap()
+        .org_id;
+    let store = PgSsfStore::new(pool.clone());
+    let s = stream(
+        &store,
+        org,
+        Uuid::now_v7(),
+        &[CAEP_SESSION_REVOKED],
+        DeliveryMethod::Poll,
+    )
+    .await;
+
+    let first = SubjectIdentifier::email("one@a.test");
+    assert!(store
+        .set_subject(&s.stream_id, &first, true, 2)
+        .await
+        .unwrap());
+    assert!(store
+        .set_subject(
+            &s.stream_id,
+            &SubjectIdentifier::email("two@a.test"),
+            true,
+            2
+        )
+        .await
+        .unwrap());
+    assert!(!store
+        .set_subject(
+            &s.stream_id,
+            &SubjectIdentifier::email("three@a.test"),
+            true,
+            2
+        )
+        .await
+        .unwrap());
+    // Updating an existing subject at the cap still succeeds.
+    assert!(store
+        .set_subject(
+            &s.stream_id,
+            &SubjectIdentifier::email("ONE@a.test"),
+            false,
+            2
+        )
+        .await
+        .unwrap());
+    assert_eq!(store.list_subjects(&s.stream_id).await.unwrap().len(), 2);
+
+    // Concurrent inserts never overshoot the cap.
+    let other = stream(
+        &store,
+        org,
+        Uuid::now_v7(),
+        &[CAEP_SESSION_REVOKED],
+        DeliveryMethod::Poll,
+    )
+    .await;
+    let tasks: Vec<_> = (0..12)
+        .map(|i| {
+            let store = store.clone();
+            let stream_id = other.stream_id.clone();
+            tokio::spawn(async move {
+                let subject = SubjectIdentifier::email(&format!("u{i}@a.test"));
+                store
+                    .set_subject(&stream_id, &subject, true, 5)
+                    .await
+                    .unwrap()
+            })
+        })
+        .collect();
+    let mut stored = 0;
+    for task in tasks {
+        if task.await.unwrap() {
+            stored += 1;
+        }
+    }
+    assert_eq!(stored, 5);
+    assert_eq!(
+        store.list_subjects(&other.stream_id).await.unwrap().len(),
+        5
+    );
+    db.cleanup().await;
+}
+
+// Fan-out finds a stream's matching subjects (simple, `aliases` and
+// `complex`) by their lookup keys, ignores unrelated ones, and a removed
+// subject still wins over the default.
+#[tokio::test]
+async fn fan_out_selects_by_indexed_subject_keys() {
+    let Some((pool, db)) = isolated_pool("subject_keys").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let org = PgOrganizationStore::new(pool.clone())
+        .create_organization("A")
+        .await
+        .unwrap()
+        .org_id;
+    let store = PgSsfStore::new(pool.clone());
+    let sink = PgSecurityEventSink::new(pool.clone());
+    let opt_in = Transmitter {
+        default_subjects: DefaultSubjects::None,
+        ..transmitter()
+    };
+    let by_alias = stream(
+        &store,
+        org,
+        Uuid::now_v7(),
+        &[CAEP_SESSION_REVOKED],
+        DeliveryMethod::Poll,
+    )
+    .await;
+    let by_complex = stream(
+        &store,
+        org,
+        Uuid::now_v7(),
+        &[CAEP_SESSION_REVOKED],
+        DeliveryMethod::Poll,
+    )
+    .await;
+    let unrelated = stream(
+        &store,
+        org,
+        Uuid::now_v7(),
+        &[CAEP_SESSION_REVOKED],
+        DeliveryMethod::Poll,
+    )
+    .await;
+    for i in 0..50 {
+        let noise = SubjectIdentifier::email(&format!("noise{i}@a.test"));
+        for s in [&by_alias, &by_complex, &unrelated] {
+            assert!(store
+                .set_subject(&s.stream_id, &noise, true, 100)
+                .await
+                .unwrap());
+        }
+    }
+    let aliases = SubjectIdentifier::parse(json!({
+        "format": "aliases",
+        "identifiers": [
+            {"format": "opaque", "id": "elsewhere"},
+            {"format": "email", "email": "ADA@a.test"}
+        ]
+    }))
+    .unwrap();
+    assert!(store
+        .set_subject(&by_alias.stream_id, &aliases, true, 100)
+        .await
+        .unwrap());
+    let complex = SubjectIdentifier::complex([
+        ("user", SubjectIdentifier::email("ada@A.test")),
+        ("tenant", SubjectIdentifier::opaque(&org.to_string())),
+    ]);
+    assert!(store
+        .set_subject(&by_complex.stream_id, &complex, true, 100)
+        .await
+        .unwrap());
+
+    let event = revoked(org, "ada@a.test");
+    sink.emit(event.clone()).await.unwrap();
+    assert_eq!(fan_out_with(&store, opt_in.clone()).await, 1);
+    sign_all(&store).await;
+    for (s, expected) in [(&by_alias, 1), (&by_complex, 1), (&unrelated, 0)] {
+        let (got, _) = store.poll(&s.stream_id, &[], &[], 10).await.unwrap();
+        assert_eq!(got.len(), expected, "{}", s.stream_id);
+    }
+
+    // Subjects stored before the lookup-key table existed are indexed when
+    // the migration that adds it runs.
+    sqlx::query("DELETE FROM hekatekey_ssf_stream_subject_keys")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM hekatekey_schema_migrations WHERE version = $1")
+        .bind(hekatekey_postgres::ssf_store::SUBJECT_KEY_VERSION)
+        .execute(&pool)
+        .await
+        .unwrap();
+    hekatekey_postgres::schema::migrate(&pool).await.unwrap();
+    let second = revoked(org, "ada@a.test");
+    sink.emit(second).await.unwrap();
+    assert_eq!(fan_out_with(&store, opt_in).await, 1);
+    sign_all(&store).await;
+    for (s, expected) in [(&by_alias, 2), (&by_complex, 2), (&unrelated, 0)] {
+        let (got, _) = store.poll(&s.stream_id, &[], &[], 10).await.unwrap();
+        assert_eq!(got.len(), expected, "{}", s.stream_id);
+    }
+
+    // With every subject selected by default, a removed complex subject
+    // still excludes the event.
+    let removed = stream(
+        &store,
+        org,
+        Uuid::now_v7(),
+        &[CAEP_SESSION_REVOKED],
+        DeliveryMethod::Poll,
+    )
+    .await;
+    assert!(store
+        .set_subject(&removed.stream_id, &complex, false, 100)
+        .await
+        .unwrap());
+    sink.emit(revoked(org, "ada@a.test")).await.unwrap();
+    sink.emit(revoked(org, "bob@a.test")).await.unwrap();
+    fan_out(&store).await;
+    sign_all(&store).await;
+    let (got, _) = store.poll(&removed.stream_id, &[], &[], 10).await.unwrap();
+    assert_eq!(got.len(), 1, "only the event about another account");
     db.cleanup().await;
 }
 
