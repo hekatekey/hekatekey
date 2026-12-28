@@ -2,10 +2,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use hekatekey_core::Error;
 use hekatekey_identity::keycloak_storage::{
-    BuiltinScope, ClientScopeRow, MapperContainer, MapperWrite, TokenConfiguration, TokenScope,
+    BuiltinScope, ClientScopeRow, MapperContainer, MapperWrite, RoleName, ScopeMappings,
+    TokenConfiguration, TokenScope,
 };
 use hekatekey_identity::oauth_client::{looks_like_client_id, ClientMetadata};
 use hekatekey_identity::protocol_mapper::{check_count, validate, ProtocolMapper, MAX_MAPPERS};
+use hekatekey_identity::role::{normalize_role, Role};
 use uuid::Uuid;
 
 use super::super::oauth_client::client_key;
@@ -62,6 +64,25 @@ fn mapper_container_key(org_id: Uuid, container: &MapperContainer) -> Key {
         MapperContainer::Scope(scope_id) => scope_key(org_id, *scope_id),
         MapperContainer::Client(client_id) => client_key(client_id),
     }
+}
+
+fn scope_mapping_prefix(container: &MapperContainer) -> String {
+    let (kind, id) = container_identity(container);
+    format!("KC#SCOPEMAP#{}#", hashed(&[kind, &id]))
+}
+
+fn role_scope_mapping_key(org_id: Uuid, container: &MapperContainer, role_id: Uuid) -> Key {
+    Key::new(
+        org_pk(org_id),
+        format!("{}R#{role_id}", scope_mapping_prefix(container)),
+    )
+}
+
+fn membership_scope_mapping_key(org_id: Uuid, container: &MapperContainer, role: Role) -> Key {
+    Key::new(
+        org_pk(org_id),
+        format!("{}M#{}", scope_mapping_prefix(container), role.as_str()),
+    )
 }
 
 fn mapper_key(org_id: Uuid, container: &MapperContainer, name: &str) -> Key {
@@ -296,7 +317,9 @@ impl DynamoKeycloakStore {
             };
             let scope = scope_from(&current)?;
             let container = MapperContainer::Scope(scope_id);
-            let mappers = query_org(&self.table, org_id, &mapper_prefix(&container)).await?;
+            let mut mappers = query_org(&self.table, org_id, &mapper_prefix(&container)).await?;
+            mappers
+                .extend(query_org(&self.table, org_id, &scope_mapping_prefix(&container)).await?);
             let links = query_org(&self.table, org_id, "KC#CLIENT_SCOPE#").await?;
             let links: Vec<_> = links
                 .into_iter()
@@ -1175,7 +1198,9 @@ impl DynamoKeycloakStore {
                 optional,
                 attributes,
                 mappers: self.protocol_mappers(org_id, &container).await?,
-                roles: Vec::new(),
+                roles: self
+                    .role_names_for_container(org_id, &container, None)
+                    .await?,
                 api: false,
             });
         }
@@ -1243,6 +1268,12 @@ impl DynamoKeycloakStore {
         let name = stored_name
             .filter(|name| !looks_like_client_id(name))
             .unwrap_or(client_id);
+        let roles = if restricted {
+            self.role_names_for_container(org_id, &own_container, Some(client_id))
+                .await?
+        } else {
+            Vec::new()
+        };
         Ok(TokenConfiguration {
             seeded,
             default_roles,
@@ -1250,11 +1281,197 @@ impl DynamoKeycloakStore {
             scopes,
             mappers: own_mappers,
             restricted,
-            roles: Vec::new(),
+            roles,
             redirect_uris,
             web_origins: Vec::new(),
             asks_consent: true,
             known_audiences,
         })
+    }
+}
+
+impl DynamoKeycloakStore {
+    pub async fn scope_mappings(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+    ) -> Result<ScopeMappings, Error> {
+        let items = query_org(&self.table, org_id, &scope_mapping_prefix(container)).await?;
+        let mut mappings = ScopeMappings::default();
+        for item in items {
+            mappings.roles.extend(item.opt_uuid("role_id")?);
+            if let Some(role) = item.opt_str("membership_role")? {
+                mappings.membership.push(normalize_role(role));
+            }
+        }
+        mappings.roles.sort_unstable();
+        mappings.roles.dedup();
+        mappings.membership.sort_by_key(|role| role.as_str());
+        mappings.membership.dedup();
+        Ok(mappings)
+    }
+
+    pub async fn change_scope_mappings(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+        mappings: &ScopeMappings,
+        add: bool,
+    ) -> Result<(), Error> {
+        if mappings.roles.is_empty() && mappings.membership.is_empty() {
+            return Ok(());
+        }
+        for attempt in 0..MAX_RACES {
+            let Some(container_item) = self.container_item(org_id, container).await? else {
+                return if add {
+                    Err(no_container(container))
+                } else {
+                    Ok(())
+                };
+            };
+            let mut wanted = HashMap::new();
+            for &role_id in &mappings.roles {
+                if add
+                    && in_live_org(
+                        &self.table,
+                        self.table.get(super::role_key(org_id, role_id)).await?,
+                    )
+                    .await?
+                    .is_none()
+                {
+                    continue;
+                }
+                let key = role_scope_mapping_key(org_id, container, role_id);
+                let item = Item::new(key.clone(), "keycloak_scope_mapping")
+                    .with("org_id", org_id)
+                    .with("role_id", role_id);
+                wanted.insert(key, item);
+            }
+            for &role in &mappings.membership {
+                let key = membership_scope_mapping_key(org_id, container, role);
+                let item = Item::new(key.clone(), "keycloak_scope_mapping")
+                    .with("org_id", org_id)
+                    .with("membership_role", role.as_str());
+                wanted.insert(key, item);
+            }
+            if wanted.len() + 1 > MAX_ACTIONS {
+                return Err(Error::Database(
+                    "too many Keycloak scope mappings for one transaction".into(),
+                ));
+            }
+            let mut tx = Tx::new();
+            let changed = tx.update(
+                &self.table,
+                mapper_container_key(org_id, container),
+                bump(),
+                Some(Expr::at_revision(container_item.revision()?)),
+            );
+            for (key, item) in wanted {
+                if add {
+                    tx.put(&self.table, item, None);
+                } else {
+                    tx.delete(&self.table, key, None);
+                }
+            }
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(()),
+                Err(e) if e.failed_at(changed) => backoff(attempt).await,
+                Err(crate::TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("change Keycloak scope mappings")),
+            }
+        }
+        Err(lost_race("Keycloak scope mappings"))
+    }
+
+    async fn role_names_for_container(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+        own_client: Option<&str>,
+    ) -> Result<Vec<RoleName>, Error> {
+        let mappings = self.scope_mappings(org_id, container).await?;
+        let all = self.all_roles(org_id).await?;
+        let edges = self.composite_edges(org_id).await?;
+        let mut expanded: HashSet<Uuid> = mappings.roles.iter().copied().collect();
+        if let Some(client_id) = own_client {
+            expanded.extend(
+                all.iter()
+                    .filter(|role| role.client_id.as_deref() == Some(client_id))
+                    .map(|role| role.role_id),
+            );
+        }
+        let mut queue: Vec<Uuid> = expanded.iter().copied().collect();
+        while let Some(parent) = queue.pop() {
+            for (_, child) in edges.iter().filter(|(candidate, _)| *candidate == parent) {
+                if expanded.insert(*child) {
+                    queue.push(*child);
+                }
+            }
+        }
+        let client_names = self.keycloak_client_ids(org_id).await?;
+        let mut realm: Vec<String> = mappings
+            .membership
+            .iter()
+            .map(|role| role.as_str().to_string())
+            .collect();
+        let mut clients: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for role in all.iter().filter(|role| expanded.contains(&role.role_id)) {
+            match &role.client_id {
+                None => realm.push(role.name.clone()),
+                Some(client_id) => {
+                    let name = client_names.get(client_id).unwrap_or(client_id);
+                    clients
+                        .entry(name.clone())
+                        .or_default()
+                        .push(role.name.clone());
+                }
+            }
+        }
+        realm.sort();
+        realm.dedup();
+        let mut named: Vec<RoleName> = realm
+            .into_iter()
+            .map(|name| RoleName { name, client: None })
+            .collect();
+        for (client, mut names) in clients {
+            names.sort();
+            names.dedup();
+            named.extend(names.into_iter().map(|name| RoleName {
+                name,
+                client: Some(client.clone()),
+            }));
+        }
+        Ok(named)
+    }
+
+    pub async fn client_extras(&self, client_id: &str) -> Result<Option<serde_json::Value>, Error> {
+        let client = in_live_org(&self.table, self.table.get(client_key(client_id)).await?).await?;
+        match client {
+            Some(item) => item.opt_json("extras"),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn set_client_extras(
+        &self,
+        client_id: &str,
+        extras: &serde_json::Value,
+    ) -> Result<(), Error> {
+        let update = Expr::new("SET extras = :extras, updated_at = :now, v = v + :one")
+            .value(":extras", extras)
+            .value(":now", now())
+            .value(":one", 1);
+        let mut tx = Tx::new();
+        let changed = tx.update(
+            &self.table,
+            client_key(client_id),
+            update,
+            Some(Expr::live()),
+        );
+        match self.table.commit(tx).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.failed_at(changed) => Err(no_client(client_id)),
+            Err(e) => Err(e.unexpected("set Keycloak client extras")),
+        }
     }
 }
