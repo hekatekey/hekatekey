@@ -45,6 +45,9 @@ const SECOND_PASS: Duration = Duration::minutes(10);
 /// Firestore Enterprise's `$in` filter limit and 500-write transaction cap).
 const BATCH: i64 = 30;
 
+/// How many jobs are read at once. Only a read: none of the limits above.
+const JOBS: i64 = 500;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Job {
     Organization(Uuid),
@@ -528,7 +531,7 @@ pub async fn finish_due(db: &Db, now: DateTime<Utc>) -> Result<u64, Error> {
         .collection::<Document>(WORK)
         .find(doc! { "due": { "$lte": micros(now) } })
         .sort(doc! { "due": 1 })
-        .limit(BATCH)
+        .limit(JOBS)
         .await
         .map_err(db_error)?
         .try_collect()
