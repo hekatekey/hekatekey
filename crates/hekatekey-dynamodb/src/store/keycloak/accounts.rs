@@ -2,6 +2,7 @@ use hekatekey_core::Error;
 use hekatekey_identity::keycloak_storage::{RoleHolder, ServiceAccount};
 use uuid::Uuid;
 
+use super::super::group::group_key;
 use super::super::oauth_client::client_key;
 use super::super::{in_live_org, lost_race, org_key, org_pk, query_org, MAX_RACES};
 use super::{service_account_key, DynamoKeycloakStore};
@@ -19,6 +20,17 @@ fn service_account_client_key(org_id: Uuid, client_id: &str) -> Key {
 
 fn service_account_pointer_key(user_id: Uuid) -> Key {
     Key::meta(format!("KCSERVICE#{user_id}"))
+}
+
+pub(super) fn service_account_group_prefix(user_id: Uuid) -> String {
+    format!("KC#SERVICE_GROUP#{user_id}#")
+}
+
+fn service_account_group_key(org_id: Uuid, user_id: Uuid, group_id: Uuid) -> Key {
+    Key::new(
+        org_pk(org_id),
+        format!("{}{group_id}", service_account_group_prefix(user_id)),
+    )
 }
 
 fn client_unique<'a>(value: &'a [&'a str; 1]) -> Unique<'a> {
@@ -238,7 +250,9 @@ impl DynamoKeycloakStore {
                 &super::holder_prefix(RoleHolder::ServiceAccount(user_id)),
             )
             .await?;
-            if mappings.len() + 7 > MAX_ACTIONS {
+            let groups =
+                query_org(&self.table, org_id, &service_account_group_prefix(user_id)).await?;
+            if mappings.len() + groups.len() + 7 > MAX_ACTIONS {
                 return Err(Error::Database(
                     "too many Keycloak service-account mappings for one deletion".into(),
                 ));
@@ -266,6 +280,9 @@ impl DynamoKeycloakStore {
             for mapping in mappings {
                 tx.delete(&self.table, mapping.key()?, None);
             }
+            for group in groups {
+                tx.delete(&self.table, group.key()?, None);
+            }
             match self.table.commit(tx).await {
                 Ok(()) => return Ok(()),
                 Err(e) if e.failed_at(deleted) => backoff(attempt).await,
@@ -273,5 +290,89 @@ impl DynamoKeycloakStore {
             }
         }
         Err(lost_race("delete Keycloak service account"))
+    }
+}
+
+impl DynamoKeycloakStore {
+    pub async fn service_account_groups(&self, user_id: Uuid) -> Result<Vec<Uuid>, Error> {
+        let Some(pointer) = self.table.get(service_account_pointer_key(user_id)).await? else {
+            return Ok(Vec::new());
+        };
+        let org_id = pointer.uuid("org_id")?;
+        let items = query_org(&self.table, org_id, &service_account_group_prefix(user_id)).await?;
+        let mut groups = items
+            .iter()
+            .map(|item| item.uuid("group_id"))
+            .collect::<Result<Vec<_>, _>>()?;
+        groups.sort_unstable();
+        groups.dedup();
+        Ok(groups)
+    }
+
+    pub async fn set_service_account_group(
+        &self,
+        user_id: Uuid,
+        group_id: Uuid,
+        member: bool,
+    ) -> Result<(), Error> {
+        for attempt in 0..MAX_RACES {
+            let Some(pointer) = self.table.get(service_account_pointer_key(user_id)).await? else {
+                return if member {
+                    Err(Error::not_found("ServiceAccount", user_id.to_string()))
+                } else {
+                    Ok(())
+                };
+            };
+            let org_id = pointer.uuid("org_id")?;
+            let account = in_live_org(
+                &self.table,
+                self.table.get(service_account_key(org_id, user_id)).await?,
+            )
+            .await?;
+            let group = in_live_org(
+                &self.table,
+                self.table.get(group_key(org_id, group_id)).await?,
+            )
+            .await?;
+            let (Some(account), Some(group)) = (account, group) else {
+                return if member {
+                    Err(Error::not_found(
+                        "ServiceAccountGroup",
+                        format!("{user_id}/{group_id}"),
+                    ))
+                } else {
+                    Ok(())
+                };
+            };
+            let mut tx = Tx::new();
+            tx.update(
+                &self.table,
+                service_account_key(org_id, user_id),
+                super::scopes::bump(),
+                Some(Expr::at_revision(account.revision()?)),
+            );
+            tx.update(
+                &self.table,
+                group_key(org_id, group_id),
+                super::scopes::bump(),
+                Some(Expr::at_revision(group.revision()?)),
+            );
+            let key = service_account_group_key(org_id, user_id, group_id);
+            if member {
+                let item = Item::new(key, "keycloak_service_account_group")
+                    .with("org_id", org_id)
+                    .with("user_id", user_id)
+                    .with("group_id", group_id);
+                tx.put(&self.table, item, None);
+            } else {
+                tx.delete(&self.table, key, None);
+            }
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(()),
+                Err(crate::TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("change Keycloak service-account group")),
+            }
+        }
+        Err(lost_race("Keycloak service-account group"))
     }
 }

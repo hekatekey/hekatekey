@@ -6,6 +6,7 @@
 
 mod accounts;
 mod scopes;
+mod subjects;
 
 use std::collections::HashSet;
 
