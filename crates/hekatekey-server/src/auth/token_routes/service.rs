@@ -588,8 +588,9 @@ pub(crate) async fn role_scopes(
 /// `scopes` without the API scopes `role` does not hold in `org_id`: the
 /// OpenID Connect ones and a realm's client scopes say what a client learns
 /// about the user, and any member may release them. Which client scopes are
-/// for the user is judged with each token (`TokenConfiguration::applied`). What the role lacks is left out rather than
-/// refused, as Keycloak does with a client scope whose roles the user lacks
+/// for the user is judged with each token (`TokenConfiguration::applied`).
+/// What the role lacks is left out rather than refused, as Keycloak does with
+/// a client scope whose roles the user lacks
 /// (`DefaultClientSessionContext.isClientScopePermittedForUser`).
 pub(crate) async fn within_role(
     auth: &HekatekeyState,
