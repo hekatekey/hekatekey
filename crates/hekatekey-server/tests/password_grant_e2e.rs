@@ -41,7 +41,12 @@ async fn on_record(world: &World) -> Vec<String> {
 }
 
 async fn enable(world: &World, on: bool) {
-    let set = world.set_client(json!({ "directAccessGrantsEnabled": on }));
+    let set = world.set_client(json!({
+        "directAccessGrantsEnabled": on, "protocolMappers": [{
+            "name": "amr", "protocol": "openid-connect", "protocolMapper": "oidc-amr-mapper",
+            "config": { "id.token.claim": "true" }
+        }]
+    }));
     let set = set.await;
     assert_eq!(set.status, 204, "{}", set.text);
     let path = format!("/clients/{}", world.client);

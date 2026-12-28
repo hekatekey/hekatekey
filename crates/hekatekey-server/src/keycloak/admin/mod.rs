@@ -47,6 +47,7 @@ mod components;
 mod consents;
 mod contents;
 mod credentials;
+mod evaluate_scopes;
 mod events;
 mod federated_identity;
 mod groups;
@@ -55,6 +56,7 @@ mod initial_access;
 mod installation;
 mod keys;
 mod localization;
+mod mappers;
 mod partial;
 mod permissions;
 mod profile;
@@ -63,7 +65,8 @@ mod required_actions;
 mod roles;
 pub(crate) use roles::group_administers;
 mod saml_clients;
-mod scopes;
+mod scope_mappings;
+pub(crate) mod scopes;
 pub(crate) mod service_accounts;
 mod sessions;
 pub mod settings;
@@ -242,6 +245,132 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
         .only(
             &format!("{r}/clients/{{id}}/optional-client-scopes/{{scope}}"),
             put(scopes::add_client_optional).delete(scopes::remove_client_optional),
+        )
+        // protocol mappers
+        .at(
+            &format!("{r}/clients/{{id}}/protocol-mappers/models"),
+            get(mappers::of_client::models).post(mappers::of_client::create),
+        )
+        .only(
+            &format!("{r}/clients/{{id}}/protocol-mappers/add-models"),
+            post(mappers::of_client::create_all),
+        )
+        .only(
+            &format!("{r}/clients/{{id}}/protocol-mappers/protocol/{{protocol}}"),
+            get(mappers::of_client::by_protocol),
+        )
+        .only(
+            &format!("{r}/clients/{{id}}/protocol-mappers/models/{{mapper}}"),
+            get(mappers::of_client::get)
+                .put(mappers::of_client::update)
+                .delete(mappers::of_client::delete),
+        )
+        .at(
+            &format!("{r}/client-scopes/{{id}}/protocol-mappers/models"),
+            get(mappers::of_scope::models).post(mappers::of_scope::create),
+        )
+        .only(
+            &format!("{r}/client-scopes/{{id}}/protocol-mappers/add-models"),
+            post(mappers::of_scope::create_all),
+        )
+        .only(
+            &format!("{r}/client-scopes/{{id}}/protocol-mappers/protocol/{{protocol}}"),
+            get(mappers::of_scope::by_protocol),
+        )
+        .only(
+            &format!("{r}/client-scopes/{{id}}/protocol-mappers/models/{{mapper}}"),
+            get(mappers::of_scope::get)
+                .put(mappers::of_scope::update)
+                .delete(mappers::of_scope::delete),
+        )
+        // role scope mappings
+        .at(
+            &format!("{r}/clients/{{id}}/scope-mappings"),
+            get(scope_mappings::of_client::all),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/scope-mappings/realm"),
+            get(scope_mappings::of_client::realm)
+                .post(scope_mappings::of_client::add_realm)
+                .delete(scope_mappings::of_client::remove_realm),
+        )
+        .only(
+            &format!("{r}/clients/{{id}}/scope-mappings/realm/available"),
+            get(scope_mappings::of_client::realm_available),
+        )
+        .only(
+            &format!("{r}/clients/{{id}}/scope-mappings/realm/composite"),
+            get(scope_mappings::of_client::realm_composite),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/scope-mappings/clients/{{client}}"),
+            get(scope_mappings::of_client::client)
+                .post(scope_mappings::of_client::add_client)
+                .delete(scope_mappings::of_client::remove_client),
+        )
+        .only(
+            &format!("{r}/clients/{{id}}/scope-mappings/clients/{{client}}/available"),
+            get(scope_mappings::of_client::client_available),
+        )
+        .only(
+            &format!("{r}/clients/{{id}}/scope-mappings/clients/{{client}}/composite"),
+            get(scope_mappings::of_client::client_composite),
+        )
+        .at(
+            &format!("{r}/client-scopes/{{id}}/scope-mappings"),
+            get(scope_mappings::of_scope::all),
+        )
+        .at(
+            &format!("{r}/client-scopes/{{id}}/scope-mappings/realm"),
+            get(scope_mappings::of_scope::realm)
+                .post(scope_mappings::of_scope::add_realm)
+                .delete(scope_mappings::of_scope::remove_realm),
+        )
+        .only(
+            &format!("{r}/client-scopes/{{id}}/scope-mappings/realm/available"),
+            get(scope_mappings::of_scope::realm_available),
+        )
+        .only(
+            &format!("{r}/client-scopes/{{id}}/scope-mappings/realm/composite"),
+            get(scope_mappings::of_scope::realm_composite),
+        )
+        .at(
+            &format!("{r}/client-scopes/{{id}}/scope-mappings/clients/{{client}}"),
+            get(scope_mappings::of_scope::client)
+                .post(scope_mappings::of_scope::add_client)
+                .delete(scope_mappings::of_scope::remove_client),
+        )
+        .only(
+            &format!("{r}/client-scopes/{{id}}/scope-mappings/clients/{{client}}/available"),
+            get(scope_mappings::of_scope::client_available),
+        )
+        .only(
+            &format!("{r}/client-scopes/{{id}}/scope-mappings/clients/{{client}}/composite"),
+            get(scope_mappings::of_scope::client_composite),
+        )
+        .only(
+            &format!("{r}/clients/{{id}}/evaluate-scopes/protocol-mappers"),
+            get(evaluate_scopes::protocol_mappers),
+        )
+        .only(
+            &format!("{r}/clients/{{id}}/evaluate-scopes/scope-mappings/{{container}}/granted"),
+            get(evaluate_scopes::granted),
+        )
+        .only(
+            &format!("{r}/clients/{{id}}/evaluate-scopes/scope-mappings/{{container}}/not-granted"),
+            get(evaluate_scopes::not_granted),
+        )
+        .only(
+            &format!("{r}/clients/{{id}}/evaluate-scopes/generate-example-access-token"),
+            get(evaluate_scopes::access_token),
+        )
+        .only(
+            &format!("{r}/clients/{{id}}/evaluate-scopes/generate-example-id-token"),
+            get(evaluate_scopes::id_token),
+        )
+        .only(
+            &format!("{r}/clients/{{id}}/evaluate-scopes/generate-example-userinfo"),
+            get(evaluate_scopes::userinfo),
         )
         // users
         .only(
@@ -803,6 +932,7 @@ impl From<Refusal> for KcError {
         match refusal {
             Refusal::Invalid(message) => KcError::bad_request(message),
             Refusal::Unsupported(message) => KcError::not_implemented(message),
+            Refusal::Conflict(message) => KcError::conflict(message),
         }
     }
 }

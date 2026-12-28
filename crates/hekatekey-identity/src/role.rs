@@ -56,6 +56,15 @@ impl Role {
         matches!(self, Role::SuperAdmin | Role::Owner | Role::Admin)
     }
 
+    /// The one of the two that may do less.
+    pub fn lesser(self, other: Role) -> Role {
+        // Declared from the most privileged down.
+        match self as u8 >= other as u8 {
+            true => self,
+            false => other,
+        }
+    }
+
     /// Whether this role may delete the organization outright — stricter
     /// than [`Role::can_manage`]: an `Admin` can manage day-to-day
     /// membership but deleting the organization is reserved for whoever
@@ -113,6 +122,13 @@ mod tests {
         assert!(Role::Admin.can_manage());
         assert!(!Role::Member.can_manage());
         assert!(!Role::Viewer.can_manage());
+    }
+
+    #[test]
+    fn the_lesser_of_two_roles() {
+        assert_eq!(Role::Owner.lesser(Role::Member), Role::Member);
+        assert_eq!(Role::Viewer.lesser(Role::Admin), Role::Viewer);
+        assert_eq!(Role::Admin.lesser(Role::Admin), Role::Admin);
     }
 
     #[test]

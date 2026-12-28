@@ -114,6 +114,35 @@ struct StoredProfile {
     address: Option<Address>,
 }
 
+/// The claims of the account in `user`.
+pub(super) fn profile_from(user: &Document) -> Result<UserProfile, Error> {
+    let email = user.opt_text("email")?;
+    let verified = user.flag("email_verified")?;
+    let stored_profile: StoredProfile = user.opt_json("profile")?.unwrap_or_default();
+    let updated_at = user.opt_at("updated_at")?.or(Some(user.at("created_at")?));
+    Ok(UserProfile {
+        name: user.opt_text("display_name")?,
+        email_verified: email.is_some().then_some(verified),
+        email,
+        updated_at,
+        given_name: stored_profile.given_name,
+        family_name: stored_profile.family_name,
+        middle_name: stored_profile.middle_name,
+        nickname: stored_profile.nickname,
+        preferred_username: stored_profile.preferred_username,
+        profile: stored_profile.profile,
+        picture: stored_profile.picture,
+        website: stored_profile.website,
+        gender: stored_profile.gender,
+        birthdate: stored_profile.birthdate,
+        zoneinfo: stored_profile.zoneinfo,
+        locale: stored_profile.locale,
+        phone_number: stored_profile.phone_number,
+        phone_number_verified: stored_profile.phone_number_verified,
+        address: stored_profile.address,
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct MongoOidcStore {
     db: Db,
@@ -180,31 +209,7 @@ impl OidcStore for MongoOidcStore {
         else {
             return Ok(None);
         };
-        let email = user.opt_text("email")?;
-        let verified = user.flag("email_verified")?;
-        let stored_profile: StoredProfile = user.opt_json("profile")?.unwrap_or_default();
-        let updated_at = user.opt_at("updated_at")?.or(Some(user.at("created_at")?));
-        Ok(Some(UserProfile {
-            name: user.opt_text("display_name")?,
-            email_verified: email.is_some().then_some(verified),
-            email,
-            updated_at,
-            given_name: stored_profile.given_name,
-            family_name: stored_profile.family_name,
-            middle_name: stored_profile.middle_name,
-            nickname: stored_profile.nickname,
-            preferred_username: stored_profile.preferred_username,
-            profile: stored_profile.profile,
-            picture: stored_profile.picture,
-            website: stored_profile.website,
-            gender: stored_profile.gender,
-            birthdate: stored_profile.birthdate,
-            zoneinfo: stored_profile.zoneinfo,
-            locale: stored_profile.locale,
-            phone_number: stored_profile.phone_number,
-            phone_number_verified: stored_profile.phone_number_verified,
-            address: stored_profile.address,
-        }))
+        profile_from(&user).map(Some)
     }
 
     #[tracing::instrument(skip(self, profile), fields(%user_id))]

@@ -239,7 +239,7 @@ pub async fn what_a_realm_links_is_all_its_own(stores: &Stores) {
             name: "reports".into(),
             representation: json!({}),
         };
-        assert!(store.create_client_scope(org, &scope).await.unwrap());
+        assert!(store.create_client_scope(org, &scope, &[]).await.unwrap());
         let client = client(stores, org).await;
         let robot = account(&client, "service-account-robot");
         assert!(store.create_service_account(org, &robot).await.unwrap());

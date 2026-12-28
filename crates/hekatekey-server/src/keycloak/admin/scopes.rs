@@ -6,34 +6,51 @@
 //!
 //! A realm starts with Keycloak's built-in OpenID Connect scopes and the
 //! same defaults (`OIDCLoginProtocolFactory.createDefaultClientScopesImpl`);
-//! a client starts with the realm's default and optional scopes. The
-//! representations are kept as written; the scopes' protocol mappers are
-//! not modelled here.
+//! a client starts with the realm's default and optional scopes. A scope
+//! acts on tokens through its protocol mappers ([`super::mappers`]) and its
+//! name ([`crate::keycloak::claims`]).
+
+use std::collections::HashMap;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::keycloak_representation::scope;
-use hekatekey_identity::keycloak_storage::ClientScopeRow;
-use serde_json::{json, Map, Value};
+use hekatekey_identity::client_scope;
+use hekatekey_identity::keycloak_representation::scope::{parse, representation, summary};
+use hekatekey_identity::keycloak_storage::{ClientScopeRow, KeycloakStore, MapperContainer};
+use hekatekey_identity::protocol_mapper::ProtocolMapper;
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::clients::{client_by_uuid, client_to_change, org_clients};
+use super::roles::closure;
+use super::scope_mappings::directly_mapped;
 use super::{created, object, Admin, KcError, KcResult, Realm};
 use crate::HekatekeyState;
 
+/// Give the realm its built-in scopes and mappers, the first time.
+pub(crate) async fn seed(
+    store: &dyn KeycloakStore,
+    org_id: Uuid,
+) -> Result<(), hekatekey_core::Error> {
+    store
+        .seed_client_scopes(org_id, &client_scope::builtins())
+        .await
+}
+
 /// The realm's client scopes (seeding the built-in ones the first time).
 pub(super) async fn all(state: &HekatekeyState, realm: &Realm) -> KcResult<Vec<ClientScopeRow>> {
-    state
-        .keycloak()
-        .seed_client_scopes(realm.org_id, &scope::builtins())
-        .await?;
+    seed(state.keycloak(), realm.org_id).await?;
     Ok(state.keycloak().client_scopes(realm.org_id).await?)
 }
 
-async fn find(state: &HekatekeyState, realm: &Realm, raw: &str) -> KcResult<ClientScopeRow> {
+pub(super) async fn find(
+    state: &HekatekeyState,
+    realm: &Realm,
+    raw: &str,
+) -> KcResult<ClientScopeRow> {
     let not_found = || KcError::not_found("Could not find client scope");
     let id = Uuid::parse_str(raw).map_err(|_| not_found())?;
     all(state, realm)
@@ -43,50 +60,23 @@ async fn find(state: &HekatekeyState, realm: &Realm, raw: &str) -> KcResult<Clie
         .ok_or_else(not_found)
 }
 
-/// A full ClientScopeRepresentation.
-fn representation(scope: &ClientScopeRow) -> Value {
-    let mut value = match &scope.representation {
-        Value::Object(map) => map.clone(),
-        _ => Map::new(),
-    };
-    value.insert("id".into(), json!(scope.scope_id));
-    value.insert("name".into(), json!(scope.name));
-    Value::Object(value)
-}
-
-/// The summary Keycloak lists among a realm's or client's scopes.
-fn summary(scope: &ClientScopeRow, with_description: bool) -> Value {
-    let mut value = json!({ "id": scope.scope_id, "name": scope.name });
-    if let Some(protocol) = scope.representation.get("protocol") {
-        value["protocol"] = protocol.clone();
-    }
-    if with_description {
-        if let Some(description) = scope.representation.get("description") {
-            value["description"] = description.clone();
-        }
-        let parameterized = scope
-            .representation
-            .pointer("/attributes/is.parameterized.scope")
-            .and_then(Value::as_str)
-            == Some("true");
-        value["attributes"] = json!({ "is.parameterized.scope": parameterized.to_string() });
-    }
-    value
-}
-
 pub(super) async fn list(
     State(state): State<HekatekeyState>,
     admin: Admin,
     Path(realm): Path<String>,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
+    let scopes = all(&state, &realm).await?;
+    let mappers = state.keycloak().all_protocol_mappers(realm.org_id).await?;
     Ok(Json(Value::Array(
-        all(&state, &realm)
-            .await?
-            .iter()
-            .map(representation)
-            .collect(),
+        scopes.iter().map(|s| shown(s, &mappers)).collect(),
     )))
+}
+
+/// `scope` with its own of the realm's `mappers`.
+fn shown(scope: &ClientScopeRow, mappers: &HashMap<MapperContainer, Vec<ProtocolMapper>>) -> Value {
+    let own = mappers.get(&MapperContainer::Scope(scope.scope_id));
+    representation(scope, own.map(Vec::as_slice).unwrap_or_default())
 }
 
 pub(super) async fn create(
@@ -96,7 +86,9 @@ pub(super) async fn create(
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
-    let (name, representation) = scope::parse(object(body)?)?;
+    let (name, representation, mappers) = parse(object(body)?)?;
+    let mappers = mappers.unwrap_or_default();
+    admin.check_mappers(&[], &mappers)?;
     all(&state, &realm).await?;
     let scope = ClientScopeRow {
         scope_id: Uuid::now_v7(),
@@ -105,7 +97,7 @@ pub(super) async fn create(
     };
     if !state
         .keycloak()
-        .create_client_scope(realm.org_id, &scope)
+        .create_client_scope(realm.org_id, &scope, &mappers)
         .await?
     {
         return Err(KcError::conflict(format!(
@@ -138,7 +130,12 @@ pub(super) async fn get(
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
-    Ok(Json(representation(&find(&state, &realm, &id).await?)))
+    let scope = find(&state, &realm, &id).await?;
+    let mappers = state
+        .keycloak()
+        .protocol_mappers(realm.org_id, &MapperContainer::Scope(scope.scope_id))
+        .await?;
+    Ok(Json(representation(&scope, &mappers)))
 }
 
 pub(super) async fn update(
@@ -149,12 +146,22 @@ pub(super) async fn update(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     let current = find(&state, &realm, &id).await?;
-    let (name, representation) = scope::parse(object(body)?)?;
+    let (name, representation, mappers) = parse(object(body)?)?;
+    if let Some(wanted) = &mappers {
+        let present = state
+            .keycloak()
+            .protocol_mappers(realm.org_id, &MapperContainer::Scope(current.scope_id))
+            .await?;
+        admin.check_mappers(&present, wanted)?;
+    }
     let scope = ClientScopeRow {
         scope_id: current.scope_id,
         name,
         representation,
     };
+    if scope != current {
+        check_change(&state, &admin, &realm, &current).await?;
+    }
     if !state
         .keycloak()
         .update_client_scope(realm.org_id, &scope)
@@ -164,6 +171,17 @@ pub(super) async fn update(
             "Client Scope {} already exists",
             scope.name
         )));
+    }
+    // Keycloak ignores the list here; taking it is what the caller meant.
+    if let Some(mappers) = mappers {
+        state
+            .keycloak()
+            .replace_protocol_mappers(
+                realm.org_id,
+                &MapperContainer::Scope(scope.scope_id),
+                &mappers,
+            )
+            .await?;
     }
     admin
         .audit(
@@ -175,6 +193,33 @@ pub(super) async fn update(
         )
         .await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Refuse to change or delete `scope` when what tokens say hangs on it: a
+/// client or the realm's defaults have it, or it has mappers or roles. Those
+/// take what adding them takes ([`Admin::check_token_settings`],
+/// [`Admin::check_grants`]).
+async fn check_change(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &Realm,
+    scope: &ClientScopeRow,
+) -> KcResult<()> {
+    let store = state.keycloak();
+    let (org_id, id) = (realm.org_id, scope.scope_id);
+    let container = MapperContainer::Scope(id);
+    let roles = directly_mapped(state, org_id, &container).await?;
+    let ids: Vec<Uuid> = roles.into_iter().collect();
+    admin.check_grants(realm, &closure(state, org_id, &ids).await?)?;
+    let matters = !ids.is_empty()
+        || store.client_scope_in_use(id).await?
+        || !store.protocol_mappers(org_id, &container).await?.is_empty()
+        || store
+            .realm_default_scopes(org_id)
+            .await?
+            .iter()
+            .any(|(default, _)| *default == id);
+    admin.check_token_settings(matters)
 }
 
 /// Delete a client scope: refused while a client has it (Keycloak's
@@ -198,6 +243,7 @@ pub(super) async fn delete(
             "Cannot remove client scope, it is currently in use",
         ));
     }
+    check_change(&state, &admin, &realm, &scope).await?;
     state
         .keycloak()
         .delete_client_scope(realm.org_id, scope.scope_id)
@@ -239,7 +285,8 @@ pub(super) async fn export(state: &HekatekeyState, realm: &Realm, out: &mut Valu
     };
     out["defaultDefaultClientScopes"] = names(false);
     out["defaultOptionalClientScopes"] = names(true);
-    out["clientScopes"] = scopes.iter().map(representation).collect();
+    let mappers = state.keycloak().all_protocol_mappers(realm.org_id).await?;
+    out["clientScopes"] = scopes.iter().map(|s| shown(s, &mappers)).collect();
     Ok(())
 }
 
@@ -251,6 +298,7 @@ async fn set_realm_default(
     optional: bool,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(state, realm).await?;
+    admin.check_token_settings(true)?;
     let scope = find_or_404(state, &realm, id).await?;
     settle_clients(state, &realm).await?;
     state
@@ -277,6 +325,7 @@ async fn remove_realm_default(
     optional: bool,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(state, realm).await?;
+    admin.check_token_settings(true)?;
     let scope = find_or_404(state, &realm, id).await?;
     settle_clients(state, &realm).await?;
     state
@@ -398,6 +447,7 @@ async fn link(
     optional: bool,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(state, &realm).await?;
+    admin.check_token_settings(true)?;
     let client = client_to_change(state, admin, &realm, &client).await?;
     let scope = find_or_404(state, &realm, &scope).await?;
     // The client's current scopes (the realm's, the first time).

@@ -25,7 +25,7 @@ use hekatekey_identity::keycloak_contents::LeftOut;
 use hekatekey_identity::keycloak_import::{ImportPlan, ImportRun, ImportSummary, PartialRun};
 use hekatekey_identity::keycloak_representation::client::client_uuid;
 use hekatekey_identity::keycloak_representation::identity_provider::MASKED_SECRET;
-use hekatekey_identity::keycloak_storage::RoleHolder;
+use hekatekey_identity::keycloak_storage::{MapperContainer, RoleHolder};
 use hekatekey_identity::security_event::InitiatingEntity;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -355,6 +355,9 @@ pub(super) async fn export(
         out["clients"] = json!(shown);
     }
     let holders = Holders::load(&state, &realm).await?;
+    holders
+        .scope_mappings(&state, &realm, with_clients, &mut out)
+        .await?;
     if with_roles {
         out["roles"] = holders.roles(&state, with_clients).await?;
         out["groups"] = holders.groups(&state).await?;
@@ -464,6 +467,61 @@ impl Holders {
             roles["client"] = json!(clients);
         }
         Ok(roles)
+    }
+
+    /// The roles in the scope of the client scopes, and `with_clients` of the
+    /// clients, put in `out`.
+    async fn scope_mappings(
+        &self,
+        state: &HekatekeyState,
+        realm: &Realm,
+        with_clients: bool,
+        out: &mut Value,
+    ) -> KcResult<()> {
+        let store = state.keycloak();
+        let all = store.all_roles(self.org_id).await?;
+        let by_id: HashMap<Uuid, _> = all.iter().map(|role| (role.role_id, role)).collect();
+        let scopes = scopes::all(state, realm).await?.into_iter();
+        let mut containers: Vec<(&str, String, MapperContainer)> = scopes
+            .map(|scope| {
+                let container = MapperContainer::Scope(scope.scope_id);
+                ("clientScope", scope.name, container)
+            })
+            .collect();
+        if with_clients {
+            let built_in = built_in_client_ids(self.org_id);
+            for client in clients::org_clients(state, realm).await? {
+                if !built_in.contains(&client.client_id) {
+                    let name = self.ids.of(&client.client_id).to_string();
+                    let container = MapperContainer::Client(client.client_id);
+                    containers.push(("client", name, container));
+                }
+            }
+        }
+        let mut of_realm = Vec::new();
+        let mut of_clients: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        for (kind, name, container) in containers {
+            let mapped = store.scope_mappings(self.org_id, &container).await?;
+            let stored = mapped.roles.iter().filter_map(|id| by_id.get(id));
+            let (mut roles, clients) =
+                self.split(stored.map(|role| (role.client_id.as_ref(), &role.name)));
+            let membership = mapped.membership.iter();
+            roles.extend(membership.map(|role| role.as_str().to_string()));
+            if !roles.is_empty() {
+                of_realm.push(json!({ kind: name, "roles": roles }));
+            }
+            for (owner, roles) in clients {
+                let of_owner = of_clients.entry(owner).or_default();
+                of_owner.push(json!({ kind: name, "roles": roles }));
+            }
+        }
+        if !of_realm.is_empty() {
+            out["scopeMappings"] = json!(of_realm);
+        }
+        if !of_clients.is_empty() {
+            out["clientScopeMappings"] = json!(of_clients);
+        }
+        Ok(())
     }
 
     /// The groups at the top, with those under them.

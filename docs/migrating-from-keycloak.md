@@ -81,7 +81,11 @@ errors, nothing was written), `1` any other failure.
 | `frontchannelLogout` + `frontchannel.logout.url` | `frontchannel_logout_uri`. |
 | `backchannel.logout.url`, `backchannel.logout.session.required` | `backchannel_logout_uri`, `backchannel_logout_session_required`. |
 | `post.logout.redirect.uris` (`##`-separated, `+`) | `post_logout_redirect_uris`. |
-| Default and optional client scopes `profile`, `email`, `address`, `phone`, `offline_access` | `scope` (plus `openid`), filtered by the deployment's scope catalog. |
+| `clientScopes` and their `protocolMappers` | The realm's client scopes with the same names, attributes and mappers. The built-in ones the export does not have are added with Keycloak's mappers. |
+| `defaultDefaultClientScopes`, `defaultOptionalClientScopes` | The scopes new clients of the realm get. |
+| A client's `defaultClientScopes`, `optionalClientScopes` and `protocolMappers` | The same assignment and mappers. They decide the client's tokens, UserInfo and introspection as in Keycloak. |
+| A client's `fullScopeAllowed` | The same. Without it the client's tokens carry only the roles in its scope, and it administers the realm only with those. |
+| `scopeMappings`, `clientScopeMappings` | The roles in the scope of clients and client scopes. A role that is not imported is left out and reported. |
 | User `email`, `firstName`, `lastName`, `enabled` | Account email, display name (`first last`), and a disabled member (`"enabled": true` at the Admin REST API brings the member back; a later import does not). |
 | User `emailVerified` | The account's `email_verified`. |
 | User `username`, `firstName`, `lastName` | The member's user name and names in the organization (`hekatekey_scim_users`): what people sign in with, `preferred_username` in tokens, the Admin API's `username` and SCIM's `userName`. |
@@ -108,12 +112,13 @@ platform operator and a realm that does not exist yet. It differs from
 - Not supported yet: mappers of identity providers and accounts linked to them,
   provider settings that keep people out and have no equivalent (encrypted
   assertions, sign-in flows of their own), required actions and temporary
-  passwords, Authorization Services, protocol mappers, `fullScopeAllowed:
-  false` and scope mappings, client policies, authentication flows other than
-  Keycloak's own or bound in place of them, `verifyEmail`, `sslRequired: all`,
-  a one-time code or passkey policy stricter than the one in force, `notBefore`
-  of a client, default groups, organizations, user federation, consents,
-  credentials other than a password and one TOTP device.
+  passwords, Authorization Services, client policies, authentication flows
+  other than Keycloak's own or bound in place of them, `verifyEmail`,
+  `sslRequired: all`, a one-time code or passkey policy stricter than the one in
+  force, `notBefore` of a client, default groups, organizations, user
+  federation, consents, credentials other than a password and one TOTP device.
+- A protocol mapper is one its own endpoint would take: a type without effect
+  here, or one that writes a claim the server relies on, refuses the request.
 - Identity providers of both protocols are created with their secret sealed. A
   provider whose secret is masked in the export has none: set it again. A SAML
   provider links nobody by email, whatever `trustEmail` says.
@@ -154,12 +159,16 @@ answer is Keycloak's: what was added, skipped and overwritten, with ids.
 - A service account is imported with its client, and replaced with it.
 - The ids of the file are kept for a platform operator, or when it is the id of
   the user replaced. Otherwise the user gets a new one.
+- A client comes with its protocol mappers and `fullScopeAllowed`. The role
+  scope mappings of the file (`scopeMappings`, `clientScopeMappings`) are left
+  out: add them at `/scope-mappings`.
 - Other fields of the file are left out, and named in the audit event
   `organization_updated` and in the log.
 
 `POST /admin/realms/{realm}/partial-export` answers with the realm, its client
 scopes, identity providers, directories and user profile; with
-`exportClients=true` its clients and their service accounts, and with
+`exportClients=true` its clients, with their protocol mappers and role scope
+mappings, and their service accounts, and with
 `exportGroupsAndRoles=true` its groups and roles. Secrets are masked and there
 are no users in it. `POST /admin/realms` takes it back, unless the realm has a
 directory: add that at `/components`, with its password. A client whose secret
@@ -253,10 +262,12 @@ import never takes an email away.
 - `verifyEmail`.
 - `duplicateEmailsAllowed: true`. Accounts are shared by email across the
   deployment, so an email names one account; the Admin API answers it with 400.
-- Keycloak-specific client scopes (`roles`, `web-origins`, `acr`, `basic`,
-  `microprofile-jwt`, `organization`, `service_account`) and protocol mappers,
-  those of SAML clients included
-  (there is no way to add custom claims to tokens yet).
+- Protocol mappers with no effect in Hekatekey (scripts, pairwise subject,
+  parameterized scopes, providers of your own), mappers that write a claim the
+  server relies on (`sub`, `iss`, `exp`, `scope`, `client_id`, `org_id`,
+  `role`, …), mappers past the limits (a claim path of 16 segments and 256
+  bytes, 1024 bytes for a configuration value, 64 mappers for a scope or a
+  client), those of SAML clients, and client scopes of other protocols.
 - Identity providers, custom authentication flows, SMTP
   settings (an export masks the password: write the realm's `smtpServer` with
   the Admin API, see [Mail](configuration.md#mail-of-an-organization)) and
@@ -293,6 +304,50 @@ import never takes an email away.
   export does not have it.
 - A client secret is registered for `client_secret_basic`; Keycloak also
   accepted `client_secret_post`.
+
+## Realms made before protocol mappers
+
+A realm that already had client scopes gets their built-in mappers the first
+time a token is issued in it or its scopes are read, and its clients with a
+service account get the `service_account` scope. Five things are for its
+administrator:
+
+- **`groups`** is no longer in every token. Add a group membership mapper
+  (`oidc-group-membership-mapper`, `claim.name` `groups`, `full.path` `true`) to
+  the clients that read it, or to a default client scope.
+- **`amr`** is in a token when a mapper says so, as in Keycloak: add an
+  Authentication Method Reference mapper (`oidc-amr-mapper`) to the clients
+  that read it.
+- **Roles for sign-ins consented to earlier.** The `roles` scope is on the
+  consent page. A sign-in that began before, to a client that asks for consent,
+  did not grant it: its tokens have no roles until the user signs in again.
+- **`fullScopeAllowed: false`**, stored and without effect until now,
+  restricts: the client's tokens, their `role` claim included, carry only its
+  own roles and those mapped to its scope. Map the roles its applications read,
+  or switch the full scope on.
+- **A token issued before** does not say which client scopes it has beyond
+  those in its `scope`: UserInfo and introspection answer with those alone until
+  it is refreshed.
+
+What a set of mappers says is cut to what fits in a token (8 KiB with its
+signature): a claim that does not fit is left out and logged as a warning.
+
+Changing what tokens say, through mappers, the client scopes of a client or
+`fullScopeAllowed`, takes `manage-realm` besides `manage-clients`. Keycloak asks
+for it on mappers only. Renaming or deleting a client scope that is in use, or
+that has mappers or roles, takes the same.
+
+Token exchange is stricter than in Keycloak: a token exchanged from another
+never has a role that one did not say, while Keycloak gives it every role in the
+scope of the client that asks. An application that counts on the wider token
+needs the role in the scope of the client that signs the user in. Offline access granted to a user the
+`offline_access` scope is not for (roles mapped to it that they do not hold)
+ends with the session.
+
+A user's token issued to an application administers nothing, unless it has the
+`realm-admin` scope, and then that realm alone, also when the user operates the
+platform. A token an agent acts with is refused. `realm-management` roles mapped
+to the scope of the client do not change that; Keycloak accepts them.
 
 ## LDAP directories
 

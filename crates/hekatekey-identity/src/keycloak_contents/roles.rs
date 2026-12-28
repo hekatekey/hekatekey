@@ -1,6 +1,9 @@
-//! Roles, their composites, and groups.
+//! Roles, their composites, scope mappings, and groups.
 
 use super::*;
+use crate::keycloak_representation::scope_mapping::{
+    by_owner, RoleScope, ScopeMapping, ScopeOwner,
+};
 use crate::keycloak_representation::{group, role};
 
 /// A role: the Keycloak `clientId` of its client, `None` for the realm's,
@@ -342,6 +345,107 @@ impl Reader<'_> {
         for child in self.list(body, "subGroups") {
             self.group(child, Some(&path));
         }
+    }
+
+    /// The roles in the scope of the clients and client scopes.
+    pub(super) fn scope_mappings(&mut self) {
+        let of_realm = self.mappings(self.body.get("scopeMappings"), "scopeMappings");
+        let mut of_clients = BTreeMap::new();
+        match self.body.get("clientScopeMappings") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(clients)) => {
+                for (client, given) in clients {
+                    let mappings = self.mappings(Some(given), "clientScopeMappings");
+                    of_clients.insert(client.clone(), mappings);
+                }
+            }
+            Some(_) => self.refused.invalid("clientScopeMappings", "an object"),
+        }
+        for scope in by_owner(&of_realm, &of_clients) {
+            let subject = match &scope.owner {
+                ScopeOwner::Client(id) if self.stock.has_client(id) => {
+                    self.left_out(format!("scopeMappings.{id}"));
+                    continue;
+                }
+                ScopeOwner::Client(id) => {
+                    let subject = format!("scopeMappings of client {id}");
+                    if !self.contents.clients.iter().any(|c| c.client_id == *id) {
+                        let message = "no such openid-connect client in the representation";
+                        self.refused.invalid(&subject, message);
+                        continue;
+                    }
+                    subject
+                }
+                ScopeOwner::ClientScope(name) => {
+                    let subject = format!("scopeMappings of client scope {name}");
+                    if !self.scopes.contains_key(name) {
+                        let message = "no such client scope in the representation";
+                        self.refused.invalid(&subject, message);
+                        continue;
+                    }
+                    subject
+                }
+            };
+            let Some(planned) = self.scope_mapping(&subject, scope) else {
+                continue;
+            };
+            self.contents.scope_mappings.push(planned);
+        }
+    }
+
+    fn mappings(&mut self, given: Option<&Value>, field: &str) -> Vec<ScopeMapping> {
+        let given = given.filter(|given| !given.is_null());
+        let read = given.map(|given| serde_json::from_value(given.clone()));
+        match read.transpose() {
+            Ok(mappings) => mappings.unwrap_or_default(),
+            Err(_) => {
+                self.refused.invalid(field, "a list of scope mappings");
+                Vec::new()
+            }
+        }
+    }
+
+    /// `scope` with the roles that are there. One it names and the realm does
+    /// not get would leave it open to more users, or let less through.
+    fn scope_mapping(&mut self, subject: &str, scope: RoleScope) -> Option<PlannedScopeMapping> {
+        let mut membership = Vec::new();
+        let mut realm_roles = Vec::new();
+        for name in scope.realm_roles {
+            match role::membership(&name) {
+                Some(role) => membership.push(role),
+                // Keycloak's own are everyone's.
+                None if self.stock.has_role(None, &name) => {
+                    self.left_out(format!("scopeMappings: {}", role_subject(None, &name)));
+                }
+                None => realm_roles.push(name),
+            }
+        }
+        let named =
+            realm_roles
+                .iter()
+                .map(|name| (None, name))
+                .chain((scope.client_roles.iter()).flat_map(|(client, names)| {
+                    names.iter().map(move |name| (Some(client), name))
+                }));
+        let mut whole = true;
+        for (client, name) in named {
+            let admin = client.is_some_and(|client| client == REALM_MANAGEMENT)
+                && AdminRole::ALL.iter().any(|role| role.name() == name);
+            if !admin && !self.has_role(client.map(String::as_str), name) {
+                let shown = role_subject(client.map(String::as_str), name);
+                let message = format!("{shown}: no such role in the representation");
+                self.refused.invalid(subject, &message);
+                whole = false;
+            }
+        }
+        whole.then_some(PlannedScopeMapping {
+            scope: RoleScope {
+                owner: scope.owner,
+                realm_roles,
+                client_roles: scope.client_roles,
+            },
+            membership,
+        })
     }
 }
 

@@ -52,16 +52,23 @@ pub(super) type RoleRow = KeycloakRole;
 
 /// A role of a realm or client.
 #[derive(Clone, Debug)]
-enum AnyRole {
+pub(super) enum AnyRole {
     BuiltIn(Role),
     Stored(RoleRow),
 }
 
 impl AnyRole {
-    fn id(&self, org_id: Uuid) -> Uuid {
+    pub(super) fn id(&self, org_id: Uuid) -> Uuid {
         match self {
             AnyRole::BuiltIn(role) => built_in_id(org_id, *role),
             AnyRole::Stored(row) => row.role_id,
+        }
+    }
+
+    pub(super) fn name(&self) -> &str {
+        match self {
+            AnyRole::BuiltIn(role) => role.as_str(),
+            AnyRole::Stored(row) => &row.name,
         }
     }
 
@@ -72,7 +79,7 @@ impl AnyRole {
 
 /// Where a role lives.
 #[derive(Clone)]
-enum Container {
+pub(super) enum Container {
     Realm,
     Client(Box<OAuthClient>),
 }
@@ -115,6 +122,15 @@ fn role_json(realm: &Realm, role: &AnyRole, composite: bool) -> Value {
             v
         }
     }
+}
+
+/// A role as a list shows it, without its attributes
+/// (`ModelToRepresentation.toBriefRepresentation`).
+pub(super) fn brief(mut role: Value) -> Value {
+    if let Some(role) = role.as_object_mut() {
+        role.remove("attributes");
+    }
+    role
 }
 
 // ── storage ──────────────────────────────────────────────────────────────
@@ -177,7 +193,11 @@ async fn composites_among(state: &HekatekeyState, ids: &[Uuid]) -> KcResult<Hash
         .map_err(db("reading composites"))
 }
 
-async fn render(state: &HekatekeyState, realm: &Realm, roles: &[AnyRole]) -> KcResult<Vec<Value>> {
+pub(super) async fn render(
+    state: &HekatekeyState,
+    realm: &Realm,
+    roles: &[AnyRole],
+) -> KcResult<Vec<Value>> {
     let ids: Vec<Uuid> = roles
         .iter()
         .filter_map(|r| match r {
@@ -193,7 +213,7 @@ async fn render(state: &HekatekeyState, realm: &Realm, roles: &[AnyRole]) -> KcR
 }
 
 /// Every role of a container (built-in roles first for the realm).
-async fn container_roles(
+pub(super) async fn container_roles(
     state: &HekatekeyState,
     realm: &Realm,
     container: &Container,
@@ -215,7 +235,7 @@ fn role_not_found() -> KcError {
     KcError::not_found("Could not find role")
 }
 
-async fn by_name(
+pub(super) async fn by_name(
     state: &HekatekeyState,
     realm: &Realm,
     container: &Container,
@@ -234,7 +254,7 @@ async fn by_name(
         .ok_or_else(role_not_found)
 }
 
-async fn by_id(state: &HekatekeyState, realm: &Realm, raw: &str) -> KcResult<AnyRole> {
+pub(super) async fn by_id(state: &HekatekeyState, realm: &Realm, raw: &str) -> KcResult<AnyRole> {
     let id = Uuid::parse_str(raw).map_err(|_| role_not_found())?;
     if let Some(role) = role::MEMBERSHIP
         .into_iter()
@@ -543,7 +563,11 @@ async fn remove_composites(
 }
 
 /// `ids` and every role they contain, transitively.
-async fn closure(state: &HekatekeyState, org_id: Uuid, ids: &[Uuid]) -> KcResult<HashSet<Uuid>> {
+pub(super) async fn closure(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    ids: &[Uuid],
+) -> KcResult<HashSet<Uuid>> {
     let edges = state
         .keycloak()
         .composite_edges(org_id)
@@ -599,7 +623,11 @@ async fn map_roles(
 }
 
 /// The member's membership role.
-async fn membership_role(state: &HekatekeyState, realm: &Realm, user_id: Uuid) -> KcResult<Role> {
+pub(super) async fn membership_role(
+    state: &HekatekeyState,
+    realm: &Realm,
+    user_id: Uuid,
+) -> KcResult<Role> {
     Ok(state.orgs.get_membership(realm.org_id, user_id).await?.role)
 }
 
@@ -631,7 +659,7 @@ async fn set_membership_role(
     Ok(())
 }
 
-fn split(roles: Vec<AnyRole>) -> (Vec<Role>, Vec<RoleRow>) {
+pub(super) fn split(roles: Vec<AnyRole>) -> (Vec<Role>, Vec<RoleRow>) {
     let mut built_in = Vec::new();
     let mut stored = Vec::new();
     for role in roles {
@@ -798,14 +826,13 @@ async fn holder_mappings(
     Ok(roles)
 }
 
-/// `{"realmMappings": [...], "clientMappings": {...}}`.
-async fn all_mappings(
+/// The client roles among `stored`, by `clientId`, as `clientMappings`
+/// shows them.
+pub(super) async fn client_mappings(
     state: &HekatekeyState,
     realm: &Realm,
-    holder: RoleHolder,
-) -> KcResult<Value> {
-    let realm_roles = holder_mappings(state, realm, holder, &Container::Realm).await?;
-    let mut result = json!({ "realmMappings": render(state, realm, &realm_roles).await? });
+    stored: &[RoleRow],
+) -> KcResult<BTreeMap<String, Value>> {
     let mut clients = org_clients(state, realm).await?;
     clients.extend(
         saml_clients::all(state, realm)
@@ -814,7 +841,6 @@ async fn all_mappings(
             .map(saml_clients::as_client),
     );
     let ids = ClientIds::load(state, realm).await?;
-    let stored = direct(state, realm.org_id, holder).await?;
     let mut by_client: BTreeMap<String, Value> = BTreeMap::new();
     for client in clients {
         let rows: Vec<AnyRole> = stored
@@ -836,6 +862,19 @@ async fn all_mappings(
             }),
         );
     }
+    Ok(by_client)
+}
+
+/// `{"realmMappings": [...], "clientMappings": {...}}`.
+async fn all_mappings(
+    state: &HekatekeyState,
+    realm: &Realm,
+    holder: RoleHolder,
+) -> KcResult<Value> {
+    let realm_roles = holder_mappings(state, realm, holder, &Container::Realm).await?;
+    let mut result = json!({ "realmMappings": render(state, realm, &realm_roles).await? });
+    let stored = direct(state, realm.org_id, holder).await?;
+    let by_client = client_mappings(state, realm, &stored).await?;
     if !by_client.is_empty() {
         result["clientMappings"] = json!(by_client);
     }

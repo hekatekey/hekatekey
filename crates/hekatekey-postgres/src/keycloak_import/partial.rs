@@ -85,9 +85,13 @@ async fn write(
     let mut clients: BTreeMap<&str, String> = known
         .map(|(name, id)| (name.as_str(), id.clone()))
         .collect();
+    // Also makes them where nobody has asked for them yet.
+    keycloak_admin_store::seed_client_scopes_in(tx, org_id, &client_scope::builtins()).await?;
+    let scopes = scope_ids(tx, org_id).await?;
     for client in &plan.clients {
         let made = write_client(tx, org_id, client, policy, run, hashes, summary).await?;
         if let Some(id) = made {
+            write_client_claims(tx, org_id, client, &id, &scopes, summary).await?;
             let name = client.keycloak_client_id.as_str();
             written(summary, ResourceType::Client, name, client_uuid(&id));
             clients.insert(name, id);

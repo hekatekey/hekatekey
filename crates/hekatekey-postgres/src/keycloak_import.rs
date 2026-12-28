@@ -1,8 +1,8 @@
 //! Migration from Keycloak: the writing half. [`import`] applies a
 //! [`hekatekey_identity::keycloak_import::ImportPlan`] in ONE transaction:
-//! the organization (by slug), its settings, roles, groups, clients and
-//! users with their password hashes and TOTP secrets, and the clients'
-//! service accounts. A dry run does
+//! the organization (by slug), its settings, client scopes, roles, groups,
+//! clients (with their scopes and protocol mappers) and users with their
+//! password hashes and TOTP secrets, and the clients' service accounts. A dry run does
 //! exactly the same work and rolls back, so its counts are the real ones.
 //!
 //! Re-running an import is idempotent: everything is found again through
@@ -21,12 +21,13 @@
 
 mod partial;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::Utc;
 use hekatekey_core::Error;
 use hekatekey_identity::authorization_services::NEEDS_CONFIDENTIAL;
 use hekatekey_identity::client::{hash_client_secret, verify_client_secret_hash};
+use hekatekey_identity::client_scope;
 use hekatekey_identity::keycloak_admin_roles::{
     broker_client_id, built_in_client_ids, realm_management_client_id, REALM_MANAGEMENT,
 };
@@ -35,12 +36,16 @@ use hekatekey_identity::keycloak_import::{
     AdminGrant, Finding, GeneratedSecret, ImportPlan, ImportRun, ImportSummary, NewRealm,
     PlannedClient, PlannedSamlClient, PlannedServiceAccount, PlannedUser, Severity, TotpSeeds,
 };
-use hekatekey_identity::keycloak_storage::{service_account_username, ServiceAccount};
+use hekatekey_identity::keycloak_representation::scope_mapping::ScopeOwner;
+use hekatekey_identity::keycloak_storage::{
+    service_account_username, MapperContainer, ScopeMappings, ServiceAccount,
+};
 use hekatekey_identity::ldap::store::Link;
 use hekatekey_identity::oauth_client::{
     client_subject_uuid, validate_metadata, ClientSource, NewOAuthClient, RegistrationPolicy,
     GRANT_CLIENT_CREDENTIALS,
 };
+use hekatekey_identity::oidc::OPENID_SCOPES;
 use hekatekey_identity::saml::keycloak_key::ExportedKey;
 use hekatekey_identity::saml::keys::{seal_label, NewSamlSigningKey};
 use hekatekey_identity::saml::NewSamlServiceProvider;
@@ -59,7 +64,11 @@ use crate::authorization_services_store::allows;
 use crate::broker_store;
 use crate::credential_store::NEXT_PASSWORD;
 use crate::directory_store;
-use crate::keycloak_admin_store::{set_realm_document, set_realm_mail_server, set_user_profile};
+use crate::keycloak_admin_store::{
+    self, set_realm_document, set_realm_mail_server, set_user_profile,
+};
+use crate::keycloak_mapper_store;
+use crate::keycloak_scope_mapping_store;
 use crate::keycloak_service_account_store;
 use crate::keycloak_store;
 use crate::member_names;
@@ -202,10 +211,10 @@ pub async fn import(
     if let Some(config) = &plan.user_profile {
         set_user_profile(&mut *tx, org_id, config).await?;
     }
-    if let Some(scopes) = &plan.scopes {
-        write_scopes(&mut tx, org_id, scopes).await?;
-    }
-
+    let scopes = match &plan.scopes {
+        Some(scopes) => write_scopes(&mut tx, org_id, scopes).await?,
+        None => write_client_scopes(&mut tx, org_id, plan, policy, &mut summary).await?,
+    };
     let mut client_policy = policy.clone();
     if let Some(alg) = plan.organization_settings.signing_algorithm.as_deref() {
         if let Some(pos) = client_policy.id_token_algs.iter().position(|a| a == alg) {
@@ -226,6 +235,7 @@ pub async fn import(
         )
         .await?
         {
+            write_client_claims(&mut tx, org_id, client, &id, &scopes, &mut summary).await?;
             clients.insert(client.keycloak_client_id.as_str(), id);
         }
     }
@@ -254,6 +264,16 @@ pub async fn import(
         plan,
         &clients,
         RoleIds::of_client(&clients[REALM_MANAGEMENT], admin_roles),
+        &mut summary,
+    )
+    .await?;
+    write_scope_mappings(
+        &mut tx,
+        org_id,
+        plan,
+        &scopes,
+        &clients,
+        &roles,
         &mut summary,
     )
     .await?;
@@ -627,17 +647,21 @@ async fn write_new_realm(tx: &mut Transaction<'_, Postgres>, new: &NewRealm) -> 
     set_realm_document(&mut **tx, new.org_id, &new.document).await
 }
 
-/// The client scopes of a realm that has none, and its defaults.
+/// The client scopes of a realm that has none, and its defaults; the id of
+/// each by its name.
 async fn write_scopes(
     tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
     scopes: &[NewScope],
-) -> Result<(), Error> {
-    sqlx::query("INSERT INTO hekatekey_keycloak_client_scopes_seeded (org_id) VALUES ($1)")
-        .bind(org_id)
-        .execute(&mut **tx)
-        .await
-        .map_err(db_err)?;
+) -> Result<HashMap<String, Uuid>, Error> {
+    sqlx::query(
+        "INSERT INTO hekatekey_keycloak_client_scopes_seeded (org_id, mappers) VALUES ($1, TRUE)",
+    )
+    .bind(org_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    let mut ids = HashMap::new();
     for scope in scopes {
         let scope_id = Uuid::now_v7();
         sqlx::query(
@@ -651,6 +675,8 @@ async fn write_scopes(
         .execute(&mut **tx)
         .await
         .map_err(db_err)?;
+        let container = MapperContainer::Scope(scope_id);
+        keycloak_mapper_store::insert(tx, org_id, &container, &scope.mappers).await?;
         if let Some(optional) = scope.optional {
             sqlx::query(
                 "INSERT INTO hekatekey_keycloak_realm_default_scopes (org_id, scope_id, optional) \
@@ -663,40 +689,9 @@ async fn write_scopes(
             .await
             .map_err(db_err)?;
         }
+        ids.insert(scope.name.clone(), scope_id);
     }
-    Ok(())
-}
-
-/// The client scopes of a client, by name, instead of the realm's.
-async fn write_client_scopes(
-    tx: &mut Transaction<'_, Postgres>,
-    org_id: Uuid,
-    client_id: &str,
-    scopes: &ScopeNames,
-) -> Result<(), Error> {
-    sqlx::query(
-        "INSERT INTO hekatekey_keycloak_client_scopes_initialized (client_id) VALUES ($1) \
-         ON CONFLICT DO NOTHING",
-    )
-    .bind(client_id)
-    .execute(&mut **tx)
-    .await
-    .map_err(db_err)?;
-    for (names, optional) in [(&scopes.default, false), (&scopes.optional, true)] {
-        sqlx::query(
-            "INSERT INTO hekatekey_keycloak_client_scope_links (client_id, scope_id, optional) \
-             SELECT $2, scope_id, $4 FROM hekatekey_keycloak_client_scopes \
-             WHERE org_id = $1 AND name = ANY($3) ON CONFLICT DO NOTHING",
-        )
-        .bind(org_id)
-        .bind(client_id)
-        .bind(names)
-        .bind(optional)
-        .execute(&mut **tx)
-        .await
-        .map_err(db_err)?;
-    }
-    Ok(())
+    Ok(ids)
 }
 
 async fn write_settings(
@@ -758,6 +753,222 @@ async fn write_settings(
                  --apply-global-settings): {global_patch}"
             ),
         );
+    }
+    Ok(())
+}
+
+/// Write the realm's client scopes, their mappers and the scopes new
+/// clients get; the id of every scope of the realm by its name.
+async fn write_client_scopes(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    plan: &ImportPlan,
+    policy: &RegistrationPolicy,
+    summary: &mut ImportSummary,
+) -> Result<HashMap<String, Uuid>, Error> {
+    keycloak_admin_store::seed_client_scopes_in(tx, org_id, &client_scope::builtins()).await?;
+    for scope in &plan.client_scopes {
+        let scope_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO hekatekey_keycloak_client_scopes (scope_id, org_id, name, representation) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (org_id, name) DO UPDATE SET representation = EXCLUDED.representation \
+             RETURNING scope_id",
+        )
+        .bind(Uuid::now_v7())
+        .bind(org_id)
+        .bind(&scope.name)
+        .bind(&scope.representation)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        keycloak_mapper_store::replace_in(
+            tx,
+            org_id,
+            &MapperContainer::Scope(scope_id),
+            &scope.mappers,
+        )
+        .await?;
+        if policy.known_scopes.contains(&scope.name) && !OPENID_SCOPES.contains(&&*scope.name) {
+            finding(
+                summary,
+                Severity::Info,
+                format!("client-scope:{}", scope.name),
+                "is also an API scope of the deployment's catalog: its mappers are imported, \
+                 but a client gets the name in its tokens only once registered for it"
+                    .to_string(),
+            );
+        }
+        summary.client_scopes += 1;
+    }
+    let ids = scope_ids(tx, org_id).await?;
+    if let Some(names) = &plan.default_client_scopes {
+        let links = scope_links(names, &ids, "client-scopes", summary);
+        sqlx::query("DELETE FROM hekatekey_keycloak_realm_default_scopes WHERE org_id = $1")
+            .bind(org_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+        let (scopes, optional): (Vec<Uuid>, Vec<bool>) = links.into_iter().unzip();
+        sqlx::query(
+            "INSERT INTO hekatekey_keycloak_realm_default_scopes (org_id, scope_id, optional) \
+             SELECT $1, scope_id, optional \
+             FROM unnest($2::uuid[], $3::boolean[]) AS l (scope_id, optional)",
+        )
+        .bind(org_id)
+        .bind(scopes)
+        .bind(optional)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+    }
+    Ok(ids)
+}
+
+/// The id of every client scope of the realm by its name.
+async fn scope_ids(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+) -> Result<HashMap<String, Uuid>, Error> {
+    let ids: Vec<(String, Uuid)> = sqlx::query_as(
+        "SELECT name, scope_id FROM hekatekey_keycloak_client_scopes WHERE org_id = $1",
+    )
+    .bind(org_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    Ok(ids.into_iter().collect())
+}
+
+/// `names` as `(scope_id, optional)`; a name the realm has no scope for is
+/// reported.
+fn scope_links(
+    names: &ScopeNames,
+    ids: &HashMap<String, Uuid>,
+    subject: &str,
+    summary: &mut ImportSummary,
+) -> Vec<(Uuid, bool)> {
+    let mut links: Vec<(Uuid, bool)> = Vec::new();
+    let named = names.default.iter().map(|name| (name, false));
+    for (name, optional) in named.chain(names.optional.iter().map(|name| (name, true))) {
+        match ids.get(name) {
+            Some(id) if links.iter().any(|(linked, _)| linked == id) => {}
+            Some(id) => links.push((*id, optional)),
+            None => finding(
+                summary,
+                Severity::Unmapped,
+                subject.to_string(),
+                format!("client scope {name:?} is not in the realm"),
+            ),
+        }
+    }
+    links
+}
+
+/// Write the client scopes and protocol mappers of `client`.
+async fn write_client_claims(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    client: &PlannedClient,
+    client_id: &str,
+    scopes: &HashMap<String, Uuid>,
+    summary: &mut ImportSummary,
+) -> Result<(), Error> {
+    let subject = format!("client:{}", client.keycloak_client_id);
+    if let Some(names) = &client.scopes {
+        let mut links = scope_links(names, scopes, &subject, summary);
+        // What its own tokens say of the request comes from this scope.
+        if let Some(id) = scopes.get("service_account") {
+            if uses_client_credentials(client) && !links.iter().any(|(linked, _)| linked == id) {
+                links.push((*id, false));
+            }
+        }
+        keycloak_admin_store::set_client_scope_links_in(tx, client_id, &links).await?;
+    }
+    keycloak_mapper_store::replace_in(
+        tx,
+        org_id,
+        &MapperContainer::Client(client_id.to_string()),
+        &client.protocol_mappers,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Make the export's role scope mappings the only ones of the clients and
+/// client scopes it brings; a role the realm does not have is reported.
+async fn write_scope_mappings(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    plan: &ImportPlan,
+    scopes: &HashMap<String, Uuid>,
+    clients: &BTreeMap<&str, String>,
+    roles: &RoleIds,
+    summary: &mut ImportSummary,
+) -> Result<(), Error> {
+    let owners = plan
+        .clients
+        .iter()
+        .map(|client| ScopeOwner::Client(client.keycloak_client_id.clone()))
+        .chain(
+            (plan.client_scopes.iter().map(|scope| &scope.name))
+                .chain(plan.scopes.iter().flatten().map(|scope| &scope.name))
+                .map(|name| ScopeOwner::ClientScope(name.clone())),
+        );
+    for owner in owners {
+        let (container, subject) = match &owner {
+            ScopeOwner::Client(name) => match clients.get(name.as_str()) {
+                Some(id) => (
+                    MapperContainer::Client(id.clone()),
+                    format!("client:{name}"),
+                ),
+                None => continue,
+            },
+            ScopeOwner::ClientScope(name) => match scopes.get(name) {
+                Some(id) => (MapperContainer::Scope(*id), format!("client-scope:{name}")),
+                None => continue,
+            },
+        };
+        let mut mappings = ScopeMappings::default();
+        if let Some(planned) = plan.scope_mappings.iter().find(|m| m.scope.owner == owner) {
+            let mut missing = Vec::new();
+            for name in &planned.scope.realm_roles {
+                match roles.get(None, name) {
+                    Some(id) => mappings.roles.push(id),
+                    // `--map-role admin=admin`: the membership role is all
+                    // that is left of it.
+                    None if planned.membership.iter().any(|r| r.as_str() == name) => {}
+                    None => missing.push(format!("{name:?}")),
+                }
+            }
+            for (client, names) in &planned.scope.client_roles {
+                let id = clients.get(client.as_str());
+                for name in names {
+                    match id.and_then(|id| roles.get(Some(id), name)) {
+                        Some(id) => mappings.roles.push(id),
+                        None => missing.push(format!("{name:?} of {client}")),
+                    }
+                }
+            }
+            mappings.membership = planned.membership.clone();
+            if !missing.is_empty() {
+                let left = match mappings == ScopeMappings::default() {
+                    true if matches!(owner, ScopeOwner::ClientScope(_)) => {
+                        "; with no role left, the scope is for every user"
+                    }
+                    _ => "",
+                };
+                finding(
+                    summary,
+                    Severity::Unmapped,
+                    subject,
+                    format!(
+                        "scope mapping of roles that are not imported left out: {}{left}",
+                        missing.join(", ")
+                    ),
+                );
+            }
+        }
+        keycloak_scope_mapping_store::replace_in(tx, org_id, &container, &mappings).await?;
     }
     Ok(())
 }
@@ -937,9 +1148,6 @@ async fn write_client(
     .execute(&mut **tx)
     .await
     .map_err(db_err)?;
-    if let Some(scopes) = &client.scopes {
-        write_client_scopes(tx, org_id, &client_id, scopes).await?;
-    }
     sqlx::query("UPDATE hekatekey_oauth_clients SET enabled = $2 WHERE client_id = $1")
         .bind(&client_id)
         .bind(client.enabled)

@@ -141,11 +141,13 @@ async fn scopes_roles_service_accounts_and_orphans_respect_liveness_and_lineariz
             name: "email",
             representation: json!({ "protocol": "openid-connect" }),
             optional: Some(false),
+            mappers: Vec::new(),
         },
         BuiltinScope {
             name: "phone",
             representation: json!({ "protocol": "openid-connect" }),
             optional: Some(true),
+            mappers: Vec::new(),
         },
     ];
     keycloak.seed_client_scopes(org, &builtins).await.unwrap();
@@ -165,8 +167,14 @@ async fn scopes_roles_service_accounts_and_orphans_respect_liveness_and_lineariz
         name: "billing".into(),
         representation: json!({ "description": "v1" }),
     };
-    assert!(keycloak.create_client_scope(org, &custom).await.unwrap());
-    assert!(!keycloak.create_client_scope(org, &custom).await.unwrap());
+    assert!(keycloak
+        .create_client_scope(org, &custom, &[])
+        .await
+        .unwrap());
+    assert!(!keycloak
+        .create_client_scope(org, &custom, &[])
+        .await
+        .unwrap());
     custom.name = "phone".into();
     assert!(!keycloak.update_client_scope(org, &custom).await.unwrap());
     custom.name = "invoices".into();

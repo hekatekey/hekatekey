@@ -80,6 +80,8 @@ pub struct Realm {
     /// The organization's configured default access-token audience
     /// (`TokenConfig::audience()`).
     pub(crate) default_audience: String,
+    /// The API scopes of the organization's catalog.
+    pub(crate) api_scopes: hekatekey_identity::client::ScopeSet,
     pub(crate) security_headers: BrowserHeaders,
     pub(crate) languages: Languages,
     /// The stores, for the claims the realm adds to tokens.
@@ -106,6 +108,7 @@ impl Realm {
             name: name.to_string(),
             org_id,
             default_audience: String::new(),
+            api_scopes: settings.scope_catalog.scopes().clone(),
             security_headers: settings.security_headers.clone(),
             languages: settings.languages.clone(),
             storage: state.storage.clone(),
@@ -308,6 +311,7 @@ mod tests {
             name: "acme".into(),
             org_id: Uuid::nil(),
             default_audience: "https://id.example.test/realms/acme".into(),
+            api_scopes: Default::default(),
             security_headers: Default::default(),
             languages: Default::default(),
             storage: Arc::new(hekatekey_postgres::storage(

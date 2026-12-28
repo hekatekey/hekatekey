@@ -20,7 +20,8 @@ use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 
 use super::*;
 use crate::auth::token_routes::{member_in_good_standing, within_role};
-use crate::keycloak::{claims, scoped};
+use crate::keycloak::claims::{self, RealmContext, Source};
+use crate::keycloak::scoped;
 
 /// How many resources, types and sets of scopes can be asked for by name,
 /// and how many roles.
@@ -274,10 +275,6 @@ async fn caller(
             .user(&user)
             .ok_or_else(|| KcError::bad_request(format!("User [{user}] could not be found")))?;
         caller.subject = Some(subject);
-        let links = state.keycloak().client_scope_links(org_id, &client).await?;
-        let mut scopes: Vec<&(Uuid, String)> = (server.directory.client_scopes.iter())
-            .filter(|(id, _)| links.contains(&(*id, false)))
-            .collect();
         let account = state.keycloak().service_account(org_id, subject).await?;
         let role = match &account {
             Some(_) => None,
@@ -288,15 +285,9 @@ async fn caller(
                 Some(role.ok_or_else(refused)?)
             }
         };
-        if role.is_some() {
-            // A member's token has only those that their role holds.
-            let names: Vec<String> = scopes.iter().map(|(_, name)| name.clone()).collect();
-            let held = within_role(state, org_id, role, &names).await?;
-            scopes.retain(|(_, name)| held.contains(name));
-        }
-        caller.client_scopes = scopes.iter().map(|(id, _)| *id).collect();
-        let names: Vec<&str> = scopes.iter().map(|(_, name)| name.as_str()).collect();
-        caller.claims = token_claims(state, server, &client, subject, role, &names).await?;
+        let (claims, scopes) = token_claims(state, server, &client, subject, role).await?;
+        caller.claims = claims;
+        caller.client_scopes = scopes;
         held_by(state, org_id, subject, account.is_some(), &mut caller).await?;
         caller.stored_roles.extend(role.map(Target::MembershipRole));
         caller.roles = server.directory.roles_in(&caller.claims);
@@ -343,18 +334,37 @@ async fn held_by(
     Ok(())
 }
 
+/// The claims of a token of `client` for `subject`, a member with `role` or
+/// a service account, and the ids of the client scopes it would have.
 async fn token_claims(
     state: &HekatekeyState,
     server: &Server,
     client: &str,
     subject: Uuid,
     role: Option<hekatekey_identity::role::Role>,
-    scopes: &[&str],
-) -> KcResult<Map<String, Value>> {
+) -> KcResult<(Map<String, Value>, HashSet<Uuid>)> {
     let realm = &server.realm;
     let (realm, issuer) = crate::keycloak::Realm::load(state, &realm.name, realm.org_id)
         .await?
         .ok_or_else(|| KcError::bad_request("the realm issues no tokens: it has no issuer"))?;
+    let source = Source::load(&realm, client, Some(subject)).await?;
+    let mut requested = source.configuration().with_defaults(&[]);
+    // A default scope of the API is there only when the member's role holds it.
+    let defaults = source.configuration().scopes.iter();
+    let of_api = defaults.filter(|scope| scope.api && !scope.optional);
+    let of_api: Vec<String> = of_api.map(|scope| scope.name.clone()).collect();
+    let refused: Vec<String> = match role {
+        Some(_) => {
+            let held = within_role(state, realm.org_id, role, &of_api).await?;
+            requested.extend(held.iter().cloned());
+            let refused = of_api.into_iter().filter(|name| !held.contains(name));
+            refused.collect()
+        }
+        None => {
+            requested.extend(of_api);
+            Vec::new()
+        }
+    };
     let grant = AccessTokenGrant {
         issuer,
         audience: realm.default_audience.clone(),
@@ -364,7 +374,7 @@ async fn token_claims(
         },
         subject,
         org_id: realm.org_id,
-        scopes: ScopeSet::from_stored(scopes),
+        scopes: ScopeSet::from_stored(&requested),
         client_id: client.to_string(),
         role,
         family_id: None,
@@ -375,12 +385,29 @@ async fn token_claims(
         amr: None,
     };
     let mut token = AccessTokenClaims::new(grant, Utc::now());
-    let enriched = claims::enrich_access_token(&realm, &mut token);
+    let scope_ids: HashMap<String, Uuid> = (source.configuration().scopes.iter())
+        .map(|scope| (scope.name.clone(), scope.scope_id))
+        .collect();
+    let context = RealmContext {
+        source: Some(Arc::new(source)),
+        requested: Some(requested),
+        ..RealmContext::default()
+    };
+    let alg = state
+        .org_settings(realm.org_id)
+        .await?
+        .tokens
+        .signing_algorithm;
+    let enriched = claims::enrich_access_token(&realm, &mut token, alg, context);
     scoped(realm.clone(), enriched)
         .await
         .map_err(db("building the claims of a token"))?;
+    let applied = claims::applied_scopes(&token);
+    let applied = applied.iter().filter(|name| !refused.contains(name));
+    let applied = applied.filter_map(|name| scope_ids.get(name).copied());
+    let applied = applied.collect();
     match serde_json::to_value(&token) {
-        Ok(Value::Object(claims)) => Ok(claims),
+        Ok(Value::Object(claims)) => Ok((claims, applied)),
         _ => Err(KcError::internal("the claims of a token", "not an object")),
     }
 }

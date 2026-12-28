@@ -52,7 +52,8 @@ use hekatekey_identity::oauth_client::{
     ClientType, OAuthClient, GRANT_AUTHORIZATION_CODE, GRANT_REFRESH_TOKEN,
 };
 use hekatekey_identity::oidc::{
-    acr_for, acr_level, verify_id_token_hint, ClaimsRequest, ACR_TWO_FACTOR, OPENID_SCOPES,
+    acr_for, acr_level, asking_for_auth_time, verify_id_token_hint, ClaimsRequest, ACR_TWO_FACTOR,
+    OPENID_SCOPES,
 };
 use hekatekey_identity::required_actions::RequiredAction;
 use serde::{Deserialize, Serialize};

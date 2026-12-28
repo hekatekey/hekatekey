@@ -40,10 +40,6 @@ pub(super) fn holds(value: &Value) -> bool {
     }
 }
 
-fn off(value: &Value) -> bool {
-    *value == Value::Bool(false)
-}
-
 /// A JSON document in a string, as `client-policies.policies` has it.
 fn document(value: &Value) -> bool {
     let text = value.as_str().unwrap_or_default();
@@ -107,16 +103,6 @@ const NOT_SUPPORTED: &[(Of, &str, Asks, &str)] = &[
         "authorizationSettings",
         holds,
         "Authorization Services",
-    ),
-    // Protocol mappers.
-    (Of::Client, "protocolMappers", holds, "protocol mappers"),
-    (Of::Scope, "protocolMappers", holds, "protocol mappers"),
-    // Role scope mappings.
-    (
-        Of::Client,
-        "fullScopeAllowed",
-        off,
-        "role scope mappings: tokens carry every role of the user",
     ),
     // What a realm asks of whoever signs in. Dropped, it would let more in.
     (
@@ -360,8 +346,6 @@ const STOCK_ONLY: &[(&str, &str)] = &[
     ("authenticationFlows", "alias"),
     ("authenticatorConfig", "alias"),
     ("requiredActions", "alias"),
-    ("scopeMappings", "clientScope"),
-    ("clientScopeMappings", ""),
     ("defaultRole", "name"),
 ];
 

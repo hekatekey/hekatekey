@@ -322,8 +322,8 @@ impl TokenService {
             claims.aud = audience;
         }
         if let Some(realm) = crate::keycloak::current() {
-            claims.extra.extend(extras.realm_claims);
-            crate::keycloak::claims::enrich_access_token(&realm, &mut claims).await?;
+            crate::keycloak::claims::enrich_access_token(&realm, &mut claims, alg, extras.realm)
+                .await?;
         }
         // The token names the client as the client knows itself; the claims
         // returned keep Hekatekey's id, as `verify` gives them back.
@@ -586,8 +586,9 @@ pub(crate) async fn role_scopes(
 }
 
 /// `scopes` without the API scopes `role` does not hold in `org_id`: the
-/// OpenID Connect ones say what a client learns about the user, and any
-/// member may release them. What the role lacks is left out rather than
+/// OpenID Connect ones and a realm's client scopes say what a client learns
+/// about the user, and any member may release them. Which client scopes are
+/// for the user is judged with each token (`TokenConfiguration::applied`). What the role lacks is left out rather than
 /// refused, as Keycloak does with a client scope whose roles the user lacks
 /// (`DefaultClientSessionContext.isClientScopePermittedForUser`).
 pub(crate) async fn within_role(
@@ -596,15 +597,20 @@ pub(crate) async fn within_role(
     role: Option<Role>,
     scopes: &[String],
 ) -> Result<Vec<String>, ApiError> {
-    let held = match role {
-        Some(role) => role_scopes(auth, org_id, role).await?,
-        None => ScopeSet::empty(),
-    };
+    let settings = auth.org_settings(org_id).await?;
+    let held = role.map_or_else(ScopeSet::empty, |role| settings.scopes_for_role(role));
+    let api = settings.scope_catalog.scopes();
     Ok(scopes
         .iter()
-        .filter(|scope| OPENID_SCOPES.contains(&scope.as_str()) || held.allows(scope))
+        .filter(|scope| !is_api_scope(api, scope) || held.allows(scope))
         .cloned()
         .collect())
+}
+
+/// Whether `scope` is one of the organization's API, whose catalog is `api`,
+/// and not one that releases claims.
+fn is_api_scope(api: &ScopeSet, scope: &str) -> bool {
+    !OPENID_SCOPES.contains(&scope) && api.allows(scope)
 }
 
 // ── resolving a bearer access token (called by the middleware) ───────────
@@ -818,6 +824,11 @@ pub(crate) async fn resolve_access_token(
         family,
         is_partial,
     } = live_principal(auth, &claims).await?;
+    // A token never has more than it says, nor than the user is now.
+    let mut claims = claims;
+    if let Principal::User { role, .. } = &principal {
+        claims.role = claims.role.map(|said| said.lesser(*role));
+    }
     // Disabled accounts, suspended memberships and suspended organizations
     // stop their tokens at once, as they stop sessions and API keys, and an
     // organization can refuse its tokens by age. A user principal is only
@@ -901,7 +912,7 @@ pub(crate) async fn member_in_good_standing(
 /// own or delegated through it, to be honored. Its `allowed_scopes` are those
 /// it may hold now: of the ones it is registered with, an agent sponsored by
 /// a member who does not manage the organization has what that member's role
-/// holds ([`within_role`]).
+/// holds.
 pub(crate) async fn live_agent(
     auth: &HekatekeyState,
     org_id: Uuid,
@@ -919,24 +930,28 @@ pub(crate) async fn live_agent(
         return Ok(None);
     };
     if !sponsor.can_manage() {
-        let registered = agent.allowed_scopes.to_stored();
-        let held = within_role(auth, org_id, Some(sponsor), &registered).await?;
-        agent.allowed_scopes = ScopeSet::from_stored(&held);
+        let held = role_scopes(auth, org_id, sponsor).await?;
+        let mut allowed = agent.allowed_scopes.to_stored();
+        allowed.retain(|scope| OPENID_SCOPES.contains(&scope.as_str()) || held.allows(scope));
+        agent.allowed_scopes = ScopeSet::from_stored(&allowed);
     }
     Ok(Some(agent))
 }
 
-/// `scopes` without the API scopes `agent` may not hold now (`None`: an
-/// agent that is no longer live, which holds none).
-pub(crate) fn within_live_agent(
+/// `scopes` without the API scopes of `org_id` that `agent` may not hold now
+/// (`None`: an agent that is no longer live, which holds none).
+pub(crate) async fn within_live_agent(
+    auth: &HekatekeyState,
+    org_id: Uuid,
     agent: Option<&hekatekey_identity::agent::Agent>,
     mut scopes: Vec<String>,
-) -> Vec<String> {
+) -> Result<Vec<String>, ApiError> {
+    let settings = auth.org_settings(org_id).await?;
+    let api = settings.scope_catalog.scopes();
     scopes.retain(|scope| {
-        OPENID_SCOPES.contains(&scope.as_str())
-            || agent.is_some_and(|agent| agent.allowed_scopes.allows(scope))
+        !is_api_scope(api, scope) || agent.is_some_and(|agent| agent.allowed_scopes.allows(scope))
     });
-    scopes
+    Ok(scopes)
 }
 
 /// `scopes` without the API scopes agent `agent_id` may not hold now, when a
@@ -951,7 +966,7 @@ pub(crate) async fn within_agent(
         return Ok(scopes);
     };
     let agent = live_agent(auth, org_id, agent_id).await?;
-    Ok(within_live_agent(agent.as_ref(), scopes))
+    within_live_agent(auth, org_id, agent.as_ref(), scopes).await
 }
 
 /// What a token's claims stand for now.

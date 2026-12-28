@@ -9,10 +9,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::protocol_mapper::{ProtocolMapper, Subject};
 use crate::refresh::RefreshPolicy;
+use crate::role::Role;
 use crate::session::SessionRule;
 use crate::session_lifetimes::ClientLifetimes;
 use crate::signing_key::SealedPrivateKey;
@@ -88,6 +91,255 @@ pub struct BuiltinScope {
     pub name: &'static str,
     pub representation: Value,
     pub optional: Option<bool>,
+    pub mappers: Vec<ProtocolMapper>,
+}
+
+/// What protocol mappers, and role scope mappings, hang on.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MapperContainer {
+    /// A client scope, by its id.
+    Scope(Uuid),
+    /// A client, by its Hekatekey id.
+    Client(String),
+}
+
+/// How a write of a protocol mapper ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapperWrite {
+    Written,
+    /// The container has another mapper of that name.
+    NameTaken,
+    /// The container would have more than [`MAX_MAPPERS`].
+    TooMany,
+    Missing,
+}
+
+/// The roles a client or a client scope lets into tokens, mapped directly.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScopeMappings {
+    /// Stored roles, by their ids.
+    pub roles: Vec<Uuid>,
+    /// Membership roles, which are not stored.
+    pub membership: Vec<Role>,
+}
+
+/// A role by its name, and its client's `clientId` for a client role.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct RoleName {
+    pub name: String,
+    #[serde(default)]
+    pub client: Option<String>,
+}
+
+impl RoleClaims {
+    /// Whether `role` is one of these.
+    pub fn holds(&self, role: &RoleName) -> bool {
+        let names = match &role.client {
+            None => Some(&self.realm),
+            Some(client) => self.clients.get(client),
+        };
+        names.is_some_and(|names| names.contains(&role.name))
+    }
+
+    /// Those that are also among `others`.
+    pub fn common_with(mut self, others: &RoleClaims) -> Self {
+        self.realm.retain(|name| others.realm.contains(name));
+        self.clients.retain(|client, names| {
+            let same = others.clients.get(client);
+            names.retain(|name| same.is_some_and(|same| same.contains(name)));
+            !names.is_empty()
+        });
+        self
+    }
+
+    /// Those that are among `allowed`.
+    pub fn within(mut self, allowed: &[RoleName]) -> Self {
+        let kept = |client: Option<&str>, name: &str| {
+            let found = |role: &RoleName| role.client.as_deref() == client && role.name == name;
+            allowed.iter().any(found)
+        };
+        self.realm.retain(|name| kept(None, name));
+        for (client, names) in &mut self.clients {
+            names.retain(|name| kept(Some(client), name));
+        }
+        self.clients.retain(|_, names| !names.is_empty());
+        self
+    }
+}
+
+/// A client scope a client has, with its mappers.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct TokenScope {
+    pub scope_id: Uuid,
+    pub name: String,
+    /// Applies only when the request asks for it by name.
+    pub optional: bool,
+    /// ClientScopeRepresentation.attributes.
+    #[serde(default)]
+    pub attributes: Map<String, Value>,
+    #[serde(default)]
+    pub mappers: Vec<ProtocolMapper>,
+    /// The roles mapped to it, with those they contain. A scope with any is
+    /// only for the users who hold one of them.
+    #[serde(default)]
+    pub roles: Vec<RoleName>,
+    /// Its name is also an API scope's of the deployment's catalog, which
+    /// only a client registered for it may have: the client scope brings
+    /// its mappers, never the name.
+    #[serde(default)]
+    pub api: bool,
+}
+
+impl TokenScope {
+    fn attribute(&self, name: &str) -> Option<&str> {
+        self.attributes.get(name).and_then(Value::as_str)
+    }
+
+    /// Whether someone who holds `held` may have it: a scope for some roles
+    /// is only for who holds one of them
+    /// (`DefaultClientSessionContext.isClientScopePermittedForUser`).
+    pub fn is_for(&self, held: &RoleClaims) -> bool {
+        self.roles.is_empty() || self.roles.iter().any(|role| held.holds(role))
+    }
+
+    /// Whether the scope's name goes in the token's `scope`
+    /// (`ClientScopeModel.isIncludeInTokenScope`: on unless switched off).
+    pub fn in_token_scope(&self) -> bool {
+        self.attribute("include.in.token.scope")
+            .is_none_or(|v| v.eq_ignore_ascii_case("true"))
+    }
+
+    /// Whether the user is asked for it on the consent page
+    /// (`isDisplayOnConsentScreen`: on unless switched off).
+    pub fn on_consent_screen(&self) -> bool {
+        self.attribute("display.on.consent.screen")
+            .is_none_or(|v| v.eq_ignore_ascii_case("true"))
+    }
+
+    /// The text the consent page shows for it, when it has one of its own.
+    pub fn consent_text(&self) -> Option<&str> {
+        self.attribute("consent.screen.text")
+            .filter(|text| !text.trim().is_empty())
+    }
+}
+
+/// What a client's tokens are made from, read in one statement.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TokenConfiguration {
+    /// The realm has its built-in scopes and their mappers.
+    pub seeded: bool,
+    /// Keycloak's `clientId` (the Hekatekey id for a client without one).
+    pub client_id: String,
+    /// The client's scopes; the realm's defaults for a client that has not
+    /// got its own yet.
+    pub scopes: Vec<TokenScope>,
+    /// The client's own mappers.
+    pub mappers: Vec<ProtocolMapper>,
+    /// The client does not have the full scope (`fullScopeAllowed: false`):
+    /// its tokens carry only the roles in its scope.
+    pub restricted: bool,
+    /// Of a restricted client, its own roles and those mapped to it, with
+    /// those they contain.
+    pub roles: Vec<RoleName>,
+    pub redirect_uris: Vec<String>,
+    pub web_origins: Vec<String>,
+    /// Whether the user is asked for consent.
+    pub asks_consent: bool,
+    /// The `clientId`s the mappers name as audiences that exist.
+    pub known_audiences: Vec<String>,
+}
+
+impl TokenConfiguration {
+    /// The scopes a request has: the default ones, and the optional ones
+    /// `requested` names (`TokenManager.getRequestedClientScopes`).
+    pub fn asked<'a>(&'a self, requested: &'a [String]) -> impl Iterator<Item = &'a TokenScope> {
+        let scopes = self.scopes.iter();
+        scopes.filter(|scope| !scope.optional || requested.contains(&scope.name))
+    }
+
+    /// Those of [`Self::asked`] a token of someone who holds `held` has. A
+    /// default scope the user is asked about counts only when they granted
+    /// it: `granted` is what they did, `None` for a token no user is asked
+    /// about.
+    pub fn applied<'a>(
+        &'a self,
+        requested: &'a [String],
+        granted: Option<&'a [String]>,
+        held: &'a RoleClaims,
+    ) -> impl Iterator<Item = &'a TokenScope> {
+        self.asked(requested).filter(move |scope| {
+            if !scope.is_for(held) {
+                return false;
+            }
+            if scope.optional {
+                return true;
+            }
+            granted.is_none_or(|granted| {
+                !self.asks_consent || !scope.on_consent_screen() || granted.contains(&scope.name)
+            })
+        })
+    }
+
+    /// The scopes of these names, default or not.
+    pub fn named<'a>(&'a self, names: &'a [String]) -> impl Iterator<Item = &'a TokenScope> {
+        self.scopes.iter().filter(|s| names.contains(&s.name))
+    }
+
+    /// `requested` with the default scopes that belong in the token's
+    /// `scope` or on the consent page, sorted.
+    pub fn with_defaults(&self, requested: &[String]) -> Vec<String> {
+        let mut all: Vec<String> = requested.to_vec();
+        all.extend(
+            self.scopes
+                .iter()
+                .filter(|s| !s.optional && !s.api && (s.in_token_scope() || s.on_consent_screen()))
+                .map(|s| s.name.clone()),
+        );
+        all.sort();
+        all.dedup();
+        all
+    }
+
+    /// The token's `scope`: what was requested, less the client scopes kept
+    /// out of it, and the applied scopes that belong in it.
+    pub fn scope_claim(&self, requested: &[String], applied: &[&TokenScope]) -> String {
+        let mut names: Vec<&str> = requested
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !self.scopes.iter().any(|s| s.name == *name && !s.api))
+            .collect();
+        names.extend(
+            applied
+                .iter()
+                .filter(|s| s.in_token_scope() && !s.api)
+                .map(|s| s.name.as_str()),
+        );
+        names.sort_unstable();
+        names.dedup();
+        names.join(" ")
+    }
+
+    /// The roles of `held` a token may carry (`TokenManager.getAccess`):
+    /// all of them, or, for a restricted client, those in its scope and in
+    /// the scope of the client scopes that apply.
+    pub fn roles_in_scope(&self, applied: &[&TokenScope], held: RoleClaims) -> RoleClaims {
+        if !self.restricted {
+            return held;
+        }
+        let mut allowed = self.roles.clone();
+        for scope in applied {
+            allowed.extend(scope.roles.iter().cloned());
+            // Keycloak maps the role to its built-in scope; the role is
+            // everyone's here, and has no row to map.
+            if scope.name == "offline_access" {
+                allowed.push(RoleName {
+                    name: scope.name.clone(),
+                    client: None,
+                });
+            }
+        }
+        held.within(&allowed)
+    }
 }
 
 /// A stored realm or client role (membership roles are not stored).
@@ -248,7 +500,9 @@ pub trait KeycloakStore: Send + Sync {
         server: Option<&RealmMailServer>,
     ) -> Result<(), Error>;
 
-    /// Give the realm its built-in client scopes, the first time only.
+    /// Give the realm its built-in client scopes and their mappers, the first
+    /// time only. A realm that got its scopes before they had mappers gets
+    /// the mappers, once.
     async fn seed_client_scopes(
         &self,
         org_id: Uuid,
@@ -258,11 +512,13 @@ pub trait KeycloakStore: Send + Sync {
     /// The realm's client scopes, by name.
     async fn client_scopes(&self, org_id: Uuid) -> Result<Vec<ClientScopeRow>, Error>;
 
-    /// Create a client scope; `false` when the realm has one by that name.
+    /// Create a client scope with its mappers; `false` when the realm has one
+    /// by that name.
     async fn create_client_scope(
         &self,
         org_id: Uuid,
         scope: &ClientScopeRow,
+        mappers: &[ProtocolMapper],
     ) -> Result<bool, Error>;
 
     /// Replace a client scope's name and representation; `false` when the new
@@ -316,6 +572,13 @@ pub trait KeycloakStore: Send + Sync {
         optional: bool,
     ) -> Result<(), Error>;
 
+    /// Make `links` (`(scope_id, optional)`) the client's only scopes.
+    async fn set_client_scope_links(
+        &self,
+        client_id: &str,
+        links: &[(Uuid, bool)],
+    ) -> Result<(), Error>;
+
     /// Take the scope off the client's default (or optional) scopes.
     async fn remove_client_scope_link(
         &self,
@@ -323,6 +586,85 @@ pub trait KeycloakStore: Send + Sync {
         scope_id: Uuid,
         optional: bool,
     ) -> Result<(), Error>;
+
+    /// Every protocol mapper of the realm's scopes and clients, by name.
+    async fn all_protocol_mappers(
+        &self,
+        org_id: Uuid,
+    ) -> Result<HashMap<MapperContainer, Vec<ProtocolMapper>>, Error>;
+
+    /// The mappers of one scope or client, by name.
+    async fn protocol_mappers(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+    ) -> Result<Vec<ProtocolMapper>, Error>;
+
+    /// Add mappers: all of them or none. Of additions at the same time to one
+    /// container, those past [`MAX_MAPPERS`] are refused.
+    async fn add_protocol_mappers(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+        mappers: &[ProtocolMapper],
+    ) -> Result<MapperWrite, Error>;
+
+    /// Replace the mapper with `mapper`'s id.
+    async fn update_protocol_mapper(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+        mapper: &ProtocolMapper,
+    ) -> Result<MapperWrite, Error>;
+
+    /// Delete a mapper; `false` when the container has none by that id.
+    async fn delete_protocol_mapper(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+        mapper_id: Uuid,
+    ) -> Result<bool, Error>;
+
+    /// Make `mappers` the container's only ones. One of the same protocol and
+    /// name keeps its id.
+    async fn replace_protocol_mappers(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+        mappers: &[ProtocolMapper],
+    ) -> Result<(), Error>;
+
+    /// The roles mapped directly to a client scope's, or a client's, scope.
+    async fn scope_mappings(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+    ) -> Result<ScopeMappings, Error>;
+
+    /// Add (`add`) or remove role scope mappings. Repeating either changes
+    /// nothing.
+    async fn change_scope_mappings(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+        mappings: &ScopeMappings,
+        add: bool,
+    ) -> Result<(), Error>;
+
+    /// What the tokens of client `client_id` are made from in realm `org_id`.
+    async fn token_configuration(
+        &self,
+        org_id: Uuid,
+        client_id: &str,
+    ) -> Result<TokenConfiguration, Error>;
+
+    /// The member `user_id` as the mappers see them, and the roles they hold
+    /// ([`RoleClaims`]).
+    async fn token_subject(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Option<(Subject, RoleClaims)>, Error>;
 
     /// The realm's user profile configuration, if one was written.
     async fn user_profile_config(&self, org_id: Uuid) -> Result<Option<Value>, Error>;
