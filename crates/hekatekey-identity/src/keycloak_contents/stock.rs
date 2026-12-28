@@ -88,6 +88,24 @@ impl Stock {
         let Some(own) = self.0.get(field) else {
             return BTreeSet::from([field.to_string()]);
         };
+        if field == "defaultRole" {
+            if let (Value::Object(own), Value::Object(given)) = (own, given) {
+                let original = given
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("defaultRole")
+                    .to_string();
+                let mut normalized = given.clone();
+                if let Some(name) = own.get("name") {
+                    normalized.insert("name".to_string(), name.clone());
+                }
+                return if Value::Object(own.clone()) == plain(&Value::Object(normalized)) {
+                    BTreeSet::new()
+                } else {
+                    BTreeSet::from([original.to_string()])
+                };
+            }
+        }
         match (own, given) {
             (Value::Array(own), Value::Array(given)) => given
                 .iter()
@@ -146,11 +164,59 @@ impl Stock {
 
     /// As [`Self::client`], for a role of the realm or of a client.
     pub(super) fn role(&self, client: Option<&str>, name: &str, given: &Value) -> Option<bool> {
+        if client.is_none() && name.starts_with("default-roles-") {
+            fn without_implicit_account_roles(value: &Value) -> Value {
+                let mut value = value.clone();
+                let composites = value.get_mut("composites").and_then(Value::as_object_mut);
+                if let Some(composites) = composites {
+                    let clients = composites.get_mut("client").and_then(Value::as_object_mut);
+                    if let Some(clients) = clients {
+                        clients.remove("account");
+                        if clients.is_empty() {
+                            composites.remove("client");
+                        }
+                    }
+                }
+                value
+            }
+            let own = self.items(&["roles", "realm"]).iter().find(|item| {
+                item.get("description").and_then(Value::as_str) == Some("${role_default-roles}")
+            })?;
+            let own = without_implicit_account_roles(own);
+            let mut normalized = without_implicit_account_roles(given);
+            normalized["name"] = own["name"].clone();
+            return Some(own == plain(&normalized));
+        }
         let own = self.own_role(client, name)?;
         Some(*own == plain(given))
     }
 
     pub(super) fn has_role(&self, client: Option<&str>, name: &str) -> bool {
+        if client.is_none() && name.starts_with("default-roles-") {
+            return true;
+        }
         self.own_role(client, name).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_default_role_from_another_realm_is_stock() {
+        let stock = Stock::of("copy");
+        let given = json!({
+            "attributes": {},
+            "clientRole": false,
+            "composite": true,
+            "composites": { "realm": ["offline_access", "uma_authorization"] },
+            "description": "${role_default-roles}",
+            "id": "2cd9d3d7-6edd-5004-ac12-8477d8ad7dae",
+            "name": "default-roles-acme"
+        });
+        assert_eq!(stock.role(None, "default-roles-acme", &given), Some(true));
     }
 }

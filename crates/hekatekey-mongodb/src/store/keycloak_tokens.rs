@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use hekatekey_core::Error;
+use hekatekey_identity::keycloak_default_roles::default_role_id;
 use hekatekey_identity::keycloak_storage::{
     MapperContainer, MapperWrite, RoleClaims, RoleName, ScopeMappings, TokenConfiguration,
     TokenScope,
@@ -38,10 +39,7 @@ use crate::db::Db;
 use crate::transaction;
 use crate::tx::{Tx, TxError};
 use crate::unique::hashed;
-use crate::value::{json, uuid, uuids, Fields};
-
-/// The most values of an `$in` on Firestore.
-pub(super) const IN: usize = 30;
+use crate::value::{json, uuid, uuids, Fields, IN};
 
 /// Scope mappings written by one transaction: Firestore takes 400 writes.
 const MAPPINGS: usize = 300;
@@ -341,7 +339,7 @@ pub(super) fn scope_mapping_documents(
     roles
         .chain(membership)
         .map(|(role, mut document)| {
-            let id = format!("{}:{role}", hashed(&[&container_key]));
+            let id = mapping_id(&container_key, &role);
             document.insert("_id", &id);
             document.insert("org_id", uuid(org_id));
             document.insert("container", &container_key);
@@ -409,6 +407,33 @@ pub(super) async fn change_scope_mappings(
         })?;
     }
     Ok(())
+}
+
+/// Put `role_id` in the scope of client scope `scope_id`, if nothing is.
+pub(super) async fn map_first_role(
+    tx: &mut Tx,
+    org_id: Uuid,
+    scope_id: Uuid,
+    role_id: Uuid,
+) -> Result<(), TxError> {
+    let container = MapperContainer::Scope(scope_id);
+    let own = doc! { "org_id": uuid(org_id), "container": key(&container) };
+    if tx.find(SCOPE_MAPPINGS, own).await?.is_some() || !touch(tx, org_id, &container).await? {
+        return Ok(());
+    }
+    let id = mapping_id(&key(&container), &role_id.to_string());
+    let mapping = doc! {
+        "_id": &id,
+        "org_id": uuid(org_id),
+        "container": key(&container),
+        "role_id": uuid(role_id),
+    };
+    tx.put(SCOPE_MAPPINGS, id.as_str(), mapping).await
+}
+
+/// The id of the document that puts `role` in the scope of `container`.
+fn mapping_id(container: &str, role: &str) -> String {
+    format!("{}:{role}", hashed(&[container]))
 }
 
 // ── what a client's tokens are made from ─────────────────────────────────
@@ -501,6 +526,8 @@ async fn configuration_in(
         Some(found) => found.opt("client_scope_mappers_seeded", mongodb::bson::Bson::as_bool)?,
         None => None,
     };
+    let default = doc! { "_id": uuid(default_role_id(org_id)), "org_id": uuid(org_id) };
+    let default_roles = tx.find(KEYCLOAK_ROLES, default).await?.is_some();
     // By its id alone: a client of another organization may be used here too.
     let client = tx.find(OAUTH_CLIENTS, doc! { "_id": client_id }).await?;
     let of_realm = match &client {
@@ -606,6 +633,7 @@ async fn configuration_in(
     };
     Ok(TokenConfiguration {
         seeded: seeded == Some(true),
+        default_roles,
         client_id: name
             .filter(|name| !looks_like_client_id(name))
             .unwrap_or_else(|| client_id.to_string()),

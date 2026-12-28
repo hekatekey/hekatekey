@@ -452,7 +452,14 @@ impl Holders {
                 let (realm, clients) =
                     self.split(children.map(|child| (child.client_id.as_ref(), &child.name)));
                 shown["composite"] = json!(true);
-                shown["composites"] = json!({ "realm": realm, "client": clients });
+                let mut composites = json!({});
+                if !realm.is_empty() {
+                    composites["realm"] = json!(realm);
+                }
+                if !clients.is_empty() {
+                    composites["client"] = json!(clients);
+                }
+                shown["composites"] = composites;
             }
             match client {
                 None => realm.push(shown),

@@ -32,7 +32,7 @@ use crate::transaction;
 use crate::unique::hashed;
 use crate::value::{date, now, uuid, uuids, Fields};
 
-const CHUNK: usize = 500;
+const CHUNK: usize = 30;
 const LINEAGE_RETENTION: Duration = Duration::hours(1);
 const LINEARIZABLE_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 

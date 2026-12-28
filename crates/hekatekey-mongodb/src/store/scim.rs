@@ -248,10 +248,8 @@ async fn relied_on_elsewhere(tx: &mut Tx, org_id: Uuid, user_id: Uuid) -> Result
             .iter()
             .map(|member| member.uuid("org_id"))
             .collect();
-        let live_orgs = tx
-            .count(ORGANIZATIONS, doc! { "_id": { "$in": uuids(org_ids?) } })
-            .await?;
-        if live_orgs > 0 {
+        let live_orgs = tx.list_by_id(ORGANIZATIONS, &org_ids?).await?;
+        if !live_orgs.is_empty() {
             return Ok(true);
         }
     }
@@ -354,7 +352,7 @@ async fn check_members(
     }
     let mut present = HashSet::with_capacity(members.len());
     let mut live_ids = HashSet::with_capacity(members.len());
-    for chunk in members.chunks(500) {
+    for chunk in members.chunks(IN_CHUNK) {
         let member_ids: Vec<String> = chunk.iter().map(|uid| member_id(org_id, *uid)).collect();
         let found = tx
             .list(MEMBERSHIPS, doc! { "_id": { "$in": member_ids } })
@@ -384,7 +382,7 @@ async fn check_members(
 }
 
 /// Firestore-Enterprise-safe `$in` batch size (<= 30).
-const AUTHORITY_IN_CHUNK: usize = 30;
+const IN_CHUNK: usize = 30;
 
 async fn check_group_member_authority(
     tx: &mut Tx,
@@ -395,7 +393,7 @@ async fn check_group_member_authority(
     if changed.is_empty() || acts_on(acting_as, Role::Owner) {
         return Ok(Ok(()));
     }
-    for chunk in changed.chunks(AUTHORITY_IN_CHUNK) {
+    for chunk in changed.chunks(IN_CHUNK) {
         let member_ids: Vec<String> = chunk.iter().map(|uid| member_id(org_id, *uid)).collect();
         let found = tx
             .list(MEMBERSHIPS, doc! { "_id": { "$in": member_ids } })
@@ -574,12 +572,7 @@ impl MongoScimStore {
                 .iter()
                 .map(|member| member.uuid("user_id"))
                 .collect::<Result<_, _>>()?;
-            let users = tx
-                .list(
-                    USERS,
-                    doc! { "_id": { "$in": uuids(user_ids.iter().copied()) } },
-                )
-                .await?;
+            let users = tx.list_by_id(USERS, &user_ids).await?;
             let scim_users = match user_id {
                 Some(uid) => tx
                     .find(SCIM_USERS, doc! { "_id": member_id(org_id, uid) })
@@ -608,14 +601,15 @@ impl MongoScimStore {
                     .iter()
                     .map(|gm| gm.uuid("group_id"))
                     .collect::<Result<_, _>>()?;
-                tx.list(
-                    GROUPS,
-                    doc! {
-                        "_id": { "$in": uuids(group_ids) },
+                let mut groups = Vec::with_capacity(group_ids.len());
+                for chunk in group_ids.chunks(IN_CHUNK) {
+                    let these = doc! {
+                        "_id": { "$in": uuids(chunk.iter().copied()) },
                         "org_id": uuid(org_id),
-                    },
-                )
-                .await?
+                    };
+                    groups.extend(tx.list(GROUPS, these).await?);
+                }
+                groups
             } else {
                 tx.list(GROUPS, doc! { "org_id": uuid(org_id) }).await?
             };
@@ -714,7 +708,7 @@ impl MongoScimStore {
             let mut memberships = Vec::new();
             let mut users = Vec::new();
             let mut scim_users = Vec::new();
-            for chunk in unique_ids.chunks(500) {
+            for chunk in unique_ids.chunks(IN_CHUNK) {
                 let member_ids: Vec<String> =
                     chunk.iter().map(|uid| member_id(org_id, *uid)).collect();
                 memberships.extend(
@@ -1649,7 +1643,7 @@ impl ScimStore for MongoScimStore {
                 .difference(&desired)
                 .map(|uid| format!("{group_id}:{uid}"))
                 .collect();
-            for chunk in to_remove.chunks(500) {
+            for chunk in to_remove.chunks(IN_CHUNK) {
                 tx.delete(GROUP_MEMBERS, doc! { "_id": { "$in": chunk } })
                     .await?;
             }

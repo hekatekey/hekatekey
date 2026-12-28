@@ -1,5 +1,4 @@
-//! The scenarios of the storage contract whose stores exist here. It becomes
-//! `identity_contract!` with the last one.
+//! The storage contract, on MongoDB.
 
 use std::sync::Arc;
 
@@ -13,6 +12,7 @@ use hekatekey_storage_contract::authorization_services::AuthorizationServicesSto
 use hekatekey_storage_contract::broker::BrokerStores;
 use hekatekey_storage_contract::configuration::ConfigurationStores;
 use hekatekey_storage_contract::installation::{InstallationStores, OperatorStores};
+use hekatekey_storage_contract::keycloak_sessions::KeycloakSessionStores;
 use hekatekey_storage_contract::logout::LogoutStores;
 use hekatekey_storage_contract::pages::PagesStores;
 use hekatekey_storage_contract::passkeys::PasskeyStores;
@@ -69,107 +69,7 @@ async fn open() -> Option<(Stores, Guard)> {
     Some((stores, Guard(test)))
 }
 
-hekatekey_storage_contract::contract_tests! { open;
-    identity::create_org_and_add_members_with_different_roles,
-    identity::organization_timezone_defaults_to_utc_and_can_be_updated,
-    identity::add_member_rejects_super_admin,
-    identity::change_member_role_rejects_super_admin,
-    identity::the_last_owner_is_neither_removed_nor_demoted,
-    identity::owners_going_at_once_leave_one,
-    identity::owners_suspended_at_once_leave_one,
-    identity::an_account_enabled_meanwhile_does_not_leave_nobody,
-    identity::ownership_goes_to_one_who_is_still_there,
-    identity::invite_lifecycle_guards,
-    identity::ownership_goes_from_an_owner_to_an_active_member,
-    identity::ownership_goes_only_to_who_can_act,
-    identity::create_group_hierarchy_and_list_members,
-    identity::group_parent_must_belong_to_the_same_org,
-    identity::authenticate_with_correct_wrong_and_unknown_credentials,
-    identity::previous_passwords_are_kept_newest_first,
-    identity::a_password_is_replaced_only_as_it_was_seen,
-    identity::session_created_then_revoked_is_no_longer_active,
-    identity::an_idle_session_ends_and_never_comes_back,
-    identity::revoke_all_sessions_for_user_signs_out_everywhere,
-    identity::totp_confirm_with_correct_code_activates,
-    identity::totp_confirm_with_wrong_code_is_rejected_and_does_not_activate,
-    identity::totp_verify_accepts_current_code_and_rejects_replay,
-    identity::totp_verify_refuses_codes_not_newer_than_the_last_accepted,
-    identity::totp_backup_code_is_single_use,
-    identity::totp_disable_deactivates_mfa_and_backup_codes,
-    identity::deleting_an_organization_preserves_second_factors_of_active_accounts,
-    identity::groups_end_with_the_membership,
-    identity::links_end_with_the_membership,
-    identity::the_last_owner_keeps_their_groups,
-    identity::an_account_without_an_email_belongs_to_one_organization,
-    identity::an_empty_email_is_refused,
-    identity::deleting_an_organization_deletes_its_accounts_without_an_email,
-    login_hardening::lockout_counts_locks_and_clears,
-    login_hardening::a_permanent_lock_ends_only_when_cleared,
-    login_hardening::an_organizations_count_is_apart_from_the_deployments,
-    login_hardening::concurrent_failures_are_all_counted,
-    login_hardening::rate_limit_counts_exactly_under_concurrency,
-    login_hardening::mfa_challenges_are_single_use_expire_and_burn_after_too_many_wrong_codes,
-    login_hardening::unused_backup_codes_are_counted,
-    login_hardening::audit_events_are_recorded_sanitized_filtered_and_paginated,
-    password_reset::a_reset_is_found_by_hash_and_redeemed_exactly_once,
-    password_reset::a_new_reset_supersedes_the_previous_pending_one,
-    password_reset::an_expired_reset_cannot_be_redeemed,
-    password_reset::a_reset_is_given_back_unless_there_is_a_newer_one,
-    password_reset::requests_are_counted_per_user_within_the_window,
-    password_reset::a_reset_for_an_unknown_user_is_not_found,
-    password_reset::a_reset_ends_when_the_account_gets_another_email,
-    password_reset::a_reset_and_another_email_at_once_leave_no_link,
-    password_reset::concurrent_requests_leave_exactly_one_pending_reset,
-    provision::signup_is_atomic_and_rejects_a_taken_email_without_leftovers,
-    provision::of_several_first_accounts_one_is_created,
-    provision::an_organization_can_take_a_chosen_id_and_be_renamed,
-    provision::an_invitation_is_redeemed_once_by_a_new_user,
-    provision::an_existing_user_joins_and_a_failed_join_keeps_the_invitation_open,
-    provision::an_expired_invitation_cannot_be_redeemed,
-    clients::api_key_secret_rotation_and_revocation,
-    clients::api_key_token_settings,
-    clients::oauth_clients_round_trip_and_deletion_removes_every_credential,
-    clients::abandoned_registrations_are_swept,
-    clients::initial_access_tokens_are_counted_atomically,
-    clients::agents_are_disabled_once_and_go_with_their_client,
-    clients::deleting_an_organization_deletes_its_clients,
-    tokens::replaying_an_old_refresh_token_revokes_the_whole_family,
-    tokens::concurrent_exchanges_rotate_once_and_burn_the_family,
-    tokens::renewing_keeps_the_refresh_token,
-    tokens::a_limit_shortened_since_ends_what_was_issued_before,
-    tokens::rotation_is_audited_with_the_rotation,
-    tokens::ending_a_session_ends_its_families,
-    tokens::a_clients_families_are_revoked_together,
-    tokens::a_users_families_are_revoked_together,
-    tokens::a_kept_session_is_kept_by_each_of_several_calls,
-    tokens::an_organizations_families_are_revoked_together,
-    tokens::a_family_goes_with_its_organization,
-    tokens::a_family_is_bound_to_one_key_and_certificate,
-    tokens::revoking_a_token_revokes_all_exchanged_from_it,
-    tokens::signing_keys_rotate_and_retire,
-    tokens::a_signing_key_is_published_before_it_signs,
-    grants::a_pushed_request_is_used_once,
-    grants::an_authorization_code_is_redeemed_once,
-    grants::a_code_and_its_replay_never_miss_each_other,
-    grants::consent_accumulates_scopes_until_it_is_revoked,
-    grants::an_organizations_resource_wins_over_a_global_one,
-    grants::a_device_is_approved_and_its_grant_used_once,
-    grants::polling_a_device_too_fast_slows_it_down,
-    grants::a_backchannel_request_is_decided_by_its_user,
-    grants::backchannel_deliveries_are_leased_retried_and_completed,
-    administration::member_directory_searches_filters_pages_and_reports_activity,
-    administration::sign_ins_in_progress_end_where_the_event_was,
-    administration::a_second_factor_is_confirmed_by_the_sign_in_that_began_it,
-    administration::no_session_starts_from_a_sign_in_that_ended,
-    administration::the_session_its_user_acts_in_stays_open_and_proves_no_more,
-    administration::an_event_of_its_own_hides_no_other,
-    administration::an_event_and_a_session_at_once_leave_none_open,
-    administration::a_former_member_starts_over,
-    administration::suspension_disable_and_org_suspension_drive_access_state_and_the_last_owner,
-    administration::tokens_are_refused_by_age,
-    administration::platform_admin_registry_grants_and_revokes_idempotently,
-    administration::session_administration_never_crosses_the_organization_boundary,
-}
+hekatekey_storage_contract::identity_contract!(open);
 
 async fn open_configuration() -> Option<(ConfigurationStores, Guard)> {
     let test = migrated().await?;
@@ -318,7 +218,21 @@ async fn open_saml_sessions() -> Option<(SamlSessionStores, Guard)> {
     Some((stores, guard))
 }
 
+async fn open_keycloak_sessions() -> Option<(KeycloakSessionStores, Guard)> {
+    let (logout, guard) = open_logout().await?;
+    let db = || guard.0.db.clone();
+    let stores = KeycloakSessionStores {
+        logout,
+        keycloak: Arc::new(MongoKeycloakStore::new(db())),
+        saml: Arc::new(MongoSamlStore::new(db())),
+        scim: Arc::new(MongoScimStore::new(db())),
+        oidc: Arc::new(MongoOidcStore::new(db())),
+    };
+    Some((stores, guard))
+}
+
 hekatekey_storage_contract::logout_contract!(open_logout);
+hekatekey_storage_contract::keycloak_session_contract!(open_keycloak_sessions);
 hekatekey_storage_contract::saml_session_contract!(open_saml_sessions);
 async fn open_webauthn() -> Option<(WebAuthnStores, Guard)> {
     let test = migrated().await?;
