@@ -1349,13 +1349,9 @@ async fn ask_by_email(
         let organization = state.orgs.get_organization(org_id).await?.name;
         if new_password {
             let global = state.global_settings().await?;
-            let issuer = global
-                .issuer
-                .clone()
-                .or_else(|| global.auth.public_url.clone())
-                .ok_or_else(|| {
-                    KcError::bad_request("the server has no public address to link to")
-                })?;
+            let issuer = global.auth.public_url.clone().ok_or_else(|| {
+                KcError::bad_request("the server has no public address to link to")
+            })?;
             let locale = language_of(state, &settings, Some(user_id)).await;
             let sender = sender_about(state, user_id)
                 .await

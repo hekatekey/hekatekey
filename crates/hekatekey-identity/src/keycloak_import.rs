@@ -1320,15 +1320,13 @@ fn plan_settings(
              are not imported",
         );
     }
-    for (flag, value, message) in [(
-        "duplicateEmailsAllowed",
-        export.duplicate_emails_allowed == Some(true),
-        "not carried over: an email names one account of the deployment, so of several users \
+    if export.duplicate_emails_allowed == Some(true) {
+        report.push(
+            Severity::Unmapped,
+            "realm.duplicateEmailsAllowed",
+            "not carried over: an email names one account of the deployment, so of several users \
              with the same email only the first keeps it; the others sign in by user name",
-    )] {
-        if value {
-            report.push(Severity::Unmapped, format!("realm.{flag}"), message);
-        }
+        );
     }
     if let Some(raw) = export
         .default_signature_algorithm
