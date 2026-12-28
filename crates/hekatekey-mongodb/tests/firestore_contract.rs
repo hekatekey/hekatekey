@@ -84,6 +84,29 @@ async fn migrated_once() {
         .await;
 }
 
+async fn wipe_collection(db: Db, name: String) {
+    const ATTEMPTS: u32 = 5;
+    for attempt in 1..=ATTEMPTS {
+        let result = tokio::time::timeout(
+            Duration::from_secs(120),
+            db.collection::<Document>(&name).delete_many(doc! {}),
+        )
+        .await;
+        match result {
+            Ok(Ok(_)) => return,
+            Ok(Err(error)) if attempt < ATTEMPTS => {
+                eprintln!("wipe {name} attempt {attempt} failed: {error}; retrying");
+            }
+            Err(error) if attempt < ATTEMPTS => {
+                eprintln!("wipe {name} attempt {attempt} timed out: {error}; retrying");
+            }
+            Ok(Err(error)) => panic!("wipe {name} failed after {ATTEMPTS} attempts: {error}"),
+            Err(error) => panic!("wipe {name} timed out after {ATTEMPTS} attempts: {error}"),
+        }
+        tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))).await;
+    }
+}
+
 async fn wipe(db: &Db) {
     let mut all: Vec<String> = db
         .database()
@@ -101,13 +124,7 @@ async fn wipe(db: &Db) {
         for name in names.by_ref().take(16) {
             let db = db.clone();
             jobs.spawn(async move {
-                tokio::time::timeout(
-                    Duration::from_secs(120),
-                    db.collection::<Document>(&name).delete_many(doc! {}),
-                )
-                .await
-                .expect("delete_many timed out")
-                .unwrap_or_else(|e| panic!("wipe collection failed: {e}"));
+                wipe_collection(db, name).await;
             });
         }
         let Some(joined) = jobs.join_next().await else {

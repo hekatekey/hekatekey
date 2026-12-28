@@ -442,11 +442,13 @@ impl OidcStore for MongoOidcStore {
                     // Registered `wsc_...` client IDs and recently deleted clients
                     // must never become standalone policies when a write races with
                     // client or organization deletion.
+                    let deleted = tx
+                        .find(EPHEMERAL, doc! { "_id": deleted_client_key(client_id) })
+                        .await?
+                        .map(|marker| marker.text("kind"))
+                        .transpose()?;
                     if looks_like_client_id(client_id)
-                        || tx
-                            .find(EPHEMERAL, doc! { "_id": deleted_client_key(client_id) })
-                            .await?
-                            .is_some()
+                        || deleted.as_deref() == Some("deleted_client")
                     {
                         return Err(Error::not_found("OAuth client", client_id).into());
                     }

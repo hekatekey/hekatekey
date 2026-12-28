@@ -20,19 +20,30 @@ pub struct Db {
     client: Client,
     database: Database,
     load_balanced: bool,
+    firestore: bool,
 }
 
 impl Db {
-    pub(crate) fn new(client: Client, database: Database, load_balanced: bool) -> Self {
+    pub(crate) fn new(
+        client: Client,
+        database: Database,
+        load_balanced: bool,
+        firestore: bool,
+    ) -> Self {
         Self {
             client,
             database,
             load_balanced,
+            firestore,
         }
     }
 
     pub(crate) fn is_load_balanced(&self) -> bool {
         self.load_balanced
+    }
+
+    pub(crate) fn is_firestore(&self) -> bool {
+        self.firestore
     }
 
     pub fn client(&self) -> &Client {

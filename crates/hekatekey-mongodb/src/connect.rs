@@ -119,6 +119,13 @@ pub fn set_tls_ca_file(options: &mut ClientOptions, ca_file_path: PathBuf) {
 /// Connect with what [`options`] returned. Writes nothing.
 pub async fn open(options: ClientOptions) -> Result<Db, Error> {
     let balanced = options.load_balanced == Some(true);
+    let firestore = options.hosts.iter().any(|address| {
+        let address = address.to_string();
+        let host = address
+            .rsplit_once(':')
+            .map_or(address.as_str(), |(host, _)| host);
+        host == "firestore.goog" || host.ends_with(".firestore.goog")
+    });
     let client = Client::with_options(options).map_err(db_error)?;
     let database = client
         .default_database()
@@ -134,7 +141,7 @@ pub async fn open(options: ClientOptions) -> Result<Db, Error> {
              (one member is enough for development) or a sharded cluster",
         ));
     }
-    Ok(Db::new(client, database, balanced))
+    Ok(Db::new(client, database, balanced, firestore))
 }
 
 /// Whether the server that answered `hello` belongs to a replica set or a
@@ -223,10 +230,10 @@ mod tests {
         use mongodb::options::Tls;
 
         for url in [
-            "mongodb://uid.us-central1.firestore.goog:443/fs-db",
-            "firestore://uid.us-central1.firestore.goog:443/fs-db?firestoreAuth=adc",
-            "mongodb://uid.us-central1.firestore.goog:443/fs-db?firestoreCompatibility=true&firestoreAuth=adc",
-            "mongodb://localhost:443/fs-db?firestoreCompatibility=true&authMechanism=MONGODB-OIDC",
+            "mongodb://uid.us-central1.firestore.goog:443/fs-db?firestoreAuth=metadata",
+            "firestore://uid.us-central1.firestore.goog:443/fs-db?firestoreAuth=metadata",
+            "mongodb://uid.us-central1.firestore.goog:443/fs-db?firestoreCompatibility=true&firestoreAuth=metadata",
+            "mongodb://localhost:443/fs-db?firestoreCompatibility=true&authMechanism=MONGODB-OIDC&firestoreAuth=metadata",
         ] {
             let options = options(url, 9).await.unwrap();
             assert_eq!(options.load_balanced, Some(true), "{url}");
@@ -243,9 +250,12 @@ mod tests {
             assert!(credential.password.is_none());
         }
 
-        let fs_opts = options("firestore://uid.us-central1.firestore.goog:443/fs-db", 4)
-            .await
-            .unwrap();
+        let fs_opts = options(
+            "firestore://uid.us-central1.firestore.goog:443/fs-db?firestoreAuth=metadata",
+            4,
+        )
+        .await
+        .unwrap();
         let concern = fs_opts.write_concern.unwrap();
         assert_eq!(concern.journal, None);
         assert_eq!(concern.w, Some(Acknowledgment::Majority));
@@ -255,7 +265,7 @@ mod tests {
         );
 
         let custom = options(
-            "firestore://uid.us-central1.firestore.goog:443/fs-db?serverSelectionTimeoutMS=45000",
+            "firestore://uid.us-central1.firestore.goog:443/fs-db?serverSelectionTimeoutMS=45000&firestoreAuth=metadata",
             4,
         )
         .await

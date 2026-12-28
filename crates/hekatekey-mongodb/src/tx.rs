@@ -325,13 +325,13 @@ impl Tx {
         Ok(deleted.session(&mut self.session).await?.deleted_count)
     }
 
-    /// Delete one document with `filter` and return it (`findAndModify`).
+    /// Delete one document with `filter` and return it.
     pub(crate) async fn find_and_delete(
         &mut self,
         collection: &str,
         filter: Document,
     ) -> Result<Option<Document>, TxError> {
-        if self.plan.is_some() {
+        if self.plan.is_some() || self.db.is_firestore() {
             let found = self.find(collection, filter).await?;
             if let Some(id) = found.as_ref().and_then(|found| found.get("_id")) {
                 self.delete(collection, doc! { "_id": id }).await?;
@@ -422,10 +422,15 @@ impl Attempts {
 
     pub async fn begin(&mut self) -> Result<&mut Tx, Error> {
         self.made += 1;
+        let concern = if self.tx.db.is_firestore() {
+            ReadConcern::majority()
+        } else {
+            ReadConcern::snapshot()
+        };
         self.tx
             .session
             .start_transaction()
-            .read_concern(ReadConcern::snapshot())
+            .read_concern(concern)
             .await
             .map_err(db_error)?;
         Ok(&mut self.tx)
