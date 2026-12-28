@@ -159,8 +159,9 @@ impl DynamoKeycloakStore {
     }
 
     pub async fn group_paths(&self, org_id: Uuid, user_id: Uuid) -> Result<Vec<String>, Error> {
+        let service_account = self.service_account(org_id, user_id).await?.is_some();
         Ok(self
-            .subject_groups(org_id, user_id, false)
+            .subject_groups(org_id, user_id, service_account)
             .await?
             .into_iter()
             .map(|group| group.path)

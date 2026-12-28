@@ -7,6 +7,7 @@
 mod accounts;
 mod builtins;
 mod defaults;
+mod port;
 mod realms;
 mod scopes;
 mod sessions;
@@ -219,6 +220,9 @@ fn service_account_key(org_id: Uuid, user_id: Uuid) -> Key {
 }
 
 fn entity_tag(item: &Item) -> Result<String, Error> {
+    if let Some(instance_id) = item.opt_uuid("instance_id")? {
+        return Ok(format!("i:{instance_id}"));
+    }
     Ok(match item.opt_time("created_at")? {
         Some(created_at) => format!("c:{}", created_at.timestamp_micros()),
         None => format!("v:{}", item.revision()?),

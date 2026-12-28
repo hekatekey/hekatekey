@@ -62,6 +62,7 @@ fn account_item(org_id: Uuid, account: &ServiceAccount) -> Item {
     .with_opt("last_name", account.last_name.as_deref())
     .with("attributes", &account.attributes)
     .with("created_at", account.created_at)
+    .with("instance_id", Uuid::now_v7())
 }
 
 fn account_from(item: &Item) -> Result<ServiceAccount, Error> {
@@ -223,6 +224,9 @@ impl DynamoKeycloakStore {
             };
             let revision = current.revision()?;
             let mut item = account_item(org_id, account).with(REVISION, revision + 1);
+            if let Some(instance_id) = current.opt_uuid("instance_id")? {
+                item = item.with("instance_id", instance_id);
+            }
             if let Some(default_role) = current.opt_bool("default_role")? {
                 item = item.with("default_role", default_role);
             }

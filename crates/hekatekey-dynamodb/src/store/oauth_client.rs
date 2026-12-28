@@ -7,6 +7,7 @@ use hekatekey_core::Error;
 use hekatekey_identity::authorization_services::NEEDS_CONFIDENTIAL;
 use hekatekey_identity::oauth_client::{
     ClientMetadata, ClientSource, NewOAuthClient, OAuthClient, OAuthClientStore,
+    GRANT_CLIENT_CREDENTIALS,
 };
 use hekatekey_identity::signing_key::SealedPrivateKey;
 use hekatekey_identity::storage::OAuthClientStorage;
@@ -14,6 +15,7 @@ use uuid::Uuid;
 
 use super::agent::agent_key;
 use super::authorization_services;
+use super::keycloak::delete_client_service_account;
 use super::signing_key::{sealed_from, with_sealed};
 use super::{
     from_json, get_array, in_live_org, lost_race, now, org_key, org_pk, query_org, time_key,
@@ -142,6 +144,7 @@ pub(crate) async fn delete_client(
         }
         tx.delete(table, client_key(client_id), Some(same));
         let org_id = client.uuid("org_id")?;
+        delete_client_service_account(table, &mut tx, org_id, client_id).await?;
         tx.delete(table, org_client_key(org_id, client_id), None);
         tx.delete(table, secret_key(client_id), None);
         if let Some(token) = token {
@@ -278,10 +281,11 @@ impl OAuthClientStore for DynamoOAuthClientStore {
         {
             return Err(Error::bad_request(NEEDS_CONFIDENTIAL));
         }
-        let update = Expr::new("SET #metadata = :metadata, updated_at = :now")
+        let update = Expr::new("SET #metadata = :metadata, updated_at = :now, v = v + :one")
             .name("#metadata", "metadata")
             .value(":metadata", &to_json(metadata)?)
-            .value(":now", now());
+            .value(":now", now())
+            .value(":one", 1);
         let mut tx = Tx::new();
         tx.update(
             &self.table,
@@ -289,6 +293,14 @@ impl OAuthClientStore for DynamoOAuthClientStore {
             update,
             Some(Expr::at_revision(current.revision()?)),
         );
+        if !metadata
+            .grant_types()
+            .iter()
+            .any(|grant| grant == GRANT_CLIENT_CREDENTIALS)
+        {
+            delete_client_service_account(&self.table, &mut tx, current.uuid("org_id")?, client_id)
+                .await?;
+        }
         if incompatible {
             tx.check(
                 &self.table,

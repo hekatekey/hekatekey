@@ -139,7 +139,7 @@ pub(crate) fn consent_key(user_id: Uuid, org_id: Uuid, client_hash: &str) -> Key
     Key::new(user_pk(user_id), format!("CONSENT#{org_id}#{client_hash}"))
 }
 /// The reverse, for deleting an organization.
-fn org_consent_key(org_id: Uuid, user_id: Uuid, client_hash: &str) -> Key {
+pub(crate) fn org_consent_key(org_id: Uuid, user_id: Uuid, client_hash: &str) -> Key {
     Key::new(org_pk(org_id), format!("CONSENT#{user_id}#{client_hash}"))
 }
 
