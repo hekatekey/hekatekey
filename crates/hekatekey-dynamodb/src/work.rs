@@ -162,7 +162,8 @@ pub async fn finish_pending(table: &Table, limit: i32) -> Result<usize, Error> {
     failure.map_or(Ok(done), Err)
 }
 
-/// Delete everything under a tombstone, and it last. Nothing is added
+/// Delete everything under a tombstone, its global realm pointer, and the
+/// tombstone last. Nothing is added
 /// meanwhile, since writing a child requires a live organization. The
 /// exception is a sign-in that read the organization just before: its session
 /// is not found by any read and expires, and one activity item stays.
@@ -234,7 +235,9 @@ async fn sweep_organization(table: &Table, org_id: Uuid) -> Result<(), Error> {
         }
     }
     table.delete_many(&inside).await?;
-    table.delete_many(&[own]).await
+    table
+        .delete_many(&[own, Key::new("ORGANIZATIONS", org_id.to_string())])
+        .await
 }
 
 async fn sweep_group(table: &Table, org_id: Uuid, group_id: Uuid) -> Result<(), Error> {
