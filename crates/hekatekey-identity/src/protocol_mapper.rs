@@ -208,6 +208,7 @@ const RESERVED_CLAIMS: &[&str] = &[
     "agent_id",
     "grant_id",
     "authorization_details",
+    "downscoped",
     "at_hash",
     "c_hash",
     "s_hash",
@@ -1581,6 +1582,13 @@ mod tests {
             (&roles).into(),
             usize::MAX,
         )
+    }
+
+    #[test]
+    fn what_marks_a_token_as_partial_is_reserved() {
+        for claim in ["downscoped", APPLIED_SCOPES, EXCHANGED] {
+            assert!(is_reserved_claim(claim), "{claim}");
+        }
     }
 
     #[test]

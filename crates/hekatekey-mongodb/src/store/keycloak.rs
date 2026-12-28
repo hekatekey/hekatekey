@@ -2128,7 +2128,7 @@ impl KeycloakStore for MongoKeycloakStore {
                 )
                 .await?;
                 for (scope_id, optional) in
-                    keycloak_tokens::first_links(tx, org_id, &client).await?
+                    keycloak_tokens::first_links(tx, org_id, Some(&client)).await?
                 {
                     let id = client_scope_link_id(client_id, scope_id);
                     if tx

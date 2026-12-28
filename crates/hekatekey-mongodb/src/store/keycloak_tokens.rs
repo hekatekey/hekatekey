@@ -393,10 +393,10 @@ pub(super) fn has_own_scopes(client: &Document) -> Result<bool, Error> {
 pub(super) async fn first_links(
     tx: &mut Tx,
     org_id: Uuid,
-    client: &Document,
+    client: Option<&Document>,
 ) -> Result<BTreeMap<Uuid, bool>, TxError> {
     let mut links = BTreeMap::new();
-    if has_service_account(client)? {
+    if client.map(has_service_account).transpose()? == Some(true) {
         let org = org_id.to_string();
         let name = [org.as_str(), SERVICE_ACCOUNT_SCOPE];
         if let Some(owner) = scope_name_value(&name).owner_in(tx).await? {
@@ -469,11 +469,15 @@ async fn configuration_in(
         Some(found) => found.opt("client_scope_mappers_seeded", mongodb::bson::Bson::as_bool)?,
         None => None,
     };
-    let own = doc! { "_id": client_id, "org_id": uuid(org_id) };
-    let client = tx.find(OAUTH_CLIENTS, own).await?;
+    // By its id alone: a client of another organization may be used here too.
+    let client = tx.find(OAUTH_CLIENTS, doc! { "_id": client_id }).await?;
+    let of_realm = match &client {
+        Some(client) => client.opt_uuid("org_id")? == Some(org_id),
+        None => false,
+    };
 
     let links = match &client {
-        Some(client) if has_own_scopes(client)? => {
+        Some(client) if of_realm && has_own_scopes(client)? => {
             let own = doc! { "org_id": uuid(org_id), "client_id": client_id };
             let links = tx.list(CLIENT_SCOPE_LINKS, own).await?;
             let links = links.iter();
@@ -481,8 +485,9 @@ async fn configuration_in(
                 .map(|link| Ok((link.uuid("scope_id")?, link.flag("optional")?)))
                 .collect::<Result<BTreeMap<_, _>, Error>>()?
         }
-        Some(client) => first_links(tx, org_id, client).await?,
-        None => BTreeMap::new(),
+        // The scopes a client of another organization was given are those of
+        // its own realm: here it has this realm's defaults.
+        client => first_links(tx, org_id, client.as_ref()).await?,
     };
     let extras: Option<Value> = match &client {
         Some(client) => client.opt_json("extras")?,
@@ -563,7 +568,7 @@ async fn configuration_in(
         Some(client) => {
             let metadata: ClientMetadata = client.json("metadata")?;
             let name = client.opt_text("keycloak_client_id")?;
-            (name, metadata.redirect_uris)
+            (name.filter(|_| of_realm), metadata.redirect_uris)
         }
         None => (None, Vec::new()),
     };

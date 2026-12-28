@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use hekatekey_identity::keycloak_storage::{
     BuiltinScope, ClientScopeRow, KeycloakRole, KeycloakStore, MapperContainer, MapperWrite,
-    RoleHolder, RoleName, ScopeMappings,
+    RoleHolder, RoleName, ScopeMappings, TokenConfiguration,
 };
 use hekatekey_identity::oauth_client::{
     generate_client_id, ClientMetadata, ClientSource, NewOAuthClient,
@@ -385,4 +385,35 @@ pub async fn role_scope_mappings_bound_a_clients_roles(stores: &Stores) {
     removed.await.unwrap();
     let found = store.scope_mappings(acme, &on_client).await.unwrap();
     assert_eq!(found, ScopeMappings::default());
+}
+
+/// A client may serve other organizations than its own. In their realms it
+/// has their default scopes, and keeps its own restriction.
+pub async fn a_client_of_another_organization_has_the_realms_scopes(stores: &Stores) {
+    let store = keycloak(stores);
+    let acme = org(stores, "Acme").await;
+    let globex = org(stores, "Globex").await;
+    let shared = client(stores, acme, "web").await;
+    let local = client(stores, globex, "web").await;
+    store.seed_client_scopes(globex, &builtins()).await.unwrap();
+    let scope_names = |configuration: &TokenConfiguration| {
+        let scopes = configuration.scopes.iter();
+        let mut names: Vec<_> = scopes.map(|s| (s.name.clone(), s.optional)).collect();
+        names.sort();
+        names
+    };
+
+    let home = store.token_configuration(globex, &local).await.unwrap();
+    let away = store.token_configuration(globex, &shared).await.unwrap();
+    assert!(!away.scopes.is_empty());
+    assert_eq!(scope_names(&away), scope_names(&home));
+    assert_eq!(away.redirect_uris, home.redirect_uris);
+    assert_eq!(away.client_id, shared, "its name is of its own realm");
+    assert!(!away.restricted);
+
+    let extras = json!({ "fullScopeAllowed": false });
+    store.set_client_extras(&shared, &extras).await.unwrap();
+    let away = store.token_configuration(globex, &shared).await.unwrap();
+    assert!(away.restricted);
+    assert!(away.roles.is_empty());
 }

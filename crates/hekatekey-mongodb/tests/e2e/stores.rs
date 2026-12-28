@@ -324,16 +324,16 @@ async fn an_interrupted_deletion_is_finished_later() {
 async fn deletions_that_fail_do_not_hold_up_the_rest() {
     let Some(w) = world().await else { return };
     let db = &w.test.db;
-    let broken = (0..30).map(|n| doc! { "_id": format!("broken:{n}"), "due": n as i64 });
+    let broken = (0..500).map(|n| doc! { "_id": format!("broken:{n}"), "due": n as i64 });
     let jobs = db.collection::<Document>("work");
     jobs.insert_many(broken).await.unwrap();
     w.orgs.delete_organization(w.org().await).await.unwrap();
 
     let due = Utc::now() + Duration::minutes(11);
     assert!(work::finish_due(db, due).await.is_err());
-    assert_eq!(count(db, "work").await, 31);
+    assert_eq!(count(db, "work").await, 501);
     assert_eq!(work::finish_due(db, due).await.unwrap(), 1);
-    assert_eq!(count(db, "work").await, 30, "they are tried again later");
+    assert_eq!(count(db, "work").await, 500, "they are tried again later");
     w.test.drop().await;
 }
 

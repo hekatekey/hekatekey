@@ -15,6 +15,7 @@ use hekatekey_identity::keycloak_representation::client::client_uuid;
 use hekatekey_identity::oauth_client::RegistrationPolicy;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::scim::precis::user_name_key;
+use hekatekey_identity::ssf::{SCOPE_MANAGE, SCOPE_READ};
 use mongodb::bson::{doc, Bson, Document};
 use uuid::Uuid;
 
@@ -45,7 +46,7 @@ use crate::value::{uuid, uuids, Fields};
 use crate::work::{Job, Pending};
 
 /// Scopes that administer an organization.
-const ADMINISTRATIVE_SCOPES: [&str; 4] = ["realm-admin", "scim", "ssf:manage", "ssf:read"];
+const ADMINISTRATIVE_SCOPES: [&str; 4] = ["realm-admin", "scim", SCOPE_MANAGE, SCOPE_READ];
 
 pub(super) async fn import(
     db: &Db,
