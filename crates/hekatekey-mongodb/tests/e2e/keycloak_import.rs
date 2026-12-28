@@ -271,7 +271,7 @@ async fn keycloak_import_new_realm_partial_replace_and_authorization_services() 
                 "enabled": true,
                 "protocol": "openid-connect",
                 "publicClient": false,
-                "secret": "api-secret-123",
+                "secret": "keycloak-import-fixture-secret-value",
                 "serviceAccountsEnabled": true,
                 "standardFlowEnabled": true,
                 "redirectUris": ["https://api.example.test/cb"],

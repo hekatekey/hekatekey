@@ -53,17 +53,6 @@ pub const OPENID_SCOPES: [&str; 7] = [
     ORGANIZATIONS,
 ];
 
-/// The `organizations` scope, and the claim of the same name it releases:
-/// the organizations the user may use the client in — active memberships
-/// only, and only the client's own organization for a client registered to
-/// one — as `[{"id", "name", "role"}]`. A relying party that serves several
-/// organizations offers the list as an organization switcher and sends the
-/// chosen `id` back as the `organization` authorization parameter.
-///
-/// Like every scope-released claim it is in the UserInfo response; the ID
-/// token carries it when the `claims` request parameter asks for it there
-/// (§5.5). The claim is informational: the organization a token acts in is
-/// its `org_id`.
 /// `claims` asking for `auth_time` in the ID token too: a request with
 /// `max_age` does (OpenID Connect Core §3.1.2.1), whatever a realm's mappers
 /// say.
@@ -83,6 +72,17 @@ pub fn asking_for_auth_time(claims: Option<Value>) -> Value {
     claims
 }
 
+/// The `organizations` scope, and the claim of the same name it releases:
+/// the organizations the user may use the client in — active memberships
+/// only, and only the client's own organization for a client registered to
+/// one — as `[{"id", "name", "role"}]`. A relying party that serves several
+/// organizations offers the list as an organization switcher and sends the
+/// chosen `id` back as the `organization` authorization parameter.
+///
+/// Like every scope-released claim it is in the UserInfo response; the ID
+/// token carries it when the `claims` request parameter asks for it there
+/// (§5.5). The claim is informational: the organization a token acts in is
+/// its `org_id`.
 pub const ORGANIZATIONS: &str = "organizations";
 
 /// One entry of the [`ORGANIZATIONS`] claim.
