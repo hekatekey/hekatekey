@@ -588,4 +588,8 @@ pub struct OrganizationSettings {
     /// signing in to this organization (default `false`; Keycloak's
     /// `verifyEmail`).
     pub verify_email: Option<bool>,
+    /// Whether a member may ask for a password reset link by themselves
+    /// (default `true`; Keycloak's `resetPasswordAllowed`). An administrator
+    /// may still send one.
+    pub reset_password_allowed: Option<bool>,
 }

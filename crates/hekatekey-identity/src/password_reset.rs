@@ -179,6 +179,17 @@ pub fn password_reset_path(token: &str) -> String {
     format!("/reset-password#token={token}")
 }
 
+/// The path of the hosted reset page for `token`, relative to the issuer, and
+/// of the `interaction` it goes on with. The page runs no script, so the token
+/// is in the query; opening it spends nothing, and it is good once and for a
+/// short time.
+pub fn hosted_password_reset_path(token: &str, interaction: Option<Uuid>) -> String {
+    match interaction {
+        Some(id) => format!("/login/reset-password?interaction={id}&token={token}"),
+        None => format!("/login/reset-password?token={token}"),
+    }
+}
+
 /// What a host needs to implement to back password resets with its own
 /// storage. Resets are user-global, never organization-scoped: a password
 /// credential belongs to the user, not to one of their memberships (see
@@ -362,5 +373,19 @@ mod tests {
         let path = password_reset_path("abc");
         assert_eq!(path, "/reset-password#token=abc");
         assert!(!path.contains('?'));
+    }
+
+    #[test]
+    fn the_hosted_reset_path_names_the_sign_in_it_goes_on_with() {
+        let path = hosted_password_reset_path("abc", None);
+        assert_eq!(path, "/login/reset-password?token=abc");
+        let path = hosted_password_reset_path("abc", Some(Uuid::nil()));
+        assert_eq!(
+            path,
+            format!(
+                "/login/reset-password?interaction={}&token=abc",
+                Uuid::nil()
+            )
+        );
     }
 }
