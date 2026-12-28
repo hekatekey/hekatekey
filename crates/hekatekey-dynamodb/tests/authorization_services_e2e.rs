@@ -10,9 +10,9 @@ use hekatekey_identity::authorization_services::{
     Applied, AuthorizationServicesStore, Change, Logic, Owner, Policy, PolicyKind, Reference,
     Resource, ResourceQuery, ResourceServer, Scope, Strategy, Target,
 };
-use hekatekey_identity::keycloak_storage::KeycloakRole;
+use hekatekey_identity::keycloak_storage::{KeycloakRole, ServiceAccount};
 use hekatekey_identity::oauth_client::{
-    ClientMetadata, ClientSource, NewOAuthClient, OAuthClientStore,
+    client_subject_uuid, ClientMetadata, ClientSource, NewOAuthClient, OAuthClientStore,
 };
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::role::{MemberStatus, Role};
@@ -351,6 +351,38 @@ async fn stale_targets_and_owners_never_become_live_again() {
         .unwrap()
         .1
         .is_empty());
+
+    let service_account = ServiceAccount {
+        user_id: client_subject_uuid(&client_id),
+        client_id: client_id.clone(),
+        username: format!("service-account-{client_id}"),
+        enabled: true,
+        first_name: None,
+        last_name: None,
+        attributes: json!({}),
+        created_at: chrono::Utc::now(),
+    };
+    assert!(keycloak
+        .create_service_account(org_id, &service_account)
+        .await
+        .unwrap());
+    assert!(store.disable(&client_id, Some(&public)).await.unwrap());
+    assert_eq!(
+        keycloak
+            .service_account(org_id, service_account.user_id)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(store.settings(&client_id).await.unwrap(), None);
+    clients
+        .update_metadata(&client_id, &metadata)
+        .await
+        .unwrap();
+    assert!(store
+        .enable(org_id, &ResourceServer::new(&client_id))
+        .await
+        .unwrap());
 
     assert!(clients.delete(&client_id).await.unwrap());
     assert_eq!(store.settings(&client_id).await.unwrap(), None);

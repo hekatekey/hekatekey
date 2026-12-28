@@ -13,12 +13,12 @@ use hekatekey_identity::authorization_services::{
     Reference, Resource, ResourceQuery, ResourceServer, Scope, Settings, Strategy, Target,
     NEEDS_CONFIDENTIAL,
 };
-use hekatekey_identity::oauth_client::ClientMetadata;
+use hekatekey_identity::oauth_client::{ClientMetadata, GRANT_CLIENT_CREDENTIALS};
 use hekatekey_identity::role::normalize_role;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::keycloak::DynamoKeycloakStore;
+use super::keycloak::{delete_client_service_account, DynamoKeycloakStore};
 use super::oauth_client::client_key;
 use super::{from_json, in_live_org, lost_race, org_key, to_json, MAX_RACES};
 use crate::item::Item;
@@ -815,12 +815,16 @@ impl AuthorizationServicesStore for DynamoAuthorizationServicesStore {
                     update,
                     Some(Expr::at_revision(client.revision()?)),
                 );
+                if !metadata
+                    .grant_types()
+                    .iter()
+                    .any(|grant| grant == GRANT_CLIENT_CREDENTIALS)
+                {
+                    delete_client_service_account(&self.table, &mut tx, org_id, client_id).await?;
+                }
             }
             match self.table.commit(tx).await {
-                Ok(()) => {
-                    let _ = org_id;
-                    return Ok(true);
-                }
+                Ok(()) => return Ok(true),
                 Err(e) if e.failed_at(deleted) => return Ok(false),
                 Err(TxError::Condition(_)) => backoff(attempt).await,
                 Err(e) => return Err(e.unexpected("disable Authorization Services")),

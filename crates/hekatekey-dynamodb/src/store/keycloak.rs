@@ -12,6 +12,8 @@ mod scopes;
 mod sessions;
 mod subjects;
 
+pub(crate) use accounts::delete_client_service_account;
+
 use std::collections::HashSet;
 
 use hekatekey_core::Error;
