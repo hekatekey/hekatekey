@@ -78,7 +78,9 @@ use zeroize::Zeroizing;
 /// Writes an [`ImportPlan`] to a backend.
 #[async_trait]
 pub trait KeycloakImporter: Send + Sync {
-    /// Apply `plan`, all of it or nothing. Clients are validated with
+    /// Apply `plan`, all of it or nothing. A backend whose transactions are
+    /// too small for it says in its own documentation what it does instead: a
+    /// new realm is still all or nothing. Clients are validated with
     /// `policy` (the deployment's registration policy, as the admin API
     /// validates them). Refuses a blocked plan. Running it again updates in
     /// place.

@@ -34,6 +34,8 @@ use crate::support::migrated;
 const FIXTURE: &[u8] =
     include_bytes!("../../../hekatekey-postgres/tests/fixtures/keycloak/acme-realm.json");
 
+const TEST_TOTP_SEED: &str = "JBSWY3DPEHPK3PXP";
+
 const PASSWORDS: [(&str, &str); 4] = [
     ("alice@acme.example.test", "Alice-Argon2-Passw0rd!"),
     ("bob@acme.example.test", "Bob-Pbkdf2-256-Passw0rd!"),
@@ -242,7 +244,7 @@ async fn keycloak_import_acme_fixture_sign_in_idempotent_rerun_and_totp_sealing(
         .collection::<Document>("mfa")
         .update_one(
             doc! { "_id": hekatekey_mongodb::bson::Uuid::from_bytes(*dave.user_id.as_bytes()) },
-            doc! { "$set": { "secret_base32": "JBSWY3DPEHPK3PXP" } },
+            doc! { "$set": { "secret_base32": TEST_TOTP_SEED } },
         )
         .await
         .unwrap();

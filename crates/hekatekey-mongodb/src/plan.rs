@@ -20,10 +20,10 @@ use hekatekey_identity::storage::SettingsScope;
 use mongodb::bson::{doc, serialize_to_vec, Bson, Document};
 use uuid::Uuid;
 
-use crate::db::{db_error, Db};
+use crate::db::{db_error, micros, Db};
 use crate::store::{ORGANIZATIONS, SETTINGS};
 use crate::tx::{Attempts, Tx, TxError, LOCKS};
-use crate::value::uuid;
+use crate::value::{now, uuid};
 use crate::work::{Job, Pending};
 
 /// The most writes in one transaction. Firestore allows 500; the rest is for
@@ -34,6 +34,10 @@ pub(crate) const MAX_WRITES: usize = 400;
 const MAX_BYTES: usize = 8 << 20;
 
 const IN_BATCH: usize = 30;
+
+/// What ends the sign-ins from before a moment: that of the write, not that of
+/// the plan, or it would spare those from between the two.
+const ENDS_WHAT_WAS_BEFORE: [&str; 2] = ["sign_ins_since", "set_at"];
 
 /// Fields by which a body looks for documents once per user or per client.
 const INDEXED: [&str; 9] = [
@@ -805,6 +809,21 @@ async fn apply_batch(
     }
 }
 
+fn as_of_now(write: &Write) -> Option<Document> {
+    let mut next = write.next.clone()?;
+    for name in ENDS_WHAT_WAS_BEFORE {
+        let before = write.base.as_ref().and_then(|base| base.get(name));
+        match next.get(name) {
+            Some(Bson::Int64(planned)) if next.get(name) != before => {
+                let moment = micros(now()).max(*planned);
+                next.insert(name, moment);
+            }
+            _ => {}
+        }
+    }
+    Some(next)
+}
+
 /// Returns `false` when a document is not as it was.
 async fn write(tx: &mut Tx, writes: &[Write]) -> Result<bool, TxError> {
     let mut collections: BTreeMap<&str, Vec<&Write>> = BTreeMap::new();
@@ -815,7 +834,7 @@ async fn write(tx: &mut Tx, writes: &[Write]) -> Result<bool, TxError> {
     for (collection, writes) in collections {
         let (inserts, others): (Vec<&Write>, Vec<&Write>) =
             writes.into_iter().partition(|write| write.base.is_none());
-        let inserts = inserts.into_iter().filter_map(|write| write.next.clone());
+        let inserts = inserts.into_iter().filter_map(as_of_now);
         let inserts: Vec<Document> = inserts.collect();
         if !inserts.is_empty() && !tx.insert_all(collection, inserts).await? {
             return Ok(false);
@@ -829,8 +848,8 @@ async fn write(tx: &mut Tx, writes: &[Write]) -> Result<bool, TxError> {
                 if found != write.base.as_ref() {
                     return Ok(false);
                 }
-                match &write.next {
-                    Some(next) => tx.put(collection, write.id.clone(), next.clone()).await?,
+                match as_of_now(write) {
+                    Some(next) => tx.put(collection, write.id.clone(), next).await?,
                     None => deleted.push(write.id.clone()),
                 }
             }

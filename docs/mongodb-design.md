@@ -157,7 +157,8 @@ or becomes a write bottleneck.
      leaving `Job::AuthzServer` to clean up the previous generation.
    - `MongoKeycloakImporter` (`store/keycloak_import.rs` and `partial.rs`)
      applies full, idempotent, `new_realm`, `partial`, and `dry_run` imports
-     atomically under a per-slug lock (`keycloak_import:<hash>`).
+     under a per-slug lock (`keycloak_import:<hash>`), planned in memory and
+     written in one transaction or several (section 4, "Large writes").
 3. **No redundant single-field indexes:** whenever a collection has a compound
    index whose leading field is `org_id` (such as `(org_id, 1, user_id, 1)` on
    `group_members` or `(org_id, 1, role, 1)` on `memberships`), no separate
@@ -332,6 +333,46 @@ A lease does not stop a slow owner whose lease ran out, so migrations are
 idempotent, pruning only deletes what is expired, and a delivery may be sent
 twice. PostgreSQL also sends again after a crash; receivers deduplicate by
 `jti`.
+
+### Large writes
+
+A Keycloak import can write far more than the 500 documents that Firestore
+allows in a transaction. `plan.rs` runs the body of the transaction against a
+copy in memory: it reads the database, sees its own writes and writes nothing.
+A dry run and an import that is refused end there. The result, one write for
+each document, is then applied in batches of at most 400 documents and 8 MiB.
+Each batch is a transaction that first compares every document it changes or
+marks (`touch`, `lock`) with what the plan read, or with what the previous batch
+left: with the rule above, that is what a transaction would have checked. If one
+differs, the import is planned again, at most 8 times, and then answers with
+`Error::Conflict`.
+
+What fits in one batch is atomic. Otherwise:
+
+- **A new realm** is all or nothing. The batches write it without its
+  organization, so that nothing in it can be used, and the last one adds the
+  organization. The first one leaves `Job::Import`, each other one puts it off,
+  and the last one deletes it. If a batch fails, the job deletes what was
+  written, also the accounts the import created, and then releases the slug. If
+  the instance ends, the pruner does that ten minutes after the last batch.
+  Until then the name reads as taken.
+- **Into a realm that exists**, each client, role, group, user or service
+  account is written whole, and so is what ends the sign-ins it changes. Every
+  batch changes `authz_rev`, and does not take effect if anyone else did. What
+  is written about an owner comes last, when the new owners are there. When the
+  import fails between two batches, the first ones stay, and running it again
+  does the rest. PostgreSQL would have written nothing.
+- **A partial import** writes all it replaces, except users, in one batch, and
+  each user it replaces in one batch. If it fails after that, it answers with
+  `Error::Conflict` and says that a part was written. Consents, codes, sessions
+  and tokens of what is replaced go before, when there are too many of them for
+  that batch. When more than 200 members lose something, their sign-ins are
+  ended in the batches right after.
+- **The authorization settings of a client** are seen all at once: more than 300
+  changes are written as a new generation.
+
+An item that alone needs more than 400 writes, such as the replacement of
+hundreds of clients in one request, is refused before anything is written.
 
 ### Single-document atomic operations
 
@@ -530,7 +571,8 @@ There are no foreign keys. Deleting an organization, account or client:
    Dedicated jobs handle deleted organizations, accounts, groups, identity
    provider epochs, revoked session/family sweeps, SAML logout participants,
    LDAP directory components (`Job::DirectoryComponent`), and disabled/replaced
-   authorization server generations (`Job::AuthzServer`).
+   authorization server generations (`Job::AuthzServer`), and new realms whose
+   import did not end (`Job::Import`).
 
 A `work` document that fails is tried again ten minutes later, behind the
 others, so that failing ones do not hold up the rest.
@@ -625,13 +667,16 @@ Each is one pull request and leaves the main branch working.
    without PostgreSQL — `KeycloakStore`, `MongoRequiredActionStore`,
    `MongoDirectoryStore`, `MongoAuthorizationServicesStore` (with copy-on-write
    generation staging for >400-write deltas), `MongoKeycloakImporter` (full,
-   idempotent, `new_realm`, `partial`, `dry_run`, and `seal_stored_seeds`),
+   idempotent, `new_realm`, `partial`, `dry_run`, in bounded transactions, and
+   `seal_stored_seeds`),
    batched index creation for standard MongoDB, and the `hekatekey-server`
    MongoDB `TestBackend` harness (`testing/mongodb.rs`).
 6. Benchmark against PostgreSQL, with its method, in `performance.md`.
 
 ## 10. Limitations
 
+- An import of more than 400 documents into a realm that exists is not atomic
+  (section 4, "Large writes").
 - Two backends hold no data in common. There is no migration from PostgreSQL.
 - Emails are lowercased by Rust, not by the database's `lower()`. For some
   non-ASCII addresses the two differ.
