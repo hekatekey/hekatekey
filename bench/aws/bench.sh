@@ -37,16 +37,25 @@ output() { # stack key
 # Run a command on an instance through SSM and wait for it. Prints its output.
 ssm_exec() { # instance timeout-seconds shell-script
   local instance=$1 timeout=$2 script=$3
-  local params id status
+  local params id status lost=0 error deadline
   params=$(python3 -c 'import json,sys;print(json.dumps({"commands":[sys.argv[1]],"executionTimeout":[sys.argv[2]]}))' "$script" "$timeout")
   id=$(aws ssm send-command --instance-ids "$instance" --document-name AWS-RunShellScript \
     --timeout-seconds 600 --parameters "$params" --query Command.CommandId --output text)
+  # 600 s to start (above), the script's own time, and a margin.
+  deadline=$((SECONDS + 600 + timeout + 60))
   while true; do
     sleep 5
-    status=$(aws ssm get-command-invocation --command-id "$id" --instance-id "$instance" \
-      --query Status --output text 2>/dev/null || echo Pending)
-    case "$status" in Pending|InProgress|Delayed) continue ;; esac
-    break
+    if status=$(aws ssm get-command-invocation --command-id "$id" --instance-id "$instance" \
+      --query Status --output text 2>&1); then
+      lost=0
+    else
+      # Not known yet just after it was sent; later the session has expired
+      # or the network is down. Two minutes of it end the run.
+      error=$status; status=Unknown; lost=$((lost + 1))
+      if [ "$lost" -ge 24 ]; then log "lost track of the command on $instance: $error"; return 1; fi
+    fi
+    case "$status" in Unknown|Pending|InProgress|Delayed) ;; *) break ;; esac
+    if [ "$SECONDS" -ge "$deadline" ]; then log "SSM command still $status on $instance: giving up"; return 1; fi
   done
   aws ssm get-command-invocation --command-id "$id" --instance-id "$instance" \
     --query '[StandardOutputContent,StandardErrorContent]' --output text | sed 's/^/    /' >&2
@@ -91,19 +100,47 @@ deploy_account() {
   BUCKET=$(output "$ACCOUNT_STACK" BucketName)
 }
 
+# The status of the run stack: "gone" only when CloudFormation says that it
+# does not exist, "unknown" and why when it cannot be asked.
+run_stack_status() {
+  local answer
+  if answer=$(aws cloudformation describe-stacks --stack-name "$RUN_STACK" \
+    --query 'Stacks[0].StackStatus' --output text 2>&1); then
+    echo "$answer"
+  elif [[ "$answer" == *ValidationError*"does not exist"* ]]; then
+    echo gone
+  else
+    echo "unknown: $answer"
+  fi
+}
+
+# Fails unless the stack is known to be gone.
 destroy() {
+  local status
   log "destroying $RUN_STACK"
   (cd "$HERE" && $CDK destroy "$RUN_STACK" --force -c budgetEmail="$(budget_email)" >&2) || true
-  if aws cloudformation describe-stacks --stack-name "$RUN_STACK" >/dev/null 2>&1; then
-    aws cloudformation delete-stack --stack-name "$RUN_STACK"
-    aws cloudformation wait stack-delete-complete --stack-name "$RUN_STACK" || true
+  if [ "$(run_stack_status)" != gone ]; then
+    aws cloudformation delete-stack --stack-name "$RUN_STACK" \
+      && aws cloudformation wait stack-delete-complete --stack-name "$RUN_STACK" || true
   fi
   if [ -n "${BUCKET:-}" ] && [ -n "${RUN_ID:-}" ]; then
     aws s3 rm --recursive --only-show-errors "s3://$BUCKET/runtime/$RUN_ID/" || true
     aws s3 rm --recursive --only-show-errors "s3://$BUCKET/artifacts/$RUN_ID/" || true
   fi
-  aws cloudformation describe-stacks --stack-name "$RUN_STACK" >/dev/null 2>&1 \
-    && log "WARNING: $RUN_STACK still exists" || log "$RUN_STACK is gone"
+  status=$(run_stack_status)
+  if [ "$status" = gone ]; then log "$RUN_STACK is gone"; return 0; fi
+  log "WARNING: $RUN_STACK may still be running and billing ($status)"
+  echo "    sign in to AWS again and run: $HERE/bench.sh destroy" >&2
+  return 1
+}
+
+# On every exit of a run: nothing interrupts the teardown, and a run whose
+# hosts may still be there has failed.
+finish() {
+  local code=$?
+  trap '' INT TERM HUP
+  destroy || code=1
+  exit "$code"
 }
 
 build_hekatekey() { # ref
@@ -155,8 +192,8 @@ run() {
   SSM_SCENARIOS=""
   log "run $RUN_ID: targets $targets, ref $ref, spot $spot"
   deploy_account
-  trap destroy EXIT
-  trap 'exit 130' INT TERM
+  trap finish EXIT
+  trap 'exit 130' INT TERM HUP
   build_hekatekey "$ref"
   log "deploying $RUN_STACK"
   if ! (cd "$HERE" && $CDK deploy "$RUN_STACK" --require-approval never -c budgetEmail="$(budget_email)" -c spot="$spot" >&2); then

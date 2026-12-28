@@ -16,7 +16,9 @@ npm ci                                          # once, in bench/aws
 
 Needs the AWS CLI with a session for the account that pays for the run
 (`AWS_PROFILE`, default `hekatekey`), Docker (builds the linux/arm64 image
-locally), Node 22 and Python 3. The server measured is the commit given by
+locally), Node 22 and Python 3, and an account where `npx cdk bootstrap` was
+run once in us-east-1. One run at a time: two would share the stack, and the
+first to end would destroy the hosts of the other. The server measured is the commit given by
 `--ref`; the harness itself comes from the working tree.
 
 ## What it builds
@@ -40,9 +42,9 @@ Two CDK stacks in us-east-1 (the cheapest region checked):
     a second database instance would add a network hop and another source
     of variance for no benefit to the comparison.
   - load generator `c7g.large` (2 vCPU): k6 2.4.0 in Docker, host network.
-  - instance role: `AmazonSSMManagedInstanceCore`, `s3:GetObject` on
-    `artifacts/*` and `runtime/*`, `s3:PutObject` on `results/*` and
-    `runtime/*`. Nothing else.
+  - one role for each instance, with `AmazonSSMManagedInstanceCore` (which
+    also reads the account's SSM parameters: keep no secret there) and the
+    prefixes of the bucket that it needs.
   - Spot one-time requests by default, falling back to on demand
     automatically if the launch is refused (new accounts get "Max spot
     instance count exceeded").

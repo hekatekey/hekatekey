@@ -23,11 +23,13 @@ forward() { # target-ip
 
 bootstrap() { command -v iptables >/dev/null || dnf install -y -q iptables-nft >/dev/null; wait_docker; docker pull -q "$K6_IMAGE" >/dev/null; nproc; docker run --rm "$K6_IMAGE" version; }
 
+# A failed k6 (a crossed threshold is one) still counts if it wrote a summary.
 k6_run() { # name scenario vus duration summary
+  rm -f "$WORK/${5#/work/}"
   docker run --rm --network host -v "$BENCH/k6:/scripts:ro" -v "$WORK:/work" \
     -e CONFIG="/work/$1.json" -e VUS="$3" -e DURATION="$4" \
     "$K6_IMAGE" run --quiet --no-color --summary-trend-stats 'avg,min,med,p(95),p(99),max' \
-    --summary-export "$5" "/scripts/$2.js" >/dev/null 2>"$WORK/k6.err" || { tail -5 "$WORK/k6.err" >&2; return 0; }
+    --summary-export "$5" "/scripts/$2.js" >/dev/null 2>"$WORK/k6.err" || tail -5 "$WORK/k6.err" >&2
   [ -s "$WORK/${5#/work/}" ] || { echo "k6 wrote no summary for $2 vus=$3" >&2; tail -5 "$WORK/k6.err" >&2; exit 1; }
 }
 
