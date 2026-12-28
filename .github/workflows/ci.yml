@@ -313,6 +313,25 @@ jobs:
             exit 1
           fi
 
+  bench:
+    name: Benchmark on AWS (types, synth, syntax)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Type-check and synthesize the stacks
+        working-directory: bench/aws
+        env:
+          CDK_DEFAULT_ACCOUNT: "000000000000"
+        run: |
+          npm ci --no-audit --no-fund
+          npx tsc --noEmit -p .
+          npx cdk synth --quiet -c budgetEmail=ci@example.invalid
+      - name: Check the scripts
+        run: |
+          for script in bench/run.sh bench/aws/bench.sh bench/aws/remote/*.sh; do bash -n "$script"; done
+          python3 -m py_compile bench/*.py
+
   secrets:
     name: Secret scan (gitleaks)
     runs-on: ubuntu-latest
