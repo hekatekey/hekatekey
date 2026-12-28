@@ -62,7 +62,7 @@ fn client_from(document: &Document) -> Result<OAuthClient, Error> {
     })
 }
 
-fn secret_document(
+pub(super) fn secret_document(
     client_id: &str,
     hash: &str,
     sealed: Option<&SealedPrivateKey>,
@@ -105,7 +105,7 @@ pub(crate) fn deleted_client_key(client_id: &str) -> String {
 /// only if it was last used before. Returns whether it did and any follow-up
 /// cleanup job for its authorization server. Every other write to any of these
 /// also writes to the client, and so conflicts with this.
-async fn delete_client(
+pub(super) async fn delete_client(
     tx: &mut Tx,
     client_id: &str,
     unused_since: Option<DateTime<Utc>>,

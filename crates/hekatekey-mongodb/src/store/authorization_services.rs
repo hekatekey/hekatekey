@@ -25,15 +25,21 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use async_trait::async_trait;
 use futures_util::future::try_join;
 use hekatekey_core::Error;
+use hekatekey_identity::authorization_services::evaluate::GroupNode;
+use hekatekey_identity::authorization_services::representation::{
+    mentioned_query, mentioned_users, typed_query, Directory, Draft, NamedClient, NamedRole,
+};
 use hekatekey_identity::authorization_services::{
     Applied, AuthorizationServicesStore, Change, Enforcement, Logic, Owner, Policy, PolicyKind,
     Reference, Resource, ResourceQuery, ResourceServer, Scope, Settings, Strategy, Target,
     NEEDS_CONFIDENTIAL,
 };
+use hekatekey_identity::keycloak_representation::client::client_uuid;
 use hekatekey_identity::oauth_client::ClientMetadata;
 use hekatekey_identity::role::normalize_role;
 use mongodb::bson::{doc, Bson, Document};
 use mongodb::options::ReturnDocument;
+use serde_json::Value;
 use uuid::Uuid;
 
 use super::keycloak;
@@ -42,7 +48,7 @@ use super::oidc::redirect_origins_of;
 use super::org::{authorization_changed, member_id};
 use super::{
     of_one_moment, AUTHZ_POLICIES, AUTHZ_RESOURCES, AUTHZ_SCOPES, AUTHZ_SERVERS, CLIENT_SCOPES,
-    DEPLOYMENT, GROUPS, KEYCLOAK_ROLES, MEMBERSHIPS, OAUTH_CLIENTS, ORGANIZATIONS,
+    DEPLOYMENT, GROUPS, KEYCLOAK_ROLES, MEMBERSHIPS, OAUTH_CLIENTS, ORGANIZATIONS, SCIM_USERS,
     SERVICE_ACCOUNTS, USERS,
 };
 use crate::db::{db_error, micros, Db};
@@ -77,11 +83,20 @@ impl MongoAuthorizationServicesStore {
 /// Strictly increasing global revision number (analogous to PostgreSQL's
 /// `hekatekey_authz_revisions` sequence), never reused across disable/enable.
 async fn next_revision(db: &Db) -> Result<i64, Error> {
+    reserve_revisions(db, 1).await
+}
+
+/// Reserve `count` consecutive strictly increasing revision numbers, returning
+/// the first reserved value.
+pub(super) async fn reserve_revisions(db: &Db, count: i64) -> Result<i64, Error> {
+    if count <= 0 {
+        return Ok(0);
+    }
     let updated = db
         .collection::<Document>(DEPLOYMENT)
         .find_one_and_update(
             doc! { "_id": REVISION_COUNTER_ID },
-            doc! { "$inc": { "seq": 1_i64 } },
+            doc! { "$inc": { "seq": count } },
         )
         .upsert(true)
         .return_document(ReturnDocument::After)
@@ -90,9 +105,10 @@ async fn next_revision(db: &Db) -> Result<i64, Error> {
         .ok_or_else(|| {
             Error::Database("authz revision counter did not return a document".into())
         })?;
-    updated
+    let end = updated
         .get_i64("seq")
-        .map_err(|e| Error::Database(format!("authz revision counter: {e}")))
+        .map_err(|e| Error::Database(format!("authz revision counter: {e}")))?;
+    Ok(end - count + 1)
 }
 
 /// Read the instance discriminator of a referencable document (falling back to
@@ -1061,6 +1077,647 @@ fn filter_resources(all: &[Resource], query: &ResourceQuery) -> Vec<Resource> {
     }
 
     matched
+}
+
+/// Import a client's Keycloak `authorizationSettings` inside an existing
+/// transaction, all or nothing. Because `Draft::import` and all pre-write
+/// checks run in memory before any write, returning `Ok(Some(reason))` leaves
+/// `tx` untouched.
+pub(super) async fn import_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    client_id: &str,
+    exported: &Value,
+    next_rev: &mut i64,
+) -> Result<Option<String>, TxError> {
+    let Some(client_doc) = tx
+        .find(
+            OAUTH_CLIENTS,
+            doc! { "_id": client_id, "org_id": uuid(org_id) },
+        )
+        .await?
+    else {
+        return Ok(Some("the client does not exist".into()));
+    };
+    let metadata: ClientMetadata = client_doc.json("metadata")?;
+    if !metadata.can_be_resource_server() {
+        return Ok(Some(NEEDS_CONFIDENTIAL.into()));
+    }
+
+    let existing_server = tx.find(AUTHZ_SERVERS, doc! { "_id": client_id }).await?;
+    let (
+        created_server,
+        mut server,
+        server_instance_id,
+        current_rev,
+        current_settings,
+        current_resources,
+    ) = match existing_server {
+        Some(_) => {
+            let Some(snap) = load_snapshot_in_tx(tx, org_id, client_id).await? else {
+                return Ok(Some("the client does not exist".into()));
+            };
+            let sdoc = tx
+                .find(AUTHZ_SERVERS, doc! { "_id": client_id })
+                .await?
+                .ok_or_else(|| no_client(client_id))?;
+            let (_, _, _, instance_id) = server_from(client_id, &sdoc)?;
+            let settings = Settings {
+                revision: snap.revision,
+                server: snap.server.clone(),
+                scopes: snap.scopes,
+                policies: snap.policies,
+            };
+            (
+                false,
+                snap.server,
+                instance_id,
+                snap.revision,
+                settings,
+                snap.resources,
+            )
+        }
+        None => {
+            let rev = *next_rev;
+            *next_rev += 1;
+            let rs = ResourceServer::new(client_id);
+            let settings = Settings {
+                revision: rev,
+                server: rs.clone(),
+                scopes: Vec::new(),
+                policies: Vec::new(),
+            };
+            (true, rs, Uuid::new_v4(), rev, settings, Vec::new())
+        }
+    };
+
+    let users = mentioned_users(exported);
+    let directory = import_directory_snapshot(tx, org_id, &users).await?;
+    let mut known = match mentioned_query(exported, &directory.users_named(&users)) {
+        Some(query) => filter_resources(&current_resources, &query),
+        None => Vec::new(),
+    };
+    if let Some(query) = typed_query(&known, Some((exported, &directory, client_id))) {
+        known.extend(filter_resources(&current_resources, &query));
+    }
+    let mut seen = HashSet::new();
+    known.retain(|r| seen.insert(r.id));
+
+    let mut draft = Draft::new(current_settings, known, &directory);
+    if let Err(refusal) = draft.import(exported) {
+        return Ok(Some(refusal.message));
+    }
+
+    let (scope_docs, resource_docs, policy_docs) = if created_server {
+        (Vec::new(), Vec::new(), Vec::new())
+    } else {
+        let filter = doc! {
+            "client_id": client_id,
+            "server_instance_id": uuid(server_instance_id),
+        };
+        (
+            tx.list(AUTHZ_SCOPES, filter.clone()).await?,
+            tx.list(AUTHZ_RESOURCES, filter.clone()).await?,
+            tx.list(AUTHZ_POLICIES, filter).await?,
+        )
+    };
+
+    let mut scopes: HashMap<Uuid, Scope> = HashMap::with_capacity(scope_docs.len());
+    for doc in &scope_docs {
+        let s = scope_from(doc)?.scope;
+        scopes.insert(s.id, s);
+    }
+    let mut raw_resources: Vec<StoredResource> = resource_docs
+        .iter()
+        .map(resource_from)
+        .collect::<Result<_, _>>()?;
+    let raw_policies: Vec<StoredPolicy> = policy_docs
+        .iter()
+        .map(policy_from)
+        .collect::<Result<_, _>>()?;
+    let targets = LiveTargets::load(tx, org_id, &raw_resources, &raw_policies).await?;
+
+    let mut dirty_scopes: HashSet<Uuid> = HashSet::new();
+    let mut deleted_scopes: HashSet<Uuid> = HashSet::new();
+    let mut dirty_resources: HashSet<Uuid> = HashSet::new();
+    let mut deleted_resources: HashSet<Uuid> = HashSet::new();
+    let mut dirty_policies: HashSet<Uuid> = HashSet::new();
+    let mut deleted_policies: HashSet<Uuid> = HashSet::new();
+
+    let mut resources: HashMap<Uuid, StoredResource> = HashMap::with_capacity(raw_resources.len());
+    for r in raw_resources.drain(..) {
+        if targets.resource_owner_live(&r) {
+            resources.insert(r.resource.id, r);
+        } else {
+            deleted_resources.insert(r.resource.id);
+        }
+    }
+    let live_rids: HashSet<Uuid> = resources.keys().copied().collect();
+    let mut policies: HashMap<Uuid, StoredPolicy> = HashMap::with_capacity(raw_policies.len());
+    for mut p in raw_policies {
+        if is_orphaned_policy(&p, &live_rids) {
+            deleted_policies.insert(p.id);
+        } else {
+            let before = p.resources.len();
+            p.resources.retain(|rid| live_rids.contains(rid));
+            if p.resources.len() != before {
+                dirty_policies.insert(p.id);
+            }
+            policies.insert(p.id, p);
+        }
+    }
+
+    for change in &draft.changes {
+        match change {
+            Change::Server(next) => {
+                server.allow_remote_resource_management = next.allow_remote_resource_management;
+                server.enforcement = next.enforcement;
+                server.strategy = next.strategy;
+            }
+            Change::AddScope(scope) => {
+                if scopes.contains_key(&scope.id)
+                    || (!deleted_scopes.contains(&scope.id)
+                        && id_taken_elsewhere(
+                            tx,
+                            AUTHZ_SCOPES,
+                            scope.id,
+                            client_id,
+                            server_instance_id,
+                        )
+                        .await?)
+                    || scopes.values().any(|s| s.name == scope.name)
+                {
+                    return Ok(Some("an id is another resource server's already".into()));
+                }
+                scopes.insert(scope.id, scope.clone());
+                deleted_scopes.remove(&scope.id);
+                dirty_scopes.insert(scope.id);
+            }
+            Change::SetScope(scope) => {
+                if !scopes.contains_key(&scope.id) {
+                    return Ok(Some("it refers to something that does not exist".into()));
+                }
+                if scopes
+                    .values()
+                    .any(|s| s.id != scope.id && s.name == scope.name)
+                {
+                    return Ok(Some("an id is another resource server's already".into()));
+                }
+                scopes.insert(scope.id, scope.clone());
+                dirty_scopes.insert(scope.id);
+            }
+            Change::DeleteScope(id) => {
+                if scopes.remove(id).is_some() {
+                    dirty_scopes.remove(id);
+                    deleted_scopes.insert(*id);
+                    for r in resources.values_mut() {
+                        let before = r.resource.scopes.len();
+                        r.resource.scopes.retain(|sid| sid != id);
+                        if r.resource.scopes.len() != before {
+                            dirty_resources.insert(r.resource.id);
+                        }
+                    }
+                    for p in policies.values_mut() {
+                        let before = p.scopes.len();
+                        p.scopes.retain(|sid| sid != id);
+                        if p.scopes.len() != before {
+                            dirty_policies.insert(p.id);
+                        }
+                    }
+                }
+            }
+            Change::AddResource(resource) => {
+                if resources.contains_key(&resource.id)
+                    || (!deleted_resources.contains(&resource.id)
+                        && id_taken_elsewhere(
+                            tx,
+                            AUTHZ_RESOURCES,
+                            resource.id,
+                            client_id,
+                            server_instance_id,
+                        )
+                        .await?)
+                {
+                    return Ok(Some("an id is another resource server's already".into()));
+                }
+                let key = owner_name_key(resource.owner, &resource.name);
+                if resources
+                    .values()
+                    .any(|r| owner_name_key(r.resource.owner, &r.resource.name) == key)
+                {
+                    return Ok(Some("an id is another resource server's already".into()));
+                }
+                if resource.scopes.iter().any(|sid| !scopes.contains_key(sid)) {
+                    return Ok(Some("it refers to something that does not exist".into()));
+                }
+                let Some((owner_kind, owner_id, owner_tag)) =
+                    resolve_owner_in_tx(tx, org_id, resource.owner).await?
+                else {
+                    return Ok(Some("it refers to something that does not exist".into()));
+                };
+                let mut saved = resource.clone();
+                if saved.attributes.is_none() {
+                    saved.attributes = Some(BTreeMap::new());
+                }
+                let mut unique_scopes = saved.scopes;
+                unique_scopes.sort_unstable();
+                unique_scopes.dedup();
+                saved.scopes = unique_scopes;
+                resources.insert(
+                    saved.id,
+                    StoredResource {
+                        resource: saved,
+                        owner_kind,
+                        owner_id,
+                        owner_tag,
+                    },
+                );
+                deleted_resources.remove(&resource.id);
+                dirty_resources.insert(resource.id);
+            }
+            Change::SetResource(resource) => {
+                let Some(existing) = resources.get(&resource.id) else {
+                    return Ok(Some("it refers to something that does not exist".into()));
+                };
+                let key = owner_name_key(resource.owner, &resource.name);
+                if resources.values().any(|r| {
+                    r.resource.id != resource.id
+                        && owner_name_key(r.resource.owner, &r.resource.name) == key
+                }) {
+                    return Ok(Some("an id is another resource server's already".into()));
+                }
+                if resource.scopes.iter().any(|sid| !scopes.contains_key(sid)) {
+                    return Ok(Some("it refers to something that does not exist".into()));
+                }
+                let Some((owner_kind, owner_id, owner_tag)) =
+                    resolve_owner_in_tx(tx, org_id, resource.owner).await?
+                else {
+                    return Ok(Some("it refers to something that does not exist".into()));
+                };
+                let mut saved = resource.clone();
+                if saved.attributes.is_none() {
+                    saved.attributes = existing.resource.attributes.clone();
+                }
+                let mut unique_scopes = saved.scopes;
+                unique_scopes.sort_unstable();
+                unique_scopes.dedup();
+                saved.scopes = unique_scopes;
+                resources.insert(
+                    saved.id,
+                    StoredResource {
+                        resource: saved,
+                        owner_kind,
+                        owner_id,
+                        owner_tag,
+                    },
+                );
+                dirty_resources.insert(resource.id);
+            }
+            Change::DeleteResource(id) => {
+                if resources.remove(id).is_some() {
+                    dirty_resources.remove(id);
+                    deleted_resources.insert(*id);
+                    for p in policies.values_mut() {
+                        let before = p.resources.len();
+                        p.resources.retain(|rid| rid != id);
+                        if p.resources.len() != before {
+                            dirty_policies.insert(p.id);
+                        }
+                    }
+                }
+            }
+            Change::AddPolicy(policy) => {
+                if policies.contains_key(&policy.id)
+                    || (!deleted_policies.contains(&policy.id)
+                        && id_taken_elsewhere(
+                            tx,
+                            AUTHZ_POLICIES,
+                            policy.id,
+                            client_id,
+                            server_instance_id,
+                        )
+                        .await?)
+                    || policies.values().any(|p| p.name == policy.name)
+                {
+                    return Ok(Some("an id is another resource server's already".into()));
+                }
+                if policy
+                    .resources
+                    .iter()
+                    .any(|rid| !resources.contains_key(rid))
+                    || policy.scopes.iter().any(|sid| !scopes.contains_key(sid))
+                    || policy
+                        .policies
+                        .iter()
+                        .any(|pid| pid != &policy.id && !policies.contains_key(pid))
+                {
+                    return Ok(Some("it refers to something that does not exist".into()));
+                }
+                let mut refs = Vec::with_capacity(policy.references.len());
+                for r in &policy.references {
+                    let Some(resolved) = resolve_reference_in_tx(tx, org_id, r).await? else {
+                        return Ok(Some("it refers to something that does not exist".into()));
+                    };
+                    refs.push(resolved);
+                }
+                let mut res_ids = policy.resources.clone();
+                res_ids.sort_unstable();
+                res_ids.dedup();
+                let mut sc_ids = policy.scopes.clone();
+                sc_ids.sort_unstable();
+                sc_ids.dedup();
+                let mut pol_ids = policy.policies.clone();
+                pol_ids.sort_unstable();
+                pol_ids.dedup();
+                policies.insert(
+                    policy.id,
+                    StoredPolicy {
+                        id: policy.id,
+                        name: policy.name.clone(),
+                        description: policy.description.clone(),
+                        kind: policy.kind,
+                        logic: policy.logic,
+                        strategy: policy.strategy,
+                        resource_type: policy.resource_type.clone(),
+                        settings: policy.settings.clone(),
+                        had_resources: !res_ids.is_empty(),
+                        resources: res_ids,
+                        scopes: sc_ids,
+                        policies: pol_ids,
+                        references: refs,
+                    },
+                );
+                deleted_policies.remove(&policy.id);
+                dirty_policies.insert(policy.id);
+            }
+            Change::SetPolicy(policy) => {
+                if !policies.contains_key(&policy.id) {
+                    return Ok(Some("it refers to something that does not exist".into()));
+                }
+                if policies
+                    .values()
+                    .any(|p| p.id != policy.id && p.name == policy.name)
+                {
+                    return Ok(Some("an id is another resource server's already".into()));
+                }
+                if policy
+                    .resources
+                    .iter()
+                    .any(|rid| !resources.contains_key(rid))
+                    || policy.scopes.iter().any(|sid| !scopes.contains_key(sid))
+                    || policy
+                        .policies
+                        .iter()
+                        .any(|pid| pid != &policy.id && !policies.contains_key(pid))
+                {
+                    return Ok(Some("it refers to something that does not exist".into()));
+                }
+                let mut refs = Vec::with_capacity(policy.references.len());
+                for r in &policy.references {
+                    let Some(resolved) = resolve_reference_in_tx(tx, org_id, r).await? else {
+                        return Ok(Some("it refers to something that does not exist".into()));
+                    };
+                    refs.push(resolved);
+                }
+                let mut res_ids = policy.resources.clone();
+                res_ids.sort_unstable();
+                res_ids.dedup();
+                let mut sc_ids = policy.scopes.clone();
+                sc_ids.sort_unstable();
+                sc_ids.dedup();
+                let mut pol_ids = policy.policies.clone();
+                pol_ids.sort_unstable();
+                pol_ids.dedup();
+                policies.insert(
+                    policy.id,
+                    StoredPolicy {
+                        id: policy.id,
+                        name: policy.name.clone(),
+                        description: policy.description.clone(),
+                        kind: policy.kind,
+                        logic: policy.logic,
+                        strategy: policy.strategy,
+                        resource_type: policy.resource_type.clone(),
+                        settings: policy.settings.clone(),
+                        had_resources: !res_ids.is_empty(),
+                        resources: res_ids,
+                        scopes: sc_ids,
+                        policies: pol_ids,
+                        references: refs,
+                    },
+                );
+                dirty_policies.insert(policy.id);
+            }
+            Change::DeletePolicy(id) => {
+                if policies.remove(id).is_some() {
+                    dirty_policies.remove(id);
+                    deleted_policies.insert(*id);
+                }
+            }
+        }
+    }
+
+    let final_rids: HashSet<Uuid> = resources.keys().copied().collect();
+    let orphaned_after: Vec<Uuid> = policies
+        .values()
+        .filter(|p| is_orphaned_policy(p, &final_rids))
+        .map(|p| p.id)
+        .collect();
+    for pid in orphaned_after {
+        policies.remove(&pid);
+        dirty_policies.remove(&pid);
+        deleted_policies.insert(pid);
+    }
+    for p in policies.values() {
+        if p.policies.iter().any(|pid| !policies.contains_key(pid)) {
+            return Ok(Some("a policy it removes is applied by another".into()));
+        }
+    }
+
+    let apply_rev = if created_server {
+        current_rev
+    } else {
+        let rev = *next_rev;
+        *next_rev += 1;
+        rev
+    };
+    let server_doc = doc! {
+        "_id": client_id,
+        "org_id": uuid(org_id),
+        "instance_id": uuid(server_instance_id),
+        "remote_management": server.allow_remote_resource_management,
+        "enforcement": server.enforcement.as_str(),
+        "strategy": server.strategy.as_str(),
+        "revision": apply_rev,
+    };
+    tx.put(AUTHZ_SERVERS, client_id, server_doc).await?;
+
+    let del_scope_vec: Vec<String> = deleted_scopes
+        .into_iter()
+        .map(|id| entity_doc_id(server_instance_id, id))
+        .collect();
+    for batch in del_scope_vec.chunks(IN_BATCH) {
+        tx.delete(AUTHZ_SCOPES, doc! { "_id": { "$in": batch } })
+            .await?;
+    }
+    for id in dirty_scopes {
+        if let Some(scope) = scopes.get(&id) {
+            let doc = scope_document(org_id, client_id, server_instance_id, scope);
+            let doc_id = entity_doc_id(server_instance_id, id);
+            tx.put(AUTHZ_SCOPES, doc_id, doc).await?;
+        }
+    }
+    let del_res_vec: Vec<String> = deleted_resources
+        .into_iter()
+        .map(|id| entity_doc_id(server_instance_id, id))
+        .collect();
+    for batch in del_res_vec.chunks(IN_BATCH) {
+        tx.delete(AUTHZ_RESOURCES, doc! { "_id": { "$in": batch } })
+            .await?;
+    }
+    for id in dirty_resources {
+        if let Some(r) = resources.get(&id) {
+            let doc = resource_document(org_id, client_id, server_instance_id, r)?;
+            let doc_id = entity_doc_id(server_instance_id, id);
+            tx.put(AUTHZ_RESOURCES, doc_id, doc).await?;
+        }
+    }
+    let del_pol_vec: Vec<String> = deleted_policies
+        .into_iter()
+        .map(|id| entity_doc_id(server_instance_id, id))
+        .collect();
+    for batch in del_pol_vec.chunks(IN_BATCH) {
+        tx.delete(AUTHZ_POLICIES, doc! { "_id": { "$in": batch } })
+            .await?;
+    }
+    for id in dirty_policies {
+        if let Some(p) = policies.get(&id) {
+            let doc = policy_document(org_id, client_id, server_instance_id, p)?;
+            let doc_id = entity_doc_id(server_instance_id, id);
+            tx.put(AUTHZ_POLICIES, doc_id, doc).await?;
+        }
+    }
+    Ok(None)
+}
+
+async fn import_directory_snapshot(
+    tx: &mut Tx,
+    org_id: Uuid,
+    users: &[String],
+) -> Result<Directory, TxError> {
+    let org_b = uuid(org_id);
+    let client_docs = tx.list(OAUTH_CLIENTS, doc! { "org_id": &org_b }).await?;
+    let clients: Vec<NamedClient> = client_docs
+        .iter()
+        .map(|doc| {
+            let client_id = doc.text("_id")?;
+            let name = doc
+                .opt_text("keycloak_client_id")?
+                .unwrap_or_else(|| client_id.clone());
+            Ok(NamedClient {
+                id: client_uuid(&client_id),
+                name,
+                client_id,
+            })
+        })
+        .collect::<Result<_, Error>>()?;
+
+    let role_docs = tx.list(KEYCLOAK_ROLES, doc! { "org_id": &org_b }).await?;
+    let mut roles = Vec::new();
+    for doc in &role_docs {
+        let id = doc.uuid("_id")?;
+        let name = doc.text("name")?;
+        let client = match doc.opt_text("client_id")? {
+            None => None,
+            Some(cid) => {
+                let Some(found) = clients.iter().find(|c| c.client_id == cid) else {
+                    continue;
+                };
+                Some(found.name.clone())
+            }
+        };
+        roles.push(NamedRole {
+            target: Target::Role(id),
+            id,
+            client,
+            name,
+        });
+    }
+
+    let group_docs = tx.list(GROUPS, doc! { "org_id": &org_b }).await?;
+    let mut by_id: HashMap<Uuid, (String, Option<Uuid>)> = HashMap::with_capacity(group_docs.len());
+    for doc in &group_docs {
+        by_id.insert(
+            doc.uuid("_id")?,
+            (doc.text("name")?, doc.opt_uuid("parent_group_id")?),
+        );
+    }
+    let mut groups = Vec::with_capacity(by_id.len());
+    for (&id, (name, parent)) in &by_id {
+        let mut segments = Vec::new();
+        let mut cur = Some(id);
+        let mut seen = HashSet::new();
+        let mut valid = true;
+        while let Some(gid) = cur {
+            if !seen.insert(gid) {
+                valid = false;
+                break;
+            }
+            let Some((gname, gparent)) = by_id.get(&gid) else {
+                valid = false;
+                break;
+            };
+            segments.push(gname.as_str());
+            cur = *gparent;
+        }
+        if valid && !segments.is_empty() {
+            segments.reverse();
+            groups.push(GroupNode {
+                id,
+                parent: *parent,
+                name: name.clone(),
+                path: format!("/{}", segments.join("/")),
+            });
+        }
+    }
+
+    let cs_docs = tx.list(CLIENT_SCOPES, doc! { "org_id": &org_b }).await?;
+    let client_scopes: Vec<(Uuid, String)> = cs_docs
+        .iter()
+        .map(|d| Ok((d.uuid("_id")?, d.text("name")?)))
+        .collect::<Result<_, Error>>()?;
+
+    let wanted: HashSet<String> = users.iter().map(|u| u.to_lowercase()).collect();
+    let mut resolved_users: Vec<(Uuid, String)> = Vec::new();
+    if !wanted.is_empty() {
+        let mut seen_uids = HashSet::new();
+        for doc in tx.list(SCIM_USERS, doc! { "org_id": &org_b }).await? {
+            let uid = doc.uuid("user_id")?;
+            let uname = doc.text("user_name")?;
+            if (wanted.contains(&uname.to_lowercase()) || wanted.contains(&uid.to_string()))
+                && seen_uids.insert(uid)
+            {
+                resolved_users.push((uid, uname));
+            }
+        }
+        for doc in tx.list(SERVICE_ACCOUNTS, doc! { "org_id": &org_b }).await? {
+            let uid = doc.uuid("_id")?;
+            let uname = doc.text("username")?;
+            if (wanted.contains(&uname.to_lowercase()) || wanted.contains(&uid.to_string()))
+                && seen_uids.insert(uid)
+            {
+                resolved_users.push((uid, uname));
+            }
+        }
+    }
+
+    Ok(Directory {
+        roles,
+        clients,
+        groups,
+        client_scopes,
+        users: resolved_users,
+    })
 }
 
 /// Remove the resource server document (if present) when an OAuth client is

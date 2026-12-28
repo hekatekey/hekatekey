@@ -64,6 +64,58 @@ pub(crate) async fn standing(
     Ok(standing)
 }
 
+/// The organization's active owners: those who can act, and those who are
+/// suspended or disabled.
+pub(crate) async fn active_owners_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+) -> Result<(Vec<Uuid>, Vec<Uuid>), TxError> {
+    let members = tx
+        .list(
+            MEMBERSHIPS,
+            doc! { "org_id": uuid(org_id), "role": Role::Owner.as_str() },
+        )
+        .await?;
+    let mut accounts = std::collections::HashMap::new();
+    let user_ids: Vec<Uuid> = members
+        .iter()
+        .map(|m| m.uuid("user_id"))
+        .collect::<Result<_, _>>()?;
+    for batch in user_ids.chunks(30) {
+        for acc in tx
+            .list(
+                USERS,
+                doc! { "_id": { "$in": uuids(batch.iter().copied()) } },
+            )
+            .await?
+        {
+            accounts.insert(acc.uuid("_id")?, acc.opt_at("disabled_at")?.is_some());
+        }
+    }
+    let mut usable = Vec::new();
+    let mut others = Vec::new();
+    for member in &members {
+        let membership = membership_from(member)?;
+        let Some(&disabled) = accounts.get(&membership.user_id) else {
+            continue;
+        };
+        let standing = MemberStanding {
+            role: membership.role,
+            status: membership.status,
+            suspended: member.opt_at("suspended_at")?.is_some(),
+            disabled,
+        };
+        if standing.is_active_owner() {
+            if standing.is_usable_owner() {
+                usable.push(membership.user_id);
+            } else {
+                others.push(membership.user_id);
+            }
+        }
+    }
+    Ok((usable, others))
+}
+
 /// Refuse to let `user_id` become what `next` makes of them (`None`: no
 /// longer a member) if the organization would be left without an owner. After
 /// [`authorization_changed`](super::org::authorization_changed), which also
