@@ -21,7 +21,7 @@ use crate::key::{hashed, Key};
 use crate::tx::{backoff, Expr, Tx, MAX_ACTIONS};
 use crate::unique::Unique;
 
-fn scope_key(org_id: Uuid, scope_id: Uuid) -> Key {
+pub(super) fn scope_key(org_id: Uuid, scope_id: Uuid) -> Key {
     Key::new(org_pk(org_id), format!("KC#SCOPE#{scope_id}"))
 }
 
@@ -100,6 +100,7 @@ fn scope_item(scope: &ClientScopeRow, org_id: Uuid) -> Result<Item, Error> {
             .with("scope_id", scope.scope_id)
             .with("name", scope.name.as_str())
             .with("representation", &scope.representation)
+            .with("created_at", now())
             .with("mg", 1_i64),
     )
 }
@@ -259,6 +260,10 @@ impl DynamoKeycloakStore {
             let item = scope_item(scope, org_id)?
                 .with(REVISION, revision + 1)
                 .with("mg", generation);
+            let item = match current.opt_time("created_at")? {
+                Some(created_at) => item.with("created_at", created_at),
+                None => item,
+            };
             let owner = scope.scope_id.to_string();
             let org = org_id.to_string();
             let old_value = [org.as_str(), previous.name.as_str()];

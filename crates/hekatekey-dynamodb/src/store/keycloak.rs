@@ -15,6 +15,7 @@ mod subjects;
 use std::collections::HashSet;
 
 use hekatekey_core::Error;
+use hekatekey_identity::authorization_services::Target;
 use hekatekey_identity::keycloak_storage::{
     KeycloakRole, RealmDocumentMutator, RealmMailServer, RoleHolder,
 };
@@ -25,8 +26,8 @@ use super::group::group_key;
 use super::oauth_client::client_key;
 use super::signing_key::{sealed_from, with_sealed};
 use super::{
-    from_json, get_array, in_live_org, live, lost_race, member_key, org_key, org_pk, query_org,
-    to_json, MAX_RACES,
+    from_json, get_array, in_live_org, live, lost_race, member_key, now, org_is_live, org_key,
+    org_pk, query_org, to_json, MAX_RACES,
 };
 use crate::item::{Item, REVISION};
 use crate::key::Key;
@@ -215,6 +216,60 @@ fn service_account_key(org_id: Uuid, user_id: Uuid) -> Key {
     Key::new(org_pk(org_id), format!("KC#SERVICE#{user_id}"))
 }
 
+fn entity_tag(item: &Item) -> Result<String, Error> {
+    Ok(match item.opt_time("created_at")? {
+        Some(created_at) => format!("c:{}", created_at.timestamp_micros()),
+        None => format!("v:{}", item.revision()?),
+    })
+}
+
+impl DynamoKeycloakStore {
+    pub(crate) async fn authorization_target_tag(
+        &self,
+        org_id: Uuid,
+        target: &Target,
+    ) -> Result<Option<String>, Error> {
+        if !org_is_live(&self.table, org_id).await? {
+            return Ok(None);
+        }
+        match target {
+            Target::MembershipRole(role) => Ok(Some(format!("m:{}", role.as_str()))),
+            Target::Role(role_id) => {
+                let item = self.table.get(role_key(org_id, *role_id)).await?;
+                item.as_ref().map(entity_tag).transpose()
+            }
+            Target::Client(client_id) => {
+                let Some(item) = self.table.get(client_key(client_id)).await? else {
+                    return Ok(None);
+                };
+                if item.opt_uuid("org_id")? != Some(org_id) {
+                    return Ok(None);
+                }
+                Ok(Some(entity_tag(&item)?))
+            }
+            Target::User(user_id) => {
+                if let Some(member) = self.table.get(member_key(org_id, *user_id)).await? {
+                    let invited_at = member.time("invited_at")?;
+                    return Ok(Some(format!("m:{}", invited_at.timestamp_micros())));
+                }
+                let item = self
+                    .table
+                    .get(service_account_key(org_id, *user_id))
+                    .await?;
+                item.as_ref().map(entity_tag).transpose()
+            }
+            Target::Group(group_id) => {
+                let item = self.table.get(group_key(org_id, *group_id)).await?;
+                item.as_ref().map(entity_tag).transpose()
+            }
+            Target::ClientScope(scope_id) => {
+                let item = self.table.get(scopes::scope_key(org_id, *scope_id)).await?;
+                item.as_ref().map(entity_tag).transpose()
+            }
+        }
+    }
+}
+
 pub(crate) fn user_role_mapping_prefix(user_id: Uuid) -> String {
     holder_prefix(RoleHolder::User(user_id))
 }
@@ -227,6 +282,7 @@ fn role_item(org_id: Uuid, role: &KeycloakRole) -> Item {
         .with("name", role.name.as_str())
         .with_opt("description", role.description.as_deref())
         .with("attributes", &role.attributes)
+        .with("created_at", now())
 }
 
 fn role_from(item: &Item) -> Result<KeycloakRole, Error> {
@@ -338,6 +394,9 @@ impl DynamoKeycloakStore {
             let revision = current.revision()?;
             let mut item = role_item(org_id, &next);
             item = item.with(REVISION, revision + 1);
+            if let Some(created_at) = current.opt_time("created_at")? {
+                item = item.with("created_at", created_at);
+            }
             let owner = role.role_id.to_string();
             let org = org_id.to_string();
             let client = previous.client_id.as_deref().unwrap_or("");
