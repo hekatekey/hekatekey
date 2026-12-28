@@ -607,7 +607,7 @@ pub struct ApiError {
     message: String,
     challenge: Option<String>,
     code: Option<&'static str>,
-    headers: axum::http::HeaderMap,
+    headers: Option<Box<axum::http::HeaderMap>>,
 }
 
 /// Escape a value for a quoted-string auth-param (RFC 9110 §5.6.4).
@@ -629,13 +629,16 @@ impl ApiError {
             message: message.into(),
             challenge: None,
             code: None,
-            headers: Default::default(),
+            headers: None,
         }
     }
 
     /// With `headers` in the response.
     pub(crate) fn with_headers(self, headers: axum::http::HeaderMap) -> Self {
-        ApiError { headers, ..self }
+        ApiError {
+            headers: Some(Box::new(headers)),
+            ..self
+        }
     }
 
     /// 403 with [`SIGN_IN_AGAIN`].
@@ -730,7 +733,9 @@ impl IntoResponse for ApiError {
             }),
         )
             .into_response();
-        response.headers_mut().extend(self.headers);
+        if let Some(headers) = self.headers {
+            response.headers_mut().extend(*headers);
+        }
         if let Some(value) = challenge.and_then(|v| axum::http::HeaderValue::from_str(&v).ok()) {
             response
                 .headers_mut()
