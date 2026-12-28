@@ -150,6 +150,14 @@ fn writes_by_transaction(sent: &Sent) -> Vec<usize> {
     writes.into_values().collect()
 }
 
+fn commits(sent: &Sent) -> usize {
+    let sent = sent.lock().unwrap();
+    let commits = sent
+        .iter()
+        .filter(|e| e.command_name == "commitTransaction");
+    commits.count()
+}
+
 fn assert_bounded(sent: &Sent, at_least: usize) {
     let writes = writes_by_transaction(sent);
     let total: usize = writes.iter().sum();
@@ -216,12 +224,10 @@ async fn an_import_that_fails_midway_leaves_nothing() {
         test.sent.lock().unwrap().clear();
         let failed = importer.import(&plan, &policy, &new_realm(org_id)).await;
         assert!(failed.is_err());
-        let sent = test.sent.lock().unwrap();
-        let commits = sent
-            .iter()
-            .filter(|e| e.command_name == "commitTransaction");
-        assert!(commits.count() > 1, "the first transaction was committed");
-        drop(sent);
+        assert!(
+            commits(&test.sent) > 1,
+            "the first transaction was committed"
+        );
         fault.clear().await;
         assert_nothing_left(&test.db).await;
     }
@@ -253,13 +259,6 @@ async fn an_import_that_is_cut_off_is_never_seen_and_is_deleted_later() {
     let of_import = plan.clone();
     let importing = tokio::spawn(async move { import(&db, &of_import, &plain()).await });
     loop {
-        let commits = |sent: &Sent| {
-            let sent = sent.lock().unwrap();
-            let commits = sent
-                .iter()
-                .filter(|e| e.command_name == "commitTransaction");
-            commits.count()
-        };
         if commits(&sent) >= 3 {
             break;
         }
