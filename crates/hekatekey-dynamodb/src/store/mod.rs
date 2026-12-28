@@ -27,7 +27,7 @@ macro_rules! store {
 }
 
 mod admin;
-mod agent;
+pub(crate) mod agent;
 mod audit;
 pub(crate) mod authorization;
 mod authorization_services;
@@ -46,7 +46,7 @@ pub(crate) mod oauth_client;
 pub(crate) mod org;
 mod owners;
 mod par;
-mod password_reset;
+pub(crate) mod password_reset;
 mod provision;
 mod rate_limit;
 pub(crate) mod refresh;

@@ -47,6 +47,30 @@ impl DynamoKeycloakStore {
         Ok(realms.into_iter().map(|(_, realm)| realm).collect())
     }
 
+    pub async fn owned_accounts(&self, org_id: Uuid) -> Result<Vec<Uuid>, Error> {
+        let items = query_org(&self.table, org_id, "SCIMUSER#").await?;
+        let mut accounts = Vec::new();
+        for item in items {
+            if item.flag("owns_account")? {
+                accounts.push(item.uuid("user_id")?);
+            }
+        }
+        accounts.sort_unstable();
+        Ok(accounts)
+    }
+
+    pub async fn emails_verified(&self, user_ids: &[Uuid]) -> Result<HashMap<Uuid, bool>, Error> {
+        let keys = user_ids.iter().map(|id| user_key(*id)).collect::<Vec<_>>();
+        let mut verified = HashMap::new();
+        for item in self.table.get_many(&keys).await?.into_iter().flatten() {
+            verified.insert(
+                item.uuid("user_id")?,
+                item.opt_bool("email_verified")?.unwrap_or(false),
+            );
+        }
+        Ok(verified)
+    }
+
     pub async fn client_origin_sources(
         &self,
         client_id: &str,

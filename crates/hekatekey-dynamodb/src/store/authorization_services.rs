@@ -13,13 +13,15 @@ use hekatekey_identity::authorization_services::{
     Reference, Resource, ResourceQuery, ResourceServer, Scope, Settings, Strategy, Target,
     NEEDS_CONFIDENTIAL,
 };
-use hekatekey_identity::oauth_client::{ClientMetadata, GRANT_CLIENT_CREDENTIALS};
+use hekatekey_identity::oauth_client::{
+    ClientMetadata, OAuthClientStore, GRANT_CLIENT_CREDENTIALS,
+};
 use hekatekey_identity::role::normalize_role;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::keycloak::{delete_client_service_account, DynamoKeycloakStore};
-use super::oauth_client::client_key;
+use super::oauth_client::{client_key, DynamoOAuthClientStore};
 use super::{from_json, in_live_org, lost_race, org_key, to_json, MAX_RACES};
 use crate::item::Item;
 use crate::key::Key;
@@ -318,10 +320,9 @@ fn owner_name_key(owner: Owner, name: &str) -> (Option<Uuid>, &str) {
         Owner::User(id) => (Some(id), name),
     }
 }
-fn sorted(mut ids: Vec<Uuid>) -> Vec<Uuid> {
-    ids.sort_unstable();
-    ids.dedup();
-    ids
+fn sorted(ids: Vec<Uuid>) -> Vec<Uuid> {
+    let mut seen = HashSet::new();
+    ids.into_iter().filter(|id| seen.insert(*id)).collect()
 }
 
 impl StoredPolicy {
@@ -543,14 +544,20 @@ impl DynamoAuthorizationServicesStore {
         &self,
         org_id: Uuid,
         stored: &StoredSettings,
+        live_resources: &HashSet<Uuid>,
     ) -> Result<Settings, Error> {
         let mut policies = Vec::with_capacity(stored.policies.len());
         for policy in &stored.policies {
+            if is_orphaned_policy(policy, live_resources) {
+                continue;
+            }
             let mut references = Vec::with_capacity(policy.references.len());
             for reference in &policy.references {
                 references.push(self.resolve_reference(org_id, reference).await?);
             }
-            policies.push(policy.public_policy(references));
+            let mut public = policy.public_policy(references);
+            public.resources.retain(|id| live_resources.contains(id));
+            policies.push(public);
         }
         let mut scopes = stored.scopes.clone();
         scopes.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
@@ -697,13 +704,12 @@ fn filter_resources(resources: &[StoredResource], query: &ResourceQuery) -> Vec<
         if position <= query.first.max(0) {
             continue;
         }
-        if query
-            .max_scopes
-            .is_some_and(|max| scope_count + resource.scopes.len() as i64 > max)
-        {
-            break;
+        let stored_scopes = resource.scopes.len() as i64;
+        if let Some(max) = query.max_scopes {
+            let remaining = (max - scope_count).max(0) as usize;
+            resource.scopes.truncate(remaining);
         }
-        scope_count += resource.scopes.len() as i64;
+        scope_count += stored_scopes;
         size += resource.size() as i64;
         if query.brief {
             resource.display_name = None;
@@ -775,6 +781,11 @@ impl AuthorizationServicesStore for DynamoAuthorizationServicesStore {
     ) -> Result<bool, Error> {
         for attempt in 0..MAX_RACES {
             let Some((org_id, client, settings)) = self.load(client_id).await? else {
+                if let Some(metadata) = metadata {
+                    DynamoOAuthClientStore::new(self.table.clone())
+                        .update_metadata(client_id, metadata)
+                        .await?;
+                }
                 return Ok(false);
             };
             let resources = self.stored_resources(client_id).await?;
@@ -805,10 +816,12 @@ impl AuthorizationServicesStore for DynamoAuthorizationServicesStore {
                 tx.delete(&self.table, entity_pointer_key(resource.resource.id), None);
             }
             if let Some(metadata) = metadata {
-                let update = Expr::new("SET #metadata = :metadata, updated_at = :now")
-                    .name("#metadata", "metadata")
-                    .value(":metadata", &to_json(metadata)?)
-                    .value(":now", super::now());
+                let update =
+                    Expr::new("SET #metadata = :metadata, updated_at = :now, v = v + :one")
+                        .name("#metadata", "metadata")
+                        .value(":metadata", &to_json(metadata)?)
+                        .value(":now", super::now())
+                        .value(":one", 1);
                 tx.update(
                     &self.table,
                     client_key(client_id),
@@ -834,10 +847,14 @@ impl AuthorizationServicesStore for DynamoAuthorizationServicesStore {
     }
 
     async fn settings(&self, client_id: &str) -> Result<Option<Settings>, Error> {
-        let Some((org_id, _, settings)) = self.load(client_id).await? else {
+        let Some((org_id, stored, resources)) = self.consistent_snapshot(client_id).await? else {
             return Ok(None);
         };
-        Ok(Some(self.public_settings(org_id, &settings).await?))
+        let live = resources
+            .iter()
+            .map(|resource| resource.resource.id)
+            .collect();
+        Ok(Some(self.public_settings(org_id, &stored, &live).await?))
     }
 
     async fn read(
@@ -848,7 +865,11 @@ impl AuthorizationServicesStore for DynamoAuthorizationServicesStore {
         let Some((org_id, stored, resources)) = self.consistent_snapshot(client_id).await? else {
             return Ok(None);
         };
-        let settings = self.public_settings(org_id, &stored).await?;
+        let live = resources
+            .iter()
+            .map(|resource| resource.resource.id)
+            .collect();
+        let settings = self.public_settings(org_id, &stored, &live).await?;
         let found = queries
             .iter()
             .map(|query| filter_resources(&resources, query))
@@ -888,12 +909,7 @@ impl AuthorizationServicesStore for DynamoAuthorizationServicesStore {
                 .cloned()
                 .map(|scope| (scope.id, scope))
                 .collect();
-            let mut policies: HashMap<Uuid, StoredPolicy> = stored
-                .policies
-                .iter()
-                .cloned()
-                .map(|policy| (policy.id, policy))
-                .collect();
+            let mut policies: HashMap<Uuid, StoredPolicy> = HashMap::new();
             let mut resources: HashMap<Uuid, StoredResource> = visible
                 .into_iter()
                 .map(|resource| (resource.resource.id, resource))
@@ -908,6 +924,20 @@ impl AuthorizationServicesStore for DynamoAuthorizationServicesStore {
             let mut deleted_scopes = HashSet::new();
             let mut deleted_resources = HashSet::new();
             let mut deleted_policies = HashSet::new();
+
+            let live_resources: HashSet<Uuid> = resources.keys().copied().collect();
+            for mut policy in stored.policies.iter().cloned() {
+                if is_orphaned_policy(&policy, &live_resources) {
+                    deleted_policies.insert(policy.id);
+                    continue;
+                }
+                let before = policy.resources.len();
+                policy.resources.retain(|id| live_resources.contains(id));
+                if policy.resources.len() != before {
+                    dirty_policies.insert(policy.id);
+                }
+                policies.insert(policy.id, policy);
+            }
 
             for change in changes {
                 match change {
@@ -1217,7 +1247,13 @@ impl AuthorizationServicesStore for DynamoAuthorizationServicesStore {
             }
             match self.table.commit(tx).await {
                 Ok(()) => return Ok(Applied::Done),
-                Err(e) if e.failed_at(put) => return Ok(Applied::Stale),
+                Err(e) if e.failed_at(put) => {
+                    return Ok(if self.load(client_id).await?.is_none() {
+                        Applied::Missing
+                    } else {
+                        Applied::Stale
+                    });
+                }
                 Err(TxError::Condition(_)) => backoff(attempt).await,
                 Err(e) => return Err(e.unexpected("apply Authorization Services changes")),
             }
