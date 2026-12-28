@@ -7,6 +7,7 @@
 mod accounts;
 mod builtins;
 mod defaults;
+mod realms;
 mod scopes;
 mod sessions;
 mod subjects;

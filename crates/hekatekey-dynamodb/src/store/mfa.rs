@@ -27,7 +27,7 @@ pub struct DynamoMfaStore {
     seeds: TotpSeedKeeper,
 }
 
-fn mfa_key(user_id: Uuid) -> Key {
+pub(super) fn mfa_key(user_id: Uuid) -> Key {
     Key::new(user_pk(user_id), "MFA")
 }
 /// The unused backup codes, in one item apart from the secret: disabling
