@@ -1304,6 +1304,7 @@ pub async fn change_password(
         (status = 201, description = "Created and switched to", body = MeResponse),
         (status = 400, description = "Invalid name", body = ErrorResponse),
         (status = 403, description = "The session is for one organization only; with the code `sign_in_again` the session is too old or its sign-ins were ended: accepted after signing in again", body = ErrorResponse),
+        (status = 429, description = "The account is locked after failed sign-in attempts", body = ErrorResponse),
     )
 )]
 pub async fn create_organization(
@@ -1320,6 +1321,9 @@ pub async fn create_organization(
     signed_in
         .require_usable(auth, user.user_id, None, lifetimes)
         .await?;
+    if login_hardening::is_locked_on_joining(auth, user.user_id, None).await? {
+        return Err(locked_there());
+    }
     let organization = auth
         .orgs
         .create_organization(&name)
@@ -2047,8 +2051,8 @@ pub async fn accept_invitation(
             {
                 return Err(forbidden("organization access is suspended"));
             }
-            let at = invitation.org_id;
-            if login_hardening::is_locked_at(auth, current.user_id, at, &client).await? {
+            let joining = Some(invitation.org_id);
+            if login_hardening::is_locked_on_joining(auth, current.user_id, joining).await? {
                 return Err(locked_there());
             }
             if by_session.used_password()

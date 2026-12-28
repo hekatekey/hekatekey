@@ -739,6 +739,12 @@ async fn a_locked_account_does_not_move_to_another_organization() {
     let (status, headers, answer) = call_with_headers(switch()).await;
     assert_eq!(status, 429, "{answer}");
     assert!(!sets_session(&headers));
+    let new = ada
+        .post(app.url("/organizations"))
+        .json(&json!({ "name": "New" }));
+    let (status, headers, answer) = call_with_headers(new).await;
+    assert_eq!(status, 429, "{answer}");
+    assert!(!sets_session(&headers));
 
     use hekatekey_identity::lockout::{Cleared, LockoutKey};
     let ended = storage
@@ -787,6 +793,12 @@ async fn unknown_api_keys_are_limited_per_address_and_known_ones_go_on() {
         let (status, answer) = ask(wrong.clone(), "203.0.113.7").await;
         assert_eq!(status, expected, "{answer}");
     }
+    let over = anyone
+        .get(app.url("/auth/options"))
+        .bearer_auth(&wrong)
+        .header("x-forwarded-for", "203.0.113.7");
+    let (status, headers, _) = call_with_headers(over).await;
+    assert!(status == 429 && headers.contains_key("retry-after"));
     // Wrong ones neither stop the good one nor another address.
     assert_eq!(ask(key.to_string(), "203.0.113.7").await.0, 200);
     assert_eq!(ask(wrong, "203.0.113.8").await.0, 401);

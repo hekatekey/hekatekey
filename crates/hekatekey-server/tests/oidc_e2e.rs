@@ -1437,6 +1437,59 @@ async fn userinfo_answers_bearer_requests_with_the_granted_claims() {
     db.cleanup().await;
 }
 
+/// A session of one organization starts one in another as a sign-in there
+/// would: not while the account is locked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_locked_account_enters_no_other_organization() {
+    use hekatekey_identity::lockout::{Cleared, FailedFactor, LockoutKey, LockoutPolicy};
+    let Some((pool, db)) = isolated_pool("oidc_locked_elsewhere").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let (owner, client_id, _) = setup(&app).await;
+    make_operator(&app, &owner).await;
+    let policy = json!({ "allOrganizations": true });
+    set_policy(&app, &owner, &client_id, policy).await;
+    let new = owner.api.post(app.url("/organizations"));
+    let created = new.json(&json!({ "name": "Beta" })).send().await.unwrap();
+    let beta: Value = created.json().await.unwrap();
+    let beta = beta["organization"]["organizationId"].as_str().unwrap();
+
+    let browser = Browser::new(&app);
+    let to = |org: &str| {
+        Authorize::new(&client_id, REDIRECT)
+            .add("organization", org)
+            .url(&app.base)
+    };
+    let login = browser.open(&to(&owner.org)).await.page();
+    let consent = browser.login(&login, &owner.email, PASSWORD).await.page();
+    assert!(browser.approve(&consent).await.param("code").is_some());
+
+    let user: uuid::Uuid =
+        sqlx::query_scalar("SELECT user_id FROM hekatekey_users WHERE email = $1")
+            .bind(&owner.email)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let lockouts = app.state.storage().lockouts.clone();
+    let key = LockoutKey::deployment(user);
+    for _ in 0..50 {
+        let policy = LockoutPolicy::default();
+        let now = chrono::Utc::now();
+        let failed = lockouts.record_failed_attempt(key, &policy, FailedFactor::Password, now);
+        failed.await.unwrap();
+    }
+    let refused = browser.open(&to(beta)).await;
+    assert_eq!(refused.param("error").as_deref(), Some("access_denied"));
+    // Where they are signed in already, they stay.
+    assert!(browser.open(&to(&owner.org)).await.param("error").is_none());
+
+    lockouts.clear(key, Cleared::Everything).await.unwrap();
+    let entered = browser.open(&to(beta)).await.page();
+    assert!(browser.approve(&entered).await.param("code").is_some());
+    db.cleanup().await;
+}
+
 // req: oidc-core-3.1.2.1-q, oidc-core-3.1.2.1-p
 #[tokio::test(flavor = "multi_thread")]
 async fn organizations_are_picked_forced_or_refused() {

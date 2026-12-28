@@ -42,7 +42,8 @@ pub struct CibaDeliveryReport {
 /// `acr_values` ask for one and the user has one; and whether it can start the
 /// session of the approval, which `signed_in` stands for. Nobody
 /// decides before doing what the organization demands: signing in again asks
-/// for it.
+/// for it. Nor by a session of another organization while their account is
+/// locked in this one.
 pub(super) async fn session_fits(
     state: &HekatekeyState,
     request: &BackchannelRequest,
@@ -56,7 +57,11 @@ pub(super) async fn session_fits(
     if !asked.is_empty() {
         return Ok(false);
     }
-    if crate::auth::federated::is_federated(&session.amr) && session.org_id != request.org_id {
+    if session.org_id != request.org_id
+        && (crate::auth::federated::is_federated(&session.amr)
+            || login_hardening::is_account_locked(state, request.user_id, Some(request.org_id))
+                .await?)
+    {
         return Ok(false);
     }
     if session.amr.iter().any(|m| m == "pwd")

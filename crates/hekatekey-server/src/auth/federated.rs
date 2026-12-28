@@ -73,8 +73,9 @@ pub(crate) async fn require_direct_sign_in(
 
 /// `403` for a federated session about to change how the account signs in
 /// everywhere, unless the account is the directory's own: it signs in with
-/// the password of this organization's directory and belongs to no other
-/// organization, so there is nobody else to protect from the directory.
+/// the password of this organization's directory, belongs to no other
+/// organization and does not operate the deployment, so there is nobody else
+/// to protect from the directory.
 pub(crate) async fn require_own_second_factor(
     state: &HekatekeyState,
     user: &CurrentUser,
@@ -85,7 +86,12 @@ pub(crate) async fn require_own_second_factor(
             .list_organizations_for_user(user.user_id)
             .await
             .map_err(|e| crate::internal_error("listing the account's organizations", e))?;
-        if organizations.iter().all(|org| org.org_id == user.org_id) {
+        let only_here = organizations.iter().all(|org| org.org_id == user.org_id);
+        let admin = &state.storage.admin;
+        let operates = admin.is_platform_admin(user.user_id).await;
+        if only_here
+            && !operates.map_err(|e| crate::internal_error("checking platform operator", e))?
+        {
             return Ok(());
         }
     }
@@ -93,15 +99,19 @@ pub(crate) async fn require_own_second_factor(
 }
 
 /// `403` for a federated session about to change the account's password,
-/// unless this organization's directory is where the password comes from.
+/// unless it is kept in this organization's directory, or was and the account
+/// is the directory's own ([`require_own_second_factor`]).
 pub(crate) async fn require_own_password(
     state: &HekatekeyState,
     user: &CurrentUser,
 ) -> Result<(), ApiError> {
-    if is_directorys_session(state, user).await? {
+    use crate::ldap::password::{keeper, Keeper};
+    if is_directorys_session(state, user).await?
+        && !matches!(keeper(state, user.user_id).await?, Keeper::Here)
+    {
         return Ok(());
     }
-    require_direct_sign_in(state, user).await
+    require_own_second_factor(state, user).await
 }
 
 /// Whether the user signed in with the password of the directory their

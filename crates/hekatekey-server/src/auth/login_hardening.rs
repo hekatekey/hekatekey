@@ -585,6 +585,39 @@ async fn has_lock(
     Ok(false)
 }
 
+/// Whether `user_id` is locked for the sign-in that starts in an organization
+/// they are joining: `org_id`, or a new one. The locks are the ones that hold
+/// for a member of it, what they left there before included, not those of the
+/// organizations they come from.
+pub(crate) async fn is_locked_on_joining(
+    auth: &HekatekeyState,
+    user_id: Uuid,
+    org_id: Option<Uuid>,
+) -> Result<bool, ApiError> {
+    let mut keys = Vec::new();
+    if auth.global_settings().await?.hardening.lockout.is_some() {
+        keys.push(LockoutKey::deployment(user_id));
+    }
+    if let Some(org_id) = org_id {
+        let settings = auth.org_settings(org_id).await?;
+        if settings
+            .brute_force
+            .as_ref()
+            .is_some_and(|own| own.policy().is_some())
+        {
+            keys.push(LockoutKey::organization(user_id, org_id));
+        }
+    }
+    for key in keys {
+        let state = auth.hardening.lockouts.get_lockout_state(key).await;
+        let state = state.map_err(|e| internal_error("reading the account lockout", e))?;
+        if state.permanent || is_locked(&state, Utc::now()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// End what a forgotten password locked, everywhere, once its owner set
 /// another. A permanent lock is an administrator's to end, and wrong second
 /// factors still count.

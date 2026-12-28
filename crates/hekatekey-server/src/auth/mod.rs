@@ -634,7 +634,13 @@ async fn verify_api_key(
             let bucket = login_hardening::rate_limit_bucket(client.ip);
             login_hardening::count_request(auth, "api-key", &bucket, client, policy)
                 .await
-                .map_err(|over| ApiError::new(over.status, over.message))?;
+                .map_err(|over| {
+                    let message = match over.status {
+                        StatusCode::SERVICE_UNAVAILABLE => "temporarily unavailable; try again",
+                        _ => over.message,
+                    };
+                    ApiError::new(over.status, message).with_headers(over.headers)
+                })?;
         }
         let verified = argon2_pool::verify_client_secret_or_dummy(
             stored.clone(),

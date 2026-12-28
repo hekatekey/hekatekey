@@ -2,8 +2,8 @@
 //! a full Argon2id verification on every token request.
 //!
 //! Client secrets stay Argon2id-hashed at rest. After a presented secret
-//! verifies against the stored hash, this process remembers, for
-//! [`TTL`], an HMAC-SHA-256 of `(client id, secret)` under a random key
+//! verifies against the stored hash, this process remembers, until it goes
+//! unused for [`TTL`], an HMAC-SHA-256 of `(client id, secret)` under a random key
 //! drawn at start and never stored or logged, together with the exact
 //! stored hash it was checked against. A later request is accepted without
 //! Argon2id only if:
@@ -32,7 +32,7 @@ use rand_core::{OsRng, RngCore};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
-/// How long a verification is remembered.
+/// How long a verification is remembered after its last use.
 pub(crate) const TTL: Duration = Duration::from_secs(300);
 
 /// Entries kept at most; when full, expired entries are dropped first and,
@@ -42,7 +42,7 @@ const CAPACITY: usize = 10_000;
 struct Entry {
     stored_hash: String,
     mac: [u8; 32],
-    verified_at: Instant,
+    used_at: Instant,
 }
 
 /// See the module doc comment.
@@ -73,19 +73,20 @@ impl VerifiedSecrets {
     }
 
     /// Whether `secret` verified against exactly `stored_hash` for
-    /// `client_id` within [`TTL`].
+    /// `client_id`, and was last used within [`TTL`]. This is a use.
     pub(crate) fn contains(&self, client_id: &str, stored_hash: &str, secret: &str) -> bool {
         let mac = self.mac(client_id, secret);
-        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries.get(client_id).is_some_and(|entry| {
-            entry.verified_at.elapsed() < TTL
-                && entry
-                    .stored_hash
-                    .as_bytes()
-                    .ct_eq(stored_hash.as_bytes())
-                    .into()
-                && bool::from(entry.mac.ct_eq(&mac))
-        })
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = entries.get_mut(client_id) else {
+            return false;
+        };
+        let known = entry.used_at.elapsed() < TTL
+            && bool::from(entry.stored_hash.as_bytes().ct_eq(stored_hash.as_bytes()))
+            && bool::from(entry.mac.ct_eq(&mac));
+        if known {
+            entry.used_at = Instant::now();
+        }
+        known
     }
 
     /// Remember that `secret` verified against `stored_hash`.
@@ -93,7 +94,7 @@ impl VerifiedSecrets {
         let mac = self.mac(client_id, secret);
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if entries.len() >= CAPACITY && !entries.contains_key(client_id) {
-            entries.retain(|_, entry| entry.verified_at.elapsed() < TTL);
+            entries.retain(|_, entry| entry.used_at.elapsed() < TTL);
             if entries.len() >= CAPACITY {
                 return;
             }
@@ -103,7 +104,7 @@ impl VerifiedSecrets {
             Entry {
                 stored_hash: stored_hash.to_string(),
                 mac,
-                verified_at: Instant::now(),
+                used_at: Instant::now(),
             },
         );
     }
@@ -112,7 +113,7 @@ impl VerifiedSecrets {
     fn age(&self, client_id: &str, by: Duration) {
         let mut entries = self.entries.lock().unwrap();
         if let Some(entry) = entries.get_mut(client_id) {
-            entry.verified_at -= by;
+            entry.used_at -= by;
         }
     }
 }
@@ -138,6 +139,18 @@ mod tests {
         cache.insert("c1", "hash-a", "s3cret");
         cache.age("c1", TTL);
         assert!(!cache.contains("c1", "hash-a", "s3cret"));
+    }
+
+    #[test]
+    fn entries_in_use_stay() {
+        let cache = VerifiedSecrets::default();
+        cache.insert("c1", "hash-a", "s3cret");
+        for _ in 0..3 {
+            cache.age("c1", TTL / 2);
+            assert!(!cache.contains("c1", "hash-a", "wrong"), "not a use");
+            cache.age("c1", TTL / 4);
+            assert!(cache.contains("c1", "hash-a", "s3cret"));
+        }
     }
 
     #[test]

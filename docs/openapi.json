@@ -7328,6 +7328,16 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "The account is locked after failed sign-in attempts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }

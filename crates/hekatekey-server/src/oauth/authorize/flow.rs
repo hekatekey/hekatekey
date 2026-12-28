@@ -707,6 +707,15 @@ pub(crate) async fn advance(
                 }
                 return Ok(Step::Login);
             }
+            // It signs in here as any other sign-in does.
+            let user_id = identity.user_id;
+            if login_hardening::is_locked_at(state, user_id, org_id, client_ctx).await? {
+                return Err(error(
+                    flow,
+                    "access_denied",
+                    "the user cannot sign in to this organization now",
+                ));
+            }
         }
     }
 
