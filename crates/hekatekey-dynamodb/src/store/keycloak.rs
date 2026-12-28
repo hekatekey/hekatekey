@@ -5,6 +5,7 @@
 //! password always change in the same write.
 
 mod accounts;
+mod builtins;
 mod defaults;
 mod scopes;
 mod subjects;
