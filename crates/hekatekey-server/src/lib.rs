@@ -384,6 +384,10 @@ fn oauth_routes() -> OpenApiRouter<HekatekeyState> {
             ui::required_action::action_page,
             ui::required_action::action_submit
         ))
+        .routes(routes!(
+            ui::reset_password::reset_password_page,
+            ui::reset_password::reset_password_submit
+        ))
         .routes(routes!(device::device_authorization))
         .routes(routes!(device::device_page, device::device_submit))
         .routes(routes!(ciba::backchannel_authentication))

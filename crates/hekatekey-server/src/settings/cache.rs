@@ -99,6 +99,7 @@ impl GlobalSettings {
             brute_force: None,
             registration_email_as_username: false,
             verify_email: false,
+            reset_password_allowed: true,
             logout: self.logout.to_effective(),
             password_policy: PasswordPolicy {
                 min_length: self.password_policy.min_length,
@@ -338,6 +339,9 @@ impl OrganizationSettings {
         if let Some(verify) = self.verify_email {
             effective.verify_email = verify;
         }
+        if let Some(reset) = self.reset_password_allowed {
+            effective.reset_password_allowed = reset;
+        }
         effective
     }
 }
@@ -397,6 +401,7 @@ pub struct EffectiveSettings {
     pub login_with_email_allowed: bool,
     pub registration_email_as_username: bool,
     pub verify_email: bool,
+    pub reset_password_allowed: bool,
     /// OpenID Connect logout (deployment-wide).
     pub logout: crate::logout::settings::LogoutSettings,
     /// NIST SP 800-63B-4 password length and breached-password policy.

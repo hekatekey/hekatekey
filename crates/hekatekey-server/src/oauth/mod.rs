@@ -154,6 +154,7 @@ pub fn authenticates_itself(path: &str) -> bool {
             | "/login/mfa"
             | "/login/organization"
             | "/login/action"
+            | "/login/reset-password"
             | "/consent"
             | "/device"
             | "/oauth/logout"

@@ -10,7 +10,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.2.1"
+    "version": "0.2.2"
   },
   "paths": {
     "/.well-known/jwks.json": {
@@ -6175,6 +6175,94 @@
         "responses": {
           "303": {
             "description": "To the next step"
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/login/reset-password": {
+      "get": {
+        "tags": [
+          "oauth"
+        ],
+        "operationId": "reset_password_page",
+        "parameters": [
+          {
+            "name": "token",
+            "in": "query",
+            "description": "A reset token, or none to ask for a link",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "interaction",
+            "in": "query",
+            "description": "The interaction id",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "lang",
+            "in": "query",
+            "description": "`en` or `pt-BR`",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The page",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      },
+      "post": {
+        "tags": [
+          "oauth"
+        ],
+        "operationId": "reset_password_submit",
+        "requestBody": {
+          "description": "Optional interaction and csrf, and either name to ask for a link or token, password and password_confirm to set one",
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The page",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "303": {
+            "description": "Back to sign in"
           }
         },
         "security": [
@@ -14568,6 +14656,14 @@
               "null"
             ],
             "description": "Who may register clients into this organization through\n`POST /oauth/register`: `open`, `initial-access-token` or\n`disabled`.",
+            "default": null
+          },
+          "resetPasswordAllowed": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether a member may ask for a password reset link by themselves\n(default `true`; Keycloak's `resetPasswordAllowed`). An administrator\nmay still send one.",
             "default": null
           },
           "responseSigningAlgorithm": {
