@@ -274,6 +274,10 @@ Part of the [Keycloak parity matrix](../keycloak-parity.md), which has the legen
 
 ## Admin console
 
+These rows measure only the embedded web console. See the
+[surface-specific summary](console-web.md); Desktop and native mobile clients
+are tracked independently.
+
 | Status | Pri | Effort | Feature | What is missing | Keycloak | Hekatekey |
 |---|---|---|---|---|---|---|
 | missing | P1 | L | Client detail: settings, keys, credentials, roles, client scopes (setup, evaluate, dedicated mappers and scope), authorization (settings, resources, scopes, policies, permissions, evaluate, export), service account roles, sessions, permissions, advanced, events, SSF (receiver, stream, subjects, emit, search) | A client cannot be opened or edited: redirect URIs, keys, logout URLs, policy, roles, sessions and service account need the API. | js/apps/admin-ui/src/clients/ClientDetails.tsx:487 | crates/hekatekey-server/static/console/index.html:227 ; crates/hekatekey-server/src/clients/admin.rs:1 |
