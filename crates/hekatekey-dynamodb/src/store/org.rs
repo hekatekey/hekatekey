@@ -14,7 +14,7 @@ use super::{
     activity_key, get_array, live, lost_race, member_key, now, org_key, owners, query_org,
     user_key, user_org_key, user_pk, MAX_RACES,
 };
-use super::{federation, group};
+use super::{federation, group, keycloak};
 use crate::item::Item;
 use crate::key::Key;
 use crate::table::Table;
@@ -224,10 +224,15 @@ async fn tied_to_member(
     org_id: Uuid,
     user_id: Uuid,
 ) -> Result<Vec<(Key, Option<Expr>)>, Error> {
-    let (groups, links) = (format!("UG#{user_id}#"), format!("UF#{user_id}#"));
-    let (groups, links) = tokio::try_join!(
+    let (groups, links, mappings) = (
+        format!("UG#{user_id}#"),
+        format!("UF#{user_id}#"),
+        keycloak::user_role_mapping_prefix(user_id),
+    );
+    let (groups, links, mappings) = tokio::try_join!(
         query_org(table, org_id, &groups),
-        query_org(table, org_id, &links)
+        query_org(table, org_id, &links),
+        query_org(table, org_id, &mappings)
     )?;
     let mut tied = Vec::new();
     for reverse in groups {
@@ -240,6 +245,9 @@ async fn tied_to_member(
         let theirs = Expr::new("attribute_not_exists(pk) OR user_id = :user_id");
         tied.push((link, Some(theirs.value(":user_id", user_id))));
         tied.push((reverse.key()?, None));
+    }
+    for mapping in mappings {
+        tied.push((mapping.key()?, None));
     }
     Ok(tied)
 }
@@ -485,8 +493,9 @@ impl OrganizationStore for DynamoOrganizationStore {
         Ok(membership)
     }
 
-    /// Atomic for up to 48 groups and links together. Beyond that the first go
-    /// before; if it is interrupted then, removing the member again ends it.
+    /// Atomic while the groups, links, role mappings and membership fit one
+    /// transaction. Beyond that the first go before; if it is interrupted then,
+    /// removing the member again ends it.
     async fn remove_member(&self, org_id: Uuid, user_id: Uuid) -> Result<(), Error> {
         let ids = (org_id, user_id);
         let gone = |_| None;

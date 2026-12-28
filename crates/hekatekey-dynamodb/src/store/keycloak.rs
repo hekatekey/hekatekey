@@ -7,15 +7,18 @@
 use std::collections::HashSet;
 
 use hekatekey_core::Error;
-use hekatekey_identity::keycloak_storage::{KeycloakRole, RealmDocumentMutator, RealmMailServer};
+use hekatekey_identity::keycloak_storage::{
+    KeycloakRole, RealmDocumentMutator, RealmMailServer, RoleHolder,
+};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use super::group::group_key;
 use super::oauth_client::client_key;
 use super::signing_key::{sealed_from, with_sealed};
 use super::{
-    from_json, get_array, in_live_org, live, lost_race, org_key, org_pk, query_org, to_json,
-    MAX_RACES,
+    from_json, get_array, in_live_org, live, lost_race, member_key, org_key, org_pk, query_org,
+    to_json, MAX_RACES,
 };
 use crate::item::{Item, REVISION};
 use crate::key::Key;
@@ -170,6 +173,38 @@ fn role_pointer_key(role_id: Uuid) -> Key {
 
 fn composite_key(org_id: Uuid, parent: Uuid, child: Uuid) -> Key {
     Key::new(org_pk(org_id), format!("KC#COMP#{parent}#{child}"))
+}
+
+fn holder_parts(holder: RoleHolder) -> (&'static str, Uuid) {
+    match holder {
+        RoleHolder::User(user_id) => ("user", user_id),
+        RoleHolder::ServiceAccount(user_id) => ("service_account", user_id),
+        RoleHolder::Group(group_id) => ("group", group_id),
+    }
+}
+
+fn holder_prefix(holder: RoleHolder) -> String {
+    let (kind, holder_id) = holder_parts(holder);
+    format!("KC#HOLD#{kind}#{holder_id}#ROLE#")
+}
+
+fn role_mapping_key(org_id: Uuid, holder: RoleHolder, role_id: Uuid) -> Key {
+    Key::new(
+        org_pk(org_id),
+        format!("{}{role_id}", holder_prefix(holder)),
+    )
+}
+
+fn holder_key(org_id: Uuid, holder: RoleHolder) -> Option<Key> {
+    match holder {
+        RoleHolder::User(user_id) => Some(member_key(org_id, user_id)),
+        RoleHolder::Group(group_id) => Some(group_key(org_id, group_id)),
+        RoleHolder::ServiceAccount(_) => None,
+    }
+}
+
+pub(crate) fn user_role_mapping_prefix(user_id: Uuid) -> String {
+    holder_prefix(RoleHolder::User(user_id))
 }
 
 fn role_item(org_id: Uuid, role: &KeycloakRole) -> Item {
@@ -336,9 +371,15 @@ impl DynamoKeycloakStore {
                 .into_iter()
                 .filter(|(parent, child)| *parent == role_id || *child == role_id)
                 .collect();
-            if edges.len() > 90 {
+            let mut mappings = Vec::new();
+            for item in query_org(&self.table, org_id, "KC#HOLD#").await? {
+                if item.uuid("role_id")? == role_id {
+                    mappings.push(item);
+                }
+            }
+            if edges.len() + mappings.len() > 90 {
                 return Err(Error::Database(
-                    "Keycloak role has too many composites for one deletion; remove them first"
+                    "Keycloak role has too many composites or mappings for one deletion; remove them first"
                         .to_string(),
                 ));
             }
@@ -359,6 +400,9 @@ impl DynamoKeycloakStore {
             tx.delete(&self.table, role_pointer_key(role_id), None);
             for (parent, child) in edges {
                 tx.delete(&self.table, composite_key(org_id, parent, child), None);
+            }
+            for mapping in mappings {
+                tx.delete(&self.table, mapping.key()?, None);
             }
             match self.table.commit(tx).await {
                 Ok(()) => return Ok(()),
@@ -469,5 +513,101 @@ impl DynamoKeycloakStore {
 
     pub async fn remove_composite(&self, parent: Uuid, child: Uuid) -> Result<(), Error> {
         self.change_composite(parent, child, false).await
+    }
+
+    pub async fn held_roles(
+        &self,
+        org_id: Uuid,
+        holder: RoleHolder,
+    ) -> Result<Vec<KeycloakRole>, Error> {
+        let Some(holder_key) = holder_key(org_id, holder) else {
+            return Ok(Vec::new());
+        };
+        if live(self.table.get(holder_key).await?)?.is_none() {
+            return Ok(Vec::new());
+        }
+        let mappings = query_org(&self.table, org_id, &holder_prefix(holder)).await?;
+        let mut roles = Vec::new();
+        for mapping in mappings {
+            let role_id = mapping.uuid("role_id")?;
+            let role = in_live_org(
+                &self.table,
+                self.table.get(role_key(org_id, role_id)).await?,
+            )
+            .await?;
+            if let Some(role) = role {
+                roles.push(role_from(&role)?);
+            }
+        }
+        roles.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.role_id.cmp(&b.role_id)));
+        Ok(roles)
+    }
+
+    pub async fn set_role_mapping(
+        &self,
+        org_id: Uuid,
+        holder: RoleHolder,
+        role_id: Uuid,
+        mapped: bool,
+    ) -> Result<(), Error> {
+        let missing = || {
+            let (_, holder_id) = holder_parts(holder);
+            Error::not_found("RoleMapping", format!("{holder_id}/{role_id}"))
+        };
+        let Some(holder_key) = holder_key(org_id, holder) else {
+            return if mapped { Err(missing()) } else { Ok(()) };
+        };
+        let (org, role, holder_item) = tokio::try_join!(
+            self.table.get(org_key(org_id)),
+            self.table.get(role_key(org_id, role_id)),
+            self.table.get(holder_key.clone()),
+        )?;
+        if live(org)?.is_none() || live(role)?.is_none() || live(holder_item)?.is_none() {
+            return if mapped { Err(missing()) } else { Ok(()) };
+        }
+
+        let mapping_key = role_mapping_key(org_id, holder, role_id);
+        let mut tx = Tx::new();
+        tx.check(&self.table, org_key(org_id), Expr::live());
+        let bump = || Expr::new("SET v = v + :one").value(":one", 1);
+        tx.update(
+            &self.table,
+            role_key(org_id, role_id),
+            bump(),
+            Some(Expr::live()),
+        );
+        tx.update(&self.table, holder_key, bump(), Some(Expr::live()));
+        if mapped {
+            let (kind, holder_id) = holder_parts(holder);
+            let item = Item::new(mapping_key, "keycloak_role_mapping")
+                .with("org_id", org_id)
+                .with("holder_kind", kind)
+                .with("holder_id", holder_id)
+                .with("role_id", role_id);
+            tx.put(&self.table, item, None);
+        } else {
+            tx.delete(&self.table, mapping_key, None);
+        }
+        match self.table.commit(tx).await {
+            Ok(()) => Ok(()),
+            Err(crate::TxError::Condition(_)) if !mapped => Ok(()),
+            Err(crate::TxError::Condition(_)) => Err(missing()),
+            Err(e) => Err(e.unexpected("change Keycloak role mapping")),
+        }
+    }
+
+    pub async fn role_members(&self, org_id: Uuid, role_id: Uuid) -> Result<Vec<Uuid>, Error> {
+        let items = query_org(&self.table, org_id, "KC#HOLD#").await?;
+        let mut members = Vec::new();
+        for item in items {
+            if item.uuid("role_id")? == role_id
+                && matches!(item.str("holder_kind")?, "user" | "service_account")
+            {
+                members.push(item.uuid("holder_id")?);
+            }
+        }
+        members.sort_unstable();
+        members.dedup();
+        Ok(members)
     }
 }
