@@ -4,6 +4,7 @@
 //! document mutations use optimistic revisions; SMTP fields and their sealed
 //! password always change in the same write.
 
+mod accounts;
 mod scopes;
 
 use std::collections::HashSet;
@@ -201,8 +202,12 @@ fn holder_key(org_id: Uuid, holder: RoleHolder) -> Option<Key> {
     match holder {
         RoleHolder::User(user_id) => Some(member_key(org_id, user_id)),
         RoleHolder::Group(group_id) => Some(group_key(org_id, group_id)),
-        RoleHolder::ServiceAccount(_) => None,
+        RoleHolder::ServiceAccount(user_id) => Some(service_account_key(org_id, user_id)),
     }
+}
+
+fn service_account_key(org_id: Uuid, user_id: Uuid) -> Key {
+    Key::new(org_pk(org_id), format!("KC#SERVICE#{user_id}"))
 }
 
 pub(crate) fn user_role_mapping_prefix(user_id: Uuid) -> String {

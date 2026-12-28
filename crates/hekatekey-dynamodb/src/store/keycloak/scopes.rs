@@ -177,7 +177,7 @@ fn mapper_from(item: &Item) -> Result<ProtocolMapper, Error> {
     from_json(item, "mapper")
 }
 
-fn bump() -> Expr {
+pub(super) fn bump() -> Expr {
     Expr::new("SET v = v + :one").value(":one", 1)
 }
 
