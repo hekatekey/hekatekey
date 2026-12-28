@@ -1,0 +1,7 @@
+node_modules/
+cdk.out/
+cdk.context.json
+results/
+.work/
+teardown.log
+__pycache__/
