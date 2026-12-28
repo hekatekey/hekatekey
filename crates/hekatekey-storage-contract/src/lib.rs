@@ -17,6 +17,7 @@ use hekatekey_identity::credential::CredentialStore;
 use hekatekey_identity::device::DeviceAuthorizationStore;
 use hekatekey_identity::group::GroupStore;
 use hekatekey_identity::invitation::InvitationStore;
+use hekatekey_identity::keycloak_import::KeycloakImporter;
 use hekatekey_identity::keycloak_storage::KeycloakStore;
 use hekatekey_identity::ldap::store::DirectoryStore;
 use hekatekey_identity::lockout::LockoutStore;
@@ -48,6 +49,7 @@ pub mod grants;
 pub mod identity;
 pub mod installation;
 pub mod keycloak;
+pub mod keycloak_import;
 pub mod keycloak_sessions;
 pub mod keycloak_tokens;
 pub mod login_hardening;
@@ -323,6 +325,27 @@ macro_rules! ssf_stream_contract {
             ssf_streams::a_receiver_and_an_administrator_at_once_leave_the_stream_stopped,
             ssf_streams::a_stream_names_a_bounded_number_of_subjects,
             ssf_streams::subjects_added_at_once_stay_within_the_limit,
+        }
+    };
+}
+
+/// What the [`keycloak_import`] scenarios use.
+#[derive(Clone)]
+pub struct ImportStores {
+    pub importer: Arc<dyn KeycloakImporter>,
+    pub keycloak: Arc<dyn KeycloakStore>,
+}
+
+/// [`identity_contract!`] for a backend that has a `KeycloakImporter`; `$open`
+/// returns [`ImportStores`].
+#[macro_export]
+macro_rules! keycloak_import_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            keycloak_import::a_realm_comes_with_what_its_tokens_are_made_from,
+            keycloak_import::a_client_imported_again_has_only_what_the_export_gives,
+            keycloak_import::a_new_realm_has_its_own_scopes_only,
+            keycloak_import::a_client_put_in_a_realm_is_restricted_as_it_was,
         }
     };
 }

@@ -40,7 +40,7 @@ const IN_BATCH: usize = 30;
 const ENDS_WHAT_WAS_BEFORE: [&str; 2] = ["sign_ins_since", "set_at"];
 
 /// Fields by which a body looks for documents once per user or per client.
-const INDEXED: [&str; 9] = [
+const INDEXED: [&str; 10] = [
     "user_id",
     "holder_id",
     "parent_id",
@@ -50,6 +50,7 @@ const INDEXED: [&str; 9] = [
     "role_id",
     "scope_id",
     "entity_id",
+    "container",
 ];
 
 /// A collection and an `_id`, serialized.

@@ -6,13 +6,14 @@
 //!
 //! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
 
+use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_import::totp_secret_from_keycloak;
 use hekatekey_identity::mfa::generate_current_totp_code;
-use hekatekey_identity::totp_seed::TotpSeedKeeper;
+use hekatekey_identity::role::Role;
 use hekatekey_server::testing::realm::{world, World};
 use hekatekey_server::testing::saml::signer;
 use hekatekey_server::testing::scim::{bearer, send, Resp};
-use hekatekey_server::testing::serve;
+use hekatekey_server::testing::{serve, Stored as _};
 use hekatekey_server::HekatekeyState;
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -95,42 +96,13 @@ fn corp() -> Value {
 
 /// What the audit log says of the last realm created.
 async fn told(world: &World) -> Value {
-    sqlx::query_scalar(
-        "SELECT metadata FROM hekatekey_audit_events WHERE event_type = 'organization_created' \
-         ORDER BY event_id DESC LIMIT 1",
-    )
-    .fetch_one(&world.pool)
-    .await
-    .unwrap()
+    let created = world.db.audited(Some(AuditEventType::OrganizationCreated));
+    created.await[0].metadata.clone()
 }
 
 async fn sign_in(world: &World, path: &str, body: Value) -> Resp {
     let request = reqwest::Client::new().post(world.app.url(path));
     send(request.json(&body)).await
-}
-
-/// How many rows there are of everything a realm brings.
-async fn rows(world: &World) -> i64 {
-    let tables = [
-        "organizations",
-        "settings",
-        "users",
-        "memberships",
-        "credentials",
-        "oauth_clients",
-        "saml_service_providers",
-        "keycloak_roles",
-        "keycloak_client_scopes",
-        "keycloak_realms",
-        "groups",
-        "scim_users",
-        "identity_providers",
-        "saml_identity_providers",
-    ];
-    let counts = tables.map(|table| format!("(SELECT count(*) FROM hekatekey_{table})"));
-    world
-        .number(&format!("SELECT {}", counts.join(" + ")))
-        .await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -312,7 +284,7 @@ async fn a_realm_with_one_item_refused_is_not_created() {
         return;
     };
     let admin = Admin::of(&world).await;
-    let before = rows(&world).await;
+    let before = world.db.realm_records().await;
     let refusals: [Refusal; 23] = [
         (400, "scopeMappings of client shop", |realm| {
             realm["scopeMappings"] = json!([{ "client": "shop", "roles": ["nobody's"] }]);
@@ -416,7 +388,7 @@ async fn a_realm_with_one_item_refused_is_not_created() {
         ] {
             assert!(!said.contains(value), "{said}");
         }
-        assert_eq!(rows(&world).await, before, "{named}");
+        assert_eq!(world.db.realm_records().await, before, "{named}");
     }
     world.done().await;
 }
@@ -428,11 +400,7 @@ async fn an_account_is_never_taken_by_a_new_realm() {
         return;
     };
     let admin = Admin::of(&world).await;
-    let owner: uuid::Uuid =
-        sqlx::query_scalar("SELECT user_id FROM hekatekey_users WHERE email = 'owner@example.com'")
-            .fetch_one(&world.pool)
-            .await
-            .unwrap();
+    let owner = &world.owner.user_id;
     let realm = json!({ "realm": "bakery", "users": [{ "id": owner, "username": "zoe" }] });
     let refused = admin.create(&realm).await;
     assert_eq!(refused.status, 409, "{}", refused.text);
@@ -494,9 +462,7 @@ async fn a_new_realm_has_its_identity_providers() {
     assert_eq!(read["storeToken"], true);
     assert_eq!(read["config"]["tokenUrl"], "https://hub.test/token");
     assert_eq!(read["config"]["clientSecret"], "**********");
-    let sealed = "SELECT count(*) FROM hekatekey_identity_providers p \
-                  WHERE p.alias = 'hub' AND strpos(p::text, 'hub-secret') = 0";
-    assert_eq!(world.number(sealed).await, 1);
+    assert!(!world.db.holds_text("hub-secret").await);
 
     let providers = &told(&world).await["identityProviders"];
     assert_eq!(*providers, json!(["hub", "corp"]));
@@ -598,10 +564,11 @@ async fn a_new_realm_has_its_own_administrators_only() {
     let mappings = admin.read(&mappings).await;
     let held = &mappings["clientMappings"]["realm-management"]["mappings"][0]["name"];
     assert_eq!(held, "realm-admin");
-    let more = "SELECT count(*) FROM hekatekey_memberships m \
-                JOIN hekatekey_users u USING (user_id) \
-                WHERE u.email = 'zoe@example.test' AND m.role <> 'member'";
-    assert_eq!(world.number(more).await, 0);
+    let storage = world.db.storage();
+    let realm = storage.oidc.organization_by_slug("bakery").await.unwrap();
+    let user_id = zoe["id"].as_str().unwrap().parse().unwrap();
+    let member = storage.orgs.get_membership(realm.unwrap().0, user_id);
+    assert_eq!(member.await.unwrap().role, Role::Member);
     let grant = json!([{ "to": "user", "id": zoe["id"], "roles": ["realm-admin"] }]);
     assert_eq!(told(&world).await["adminGrants"], grant);
     let owner = json!({ "realm": "other", "users": [{ "username": "zoe",
@@ -659,17 +626,12 @@ async fn users_sign_in_with_what_they_had() {
     let dave = json!({ "email": "dave@acme.example.test", "password": "Dave-Totp-Passw0rd!" });
     let asked = sign_in(&world, "/auth/login", dave).await;
     assert_eq!(asked.status, 202, "{}", asked.text);
-    let stored: String = sqlx::query_scalar("SELECT secret_base32 FROM hekatekey_mfa")
-        .fetch_one(&world.pool)
-        .await
-        .unwrap();
     // What is stored is sealed, and only the seed of the export is the seed.
     let mut held = user("dave")["credentials"].as_array().unwrap().clone();
     held.retain(|credential| credential["type"] == "otp");
     let seed = serde_json::from_value(held.remove(0)).unwrap();
     let seed = totp_secret_from_keycloak(&seed).unwrap();
-    assert!(TotpSeedKeeper::is_sealed(&stored));
-    assert!(!stored.contains(seed.as_str()));
+    assert!(!world.db.holds_text(seed.as_str()).await);
     let code = generate_current_totp_code(&seed, chrono::Utc::now()).unwrap();
     let code = json!({ "challengeToken": asked.body["challengeToken"], "code": code });
     let done = sign_in(&world, "/auth/mfa/verify", code).await;
@@ -685,20 +647,18 @@ async fn a_sealed_server_creates_no_realm() {
     };
     let token = send(world.owner.api.post(world.app.url("/auth/token"))).await;
     let api = bearer(token.body["access_token"].as_str().unwrap());
-    let state = HekatekeyState::with_storage(hekatekey_postgres::storage(world.pool.clone()));
+    let state = HekatekeyState::with_storage(world.db.storage());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let sealed = serve(state, listener, base);
     assert!(sealed.state.is_sealed());
-    let written = "SELECT (SELECT count(*) FROM hekatekey_organizations) \
-                   + (SELECT count(*) FROM hekatekey_users)";
-    let before = world.number(written).await;
+    let before = world.db.realm_records().await;
     let user = json!({ "username": "alice", "enabled": true, "email": "alice@example.test" });
     let realm = json!({ "realm": "bakery", "users": [user] });
     let refused = send(api.post(sealed.url("/admin/realms")).json(&realm)).await;
     assert_eq!(refused.status, 503, "{}", refused.text);
     assert!(refused.text.contains("sealed"), "{}", refused.text);
-    assert_eq!(world.number(written).await, before);
+    assert_eq!(world.db.realm_records().await, before);
     world.done().await;
 }
 

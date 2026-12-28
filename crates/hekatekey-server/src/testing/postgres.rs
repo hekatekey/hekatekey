@@ -141,6 +141,47 @@ impl TestBackend for Postgres {
         !self.any_row("$1 = ''", "").await
     }
 
+    async fn realm_records(&self) -> String {
+        let tables = [
+            "consents",
+            "credentials",
+            "group_members",
+            "groups",
+            "identity_providers",
+            "keycloak_client_scopes",
+            "keycloak_group_roles",
+            "keycloak_protocol_mappers",
+            "keycloak_realms",
+            "keycloak_roles",
+            "keycloak_scope_mappings",
+            "keycloak_user_roles",
+            "memberships",
+            "mfa",
+            "oauth_client_policies",
+            "oauth_clients",
+            "organizations",
+            "refresh_families",
+            "saml_identity_providers",
+            "saml_service_providers",
+            "scim_users",
+            "settings",
+            "users",
+        ];
+        let mut records = String::new();
+        for table in tables {
+            let digest = format!(
+                "SELECT md5(coalesce(string_agg(t::text, ',' ORDER BY t::text), '')) \
+                 FROM hekatekey_{table} t"
+            );
+            let digest: String = sqlx::query_scalar(&digest)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap();
+            records.push_str(&format!("{table} {digest}\n"));
+        }
+        records
+    }
+
     fn pool(&self) -> Option<PgPool> {
         Some(self.pool.clone())
     }

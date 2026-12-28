@@ -27,6 +27,7 @@ use hekatekey_core::Error;
 use hekatekey_identity::keycloak_admin_roles::{
     broker_client_id, realm_management_client_id, AdminRole, BROKER, READ_TOKEN, REALM_MANAGEMENT,
 };
+use hekatekey_identity::keycloak_contents::NewScope;
 use hekatekey_identity::keycloak_storage::{
     BuiltinScope, ClientRefreshPolicy, ClientScopeRow, CredentialDates, KeycloakRealm,
     KeycloakRole, KeycloakSession, KeycloakStore, MapperContainer, MapperWrite,
@@ -108,6 +109,11 @@ fn mail_server_projection() -> Document {
 
 fn scopes_seeded_projection() -> Document {
     doc! { "_id": 1, "client_scopes_seeded": 1, "client_scope_mappers_seeded": 1 }
+}
+
+/// What [`scopes_seeded`] reads as both.
+fn all_scopes_seeded() -> Document {
+    doc! { "client_scopes_seeded": true, "client_scope_mappers_seeded": true }
 }
 
 /// Whether a realm got the built-in client scopes, and their mappers.
@@ -236,6 +242,15 @@ async fn release_role_name(
             .release(tx, &owner)
             .await
         }
+    }
+}
+
+fn default_scope(org_id: Uuid, scope_id: Uuid, optional: bool) -> Document {
+    doc! {
+        "_id": default_scope_id(org_id, scope_id),
+        "org_id": uuid(org_id),
+        "scope_id": uuid(scope_id),
+        "optional": optional,
     }
 }
 
@@ -770,92 +785,270 @@ pub(super) async fn delete_role_by_id_in_tx(
     Ok(true)
 }
 
-/// Write a realm's client scopes (and mark `client_scopes_seeded = true`) inside `tx`.
+/// Write the client scopes of a new realm, which gets no built-in ones.
+/// Returns their ids by name.
 pub(super) async fn write_realm_scopes_in_tx(
     tx: &mut Tx,
     org_id: Uuid,
-    scopes: &[hekatekey_identity::keycloak_contents::NewScope],
-) -> Result<(), TxError> {
-    update_realm_settings(tx, org_id, doc! { "client_scopes_seeded": true }, None).await?;
-    let org = org_id.to_string();
+    scopes: &[NewScope],
+) -> Result<HashMap<String, Uuid>, TxError> {
+    update_realm_settings(tx, org_id, all_scopes_seeded(), None).await?;
+    let mut ids = HashMap::new();
     for scope in scopes {
         tx.part();
         let scope_id = Uuid::now_v7();
-        let val = [org.as_str(), scope.name.as_str()];
-        claim_or_race(&scope_name_value(&val), tx, &scope_id.to_string()).await?;
-        let repr = json(&scope.representation)?;
-        tx.insert_missing(
-            CLIENT_SCOPES,
-            doc! {
-                "_id": uuid(scope_id),
-                "org_id": uuid(org_id),
-                "name": &scope.name,
-                "representation": &repr,
-                "instance_id": uuid(Uuid::new_v4()),
-                "created_at": micros(now()),
-            },
-        )
-        .await?;
+        insert_scope_in(tx, org_id, scope_id, &scope.name, &scope.representation).await?;
+        let container = MapperContainer::Scope(scope_id);
+        keycloak_tokens::insert_missing_mappers(tx, org_id, &container, &scope.mappers).await?;
         if let Some(optional) = scope.optional {
-            let id = default_scope_id(org_id, scope_id);
-            tx.put(
-                REALM_DEFAULT_SCOPES,
-                &id,
-                doc! {
-                    "_id": &id,
-                    "org_id": uuid(org_id),
-                    "scope_id": uuid(scope_id),
-                    "optional": optional,
-                },
-            )
-            .await?;
+            let default = default_scope(org_id, scope_id, optional);
+            tx.insert_missing(REALM_DEFAULT_SCOPES, default).await?;
+        }
+        ids.insert(scope.name.clone(), scope_id);
+    }
+    Ok(ids)
+}
+
+/// Create a client scope whose name is free.
+async fn insert_scope_in(
+    tx: &mut Tx,
+    org_id: Uuid,
+    scope_id: Uuid,
+    name: &str,
+    representation: &Value,
+) -> Result<(), TxError> {
+    let org = org_id.to_string();
+    let value = [org.as_str(), name];
+    claim_or_race(&scope_name_value(&value), tx, &scope_id.to_string()).await?;
+    let scope = doc! {
+        "_id": uuid(scope_id),
+        "org_id": uuid(org_id),
+        "name": name,
+        "representation": json(representation)?,
+        "instance_id": uuid(Uuid::new_v4()),
+        "created_at": micros(now()),
+    };
+    tx.insert_missing(CLIENT_SCOPES, scope).await
+}
+
+/// Create the client scope `scope_id`, or replace its representation.
+pub(super) async fn put_scope_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    scope_id: Uuid,
+    name: &str,
+    representation: &Value,
+) -> Result<(), TxError> {
+    let changed = doc! { "$set": { "representation": json(representation)? } };
+    if tx.update(CLIENT_SCOPES, uuid(scope_id), changed).await? {
+        return Ok(());
+    }
+    insert_scope_in(tx, org_id, scope_id, name, representation).await
+}
+
+/// The realm's client scopes, by name.
+pub(super) async fn scope_ids_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+) -> Result<HashMap<String, Uuid>, TxError> {
+    let scopes = tx
+        .list(CLIENT_SCOPES, doc! { "org_id": uuid(org_id) })
+        .await?;
+    let ids = scopes
+        .iter()
+        .map(|scope| Ok((scope.text("name")?, scope.uuid("_id")?)));
+    Ok(ids.collect::<Result<_, Error>>()?)
+}
+
+/// Give the realm the built-in client scopes, or those it has their mappers,
+/// unless it was done.
+pub(super) async fn seed_client_scopes_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    builtins: &[BuiltinScope],
+) -> Result<(), TxError> {
+    let own = doc! { "_id": uuid(org_id) };
+    let settings = tx
+        .list_projected(REALM_SETTINGS, own, scopes_seeded_projection())
+        .await?;
+    let (scopes, mappers) = scopes_seeded(settings.first())?;
+    if mappers {
+        return Ok(());
+    }
+    update_realm_settings(tx, org_id, all_scopes_seeded(), None).await?;
+    let org = org_id.to_string();
+    for scope in builtins {
+        let value = [org.as_str(), scope.name];
+        let owner = scope_name_value(&value).owner_in(tx).await?;
+        let scope_id = match owner {
+            // The realm got its scopes before they had mappers.
+            Some(owner) if scopes => Uuid::parse_str(&owner)
+                .map_err(|_| Error::Database("the owner of a unique client_scope".into()))?,
+            None if !scopes => {
+                let scope_id = Uuid::now_v7();
+                insert_scope_in(tx, org_id, scope_id, scope.name, &scope.representation).await?;
+                if let Some(optional) = scope.optional {
+                    let default = default_scope(org_id, scope_id, optional);
+                    let id = default_scope_id(org_id, scope_id);
+                    tx.put(REALM_DEFAULT_SCOPES, &id, default).await?;
+                }
+                scope_id
+            }
+            _ => continue,
+        };
+        let container = MapperContainer::Scope(scope_id);
+        keycloak_tokens::insert_missing_mappers(tx, org_id, &container, &scope.mappers).await?;
+    }
+    Ok(())
+}
+
+/// As [`MongoKeycloakStore::link_service_accounts`], within a plan. Before the
+/// part that seeds the realm: one stopped halfway starts again.
+pub(super) async fn link_service_accounts_in_tx(tx: &mut Tx, org_id: Uuid) -> Result<(), TxError> {
+    let own = doc! { "_id": uuid(org_id) };
+    let settings = tx
+        .list_projected(REALM_SETTINGS, own, scopes_seeded_projection())
+        .await?;
+    if scopes_seeded(settings.first())? != (true, false) {
+        return Ok(());
+    }
+    let clients = tx
+        .list(OAUTH_CLIENTS, doc! { "org_id": uuid(org_id) })
+        .await?;
+    for client_id in with_service_account(&clients)? {
+        tx.part();
+        link_service_account_scope(tx, org_id, &[client_id]).await?;
+    }
+    Ok(())
+}
+
+/// The clients that got their scopes already and have a service account.
+fn with_service_account(clients: &[Document]) -> Result<Vec<String>, Error> {
+    let mut ids = Vec::new();
+    for client in clients {
+        if keycloak_tokens::has_own_scopes(client)? && keycloak_tokens::has_service_account(client)?
+        {
+            ids.push(client.text("_id")?);
+        }
+    }
+    Ok(ids)
+}
+
+async fn link_service_account_scope(
+    tx: &mut Tx,
+    org_id: Uuid,
+    client_ids: &[String],
+) -> Result<(), TxError> {
+    let org = org_id.to_string();
+    let name = [org.as_str(), keycloak_tokens::SERVICE_ACCOUNT_SCOPE];
+    let Some(owner) = scope_name_value(&name).owner_in(tx).await? else {
+        return Ok(());
+    };
+    let scope_id = Uuid::parse_str(&owner)
+        .map_err(|_| Error::Database("the owner of a unique client_scope".into()))?;
+    if !tx.touch(CLIENT_SCOPES, uuid(scope_id)).await? {
+        return Ok(());
+    }
+    for client_id in client_ids {
+        let id = client_scope_link_id(client_id, scope_id);
+        let linked = tx.find(CLIENT_SCOPE_LINKS, doc! { "_id": &id }).await?;
+        // A client deleted since is not given one.
+        if linked.is_none() && tx.touch(OAUTH_CLIENTS, client_id.as_str()).await? {
+            let link = client_scope_link(org_id, client_id, scope_id, false);
+            tx.insert_missing(CLIENT_SCOPE_LINKS, link).await?;
         }
     }
     Ok(())
 }
 
-/// Link a client's scopes by name inside `tx` and mark `client_scopes_initialized = true`.
-pub(super) async fn write_client_scopes_in_tx(
+/// What the scopes of a client, or of the realm's new clients, are to be:
+/// written in two steps, so that no client has a scope as it was with what it
+/// gets, nor one it loses as it is to be.
+pub(super) struct ScopeLinks {
+    collection: &'static str,
+    /// Which documents are those of the client or realm.
+    own: Document,
+    wanted: Vec<Document>,
+}
+
+impl ScopeLinks {
+    pub(super) fn of_client(org_id: Uuid, client_id: &str, scopes: &[(Uuid, bool)]) -> Self {
+        let scopes = scopes.iter();
+        Self {
+            collection: CLIENT_SCOPE_LINKS,
+            own: doc! { "org_id": uuid(org_id), "client_id": client_id },
+            wanted: scopes
+                .map(|&(id, optional)| client_scope_link(org_id, client_id, id, optional))
+                .collect(),
+        }
+    }
+
+    pub(super) fn of_realm(org_id: Uuid, scopes: &[(Uuid, bool)]) -> Self {
+        let scopes = scopes.iter();
+        Self {
+            collection: REALM_DEFAULT_SCOPES,
+            own: doc! { "org_id": uuid(org_id) },
+            wanted: scopes
+                .map(|&(id, optional)| default_scope(org_id, id, optional))
+                .collect(),
+        }
+    }
+
+    /// Take away what is not wanted, and make optional what is to be.
+    pub(super) async fn narrow(&self, tx: &mut Tx) -> Result<(), TxError> {
+        for present in tx.list(self.collection, self.own.clone()).await? {
+            let id = present.text("_id")?;
+            let wanted = self
+                .wanted
+                .iter()
+                .find(|w| w.get("_id") == present.get("_id"));
+            match wanted {
+                None => {
+                    tx.delete(self.collection, doc! { "_id": &id }).await?;
+                }
+                Some(wanted) if wanted.flag("optional")? && !present.flag("optional")? => {
+                    tx.put(self.collection, &id, wanted.clone()).await?;
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Add the rest, once the scopes are as they are to be.
+    pub(super) async fn complete(&self, tx: &mut Tx) -> Result<(), TxError> {
+        for wanted in &self.wanted {
+            let id = wanted.text("_id")?;
+            let present = tx.find(self.collection, doc! { "_id": &id }).await?;
+            let present = present.map(|link| link.flag("optional")).transpose()?;
+            if present != Some(wanted.flag("optional")?) {
+                tx.put(self.collection, &id, wanted.clone()).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Mark a client as having scopes of its own, whichever they are.
+pub(super) async fn has_own_scopes_in_tx(tx: &mut Tx, client_id: &str) -> Result<(), TxError> {
+    let own = doc! { "$set": { "client_scopes_initialized": true } };
+    tx.update(OAUTH_CLIENTS, client_id, own).await?;
+    Ok(())
+}
+
+/// Take away the roles in `parent_id` that are not in `children`.
+pub(super) async fn narrow_role_composites_in_tx(
     tx: &mut Tx,
     org_id: Uuid,
-    client_id: &str,
-    scopes: &hekatekey_identity::keycloak_contents::ScopeNames,
+    parent_id: Uuid,
+    children: &[Uuid],
 ) -> Result<(), TxError> {
-    tx.update(
-        OAUTH_CLIENTS,
-        client_id,
-        doc! { "$set": { "client_scopes_initialized": true } },
-    )
-    .await?;
-    let all = tx
-        .list(CLIENT_SCOPES, doc! { "org_id": uuid(org_id) })
-        .await?;
-    let by_name: HashMap<String, Uuid> = all
-        .iter()
-        .map(|d| Ok((d.text("name")?, d.uuid("_id")?)))
-        .collect::<Result<_, Error>>()?;
-    for (names, optional) in [(&scopes.default, false), (&scopes.optional, true)] {
-        for name in names {
-            if let Some(&scope_id) = by_name.get(name) {
-                let id = client_scope_link_id(client_id, scope_id);
-                if tx
-                    .find(CLIENT_SCOPE_LINKS, doc! { "_id": &id })
-                    .await?
-                    .is_none()
-                {
-                    tx.insert_missing(
-                        CLIENT_SCOPE_LINKS,
-                        doc! {
-                            "_id": &id,
-                            "org_id": uuid(org_id),
-                            "client_id": client_id,
-                            "scope_id": uuid(scope_id),
-                            "optional": optional,
-                        },
-                    )
-                    .await?;
-                }
-            }
+    let own = doc! { "org_id": uuid(org_id), "parent_id": uuid(parent_id) };
+    for composite in tx.list(KEYCLOAK_ROLE_COMPOSITES, own).await? {
+        if !children.contains(&composite.uuid("child_id")?) {
+            let id = composite.text("_id")?;
+            tx.delete(KEYCLOAK_ROLE_COMPOSITES, doc! { "_id": id })
+                .await?;
         }
     }
     Ok(())
@@ -1439,38 +1632,11 @@ impl MongoKeycloakStore {
     /// Give the clients that got their scopes before `service_account` had
     /// mappers, and have a service account, that scope.
     async fn link_service_accounts(&self, org_id: Uuid) -> Result<(), Error> {
-        let org = org_id.to_string();
-        let name = [org.as_str(), keycloak_tokens::SERVICE_ACCOUNT_SCOPE];
         let own = doc! { "org_id": uuid(org_id) };
         let clients = self.db.list(OAUTH_CLIENTS, own).await?;
-        let mut ids = Vec::new();
-        for client in &clients {
-            if keycloak_tokens::has_own_scopes(client)?
-                && keycloak_tokens::has_service_account(client)?
-            {
-                ids.push(client.text("_id")?);
-            }
-        }
-        for part in ids.chunks(LINKED_BATCH) {
+        for part in with_service_account(&clients)?.chunks(LINKED_BATCH) {
             transaction!(&self.db, |tx| {
-                let Some(owner) = scope_name_value(&name).owner_in(tx).await? else {
-                    return Ok(());
-                };
-                let scope_id = Uuid::parse_str(&owner)
-                    .map_err(|_| Error::Database("the owner of a unique client_scope".into()))?;
-                if !tx.touch(CLIENT_SCOPES, uuid(scope_id)).await? {
-                    return Ok(());
-                }
-                for client_id in part {
-                    let id = client_scope_link_id(client_id, scope_id);
-                    let linked = tx.find(CLIENT_SCOPE_LINKS, doc! { "_id": &id }).await?;
-                    // A client deleted since is not given one.
-                    if linked.is_none() && tx.touch(OAUTH_CLIENTS, client_id.as_str()).await? {
-                        let link = client_scope_link(org_id, client_id, scope_id, false);
-                        tx.insert_missing(CLIENT_SCOPE_LINKS, link).await?;
-                    }
-                }
-                Ok(())
+                link_service_account_scope(tx, org_id, part).await
             })?;
         }
         Ok(())
@@ -1793,84 +1959,9 @@ impl KeycloakStore for MongoKeycloakStore {
             (true, false) => self.link_service_accounts(org_id).await?,
             (false, false) => {}
         }
-        let ids: Vec<Uuid> = (0..builtins.len()).map(|_| Uuid::now_v7()).collect();
-        let encoded: Vec<String> = builtins
-            .iter()
-            .map(|scope| json(&scope.representation))
-            .collect::<Result<_, _>>()?;
         transaction!(&self.db, |tx| {
             require_org(tx, org_id).await?;
-            let settings = tx
-                .list_projected(
-                    REALM_SETTINGS,
-                    doc! { "_id": uuid(org_id) },
-                    scopes_seeded_projection(),
-                )
-                .await?;
-            let (scopes, mappers) = scopes_seeded(settings.first())?;
-            if mappers {
-                return Ok(());
-            }
-            let seeded = doc! { "client_scopes_seeded": true, "client_scope_mappers_seeded": true };
-            update_realm_settings(tx, org_id, seeded, None).await?;
-            let org = org_id.to_string();
-            let at = micros(now());
-            for ((scope, &new_id), rep) in builtins.iter().zip(&ids).zip(&encoded) {
-                let val = [org.as_str(), scope.name];
-                let unique = scope_name_value(&val);
-                let owner = unique.owner_in(tx).await?;
-                if scopes {
-                    // The realm got its scopes before they had mappers.
-                    if let Some(owner) = owner {
-                        let scope_id = Uuid::parse_str(&owner).map_err(|_| {
-                            Error::Database("the owner of a unique client_scope".into())
-                        })?;
-                        let container = MapperContainer::Scope(scope_id);
-                        keycloak_tokens::insert_missing_mappers(
-                            tx,
-                            org_id,
-                            &container,
-                            &scope.mappers,
-                        )
-                        .await?;
-                    }
-                    continue;
-                }
-                if owner.is_some() {
-                    continue;
-                }
-                claim_or_race(&unique, tx, &new_id.to_string()).await?;
-                tx.insert_missing(
-                    CLIENT_SCOPES,
-                    doc! {
-                        "_id": uuid(new_id),
-                        "org_id": uuid(org_id),
-                        "name": scope.name,
-                        "representation": rep,
-                        "instance_id": uuid(Uuid::new_v4()),
-                        "created_at": at,
-                    },
-                )
-                .await?;
-                let container = MapperContainer::Scope(new_id);
-                keycloak_tokens::insert_missing_mappers(tx, org_id, &container, &scope.mappers)
-                    .await?;
-                if let Some(optional) = scope.optional {
-                    let id = default_scope_id(org_id, new_id);
-                    tx.put(
-                        REALM_DEFAULT_SCOPES,
-                        &id,
-                        doc! {
-                            "_id": &id,
-                            "org_id": uuid(org_id),
-                            "scope_id": uuid(new_id),
-                            "optional": optional,
-                        },
-                    )
-                    .await?;
-                }
-            }
-            Ok(())
+            seed_client_scopes_in_tx(tx, org_id, builtins).await
         })
     }
 

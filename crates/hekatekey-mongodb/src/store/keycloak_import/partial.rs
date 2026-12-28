@@ -6,7 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use hekatekey_core::Error;
-use hekatekey_identity::keycloak_admin_roles::{broker_client_id, realm_management_client_id};
+use hekatekey_identity::client_scope;
+use hekatekey_identity::keycloak_admin_roles::realm_management_client_id;
 use hekatekey_identity::keycloak_contents::partial::ResourceType;
 use hekatekey_identity::keycloak_import::{
     ImportPlan, ImportRun, ImportSummary, PartialRun, PlannedUser, Severity,
@@ -20,10 +21,11 @@ use mongodb::bson::{doc, Bson, Document};
 use uuid::Uuid;
 
 use super::{
-    admin_grants_in_tx, changed_meanwhile, finding, lock_import, planned_or_raced,
-    relied_on_elsewhere_in_tx, secret_hashes, stands_in_the_way, too_large, write_client,
-    write_groups, write_order, write_roles, write_saml_client, write_service_account, write_user,
-    Ended, RoleIds, ServiceAccountCtx, UserWriteCtx, IN_BATCH,
+    admin_grants_in_tx, changed_meanwhile, clients_and_roles, finding, lock_import,
+    planned_or_raced, relied_on_elsewhere_in_tx, secret_hashes, stands_in_the_way, too_large,
+    write_client, write_client_claims, write_groups, write_order, write_role_composites,
+    write_roles, write_saml_client, write_service_account, write_user, ClientsAndRoles, Ended,
+    RoleIds, ServiceAccountCtx, UserWriteCtx, IN_BATCH,
 };
 use crate::db::Db;
 use crate::plan::Applied;
@@ -37,8 +39,7 @@ use crate::store::{
     KEYCLOAK_ROLE_COMPOSITES, KEYCLOAK_ROLE_MAPPINGS, LOCKOUTS, LOGOUT_PARTICIPANTS, MEMBERSHIPS,
     MEMBER_REQUIRED_ACTIONS, MFA, MFA_CHALLENGES, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES,
     ORGANIZATIONS, PASSWORD_RESETS, PUSHED_REQUESTS, REFRESH_FAMILIES, REFRESH_TOKENS, SAML_LINKS,
-    SAML_SERVICE_PROVIDERS, SCIM_USERS, SESSIONS, SESSION_ACTIVITY, USERS, USER_ATTRIBUTES,
-    WEBAUTHN_CHALLENGES,
+    SCIM_USERS, SESSIONS, SESSION_ACTIVITY, USERS, USER_ATTRIBUTES, WEBAUTHN_CHALLENGES,
 };
 use crate::transaction;
 use crate::tx::{backoff, Tx, TxError, MAX_ATTEMPTS};
@@ -218,6 +219,11 @@ async fn write(tx: &mut Tx, ctx: &mut PartialWriteCtx<'_>) -> Result<(), TxError
         .iter()
         .map(|(name, id)| (name.as_str(), id.clone()))
         .collect();
+    // Also makes them where nobody has asked for them yet.
+    keycloak::link_service_accounts_in_tx(tx, org_id).await?;
+    tx.part();
+    keycloak::seed_client_scopes_in_tx(tx, org_id, &client_scope::builtins()).await?;
+    let scopes = keycloak::scope_ids_in_tx(tx, org_id).await?;
     for client in &ctx.plan.clients {
         tx.part();
         let made = write_client(
@@ -231,6 +237,10 @@ async fn write(tx: &mut Tx, ctx: &mut PartialWriteCtx<'_>) -> Result<(), TxError
         )
         .await?;
         if let Some(id) = made {
+            let links = write_client_claims(tx, org_id, client, &id, &scopes, ctx.summary).await?;
+            if let Some(links) = links {
+                links.complete(tx).await?;
+            }
             let name = client.keycloak_client_id.as_str();
             written(ctx.summary, ResourceType::Client, name, client_uuid(&id));
             clients.insert(name, id);
@@ -270,6 +280,7 @@ async fn write(tx: &mut Tx, ctx: &mut PartialWriteCtx<'_>) -> Result<(), TxError
     }
     let known = RoleIds(ctx.there.roles.clone());
     let roles = write_roles(tx, org_id, ctx.plan, &clients, known, ctx.summary).await?;
+    write_role_composites(tx, org_id, ctx.plan, &clients, &roles).await?;
     for role in &ctx.plan.roles {
         let client = role.client.as_deref().and_then(|c| clients.get(c));
         let id = roles.get(client.map(String::as_str), &role.name);
@@ -360,33 +371,8 @@ impl There {
     async fn load(tx: &mut Tx, org_id: Uuid) -> Result<Self, TxError> {
         let admin_roles = keycloak::seed_realm_management_in_tx(tx, org_id).await?;
         let org_b = uuid(org_id);
-        let broker_id = broker_client_id(org_id);
-        let mut clients: BTreeMap<String, String> = BTreeMap::new();
-        for doc in tx.list(OAUTH_CLIENTS, doc! { "org_id": &org_b }).await? {
-            let cid = doc.text("_id")?;
-            if cid == broker_id {
-                continue;
-            }
-            let kc_name = doc
-                .opt_text("keycloak_client_id")?
-                .unwrap_or_else(|| cid.clone());
-            clients.insert(kc_name, cid);
-        }
-        for doc in tx
-            .list(SAML_SERVICE_PROVIDERS, doc! { "org_id": &org_b })
-            .await?
-        {
-            let id = doc.uuid("_id")?;
-            clients.insert(doc.text("entity_id")?, format!("saml:{id}"));
-        }
-
-        let mut roles: BTreeMap<(Option<String>, String), Uuid> = BTreeMap::new();
-        for doc in tx.list(KEYCLOAK_ROLES, doc! { "org_id": &org_b }).await? {
-            roles.insert(
-                (doc.opt_text("client_id")?, doc.text("name")?),
-                doc.uuid("_id")?,
-            );
-        }
+        let ClientsAndRoles { clients, roles } = clients_and_roles(tx, org_id).await?;
+        let mut roles = roles.0;
         roles.extend(RoleIds::of_client(&realm_management_client_id(org_id), admin_roles).0);
 
         let group_docs = tx.list(GROUPS, doc! { "org_id": &org_b }).await?;

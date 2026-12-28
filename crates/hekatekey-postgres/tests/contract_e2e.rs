@@ -18,7 +18,7 @@ use hekatekey_storage_contract::passkeys::PasskeyStores;
 use hekatekey_storage_contract::saml::{SamlSessionStores, SamlStores};
 use hekatekey_storage_contract::webauthn::WebAuthnStores;
 use hekatekey_storage_contract::{
-    DirectoryStores, MemberNameStores, RequiredActionStores, SsfStores, Stores,
+    DirectoryStores, ImportStores, MemberNameStores, RequiredActionStores, SsfStores, Stores,
 };
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
@@ -108,6 +108,15 @@ async fn open_required_actions() -> Option<(RequiredActionStores, TestDb)> {
         scim: storage.scim,
         required_actions: storage.required_actions.expect("PostgreSQL has them"),
         oidc: storage.oidc,
+    };
+    Some((stores, db))
+}
+
+async fn open_keycloak_import() -> Option<(ImportStores, TestDb)> {
+    let (storage, db) = scratch().await?;
+    let stores = ImportStores {
+        importer: storage.keycloak_importer.expect("PostgreSQL has one"),
+        keycloak: storage.keycloak.expect("PostgreSQL has it"),
     };
     Some((stores, db))
 }
@@ -236,6 +245,7 @@ hekatekey_storage_contract::directory_contract!(open_directories);
 hekatekey_storage_contract::required_action_contract!(open_required_actions);
 hekatekey_storage_contract::installation_contract!(open_installation);
 hekatekey_storage_contract::keycloak_contract!(open);
+hekatekey_storage_contract::keycloak_import_contract!(open_keycloak_import);
 hekatekey_storage_contract::logout_contract!(open_logout);
 hekatekey_storage_contract::keycloak_session_contract!(open_keycloak_sessions);
 hekatekey_storage_contract::operator_contract!(open_operator);

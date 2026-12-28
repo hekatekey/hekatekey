@@ -1,7 +1,7 @@
 //! Imports that do not fit in one transaction, and what a partial import does
 //! with what it replaces.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
@@ -16,7 +16,7 @@ use hekatekey_identity::keycloak_import::{
     parse_realm_export, plan_import, ImportOptions, ImportPlan, ImportRun, ImportSummary,
     KeycloakImporter, NewRealm, PartialRun, Replaced, Severity, TotpSeeds,
 };
-use hekatekey_identity::keycloak_storage::KeycloakStore;
+use hekatekey_identity::keycloak_storage::{KeycloakStore, RoleName};
 use hekatekey_identity::mfa::{generate_current_totp_code, MfaStore};
 use hekatekey_identity::oauth_client::{
     ClientSource, NewOAuthClient, OAuthClientStore, RegistrationPolicy,
@@ -287,7 +287,10 @@ async fn an_import_that_is_cut_off_is_never_seen_and_is_deleted_later() {
     let email = "user1@cut.test";
     orgs.upsert_user(known, Some(email), None).await.unwrap();
 
-    let plan = plan_of(&realm("cut", 0..400));
+    let mut wanted = realm("cut", 0..400);
+    wanted["clients"][0]["fullScopeAllowed"] = false.into();
+    wanted["scopeMappings"] = json!([{ "client": "web", "roles": ["reader"] }]);
+    let plan = plan_of(&wanted);
     let (db, sent) = test.instance_named("cut-off").await;
     let of_import = plan.clone();
     let importing = tokio::spawn(async move { import(&db, &of_import, &plain()).await });
@@ -295,7 +298,10 @@ async fn an_import_that_is_cut_off_is_never_seen_and_is_deleted_later() {
     importing.abort();
     assert!(importing.await.unwrap_err().is_cancelled());
 
-    assert!(count(&test.db, "users", doc! {}).await > 1);
+    for collection in ["users", "protocol_mappers"] {
+        assert!(count(&test.db, collection, doc! {}).await > 1);
+    }
+    assert_eq!(count(&test.db, "scope_mappings", doc! {}).await, 1);
     assert_eq!(count(&test.db, "organizations", doc! {}).await, 0);
     assert!(oidc.organization_by_slug("cut").await.unwrap().is_none());
     assert_eq!(count(&test.db, "work", doc! { "kind": "import" }).await, 1);
@@ -876,5 +882,152 @@ async fn large_authorization_settings_that_fail_midway_change_nothing() {
     let later = Utc::now() + Duration::minutes(15);
     work::finish_due(&test.db, later).await.unwrap();
     assert_eq!(count(&test.db, "authz_resources", doc! {}).await, 2);
+    test.drop().await;
+}
+
+/// Two clients and two client scopes, as a realm has them `before` an import
+/// and after it, and so much besides that no two of the steps in which they
+/// are written share a transaction.
+fn restricting(name: &str, before: bool) -> Value {
+    let mapper = |name: &str| {
+        json!({
+            "name": name, "protocol": "openid-connect",
+            "protocolMapper": "oidc-hardcoded-claim-mapper",
+            "config": { "claim.name": name, "claim.value": "x", "jsonType.label": "String" }
+        })
+    };
+    let scope = |name: String, mappers: Vec<Value>| json!({ "name": name, "protocol": "openid-connect", "protocolMappers": mappers });
+    let client = |name: String, full: bool, scopes: Value, mappers: Vec<Value>| {
+        json!({
+            "clientId": name, "enabled": true, "publicClient": true,
+            "protocol": "openid-connect", "redirectUris": ["https://app.example.com/cb"],
+            "fullScopeAllowed": full, "defaultClientScopes": scopes,
+            "optionalClientScopes": [], "protocolMappers": mappers,
+        })
+    };
+    let age = if before { "old" } else { "new" };
+    // Both roles are there before; only who may show them changes.
+    let mut roles = vec![
+        json!({ "name": "old" }),
+        json!({ "name": "new" }),
+        json!({ "name": "both" }),
+        json!({ "name": "wide", "composite": true, "composites": { "realm": [age] } }),
+    ];
+    let mut scopes = vec![
+        scope("gate".into(), vec![mapper(age)]),
+        scope("side".into(), vec![mapper(age)]),
+    ];
+    let linked = if before { "side" } else { "gate" };
+    let mut clients = vec![
+        client("web".into(), before, json!([linked]), vec![mapper(age)]),
+        client("narrow".into(), false, json!([linked]), vec![mapper(age)]),
+    ];
+    if !before {
+        roles.extend((0..200).map(|n| json!({ "name": format!("role{n}") })));
+        let mappers = || (0..5).map(|n| mapper(&format!("m{n}"))).collect::<Vec<_>>();
+        scopes.extend((0..70).map(|n| scope(format!("scope{n}"), mappers())));
+        clients.extend((0..100).map(|n| client(format!("client{n}"), true, json!([]), mappers())));
+    }
+    json!({
+        "realm": name,
+        "enabled": true,
+        "roles": { "realm": roles },
+        "clientScopes": scopes,
+        "clients": clients,
+        "scopeMappings": [
+            { "client": "web", "roles": [age, "both"] },
+            { "client": "narrow", "roles": [age, "both"] },
+            { "clientScope": "gate", "roles": [age] },
+            // What only the clients that lose it are not to have.
+            { "clientScope": "side", "roles": if before { json!(["both"]) } else { json!(["wide", "both"]) } },
+        ],
+    })
+}
+
+/// What the tokens of a client may show: each role, and each mapper with who
+/// it is for. `None` is every role.
+#[derive(Clone, Debug, PartialEq)]
+struct Shown {
+    roles: Option<BTreeSet<String>>,
+    mappers: BTreeSet<String>,
+}
+
+impl Shown {
+    async fn by(kc: &MongoKeycloakStore, org_id: Uuid, name: &str) -> Self {
+        let id = kc.hekatekey_client_id(org_id, name).await.unwrap().unwrap();
+        let found = kc.token_configuration(org_id, &id).await.unwrap();
+        let names = |roles: &[RoleName]| -> BTreeSet<String> {
+            roles.iter().map(|role| role.name.clone()).collect()
+        };
+        let mut roles = names(&found.roles);
+        let mut mappers: BTreeSet<String> = found.mappers.iter().map(|m| m.name.clone()).collect();
+        for scope in &found.scopes {
+            let of_scope = names(&scope.roles);
+            let for_whom = format!("{of_scope:?}");
+            let named = scope.mappers.iter();
+            mappers.extend(named.map(|m| format!("{}/{} for {for_whom}", scope.name, m.name)));
+            roles.extend(of_scope);
+        }
+        Shown {
+            roles: found.restricted.then_some(roles),
+            mappers,
+        }
+    }
+
+    fn is_within(&self, other: &Shown) -> bool {
+        let roles = match (&self.roles, &other.roles) {
+            (_, None) => true,
+            (None, Some(_)) => false,
+            (Some(own), Some(other)) => own.is_subset(other),
+        };
+        roles && self.mappers.is_subset(&other.mappers)
+    }
+}
+
+/// Wherever an import stops, a client shows no more than it did before or than
+/// the export lets it; and the next import does the rest.
+#[tokio::test]
+async fn an_import_cut_off_anywhere_leaves_no_client_with_more() {
+    let Some(test) = migrated().await else { return };
+    let kc = MongoKeycloakStore::new(test.db.clone());
+    let importer = MongoKeycloakImporter::new(test.db.clone());
+    let policy = policy();
+    let mut cuts = 0;
+    loop {
+        let name = format!("cut{cuts}");
+        let first = import(&test.db, &plan_of(&restricting(&name, true)), &plain()).await;
+        let org_id = first.org_id;
+        let clients = ["web", "narrow"];
+        let mut before = Vec::new();
+        for client in clients {
+            before.push(Shown::by(&kc, org_id, client).await);
+        }
+        assert_eq!(before[0].roles, None);
+
+        let plan = plan_of(&restricting(&name, false));
+        let broken = doc! { "failCommands": ["commitTransaction"], "errorCode": 8000 };
+        let fault = test.fail_after(cuts, broken).await;
+        let cut_off = importer.import(&plan, &policy, &plain()).await.is_err();
+        fault.clear().await;
+        let mut left = Vec::new();
+        for client in clients {
+            left.push(Shown::by(&kc, org_id, client).await);
+        }
+        import(&test.db, &plan, &plain()).await;
+        for ((client, before), left) in clients.iter().zip(before).zip(left) {
+            let after = Shown::by(&kc, org_id, client).await;
+            let roles = ["both", "new"].map(str::to_string);
+            assert_eq!(after.roles, Some(BTreeSet::from(roles)), "{client}");
+            assert!(
+                left.is_within(&before) || left.is_within(&after),
+                "{client} after {cuts} commits: {left:#?}\nbefore: {before:#?}\nafter: {after:#?}"
+            );
+        }
+        if !cut_off {
+            break;
+        }
+        cuts += 1;
+    }
+    assert!(cuts >= 5, "{cuts} transactions");
     test.drop().await;
 }
