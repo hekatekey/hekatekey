@@ -1,0 +1,767 @@
+use std::collections::{HashMap, HashSet};
+
+use hekatekey_core::Error;
+use hekatekey_identity::keycloak_storage::{BuiltinScope, ClientScopeRow, MapperContainer};
+use hekatekey_identity::protocol_mapper::{check_count, validate, ProtocolMapper};
+use uuid::Uuid;
+
+use super::super::oauth_client::client_key;
+use super::super::{
+    from_json, in_live_org, lost_race, org_key, org_pk, query_org, to_json, MAX_RACES,
+};
+use super::DynamoKeycloakStore;
+use crate::item::{Item, REVISION};
+use crate::key::{hashed, Key};
+use crate::tx::{backoff, Expr, Tx, MAX_ACTIONS};
+use crate::unique::Unique;
+
+fn scope_key(org_id: Uuid, scope_id: Uuid) -> Key {
+    Key::new(org_pk(org_id), format!("KC#SCOPE#{scope_id}"))
+}
+
+fn scope_pointer_key(scope_id: Uuid) -> Key {
+    Key::meta(format!("KCSCOPE#{scope_id}"))
+}
+
+fn seeded_key(org_id: Uuid) -> Key {
+    Key::new(org_pk(org_id), "KC#SCOPES_SEEDED")
+}
+
+fn default_scope_key(org_id: Uuid, scope_id: Uuid) -> Key {
+    Key::new(org_pk(org_id), format!("KC#DEFAULT_SCOPE#{scope_id}"))
+}
+
+fn client_link_prefix(client_id: &str) -> String {
+    format!("KC#CLIENT_SCOPE#{}#SCOPE#", hashed(&[client_id]))
+}
+
+fn client_link_key(org_id: Uuid, client_id: &str, scope_id: Uuid) -> Key {
+    Key::new(
+        org_pk(org_id),
+        format!("{}{scope_id}", client_link_prefix(client_id)),
+    )
+}
+
+fn container_identity(container: &MapperContainer) -> (&'static str, String) {
+    match container {
+        MapperContainer::Scope(scope_id) => ("scope", scope_id.to_string()),
+        MapperContainer::Client(client_id) => ("client", client_id.clone()),
+    }
+}
+
+fn mapper_prefix(container: &MapperContainer) -> String {
+    let (kind, id) = container_identity(container);
+    format!("KC#MAP#{}#N#", hashed(&[kind, &id]))
+}
+
+fn mapper_key(org_id: Uuid, container: &MapperContainer, name: &str) -> Key {
+    Key::new(
+        org_pk(org_id),
+        format!("{}{}", mapper_prefix(container), hashed(&[name])),
+    )
+}
+
+fn scope_item(scope: &ClientScopeRow, org_id: Uuid) -> Result<Item, Error> {
+    Ok(
+        Item::new(scope_key(org_id, scope.scope_id), "keycloak_client_scope")
+            .with("org_id", org_id)
+            .with("scope_id", scope.scope_id)
+            .with("name", scope.name.as_str())
+            .with("representation", &scope.representation)
+            .with("mg", 1_i64),
+    )
+}
+
+fn scope_from(item: &Item) -> Result<ClientScopeRow, Error> {
+    Ok(ClientScopeRow {
+        scope_id: item.uuid("scope_id")?,
+        name: item.str("name")?.to_string(),
+        representation: item.json("representation")?,
+    })
+}
+
+fn scope_name<'a>(value: &'a [&'a str; 2]) -> Unique<'a> {
+    Unique {
+        kind: "KC_SCOPE_NAME",
+        value,
+    }
+}
+
+fn no_scope(scope_id: Uuid) -> Error {
+    Error::not_found("ClientScope", scope_id.to_string())
+}
+
+fn no_client(client_id: &str) -> Error {
+    Error::not_found("Client", client_id.to_string())
+}
+
+fn validate_mappers(mappers: &[ProtocolMapper]) -> Result<(), Error> {
+    check_count(mappers.len()).map_err(Error::bad_request)?;
+    let mut names = HashSet::new();
+    let mut ids = HashSet::new();
+    for mapper in mappers {
+        validate(mapper).map_err(Error::bad_request)?;
+        if !names.insert(&mapper.name) || !ids.insert(mapper.id) {
+            return Err(Error::bad_request(
+                "protocol mapper names and ids must be unique in a container",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn mapper_item(
+    org_id: Uuid,
+    container: &MapperContainer,
+    mapper: &ProtocolMapper,
+    generation: i64,
+) -> Result<Item, Error> {
+    let (kind, container_id) = container_identity(container);
+    Ok(Item::new(
+        mapper_key(org_id, container, &mapper.name),
+        "keycloak_protocol_mapper",
+    )
+    .with("org_id", org_id)
+    .with("container_kind", kind)
+    .with("container_id", container_id)
+    .with("mg", generation)
+    .with("mapper", &to_json(mapper)?))
+}
+
+fn mapper_from(item: &Item) -> Result<ProtocolMapper, Error> {
+    from_json(item, "mapper")
+}
+
+fn bump() -> Expr {
+    Expr::new("SET v = v + :one").value(":one", 1)
+}
+
+impl DynamoKeycloakStore {
+    pub async fn client_scopes(&self, org_id: Uuid) -> Result<Vec<ClientScopeRow>, Error> {
+        let items = query_org(&self.table, org_id, "KC#SCOPE#").await?;
+        let mut scopes = items
+            .iter()
+            .map(scope_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        scopes.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then_with(|| a.scope_id.cmp(&b.scope_id))
+        });
+        Ok(scopes)
+    }
+
+    pub async fn create_client_scope(
+        &self,
+        org_id: Uuid,
+        scope: &ClientScopeRow,
+        mappers: &[ProtocolMapper],
+    ) -> Result<bool, Error> {
+        validate_mappers(mappers)?;
+        let owner = scope.scope_id.to_string();
+        let org = org_id.to_string();
+        let value = [org.as_str(), scope.name.as_str()];
+        let unique = scope_name(&value);
+        let mut tx = Tx::new();
+        let scope_put = tx.put(
+            &self.table,
+            scope_item(scope, org_id)?,
+            Some(Expr::absent()),
+        );
+        let name = unique.claim(&self.table, &mut tx, &owner);
+        let pointer = tx.put(
+            &self.table,
+            Item::new(scope_pointer_key(scope.scope_id), "keycloak_scope_pointer")
+                .with("org_id", org_id),
+            Some(Expr::absent()),
+        );
+        tx.check(&self.table, org_key(org_id), Expr::live());
+        let container = MapperContainer::Scope(scope.scope_id);
+        for mapper in mappers {
+            tx.put(
+                &self.table,
+                mapper_item(org_id, &container, mapper, 1)?,
+                Some(Expr::absent()),
+            );
+        }
+        match self.table.commit(tx).await {
+            Ok(()) => Ok(true),
+            Err(e) if e.failed_at(scope_put) || e.failed_at(name) || e.failed_at(pointer) => {
+                Ok(false)
+            }
+            Err(e) => Err(e.unexpected("create Keycloak client scope")),
+        }
+    }
+
+    pub async fn update_client_scope(
+        &self,
+        org_id: Uuid,
+        scope: &ClientScopeRow,
+    ) -> Result<bool, Error> {
+        for attempt in 0..MAX_RACES {
+            let current = in_live_org(
+                &self.table,
+                self.table.get(scope_key(org_id, scope.scope_id)).await?,
+            )
+            .await?;
+            let Some(current) = current else {
+                return Ok(false);
+            };
+            let previous = scope_from(&current)?;
+            let revision = current.revision()?;
+            let generation = current.opt_int("mg")?.unwrap_or(0);
+            let item = scope_item(scope, org_id)?
+                .with(REVISION, revision + 1)
+                .with("mg", generation);
+            let owner = scope.scope_id.to_string();
+            let org = org_id.to_string();
+            let old_value = [org.as_str(), previous.name.as_str()];
+            let new_value = [org.as_str(), scope.name.as_str()];
+            let old_unique = scope_name(&old_value);
+            let new_unique = scope_name(&new_value);
+            let mut tx = Tx::new();
+            let put = tx.put(&self.table, item, Some(Expr::at_revision(revision)));
+            let mut claim = None;
+            if previous.name != scope.name {
+                claim = Some(new_unique.claim(&self.table, &mut tx, &owner));
+                old_unique.release(&self.table, &mut tx, &owner);
+            }
+            tx.check(&self.table, org_key(org_id), Expr::live());
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(true),
+                Err(e) if claim.is_some_and(|index| e.failed_at(index)) => return Ok(false),
+                Err(e) if e.failed_at(put) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("update Keycloak client scope")),
+            }
+        }
+        Err(lost_race("Keycloak client scope"))
+    }
+
+    pub async fn client_scope_in_use(&self, scope_id: Uuid) -> Result<bool, Error> {
+        let Some(pointer) = self.table.get(scope_pointer_key(scope_id)).await? else {
+            return Ok(false);
+        };
+        let org_id = pointer.uuid("org_id")?;
+        if in_live_org(
+            &self.table,
+            self.table.get(scope_key(org_id, scope_id)).await?,
+        )
+        .await?
+        .is_none()
+        {
+            return Ok(false);
+        }
+        let links = query_org(&self.table, org_id, "KC#CLIENT_SCOPE#").await?;
+        for link in links {
+            if link.uuid("scope_id")? == scope_id {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub async fn delete_client_scope(&self, org_id: Uuid, scope_id: Uuid) -> Result<(), Error> {
+        for attempt in 0..MAX_RACES {
+            let current = in_live_org(
+                &self.table,
+                self.table.get(scope_key(org_id, scope_id)).await?,
+            )
+            .await?;
+            let Some(current) = current else {
+                return Ok(());
+            };
+            let scope = scope_from(&current)?;
+            let container = MapperContainer::Scope(scope_id);
+            let mappers = query_org(&self.table, org_id, &mapper_prefix(&container)).await?;
+            let links = query_org(&self.table, org_id, "KC#CLIENT_SCOPE#").await?;
+            let links: Vec<_> = links
+                .into_iter()
+                .filter(|link| link.opt_uuid("scope_id").ok().flatten() == Some(scope_id))
+                .collect();
+            let default = self.table.get(default_scope_key(org_id, scope_id)).await?;
+            let actions = mappers.len() + links.len() + usize::from(default.is_some()) + 6;
+            if actions > MAX_ACTIONS {
+                return Err(Error::Database(
+                    "Keycloak client scope has too many dependent items for one deletion".into(),
+                ));
+            }
+            let owner = scope_id.to_string();
+            let org = org_id.to_string();
+            let value = [org.as_str(), scope.name.as_str()];
+            let unique = scope_name(&value);
+            let mut tx = Tx::new();
+            let deleted = tx.delete(
+                &self.table,
+                scope_key(org_id, scope_id),
+                Some(Expr::at_revision(current.revision()?)),
+            );
+            unique.release(&self.table, &mut tx, &owner);
+            tx.delete(&self.table, scope_pointer_key(scope_id), None);
+            tx.delete(&self.table, default_scope_key(org_id, scope_id), None);
+            for mapper in mappers {
+                tx.delete(&self.table, mapper.key()?, None);
+            }
+            for link in links {
+                tx.delete(&self.table, link.key()?, None);
+            }
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(()),
+                Err(e) if e.failed_at(deleted) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("delete Keycloak client scope")),
+            }
+        }
+        Err(lost_race("delete Keycloak client scope"))
+    }
+
+    pub async fn realm_default_scopes(&self, org_id: Uuid) -> Result<Vec<(Uuid, bool)>, Error> {
+        let items = query_org(&self.table, org_id, "KC#DEFAULT_SCOPE#").await?;
+        let mut scopes = items
+            .iter()
+            .map(|item| Ok((item.uuid("scope_id")?, item.flag("optional")?)))
+            .collect::<Result<Vec<_>, Error>>()?;
+        scopes.sort_unstable();
+        Ok(scopes)
+    }
+
+    pub async fn set_realm_default_scope(
+        &self,
+        org_id: Uuid,
+        scope_id: Uuid,
+        optional: bool,
+    ) -> Result<(), Error> {
+        let mut tx = Tx::new();
+        tx.check(&self.table, org_key(org_id), Expr::live());
+        let scope = tx.update(
+            &self.table,
+            scope_key(org_id, scope_id),
+            bump(),
+            Some(Expr::live()),
+        );
+        let item = Item::new(
+            default_scope_key(org_id, scope_id),
+            "keycloak_realm_default_scope",
+        )
+        .with("org_id", org_id)
+        .with("scope_id", scope_id)
+        .with("optional", optional);
+        tx.put(&self.table, item, None);
+        match self.table.commit(tx).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.failed_at(scope) => Err(no_scope(scope_id)),
+            Err(e) => Err(e.unexpected("set Keycloak realm default scope")),
+        }
+    }
+
+    pub async fn remove_realm_default_scope(
+        &self,
+        org_id: Uuid,
+        scope_id: Uuid,
+        optional: bool,
+    ) -> Result<(), Error> {
+        let condition = Expr::new("optional = :optional").value(":optional", optional);
+        let mut tx = Tx::new();
+        tx.delete(
+            &self.table,
+            default_scope_key(org_id, scope_id),
+            Some(condition),
+        );
+        match self.table.commit(tx).await {
+            Ok(()) | Err(crate::TxError::Condition(_)) => Ok(()),
+            Err(e) => Err(e.unexpected("remove Keycloak realm default scope")),
+        }
+    }
+}
+
+fn client_link_item(org_id: Uuid, client_id: &str, scope_id: Uuid, optional: bool) -> Item {
+    Item::new(
+        client_link_key(org_id, client_id, scope_id),
+        "keycloak_client_scope_link",
+    )
+    .with("org_id", org_id)
+    .with("client_id", client_id)
+    .with("scope_id", scope_id)
+    .with("optional", optional)
+}
+
+impl DynamoKeycloakStore {
+    async fn live_client(&self, org_id: Uuid, client_id: &str) -> Result<Option<Item>, Error> {
+        let client = self.table.get(client_key(client_id)).await?;
+        if client
+            .as_ref()
+            .is_none_or(|item| item.opt_uuid("org_id").ok().flatten() != Some(org_id))
+        {
+            return Ok(None);
+        }
+        in_live_org(&self.table, client).await
+    }
+
+    pub async fn client_scope_links(
+        &self,
+        org_id: Uuid,
+        client_id: &str,
+    ) -> Result<Vec<(Uuid, bool)>, Error> {
+        for attempt in 0..MAX_RACES {
+            let Some(client) = self.live_client(org_id, client_id).await? else {
+                return Ok(Vec::new());
+            };
+            if !client.flag("client_scopes_initialized")? {
+                let defaults = self.realm_default_scopes(org_id).await?;
+                let mut tx = Tx::new();
+                let initialize =
+                    Expr::new("SET v = v + :one, client_scopes_initialized = :initialized")
+                        .value(":one", 1)
+                        .value(":initialized", true);
+                let changed = tx.update(
+                    &self.table,
+                    client_key(client_id),
+                    initialize,
+                    Some(Expr::at_revision(client.revision()?)),
+                );
+                for (scope_id, optional) in defaults {
+                    tx.put(
+                        &self.table,
+                        client_link_item(org_id, client_id, scope_id, optional),
+                        Some(Expr::absent()),
+                    );
+                }
+                match self.table.commit(tx).await {
+                    Ok(()) => {}
+                    Err(e) if e.failed_at(changed) => {
+                        backoff(attempt).await;
+                        continue;
+                    }
+                    Err(e) => return Err(e.unexpected("initialize Keycloak client scopes")),
+                }
+            }
+            let items = query_org(&self.table, org_id, &client_link_prefix(client_id)).await?;
+            let mut links = items
+                .iter()
+                .map(|item| Ok((item.uuid("scope_id")?, item.flag("optional")?)))
+                .collect::<Result<Vec<_>, Error>>()?;
+            links.sort_unstable();
+            return Ok(links);
+        }
+        Err(lost_race("Keycloak client scope links"))
+    }
+
+    pub async fn set_client_scope_link(
+        &self,
+        client_id: &str,
+        scope_id: Uuid,
+        optional: bool,
+    ) -> Result<(), Error> {
+        for attempt in 0..MAX_RACES {
+            let Some(client) = self.table.get(client_key(client_id)).await? else {
+                return Err(no_client(client_id));
+            };
+            let org_id = client.uuid("org_id")?;
+            if self.live_client(org_id, client_id).await?.is_none() {
+                return Err(no_client(client_id));
+            }
+            let Some(scope) = in_live_org(
+                &self.table,
+                self.table.get(scope_key(org_id, scope_id)).await?,
+            )
+            .await?
+            else {
+                return Err(no_scope(scope_id));
+            };
+            let mut tx = Tx::new();
+            tx.update(
+                &self.table,
+                client_key(client_id),
+                bump(),
+                Some(Expr::at_revision(client.revision()?)),
+            );
+            tx.update(
+                &self.table,
+                scope_key(org_id, scope_id),
+                bump(),
+                Some(Expr::at_revision(scope.revision()?)),
+            );
+            tx.put(
+                &self.table,
+                client_link_item(org_id, client_id, scope_id, optional),
+                None,
+            );
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(()),
+                Err(crate::TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("set Keycloak client scope link")),
+            }
+        }
+        Err(lost_race("Keycloak client scope link"))
+    }
+
+    pub async fn set_client_scope_links(
+        &self,
+        client_id: &str,
+        links: &[(Uuid, bool)],
+    ) -> Result<(), Error> {
+        for attempt in 0..MAX_RACES {
+            let Some(client) = self.table.get(client_key(client_id)).await? else {
+                return Err(no_client(client_id));
+            };
+            let org_id = client.uuid("org_id")?;
+            if self.live_client(org_id, client_id).await?.is_none() {
+                return Err(no_client(client_id));
+            }
+            let old_items = query_org(&self.table, org_id, &client_link_prefix(client_id)).await?;
+            let mut old = HashMap::new();
+            for link in old_items {
+                old.insert(
+                    link.uuid("scope_id")?,
+                    (link.key()?, link.flag("optional")?),
+                );
+            }
+            let mut kept = HashMap::new();
+            for &(scope_id, optional) in links {
+                if in_live_org(
+                    &self.table,
+                    self.table.get(scope_key(org_id, scope_id)).await?,
+                )
+                .await?
+                .is_some()
+                {
+                    kept.insert(scope_id, optional);
+                }
+            }
+            if old.len() + kept.len() + 1 > MAX_ACTIONS {
+                return Err(Error::Database(
+                    "too many Keycloak client scope links for one replacement".into(),
+                ));
+            }
+            let mut tx = Tx::new();
+            let initialize =
+                Expr::new("SET v = v + :one, client_scopes_initialized = :initialized")
+                    .value(":one", 1)
+                    .value(":initialized", true);
+            let changed = tx.update(
+                &self.table,
+                client_key(client_id),
+                initialize,
+                Some(Expr::at_revision(client.revision()?)),
+            );
+            for (scope_id, optional) in kept {
+                if old
+                    .remove(&scope_id)
+                    .is_some_and(|(_, previous)| previous == optional)
+                {
+                    continue;
+                }
+                tx.put(
+                    &self.table,
+                    client_link_item(org_id, client_id, scope_id, optional),
+                    None,
+                );
+            }
+            for (_, (key, _)) in old {
+                tx.delete(&self.table, key, None);
+            }
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(()),
+                Err(e) if e.failed_at(changed) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("replace Keycloak client scope links")),
+            }
+        }
+        Err(lost_race("Keycloak client scope links"))
+    }
+
+    pub async fn remove_client_scope_link(
+        &self,
+        client_id: &str,
+        scope_id: Uuid,
+        optional: bool,
+    ) -> Result<(), Error> {
+        let Some(client) = self.table.get(client_key(client_id)).await? else {
+            return Ok(());
+        };
+        let org_id = client.uuid("org_id")?;
+        let condition = Expr::new("optional = :optional").value(":optional", optional);
+        let mut tx = Tx::new();
+        tx.delete(
+            &self.table,
+            client_link_key(org_id, client_id, scope_id),
+            Some(condition),
+        );
+        match self.table.commit(tx).await {
+            Ok(()) | Err(crate::TxError::Condition(_)) => Ok(()),
+            Err(e) => Err(e.unexpected("remove Keycloak client scope link")),
+        }
+    }
+
+    pub async fn seed_client_scopes(
+        &self,
+        org_id: Uuid,
+        builtins: &[BuiltinScope],
+    ) -> Result<(), Error> {
+        for attempt in 0..MAX_RACES {
+            if self
+                .table
+                .get(seeded_key(org_id))
+                .await?
+                .is_some_and(|item| item.flag("done").unwrap_or(false))
+            {
+                return Ok(());
+            }
+            let existing = self.client_scopes(org_id).await?;
+            let mut tx = Tx::new();
+            tx.check(&self.table, org_key(org_id), Expr::live());
+            tx.put(
+                &self.table,
+                Item::new(seeded_key(org_id), "keycloak_scopes_seeded").with("done", true),
+                None,
+            );
+            for builtin in builtins {
+                let current = existing.iter().find(|scope| scope.name == builtin.name);
+                let scope = current.cloned().unwrap_or_else(|| ClientScopeRow {
+                    scope_id: Uuid::now_v7(),
+                    name: builtin.name.to_string(),
+                    representation: builtin.representation.clone(),
+                });
+                if current.is_none() {
+                    let owner = scope.scope_id.to_string();
+                    let org = org_id.to_string();
+                    let value = [org.as_str(), scope.name.as_str()];
+                    let unique = scope_name(&value);
+                    tx.put(
+                        &self.table,
+                        scope_item(&scope, org_id)?,
+                        Some(Expr::absent()),
+                    );
+                    unique.claim(&self.table, &mut tx, &owner);
+                    tx.put(
+                        &self.table,
+                        Item::new(scope_pointer_key(scope.scope_id), "keycloak_scope_pointer")
+                            .with("org_id", org_id),
+                        Some(Expr::absent()),
+                    );
+                    if let Some(optional) = builtin.optional {
+                        let item = Item::new(
+                            default_scope_key(org_id, scope.scope_id),
+                            "keycloak_realm_default_scope",
+                        )
+                        .with("org_id", org_id)
+                        .with("scope_id", scope.scope_id)
+                        .with("optional", optional);
+                        tx.put(&self.table, item, None);
+                    }
+                }
+                let container = MapperContainer::Scope(scope.scope_id);
+                let generation = if current.is_some() {
+                    let item = self
+                        .table
+                        .get(scope_key(org_id, scope.scope_id))
+                        .await?
+                        .ok_or_else(|| no_scope(scope.scope_id))?;
+                    item.opt_int("mg")?.unwrap_or(0)
+                } else {
+                    1
+                };
+                let stored = query_org(&self.table, org_id, &mapper_prefix(&container)).await?;
+                let names: HashSet<String> = stored
+                    .iter()
+                    .filter(|item| item.opt_int("mg").ok().flatten() == Some(generation))
+                    .map(|item| Ok(mapper_from(item)?.name))
+                    .collect::<Result<_, Error>>()?;
+                let missing: Vec<_> = builtin
+                    .mappers
+                    .iter()
+                    .filter(|mapper| !names.contains(&mapper.name))
+                    .collect();
+                validate_mappers(&missing.iter().map(|m| (*m).clone()).collect::<Vec<_>>())?;
+                if current.is_some() && !missing.is_empty() {
+                    tx.update(
+                        &self.table,
+                        scope_key(org_id, scope.scope_id),
+                        bump(),
+                        Some(Expr::live()),
+                    );
+                }
+                for mapper in missing {
+                    tx.put(
+                        &self.table,
+                        mapper_item(org_id, &container, mapper, generation)?,
+                        Some(Expr::absent()),
+                    );
+                }
+            }
+            if tx.len() > MAX_ACTIONS {
+                return Err(Error::Database(
+                    "too many built-in Keycloak scopes for one transaction".into(),
+                ));
+            }
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(()),
+                Err(crate::TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("seed Keycloak client scopes")),
+            }
+        }
+        Err(lost_race("seed Keycloak client scopes"))
+    }
+
+    async fn container_item(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+    ) -> Result<Option<Item>, Error> {
+        match container {
+            MapperContainer::Scope(scope_id) => {
+                in_live_org(
+                    &self.table,
+                    self.table.get(scope_key(org_id, *scope_id)).await?,
+                )
+                .await
+            }
+            MapperContainer::Client(client_id) => self.live_client(org_id, client_id).await,
+        }
+    }
+
+    pub async fn protocol_mappers(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+    ) -> Result<Vec<ProtocolMapper>, Error> {
+        let Some(item) = self.container_item(org_id, container).await? else {
+            return Ok(Vec::new());
+        };
+        let generation = item.opt_int("mg")?.unwrap_or(0);
+        let items = query_org(&self.table, org_id, &mapper_prefix(container)).await?;
+        let mut mappers = Vec::new();
+        for item in items {
+            if item.int("mg")? == generation {
+                mappers.push(mapper_from(&item)?);
+            }
+        }
+        mappers.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        Ok(mappers)
+    }
+
+    pub async fn all_protocol_mappers(
+        &self,
+        org_id: Uuid,
+    ) -> Result<HashMap<MapperContainer, Vec<ProtocolMapper>>, Error> {
+        let items = query_org(&self.table, org_id, "KC#MAP#").await?;
+        let mut containers = HashSet::new();
+        for item in items {
+            let id = item.str("container_id")?;
+            let container =
+                match item.str("container_kind")? {
+                    "scope" => MapperContainer::Scope(Uuid::parse_str(id).map_err(|_| {
+                        Error::Database("malformed Keycloak mapper scope id".into())
+                    })?),
+                    "client" => MapperContainer::Client(id.to_string()),
+                    _ => return Err(Error::Database("unknown Keycloak mapper container".into())),
+                };
+            containers.insert(container);
+        }
+        let mut all = HashMap::new();
+        for container in containers {
+            let mappers = self.protocol_mappers(org_id, &container).await?;
+            if !mappers.is_empty() {
+                all.insert(container, mappers);
+            }
+        }
+        Ok(all)
+    }
+}

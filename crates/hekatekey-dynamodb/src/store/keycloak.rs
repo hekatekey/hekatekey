@@ -4,6 +4,8 @@
 //! document mutations use optimistic revisions; SMTP fields and their sealed
 //! password always change in the same write.
 
+mod scopes;
+
 use std::collections::HashSet;
 
 use hekatekey_core::Error;
