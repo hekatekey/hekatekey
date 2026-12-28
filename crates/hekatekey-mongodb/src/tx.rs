@@ -19,12 +19,14 @@ use mongodb::ClientSession;
 use rand_core::{OsRng, RngCore};
 use uuid::Uuid;
 
-use crate::db::{db_error, is_duplicate, Db};
+use crate::db::{db_error, is_duplicate, is_finished_commit_retry, Db};
 use crate::plan::Plan;
 use crate::value::{uuids, IN};
 
-/// How many times a transaction that keeps losing to others is tried.
-pub(crate) const MAX_ATTEMPTS: u32 = 8;
+/// How many times a transaction that keeps losing to others is tried. Firestore
+/// aborts optimistic transactions on cross-document contention without
+/// MongoDB's serial back-off, so hot counters can need many rounds.
+pub(crate) const MAX_ATTEMPTS: u32 = 32;
 
 /// How many times a commit is sent while its result is unknown.
 const MAX_COMMITS: u32 = 4;
@@ -323,13 +325,13 @@ impl Tx {
         Ok(deleted.session(&mut self.session).await?.deleted_count)
     }
 
-    /// Delete one document with `filter` and return it (`findAndModify`).
+    /// Delete one document with `filter` and return it.
     pub(crate) async fn find_and_delete(
         &mut self,
         collection: &str,
         filter: Document,
     ) -> Result<Option<Document>, TxError> {
-        if self.plan.is_some() {
+        if self.plan.is_some() || self.db.is_firestore() {
             let found = self.find(collection, filter).await?;
             if let Some(id) = found.as_ref().and_then(|found| found.get("_id")) {
                 self.delete(collection, doc! { "_id": id }).await?;
@@ -420,10 +422,15 @@ impl Attempts {
 
     pub async fn begin(&mut self) -> Result<&mut Tx, Error> {
         self.made += 1;
+        let concern = if self.tx.db.is_firestore() {
+            ReadConcern::majority()
+        } else {
+            ReadConcern::snapshot()
+        };
         self.tx
             .session
             .start_transaction()
-            .read_concern(ReadConcern::snapshot())
+            .read_concern(concern)
             .await
             .map_err(db_error)?;
         Ok(&mut self.tx)
@@ -434,7 +441,10 @@ impl Attempts {
         let error = match outcome {
             Ok(value) => match self.commit().await {
                 Ok(()) => return Ok(Some(value)),
-                Err(error) => TxError::Driver(error),
+                Err(error) => {
+                    self.abort().await;
+                    TxError::Driver(error)
+                }
             },
             Err(error) => {
                 self.abort().await;
@@ -455,7 +465,10 @@ impl Attempts {
         let error = match outcome {
             Ok(Ok(value)) => match self.commit().await {
                 Ok(()) => return Ok(Some(Ok(value))),
-                Err(error) => TxError::Driver(error),
+                Err(error) => {
+                    self.abort().await;
+                    TxError::Driver(error)
+                }
             },
             Ok(Err(domain)) => {
                 self.abort().await;
@@ -479,6 +492,11 @@ impl Attempts {
     }
 
     async fn retry(&mut self, error: TxError) -> Result<(), Error> {
+        let reason = match &error {
+            TxError::Raced => "create raced with another writer".to_string(),
+            TxError::Driver(e) => format!("driver error: {e}"),
+            TxError::Answer(_) => String::new(),
+        };
         match error {
             TxError::Answer(error) => return Err(error),
             TxError::Raced => {}
@@ -487,7 +505,7 @@ impl Attempts {
         }
         if self.made >= MAX_ATTEMPTS {
             return Err(Error::Database(format!(
-                "a transaction still conflicted after {MAX_ATTEMPTS} attempts"
+                "a transaction still conflicted after {MAX_ATTEMPTS} attempts ({reason})"
             )));
         }
         tracing::debug!(attempt = self.made, "transaction conflict, trying again");
@@ -510,15 +528,21 @@ impl Attempts {
                     }
                     backoff(sent).await;
                 }
+                // Firestore answers a repeated commit with code 112 ("no longer
+                // valid"), without the commit-unknown label: the first commit
+                // whose answer was lost was applied. Never returned on a first
+                // commit, so an aborted transaction is never reported applied.
+                Err(e) if sent > 1 && is_finished_commit_retry(&e) => return Ok(()),
                 result => return result,
             }
         }
     }
 }
 
-/// Full jitter: up to 10 ms, doubling, at most 640 ms.
+/// Full jitter: from about 40 ms doubling up to a 2 s ceiling. Higher ceilings
+/// let concurrent Firestore transactions on one hot document spread out.
 pub(crate) async fn backoff(attempt: u32) {
-    let ceiling = 10_000_u64 << attempt.min(6);
+    let ceiling = (20_000_u64 << attempt.min(7)).min(2_000_000);
     tokio::time::sleep(Duration::from_micros(OsRng.next_u64() % ceiling)).await;
 }
 

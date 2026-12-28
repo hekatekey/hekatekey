@@ -18,6 +18,7 @@
 
 pub mod connect;
 pub mod db;
+pub mod firestore;
 pub mod lease;
 mod plan;
 pub mod ports;

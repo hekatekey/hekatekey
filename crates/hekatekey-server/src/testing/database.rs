@@ -246,7 +246,7 @@ pub async fn database(label: &str) -> Option<TestDb> {
 async fn open(url: &str, label: &str) -> TestDb {
     match scheme(url).as_str() {
         "postgres" | "postgresql" => TestDb::new(postgres::create(url, label).await),
-        "mongodb" | "mongodb+srv" => TestDb::new(mongodb::create(url, label).await),
+        "mongodb" | "mongodb+srv" | "firestore" => TestDb::new(mongodb::create(url, label).await),
         // The URL may carry a password: name the scheme only.
         scheme => panic!("{URL}: these tests have no backend for `{scheme}://`"),
     }

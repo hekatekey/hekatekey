@@ -1937,6 +1937,7 @@ name = "hekatekey-mongodb"
 version = "0.2.2"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "base64 0.22.1",
  "chrono",
  "futures-util",
@@ -1946,12 +1947,15 @@ dependencies = [
  "hekatekey-storage-contract",
  "mongodb",
  "rand_core 0.6.4",
+ "reqwest 0.12.28",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "sqlx",
  "tokio",
  "tracing",
+ "url",
  "uuid",
 ]
 
