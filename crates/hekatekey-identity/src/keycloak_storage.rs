@@ -228,6 +228,8 @@ impl TokenScope {
 pub struct TokenConfiguration {
     /// The realm has its built-in scopes and their mappers.
     pub seeded: bool,
+    /// The realm has its default role.
+    pub default_roles: bool,
     /// Keycloak's `clientId` (the Hekatekey id for a client without one).
     pub client_id: String,
     /// The client's scopes; the realm's defaults for a client that has not
@@ -329,14 +331,6 @@ impl TokenConfiguration {
         let mut allowed = self.roles.clone();
         for scope in applied {
             allowed.extend(scope.roles.iter().cloned());
-            // Keycloak maps the role to its built-in scope; the role is
-            // everyone's here, and has no row to map.
-            if scope.name == "offline_access" {
-                allowed.push(RoleName {
-                    name: scope.name.clone(),
-                    client: None,
-                });
-            }
         }
         held.within(&allowed)
     }
@@ -794,6 +788,14 @@ pub trait KeycloakStore: Send + Sync {
     /// Give the realm its `broker` client, unless it has one of that name,
     /// and that client the `read-token` role. Returns the role's id.
     async fn seed_broker(&self, org_id: Uuid) -> Result<Uuid, Error>;
+
+    /// Give the realm its default role and the roles it contains
+    /// ([`crate::keycloak_default_roles`]), the first time only: what an
+    /// administrator changed of them since stays so. Every member and service
+    /// account holds the default role until [`Self::set_role_mapping`] takes
+    /// it from them. A realm with its client scopes gets `offline_access` in
+    /// the scope of the one of that name.
+    async fn seed_default_roles(&self, org_id: Uuid) -> Result<(), Error>;
 
     /// The realm's service accounts, by username.
     async fn service_accounts(&self, org_id: Uuid) -> Result<Vec<ServiceAccount>, Error>;

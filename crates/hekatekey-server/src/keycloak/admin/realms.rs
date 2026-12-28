@@ -32,6 +32,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::clients::actor;
+use super::roles::default_role;
 use super::{
     contents, created, db, find_realm, log_without_effect, realm_name, typed, without_effect,
     Admin, KcError, KcResult, Kind, Realm, MASTER_REALM,
@@ -86,6 +87,11 @@ async fn representation(state: &HekatekeyState, org: &KeycloakRealm) -> KcResult
     if let Some(alg) = algorithm.and_then(SigningAlgorithm::parse) {
         realm[SIGNING_ALGORITHM] = json!(alg.as_str());
     }
+    let of = Realm {
+        org_id: org.org_id,
+        name: realm_name(org.org_id, org.slug.clone()),
+    };
+    realm["defaultRole"] = default_role(state, &of).await?;
     Ok(realm)
 }
 

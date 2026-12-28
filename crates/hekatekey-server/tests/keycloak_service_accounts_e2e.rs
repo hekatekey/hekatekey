@@ -346,7 +346,10 @@ async fn a_service_account_is_a_stored_user_that_lives_with_its_client() {
         .await;
     assert_eq!(on.status, 204, "{}", on.text);
     assert_eq!(acme.get(&user).await.status, 200);
-    assert_eq!(acme.get(&mapped).await.body, json!([]));
+    assert_eq!(
+        names(&acme.get(&mapped).await.body, "name"),
+        ["default-roles-acme"]
+    );
 
     // Deleted with its client.
     assert_eq!(acme.delete(&path).await.status, 204);
@@ -483,7 +486,17 @@ async fn its_roles_and_groups_are_in_the_token_and_introspection() {
         .await;
     let mut held = names(&effective.body, "name");
     held.sort();
-    assert_eq!(held, ["auditor", "reader", "writer"]);
+    assert_eq!(
+        held,
+        [
+            "auditor",
+            "default-roles-acme",
+            "offline_access",
+            "reader",
+            "uma_authorization",
+            "writer"
+        ]
+    );
 
     // Groups come from a mapper, as in Keycloak.
     let groups = json!({

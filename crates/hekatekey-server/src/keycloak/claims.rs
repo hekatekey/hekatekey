@@ -10,7 +10,7 @@
 //! | `preferred_username` | `profile` | the Keycloak username an import brought, else the user's email (Keycloak's default with "email as username"); `service-account-{clientId}` (lowercase) for a client's own token |
 //! | `name`, `given_name`, …, `email`, `email_verified` | `profile`, `email` | the account's |
 //! | `allowed-origins` | `web-origins` | the client's web origins: its redirect URIs' origins and its policy's `webOrigins` (Keycloak's `+` included); absent when none |
-//! | `realm_access.roles` | `roles` | the member's Hekatekey role in the organization (`owner`, `admin`, `member`, `viewer`, `super_admin`), then the realm roles they hold (directly, through a group or a parent group, and through composites), then Keycloak's default composite `default-roles-{realm}` and its members `offline_access` and `uma_authorization` |
+//! | `realm_access.roles` | `roles` | the member's Hekatekey role in the organization (`owner`, `admin`, `member`, `viewer`, `super_admin`), then the other realm roles they hold by name (directly, through a group or a parent group, and through composites), then Keycloak's default composite `default-roles-{realm}` with its members `offline_access` and `uma_authorization` |
 //! | `resource_access.{clientId}.roles` | `roles` | the client roles they hold the same way, by Keycloak `clientId`; and `account`: `manage-account`, `manage-account-links`, `view-profile` — what every Keycloak user holds on the built-in `account` client; a member manages their own account here too (not in the tokens of a client without the full scope) |
 //! | `auth_time`, `acr` | `basic`, `acr` | the sign-in's |
 //! | `clientHost`, `clientAddress` | `service_account` | in a client's own token: the address it asked from |
@@ -67,14 +67,16 @@ use crate::auth::sign_in_name::fill_email;
 const ACCOUNT_ROLES: [&str; 3] = ["manage-account", "manage-account-links", "view-profile"];
 
 /// The realm roles of a member with Hekatekey role `role` (none for a
-/// client's own token: only the defaults) who also holds `held`.
-pub fn realm_roles(realm: &str, role: Option<&str>, held: &[String]) -> Vec<String> {
+/// client's own token) who also holds `held`.
+fn realm_roles(role: Option<&str>, held: &[String]) -> Vec<String> {
+    let mut held = held.to_vec();
+    let is_default = |name: &String| {
+        name.starts_with("default-roles-")
+            || hekatekey_identity::keycloak_default_roles::CONTAINED.contains(&name.as_str())
+    };
+    held.sort_by(|a, b| is_default(a).cmp(&is_default(b)).then_with(|| a.cmp(b)));
     let mut roles: Vec<String> = role.into_iter().map(str::to_string).collect();
-    for name in held.iter().cloned().chain([
-        format!("default-roles-{realm}"),
-        "offline_access".to_string(),
-        "uma_authorization".to_string(),
-    ]) {
+    for name in held {
         if !roles.contains(&name) {
             roles.push(name);
         }
@@ -125,10 +127,20 @@ pub(crate) async fn configuration(
     realm: &Realm,
     client_id: &str,
 ) -> Result<TokenConfiguration, Error> {
+    Ok(seeded_configuration(realm, client_id).await?.0)
+}
+
+/// [`configuration`], and whether the realm got its built-in scopes and
+/// roles only now.
+async fn seeded_configuration(
+    realm: &Realm,
+    client_id: &str,
+) -> Result<(TokenConfiguration, bool), Error> {
     let store = realm.keycloak();
     let mut found = store.token_configuration(realm.org_id, client_id).await?;
-    if !found.seeded {
-        super::admin::scopes::seed(store, realm.org_id).await?;
+    let seeds = !(found.seeded && found.default_roles);
+    if seeds {
+        super::admin::roles::seed_defaults(store, realm.org_id).await?;
         found = store.token_configuration(realm.org_id, client_id).await?;
     }
     for scope in &mut found.scopes {
@@ -136,7 +148,7 @@ pub(crate) async fn configuration(
     }
     // Nobody consents to signing in to Hekatekey itself.
     found.asks_consent &= client_id != FIRST_PARTY_CLIENT_ID;
-    Ok(found)
+    Ok((found, seeds))
 }
 
 /// The scopes of a request by client `client_id` in the current realm:
@@ -212,12 +224,17 @@ impl Source {
         subject_id: Option<Uuid>,
     ) -> Result<Self, Error> {
         let store = realm.keycloak();
-        let (configuration, found) = tokio::try_join!(configuration(realm, client_id), async {
+        let subject = || async {
             match subject_id {
                 Some(id) => store.token_subject(realm.org_id, id).await,
                 None => Ok(None),
             }
-        })?;
+        };
+        let ((configuration, seeded), mut found) =
+            tokio::try_join!(seeded_configuration(realm, client_id), subject())?;
+        if seeded {
+            found = subject().await?;
+        }
         // The subject of an agent's or an API key's token is no user.
         let (mut subject, held) = found.unwrap_or_else(|| {
             let subject = Subject {
@@ -248,19 +265,19 @@ impl Source {
     }
 
     /// Every role the subject holds.
-    fn held(&self, realm: &Realm, role: Option<Role>, allows_account: bool) -> RoleClaims {
+    fn held(&self, role: Option<Role>, allows_account: bool) -> RoleClaims {
         RoleClaims {
-            realm: realm_roles(&realm.name, role.map(|r| r.as_str()), &self.held.realm),
+            realm: realm_roles(role.map(|r| r.as_str()), &self.held.realm),
             clients: client_roles(&self.held.clients, allows_account),
         }
     }
 
     /// The roles of the live token `token` now: of one exchanged from another,
     /// no more than it says.
-    fn held_by(&self, realm: &Realm, token: &AccessTokenClaims, allows_account: bool) -> Held {
+    fn held_by(&self, token: &AccessTokenClaims, allows_account: bool) -> Held {
         let exchanged = token.extra.contains_key(EXCHANGED);
         Held {
-            roles: self.held(realm, token.role, allows_account),
+            roles: self.held(token.role, allows_account),
             only: exchanged.then(|| said_roles(&token.extra)),
         }
     }
@@ -361,7 +378,7 @@ pub(crate) async fn enrich_access_token(
         amr: claims.amr.take(),
         ..context.sign_in
     };
-    let held = source.held(realm, claims.role, allows_account);
+    let held = source.held(claims.role, allows_account);
     if context.roles.is_some() {
         claims.extra.insert(EXCHANGED.into(), json!(true));
     }
@@ -530,10 +547,10 @@ pub(crate) async fn grant_scope(
         None => None,
     };
     let known = known_scopes(source.as_ref().map(|(_, source)| source), api, scopes);
-    let Some((realm, source)) = &source else {
+    let Some((_, source)) = &source else {
         return Ok(known.join(" "));
     };
-    let held = source.held(realm, Some(role), false);
+    let held = source.held(Some(role), false);
     let granted = granted.map_or(scopes, Vec::as_slice);
     let configuration = &source.configuration;
     let applied: Vec<&TokenScope> = configuration
@@ -554,7 +571,7 @@ pub(crate) async fn permits_offline_access(
         return Ok(true);
     };
     let source = Source::load(&realm, client_id, Some(user_id)).await?;
-    let held = source.held(&realm, Some(role), false);
+    let held = source.held(Some(role), false);
     let mut scopes = source.configuration.scopes.iter();
     Ok(scopes.all(|scope| scope.name != "offline_access" || scope.is_for(&held)))
 }
@@ -612,7 +629,7 @@ impl ClientScopes {
         let source = Source::load(&realm, client_id, Some(user_id)).await?;
         let configuration = &source.configuration;
         let allows_account = scopes.iter().any(|s| s == "openid") && !configuration.restricted;
-        let held = source.held(&realm, Some(role), allows_account);
+        let held = source.held(Some(role), allows_account);
         let applied: Vec<&TokenScope> =
             configuration.applied(scopes, Some(scopes), &held).collect();
         let roles = configuration.roles_in_scope(&applied, held.clone());
@@ -739,7 +756,7 @@ pub(crate) fn enrich_id_token(
     sign_in.acr = claims.acr.clone();
     sign_in.amr = claims.amr.clone();
     let budget = claim_budget(alg, claims)?;
-    let held = source.held(realm, role, false).into();
+    let held = source.held(role, false).into();
     let mapped = source.mapped((Target::Id, budget), scopes, &sign_in, &held);
     let kept = |name: &str| mapped.claims.contains_key(name) || asked(name);
     if !kept("auth_time") {
@@ -787,7 +804,7 @@ pub(crate) async fn extend_userinfo(
     let source = Source::load(realm, &claims.client_id, claims.subject_uuid()).await?;
     let issued = applied_scopes(claims);
     let scopes = Scopes::issued(&issued);
-    let held = source.held_by(realm, claims, false);
+    let held = source.held_by(claims, false);
     let mapped = source.mapped((Target::UserInfo, usize::MAX), scopes, &sign_in, &held);
     source.name_member(body, &mapped.claims);
     for (name, value) in mapped.claims {
@@ -840,7 +857,7 @@ pub(crate) async fn introspection_claims(
     // the roles.
     let allows_account =
         token.aud.contains("account") && names(&token.scope).iter().any(|s| s == "openid");
-    let held = source.held_by(realm, token, allows_account);
+    let held = source.held_by(token, allows_account);
     let target = (Target::Introspection, usize::MAX);
     let mut claims = source.mapped(target, scopes, &sign_in, &held).claims;
     claims.remove("client_id");
@@ -860,20 +877,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn realm_roles_are_the_member_role_then_keycloaks_defaults() {
+    fn realm_roles_are_the_member_role_then_those_held() {
+        let held = ["member", "reader"].map(str::to_string);
+        assert_eq!(realm_roles(Some("owner"), &[]), ["owner"]);
+        assert!(realm_roles(None, &[]).is_empty());
+        assert_eq!(realm_roles(Some("member"), &held), ["member", "reader"]);
+        let held = [
+            "uma_authorization",
+            "default-roles-acme",
+            "reader",
+            "offline_access",
+            "editor",
+        ]
+        .map(str::to_string);
         assert_eq!(
-            realm_roles("acme", Some("owner"), &[]),
+            realm_roles(Some("owner"), &held),
             [
                 "owner",
+                "editor",
+                "reader",
                 "default-roles-acme",
                 "offline_access",
                 "uma_authorization"
             ]
-        );
-        assert_eq!(realm_roles("acme", None, &[]).len(), 3);
-        assert_eq!(
-            realm_roles("acme", Some("member"), &["reader".to_string()])[..2],
-            ["member", "reader"]
         );
     }
 

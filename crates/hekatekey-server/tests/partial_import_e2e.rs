@@ -571,6 +571,9 @@ fn comparable(value: &Value) -> Value {
             items.sort_by_key(Value::to_string);
             Value::Array(items)
         }
+        Value::String(name) if name.starts_with("default-roles-") => {
+            Value::String("default-roles-{realm}".to_string())
+        }
         other => other.clone(),
     }
 }
@@ -632,7 +635,10 @@ async fn an_export_comes_back_the_same() {
     let export = admin.export("acme").await;
     assert_eq!(
         export["scopeMappings"],
-        json!([{ "client": "shop", "roles": ["baker", "member"] }])
+        json!([
+            { "clientScope": "offline_access", "roles": ["offline_access"] },
+            { "client": "shop", "roles": ["baker", "member"] }
+        ])
     );
     assert_eq!(
         export["clientScopeMappings"],
@@ -766,8 +772,9 @@ async fn built_in_roles_are_guarded_and_uppercase_idp_alias_returns_id() {
         return;
     };
     let admin = Admin::of(&world, &world.owner.api).await;
-    // Seed built-in clients (broker and realm-management) in the realm.
+    // Seed built-in clients and roles in the realm before taking the snapshot.
     let _ = admin.read("/acme/clients").await;
+    let _ = admin.read("/acme/roles").await;
 
     let before = world.db.realm_records().await;
     let injected = json!({
@@ -795,7 +802,9 @@ async fn built_in_roles_are_guarded_and_uppercase_idp_alias_returns_id() {
     let (eve, acme) = account(&world, "eve").await;
     let keycloak = world.db.storage().keycloak.unwrap();
     let held = keycloak.held_roles(acme, RoleHolder::User(eve)).await;
-    assert_eq!(held.unwrap(), []);
+    let held = held.unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].name, "default-roles-acme");
 
     let upper_idp = json!({
         "identityProviders": [{

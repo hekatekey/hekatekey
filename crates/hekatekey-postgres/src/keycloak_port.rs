@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
+use hekatekey_identity::keycloak_default_roles::default_role_id;
 use hekatekey_identity::keycloak_storage::{
     BuiltinScope, ClientRefreshPolicy, ClientScopeRow, CredentialDates, KeycloakRealm,
     KeycloakRole, KeycloakSession, KeycloakStore, MapperContainer, MapperWrite,
@@ -20,9 +21,11 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::keycloak_default_role_store::held_default_role;
 use crate::{
-    keycloak_admin_store, keycloak_mapper_store, keycloak_scope_mapping_store,
-    keycloak_service_account_store, keycloak_session_store, keycloak_store,
+    keycloak_admin_store, keycloak_default_role_store, keycloak_mapper_store,
+    keycloak_scope_mapping_store, keycloak_service_account_store, keycloak_session_store,
+    keycloak_store,
 };
 
 /// The Keycloak-compatible surface's storage.
@@ -520,12 +523,22 @@ impl KeycloakStore for PgKeycloakStore {
             }
             RoleHolder::Group(id) => ("hekatekey_keycloak_group_roles", "group_id", id),
         };
+        let default = match holder {
+            RoleHolder::Group(_) => {
+                "SELECT role_id FROM hekatekey_keycloak_group_roles WHERE group_id = $2 AND role_id = $3"
+            }
+            _ => held_default_role!(),
+        };
         sqlx::query_as::<_, RoleTuple>(&format!(
             "SELECT {COLUMNS} FROM hekatekey_keycloak_roles r JOIN {table} m ON m.role_id = r.role_id \
-             WHERE m.{column} = $1 AND r.org_id = $2 ORDER BY r.name"
+             WHERE m.{column} = $2 AND r.org_id = $1 \
+             UNION \
+             SELECT {COLUMNS} FROM hekatekey_keycloak_roles r \
+             WHERE r.role_id IN ({default}) ORDER BY name"
         ))
-        .bind(id)
         .bind(org_id)
+        .bind(id)
+        .bind(default_role_id(org_id))
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)
@@ -539,6 +552,15 @@ impl KeycloakStore for PgKeycloakStore {
         role_id: Uuid,
         mapped: bool,
     ) -> Result<(), Error> {
+        if role_id == default_role_id(org_id) && !matches!(holder, RoleHolder::Group(_)) {
+            let set = keycloak_default_role_store::set(&self.pool, org_id, holder, mapped).await?;
+            match (set, mapped) {
+                (true, true) => return Ok(()),
+                (false, true) => return Err(Error::not_found("RoleMapping", role_id.to_string())),
+                // An import may also have mapped it.
+                (_, false) => {}
+            }
+        }
         // Both ends are the organization's, or there is nothing to change.
         let (table, column, holders, id) = match holder {
             RoleHolder::User(id) => (
@@ -607,10 +629,18 @@ impl KeycloakStore for PgKeycloakStore {
              UNION \
              SELECT m.user_id FROM hekatekey_keycloak_service_account_roles m \
              JOIN hekatekey_keycloak_service_accounts a ON a.user_id = m.user_id \
-             WHERE a.org_id = $1 AND m.role_id = $2",
+             WHERE a.org_id = $1 AND m.role_id = $2 \
+             UNION \
+             SELECT h.user_id FROM ( \
+                 SELECT org_id, user_id, default_role FROM hekatekey_memberships \
+                 UNION ALL \
+                 SELECT org_id, user_id, default_role FROM hekatekey_keycloak_service_accounts \
+             ) h JOIN hekatekey_keycloak_roles r ON r.org_id = h.org_id \
+             WHERE h.org_id = $1 AND h.default_role AND r.role_id = $2 AND r.role_id = $3",
         )
         .bind(org_id)
         .bind(role_id)
+        .bind(default_role_id(org_id))
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)
@@ -834,6 +864,10 @@ impl KeycloakStore for PgKeycloakStore {
         let role_id = keycloak_service_account_store::seed_broker(&mut tx, org_id).await?;
         tx.commit().await.map_err(db_err)?;
         Ok(role_id)
+    }
+
+    async fn seed_default_roles(&self, org_id: Uuid) -> Result<(), Error> {
+        keycloak_default_role_store::seed(&self.pool, org_id).await
     }
 
     async fn service_accounts(&self, org_id: Uuid) -> Result<Vec<ServiceAccount>, Error> {
