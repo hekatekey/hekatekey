@@ -256,6 +256,7 @@ const CLIENT_KNOWN: &[&str] = &[
     "webOrigins",
     "bearerOnly",
     "consentRequired",
+    "fullScopeAllowed",
     "standardFlowEnabled",
     "implicitFlowEnabled",
     "directAccessGrantsEnabled",
@@ -283,7 +284,6 @@ const CLIENT_KNOWN: &[&str] = &[
 const CLIENT_INERT: Inert = &[
     ("surrogateAuthRequired", FALSE),
     ("alwaysDisplayInConsole", FALSE),
-    ("fullScopeAllowed", TRUE),
     ("defaultRoles", EMPTY),
     ("notBefore", ZERO),
     ("authorizationSettings", EMPTY),
@@ -731,10 +731,7 @@ mod tests {
             }
         }));
         assert_eq!(client_unknown(&body), ["wrong"]);
-        assert_eq!(
-            client_without_effect(&body),
-            ["fullScopeAllowed", "attributes.login_theme"]
-        );
+        assert_eq!(client_without_effect(&body), ["attributes.login_theme"]);
     }
 
     #[test]

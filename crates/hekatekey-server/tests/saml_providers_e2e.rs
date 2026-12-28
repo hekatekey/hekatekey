@@ -1958,3 +1958,101 @@ async fn a_user_is_known_by_the_attribute_the_administrator_chose() {
     assert_eq!(updated[0]["principalAttribute"], "urn:corp:number");
     corp.realm.finish().await;
 }
+
+/// What the realm's mappers and the client's scope say of a user who came by
+/// a provider; and nothing the server decides by.
+#[tokio::test]
+async fn mappers_and_scope_mappings_apply_to_a_providers_user() {
+    let Some(corp) = Corp::new("saml_idp_mappers").await else {
+        return;
+    };
+    let app = &corp.realm.app;
+    let (client, secret) = register(app, &corp.realm.owner, web_client(REDIRECT)).await;
+    let secret = secret.unwrap();
+    let admin = |method: &'static str, path: String, body: Value| {
+        let corp = &corp;
+        async move {
+            let answer = corp
+                .realm
+                .call(method, &format!("/admin/realms/acme{path}"), body)
+                .await;
+            assert!(answer.status < 300, "{path}: {}", answer.text);
+            answer.body
+        }
+    };
+    // The user is known from an earlier sign-in, and holds two roles.
+    corp.sign_in(user("ada@acme.test")).await;
+    let found = admin("GET", "/users?email=ada@acme.test".into(), Value::Null).await;
+    let ada = found[0]["id"].as_str().unwrap().to_string();
+    let mut roles = Vec::new();
+    for role in ["seller", "auditor"] {
+        admin("POST", "/roles".into(), json!({ "name": role })).await;
+        roles.push(admin("GET", format!("/roles/{role}"), Value::Null).await);
+    }
+    let held = format!("/users/{ada}/role-mappings/realm");
+    admin("POST", held, json!(roles)).await;
+
+    let found = admin("GET", format!("/clients?clientId={client}"), Value::Null).await;
+    let path = format!("/clients/{}", found[0]["id"].as_str().unwrap());
+    let mapper = |name: &str, kind: &str, config: Value| {
+        json!({ "name": name, "protocol": "openid-connect", "protocolMapper": kind,
+                "config": config })
+    };
+    let narrow = json!({
+        "fullScopeAllowed": false,
+        "protocolMappers": [
+            mapper("origin", "oidc-hardcoded-claim-mapper", json!({
+                "claim.name": "origin", "claim.value": "corp", "jsonType.label": "String",
+                "id.token.claim": "true", "access.token.claim": "true" })),
+            mapper("roles", "oidc-usermodel-realm-role-mapper", json!({
+                "claim.name": "roles", "jsonType.label": "String", "multivalued": "true",
+                "id.token.claim": "true" })),
+            mapper("administrator", "oidc-hardcoded-role-mapper", json!({
+                "role": "realm-management.realm-admin" })),
+        ],
+    });
+    admin("PUT", path.clone(), narrow).await;
+    let in_scope = format!("{path}/scope-mappings/realm");
+    admin("POST", in_scope, json!([roles[0]])).await;
+
+    let request = Authorize::new(&client, REDIRECT).set("state", "the-state");
+    let browser = Browser::new(app);
+    let url = authorize_url(&corp.realm, &request, AUTHORIZE[1]);
+    let page = browser.open(&url).await.page();
+    let started = browser.get(&page.attr("a#idp-corp", "href").unwrap()).await;
+    let signed_in = user("ada@acme.test").ago(Duration::minutes(10));
+    let auth_time = signed_in.authenticated.timestamp();
+    let done = corp.answer(&browser, &started, signed_in).await;
+    let code = code(&browser, browser.follow(done).await).await;
+    let answer = reqwest::Client::new()
+        .post(app.url("/realms/acme/protocol/openid-connect/token"))
+        .basic_auth(&client, Some(&secret))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", REDIRECT),
+            ("code_verifier", request.verifier.as_deref().unwrap()),
+        ]);
+    let (status, _, answer) = call(answer).await;
+    assert_eq!(status, 200, "{answer}");
+    let id = decode_jwt(answer["id_token"].as_str().unwrap()).1;
+    assert_eq!(id["origin"], "corp");
+    assert_eq!(id["roles"], json!(["seller"]));
+    // Still as old as the provider says.
+    assert_eq!(id["auth_time"], auth_time);
+
+    // The claim says administrator; the server does not.
+    let token = answer["access_token"].as_str().unwrap();
+    let access = decode_jwt(token).1;
+    assert_eq!(
+        access["resource_access"]["realm-management"]["roles"],
+        json!(["realm-admin"])
+    );
+    let users = reqwest::Client::new()
+        .get(app.url("/admin/realms/acme/users"))
+        .bearer_auth(token);
+    let (status, _, refused) = call(users).await;
+    assert!([401, 403].contains(&status), "{refused}");
+
+    corp.realm.finish().await;
+}

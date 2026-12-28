@@ -395,7 +395,7 @@ async fn an_import_with_one_item_refused_changes_nothing() {
         (501, "roles owner: a membership role", |body| {
             body["roles"]["realm"] = json!([{ "name": "owner" }]);
         }),
-        (501, "clients shop: protocolMappers", |body| {
+        (400, "clients shop: Invalid protocol mapper", |body| {
             body["clients"][0]["protocolMappers"] = json!([{ "name": "x" }]);
         }),
         (400, "roles of nowhere", |body| {
@@ -615,8 +615,49 @@ async fn an_export_comes_back_the_same() {
         "realmRoles": ["baker"], "clientRoles": { "realm-management": ["view-users"] },
         "groups": ["/staff"]
     }));
+    let badge = json!({
+        "name": "badge", "protocol": "openid-connect",
+        "protocolMapper": "oidc-hardcoded-claim-mapper",
+        "config": { "claim.name": "badge", "claim.value": "7", "jsonType.label": "int",
+                    "access.token.claim": "true" }
+    });
+    all["clients"][0]["protocolMappers"] = json!([badge]);
+    all["clients"][0]["fullScopeAllowed"] = json!(false);
     admin.imported(&all).await;
+    // The roles in the scope of the client and of a client scope.
+    let id = |of: Value| of["id"].as_str().unwrap().to_string();
+    let shop = id(admin.find("/acme/clients", "clientId", "shop").await);
+    let phone = id(admin.find("/acme/client-scopes", "name", "phone").await);
+    let baker = admin.read("/acme/roles/baker").await;
+    let seller = format!("/acme/clients/{shop}/roles/seller");
+    let seller = admin.read(&seller).await;
+    let member = admin.read("/acme/roles/member").await;
+    for (path, roles) in [
+        (
+            format!("clients/{shop}/scope-mappings/realm"),
+            json!([baker, member]),
+        ),
+        (
+            format!("client-scopes/{phone}/scope-mappings/clients/{shop}"),
+            json!([seller]),
+        ),
+    ] {
+        let path = format!("/acme/{path}");
+        let added = admin.send(Method::POST, &path, &roles).await;
+        assert_eq!(added.status, 204, "{path}: {}", added.text);
+    }
     let export = admin.export("acme").await;
+    assert_eq!(
+        export["scopeMappings"],
+        json!([{ "client": "shop", "roles": ["baker", "member"] }])
+    );
+    assert_eq!(
+        export["clientScopeMappings"],
+        json!({ "shop": [{ "clientScope": "phone", "roles": ["seller"] }] })
+    );
+    let mut shown = export["clients"].as_array().unwrap().iter();
+    let shown = shown.find(|client| client["clientId"] == "shop").unwrap();
+    assert_eq!(shown["protocolMappers"][0]["name"], "badge");
     let text = export.to_string();
     for secret in ["a-secret-of-the-shop", "web-secret", "hub-secret", "ada@"] {
         assert!(!text.contains(secret), "{secret}");
@@ -666,6 +707,7 @@ async fn overwrite_respects_client_permissions() {
     let setup = json!({
         "clients": [
             { "clientId": "adm-client", "secret": "adm-secret", "redirectUris": [REDIRECT] },
+            { "clientId": "ssf-client", "secret": "ssf-secret", "redirectUris": [REDIRECT] },
             { "clientId": "shared-app", "secret": "shared-secret", "redirectUris": [REDIRECT] }
         ],
         "users": [
@@ -678,14 +720,16 @@ async fn overwrite_respects_client_permissions() {
     });
     operator.imported(&setup).await;
     // Give `adm-client` an administrative scope and mark `shared-app` cross-organization.
-    world
-        .sql(
-            "UPDATE hekatekey_oauth_clients \
-             SET metadata = jsonb_set(metadata, '{scope}', '\"openid scim\"') \
-             WHERE client_id = (SELECT client_id FROM hekatekey_keycloak_clients \
-                                WHERE keycloak_client_id = 'adm-client')",
-        )
-        .await;
+    for (client, scope) in [("adm-client", "scim"), ("ssf-client", "ssf.manage")] {
+        world
+            .sql(&format!(
+                "UPDATE hekatekey_oauth_clients \
+                 SET metadata = jsonb_set(metadata, '{{scope}}', '\"openid {scope}\"') \
+                 WHERE client_id = (SELECT client_id FROM hekatekey_keycloak_clients \
+                                    WHERE keycloak_client_id = '{client}')"
+            ))
+            .await;
+    }
     world
         .sql(
             "UPDATE hekatekey_oauth_client_policies SET all_organizations = true \
@@ -712,14 +756,16 @@ async fn overwrite_respects_client_permissions() {
     let orgadmin = Admin::of(&world, &orgadmin_browser).await;
 
     let before = rows(&world).await;
-    let overwrite_adm = with(
-        "OVERWRITE",
-        json!({ "clients": [{ "clientId": "adm-client", "secret": "new-secret",
-            "redirectUris": [REDIRECT] }] }),
-    );
-    let res = zoe.import(&overwrite_adm).await;
-    assert_eq!(res.status, 403, "{}", res.text);
-    assert_eq!(rows(&world).await, before);
+    for client in ["adm-client", "ssf-client"] {
+        let overwrite = with(
+            "OVERWRITE",
+            json!({ "clients": [{ "clientId": client, "secret": "new-secret",
+                "redirectUris": [REDIRECT] }] }),
+        );
+        let res = zoe.import(&overwrite).await;
+        assert_eq!(res.status, 403, "{client}: {}", res.text);
+        assert_eq!(rows(&world).await, before);
+    }
 
     let overwrite_shared = with(
         "OVERWRITE",

@@ -600,7 +600,7 @@ pub async fn a_policy_does_not_find_a_new_thing_under_an_old_id(
         representation: json!({}),
     };
     assert!(keycloak
-        .create_client_scope(acme, &client_scope)
+        .create_client_scope(acme, &client_scope, &[])
         .await
         .unwrap());
     let client_scope = client_scope.scope_id;

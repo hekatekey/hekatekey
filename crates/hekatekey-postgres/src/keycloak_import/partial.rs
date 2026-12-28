@@ -9,6 +9,7 @@ use hekatekey_identity::keycloak_contents::partial::ResourceType;
 use hekatekey_identity::keycloak_import::PartialRun;
 use hekatekey_identity::keycloak_representation::client::client_uuid;
 use hekatekey_identity::role::Role;
+use hekatekey_identity::ssf::{SCOPE_MANAGE, SCOPE_READ};
 
 use super::*;
 
@@ -85,9 +86,13 @@ async fn write(
     let mut clients: BTreeMap<&str, String> = known
         .map(|(name, id)| (name.as_str(), id.clone()))
         .collect();
+    // Also makes them where nobody has asked for them yet.
+    keycloak_admin_store::seed_client_scopes_in(tx, org_id, &client_scope::builtins()).await?;
+    let scopes = scope_ids(tx, org_id).await?;
     for client in &plan.clients {
         let made = write_client(tx, org_id, client, policy, run, hashes, summary).await?;
         if let Some(id) = made {
+            write_client_claims(tx, org_id, client, &id, &scopes, summary).await?;
             let name = client.keycloak_client_id.as_str();
             written(summary, ResourceType::Client, name, client_uuid(&id));
             clients.insert(name, id);
@@ -288,7 +293,7 @@ impl There {
 }
 
 /// Scopes that administer an organization.
-const ADMINISTRATIVE_SCOPES: [&str; 4] = ["realm-admin", "scim", "ssf:manage", "ssf:read"];
+const ADMINISTRATIVE_SCOPES: [&str; 4] = ["realm-admin", "scim", SCOPE_MANAGE, SCOPE_READ];
 
 /// Delete what is replaced, or say why it cannot be.
 async fn delete(

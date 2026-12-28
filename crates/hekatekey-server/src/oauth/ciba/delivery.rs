@@ -105,11 +105,10 @@ async fn scopes_within(
     agent: Option<&hekatekey_identity::agent::Agent>,
 ) -> Result<Vec<String>, ApiError> {
     let scopes = within_role(state, request.org_id, role, &request.parameters.scopes).await?;
-    Ok(if request.agent_id.is_some() {
-        within_live_agent(agent, scopes)
-    } else {
-        scopes
-    })
+    if request.agent_id.is_none() {
+        return Ok(scopes);
+    }
+    within_live_agent(state, request.org_id, agent, scopes).await
 }
 
 /// [`scopes_within`] the role the user has now.

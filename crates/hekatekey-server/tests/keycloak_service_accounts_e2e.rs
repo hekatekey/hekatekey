@@ -485,6 +485,19 @@ async fn its_roles_and_groups_are_in_the_token_and_introspection() {
     held.sort();
     assert_eq!(held, ["auditor", "reader", "writer"]);
 
+    // Groups come from a mapper, as in Keycloak.
+    let groups = json!({
+        "name": "groups", "protocol": "openid-connect",
+        "protocolMapper": "oidc-group-membership-mapper",
+        "config": { "claim.name": "groups", "full.path": "true", "access.token.claim": "true",
+                    "introspection.token.claim": "true" }
+    });
+    acme.create(
+        &format!("/clients/{client}/protocol-mappers/models"),
+        groups,
+    )
+    .await;
+
     let answer = token(&app, "acme", "robot", &[]).await;
     assert_eq!(answer.status, 200, "{}", answer.text);
     assert!(answer.body.get("refresh_token").is_none());
@@ -494,7 +507,6 @@ async fn its_roles_and_groups_are_in_the_token_and_introspection() {
     assert_eq!(at["sub"], json!(id));
     assert_eq!(at["preferred_username"], "service-account-robot");
     assert_eq!(at["azp"], "robot");
-    assert_eq!(at["clientId"], "robot");
     assert_eq!(at["client_id"], "robot");
     assert_eq!(at["clientAddress"], "127.0.0.1");
     assert_eq!(at["clientHost"], "127.0.0.1");
@@ -528,7 +540,6 @@ async fn its_roles_and_groups_are_in_the_token_and_introspection() {
         "realm_access",
         "resource_access",
         "groups",
-        "clientId",
         "clientHost",
         "clientAddress",
     ] {
@@ -540,7 +551,7 @@ async fn its_roles_and_groups_are_in_the_token_and_introspection() {
     // token.
     let answer = token(&app, "acme", "robot", &[("scope", "openid profile")]).await;
     assert_eq!(answer.status, 200, "{}", answer.text);
-    assert_eq!(answer.body["scope"], "openid profile");
+    assert_eq!(answer.body["scope"], "email openid profile");
     assert!(answer.body.get("refresh_token").is_none());
     let raw = answer.body["access_token"].as_str().unwrap();
     let id_token = verify_with_jwks(&app, answer.body["id_token"].as_str().unwrap()).await;
@@ -548,7 +559,7 @@ async fn its_roles_and_groups_are_in_the_token_and_introspection() {
     assert_eq!(id_token["typ"], "ID");
     assert_eq!(id_token["aud"], "robot");
     assert_eq!(id_token["preferred_username"], "service-account-robot");
-    assert_eq!(id_token["clientId"], "robot");
+    assert_eq!(id_token["client_id"], "robot");
     assert!(id_token["at_hash"].is_string());
     let info =
         send(bearer(raw).get(app.url("/realms/acme/protocol/openid-connect/userinfo"))).await;

@@ -20,12 +20,10 @@ use serde_json::{json, Value};
 const ADA: &str = "d7279ea3-51ae-4ce2-8770-884108881523";
 const BIA: &str = "19f6f7af-ec2e-48f0-9683-5db661a4f406";
 
-/// The export, with what the tests of refusals put back.
+/// The export.
 fn bakery() -> Value {
     let export = include_str!("fixtures/keycloak/bakery-realm.json");
-    let mut realm: Value = serde_json::from_str(export).unwrap();
-    client(&mut realm, "shop")["fullScopeAllowed"] = json!(true);
-    realm
+    serde_json::from_str(export).unwrap()
 }
 
 fn client<'a>(realm: &'a mut Value, id: &str) -> &'a mut Value {
@@ -154,11 +152,19 @@ async fn an_export_of_keycloak_becomes_a_realm() {
         "attributes": { "saml_assertion_consumer_url_post": "https://wiki.example.test/acs",
             "saml.client.signature": "false" }
     }));
+    let drawer = json!({
+        "name": "drawer", "protocol": "openid-connect",
+        "protocolMapper": "oidc-hardcoded-claim-mapper",
+        "config": { "claim.name": "drawer", "claim.value": "7", "jsonType.label": "int",
+                    "access.token.claim": "true", "introspection.token.claim": "true" }
+    });
     export["clientScopes"].as_array_mut().unwrap().push(json!({
-        "name": "oven", "protocol": "openid-connect", "description": "The oven"
+        "protocolMappers": [drawer], "name": "oven", "protocol": "openid-connect", "description": "The oven"
     }));
     client(&mut export, "till")["defaultClientScopes"] = json!(["oven", "roles"]);
     client(&mut export, "till")["optionalClientScopes"] = json!([]);
+    client(&mut export, "till")["protocolMappers"] = json!([drawer]);
+    export["scopeMappings"] = json!([{ "client": "shop", "roles": ["owner"] }]);
     let created = admin.create(&export).await;
     assert_eq!(created.status, 201, "{}", created.text);
 
@@ -196,8 +202,20 @@ async fn an_export_of_keycloak_becomes_a_realm() {
     assert_eq!(shop["consentRequired"], true);
     assert_eq!(shop["attributes"]["owner.team"], "front");
     assert_eq!(shop["serviceAccountsEnabled"], true);
+    assert_eq!(shop["fullScopeAllowed"], false);
+    let mapped = format!(
+        "/clients/{}/scope-mappings/realm",
+        shop["id"].as_str().unwrap()
+    );
+    let mapped = admin.read(&mapped).await;
+    assert_eq!(mapped[0]["name"], "owner", "{mapped}");
     let till = admin.find("/clients", "clientId", "till").await;
     assert_eq!(till["publicClient"], true);
+    let oven = admin.find("/client-scopes", "name", "oven").await;
+    for mappers in [&till["protocolMappers"], &oven["protocolMappers"]] {
+        assert_eq!(mappers.as_array().unwrap().len(), 1, "{mappers}");
+        assert_eq!(mappers[0]["config"], drawer["config"]);
+    }
     let scopes = format!(
         "/clients/{}/default-client-scopes",
         till["id"].as_str().unwrap()
@@ -296,8 +314,8 @@ async fn a_realm_with_one_item_refused_is_not_created() {
     let admin = Admin::of(&world).await;
     let before = rows(&world).await;
     let refusals: [Refusal; 23] = [
-        (501, "clients shop: fullScopeAllowed", |realm| {
-            client(realm, "shop")["fullScopeAllowed"] = json!(false);
+        (400, "scopeMappings of client shop", |realm| {
+            realm["scopeMappings"] = json!([{ "client": "shop", "roles": ["nobody's"] }]);
         }),
         (501, "identityProviderMappers", |realm| {
             realm["identityProviderMappers"] = json!([{ "name": "x" }]);
@@ -329,7 +347,7 @@ async fn a_realm_with_one_item_refused_is_not_created() {
         (501, "clients till: authorizationSettings", |realm| {
             client(realm, "till")["authorizationSettings"] = json!({ "resources": [{}] });
         }),
-        (501, "clients till: protocolMappers", |realm| {
+        (400, "clients till: Invalid protocol mapper", |realm| {
             client(realm, "till")["protocolMappers"] = json!([{ "name": "x" }]);
         }),
         (501, "authenticationFlows: browser", |realm| {

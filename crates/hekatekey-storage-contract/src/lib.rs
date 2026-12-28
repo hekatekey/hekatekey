@@ -3,7 +3,8 @@
 //! Each public function of the modules below is a scenario over the storage
 //! traits. A backend's integration tests run them all with
 //! [`identity_contract!`], each on empty storage of its own, so the backends
-//! cannot drift apart.
+//! cannot drift apart. One with Keycloak storage runs [`keycloak_contract!`]
+//! too.
 
 use std::sync::Arc;
 
@@ -48,6 +49,7 @@ pub mod identity;
 pub mod installation;
 pub mod keycloak;
 pub mod keycloak_sessions;
+pub mod keycloak_tokens;
 pub mod login_hardening;
 pub mod logout;
 pub mod member_names;
@@ -391,6 +393,10 @@ macro_rules! keycloak_contract {
             keycloak::what_a_realm_links_is_all_its_own,
             keycloak::a_realm_gets_its_admin_roles_once,
             keycloak::a_realm_gets_its_broker_client_once,
+            keycloak_tokens::protocol_mappers_are_kept_per_container,
+            keycloak_tokens::a_clients_tokens_are_made_from_its_scopes,
+            keycloak_tokens::a_tokens_subject_is_the_member_as_stored,
+            keycloak_tokens::role_scope_mappings_bound_a_clients_roles,
             keycloak::a_realm_keeps_its_mail_server_and_password_together,
             keycloak::a_group_keeps_its_attributes_in_its_realm,
         }

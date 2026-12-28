@@ -81,7 +81,8 @@ What is supported, in short:
   `subject_token_type=urn:ietf:params:oauth:token-type:id_token`) when it
   is registered for the token-exchange grant.
 - Access tokens of the code grant carry `auth_time`, `acr` and `amr`, and
-  introspection reports `auth_time` and `acr` (RFC 9470 §6).
+  introspection reports `auth_time` and `acr` (RFC 9470 §6). In a Keycloak
+  realm, the client's mappers decide.
 
 The token endpoint is `POST /oauth/token` (rate limited per client
 address), UserInfo is `GET|POST /oauth/userinfo`.

@@ -30,6 +30,8 @@
 //!   registered algorithm (by default the deployment's
 //!   `tokens.responseSigningAlgorithm`).
 
+use std::sync::Arc;
+
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
@@ -47,6 +49,7 @@ use hekatekey_identity::oidc::{
     claims_for, wants_organizations, ClaimsRequest, IdTokenClaims, IdTokenGrant, ID_TOKEN_TYP,
     ORGANIZATIONS,
 };
+use hekatekey_identity::protocol_mapper::SignIn;
 use hekatekey_identity::refresh::{
     family_absolute_expiry, generate_refresh_token, hash_refresh_token, next_idle_expiry,
     FamilyRevocationReason, GrantContext, NewRefreshFamily, RefreshExchange, RefreshFamily,
@@ -65,6 +68,9 @@ use crate::auth::token_routes::{
 };
 use crate::auth::HekatekeyState;
 use crate::clients::authenticator::AuthenticatedClient;
+use crate::keycloak::claims::{
+    enrich_id_token, known_scopes, permits_offline_access, RealmContext, Scopes, Source,
+};
 use crate::ApiError;
 use hekatekey_identity::signing_key::SigningAlgorithm;
 use hekatekey_resource::dpop::VerifiedProof;
@@ -270,6 +276,8 @@ pub(crate) struct UserGrant {
     pub nonce: Option<String>,
     pub claims: Option<Value>,
     pub openid: bool,
+    /// Whether offline access was granted: the tokens have it while it is for
+    /// one with the user's roles.
     pub offline_access: bool,
     /// RFC 9396, as granted (enriched).
     pub authorization_details: Option<Value>,
@@ -386,13 +394,18 @@ pub(crate) async fn issue_user_grant(
     };
     let details = narrow_authorization_details(grant.authorization_details.as_ref(), request)?;
 
+    let offline = grant.offline_access
+        && permits_offline_access(&client.client_id, grant.user_id, role)
+            .await
+            .map_err(|e| OAuthError::server("the client's scopes and the user", e))?;
+
     let now = Utc::now();
-    let policy = config.settings.sessions.refresh(
-        grant.offline_access,
-        session.remember_me,
-        &authenticated.lifetimes,
-    );
-    let absolute = if grant.offline_access {
+    let policy =
+        config
+            .settings
+            .sessions
+            .refresh(offline, session.remember_me, &authenticated.lifetimes);
+    let absolute = if offline {
         now + policy.absolute_lifetime
     } else {
         family_absolute_expiry(now, policy, session.expires_at)
@@ -422,7 +435,7 @@ pub(crate) async fn issue_user_grant(
                 scopes: ScopeSet::from_stored(&grant.scopes),
                 absolute_expires_at: absolute,
                 client_id: client.client_id.clone(),
-                offline: grant.offline_access,
+                offline,
                 context: Some(context.clone()),
             },
             &hash_refresh_token(&refresh_token),
@@ -570,6 +583,8 @@ pub(crate) struct Issued {
     pub access_token: String,
     pub claims: AccessTokenClaims,
     pub id_token: Option<String>,
+    /// Whether its refresh tokens outlive the session.
+    pub offline: bool,
 }
 
 struct MintGrantInput<'a> {
@@ -613,6 +628,20 @@ async fn issue(
     let scopes = within_agent(auth, family.org_id, context.agent_id, scopes)
         .await
         .map_err(|_| OAuthError::server("agent lookup", "agent lookup failed"))?;
+    let source = match crate::keycloak::current() {
+        Some(realm) => Some(Arc::new(
+            Source::load(&realm, &client.client_id, Some(family.user_id))
+                .await
+                .map_err(|e| OAuthError::server("the client's scopes and the user", e))?,
+        )),
+        None => None,
+    };
+    let settings = auth
+        .org_settings(family.org_id)
+        .await
+        .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?;
+    let api = settings.scope_catalog.scopes();
+    let scopes = known_scopes(source.as_deref(), api, &scopes);
     // UserInfo takes a token of any audience: one with a `resource` is for
     // that resource alone (RFC 8707 §2.2).
     let (audience, more) = match resources.split_first() {
@@ -665,6 +694,14 @@ async fn issue(
                 details, &audiences,
             ))
         });
+    let realm = RealmContext {
+        source: source.clone(),
+        requested: Some(scopes.to_vec()),
+        granted: Some(context.scopes.clone()),
+        issued: None,
+        roles: None,
+        sign_in: sign_in(context, nonce.clone()),
+    };
     let (access_token, claims) = auth
         .tokens
         .mint_with(
@@ -676,6 +713,7 @@ async fn issue(
                 act,
                 agent_id,
                 authorization_details,
+                realm,
                 ..ClaimExtras::default()
             },
         )
@@ -688,9 +726,14 @@ async fn issue(
                 authenticated,
                 family,
                 context,
-                Some(&access_token),
-                nonce,
-                id_extra,
+                IdTokenInput {
+                    access_token: &access_token,
+                    nonce,
+                    more: id_extra,
+                    in_realm: source
+                        .as_deref()
+                        .map(|source| (source, scopes.as_slice(), role)),
+                },
             )
             .await
             .map_err(|e| OAuthError::server("signing the ID token", e.message()))?,
@@ -702,6 +745,7 @@ async fn issue(
         access_token,
         claims,
         id_token,
+        offline: family.offline,
     })
 }
 
@@ -710,7 +754,7 @@ async fn issue(
 /// `tokens.responseSigningAlgorithm` (`default`, ML-DSA-65 unless changed)
 /// or, under a FAPI profile, PS256 or ES256 (FAPI 2.0 §5.4.1 allows neither
 /// RS256 nor ML-DSA).
-fn id_token_algorithm(
+pub(crate) fn id_token_algorithm(
     profile: crate::fapi::FapiProfile,
     client: &OAuthClient,
     default: SigningAlgorithm,
@@ -727,17 +771,41 @@ fn id_token_algorithm(
     }
 }
 
-/// Sign an ID token for `family`'s user, for `client`, with `more` claims
-/// (CIBA push mode's).
-pub(crate) async fn id_token_with(
+/// The sign-in behind `context`, for protocol mappers.
+fn sign_in(context: &GrantContext, nonce: Option<String>) -> SignIn {
+    SignIn {
+        session_id: context.sid.clone(),
+        nonce,
+        claims_request: context.claims.clone(),
+        ..SignIn::default()
+    }
+}
+
+/// What one ID token of a grant is made with.
+struct IdTokenInput<'a> {
+    access_token: &'a str,
+    nonce: Option<String>,
+    /// Claims of its own (CIBA push mode's).
+    more: Map<String, Value>,
+    /// What a realm's ID token is made from, with the scopes requested and
+    /// the user's role.
+    in_realm: Option<(&'a Source, &'a [String], Role)>,
+}
+
+/// Sign an ID token for `family`'s user, for `client`.
+async fn id_token_with(
     auth: &HekatekeyState,
     authenticated: &AuthenticatedClient,
     family: &RefreshFamily,
     context: &GrantContext,
-    access_token: Option<&str>,
-    nonce: Option<String>,
-    more: Map<String, Value>,
+    input: IdTokenInput<'_>,
 ) -> Result<String, ApiError> {
+    let IdTokenInput {
+        access_token,
+        nonce,
+        more,
+        in_realm,
+    } = input;
     let client = &authenticated.client;
     let config = crate::auth::token_routes::token_config(auth, Some(family.org_id))
         .await?
@@ -772,14 +840,6 @@ pub(crate) async fn id_token_with(
         Value::String(family.family_id.to_string()),
     );
     extra.extend(more);
-    if let Some(realm) = crate::keycloak::current() {
-        let scopes: Vec<String> = hekatekey_identity::token::scope_string(&family.scopes)
-            .split(' ')
-            .map(str::to_string)
-            .collect();
-        crate::keycloak::claims::enrich_id_token(&realm, family.user_id, &scopes, &mut extra)
-            .await?;
-    }
     let effective_profile = crate::fapi::profile_for_org(auth, client, Some(family.org_id))
         .await?
         .max(authenticated.profile);
@@ -796,17 +856,17 @@ pub(crate) async fn id_token_with(
     let client_id = crate::keycloak::client_ids::published(&client.client_id)
         .await
         .map_err(|e| crate::internal_error("client lookup", e))?;
-    let claims = IdTokenClaims::new(
+    let mut claims = IdTokenClaims::new(
         IdTokenGrant {
             issuer: config.issuer.clone(),
             subject: subjects.subject_for(client, family.user_id),
             client_id,
             auth_time: context.auth_time.unwrap_or(family.created_at),
-            nonce,
+            nonce: nonce.clone(),
             acr: context.acr.clone(),
             amr: context.amr.clone(),
             sid: context.sid.clone(),
-            access_token: access_token.map(str::to_string),
+            access_token: Some(access_token.to_string()),
             code: None,
             alg,
             ttl: settings.oauth.id_token_ttl,
@@ -814,6 +874,28 @@ pub(crate) async fn id_token_with(
         },
         Utc::now(),
     );
+    if let (Some(realm), Some((source, scopes, role))) = (crate::keycloak::current(), in_realm) {
+        enrich_id_token(
+            &realm,
+            (
+                source,
+                Scopes {
+                    requested: scopes,
+                    granted: Some(&context.scopes),
+                    issued: None,
+                },
+            ),
+            Some(role),
+            sign_in(context, nonce),
+            &|name| {
+                requested.id_token.contains_key(name)
+                    || (name == "auth_time" && client.requires_auth_time())
+            },
+            &mut claims,
+            alg,
+        )
+        .map_err(|e| crate::internal_error("the ID token's claims", e))?;
+    }
     auth.tokens
         .sign(alg, Some(ID_TOKEN_TYP), &claims)
         .await
@@ -822,13 +904,15 @@ pub(crate) async fn id_token_with(
 
 /// The ID token of a client's own (`client_credentials`) token: its
 /// service account is the subject, and there is no sign-in to describe.
-/// Under a realm it repeats the claims Keycloak's mappers put in both.
+/// `in_realm` is what a realm's ID token is made from, with the scopes
+/// requested and the notes of the client's sign-in.
 pub(crate) async fn service_account_id_token(
     auth: &HekatekeyState,
     authenticated: &AuthenticatedClient,
     config: &TokenConfig,
     access: &hekatekey_identity::token::AccessTokenClaims,
     access_token: &str,
+    in_realm: Option<(&Source, &[String], SignIn)>,
 ) -> Result<String, OAuthError> {
     let settings = auth
         .org_settings(access.org_id)
@@ -839,20 +923,6 @@ pub(crate) async fn service_account_id_token(
         .map_err(|e| OAuthError::server("client lookup", e))?;
     let mut extra = Map::new();
     extra.insert("org_id".into(), Value::String(access.org_id.to_string()));
-    for name in [
-        "preferred_username",
-        "clientId",
-        "clientHost",
-        "clientAddress",
-    ] {
-        if let Some(value) = access.extra.get(name) {
-            extra.insert(name.into(), value.clone());
-        }
-    }
-    if crate::keycloak::current().is_some() {
-        extra.insert("typ".into(), "ID".into());
-        extra.insert("jti".into(), uuid::Uuid::new_v4().to_string().into());
-    }
     let effective_profile =
         crate::fapi::profile_for_org(auth, &authenticated.client, Some(access.org_id))
             .await
@@ -864,7 +934,7 @@ pub(crate) async fn service_account_id_token(
         config.settings.response_signing_algorithm,
     );
     let now = Utc::now();
-    let claims = IdTokenClaims::new(
+    let mut claims = IdTokenClaims::new(
         IdTokenGrant {
             issuer: config.issuer.clone(),
             subject: access.sub.clone(),
@@ -882,6 +952,23 @@ pub(crate) async fn service_account_id_token(
         },
         now,
     );
+    if let (Some(realm), Some((source, scopes, sign_in))) = (crate::keycloak::current(), in_realm) {
+        let scopes = Scopes {
+            requested: scopes,
+            granted: None,
+            issued: None,
+        };
+        enrich_id_token(
+            &realm,
+            (source, scopes),
+            None,
+            sign_in,
+            &|_| false,
+            &mut claims,
+            alg,
+        )
+        .map_err(|e| OAuthError::server("the ID token's claims", e))?;
+    }
     auth.tokens
         .sign(alg, Some(ID_TOKEN_TYP), &claims)
         .await

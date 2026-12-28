@@ -288,6 +288,11 @@ pub(super) async fn render_approval(
         Ok(scopes) => scopes,
         Err(e) => return e.into_response(),
     };
+    let descriptions =
+        match authorize::scope_descriptions(&client.client_id, &scopes, &strings).await {
+            Ok(descriptions) => descriptions,
+            Err(e) => return e.into_response(),
+        };
     let base = render::base_path(state).await;
     let page = format!("{base}/approve/{}", request.approval_id);
     let sign_in = interaction.map(|id| format!("interaction={id}"));
@@ -306,7 +311,7 @@ pub(super) async fn render_approval(
             "client": super::super::pages::client_context(&client, locale),
             "agent": agent.map(|a| json!({ "name": a.name, "description": a.description })),
             "binding_message": request.parameters.binding_message,
-            "scopes": authorize::scope_descriptions(&scopes, &strings),
+            "scopes": descriptions,
             "authorization_details": details,
             "user": user,
             "organization": { "name": organization.map(|o| o.name) },

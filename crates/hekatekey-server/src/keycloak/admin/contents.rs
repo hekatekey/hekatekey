@@ -196,6 +196,7 @@ async fn made(
         service_accounts: contents.service_accounts,
         identity_providers,
         saml_identity_providers,
+        scope_mappings: contents.scope_mappings,
         user_profile: contents.user_profile,
         ..ImportPlan::default()
     })
@@ -290,6 +291,7 @@ async fn client(
         scopes: new.scopes,
         enabled: new.enabled,
         authorization: None,
+        protocol_mappers: new.mappers,
     })
 }
 

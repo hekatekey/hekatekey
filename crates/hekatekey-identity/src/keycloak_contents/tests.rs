@@ -1,5 +1,7 @@
 use super::*;
+use crate::keycloak_import::PlannedScopeMapping;
 use crate::keycloak_realm::REALM_COLLECTIONS;
+use crate::keycloak_representation::scope_mapping::ScopeOwner;
 use crate::oauth_client::RegistrationPolicy;
 
 fn stock_realm() -> Map<String, Value> {
@@ -34,6 +36,7 @@ fn what_every_realm_has_is_left_out() {
     assert!(contents.scopes.iter().any(|scope| scope.name == "profile"));
     for left_out in [
         "authenticationFlows",
+        "clientScopes.kc-admin-api.protocolMappers.admin-api-audience",
         "clients.account",
         "defaultRole",
         "id",
@@ -46,7 +49,7 @@ fn what_every_realm_has_is_left_out() {
 #[test]
 fn a_changed_built_in_is_refused() {
     type Change = fn(&mut Map<String, Value>);
-    let changes: [(&str, Change); 9] = [
+    let changes: [(&str, Change); 7] = [
         ("authenticationFlows: browser", |realm| {
             realm["authenticationFlows"]
                 .as_array_mut()
@@ -62,9 +65,6 @@ fn a_changed_built_in_is_refused() {
         ("requiredActions", |realm| {
             realm["requiredActions"][0]["defaultAction"] = json!(true);
         }),
-        ("clientScopes", |realm| {
-            realm["clientScopes"][0]["description"] = json!("changed");
-        }),
         ("clients", |realm| {
             realm["clients"][0]["enabled"] = json!(false);
         }),
@@ -74,12 +74,6 @@ fn a_changed_built_in_is_refused() {
         ("components", |realm| {
             let kind = "org.keycloak.services.clientregistration.policy.ClientRegistrationPolicy";
             realm["components"][kind][0]["config"] = json!({ "max-clients": ["3"] });
-        }),
-        ("scopeMappings", |realm| {
-            realm.insert(
-                "scopeMappings".into(),
-                json!([{ "clientScope": "offline_access", "roles": ["chief"] }]),
-            );
         }),
         ("defaultRole", |realm| {
             realm["defaultRole"]["description"] = json!("changed");
@@ -107,6 +101,8 @@ fn every_collection_is_read_or_refused() {
         "groups",
         "identityProviders",
         "roles",
+        "scopeMappings",
+        "clientScopeMappings",
         "users",
     ];
     for name in REALM_COLLECTIONS.iter().filter(|name| !read.contains(name)) {
@@ -157,11 +153,6 @@ fn each_unsupported_part_is_named_without_its_value() {
             "user federation",
         ),
         (
-            json!({ "clientScopes": [{ "name": "own", "protocol": "openid-connect",
-                "protocolMappers": [{ "name": "hidden" }] }] }),
-            "protocolMappers",
-        ),
-        (
             user(json!({ "requiredActions": ["hidden"] })),
             "requiredActions",
         ),
@@ -193,16 +184,8 @@ fn each_unsupported_part_is_named_without_its_value() {
             "password hash",
         ),
         (
-            client(json!({ "fullScopeAllowed": false })),
-            "fullScopeAllowed",
-        ),
-        (
             client(json!({ "authorizationServicesEnabled": true })),
             "authorizationServicesEnabled",
-        ),
-        (
-            client(json!({ "protocolMappers": [{ "name": "hidden" }] })),
-            "protocolMappers",
         ),
         (
             client(json!({ "authenticationFlowBindingOverrides": { "browser": "hidden" } })),
@@ -440,15 +423,15 @@ fn a_realm_that_asks_for_more_than_this_server_does_is_refused() {
 fn a_switch_written_as_text_is_the_switch() {
     let contents = read_body(json!({
         "clients": [{ "clientId": "till", "enabled": "false", "publicClient": "true",
-            "consentRequired": "true", "redirectUris": ["https://till.example/cb"] }],
+            "consentRequired": "true", "fullScopeAllowed": "true",
+            "redirectUris": ["https://till.example/cb"] }],
         "users": [{ "username": "ada", "enabled": "false" }]
     }));
     let contents = contents.ok().unwrap();
     let till = &contents.clients[0];
     assert!(!till.enabled && !till.parts.policy.first_party);
+    assert_eq!(till.parts.extras["fullScopeAllowed"], json!(true));
     assert!(!contents.users[0].user.enabled);
-    let scoped = json!({ "clients": [{ "clientId": "till", "fullScopeAllowed": "false" }] });
-    assert_eq!(refused(scoped).unsupported.len(), 1);
     for (body, named) in [
         (
             json!({ "users": [{ "username": "ada", "enabled": "hidden" }] }),
@@ -915,5 +898,79 @@ mod partial_import {
         assert_eq!(partial.replaced.providers, [ID(11)]);
         assert_eq!(partial.items.len(), 1);
         assert_eq!(partial.items[0].name, "hub");
+    }
+}
+
+#[test]
+fn mappers_and_scope_mappings_are_read_as_their_routes_do() {
+    let mapper = |name: &str| {
+        json!({ "name": name, "protocol": "openid-connect",
+                "protocolMapper": "oidc-hardcoded-claim-mapper",
+                "config": { "claim.name": "plan", "claim.value": "gold",
+                            "access.token.claim": "true" } })
+    };
+    let realm = json!({
+        "clientScopes": [
+            { "name": "billing", "protocolMappers": [mapper("plan")] },
+            { "name": "offline_access", "protocol": "openid-connect" },
+        ],
+        "clients": [
+            { "clientId": "shop", "redirectUris": ["https://shop.example/cb"],
+              "fullScopeAllowed": false, "protocolMappers": [mapper("own")] },
+            { "clientId": "asks", "redirectUris": ["https://asks.example/cb"],
+              "consentRequired": true },
+        ],
+        "roles": { "realm": [{ "name": "payer" }], "client": { "shop": [{ "name": "till" }] } },
+        "scopeMappings": [
+            { "clientScope": "offline_access", "roles": ["offline_access"] },
+            { "clientScope": "billing", "roles": ["payer", "owner"] },
+        ],
+        "clientScopeMappings": {
+            "shop": [{ "client": "asks", "roles": ["till"] }],
+            "realm-management": [{ "client": "shop", "roles": ["view-users"] }],
+            "account": [{ "client": "account-console", "roles": ["manage-account"] }],
+        },
+    });
+    let contents = read_body(realm.clone()).ok().unwrap();
+    assert_eq!(contents.scopes[0].mappers[0].name, "plan");
+    assert_eq!(contents.clients[0].mappers[0].name, "own");
+    for client in &contents.clients {
+        assert_eq!(client.parts.extras["fullScopeAllowed"], json!(false));
+    }
+    let of = |name: &str| {
+        let mut all = contents.scope_mappings.iter();
+        let owner = |mapping: &&PlannedScopeMapping| match &mapping.scope.owner {
+            ScopeOwner::Client(id) | ScopeOwner::ClientScope(id) => id == name,
+        };
+        all.find(owner).unwrap()
+    };
+    assert_eq!(of("billing").scope.realm_roles, ["payer"]);
+    assert_eq!(of("billing").membership, [crate::role::Role::Owner]);
+    assert_eq!(of("asks").scope.client_roles["shop"], ["till"]);
+    assert_eq!(
+        of("shop").scope.client_roles["realm-management"],
+        ["view-users"]
+    );
+    assert!(contents.left_out.contains("scopeMappings.account-console"));
+
+    type Change = fn(&mut Value);
+    let wrong: [Change; 7] = [
+        |realm| realm["scopeMappings"][1]["roles"] = json!(["nobody's"]),
+        |realm| realm["scopeMappings"][1]["clientScope"] = json!("gone"),
+        |realm| realm["clientScopeMappings"]["shop"][0]["client"] = json!("gone"),
+        |realm| realm["clientScopeMappings"]["shop"][0]["roles"] = json!(["gone"]),
+        |realm| realm["scopeMappings"] = json!([1]),
+        |realm| realm["clients"][0]["protocolMappers"] = json!([{ "name": "hidden" }]),
+        |realm| {
+            realm["clientScopes"][0]["protocolMappers"][0]["config"]["claim.name"] = json!("sub");
+            realm["scopeMappings"] = json!([]);
+        },
+    ];
+    for change in wrong {
+        let mut realm = realm.clone();
+        change(&mut realm);
+        let refused = refused(realm);
+        assert_eq!(refused.invalid.len(), 1, "{refused:?}");
+        assert!(!format!("{refused:?}").contains("hidden"), "{refused:?}");
     }
 }

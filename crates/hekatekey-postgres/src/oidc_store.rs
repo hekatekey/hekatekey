@@ -29,7 +29,7 @@ fn db_err(e: sqlx::Error) -> Error {
 /// The profile columns the `profile` JSON holds (everything but `name`,
 /// `email` and `email_verified`, which have their own columns).
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-struct StoredProfile {
+pub(crate) struct StoredProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     given_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -60,6 +60,40 @@ struct StoredProfile {
     phone_number_verified: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     address: Option<Address>,
+}
+
+impl StoredProfile {
+    /// With the claims that have columns of their own.
+    pub(crate) fn into_profile(
+        self,
+        name: Option<String>,
+        email: Option<String>,
+        email_verified: bool,
+        updated_at: DateTime<Utc>,
+    ) -> UserProfile {
+        UserProfile {
+            name,
+            // An account without an email has none to verify.
+            email_verified: email.is_some().then_some(email_verified),
+            email,
+            updated_at: Some(updated_at),
+            given_name: self.given_name,
+            family_name: self.family_name,
+            middle_name: self.middle_name,
+            nickname: self.nickname,
+            preferred_username: self.preferred_username,
+            profile: self.profile,
+            picture: self.picture,
+            website: self.website,
+            gender: self.gender,
+            birthdate: self.birthdate,
+            zoneinfo: self.zoneinfo,
+            locale: self.locale,
+            phone_number: self.phone_number,
+            phone_number_verified: self.phone_number_verified,
+            address: self.address,
+        }
+    }
 }
 
 impl PgOidcStore {
@@ -131,27 +165,12 @@ impl PgOidcStore {
         let email: Option<String> = row.try_get("email").map_err(db_err)?;
         let verified: bool = row.try_get("email_verified").map_err(db_err)?;
         let Json(stored): Json<StoredProfile> = row.try_get("profile").map_err(db_err)?;
-        Ok(Some(UserProfile {
-            name: row.try_get("display_name").map_err(db_err)?,
-            email_verified: email.is_some().then_some(verified),
+        Ok(Some(stored.into_profile(
+            row.try_get("display_name").map_err(db_err)?,
             email,
-            updated_at: Some(row.try_get("updated_at").map_err(db_err)?),
-            given_name: stored.given_name,
-            family_name: stored.family_name,
-            middle_name: stored.middle_name,
-            nickname: stored.nickname,
-            preferred_username: stored.preferred_username,
-            profile: stored.profile,
-            picture: stored.picture,
-            website: stored.website,
-            gender: stored.gender,
-            birthdate: stored.birthdate,
-            zoneinfo: stored.zoneinfo,
-            locale: stored.locale,
-            phone_number: stored.phone_number,
-            phone_number_verified: stored.phone_number_verified,
-            address: stored.address,
-        }))
+            verified,
+            row.try_get("updated_at").map_err(db_err)?,
+        )))
     }
 
     /// Replace `user_id`'s profile claims (and `name` → display name). The

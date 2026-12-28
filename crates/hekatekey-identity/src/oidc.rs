@@ -35,7 +35,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 /// The ID token's JWS `typ`.
@@ -64,6 +64,25 @@ pub const OPENID_SCOPES: [&str; 7] = [
 /// token carries it when the `claims` request parameter asks for it there
 /// (§5.5). The claim is informational: the organization a token acts in is
 /// its `org_id`.
+/// `claims` asking for `auth_time` in the ID token too: a request with
+/// `max_age` does (OpenID Connect Core §3.1.2.1), whatever a realm's mappers
+/// say.
+pub fn asking_for_auth_time(claims: Option<Value>) -> Value {
+    let mut claims = claims.unwrap_or_else(|| json!({}));
+    if let Some(claims) = claims.as_object_mut() {
+        let id_token = claims.entry("id_token").or_insert(Value::Null);
+        if id_token.is_null() {
+            *id_token = json!({});
+        }
+        if let Some(id_token) = id_token.as_object_mut() {
+            id_token
+                .entry("auth_time")
+                .or_insert_with(|| json!({ "essential": true }));
+        }
+    }
+    claims
+}
+
 pub const ORGANIZATIONS: &str = "organizations";
 
 /// One entry of the [`ORGANIZATIONS`] claim.

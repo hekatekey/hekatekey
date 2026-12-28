@@ -1381,6 +1381,31 @@ async fn an_assertions_scope_is_the_most_its_token_has() {
             None => assert_eq!((status, &body["error"]), (400, &json!("invalid_scope"))),
         }
     }
+    // At a realm's endpoint too, where the client scopes are added.
+    let slug = acme.client.put(app.url("/organizations/current/slug"));
+    let (status, _, body) = call(slug.json(&json!({ "slug": "acme" }))).await;
+    assert_eq!(status, 200, "{body}");
+    for (requested, issued) in [(None, true), (Some("reports:write"), false)] {
+        let mut claims = grant_claims("ada", Some(&acme.email));
+        claims["aud"] = json!(format!("{ISSUER}/realms/acme"));
+        claims["scope"] = json!("reports:read");
+        let assertion = grants.idp.sign(&json!({"kid": "idp"}), &claims).unwrap();
+        let mut form = vec![("grant_type", JWT_BEARER), ("assertion", &assertion)];
+        form.extend(requested.map(|scope| ("scope", scope)));
+        let request = reqwest::Client::new()
+            .post(app.url("/realms/acme/protocol/openid-connect/token"))
+            .basic_auth(&id, Some(&secret))
+            .form(&form);
+        let (status, _, body) = call(request).await;
+        if issued {
+            assert_eq!(status, 200, "{body}");
+            let scopes = body["scope"].as_str().unwrap().split(' ');
+            let api: Vec<&str> = scopes.filter(|name| name.contains(':')).collect();
+            assert_eq!(api, ["reports:read"], "{body}");
+        } else {
+            assert_eq!((status, &body["error"]), (400, &json!("invalid_scope")));
+        }
+    }
     // A `scope` that is not a string is not an absent one.
     let mut claims = grant_claims("ada", Some(&acme.email));
     claims["scope"] = json!(["reports:read"]);

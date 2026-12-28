@@ -2,8 +2,43 @@
 
 use serde_json::{json, Map, Value};
 
-use super::Refusal;
-use crate::keycloak_storage::BuiltinScope;
+use super::{mapper, Refusal};
+use crate::keycloak_storage::ClientScopeRow;
+use crate::oidc::ORGANIZATIONS;
+use crate::protocol_mapper::{ProtocolMapper, OPENID_CONNECT};
+
+/// A full ClientScopeRepresentation.
+pub fn representation(scope: &ClientScopeRow, protocol_mappers: &[ProtocolMapper]) -> Value {
+    let mut value = match &scope.representation {
+        Value::Object(map) => map.clone(),
+        _ => Map::new(),
+    };
+    value.insert("id".into(), json!(scope.scope_id));
+    value.insert("name".into(), json!(scope.name));
+    let mut value = Value::Object(value);
+    mapper::show(&mut value, protocol_mappers);
+    value
+}
+
+/// The summary Keycloak lists among a realm's or client's scopes.
+pub fn summary(scope: &ClientScopeRow, with_description: bool) -> Value {
+    let mut value = json!({ "id": scope.scope_id, "name": scope.name });
+    if let Some(protocol) = scope.representation.get("protocol") {
+        value["protocol"] = protocol.clone();
+    }
+    if with_description {
+        if let Some(description) = scope.representation.get("description") {
+            value["description"] = description.clone();
+        }
+        let parameterized = scope
+            .representation
+            .pointer("/attributes/is.parameterized.scope")
+            .and_then(Value::as_str)
+            == Some("true");
+        value["attributes"] = json!({ "is.parameterized.scope": parameterized.to_string() });
+    }
+    value
+}
 
 /// `ClientScopeResource.scopeNamePattern`: printable ASCII except space,
 /// `"` and `\`.
@@ -14,142 +49,81 @@ fn valid_name(name: &str) -> bool {
             .all(|b| (0x21..=0x7e).contains(&b) && b != b'"' && b != b'\\')
 }
 
-/// The stored part of a representation, and its name.
-pub fn parse(mut body: Map<String, Value>) -> Result<(String, Value), Refusal> {
-    let name = match body.remove("name") {
-        Some(Value::String(name)) => name,
-        _ => return Err(Refusal::invalid("name is required")),
+/// The name of a representation, the part of it that is stored, without the
+/// id and the name, and the mappers it gives.
+pub fn parse(
+    mut scope: Map<String, Value>,
+) -> Result<(String, Value, Option<Vec<ProtocolMapper>>), Refusal> {
+    let mappers = mapper::given(&scope)?;
+    scope.remove("protocolMappers");
+    let Some(Value::String(name)) = scope.remove("name") else {
+        return Err(Refusal::invalid("name is required"));
     };
     if !valid_name(&name) {
         return Err(Refusal::invalid(format!(
             "Unexpected name \"{name}\" for ClientScope"
         )));
     }
-    body.remove("id");
-    Ok((name, Value::Object(body)))
+    // The server answers for these itself.
+    if name == "openid" || name == ORGANIZATIONS {
+        return Err(Refusal::invalid(format!(
+            "the scope {name:?} is the server's own"
+        )));
+    }
+    match scope.get("protocol").and_then(Value::as_str) {
+        None => {
+            scope.insert("protocol".into(), OPENID_CONNECT.into());
+        }
+        Some(OPENID_CONNECT) => {}
+        Some(other) => {
+            return Err(Refusal::invalid(format!(
+                "protocol {other:?} is not supported: only {OPENID_CONNECT} scopes have an effect"
+            )))
+        }
+    }
+    let parameterized = scope
+        .get("attributes")
+        .and_then(|attributes| attributes.get("is.parameterized.scope"))
+        .is_some_and(|v| v == "true" || v == true);
+    if parameterized {
+        return Err(Refusal::invalid(
+            "parameterized scopes (is.parameterized.scope) are not supported",
+        ));
+    }
+    scope.remove("id");
+    Ok((name, Value::Object(scope), mappers))
 }
 
-pub const OPENID_CONNECT: &str = "openid-connect";
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn builtin(
-    name: &'static str,
-    description: &str,
-    consent_text: Option<&str>,
-    include_in_token_scope: bool,
-    optional: Option<bool>,
-) -> BuiltinScope {
-    let mut attributes = Map::new();
-    attributes.insert(
-        "include.in.token.scope".into(),
-        Value::String(include_in_token_scope.to_string()),
-    );
-    attributes.insert(
-        "display.on.consent.screen".into(),
-        Value::String(consent_text.is_some().to_string()),
-    );
-    if let Some(text) = consent_text {
-        attributes.insert("consent.screen.text".into(), Value::String(text.into()));
+    fn parse_json(scope: Value) -> Result<(String, Value), Refusal> {
+        parse(scope.as_object().unwrap().clone()).map(|(name, stored, _)| (name, stored))
     }
-    BuiltinScope {
-        name,
-        representation: json!({
-            "description": description,
-            "protocol": OPENID_CONNECT,
-            "attributes": attributes,
-        }),
-        optional,
-    }
-}
 
-/// Keycloak's built-in OpenID Connect scopes of a new realm and whether
-/// each is a default (`Some(false)`) or optional (`Some(true)`) scope
-/// (`OIDCLoginProtocolFactory.java:438-640`,
-/// `DefaultClientScopes.java:49-57`).
-pub fn builtins() -> Vec<BuiltinScope> {
-    vec![
-        builtin(
-            "profile",
-            "OpenID Connect built-in scope: profile",
-            Some("${profileScopeConsentText}"),
-            true,
-            Some(false),
-        ),
-        builtin(
-            "email",
-            "OpenID Connect built-in scope: email",
-            Some("${emailScopeConsentText}"),
-            true,
-            Some(false),
-        ),
-        builtin(
-            "address",
-            "OpenID Connect built-in scope: address",
-            Some("${addressScopeConsentText}"),
-            true,
-            Some(true),
-        ),
-        builtin(
-            "phone",
-            "OpenID Connect built-in scope: phone",
-            Some("${phoneScopeConsentText}"),
-            true,
-            Some(true),
-        ),
-        builtin(
-            "offline_access",
-            "OpenID Connect built-in scope: offline_access",
-            Some("${offlineAccessScopeConsentText}"),
-            true,
-            Some(true),
-        ),
-        builtin(
-            "roles",
-            "OpenID Connect scope for add user roles to the access token",
-            Some("${rolesScopeConsentText}"),
-            false,
-            Some(false),
-        ),
-        builtin(
-            "web-origins",
-            "OpenID Connect scope for add allowed web origins to the access token",
-            None,
-            false,
-            Some(false),
-        ),
-        builtin(
-            "microprofile-jwt",
-            "Microprofile - JWT built-in scope",
-            None,
-            true,
-            Some(true),
-        ),
-        builtin(
-            "acr",
-            "OpenID Connect scope for add acr (authentication context class reference) to the token",
-            None,
-            false,
-            Some(false),
-        ),
-        builtin(
-            "basic",
-            "OpenID Connect scope for add all basic claims to the token",
-            None,
-            false,
-            Some(false),
-        ),
-        builtin(
-            "service_account",
-            "Specific scope for a client enabled for service accounts",
-            None,
-            false,
-            None,
-        ),
-        builtin(
-            "organization",
-            "Additional claims about the organization a subject belongs to",
-            Some("${organizationScopeConsentText}"),
-            true,
-            Some(true),
-        ),
-    ]
+    #[test]
+    fn a_scope_keeps_all_but_its_id_and_name() {
+        let (name, stored) =
+            parse_json(json!({"id": "x", "name": "Billing/v1", "description": "d"})).unwrap();
+        assert_eq!(name, "Billing/v1");
+        assert_eq!(
+            stored,
+            json!({"description": "d", "protocol": "openid-connect"})
+        );
+    }
+
+    #[test]
+    fn scopes_without_effect_or_of_the_server_are_refused() {
+        for scope in [
+            json!({}),
+            json!({"name": "a b"}),
+            json!({"name": "openid"}),
+            json!({"name": "organizations"}),
+            json!({"name": "a", "protocol": "saml"}),
+            json!({"name": "a", "attributes": {"is.parameterized.scope": "true"}}),
+        ] {
+            assert!(parse_json(scope.clone()).is_err(), "{scope}");
+        }
+    }
 }
