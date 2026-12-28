@@ -1,0 +1,473 @@
+//! Keycloak realm documents, realm SMTP credentials and user-profile config.
+//!
+//! Each concern has its own item so replacing one cannot erase another. Realm
+//! document mutations use optimistic revisions; SMTP fields and their sealed
+//! password always change in the same write.
+
+use std::collections::HashSet;
+
+use hekatekey_core::Error;
+use hekatekey_identity::keycloak_storage::{KeycloakRole, RealmDocumentMutator, RealmMailServer};
+use serde_json::{Map, Value};
+use uuid::Uuid;
+
+use super::oauth_client::client_key;
+use super::signing_key::{sealed_from, with_sealed};
+use super::{
+    from_json, get_array, in_live_org, live, lost_race, org_key, org_pk, query_org, to_json,
+    MAX_RACES,
+};
+use crate::item::{Item, REVISION};
+use crate::key::Key;
+use crate::tx::{backoff, Expr, Tx};
+use crate::unique::Unique;
+
+store! {
+    /// Keycloak-compatible storage.
+    DynamoKeycloakStore
+}
+
+fn realm_key(org_id: Uuid) -> Key {
+    Key::new(org_pk(org_id), "KC#REALM")
+}
+
+fn mail_key(org_id: Uuid) -> Key {
+    Key::new(org_pk(org_id), "KC#MAIL")
+}
+
+fn profile_key(org_id: Uuid) -> Key {
+    Key::new(org_pk(org_id), "KC#PROFILE")
+}
+
+impl DynamoKeycloakStore {
+    pub async fn realm_document(&self, org_id: Uuid) -> Result<Value, Error> {
+        let item = in_live_org(&self.table, self.table.get(realm_key(org_id)).await?).await?;
+        match item {
+            Some(item) => item.json("document"),
+            None => Ok(Value::Object(Map::new())),
+        }
+    }
+
+    pub async fn set_realm_document(&self, org_id: Uuid, document: &Value) -> Result<(), Error> {
+        let item = Item::new(realm_key(org_id), "keycloak_realm")
+            .with("org_id", org_id)
+            .with("document", document);
+        let mut tx = Tx::new();
+        tx.put(&self.table, item, None);
+        tx.check(&self.table, org_key(org_id), Expr::live());
+        self.table
+            .commit(tx)
+            .await
+            .map_err(|e| e.unexpected("the organization does not exist"))
+    }
+
+    pub async fn update_realm_document(
+        &self,
+        org_id: Uuid,
+        mutate: RealmDocumentMutator<'_>,
+    ) -> Result<(), Error> {
+        for attempt in 0..MAX_RACES {
+            let [org, current] =
+                get_array(&self.table, [org_key(org_id), realm_key(org_id)]).await?;
+            if live(org)?.is_none() {
+                return Err(Error::not_found("Organization", org_id.to_string()));
+            }
+            let (mut document, revision, unchanged) = match current {
+                Some(item) => {
+                    let revision = item.revision()?;
+                    (
+                        item.json("document")?,
+                        revision + 1,
+                        Expr::at_revision(revision),
+                    )
+                }
+                None => (Value::Object(Map::new()), 1, Expr::absent()),
+            };
+            mutate(&mut document)?;
+            let item = Item::new(realm_key(org_id), "keycloak_realm")
+                .with(REVISION, revision)
+                .with("org_id", org_id)
+                .with("document", &document);
+            let mut tx = Tx::new();
+            let put = tx.put(&self.table, item, Some(unchanged));
+            tx.check(&self.table, org_key(org_id), Expr::live());
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(()),
+                Err(e) if e.failed_at(put) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("the organization does not exist")),
+            }
+        }
+        Err(lost_race("Keycloak realm document"))
+    }
+
+    pub async fn realm_mail_server(&self, org_id: Uuid) -> Result<Option<RealmMailServer>, Error> {
+        let item = in_live_org(&self.table, self.table.get(mail_key(org_id)).await?).await?;
+        let Some(item) = item else { return Ok(None) };
+        let password = item
+            .opt_str("sealed_kek_id")?
+            .map(|_| sealed_from(&item))
+            .transpose()?;
+        Ok(Some(RealmMailServer {
+            fields: from_json(&item, "fields")?,
+            password,
+        }))
+    }
+
+    pub async fn set_realm_mail_server(
+        &self,
+        org_id: Uuid,
+        server: Option<&RealmMailServer>,
+    ) -> Result<(), Error> {
+        let mut tx = Tx::new();
+        match server {
+            Some(server) => {
+                let item = Item::new(mail_key(org_id), "keycloak_mail_server")
+                    .with("org_id", org_id)
+                    .with("fields", &to_json(&server.fields)?);
+                let item = match &server.password {
+                    Some(password) => with_sealed(item, password),
+                    None => item,
+                };
+                tx.put(&self.table, item, None);
+            }
+            None => {
+                tx.delete(&self.table, mail_key(org_id), None);
+            }
+        }
+        tx.check(&self.table, org_key(org_id), Expr::live());
+        self.table
+            .commit(tx)
+            .await
+            .map_err(|e| e.unexpected("the organization does not exist"))
+    }
+
+    pub async fn user_profile_config(&self, org_id: Uuid) -> Result<Option<Value>, Error> {
+        let item = in_live_org(&self.table, self.table.get(profile_key(org_id)).await?).await?;
+        item.map(|item| item.json("config")).transpose()
+    }
+
+    pub async fn set_user_profile_config(&self, org_id: Uuid, config: &Value) -> Result<(), Error> {
+        let item = Item::new(profile_key(org_id), "keycloak_user_profile")
+            .with("org_id", org_id)
+            .with("config", config);
+        let mut tx = Tx::new();
+        tx.put(&self.table, item, None);
+        tx.check(&self.table, org_key(org_id), Expr::live());
+        self.table
+            .commit(tx)
+            .await
+            .map_err(|e| e.unexpected("the organization does not exist"))
+    }
+}
+
+fn role_key(org_id: Uuid, role_id: Uuid) -> Key {
+    Key::new(org_pk(org_id), format!("KC#ROLE#{role_id}"))
+}
+
+fn role_pointer_key(role_id: Uuid) -> Key {
+    Key::meta(format!("KCROLE#{role_id}"))
+}
+
+fn composite_key(org_id: Uuid, parent: Uuid, child: Uuid) -> Key {
+    Key::new(org_pk(org_id), format!("KC#COMP#{parent}#{child}"))
+}
+
+fn role_item(org_id: Uuid, role: &KeycloakRole) -> Item {
+    Item::new(role_key(org_id, role.role_id), "keycloak_role")
+        .with("org_id", org_id)
+        .with("role_id", role.role_id)
+        .with_opt("client_id", role.client_id.as_deref())
+        .with("name", role.name.as_str())
+        .with_opt("description", role.description.as_deref())
+        .with("attributes", &role.attributes)
+}
+
+fn role_from(item: &Item) -> Result<KeycloakRole, Error> {
+    Ok(KeycloakRole {
+        role_id: item.uuid("role_id")?,
+        client_id: item.opt_str("client_id")?.map(str::to_string),
+        name: item.str("name")?.to_string(),
+        description: item.opt_str("description")?.map(str::to_string),
+        attributes: item.json("attributes")?,
+    })
+}
+
+fn no_role(role_id: Uuid) -> Error {
+    Error::not_found("Role", role_id.to_string())
+}
+
+impl DynamoKeycloakStore {
+    async fn role_item_by_id(&self, role_id: Uuid) -> Result<Option<(Uuid, Item)>, Error> {
+        let Some(pointer) = self.table.get(role_pointer_key(role_id)).await? else {
+            return Ok(None);
+        };
+        let org_id = pointer.uuid("org_id")?;
+        let item = in_live_org(
+            &self.table,
+            self.table.get(role_key(org_id, role_id)).await?,
+        )
+        .await?;
+        Ok(item.map(|item| (org_id, item)))
+    }
+
+    async fn role_by_id(&self, role_id: Uuid) -> Result<Option<(Uuid, KeycloakRole)>, Error> {
+        let Some((org_id, item)) = self.role_item_by_id(role_id).await? else {
+            return Ok(None);
+        };
+        Ok(Some((org_id, role_from(&item)?)))
+    }
+
+    pub async fn roles(
+        &self,
+        org_id: Uuid,
+        client_id: Option<&str>,
+    ) -> Result<Vec<KeycloakRole>, Error> {
+        let items = query_org(&self.table, org_id, "KC#ROLE#").await?;
+        let mut roles = Vec::new();
+        for item in items {
+            if item.opt_str("client_id")? == client_id {
+                roles.push(role_from(&item)?);
+            }
+        }
+        roles.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.role_id.cmp(&b.role_id)));
+        Ok(roles)
+    }
+
+    pub async fn all_roles(&self, org_id: Uuid) -> Result<Vec<KeycloakRole>, Error> {
+        let items = query_org(&self.table, org_id, "KC#ROLE#").await?;
+        let mut roles = items.iter().map(role_from).collect::<Result<Vec<_>, _>>()?;
+        roles.sort_by(|a, b| {
+            (&a.client_id, &a.name, &a.role_id).cmp(&(&b.client_id, &b.name, &b.role_id))
+        });
+        Ok(roles)
+    }
+
+    pub async fn create_role(&self, org_id: Uuid, role: &KeycloakRole) -> Result<bool, Error> {
+        if let Some(client_id) = &role.client_id {
+            let client = self.table.get(client_key(client_id)).await?;
+            if client.is_none_or(|item| item.opt_uuid("org_id").ok().flatten() != Some(org_id)) {
+                return Err(Error::not_found("Client", client_id.clone()));
+            }
+        }
+        let owner = role.role_id.to_string();
+        let org = org_id.to_string();
+        let client = role.client_id.as_deref().unwrap_or("");
+        let unique = Unique {
+            kind: "KC_ROLE_NAME",
+            value: &[org.as_str(), client, role.name.as_str()],
+        };
+        let mut tx = Tx::new();
+        let role_put = tx.put(&self.table, role_item(org_id, role), Some(Expr::absent()));
+        let name = unique.claim(&self.table, &mut tx, &owner);
+        let pointer = tx.put(
+            &self.table,
+            Item::new(role_pointer_key(role.role_id), "keycloak_role_pointer")
+                .with("org_id", org_id),
+            Some(Expr::absent()),
+        );
+        tx.check(&self.table, org_key(org_id), Expr::live());
+        match self.table.commit(tx).await {
+            Ok(()) => Ok(true),
+            Err(e) if e.failed_at(role_put) || e.failed_at(name) || e.failed_at(pointer) => {
+                Ok(false)
+            }
+            Err(e) => Err(e.unexpected("the organization does not exist")),
+        }
+    }
+
+    pub async fn update_role(&self, org_id: Uuid, role: &KeycloakRole) -> Result<bool, Error> {
+        for attempt in 0..MAX_RACES {
+            let current = in_live_org(
+                &self.table,
+                self.table.get(role_key(org_id, role.role_id)).await?,
+            )
+            .await?;
+            let Some(current) = current else {
+                return Ok(false);
+            };
+            let previous = role_from(&current)?;
+            let mut next = role.clone();
+            next.client_id = previous.client_id.clone();
+            let revision = current.revision()?;
+            let mut item = role_item(org_id, &next);
+            item = item.with(REVISION, revision + 1);
+            let owner = role.role_id.to_string();
+            let org = org_id.to_string();
+            let client = previous.client_id.as_deref().unwrap_or("");
+            let old_unique = Unique {
+                kind: "KC_ROLE_NAME",
+                value: &[org.as_str(), client, previous.name.as_str()],
+            };
+            let new_unique = Unique {
+                kind: "KC_ROLE_NAME",
+                value: &[org.as_str(), client, next.name.as_str()],
+            };
+            let mut tx = Tx::new();
+            let put = tx.put(&self.table, item, Some(Expr::at_revision(revision)));
+            let mut claim = None;
+            if previous.name != next.name {
+                claim = Some(new_unique.claim(&self.table, &mut tx, &owner));
+                old_unique.release(&self.table, &mut tx, &owner);
+            }
+            tx.check(&self.table, org_key(org_id), Expr::live());
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(true),
+                Err(e) if claim.is_some_and(|index| e.failed_at(index)) => return Ok(false),
+                Err(e) if e.failed_at(put) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("update Keycloak role")),
+            }
+        }
+        Err(lost_race("Keycloak role"))
+    }
+
+    pub async fn delete_role(&self, org_id: Uuid, role_id: Uuid) -> Result<(), Error> {
+        for attempt in 0..MAX_RACES {
+            let current = in_live_org(
+                &self.table,
+                self.table.get(role_key(org_id, role_id)).await?,
+            )
+            .await?;
+            let Some(current) = current else {
+                return Ok(());
+            };
+            let role = role_from(&current)?;
+            let edges = self.composite_edges(org_id).await?;
+            let edges: Vec<_> = edges
+                .into_iter()
+                .filter(|(parent, child)| *parent == role_id || *child == role_id)
+                .collect();
+            if edges.len() > 90 {
+                return Err(Error::Database(
+                    "Keycloak role has too many composites for one deletion; remove them first"
+                        .to_string(),
+                ));
+            }
+            let owner = role_id.to_string();
+            let org = org_id.to_string();
+            let client = role.client_id.as_deref().unwrap_or("");
+            let unique = Unique {
+                kind: "KC_ROLE_NAME",
+                value: &[org.as_str(), client, role.name.as_str()],
+            };
+            let mut tx = Tx::new();
+            let deleted = tx.delete(
+                &self.table,
+                role_key(org_id, role_id),
+                Some(Expr::at_revision(current.revision()?)),
+            );
+            unique.release(&self.table, &mut tx, &owner);
+            tx.delete(&self.table, role_pointer_key(role_id), None);
+            for (parent, child) in edges {
+                tx.delete(&self.table, composite_key(org_id, parent, child), None);
+            }
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(()),
+                Err(e) if e.failed_at(deleted) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("delete Keycloak role")),
+            }
+        }
+        Err(lost_race("delete Keycloak role"))
+    }
+
+    pub async fn roles_with_composites(&self, role_ids: &[Uuid]) -> Result<HashSet<Uuid>, Error> {
+        let mut found = HashSet::new();
+        for role_id in role_ids {
+            if !self.composite_children(*role_id).await?.is_empty() {
+                found.insert(*role_id);
+            }
+        }
+        Ok(found)
+    }
+
+    pub async fn composite_children(&self, parent: Uuid) -> Result<Vec<KeycloakRole>, Error> {
+        let Some((org_id, _)) = self.role_by_id(parent).await? else {
+            return Ok(Vec::new());
+        };
+        let items = query_org(&self.table, org_id, &format!("KC#COMP#{parent}#")).await?;
+        let mut roles = Vec::new();
+        for item in items {
+            let child = item.uuid("child_id")?;
+            if let Some((child_org, role)) = self.role_by_id(child).await? {
+                if child_org == org_id {
+                    roles.push(role);
+                }
+            }
+        }
+        roles.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.role_id.cmp(&b.role_id)));
+        Ok(roles)
+    }
+
+    pub async fn composite_edges(&self, org_id: Uuid) -> Result<Vec<(Uuid, Uuid)>, Error> {
+        let items = query_org(&self.table, org_id, "KC#COMP#").await?;
+        let mut edges = items
+            .iter()
+            .map(|item| Ok((item.uuid("parent_id")?, item.uuid("child_id")?)))
+            .collect::<Result<Vec<_>, Error>>()?;
+        edges.sort_unstable();
+        Ok(edges)
+    }
+
+    async fn change_composite(&self, parent: Uuid, child: Uuid, add: bool) -> Result<(), Error> {
+        for attempt in 0..MAX_RACES {
+            let Some((org_id, parent_item)) = self.role_item_by_id(parent).await? else {
+                return Err(no_role(parent));
+            };
+            let Some((child_org, child_item)) = self.role_item_by_id(child).await? else {
+                return Err(no_role(child));
+            };
+            if child_org != org_id {
+                return Err(no_role(child));
+            }
+            let existing = self.table.get(composite_key(org_id, parent, child)).await?;
+            if add == existing.is_some() {
+                return Ok(());
+            }
+            let bump = Expr::new("SET v = v + :one").value(":one", 1);
+            let mut tx = Tx::new();
+            if add {
+                tx.put(
+                    &self.table,
+                    Item::new(composite_key(org_id, parent, child), "keycloak_composite")
+                        .with("org_id", org_id)
+                        .with("parent_id", parent)
+                        .with("child_id", child),
+                    Some(Expr::absent()),
+                );
+            } else {
+                tx.delete(&self.table, composite_key(org_id, parent, child), None);
+            }
+            let parent_change = tx.update(
+                &self.table,
+                role_key(org_id, parent),
+                bump.clone(),
+                Some(Expr::at_revision(parent_item.revision()?)),
+            );
+            let child_change = tx.update(
+                &self.table,
+                role_key(org_id, child),
+                bump,
+                Some(Expr::at_revision(child_item.revision()?)),
+            );
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if e.failed_at(0)
+                        || e.failed_at(parent_change)
+                        || e.failed_at(child_change) =>
+                {
+                    backoff(attempt).await
+                }
+                Err(e) => return Err(e.unexpected("change Keycloak composite")),
+            }
+        }
+        Err(lost_race("Keycloak composite"))
+    }
+
+    pub async fn add_composite(&self, parent: Uuid, child: Uuid) -> Result<(), Error> {
+        self.change_composite(parent, child, true).await
+    }
+
+    pub async fn remove_composite(&self, parent: Uuid, child: Uuid) -> Result<(), Error> {
+        self.change_composite(parent, child, false).await
+    }
+}
