@@ -6,6 +6,7 @@ members = [
     "crates/hekatekey-postgres",
     "crates/hekatekey-dynamodb",
     "crates/hekatekey-mongodb",
+    "crates/hekatekey-firestore",
     "crates/hekatekey-storage-contract",
     "crates/hekatekey-server",
     "crates/hekatekey-resource",
@@ -44,6 +45,7 @@ hekatekey-identity = { path = "crates/hekatekey-identity", version = "0.2.2" }
 hekatekey-postgres = { path = "crates/hekatekey-postgres", version = "0.2.2" }
 hekatekey-dynamodb = { path = "crates/hekatekey-dynamodb", version = "0.2.2" }
 hekatekey-mongodb = { path = "crates/hekatekey-mongodb", version = "0.2.2" }
+hekatekey-firestore = { path = "crates/hekatekey-firestore", version = "0.2.2" }
 # Tests only, never published: no version, so `cargo publish` drops it.
 hekatekey-storage-contract = { path = "crates/hekatekey-storage-contract" }
 hekatekey-server = { path = "crates/hekatekey-server", version = "0.2.2" }
@@ -143,6 +145,9 @@ aws-sdk-dynamodb = { version = "1", default-features = false, features = ["defau
 # `preserve_order` for the whole workspace, which changes the documents other
 # crates write; `bson` 3 does not.
 mongodb = { version = "3.11", default-features = false, features = ["bson-3", "compat-3-3-0", "dns-resolver", "rustls-tls"] }
+# Native Firestore storage (gRPC + Application Default Credentials).
+firestore = "0.70.1"
+bson = { version = "3.1", features = ["serde", "uuid-1", "chrono-0_4", "serde_json-1"] }
 # Tests: certificates for the fetcher's local HTTPS server and for mTLS.
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12", "logging"] }

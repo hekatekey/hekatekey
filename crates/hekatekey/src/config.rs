@@ -5,6 +5,7 @@
 //!
 //! ```toml
 //! database_url = "postgres://..."
+//! # Or: database_url = "firestore://<project_id>/<database_id>"
 //!
 //! [smtp]                              # optional outbound email relay
 //! host = "smtp.example.com"

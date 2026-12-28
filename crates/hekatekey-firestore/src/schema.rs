@@ -1,0 +1,668 @@
+//! Collections and indexes, created in numbered steps.
+//!
+//! They are created before anything is written, because creating one inside of
+//! a transaction conflicts with every other transaction that does.
+
+use std::time::Duration;
+
+use bson::{doc, Document};
+use chrono::Utc;
+use hekatekey_core::Error;
+
+use crate::db::{db_error, Db};
+use crate::lease::{Lease, LEASES};
+use crate::store::{
+    AGENTS, AUDIT_EVENTS, AUTHORIZATION_CODES, AUTHZ_POLICIES, AUTHZ_RESOURCES, AUTHZ_SCOPES,
+    AUTHZ_SERVERS, BACKCHANNEL_LOGOUTS, BACKCHANNEL_REQUESTS, BROKER_LINKS, BROKER_STATES, CLIENTS,
+    CLIENT_FAMILY_EPOCHS, CLIENT_SCOPES, CLIENT_SCOPE_LINKS, CONSENTS, CREDENTIALS, DEPLOYMENT,
+    DEVICE_AUTHORIZATIONS, DIRECTORY_COMPONENTS, DIRECTORY_GROUPS, DIRECTORY_SYNC, DIRECTORY_USERS,
+    EPHEMERAL, FEDERATED_IDENTITIES, GROUPS, GROUP_MEMBERS, IDENTITY_PROVIDERS,
+    INITIAL_ACCESS_TOKENS, INSTALLATION, INVITATIONS, JWT_REPLAY, KEYCLOAK_ROLES,
+    KEYCLOAK_ROLE_COMPOSITES, KEYCLOAK_ROLE_MAPPINGS, LOCKOUTS, LOGOUT_PARTICIPANTS, MEMBERSHIPS,
+    MEMBER_REQUIRED_ACTIONS, MFA, MFA_CHALLENGES, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES,
+    OAUTH_CLIENT_SECRETS, ORGANIZATIONS, PASSWORD_RESETS, PLATFORM_ADMINS, PROTOCOL_MAPPERS,
+    PUSHED_REQUESTS, RATE_LIMITS, REALM_DEFAULT_SCOPES, REALM_REQUIRED_ACTIONS, REALM_SETTINGS,
+    REFRESH_FAMILIES, REFRESH_TOKENS, RESOURCES, REVOKED_ACCESS_TOKENS, SAML_ASSERTIONS,
+    SAML_IDENTITY_PROVIDERS, SAML_LINKS, SAML_REALM_KEYS, SAML_REQUESTS, SAML_SERVICE_PROVIDERS,
+    SAML_SIGNING_KEYS, SCIM_TOKENS, SCIM_USERS, SCOPE_MAPPINGS, SEAL, SECURITY_EVENTS,
+    SERVICE_ACCOUNTS, SERVICE_ACCOUNT_GROUPS, SESSIONS, SESSION_ACTIVITY, SETTINGS, SIGNING_KEYS,
+    SIGNING_KEY_SECRETS, SSF_DELIVERIES, SSF_SIGNING_KEYS, SSF_STREAMS, SSF_STREAM_SUBJECTS,
+    SSF_STREAM_SUBJECT_KEYS, TOKEN_LINEAGE, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USERS,
+    USER_ATTRIBUTES, WEBAUTHN_CHALLENGES, WEBAUTHN_CREDENTIALS,
+};
+use crate::tx::LOCKS;
+use crate::unique::UNIQUE;
+use crate::work::WORK;
+
+const SCHEMA: &str = "schema";
+const LEASE: &str = "migrate";
+
+/// Longer than creating one index takes, which on Firestore is about a minute.
+const LEASE_DURATION: Duration = Duration::from_secs(300);
+
+/// What one version adds.
+struct Step {
+    collections: &'static [&'static str],
+    indexes: &'static [Index],
+}
+
+struct Index {
+    collection: &'static str,
+    /// Fields, each ascending (1) or descending (-1), retained as schema metadata.
+    _keys: &'static [(&'static str, i32)],
+}
+
+const fn index(collection: &'static str, keys: &'static [(&'static str, i32)]) -> Index {
+    Index {
+        collection,
+        _keys: keys,
+    }
+}
+
+const TTL: &str = "ttl";
+
+/// A step is only ever appended, and must be safe to run twice.
+const STEPS: &[Step] = &[
+    Step {
+        collections: &[UNIQUE, LOCKS, LEASES],
+        indexes: &[],
+    },
+    Step {
+        collections: &[
+            WORK,
+            ORGANIZATIONS,
+            USERS,
+            MEMBERSHIPS,
+            GROUPS,
+            GROUP_MEMBERS,
+            LOCKOUTS,
+            RATE_LIMITS,
+            AUDIT_EVENTS,
+        ],
+        indexes: &[
+            index(WORK, &[("due", 1)]),
+            index(MEMBERSHIPS, &[("org_id", 1), ("role", 1)]),
+            index(MEMBERSHIPS, &[("user_id", 1)]),
+            index(GROUPS, &[("org_id", 1)]),
+            index(GROUP_MEMBERS, &[("group_id", 1)]),
+            index(GROUP_MEMBERS, &[("user_id", 1), ("org_id", 1)]),
+            index(LOCKOUTS, &[("user_id", 1)]),
+            index(LOCKOUTS, &[("org_id", 1)]),
+            index(RATE_LIMITS, &[(TTL, 1)]),
+            index(AUDIT_EVENTS, &[("created_at", -1), ("_id", -1)]),
+            index(
+                AUDIT_EVENTS,
+                &[("org_id", 1), ("created_at", -1), ("_id", -1)],
+            ),
+            index(
+                AUDIT_EVENTS,
+                &[("actor_user_id", 1), ("created_at", -1), ("_id", -1)],
+            ),
+            index(
+                AUDIT_EVENTS,
+                &[("target_user_id", 1), ("created_at", -1), ("_id", -1)],
+            ),
+        ],
+    },
+    Step {
+        collections: &[CREDENTIALS, INVITATIONS, PASSWORD_RESETS],
+        indexes: &[
+            index(GROUP_MEMBERS, &[("org_id", 1)]),
+            index(INVITATIONS, &[("invitation_id", 1)]),
+            index(INVITATIONS, &[("org_id", 1)]),
+            index(INVITATIONS, &[("invited_by", 1)]),
+            index(PASSWORD_RESETS, &[("reset_id", 1)]),
+            index(PASSWORD_RESETS, &[("user_id", 1), ("created_at", 1)]),
+            index(PASSWORD_RESETS, &[(TTL, 1)]),
+        ],
+    },
+    Step {
+        collections: &[MFA, MFA_CHALLENGES],
+        indexes: &[
+            index(MFA, &[("org_id", 1)]),
+            index(MFA_CHALLENGES, &[("challenge_id", 1)]),
+            index(MFA_CHALLENGES, &[("org_id", 1)]),
+            index(MFA_CHALLENGES, &[("user_id", 1)]),
+            index(MFA_CHALLENGES, &[(TTL, 1)]),
+        ],
+    },
+    Step {
+        collections: &[
+            CLIENTS,
+            OAUTH_CLIENTS,
+            OAUTH_CLIENT_SECRETS,
+            AGENTS,
+            INITIAL_ACCESS_TOKENS,
+        ],
+        indexes: &[
+            index(CLIENTS, &[("org_id", 1)]),
+            index(OAUTH_CLIENTS, &[("org_id", 1)]),
+            index(OAUTH_CLIENTS, &[("source", 1), ("idle_since", 1)]),
+            index(AGENTS, &[("agent_id", 1)]),
+            index(AGENTS, &[("org_id", 1)]),
+            index(AGENTS, &[("sponsor_user_id", 1)]),
+            index(INITIAL_ACCESS_TOKENS, &[("token_id", 1)]),
+            index(INITIAL_ACCESS_TOKENS, &[("org_id", 1)]),
+        ],
+    },
+    Step {
+        collections: &[
+            SIGNING_KEYS,
+            SIGNING_KEY_SECRETS,
+            AUTHORIZATION_CODES,
+            CONSENTS,
+            RESOURCES,
+            PUSHED_REQUESTS,
+            DEVICE_AUTHORIZATIONS,
+            BACKCHANNEL_REQUESTS,
+        ],
+        indexes: &[
+            index(UNIQUE, &[(TTL, 1)]),
+            index(AUTHORIZATION_CODES, &[("org_id", 1)]),
+            index(AUTHORIZATION_CODES, &[("user_id", 1)]),
+            index(AUTHORIZATION_CODES, &[(TTL, 1)]),
+            index(CONSENTS, &[("org_id", 1)]),
+            index(CONSENTS, &[("user_id", 1)]),
+            index(RESOURCES, &[("org_id", 1)]),
+            index(PUSHED_REQUESTS, &[(TTL, 1)]),
+            index(DEVICE_AUTHORIZATIONS, &[("org_id", 1)]),
+            index(DEVICE_AUTHORIZATIONS, &[(TTL, 1)]),
+            index(BACKCHANNEL_REQUESTS, &[("org_id", 1)]),
+            index(
+                BACKCHANNEL_REQUESTS,
+                &[("user_id", 1), ("created_at", -1), ("approval_id", -1)],
+            ),
+            index(
+                BACKCHANNEL_REQUESTS,
+                &[("delivery_status", 1), ("delivery_next_attempt_at", 1)],
+            ),
+            index(BACKCHANNEL_REQUESTS, &[(TTL, 1)]),
+        ],
+    },
+    Step {
+        collections: &[
+            SETTINGS,
+            SEAL,
+            INSTALLATION,
+            PLATFORM_ADMINS,
+            OAUTH_CLIENT_POLICIES,
+            UI_ASSETS,
+            UI_CUSTOMIZATIONS,
+            UI_VERSIONS,
+        ],
+        indexes: &[
+            index(UI_ASSETS, &[("scope", 1)]),
+            index(UI_CUSTOMIZATIONS, &[("scope", 1)]),
+            index(UI_VERSIONS, &[("customization", 1)]),
+            index(UI_VERSIONS, &[("scope", 1)]),
+        ],
+    },
+    Step {
+        collections: &[
+            SAML_IDENTITY_PROVIDERS,
+            SAML_SERVICE_PROVIDERS,
+            SAML_REQUESTS,
+            SAML_ASSERTIONS,
+            SAML_SIGNING_KEYS,
+            SAML_REALM_KEYS,
+            USER_ATTRIBUTES,
+        ],
+        indexes: &[
+            index(SAML_IDENTITY_PROVIDERS, &[("org_id", 1)]),
+            index(SAML_SERVICE_PROVIDERS, &[("org_id", 1)]),
+            index(SAML_REQUESTS, &[(TTL, 1)]),
+            index(SAML_ASSERTIONS, &[(TTL, 1)]),
+            index(USER_ATTRIBUTES, &[("org_id", 1)]),
+            index(USER_ATTRIBUTES, &[("user_id", 1)]),
+        ],
+    },
+    Step {
+        collections: &[
+            IDENTITY_PROVIDERS,
+            BROKER_STATES,
+            BROKER_LINKS,
+            SAML_LINKS,
+            FEDERATED_IDENTITIES,
+        ],
+        indexes: &[
+            index(IDENTITY_PROVIDERS, &[("org_id", 1)]),
+            index(BROKER_STATES, &[(TTL, 1)]),
+            index(BROKER_STATES, &[("org_id", 1)]),
+            index(BROKER_LINKS, &[("link_id", 1)]),
+            index(BROKER_LINKS, &[("epoch", 1)]),
+            index(BROKER_LINKS, &[("token.epoch", 1)]),
+            index(BROKER_LINKS, &[("org_id", 1), ("user_id", 1)]),
+            index(BROKER_LINKS, &[("user_id", 1)]),
+            index(SAML_LINKS, &[("epoch", 1)]),
+            index(SAML_LINKS, &[("org_id", 1), ("user_id", 1)]),
+            index(SAML_LINKS, &[("user_id", 1)]),
+            index(FEDERATED_IDENTITIES, &[("org_id", 1), ("user_id", 1)]),
+            index(FEDERATED_IDENTITIES, &[("user_id", 1)]),
+        ],
+    },
+    Step {
+        collections: &[WEBAUTHN_CREDENTIALS, WEBAUTHN_CHALLENGES],
+        indexes: &[
+            index(WEBAUTHN_CREDENTIALS, &[("user_id", 1)]),
+            index(WEBAUTHN_CHALLENGES, &[(TTL, 1)]),
+            index(WEBAUTHN_CHALLENGES, &[("id", 1)]),
+            index(WEBAUTHN_CHALLENGES, &[("org_id", 1)]),
+            index(WEBAUTHN_CHALLENGES, &[("user_id", 1)]),
+        ],
+    },
+    Step {
+        collections: &[JWT_REPLAY, DEPLOYMENT, EPHEMERAL, SESSIONS],
+        indexes: &[
+            index(JWT_REPLAY, &[(TTL, 1)]),
+            index(EPHEMERAL, &[(TTL, 1)]),
+            index(OAUTH_CLIENTS, &[("redirect_origins", 1)]),
+            index(OAUTH_CLIENT_POLICIES, &[("web_origins", 1)]),
+        ],
+    },
+    Step {
+        collections: &[SCIM_USERS, SCIM_TOKENS],
+        indexes: &[
+            index(SCIM_USERS, &[("org_id", 1), ("doc_email_lower", 1)]),
+            index(SCIM_USERS, &[("user_id", 1)]),
+            index(SCIM_TOKENS, &[("org_id", 1), ("token_id", 1)]),
+            index(SCIM_TOKENS, &[("token_id", 1)]),
+        ],
+    },
+    Step {
+        collections: &[
+            REALM_SETTINGS,
+            CLIENT_SCOPES,
+            REALM_DEFAULT_SCOPES,
+            CLIENT_SCOPE_LINKS,
+            KEYCLOAK_ROLES,
+            KEYCLOAK_ROLE_COMPOSITES,
+            KEYCLOAK_ROLE_MAPPINGS,
+            SERVICE_ACCOUNTS,
+            SERVICE_ACCOUNT_GROUPS,
+        ],
+        indexes: &[
+            index(CLIENT_SCOPES, &[("org_id", 1)]),
+            index(REALM_DEFAULT_SCOPES, &[("org_id", 1)]),
+            index(REALM_DEFAULT_SCOPES, &[("scope_id", 1)]),
+            index(CLIENT_SCOPE_LINKS, &[("org_id", 1), ("client_id", 1)]),
+            index(CLIENT_SCOPE_LINKS, &[("scope_id", 1)]),
+            index(KEYCLOAK_ROLES, &[("org_id", 1), ("client_id", 1)]),
+            index(KEYCLOAK_ROLE_COMPOSITES, &[("org_id", 1)]),
+            index(KEYCLOAK_ROLE_COMPOSITES, &[("parent_id", 1)]),
+            index(KEYCLOAK_ROLE_COMPOSITES, &[("child_id", 1)]),
+            index(KEYCLOAK_ROLE_MAPPINGS, &[("org_id", 1), ("holder_id", 1)]),
+            index(KEYCLOAK_ROLE_MAPPINGS, &[("org_id", 1), ("role_id", 1)]),
+            index(KEYCLOAK_ROLE_MAPPINGS, &[("holder_id", 1)]),
+            index(SERVICE_ACCOUNTS, &[("org_id", 1)]),
+            index(SERVICE_ACCOUNT_GROUPS, &[("org_id", 1), ("user_id", 1)]),
+            index(SERVICE_ACCOUNT_GROUPS, &[("group_id", 1)]),
+        ],
+    },
+    Step {
+        collections: &[SESSION_ACTIVITY],
+        indexes: &[
+            index(SESSIONS, &[("org_id", 1), ("user_id", 1)]),
+            index(SESSIONS, &[("user_id", 1)]),
+            index(SESSIONS, &[(TTL, 1)]),
+            index(SESSION_ACTIVITY, &[("org_id", 1)]),
+            index(SESSION_ACTIVITY, &[("user_id", 1)]),
+        ],
+    },
+    Step {
+        collections: &[
+            REFRESH_FAMILIES,
+            REFRESH_TOKENS,
+            CLIENT_FAMILY_EPOCHS,
+            REVOKED_ACCESS_TOKENS,
+            TOKEN_LINEAGE,
+        ],
+        indexes: &[
+            index(REFRESH_FAMILIES, &[("org_id", 1), ("user_id", 1)]),
+            index(REFRESH_FAMILIES, &[("user_id", 1)]),
+            index(REFRESH_FAMILIES, &[("session_id", 1)]),
+            index(REFRESH_FAMILIES, &[("client_id", 1)]),
+            index(REFRESH_FAMILIES, &[(TTL, 1)]),
+            index(REFRESH_TOKENS, &[("org_id", 1)]),
+            index(REFRESH_TOKENS, &[("user_id", 1)]),
+            index(REFRESH_TOKENS, &[(TTL, 1)]),
+            index(REVOKED_ACCESS_TOKENS, &[("org_id", 1)]),
+            index(REVOKED_ACCESS_TOKENS, &[(TTL, 1)]),
+            index(TOKEN_LINEAGE, &[("parent_jti", 1)]),
+            index(TOKEN_LINEAGE, &[("org_id", 1)]),
+            index(TOKEN_LINEAGE, &[(TTL, 1)]),
+        ],
+    },
+    Step {
+        collections: &[LOGOUT_PARTICIPANTS, BACKCHANNEL_LOGOUTS],
+        indexes: &[
+            index(
+                LOGOUT_PARTICIPANTS,
+                &[("session_id", 1), ("protocol", 1), ("created_at", 1)],
+            ),
+            index(
+                LOGOUT_PARTICIPANTS,
+                &[
+                    ("protocol", 1),
+                    ("ended", 1),
+                    ("handled", 1),
+                    ("next_attempt_at", 1),
+                    ("created_at", 1),
+                ],
+            ),
+            index(LOGOUT_PARTICIPANTS, &[("id", 1)]),
+            index(
+                LOGOUT_PARTICIPANTS,
+                &[("org_id", 1), ("sp_id", 1), ("session_index", 1)],
+            ),
+            index(
+                LOGOUT_PARTICIPANTS,
+                &[("org_id", 1), ("sp_id", 1), ("name_id", 1)],
+            ),
+            index(LOGOUT_PARTICIPANTS, &[("user_id", 1)]),
+            index(
+                LOGOUT_PARTICIPANTS,
+                &[("protocol", 1), ("handled", 1), ("finished_at", 1)],
+            ),
+            index(
+                LOGOUT_PARTICIPANTS,
+                &[("protocol", 1), ("ended", 1), ("session_expires_at", 1)],
+            ),
+            index(
+                BACKCHANNEL_LOGOUTS,
+                &[("status", 1), ("next_attempt_at", 1)],
+            ),
+            index(BACKCHANNEL_LOGOUTS, &[("status", 1), ("finished_at", 1)]),
+            index(BACKCHANNEL_LOGOUTS, &[("session_id", 1)]),
+            index(BACKCHANNEL_LOGOUTS, &[("org_id", 1)]),
+            index(EPHEMERAL, &[("kind", 1), (TTL, 1)]),
+        ],
+    },
+    Step {
+        collections: &[
+            SECURITY_EVENTS,
+            SSF_STREAMS,
+            SSF_STREAM_SUBJECTS,
+            SSF_DELIVERIES,
+            SSF_SIGNING_KEYS,
+        ],
+        indexes: &[
+            index(SECURITY_EVENTS, &[("processed", 1), ("seq", 1)]),
+            index(SECURITY_EVENTS, &[("processed", 1), ("processed_at", 1)]),
+            index(SSF_STREAMS, &[("org_id", 1), ("receiver_id", 1)]),
+            index(SSF_STREAMS, &[("delivery_method", 1), ("status", 1)]),
+            index(SSF_STREAM_SUBJECTS, &[("stream_id", 1)]),
+            index(
+                SSF_DELIVERIES,
+                &[("stream_id", 1), ("status", 1), ("signed", 1), ("_id", 1)],
+            ),
+            index(SSF_DELIVERIES, &[("stream_id", 1), ("jti", 1)]),
+            index(SSF_DELIVERIES, &[("stream_id", 1), ("event_id", 1)]),
+            index(SSF_DELIVERIES, &[("status", 1), ("signed", 1), ("_id", 1)]),
+            index(SSF_DELIVERIES, &[("status", 1), ("created_at", 1)]),
+            index(SSF_SIGNING_KEYS, &[("state", 1)]),
+        ],
+    },
+    Step {
+        collections: &[REALM_REQUIRED_ACTIONS, MEMBER_REQUIRED_ACTIONS],
+        indexes: &[
+            index(MEMBER_REQUIRED_ACTIONS, &[("org_id", 1)]),
+            index(
+                MEMBER_REQUIRED_ACTIONS,
+                &[("user_id", 1), ("has_demanded_by_someone", 1)],
+            ),
+        ],
+    },
+    Step {
+        collections: &[SSF_STREAM_SUBJECT_KEYS],
+        indexes: &[index(
+            SSF_STREAM_SUBJECT_KEYS,
+            &[("stream_id", 1), ("match_key", 1)],
+        )],
+    },
+    Step {
+        collections: &[
+            DIRECTORY_COMPONENTS,
+            DIRECTORY_SYNC,
+            DIRECTORY_USERS,
+            DIRECTORY_GROUPS,
+        ],
+        indexes: &[
+            index(
+                DIRECTORY_COMPONENTS,
+                &[("org_id", 1), ("name", 1), ("component_id", 1)],
+            ),
+            index(DIRECTORY_COMPONENTS, &[("org_id", 1), ("parent_id", 1)]),
+            index(
+                DIRECTORY_COMPONENTS,
+                &[("provider_type", 1), ("org_id", 1), ("component_id", 1)],
+            ),
+            index(
+                GROUPS,
+                &[("org_id", 1), ("name", 1), ("parent_group_id", 1)],
+            ),
+            index(DIRECTORY_SYNC, &[("org_id", 1)]),
+            index(
+                DIRECTORY_USERS,
+                &[("org_id", 1), ("component_id", 1), ("external_id", 1)],
+            ),
+            index(
+                DIRECTORY_USERS,
+                &[
+                    ("org_id", 1),
+                    ("component_id", 1),
+                    ("checked_at", 1),
+                    ("external_id", 1),
+                ],
+            ),
+            index(
+                DIRECTORY_USERS,
+                &[
+                    ("org_id", 1),
+                    ("component_id", 1),
+                    ("refreshed_at", 1),
+                    ("external_id", 1),
+                ],
+            ),
+            index(
+                DIRECTORY_USERS,
+                &[("org_id", 1), ("component_id", 1), ("gone_since", 1)],
+            ),
+            index(
+                DIRECTORY_GROUPS,
+                &[("org_id", 1), ("component_id", 1), ("group_id", 1)],
+            ),
+        ],
+    },
+    Step {
+        collections: &[AUTHZ_SERVERS, AUTHZ_SCOPES, AUTHZ_RESOURCES, AUTHZ_POLICIES],
+        indexes: &[
+            index(AUTHZ_SERVERS, &[("org_id", 1)]),
+            index(AUTHZ_SCOPES, &[("client_id", 1), ("server_instance_id", 1)]),
+            index(AUTHZ_SCOPES, &[("entity_id", 1)]),
+            index(
+                AUTHZ_RESOURCES,
+                &[("client_id", 1), ("server_instance_id", 1)],
+            ),
+            index(AUTHZ_RESOURCES, &[("entity_id", 1)]),
+            index(
+                AUTHZ_POLICIES,
+                &[("client_id", 1), ("server_instance_id", 1)],
+            ),
+            index(AUTHZ_POLICIES, &[("entity_id", 1)]),
+            index(AUTHZ_SCOPES, &[("org_id", 1)]),
+            index(AUTHZ_RESOURCES, &[("org_id", 1)]),
+            index(AUTHZ_POLICIES, &[("org_id", 1)]),
+        ],
+    },
+    Step {
+        collections: &[PROTOCOL_MAPPERS, SCOPE_MAPPINGS],
+        indexes: &[
+            index(PROTOCOL_MAPPERS, &[("org_id", 1), ("container", 1)]),
+            index(SCOPE_MAPPINGS, &[("org_id", 1), ("container", 1)]),
+            index(SCOPE_MAPPINGS, &[("org_id", 1), ("role_id", 1)]),
+        ],
+    },
+    // What a client left behind, for an import that replaces it.
+    Step {
+        collections: &[],
+        indexes: &[
+            index(AUTHORIZATION_CODES, &[("client_id", 1)]),
+            index(CONSENTS, &[("client_id", 1)]),
+            index(PUSHED_REQUESTS, &[("client_id", 1)]),
+            index(DEVICE_AUTHORIZATIONS, &[("client_id", 1)]),
+            index(BACKCHANNEL_REQUESTS, &[("client_id", 1)]),
+            index(LOGOUT_PARTICIPANTS, &[("client_id", 1)]),
+        ],
+    },
+    // The sessions of a realm, each query in the order of an index. Those of
+    // one user are few, and use that of the user.
+    Step {
+        collections: &[],
+        indexes: &[
+            index(SESSIONS, &[("org_id", 1), ("created_at", -1), ("_id", 1)]),
+            index(
+                REFRESH_FAMILIES,
+                &[
+                    ("org_id", 1),
+                    ("offline", 1),
+                    ("created_at", -1),
+                    ("session_id", 1),
+                    ("_id", 1),
+                ],
+            ),
+            index(
+                REFRESH_FAMILIES,
+                &[
+                    ("org_id", 1),
+                    ("offline", 1),
+                    ("client_id", 1),
+                    ("session_id", 1),
+                ],
+            ),
+            index(REFRESH_TOKENS, &[("family_id", 1), ("used_at", 1)]),
+        ],
+    },
+];
+
+/// The version this binary brings a database to.
+pub const VERSION: i64 = STEPS.len() as i64;
+
+/// Every collection name in the schema, including collections without a
+/// secondary index (Firestore lists a collection only once it holds a document
+/// or an index).
+pub fn all_collections() -> Vec<&'static str> {
+    let mut names = vec![SCHEMA];
+    for step in STEPS {
+        for name in step.collections {
+            if !names.contains(name) {
+                names.push(*name);
+            }
+        }
+        for index in step.indexes {
+            if !names.contains(&index.collection) {
+                names.push(index.collection);
+            }
+        }
+    }
+    names
+}
+
+/// The version of the database: 0 when it was never migrated.
+pub async fn version(db: &Db) -> Result<i64, Error> {
+    match db.read(SCHEMA, doc! { "_id": SCHEMA }).await? {
+        Some(stored) => stored
+            .get_i64("version")
+            .map_err(|e| Error::Database(format!("the schema version: {e}"))),
+        None => Ok(0),
+    }
+}
+
+/// Bring the database up to [`VERSION`]. Idempotent, and safe to run from
+/// several processes at once. A database that a newer binary migrated is
+/// refused.
+pub async fn migrate(db: &Db) -> Result<(), Error> {
+    while !is_current(version(db).await?)? {
+        if let Some(lease) = Lease::acquire(db, LEASE, LEASE_DURATION, Utc::now()).await? {
+            let heartbeat = LeaseHeartbeat::start(&lease);
+            let result = run(db, &lease).await;
+            drop(heartbeat);
+            lease.release().await?;
+            return result;
+        }
+        // Another instance is migrating. It keeps the lease only while it makes
+        // progress, so this ends.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Ok(())
+}
+
+/// Renews the migration lease on a timer as well as after each index, so one
+/// index build or batch slower than `LEASE_DURATION` never loses the lease.
+struct LeaseHeartbeat(tokio::task::JoinHandle<()>);
+
+impl LeaseHeartbeat {
+    fn start(lease: &Lease) -> Self {
+        let lease = lease.clone();
+        let task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                match lease.renew(Utc::now()).await {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => tracing::warn!(error = %e, "renewing migration lease failed"),
+                }
+            }
+        });
+        Self(task)
+    }
+}
+
+impl Drop for LeaseHeartbeat {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn is_current(stored: i64) -> Result<bool, Error> {
+    if stored > VERSION {
+        return Err(Error::Database(format!(
+            "the database has schema version {stored}, and this binary knows up to {VERSION}: \
+             run a newer Hekatekey"
+        )));
+    }
+    Ok(stored == VERSION)
+}
+
+async fn run(db: &Db, lease: &Lease) -> Result<(), Error> {
+    // Another instance may have finished before this one had the lease.
+    let stored = version(db).await?;
+    if is_current(stored)? {
+        return Ok(());
+    }
+    keep(lease).await?;
+    crate::store::ssf::index_existing_subject_keys(db).await?;
+    // Native queries do not need secondary indexes. The only data migration is
+    // idempotent, so an older database reaches the current version in one write.
+    db.collection::<Document>(SCHEMA)
+        .update_one(
+            doc! { "_id": SCHEMA },
+            doc! { "$max": { "version": VERSION } },
+        )
+        .upsert(true)
+        .await
+        .map_err(db_error)?;
+    tracing::info!(version = VERSION, "applied native Firestore schema");
+    Ok(())
+}
+
+async fn keep(lease: &Lease) -> Result<(), Error> {
+    if lease.renew(Utc::now()).await? {
+        return Ok(());
+    }
+    Err(Error::Database(
+        "the migration took longer than its lease and another instance took over".into(),
+    ))
+}
