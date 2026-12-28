@@ -27,6 +27,14 @@ async fn create_user(world: &World, body: Value) -> String {
         .to_string()
 }
 
+/// The owner proved their own address: the realm asks it of them as well, and
+/// gives them no token until then.
+async fn owner_proved(world: &World) {
+    let oidc = world.app.state.storage().oidc.clone();
+    let owner = world.owner.user_id.parse().unwrap();
+    assert!(oidc.verify_email(owner, "owner@example.com").await.unwrap());
+}
+
 fn verification_code(mailer: &CapturingMailer) -> String {
     let sent = mailer.sent.lock().unwrap();
     let message = sent
@@ -50,6 +58,7 @@ async fn verify_email_holds_sign_in_until_verified_and_works_on_realm_import() {
     else {
         return;
     };
+    owner_proved(&world).await;
 
     // Enable direct access grants on `web` so we can verify password grant refusal too.
     let updated = world

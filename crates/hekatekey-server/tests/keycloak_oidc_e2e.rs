@@ -467,7 +467,11 @@ async fn a_realms_introspection_shows_the_scopes_the_role_holds_now() {
     let secret = secret.unwrap();
     let tokens = sign_in_for(&app, "acme", &user, &client_id, &secret, scope).await;
     let url = realm_url(&app, "acme") + "/protocol/openid-connect/token/introspect";
-    for (role, scope) in [("owner", scope), ("viewer", "openid reports:read")] {
+    // With the client scopes every client has by default.
+    for (role, scope) in [
+        ("owner", "email openid profile reports:read reports:write"),
+        ("viewer", "email openid profile reports:read"),
+    ] {
         sqlx::query("UPDATE hekatekey_memberships SET role = $1")
             .bind(role)
             .execute(&pool)

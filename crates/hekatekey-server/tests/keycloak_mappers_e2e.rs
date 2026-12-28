@@ -9,6 +9,7 @@ use hekatekey_identity::keycloak_import::{
     parse_realm_export, plan_import, ImportOptions, ImportRun, TotpSeeds,
 };
 use hekatekey_identity::oauth_client::RegistrationPolicy;
+use hekatekey_identity::token::MAX_TOKEN_BYTES;
 use hekatekey_postgres::keycloak_import::import;
 use hekatekey_server::testing::oauth::{
     create_agent, DpopKey, ACCESS_TOKEN_TYPE, JWT_BEARER, TOKEN_EXCHANGE,
@@ -721,6 +722,47 @@ async fn client_scopes_decide_the_scope_and_its_claims() {
 
 /// A client scope is not a way to an API scope: its name reaches a token's
 /// `scope` only for a client registered for it.
+/// The scopes a member's role does not hold leave the tokens; a client scope
+/// is no scope of a role.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refreshed_token_keeps_the_client_scopes_whatever_the_role() {
+    let (app, db, pool) = setup!("kc_scopes_refreshed");
+    let api = acme(&app).await;
+    let user = ada(&api, json!({ "plan": ["gold"] })).await;
+    let plan = json!({ "name": "tenant", "protocol": "openid-connect",
+        "attributes": { "include.in.token.scope": "true" },
+        "protocolMappers": [attribute("plan", "plan", "plan", "String")] });
+    let plan = api.create("/client-scopes", plan).await;
+    let client = api.web("web", json!({})).await;
+    let link = format!("/clients/{client}/default-client-scopes/{plan}");
+    assert_eq!(api.put(&link, Value::Null).await.status, 204);
+
+    let mut seen = sign_in(&app, "web", "openid").await;
+    for role in ["member", "viewer"] {
+        sqlx::query("UPDATE hekatekey_memberships SET role = $1 WHERE user_id = $2::uuid")
+            .bind(role)
+            .bind(&user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let refresh = seen.raw["refresh_token"].as_str().unwrap();
+        let form = [("grant_type", "refresh_token"), ("refresh_token", refresh)];
+        let refreshed = token_request(&app, "web", &form).await;
+        assert_eq!(refreshed.status, 200, "{}", refreshed.text);
+        seen = see(&app, "web", refreshed.body).await;
+        let refresh = seen.raw["refresh_token"].as_str().unwrap();
+        let refresh = introspect(&app, "web", refresh).await;
+        for claims in [&seen.access, &seen.introspection, &refresh] {
+            let names = scope_names(claims);
+            assert!(names.contains(&"tenant"), "{role}: {claims}");
+        }
+        assert_eq!(seen.access["plan"], "gold", "{role}");
+        let roles = strings(&seen.access["realm_access"]["roles"]);
+        assert!(roles.contains(&role), "{roles:?}");
+    }
+    db.cleanup().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_scope_named_like_an_api_scope_grants_nothing() {
     let (app, db, _) = setup!("kc_mappers_api_scope");
@@ -1330,8 +1372,11 @@ async fn mappers_never_make_a_token_the_server_refuses() {
         .collect();
     let client = api.web("web", json!({ "protocolMappers": many })).await;
     let seen = sign_in(&app, "web", "openid").await;
-    assert!(seen.raw["access_token"].as_str().unwrap().len() <= 8192);
-    assert!(seen.raw["id_token"].as_str().unwrap().len() <= 8192);
+    for (kind, claims) in [("access_token", &seen.access), ("id_token", &seen.id)] {
+        assert!(seen.raw[kind].as_str().unwrap().len() <= MAX_TOKEN_BYTES);
+        let mapped = (0..64).filter(|i| claims.get(format!("c{i}")).is_some());
+        assert!((1..64).contains(&mapped.count()), "{kind}");
+    }
     assert_eq!(seen.userinfo["sub"], seen.access["sub"]);
     assert_eq!(seen.introspection["active"], true);
     let models = format!("/clients/{client}/protocol-mappers/models");

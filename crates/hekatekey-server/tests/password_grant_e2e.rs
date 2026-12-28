@@ -512,8 +512,8 @@ async fn its_api_scopes_are_those_the_members_role_holds() {
         .await;
     let tokens = grant(&world, EMAIL, PASSWORD, &[("scope", scope)]).await;
     assert_eq!(tokens.status, 200, "{}", tokens.text);
-    assert_eq!(tokens.body["scope"], "openid reports:read");
+    assert_eq!(tokens.body["scope"], "email openid profile reports:read");
     let (_, access) = decode_jwt(tokens.body["access_token"].as_str().unwrap());
-    assert_eq!(access["scope"], "openid reports:read");
+    assert_eq!(access["scope"], "email openid profile reports:read");
     world.done().await;
 }
