@@ -2824,6 +2824,44 @@ async fn an_email_a_directory_states_is_the_organizations_only() {
     world.done().await;
 }
 
+/// A realm that wants verified addresses wants the directory's too, unless it
+/// trusts the directory with them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_email_a_directory_states_is_proved_where_the_realm_asks() {
+    let mail = Arc::new(Mail::default());
+    let ldap = TestLdap::start(Security::Tls).await;
+    let (outbound, mailer) = (outbound(&[&ldap], &["localhost"], false), mail.clone());
+    let customize = |state: HekatekeyState| state.with_outbound(outbound).with_mailer(mailer);
+    let Some(world) = world_from("ldap_verify_email", ldap, json!({}), customize).await else {
+        return;
+    };
+    world.ldap.add_person("ana", SECRET);
+    world.connect(&[]).await;
+    let on = world
+        .admin(Method::PUT, "", json!({ "verifyEmail": true }))
+        .await;
+    assert_eq!(on.status, 204, "{}", on.text);
+    let browser = Browser::new(&world.app);
+    let (login, _) = world.login_page(&browser).await;
+    let page = browser.login(&login, "ana", SECRET).await.page();
+    let action = page.attr("#kc-action", "data-action");
+    assert_eq!(action.as_deref(), Some("VERIFY_EMAIL"), "{}", page.body);
+    let code = {
+        let sent = mail.0.lock().unwrap();
+        let message = sent.last().unwrap();
+        assert_eq!(message.to, "ana@directory.example");
+        let is_code = |word: &&str| word.len() == 8 && *word == word.to_uppercase();
+        let code = message.text_body.split_whitespace().find(is_code);
+        code.unwrap().to_string()
+    };
+    let landing = browser.submit(&page, &[("code", &code)], None).await;
+    assert!(landing.page().has("button#consent-approve"));
+    let (_, tokens) = world.tokens("ana", SECRET).await;
+    let claims = decode_jwt(tokens["id_token"].as_str().unwrap()).1;
+    assert_eq!(claims["email_verified"], true, "{claims}");
+    world.done().await;
+}
+
 /// A new password for someone whose only email is the directory's: through
 /// their realm's mail server, unless they operate the platform.
 #[tokio::test(flavor = "multi_thread")]

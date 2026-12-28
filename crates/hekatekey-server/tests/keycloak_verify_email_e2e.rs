@@ -5,6 +5,10 @@
 //!
 //! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
 
+use std::sync::Arc;
+
+use hekatekey_identity::mailer::LogMailer;
+use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_server::testing::grants::CapturingMailer;
 use hekatekey_server::testing::oidc::*;
 use hekatekey_server::testing::realm::{world_mailing, World, REDIRECT};
@@ -231,5 +235,100 @@ async fn verify_email_holds_sign_in_until_verified_and_works_on_realm_import() {
         Some("VERIFY_EMAIL")
     );
 
+    world.done().await;
+}
+
+fn at(page: &Page) -> Option<String> {
+    page.attr("#kc-action", "data-action")
+}
+
+/// Someone whose account is their own, here as a member, may show this realm
+/// another address: it is held until it is proved, and each new one again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_of_the_realm_alone_is_proved_too() {
+    let mailer = CapturingMailer::new();
+    let Some(world) = world_mailing("kc_verify_other", json!({}), Some(mailer.clone())).await
+    else {
+        return;
+    };
+    let home = "erin@home.example";
+    let erin = signup(&world.app, home, "Home").await.user_id;
+    let (acme, id) = (world.owner.org.parse().unwrap(), erin.parse().unwrap());
+    let storage = world.app.state.storage();
+    let joined = storage
+        .orgs
+        .add_member(acme, id, Role::Member, MemberStatus::Active);
+    joined.await.unwrap();
+    assert!(storage.oidc.verify_email(id, home).await.unwrap());
+    let set = world.set(json!({ "verifyEmail": true })).await;
+    assert_eq!(set.status, 204, "{}", set.text);
+    let path = format!("/users/{erin}");
+    let verified = async || {
+        let user = world.admin(Method::GET, &path, Value::Null).await.body;
+        user["emailVerified"].clone()
+    };
+
+    for address in ["erin@one.example", "erin@two.example"] {
+        let ask = json!({ "requiredActions": ["UPDATE_PROFILE"] });
+        let asked = world.admin(Method::PUT, &path, ask).await;
+        assert_eq!(asked.status, 204, "{}", asked.text);
+        let browser = Browser::new(&world.app);
+        let (login, _) = world.authorize(&browser, "openid").await;
+        let page = browser.login(&login.page(), home, PASSWORD).await.page();
+        assert_eq!(at(&page).as_deref(), Some("UPDATE_PROFILE"));
+        let profile = [
+            ("email", address),
+            ("firstName", "Erin"),
+            ("lastName", "Smith"),
+        ];
+        let page = browser.submit(&page, &profile, None).await.page();
+        assert_eq!(at(&page).as_deref(), Some("VERIFY_EMAIL"), "{address}");
+        assert_eq!(page.text("#email-address").as_deref(), Some(address));
+        assert_eq!(verified().await, json!(false));
+        let code = verification_code(&mailer);
+        let landing = browser.submit(&page, &[("code", &code)], None).await;
+        assert!(landing.param("code").is_some(), "{landing:?}");
+        assert_eq!(verified().await, json!(true));
+
+        let again = Browser::new(&world.app);
+        let (login, _) = world.authorize(&again, "openid").await;
+        let landing = again.login(&login.page(), home, PASSWORD).await;
+        assert!(landing.param("code").is_some(), "{landing:?}");
+    }
+    // An administrator of the realm speaks for its address, both ways, and
+    // the account's own stays verified.
+    for word in [false, true] {
+        let said = json!({ "emailVerified": word });
+        let said = world.admin(Method::PUT, &path, said).await;
+        assert_eq!(said.status, 204, "{}", said.text);
+        assert_eq!(verified().await, json!(word));
+        let browser = Browser::new(&world.app);
+        let (login, _) = world.authorize(&browser, "openid").await;
+        let landing = browser.login(&login.page(), home, PASSWORD).await;
+        assert_eq!(landing.param("code").is_some(), word, "{landing:?}");
+    }
+    let account = storage.oidc.user_profile(id).await.unwrap().unwrap();
+    assert_eq!(account.email_verified, Some(true));
+    world.done().await;
+}
+
+/// Without a mail server the page says that no code was sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_that_goes_nowhere_is_not_said_to_be_sent() {
+    let nowhere = Arc::new(LogMailer);
+    let Some(world) = world_mailing("kc_verify_nowhere", json!({}), Some(nowhere)).await else {
+        return;
+    };
+    let member = json!({
+        "username": BOB, "email": BOB, "firstName": "Bob", "lastName": "Smith",
+        "credentials": [{ "type": "password", "value": PASSWORD }],
+    });
+    create_user(&world, member).await;
+    world.set(json!({ "verifyEmail": true })).await;
+    let browser = Browser::new(&world.app);
+    let (login, _) = world.authorize(&browser, "openid").await;
+    let page = browser.login(&login.page(), BOB, PASSWORD).await.page();
+    assert_eq!(at(&page).as_deref(), Some("VERIFY_EMAIL"));
+    assert!(page.has("#action-error"), "{}", page.body);
     world.done().await;
 }

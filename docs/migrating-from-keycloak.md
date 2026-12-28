@@ -84,6 +84,7 @@ errors, nothing was written), `1` any other failure.
 | Default and optional client scopes `profile`, `email`, `address`, `phone`, `offline_access` | `scope` (plus `openid`), filtered by the deployment's scope catalog. |
 | User `email`, `firstName`, `lastName`, `enabled` | Account email, display name (`first last`), and a disabled member (`"enabled": true` at the Admin REST API brings the member back; a later import does not). |
 | User `emailVerified` | The account's `email_verified`. |
+| Realm `verifyEmail` | `verifyEmail` of the organization's settings. It needs a mail server that delivers: without one nobody with an unverified address signs in, operators included. |
 | User `username`, `firstName`, `lastName` | The member's user name and names in the organization (`hekatekey_scim_users`): what people sign in with, `preferred_username` in tokens, the Admin API's `username` and SCIM's `userName`. |
 | `loginWithEmailAllowed`, `registrationEmailAsUsername` | The organization's settings of the same names. |
 | User `attributes` | `hekatekey_keycloak_user_attributes`, shown by the Admin REST API. |
@@ -110,7 +111,7 @@ platform operator and a realm that does not exist yet. It differs from
   assertions, sign-in flows of their own), required actions and temporary
   passwords, Authorization Services, protocol mappers, `fullScopeAllowed:
   false` and scope mappings, client policies, authentication flows other than
-  Keycloak's own or bound in place of them, `verifyEmail`, `sslRequired: all`,
+  Keycloak's own or bound in place of them, `sslRequired: all`,
   a one-time code or passkey policy stricter than the one in force, `notBefore`
   of a client, default groups, organizations, user federation, consents,
   credentials other than a password and one TOTP device.
@@ -250,7 +251,6 @@ import never takes an email away.
 - Password policy rules without effect: `hashAlgorithm`, `hashIterations` (an
   imported hash is verified as it is) and `recoveryCodesWarningThreshold`; the
   file of `passwordBlacklist` is not read.
-- `verifyEmail`.
 - `duplicateEmailsAllowed: true`. Accounts are shared by email across the
   deployment, so an email names one account; the Admin API answers it with 400.
 - Keycloak-specific client scopes (`roles`, `web-origins`, `acr`, `basic`,

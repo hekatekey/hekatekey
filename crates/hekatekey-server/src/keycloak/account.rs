@@ -452,6 +452,14 @@ async fn account(
         .await
         .map_err(|e| crate::internal_error("reading the user", e))?
         .remove(&user.user_id);
+    let proved = match &state.storage.required_actions {
+        Some(store) => store
+            .verified_emails(realm.org_id, &[user.user_id])
+            .await
+            .map_err(|e| crate::internal_error("reading the verified email", e))?
+            .remove(&user.user_id),
+        None => None,
+    };
     let attributes = state
         .keycloak()
         .user_attributes(realm.org_id, &[user.user_id])
@@ -463,7 +471,11 @@ async fn account(
         "id": record.user_id,
         "username": record.user_name(),
         "email": fields["email"],
-        "emailVerified": super::admin::users::email_verified(&record, verified),
+        "emailVerified": super::admin::users::email_verified(
+            &record,
+            verified,
+            proved.as_deref(),
+        ),
         "attributes": attributes.filter(Value::is_object).unwrap_or_else(|| json!({})),
     });
     for name in ["firstName", "lastName"] {

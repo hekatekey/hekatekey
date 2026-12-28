@@ -131,6 +131,10 @@ The organization's applications get it in the `email` claim, with
 and notices are sent to it. It is not used while another member has the same
 address.
 
+A realm with `verifyEmail` asks for a code sent to that address before the first
+sign-in, and again when the directory states another one. That proves it in this
+organization only, whose applications then get `email_verified: true`.
+
 With `trustEmail` it becomes the account's email, verified, unless another
 account has it. A realm import always leaves `trustEmail` off and reports it.
 

@@ -28,7 +28,7 @@ const TRIES: u32 = 10;
 /// The email a member has in an organization.
 pub(crate) enum Unverified {
     /// To be verified. `of_account`: the account keeps the mark, which is of
-    /// its own address only.
+    /// its own address only; else the membership does, for this organization.
     Address {
         address: String,
         of_account: bool,
@@ -53,6 +53,15 @@ pub(crate) async fn unverified_address(
         let profile = state.storage.oidc.user_profile(user_id).await;
         let profile = profile.map_err(|e| internal_error("reading the email", e))?;
         if profile.and_then(|p| p.email_verified) == Some(true) {
+            return Ok(Unverified::Nothing);
+        }
+    } else if let Some(store) = &state.storage.required_actions {
+        let proved = store.verified_emails(org_id, &[user_id]).await;
+        let proved = proved.map_err(|e| internal_error("reading the verified email", e))?;
+        if proved
+            .get(&user_id)
+            .is_some_and(|proved| proved.eq_ignore_ascii_case(&address))
+        {
             return Ok(Unverified::Nothing);
         }
     }
@@ -105,19 +114,27 @@ pub(crate) async fn send(
     let message = verification_email(address, &code, LASTING_MINUTES);
     // It proves the address for all of the account's organizations.
     let sent = match mailer_of_account(state, user_id, &settings).await {
-        Ok(mailer) => mailer.send(&message).await,
+        Ok(mailer) => mailer.send(&message).await.map(|()| mailer.delivers()),
         Err(e) => Err(e),
     };
-    if let Err(e) = sent {
-        tracing::warn!(error = %e, %user_id, "a verification email was not sent");
-        return Ok(Some("action.error.email_not_sent"));
-    }
+    let delivered = match sent {
+        Ok(delivered) => delivered,
+        Err(e) => {
+            tracing::warn!(error = %e, %user_id, "a verification email was not sent");
+            return Ok(Some("action.error.email_not_sent"));
+        }
+    };
     interaction.state.email_code = Some(EmailCode {
         address: address.to_string(),
         hash: hashed(interaction, &code),
         expires_at: Utc::now() + Duration::minutes(LASTING_MINUTES),
     });
     interaction::save(state, interaction).await?;
+    if !delivered {
+        // The code is good, for a developer who reads it in the log.
+        tracing::warn!(%user_id, "a verification email went nowhere: no mail server is configured");
+        return Ok(Some("action.error.email_not_sent"));
+    }
     Ok(None)
 }
 
@@ -142,12 +159,24 @@ pub(crate) async fn check(
     (!right).then_some("action.error.email_code")
 }
 
-/// Mark the account's own `address` verified. Whether it still is that.
+/// Mark `address` verified: the account's own for every organization, another
+/// for `org_id` alone. Whether there was something to mark.
 pub(crate) async fn verified(
     state: &HekatekeyState,
+    org_id: Uuid,
     user_id: Uuid,
     address: &str,
+    of_account: bool,
 ) -> Result<bool, ApiError> {
+    if !of_account {
+        let Some(store) = &state.storage.required_actions else {
+            return Ok(false);
+        };
+        let marked = store.set_verified_email(org_id, user_id, Some(address));
+        return marked
+            .await
+            .map_err(|e| internal_error("marking the email verified", e));
+    }
     let marked = state.storage.oidc.verify_email(user_id, address).await;
     marked.map_err(|e| internal_error("marking the email verified", e))
 }

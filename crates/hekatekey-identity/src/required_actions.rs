@@ -225,6 +225,25 @@ pub trait RequiredActionStore: Send + Sync {
         user_id: Uuid,
         action: RequiredAction,
     ) -> Result<bool, Error>;
+
+    /// The address each of `users` proved in `org_id`, for one that is not
+    /// their account's own, whose mark the account keeps
+    /// ([`crate::storage::OidcStore::verify_email`]). Without an entry, none.
+    async fn verified_emails(
+        &self,
+        org_id: Uuid,
+        users: &[Uuid],
+    ) -> Result<HashMap<Uuid, String>, Error>;
+
+    /// Keep `address` as the one the member proved in `org_id`, in place of
+    /// any before it; `None`: no address. Whether they are a member. It goes
+    /// with the membership.
+    async fn set_verified_email(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        address: Option<&str>,
+    ) -> Result<bool, Error>;
 }
 
 #[cfg(test)]

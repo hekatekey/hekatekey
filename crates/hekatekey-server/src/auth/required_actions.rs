@@ -191,10 +191,7 @@ async fn demanded(
         && !raw.contains(&RequiredAction::VerifyEmail)
         && matches!(
             crate::ui::email_code::unverified_address(state, org_id, user_id).await?,
-            crate::ui::email_code::Unverified::Address {
-                of_account: true,
-                ..
-            }
+            crate::ui::email_code::Unverified::Address { .. }
         )
     {
         raw.push(RequiredAction::VerifyEmail);

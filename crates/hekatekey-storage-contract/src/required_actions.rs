@@ -209,3 +209,34 @@ pub async fn an_email_is_verified_only_while_it_is_the_accounts(stores: &Stores)
     let nobody = stores.oidc.verify_email(Uuid::now_v7(), "ada@example.com");
     assert!(!nobody.await.unwrap());
 }
+
+pub async fn an_address_is_proved_in_one_organization(stores: &Stores) {
+    let store = &stores.required_actions;
+    let acme = organization(stores, "Acme").await;
+    let globex = organization(stores, "Globex").await;
+    let ada = user(stores, "ada@example.com").await;
+    let bob = user(stores, "bob@example.com").await;
+    join(stores, acme, ada).await;
+    join(stores, globex, ada).await;
+    join(stores, acme, bob).await;
+    let of = async |org: Uuid| store.verified_emails(org, &[ada, bob]).await.unwrap();
+    assert!(of(acme).await.is_empty());
+
+    for address in ["ada@old.test", "ada@acme.test"] {
+        let kept = store.set_verified_email(acme, ada, Some(address)).await;
+        assert!(kept.unwrap());
+    }
+    assert_eq!(of(acme).await, [(ada, "ada@acme.test".into())].into());
+    assert!(of(globex).await.is_empty());
+    let outside = store.set_verified_email(globex, bob, Some("bob@acme.test"));
+    assert!(!outside.await.unwrap());
+
+    assert!(store.set_verified_email(acme, ada, None).await.unwrap());
+    assert!(of(acme).await.is_empty());
+    let again = store.set_verified_email(acme, ada, Some("ada@acme.test"));
+    assert!(again.await.unwrap());
+    // Gone with the membership.
+    stores.orgs.remove_member(acme, ada).await.unwrap();
+    join(stores, acme, ada).await;
+    assert!(of(acme).await.is_empty());
+}

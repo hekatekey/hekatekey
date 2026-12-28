@@ -45,6 +45,12 @@ pub trait Mailer: Send + Sync {
     /// provider accepted it, not that it reached an inbox. An error must
     /// not embed the message body (see this module's doc comment).
     async fn send(&self, message: &EmailMessage) -> Result<(), Error>;
+
+    /// Whether what it accepts goes to someone. A page that waits for a
+    /// message says so when it does not.
+    fn delivers(&self) -> bool {
+        true
+    }
 }
 
 /// Development mailer: writes to the `tracing` log instead of sending.
@@ -72,6 +78,10 @@ impl Mailer for LogMailer {
         );
         Ok(())
     }
+
+    fn delivers(&self) -> bool {
+        false
+    }
 }
 
 /// A mailer that accepts and drops everything — for a deployment that has
@@ -83,6 +93,10 @@ pub struct NoopMailer;
 impl Mailer for NoopMailer {
     async fn send(&self, _message: &EmailMessage) -> Result<(), Error> {
         Ok(())
+    }
+
+    fn delivers(&self) -> bool {
+        false
     }
 }
 

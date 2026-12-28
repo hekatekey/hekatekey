@@ -451,7 +451,7 @@ async fn verify_email(
     if let Some(problem) = email_code::check(state, client_ctx, interaction, &address, code).await {
         return Ok(Done::Again(problem));
     }
-    if of_account && !email_code::verified(state, user_id, &address).await? {
+    if !email_code::verified(state, org_id, user_id, &address, of_account).await? {
         // Changed meanwhile: the page sends a code to the new one.
         return Ok(Done::Again("action.error.email_code"));
     }

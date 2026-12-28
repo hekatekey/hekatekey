@@ -375,6 +375,7 @@ macro_rules! required_action_contract {
             required_actions::an_action_is_demanded_and_done_in_one_realm,
             required_actions::new_members_have_the_default_actions,
             required_actions::an_email_is_verified_only_while_it_is_the_accounts,
+            required_actions::an_address_is_proved_in_one_organization,
         }
     };
 }

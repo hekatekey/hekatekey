@@ -1160,6 +1160,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "Links an administrator sends for a first password",
         sql: crate::password_reset_store::FIRST_PASSWORD_MIGRATIONS,
     },
+    Migration {
+        version: "0036_member_verified_emails",
+        description: "The address a member proved in an organization",
+        sql: crate::required_action_store::VERIFIED_EMAIL_MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.
