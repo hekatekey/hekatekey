@@ -12,9 +12,6 @@ use chrono::NaiveDate;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_representation::{string, user};
 use hekatekey_identity::keycloak_storage::RoleHolder;
-use hekatekey_identity::mailer::{
-    first_password_email, password_reset_email, required_actions_email,
-};
 use hekatekey_identity::org_store::User;
 use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::required_actions::RequiredAction;
@@ -32,11 +29,12 @@ use super::service_accounts::{self, account, account_to_change, Account};
 use super::{created, db, millis, page, search_term, typed, Admin, KcError, KcResult, Kind, Realm};
 use crate::auth::admin_routes::sign_out_in_org;
 use crate::auth::login_hardening::{count_request, ClientContext};
-use crate::auth::password_reset_routes::{issue_password_reset, MailedLink, ResetMail};
+use crate::auth::password_reset_routes::{issue_password_reset, MailedLink, ResetMail, ResetPage};
 use crate::auth::required_actions::realm_actions;
-use crate::keycloak::mail::mailer_of;
+use crate::keycloak::mail::{mailer_of, sender_about};
 use crate::scim::service;
 use crate::ui::email_code::an_hour;
+use crate::ui::letters::{language_of, Letters};
 use crate::HekatekeyState;
 
 const USER_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
@@ -1342,29 +1340,46 @@ async fn ask_by_email(
         None
     };
     let added = required_actions::demand(state, admin, org_id, user_id, &asked, &[]).await?;
-    let names: Vec<&str> = actions
+    let chosen: Vec<_> = actions
         .iter()
         .filter(|own| asked.contains(&own.action))
-        .map(|own| own.name.as_str())
         .collect();
     // One message for all of them, so that they are asked together or not at
     // all.
     let sent = async {
         let organization = state.orgs.get_organization(org_id).await?.name;
         if new_password {
+            let global = state.global_settings().await?;
+            let issuer = global.auth.public_url.clone().ok_or_else(|| {
+                KcError::bad_request("the server has no public address to link to")
+            })?;
+            let locale = language_of(state, &settings, Some(user_id)).await;
+            let sender = sender_about(state, user_id)
+                .await
+                .map_err(|e| crate::internal_error("actions email: sender", e))?;
+            let letters = Letters::of(state, sender, locale).await;
+            let page = ResetPage::Hosted {
+                issuer,
+                interaction: None,
+            };
             let with_link = |mailed: &MailedLink| {
                 let (to, link, minutes) = (mailed.to, mailed.link, mailed.minutes);
-                if !names.is_empty() {
-                    let link = Some((link, minutes));
-                    return required_actions_email(to, &organization, &names, link);
+                if !chosen.is_empty() {
+                    return letters.required_actions(
+                        to,
+                        &organization,
+                        &chosen,
+                        Some((link, minutes)),
+                    );
                 }
                 match mailed.first {
-                    true => first_password_email(to, &organization, link, minutes),
-                    false => password_reset_email(to, link, minutes),
+                    true => letters.first_password(to, &organization, link, minutes),
+                    false => letters.password_reset(to, link, minutes),
                 }
             };
             let sent =
-                issue_password_reset(state, &account, lasting, Some(org_id), &with_link).await?;
+                issue_password_reset(state, &account, lasting, Some(org_id), &page, &with_link)
+                    .await?;
             return match sent {
                 ResetMail::Sent => Ok(()),
                 ResetMail::TooMany => Err(KcError::new(
@@ -1379,7 +1394,9 @@ async fn ask_by_email(
             };
         }
         let mailer = mailer.expect("mailer resolved when not sending a reset link");
-        let message = required_actions_email(&address, &organization, &names, None);
+        let locale = language_of(state, &settings, Some(user_id)).await;
+        let letters = Letters::of(state, Some(org_id), locale).await;
+        let message = letters.required_actions(&address, &organization, &chosen, None);
         mailer.send(&message).await?;
         Ok(())
     };

@@ -615,6 +615,20 @@ pub async fn login_page(
     };
     let org = theme_org(&state, &interaction, client.as_ref()).await;
     let base = render::base_path(&state).await;
+    let reset_password_url = match sign_in_org {
+        Some(org_id) => match state.org_settings(org_id).await {
+            Ok(settings) if settings.reset_password_allowed => Some(format!(
+                "{base}/login/reset-password?interaction={}",
+                interaction.id
+            )),
+            Ok(_) => None,
+            Err(e) => return e.into_response(),
+        },
+        None => Some(format!(
+            "{base}/login/reset-password?interaction={}",
+            interaction.id
+        )),
+    };
     let identity_providers: Vec<Value> = match org {
         Some(org_id) => match crate::broker::offered(&state, org_id).await {
             Ok(offered) => offered
@@ -652,6 +666,7 @@ pub async fn login_page(
                 "remember_me": remember_me,
                 "remembered": interaction.state.remember_me,
                 "identity_providers": identity_providers,
+                "reset_password_url": reset_password_url,
             })
         },
         StatusCode::OK,
