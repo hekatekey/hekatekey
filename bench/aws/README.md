@@ -101,4 +101,8 @@ US$ 0.30 a run. No NAT gateway, no load balancer, nothing left running.
 ## Results
 
 Every run's raw files and `report.md` stay in `s3://<bucket>/results/<run-id>/`
-(90 days) and in `results/<run-id>/` here (ignored by git).
+(90 days) and in `results/<run-id>/` here (ignored by git). A k6 that writes
+no summary ends the run: the targets measured before it stay in the bucket.
+
+When a run is interrupted and its output is no longer read (Ctrl-C through
+`| tee`), the teardown writes to `teardown.log`.

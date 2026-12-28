@@ -46,13 +46,16 @@ ssm_exec() { # instance timeout-seconds shell-script
   while true; do
     sleep 5
     if status=$(aws ssm get-command-invocation --command-id "$id" --instance-id "$instance" \
-      --query Status --output text 2>&1); then
+      --query Status --output text 2>/dev/null); then
       lost=0
     else
       # Not known yet just after it was sent; later the session has expired
       # or the network is down. Two minutes of it end the run.
-      error=$status; status=Unknown; lost=$((lost + 1))
-      if [ "$lost" -ge 24 ]; then log "lost track of the command on $instance: $error"; return 1; fi
+      status=Unknown; lost=$((lost + 1))
+      if [ "$lost" -ge 24 ]; then
+        error=$(aws ssm get-command-invocation --command-id "$id" --instance-id "$instance" --query Status 2>&1 || true)
+        log "lost track of the command on $instance: $error"; return 1
+      fi
     fi
     case "$status" in Unknown|Pending|InProgress|Delayed) ;; *) break ;; esac
     if [ "$SECONDS" -ge "$deadline" ]; then log "SSM command still $status on $instance: giving up"; return 1; fi
@@ -138,7 +141,11 @@ destroy() {
 # hosts may still be there has failed.
 finish() {
   local code=$?
-  trap '' INT TERM HUP
+  trap '' INT TERM HUP PIPE
+  # Ctrl-C also ends the `tee` this may be piped to: nobody reads any more.
+  if ! { printf '\n' >&3; } 3>&2 2>/dev/null || ! printf '\n' 2>/dev/null; then
+    exec >>"$HERE/teardown.log" 2>&1
+  fi
   destroy || code=1
   exit "$code"
 }
