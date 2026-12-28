@@ -251,7 +251,7 @@ async fn serve(
             let query = parts.uri.query();
             return match tail.as_str() {
                 LOGIN_STATUS_IFRAME => super::login_status::iframe(query),
-                LOGIN_STATUS_INIT => login_status_init(&state, &issuer, query).await,
+                LOGIN_STATUS_INIT => login_status_init(&state, &realm, &issuer, query).await,
                 LOGIN_STATUS_SESSION => {
                     let sid = query_param(query, "sid");
                     super::login_status::session_of(&state, realm.org_id, sid.as_deref()).await
@@ -300,14 +300,30 @@ fn query_param(query: Option<&str>, name: &str) -> Option<String> {
         .map(|(_, value)| value.into_owned())
 }
 
-/// The iframe's origin check, with Keycloak's `clientId` resolved.
-async fn login_status_init(state: &HekatekeyState, issuer: &str, query: Option<&str>) -> Response {
+/// The iframe's origin check, with Keycloak's `clientId` resolved in `realm`.
+async fn login_status_init(
+    state: &HekatekeyState,
+    realm: &Realm,
+    issuer: &str,
+    query: Option<&str>,
+) -> Response {
     let client_id = match query_param(query, "client_id") {
-        Some(raw) => Some(resolve_client_id(&raw).await.unwrap_or(raw)),
+        Some(raw) => match resolve_client_id(&raw).await {
+            Some(id) => Some(id),
+            None if hekatekey_identity::oauth_client::looks_like_client_id(&raw) => Some(raw),
+            None => None,
+        },
         None => None,
     };
     let origin = query_param(query, "origin");
-    super::login_status::init(state, issuer, client_id.as_deref(), origin.as_deref()).await
+    super::login_status::init(
+        state,
+        realm.org_id,
+        issuer,
+        client_id.as_deref(),
+        origin.as_deref(),
+    )
+    .await
 }
 
 /// keycloak-js's `register()` (`OIDCLoginProtocolService.java:159`):

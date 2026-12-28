@@ -155,6 +155,13 @@ async fn load_to_change(
     admin
         .check_client(state, &server.realm, &server.client)
         .await?;
+    if !admin.operator
+        && super::clients::policy(state, &server.client.client_id)
+            .await?
+            .all_organizations
+    {
+        return Err(KcError::forbidden());
+    }
     Ok(server)
 }
 

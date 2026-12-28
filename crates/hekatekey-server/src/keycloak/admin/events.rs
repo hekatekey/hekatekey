@@ -86,7 +86,8 @@ fn date(
             .single()
             .ok_or_else(invalid)?;
         return Ok(Some(if end_of_day {
-            at + chrono::Duration::milliseconds(1)
+            at.checked_add_signed(chrono::Duration::milliseconds(1))
+                .ok_or_else(invalid)?
         } else {
             at
         }));

@@ -1010,8 +1010,10 @@ pub async fn logout(
     headers: HeaderMap,
 ) -> Response {
     let auth = &state;
+    let mut session_org = None;
     if let Some(session_id) = cookie_session_id(&headers) {
         let session = auth.sessions.get_session(session_id).await.ok();
+        session_org = session.as_ref().map(|s| s.org_id);
         match auth.sessions.revoke_session(session_id).await {
             Ok(()) => {
                 if let Some(session) = session {
@@ -1048,10 +1050,11 @@ pub async fn logout(
         header::SET_COOKIE,
         crate::logout::session::clear_browser_state_cookie(&config),
     );
-    response.headers_mut().append(
-        header::SET_COOKIE,
-        crate::keycloak::login_status::clear_session_cookie(&config),
-    );
+    for cookie in
+        crate::keycloak::login_status::clear_session_cookies(auth, &config, session_org).await
+    {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
+    }
     response
 }
 

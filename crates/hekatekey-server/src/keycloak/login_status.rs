@@ -54,28 +54,79 @@ fn attributes(config: &AuthConfig) -> &'static str {
     }
 }
 
-/// `Set-Cookie` for the session `session_id` signed in.
+/// `Set-Cookie` for the session `session_id` signed in under a realm.
 pub fn session_cookie(
     config: &AuthConfig,
     session_id: Uuid,
     lasting: Option<chrono::Duration>,
 ) -> Option<HeaderValue> {
+    let realm = crate::keycloak::current()?;
     HeaderValue::from_str(&format!(
-        "{KEYCLOAK_SESSION_COOKIE}={}; Path=/{}{}",
+        "{KEYCLOAK_SESSION_COOKIE}={}; Path=/realms/{}{}{}",
         session_cookie_value(&sid(session_id)),
+        realm.name,
         crate::auth::max_age(lasting),
         attributes(config)
     ))
     .ok()
 }
 
-/// `Set-Cookie` removing it (signed out).
+/// `Set-Cookie` removing it (signed out) on the current realm path (if any) or `/`.
 pub fn clear_session_cookie(config: &AuthConfig) -> HeaderValue {
+    if let Some(realm) = crate::keycloak::current() {
+        if let Ok(value) = HeaderValue::from_str(&format!(
+            "{KEYCLOAK_SESSION_COOKIE}=; Path=/realms/{}; Max-Age=0{}",
+            realm.name,
+            attributes(config)
+        )) {
+            return value;
+        }
+    }
     HeaderValue::from_str(&format!(
         "{KEYCLOAK_SESSION_COOKIE}=; Path=/; Max-Age=0{}",
         attributes(config)
     ))
     .expect("a static cookie")
+}
+
+/// `Set-Cookie` headers removing `KEYCLOAK_SESSION` across both the realm's
+/// scoped path (`/realms/{realm}`) and the legacy `/` path, so signing out via
+/// `/auth/logout` or `/oauth/logout` always invalidates realm-scoped cookies.
+pub(crate) async fn clear_session_cookies(
+    state: &HekatekeyState,
+    config: &AuthConfig,
+    org_id: Option<Uuid>,
+) -> Vec<HeaderValue> {
+    let mut cookies = Vec::with_capacity(2);
+    let realm_name = match crate::keycloak::current() {
+        Some(realm) => Some(realm.name),
+        None => match org_id {
+            Some(org_id) => state
+                .storage
+                .oidc
+                .organization_slug(org_id)
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        },
+    };
+    if let Some(name) = realm_name {
+        if let Ok(value) = HeaderValue::from_str(&format!(
+            "{KEYCLOAK_SESSION_COOKIE}=; Path=/realms/{name}; Max-Age=0{}",
+            attributes(config)
+        )) {
+            cookies.push(value);
+        }
+    }
+    cookies.push(
+        HeaderValue::from_str(&format!(
+            "{KEYCLOAK_SESSION_COOKIE}=; Path=/; Max-Age=0{}",
+            attributes(config)
+        ))
+        .expect("a static cookie"),
+    );
+    cookies
 }
 
 /// The iframe's script: `login-status-iframe.ftl` without the web-crypto
@@ -105,13 +156,11 @@ async function checkState(clientId, origin, sessionState) {
     if (!response.ok) return "error";
     init = { clientId, origin };
   }
+  if (clientId !== init.clientId || origin !== init.origin) return "error";
   const cookie = getCookie("KEYCLOAK_SESSION");
   if (!cookie) return sessionState !== "" ? "changed" : "unchanged";
-  if (clientId === init.clientId && origin === init.origin) {
-    if ((await hashString(sessionState)) === cookie) return "unchanged";
-    return (await sessionOf(sessionState)) === cookie ? "unchanged" : "changed";
-  }
-  return "error";
+  if ((await hashString(sessionState)) === cookie) return "unchanged";
+  return (await sessionOf(sessionState)) === cookie ? "unchanged" : "changed";
 }
 const sessions = new Map();
 async function sessionOf(sid) {
@@ -224,10 +273,12 @@ fn framable(script: &str, query: Option<&str>) -> Response {
 
 /// `GET …/login-status-iframe.html/init?client_id=&origin=`: `204` when
 /// the enabled client `client_id` (already resolved to Hekatekey's id)
-/// allows `origin` (its redirect origins and web origins, or the server's
-/// own origin), else `403` (`LoginStatusIframeEndpoint.preCheck`).
+/// belongs to `org_id` (or `all_organizations`) and allows `origin` (its
+/// redirect origins and web origins, or the server's own origin), else
+/// `403` (`LoginStatusIframeEndpoint.preCheck`).
 pub(crate) async fn init(
     state: &HekatekeyState,
+    org_id: Uuid,
     issuer: &str,
     client_id: Option<&str>,
     origin: Option<&str>,
@@ -235,10 +286,35 @@ pub(crate) async fn init(
     let (Some(client_id), Some(origin)) = (client_id, origin) else {
         return StatusCode::FORBIDDEN.into_response();
     };
+    let Ok(Some(client)) = state.oauth.store.get(client_id).await else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if !client.enabled {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(policy) = state.provider.oidc.client_policy(&client.client_id).await else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if client.org_id != Some(org_id) && !policy.all_organizations {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let own_origin = hekatekey_identity::session_management::origin_of(issuer);
-    let allowed = own_origin.as_deref() == Some(origin)
-        || crate::cors::origin_allowed_for(state, client_id, origin).await;
-    if allowed {
+    let redirect_allowed = client
+        .metadata
+        .redirect_uris
+        .iter()
+        .filter_map(|uri| hekatekey_identity::session_management::origin_of(uri))
+        .any(|allowed| allowed.eq_ignore_ascii_case(origin));
+    let web_origin_allowed = policy
+        .web_origins
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(origin));
+    if own_origin
+        .as_deref()
+        .is_some_and(|own| own.eq_ignore_ascii_case(origin))
+        || redirect_allowed
+        || web_origin_allowed
+    {
         StatusCode::NO_CONTENT.into_response()
     } else {
         StatusCode::FORBIDDEN.into_response()
