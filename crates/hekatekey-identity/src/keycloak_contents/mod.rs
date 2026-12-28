@@ -578,7 +578,21 @@ impl Reader<'_> {
         ];
         let class = "ClientScopeRepresentation";
         self.fields(Of::Scope, class, &subject, body, &known, &["id"]);
-        match scope::parse(body.clone()) {
+        let mut body = body.clone();
+        // Every realm has Keycloak's own, also with mappers only Keycloak has.
+        if self.stock.scope(&name, &Value::Object(body.clone())) == Some(true) {
+            if let Some(Value::Array(mappers)) = body.get_mut("protocolMappers") {
+                mappers.retain(|given| {
+                    let read = ProtocolMapper::parse(given).is_ok();
+                    if !read {
+                        let mapper = given["name"].as_str().unwrap_or_default();
+                        self.left_out(format!("clientScopes.{name}.protocolMappers.{mapper}"));
+                    }
+                    read
+                });
+            }
+        }
+        match scope::parse(body) {
             Err(refusal) => self.refused.refusal(&subject, &refusal),
             Ok((name, ..)) if self.scopes.contains_key(&name) => {
                 self.refused.conflict(&subject, "named twice");
@@ -680,10 +694,10 @@ impl Reader<'_> {
             Ok(parts) => parts,
             Err(refusal) => return self.refused.refusal(subject, &refusal),
         };
-        let mappers = match mapper::given(body) {
-            Ok(mappers) => mappers.unwrap_or_default(),
-            Err(refusal) => return self.refused.refusal(subject, &refusal),
-        };
+        let mappers = mapper::given(body).unwrap_or_else(|refusal| {
+            self.refused.refusal(subject, &refusal);
+            None
+        });
         let metadata = ClientMetadata::from_json(&Value::Object(parts.metadata.clone()));
         if let Err(e) =
             metadata.and_then(|metadata| validate_metadata(metadata, self.rules.registration))
@@ -736,7 +750,7 @@ impl Reader<'_> {
                 .filter(|_| !masked)
                 .map(|secret| Zeroizing::new(secret.to_string())),
             scopes,
-            mappers,
+            mappers: mappers.unwrap_or_default(),
         });
     }
 }

@@ -36,6 +36,7 @@ fn what_every_realm_has_is_left_out() {
     assert!(contents.scopes.iter().any(|scope| scope.name == "profile"));
     for left_out in [
         "authenticationFlows",
+        "clientScopes.kc-admin-api.protocolMappers.admin-api-audience",
         "clients.account",
         "defaultRole",
         "id",
@@ -422,15 +423,15 @@ fn a_realm_that_asks_for_more_than_this_server_does_is_refused() {
 fn a_switch_written_as_text_is_the_switch() {
     let contents = read_body(json!({
         "clients": [{ "clientId": "till", "enabled": "false", "publicClient": "true",
-            "consentRequired": "true", "redirectUris": ["https://till.example/cb"] }],
+            "consentRequired": "true", "fullScopeAllowed": "true",
+            "redirectUris": ["https://till.example/cb"] }],
         "users": [{ "username": "ada", "enabled": "false" }]
     }));
     let contents = contents.ok().unwrap();
     let till = &contents.clients[0];
     assert!(!till.enabled && !till.parts.policy.first_party);
+    assert_eq!(till.parts.extras["fullScopeAllowed"], json!(true));
     assert!(!contents.users[0].user.enabled);
-    let scoped = json!({ "clients": [{ "clientId": "till", "fullScopeAllowed": "false" }] });
-    assert_eq!(refused(scoped).unsupported.len(), 1);
     for (body, named) in [
         (
             json!({ "users": [{ "username": "ada", "enabled": "hidden" }] }),
@@ -961,7 +962,8 @@ fn mappers_and_scope_mappings_are_read_as_their_routes_do() {
         |realm| realm["scopeMappings"] = json!([1]),
         |realm| realm["clients"][0]["protocolMappers"] = json!([{ "name": "hidden" }]),
         |realm| {
-            realm["clientScopes"][0]["protocolMappers"][0]["config"]["claim.name"] = json!("sub")
+            realm["clientScopes"][0]["protocolMappers"][0]["config"]["claim.name"] = json!("sub");
+            realm["scopeMappings"] = json!([]);
         },
     ];
     for change in wrong {
