@@ -190,6 +190,14 @@ name), `PUT` (replace everything you supply), `DELETE ?stream_id=`,
 stream stopped), and `POST /ssf/subjects/add|remove` (409 beyond
 `ssf.maxSubjectsPerStream`).
 
+A removed subject keeps its place in that count, since it says what the stream
+leaves out. A receiver whose subjects come and go for long enough reaches the
+limit: raise `ssf.maxSubjectsPerStream`, or replace the stream with a new one.
+
+A stream an administrator stopped before the version that tells their stops
+from the receiver's counts as stopped by the receiver, who may resume it. Stop
+it again after the upgrade to hold it.
+
 ### 3. Verify the stream
 
 ```sh
