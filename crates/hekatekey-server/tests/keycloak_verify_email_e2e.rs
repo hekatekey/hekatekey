@@ -28,11 +28,10 @@ async fn create_user(world: &World, body: Value) -> String {
 }
 
 fn verification_code(mailer: &CapturingMailer) -> String {
-    let message = mailer
-        .sent()
-        .into_iter()
-        .rev()
-        .find(|m| m.text_body.contains("code"))
+    let sent = mailer.sent.lock().unwrap();
+    let message = sent
+        .iter()
+        .rfind(|m| m.text_body.contains("code"))
         .expect("verification email sent");
     let is_code =
         |word: &&str| word.len() == 8 && *word == word.to_uppercase() && !word.contains(':');
