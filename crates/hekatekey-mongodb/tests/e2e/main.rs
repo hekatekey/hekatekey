@@ -8,6 +8,8 @@ mod directory;
 mod foundation;
 mod grants;
 mod keycloak;
+mod keycloak_import;
+mod keycloak_import_large;
 mod logout;
 mod oidc;
 mod refresh;

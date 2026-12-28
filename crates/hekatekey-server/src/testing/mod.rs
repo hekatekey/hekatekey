@@ -21,6 +21,7 @@ mod database;
 mod failing;
 pub mod grants;
 pub mod ldap;
+mod mongodb;
 pub mod oauth;
 pub mod oidc;
 mod postgres;

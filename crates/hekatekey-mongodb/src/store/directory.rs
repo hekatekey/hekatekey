@@ -20,6 +20,7 @@ use hekatekey_core::Error;
 use hekatekey_identity::admin::first_after;
 use hekatekey_identity::group::Group;
 use hekatekey_identity::ldap::component::{Component, STORAGE_PROVIDER};
+use hekatekey_identity::ldap::import::PlannedDirectory;
 use hekatekey_identity::ldap::store::{
     DirectoryStore, ImportError, Link, Seen, StoredComponent, SyncKind, SyncOutcome, SyncState,
     Work,
@@ -302,6 +303,61 @@ async fn insert_component_in_tx(
         )
         .await?;
     }
+    Ok(true)
+}
+
+/// Create an imported directory and its mappers inside `tx`. Returns `false`
+/// without writing when the directory component already exists in `org_id`.
+pub(super) async fn import_directory_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    directory: &PlannedDirectory,
+) -> Result<bool, TxError> {
+    let root_key = component_key(org_id, &directory.component.id);
+    if tx
+        .find(DIRECTORY_COMPONENTS, doc! { "_id": &root_key })
+        .await?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    for component in std::iter::once(&directory.component).chain(&directory.mappers) {
+        let stored = StoredComponent {
+            component: component.clone(),
+            secret: None,
+            revision: Uuid::new_v4(),
+        };
+        if !insert_component_in_tx(tx, org_id, &stored).await? {
+            return Err(Error::Database(format!(
+                "a component with the id {} exists",
+                component.id
+            ))
+            .into());
+        }
+    }
+    Ok(true)
+}
+
+/// Insert a directory user link inside `tx` if neither `user_id` nor
+/// `(org_id, component_id, external_id)` is already linked.
+pub(super) async fn insert_link_in_tx(tx: &mut Tx, link: &Link) -> Result<bool, TxError> {
+    if tx
+        .find(DIRECTORY_USERS, doc! { "_id": uuid(link.user_id) })
+        .await?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    let org_str = link.org_id.to_string();
+    let owner = link.user_id.to_string();
+    if !directory_entry_value(&[&org_str, &link.component_id, &link.external_id])
+        .try_claim(tx, &owner)
+        .await?
+    {
+        return Ok(false);
+    }
+    tx.insert_missing(DIRECTORY_USERS, link_document(link))
+        .await?;
     Ok(true)
 }
 

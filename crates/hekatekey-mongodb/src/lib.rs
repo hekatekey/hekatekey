@@ -19,6 +19,7 @@
 pub mod connect;
 pub mod db;
 pub mod lease;
+mod plan;
 pub mod ports;
 pub mod schema;
 pub mod store;

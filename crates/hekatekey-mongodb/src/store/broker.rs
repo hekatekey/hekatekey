@@ -159,6 +159,59 @@ async fn release_default(tx: &mut Tx, org_id: Uuid, id: Uuid) -> Result<(), TxEr
     default_value(&[&org]).release(tx, &id.to_string()).await
 }
 
+/// Insert an identity provider inside an existing transaction.
+pub(super) async fn insert_provider_in_tx(
+    tx: &mut Tx,
+    provider: &NewIdentityProvider,
+) -> Result<IdentityProvider, TxError> {
+    let (id, org_id, alias) = (provider.id, provider.org_id, provider.alias.clone());
+    let is_default = provider.settings.default_provider;
+    let at = micros(now());
+    let mut document = doc! {
+        "_id": uuid(id),
+        "org_id": uuid(org_id),
+        "alias": &alias,
+        "epoch": uuid(Uuid::new_v4()),
+        "token_epoch": uuid(Uuid::new_v4()),
+        "created_at": at,
+        "updated_at": at,
+    };
+    document.extend(fields_of(&provider.clone().into())?);
+    let created = provider_from(&document)?;
+    let (org, lower) = (org_id.to_string(), alias.to_lowercase());
+    require_org(tx, org_id).await?;
+    alias_value(&[&org, &lower])
+        .claim(tx, &id.to_string(), || alias_taken(&alias))
+        .await?;
+    if is_default {
+        claim_default(tx, org_id, id).await?;
+    }
+    let taken = || Error::bad_request("already exists: an identity provider with this id");
+    tx.insert_new(IDENTITY_PROVIDERS, document, taken).await?;
+    Ok(created)
+}
+
+/// Delete an OIDC/OAuth identity provider inside `tx` if it belongs to
+/// `org_id`, returning its former subject epoch.
+pub(super) async fn delete_provider_by_id_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    id: Uuid,
+) -> Result<Option<Uuid>, TxError> {
+    let Some(found) = tx
+        .find(
+            IDENTITY_PROVIDERS,
+            doc! { "_id": uuid(id), "org_id": uuid(org_id) },
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let epoch = found.uuid("epoch")?;
+    delete_provider(tx, &found).await?;
+    Ok(Some(epoch))
+}
+
 /// Delete a provider as its document has it. Its links end with it.
 async fn delete_provider(tx: &mut Tx, found: &Document) -> Result<(), TxError> {
     let provider = provider_from(found)?;

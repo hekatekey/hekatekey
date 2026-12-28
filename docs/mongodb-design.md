@@ -1,7 +1,8 @@
 # MongoDB storage backend: design
 
-Status: being built. Section 9 says what is implemented. Issues: #137 (MongoDB),
-#138 (Firestore through its MongoDB compatibility).
+Status: complete `Storage` parity (`ports::storage` populates every required and
+optional store with zero `None` fields). Section 9 summarizes delivered steps.
+Issues: #137 (MongoDB), #138 (Firestore through its MongoDB compatibility).
 
 `crates/hekatekey-mongodb` builds a `hekatekey_identity::storage::Storage`, as
 `hekatekey_postgres::storage` does. The server does not change. This document
@@ -138,6 +139,26 @@ or becomes a write bottleneck.
      participants (`protocol`: `"oidc"` | `"saml"`,
      `_id = "<protocol>:<session_id>:<client_key>"`) under one worker lease
      index.
+   - `realm_required_actions` and `member_required_actions` store realm
+     required-action policy and per-member pending actions; reads that decide
+     sign-in flow run under `linearizable` / `of_one_moment!`.
+   - `directory_components`, `directory_users`, `directory_groups`, and
+     `directory_sync` store LDAP user-federation components, mappers, links,
+     group markers, and sync state; `directory_users` links carry `org_id` and
+     respect last-owner guards on suspension/deletion.
+   - `authz_servers`, `authz_scopes`, `authz_resources`, and `authz_policies`
+     store Keycloak Authorization Services state. Child documents are keyed by
+     generation (`_id = "{server_instance_id}:{entity_id}"`) with an indexed
+     `entity_id` field and `instance_id` target tags on references/owners so
+     recreating a deleted client, role, group, scope, or member under the same
+     ID never resurrects stale references. Deltas exceeding `MAX_TX_WRITES`
+     (400 writes) stage a new generation copy-on-write in <= 400-document
+     batches and swap atomically on `authz_servers.{instance_id, revision}`,
+     leaving `Job::AuthzServer` to clean up the previous generation.
+   - `MongoKeycloakImporter` (`store/keycloak_import.rs` and `partial.rs`)
+     applies full, idempotent, `new_realm`, `partial`, and `dry_run` imports
+     under a per-slug lock (`keycloak_import:<hash>`), planned in memory and
+     written in one transaction or several (section 4, "Large writes").
 3. **No redundant single-field indexes:** whenever a collection has a compound
    index whose leading field is `org_id` (such as `(org_id, 1, user_id, 1)` on
    `group_members` or `(org_id, 1, role, 1)` on `memberships`), no separate
@@ -187,6 +208,7 @@ account that has none, simply has no document, so no partial index is needed.
 | Signing keys | one active and one next for SAML; one active for security events |
 | Shared signals | event id; delivery `jti`; stream and event |
 | Keycloak | role name per organization and client; client scope name per organization; service account per client, and its user name per organization |
+| Directories | LDAP external identity link per `(org_id, component_id, external_id)` |
 
 Names that span two tables on PostgreSQL, where a lock and a query keep them
 apart, are one kind here. A client whose ids are the same string takes it once.
@@ -311,6 +333,46 @@ A lease does not stop a slow owner whose lease ran out, so migrations are
 idempotent, pruning only deletes what is expired, and a delivery may be sent
 twice. PostgreSQL also sends again after a crash; receivers deduplicate by
 `jti`.
+
+### Large writes
+
+A Keycloak import can write far more than the 500 documents that Firestore
+allows in a transaction. `plan.rs` runs the body of the transaction against a
+copy in memory: it reads the database, sees its own writes and writes nothing.
+A dry run and an import that is refused end there. The result, one write for
+each document, is then applied in batches of at most 400 documents and 8 MiB.
+Each batch is a transaction that first compares every document it changes or
+marks (`touch`, `lock`) with what the plan read, or with what the previous batch
+left: with the rule above, that is what a transaction would have checked. If one
+differs, the import is planned again, at most 8 times, and then answers with
+`Error::Conflict`.
+
+What fits in one batch is atomic. Otherwise:
+
+- **A new realm** is all or nothing. The batches write it without its
+  organization, so that nothing in it can be used, and the last one adds the
+  organization. The first one leaves `Job::Import`, each other one puts it off,
+  and the last one deletes it. If a batch fails, the job deletes what was
+  written, also the accounts the import created, and then releases the slug. If
+  the instance ends, the pruner does that ten minutes after the last batch.
+  Until then the name reads as taken.
+- **Into a realm that exists**, each client, role, group, user or service
+  account is written whole, and so is what ends the sign-ins it changes. Every
+  batch changes `authz_rev`, and does not take effect if anyone else did. What
+  is written about an owner comes last, when the new owners are there. When the
+  import fails between two batches, the first ones stay, and running it again
+  does the rest. PostgreSQL would have written nothing.
+- **A partial import** writes all it replaces, except users, in one batch, and
+  each user it replaces in one batch. If it fails after that, it answers with
+  `Error::Conflict` and says that a part was written. Consents, codes, sessions
+  and tokens of what is replaced go before, when there are too many of them for
+  that batch. When more than 200 members lose something, their sign-ins are
+  ended in the batches right after.
+- **The authorization settings of a client** are seen all at once: more than 300
+  changes are written as a new generation.
+
+An item that alone needs more than 400 writes, such as the replacement of
+hundreds of clients in one request, is refused before anything is written.
 
 ### Single-document atomic operations
 
@@ -500,11 +562,17 @@ There are no foreign keys. Deleting an organization, account or client:
 1. One transaction deletes the parent, releases its `unique` documents and adds
    a `work` document. The parent now reads as not found. Its id cannot be used
    again until the `work` document is gone.
-2. The children are deleted in batches of 500, normally in the same call. If it
-   is interrupted, the pruner continues from the `work` document. Each batch is
-   a transaction that also writes that document, found by its `nonce`: a batch
-   that comes late, when the document is gone and the id may be used again,
-   deletes nothing.
+2. The children are deleted in batches of 30 (`work::BATCH = 30`, staying
+   within Firestore Enterprise's 30-element `$in` filter limit and 500-write
+   transaction cap), normally in the same call. If it is interrupted, the pruner
+   continues from the `work` document. Each batch is a transaction that also
+   writes that document, found by its `nonce`: a batch that comes late, when
+   the document is gone and the id may be used again, deletes nothing.
+   Dedicated jobs handle deleted organizations, accounts, groups, identity
+   provider epochs, revoked session/family sweeps, SAML logout participants,
+   LDAP directory components (`Job::DirectoryComponent`), and disabled/replaced
+   authorization server generations (`Job::AuthzServer`), and new realms whose
+   import did not end (`Job::Import`).
 
 A `work` document that fails is tried again ten minutes later, behind the
 others, so that failing ones do not hold up the rest.
@@ -539,8 +607,12 @@ TTL indexes only clean up, and late. Every read compares `expires_at` itself.
 ## 7. Installation and versions
 
 `Installer::migrate` creates the indexes and runs numbered, idempotent steps
-under a lease; the number of the last one is stored. A binary older than the
-stored number refuses to start. While this crate is still unreleased (before
+under a lease; the number of the last one is stored. On load-balanced
+connections (such as Firestore Enterprise), indexes are created sequentially and
+the migration lease is renewed after each index; on standard MongoDB replica
+sets, indexes within a step are created in bounded concurrent batches (up to 16
+at a time) for fast startup and test setup. A binary older than the stored
+number refuses to start. While this crate is still unreleased (before
 `serve` accepts `mongodb://` in step 5), `STEPS` may be compacted into the
 consolidated schema of section 2 so a fresh Firestore deployment never pays to
 create abandoned indexes; once released, `STEPS` is strictly append-only.
@@ -569,7 +641,10 @@ authorities configured for outbound connections are trusted here too.
   after the second pass.
 - A test records the commands sent and fails if a read listed as
   `linearizable` in section 5 is sent with another read concern.
-- The HTTP end-to-end tests, run on MongoDB.
+- The HTTP end-to-end tests of `hekatekey-server` run on MongoDB via
+  `crates/hekatekey-server/src/testing/mongodb.rs` whenever
+  `HEKATEKEY_TEST_DATABASE_URL` uses the `mongodb://` or `mongodb+srv://`
+  scheme (skipping only files still listed in `STILL_SQL`).
 
 ## 9. Steps
 
@@ -577,47 +652,31 @@ Each is one pull request and leaves the main branch working.
 
 1. Done: crate, connection, transactions with retries, `unique`, leases,
    `migrate`.
-2. Accounts, organizations, groups, sessions, second factor, lockout, audit.
-   Done so far: accounts, organizations, groups, lockout, rate limits, audit,
-   passwords and their resets, invitations, sign-up, TOTP and its challenges,
-   passkeys and their challenges (ending sign-ins in progress on
-   `delete_credential` follows #167, with the sessions store).
-3. OAuth clients, codes, refresh tokens, agents, CIBA, devices, signing keys;
-   `initialize`, which writes accounts and clients. Done so far: API keys,
-   OAuth clients with their credentials, initial access tokens, agents, token
-   signing keys, authorization codes, consent, resource servers, pushed requests,
-   devices, CIBA, `initialize`.
-4. OpenID Connect, logout, settings, hosted pages, SAML, SCIM, shared signals.
-   Done so far: settings, hosted pages, OpenID Connect (`OidcStore`,
-   `JwtReplayStore`, `SubjectSaltStore` on the consolidated layout: `jwt_replay`
-   with `(ttl, 1)` only, `deployment` with zero secondary indexes, `ephemeral`
-   for interactions filtering by `_id` and `kind`, and `redirect_origins` /
-   `web_origins` indexes), external identity providers with the accounts linked
-   and the tokens kept, SAML except who is signed in to a service provider
-   (which comes with the sessions) and the `saml_keycloak_contract!` scenarios
-   shared with Keycloak realms (client names, SAML client roles, and persistent
-   NameIDs in user attributes, which come with `KeycloakStore` in step 5), SCIM
-   users, groups and tokens (on the consolidated layout: embedded per-domain
-   `external_ids` on `scim_users` and `groups`, and group SCIM metadata on
-   `groups`).
-5. Remaining stores built directly on the consolidated layout (sections 2, 4
-   and 5) so the server starts without PostgreSQL: Keycloak API and
-   import (`KeycloakStore`, `realm_settings`), sessions, admin, refresh tokens
-   (with embedded `token_binding`), logout (`logout_participants`), shared
-   signals, and LDAP directories. Existing
-   stores migrate to the consolidated layout incrementally in small,
-   contract-preserving pull requests (one group at a time: `oauth_clients`
-   secrets with inclusion projection, `external_links`, `ephemeral`,
-   `deployment`, redundant-index cleanup, and safe single-document / parallel
-   reads). `hekatekey init` and `serve` accept `mongodb://` once the core
-   stores are complete (without Keycloak routes until `KeycloakStore` lands).
+2. Done: accounts, organizations, groups, sessions, second factor, lockout,
+   rate limits, audit, passwords and resets, invitations, sign-up, TOTP and
+   challenges, passkeys and challenges, admin operations.
+3. Done: API keys, OAuth clients with credentials, initial access tokens,
+   agents, token signing keys, authorization codes, consent, resource servers,
+   pushed requests, devices, CIBA, refresh tokens with embedded `token_binding`,
+   `initialize`.
+4. Done: OpenID Connect (`OidcStore`, `JwtReplayStore`, `SubjectSaltStore`),
+   back-channel & front-channel logout (`logout_participants`), settings, hosted
+   pages, external identity providers, SAML providers/clients/keys/sessions,
+   SCIM users/groups/tokens, and shared signals (`SsfStore`).
+5. Done: full `Storage` parity and `mongodb://` / `mongodb+srv://` wiring
+   without PostgreSQL — `KeycloakStore`, `MongoRequiredActionStore`,
+   `MongoDirectoryStore`, `MongoAuthorizationServicesStore` (with copy-on-write
+   generation staging for >400-write deltas), `MongoKeycloakImporter` (full,
+   idempotent, `new_realm`, `partial`, `dry_run`, in bounded transactions, and
+   `seal_stored_seeds`),
+   batched index creation for standard MongoDB, and the `hekatekey-server`
+   MongoDB `TestBackend` harness (`testing/mongodb.rs`).
 6. Benchmark against PostgreSQL, with its method, in `performance.md`.
 
 ## 10. Limitations
 
-- LDAP: `directories` is `None` until step 5, which first adds its locks, unique
-  values and reads to the sections above. The list of an organization's
-  directories decides who signs in, and is read like roles are.
+- An import of more than 400 documents into a realm that exists is not atomic
+  (section 4, "Large writes").
 - Two backends hold no data in common. There is no migration from PostgreSQL.
 - Emails are lowercased by Rust, not by the database's `lower()`. For some
   non-ASCII addresses the two differ.

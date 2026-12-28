@@ -84,6 +84,16 @@ async fn delete_passkey(tx: &mut Tx, found: &Document) -> Result<(), TxError> {
     Ok(())
 }
 
+/// Delete the passkeys of `user_id` in the transaction that deletes the
+/// account.
+pub(super) async fn delete_user_passkeys_in_tx(tx: &mut Tx, user_id: Uuid) -> Result<(), TxError> {
+    let of_user = doc! { "user_id": uuid(user_id) };
+    for passkey in tx.list(WEBAUTHN_CREDENTIALS, of_user).await? {
+        delete_passkey(tx, &passkey).await?;
+    }
+    Ok(())
+}
+
 /// Delete the passkeys of a deleted account, for the job `work`.
 pub(crate) async fn delete_passkeys(db: &Db, user_id: Uuid, work: &Pending) -> Result<(), Error> {
     const DELETED: i64 = 50;

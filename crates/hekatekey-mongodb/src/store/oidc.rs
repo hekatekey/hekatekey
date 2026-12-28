@@ -41,6 +41,7 @@ use super::{
 };
 use crate::db::{db_error, is_duplicate, micros, Db};
 use crate::transaction;
+use crate::tx::{Tx, TxError};
 use crate::unique::Unique;
 use crate::value::{date, json, now, stored, uuid, Fields};
 
@@ -141,6 +142,34 @@ pub(super) fn profile_from(user: &Document) -> Result<UserProfile, Error> {
         phone_number_verified: stored_profile.phone_number_verified,
         address: stored_profile.address,
     })
+}
+
+/// Write a client's policy inside an existing transaction (used by the
+/// Keycloak importer after creating or updating the OAuth client).
+pub(super) async fn put_client_policy_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    client_id: &str,
+    policy: &StoredClientPolicy,
+    updated_by: Option<Uuid>,
+) -> Result<(), TxError> {
+    let lifetimes = json(&policy.lifetimes)?;
+    let document = doc! {
+        "_id": client_id,
+        "org_id": uuid(org_id),
+        "standalone": false,
+        "first_party": policy.first_party,
+        "require_pkce": policy.require_pkce,
+        "all_organizations": policy.all_organizations,
+        "headless_login_uri": &policy.headless_login_uri,
+        "headless_origins": &policy.headless_origins,
+        "fapi_profile": &policy.fapi_profile,
+        "web_origins": &policy.web_origins,
+        "lifetimes": &lifetimes,
+        "updated_at": micros(now()),
+        "updated_by": updated_by.map(uuid),
+    };
+    tx.put(OAUTH_CLIENT_POLICIES, client_id, document).await
 }
 
 #[derive(Clone, Debug)]

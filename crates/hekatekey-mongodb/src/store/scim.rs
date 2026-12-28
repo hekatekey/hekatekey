@@ -488,7 +488,7 @@ fn token_from(document: &Document) -> Result<ScimToken, Error> {
 }
 
 /// Delete a SCIM user document and release its `user_name` claim inside `tx`.
-async fn delete_scim_user(tx: &mut Tx, scim: &Document) -> Result<(), TxError> {
+pub(super) async fn delete_scim_user(tx: &mut Tx, scim: &Document) -> Result<(), TxError> {
     let org_id = scim.uuid("org_id")?;
     let user_id = scim.uuid("user_id")?;
     let key = scim.text("user_name_key")?;

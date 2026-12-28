@@ -95,7 +95,7 @@ impl World {
     }
 }
 
-fn oidc(org_id: Uuid, alias: &str) -> NewIdentityProvider {
+pub(crate) fn oidc(org_id: Uuid, alias: &str) -> NewIdentityProvider {
     NewIdentityProvider {
         id: Uuid::now_v7(),
         org_id,

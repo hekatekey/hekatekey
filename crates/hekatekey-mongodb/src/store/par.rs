@@ -72,6 +72,7 @@ impl PushedRequestStore for MongoPushedRequestStore {
         request_uri_hash: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, Error> {
+        // The caller compares `expires_at`: using a request does not.
         let unused = doc! { "_id": request_uri_hash, "consumed_at": null };
         let used = doc! { "$set": { "consumed_at": micros(now) } };
         let requests = self.db.collection::<Document>(PUSHED_REQUESTS);

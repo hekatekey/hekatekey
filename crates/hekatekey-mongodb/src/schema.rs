@@ -507,6 +507,18 @@ const STEPS: &[Step] = &[
             index(SCOPE_MAPPINGS, &[("org_id", 1), ("role_id", 1)]),
         ],
     },
+    // What a client left behind, for an import that replaces it.
+    Step {
+        collections: &[],
+        indexes: &[
+            index(AUTHORIZATION_CODES, &[("client_id", 1)]),
+            index(CONSENTS, &[("client_id", 1)]),
+            index(PUSHED_REQUESTS, &[("client_id", 1)]),
+            index(DEVICE_AUTHORIZATIONS, &[("client_id", 1)]),
+            index(BACKCHANNEL_REQUESTS, &[("client_id", 1)]),
+            index(LOGOUT_PARTICIPANTS, &[("client_id", 1)]),
+        ],
+    },
 ];
 
 /// The version this binary brings a database to.

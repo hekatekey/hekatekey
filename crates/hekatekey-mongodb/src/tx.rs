@@ -19,9 +19,10 @@ use mongodb::ClientSession;
 use rand_core::{OsRng, RngCore};
 
 use crate::db::{db_error, is_duplicate, Db};
+use crate::plan::Plan;
 
 /// How many times a transaction that keeps losing to others is tried.
-const MAX_ATTEMPTS: u32 = 8;
+pub(crate) const MAX_ATTEMPTS: u32 = 8;
 
 /// How many times a commit is sent while its result is unknown.
 const MAX_COMMITS: u32 = 4;
@@ -63,6 +64,8 @@ impl From<mongodb::error::Error> for TxError {
 pub struct Tx {
     pub db: Db,
     pub session: ClientSession,
+    /// With a plan, nothing is written: see [`plan`](crate::plan).
+    pub(crate) plan: Option<Box<Plan>>,
 }
 
 impl Tx {
@@ -74,9 +77,10 @@ impl Tx {
         document: Document,
         taken: impl FnOnce() -> Error,
     ) -> Result<(), TxError> {
-        match self.insert(collection, document).await {
-            Err(e) if is_duplicate(&e) => Err(TxError::Answer(taken())),
-            other => Ok(other?),
+        if self.insert(collection, document).await? {
+            Ok(())
+        } else {
+            Err(TxError::Answer(taken()))
         }
     }
 
@@ -87,23 +91,50 @@ impl Tx {
         collection: &str,
         document: Document,
     ) -> Result<(), TxError> {
-        match self.insert(collection, document).await {
-            Err(e) if is_duplicate(&e) => Err(TxError::Raced),
-            other => Ok(other?),
+        if self.insert(collection, document).await? {
+            Ok(())
+        } else {
+            Err(TxError::Raced)
         }
     }
 
+    /// Insert `document`. Returns `false` if its `_id` exists; the caller must
+    /// then end the transaction.
     pub(crate) async fn insert(
         &mut self,
         collection: &str,
         document: Document,
-    ) -> Result<(), mongodb::error::Error> {
-        self.db
-            .collection(collection)
-            .insert_one(document)
-            .session(&mut self.session)
-            .await
-            .map(|_| ())
+    ) -> Result<bool, TxError> {
+        if let Some(plan) = &mut self.plan {
+            let id = document.get("_id").cloned().unwrap_or(Bson::Null);
+            if plan.get(&self.db, collection, &id).await?.is_some() {
+                return Ok(false);
+            }
+            plan.set(&self.db, collection, id, Some(document)).await?;
+            return Ok(true);
+        }
+        let documents = self.db.collection(collection);
+        let inserted = documents.insert_one(document);
+        match inserted.session(&mut self.session).await {
+            Ok(_) => Ok(true),
+            Err(e) if is_duplicate(&e) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// As [`Self::insert`], several.
+    pub(crate) async fn insert_all(
+        &mut self,
+        collection: &str,
+        documents: Vec<Document>,
+    ) -> Result<bool, TxError> {
+        let collection = self.db.collection(collection);
+        let inserted = collection.insert_many(documents);
+        match inserted.session(&mut self.session).await {
+            Ok(_) => Ok(true),
+            Err(e) if is_duplicate(&e) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// One document with `filter`.
@@ -112,6 +143,10 @@ impl Tx {
         collection: &str,
         filter: Document,
     ) -> Result<Option<Document>, TxError> {
+        if let Some(plan) = &mut self.plan {
+            let mut found = plan.list(&self.db, collection, &filter).await?;
+            return Ok((!found.is_empty()).then(|| found.swap_remove(0)));
+        }
         let documents = self.db.collection::<Document>(collection);
         Ok(documents
             .find_one(filter)
@@ -126,6 +161,11 @@ impl Tx {
         filter: Document,
         limit: i64,
     ) -> Result<Vec<Document>, TxError> {
+        if let Some(plan) = &mut self.plan {
+            let mut found = plan.list(&self.db, collection, &filter).await?;
+            found.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+            return Ok(found);
+        }
         let documents = self.db.collection::<Document>(collection);
         let mut cursor = documents
             .find(filter)
@@ -140,7 +180,7 @@ impl Tx {
     }
 
     /// Up to `limit` documents matching `filter`, ordered by `sort`, inside
-    /// this transaction.
+    /// this transaction. Not in a plan, which does not sort.
     pub(crate) async fn list_sorted_limited(
         &mut self,
         collection: &str,
@@ -148,6 +188,9 @@ impl Tx {
         sort: Document,
         limit: i64,
     ) -> Result<Vec<Document>, TxError> {
+        if self.plan.is_some() {
+            return Err(Error::Internal("a sorted read in a plan".into()).into());
+        }
         let documents = self.db.collection::<Document>(collection);
         let mut cursor = documents
             .find(filter)
@@ -168,6 +211,9 @@ impl Tx {
         collection: &str,
         filter: Document,
     ) -> Result<Vec<Document>, TxError> {
+        if let Some(plan) = &mut self.plan {
+            return plan.list(&self.db, collection, &filter).await;
+        }
         let documents = self.db.collection::<Document>(collection);
         let mut found = documents.find(filter).session(&mut self.session).await?;
         let found = found.stream(&mut self.session).try_collect().await?;
@@ -181,6 +227,9 @@ impl Tx {
         filter: Document,
         projection: Document,
     ) -> Result<Vec<Document>, TxError> {
+        if let Some(plan) = &mut self.plan {
+            return plan.list(&self.db, collection, &filter).await;
+        }
         let documents = self.db.collection::<Document>(collection);
         let mut found = documents
             .find(filter)
@@ -196,6 +245,9 @@ impl Tx {
         collection: &str,
         filter: Document,
     ) -> Result<u64, TxError> {
+        if let Some(plan) = &mut self.plan {
+            return Ok(plan.list(&self.db, collection, &filter).await?.len() as u64);
+        }
         let documents = self.db.collection::<Document>(collection);
         let counted = documents.count_documents(filter);
         Ok(counted.session(&mut self.session).await?)
@@ -208,6 +260,9 @@ impl Tx {
         id: impl Into<Bson>,
         update: Document,
     ) -> Result<bool, TxError> {
+        if let Some(plan) = &mut self.plan {
+            return plan.update(&self.db, collection, id.into(), &update).await;
+        }
         let documents = self.db.collection::<Document>(collection);
         let updated = documents.update_one(doc! { "_id": id.into() }, update);
         Ok(updated.session(&mut self.session).await?.matched_count == 1)
@@ -220,6 +275,14 @@ impl Tx {
         filter: Document,
         update: Document,
     ) -> Result<u64, TxError> {
+        if let Some(plan) = &mut self.plan {
+            let found = plan.list(&self.db, collection, &filter).await?;
+            for document in &found {
+                let id = document.get("_id").cloned().unwrap_or(Bson::Null);
+                plan.update(&self.db, collection, id, &update).await?;
+            }
+            return Ok(found.len() as u64);
+        }
         let documents = self.db.collection::<Document>(collection);
         let updated = documents.update_many(filter, update);
         Ok(updated.session(&mut self.session).await?.matched_count)
@@ -231,6 +294,14 @@ impl Tx {
         collection: &str,
         filter: Document,
     ) -> Result<u64, TxError> {
+        if let Some(plan) = &mut self.plan {
+            let found = plan.list(&self.db, collection, &filter).await?;
+            for document in &found {
+                let id = document.get("_id").cloned().unwrap_or(Bson::Null);
+                plan.set(&self.db, collection, id, None).await?;
+            }
+            return Ok(found.len() as u64);
+        }
         let documents = self.db.collection::<Document>(collection);
         let deleted = documents.delete_many(filter);
         Ok(deleted.session(&mut self.session).await?.deleted_count)
@@ -242,6 +313,13 @@ impl Tx {
         collection: &str,
         filter: Document,
     ) -> Result<Option<Document>, TxError> {
+        if self.plan.is_some() {
+            let found = self.find(collection, filter).await?;
+            if let Some(id) = found.as_ref().and_then(|found| found.get("_id")) {
+                self.delete(collection, doc! { "_id": id }).await?;
+            }
+            return Ok(found);
+        }
         let documents = self.db.collection::<Document>(collection);
         Ok(documents
             .find_one_and_delete(filter)
@@ -256,6 +334,10 @@ impl Tx {
         id: impl Into<Bson>,
         document: Document,
     ) -> Result<(), TxError> {
+        if let Some(plan) = &mut self.plan {
+            let document = Some(document);
+            return plan.set(&self.db, collection, id.into(), document).await;
+        }
         let documents = self.db.collection::<Document>(collection);
         let put = documents
             .replace_one(doc! { "_id": id.into() }, document)
@@ -271,6 +353,9 @@ impl Tx {
     /// Increment `rev` of the document `id`, so that of two transactions that
     /// do this only one commits. Returns whether the document exists.
     pub async fn touch(&mut self, collection: &str, id: impl Into<Bson>) -> Result<bool, TxError> {
+        if let Some(plan) = &mut self.plan {
+            return plan.touch(&self.db, collection, id.into()).await;
+        }
         let touched = doc! { "$inc": { "rev": 1_i64 } };
         self.update(collection, id, touched).await
     }
@@ -278,6 +363,10 @@ impl Tx {
     /// As [`Self::touch`], on a document that stands for `name` and is created
     /// when missing.
     pub async fn lock(&mut self, name: &str) -> Result<(), TxError> {
+        if self.plan.is_some() {
+            self.touch(LOCKS, name).await?;
+            return Ok(());
+        }
         let locked = self
             .db
             .collection::<Document>(LOCKS)
@@ -304,7 +393,11 @@ impl Attempts {
         let session = db.client().start_session().await.map_err(db_error)?;
         let db = db.clone();
         Ok(Self {
-            tx: Tx { db, session },
+            tx: Tx {
+                db,
+                session,
+                plan: None,
+            },
             made: 0,
         })
     }

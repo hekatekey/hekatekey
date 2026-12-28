@@ -102,6 +102,23 @@ async fn set(
     Ok(key.ok_or_else(|| Error::Database("a SAML signing key is gone".into()))?)
 }
 
+pub(super) async fn set_realm_saml_key_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    key: &NewSamlSigningKey,
+) -> Result<(), TxError> {
+    require_org(tx, org_id).await?;
+    let document = doc! {
+        "_id": uuid(org_id),
+        "org_id": uuid(org_id),
+        "kid": &key.kid,
+        "certificate_pem": &key.certificate_pem,
+        "created_at": micros(key.created_at),
+        "sealed": sealed_document(&key.sealed_private),
+    };
+    tx.put(SAML_REALM_KEYS, uuid(org_id), document).await
+}
+
 #[async_trait]
 impl SamlSigningKeyStore for MongoSamlStore {
     /// In a transaction, or it could see half of a step.
