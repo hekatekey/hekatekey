@@ -28,6 +28,10 @@ use hekatekey_identity::keycloak_admin_roles::{
     broker_client_id, realm_management_client_id, AdminRole, BROKER, READ_TOKEN, REALM_MANAGEMENT,
 };
 use hekatekey_identity::keycloak_contents::NewScope;
+use hekatekey_identity::keycloak_default_roles::{
+    default_role_id, default_role_names, description, CONTAINED, DEFAULT_ROLE_DESCRIPTION,
+    OFFLINE_ACCESS,
+};
 use hekatekey_identity::keycloak_storage::{
     BuiltinScope, ClientRefreshPolicy, ClientScopeRow, CredentialDates, KeycloakRealm,
     KeycloakRole, KeycloakSession, KeycloakStore, MapperContainer, MapperWrite,
@@ -1375,6 +1379,112 @@ async fn ensure_roles_client(
     Ok(())
 }
 
+/// Whether a member or a service account holds the realm's default role: it
+/// does unless it was taken from it.
+fn holds_default_role(holder: &Document) -> bool {
+    holder.get_bool("default_role").unwrap_or(true)
+}
+
+/// Create the realm role `name` with `role_id`; the caller found its name
+/// free.
+async fn insert_realm_role(
+    tx: &mut Tx,
+    org_id: Uuid,
+    role_id: Uuid,
+    name: &str,
+    description: &str,
+) -> Result<(), TxError> {
+    claim_role_name(tx, org_id, None, name, role_id).await?;
+    tx.insert_missing(
+        KEYCLOAK_ROLES,
+        doc! {
+            "_id": uuid(role_id),
+            "org_id": uuid(org_id),
+            "client_id": Bson::Null,
+            "name": name,
+            "description": description,
+            "attributes": json(&Value::Object(Map::new()))?,
+            "instance_id": uuid(Uuid::new_v4()),
+            "created_at": micros(now()),
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Give the realm its default role, unless it has it.
+async fn seed_default_roles_in(tx: &mut Tx, org_id: Uuid) -> Result<(), TxError> {
+    let id = default_role_id(org_id);
+    let own = doc! { "_id": uuid(id) };
+    if tx.find(KEYCLOAK_ROLES, own).await?.is_some() {
+        return Ok(());
+    }
+    authorization_changed(tx, org_id).await?;
+    let org = tx
+        .find(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
+        .await?
+        .ok_or_else(|| Error::not_found("Organization", org_id.to_string()))?;
+    let realm = org.opt_text("slug")?.unwrap_or_else(|| org_id.to_string());
+    let role_of = |owner: String| {
+        Uuid::parse_str(&owner)
+            .map_err(|_| Error::Database("the owner of a unique keycloak_role".into()))
+    };
+    let mut contained = Vec::with_capacity(CONTAINED.len());
+    let mut offline = None;
+    for name in CONTAINED {
+        let role_id = match role_name_owner(tx, org_id, None, name).await? {
+            Some(owner) => {
+                let role_id = role_of(owner)?;
+                // One an administrator made before, and that gives more, is
+                // not everyone's.
+                let more = doc! { "org_id": uuid(org_id), "parent_id": uuid(role_id) };
+                if tx.find(KEYCLOAK_ROLE_COMPOSITES, more).await?.is_none() {
+                    contained.push(role_id);
+                }
+                role_id
+            }
+            None => {
+                let role_id = Uuid::now_v7();
+                insert_realm_role(tx, org_id, role_id, name, &description(name)).await?;
+                contained.push(role_id);
+                role_id
+            }
+        };
+        if name == OFFLINE_ACCESS {
+            offline = Some(role_id);
+        }
+    }
+    for name in default_role_names(&realm) {
+        if role_name_owner(tx, org_id, None, &name).await?.is_none() {
+            insert_realm_role(tx, org_id, id, &name, DEFAULT_ROLE_DESCRIPTION).await?;
+            break;
+        }
+    }
+    for child in contained {
+        let edge = composite_id(id, child);
+        tx.put(
+            KEYCLOAK_ROLE_COMPOSITES,
+            &edge,
+            doc! {
+                "_id": &edge,
+                "org_id": uuid(org_id),
+                "parent_id": uuid(id),
+                "child_id": uuid(child),
+            },
+        )
+        .await?;
+    }
+    let org = org_id.to_string();
+    let scope = [org.as_str(), OFFLINE_ACCESS];
+    let scope = scope_name_value(&scope).owner_in(tx).await?;
+    if let (Some(scope), Some(role_id)) = (scope, offline) {
+        let scope = Uuid::parse_str(&scope)
+            .map_err(|_| Error::Database("the owner of a unique client_scope".into()))?;
+        keycloak_tokens::map_first_role(tx, org_id, scope, role_id).await?;
+    }
+    Ok(())
+}
+
 /// Expand the role ids held by `user_id` (a member or a service account) in
 /// `org_id`, inside a snapshot transaction guarded by [`of_one_moment!`].
 pub(super) async fn expand_roles_in(
@@ -1386,15 +1496,15 @@ pub(super) async fn expand_roles_in(
     let user_b = uuid(user_id);
     // 0. Confirm holder liveness: a deleted user, membership, or service
     // account must stop granting roles immediately, before async cleanup jobs.
-    let is_live_member = tx
+    let member = tx
         .find(MEMBERSHIPS, doc! { "_id": member_id(org_id, user_id) })
-        .await?
-        .is_some()
-        && tx.find(USERS, doc! { "_id": &user_b }).await?.is_some();
-    let is_live_sa = match tx
+        .await?;
+    let is_live_member =
+        member.is_some() && tx.find(USERS, doc! { "_id": &user_b }).await?.is_some();
+    let account = tx
         .find(SERVICE_ACCOUNTS, doc! { "_id": &user_b, "org_id": &org_b })
-        .await?
-    {
+        .await?;
+    let is_live_sa = match &account {
         Some(sa) => {
             let cid = sa.text("client_id")?;
             tx.find(OAUTH_CLIENTS, doc! { "_id": cid, "org_id": &org_b })
@@ -1446,6 +1556,11 @@ pub(super) async fn expand_roles_in(
     }
     // 3. Direct role mappings (live holder + live groups).
     let mut held = HashSet::new();
+    for (holder, live) in [(&member, is_live_member), (&account, is_live_sa)] {
+        if holder.as_ref().filter(|_| live).map(holds_default_role) == Some(true) {
+            held.insert(default_role_id(org_id));
+        }
+    }
     let mut kinds = Vec::with_capacity(2);
     if is_live_member {
         kinds.push("user");
@@ -2760,28 +2875,31 @@ impl KeycloakStore for MongoKeycloakStore {
     ) -> Result<Vec<KeycloakRole>, Error> {
         let (_, kind, holder_id) = holder_parts(holder);
         let found = of_one_moment!(&self.db, org_id, |tx| {
-            let holder_live = match holder {
+            let live = match holder {
                 RoleHolder::User(uid) => {
-                    tx.find(MEMBERSHIPS, doc! { "_id": member_id(org_id, uid) })
-                        .await?
-                        .is_some()
-                        && tx.find(USERS, doc! { "_id": uuid(uid) }).await?.is_some()
+                    let member = tx
+                        .find(MEMBERSHIPS, doc! { "_id": member_id(org_id, uid) })
+                        .await?;
+                    match tx.find(USERS, doc! { "_id": uuid(uid) }).await? {
+                        Some(_) => member,
+                        None => None,
+                    }
                 }
-                RoleHolder::ServiceAccount(uid) => tx
-                    .find(
+                RoleHolder::ServiceAccount(uid) => {
+                    tx.find(
                         SERVICE_ACCOUNTS,
                         doc! { "_id": uuid(uid), "org_id": uuid(org_id) },
                     )
                     .await?
-                    .is_some(),
-                RoleHolder::Group(gid) => tx
-                    .find(GROUPS, doc! { "_id": uuid(gid), "org_id": uuid(org_id) })
-                    .await?
-                    .is_some(),
+                }
+                RoleHolder::Group(gid) => {
+                    tx.find(GROUPS, doc! { "_id": uuid(gid), "org_id": uuid(org_id) })
+                        .await?
+                }
             };
-            if !holder_live {
+            let Some(live) = live else {
                 return Ok(Vec::new());
-            }
+            };
             let mappings = tx
                 .list(
                     KEYCLOAK_ROLE_MAPPINGS,
@@ -2792,10 +2910,14 @@ impl KeycloakStore for MongoKeycloakStore {
                     },
                 )
                 .await?;
-            let role_ids: Vec<Uuid> = mappings
+            let mut role_ids: HashSet<Uuid> = mappings
                 .iter()
                 .map(|m| m.uuid("role_id"))
                 .collect::<Result<_, _>>()?;
+            if !matches!(holder, RoleHolder::Group(_)) && holds_default_role(&live) {
+                role_ids.insert(default_role_id(org_id));
+            }
+            let role_ids: Vec<Uuid> = role_ids.into_iter().collect();
             let mut roles = Vec::with_capacity(role_ids.len());
             for chunk in role_ids.chunks(CHUNK) {
                 let docs = tx
@@ -2864,6 +2986,18 @@ impl KeycloakStore for MongoKeycloakStore {
                 };
             }
             authorization_changed(tx, org_id).await?;
+            if role_id == default_role_id(org_id) {
+                let set = doc! { "$set": { "default_role": mapped } };
+                match holder {
+                    RoleHolder::User(uid) => {
+                        tx.update(MEMBERSHIPS, member_id(org_id, uid), set).await?;
+                    }
+                    RoleHolder::ServiceAccount(uid) => {
+                        tx.update(SERVICE_ACCOUNTS, uuid(uid), set).await?;
+                    }
+                    RoleHolder::Group(_) => {}
+                }
+            }
             if mapped {
                 tx.put(
                     KEYCLOAK_ROLE_MAPPINGS,
@@ -2891,25 +3025,32 @@ impl KeycloakStore for MongoKeycloakStore {
     #[tracing::instrument(skip(self), fields(%org_id, %role_id))]
     async fn role_members(&self, org_id: Uuid, role_id: Uuid) -> Result<Vec<Uuid>, Error> {
         let found = of_one_moment!(&self.db, org_id, |tx| {
-            tx.list(
-                KEYCLOAK_ROLE_MAPPINGS,
-                doc! {
-                    "org_id": uuid(org_id),
-                    "role_id": uuid(role_id),
-                    "holder_kind": { "$in": ["user", "service_account"] },
-                },
-            )
-            .await
-        })?;
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for doc in found.unwrap_or_default() {
-            let uid = doc.uuid("holder_id")?;
-            if seen.insert(uid) {
-                out.push(uid);
+            let mut members = BTreeSet::new();
+            let mapped = tx
+                .list(
+                    KEYCLOAK_ROLE_MAPPINGS,
+                    doc! {
+                        "org_id": uuid(org_id),
+                        "role_id": uuid(role_id),
+                        "holder_kind": { "$in": ["user", "service_account"] },
+                    },
+                )
+                .await?;
+            for mapping in &mapped {
+                members.insert(mapping.uuid("holder_id")?);
             }
-        }
-        Ok(out)
+            let own = doc! { "_id": uuid(role_id), "org_id": uuid(org_id) };
+            if role_id == default_role_id(org_id) && tx.find(KEYCLOAK_ROLES, own).await?.is_some() {
+                for (collection, id) in [(MEMBERSHIPS, "user_id"), (SERVICE_ACCOUNTS, "_id")] {
+                    let holders = tx.list(collection, doc! { "org_id": uuid(org_id) }).await?;
+                    for holder in holders.iter().filter(|holder| holds_default_role(holder)) {
+                        members.insert(holder.uuid(id)?);
+                    }
+                }
+            }
+            Ok(members)
+        })?;
+        Ok(found.unwrap_or_default().into_iter().collect())
     }
 
     #[tracing::instrument(skip(self), fields(%org_id))]
@@ -3296,6 +3437,22 @@ impl KeycloakStore for MongoKeycloakStore {
             }
             Ok(())
         })
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn seed_default_roles(&self, org_id: Uuid) -> Result<(), Error> {
+        let known = self
+            .db
+            .authorizing_read_projected(
+                KEYCLOAK_ROLES,
+                uuid(default_role_id(org_id)),
+                id_only_projection(),
+            )
+            .await?;
+        if known.is_some() {
+            return Ok(());
+        }
+        transaction!(&self.db, |tx| { seed_default_roles_in(tx, org_id).await })
     }
 
     #[tracing::instrument(skip(self), fields(%org_id))]

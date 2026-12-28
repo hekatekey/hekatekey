@@ -164,6 +164,7 @@ pub mod jose;
 pub mod keycloak_admin_roles;
 pub mod keycloak_client;
 pub mod keycloak_contents;
+pub mod keycloak_default_roles;
 pub mod keycloak_import;
 pub mod keycloak_realm;
 pub mod keycloak_representation;

@@ -1175,6 +1175,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "Keycloak role scope mappings of client scopes and clients",
         sql: crate::keycloak_scope_mapping_store::MIGRATIONS,
     },
+    Migration {
+        version: "0039_keycloak_default_roles",
+        description: "Who the default role of a realm was taken from",
+        sql: crate::keycloak_default_role_store::MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.
