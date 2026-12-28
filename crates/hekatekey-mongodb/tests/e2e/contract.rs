@@ -9,6 +9,7 @@ use hekatekey_identity::mfa::MfaStore;
 use hekatekey_mongodb::bson::{doc, Document};
 use hekatekey_mongodb::store::*;
 use hekatekey_storage_contract::administration;
+use hekatekey_storage_contract::authorization_services::AuthorizationServicesStores;
 use hekatekey_storage_contract::broker::BrokerStores;
 use hekatekey_storage_contract::configuration::ConfigurationStores;
 use hekatekey_storage_contract::installation::{InstallationStores, OperatorStores};
@@ -17,7 +18,7 @@ use hekatekey_storage_contract::pages::PagesStores;
 use hekatekey_storage_contract::passkeys::PasskeyStores;
 use hekatekey_storage_contract::saml::{SamlSessionStores, SamlStores};
 use hekatekey_storage_contract::webauthn::WebAuthnStores;
-use hekatekey_storage_contract::{MemberNameStores, RequiredActionStores, Stores};
+use hekatekey_storage_contract::{DirectoryStores, MemberNameStores, RequiredActionStores, Stores};
 use uuid::Uuid;
 
 struct Guard(TestDb);
@@ -356,6 +357,33 @@ async fn open_required_actions() -> Option<(RequiredActionStores, Guard)> {
 }
 
 hekatekey_storage_contract::required_action_contract!(open_required_actions);
+
+async fn open_directories() -> Option<(DirectoryStores, Guard)> {
+    let test = migrated().await?;
+    let db = || test.db.clone();
+    let stores = DirectoryStores {
+        orgs: Arc::new(MongoOrganizationStore::new(db())),
+        groups: Arc::new(MongoGroupStore::new(db())),
+        admin: Arc::new(MongoAdminStore::new(db())),
+        scim: Arc::new(MongoScimStore::new(db())),
+        directories: Arc::new(MongoDirectoryStore::new(db())),
+    };
+    Some((stores, Guard(test)))
+}
+
+hekatekey_storage_contract::directory_contract!(open_directories);
+
+async fn open_authorization_services() -> Option<(AuthorizationServicesStores, Guard)> {
+    let (stores, guard) = open().await?;
+    let db = guard.0.db.clone();
+    let stores = AuthorizationServicesStores {
+        stores,
+        authorization_services: Arc::new(MongoAuthorizationServicesStore::new(db)),
+    };
+    Some((stores, guard))
+}
+
+hekatekey_storage_contract::authorization_services_contract!(open_authorization_services);
 hekatekey_storage_contract::broker_contract!(open_broker);
 hekatekey_storage_contract::installation_contract!(open_installation);
 hekatekey_storage_contract::operator_contract!(open_operator);

@@ -119,6 +119,49 @@ impl Tx {
             .await?)
     }
 
+    /// Up to `limit` documents matching `filter`, inside this transaction.
+    pub(crate) async fn list_limited(
+        &mut self,
+        collection: &str,
+        filter: Document,
+        limit: i64,
+    ) -> Result<Vec<Document>, TxError> {
+        let documents = self.db.collection::<Document>(collection);
+        let mut cursor = documents
+            .find(filter)
+            .limit(limit)
+            .session(&mut self.session)
+            .await?;
+        cursor
+            .stream(&mut self.session)
+            .try_collect()
+            .await
+            .map_err(TxError::Driver)
+    }
+
+    /// Up to `limit` documents matching `filter`, ordered by `sort`, inside
+    /// this transaction.
+    pub(crate) async fn list_sorted_limited(
+        &mut self,
+        collection: &str,
+        filter: Document,
+        sort: Document,
+        limit: i64,
+    ) -> Result<Vec<Document>, TxError> {
+        let documents = self.db.collection::<Document>(collection);
+        let mut cursor = documents
+            .find(filter)
+            .sort(sort)
+            .limit(limit)
+            .session(&mut self.session)
+            .await?;
+        cursor
+            .stream(&mut self.session)
+            .try_collect()
+            .await
+            .map_err(TxError::Driver)
+    }
+
     /// Every document with `filter`.
     pub(crate) async fn list(
         &mut self,
@@ -127,6 +170,23 @@ impl Tx {
     ) -> Result<Vec<Document>, TxError> {
         let documents = self.db.collection::<Document>(collection);
         let mut found = documents.find(filter).session(&mut self.session).await?;
+        let found = found.stream(&mut self.session).try_collect().await?;
+        Ok(found)
+    }
+
+    /// Every document with `filter`, projected to `projection`.
+    pub(crate) async fn list_projected(
+        &mut self,
+        collection: &str,
+        filter: Document,
+        projection: Document,
+    ) -> Result<Vec<Document>, TxError> {
+        let documents = self.db.collection::<Document>(collection);
+        let mut found = documents
+            .find(filter)
+            .projection(projection)
+            .session(&mut self.session)
+            .await?;
         let found = found.stream(&mut self.session).try_collect().await?;
         Ok(found)
     }

@@ -15,21 +15,23 @@ use mongodb::IndexModel;
 use crate::db::{db_error, Db};
 use crate::lease::{Lease, LEASES};
 use crate::store::{
-    AGENTS, AUDIT_EVENTS, AUTHORIZATION_CODES, BACKCHANNEL_LOGOUTS, BACKCHANNEL_REQUESTS,
-    BROKER_LINKS, BROKER_STATES, CLIENTS, CLIENT_FAMILY_EPOCHS, CLIENT_SCOPES, CLIENT_SCOPE_LINKS,
-    CONSENTS, CREDENTIALS, DEPLOYMENT, DEVICE_AUTHORIZATIONS, EPHEMERAL, FEDERATED_IDENTITIES,
-    GROUPS, GROUP_MEMBERS, IDENTITY_PROVIDERS, INITIAL_ACCESS_TOKENS, INSTALLATION, INVITATIONS,
-    JWT_REPLAY, KEYCLOAK_ROLES, KEYCLOAK_ROLE_COMPOSITES, KEYCLOAK_ROLE_MAPPINGS, LOCKOUTS,
-    LOGOUT_PARTICIPANTS, MEMBERSHIPS, MEMBER_REQUIRED_ACTIONS, MFA, MFA_CHALLENGES, OAUTH_CLIENTS,
-    OAUTH_CLIENT_POLICIES, OAUTH_CLIENT_SECRETS, ORGANIZATIONS, PASSWORD_RESETS, PLATFORM_ADMINS,
-    PUSHED_REQUESTS, RATE_LIMITS, REALM_DEFAULT_SCOPES, REALM_REQUIRED_ACTIONS, REALM_SETTINGS,
-    REFRESH_FAMILIES, REFRESH_TOKENS, RESOURCES, REVOKED_ACCESS_TOKENS, SAML_ASSERTIONS,
-    SAML_IDENTITY_PROVIDERS, SAML_LINKS, SAML_REALM_KEYS, SAML_REQUESTS, SAML_SERVICE_PROVIDERS,
-    SAML_SIGNING_KEYS, SCIM_TOKENS, SCIM_USERS, SEAL, SECURITY_EVENTS, SERVICE_ACCOUNTS,
-    SERVICE_ACCOUNT_GROUPS, SESSIONS, SESSION_ACTIVITY, SETTINGS, SIGNING_KEYS,
-    SIGNING_KEY_SECRETS, SSF_DELIVERIES, SSF_SIGNING_KEYS, SSF_STREAMS, SSF_STREAM_SUBJECTS,
-    SSF_STREAM_SUBJECT_KEYS, TOKEN_LINEAGE, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USERS,
-    USER_ATTRIBUTES, WEBAUTHN_CHALLENGES, WEBAUTHN_CREDENTIALS,
+    AGENTS, AUDIT_EVENTS, AUTHORIZATION_CODES, AUTHZ_POLICIES, AUTHZ_RESOURCES, AUTHZ_SCOPES,
+    AUTHZ_SERVERS, BACKCHANNEL_LOGOUTS, BACKCHANNEL_REQUESTS, BROKER_LINKS, BROKER_STATES, CLIENTS,
+    CLIENT_FAMILY_EPOCHS, CLIENT_SCOPES, CLIENT_SCOPE_LINKS, CONSENTS, CREDENTIALS, DEPLOYMENT,
+    DEVICE_AUTHORIZATIONS, DIRECTORY_COMPONENTS, DIRECTORY_GROUPS, DIRECTORY_SYNC, DIRECTORY_USERS,
+    EPHEMERAL, FEDERATED_IDENTITIES, GROUPS, GROUP_MEMBERS, IDENTITY_PROVIDERS,
+    INITIAL_ACCESS_TOKENS, INSTALLATION, INVITATIONS, JWT_REPLAY, KEYCLOAK_ROLES,
+    KEYCLOAK_ROLE_COMPOSITES, KEYCLOAK_ROLE_MAPPINGS, LOCKOUTS, LOGOUT_PARTICIPANTS, MEMBERSHIPS,
+    MEMBER_REQUIRED_ACTIONS, MFA, MFA_CHALLENGES, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES,
+    OAUTH_CLIENT_SECRETS, ORGANIZATIONS, PASSWORD_RESETS, PLATFORM_ADMINS, PUSHED_REQUESTS,
+    RATE_LIMITS, REALM_DEFAULT_SCOPES, REALM_REQUIRED_ACTIONS, REALM_SETTINGS, REFRESH_FAMILIES,
+    REFRESH_TOKENS, RESOURCES, REVOKED_ACCESS_TOKENS, SAML_ASSERTIONS, SAML_IDENTITY_PROVIDERS,
+    SAML_LINKS, SAML_REALM_KEYS, SAML_REQUESTS, SAML_SERVICE_PROVIDERS, SAML_SIGNING_KEYS,
+    SCIM_TOKENS, SCIM_USERS, SEAL, SECURITY_EVENTS, SERVICE_ACCOUNTS, SERVICE_ACCOUNT_GROUPS,
+    SESSIONS, SESSION_ACTIVITY, SETTINGS, SIGNING_KEYS, SIGNING_KEY_SECRETS, SSF_DELIVERIES,
+    SSF_SIGNING_KEYS, SSF_STREAMS, SSF_STREAM_SUBJECTS, SSF_STREAM_SUBJECT_KEYS, TOKEN_LINEAGE,
+    UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USERS, USER_ATTRIBUTES, WEBAUTHN_CHALLENGES,
+    WEBAUTHN_CREDENTIALS,
 };
 use crate::tx::LOCKS;
 use crate::unique::UNIQUE;
@@ -421,6 +423,81 @@ const STEPS: &[Step] = &[
             SSF_STREAM_SUBJECT_KEYS,
             &[("stream_id", 1), ("match_key", 1)],
         )],
+    },
+    Step {
+        collections: &[
+            DIRECTORY_COMPONENTS,
+            DIRECTORY_SYNC,
+            DIRECTORY_USERS,
+            DIRECTORY_GROUPS,
+        ],
+        indexes: &[
+            index(
+                DIRECTORY_COMPONENTS,
+                &[("org_id", 1), ("name", 1), ("component_id", 1)],
+            ),
+            index(DIRECTORY_COMPONENTS, &[("org_id", 1), ("parent_id", 1)]),
+            index(
+                DIRECTORY_COMPONENTS,
+                &[("provider_type", 1), ("org_id", 1), ("component_id", 1)],
+            ),
+            index(
+                GROUPS,
+                &[("org_id", 1), ("name", 1), ("parent_group_id", 1)],
+            ),
+            index(DIRECTORY_SYNC, &[("org_id", 1)]),
+            index(
+                DIRECTORY_USERS,
+                &[("org_id", 1), ("component_id", 1), ("external_id", 1)],
+            ),
+            index(
+                DIRECTORY_USERS,
+                &[
+                    ("org_id", 1),
+                    ("component_id", 1),
+                    ("checked_at", 1),
+                    ("external_id", 1),
+                ],
+            ),
+            index(
+                DIRECTORY_USERS,
+                &[
+                    ("org_id", 1),
+                    ("component_id", 1),
+                    ("refreshed_at", 1),
+                    ("external_id", 1),
+                ],
+            ),
+            index(
+                DIRECTORY_USERS,
+                &[("org_id", 1), ("component_id", 1), ("gone_since", 1)],
+            ),
+            index(
+                DIRECTORY_GROUPS,
+                &[("org_id", 1), ("component_id", 1), ("group_id", 1)],
+            ),
+        ],
+    },
+    Step {
+        collections: &[AUTHZ_SERVERS, AUTHZ_SCOPES, AUTHZ_RESOURCES, AUTHZ_POLICIES],
+        indexes: &[
+            index(AUTHZ_SERVERS, &[("org_id", 1)]),
+            index(AUTHZ_SCOPES, &[("client_id", 1), ("server_instance_id", 1)]),
+            index(AUTHZ_SCOPES, &[("entity_id", 1)]),
+            index(
+                AUTHZ_RESOURCES,
+                &[("client_id", 1), ("server_instance_id", 1)],
+            ),
+            index(AUTHZ_RESOURCES, &[("entity_id", 1)]),
+            index(
+                AUTHZ_POLICIES,
+                &[("client_id", 1), ("server_instance_id", 1)],
+            ),
+            index(AUTHZ_POLICIES, &[("entity_id", 1)]),
+            index(AUTHZ_SCOPES, &[("org_id", 1)]),
+            index(AUTHZ_RESOURCES, &[("org_id", 1)]),
+            index(AUTHZ_POLICIES, &[("org_id", 1)]),
+        ],
     },
 ];
 

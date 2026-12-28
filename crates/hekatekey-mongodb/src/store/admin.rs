@@ -237,6 +237,7 @@ impl UserAdminStore for MongoAdminStore {
                 }
             };
             tx.update(MEMBERSHIPS, &id, update).await?;
+            super::directory::suspended_here(tx, org_id, user_id, suspended).await?;
             Ok(())
         })
     }
