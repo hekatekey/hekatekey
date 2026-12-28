@@ -329,7 +329,7 @@ administrator:
   those in its `scope`: UserInfo and introspection answer with those alone until
   it is refreshed.
 
-What a set of mappers says is cut to what fits in a token (8 KiB with its
+What a set of mappers says is cut to what fits in a token (64 KiB with its
 signature): a claim that does not fit is left out and logged as a warning.
 
 Changing what tokens say, through mappers, the client scopes of a client or
