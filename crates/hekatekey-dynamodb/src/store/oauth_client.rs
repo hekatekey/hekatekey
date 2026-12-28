@@ -4,6 +4,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
+use hekatekey_identity::authorization_services::NEEDS_CONFIDENTIAL;
 use hekatekey_identity::oauth_client::{
     ClientMetadata, ClientSource, NewOAuthClient, OAuthClient, OAuthClientStore,
 };
@@ -12,6 +13,7 @@ use hekatekey_identity::storage::OAuthClientStorage;
 use uuid::Uuid;
 
 use super::agent::agent_key;
+use super::authorization_services;
 use super::signing_key::{sealed_from, with_sealed};
 use super::{
     from_json, get_array, in_live_org, lost_race, now, org_key, org_pk, query_org, time_key,
@@ -127,6 +129,7 @@ pub(crate) async fn delete_client(
             }
         }
         let mut tx = Tx::new();
+        authorization_services::delete_with_client(table, client_id, &mut tx).await?;
         // Whatever else is deleted here was read before; if it changed since,
         // one of these conditions fails.
         let token = client.opt_str("registration_token_hash")?;
@@ -262,17 +265,49 @@ impl OAuthClientStore for DynamoOAuthClientStore {
         client_id: &str,
         metadata: &ClientMetadata,
     ) -> Result<OAuthClient, Error> {
-        if self.find(client_id).await?.is_none() {
+        let Some(current) = self.find(client_id).await? else {
             return Err(no_client(client_id));
+        };
+        let incompatible = !metadata.can_be_resource_server();
+        if incompatible
+            && self
+                .table
+                .get(authorization_services::settings_key(client_id))
+                .await?
+                .is_some()
+        {
+            return Err(Error::bad_request(NEEDS_CONFIDENTIAL));
         }
         let update = Expr::new("SET #metadata = :metadata, updated_at = :now")
             .name("#metadata", "metadata")
             .value(":metadata", &to_json(metadata)?)
             .value(":now", now());
+        let mut tx = Tx::new();
+        tx.update(
+            &self.table,
+            client_key(client_id),
+            update,
+            Some(Expr::at_revision(current.revision()?)),
+        );
+        if incompatible {
+            tx.check(
+                &self.table,
+                authorization_services::settings_key(client_id),
+                Expr::absent(),
+            );
+        }
+        self.table.commit(tx).await.map_err(|e| {
+            if incompatible {
+                Error::bad_request(NEEDS_CONFIDENTIAL)
+            } else {
+                e.unexpected("the client does not exist")
+            }
+        })?;
         let updated = self
-            .table
-            .update(client_key(client_id), update, Some(Expr::exists()));
-        client_from(&updated.await?.ok_or_else(|| no_client(client_id))?)
+            .find(client_id)
+            .await?
+            .ok_or_else(|| no_client(client_id))?;
+        client_from(&updated)
     }
 
     async fn set_enabled(&self, client_id: &str, enabled: bool) -> Result<(), Error> {
