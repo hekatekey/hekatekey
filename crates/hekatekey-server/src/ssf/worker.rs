@@ -53,12 +53,14 @@ pub struct PassReport {
     pub push_failures: u32,
 }
 
-/// Sign every queued SET not signed yet. No-op while sealed.
+/// Sign every queued SET not signed yet, and wake the polls waiting for
+/// one. No-op while sealed.
 pub async fn sign_pending(state: &HekatekeyState) -> Result<u32, Error> {
     if state.tokens.is_sealed() {
         return Ok(0);
     }
     let service = &state.ssf;
+    let _signing = service.signing.lock().await;
     let mut signed = 0;
     loop {
         let batch = service.store.unsigned_deliveries(BATCH).await?;
@@ -71,6 +73,7 @@ pub async fn sign_pending(state: &HekatekeyState) -> Result<u32, Error> {
             service.store.store_signed(delivery.seq, &set).await?;
             signed += 1;
         }
+        service.signed.notify_waiters();
         if batch.len() < BATCH as usize {
             return Ok(signed);
         }

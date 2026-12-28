@@ -1033,6 +1033,7 @@ overrides.
 | `ssf.subjectFormat` | string | `"iss_sub"` | How SETs name an account: `iss_sub` (the issuer and the user id — the `sub` of its tokens), `email`, or `complex` (user as `iss_sub`, plus the session's public reference and the organization id when the event has them). |
 | `ssf.minVerificationIntervalSeconds` | integer 0–3600 | `10` | Least time between two verification requests on one stream; sooner ones answer 429 with `Retry-After`. Advertised as each stream's `min_verification_interval`. |
 | `ssf.maxStreamsPerReceiver` | integer 1–100 | `5` | Streams one receiver credential may hold; one more answers 409. |
+| `ssf.maxSubjectsPerStream` | integer 1–100000 | `10000` | Subjects one stream may name, added and removed ones together; one more answers 409. |
 | `ssf.push.timeoutMs` | integer 100–60000 | `10000` | Timeout of one push attempt, response included. |
 | `ssf.push.maxAttempts` | integer 1–100 | `10` | Attempts per SET (exponential backoff from 2 s, up to 10 min between attempts) before it is given up. |
 | `ssf.poll.maxEvents` | integer 1–1000 | `100` | Most SETs one poll returns, whatever `maxEvents` asks. |

@@ -1440,7 +1440,7 @@
         "tags": [
           "shared-signals"
         ],
-        "summary": "Change a stream's status on the transmitter's side (SSF 1.0 §8.1.5):\nthe receiver is told with a stream-updated event, sent even when the\nnew status stops the stream.",
+        "summary": "Change a stream's status on the transmitter's side (SSF 1.0 §8.1.5):\nthe receiver is told with a stream-updated event, sent even when the\nnew status stops the stream. A stream stopped here is resumed only here.",
         "operationId": "admin_set_stream_status",
         "parameters": [
           {
@@ -10062,7 +10062,7 @@
         "tags": [
           "shared-signals"
         ],
-        "summary": "Change a stream's status at the receiver's request (SSF 1.0 §8.1.2.2):\n`paused` holds events, `disabled` drops them, `enabled` resumes.",
+        "summary": "Change a stream's status at the receiver's request (SSF 1.0 §8.1.2.2):\n`paused` holds events, `disabled` drops them, `enabled` resumes. While\nan administrator has the stream paused or disabled, 403.",
         "operationId": "update_status",
         "requestBody": {
           "description": "{stream_id, status, reason}",
@@ -10107,7 +10107,7 @@
             }
           },
           "403": {
-            "description": "Lacks ssf.manage",
+            "description": "Lacks ssf.manage, or an administrator stopped the stream",
             "content": {
               "application/json": {
                 "schema": {
@@ -10567,6 +10567,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "The stream names as many subjects as allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -10632,6 +10642,16 @@
           },
           "404": {
             "description": "No such stream for this receiver",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The stream names as many subjects as allowed",
             "content": {
               "application/json": {
                 "schema": {
@@ -12899,6 +12919,7 @@
               "defaultSubjects": "ALL",
               "enabled": false,
               "maxStreamsPerReceiver": 5,
+              "maxSubjectsPerStream": 10000,
               "minVerificationIntervalSeconds": 10,
               "poll": {
                 "maxEvents": 100,
@@ -16145,6 +16166,12 @@
             "format": "int64",
             "description": "Streams one receiver credential may create (1 to 100); beyond, 409.",
             "default": 5
+          },
+          "maxSubjectsPerStream": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Subjects one stream may name, added and removed ones together (1 to\n100000); beyond, 409.",
+            "default": 10000
           },
           "minVerificationIntervalSeconds": {
             "type": "integer",

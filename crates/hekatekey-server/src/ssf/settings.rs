@@ -74,6 +74,9 @@ pub struct SsfSettingsDocument {
     pub min_verification_interval_seconds: i64,
     /// Streams one receiver credential may create (1 to 100); beyond, 409.
     pub max_streams_per_receiver: i64,
+    /// Subjects one stream may name, added and removed ones together (1 to
+    /// 100000); beyond, 409.
+    pub max_subjects_per_stream: i64,
     pub push: SsfPushSettingsDocument,
     pub poll: SsfPollSettingsDocument,
 }
@@ -86,6 +89,7 @@ impl Default for SsfSettingsDocument {
             subject_format: SubjectFormat::IssSub.as_str().to_string(),
             min_verification_interval_seconds: 10,
             max_streams_per_receiver: 5,
+            max_subjects_per_stream: 10_000,
             push: SsfPushSettingsDocument::default(),
             poll: SsfPollSettingsDocument::default(),
         }
@@ -123,6 +127,12 @@ impl SsfSettingsDocument {
             1,
             100,
         );
+        errors.range(
+            "ssf.maxSubjectsPerStream",
+            self.max_subjects_per_stream,
+            1,
+            100_000,
+        );
         errors.range("ssf.push.timeoutMs", self.push.timeout_ms, 100, 60_000);
         errors.range("ssf.push.maxAttempts", self.push.max_attempts, 1, 100);
         errors.range(
@@ -151,6 +161,7 @@ impl SsfSettingsDocument {
                 self.min_verification_interval_seconds.clamp(0, 3600),
             ),
             max_streams_per_receiver: self.max_streams_per_receiver.clamp(1, 100) as u32,
+            max_subjects_per_stream: self.max_subjects_per_stream.clamp(1, 100_000) as u32,
             push_timeout: StdDuration::from_millis(self.push.timeout_ms.clamp(100, 60_000) as u64),
             push_max_attempts: self.push.max_attempts.clamp(1, 100) as u32,
             poll_max_events: self.poll.max_events.clamp(1, MAX_POLL_EVENTS as i64) as u32,
@@ -169,6 +180,7 @@ pub struct SsfSettings {
     pub subject_format: SubjectFormat,
     pub min_verification_interval: Duration,
     pub max_streams_per_receiver: u32,
+    pub max_subjects_per_stream: u32,
     pub push_timeout: StdDuration,
     pub push_max_attempts: u32,
     pub poll_max_events: u32,
@@ -215,6 +227,7 @@ mod tests {
             subject_format: "phone".into(),
             min_verification_interval_seconds: -1,
             max_streams_per_receiver: 0,
+            max_subjects_per_stream: 0,
             push: SsfPushSettingsDocument {
                 timeout_ms: 5,
                 max_attempts: 0,
@@ -224,7 +237,7 @@ mod tests {
                 max_wait_seconds: 26,
             },
         };
-        assert_eq!(errors_of(&bad, None).len(), 8);
+        assert_eq!(errors_of(&bad, None).len(), 9);
         let effective = SsfSettingsDocument::default().to_effective();
         assert_eq!(effective.default_subjects, DefaultSubjects::All);
         assert_eq!(effective.subject_format, SubjectFormat::IssSub);

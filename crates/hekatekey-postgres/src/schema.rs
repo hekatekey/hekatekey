@@ -1150,6 +1150,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "Lookup keys of Shared Signals stream subjects",
         sql: crate::ssf_store::SUBJECT_KEY_MIGRATIONS,
     },
+    Migration {
+        version: "0034_ssf_streams",
+        description: "Shared Signals streams an administrator stopped",
+        sql: crate::ssf_store::STOPPED_MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.

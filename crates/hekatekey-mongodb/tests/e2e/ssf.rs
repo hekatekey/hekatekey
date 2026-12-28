@@ -6,7 +6,9 @@ use hekatekey_identity::security_event::{
     EventSubject, SecurityEvent, SecurityEventKind, CAEP_SESSION_REVOKED,
 };
 use hekatekey_identity::signing_key::{SealedPrivateKey, SigningKeyState};
-use hekatekey_identity::ssf::store::{DeliveryMethod, NewDelivery, NewStream, StreamProperties};
+use hekatekey_identity::ssf::store::{
+    DeliveryMethod, NewDelivery, NewStream, StatusActor, StreamProperties,
+};
 use hekatekey_identity::ssf::stream::StreamStatus;
 use hekatekey_identity::ssf::subject::SubjectIdentifier;
 use hekatekey_identity::storage::{StorageDiagnostics, StoragePruner};
@@ -300,6 +302,7 @@ async fn ssf_streams_fanout_poll_push_and_set_keys_round_trip() {
             &s1.stream_id,
             StreamStatus::Disabled,
             Some("paused by admin".into()),
+            StatusActor::Administrator,
             Some(NewDelivery {
                 jti: "jti-control".into(),
                 stream_id: s1.stream_id.clone(),
@@ -311,7 +314,8 @@ async fn ssf_streams_fanout_poll_push_and_set_keys_round_trip() {
             }),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .expect("an administrator changes any stream");
     assert_eq!(disabled.status, StreamStatus::Disabled);
     let remaining = stores.ssf.unsigned_deliveries(10).await.unwrap();
     assert_eq!(remaining.len(), 1);
@@ -420,7 +424,13 @@ async fn ssf_streams_fanout_poll_push_and_set_keys_round_trip() {
         .is_not_found());
     assert!(stores
         .ssf
-        .set_status(&dead_stream.stream_id, StreamStatus::Paused, None, None)
+        .set_status(
+            &dead_stream.stream_id,
+            StreamStatus::Paused,
+            None,
+            StatusActor::Receiver,
+            None,
+        )
         .await
         .unwrap_err()
         .is_not_found());

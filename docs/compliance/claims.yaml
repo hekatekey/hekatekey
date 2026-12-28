@@ -351,9 +351,10 @@ waivers:
     an_administrator_pausing_a_stream_announces_it_and_holds_events).
   ssf-8.1.2.2-b: >-
     Conditional on a transmitter that cannot decide a status update at once.
-    This one always applies a receiver's status update synchronously and
-    answers 200 with the new status (ssf_e2e
-    a_receiver_reads_and_changes_its_stream_status).
+    This one always decides at once: 200 with the new status (ssf_e2e
+    a_receiver_reads_and_changes_its_stream_status), or 403 while an
+    administrator has the stream stopped (ssf_e2e
+    only_an_administrator_resumes_a_stream_an_administrator_stopped).
   # OpenID CAEP 1.0: event types this server does not produce. They are not
   # in events_supported, so no stream ever delivers them.
   caep-3.5.1-a: >-

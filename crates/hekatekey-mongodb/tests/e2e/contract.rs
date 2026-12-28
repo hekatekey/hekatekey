@@ -360,3 +360,13 @@ hekatekey_storage_contract::broker_contract!(open_broker);
 hekatekey_storage_contract::installation_contract!(open_installation);
 hekatekey_storage_contract::operator_contract!(open_operator);
 hekatekey_storage_contract::pages_contract!(open_pages);
+
+async fn open_ssf() -> Option<(hekatekey_storage_contract::SsfStores, Guard)> {
+    let test = migrated().await?;
+    let stores = hekatekey_storage_contract::SsfStores {
+        orgs: Arc::new(MongoOrganizationStore::new(test.db.clone())),
+        ssf: Arc::new(MongoSsfStore::new(test.db.clone())),
+    };
+    Some((stores, Guard(test)))
+}
+hekatekey_storage_contract::ssf_stream_contract!(open_ssf);

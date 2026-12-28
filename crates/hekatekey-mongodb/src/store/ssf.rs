@@ -17,7 +17,7 @@ use hekatekey_identity::security_event::{SecurityEvent, SecurityEventSink};
 use hekatekey_identity::signing_key::{SealedPrivateKey, SigningKeyState};
 use hekatekey_identity::ssf::keys::SetSigningKey;
 use hekatekey_identity::ssf::store::{
-    Delivery, DeliveryMethod, FanOutPlan, NewDelivery, NewStream, SsfStore, Stream,
+    Delivery, DeliveryMethod, FanOutPlan, NewDelivery, NewStream, SsfStore, StatusActor, Stream,
     StreamProperties,
 };
 use hekatekey_identity::ssf::stream::StreamStatus;
@@ -225,6 +225,10 @@ fn stream_from(document: &Document) -> Result<Stream, Error> {
         status: StreamStatus::parse(&status)
             .ok_or_else(|| Error::Internal(format!("stream with status {status:?}")))?,
         status_reason: document.opt_text("status_reason")?,
+        // Absent from streams stored before administrators' stops held.
+        stopped_by_administrator: document
+            .get_bool("stopped_by_administrator")
+            .unwrap_or(false),
         created_at: document.at("created_at")?,
         updated_at: document.at("updated_at")?,
         last_verification_at: document.opt_at("last_verification_at")?,
@@ -434,6 +438,7 @@ impl SsfStore for MongoSsfStore {
                 "description": &p.description,
                 "status": StreamStatus::Enabled.as_str(),
                 "status_reason": null,
+                "stopped_by_administrator": false,
                 "created_at": micros(at),
                 "updated_at": micros(at),
                 "last_verification_at": null,
@@ -541,8 +546,10 @@ impl SsfStore for MongoSsfStore {
         stream_id: &str,
         status: StreamStatus,
         reason: Option<String>,
+        by: StatusActor,
         announce: Option<NewDelivery>,
-    ) -> Result<Stream, Error> {
+    ) -> Result<Option<Stream>, Error> {
+        let by_administrator = by == StatusActor::Administrator;
         let updated = transaction!(&self.db, |tx| {
             let Some(mut doc) = tx.find(SSF_STREAMS, doc! { "_id": stream_id }).await? else {
                 return Err(Error::not_found("SsfStream", stream_id).into());
@@ -551,10 +558,14 @@ impl SsfStore for MongoSsfStore {
             if !tx.touch(ORGANIZATIONS, uuid(org_id)).await? {
                 return Err(Error::not_found("SsfStream", stream_id).into());
             }
+            if !by_administrator && stream_from(&doc)?.stopped_by_administrator {
+                return Ok(None);
+            }
             let at = micros(now());
             let update = doc! {
                 "status": status.as_str(),
                 "status_reason": &reason,
+                "stopped_by_administrator": by_administrator && status != StreamStatus::Enabled,
                 "updated_at": at,
             };
             tx.update(SSF_STREAMS, stream_id, doc! { "$set": update.clone() })
@@ -565,9 +576,9 @@ impl SsfStore for MongoSsfStore {
             for (k, v) in update {
                 doc.insert(k, v);
             }
-            Ok(stream_from(&doc)?)
+            Ok(Some(stream_from(&doc)?))
         })?;
-        if status == StreamStatus::Disabled {
+        if updated.is_some() && status == StreamStatus::Disabled {
             delete_in_batches(
                 &self.db,
                 SSF_DELIVERIES,
