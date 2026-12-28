@@ -1155,6 +1155,26 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "Shared Signals streams an administrator stopped",
         sql: crate::ssf_store::STOPPED_MIGRATIONS,
     },
+    Migration {
+        version: "0035_first_password_links",
+        description: "Links an administrator sends for a first password",
+        sql: crate::password_reset_store::FIRST_PASSWORD_MIGRATIONS,
+    },
+    Migration {
+        version: "0036_member_verified_emails",
+        description: "The address a member proved in an organization",
+        sql: crate::required_action_store::VERIFIED_EMAIL_MIGRATIONS,
+    },
+    Migration {
+        version: "0037_keycloak_protocol_mappers",
+        description: "Keycloak protocol mappers of client scopes and clients",
+        sql: crate::keycloak_mapper_store::MIGRATIONS,
+    },
+    Migration {
+        version: "0038_keycloak_scope_mappings",
+        description: "Keycloak role scope mappings of client scopes and clients",
+        sql: crate::keycloak_scope_mapping_store::MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.

@@ -12,7 +12,9 @@ use chrono::NaiveDate;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_representation::{string, user};
 use hekatekey_identity::keycloak_storage::RoleHolder;
-use hekatekey_identity::mailer::{password_reset_email, required_actions_email};
+use hekatekey_identity::mailer::{
+    first_password_email, password_reset_email, required_actions_email,
+};
 use hekatekey_identity::org_store::User;
 use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::required_actions::RequiredAction;
@@ -30,7 +32,7 @@ use super::service_accounts::{self, account, account_to_change, Account};
 use super::{created, db, millis, page, search_term, typed, Admin, KcError, KcResult, Kind, Realm};
 use crate::auth::admin_routes::sign_out_in_org;
 use crate::auth::login_hardening::{count_request, ClientContext};
-use crate::auth::password_reset_routes::{issue_password_reset, ResetMail};
+use crate::auth::password_reset_routes::{issue_password_reset, MailedLink, ResetMail};
 use crate::auth::required_actions::realm_actions;
 use crate::keycloak::mail::mailer_of;
 use crate::scim::service;
@@ -50,6 +52,8 @@ const ACTIONS_EMAIL_LIMIT: u32 = 3;
 #[derive(Default)]
 pub(super) struct Extras {
     verified: HashMap<Uuid, bool>,
+    /// The address each proved in this realm, when not their account's.
+    proved: HashMap<Uuid, String>,
     required: HashMap<Uuid, Vec<RequiredAction>>,
     attributes: HashMap<Uuid, Map<String, Value>>,
 }
@@ -80,8 +84,16 @@ pub(super) async fn extras(state: &HekatekeyState, org_id: Uuid, ids: &[Uuid]) -
             .map_err(db("reading required actions"))?,
         None => HashMap::new(),
     };
+    let proved = match &state.storage.required_actions {
+        Some(store) => store
+            .verified_emails(org_id, ids)
+            .await
+            .map_err(db("reading verified emails"))?,
+        None => HashMap::new(),
+    };
     Ok(Extras {
         verified,
+        proved,
         required,
         attributes: attributes
             .into_iter()
@@ -121,11 +133,24 @@ pub(in crate::keycloak) fn email(record: &ScimUserRecord) -> Option<String> {
         .or_else(|| record.email.clone())
 }
 
-/// Whether the email the member has in this realm is verified. The account
-/// keeps the mark for its own address only.
-pub(in crate::keycloak) fn email_verified(record: &ScimUserRecord, account: Option<bool>) -> bool {
+/// Whether the member's email in this realm is their account's own.
+fn is_of_account(record: &ScimUserRecord) -> bool {
     let lower = |email: Option<String>| email.map(|email| email.to_ascii_lowercase());
-    account.unwrap_or(false) && lower(email(record)) == lower(record.email.clone())
+    lower(email(record)) == lower(record.email.clone())
+}
+
+/// Whether the email the member has in this realm is verified. The account
+/// keeps the mark for its own address (`account`), the membership for another
+/// (`proved`).
+pub(in crate::keycloak) fn email_verified(
+    record: &ScimUserRecord,
+    account: Option<bool>,
+    proved: Option<&str>,
+) -> bool {
+    if is_of_account(record) {
+        return account.unwrap_or(false);
+    }
+    email(record).is_some_and(|email| proved.is_some_and(|p| p.eq_ignore_ascii_case(&email)))
 }
 
 /// A UserRepresentation.
@@ -136,7 +161,11 @@ pub(super) fn representation(record: &ScimUserRecord, extras: &Extras) -> Value 
     let mut user = json!({
         "id": record.user_id,
         "username": record.user_name(),
-        "emailVerified": email_verified(record, extras.verified.get(&record.user_id).copied()),
+        "emailVerified": email_verified(
+            record,
+            extras.verified.get(&record.user_id).copied(),
+            extras.proved.get(&record.user_id).map(String::as_str),
+        ),
         "enabled": record.is_active() && record.disabled_at.is_none(),
         "createdTimestamp": millis(record.member_since),
         "totp": false,
@@ -812,15 +841,30 @@ async fn set_email_verified(
     address: Option<&str>,
     verified: bool,
 ) -> KcResult<()> {
+    let member = state
+        .storage
+        .scim
+        .get_user(realm.org_id, DEFAULT_PROVISIONING_DOMAIN, user_id)
+        .await?;
+    // An address of this realm alone is this realm's to vouch for.
+    if let Some(shown) = member
+        .as_ref()
+        .filter(|m| !is_of_account(m))
+        .and_then(email)
+    {
+        if let Some(store) = &state.storage.required_actions {
+            let proved = verified.then(|| address.unwrap_or(&shown));
+            store
+                .set_verified_email(realm.org_id, user_id, proved)
+                .await?;
+        }
+        return Ok(());
+    }
     // A member whose account another organization shares, who operates the
     // platform, or whose account was not created by this organization keeps
     // what that account has: every organization's clients read this flag.
     let shared = state.orgs.list_organizations_for_user(user_id).await?.len() > 1;
-    let owned = state
-        .storage
-        .scim
-        .get_user(realm.org_id, DEFAULT_PROVISIONING_DOMAIN, user_id)
-        .await?
+    let owned = member
         .and_then(|u| u.provisioned)
         .is_some_and(|p| p.owns_account);
     if shared
@@ -1307,19 +1351,29 @@ async fn ask_by_email(
     let sent = async {
         let organization = state.orgs.get_organization(org_id).await?.name;
         if new_password {
-            let with_link = |to: &str, link: &str, minutes| match names.is_empty() {
-                true => password_reset_email(to, link, minutes),
-                false => required_actions_email(to, &organization, &names, Some((link, minutes))),
+            let with_link = |mailed: &MailedLink| {
+                let (to, link, minutes) = (mailed.to, mailed.link, mailed.minutes);
+                if !names.is_empty() {
+                    let link = Some((link, minutes));
+                    return required_actions_email(to, &organization, &names, link);
+                }
+                match mailed.first {
+                    true => first_password_email(to, &organization, link, minutes),
+                    false => password_reset_email(to, link, minutes),
+                }
             };
-            return match issue_password_reset(state, &account, lasting, &with_link).await? {
+            let sent =
+                issue_password_reset(state, &account, lasting, Some(org_id), &with_link).await?;
+            return match sent {
                 ResetMail::Sent => Ok(()),
                 ResetMail::TooMany => Err(KcError::new(
                     StatusCode::TOO_MANY_REQUESTS,
                     "The account was sent as many password reset emails as it may within an hour",
                 )),
                 ResetMail::Pointless => Err(KcError::bad_request(
-                    "UPDATE_PASSWORD: the user has no password a link could reset, or the \
-                     server has no public address to link to",
+                    "UPDATE_PASSWORD: a link gives no password to a user who signs in in another \
+                     way or belongs to other organizations too, or the server has no public \
+                     address to link to",
                 )),
             };
         }

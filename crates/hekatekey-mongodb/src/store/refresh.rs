@@ -35,10 +35,10 @@ use super::{
 };
 use crate::db::{db_error, is_duplicate, micros, Db};
 use crate::transaction;
-use crate::tx::Tx;
+use crate::tx::{Tx, TxError};
 use crate::unique::hashed;
 use crate::value::{date, json, now, uuid, uuids, Fields};
-use crate::work::Job;
+use crate::work::{Job, Pending};
 
 const CHUNK: usize = 500;
 const FAMILY_RETENTION: Duration = Duration::days(1);
@@ -483,6 +483,42 @@ async fn stamp_family_batch(
     Ok(updated.modified_count)
 }
 
+/// End every family of `client_id`, by its epoch: those of any number of
+/// tokens in one write.
+async fn end_client_families(
+    tx: &mut Tx,
+    client_id: &str,
+    at: DateTime<Utc>,
+    reason: FamilyRevocationReason,
+) -> Result<(), TxError> {
+    let id = hashed(&[client_id]);
+    let found = tx.find(CLIENT_FAMILY_EPOCHS, doc! { "_id": &id }).await?;
+    let ended = doc! {
+        "family_epoch": family_epoch(found.as_ref())? + 1,
+        "families_revoked_at": micros(at),
+        "families_revoked_reason": reason.as_str(),
+    };
+    if found.is_some() {
+        let ended = doc! { "$set": ended, "$inc": { "rev": 1_i64 } };
+        tx.update(CLIENT_FAMILY_EPOCHS, &id, ended).await?;
+        return Ok(());
+    }
+    let mut first = doc! { "_id": &id, "rev": 1_i64 };
+    first.extend(ended);
+    tx.insert_missing(CLIENT_FAMILY_EPOCHS, first).await
+}
+
+/// Revoke every family of `client_id` in the transaction that deletes it. The
+/// job, for the caller to start, marks each family.
+pub(super) async fn revoke_client_families_in_tx(
+    tx: &mut Tx,
+    client_id: &str,
+) -> Result<Pending, TxError> {
+    end_client_families(tx, client_id, now(), FamilyRevocationReason::Revoked).await?;
+    let scope = FamilyRevokeScope::Client(client_id.to_string());
+    Job::RevokeFamilies(scope).leave_or_replace(tx).await
+}
+
 /// Revoke every family in `scope` by advancing the gate epoch and stamping.
 pub(crate) async fn revoke_families_in_scope(
     db: &Db,
@@ -534,36 +570,7 @@ pub(crate) async fn revoke_families_in_scope(
                 true
             }
             FamilyRevokeScope::Client(client_id) => {
-                let hash = hashed(&[client_id]);
-                let existing = tx.find(CLIENT_FAMILY_EPOCHS, doc! { "_id": &hash }).await?;
-                let next_epoch = family_epoch(existing.as_ref())? + 1;
-                if existing.is_some() {
-                    tx.update(
-                        CLIENT_FAMILY_EPOCHS,
-                        &hash,
-                        doc! {
-                            "$set": {
-                                "family_epoch": next_epoch,
-                                "families_revoked_at": micros(at),
-                                "families_revoked_reason": reason.as_str(),
-                            },
-                            "$inc": { "rev": 1_i64 },
-                        },
-                    )
-                    .await?;
-                } else {
-                    tx.insert_missing(
-                        CLIENT_FAMILY_EPOCHS,
-                        doc! {
-                            "_id": &hash,
-                            "family_epoch": next_epoch,
-                            "families_revoked_at": micros(at),
-                            "families_revoked_reason": reason.as_str(),
-                            "rev": 1_i64,
-                        },
-                    )
-                    .await?;
-                }
+                end_client_families(tx, client_id, at, reason).await?;
                 true
             }
             FamilyRevokeScope::User(_)

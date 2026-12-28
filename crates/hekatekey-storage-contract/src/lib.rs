@@ -3,7 +3,8 @@
 //! Each public function of the modules below is a scenario over the storage
 //! traits. A backend's integration tests run them all with
 //! [`identity_contract!`], each on empty storage of its own, so the backends
-//! cannot drift apart.
+//! cannot drift apart. One with Keycloak storage runs [`keycloak_contract!`]
+//! too.
 
 use std::sync::Arc;
 
@@ -48,6 +49,7 @@ pub mod identity;
 pub mod installation;
 pub mod keycloak;
 pub mod keycloak_sessions;
+pub mod keycloak_tokens;
 pub mod login_hardening;
 pub mod logout;
 pub mod member_names;
@@ -234,6 +236,7 @@ macro_rules! identity_contract {
             password_reset::concurrent_requests_leave_exactly_one_pending_reset,
             password_reset::a_reset_ends_when_the_account_gets_another_email,
             password_reset::a_reset_and_another_email_at_once_leave_no_link,
+            password_reset::a_link_for_a_first_password_says_whose_it_is,
             provision::signup_is_atomic_and_rejects_a_taken_email_without_leftovers,
             provision::of_several_first_accounts_one_is_created,
             provision::an_organization_can_take_a_chosen_id_and_be_renamed,
@@ -374,6 +377,7 @@ macro_rules! required_action_contract {
             required_actions::an_action_is_demanded_and_done_in_one_realm,
             required_actions::new_members_have_the_default_actions,
             required_actions::an_email_is_verified_only_while_it_is_the_accounts,
+            required_actions::an_address_is_proved_in_one_organization,
         }
     };
 }
@@ -389,6 +393,10 @@ macro_rules! keycloak_contract {
             keycloak::what_a_realm_links_is_all_its_own,
             keycloak::a_realm_gets_its_admin_roles_once,
             keycloak::a_realm_gets_its_broker_client_once,
+            keycloak_tokens::protocol_mappers_are_kept_per_container,
+            keycloak_tokens::a_clients_tokens_are_made_from_its_scopes,
+            keycloak_tokens::a_tokens_subject_is_the_member_as_stored,
+            keycloak_tokens::role_scope_mappings_bound_a_clients_roles,
             keycloak::a_realm_keeps_its_mail_server_and_password_together,
             keycloak::a_group_keeps_its_attributes_in_its_realm,
         }

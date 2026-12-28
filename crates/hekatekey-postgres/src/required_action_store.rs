@@ -39,6 +39,12 @@ CREATE INDEX IF NOT EXISTS hekatekey_member_required_actions_demanded_user_idx
     WHERE NOT by_default;
 "#;
 
+pub(crate) const VERIFIED_EMAIL_MIGRATIONS: &str = "\
+-- The address the member proved in this organization, when it is not their
+-- account's own.
+ALTER TABLE hekatekey_memberships ADD COLUMN IF NOT EXISTS verified_email TEXT;
+";
+
 #[derive(Clone, Debug)]
 pub struct PgRequiredActionStore {
     pool: PgPool,
@@ -287,5 +293,41 @@ impl RequiredActionStore for PgRequiredActionStore {
         .await
         .map_err(db_err)?;
         Ok(done.rows_affected() > 0)
+    }
+
+    async fn verified_emails(
+        &self,
+        org_id: Uuid,
+        users: &[Uuid],
+    ) -> Result<HashMap<Uuid, String>, Error> {
+        let rows: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT user_id, verified_email FROM hekatekey_memberships \
+             WHERE org_id = $1 AND user_id = ANY($2) AND verified_email IS NOT NULL",
+        )
+        .bind(org_id)
+        .bind(users)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(rows.into_iter().collect())
+    }
+
+    async fn set_verified_email(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        address: Option<&str>,
+    ) -> Result<bool, Error> {
+        let written = sqlx::query(
+            "UPDATE hekatekey_memberships SET verified_email = $3 \
+             WHERE org_id = $1 AND user_id = $2",
+        )
+        .bind(org_id)
+        .bind(user_id)
+        .bind(address)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(written.rows_affected() > 0)
     }
 }

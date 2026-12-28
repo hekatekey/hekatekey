@@ -218,7 +218,13 @@ impl World {
             .get(&format!("/clients?clientId={}", self.client.0))
             .await;
         let path = format!("/clients/{}", found[0]["id"].as_str().unwrap());
-        let on = json!({ "directAccessGrantsEnabled": true, "consentRequired": false });
+        let on = json!({
+            "directAccessGrantsEnabled": true, "consentRequired": false,
+            "protocolMappers": [{
+                "name": "amr", "protocol": "openid-connect", "protocolMapper": "oidc-amr-mapper",
+                "config": { "id.token.claim": "true" }
+            }]
+        });
         let set = self.admin(Method::PUT, &path, on).await;
         assert_eq!(set.status, 204, "{}", set.text);
     }
@@ -2443,7 +2449,7 @@ impl World {
         let ttl = chrono::Duration::minutes(30);
         let address = format!("{name}@directory.example");
         let made = resets
-            .create_password_reset(user, &address, &hash, ttl)
+            .create_password_reset(user, &address, &hash, ttl, None)
             .await;
         made.unwrap();
         token
@@ -2824,6 +2830,44 @@ async fn an_email_a_directory_states_is_the_organizations_only() {
     world.done().await;
 }
 
+/// A realm that wants verified addresses wants the directory's too, unless it
+/// trusts the directory with them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_email_a_directory_states_is_proved_where_the_realm_asks() {
+    let mail = Arc::new(Mail::default());
+    let ldap = TestLdap::start(Security::Tls).await;
+    let (outbound, mailer) = (outbound(&[&ldap], &["localhost"], false), mail.clone());
+    let customize = |state: HekatekeyState| state.with_outbound(outbound).with_mailer(mailer);
+    let Some(world) = world_from("ldap_verify_email", ldap, json!({}), customize).await else {
+        return;
+    };
+    world.ldap.add_person("ana", SECRET);
+    world.connect(&[]).await;
+    let on = world
+        .admin(Method::PUT, "", json!({ "verifyEmail": true }))
+        .await;
+    assert_eq!(on.status, 204, "{}", on.text);
+    let browser = Browser::new(&world.app);
+    let (login, _) = world.login_page(&browser).await;
+    let page = browser.login(&login, "ana", SECRET).await.page();
+    let action = page.attr("#kc-action", "data-action");
+    assert_eq!(action.as_deref(), Some("VERIFY_EMAIL"), "{}", page.body);
+    let code = {
+        let sent = mail.0.lock().unwrap();
+        let message = sent.last().unwrap();
+        assert_eq!(message.to, "ana@directory.example");
+        let is_code = |word: &&str| word.len() == 8 && *word == word.to_uppercase();
+        let code = message.text_body.split_whitespace().find(is_code);
+        code.unwrap().to_string()
+    };
+    let landing = browser.submit(&page, &[("code", &code)], None).await;
+    assert!(landing.page().has("button#consent-approve"));
+    let (_, tokens) = world.tokens("ana", SECRET).await;
+    let claims = decode_jwt(tokens["id_token"].as_str().unwrap()).1;
+    assert_eq!(claims["email_verified"], true, "{claims}");
+    world.done().await;
+}
+
 /// A new password for someone whose only email is the directory's: through
 /// their realm's mail server, unless they operate the platform.
 #[tokio::test(flavor = "multi_thread")]
@@ -2926,5 +2970,136 @@ async fn a_directorys_user_can_have_a_second_factor_and_a_profile() {
     assert_eq!(saved.status, 200, "{}", saved.text);
     let user = world.user("ana").await.unwrap();
     assert_eq!(user["lastName"], "Silva");
+    world.done().await;
+}
+
+/// What the realm's mappers and the client's scope say of a directory's user,
+/// for as long as the realm says; and nothing the server decides by.
+#[tokio::test(flavor = "multi_thread")]
+async fn mappers_and_scope_mappings_apply_to_a_directorys_user() {
+    let world = world!("ldap_mappers");
+    world.ldap.add_person("ana", SECRET);
+    world.ldap.set(&dn("ana"), "departmentNumber", &["42"]);
+    world.ldap.add_group("sales", &[&dn("ana")]);
+    let directory = world.connect(&[]).await;
+    let of_directory: [(&str, &[(&str, &str)]); 2] = [
+        (
+            "user-attribute-ldap-mapper",
+            &[
+                ("ldap.attribute", "departmentNumber"),
+                ("user.model.attribute", "department"),
+            ],
+        ),
+        (
+            "group-ldap-mapper",
+            &[("groups.dn", GROUPS), ("mode", "READ_ONLY")],
+        ),
+    ];
+    for (kind, config) in of_directory {
+        world.mapper(&directory, kind, config).await;
+    }
+    world.full_sync(&directory).await;
+    let ana = world.id_of("ana").await;
+    for role in ["seller", "auditor"] {
+        world.create("/roles", json!({ "name": role })).await;
+        let role = world.get(&format!("/roles/{role}")).await;
+        let path = format!("/users/{ana}/role-mappings/realm");
+        assert_eq!(world.post(&path, json!([role])).await.status, 204);
+    }
+
+    world.allow_the_password_grant().await;
+    world.set(json!({ "accessTokenLifespan": 120 })).await;
+    let found = world
+        .get(&format!("/clients?clientId={}", world.client.0))
+        .await;
+    let client = format!("/clients/{}", found[0]["id"].as_str().unwrap());
+    let mapper = |name: &str, kind: &str, config: Value| {
+        let mut config = config;
+        for token in ["access.token.claim", "userinfo.token.claim"] {
+            config[token] = json!("true");
+        }
+        json!({ "name": name, "protocol": "openid-connect", "protocolMapper": kind,
+                "config": config })
+    };
+    let mappers = json!([
+        mapper(
+            "department",
+            "oidc-usermodel-attribute-mapper",
+            json!({ "user.attribute": "department", "claim.name": "department",
+                    "jsonType.label": "String" }),
+        ),
+        mapper(
+            "teams",
+            "oidc-group-membership-mapper",
+            json!({ "claim.name": "teams", "full.path": "true" }),
+        ),
+        mapper(
+            "administrator",
+            "oidc-hardcoded-role-mapper",
+            json!({ "role": "realm-management.realm-admin" }),
+        ),
+    ]);
+    let narrow = json!({ "fullScopeAllowed": false, "protocolMappers": mappers });
+    let set = world.admin(Method::PUT, &client, narrow).await;
+    assert_eq!(set.status, 204, "{}", set.text);
+    // A mapper does not lengthen a token.
+    let longer = mapper(
+        "longer",
+        "oidc-hardcoded-claim-mapper",
+        json!({ "claim.name": "exp", "claim.value": "4102444800", "jsonType.label": "long" }),
+    );
+    let models = format!("{client}/protocol-mappers/models");
+    assert_eq!(world.post(&models, longer).await.status, 400);
+
+    let seller = world.get("/roles/seller").await;
+    let in_scope = format!("{client}/scope-mappings/realm");
+    let realm_roles = |claims: &Value| {
+        let mut roles: Vec<String> = claims["realm_access"]["roles"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|role| role.as_str().unwrap().to_string())
+            .collect();
+        roles.retain(|role| ["seller", "auditor"].contains(&role.as_str()));
+        roles
+    };
+    let granted = world.grant("ana", SECRET).await;
+    assert_eq!(granted.status, 200, "{}", granted.text);
+    let claims = |tokens: &Value| decode_jwt(tokens["access_token"].as_str().unwrap()).1;
+    let before = claims(&granted.body);
+    assert_eq!(before["department"], "42");
+    assert_eq!(before["teams"], json!(["/sales"]));
+    assert_eq!(realm_roles(&before), [""; 0]);
+    assert_eq!(
+        before["exp"].as_i64().unwrap() - before["iat"].as_i64().unwrap(),
+        120
+    );
+    // The same at a refresh, with the role that is in the scope by then.
+    assert_eq!(world.post(&in_scope, json!([seller])).await.status, 204);
+    let refreshed = world.refresh(&granted.body).await;
+    assert_eq!(refreshed.status, 200, "{}", refreshed.text);
+    let after = claims(&refreshed.body);
+    assert_eq!(realm_roles(&after), ["seller"]);
+    assert_eq!(after["department"], "42");
+    assert_eq!(
+        after["exp"].as_i64().unwrap() - after["iat"].as_i64().unwrap(),
+        120
+    );
+    let token = refreshed.body["access_token"].as_str().unwrap();
+    let userinfo = "/realms/acme/protocol/openid-connect/userinfo";
+    let shown = send(bearer(token).get(world.app.url(userinfo))).await;
+    assert_eq!(shown.status, 200, "{}", shown.text);
+    assert_eq!(shown.body["department"], "42");
+    // An email only the directory states is not a verified one.
+    assert_ne!(shown.body["email_verified"], true);
+
+    // The claim says administrator; the server does not.
+    assert_eq!(
+        after["resource_access"]["realm-management"]["roles"],
+        json!(["realm-admin"])
+    );
+    let users = world.app.url("/admin/realms/acme/users");
+    let refused = send(bearer(token).get(users)).await;
+    assert!([401, 403].contains(&refused.status), "{}", refused.text);
     world.done().await;
 }

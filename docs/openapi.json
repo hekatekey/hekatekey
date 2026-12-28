@@ -14628,6 +14628,14 @@
             "format": "int64",
             "description": "How long a link in an email the user asked for is good (60 to 86400\nseconds).",
             "default": null
+          },
+          "verifyEmail": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether members with an unverified account email must verify it before\nsigning in to this organization (default `false`; Keycloak's\n`verifyEmail`).",
+            "default": null
           }
         },
         "additionalProperties": false

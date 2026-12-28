@@ -9,12 +9,13 @@
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use super::{flag, Refusal};
+use super::{flag, mapper, Refusal};
 use crate::keycloak_client::{
     apply_attributes, attributes_of, post_logout_uris, set_grant, PKCE_METHOD,
     POST_LOGOUT_REDIRECT_URIS,
 };
 use crate::keycloak_realm::{self, client_lifetimes};
+use crate::keycloak_storage::{ClientScopeRow, TokenConfiguration};
 use crate::oauth_client::{
     OAuthClient, TokenEndpointAuthMethod, GRANT_AUTHORIZATION_CODE, GRANT_CLIENT_CREDENTIALS,
     GRANT_PASSWORD, GRANT_REFRESH_TOKEN,
@@ -125,7 +126,8 @@ fn frontchannel_logout(metadata: &Map<String, Value>, extras: &Map<String, Value
         .unwrap_or_else(|| metadata.contains_key("frontchannel_logout_uri"))
 }
 
-/// A ClientRepresentation.
+/// A ClientRepresentation, but for what its tokens are made from
+/// ([`show_token_settings`]).
 pub fn representation(
     client: &OAuthClient,
     keycloak_id: &str,
@@ -164,14 +166,11 @@ pub fn representation(
         "serviceAccountsEnabled": grants.iter().any(|g| g == GRANT_CLIENT_CREDENTIALS),
         "consentRequired": !policy.first_party,
         "frontchannelLogout": frontchannel_logout(&metadata, extras),
-        "fullScopeAllowed": extras.get("fullScopeAllowed").cloned().unwrap_or(Value::Bool(true)),
         "alwaysDisplayInConsole": extras.get("alwaysDisplayInConsole").cloned().unwrap_or(Value::Bool(false)),
         "surrogateAuthRequired": extras.get("surrogateAuthRequired").cloned().unwrap_or(Value::Bool(false)),
         "nodeReRegistrationTimeout": -1,
         "notBefore": 0,
         "attributes": attributes,
-        "defaultClientScopes": [],
-        "optionalClientScopes": [],
         "access": { "view": true, "configure": true, "manage": true }
     });
     if let Some(name) = metadata.get("client_name") {
@@ -183,6 +182,51 @@ pub fn representation(
         }
     }
     value
+}
+
+/// Add to a representation what the client's tokens are made from.
+pub fn show_token_settings(representation: &mut Value, tokens: &TokenConfiguration) {
+    let names = |optional: bool| -> Vec<&str> {
+        let scopes = tokens.scopes.iter().filter(|s| s.optional == optional);
+        scopes.map(|s| s.name.as_str()).collect()
+    };
+    representation["fullScopeAllowed"] = json!(!tokens.restricted);
+    representation["defaultClientScopes"] = json!(names(false));
+    representation["optionalClientScopes"] = json!(names(true));
+    mapper::show(representation, &tokens.mappers);
+}
+
+/// The `defaultClientScopes` and `optionalClientScopes` a representation
+/// gives, among those of the realm, as `(scope_id, optional)`; `None` when it
+/// gives neither. One list alone empties the other, and a scope in both is a
+/// default one (`RepresentationToModel.updateClientScopes`).
+pub fn given_scopes(
+    body: &Map<String, Value>,
+    realm: &[ClientScopeRow],
+) -> Result<Option<Vec<(Uuid, bool)>>, Refusal> {
+    let mut links: Vec<(Uuid, bool)> = Vec::new();
+    let mut given = false;
+    for (key, optional) in [
+        ("defaultClientScopes", false),
+        ("optionalClientScopes", true),
+    ] {
+        let Some(names) = body.get(key).filter(|names| !names.is_null()) else {
+            continue;
+        };
+        given = true;
+        for name in names.as_array().into_iter().flatten() {
+            let scope = realm
+                .iter()
+                .find(|s| Some(s.name.as_str()) == name.as_str())
+                .ok_or_else(|| {
+                    Refusal::invalid(format!("{key}: the realm has no client scope {name}"))
+                })?;
+            if !links.iter().any(|(id, _)| *id == scope.scope_id) {
+                links.push((scope.scope_id, optional));
+            }
+        }
+    }
+    Ok(given.then_some(links))
 }
 
 /// What a client is made of, across the places it is stored.
@@ -210,6 +254,17 @@ impl ClientParts {
             },
         }
     }
+}
+
+/// The client a representation creates. One that asks for consent starts
+/// without the full scope (`RepresentationToModel.createClient`).
+pub fn create(body: &Map<String, Value>, base: ClientParts) -> Result<ClientParts, Refusal> {
+    let mut parts = apply(body, base)?;
+    if flag(body, "consentRequired") == Some(true) {
+        let full = parts.extras.entry("fullScopeAllowed");
+        full.or_insert(Value::Bool(false));
+    }
+    Ok(parts)
 }
 
 /// A client's sessions are within the realm's, in the words of Keycloak's
@@ -412,6 +467,9 @@ pub fn apply(body: &Map<String, Value>, base: ClientParts) -> Result<ClientParts
         policy.web_origins = origins(raw).map_err(Refusal::invalid)?;
     }
 
+    if (body.get("fullScopeAllowed")).is_some_and(|full| !full.is_null() && !full.is_boolean()) {
+        return Err(Refusal::invalid("fullScopeAllowed is true or false"));
+    }
     let extras = kept_fields(body, attributes, &metadata, extras);
     Ok(ClientParts {
         metadata,
@@ -574,6 +632,43 @@ mod tests {
     }
 
     #[test]
+    fn a_client_that_asks_for_consent_starts_without_the_full_scope() {
+        for (body, full) in [
+            (json!({}), None),
+            (json!({ "consentRequired": true }), Some(false)),
+            (
+                json!({ "consentRequired": true, "fullScopeAllowed": true }),
+                Some(true),
+            ),
+        ] {
+            let parts = create(body.as_object().unwrap(), ClientParts::new(false)).unwrap();
+            assert_eq!(flag(&parts.extras, "fullScopeAllowed"), full, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_clients_scopes_are_the_realms() {
+        let scope = |name: &str| ClientScopeRow {
+            scope_id: Uuid::new_v4(),
+            name: name.into(),
+            representation: json!({}),
+        };
+        let realm = [scope("a"), scope("b")];
+        let given = |body: Value| given_scopes(body.as_object().unwrap(), &realm);
+        let (a, b) = (realm[0].scope_id, realm[1].scope_id);
+        assert_eq!(given(json!({ "defaultClientScopes": null })), Ok(None));
+        assert_eq!(
+            given(json!({ "optionalClientScopes": [] })),
+            Ok(Some(vec![]))
+        );
+        assert_eq!(
+            given(json!({ "defaultClientScopes": ["a"], "optionalClientScopes": ["b", "a"] })),
+            Ok(Some(vec![(a, false), (b, true)]))
+        );
+        assert!(given(json!({ "defaultClientScopes": ["c"] })).is_err());
+    }
+
+    #[test]
     fn what_a_client_cannot_be_is_refused() {
         for (body, supported) in [
             (json!({ "implicitFlowEnabled": true }), true),
@@ -586,6 +681,7 @@ mod tests {
             (json!({ "webOrigins": ["*"] }), true),
             (json!({ "clientAuthenticatorType": "mine" }), true),
             (json!({ "standardFlowEnabled": false }), true),
+            (json!({ "fullScopeAllowed": "false" }), true),
         ] {
             let refused = asked(body.clone(), ClientParts::new(false)).unwrap_err();
             let invalid = matches!(refused, Refusal::Invalid(_));

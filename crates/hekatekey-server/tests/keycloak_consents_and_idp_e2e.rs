@@ -37,6 +37,8 @@ async fn make_kc_client(
                 "serviceAccountsEnabled": service_account,
                 "redirectUris": [REDIRECT],
                 "consentRequired": true,
+                // Asking for consent leaves the roles out by default.
+                "fullScopeAllowed": true,
             })),
     )
     .await;

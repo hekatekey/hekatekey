@@ -1600,6 +1600,45 @@ async fn an_evaluation_has_the_scopes_the_members_role_holds() {
     db.cleanup().await;
 }
 
+/// The token of a client without the full scope has only the roles in its
+/// scope, and so has the evaluation for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_evaluation_has_only_the_roles_in_the_clients_scope() {
+    let (app, db, _) = setup!("kc_authz_full_scope");
+    let acme = acme(&app).await;
+    let (server, ana, _) = library(&acme).await;
+    let stored = json!({ "name": "stored", "type": "role", "fetchRoles": true,
+                         "roles": [{ "id": "librarian" }] });
+    acme.add(&format!("{server}/policy/role"), stored).await;
+    let shed = json!({ "name": "Shed" });
+    let shed = acme.add(&format!("{server}/resource"), shed).await;
+    let open = json!({ "name": "open", "resources": [shed["_id"]], "policies": ["stored"] });
+    let permission = format!("{server}/permission/resource");
+    acme.add(&permission, open).await;
+    let asked = |resource: Value| json!({ "userId": ana, "resources": [resource] });
+    let read = asked(json!({ "name": "Book", "scopes": [{ "name": "read" }] }));
+    assert_eq!(acme.evaluate(&server, read.clone()).await.0, "PERMIT");
+
+    let client = server.strip_suffix("/authz/resource-server").unwrap();
+    let mut shown = acme.get(client).await.body;
+    shown["fullScopeAllowed"] = json!(false);
+    let changed = acme.put(client, shown).await;
+    assert_eq!(changed.status, 204, "{}", changed.text);
+    let (status, answer) = acme.evaluate(&server, read.clone()).await;
+    assert_eq!(status, "DENY", "{answer}");
+    // A policy that fetches the roles reads those the user holds.
+    let fetched = asked(json!({ "name": "Shed" }));
+    let (status, answer) = acme.evaluate(&server, fetched).await;
+    assert_eq!(status, "PERMIT", "{answer}");
+
+    let role = acme.get("/roles/librarian").await.body;
+    let mappings = format!("{client}/scope-mappings/realm");
+    assert_eq!(acme.post(&mappings, json!([role])).await.status, 204);
+    let (status, answer) = acme.evaluate(&server, read).await;
+    assert_eq!(status, "PERMIT", "{answer}");
+    db.cleanup().await;
+}
+
 /// What an evaluation reads is limited, also when it asks for little of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_evaluation_reads_only_so_many_scopes_of_resources() {

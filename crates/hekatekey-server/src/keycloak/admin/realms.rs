@@ -146,7 +146,8 @@ const LIFETIMES: [Lifetime; 6] = [
 const ACCESS_TOKEN_LIFESPAN: &str = "accessTokenLifespan";
 
 /// How users sign in, from the settings (see [`sign_in`]).
-const SIGN_IN: [&str; 3] = [
+const SIGN_IN: [&str; 4] = [
+    "verifyEmail",
     "loginWithEmailAllowed",
     "registrationEmailAsUsername",
     "duplicateEmailsAllowed",
@@ -459,6 +460,9 @@ fn changed_settings(
     ) {
         settings.registration_email_as_username = Some(email);
     }
+    if let Some(verify) = changed(switches.verify_email, in_force.verify_email) {
+        settings.verify_email = Some(verify);
+    }
     if settings != *before {
         if !admin.operator {
             return Err(KcError::forbidden());
@@ -471,6 +475,7 @@ fn changed_settings(
 }
 
 struct SignInSwitches {
+    verify_email: Option<bool>,
     login_with_email_allowed: Option<bool>,
     registration_email_as_username: Option<bool>,
 }
@@ -490,6 +495,7 @@ fn sign_in_switches(body: &Map<String, Value>) -> KcResult<SignInSwitches> {
         ));
     }
     Ok(SignInSwitches {
+        verify_email: switch("verifyEmail")?,
         login_with_email_allowed: switch("loginWithEmailAllowed")?,
         registration_email_as_username: switch("registrationEmailAsUsername")?,
     })
@@ -585,6 +591,7 @@ fn lifetimes(
 }
 
 fn sign_in(realm: &mut Value, settings: &EffectiveSettings) {
+    realm["verifyEmail"] = json!(settings.verify_email);
     realm["loginWithEmailAllowed"] = json!(settings.login_with_email_allowed);
     realm["registrationEmailAsUsername"] = json!(settings.registration_email_as_username);
     realm["duplicateEmailsAllowed"] = json!(false);

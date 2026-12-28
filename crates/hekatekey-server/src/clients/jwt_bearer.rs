@@ -65,6 +65,8 @@
 //!
 //! Any problem with the assertion is `invalid_grant` (RFC 7523 §3.1).
 
+use std::sync::Arc;
+
 use axum::http::StatusCode;
 use axum::response::Response;
 use chrono::{Duration, Utc};
@@ -78,6 +80,7 @@ use hekatekey_identity::oauth_client::{
     client_subject_uuid, OAuthClient, TokenEndpointAuthMethod, GRANT_AUTHORIZATION_CODE,
     GRANT_CLIENT_CREDENTIALS, GRANT_JWT_BEARER, GRANT_PASSWORD, GRANT_REFRESH_TOKEN,
 };
+use hekatekey_identity::protocol_mapper::SignIn;
 use hekatekey_identity::refresh::{
     family_absolute_expiry, generate_refresh_token, hash_refresh_token, next_idle_expiry,
     NewRefreshFamily,
@@ -100,6 +103,7 @@ use crate::auth::token_routes::{
     org_config, role_scopes, token_response, token_type_of, ClaimExtras, OAuthError, TokenConfig,
     TokenRequest, TokenResponse,
 };
+use crate::keycloak::claims::{service_account_notes, RealmContext, Source};
 use crate::state::HekatekeyState;
 use hekatekey_resource::dpop::VerifiedProof;
 
@@ -294,6 +298,32 @@ pub(crate) async fn oauth_client_grant(
     }
 }
 
+/// The scopes of a request without a user at hand, in a realm: the client
+/// scopes asked for and the default ones, and the API scopes asked for
+/// among `api` (all of them when none is asked for). `None` outside a realm.
+async fn realm_scopes(
+    client: &AuthenticatedClient,
+    raw: Option<&str>,
+    api: &ScopeSet,
+) -> Result<Option<Vec<String>>, OAuthError> {
+    let asked: Vec<String> = match raw {
+        None => api.to_stored(),
+        Some(raw) => raw.split_ascii_whitespace().map(str::to_string).collect(),
+    };
+    crate::keycloak::claims::requested_scopes(&client.client.client_id, &asked, |name| {
+        api.allows(name)
+    })
+    .await
+    .map_err(|e| OAuthError::server("the client's scopes", e))?
+    .transpose()
+    .map_err(|name| {
+        OAuthError::invalid_scope(format!(
+            "the scope `{}` is not available to this client",
+            crate::oauth::authorize::sanitize_description(&name)
+        ))
+    })
+}
+
 /// The OpenID Connect scopes a client may ask for its own token, without
 /// registering them: they release nothing but its service account's name.
 const SERVICE_ACCOUNT_SCOPES: [&str; 3] = ["openid", "profile", "email"];
@@ -323,9 +353,11 @@ async fn client_credentials(
         .scopes()
         .clone();
     let granted = registered_scopes(&client.client).intersect(&catalog);
-    let scopes = match request.scope.as_deref() {
-        None => granted,
-        Some(raw) => {
+    let in_realm = realm_scopes(client, request.scope.as_deref(), &granted).await?;
+    let scopes = match (&in_realm, request.scope.as_deref()) {
+        (Some(names), _) => ScopeSet::from_stored(names),
+        (None, None) => granted,
+        (None, Some(raw)) => {
             let requested = parse_scope_string(raw)
                 .filter(|scopes| !scopes.is_empty())
                 .ok_or_else(|| OAuthError::invalid_scope("malformed or empty scope"))?;
@@ -359,14 +391,22 @@ async fn client_credentials(
         || client_subject_uuid(&client.client.client_id),
         |account| account.user_id,
     );
-    let realm_claims = match crate::keycloak::current() {
-        Some(_) => crate::keycloak::claims::service_account_claims(
-            &client.client.client_id,
-            client_ctx.ip_string(),
-        )
-        .await
-        .map_err(|e| OAuthError::server("the service account's claims", e))?,
-        None => serde_json::Map::new(),
+    let realm = match crate::keycloak::current() {
+        Some(realm) => {
+            let source = Source::load(&realm, &client.client.client_id, Some(subject))
+                .await
+                .map_err(|e| OAuthError::server("the client's scopes", e))?;
+            RealmContext {
+                sign_in: SignIn {
+                    notes: service_account_notes(&source, client_ctx.ip_string()),
+                    ..SignIn::default()
+                },
+                source: Some(Arc::new(source)),
+                requested: in_realm,
+                ..RealmContext::default()
+            }
+        }
+        None => RealmContext::default(),
     };
     let openid = scopes.allows("openid");
     let audience = crate::auth::token_routes::requested_audience(
@@ -400,7 +440,7 @@ async fn client_credentials(
                 cnf_jkt: proof.map(|p| p.jkt.clone()),
                 cnf_x5t: client.certificate_binding_with(proof.is_some()),
                 audience: Some(audience),
-                realm_claims,
+                realm: realm.clone(),
                 ..ClaimExtras::default()
             },
         )
@@ -414,6 +454,11 @@ async fn client_credentials(
                 &config,
                 &claims,
                 &access_token,
+                realm
+                    .source
+                    .as_deref()
+                    .zip(realm.requested.as_deref())
+                    .map(|(source, scopes)| (source, scopes, realm.sign_in.clone())),
             )
             .await?,
         )
@@ -636,7 +681,7 @@ async fn jwt_bearer(
     {
         return Err(OAuthError::invalid_grant("the account is locked"));
     }
-    let demands = required_actions::demands(state, org_id, user_id)
+    let demands = required_actions::demands(state, org_id, user_id, &[])
         .await
         .map_err(|_| OAuthError::server("reading required actions", "lookup failed"))?;
     if !demands.asked.is_empty() {
@@ -670,19 +715,25 @@ async fn jwt_bearer(
         ),
     };
     let requested = request.scope.as_deref().or(grant.scope.as_deref());
-    let scopes = match requested {
-        None => granted,
-        Some(raw) => {
+    if let Some(vouched) = vouched {
+        // In a realm too, where the names include client scopes.
+        let named = requested.unwrap_or_default().split_ascii_whitespace();
+        if named.into_iter().any(|name| !vouched.allows(name)) {
+            return Err(OAuthError::invalid_scope(
+                "the requested scope exceeds the assertion's `scope`",
+            ));
+        }
+    }
+    let in_realm = realm_scopes(client, requested, &granted).await?;
+    let scopes = match (&in_realm, requested) {
+        (Some(names), _) => ScopeSet::from_stored(names),
+        (None, None) => granted,
+        (None, Some(raw)) => {
             let requested = parse_scope_string(raw)
                 .ok_or_else(|| OAuthError::invalid_scope("malformed scope"))?;
             if !requested.is_subset_of(&granted) {
                 return Err(OAuthError::invalid_scope(
                     "the requested scope exceeds what the user and client may hold",
-                ));
-            }
-            if vouched.is_some_and(|vouched| !requested.is_subset_of(&vouched)) {
-                return Err(OAuthError::invalid_scope(
-                    "the requested scope exceeds the assertion's `scope`",
                 ));
             }
             requested
@@ -781,6 +832,10 @@ async fn jwt_bearer(
                 cnf_jkt: proof.map(|p| p.jkt.clone()),
                 cnf_x5t: client.certificate_binding_with(proof.is_some()),
                 audience: Some(audience),
+                realm: RealmContext {
+                    requested: in_realm,
+                    ..RealmContext::default()
+                },
                 ..ClaimExtras::default()
             },
         )

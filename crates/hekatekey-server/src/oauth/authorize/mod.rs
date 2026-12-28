@@ -52,7 +52,8 @@ use hekatekey_identity::oauth_client::{
     ClientType, OAuthClient, GRANT_AUTHORIZATION_CODE, GRANT_REFRESH_TOKEN,
 };
 use hekatekey_identity::oidc::{
-    acr_for, acr_level, verify_id_token_hint, ClaimsRequest, ACR_TWO_FACTOR, OPENID_SCOPES,
+    acr_for, acr_level, asking_for_auth_time, verify_id_token_hint, ClaimsRequest, ACR_TWO_FACTOR,
+    OPENID_SCOPES,
 };
 use hekatekey_identity::required_actions::RequiredAction;
 use serde::{Deserialize, Serialize};
@@ -64,7 +65,7 @@ use super::params::Params;
 use super::resources::ClientPolicy;
 use crate::auth::evidence::{Evidence, Held};
 use crate::auth::login_hardening::{self, ClientContext};
-use crate::auth::required_actions::outstanding;
+use crate::auth::required_actions::demands;
 use crate::auth::routes::{try_start_session, SignedIn};
 use crate::auth::token_routes::{member_in_good_standing, token_config, within_role, TokenConfig};
 use crate::auth::HekatekeyState;

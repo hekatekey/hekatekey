@@ -45,6 +45,12 @@ pub trait Mailer: Send + Sync {
     /// provider accepted it, not that it reached an inbox. An error must
     /// not embed the message body (see this module's doc comment).
     async fn send(&self, message: &EmailMessage) -> Result<(), Error>;
+
+    /// Whether what it accepts goes to someone. A page that waits for a
+    /// message says so when it does not.
+    fn delivers(&self) -> bool {
+        true
+    }
 }
 
 /// Development mailer: writes to the `tracing` log instead of sending.
@@ -72,6 +78,10 @@ impl Mailer for LogMailer {
         );
         Ok(())
     }
+
+    fn delivers(&self) -> bool {
+        false
+    }
 }
 
 /// A mailer that accepts and drops everything — for a deployment that has
@@ -83,6 +93,10 @@ pub struct NoopMailer;
 impl Mailer for NoopMailer {
     async fn send(&self, _message: &EmailMessage) -> Result<(), Error> {
         Ok(())
+    }
+
+    fn delivers(&self) -> bool {
+        false
     }
 }
 
@@ -134,6 +148,33 @@ pub fn password_reset_email(to: &str, link: &str, ttl_minutes: i64) -> EmailMess
     EmailMessage {
         to: to.to_string(),
         subject: "Reset your password".to_string(),
+        text_body,
+        html_body: Some(html_body),
+    }
+}
+
+/// The link with which an administrator gives an account its first password.
+pub fn first_password_email(
+    to: &str,
+    organization_name: &str,
+    link: &str,
+    ttl_minutes: i64,
+) -> EmailMessage {
+    let text_body = format!(
+        "{organization_name} has an account for you.\n\n\
+         Choose its password here:\n{link}\n\n\
+         This link works once and expires in {ttl_minutes} minutes."
+    );
+    let html_body = format!(
+        "<p>{} has an account for you.</p>\
+         <p><a href=\"{}\">Choose its password</a></p>\
+         <p>This link works once and expires in {ttl_minutes} minutes.</p>",
+        html_escape(organization_name),
+        html_escape(link)
+    );
+    EmailMessage {
+        to: to.to_string(),
+        subject: "Choose the password of your account".to_string(),
         text_body,
         html_body: Some(html_body),
     }

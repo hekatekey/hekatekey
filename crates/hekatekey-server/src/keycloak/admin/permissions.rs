@@ -24,9 +24,11 @@ use hekatekey_identity::keycloak_admin_roles::{
 };
 use hekatekey_identity::keycloak_storage::RoleHolder;
 use hekatekey_identity::oauth_client::OAuthClient;
+use hekatekey_identity::protocol_mapper::ProtocolMapper;
 use hekatekey_identity::role::Role;
 use uuid::Uuid;
 
+use super::scope_mappings::client_scope;
 use super::{db, Admin, KcError, KcResult, Realm, ADMIN_SCOPE};
 use crate::{HekatekeyState, Principal};
 
@@ -109,11 +111,26 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         | "/default-default-client-scopes/{id}"
         | "/default-optional-client-scopes"
         | "/default-optional-client-scopes/{id}" => either(&[READ_CLIENTS], &[&[ManageRealm]]),
+        // Changing what tokens say takes the realm's administration too
+        // (`ProtocolMappersResource.requireManageProtocolMappers`;
+        // `Admin::check_token_settings`).
         "/clients/{id}/default-client-scopes"
         | "/clients/{id}/default-client-scopes/{scope}"
         | "/clients/{id}/optional-client-scopes"
         | "/clients/{id}/optional-client-scopes/{scope}" => {
-            either(&[READ_CLIENTS], &[&[ManageClients]])
+            either(&[READ_CLIENTS], &[&[ManageClients], &[ManageRealm]])
+        }
+        _ if route.starts_with("/clients/{id}/scope-mappings")
+            || route.starts_with("/client-scopes/{id}/scope-mappings") =>
+        {
+            either(&[READ_CLIENTS], &[&[ManageClients], &[ManageRealm]])
+        }
+        // An example token is about a user, whom the handler asks about.
+        _ if route.starts_with("/clients/{id}/evaluate-scopes/") => Need::Each(&[READ_CLIENTS]),
+        _ if route.starts_with("/clients/{id}/protocol-mappers/")
+            || route.starts_with("/client-scopes/{id}/protocol-mappers/") =>
+        {
+            either(&[READ_CLIENTS], &[&[ManageClients], &[ManageRealm]])
         }
         // users
         "/authentication/required-actions"
@@ -242,13 +259,16 @@ fn exceeds() -> KcError {
 impl Admin {
     /// What `principal` holds in its own organization. A user's token issued
     /// to an application (`delegated`) carries none of their admin roles:
-    /// signing in to an application is not handing it the realm.
+    /// signing in to an application is not handing it the realm, whatever
+    /// roles are mapped to the application's scope. A service account's roles
+    /// are bound by its client's scope.
     pub(super) async fn access_of(
         state: &HekatekeyState,
         principal: &Principal,
         operator: bool,
         delegated: bool,
     ) -> KcResult<Access> {
+        let org_id = principal.org_id();
         let subject = match principal {
             _ if operator => return Ok(Access::Full),
             Principal::User { role, .. } if role.can_manage() && !delegated => {
@@ -259,9 +279,13 @@ impl Admin {
             Principal::ApiKey { client_id, .. } => *client_id,
             _ => return Ok(Access::Limited(AdminRoles::default())),
         };
-        Ok(Access::Limited(
-            admin_roles(state, principal.org_id(), subject).await?,
-        ))
+        let mut held = state.keycloak().effective_roles(org_id, subject).await?;
+        if let Some(account) = state.keycloak().service_account(org_id, subject).await? {
+            if let Some(scope) = client_scope(state, org_id, &account.client_id).await? {
+                held.retain(|role| scope.contains(role));
+            }
+        }
+        Ok(Access::Limited(AdminRoles::among(org_id, &held)))
     }
 
     /// Whether the caller holds only `realm-management` roles, not full organization administration.
@@ -317,6 +341,39 @@ impl Admin {
             Access::Limited(held) if held.covers(&AdminRoles::among(realm.org_id, roles)) => Ok(()),
             Access::Limited(_) => Err(exceeds()),
         }
+    }
+
+    /// Refuse to change what tokens say to a caller who does not administer
+    /// the realm: every reader of a token believes it. That is protocol
+    /// mappers, the client scopes of a client and whether it has the full
+    /// scope; every route that writes one asks here. Keycloak's allowlist of
+    /// mappers for such callers
+    /// (`ALLOWED_PROTOCOL_MAPPER_TYPES_FOR_CLIENT_ADMINISTRATORS`) is empty
+    /// unless set, and is not kept here.
+    pub(super) fn check_token_settings(&self, changed: bool) -> KcResult<()> {
+        if changed && !self.holds(&[ManageRealm]) {
+            return Err(KcError::forbidden());
+        }
+        Ok(())
+    }
+
+    /// [`Self::check_token_settings`] for protocol mappers `from` that
+    /// become `to`.
+    pub(super) fn check_mappers(
+        &self,
+        from: &[ProtocolMapper],
+        to: &[ProtocolMapper],
+    ) -> KcResult<()> {
+        let within = |mappers: &[ProtocolMapper], others: &[ProtocolMapper]| {
+            mappers.iter().all(|m| {
+                let m = m.effective();
+                others
+                    .iter()
+                    .map(ProtocolMapper::effective)
+                    .any(|other| ProtocolMapper { id: m.id, ..other } == m)
+            })
+        };
+        self.check_token_settings(!(within(from, to) && within(to, from)))
     }
 
     /// Refuse what only a full administrator may do.

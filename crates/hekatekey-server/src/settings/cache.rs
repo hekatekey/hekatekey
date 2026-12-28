@@ -98,6 +98,7 @@ impl GlobalSettings {
             languages: Languages::default(),
             brute_force: None,
             registration_email_as_username: false,
+            verify_email: false,
             logout: self.logout.to_effective(),
             password_policy: PasswordPolicy {
                 min_length: self.password_policy.min_length,
@@ -334,6 +335,9 @@ impl OrganizationSettings {
         if let Some(email) = self.registration_email_as_username {
             effective.registration_email_as_username = email;
         }
+        if let Some(verify) = self.verify_email {
+            effective.verify_email = verify;
+        }
         effective
     }
 }
@@ -387,10 +391,12 @@ pub struct EffectiveSettings {
     /// an administrator sent.
     pub user_link_ttl: Duration,
     pub admin_link_ttl: Duration,
-    /// Whether an organization's members sign in to it with their email, and
-    /// whether that is their user name (per organization only).
+    /// Whether an organization's members sign in to it with their email,
+    /// whether that is their user name, and whether their email must be
+    /// verified before signing in (per organization only).
     pub login_with_email_allowed: bool,
     pub registration_email_as_username: bool,
+    pub verify_email: bool,
     /// OpenID Connect logout (deployment-wide).
     pub logout: crate::logout::settings::LogoutSettings,
     /// NIST SP 800-63B-4 password length and breached-password policy.

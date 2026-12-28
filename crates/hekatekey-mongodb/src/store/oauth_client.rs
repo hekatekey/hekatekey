@@ -6,6 +6,7 @@ use chrono::{DateTime, Duration, Utc};
 use futures_util::future::try_join;
 use futures_util::TryStreamExt;
 use hekatekey_core::Error;
+use hekatekey_identity::authorization_services::NEEDS_CONFIDENTIAL;
 use hekatekey_identity::oauth_client::{
     ClientMetadata, ClientSource, NewOAuthClient, OAuthClient, OAuthClientStore,
 };
@@ -14,12 +15,13 @@ use hekatekey_identity::storage::OAuthClientStorage;
 use mongodb::bson::{doc, Bson, Document};
 use uuid::Uuid;
 
+use super::authorization_services;
 use super::keycloak;
 use super::oidc::redirect_origins_of;
-use super::org::no_org;
+use super::org::{authorization_changed, no_org};
 use super::signing_key::{sealed_document, sealed_from};
 use super::{
-    in_live_org, AGENTS, EPHEMERAL, KEPT, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES,
+    in_live_org, AGENTS, AUTHZ_SERVERS, EPHEMERAL, KEPT, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES,
     OAUTH_CLIENT_SECRETS, ORGANIZATIONS,
 };
 use crate::db::{db_error, micros, Db};
@@ -60,7 +62,7 @@ fn client_from(document: &Document) -> Result<OAuthClient, Error> {
     })
 }
 
-fn secret_document(
+pub(super) fn secret_document(
     client_id: &str,
     hash: &str,
     sealed: Option<&SealedPrivateKey>,
@@ -100,23 +102,29 @@ pub(crate) fn deleted_client_key(client_id: &str) -> String {
 }
 
 /// Delete a client with its credentials and its agent; with `unused_since`,
-/// only if it was last used before. Returns whether it did. Every other write
-/// to any of these also writes to the client, and so conflicts with this.
-async fn delete_client(
+/// only if it was last used before. Returns whether it did and any follow-up
+/// cleanup job for its authorization server. Every other write to any of these
+/// also writes to the client, and so conflicts with this.
+pub(super) async fn delete_client(
     tx: &mut Tx,
     client_id: &str,
     unused_since: Option<DateTime<Utc>>,
-) -> Result<bool, TxError> {
+) -> Result<(bool, Option<Pending>), TxError> {
     let own = doc! { "_id": client_id };
     let Some(client) = tx.find(OAUTH_CLIENTS, own.clone()).await? else {
-        return Ok(false);
+        return Ok((false, None));
     };
     if let Some(since) = unused_since {
         if client.at("idle_since")? >= since {
-            return Ok(false);
+            return Ok((false, None));
         }
     }
     let org_id = client.uuid("org_id")?;
+    match authorization_changed(tx, org_id).await {
+        Ok(()) => {}
+        Err(TxError::Answer(e)) if e.is_not_found() => {}
+        Err(e) => return Err(e),
+    }
     let org = org_id.to_string();
     name_value(&[&org, client_id])
         .release(tx, client_id)
@@ -130,6 +138,7 @@ async fn delete_client(
         registration_value(&[&token]).release(tx, client_id).await?;
     }
     keycloak::delete_client_data(tx, org_id, client_id).await?;
+    let authz_job = authorization_services::delete_for_client(tx, client_id).await?;
     for collection in [
         OAUTH_CLIENT_SECRETS,
         OAUTH_CLIENT_POLICIES,
@@ -149,7 +158,7 @@ async fn delete_client(
         },
     )
     .await?;
-    Ok(true)
+    Ok((true, authz_job))
 }
 
 /// Up to [`FOUND`] ids of clients with `filter`.
@@ -174,13 +183,20 @@ pub(crate) async fn delete_clients(db: &Db, org_id: Uuid, work: &Pending) -> Res
             return Ok(());
         }
         for clients in found.chunks(DELETED) {
-            transaction!(db, |tx| {
+            let jobs = transaction!(db, |tx| {
                 work.require(tx).await?;
+                let mut jobs = Vec::new();
                 for client_id in clients {
-                    delete_client(tx, client_id, None).await?;
+                    if let (_, Some(job)) = delete_client(tx, client_id, None).await? {
+                        jobs.push(job);
+                    }
                 }
-                Ok(())
+                Ok(jobs)
             })?;
+            for job in jobs {
+                // Boxed: this function is itself called from `Pending::run`.
+                Box::pin(job.start(db)).await;
+            }
         }
     }
 }
@@ -197,6 +213,7 @@ pub(super) async fn create_client(
     let document = doc! {
         "_id": client_id,
         "org_id": uuid(new.org_id),
+        "instance_id": uuid(Uuid::new_v4()),
         "metadata": json(&new.metadata)?,
         "redirect_origins": redirect_origins_of(&new.metadata.redirect_uris),
         "source": match new.source {
@@ -349,11 +366,12 @@ impl OAuthClientStore for MongoOAuthClientStore {
     ) -> Result<OAuthClient, Error> {
         let encoded = json(metadata)?;
         let redirect_origins = redirect_origins_of(&metadata.redirect_uris);
+        let can_be_resource_server = metadata.can_be_resource_server();
         let keeps_service_account = metadata
             .grant_types()
             .iter()
             .any(|grant| grant == "client_credentials");
-        if keeps_service_account {
+        if keeps_service_account && can_be_resource_server {
             return self
                 .set(
                     client_id,
@@ -369,6 +387,14 @@ impl OAuthClientStore for MongoOAuthClientStore {
             if !tx.touch(ORGANIZATIONS, uuid(org_id)).await? {
                 return Err(no_client(client_id).into());
             }
+            if !can_be_resource_server
+                && tx
+                    .find(AUTHZ_SERVERS, doc! { "_id": client_id })
+                    .await?
+                    .is_some()
+            {
+                return Err(Error::bad_request(NEEDS_CONFIDENTIAL).into());
+            }
             let updated_at = micros(now());
             tx.update(
                 OAUTH_CLIENTS,
@@ -382,7 +408,9 @@ impl OAuthClientStore for MongoOAuthClientStore {
                 },
             )
             .await?;
-            keycloak::delete_client_service_account(tx, org_id, client_id).await?;
+            if !keeps_service_account {
+                keycloak::delete_client_service_account(tx, org_id, client_id).await?;
+            }
             client.insert("metadata", &encoded);
             client.insert("redirect_origins", &redirect_origins);
             client.insert("updated_at", updated_at);
@@ -506,7 +534,12 @@ impl OAuthClientStore for MongoOAuthClientStore {
         if self.find(client_id).await?.is_none() {
             return Ok(false);
         }
-        transaction!(&self.db, |tx| { delete_client(tx, client_id, None).await })
+        let (deleted, job) =
+            transaction!(&self.db, |tx| { delete_client(tx, client_id, None).await })?;
+        if let Some(job) = job {
+            job.start(&self.db).await;
+        }
+        Ok(deleted)
     }
 
     /// At most once a minute per client: this runs on every token request.
@@ -541,14 +574,22 @@ impl OAuthClientStore for MongoOAuthClientStore {
                 return Ok(purged);
             }
             for clients in found.chunks(DELETED) {
-                purged += transaction!(&self.db, |tx| {
+                let (deleted, jobs) = transaction!(&self.db, |tx| {
                     let mut deleted = 0;
+                    let mut jobs = Vec::new();
                     for client_id in clients {
-                        let gone = delete_client(tx, client_id, Some(unused_since)).await?;
+                        let (gone, job) = delete_client(tx, client_id, Some(unused_since)).await?;
                         deleted += u64::from(gone);
+                        if let Some(job) = job {
+                            jobs.push(job);
+                        }
                     }
-                    Ok(deleted)
+                    Ok((deleted, jobs))
                 })?;
+                purged += deleted;
+                for job in jobs {
+                    job.start(&self.db).await;
+                }
             }
         }
     }

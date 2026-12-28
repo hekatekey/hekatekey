@@ -41,7 +41,12 @@ async fn on_record(world: &World) -> Vec<String> {
 }
 
 async fn enable(world: &World, on: bool) {
-    let set = world.set_client(json!({ "directAccessGrantsEnabled": on }));
+    let set = world.set_client(json!({
+        "directAccessGrantsEnabled": on, "protocolMappers": [{
+            "name": "amr", "protocol": "openid-connect", "protocolMapper": "oidc-amr-mapper",
+            "config": { "id.token.claim": "true" }
+        }]
+    }));
     let set = set.await;
     assert_eq!(set.status, 204, "{}", set.text);
     let path = format!("/clients/{}", world.client);
@@ -212,6 +217,10 @@ async fn what_is_wrong_is_answered_as_keycloak_does() {
         "invalid_grant",
         "Account is not fully set up",
     );
+    // The administrator's own password is that one: no new token until then.
+    world
+        .sql("UPDATE hekatekey_credentials SET updated_at = now()")
+        .await;
     world.set(json!({ "passwordPolicy": "" })).await;
 
     // Disabled in the realm is no longer of the realm; disabled everywhere
@@ -507,8 +516,8 @@ async fn its_api_scopes_are_those_the_members_role_holds() {
         .await;
     let tokens = grant(&world, EMAIL, PASSWORD, &[("scope", scope)]).await;
     assert_eq!(tokens.status, 200, "{}", tokens.text);
-    assert_eq!(tokens.body["scope"], "openid reports:read");
+    assert_eq!(tokens.body["scope"], "email openid profile reports:read");
     let (_, access) = decode_jwt(tokens.body["access_token"].as_str().unwrap());
-    assert_eq!(access["scope"], "openid reports:read");
+    assert_eq!(access["scope"], "email openid profile reports:read");
     world.done().await;
 }

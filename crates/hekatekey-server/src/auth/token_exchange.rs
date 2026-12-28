@@ -102,6 +102,7 @@ use super::token_routes::{
     TokenRequest, TokenResponse,
 };
 use super::{HekatekeyState, Principal};
+use crate::keycloak::claims::{ClientScopes, RealmContext};
 
 /// Lifetime of a `requested_actor` hand-off token.
 const HANDOFF_TTL_SECONDS: i64 = 300;
@@ -116,6 +117,9 @@ struct TokenFacts {
     /// What the token can do now (its scope within the principal's current
     /// ceiling).
     scopes: ScopeSet,
+    /// In a realm, its client scopes: the exchanged token has those that the
+    /// client it is issued to has too.
+    client_scopes: ClientScopes,
     /// The client it was issued to.
     client_id: String,
     /// `azp` claim of a Keycloak-compatible access token, if any.
@@ -278,13 +282,25 @@ pub(crate) async fn grant(
     // ── the subject ──
     let subject_kind = InputTokenType::parse(subject_type)
         .ok_or_else(|| invalid_subject("unsupported subject_token_type"))?;
-    let subject = subject_facts(auth, global, subject_token, subject_kind, &client_id).await?;
+    let mut subject = subject_facts(auth, global, subject_token, subject_kind, &client_id).await?;
     let config = org_config(auth, subject.org_id).await?;
     if !config.settings.exchange.enabled {
         return Err(OAuthError::unauthorized_client(
             "token exchange is not enabled for this organization",
         ));
     }
+
+    // A client scope asked for by name narrows to it; what is left are the
+    // scopes of this server's API.
+    let requested_scopes = requested_scopes.map(|requested| {
+        let said = std::mem::take(&mut subject.client_scopes.said);
+        let (client, api): (Vec<_>, Vec<_>) = requested
+            .iter()
+            .cloned()
+            .partition(|scope| said.iter().any(|name| name == scope.as_str()));
+        subject.client_scopes.said = client.iter().map(|s| s.as_str().to_string()).collect();
+        api.into_iter().collect::<ScopeSet>()
+    });
 
     // ── the actor ──
     let actor_token_agent = match (
@@ -614,6 +630,22 @@ fn grant_for(
     }
 }
 
+/// What a realm's exchanged token is made from: the client scopes and the
+/// roles the subject token has.
+fn realm_context(subject: &TokenFacts) -> RealmContext {
+    let ClientScopes {
+        said,
+        unsaid,
+        roles,
+        ..
+    } = subject.client_scopes.clone();
+    RealmContext {
+        roles,
+        issued: Some(said.into_iter().chain(unsaid).collect()),
+        ..RealmContext::default()
+    }
+}
+
 struct DelegationInput<'a> {
     subject: &'a TokenFacts,
     agent: &'a Agent,
@@ -693,7 +725,7 @@ async fn delegate(
         mode: "delegation",
         grant: grant_for(config, subject, scopes, agent.client_id.clone(), ttl),
         extras: ClaimExtras {
-            realm_claims: Map::new(),
+            realm: realm_context(subject),
             cnf_jkt: proof.map(|p| p.jkt.clone()),
             cnf_x5t: None,
             act: Some(chain.act),
@@ -782,7 +814,7 @@ async fn downscope(
         mode: "downscope",
         grant: grant_for(config, subject, scopes, subject.client_id.clone(), ttl),
         extras: ClaimExtras {
-            realm_claims: Map::new(),
+            realm: realm_context(subject),
             cnf_jkt: proof.map(|p| p.jkt.clone()).or(subject.cnf_jkt.clone()),
             cnf_x5t: subject.cnf_x5t.clone(),
             act: subject.act.clone(),
@@ -831,7 +863,7 @@ async fn handoff(
         mode: "handoff",
         grant: grant_for(config, subject, scopes, subject.client_id.clone(), ttl),
         extras: ClaimExtras {
-            realm_claims: Map::new(),
+            realm: realm_context(subject),
             // Unbound: the agent presents it with its own key.
             cnf_jkt: None,
             cnf_x5t: None,
@@ -895,7 +927,7 @@ async fn impersonate(
         mode: "impersonation",
         grant: grant_for(config, subject, scopes, api_key.client_id.to_string(), ttl),
         extras: ClaimExtras {
-            realm_claims: Map::new(),
+            realm: realm_context(subject),
             cnf_jkt: proof.map(|p| p.jkt.clone()),
             cnf_x5t: None,
             act: subject.act.clone(),
@@ -951,11 +983,15 @@ async fn access_token_facts(auth: &HekatekeyState, token: &str) -> Result<TokenF
             (scopes.clone(), None)
         }
     };
+    let client_scopes = ClientScopes::of_token(&claims).await.map_err(|_| ())?;
+    // The member's role now, and no more than the token says.
+    let role = role.and_then(|now| Some(now.lesser(client_scopes.role?)));
     Ok(TokenFacts {
         kind: claims.kind,
         sub: claims.subject_uuid().ok_or(())?,
         org_id: claims.org_id,
         scopes,
+        client_scopes,
         client_id: claims.client_id.clone(),
         azp: claims
             .extra
@@ -1061,11 +1097,17 @@ async fn family_facts(
         .family_x5t(family.family_id)
         .await
         .map_err(|e| OAuthError::server("reading a grant", e))?;
+    let granted = context.map_or_else(Vec::new, |context| context.scopes.clone());
+    let client_scopes = ClientScopes::of_grant(&family.client_id, &granted, family.user_id, role)
+        .await
+        .map_err(|e| OAuthError::server("the client's scopes", e))?;
+    let role = client_scopes.role;
     Ok(TokenFacts {
         kind: TokenSubjectKind::User,
         sub: family.user_id,
         org_id: family.org_id,
         scopes,
+        client_scopes,
         authorization_details: context.and_then(|context| context.authorization_details.clone()),
         client_id: family.client_id,
         azp: None,
@@ -1077,7 +1119,7 @@ async fn family_facts(
         family_id: Some(family.family_id),
         jti: None,
         exp,
-        role: Some(role),
+        role,
         downscoped: false,
     })
 }

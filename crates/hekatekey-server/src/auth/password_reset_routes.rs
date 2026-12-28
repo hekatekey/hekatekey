@@ -22,10 +22,11 @@
 //! holds across instances and restarts); requests past it are dropped
 //! silently — still `202`.
 //!
-//! **Only accounts with a password.** A reset is issued only for a user
-//! who already has a first-party password credential, so it can never add
-//! a password login to an account a host provisions from an external
-//! identity provider.
+//! **Only accounts with a password.** Who asks for their own link needs a
+//! first-party password credential, so it can never add a password login to
+//! an account a host provisions from an external identity provider. The link
+//! an administrator sends may give a first password, to an account that has
+//! no other way in ([`awaits_first_password`]).
 //!
 //! **After a reset** every session of the user is revoked, the sign-in
 //! throttle for their email is cleared, and the caller's session cookie (if
@@ -159,7 +160,12 @@ pub async fn forgot_password(
             super::sign_in_name::resolve(&auth, body.organization_id, &name).await
         {
             let sent = match link_ttl(&auth, body.organization_id, user.user_id).await {
-                Ok(ttl) => issue_password_reset(&auth, &user, ttl, &password_reset_email).await,
+                Ok(ttl) => {
+                    let message = |mailed: &MailedLink| {
+                        password_reset_email(mailed.to, mailed.link, mailed.minutes)
+                    };
+                    issue_password_reset(&auth, &user, ttl, None, &message).await
+                }
                 Err(e) => Err(e),
             };
             match sent {
@@ -246,13 +252,72 @@ async fn is_theirs(auth: &HekatekeyState, reset: &PasswordReset) -> Result<bool,
     Ok(address.is_some_and(|address| address.to_lowercase() == reset.email.to_lowercase()))
 }
 
-/// Everything `forgot` does after answering. `message`: what to send to an
-/// address, with the link and the minutes it is good for.
+/// What the message with a link says.
+pub(crate) struct MailedLink<'a> {
+    pub to: &'a str,
+    pub link: &'a str,
+    /// How long it is good for.
+    pub minutes: i64,
+    /// Whether the account has no password yet.
+    pub first: bool,
+}
+
+/// Whether the administrators of `org_id` may let `user_id` choose a first
+/// password: an account of theirs alone, not an operator's, with no other way
+/// in. Asked when the link is sent and again when it is redeemed.
+async fn awaits_first_password(
+    auth: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<bool, ApiError> {
+    let failed = |e| internal_error("reading how an account signs in", e);
+    let storage = &auth.storage;
+    let organizations = auth.orgs.list_organizations_for_user(user_id).await;
+    let organizations = organizations.map_err(failed)?;
+    if organizations.len() != 1 || organizations[0].org_id != org_id {
+        return Ok(false);
+    }
+    let operator = storage.admin.is_platform_admin(user_id).await;
+    if operator.map_err(failed)? || link_of(auth, user_id).await.map_err(failed)?.is_some() {
+        return Ok(false);
+    }
+    if super::required_actions::has_credentials(auth, user_id)
+        .await
+        .map_err(failed)?
+    {
+        return Ok(false);
+    }
+    for links in [&storage.broker_identities, &storage.saml_identities] {
+        let links = links.list_for_account(org_id, user_id).await;
+        if !links.map_err(failed)?.is_empty() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the account is still one the link is for: one with a password to
+/// replace, here or in its directory, or one that waits for its first.
+async fn is_awaited(auth: &HekatekeyState, reset: &PasswordReset) -> Result<bool, ApiError> {
+    if let Some(org_id) = reset.first_password_of {
+        return awaits_first_password(auth, org_id, reset.user_id).await;
+    }
+    if reset.password_set_at.is_some() {
+        return Ok(true);
+    }
+    let link = link_of(auth, reset.user_id).await;
+    let link = link.map_err(|e| internal_error("password reset: directory lookup", e))?;
+    Ok(link.is_some())
+}
+
+/// Everything `forgot` does after answering. `sent_by`: the organization
+/// whose administrator sends the link, if it is not the user who asked.
 pub(crate) async fn issue_password_reset(
     auth: &HekatekeyState,
     user: &User,
     lasting: Duration,
-    message: &(dyn Fn(&str, &str, i64) -> EmailMessage + Sync),
+    sent_by: Option<Uuid>,
+    message: &(dyn Fn(&MailedLink) -> EmailMessage + Sync),
 ) -> Result<ResetMail, ApiError> {
     let email = address_of(auth, user).await?;
     let Some(email) = email.as_deref() else {
@@ -268,6 +333,7 @@ pub(crate) async fn issue_password_reset(
         .await
         .map_err(|e| internal_error("password reset: directory lookup", e))?
         .is_some();
+    let mut first_password_of = None;
     if from_directory {
         if matches!(keeper(auth, user.user_id).await?, Keeper::ReadOnly) {
             return Ok(ResetMail::Pointless);
@@ -275,8 +341,13 @@ pub(crate) async fn issue_password_reset(
     } else {
         match auth.credentials.get_password_hash(user.user_id).await {
             Ok(_) => {}
-            // No first-party password: never let a reset create one.
-            Err(e) if e.status_code() == 404 => return Ok(ResetMail::Pointless),
+            // Only an administrator's link creates one.
+            Err(e) if e.is_not_found() => match sent_by {
+                Some(org_id) if awaits_first_password(auth, org_id, user.user_id).await? => {
+                    first_password_of = Some(org_id)
+                }
+                _ => return Ok(ResetMail::Pointless),
+            },
             Err(e) => return Err(internal_error("password reset: credential lookup", e)),
         }
     }
@@ -303,12 +374,18 @@ pub(crate) async fn issue_password_reset(
             email,
             &hash_password_reset_token(&token),
             lasting,
+            first_password_of,
         )
         .await
         .map_err(|e| internal_error("password reset: creating the token", e))?;
 
     let link = public_link(base_url, &password_reset_path(&token));
-    let message = message(email, &link, lasting.num_minutes());
+    let message = message(&MailedLink {
+        to: email,
+        link: &link,
+        minutes: lasting.num_minutes(),
+        first: first_password_of.is_some(),
+    });
     mailer
         .send(&message)
         .await
@@ -368,6 +445,7 @@ pub async fn reset_password(
         // Whatever ended before it was created.
         || super::admin_routes::user_disabled(auth, reset.user_id).await?
         || !is_theirs(auth, &reset).await?
+        || !is_awaited(auth, &reset).await?
     {
         return Err(invalid_link());
     }

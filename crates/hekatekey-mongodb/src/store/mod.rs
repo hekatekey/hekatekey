@@ -4,15 +4,19 @@ mod admin;
 mod agent;
 pub(crate) mod audit;
 mod authorization;
+pub(crate) mod authorization_services;
 pub(crate) mod broker;
 mod client;
 mod credential;
+pub(crate) mod directory;
 mod federated;
 mod grant;
 mod group;
 mod install;
 mod invitation;
 pub(crate) mod keycloak;
+mod keycloak_import;
+mod keycloak_tokens;
 mod lockout;
 mod logout;
 mod mfa;
@@ -54,18 +58,21 @@ pub use admin::MongoAdminStore;
 pub use agent::MongoAgentStore;
 pub use audit::MongoAuditStore;
 pub use authorization::MongoAuthorizationStore;
+pub use authorization_services::MongoAuthorizationServicesStore;
 pub use broker::{
     MongoBrokerIdentityStore, MongoBrokerStateStore, MongoBrokerTokenStore,
     MongoIdentityProviderStore,
 };
 pub use client::MongoClientStore;
 pub use credential::MongoCredentialStore;
+pub use directory::MongoDirectoryStore;
 pub use federated::MongoFederatedIdentityStore;
 pub use grant::{MongoBackchannelStore, MongoDeviceAuthorizationStore};
 pub use group::MongoGroupStore;
 pub use install::{MongoInstaller, MongoSealStore};
 pub use invitation::MongoInvitationStore;
 pub use keycloak::MongoKeycloakStore;
+pub use keycloak_import::MongoKeycloakImporter;
 pub use lockout::MongoLockoutStore;
 pub use logout::MongoLogoutStore;
 pub use mfa::MongoMfaStore;
@@ -197,6 +204,8 @@ pub(crate) const REALM_SETTINGS: &str = "realm_settings";
 pub(crate) const CLIENT_SCOPES: &str = "client_scopes";
 pub(crate) const REALM_DEFAULT_SCOPES: &str = "realm_default_scopes";
 pub(crate) const CLIENT_SCOPE_LINKS: &str = "client_scope_links";
+pub(crate) const PROTOCOL_MAPPERS: &str = "protocol_mappers";
+pub(crate) const SCOPE_MAPPINGS: &str = "scope_mappings";
 pub(crate) const KEYCLOAK_ROLES: &str = "keycloak_roles";
 pub(crate) const KEYCLOAK_ROLE_COMPOSITES: &str = "keycloak_role_composites";
 pub(crate) const KEYCLOAK_ROLE_MAPPINGS: &str = "keycloak_role_mappings";
@@ -218,6 +227,14 @@ pub(crate) const SSF_DELIVERIES: &str = "ssf_deliveries";
 pub(crate) const SSF_SIGNING_KEYS: &str = "ssf_signing_keys";
 pub(crate) const REALM_REQUIRED_ACTIONS: &str = "realm_required_actions";
 pub(crate) const MEMBER_REQUIRED_ACTIONS: &str = "member_required_actions";
+pub(crate) const DIRECTORY_COMPONENTS: &str = "directory_components";
+pub(crate) const DIRECTORY_SYNC: &str = "directory_sync";
+pub(crate) const DIRECTORY_USERS: &str = "directory_users";
+pub(crate) const DIRECTORY_GROUPS: &str = "directory_groups";
+pub(crate) const AUTHZ_SERVERS: &str = "authz_servers";
+pub(crate) const AUTHZ_SCOPES: &str = "authz_scopes";
+pub(crate) const AUTHZ_RESOURCES: &str = "authz_resources";
+pub(crate) const AUTHZ_POLICIES: &str = "authz_policies";
 
 /// How long a code or a request is kept after it expired: one presented late is
 /// then still answered as expired, denied or used, and not as unknown.

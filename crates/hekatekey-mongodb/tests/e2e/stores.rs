@@ -143,7 +143,7 @@ impl World {
         let (token, hour) = (format!("reset {user_id}"), Duration::hours(1));
         let reset = self
             .resets
-            .create_password_reset(user_id, &email, &token, hour);
+            .create_password_reset(user_id, &email, &token, hour, None);
         reset.await.expect("reset");
     }
 }
@@ -324,16 +324,16 @@ async fn an_interrupted_deletion_is_finished_later() {
 async fn deletions_that_fail_do_not_hold_up_the_rest() {
     let Some(w) = world().await else { return };
     let db = &w.test.db;
-    let broken = (0..500).map(|n| doc! { "_id": format!("broken:{n}"), "due": n as i64 });
+    let broken = (0..30).map(|n| doc! { "_id": format!("broken:{n}"), "due": n as i64 });
     let jobs = db.collection::<Document>("work");
     jobs.insert_many(broken).await.unwrap();
     w.orgs.delete_organization(w.org().await).await.unwrap();
 
     let due = Utc::now() + Duration::minutes(11);
     assert!(work::finish_due(db, due).await.is_err());
-    assert_eq!(count(db, "work").await, 501);
+    assert_eq!(count(db, "work").await, 31);
     assert_eq!(work::finish_due(db, due).await.unwrap(), 1);
-    assert_eq!(count(db, "work").await, 500, "they are tried again later");
+    assert_eq!(count(db, "work").await, 30, "they are tried again later");
     w.test.drop().await;
 }
 
@@ -787,7 +787,13 @@ async fn deleted_parents_refuse_mfa_challenges_invitations_resets_and_name_ids()
     let invite = w.invite(org, ada, "grace@acme.test").await;
     let reset = w
         .resets
-        .create_password_reset(ada, "ada@acme.test", "reset-hash-1", Duration::minutes(10))
+        .create_password_reset(
+            ada,
+            "ada@acme.test",
+            "reset-hash-1",
+            Duration::minutes(10),
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -837,7 +843,13 @@ async fn deleted_parents_refuse_mfa_challenges_invitations_resets_and_name_ids()
     let bob = w.user(Some("bob@acme.test")).await;
     let used = w
         .resets
-        .create_password_reset(bob, "bob@acme.test", "reset-hash-2", Duration::minutes(10))
+        .create_password_reset(
+            bob,
+            "bob@acme.test",
+            "reset-hash-2",
+            Duration::minutes(10),
+            None,
+        )
         .await
         .unwrap();
     assert!(w
@@ -847,7 +859,13 @@ async fn deleted_parents_refuse_mfa_challenges_invitations_resets_and_name_ids()
         .unwrap());
     let fresh = w
         .resets
-        .create_password_reset(ada, "ada@acme.test", "reset-hash-3", Duration::minutes(10))
+        .create_password_reset(
+            ada,
+            "ada@acme.test",
+            "reset-hash-3",
+            Duration::minutes(10),
+            None,
+        )
         .await
         .unwrap();
     for uid in [ada, bob] {

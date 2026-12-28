@@ -211,10 +211,15 @@ async fn describe(
                     return e.into_response();
                 }
             }
+            let descriptions =
+                match authorize::scope_descriptions(&client.client_id, &scopes, &strings).await {
+                    Ok(descriptions) => descriptions,
+                    Err(e) => return e.into_response(),
+                };
             json!({
                 "step": "consent",
                 "requiredInputs": ["decision"],
-                "scopes": authorize::scope_descriptions(&scopes, &strings),
+                "scopes": descriptions,
             })
         }
         // An application-initiated action runs in the browser, after resume.

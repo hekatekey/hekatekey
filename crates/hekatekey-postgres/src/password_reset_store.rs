@@ -48,7 +48,11 @@ pub(crate) async fn end_links_to_other_addresses(
 
 const COLUMNS: &str =
     "reset_id, user_id, email, token_hash, created_at, expires_at, used_at, superseded_at, \
-     password_set_at";
+     password_set_at, first_password_of";
+
+pub(crate) const FIRST_PASSWORD_MIGRATIONS: &str = "\
+ALTER TABLE hekatekey_password_resets ADD COLUMN IF NOT EXISTS first_password_of UUID;
+";
 
 fn reset_from_row(row: &sqlx::postgres::PgRow) -> Result<PasswordReset, Error> {
     Ok(PasswordReset {
@@ -61,6 +65,7 @@ fn reset_from_row(row: &sqlx::postgres::PgRow) -> Result<PasswordReset, Error> {
         used_at: row.try_get("used_at").map_err(db_err)?,
         superseded_at: row.try_get("superseded_at").map_err(db_err)?,
         password_set_at: row.try_get("password_set_at").map_err(db_err)?,
+        first_password_of: row.try_get("first_password_of").map_err(db_err)?,
     })
 }
 
@@ -73,6 +78,7 @@ impl PasswordResetStore for PgPasswordResetStore {
         email: &str,
         token_hash: &str,
         ttl: Duration,
+        first_password_of: Option<Uuid>,
     ) -> Result<PasswordReset, Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
 
@@ -108,8 +114,9 @@ impl PasswordResetStore for PgPasswordResetStore {
         // clock says: the link stands for one.
         let row = sqlx::query(&format!(
             "INSERT INTO hekatekey_password_resets \
-                (reset_id, user_id, token_hash, expires_at, email, created_at, password_set_at) \
-             SELECT $1, u.user_id, $3, now.at + $4, $5, now.at, c.updated_at \
+                (reset_id, user_id, token_hash, expires_at, email, created_at, password_set_at, \
+                 first_password_of) \
+             SELECT $1, u.user_id, $3, now.at + $4, $5, now.at, c.updated_at, $6 \
              FROM hekatekey_users u LEFT JOIN hekatekey_credentials c USING (user_id), \
                   LATERAL (SELECT GREATEST(clock_timestamp(), \
                       u.sign_ins_since + interval '1 microsecond', \
@@ -122,6 +129,7 @@ impl PasswordResetStore for PgPasswordResetStore {
         .bind(token_hash)
         .bind(ttl)
         .bind(email)
+        .bind(first_password_of)
         .fetch_one(&mut *tx)
         .await
         .map_err(db_err)?;

@@ -264,7 +264,8 @@ impl LogoutStore for MongoLogoutStore {
         let mut attempts = 0;
         while claimed.len() < target && attempts < max_attempts {
             attempts += 1;
-            let lease_until = now().max(cutoff) + lease;
+            // Later than `cutoff`, so that no lease is claimed twice here.
+            let lease_until = now().max(cutoff) + lease.max(Duration::microseconds(1));
             let due = doc! {
                 "status": "pending",
                 "next_attempt_at": { "$lte": micros(cutoff) },

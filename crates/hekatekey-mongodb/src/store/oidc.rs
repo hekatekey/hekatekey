@@ -41,6 +41,7 @@ use super::{
 };
 use crate::db::{db_error, is_duplicate, micros, Db};
 use crate::transaction;
+use crate::tx::{Tx, TxError};
 use crate::unique::Unique;
 use crate::value::{date, json, now, stored, uuid, Fields};
 
@@ -114,6 +115,63 @@ struct StoredProfile {
     address: Option<Address>,
 }
 
+/// The claims of the account in `user`.
+pub(super) fn profile_from(user: &Document) -> Result<UserProfile, Error> {
+    let email = user.opt_text("email")?;
+    let verified = user.flag("email_verified")?;
+    let stored_profile: StoredProfile = user.opt_json("profile")?.unwrap_or_default();
+    let updated_at = user.opt_at("updated_at")?.or(Some(user.at("created_at")?));
+    Ok(UserProfile {
+        name: user.opt_text("display_name")?,
+        email_verified: email.is_some().then_some(verified),
+        email,
+        updated_at,
+        given_name: stored_profile.given_name,
+        family_name: stored_profile.family_name,
+        middle_name: stored_profile.middle_name,
+        nickname: stored_profile.nickname,
+        preferred_username: stored_profile.preferred_username,
+        profile: stored_profile.profile,
+        picture: stored_profile.picture,
+        website: stored_profile.website,
+        gender: stored_profile.gender,
+        birthdate: stored_profile.birthdate,
+        zoneinfo: stored_profile.zoneinfo,
+        locale: stored_profile.locale,
+        phone_number: stored_profile.phone_number,
+        phone_number_verified: stored_profile.phone_number_verified,
+        address: stored_profile.address,
+    })
+}
+
+/// Write a client's policy inside an existing transaction (used by the
+/// Keycloak importer after creating or updating the OAuth client).
+pub(super) async fn put_client_policy_in_tx(
+    tx: &mut Tx,
+    org_id: Uuid,
+    client_id: &str,
+    policy: &StoredClientPolicy,
+    updated_by: Option<Uuid>,
+) -> Result<(), TxError> {
+    let lifetimes = json(&policy.lifetimes)?;
+    let document = doc! {
+        "_id": client_id,
+        "org_id": uuid(org_id),
+        "standalone": false,
+        "first_party": policy.first_party,
+        "require_pkce": policy.require_pkce,
+        "all_organizations": policy.all_organizations,
+        "headless_login_uri": &policy.headless_login_uri,
+        "headless_origins": &policy.headless_origins,
+        "fapi_profile": &policy.fapi_profile,
+        "web_origins": &policy.web_origins,
+        "lifetimes": &lifetimes,
+        "updated_at": micros(now()),
+        "updated_by": updated_by.map(uuid),
+    };
+    tx.put(OAUTH_CLIENT_POLICIES, client_id, document).await
+}
+
 #[derive(Clone, Debug)]
 pub struct MongoOidcStore {
     db: Db,
@@ -180,31 +238,7 @@ impl OidcStore for MongoOidcStore {
         else {
             return Ok(None);
         };
-        let email = user.opt_text("email")?;
-        let verified = user.flag("email_verified")?;
-        let stored_profile: StoredProfile = user.opt_json("profile")?.unwrap_or_default();
-        let updated_at = user.opt_at("updated_at")?.or(Some(user.at("created_at")?));
-        Ok(Some(UserProfile {
-            name: user.opt_text("display_name")?,
-            email_verified: email.is_some().then_some(verified),
-            email,
-            updated_at,
-            given_name: stored_profile.given_name,
-            family_name: stored_profile.family_name,
-            middle_name: stored_profile.middle_name,
-            nickname: stored_profile.nickname,
-            preferred_username: stored_profile.preferred_username,
-            profile: stored_profile.profile,
-            picture: stored_profile.picture,
-            website: stored_profile.website,
-            gender: stored_profile.gender,
-            birthdate: stored_profile.birthdate,
-            zoneinfo: stored_profile.zoneinfo,
-            locale: stored_profile.locale,
-            phone_number: stored_profile.phone_number,
-            phone_number_verified: stored_profile.phone_number_verified,
-            address: stored_profile.address,
-        }))
+        profile_from(&user).map(Some)
     }
 
     #[tracing::instrument(skip(self, profile), fields(%user_id))]

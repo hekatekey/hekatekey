@@ -72,6 +72,9 @@ pub struct PasswordReset {
     pub superseded_at: Option<DateTime<Utc>>,
     /// When the password was set that it is to replace, if there was one.
     pub password_set_at: Option<DateTime<Utc>>,
+    /// The organization whose administrator asked for it, for an account
+    /// that had no password: the only link that gives a first one.
+    pub first_password_of: Option<Uuid>,
 }
 
 impl PasswordReset {
@@ -191,13 +194,15 @@ pub trait PasswordResetStore: Send + Sync {
     /// another email by now (whatever the case; an account without one takes
     /// any). A write that gives the account another email supersedes its
     /// resets with it, used ones too, so that none is given back. The reset
-    /// keeps when the password it is to replace was set.
+    /// keeps when the password it is to replace was set, and
+    /// `first_password_of`.
     async fn create_password_reset(
         &self,
         user_id: Uuid,
         email: &str,
         token_hash: &str,
         ttl: Duration,
+        first_password_of: Option<Uuid>,
     ) -> Result<PasswordReset, Error>;
 
     /// The reset with this token hash, whatever its state (a caller runs
@@ -248,6 +253,7 @@ mod tests {
             used_at: used.then_some(now),
             superseded_at: superseded.then_some(now),
             password_set_at: None,
+            first_password_of: None,
         }
     }
 

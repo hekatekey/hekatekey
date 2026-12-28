@@ -14,6 +14,8 @@
 //! `KeycloakModelUtils.java:341`), and storage refuses a user name that is
 //! another member's email.
 
+use std::collections::HashMap;
+
 use hekatekey_identity::oauth_client::OAuthClient;
 use hekatekey_identity::oidc::UserProfile;
 use hekatekey_identity::org_store::User;
@@ -106,8 +108,8 @@ async fn member(
 }
 
 /// The email a directory states for a member whose account has none, in `org`
-/// (`None`: the member's own). It is the organization's word, not verified,
-/// and not used while another member goes by it.
+/// (`None`: the member's own). It is the organization's word, and not used
+/// while another member goes by it.
 pub(crate) async fn directory_email(
     storage: &Storage,
     org: Option<Uuid>,
@@ -136,7 +138,8 @@ pub(crate) async fn directory_email(
     Ok(email.filter(|_| whose == Some(user_id)))
 }
 
-/// Give `profile` the member's [`directory_email`] if it has none.
+/// Give `profile` the member's [`directory_email`] if it has none: verified
+/// if they proved it in `org`.
 pub(crate) async fn fill_email(
     storage: &Storage,
     org: Uuid,
@@ -145,7 +148,15 @@ pub(crate) async fn fill_email(
 ) -> Result<(), hekatekey_core::Error> {
     if profile.email.is_none() {
         profile.email = directory_email(storage, Some(org), user_id).await?;
-        profile.email_verified = profile.email.as_ref().map(|_| false);
+        let Some(email) = &profile.email else {
+            return Ok(());
+        };
+        let proved = match &storage.required_actions {
+            Some(store) => store.verified_emails(org, &[user_id]).await?,
+            None => HashMap::new(),
+        };
+        let proved = proved.get(&user_id);
+        profile.email_verified = Some(proved.is_some_and(|p| p.eq_ignore_ascii_case(email)));
     }
     Ok(())
 }

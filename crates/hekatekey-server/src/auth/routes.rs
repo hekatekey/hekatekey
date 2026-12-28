@@ -488,7 +488,10 @@ impl SignedIn {
     }
 
     /// As the user of this open session did.
-    async fn by_session(auth: &HekatekeyState, session_id: Uuid) -> Result<Self, ApiError> {
+    pub(crate) async fn by_session(
+        auth: &HekatekeyState,
+        session_id: Uuid,
+    ) -> Result<Self, ApiError> {
         let session = auth.sessions.get_session(session_id).await;
         let session = session.map_err(|e| platform("reading the session", e))?;
         let authentication = auth.provider.oidc.session_authentication(session_id).await;
@@ -651,7 +654,7 @@ pub(crate) async fn try_start_session(
     let limits = lifetimes
         .session_since(remember_me, signed_in.since(), Utc::now())
         .ok_or_else(sign_in_again)?;
-    let not_asked = required_actions::require_none(auth, org_id, user_id).await?;
+    let not_asked = required_actions::require_none(auth, org_id, user_id, &signed_in.amr).await?;
     // The address comes from `ClientContext`, which only believes a
     // forwarded-for header when the TCP peer is a trusted proxy — see
     // `super::client_ip`.
@@ -1686,7 +1689,8 @@ pub async fn leave_organization(
         if login_hardening::is_locked_at(auth, user.user_id, org_id, &client).await? {
             continue;
         }
-        let asked = required_actions::outstanding(auth, org_id, user.user_id).await?;
+        let asked =
+            required_actions::outstanding(auth, org_id, user.user_id, &signed_in.amr).await?;
         if !asked.is_empty() {
             continue;
         }
@@ -2154,7 +2158,7 @@ pub async fn accept_invitation(
     let org_id = invitation.org_id;
     // They joined; a session waits for what the organization asks first, and
     // the one they have stays.
-    let asked = required_actions::outstanding(auth, org_id, user_id).await?;
+    let asked = required_actions::outstanding(auth, org_id, user_id, &signed_in_by.amr).await?;
     if !asked.is_empty() {
         let mut refused = forbidden(format!(
             "you joined the organization. Before you sign in to it, it asks you to complete {}: \

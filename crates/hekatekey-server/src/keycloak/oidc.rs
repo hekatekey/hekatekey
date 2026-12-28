@@ -37,6 +37,7 @@ use uuid::Uuid;
 
 use super::claims::{refresh_token_typ, OFFLINE_TYP, REFRESH_TYP};
 use super::{client_ids, route_for, scoped, Realm};
+use crate::auth::token_routes::Introspected;
 use crate::HekatekeyState;
 
 /// Largest request body read here (the API's own limit).
@@ -81,7 +82,7 @@ fn no_realm() -> Response {
 /// The realm `name` and its issuer, when an organization has that slug, to
 /// the letter, and tokens are configured. In another case it would be a
 /// second issuer for the same realm.
-async fn realm_named(
+pub(crate) async fn realm_named(
     state: &HekatekeyState,
     name: &str,
 ) -> Result<Option<(Realm, String)>, crate::ApiError> {
@@ -441,12 +442,6 @@ async fn handle(
                 .collect();
             fields.push(("token_type_hint".into(), "refresh_token".into()));
         }
-        if route == "/oauth/introspect" && presented.is_none() {
-            presented = fields
-                .iter()
-                .find(|(name, _)| name == "token")
-                .and_then(|(_, value)| payload(value));
-        }
         let encoded = form_urlencoded::Serializer::new(String::new())
             .extend_pairs(&fields)
             .finish();
@@ -455,15 +450,6 @@ async fn handle(
     } else {
         body
     };
-    let bearer = parts
-        .headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| {
-            value
-                .split_once(' ')
-                .map(|(_, token)| token.trim().to_string())
-        });
     let mut query = parts
         .uri
         .query()
@@ -519,15 +505,10 @@ async fn handle(
             })
             .await
         }
-        "/oauth/userinfo" => {
-            edit_json(response, |body| async move {
-                userinfo_response(bearer.as_deref(), body)
-            })
-            .await
-        }
         "/oauth/introspect" => {
+            let introspected = response.extensions().get::<Introspected>().cloned();
             edit_json(response, |body| async move {
-                introspection_response(realm, presented, body).await
+                introspection_response(realm, introspected, presented, body).await
             })
             .await
         }
@@ -761,28 +742,35 @@ async fn unwrap_refresh_token(
     }
 }
 
-fn userinfo_response(bearer: Option<&str>, mut body: Map<String, Value>) -> Map<String, Value> {
-    if let Some(username) = bearer
-        .and_then(payload)
-        .and_then(|claims| claims.get("preferred_username").cloned())
-    {
-        body.insert("preferred_username".into(), username);
-    }
-    body
-}
-
-/// What Keycloak adds to an active answer: the claims of the token presented
-/// (`claims`), its `typ` as the `token_type` when the answer has none, and
-/// the user's `username` (`AccessTokenIntrospectionProvider.java`).
+/// What Keycloak adds to an active answer: for an access token, what the
+/// mappers say for introspection (the token's own custom claims are not
+/// repeated: a mapper may leave them out here, `introspection.token.claim`);
+/// for a refresh token, the claims of the one presented and the user's
+/// `username` (`AccessTokenIntrospectionProvider.java`).
 async fn introspection_response(
     realm: &Realm,
-    claims: Option<Map<String, Value>>,
+    token: Option<Introspected>,
+    refresh: Option<Map<String, Value>>,
     mut body: Map<String, Value>,
 ) -> Map<String, Value> {
     if body.get("active") != Some(&Value::Bool(true)) {
         return body;
     }
-    let Some(claims) = claims else {
+    if let Some(token) = token {
+        match super::claims::introspection_claims(realm, &token.claims).await {
+            Ok(claims) => {
+                for name in ["auth_time", "acr", "amr"] {
+                    body.remove(name);
+                }
+                for (name, value) in claims {
+                    body.entry(name).or_insert(value);
+                }
+            }
+            Err(e) => tracing::error!(error = %e, "the claims of an introspected token"),
+        }
+        return body;
+    }
+    let Some(claims) = refresh else {
         return body;
     };
     let user_id = (body.get("kind") == Some(&json!("user")))
@@ -865,11 +853,12 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn introspection_adds_the_tokens_claims_only_when_active() {
+    async fn introspection_adds_a_refresh_tokens_claims_only_when_active() {
         let realm = Realm {
             name: "acme".into(),
             org_id: Uuid::nil(),
             default_audience: "https://id.example.test/realms/acme".into(),
+            api_scopes: Default::default(),
             security_headers: Default::default(),
             languages: Default::default(),
             storage: std::sync::Arc::new(hekatekey_postgres::storage(
@@ -882,6 +871,7 @@ mod tests {
         // A client's own token: no user to look up.
         let active = introspection_response(
             &realm,
+            None,
             Some(claims()),
             object(json!({"active": true, "kind": "client", "token_type": "DPoP"})),
         )
@@ -889,8 +879,13 @@ mod tests {
         assert_eq!(active["username"], "service-account-acme-web");
         assert_eq!(active["typ"], "Bearer");
         assert_eq!(active["token_type"], "DPoP", "the answer's own value stays");
-        let inactive =
-            introspection_response(&realm, Some(claims()), object(json!({"active": false}))).await;
+        let inactive = introspection_response(
+            &realm,
+            None,
+            Some(claims()),
+            object(json!({"active": false})),
+        )
+        .await;
         assert_eq!(inactive, object(json!({"active": false})));
     }
 }

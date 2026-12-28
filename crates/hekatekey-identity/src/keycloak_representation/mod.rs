@@ -5,9 +5,11 @@
 pub mod client;
 pub mod group;
 pub mod identity_provider;
+pub mod mapper;
 pub mod profile;
 pub mod role;
 pub mod scope;
+pub mod scope_mapping;
 mod typed;
 pub mod user;
 
@@ -22,6 +24,8 @@ pub enum Refusal {
     Invalid(String),
     /// It asks for what this server does not do.
     Unsupported(String),
+    /// It repeats what may be there once.
+    Conflict(String),
 }
 
 impl Refusal {
@@ -35,7 +39,9 @@ impl Refusal {
 
     pub fn message(&self) -> &str {
         match self {
-            Refusal::Invalid(message) | Refusal::Unsupported(message) => message,
+            Refusal::Invalid(message)
+            | Refusal::Unsupported(message)
+            | Refusal::Conflict(message) => message,
         }
     }
 }

@@ -42,6 +42,7 @@ const REALM_KNOWN: &[&str] = &[
     "oauth2DeviceCodeLifespan",
     "oauth2DevicePollingInterval",
     "rememberMe",
+    "verifyEmail",
     "loginWithEmailAllowed",
     "registrationEmailAsUsername",
     "duplicateEmailsAllowed",
@@ -128,7 +129,6 @@ const REALM_INERT: Inert = &[
     ("sslRequired", &["\"external\""]),
     ("passwordCredentialGrantAllowed", FALSE),
     ("registrationAllowed", FALSE),
-    ("verifyEmail", FALSE),
     ("resetPasswordAllowed", TRUE),
     ("editUsernameAllowed", FALSE),
     ("userCacheEnabled", &["true", "false"]),
@@ -256,6 +256,7 @@ const CLIENT_KNOWN: &[&str] = &[
     "webOrigins",
     "bearerOnly",
     "consentRequired",
+    "fullScopeAllowed",
     "standardFlowEnabled",
     "implicitFlowEnabled",
     "directAccessGrantsEnabled",
@@ -283,7 +284,6 @@ const CLIENT_KNOWN: &[&str] = &[
 const CLIENT_INERT: Inert = &[
     ("surrogateAuthRequired", FALSE),
     ("alwaysDisplayInConsole", FALSE),
-    ("fullScopeAllowed", TRUE),
     ("defaultRoles", EMPTY),
     ("notBefore", ZERO),
     ("authorizationSettings", EMPTY),
@@ -692,13 +692,13 @@ mod tests {
     #[test]
     fn a_field_is_applied_reported_or_refused() {
         let body = object(json!({
-            "realm": "acme", "verifyEmail": false, "loginTheme": null, "browserFlow": "browser",
+            "realm": "acme", "verifyEmail": true, "loginTheme": null, "browserFlow": "browser",
             "attributes": { "note": "ours" }
         }));
         assert!(realm_unknown(&body).is_empty());
         assert!(realm_without_effect(&body).is_empty());
         let body = object(json!({
-            "verifyEmail": true, "loginTheme": "acme", "browserFlow": "mine", "wrong": 1,
+            "registrationAllowed": true, "loginTheme": "acme", "browserFlow": "mine", "wrong": 1,
             "attributes": {
                 "note": "ours", "frontendUrl": "https://a.test", "ssoSessionMaxLifespan": "60",
                 "_browser_header.xFrameOptions": "DENY"
@@ -715,7 +715,7 @@ mod tests {
                 "attributes.ssoSessionMaxLifespan",
                 "browserFlow",
                 "loginTheme",
-                "verifyEmail",
+                "registrationAllowed",
             ]
         );
         assert!(realm_refused(&object(json!({ "privateKey": "x" }))).is_some());
@@ -731,10 +731,7 @@ mod tests {
             }
         }));
         assert_eq!(client_unknown(&body), ["wrong"]);
-        assert_eq!(
-            client_without_effect(&body),
-            ["fullScopeAllowed", "attributes.login_theme"]
-        );
+        assert_eq!(client_without_effect(&body), ["attributes.login_theme"]);
     }
 
     #[test]

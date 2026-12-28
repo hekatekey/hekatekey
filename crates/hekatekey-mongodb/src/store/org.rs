@@ -23,10 +23,12 @@ use mongodb::options::ReturnDocument;
 use uuid::Uuid;
 
 use super::oidc::org_slug_value;
+use super::scim::delete_scim_user;
 use super::{
-    of_one_moment, owners, password_reset, required_actions, session, BROKER_LINKS,
-    FEDERATED_IDENTITIES, GROUP_MEMBERS, KEYCLOAK_ROLE_MAPPINGS, MEMBERSHIPS,
-    MEMBER_REQUIRED_ACTIONS, ORGANIZATIONS, SAML_LINKS, SCIM_USERS, USERS, USER_ATTRIBUTES,
+    directory, of_one_moment, owners, password_reset, required_actions, session, BROKER_LINKS,
+    CREDENTIALS, FEDERATED_IDENTITIES, GROUP_MEMBERS, KEYCLOAK_ROLE_MAPPINGS, MEMBERSHIPS,
+    MEMBER_REQUIRED_ACTIONS, MFA, ORGANIZATIONS, PLATFORM_ADMINS, SAML_LINKS, SCIM_USERS, USERS,
+    USER_ATTRIBUTES,
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
@@ -350,6 +352,7 @@ pub(crate) async fn create_member(
         "user_id": uuid(user_id),
         "role": role.as_str(),
         "status": status.as_str(),
+        "instance_id": uuid(Uuid::new_v4()),
         "invited_at": micros(at),
         "joined_at": membership.joined_at.map(micros),
     };
@@ -405,6 +408,7 @@ async fn end_membership(
     }
     tx.delete(USER_ATTRIBUTES, own.clone()).await?;
     tx.delete(MEMBER_REQUIRED_ACTIONS, own).await?;
+    directory::delete_member_link(tx, org_id, user_id).await?;
     for collection in [FEDERATED_IDENTITIES, BROKER_LINKS, SAML_LINKS] {
         tx.delete(collection, of_member.clone()).await?;
     }
@@ -496,6 +500,90 @@ pub(crate) async fn delete_memberships(db: &Db, org_id: Uuid, work: &Pending) ->
             }
         }
     }
+}
+
+/// Delete the members that an unfinished import gave the organization it was
+/// writing, which there never was, for the job `work`. The accounts it created
+/// go too, unless they are relied on elsewhere by now, with everything of them
+/// that names no organization: their ids are free right after, for the import
+/// to be run again.
+pub(crate) async fn delete_imported_members(
+    db: &Db,
+    org_id: Uuid,
+    work: &Pending,
+) -> Result<(), Error> {
+    const MEMBERS: i64 = 25;
+    loop {
+        let users = db.collection::<Document>(SCIM_USERS);
+        let found = users.find(doc! { "org_id": uuid(org_id) }).limit(MEMBERS);
+        let found: Vec<Document> = found
+            .await
+            .map_err(db_error)?
+            .try_collect()
+            .await
+            .map_err(db_error)?;
+        if found.is_empty() {
+            return Ok(());
+        }
+        transaction!(db, |tx| {
+            work.require(tx).await?;
+            for user in &found {
+                let own = doc! { "_id": user.get("_id") };
+                if let Some(user) = tx.find(SCIM_USERS, own).await? {
+                    delete_imported_member(tx, org_id, &user).await?;
+                }
+            }
+            Ok(())
+        })?;
+    }
+}
+
+async fn delete_imported_member(tx: &mut Tx, org_id: Uuid, user: &Document) -> Result<(), TxError> {
+    let user_id = user.uuid("user_id")?;
+    delete_scim_user(tx, user).await?;
+    let member = doc! { "_id": member_id(org_id, user_id) };
+    tx.delete(MEMBERSHIPS, member).await?;
+    // Conflicts with joining another organization.
+    if !user.flag("owns_account")? || !tx.touch(USERS, uuid(user_id)).await? {
+        return Ok(());
+    }
+    let own = doc! { "_id": uuid(user_id) };
+    let elsewhere = doc! { "user_id": uuid(user_id) };
+    if tx.count(MEMBERSHIPS, elsewhere).await? > 0
+        || tx.find(PLATFORM_ADMINS, own.clone()).await?.is_some()
+    {
+        return Ok(());
+    }
+    let account = tx.find(USERS, own.clone()).await?;
+    let email = account.map(|account| account.opt_text("email"));
+    if let Some(email) = email.transpose()?.flatten() {
+        let email = normalized(&email);
+        let owner = user_id.to_string();
+        email_value(&[&email]).release(tx, &owner).await?;
+    }
+    for collection in [CREDENTIALS, MFA, USERS] {
+        tx.delete(collection, own.clone()).await?;
+    }
+    Ok(())
+}
+
+/// Give up the `slug` that an unfinished import took, for the job `work`.
+pub(crate) async fn release_slug(
+    db: &Db,
+    org_id: Uuid,
+    slug: &str,
+    work: &Pending,
+) -> Result<(), Error> {
+    transaction!(db, |tx| {
+        work.require(tx).await?;
+        let owner = org_id.to_string();
+        let slug = [slug];
+        let slug = org_slug_value(&slug);
+        if slug.owner_in(tx).await?.as_deref() == Some(owner.as_str()) {
+            slug.release(tx, &owner).await?;
+        }
+        Ok(())
+    })
 }
 
 impl MongoOrganizationStore {

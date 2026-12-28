@@ -641,7 +641,7 @@ pub async fn passwords_are_in_order_whatever_the_clock_says(
     let future = future.duration_trunc(Duration::seconds(1)).unwrap();
     ahead(user, future).await;
     let link = async |token| {
-        let made = resets.create_password_reset(user, email, token, Duration::hours(1));
+        let made = resets.create_password_reset(user, email, token, Duration::hours(1), None);
         let link = made.await.unwrap();
         assert_eq!(link.expires_at - link.created_at, Duration::hours(1));
         link

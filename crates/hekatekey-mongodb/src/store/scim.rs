@@ -86,7 +86,7 @@ impl MongoScimStore {
     }
 }
 
-fn doc_email_lower(document: &Map<String, Value>) -> Option<String> {
+pub(crate) fn doc_email_lower(document: &Map<String, Value>) -> Option<String> {
     document
         .get("emails")?
         .as_array()?
@@ -318,8 +318,9 @@ async fn apply_membership_changes(
         let update = doc! { "$set": changes, "$inc": { "rev": 1_i64 } };
         tx.update(MEMBERSHIPS, id, update).await?;
     }
-    // Note: when DirectoryStore is added on MongoDB, update the directory
-    // suspension state here when outcome.deactivated || outcome.reactivated.
+    if outcome.deactivated || outcome.reactivated {
+        super::directory::suspended_here(tx, org_id, user_id, outcome.deactivated).await?;
+    }
     Ok(Ok(outcome))
 }
 
@@ -487,7 +488,7 @@ fn token_from(document: &Document) -> Result<ScimToken, Error> {
 }
 
 /// Delete a SCIM user document and release its `user_name` claim inside `tx`.
-async fn delete_scim_user(tx: &mut Tx, scim: &Document) -> Result<(), TxError> {
+pub(super) async fn delete_scim_user(tx: &mut Tx, scim: &Document) -> Result<(), TxError> {
     let org_id = scim.uuid("org_id")?;
     let user_id = scim.uuid("user_id")?;
     let key = scim.text("user_name_key")?;
@@ -1157,6 +1158,7 @@ impl ScimStore for MongoScimStore {
                         "user_id": uuid(new_user_id),
                         "role": role.as_str(),
                         "status": MemberStatus::Active.as_str(),
+                        "instance_id": uuid(Uuid::new_v4()),
                         "invited_at": micros(at),
                         "joined_at": micros(at),
                         "suspended_at": suspended_at,
@@ -1471,6 +1473,7 @@ impl ScimStore for MongoScimStore {
             tx.delete(USER_ATTRIBUTES, doc! { "_id": &id }).await?;
             tx.delete(MEMBER_REQUIRED_ACTIONS, doc! { "_id": &id })
                 .await?;
+            super::directory::delete_member_link(tx, org_id, user_id).await?;
             for collection in [FEDERATED_IDENTITIES, BROKER_LINKS, SAML_LINKS] {
                 tx.delete(collection, of_member.clone()).await?;
             }
@@ -1547,6 +1550,7 @@ impl ScimStore for MongoScimStore {
                 "org_id": uuid(org_id),
                 "name": &write.display_name,
                 "parent_group_id": Bson::Null,
+                "instance_id": uuid(Uuid::new_v4()),
                 "created_at": micros(at),
                 "scim_updated_at": micros(at),
                 "scim_revision": 1_i64,

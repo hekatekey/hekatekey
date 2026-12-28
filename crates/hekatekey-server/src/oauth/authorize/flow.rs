@@ -275,11 +275,10 @@ pub(crate) enum Step {
         org_id: Uuid,
         scopes: Vec<String>,
     },
-    /// A required action's page: the organization's (`demanded`), or
-    /// Keycloak's application-initiated one (`kc_action`).
+    /// A required action's page.
     RequiredAction {
         action: RequiredAction,
-        demanded: bool,
+        why: Why,
         user_id: Uuid,
         org_id: Uuid,
     },
@@ -288,6 +287,18 @@ pub(crate) enum Step {
     Resume,
     /// Answered: a code or an error went to the client.
     Done(Response),
+}
+
+/// Why a required action is asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// Keycloak's application-initiated action (`kc_action`), which the user
+    /// may cancel.
+    Initiated,
+    /// The organization demands it.
+    Demanded,
+    /// The password they signed in with has expired.
+    Expired,
 }
 
 /// Who is signing in, and how they authenticated.
@@ -715,7 +726,7 @@ pub(crate) async fn advance(
         }
         return Ok(Step::RequiredAction {
             action: RequiredAction::UpdatePassword,
-            demanded: false,
+            why: Why::Expired,
             user_id: identity.user_id,
             org_id,
         });
@@ -781,31 +792,7 @@ pub(crate) async fn advance(
         }
     }
 
-    // An expired password is changed before anything is granted, by someone
-    // who has just used it (`UpdatePassword.evaluateTriggers`): a sign-in
-    // that is too old happens again. Whoever signed in without a password, by
-    // an identity provider or a passkey, did not use it.
     let used_password = identity.amr.iter().any(|amr| amr == "pwd");
-    let expired = used_password
-        && crate::auth::new_password::expired(state, org_id, identity.user_id).await?;
-    if expired && !identity.fresh {
-        let change = RequiredAction::UpdatePassword;
-        let interaction = flow.interaction.as_ref();
-        let may = match &flow.browser {
-            Some(session) => may_run(state, change, org_id, interaction, session).await?,
-            None => false,
-        };
-        if !may {
-            if prompt_none {
-                return Err(error(
-                    flow,
-                    "login_required",
-                    "the user must sign in again to change their password",
-                ));
-            }
-            return Ok(Step::Login);
-        }
-    }
     // Asked again where the sign-in ends, after the pages of its actions. A
     // provider's was refused for any lock when it began
     // (`IdentityBrokerService.validateUser`); a lock that passes, by wrong
@@ -828,14 +815,14 @@ pub(crate) async fn advance(
         ));
     }
 
-    let demanded = outstanding(state, org_id, identity.user_id).await?;
+    let demands = demands(state, org_id, identity.user_id, &identity.amr).await?;
     // An approval starts a session of its own, for whoever asked for it: by
     // a session that can start no other, or that what is demanded of the user
     // would end, the user signs in again first.
     if !identity.fresh && (request.device.is_some() || request.approval.is_some()) {
         let session = flow.browser.as_ref().map(|session| session.signed_in());
         let usable = match session {
-            Some(session) if !demanded.iter().any(|action| action.changes_credentials()) => {
+            Some(session) if !demands.asked.iter().any(|a| a.changes_credentials()) => {
                 session.is_usable(state, identity.user_id, org_id).await?
             }
             _ => false,
@@ -846,10 +833,13 @@ pub(crate) async fn advance(
         }
     }
 
-    // What the organization demands of the user comes before any session of
-    // theirs, whichever way they signed in and whatever they opened.
-    if let Some(action) = demanded.first() {
-        return demand(state, flow, &identity, org_id, *action).await;
+    // What the organization demands of the user, a new password for one that
+    // has expired included, comes before any session of theirs, whichever way
+    // they signed in and whatever they opened.
+    if let Some(action) = demands.asked.first() {
+        let expired = *action == RequiredAction::UpdatePassword && demands.password_expired;
+        let why = if expired { Why::Expired } else { Why::Demanded };
+        return demand(state, flow, &identity, org_id, *action, why).await;
     }
 
     // 3. The session this authorization belongs to (`None` on the headless
@@ -870,22 +860,6 @@ pub(crate) async fn advance(
             return Ok(Step::Login);
         }
     };
-
-    if expired {
-        if prompt_none {
-            return Err(error(
-                flow,
-                "interaction_required",
-                "the user must change their password",
-            ));
-        }
-        return Ok(required_action::password_expired(
-            flow,
-            identity.user_id,
-            org_id,
-            session_id,
-        ));
-    }
 
     // A sign-in for a backchannel approval ends here: the approval page
     // (which asks the question itself) takes over, now signed in.
@@ -1056,15 +1030,32 @@ pub(crate) async fn advance(
     Ok(Step::Done(response))
 }
 
-/// The step for `action`, which `org_id` demands of `identity`.
+/// The step for `action`, which `org_id` asks of `identity`.
 async fn demand(
     state: &HekatekeyState,
     flow: &Flow,
     identity: &Identity,
     org_id: Uuid,
     action: RequiredAction,
+    why: Why,
 ) -> Result<Step, Rejection> {
+    // Credentials are set only by who has just signed in.
+    let too_old = action.changes_credentials()
+        && !identity.fresh
+        && !match &flow.browser {
+            Some(session) => {
+                may_run(state, action, org_id, flow.interaction.as_ref(), session).await?
+            }
+            None => false,
+        };
     if flow.request.prompt.none {
+        if too_old && why == Why::Expired {
+            return Err(error(
+                flow,
+                "login_required",
+                "the user must sign in again to change their password",
+            ));
+        }
         return Err(error(
             flow,
             "interaction_required",
@@ -1089,7 +1080,11 @@ async fn demand(
         // the user's own sign-in does.
         let by_directory = crate::auth::federated::is_by_directory(&identity.amr);
         let directory_user = by_directory.then_some(identity.user_id);
+        // One that has expired is kept here, in place of the directory's: it
+        // is what they signed in with, and what they change.
+        let changes_own = by_directory && why == Why::Expired;
         if identity.federated_org.is_some()
+            && !changes_own
             && !required_action::directory_password(state, action, directory_user).await?
         {
             if identity.fresh {
@@ -1101,16 +1096,8 @@ async fn demand(
             }
             return Ok(Step::Login);
         }
-        // Set only by who has just signed in.
-        if !identity.fresh {
-            let interaction = flow.interaction.as_ref();
-            let may = match &flow.browser {
-                Some(session) => may_run(state, action, org_id, interaction, session).await?,
-                None => false,
-            };
-            if !may {
-                return Ok(Step::Login);
-            }
+        if too_old {
+            return Ok(Step::Login);
         }
     }
     // The headless API has no page for it: the browser runs it on resume.
@@ -1119,7 +1106,7 @@ async fn demand(
     }
     Ok(Step::RequiredAction {
         action,
-        demanded: true,
+        why,
         user_id: identity.user_id,
         org_id,
     })
@@ -1478,7 +1465,10 @@ pub(super) async fn issue_code(
             auth_time: identity.auth_time,
             acr: Some(acr),
             amr: identity.amr.clone(),
-            claims: request.claims.clone(),
+            claims: match request.max_age {
+                Some(_) => Some(asking_for_auth_time(request.claims.clone())),
+                None => request.claims.clone(),
+            },
             openid: request.openid,
             offline_access: offline,
             dpop_jkt: request.dpop_jkt.clone(),

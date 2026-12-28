@@ -335,7 +335,8 @@ pub enum AuditEventType {
     GroupMemberRemoved,
     /// A client scope was created. `metadata`: `scopeId`, `name`.
     ClientScopeCreated,
-    /// A client scope was replaced. `metadata`: `scopeId`, `name`.
+    /// A client scope was replaced (`metadata`: `scopeId`, `name`), or its
+    /// protocol mappers or role scope mappings changed (`scopeId`, `changed`).
     ClientScopeUpdated,
     /// A client scope was deleted. `metadata`: `scopeId`, `name`.
     ClientScopeDeleted,

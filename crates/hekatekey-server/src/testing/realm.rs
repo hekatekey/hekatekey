@@ -99,6 +99,7 @@ pub async fn world_on(app: App, pool: sqlx::PgPool, db: TestDb) -> World {
 impl World {
     pub async fn admin(&self, method: Method, path: &str, body: Value) -> Resp {
         let token = send(self.owner.api.post(self.app.url("/auth/token"))).await;
+        assert_eq!(token.status, 200, "{}", token.text);
         let api = bearer(token.body["access_token"].as_str().unwrap());
         let url = self.app.url(&format!("/admin/realms/acme{path}"));
         send(api.request(method, url).json(&body)).await

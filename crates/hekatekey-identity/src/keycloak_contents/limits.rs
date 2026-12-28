@@ -8,7 +8,8 @@ use super::Refused;
 pub const MAX_ITEMS: usize = 2_000;
 
 /// How many names its items may give one another: role mappings, composites,
-/// groups of users, client scopes of clients; and credentials.
+/// groups of users, client scopes of clients; and credentials, protocol mappers
+/// and role scope mappings.
 pub const MAX_LINKS: usize = 20_000;
 
 /// How many clients, identity providers and passwords in clear it may hold:
@@ -61,6 +62,17 @@ impl Count {
             count.secrets += 1;
             count.links += names(client, "defaultClientScopes");
             count.links += names(client, "optionalClientScopes");
+            count.links += list(client, "protocolMappers").len();
+        }
+        for scope in each("clientScopes") {
+            count.links += list(scope, "protocolMappers").len();
+        }
+        each("scopeMappings").for_each(|mapping| count.links += 1 + names(mapping, "roles"));
+        let of_clients = body.get("clientScopeMappings").and_then(Value::as_object);
+        for given in of_clients.into_iter().flat_map(Map::values) {
+            for mapping in given.as_array().into_iter().flatten() {
+                count.links += 1 + names(mapping, "roles");
+            }
         }
         for user in each("users") {
             count.links += names(user, "realmRoles");
@@ -109,8 +121,8 @@ pub(super) fn check(body: &Map<String, Value>, refused: &mut Refused) {
         (
             count.links,
             MAX_LINKS,
-            "role mappings, composites, group memberships, client scopes of clients and \
-             credentials",
+            "role mappings, composites, group memberships, client scopes of clients, \
+             protocol mappers, scope mappings and credentials",
         ),
         (
             count.secrets,

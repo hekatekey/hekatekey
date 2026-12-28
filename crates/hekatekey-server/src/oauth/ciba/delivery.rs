@@ -53,7 +53,7 @@ pub(super) async fn session_fits(
     if session.user_id != request.user_id {
         return Ok(false);
     }
-    let asked = outstanding(state, request.org_id, request.user_id).await?;
+    let asked = outstanding(state, request.org_id, request.user_id, &session.amr).await?;
     if !asked.is_empty() {
         return Ok(false);
     }
@@ -105,11 +105,10 @@ async fn scopes_within(
     agent: Option<&hekatekey_identity::agent::Agent>,
 ) -> Result<Vec<String>, ApiError> {
     let scopes = within_role(state, request.org_id, role, &request.parameters.scopes).await?;
-    Ok(if request.agent_id.is_some() {
-        within_live_agent(agent, scopes)
-    } else {
-        scopes
-    })
+    if request.agent_id.is_none() {
+        return Ok(scopes);
+    }
+    within_live_agent(state, request.org_id, agent, scopes).await
 }
 
 /// [`scopes_within`] the role the user has now.
@@ -907,7 +906,7 @@ pub(super) async fn issue(
         push_auth_req_id,
     } = input;
     // The organization may have demanded something since the approval.
-    let asked = outstanding(state, grant.org_id, grant.user_id)
+    let asked = outstanding(state, grant.org_id, grant.user_id, &grant.amr)
         .await
         .map_err(|_| OAuthError::server("reading required actions", "lookup failed"))?;
     if !asked.is_empty() {

@@ -29,16 +29,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Map, Value};
 use zeroize::Zeroizing;
 
+use crate::client_scope;
 use crate::keycloak_admin_roles::{AdminRole, REALM_MANAGEMENT};
 use crate::keycloak_import::{
-    PlannedGroup, PlannedRole, PlannedSamlClient, PlannedServiceAccount, PlannedUser,
+    PlannedGroup, PlannedRole, PlannedSamlClient, PlannedScopeMapping, PlannedServiceAccount,
+    PlannedUser,
 };
 use crate::keycloak_realm;
 use crate::keycloak_representation::client::{self, ClientParts};
-use crate::keycloak_representation::{flag, profile, scope, string, type_fields, Kind, Refusal};
+use crate::keycloak_representation::{
+    flag, mapper, profile, scope, string, type_fields, Kind, Refusal,
+};
 use crate::keycloak_storage::service_account_username;
 use crate::ldap::component::STORAGE_PROVIDER;
 use crate::oauth_client::{validate_metadata, ClientMetadata, RegistrationPolicy};
+use crate::protocol_mapper::{ProtocolMapper, OPENID_CONNECT};
 use crate::saml::keycloak as saml_client;
 
 use not_supported::Of;
@@ -59,6 +64,7 @@ pub struct NewScope {
     /// Whether it is one of the realm's default (`Some(false)`) or optional
     /// (`Some(true)`) scopes.
     pub optional: Option<bool>,
+    pub mappers: Vec<ProtocolMapper>,
 }
 
 /// The client scopes of a client, by name.
@@ -79,6 +85,7 @@ pub struct NewClient {
     pub secret: Option<Zeroizing<String>>,
     /// `None` for the realm's default and optional scopes.
     pub scopes: Option<ScopeNames>,
+    pub mappers: Vec<ProtocolMapper>,
 }
 
 /// A user to create.
@@ -106,6 +113,7 @@ pub struct Contents {
     pub saml_clients: Vec<PlannedSamlClient>,
     pub users: Vec<NewUser>,
     pub service_accounts: Vec<PlannedServiceAccount>,
+    pub scope_mappings: Vec<PlannedScopeMapping>,
     pub identity_providers: Vec<NewProvider>,
     /// The configuration of its user profile, when it is not Keycloak's.
     pub user_profile: Option<Value>,
@@ -198,6 +206,7 @@ impl Refused {
         match refusal {
             Refusal::Invalid(_) => self.invalid(subject, &message),
             Refusal::Unsupported(_) => self.unsupported(subject, &message),
+            Refusal::Conflict(_) => self.conflict(subject, &message),
         }
     }
 }
@@ -256,6 +265,7 @@ pub fn read(body: &Map<String, Value>, rules: Rules<'_>) -> Result<Contents, Ref
     reader.users();
     reader.identity_providers();
     reader.role_cycles();
+    reader.scope_mappings();
     if reader.refused.is_empty() {
         Ok(reader.contents)
     } else {
@@ -502,12 +512,13 @@ impl Reader<'_> {
     fn scopes(&mut self) {
         let given = self.body.get("clientScopes").is_some_and(Value::is_array);
         if !given {
-            let builtins = scope::builtins().into_iter();
+            let builtins = client_scope::builtins().into_iter();
             self.contents.scopes = builtins
                 .map(|scope| NewScope {
                     name: scope.name.to_string(),
                     representation: scope.representation,
                     optional: scope.optional,
+                    mappers: scope.mappers,
                 })
                 .collect();
         }
@@ -545,48 +556,54 @@ impl Reader<'_> {
     }
 
     fn scope(&mut self, body: &Map<String, Value>) {
-        let whole = Value::Object(body.clone());
         let name = string(body, "name").unwrap_or_default().to_string();
         let subject = format!("clientScopes {name}");
-        // As `partial-export` writes the ones a realm starts with here.
-        let own = scope::parse(body.clone()).is_ok_and(|(name, representation)| {
-            let mut own = scope::builtins().into_iter();
-            own.any(|own| own.name == name && own.representation == representation)
-        });
-        let stock = self.stock.scope(&name, &whole).filter(|_| !own);
-        match stock {
-            None => {
-                let known = ["name", "description", "protocol", "attributes"];
-                let class = "ClientScopeRepresentation";
-                self.fields(Of::Scope, class, &subject, body, &known, &["id"]);
-                if string(body, "protocol").is_some_and(|p| p != scope::OPENID_CONNECT) {
-                    self.refused
-                        .unsupported(&subject, "client scopes of openid-connect only");
-                }
+        // Those of a SAML client are its own mappers here: Keycloak's own are
+        // left out, and any other is refused.
+        if string(body, "protocol").is_some_and(|p| p != OPENID_CONNECT) {
+            match self.stock.scope(&name, &Value::Object(body.clone())) {
+                Some(true) => self.left_out(format!("clientScopes.{name}")),
+                _ => self
+                    .refused
+                    .unsupported(&subject, "client scopes of openid-connect only"),
             }
-            Some(false) => {
-                let message = "a built-in client scope, changed";
-                return self.refused.unsupported(&subject, message);
-            }
-            Some(true) if string(body, "protocol") != Some(scope::OPENID_CONNECT) => {
-                return self.left_out(format!("clientScopes.{name}"));
-            }
-            // What the mappers of these say, tokens say here.
-            Some(true) => self.left_out("clientScopes.protocolMappers"),
+            return;
         }
-        let mut kept = body.clone();
-        kept.remove("protocolMappers");
-        match scope::parse(kept) {
-            Err(refusal) => self.refused.refusal("clientScopes", &refusal),
-            Ok((name, _)) if self.scopes.contains_key(&name) => {
+        let known = [
+            "name",
+            "description",
+            "protocol",
+            "attributes",
+            "protocolMappers",
+        ];
+        let class = "ClientScopeRepresentation";
+        self.fields(Of::Scope, class, &subject, body, &known, &["id"]);
+        let mut body = body.clone();
+        // Every realm has Keycloak's own, also with mappers only Keycloak has.
+        if self.stock.scope(&name, &Value::Object(body.clone())) == Some(true) {
+            if let Some(Value::Array(mappers)) = body.get_mut("protocolMappers") {
+                mappers.retain(|given| {
+                    let read = ProtocolMapper::parse(given).is_ok();
+                    if !read {
+                        let mapper = given["name"].as_str().unwrap_or_default();
+                        self.left_out(format!("clientScopes.{name}.protocolMappers.{mapper}"));
+                    }
+                    read
+                });
+            }
+        }
+        match scope::parse(body) {
+            Err(refusal) => self.refused.refusal(&subject, &refusal),
+            Ok((name, ..)) if self.scopes.contains_key(&name) => {
                 self.refused.conflict(&subject, "named twice");
             }
-            Ok((name, representation)) => {
+            Ok((name, representation, mappers)) => {
                 self.scopes.insert(name.clone(), self.contents.scopes.len());
                 self.contents.scopes.push(NewScope {
                     name,
                     representation,
                     optional: None,
+                    mappers: mappers.unwrap_or_default(),
                 });
             }
         }
@@ -673,10 +690,14 @@ impl Reader<'_> {
             let message = "clientId: 1 to 255 characters of letters, digits and - . _ ~ :";
             return self.refused.invalid(subject, message);
         }
-        let parts = match client::apply(body, ClientParts::new(self.rules.fapi)) {
+        let parts = match client::create(body, ClientParts::new(self.rules.fapi)) {
             Ok(parts) => parts,
             Err(refusal) => return self.refused.refusal(subject, &refusal),
         };
+        let mappers = mapper::given(body).unwrap_or_else(|refusal| {
+            self.refused.refusal(subject, &refusal);
+            None
+        });
         let metadata = ClientMetadata::from_json(&Value::Object(parts.metadata.clone()));
         if let Err(e) =
             metadata.and_then(|metadata| validate_metadata(metadata, self.rules.registration))
@@ -729,6 +750,7 @@ impl Reader<'_> {
                 .filter(|_| !masked)
                 .map(|secret| Zeroizing::new(secret.to_string())),
             scopes,
+            mappers: mappers.unwrap_or_default(),
         });
     }
 }

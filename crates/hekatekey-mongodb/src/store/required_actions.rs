@@ -516,4 +516,48 @@ impl RequiredActionStore for MongoRequiredActionStore {
             Ok(true)
         })
     }
+
+    #[tracing::instrument(skip(self, users), fields(%org_id, count = users.len()))]
+    async fn verified_emails(
+        &self,
+        org_id: Uuid,
+        users: &[Uuid],
+    ) -> Result<HashMap<Uuid, String>, Error> {
+        let mut unique = users.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        let mut verified = HashMap::new();
+        for chunk in unique.chunks(30) {
+            let reads = chunk.iter().map(|&user_id| {
+                let id = member_id(org_id, user_id);
+                async move {
+                    let member = self
+                        .db
+                        .authorizing_read::<Document>(MEMBERSHIPS, id.as_str());
+                    Ok::<_, Error>((user_id, member.await?))
+                }
+            });
+            for (user_id, member) in try_join_all(reads).await? {
+                let Some(member) = member else { continue };
+                if let Some(address) = member.opt_text("verified_email")? {
+                    verified.insert(user_id, address);
+                }
+            }
+        }
+        Ok(verified)
+    }
+
+    #[tracing::instrument(skip(self, address), fields(%org_id, %user_id))]
+    async fn set_verified_email(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        address: Option<&str>,
+    ) -> Result<bool, Error> {
+        transaction!(&self.db, |tx| {
+            let written = doc! { "$set": { "verified_email": address } };
+            tx.update(MEMBERSHIPS, member_id(org_id, user_id), written)
+                .await
+        })
+    }
 }

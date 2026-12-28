@@ -5,9 +5,12 @@
 use hekatekey_identity::password_reset::{
     generate_password_reset_token, hash_password_reset_token,
 };
+use hekatekey_identity::saml::NAMEID_FORMAT_UNSPECIFIED;
+use hekatekey_server::testing::grants::{post_form, DEVICE_GRANT};
 use hekatekey_server::testing::oauth::{add_member, user_id};
 use hekatekey_server::testing::oidc::*;
 use hekatekey_server::testing::realm::{world, world_with, World};
+use hekatekey_server::testing::saml::{posted, Sp};
 use hekatekey_server::testing::scim::{bearer, send};
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -150,13 +153,14 @@ async fn earlier_passwords_are_refused_and_old_ones_replaced_at_sign_in() {
     // Signed in before the password expired, or signing in after.
     let browser = Browser::new(&world.app);
     world.sign_in(&browser, "openid").await;
-    world
-        .sql(&format!(
-            "UPDATE hekatekey_credentials SET updated_at = now() - interval '31 days' \
+    let aged = |days: u32| {
+        world.sql(format!(
+            "UPDATE hekatekey_credentials SET updated_at = now() - interval '{days} days' \
              WHERE user_id = '{}'",
             world.owner.user_id
         ))
-        .await;
+    };
+    aged(31).await;
     let quiet = Authorize::new("web", hekatekey_server::testing::realm::REDIRECT)
         .set("scope", "openid")
         .set("prompt", "none");
@@ -181,7 +185,11 @@ async fn earlier_passwords_are_refused_and_old_ones_replaced_at_sign_in() {
     let expires = "forceExpiredPasswordChange(30) and passwordHistory(3)";
     let within = async |rule: &str| {
         let policy = format!("{expires}{rule}");
+        // The administrator's own password is that one, and an expired one
+        // opens no new token.
+        aged(0).await;
         world.set(json!({ "passwordPolicy": policy })).await;
+        aged(31).await;
         let (landing, _) = world.authorize(&browser, "openid").await;
         landing
     };
@@ -214,6 +222,87 @@ async fn earlier_passwords_are_refused_and_old_ones_replaced_at_sign_in() {
     // Once is enough.
     let (landing, _) = world.authorize(&browser, "openid").await;
     assert!(landing.param("code").is_some());
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_password_starts_no_session() {
+    let Some(world) = world("rp_expired_everywhere").await else {
+        return;
+    };
+    let email = "owner@example.com";
+    let policy = "forceExpiredPasswordChange(30)";
+    world.set(json!({ "passwordPolicy": policy })).await;
+    let sp = Sp::new("sp");
+    let created = world.admin(Method::POST, "/clients", sp.client(json!({})));
+    let created = created.await;
+    assert_eq!(created.status, 201, "{}", created.text);
+    let device = json!({
+        "client_name": "TV", "token_endpoint_auth_method": "none", "scope": "openid",
+        "grant_types": [DEVICE_GRANT], "response_types": []
+    });
+    let device = register(&world.app, &world.owner, device).await.0;
+    let form = [("client_id", device.as_str()), ("scope", "openid")];
+    let (status, _, started) =
+        post_form(&world.app, "/oauth/device_authorization", &form, None).await;
+    assert_eq!(status, 200, "{started}");
+
+    // Signed in before it expired.
+    let before = Browser::new(&world.app);
+    let tokens = world.sign_in(&before, "openid offline_access").await;
+    let age =
+        || world.sql("UPDATE hekatekey_credentials SET updated_at = now() - interval '31 days'");
+    age().await;
+    let sessions = "SELECT count(*) FROM hekatekey_sessions WHERE revoked_at IS NULL";
+    let open = world.number(sessions).await;
+
+    // No page, no session.
+    assert_eq!(sign_in(&world, email, PASSWORD).await, 403);
+    // The page comes first: an application, a SAML service provider, a device.
+    let (_, xml) = sp.authn(&world.app, chrono::Utc::now(), NAMEID_FORMAT_UNSPECIFIED);
+    let verification = started["verification_uri_complete"].as_str().unwrap();
+    let web = world.authorize(&Browser::new(&world.app), "openid").await.0;
+    assert!(web.page().has("input[name=password]"));
+    let mut waiting = Vec::new();
+    for start in [
+        sp.redirect(&world.app, &xml, None),
+        verification.to_string(),
+    ] {
+        let browser = Browser::new(&world.app);
+        let mut page = browser.open(&start).await.page();
+        if !page.has("input[name=password]") {
+            let code = [("user_code", started["user_code"].as_str().unwrap())];
+            page = browser.submit(&page, &code, None).await.page();
+        }
+        let page = browser.login(&page, email, PASSWORD).await.page();
+        assert!(page.has("#password-expired"), "{}", page.body);
+        assert!(!page.has("#cancel-aia"));
+        assert_eq!(browser.get("/auth/me").await.status, 401);
+        waiting.push((browser, page));
+    }
+    // Nobody can put it off: to decline ends the sign-in.
+    let (browser, page) = waiting.remove(0);
+    let declined = browser.submit(&page, &[], Some(("cancel-aia", "true")));
+    let answer = posted(&declined.await.page(), "SAMLResponse");
+    assert!(answer.contains("status:RequestDenied"), "{answer}");
+    assert!(!answer.contains("Assertion"), "{answer}");
+    assert_eq!(browser.get("/auth/me").await.status, 401);
+    assert_eq!(world.number(sessions).await, open);
+
+    // What was open goes on, as in Keycloak, until an application asks again.
+    assert_eq!(before.get("/auth/me").await.status, 200);
+    let refreshed = world.refresh(&tokens).await;
+    assert_eq!(refreshed.status, 200, "{}", refreshed.text);
+    let asked = world.authorize(&before, "openid").await.0.page();
+    assert!(asked.has("#password-expired"));
+
+    let (browser, page) = waiting.remove(0);
+    let new = "copper lantern quiet harbor";
+    let fields = [("password-new", new), ("password-confirm", new)];
+    let consent = browser.submit(&page, &fields, None).await.page();
+    assert!(consent.has("button#consent-approve"), "{}", consent.body);
+    assert_eq!(browser.get("/auth/me").await.status, 200);
+    assert_eq!(sign_in(&world, email, new).await, 200);
     world.done().await;
 }
 
@@ -408,7 +497,7 @@ async fn a_reset_link_follows_the_policy_and_ends_only_what_a_password_locked() 
         let hash = hash_password_reset_token(&token);
         let resets = &world.app.state.storage().password_resets;
         let hour = chrono::Duration::hours(1);
-        let made = resets.create_password_reset(ann.parse().unwrap(), email, &hash, hour);
+        let made = resets.create_password_reset(ann.parse().unwrap(), email, &hash, hour, None);
         made.await.unwrap();
         token
     };

@@ -2,6 +2,8 @@ use super::*;
 use hekatekey_identity::oauth_client::ClientSource;
 use hekatekey_identity::oidc::OPENID_SCOPES;
 
+use crate::keycloak::claims::{grant_scope, ClientScopes};
+
 // ── introspection + revocation ───────────────────────────────────────────
 
 /// Who is calling introspection: the organization, the API key's client
@@ -253,7 +255,7 @@ pub async fn introspect(
     if jwt && crate::keycloak::current().is_some_and(|realm| realm.org_id != caller_org_id) {
         return Err(OAuthError::invalid_client(false).into());
     }
-    let body = introspect_token(auth, &config, caller, token).await?;
+    let (body, introspected) = introspect_token(auth, &config, caller, token).await?;
     let mut response = if jwt {
         let alg = match signing_alg {
             Some(alg) => alg,
@@ -286,6 +288,10 @@ pub async fn introspect(
         Json(body).into_response()
     };
     no_store(&mut response);
+    // For a realm's endpoint, which says more of it.
+    if let Some(introspected) = introspected {
+        response.extensions_mut().insert(introspected);
+    }
     Ok(response)
 }
 
@@ -294,6 +300,12 @@ async fn published(client_id: &str) -> Result<String, OAuthError> {
     crate::keycloak::client_ids::published(client_id)
         .await
         .map_err(|e| OAuthError::server("client lookup", e))
+}
+
+/// The live access token an introspection response is about.
+#[derive(Clone, Debug)]
+pub(crate) struct Introspected {
+    pub(crate) claims: Arc<AccessTokenClaims>,
 }
 
 /// Scope introspection to the caller's organization and authority (RFC 7662 §4):
@@ -309,9 +321,9 @@ pub(super) async fn introspect_token(
     config: &TokenConfig,
     caller: Caller,
     token: &str,
-) -> Result<IntrospectionResponse, OAuthError> {
+) -> Result<(IntrospectionResponse, Option<Introspected>), OAuthError> {
     let service = &auth.tokens;
-    let inactive = IntrospectionResponse::default;
+    let inactive = || (IntrospectionResponse::default(), None);
     let now = Utc::now();
     let caller_resource = match caller.api_key {
         Some(client_id) => auth
@@ -385,13 +397,28 @@ pub(super) async fn introspect_token(
             .await
             .map_err(|e| OAuthError::server("introspecting a token", e.message()))?;
         let scopes = match agent.as_ref() {
-            Some(agent) => within_live_agent(Some(agent), scopes),
-            None => scopes,
-        };
-        return Ok(IntrospectionResponse {
+            Some(agent) => within_live_agent(auth, family.org_id, Some(agent), scopes).await,
+            None => Ok(scopes),
+        }
+        .map_err(|e| OAuthError::server("introspecting a token", e.message()))?;
+        let granted = family.context.as_ref().map(|context| &context.scopes);
+        let settings = auth
+            .org_settings(family.org_id)
+            .await
+            .map_err(|e| OAuthError::server("introspecting a token", e.message()))?;
+        let scope = grant_scope(
+            &family.client_id,
+            settings.scope_catalog.scopes(),
+            &scopes,
+            granted,
+            (family.user_id, role),
+        )
+        .await
+        .map_err(|e| OAuthError::server("introspecting a token", e))?;
+        let answer = IntrospectionResponse {
             active: true,
             // What a refresh would issue now.
-            scope: Some(scopes.join(" ")),
+            scope: Some(scope),
             client_id: Some(published(&family.client_id).await?),
             exp: Some(judged.token_ends_at(family, &record).timestamp()),
             iat: Some(record.created_at.timestamp()),
@@ -402,8 +429,9 @@ pub(super) async fn introspect_token(
             token_type: Some("refresh_token".to_string()),
             cnf: Confirmation::of(bound, bound_certificate)
                 .and_then(|cnf| serde_json::to_value(cnf).ok()),
-            ..inactive()
-        });
+            ..IntrospectionResponse::default()
+        };
+        return Ok((answer, None));
     }
     if !looks_like_jwt(token) {
         return Ok(inactive());
@@ -440,12 +468,20 @@ pub(super) async fn introspect_token(
     }
     // What the token may do now, as at this server's own API: the principal
     // holds of its API scopes what the role, client or agent still has.
+    let client_scopes = ClientScopes::of_token(&claims)
+        .await
+        .map_err(|e| OAuthError::server("introspecting a token", e))?
+        .said;
     let scopes: Vec<&str> = claims
         .scope
         .split_whitespace()
-        .filter(|scope| OPENID_SCOPES.contains(scope) || principal.allows(scope))
+        .filter(|scope| {
+            OPENID_SCOPES.contains(scope)
+                || principal.allows(scope)
+                || client_scopes.iter().any(|name| name == scope)
+        })
         .collect();
-    Ok(IntrospectionResponse {
+    let answer = IntrospectionResponse {
         active: true,
         scope: Some(scopes.join(" ")),
         client_id: Some(published(&claims.client_id).await?),
@@ -471,7 +507,11 @@ pub(super) async fn introspect_token(
         auth_time: claims.auth_time,
         acr: claims.acr.clone(),
         authorization_details: claims.authorization_details.clone(),
-    })
+    };
+    let introspected = Introspected {
+        claims: Arc::new(claims),
+    };
+    Ok((answer, Some(introspected)))
 }
 
 /// Whether the client a token was issued to has been disabled

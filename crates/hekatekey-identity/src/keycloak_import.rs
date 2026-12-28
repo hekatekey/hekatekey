@@ -48,6 +48,10 @@ use crate::keycloak_contents::partial::ResourceType;
 use crate::keycloak_contents::{NewScope, ScopeNames};
 use crate::keycloak_realm;
 use crate::keycloak_representation::client::kept_fields;
+use crate::keycloak_representation::scope;
+use crate::keycloak_representation::scope_mapping::{
+    by_owner, RoleScope, ScopeMapping, ScopeOwner,
+};
 use crate::keycloak_storage::RealmMailServer;
 use crate::languages::{self, Languages};
 use crate::ldap::component::STORAGE_PROVIDER;
@@ -58,6 +62,7 @@ use crate::oauth_client::{
 };
 use crate::org_store::usable_email;
 use crate::password_rules::PasswordRules;
+use crate::protocol_mapper::{check_count, ProtocolMapper};
 use crate::required_actions::{RealmAction, RealmActions, RequiredAction};
 use crate::role::Role;
 use crate::saml::keycloak as saml_client;
@@ -78,7 +83,9 @@ use zeroize::Zeroizing;
 /// Writes an [`ImportPlan`] to a backend.
 #[async_trait]
 pub trait KeycloakImporter: Send + Sync {
-    /// Apply `plan`, all of it or nothing. Clients are validated with
+    /// Apply `plan`, all of it or nothing. A backend whose transactions are
+    /// too small for it says in its own documentation what it does instead: a
+    /// new realm is still all or nothing. Clients are validated with
     /// `policy` (the deployment's registration policy, as the admin API
     /// validates them). Refuses a blocked plan. Running it again updates in
     /// place.
@@ -107,6 +114,7 @@ pub struct ImportSummary {
     pub totp_imported: usize,
     pub service_accounts: usize,
     pub directories_created: usize,
+    pub client_scopes: usize,
     pub groups: usize,
     pub roles: usize,
     /// Secrets generated for clients the export masked. Shown once.
@@ -278,6 +286,12 @@ pub struct RealmExport {
     pub roles: RolesExport,
     pub groups: Vec<GroupExport>,
     pub clients: Vec<ClientExport>,
+    pub client_scopes: Vec<Value>,
+    pub default_default_client_scopes: Option<Vec<String>>,
+    pub default_optional_client_scopes: Option<Vec<String>>,
+    pub scope_mappings: Vec<ScopeMapping>,
+    /// By the `clientId` whose roles they map.
+    pub client_scope_mappings: BTreeMap<String, Vec<ScopeMapping>>,
     pub users: Vec<UserExport>,
     pub identity_providers: Vec<Value>,
     pub smtp_server: BTreeMap<String, Value>,
@@ -360,9 +374,10 @@ pub struct ClientExport {
     pub redirect_uris: Vec<String>,
     pub web_origins: Vec<String>,
     pub attributes: BTreeMap<String, Value>,
-    pub default_client_scopes: Vec<String>,
-    pub optional_client_scopes: Vec<String>,
+    pub default_client_scopes: Option<Vec<String>>,
+    pub optional_client_scopes: Option<Vec<String>>,
     pub protocol_mappers: Vec<Value>,
+    pub full_scope_allowed: Option<bool>,
     /// Everything else, by its Keycloak name.
     #[serde(flatten)]
     pub rest: Map<String, Value>,
@@ -545,6 +560,8 @@ pub struct OrganizationSettingsPatch {
     pub login_with_email_allowed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registration_email_as_username: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_email: Option<bool>,
 }
 
 /// Settings that are deployment-wide in Hekatekey (`GlobalSettings`). The
@@ -588,6 +605,8 @@ pub struct PlannedClient {
     pub enabled: bool,
     /// Its `authorizationSettings`, when it has Authorization Services.
     pub authorization: Option<Value>,
+    /// Its own protocol mappers.
+    pub protocol_mappers: Vec<ProtocolMapper>,
 }
 
 /// A client secret as it is stored.
@@ -596,6 +615,23 @@ pub struct IssuedSecret {
     pub hash: String,
     pub sealed: Option<SealedPrivateKey>,
     pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// The roles in the scope of a client or of a client scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedScopeMapping {
+    pub scope: RoleScope,
+    /// The membership roles its realm roles became ([`ImportOptions::role_map`]).
+    pub membership: Vec<Role>,
+}
+
+/// A client scope to create, or to replace on a re-run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlannedClientScope {
+    pub name: String,
+    /// As [`scope::parse`] keeps it.
+    pub representation: Value,
+    pub mappers: Vec<ProtocolMapper>,
 }
 
 impl std::fmt::Debug for PlannedClient {
@@ -714,6 +750,12 @@ pub struct ImportPlan {
     pub user_profile: Option<Value>,
     pub roles: Vec<PlannedRole>,
     pub groups: Vec<PlannedGroup>,
+    /// The realm's client scopes, with the built-in ones the export's
+    /// Keycloak did not have yet. Empty when the export names none.
+    pub client_scopes: Vec<PlannedClientScope>,
+    /// The scopes of the realm's new clients, when the export says.
+    pub default_client_scopes: Option<ScopeNames>,
+    pub scope_mappings: Vec<PlannedScopeMapping>,
     pub clients: Vec<PlannedClient>,
     pub directories: Vec<PlannedDirectory>,
     pub saml_clients: Vec<PlannedSamlClient>,
@@ -846,10 +888,13 @@ pub fn plan_import(
     for group in &export.groups {
         plan_group(group, None, &mut groups);
     }
+    let client_scopes = plan_client_scopes(export, &mut report);
+    let default_client_scopes = plan_default_scopes(export);
+    let scope_mappings = plan_scope_mappings(export, options);
     let clients = export
         .clients
         .iter()
-        .filter_map(|client| plan_client(&realm, client, options, generate_secret, &mut report))
+        .filter_map(|client| plan_client(export, client, options, generate_secret, &mut report))
         .collect();
     let saml_clients: Vec<PlannedSamlClient> = export
         .clients
@@ -894,6 +939,9 @@ pub fn plan_import(
         saml_identity_providers: Vec::new(),
         roles,
         groups,
+        client_scopes,
+        default_client_scopes,
+        scope_mappings,
         clients,
         directories,
         saml_clients,
@@ -902,6 +950,127 @@ pub fn plan_import(
         service_accounts,
         findings: report.0,
     }
+}
+
+// ── client scopes and protocol mappers ───────────────────────────────────
+
+/// The roles in the scope of each client and client scope. Those Keycloak
+/// ships are left out: everyone holds them, or they are of its own clients.
+fn plan_scope_mappings(export: &RealmExport, options: &ImportOptions) -> Vec<PlannedScopeMapping> {
+    let all = by_owner(&export.scope_mappings, &export.client_scope_mappings);
+    let kept = all.into_iter().filter(|scope| {
+        !matches!(&scope.owner, ScopeOwner::Client(id) if BUILT_IN_CLIENTS.contains(&id.as_str()))
+    });
+    kept.map(|mut scope| {
+        let roles = scope.realm_roles.iter();
+        let membership = roles.filter_map(|role| options.role_map.get(role).copied());
+        let membership = membership.collect();
+        scope
+            .realm_roles
+            .retain(|role| !is_built_in_realm_role(&export.realm, role));
+        PlannedScopeMapping { scope, membership }
+    })
+    .collect()
+}
+
+/// The mappers of `subject` the server honours; the others are reported.
+fn plan_mappers(mappers: &[Value], subject: &str, report: &mut Report) -> Vec<ProtocolMapper> {
+    let mut kept: Vec<ProtocolMapper> = Vec::new();
+    for representation in mappers {
+        let name = representation
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let refused = match ProtocolMapper::parse(representation) {
+            Ok(mapper) if kept.iter().any(|m| m.name == mapper.name) => {
+                "another mapper has its name".to_string()
+            }
+            Ok(mapper) => match check_count(kept.len() + 1) {
+                Ok(()) => {
+                    kept.push(mapper);
+                    continue;
+                }
+                Err(why) => why,
+            },
+            Err(why) => why,
+        };
+        report.push(
+            Severity::Unmapped,
+            subject,
+            format!("protocol mapper {name:?} not imported: {refused}"),
+        );
+    }
+    kept
+}
+
+fn plan_client_scopes(export: &RealmExport, report: &mut Report) -> Vec<PlannedClientScope> {
+    let mut planned: Vec<PlannedClientScope> = Vec::new();
+    let mut saml = 0;
+    for scope in &export.client_scopes {
+        let Some(mut scope) = scope.as_object().cloned() else {
+            continue;
+        };
+        if scope.get("protocol").and_then(Value::as_str) == Some("saml") {
+            saml += 1;
+            continue;
+        }
+        let name = scope
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let subject = format!("client-scope:{name}");
+        let mappers = match scope.remove("protocolMappers") {
+            Some(Value::Array(mappers)) => mappers,
+            _ => Vec::new(),
+        };
+        match scope::parse(scope) {
+            Ok((name, representation, _)) => planned.push(PlannedClientScope {
+                name,
+                representation,
+                mappers: plan_mappers(&mappers, &subject, report),
+            }),
+            Err(why) => report.push(Severity::Skipped, subject, why.message()),
+        }
+    }
+    if saml > 0 {
+        report.push(
+            Severity::Info,
+            "client-scopes",
+            format!(
+                "{saml} SAML client scope(s) not imported: of its scopes, a SAML client keeps \
+                 whether it has role_list"
+            ),
+        );
+    }
+    planned
+}
+
+fn plan_default_scopes(export: &RealmExport) -> Option<ScopeNames> {
+    let default = export.default_default_client_scopes.clone();
+    let optional = export.default_optional_client_scopes.clone();
+    (default.is_some() || optional.is_some()).then(|| ScopeNames {
+        default: with_new_builtins(export, default.unwrap_or_default()),
+        optional: optional.unwrap_or_default(),
+    })
+}
+
+/// The default scopes `names` and the built-in ones that carry claims an
+/// older Keycloak wrote without a scope (`basic`, `acr`): its own upgrade
+/// gives them to every client (`MigrateTo25_0_0`, `MigrateTo18_0_0`).
+fn with_new_builtins(export: &RealmExport, mut names: Vec<String>) -> Vec<String> {
+    let known = |name: &str| {
+        export
+            .client_scopes
+            .iter()
+            .any(|s| s.get("name").and_then(Value::as_str) == Some(name))
+    };
+    for name in ["acr", "basic"] {
+        if !export.client_scopes.is_empty() && !known(name) && !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    }
+    names
 }
 
 // ── realm settings ───────────────────────────────────────────────────────
@@ -1128,6 +1297,7 @@ fn plan_settings(
     }
     org.login_with_email_allowed = export.login_with_email_allowed;
     org.registration_email_as_username = export.registration_email_as_username;
+    org.verify_email = export.verify_email;
     if let Some(allowed) = export.registration_allowed {
         global.signup = Some(if allowed { "open" } else { "invite-only" }.to_string());
     }
@@ -1148,11 +1318,6 @@ fn plan_settings(
         );
     }
     for (flag, value, message) in [
-        (
-            "verifyEmail",
-            export.verify_email == Some(true),
-            "Hekatekey does not hold sign-in until the email is verified",
-        ),
         (
             "duplicateEmailsAllowed",
             export.duplicate_emails_allowed == Some(true),
@@ -1525,11 +1690,15 @@ fn plan_saml_client(
         body.extend(known);
     }
     // An export of an old release has none: the default mapper applies.
-    if !client.default_client_scopes.is_empty() {
-        body.insert(
-            "defaultClientScopes".to_string(),
-            json!(client.default_client_scopes),
-        );
+    if let Some(scopes) = client
+        .default_client_scopes
+        .as_ref()
+        .filter(|s| !s.is_empty())
+    {
+        body.insert("defaultClientScopes".to_string(), json!(scopes));
+    }
+    if let Some(full) = client.full_scope_allowed {
+        body.insert("fullScopeAllowed".to_string(), json!(full));
     }
     match saml_client::apply(&body, None) {
         Ok(wanted) => {
@@ -1567,7 +1736,7 @@ fn plan_saml_key(export: &RealmExport, report: &mut Report) -> Option<ExportedKe
 }
 
 fn plan_client(
-    realm: &str,
+    export: &RealmExport,
     client: &ClientExport,
     options: &ImportOptions,
     generate_secret: &mut dyn FnMut() -> String,
@@ -1898,41 +2067,26 @@ fn plan_client(
 
     // Scopes.
     let mut scopes = vec!["openid".to_string()];
-    let mut keycloak_only = BTreeSet::new();
     for scope in client
         .default_client_scopes
         .iter()
         .chain(&client.optional_client_scopes)
+        .flatten()
     {
-        if STANDARD_SCOPES.contains(&scope.as_str()) {
-            if !scopes.contains(scope) {
-                scopes.push(scope.clone());
-            }
-        } else {
-            keycloak_only.insert(scope.as_str());
+        if STANDARD_SCOPES.contains(&scope.as_str()) && !scopes.contains(scope) {
+            scopes.push(scope.clone());
         }
     }
     metadata.scope = Some(scopes.join(" "));
-    if !keycloak_only.is_empty() {
-        report.push(
-            Severity::Unmapped,
-            subject.clone(),
-            format!(
-                "Keycloak client scopes without a standard meaning are not registered: {}",
-                keycloak_only.into_iter().collect::<Vec<_>>().join(", ")
+    let names = (client.default_client_scopes.is_some() || client.optional_client_scopes.is_some())
+        .then(|| ScopeNames {
+            default: with_new_builtins(
+                export,
+                client.default_client_scopes.clone().unwrap_or_default(),
             ),
-        );
-    }
-    if !client.protocol_mappers.is_empty() {
-        report.push(
-            Severity::Unmapped,
-            subject.clone(),
-            format!(
-                "{} protocol mapper(s) not imported: custom claims are configured in Hekatekey",
-                client.protocol_mappers.len()
-            ),
-        );
-    }
+            optional: client.optional_client_scopes.clone().unwrap_or_default(),
+        });
+    let protocol_mappers = plan_mappers(&client.protocol_mappers, &subject, report);
 
     // CORS.
     let redirect_origins: BTreeSet<String> = metadata
@@ -1983,12 +2137,17 @@ fn plan_client(
     if client.frontchannel_logout {
         body.insert("frontchannelLogout".into(), true.into());
     }
+    // One that asks for consent starts without the full scope.
+    let full = client
+        .full_scope_allowed
+        .unwrap_or(!client.consent_required);
+    body.insert("fullScopeAllowed".into(), full.into());
     let mut attributes: Map<String, Value> = client.attributes.clone().into_iter().collect();
     attributes.remove("token.endpoint.auth.signing.max.exp");
     let extras = kept_fields(&body, attributes, &metadata.to_json(), Map::new());
     Some(PlannedClient {
         keycloak_client_id: client.client_id.clone(),
-        client_id: hekatekey_client_id(realm, &client.client_id),
+        client_id: hekatekey_client_id(&export.realm, &client.client_id),
         metadata,
         secret,
         secret_generated,
@@ -2001,9 +2160,10 @@ fn plan_client(
             ..StoredClientPolicy::default()
         },
         extras,
-        scopes: None,
+        scopes: names,
         enabled: client.enabled != Some(false),
         authorization,
+        protocol_mappers,
     })
 }
 

@@ -34,6 +34,7 @@ fn reset_from(document: &Document) -> Result<PasswordReset, Error> {
         used_at: document.opt_at("used_at")?,
         superseded_at: document.opt_at("superseded_at")?,
         password_set_at: document.opt_at("password_set_at")?,
+        first_password_of: document.opt_uuid("first_password_of")?,
     })
 }
 
@@ -93,6 +94,7 @@ impl PasswordResetStore for MongoPasswordResetStore {
         email: &str,
         token_hash: &str,
         ttl: Duration,
+        first_password_of: Option<Uuid>,
     ) -> Result<PasswordReset, Error> {
         let reset_id = Uuid::now_v7();
         let older = doc! { "user_id": uuid(user_id), "newest": true };
@@ -129,6 +131,7 @@ impl PasswordResetStore for MongoPasswordResetStore {
                 "used_at": null,
                 "superseded_at": null,
                 "password_set_at": set_at.map(micros),
+                "first_password_of": first_password_of.map(uuid),
                 "newest": true,
                 "ttl": date(deleted_at),
             };
