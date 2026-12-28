@@ -8,6 +8,7 @@ mod accounts;
 mod builtins;
 mod defaults;
 mod scopes;
+mod sessions;
 mod subjects;
 
 use std::collections::HashSet;

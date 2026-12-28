@@ -38,7 +38,7 @@ use crate::work::{self, Job};
 const CONCURRENCY: usize = 16;
 /// A client's families are listed in this many partitions: every sign-in to
 /// the server itself makes a family of the same client.
-const SHARDS: u8 = 8;
+pub(crate) const SHARDS: u8 = 8;
 
 store! {
     /// Refresh families and the access-token denylist.
@@ -59,7 +59,7 @@ pub(crate) fn denied_key(jti: Uuid) -> Key {
 fn client_epoch_key(client_hash: &str) -> Key {
     Key::meta(format!("CLIENTFAMILIES#{client_hash}"))
 }
-fn client_families_pk(client_hash: &str, shard: u8) -> String {
+pub(crate) fn client_families_pk(client_hash: &str, shard: u8) -> String {
     format!("CLIENTFAMILIES#{client_hash}#{shard}")
 }
 
@@ -474,7 +474,15 @@ impl DynamoRefreshTokenStore {
                 ),
             };
             let presented = tx.update(&self.table, token_key(presented_hash), update, Some(unused));
-            let live = tx.check(&self.table, family_key(family.family_id), Expr::new(LIVE));
+            let activity = Expr::new("SET last_access_at = :now, latest_idle_expires_at = :idle")
+                .value(":now", at)
+                .value(":idle", next_idle_expires_at);
+            let live = tx.update(
+                &self.table,
+                family_key(family.family_id),
+                activity,
+                Some(Expr::new(LIVE)),
+            );
             // Check every revocation gate epoch atomically so concurrent
             // epoch-based revocations (`revoke_families_*`, client/session
             // revocation, and `revoke_all_sessions_*` for non-offline families)
@@ -591,6 +599,8 @@ impl RefreshTokenStore for DynamoRefreshTokenStore {
             .with_opt("context", context.as_ref())
             .with("scopes", &new.scopes.to_stored()[..])
             .with("created_at", created_at)
+            .with("last_access_at", created_at)
+            .with("latest_idle_expires_at", first_idle_expires_at)
             .with("absolute_expires_at", new.absolute_expires_at)
             .with("session_family_epoch", epoch(Some(&session))?)
             .with("client_family_epoch", epoch(client.as_ref())?)
