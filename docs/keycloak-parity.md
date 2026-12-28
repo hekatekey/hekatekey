@@ -7,7 +7,22 @@ representation of Keycloak was listed by a script and looked up in the crates;
 the behaviour was read, not run, unless a row names a test. A change that closes
 a row updates it and the counts here.
 
-| Area | Rows | Implemented | Different | Partial | Missing | Open P0 | Open P1 | Open P2 |
+## Scopes
+
+The Core matrix below covers the server and its embedded web console. The
+29 embedded-console rows are a subset of the Operations area. Desktop, native
+mobile and per-backend storage parity are tracked independently so that a
+working client flow cannot hide a missing server or embedded-console feature.
+
+| Surface | Matrix | Included in Core total? |
+|---|---|---|
+| Core server and embedded web console | Six areas below | Yes |
+| Embedded web console only | [Console web](keycloak-parity/console-web.md) | Yes, as 29 rows inside Operations |
+| Electron Desktop | [Desktop](keycloak-parity/desktop.md) | No |
+| Native iOS, iPadOS and Android | [Mobile](keycloak-parity/mobile.md) | No |
+| Postgres, MongoDB, Firestore and DynamoDB adapters | [Storage backends](keycloak-parity/storage-backends.md) | No |
+
+## Core feature matrix| Area | Rows | Implemented | Different | Partial | Missing | Open P0 | Open P1 | Open P2 |
 |---|---|---|---|---|---|---|---|---|
 | [OAuth 2.0, OpenID Connect, tokens and client policies](keycloak-parity/oidc.md) | 222 | 65 | 28 | 63 | 66 | 2 | 43 | 84 |
 | [Admin REST API, representations and realm import](keycloak-parity/admin-api.md) | 222 | 43 | 9 | 108 | 62 | 24 | 77 | 69 |
