@@ -1025,13 +1025,19 @@ pub(crate) async fn operator_password_grant(
     // The first that asks nothing of them: what one organization asks of its
     // members does not keep an operator out of the deployment. Except a new
     // password or factor that somebody told them to set.
+    // Nor does being locked in one of them.
     let mut open = None;
+    let mut locked = false;
     let mut asked = Vec::new();
     for organization in &organizations {
         let org_id = organization.organization_id;
         let there = required_actions::outstanding(auth, org_id, user.user_id).await?;
-        if there.is_empty() {
-            open = open.or(Some(org_id));
+        if there.is_empty() && open.is_none() {
+            if login_hardening::is_account_locked(auth, user.user_id, Some(org_id)).await? {
+                locked = true;
+            } else {
+                open = Some(org_id);
+            }
         }
         asked.extend(there.into_iter().map(|action| (org_id, action)));
     }
@@ -1039,6 +1045,9 @@ pub(crate) async fn operator_password_grant(
         open = None;
     }
     let Some(org_id) = open else {
+        if locked && asked.is_empty() {
+            return Err(OAuthError::invalid_grant("Invalid user credentials").into());
+        }
         return Err(OAuthError::invalid_grant(required_actions::NOT_SET_UP).into());
     };
     let membership = auth

@@ -1321,7 +1321,7 @@ pub async fn create_organization(
     signed_in
         .require_usable(auth, user.user_id, None, lifetimes)
         .await?;
-    if login_hardening::is_locked_on_joining(auth, user.user_id, None).await? {
+    if login_hardening::is_locked_on_joining(auth, user.user_id, None, &client).await? {
         return Err(locked_there());
     }
     let organization = auth
@@ -2052,7 +2052,9 @@ pub async fn accept_invitation(
                 return Err(forbidden("organization access is suspended"));
             }
             let joining = Some(invitation.org_id);
-            if login_hardening::is_locked_on_joining(auth, current.user_id, joining).await? {
+            if login_hardening::is_locked_on_joining(auth, current.user_id, joining, &client)
+                .await?
+            {
                 return Err(locked_there());
             }
             if by_session.used_password()
@@ -2085,6 +2087,10 @@ pub async fn accept_invitation(
                 login_hardening::check_password(auth, name, known, org_id, password, &client);
             let wrong = || ApiError::new(StatusCode::UNAUTHORIZED, "wrong password".to_string());
             let account_id = checked.await?.ok_or_else(wrong)?.user_id;
+            // Nor does having left there end a lock.
+            if login_hardening::is_locked_on_joining(auth, account_id, org_id, &client).await? {
+                return Err(wrong());
+            }
             // It may have been replaced while it was being checked.
             let Some(held) = before.check(auth, account_id, org_id).await? else {
                 evidence::record_ended(auth, &client, account_id, org_id).await;

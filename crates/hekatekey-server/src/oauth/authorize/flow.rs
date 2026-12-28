@@ -709,7 +709,13 @@ pub(crate) async fn advance(
             }
             // It signs in here as any other sign-in does.
             let user_id = identity.user_id;
-            if login_hardening::is_locked_at(state, user_id, org_id, client_ctx).await? {
+            // Clients renew silently all the time: that is no attempt to record.
+            let locked = if prompt_none {
+                login_hardening::is_account_locked(state, user_id, Some(org_id)).await?
+            } else {
+                login_hardening::is_locked_at(state, user_id, org_id, client_ctx).await?
+            };
+            if locked {
                 return Err(error(
                     flow,
                     "access_denied",
@@ -778,10 +784,9 @@ pub(crate) async fn advance(
         false => login_hardening::Locks::Any,
     };
     if identity.fresh
-        && flow
-            .interaction
-            .as_ref()
-            .is_some_and(|i| i.state.session_id.is_none())
+        && session_here(state, flow, identity.user_id, org_id)
+            .await?
+            .is_none()
         && login_hardening::is_held_at(state, identity.user_id, org_id, locks, client_ctx).await?
     {
         return Err(error(
@@ -1204,6 +1209,24 @@ pub(super) enum Established {
     Ended,
 }
 
+/// The session this interaction already started for the user in `org_id`. One
+/// in another organization, chosen before, is not: the sign-in goes on here.
+async fn session_here(
+    state: &HekatekeyState,
+    flow: &Flow,
+    user_id: Uuid,
+    org_id: Uuid,
+) -> Result<Option<Uuid>, ApiError> {
+    let started = flow.interaction.as_ref().and_then(|i| i.state.session_id);
+    let Some(session_id) = started else {
+        return Ok(None);
+    };
+    let session = super::super::interaction::session_by_id(state, session_id).await?;
+    Ok(session
+        .filter(|session| session.user_id == user_id && session.org_id == org_id)
+        .map(|_| session_id))
+}
+
 /// The session for (`identity`, `org_id`): the browser's current one when it
 /// fits, else a new one (the previous revoked).
 pub(super) async fn establish_session(
@@ -1213,13 +1236,8 @@ pub(super) async fn establish_session(
     identity: &Identity,
     org_id: Uuid,
 ) -> Result<Established, Rejection> {
-    // Already established by this interaction for this organization.
-    if let Some(existing) = flow.interaction.as_ref().and_then(|i| i.state.session_id) {
-        if let Some(session) = super::super::interaction::session_by_id(state, existing).await? {
-            if session.user_id == identity.user_id && session.org_id == org_id {
-                return Ok(Established::Session(existing));
-            }
-        }
+    if let Some(existing) = session_here(state, flow, identity.user_id, org_id).await? {
+        return Ok(Established::Session(existing));
     }
     if !identity.fresh {
         if let Some(session) = &flow.browser {

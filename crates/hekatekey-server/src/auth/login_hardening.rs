@@ -588,11 +588,12 @@ async fn has_lock(
 /// Whether `user_id` is locked for the sign-in that starts in an organization
 /// they are joining: `org_id`, or a new one. The locks are the ones that hold
 /// for a member of it, what they left there before included, not those of the
-/// organizations they come from.
+/// organizations they come from. Recorded as [`is_locked_at`] does.
 pub(crate) async fn is_locked_on_joining(
     auth: &HekatekeyState,
     user_id: Uuid,
     org_id: Option<Uuid>,
+    client: &ClientContext,
 ) -> Result<bool, ApiError> {
     let mut keys = Vec::new();
     if auth.global_settings().await?.hardening.lockout.is_some() {
@@ -612,10 +613,26 @@ pub(crate) async fn is_locked_on_joining(
         let state = auth.hardening.lockouts.get_lockout_state(key).await;
         let state = state.map_err(|e| internal_error("reading the account lockout", e))?;
         if state.permanent || is_locked(&state, Utc::now()) {
+            record_locked(auth, user_id, org_id, client).await;
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Record that a lock refused a sign-in whose credentials were right.
+async fn record_locked(
+    auth: &HekatekeyState,
+    user_id: Uuid,
+    org_id: Option<Uuid>,
+    client: &ClientContext,
+) {
+    let event = client
+        .event(AuditEventType::LoginFailed)
+        .maybe_org(org_id)
+        .target_user(user_id)
+        .metadata(serde_json::json!({ "reason": "locked", "credentialsMatched": true }));
+    record(auth, event).await;
 }
 
 /// End what a forgotten password locked, everywhere, once its owner set
@@ -755,15 +772,7 @@ pub(crate) async fn is_held_at(
 ) -> Result<bool, ApiError> {
     let locked = has_lock(auth, user_id, Some(org_id), locks).await?;
     if locked {
-        record(
-            auth,
-            client
-                .event(AuditEventType::LoginFailed)
-                .org(org_id)
-                .target_user(user_id)
-                .metadata(serde_json::json!({ "reason": "locked", "credentialsMatched": true })),
-        )
-        .await;
+        record_locked(auth, user_id, Some(org_id), client).await;
     }
     Ok(locked)
 }

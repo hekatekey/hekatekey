@@ -756,6 +756,73 @@ async fn a_locked_account_does_not_move_to_another_organization() {
     db.cleanup().await;
 }
 
+/// Who joins an organization is held to the locks that count there: one from
+/// before they left it, not one of where they come from.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invitation_is_held_to_the_locks_of_its_organization() {
+    use hekatekey_identity::lockout::{Cleared, FailedFactor, LockoutKey, LockoutPolicy};
+    let Some(db) = database("lock_invitation").await else {
+        return;
+    };
+    let app = spawn(&db, json!({})).await;
+    let (ada, me) = signup(&app, "ada@example.com", "Acme").await;
+    let (owner, other) = signup(&app, "owner@example.com", "Other").await;
+    let (user, home) = (id_of(&me, "user"), id_of(&me, "organization"));
+    let target = id_of(&other, "organization");
+    let storage = db.storage();
+    let operator = id_of(&other, "user");
+    let granted = storage.admin.grant_platform_admin(operator);
+    granted.await.unwrap();
+    for org in [home, target] {
+        let url = app.url(&format!("/admin/organizations/{org}/settings"));
+        let own = json!({ "bruteForce": { "failureFactor": 5 } });
+        let (status, answer) = call(owner.put(url).json(&own)).await;
+        assert_eq!(status, 200, "{answer}");
+    }
+    let policy = LockoutPolicy::default();
+    let lock = async |org| {
+        for _ in 0..50 {
+            let failed = storage.lockouts.record_failed_attempt(
+                LockoutKey::organization(user, org),
+                &policy,
+                FailedFactor::Password,
+                Utc::now(),
+            );
+            failed.await.unwrap();
+        }
+    };
+    let invite = json!({ "email": "ada@example.com", "role": "member" });
+    let invited = owner
+        .post(app.url("/organizations/current/invitations"))
+        .json(&invite);
+    let (status, created) = call(invited).await;
+    assert_eq!(status, 201, "{created}");
+    let token = created["token"].as_str().unwrap();
+    let accept = app.url(&format!("/invitations/{token}/accept"));
+
+    lock(home).await;
+    lock(target).await;
+    let (status, answer) = call(ada.post(&accept).json(&json!({}))).await;
+    assert_eq!(status, 429, "{answer}");
+    let there = LockoutKey::organization(user, target);
+    let ended = storage
+        .lockouts
+        .clear(LockoutKey::organization(user, home), Cleared::Everything);
+    ended.await.unwrap();
+    let password = json!({ "password": PASSWORD });
+    let (status, answer) = call(browser().post(&accept).json(&password)).await;
+    assert_eq!(status, 401, "{answer}");
+    let kept = storage.lockouts.get_lockout_state(there).await.unwrap();
+    assert!(kept.locked_until.is_some());
+
+    lock(home).await;
+    let ended = storage.lockouts.clear(there, Cleared::Everything);
+    ended.await.unwrap();
+    let (status, answer) = call(ada.post(&accept).json(&json!({}))).await;
+    assert!((200..300).contains(&status), "{status} {answer}");
+    db.cleanup().await;
+}
+
 /// Checking an API key is slow on purpose, and anyone may send one to any
 /// route.
 #[tokio::test(flavor = "multi_thread")]

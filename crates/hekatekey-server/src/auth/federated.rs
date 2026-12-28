@@ -106,12 +106,23 @@ pub(crate) async fn require_own_password(
     user: &CurrentUser,
 ) -> Result<(), ApiError> {
     use crate::ldap::password::{keeper, Keeper};
-    if is_directorys_session(state, user).await?
-        && !matches!(keeper(state, user.user_id).await?, Keeper::Here)
-    {
+    if !is_directorys_session(state, user).await? {
+        return require_direct_sign_in(state, user).await;
+    }
+    if !matches!(keeper(state, user.user_id).await?, Keeper::Here) {
         return Ok(());
     }
-    require_own_second_factor(state, user).await
+    // A direct sign-in is not open to them: say what is.
+    let refused = |e: ApiError| match e.status() {
+        StatusCode::FORBIDDEN => ApiError::new(
+            StatusCode::FORBIDDEN,
+            "you signed in through your organization's directory, and this account is not its \
+             alone; reset the password by email or ask an administrator",
+        ),
+        _ => e,
+    };
+    let own = require_own_second_factor(state, user).await;
+    own.map_err(refused)
 }
 
 /// Whether the user signed in with the password of the directory their

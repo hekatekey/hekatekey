@@ -1487,6 +1487,38 @@ async fn a_locked_account_enters_no_other_organization() {
     lockouts.clear(key, Cleared::Everything).await.unwrap();
     let entered = browser.open(&to(beta)).await.page();
     assert!(browser.approve(&entered).await.param("code").is_some());
+
+    // A lock of that organization alone holds on the way there too: after a
+    // session elsewhere, while the interaction is still open.
+    let url = app.url(&format!("/admin/organizations/{beta}/settings"));
+    let own = json!({ "bruteForce": { "failureFactor": 2 } });
+    let set = owner.api.put(url).json(&own).send().await.unwrap();
+    assert_eq!(set.status().as_u16(), 200);
+    let key = LockoutKey::organization(user, beta.parse().unwrap());
+    for _ in 0..50 {
+        let policy = LockoutPolicy::default();
+        let now = chrono::Utc::now();
+        let failed = lockouts.record_failed_attempt(key, &policy, FailedFactor::Password, now);
+        failed.await.unwrap();
+    }
+    let browser = Browser::new(&app);
+    let ask = Authorize::new(&client_id, REDIRECT).set("prompt", "consent");
+    let login = browser.open(&ask.url(&app.base)).await.page();
+    let picker = browser.login(&login, &owner.email, PASSWORD).await.page();
+    let acme = Some(("organization_id", owner.org.as_str()));
+    let consent = browser.submit(&picker, &[], acme).await.page();
+    assert!(consent.has("button#consent-approve"), "{}", consent.url);
+    let field = |name: &str| {
+        let value = consent.attr(&format!("input[name={name}]"), "value");
+        (name.to_string(), value.expect("a hidden field"))
+    };
+    let chosen = ("organization_id".to_string(), beta.to_string());
+    let fields = [field("interaction"), field("csrf"), chosen];
+    let moved = browser.post_form("/login/organization", &fields).await;
+    let refused = browser.follow(moved).await;
+    assert_eq!(refused.param("error").as_deref(), Some("access_denied"));
+    let kept = lockouts.get_lockout_state(key).await.unwrap();
+    assert!(kept.locked_until.is_some());
     db.cleanup().await;
 }
 
