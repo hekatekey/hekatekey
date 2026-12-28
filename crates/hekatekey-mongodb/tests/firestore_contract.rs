@@ -131,9 +131,7 @@ impl Guard {
 }
 
 async fn scratch() -> Option<(Storage, Guard)> {
-    if test_url().is_none() {
-        return None;
-    }
+    test_url()?;
     let permit = scenario_lock().lock_owned().await;
     migrated_once().await;
     let db = open_client().await;
@@ -317,6 +315,9 @@ async fn open_keycloak_sessions() -> Option<(KeycloakSessionStores, Guard)> {
                 logout: storage.logout,
             },
             keycloak: storage.keycloak.clone().expect("keycloak store"),
+            saml: storage.saml,
+            scim: storage.scim,
+            oidc: storage.oidc,
         },
         guard,
     ))
