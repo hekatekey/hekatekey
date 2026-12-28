@@ -379,6 +379,11 @@ impl DynamoKeycloakStore {
                     mappings.push(item);
                 }
             }
+            for item in query_org(&self.table, org_id, "KC#SCOPEMAP#").await? {
+                if item.opt_uuid("role_id")? == Some(role_id) {
+                    mappings.push(item);
+                }
+            }
             if edges.len() + mappings.len() > 90 {
                 return Err(Error::Database(
                     "Keycloak role has too many composites or mappings for one deletion; remove them first"
