@@ -2,6 +2,7 @@
 //! with what it replaces.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use chrono::{Duration, Utc};
 use hekatekey_identity::admin::UserAdminStore;
@@ -20,21 +21,24 @@ use hekatekey_identity::oauth_client::{
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::refresh::{hash_refresh_token, NewRefreshFamily, RefreshTokenStore};
 use hekatekey_identity::role::{MemberStatus, Role};
+use hekatekey_identity::session::{NewSession, Proof, SessionLimits, SessionStore};
 use hekatekey_identity::storage::OidcStore;
+use hekatekey_identity::totp_seed::TotpSeedKeeper;
 use hekatekey_identity::webauthn::{CoseAlgorithm, NewWebAuthnCredential, WebAuthnStore};
 use hekatekey_mongodb::bson::{self, doc, Bson, Document};
 use hekatekey_mongodb::store::{
     MongoAdminStore, MongoAuthorizationServicesStore, MongoInvitationStore, MongoKeycloakImporter,
     MongoKeycloakStore, MongoMfaStore, MongoOAuthClientStore, MongoOidcStore,
-    MongoOrganizationStore, MongoRefreshTokenStore, MongoWebAuthnStore,
+    MongoOrganizationStore, MongoRefreshTokenStore, MongoSessionStore, MongoWebAuthnStore,
 };
 use hekatekey_mongodb::{work, Db};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::broker::oidc;
 use crate::support::{migrated, Sent, TestDb};
 
-const TEST_TOTP_SEED: &str = "JBSWY3DPEHPK3PXP";
+const TEST_TOTP_SEED: &str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
 
 fn plan_with(realm: &Value, options: &ImportOptions) -> ImportPlan {
     let export = parse_realm_export(realm.to_string().as_bytes()).unwrap();
@@ -45,6 +49,12 @@ fn plan_with(realm: &Value, options: &ImportOptions) -> ImportPlan {
 
 fn plan_of(realm: &Value) -> ImportPlan {
     plan_with(realm, &ImportOptions::default())
+}
+
+fn policy() -> RegistrationPolicy {
+    let mut policy = RegistrationPolicy::default();
+    policy.known_scopes.push("openid".to_string());
+    policy
 }
 
 fn plain() -> ImportRun {
@@ -78,7 +88,7 @@ fn partial(org_id: Uuid, replaced: Replaced) -> ImportRun {
 }
 
 async fn import(db: &Db, plan: &ImportPlan, run: &ImportRun) -> ImportSummary {
-    let policy = RegistrationPolicy::default();
+    let policy = policy();
     let importer = MongoKeycloakImporter::new(db.clone());
     let summary = importer.import(plan, &policy, run).await.unwrap();
     assert!(!summary.refused, "{:#?}", summary.findings);
@@ -166,10 +176,20 @@ fn assert_bounded(sent: &Sent, at_least: usize) {
     assert!(largest <= 400, "{largest} writes in a transaction");
 }
 
-/// Nothing is left but what every database has, and locks.
+/// Nothing is left but what every database has, locks, and what says for a
+/// while that a client was deleted.
 async fn assert_nothing_left(db: &Db) {
     for collection in db.database().list_collection_names().await.unwrap() {
-        if ["locks", "schema", "leases", "deployment", "settings"].contains(&&*collection) {
+        if [
+            "locks",
+            "schema",
+            "leases",
+            "deployment",
+            "settings",
+            "ephemeral",
+        ]
+        .contains(&&*collection)
+        {
             continue;
         }
         let left = db.collection::<Document>(&collection);
@@ -214,7 +234,7 @@ async fn an_import_that_fails_midway_leaves_nothing() {
     let Some(test) = migrated().await else { return };
     let org_id = Uuid::now_v7();
     let plan = plan_of(&realm("midway", 0..150));
-    let policy = RegistrationPolicy::default();
+    let policy = policy();
     let importer = MongoKeycloakImporter::new(test.db.clone());
 
     // In the second transaction: the first inserts into a dozen collections.
@@ -373,7 +393,7 @@ async fn an_import_never_takes_the_last_owner() {
         user["enabled"] = false.into();
         user["firstName"] = "Renamed".into();
     }
-    let policy = RegistrationPolicy::default();
+    let policy = policy();
     let importer = MongoKeycloakImporter::new(test.db.clone());
     let refused = importer.import(&plan_of(&wanted), &policy, &plain()).await;
     assert_eq!(refused.unwrap_err().status_code(), 400);
@@ -400,9 +420,13 @@ async fn an_imported_totp_user_signs_in_with_a_code() {
     let id = Uuid::parse_str(wanted["users"][0]["id"].as_str().unwrap()).unwrap();
     let mut plan = plan_of(&wanted);
     plan.users[0].totp_secret_base32 = Some(TEST_TOTP_SEED.to_string().into());
-    import(&test.db, &plan, &plain()).await;
+    let keeper = Arc::new(TotpSeedKeeper::default());
+    keeper.install_key(&[0x42; 32]);
+    let sealed = ImportRun::new(TotpSeeds::Sealed(keeper));
+    import(&test.db, &plan, &sealed).await;
 
     let mfa = MongoMfaStore::new(test.db.clone());
+    mfa.install_seed_key(&[0x42; 32]);
     let code = generate_current_totp_code(TEST_TOTP_SEED, Utc::now()).unwrap();
     assert!(mfa.verify_totp_code(id, &code).await.unwrap());
     assert!(!mfa.verify_totp_code(id, &code).await.unwrap(), "only once");
@@ -446,11 +470,28 @@ async fn a_replaced_client_keeps_nothing_of_the_old_one() {
     fill(&test, "consents", 450, of_client.clone()).await;
     fill(&test, "authorization_codes", 2, of_client.clone()).await;
     fill(&test, "pushed_requests", 2, of_client.clone()).await;
+    let access = MongoAdminStore::new(test.db.clone());
+    let access = access.access_state(Some(user_id), org_id).await.unwrap();
+    let sessions = MongoSessionStore::new(test.db.clone());
+    let session = NewSession {
+        session_id: Uuid::new_v4(),
+        user_id,
+        org_id,
+        limits: SessionLimits::lasting(Duration::hours(1)),
+        ip_address: None,
+        user_agent: None,
+        proof: Proof {
+            began_at: access.read_at,
+            password: None,
+            own_event: None,
+        },
+    };
+    let session = sessions.create_session(session).await.unwrap().unwrap();
     let refresh = MongoRefreshTokenStore::new(test.db.clone());
     let family = NewRefreshFamily {
         org_id,
         user_id,
-        session_id: Uuid::new_v4(),
+        session_id: session.session_id,
         scopes: ScopeSet::parse(&["read"]).unwrap(),
         absolute_expires_at: Utc::now() + Duration::days(7),
         client_id: client_id.clone(),
@@ -568,19 +609,9 @@ async fn replaced_saml_clients_providers_roles_and_groups_end_the_sign_ins_they_
             "saml.client.signature": "false",
         },
     }));
-    wanted["identityProviders"] = json!([{
-        "alias": "hub", "providerId": "oidc", "enabled": true,
-        "config": {
-            "clientId": "acme", "clientSecret": "hub-secret", "issuer": "https://hub.test",
-            "authorizationUrl": "https://hub.test/auth", "tokenUrl": "https://hub.test/token",
-            "jwksUrl": "https://hub.test/keys", "useJwksUrl": "true",
-        },
-    }]);
-    let plan = plan_of(&wanted);
-    assert_eq!(
-        (plan.saml_clients.len(), plan.identity_providers.len()),
-        (1, 1)
-    );
+    let mut plan = plan_of(&wanted);
+    assert_eq!(plan.saml_clients.len(), 1);
+    plan.identity_providers.push(oidc(org_id, "hub"));
     import(&test.db, &plan, &new_realm(org_id)).await;
     let only = |collection: &'static str, filter: Document| {
         let documents = test.db.collection::<Document>(collection);
@@ -600,7 +631,7 @@ async fn replaced_saml_clients_providers_roles_and_groups_end_the_sign_ins_they_
         "provider_id": bson_uuid(id_in(&provider)),
         "epoch": provider.get("epoch"),
     };
-    fill(&test, "broker_links", 1, link).await;
+    fill(&test, "broker_federated_identities", 1, link).await;
 
     let replaced = Replaced {
         saml_clients: vec![id_in(&only("saml_service_providers", doc! {}).await)],
@@ -614,7 +645,9 @@ async fn replaced_saml_clients_providers_roles_and_groups_end_the_sign_ins_they_
     let mut again = wanted.clone();
     again["users"] = json!([]);
     again["clients"].as_array_mut().unwrap().remove(0);
-    import(&test.db, &plan_of(&again), &partial(org_id, replaced)).await;
+    let mut again = plan_of(&again);
+    again.identity_providers.push(oidc(org_id, "hub"));
+    import(&test.db, &again, &partial(org_id, replaced)).await;
     for collection in ["saml_service_providers", "groups", "identity_providers"] {
         assert_eq!(
             count(&test.db, collection, doc! {}).await,
@@ -622,7 +655,10 @@ async fn replaced_saml_clients_providers_roles_and_groups_end_the_sign_ins_they_
             "{collection}"
         );
     }
-    assert_eq!(count(&test.db, "broker_links", doc! {}).await, 0);
+    assert_eq!(
+        count(&test.db, "broker_federated_identities", doc! {}).await,
+        0
+    );
     let admin = MongoAdminStore::new(test.db.clone());
     for (n, ended) in [(0, true), (1, true), (2, false)] {
         let state = admin.access_state(Some(user(n)), org_id).await.unwrap();
@@ -663,7 +699,7 @@ async fn a_client_called_like_the_id_of_another_does_not_replace_it() {
             .unwrap()
     };
     let before = read().await;
-    let policy = RegistrationPolicy::default();
+    let policy = policy();
     let importer = MongoKeycloakImporter::new(test.db.clone());
     // The name is taken, and it says so.
     let refused = importer.import(&plan, &policy, &plain()).await.unwrap_err();
@@ -796,7 +832,7 @@ async fn large_authorization_settings_that_fail_midway_change_nothing() {
 
     let large = plan_of(&with_authorization("shelf", 900, json!(["user0"])));
     let importer = MongoKeycloakImporter::new(test.db.clone());
-    let policy = RegistrationPolicy::default();
+    let policy = policy();
     let fault = test.fail_after(4, doc! { "failCommands": ["insert"], "errorCode": 8000 });
     let fault = fault.await;
     let failed = importer.import(&large, &policy, &plain()).await;
