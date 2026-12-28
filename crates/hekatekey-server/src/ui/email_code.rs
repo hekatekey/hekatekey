@@ -1,9 +1,9 @@
 //! The code that proves an email address (`VERIFY_EMAIL`): mailed to it, and
 //! typed on the page of the interaction that asked for it.
 
+use super::letters::{language_of, Letters};
 use chrono::{Duration, Utc};
 use hekatekey_identity::authorization::constant_time_eq;
-use hekatekey_identity::mailer::verification_email;
 use hekatekey_identity::rate_limit::RateLimitPolicy;
 use rand_core::{OsRng, RngCore};
 use uuid::Uuid;
@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::auth::login_hardening::{count_request, ClientContext};
 use crate::auth::HekatekeyState;
 use crate::keycloak::account;
-use crate::keycloak::mail::mailer_of_account;
+use crate::keycloak::mail::{mailer_of_account, sender_about};
 use crate::oauth::interaction::{self, sha256_hex, EmailCode, Interaction};
 use crate::{internal_error, ApiError};
 
@@ -111,7 +111,14 @@ pub(crate) async fn send(
     }
     let code = generate();
     let settings = state.global_settings().await?;
-    let message = verification_email(address, &code, LASTING_MINUTES);
+    let locale = language_of(state, &settings, Some(user_id)).await;
+    let sender = sender_about(state, user_id)
+        .await
+        .map_err(|e| internal_error("verification email: sender", e))?;
+    let message =
+        Letters::of(state, sender, locale)
+            .await
+            .verification(address, &code, LASTING_MINUTES);
     // It proves the address for all of the account's organizations.
     let sent = match mailer_of_account(state, user_id, &settings).await {
         Ok(mailer) => mailer.send(&message).await.map(|()| mailer.delivers()),

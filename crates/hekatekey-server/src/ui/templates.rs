@@ -69,6 +69,10 @@ pub const BUILT_IN: &[(&str, &str)] = &[
         include_str!("../../templates/required_action.html"),
     ),
     (
+        "reset_password.html",
+        include_str!("../../templates/reset_password.html"),
+    ),
+    (
         "form_post.html",
         include_str!("../../templates/form_post.html"),
     ),
@@ -109,6 +113,8 @@ pub enum Page {
     FrontchannelLogout,
     /// A Keycloak application-initiated action (`kc_action`).
     RequiredAction,
+    /// Asking for a password reset link, or choosing a password from one.
+    Reset,
 }
 
 impl Page {
@@ -141,6 +147,7 @@ impl Page {
             Page::LoggedOut => "logged_out.html",
             Page::FrontchannelLogout => "frontchannel_logout.html",
             Page::RequiredAction => "required_action.html",
+            Page::Reset => "reset_password.html",
         }
     }
 
@@ -160,6 +167,7 @@ impl Page {
             Page::LoggedOut => "logged_out",
             Page::FrontchannelLogout => "frontchannel_logout",
             Page::RequiredAction => "required_action",
+            Page::Reset => "reset_password",
         }
     }
 }
@@ -184,7 +192,7 @@ impl PageTemplates {
     fn customizes(&self, page: Page) -> bool {
         let extends_layout = !matches!(
             page,
-            Page::FormPost | Page::FrontchannelLogout | Page::RequiredAction
+            Page::FormPost | Page::FrontchannelLogout | Page::RequiredAction | Page::Reset
         );
         self.overridden.contains(page.template())
             || (extends_layout && self.overridden.contains("base.html"))
@@ -414,6 +422,10 @@ pub fn fixture_context(page: Page) -> Value {
             "form": {"error": null},
             "action": {"alias": "UPDATE_PASSWORD"},
         }),
+        Page::Reset => json!({
+            "form": {"error": null, "name": null},
+            "reset": {"mode": "choose", "allowed": true, "email": "ada@fixture.example", "token": "t"},
+        }),
     };
     if let (Some(base), Some(extra)) = (context.as_object_mut(), extra.as_object()) {
         for (key, value) in extra {
@@ -444,6 +456,7 @@ pub fn contract(page: Page) -> &'static [&'static str] {
         Page::LoggedOut => &["#logged-out"],
         Page::FrontchannelLogout => &["#logged-out", "iframe"],
         Page::RequiredAction => &[".ws-title"],
+        Page::Reset => &[".ws-title"],
     }
 }
 
@@ -1255,6 +1268,7 @@ mod tests {
             Page::FormPost,
             Page::FrontchannelLogout,
             Page::RequiredAction,
+            Page::Reset,
         ] {
             serve(&templates, page, &live_context(page)).unwrap();
         }

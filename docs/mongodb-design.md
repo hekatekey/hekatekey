@@ -1,7 +1,9 @@
 # MongoDB storage backend: design
 
-Status: complete `Storage` parity (`ports::storage` populates every required and
-optional store with zero `None` fields). Section 9 summarizes delivered steps.
+Status: `ports::storage` fills every store of `Storage`, and each passes the
+same storage contract as on PostgreSQL. What the contract does not cover is
+tested on PostgreSQL alone where a server test still uses SQL (section 8), and
+there is no benchmark yet. Section 9 lists the steps.
 Issues: #137 (MongoDB), #138 (Firestore through its MongoDB compatibility).
 
 `crates/hekatekey-mongodb` builds a `hekatekey_identity::storage::Storage`, as
@@ -81,26 +83,23 @@ or becomes a write bottleneck.
    **fail-closed inclusion projections** (one canonical field list per
    collection) and **partial updates only** (`$set`/`$unset`, never
    `replace_one` on profile edits):
-   - `oauth_clients` holds `secret_hash`, `sealed` secret,
-     `registration_token_hash`, `keycloak_client_id`, and `extras`. Profile
-     reads (`get`, `list`) use an explicit inclusion projection that lists only
-     non-secret fields, so a newly added secret field can never leak until
-     explicitly included; a dedicated test stores every secret and asserts that
-     `get`/`list` never receive them from the database. Profile updates use
-     `$set`/`$unset` only (tested so editing metadata or `enabled` preserves
-     secrets, `extras`, and `keycloak_client_id`). `oauth_client_policies`
+   - `oauth_clients` holds `registration_token_hash`, `keycloak_client_id` and
+     `extras`. Its secret is apart, in `oauth_client_secrets` (`secret_hash` and
+     the `sealed` secret, by client id), so no read of a client returns it.
+     Updates of a profile are `$set`/`$unset` only. `oauth_client_policies`
      stays apart because a CIMD client may have a policy without being stored.
    - `realm_settings` (`_id = uuid(org_id)`, zero secondary indexes) holds each
      organization's 1:1 Keycloak realm fields (`realm_document`, `mail_server`
      with its sealed password, and `user_profile_config`). Keeping it separate
      from `organizations` adds zero Firestore index migration cost, keeps
-     `organizations` tiny for every liveness read (which projects `{ "_id": 1 }`
-     only), and avoids write conflicts between realm settings edits and
-     transactions that touch `organizations` (`authz_rev` / credential writes).
+     `organizations` small for the reads that ask whether one is there, and
+     avoids write conflicts between realm settings edits and transactions that
+     touch `organizations` (`authz_rev` / credential writes).
      Reads of `realm_settings` that do not need the mail password use an
      inclusion projection.
-   - `refresh_families` embeds `token_binding` (DPoP/mTLS key or certificate),
-     saving a collection and a round trip on every refresh rotation.
+   - `refresh_families` embeds the DPoP key or mTLS certificate of its tokens
+     (`dpop_jkt`, `tls_x5t_s256`), saving a collection and a round trip on every
+     refresh rotation.
    - `mfa` embeds unused backup codes (at most 255), and `credentials` embeds
      the previous password hashes kept by policy; both stay separate from
      `users` so account profile queries never touch password hashes or TOTP
@@ -116,32 +115,23 @@ or becomes a write bottleneck.
      under transaction limits). They are only candidates for embedding if an
      explicit shared bound and concurrency contract are added across all
      backends.
-2. **Identical-shape collections share one collection** via a prefixed `_id`
-   and a `kind` discriminator, cutting index count, Firestore migration time,
-   and deletion-job loops:
-   - `external_links` consolidates `broker_federated_identities`,
-     `saml_federated_identities`, and `federated_identities` (`_id` prefixed
-     with `oidc:<epoch>:<hash>`, `saml:<epoch>:<hash>`, `jwt:<org_id>:<hash>`),
-     sharing indexes on `(org_id, user_id)`, `user_id`, `epoch`, `token.epoch`,
-     and `link_id` (5 indexes instead of 9).
-   - `ephemeral` consolidates short-lived single-use TTL documents
-     (`pushed_requests`, `broker_auth_states`, `mfa_challenges`,
-     `webauthn_challenges`, `saml_requests`, `saml_assertions`, and
-     `logout_confirmations`), keyed by `_id = "<kind>:<hash>"` with shared
-     indexes on `ttl`, `(kind, ttl)` (for per-kind `purge`), `ref_id`,
-     `org_id`, and `user_id` (1 collection and 5 indexes instead of 7+
-     collections and 16+ indexes). Every read and consumption on `ephemeral`
-     filters by both `_id` and `kind` so a token of one kind can never satisfy
-     another.
-   - `jwt_replay` stays its own collection with only `_id` and `ttl` (1 index):
-     it is the highest-volume write path (`private_key_jwt`, DPoP, JAR) and
-     must not pay the 5-index write amplification of `ephemeral`.
-   - `deployment` consolidates single-document deployment records (`schema`,
-     `installation`, `seal`, `subject_salt`) with zero secondary indexes.
-   - `logout_participants` (with sessions) consolidates OIDC and SAML logout
-     participants (`protocol`: `"oidc"` | `"saml"`,
-     `_id = "<protocol>:<session_id>:<client_key>"`) under one worker lease
-     index.
+2. **Some collections of the same shape are one**, with a prefixed `_id` and a
+   `kind`:
+   - `ephemeral` holds sign-in interactions, pending logout confirmations and
+     the ids of clients deleted a moment ago. Every read and use of the first two
+     checks `kind` as well as `_id`, so that one can never stand for another.
+   - `jwt_replay` holds the `jti` and proof keys already used. It has only `_id`
+     and `ttl`: it is written most (`private_key_jwt`, DPoP, JAR).
+   - The others keep a collection each: links to external accounts
+     (`broker_federated_identities`, `saml_federated_identities`,
+     `federated_identities`), requests and challenges (`pushed_requests`,
+     `broker_auth_states`, `mfa_challenges`, `webauthn_challenges`,
+     `saml_requests`, `saml_assertions`) and the records of the deployment
+     (`schema`, `installation`, `seal`, and `deployment` with the subject salt).
+     Joining them would save indexes, and needs a migration.
+   - `logout_participants` has the OpenID Connect and the SAML clients of a
+     session (`protocol`: `"oidc"` or `"saml"`), under one index for the worker.
+     So whoever asks for the clients of one protocol filters by it.
    - `realm_required_actions` and `member_required_actions` store realm
      required-action policy and per-member pending actions; reads that decide
      sign-in flow run under `linearizable` / `of_one_moment!`.
@@ -167,10 +157,9 @@ or becomes a write bottleneck.
    `group_members` or `(org_id, 1, role, 1)` on `memberships`), no separate
    `(org_id, 1)` index is added: both MongoDB and Firestore satisfy leading
    prefix queries from the compound index.
-4. **Fail-closed projections:** reads of collections that carry secret material
-   (`oauth_clients`, `realm_settings`) use an explicit inclusion projection
-   defined in one place per collection; liveness checks on `organizations` and
-   `users` project only `{ "_id": 1 }`; asset list queries project out `bytes`.
+4. **Secrets are not read by the way:** `realm_settings`, which has the password
+   of the mail server, is read with inclusion projections defined in one place,
+   and the lists of assets leave out `bytes`.
 
 ### Keys and types
 
@@ -403,7 +392,7 @@ check or strictly revokes / records consumption:
 - **Strictly revoking or recording consumption/usage:**
   `AuthorizationCodeStore::record_issued` (`find_one_and_update` with
   `ReturnDocument::Before`), `mfa_challenge::{consume,record_failed_attempt}`,
-  `mfa::{confirm,verify,consume_backup_code}`, `client::revoke`,
+  `mfa::{verify_totp_code,consume_backup_code}`, `client::revoke`,
   `agent::disable`, `initial_access_token::revoke`, and `oauth_client::touch`.
 - **Creating or rotating credentials under a parent (`set_secret`,
   `rotate_client_secret`, `create_client`, `create_agent`, etc.):** must run in
@@ -473,8 +462,8 @@ by `_id`, with a time limit. If no majority answers in time, the request fails.
 | Lists for administration | `majority` |
 
 `linearizable` costs a round trip to the other members on each of these reads.
-The benchmark reports it separately. It is not available inside a transaction,
-so a transaction that only reads never authorizes anything by itself.
+The benchmark is to report it separately. It is not available inside a
+transaction, so a transaction that only reads never authorizes anything by itself.
 
 To avoid multiplying latency on the hot path (especially on remote Firestore or
 multi-AZ replica sets):
@@ -526,6 +515,29 @@ Platform administrators are one document per account, read with `linearizable`.
 
 The passkeys of an account are listed the same way, with a `passkeys_rev` on the
 account: whether it has one decides what a sign-in asks for.
+
+### Lists of sessions
+
+`KeycloakStore` lists and counts the sessions of a realm, online and offline, by
+user, client or reference. PostgreSQL decides in SQL which of them still last.
+Here a session or a family may be ended by a counter on another document, with
+nothing written to it yet, so a filter alone would list what has ended. Each
+query therefore:
+
+1. reads what may last, by organization, in the order of an index: newest first
+   for a list, by client and session for a count;
+2. takes 30 at a time and reads the accounts, sessions, clients and tokens they
+   depend on, by `_id` or an index;
+3. decides with the functions of the domain that also accept a token
+   (`SessionLife::is_active`, `is_refresh_token_active`);
+4. stops when the page is full.
+
+An offline session comes where its oldest usable family does, so it is listed
+when that one is read, and what its other families say is read then. No more
+than a page and one batch is in memory. A count reads every session of the
+organization that may last, and so does a list that finds few: a reference is a
+hash, and no index has it. The reads are `majority`, one after another, so
+a session that ends meanwhile may still be listed.
 
 ### Caches in the server
 
@@ -622,10 +634,8 @@ connections (such as Firestore Enterprise), indexes are created sequentially and
 the migration lease is renewed after each index; on standard MongoDB replica
 sets, indexes within a step are created in bounded concurrent batches (up to 16
 at a time) for fast startup and test setup. A binary older than the stored
-number refuses to start. While this crate is still unreleased (before
-`serve` accepts `mongodb://` in step 5), `STEPS` may be compacted into the
-consolidated schema of section 2 so a fresh Firestore deployment never pays to
-create abandoned indexes; once released, `STEPS` is strictly append-only.
+number refuses to start. `STEPS` is append-only: a database keeps the number of
+the last one it has, and an earlier one that changed would never run on it.
 `Installer::initialize` is one transaction that
 inserts the installation document first: of two concurrent runs, one conflicts
 there, runs again, finds it and reports that the deployment is already
@@ -656,8 +666,9 @@ as after every index so a slow Firestore index batch never outlives the lease.
   PostgreSQL must pass the new scenarios before MongoDB is written against them.
 - `HEKATEKEY_TEST_MONGODB_URL` names a replica set. Without it the tests are
   skipped locally and fail in CI.
-- Injected faults: a write conflict, a lost commit answer, an election between
-  a revocation and the next read, a delete interrupted halfway.
+- Injected faults: a write conflict, a lost commit answer, a delete and a
+  revocation interrupted halfway. An election between a revocation and the next
+  read is not tested: the replica set of the tests has one member.
 - Two transactions that create the same missing document at once: both count.
 - A child created during the deletion of its parent grants nothing and is gone
   after the second pass.
@@ -666,7 +677,11 @@ as after every index so a slow Firestore index batch never outlives the lease.
 - The HTTP end-to-end tests of `hekatekey-server` run on MongoDB via
   `crates/hekatekey-server/src/testing/mongodb.rs` whenever
   `HEKATEKEY_TEST_DATABASE_URL` uses the `mongodb://` or `mongodb+srv://`
-  scheme (skipping only files still listed in `STILL_SQL`).
+  scheme, except the files listed in `STILL_SQL` of `testing/database.rs`. They
+  read or change tables themselves, and are skipped: what only they cover over
+  HTTP is not tested on MongoDB.
+- A test asks the server to explain the lists of sessions, and fails if one
+  scans a collection or sorts in memory.
 
 ## 9. Steps
 
@@ -685,7 +700,7 @@ Each is one pull request and leaves the main branch working.
    back-channel & front-channel logout (`logout_participants`), settings, hosted
    pages, external identity providers, SAML providers/clients/keys/sessions,
    SCIM users/groups/tokens, and shared signals (`SsfStore`).
-5. Done: full `Storage` parity and `mongodb://` / `mongodb+srv://` wiring
+5. Done: every store of `Storage`, and `mongodb://` / `mongodb+srv://` wiring
    without PostgreSQL — `KeycloakStore`, `MongoRequiredActionStore`,
    `MongoDirectoryStore`, `MongoAuthorizationServicesStore` (with copy-on-write
    generation staging for >400-write deltas), `MongoKeycloakImporter` (full,
@@ -693,7 +708,7 @@ Each is one pull request and leaves the main branch working.
    `seal_stored_seeds`),
    batched index creation for standard MongoDB, and the `hekatekey-server`
    MongoDB `TestBackend` harness (`testing/mongodb.rs`).
-6. Benchmark against PostgreSQL, with its method, in `performance.md`.
+6. Not done: benchmark against PostgreSQL, with its method, in `performance.md`.
 
 ## 10. Limitations
 
@@ -702,4 +717,6 @@ Each is one pull request and leaves the main branch working.
 - Two backends hold no data in common. There is no migration from PostgreSQL.
 - Emails are lowercased by Rust, not by the database's `lower()`. For some
   non-ASCII addresses the two differ.
+- Reading the sessions of a realm by client costs a pass over those that may
+  still last (section 5, "Lists of sessions").
 - Without a majority of the members, nobody can sign in or use a session.

@@ -281,7 +281,17 @@ async fn a_saml_client_has_a_certificate_and_roles() {
     let of_client = &all["clientMappings"][&sp.entity_id];
     assert_eq!(of_client["mappings"][0]["name"], "editor", "{all}");
     let assertion = realm.sign_in(&Browser::new(&realm.app), &sp).await;
-    assert_eq!(assertion.attributes["Role"], ["auditor", "editor", "owner"]);
+    assert_eq!(
+        assertion.attributes["Role"],
+        [
+            "auditor",
+            "default-roles-acme",
+            "editor",
+            "offline_access",
+            "owner",
+            "uma_authorization"
+        ]
+    );
     // Without the scope whose mapper writes them, there are none.
     realm.put(&path, json!({ "defaultClientScopes": [] })).await;
     let assertion = realm.sign_in(&Browser::new(&realm.app), &sp).await;

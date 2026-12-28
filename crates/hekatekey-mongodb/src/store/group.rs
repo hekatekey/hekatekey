@@ -12,7 +12,7 @@ use super::org::authorization_changed;
 use super::{of_one_moment, GROUPS, GROUP_MEMBERS, MEMBERSHIPS, ORGANIZATIONS};
 use crate::db::{micros, Db};
 use crate::transaction;
-use crate::value::{now, uuid, uuids, Fields};
+use crate::value::{now, uuid, uuids, Fields, IN};
 use crate::work::Job;
 
 #[derive(Clone, Debug)]
@@ -133,8 +133,10 @@ impl GroupStore for MongoGroupStore {
             let found = tx.list(GROUPS, doc! { "org_id": uuid(org_id) }).await?;
             let groups: Result<Vec<_>, _> = found.iter().map(group_from).collect();
             let deleted = subtree(&groups?, group_id);
-            let ids = uuids(deleted.iter().copied());
-            tx.delete(GROUPS, doc! { "_id": { "$in": ids } }).await?;
+            for ids in deleted.chunks(IN) {
+                let these = doc! { "_id": { "$in": uuids(ids.iter().copied()) } };
+                tx.delete(GROUPS, these).await?;
+            }
             Job::Groups(deleted).leave(tx).await
         })?;
         work.start(&self.db).await;
@@ -226,8 +228,13 @@ impl GroupStore for MongoGroupStore {
                 return Ok(Vec::new());
             }
             let ids: Result<Vec<_>, _> = found.iter().map(|m| m.uuid("group_id")).collect();
-            let theirs = doc! { "_id": { "$in": uuids(ids?) }, "org_id": uuid(org_id) };
-            tx.list(GROUPS, theirs).await
+            let mut groups = Vec::with_capacity(found.len());
+            for ids in ids?.chunks(IN) {
+                let these = uuids(ids.iter().copied());
+                let theirs = doc! { "_id": { "$in": these }, "org_id": uuid(org_id) };
+                groups.extend(tx.list(GROUPS, theirs).await?);
+            }
+            Ok(groups)
         })?)
     }
 }

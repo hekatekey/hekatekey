@@ -1,6 +1,7 @@
 //! See the crate documentation.
 
 use chrono::{DateTime, Duration, DurationRound, TimeZone, Utc};
+use hekatekey_core::Error;
 use hekatekey_identity::admin::{session_ref, AccessState, MemberQuery};
 use hekatekey_identity::mfa::generate_current_totp_code;
 use hekatekey_identity::org_store::{Organization, OrganizationStore, User};
@@ -360,6 +361,54 @@ pub async fn a_second_factor_is_confirmed_by_the_sign_in_that_began_it(stores: &
     let ended = stores.sessions.end_sign_ins(user, Some(org.org_id)).await;
     ended.unwrap();
     mfa.confirm_totp_enrollment(user, &code).await.unwrap();
+    assert!(mfa.is_totp_enabled(user).await.unwrap());
+}
+
+/// A sign-in that had to add a second factor confirms it on what it proved: if
+/// that ended, in the account or in this organization alone, nothing changes.
+pub async fn a_second_factor_is_not_confirmed_by_a_proof_that_ended(stores: &Stores) {
+    let (org, [_, _, member, _]) = seeded_org(&stores.orgs, "Acme").await;
+    let (user, org) = (member.user_id, org.org_id);
+    let (other, _) = seeded_org(&stores.orgs, "Other").await;
+    let mfa = &stores.mfa;
+    let begin = async || {
+        let enrolled = mfa.enroll_totp(org, user).await.unwrap();
+        generate_current_totp_code(&enrolled.secret_base32, Utc::now()).unwrap()
+    };
+    for event in ["signed out here", "suspended", "password changed"] {
+        let proof = proof_now(stores, user).await;
+        match event {
+            "signed out here" => {
+                let ended = stores.sessions.end_sign_ins(user, Some(org)).await;
+                ended.unwrap();
+            }
+            "suspended" => {
+                let suspended = stores.admin.set_member_suspended(org, user, true);
+                suspended.await.unwrap();
+            }
+            _ => {
+                let set = stores.credentials.set_password_hash(user, "new", 0, None);
+                set.await.unwrap();
+            }
+        }
+        let code = begin().await;
+        let confirmed = mfa.confirm_totp_enrollment_with_proof(org, user, &code, proof);
+        assert!(!confirmed.await.unwrap(), "{event}");
+        assert!(!mfa.is_totp_enabled(user).await.unwrap(), "{event}");
+        if event == "suspended" {
+            let restored = stores.admin.set_member_suspended(org, user, false);
+            restored.await.unwrap();
+        }
+    }
+    let proof = proof_now(stores, user).await;
+    let code = begin().await;
+    // Not of an organization the account is no member of.
+    let elsewhere = mfa.confirm_totp_enrollment_with_proof(other.org_id, user, &code, proof);
+    assert!(!elsewhere.await.unwrap());
+    let wrong = mfa.confirm_totp_enrollment_with_proof(org, user, "000000", proof);
+    assert!(matches!(wrong.await, Err(Error::Forbidden(_))));
+    let confirmed = mfa.confirm_totp_enrollment_with_proof(org, user, &code, proof);
+    assert!(confirmed.await.unwrap());
     assert!(mfa.is_totp_enabled(user).await.unwrap());
 }
 

@@ -15,9 +15,7 @@
 use std::sync::Arc;
 
 use hekatekey_identity::invitation::DEFAULT_INVITATION_TTL_DAYS;
-use hekatekey_identity::mailer::{
-    invitation_email, public_link, redact_email, LogMailer, Mailer, NoopMailer,
-};
+use hekatekey_identity::mailer::{public_link, redact_email, LogMailer, Mailer, NoopMailer};
 use uuid::Uuid;
 
 use super::HekatekeyState;
@@ -102,7 +100,10 @@ pub(crate) fn send_invitation_email(
                 return;
             }
         };
-        let message = invitation_email(&to, &organization_name, &link, DEFAULT_INVITATION_TTL_DAYS);
+        let locale = crate::ui::letters::language_of(&auth, &settings, None).await;
+        let message = crate::ui::letters::Letters::of(&auth, Some(org_id), locale)
+            .await
+            .invitation(&to, &organization_name, &link, DEFAULT_INVITATION_TTL_DAYS);
         let sent = match crate::keycloak::mail::mailer_of(&auth, org_id, &settings).await {
             Ok(mailer) => mailer.send(&message).await,
             Err(e) => Err(e),

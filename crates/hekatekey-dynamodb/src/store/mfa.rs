@@ -5,11 +5,16 @@ use hekatekey_identity::mfa::{
     check_totp_code, generate_backup_code_plaintext, generate_totp_enrollment, hash_backup_code,
     verify_backup_code_hash, MfaStore, TotpEnrollment,
 };
+use hekatekey_identity::session::Proof;
 use hekatekey_identity::totp_seed::TotpSeedKeeper;
 use uuid::Uuid;
 
+use super::admin::standing;
+use super::credential::{credential_key, set_at};
 use super::session::{end_sign_ins, same_mark};
-use super::{lost_race, now, org_key, user_key, user_pk, MAX_RACES};
+use super::{
+    activity_key, get_array, lost_race, member_key, now, org_key, user_key, user_pk, MAX_RACES,
+};
 use crate::item::Item;
 use crate::key::Key;
 use crate::table::Table;
@@ -137,6 +142,74 @@ impl MfaStore for DynamoMfaStore {
             Err(TxError::Condition(_)) => Err(no_mfa(user_id)),
             Err(e) => Err(e.unexpected("confirm TOTP")),
         }
+    }
+
+    async fn confirm_totp_enrollment_with_proof(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        code: &str,
+        proof: Proof,
+    ) -> Result<bool, Error> {
+        for attempt in 0..MAX_RACES {
+            let keys = [
+                member_key(org_id, user_id),
+                user_key(user_id),
+                org_key(org_id),
+                activity_key(org_id, user_id),
+                credential_key(user_id),
+            ];
+            let [member, user, org, activity, password] = get_array(&self.table, keys).await?;
+            let (membership, access) =
+                standing([member.clone(), user.clone(), org.clone(), activity.clone()])?;
+            if membership.is_none() || user.is_none() {
+                return Ok(false);
+            }
+            let password_set_at = password.as_ref().map(set_at).transpose()?;
+            if access.is_blocked() || !proof.holds(&access, password_set_at) {
+                return Ok(false);
+            }
+            let pending = self.enrollment(user_id, false).await?;
+            let pending = pending.ok_or_else(|| no_mfa(user_id))?;
+            let secret = pending.str("secret_base32")?;
+            let seed = self.seeds.open(user_id, secret)?;
+            let counter = check_totp_code(&seed, code, Utc::now())?
+                .ok_or_else(|| Error::Forbidden("invalid TOTP code".to_string()))?;
+            let confirm = Expr::new("SET confirmed_at = :now, last_accepted_counter = :counter")
+                .value(":now", now())
+                .value(":counter", counter as i64);
+            let unchanged =
+                Expr::new("attribute_not_exists(confirmed_at) AND secret_base32 = :secret")
+                    .value(":secret", secret);
+            let same_password = match &password {
+                Some(item) => Expr::new("set_at = :set_at").value(":set_at", set_at(item)?),
+                None => Expr::absent(),
+            };
+            let mut tx = Tx::new();
+            for (key, item) in [
+                (member_key(org_id, user_id), &member),
+                (user_key(user_id), &user),
+                (org_key(org_id), &org),
+            ] {
+                let same = same_mark(item.as_ref())?.and(&Expr::live().text);
+                tx.check(&self.table, key, same);
+            }
+            if let Some(activity) = &activity {
+                tx.check(
+                    &self.table,
+                    activity_key(org_id, user_id),
+                    same_mark(Some(activity))?,
+                );
+            }
+            tx.check(&self.table, credential_key(user_id), same_password);
+            tx.update(&self.table, mfa_key(user_id), confirm, Some(unchanged));
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(true),
+                Err(TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("confirm TOTP with proof")),
+            }
+        }
+        Err(lost_race("second factor"))
     }
 
     async fn verify_totp_code(&self, user_id: Uuid, code: &str) -> Result<bool, Error> {

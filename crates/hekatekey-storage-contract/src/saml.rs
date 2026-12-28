@@ -253,7 +253,11 @@ async fn session_with(stores: &Stores, org_id: Uuid, user_id: Uuid, limits: Sess
         .session_id
 }
 
-fn new_sp(org_id: Uuid, entity_id: &str, url_name: Option<&str>) -> NewSamlServiceProvider {
+pub(crate) fn new_sp(
+    org_id: Uuid,
+    entity_id: &str,
+    url_name: Option<&str>,
+) -> NewSamlServiceProvider {
     NewSamlServiceProvider {
         org_id,
         entity_id: entity_id.into(),
@@ -317,7 +321,11 @@ pub async fn a_service_provider_keeps_its_settings(SamlStores { saml, stores, ..
     assert!(found.unwrap().is_none());
 }
 
-fn participant(sp: &SamlServiceProvider, user_id: Uuid, session_id: Uuid) -> NewSamlParticipant {
+pub(crate) fn participant(
+    sp: &SamlServiceProvider,
+    user_id: Uuid,
+    session_id: Uuid,
+) -> NewSamlParticipant {
     NewSamlParticipant {
         session_id,
         org_id: sp.org_id,

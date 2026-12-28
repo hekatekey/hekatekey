@@ -16,6 +16,7 @@ mod install;
 mod invitation;
 pub(crate) mod keycloak;
 mod keycloak_import;
+mod keycloak_sessions;
 mod keycloak_tokens;
 mod lockout;
 mod logout;

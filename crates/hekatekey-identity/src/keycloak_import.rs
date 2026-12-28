@@ -562,6 +562,8 @@ pub struct OrganizationSettingsPatch {
     pub registration_email_as_username: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verify_email: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_password_allowed: Option<bool>,
 }
 
 /// Settings that are deployment-wide in Hekatekey (`GlobalSettings`). The
@@ -1298,6 +1300,7 @@ fn plan_settings(
     org.login_with_email_allowed = export.login_with_email_allowed;
     org.registration_email_as_username = export.registration_email_as_username;
     org.verify_email = export.verify_email;
+    org.reset_password_allowed = export.reset_password_allowed;
     if let Some(allowed) = export.registration_allowed {
         global.signup = Some(if allowed { "open" } else { "invite-only" }.to_string());
     }
@@ -1317,22 +1320,13 @@ fn plan_settings(
              are not imported",
         );
     }
-    for (flag, value, message) in [
-        (
-            "duplicateEmailsAllowed",
-            export.duplicate_emails_allowed == Some(true),
+    if export.duplicate_emails_allowed == Some(true) {
+        report.push(
+            Severity::Unmapped,
+            "realm.duplicateEmailsAllowed",
             "not carried over: an email names one account of the deployment, so of several users \
              with the same email only the first keeps it; the others sign in by user name",
-        ),
-        (
-            "resetPasswordAllowed",
-            export.reset_password_allowed == Some(false),
-            "Hekatekey always offers password reset when a mailer is configured",
-        ),
-    ] {
-        if value {
-            report.push(Severity::Unmapped, format!("realm.{flag}"), message);
-        }
+        );
     }
     if let Some(raw) = export
         .default_signature_algorithm

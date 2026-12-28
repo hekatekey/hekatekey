@@ -495,3 +495,231 @@ async fn a_user_name_asks_for_the_link_where_the_organization_is_known() {
     );
     db.cleanup().await;
 }
+
+// ── hosted pages at /login/reset-password ────────────────────────────────
+
+use hekatekey_server::testing::grants::CapturingMailer as RealmMailer;
+use hekatekey_server::testing::oidc::{Browser, Page};
+use hekatekey_server::testing::realm::{world_mailing, World};
+
+async fn realm_user(world: &World, username: &str, email: &str) {
+    let created = world
+        .admin(
+            reqwest::Method::POST,
+            "/users",
+            json!({
+                "username": username,
+                "email": email,
+                "emailVerified": true,
+                "enabled": true,
+                "requiredActions": [],
+                "credentials": [{ "type": "password", "value": PASSWORD }]
+            }),
+        )
+        .await;
+    assert_eq!(created.status, 201, "{}", created.text);
+}
+
+fn page_input(page: &Page, name: &str) -> String {
+    page.attr(&format!(r#"input[name="{name}"]"#), "value")
+        .unwrap_or_else(|| panic!("input {name} missing on {}", page.body))
+}
+
+async fn wait_for_hosted_mail(mailer: &RealmMailer, to: &str) -> EmailMessage {
+    for _ in 0..100 {
+        let found = mailer
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .rfind(|m| m.to == to)
+            .cloned();
+        if let Some(message) = found {
+            return message;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("no email to {to}");
+}
+
+fn link_in(message: &EmailMessage) -> String {
+    message
+        .text_body
+        .lines()
+        .map(str::trim)
+        .find(|line| line.contains("/login/reset-password?"))
+        .unwrap_or_else(|| panic!("no hosted reset link in {}", message.text_body))
+        .to_string()
+}
+
+fn token_in(link: &str) -> String {
+    link.rsplit("token=")
+        .next()
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+async fn api_login_status(app_base: &str, email: &str, password: &str) -> u16 {
+    reqwest::Client::new()
+        .post(format!("{app_base}/auth/login"))
+        .json(&json!({ "email": email, "password": password }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_pages_reset_a_password_once_from_an_interaction_or_a_link() {
+    let mailer = RealmMailer::new();
+    let Some(world) = world_mailing("hosted_reset", json!({}), Some(mailer.clone())).await else {
+        return;
+    };
+    realm_user(&world, "ada", "ada@example.com").await;
+
+    let browser = Browser::new(&world.app);
+    let (landing, _) = world.authorize(&browser, "openid").await;
+    let login = landing.page();
+    assert!(login.has("#forgot-password"), "{}", login.body);
+    let forgot_href = login.attr("#forgot-password", "href").unwrap();
+
+    let asked = browser.get(&forgot_href).await;
+    assert_eq!(asked.status, 200, "{}", asked.body);
+    assert!(asked.has("#reset-submit"), "{}", asked.body);
+    let interaction = page_input(&asked, "interaction");
+    assert_eq!(interaction, page_input(&login, "interaction"));
+
+    let sent = browser
+        .post_form(
+            "/login/reset-password",
+            &[
+                ("interaction".to_string(), interaction.clone()),
+                ("csrf".to_string(), page_input(&asked, "csrf")),
+                ("name".to_string(), "ada".to_string()),
+            ],
+        )
+        .await;
+    assert_eq!(sent.status, 303, "{}", sent.body);
+    let back = browser.get(&sent.location().unwrap()).await;
+    assert!(
+        back.text("#login-error")
+            .is_some_and(|t| t.contains("message")),
+        "{}",
+        back.body
+    );
+
+    let message = wait_for_hosted_mail(&mailer, "ada@example.com").await;
+    let link = link_in(&message);
+    assert_eq!(token_in(&link).len(), 64, "{link}");
+
+    // Opening the link on another device and in this browser spends nothing.
+    let other_device = reqwest::Client::new();
+    let opened = other_device.get(&link).send().await.unwrap();
+    assert_eq!(opened.status(), 200);
+    let opened_text = opened.text().await.unwrap();
+    assert!(opened_text.contains(r#"name="password""#), "{opened_text}");
+
+    let page = browser.get(&link).await;
+    assert_eq!(page.status, 200);
+    assert!(page.has("input[name=password]"), "{}", page.body);
+
+    // Redeem it on the device without the sign-in: a result page answers.
+    let done = other_device
+        .post(format!("{}/login/reset-password", world.app.base))
+        .form(&[
+            ("token", token_in(&link).as_str()),
+            ("password", NEW_PASSWORD),
+            ("password_confirm", NEW_PASSWORD),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(done.status(), 200);
+    let done_text = done.text().await.unwrap();
+    assert!(
+        done_text.contains("Your password was changed"),
+        "{done_text}"
+    );
+
+    assert_eq!(
+        api_login_status(&world.app.base, "ada@example.com", NEW_PASSWORD).await,
+        200
+    );
+    assert_ne!(
+        api_login_status(&world.app.base, "ada@example.com", PASSWORD).await,
+        200
+    );
+
+    let again = browser
+        .post_form(
+            "/login/reset-password",
+            &[
+                ("interaction".to_string(), interaction),
+                ("csrf".to_string(), page_input(&page, "csrf")),
+                ("token".to_string(), token_in(&link)),
+                ("password".to_string(), "another new passphrase".to_string()),
+            ],
+        )
+        .await;
+    assert!(again.body.contains("id=\"reset-error\""), "{}", again.body);
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reset_password_allowed_governs_the_login_link_pages_and_requests() {
+    let mailer = RealmMailer::new();
+    let Some(world) = world_mailing("reset_allowed_off", json!({}), Some(mailer.clone())).await
+    else {
+        return;
+    };
+    realm_user(&world, "ada", "ada@example.com").await;
+    assert_eq!(world.realm().await["resetPasswordAllowed"], json!(true));
+
+    world.set(json!({ "resetPasswordAllowed": false })).await;
+    assert_eq!(world.realm().await["resetPasswordAllowed"], json!(false));
+
+    let browser = Browser::new(&world.app);
+    let (landing, _) = world.authorize(&browser, "openid").await;
+    let login = landing.page();
+    assert!(!login.has("#forgot-password"), "{}", login.body);
+
+    let interaction = page_input(&login, "interaction");
+    let ask_url = format!("/login/reset-password?interaction={interaction}");
+    let asked = browser.get(&ask_url).await;
+    assert!(asked.has("#reset-not-allowed"), "{}", asked.body);
+    assert!(!asked.has("#reset-submit"));
+
+    let sent = browser
+        .post_form(
+            &ask_url,
+            &[
+                ("interaction".to_string(), interaction),
+                ("csrf".to_string(), page_input(&login, "csrf")),
+                ("name".to_string(), "ada".to_string()),
+            ],
+        )
+        .await;
+    assert_eq!(sent.status, 200, "{}", sent.body);
+    assert!(sent.has("#reset-not-allowed"), "{}", sent.body);
+
+    let status = reqwest::Client::new()
+        .post(world.app.url("/auth/password/forgot"))
+        .json(&json!({ "email": "ada@example.com" }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(status, 202);
+    settle().await;
+    assert!(mailer.sent.lock().unwrap().is_empty());
+
+    world.set(json!({ "resetPasswordAllowed": true })).await;
+    let (landing, _) = world.authorize(&browser, "openid").await;
+    assert!(landing.page().has("#forgot-password"));
+    world.done().await;
+}

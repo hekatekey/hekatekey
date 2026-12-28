@@ -32,6 +32,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::clients::actor;
+use super::roles::default_role;
 use super::{
     contents, created, db, find_realm, log_without_effect, realm_name, typed, without_effect,
     Admin, KcError, KcResult, Kind, Realm, MASTER_REALM,
@@ -86,6 +87,11 @@ async fn representation(state: &HekatekeyState, org: &KeycloakRealm) -> KcResult
     if let Some(alg) = algorithm.and_then(SigningAlgorithm::parse) {
         realm[SIGNING_ALGORITHM] = json!(alg.as_str());
     }
+    let of = Realm {
+        org_id: org.org_id,
+        name: realm_name(org.org_id, org.slug.clone()),
+    };
+    realm["defaultRole"] = default_role(state, &of).await?;
     Ok(realm)
 }
 
@@ -463,6 +469,12 @@ fn changed_settings(
     if let Some(verify) = changed(switches.verify_email, in_force.verify_email) {
         settings.verify_email = Some(verify);
     }
+    if let Some(reset) = changed(
+        switches.reset_password_allowed,
+        in_force.reset_password_allowed,
+    ) {
+        settings.reset_password_allowed = Some(reset);
+    }
     if settings != *before {
         if !admin.operator {
             return Err(KcError::forbidden());
@@ -478,6 +490,7 @@ struct SignInSwitches {
     verify_email: Option<bool>,
     login_with_email_allowed: Option<bool>,
     registration_email_as_username: Option<bool>,
+    reset_password_allowed: Option<bool>,
 }
 
 /// The sign-in switches `body` sets. Two users of a realm never share an
@@ -498,6 +511,7 @@ fn sign_in_switches(body: &Map<String, Value>) -> KcResult<SignInSwitches> {
         verify_email: switch("verifyEmail")?,
         login_with_email_allowed: switch("loginWithEmailAllowed")?,
         registration_email_as_username: switch("registrationEmailAsUsername")?,
+        reset_password_allowed: switch("resetPasswordAllowed")?,
     })
 }
 
@@ -594,6 +608,7 @@ fn sign_in(realm: &mut Value, settings: &EffectiveSettings) {
     realm["verifyEmail"] = json!(settings.verify_email);
     realm["loginWithEmailAllowed"] = json!(settings.login_with_email_allowed);
     realm["registrationEmailAsUsername"] = json!(settings.registration_email_as_username);
+    realm["resetPasswordAllowed"] = json!(settings.reset_password_allowed);
     realm["duplicateEmailsAllowed"] = json!(false);
 }
 
