@@ -355,8 +355,8 @@ async fn a_realm_with_one_item_refused_is_not_created() {
         (400, "defaultSignatureAlgorithm", |realm| {
             realm["defaultSignatureAlgorithm"] = json!("none");
         }),
-        (501, "realm: verifyEmail", |realm| {
-            realm["verifyEmail"] = json!("true");
+        (501, "realm: sslRequired", |realm| {
+            realm["sslRequired"] = json!("all");
         }),
         (400, "enabled: true or false", |realm| {
             realm["enabled"] = json!("hidden-host");

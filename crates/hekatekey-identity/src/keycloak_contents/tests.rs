@@ -382,7 +382,6 @@ fn a_masked_secret_is_not_the_secret() {
 #[test]
 fn a_realm_that_asks_for_more_than_this_server_does_is_refused() {
     for (field, value) in [
-        ("verifyEmail", json!(true)),
         ("sslRequired", json!("ALL")),
         ("browserFlow", json!("hidden")),
         ("registrationFlow", json!("hidden")),
