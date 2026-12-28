@@ -34,7 +34,7 @@ use crate::db::{db_error, micros, Db};
 use crate::transaction;
 use crate::tx::{Tx, TxError};
 use crate::unique::{hashed, Unique};
-use crate::value::{date, json, now, stored, uuid, uuids, Fields};
+use crate::value::{date, json, now, stored, uuid, Fields};
 use crate::work::{Job, Pending};
 
 /// The aliases of an organization's identity providers, whatever their
@@ -598,8 +598,8 @@ impl FederatedIdentityStore for MongoBrokerIdentityStore {
                 return Ok((found, Vec::new()));
             }
             let ids: Result<Vec<_>, _> = found.iter().map(|l| l.uuid("provider_id")).collect();
-            let theirs = doc! { "_id": { "$in": uuids(ids?) } };
-            Ok((found, tx.list(self.providers, theirs).await?))
+            let providers = tx.list_by_id(self.providers, &ids?).await?;
+            Ok((found, providers))
         })?;
         let mut links = Vec::new();
         for link in &found {

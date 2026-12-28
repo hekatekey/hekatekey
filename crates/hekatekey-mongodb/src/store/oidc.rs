@@ -693,6 +693,19 @@ fn policy_is_valid_standalone(client_id: &str, policy: &Document) -> Result<bool
     }
 }
 
+/// Whether the policy of `client_id` is in force, given its `oauth_clients`
+/// document, if it has one.
+pub(super) fn policy_applies(
+    client_id: &str,
+    policy: &Document,
+    client: Option<&Document>,
+) -> Result<bool, Error> {
+    match client {
+        Some(client) => policy_matches_live_client(policy, client),
+        None => policy_is_valid_standalone(client_id, policy),
+    }
+}
+
 /// Whether a policy document applies to a live `oauth_clients` document.
 /// Standalone policies never apply to organization-owned clients, and an
 /// organization-scoped policy only applies to its own organization.

@@ -10,6 +10,9 @@ use uuid::Uuid;
 
 use crate::db::micros;
 
+/// The most values of an `$in` on Firestore.
+pub(crate) const IN: usize = 30;
+
 pub(crate) fn uuid(id: Uuid) -> Bson {
     Bson::Binary(Binary {
         subtype: BinarySubtype::Uuid,

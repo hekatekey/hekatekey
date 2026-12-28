@@ -219,6 +219,9 @@ async fn open_keycloak_sessions() -> Option<(KeycloakSessionStores, TestDb)> {
             logout: storage.logout,
         },
         keycloak: storage.keycloak.expect("PostgreSQL has a KeycloakStore"),
+        saml: storage.saml,
+        scim: storage.scim,
+        oidc: storage.oidc,
     };
     Some((stores, db))
 }

@@ -48,8 +48,8 @@ use super::oauth_client::{create_client, name_value};
 use super::org::{authorization_changed, email_value, member_id};
 use super::signing_key::{sealed_document, sealed_from};
 use super::{
-    in_live_org, is_live_in, keycloak_tokens, of_one_moment, require_org, CLIENT_SCOPES,
-    CLIENT_SCOPE_LINKS, CREDENTIALS, GROUPS, GROUP_MEMBERS, KEYCLOAK_ROLES,
+    in_live_org, is_live_in, keycloak_sessions, keycloak_tokens, of_one_moment, require_org,
+    CLIENT_SCOPES, CLIENT_SCOPE_LINKS, CREDENTIALS, GROUPS, GROUP_MEMBERS, KEYCLOAK_ROLES,
     KEYCLOAK_ROLE_COMPOSITES, KEYCLOAK_ROLE_MAPPINGS, MEMBERSHIPS, MFA, OAUTH_CLIENTS,
     OAUTH_CLIENT_POLICIES, ORGANIZATIONS, PLATFORM_ADMINS, REALM_DEFAULT_SCOPES, REALM_SETTINGS,
     REFRESH_FAMILIES, SAML_SERVICE_PROVIDERS, SCOPE_MAPPINGS, SERVICE_ACCOUNTS,
@@ -59,14 +59,13 @@ use crate::db::{db_error, micros, Db};
 use crate::transaction;
 use crate::tx::{Tx, TxError};
 use crate::unique::{hashed, Unique};
-use crate::value::{json, now, uuid, uuids, Fields};
+use crate::value::{json, now, uuid, uuids, Fields, IN};
 use crate::work::{Job, Pending};
 
 /// Collection owned by the SCIM store (`scim_users`), read here for account
 /// ownership queries.
 const SCIM_USERS_COLLECTION: &str = "scim_users";
 
-const CHUNK: usize = 500;
 const DELETED_BATCH: i64 = 50;
 
 /// Clients given a scope by one transaction, with two writes each.
@@ -1468,7 +1467,7 @@ pub(super) async fn expand_roles_in(
     }
     if !all_groups.is_empty() {
         let group_ids: Vec<Uuid> = all_groups.into_iter().collect();
-        for chunk in group_ids.chunks(CHUNK) {
+        for chunk in group_ids.chunks(IN) {
             let group_mappings = tx
                 .list(
                     KEYCLOAK_ROLE_MAPPINGS,
@@ -1526,7 +1525,7 @@ pub(super) async fn roles_in(
     role_ids: &[Uuid],
 ) -> Result<Vec<KeycloakRole>, TxError> {
     let mut roles = Vec::with_capacity(role_ids.len());
-    for chunk in role_ids.chunks(keycloak_tokens::IN) {
+    for chunk in role_ids.chunks(IN) {
         let docs = tx
             .list(
                 KEYCLOAK_ROLES,
@@ -1569,7 +1568,7 @@ pub(super) async fn named_claims(
     saml_ids.dedup();
 
     let mut client_names: HashMap<String, String> = HashMap::new();
-    for chunk in oauth_ids.chunks(CHUNK) {
+    for chunk in oauth_ids.chunks(IN) {
         let docs = tx
             .list(
                 OAUTH_CLIENTS,
@@ -1582,7 +1581,7 @@ pub(super) async fn named_claims(
             }
         }
     }
-    for chunk in saml_ids.chunks(CHUNK) {
+    for chunk in saml_ids.chunks(IN) {
         let docs = tx
             .list(
                 SAML_SERVICE_PROVIDERS,
@@ -2629,7 +2628,7 @@ impl KeycloakStore for MongoKeycloakStore {
             return Ok(HashSet::new());
         }
         let mut parents = HashSet::new();
-        for chunk in role_ids.chunks(CHUNK) {
+        for chunk in role_ids.chunks(IN) {
             let docs = self
                 .db
                 .list_projected(
@@ -2671,7 +2670,7 @@ impl KeycloakStore for MongoKeycloakStore {
                 .map(|edge| edge.uuid("child_id"))
                 .collect::<Result<_, _>>()?;
             let mut roles = Vec::with_capacity(child_ids.len());
-            for chunk in child_ids.chunks(CHUNK) {
+            for chunk in child_ids.chunks(IN) {
                 let docs = tx
                     .list(
                         KEYCLOAK_ROLES,
@@ -2797,7 +2796,7 @@ impl KeycloakStore for MongoKeycloakStore {
                 .map(|m| m.uuid("role_id"))
                 .collect::<Result<_, _>>()?;
             let mut roles = Vec::with_capacity(role_ids.len());
-            for chunk in role_ids.chunks(CHUNK) {
+            for chunk in role_ids.chunks(IN) {
                 let docs = tx
                     .list(
                         KEYCLOAK_ROLES,
@@ -2995,7 +2994,7 @@ impl KeycloakStore for MongoKeycloakStore {
             return Ok(HashMap::new());
         }
         let mut out = HashMap::new();
-        for chunk in user_ids.chunks(CHUNK) {
+        for chunk in user_ids.chunks(IN) {
             let docs = self
                 .db
                 .list_projected(
@@ -3024,7 +3023,7 @@ impl KeycloakStore for MongoKeycloakStore {
             return Ok(HashMap::new());
         }
         let mut out = HashMap::new();
-        for chunk in user_ids.chunks(CHUNK) {
+        for chunk in user_ids.chunks(IN) {
             let ids: Vec<String> = chunk.iter().map(|uid| member_id(org_id, *uid)).collect();
             let docs = self
                 .db
@@ -3549,7 +3548,7 @@ impl KeycloakStore for MongoKeycloakStore {
                 .map(|doc| doc.uuid("group_id"))
                 .collect::<Result<_, _>>()?;
             let mut live_groups = Vec::with_capacity(group_ids.len());
-            for chunk in group_ids.chunks(CHUNK) {
+            for chunk in group_ids.chunks(IN) {
                 let docs = tx
                     .list(
                         GROUPS,
@@ -3618,53 +3617,50 @@ impl KeycloakStore for MongoKeycloakStore {
         })
     }
 
-    // Online and offline session queries are populated once `MongoSessionStore`
-    // and `MongoRefreshTokenStore` land.
-
-    #[tracing::instrument(skip(self, _query, _rule, _page))]
+    #[tracing::instrument(skip(self, query, rule))]
     async fn online_sessions(
         &self,
-        _query: &SessionQuery<'_>,
-        _rule: &SessionRule,
-        _page: SessionPage,
+        query: &SessionQuery<'_>,
+        rule: &SessionRule,
+        page: SessionPage,
     ) -> Result<Vec<KeycloakSession>, Error> {
-        Ok(Vec::new())
+        keycloak_sessions::online_sessions(&self.db, query, rule, page).await
     }
 
-    #[tracing::instrument(skip(self, _query, _rule))]
+    #[tracing::instrument(skip(self, query, rule))]
     async fn online_session_counts(
         &self,
-        _query: &SessionQuery<'_>,
-        _rule: &SessionRule,
+        query: &SessionQuery<'_>,
+        rule: &SessionRule,
     ) -> Result<HashMap<String, u64>, Error> {
-        Ok(HashMap::new())
+        keycloak_sessions::online_session_counts(&self.db, query, rule).await
     }
 
-    #[tracing::instrument(skip(self, _query))]
+    #[tracing::instrument(skip(self, query))]
     async fn offline_clients(
         &self,
-        _query: &SessionQuery<'_>,
+        query: &SessionQuery<'_>,
     ) -> Result<Vec<(String, ClientLifetimes)>, Error> {
-        Ok(Vec::new())
+        keycloak_sessions::offline_clients(&self.db, query).await
     }
 
-    #[tracing::instrument(skip(self, _query, _policies, _page))]
+    #[tracing::instrument(skip(self, query, policies))]
     async fn offline_sessions(
         &self,
-        _query: &SessionQuery<'_>,
-        _policies: &[ClientRefreshPolicy],
-        _page: SessionPage,
+        query: &SessionQuery<'_>,
+        policies: &[ClientRefreshPolicy],
+        page: SessionPage,
     ) -> Result<Vec<KeycloakSession>, Error> {
-        Ok(Vec::new())
+        keycloak_sessions::offline_sessions(&self.db, query, policies, page).await
     }
 
-    #[tracing::instrument(skip(self, _query, _policies))]
+    #[tracing::instrument(skip(self, query, policies))]
     async fn offline_session_counts(
         &self,
-        _query: &SessionQuery<'_>,
-        _policies: &[ClientRefreshPolicy],
+        query: &SessionQuery<'_>,
+        policies: &[ClientRefreshPolicy],
     ) -> Result<HashMap<String, u64>, Error> {
-        Ok(HashMap::new())
+        keycloak_sessions::offline_session_counts(&self.db, query, policies).await
     }
 
     #[tracing::instrument(skip(self))]
@@ -3674,7 +3670,6 @@ impl KeycloakStore for MongoKeycloakStore {
         user_id: Uuid,
         client_id: &str,
     ) -> Result<u64, Error> {
-        const CHUNK: usize = 30;
         let mut cursor = self
             .db
             .collection::<Document>(REFRESH_FAMILIES)
@@ -3684,7 +3679,7 @@ impl KeycloakStore for MongoKeycloakStore {
             .map_err(db_error)?;
         let at = now();
         let mut revoked = 0_u64;
-        let mut batch = Vec::with_capacity(CHUNK);
+        let mut batch = Vec::with_capacity(IN);
         while let Some(doc) = cursor.try_next().await.map_err(db_error)? {
             let matches_client = doc.get_str("client_id").ok() == Some(client_id);
             let is_offline = doc.get_bool("offline").unwrap_or(false);
@@ -3695,7 +3690,7 @@ impl KeycloakStore for MongoKeycloakStore {
                 continue;
             }
             batch.push(doc.uuid("_id")?);
-            if batch.len() >= CHUNK {
+            if batch.len() >= IN {
                 let updated = self
                     .db
                     .collection::<Document>(REFRESH_FAMILIES)

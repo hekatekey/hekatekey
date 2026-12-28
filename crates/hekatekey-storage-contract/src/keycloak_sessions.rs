@@ -15,17 +15,26 @@ use hekatekey_identity::refresh::{
     generate_refresh_token, hash_refresh_token, is_refresh_token_active, FamilyRevocationReason,
     NewRefreshFamily, RefreshExchange, RefreshPolicy, RefreshRule,
 };
+use hekatekey_identity::role::{MemberStatus, Role};
+use hekatekey_identity::saml::store::SamlStorage;
+use hekatekey_identity::scim::store::ScimStore;
 use hekatekey_identity::session::{is_session_active, SessionLimits, SessionRule};
 use hekatekey_identity::session_lifetimes::ClientLifetimes;
+use hekatekey_identity::storage::{OidcStore, StoredClientPolicy};
 use uuid::Uuid;
 
 use crate::logout::{grant, member, sign_in_with, LogoutStores, Member};
+use crate::member_names::named;
+use crate::saml::{new_sp, participant};
 
 /// What these scenarios use, which a backend may not have yet.
 #[derive(Clone)]
 pub struct KeycloakSessionStores {
     pub logout: LogoutStores,
     pub keycloak: Arc<dyn KeycloakStore>,
+    pub saml: Arc<dyn SamlStorage>,
+    pub scim: Arc<dyn ScimStore>,
+    pub oidc: Arc<dyn OidcStore>,
 }
 
 const EVERY: SessionPage = SessionPage {
@@ -64,7 +73,9 @@ fn limits(max: Duration, idle: Option<Duration>, remember_me: bool) -> SessionLi
 }
 
 pub async fn the_sessions_listed_are_the_active_ones(stores: &KeycloakSessionStores) {
-    let KeycloakSessionStores { logout, keycloak } = stores;
+    let KeycloakSessionStores {
+        logout, keycloak, ..
+    } = stores;
     let (ada, eve) = (member(logout).await, member(logout).await);
     let hours = Duration::hours;
     let mut made = Vec::new();
@@ -247,7 +258,9 @@ async fn refresh(
 }
 
 pub async fn the_offline_sessions_listed_are_the_usable_ones(stores: &KeycloakSessionStores) {
-    let KeycloakSessionStores { logout, keycloak } = stores;
+    let KeycloakSessionStores {
+        logout, keycloak, ..
+    } = stores;
     let (ada, eve) = (member(logout).await, member(logout).await);
     let (hours, days) = (Duration::hours, Duration::days);
     let regular = SessionLimits::lasting(days(30));
@@ -455,4 +468,209 @@ pub async fn the_offline_sessions_listed_are_the_usable_ones(stores: &KeycloakSe
         .await
         .unwrap();
     assert_eq!(other_counts, HashMap::from([("app-a".to_string(), 1)]));
+}
+
+/// Give `client` offline access from `session`, for longer than any scenario.
+async fn long_offline(logout: &LogoutStores, member: &Member, session: Uuid, client: &str) {
+    let lasting = (Duration::days(20), Duration::days(20));
+    offline(logout, member, session, client, lasting).await;
+}
+
+fn unlimited(clients: &[&str]) -> Vec<ClientRefreshPolicy> {
+    let policy = RefreshPolicy {
+        idle_timeout: Duration::days(60),
+        absolute_lifetime: Duration::days(60),
+    };
+    let of = |client: &&str| ClientRefreshPolicy {
+        client_id: client.to_string(),
+        policy,
+    };
+    clients.iter().map(of).collect()
+}
+
+/// A backend may end many at once without writing to each: none of them is
+/// listed or counted, whoever they are asked by.
+pub async fn sessions_ended_all_at_once_are_not_listed(stores: &KeycloakSessionStores) {
+    let KeycloakSessionStores {
+        logout, keycloak, ..
+    } = stores;
+    let regular = SessionLimits::lasting(Duration::days(30));
+    let rule = SessionRule::every(regular);
+    let policies = unlimited(&["app-a"]);
+    for event in ["user", "families of the user", "families of the session"] {
+        let ada = member(logout).await;
+        let session = sign_in_with(logout, &ada, regular).await;
+        grant(logout, &ada, session, "app-a").await;
+        long_offline(logout, &ada, session, "app-a").await;
+        let all = query(ada.org, Utc::now());
+        let shown = async || {
+            let online = keycloak.online_sessions(&all, &rule, EVERY).await.unwrap();
+            let counts = keycloak.online_session_counts(&all, &rule).await.unwrap();
+            assert_eq!(counts.contains_key("app-a"), !online.is_empty(), "{event}");
+            let offline = keycloak.offline_sessions(&all, &policies, EVERY).await;
+            let offline = offline.unwrap();
+            let counts = keycloak.offline_session_counts(&all, &policies).await;
+            let counted = counts.unwrap().contains_key("app-a");
+            assert_eq!(counted, !offline.is_empty(), "{event}");
+            let clients = keycloak.offline_clients(&all).await.unwrap();
+            assert_eq!(clients.len(), offline.len(), "{event}");
+            (online.len(), offline.len())
+        };
+        assert_eq!(shown().await, (1, 1), "{event}");
+        let tokens = &logout.refresh_tokens;
+        let left = match event {
+            "user" => {
+                let ended = logout.sessions.revoke_all_sessions_for_user(ada.user).await;
+                ended.unwrap();
+                (0, 1)
+            }
+            "families of the user" => {
+                let ended = tokens.revoke_families_for_user(ada.user, None).await;
+                ended.unwrap();
+                (1, 0)
+            }
+            _ => {
+                logout
+                    .logout
+                    .revoke_offline_families(session)
+                    .await
+                    .unwrap();
+                (1, 0)
+            }
+        };
+        assert_eq!(shown().await, left, "{event}");
+    }
+}
+
+pub async fn many_sessions_are_listed_a_page_at_a_time(stores: &KeycloakSessionStores) {
+    let KeycloakSessionStores {
+        logout, keycloak, ..
+    } = stores;
+    const MANY: usize = 65;
+    let (ada, eve) = (member(logout).await, member(logout).await);
+    let regular = SessionLimits::lasting(Duration::days(30));
+    let mut made = Vec::new();
+    for at in 0..MANY {
+        let session = sign_in_with(logout, &ada, regular).await;
+        // Every third one has a second client, and none is of Eve's.
+        for client in ["app-a", "app-b"]
+            .into_iter()
+            .take(1 + usize::from(at % 3 == 0))
+        {
+            grant(logout, &ada, session, client).await;
+            long_offline(logout, &ada, session, client).await;
+        }
+        made.push(session);
+    }
+    // The first one was given offline access again: it stays where it began.
+    long_offline(logout, &ada, made[0], "app-a").await;
+    let elsewhere = sign_in_with(logout, &eve, regular).await;
+    grant(logout, &eve, elsewhere, "app-a").await;
+    made.reverse();
+    let rule = SessionRule::every(regular);
+    let policies = unlimited(&["app-a", "app-b"]);
+    let all = query(ada.org, Utc::now());
+    let of_b = SessionQuery {
+        client_id: Some("app-b"),
+        ..all
+    };
+    let thirds: Vec<Uuid> = {
+        let every = made.iter().rev().step_by(3).copied();
+        every.rev().collect()
+    };
+    for (query, wanted) in [(&all, &made), (&of_b, &thirds)] {
+        for (first, max) in [
+            (0, None),
+            (0, Some(0)),
+            (0, Some(31)),
+            (7, Some(40)),
+            (20, Some(100)),
+            (64, None),
+            (65, Some(5)),
+        ] {
+            let page = SessionPage { first, max };
+            let end = max.map_or(usize::MAX, |max| max as usize);
+            let wanted: Vec<Uuid> = {
+                let from = wanted.iter().skip(first as usize);
+                from.take(end).copied().collect()
+            };
+            let online = keycloak.online_sessions(query, &rule, page).await.unwrap();
+            let offline = keycloak.offline_sessions(query, &policies, page).await;
+            for listed in [online, offline.unwrap()] {
+                let order: Vec<Uuid> = listed.iter().map(|session| session.session_id).collect();
+                assert_eq!(order, wanted, "{page:?}");
+            }
+        }
+    }
+    let wanted = [("app-a", MANY), ("app-b", thirds.len())];
+    let wanted = wanted.map(|(client, count)| (client.to_string(), count as u64));
+    let wanted = HashMap::from(wanted);
+    let counts = keycloak.online_session_counts(&all, &rule).await.unwrap();
+    assert_eq!(counts, wanted);
+    let counts = keycloak.offline_session_counts(&all, &policies).await;
+    assert_eq!(counts.unwrap(), wanted);
+}
+
+pub async fn a_listed_session_names_its_user_and_clients(stores: &KeycloakSessionStores) {
+    let KeycloakSessionStores {
+        logout,
+        keycloak,
+        saml,
+        scim,
+        oidc,
+    } = stores;
+    let regular = SessionLimits::lasting(Duration::days(30));
+    let rule = SessionRule::every(regular);
+    let ada = member(logout).await;
+    // The same account has a name in one organization only.
+    let created = scim.create_user(ada.org, &named("bob", None)).await;
+    let bob = Member {
+        org: ada.org,
+        user: created.unwrap().user_id,
+        email: String::new(),
+    };
+    let other = member(logout).await;
+    let joined = logout
+        .orgs
+        .add_member(other.org, ada.user, Role::Member, MemberStatus::Active);
+    joined.await.unwrap();
+    let of_bob = sign_in_with(logout, &bob, regular).await;
+    let of_ada = sign_in_with(logout, &ada, regular).await;
+    for (member, session) in [(&bob, of_bob), (&ada, of_ada)] {
+        grant(logout, member, session, "app-z").await;
+        grant(logout, member, session, "app-a").await;
+        long_offline(logout, member, session, "app-a").await;
+    }
+    // A SAML client is told when the session ends, and is not one of these.
+    let sp = new_sp(ada.org, "sp.test", None);
+    let sp = saml.create_service_provider(&sp).await.unwrap();
+    let signed_in = participant(&sp, ada.user, of_ada);
+    saml.record_participant(&signed_in).await.unwrap();
+
+    let all = query(ada.org, Utc::now());
+    let policies = unlimited(&["app-a"]);
+    let online = keycloak.online_sessions(&all, &rule, EVERY).await.unwrap();
+    let offline = keycloak.offline_sessions(&all, &policies, EVERY).await;
+    for listed in [&online, &offline.unwrap()] {
+        let names: Vec<&str> = listed.iter().map(|session| &*session.username).collect();
+        assert_eq!(names, [&*ada.email, "bob"]);
+    }
+    assert_eq!(online[0].clients, ["app-a", "app-z"]);
+    let counts = keycloak.online_session_counts(&all, &rule).await.unwrap();
+    let two_each = ["app-a", "app-z"].map(|client| (client.to_string(), 2));
+    assert_eq!(counts, HashMap::from(two_each));
+
+    let lifetimes = ClientLifetimes {
+        offline_session_idle_seconds: Some(700),
+        ..ClientLifetimes::default()
+    };
+    let policy = StoredClientPolicy {
+        lifetimes: lifetimes.clone(),
+        ..StoredClientPolicy::default()
+    };
+    oidc.set_client_policy("app-a", &policy, None)
+        .await
+        .unwrap();
+    let clients = keycloak.offline_clients(&all).await.unwrap();
+    assert_eq!(clients, [("app-a".to_string(), lifetimes)]);
 }
