@@ -10,7 +10,7 @@ use hekatekey_core::Error;
 use mongodb::bson::{doc, Document};
 use uuid::Uuid;
 
-use crate::db::{db_error, is_duplicate, micros, Db};
+use crate::db::{db_error, is_contention, is_duplicate, micros, Db};
 
 pub(crate) const LEASES: &str = "leases";
 
@@ -18,7 +18,7 @@ pub(crate) const LEASES: &str = "leases";
 pub const MIN_DURATION: Duration = Duration::from_secs(60);
 
 /// A lease this process holds, or held until it expired.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Lease {
     db: Db,
     name: String,
@@ -53,7 +53,7 @@ impl Lease {
             .await;
         match taken {
             Ok(_) => Ok(Some(lease)),
-            Err(e) if is_duplicate(&e) => Ok(None),
+            Err(e) if is_duplicate(&e) || is_contention(&e) => Ok(None),
             Err(e) => Err(db_error(e)),
         }
     }

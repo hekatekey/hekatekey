@@ -154,6 +154,38 @@ pub(crate) fn db_error(error: mongodb::error::Error) -> Error {
     Error::Database(error.to_string())
 }
 
+/// Whether a command failed on transient write/transaction contention (code 112:
+/// `WriteConflict` on MongoDB, `Aborted` on Firestore). Excludes code 112 with
+/// the "no longer valid" message that a repeated commit on Firestore returns.
+pub(crate) fn is_contention(error: &mongodb::error::Error) -> bool {
+    match error.kind.as_ref() {
+        ErrorKind::Command(c) => is_contention_code(c.code, &c.message),
+        _ => false,
+    }
+}
+
+pub(crate) fn is_contention_code(code: i32, message: &str) -> bool {
+    code == 112 && !message.contains("no longer valid")
+}
+
+/// Whether a repeated `commitTransaction` on Firestore failed with its
+/// "transaction has expired or is no longer valid" (code 112, no transaction
+/// retry label): the earlier commit that produced an unknown commit result was
+/// applied, and the transaction is now finished.
+pub(crate) fn is_finished_commit_retry(error: &mongodb::error::Error) -> bool {
+    if error.contains_label(mongodb::error::TRANSIENT_TRANSACTION_ERROR) {
+        return false;
+    }
+    match error.kind.as_ref() {
+        ErrorKind::Command(c) => is_finished_commit_code(c.code, &c.message),
+        _ => false,
+    }
+}
+
+fn is_finished_commit_code(code: i32, message: &str) -> bool {
+    code == 112 && message.contains("no longer valid")
+}
+
 /// Whether a write failed because its `_id` exists.
 pub(crate) fn is_duplicate(error: &mongodb::error::Error) -> bool {
     const DUPLICATE_KEY: i32 = 11000;
@@ -165,5 +197,30 @@ pub(crate) fn is_duplicate(error: &mongodb::error::Error) -> bool {
         }
         ErrorKind::Command(e) => e.code == DUPLICATE_KEY,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_contention_code, is_finished_commit_retry};
+
+    #[test]
+    fn contention_codes_separate_abort_from_finished_commit() {
+        assert!(is_contention_code(
+            112,
+            "Too much contention on these documents. Please try again."
+        ));
+        assert!(is_contention_code(
+            112,
+            "Aborted due to cross-transaction contention."
+        ));
+        assert!(!is_contention_code(
+            112,
+            "The referenced transaction has expired or is no longer valid."
+        ));
+        assert!(!is_contention_code(11000, "duplicate key"));
+        assert!(!is_contention_code(251, "NoSuchTransaction"));
+
+        let _ = is_finished_commit_retry;
     }
 }

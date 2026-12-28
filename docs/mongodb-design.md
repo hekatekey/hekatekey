@@ -57,9 +57,12 @@ Two of these matter to the design:
   each step, and an instance that waits does so for as long as the lease is
   being renewed.
 
-Not tried: signing in with the service account of the runtime, a failover, and a
-write concern with `j: true`, which this backend has set since and Firestore does
-not document.
+Load-balanced connections omit `j: true` (section 7). Later additions on this
+branch: `MONGODB-OIDC` machine-callback IAM auth with Google OAuth 2.0 access
+tokens from ADC or the Cloud Run metadata server (`connect.rs`, `firestore.rs`),
+retries on Firestore's code 112 `Aborted` catalog contention during `createIndexes`
+and lease acquisition, and a 30 s migration lease heartbeat during slow index
+batches.
 
 ## 2. Documents
 
@@ -633,6 +636,18 @@ that sets `retryWrites`, `readPreference`, `readConcernLevel`, `w` or `journal`
 to anything but what this backend uses is refused, because the guarantees above
 depend on them. The certificate
 authorities configured for outbound connections are trusted here too.
+
+Firestore Enterprise (MongoDB compatibility) URLs use `mongodb://` with a
+`*.firestore.goog` host, the `firestore://` alias scheme, or
+`firestoreCompatibility=true`. The URL path must be the Firestore database ID
+(other database names are refused by Firestore itself). `loadBalanced=true` and
+`tls=true` are forced on; `loadBalanced=false`, `tls=false` and
+`directConnection=true` are refused. Without URL credentials the client uses
+`MONGODB-OIDC` with a custom machine callback (`firestoreAuth=adc` default, or
+`firestoreAuth=metadata` for the Cloud Run metadata server) that supplies fresh
+Google OAuth 2.0 access tokens; see `docs/configuration.md` and
+`docs/firestore-status.md`. Migration renews its lease on a 30 s timer as well
+as after every index so a slow Firestore index batch never outlives the lease.
 
 ## 8. Tests
 

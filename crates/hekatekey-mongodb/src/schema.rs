@@ -12,7 +12,7 @@ use mongodb::error::ErrorKind;
 use mongodb::options::IndexOptions;
 use mongodb::IndexModel;
 
-use crate::db::{db_error, Db};
+use crate::db::{db_error, is_contention, Db};
 use crate::lease::{Lease, LEASES};
 use crate::store::{
     AGENTS, AUDIT_EVENTS, AUTHORIZATION_CODES, AUTHZ_POLICIES, AUTHZ_RESOURCES, AUTHZ_SCOPES,
@@ -43,8 +43,10 @@ const LEASE: &str = "migrate";
 /// Longer than creating one index takes, which on Firestore is about a minute.
 const LEASE_DURATION: Duration = Duration::from_secs(300);
 
-/// Maximum number of indexes created concurrently within one schema step.
-const MAX_CONCURRENT_INDEXES: usize = 16;
+/// Maximum number of indexes created concurrently within one schema step on
+/// load-balanced endpoints (Firestore): eight builds finish in about a minute
+/// together and contend far less on the index catalog than sixteen.
+const MAX_CONCURRENT_INDEXES: usize = 8;
 
 /// What one version adds.
 struct Step {
@@ -524,6 +526,26 @@ const STEPS: &[Step] = &[
 /// The version this binary brings a database to.
 pub const VERSION: i64 = STEPS.len() as i64;
 
+/// Every collection name in the schema, including collections without a
+/// secondary index (Firestore lists a collection only once it holds a document
+/// or an index).
+pub fn all_collections() -> Vec<&'static str> {
+    let mut names = Vec::new();
+    for step in STEPS {
+        for name in step.collections {
+            if !names.contains(name) {
+                names.push(*name);
+            }
+        }
+        for index in step.indexes {
+            if !names.contains(&index.collection) {
+                names.push(index.collection);
+            }
+        }
+    }
+    names
+}
+
 /// The version of the database: 0 when it was never migrated.
 pub async fn version(db: &Db) -> Result<i64, Error> {
     match db.read(SCHEMA, doc! { "_id": SCHEMA }).await? {
@@ -540,7 +562,9 @@ pub async fn version(db: &Db) -> Result<i64, Error> {
 pub async fn migrate(db: &Db) -> Result<(), Error> {
     while !is_current(version(db).await?)? {
         if let Some(lease) = Lease::acquire(db, LEASE, LEASE_DURATION, Utc::now()).await? {
+            let heartbeat = LeaseHeartbeat::start(&lease);
             let result = run(db, &lease).await;
+            drop(heartbeat);
             lease.release().await?;
             return result;
         }
@@ -549,6 +573,36 @@ pub async fn migrate(db: &Db) -> Result<(), Error> {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     Ok(())
+}
+
+/// Renews the migration lease on a timer as well as after each index, so one
+/// index build or batch slower than `LEASE_DURATION` never loses the lease.
+struct LeaseHeartbeat(tokio::task::JoinHandle<()>);
+
+impl LeaseHeartbeat {
+    fn start(lease: &Lease) -> Self {
+        let lease = lease.clone();
+        let task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                match lease.renew(Utc::now()).await {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => tracing::warn!(error = %e, "renewing migration lease failed"),
+                }
+            }
+        });
+        Self(task)
+    }
+}
+
+impl Drop for LeaseHeartbeat {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 fn is_current(stored: i64) -> Result<bool, Error> {
@@ -679,22 +733,49 @@ async fn create_collection_indexes(
 
 async fn create_index(db: &Db, index: &Index) -> Result<(), Error> {
     const INDEX_ALREADY_EXISTS: i32 = 68;
-    let model = index_model(index);
-    match db
-        .collection::<Document>(index.collection)
-        .create_index(model)
-        .await
-    {
-        Err(e)
-            if matches!(
-                e.kind.as_ref(),
-                ErrorKind::Command(c) if c.code == INDEX_ALREADY_EXISTS
-            ) =>
-        {
-            Ok(())
+    const MAX_INDEX_TRIES: u32 = 12;
+    for attempt in 1..=MAX_INDEX_TRIES {
+        let result = db
+            .collection::<Document>(index.collection)
+            .create_index(index_model(index))
+            .await;
+        match result {
+            Ok(_) => return Ok(()),
+            Err(e)
+                if matches!(
+                    e.kind.as_ref(),
+                    ErrorKind::Command(c) if c.code == INDEX_ALREADY_EXISTS
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(e) if is_transient_index_error(&e) && attempt < MAX_INDEX_TRIES => {
+                tracing::debug!(
+                    collection = index.collection,
+                    attempt,
+                    "transient index build contention; retrying createIndexes"
+                );
+                crate::tx::backoff(attempt.saturating_add(3)).await;
+            }
+            Err(e) => return Err(db_error(e)),
         }
-        result => result.map(|_| ()).map_err(db_error),
     }
+    Err(Error::Database(format!(
+        "index creation on {} did not finish after {MAX_INDEX_TRIES} attempts",
+        index.collection
+    )))
+}
+
+fn is_transient_index_error(error: &mongodb::error::Error) -> bool {
+    is_contention(error)
+        || matches!(
+            error.kind.as_ref(),
+            ErrorKind::Command(c) if c.code == 262
+        )
+        || matches!(
+            error.kind.as_ref(),
+            ErrorKind::Io(_) | ErrorKind::ConnectionPoolCleared { .. }
+        )
 }
 
 async fn create(db: &Db, collection: &str) -> Result<(), Error> {
