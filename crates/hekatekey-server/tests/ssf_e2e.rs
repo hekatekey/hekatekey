@@ -1042,6 +1042,112 @@ async fn polling_pages_acknowledges_takes_errors_and_can_wait() {
     db.cleanup().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_has_a_bounded_number_of_subjects() {
+    let Some((pool, db)) = isolated_pool("ssf_subject_limit").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = spawn(&pool, settings(json!({ "maxSubjectsPerStream": 2 }))).await;
+    let (owner, _) = signup(&app, "ada@a.test", "A").await;
+    let (rx, _) = receiver(&app, &owner).await;
+    let id = create_stream(&app, &rx, json!({})).await["stream_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let change = |what: &str, email: &str| {
+        rx.post(app.url(&format!("/ssf/subjects/{what}")))
+            .json(&json!({"stream_id": id, "subject": {"format": "email", "email": email}}))
+    };
+    assert_eq!(call(change("add", "one@a.test")).await.0, 200);
+    assert_eq!(call(change("remove", "two@a.test")).await.0, 204);
+    assert_eq!(call(change("add", "three@a.test")).await.0, 409);
+    assert_eq!(call(change("remove", "three@a.test")).await.0, 409);
+    // A subject the stream already names can still change.
+    assert_eq!(call(change("remove", "one@a.test")).await.0, 204);
+    assert_eq!(call(change("add", "two@a.test")).await.0, 200);
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_polls_answer_as_soon_as_a_set_is_signed() {
+    let Some((pool, db)) = isolated_pool("ssf_poll_wake").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = spawn(&pool, settings(json!({ "poll": { "maxWaitSeconds": 20 } }))).await;
+    let (owner, _) = signup(&app, "ada@a.test", "A").await;
+    let (rx, _) = receiver(&app, &owner).await;
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let stream = create_stream(
+            &app,
+            &rx,
+            json!({"events_requested": [CAEP_SESSION_ESTABLISHED]}),
+        )
+        .await;
+        ids.push(stream["stream_id"].as_str().unwrap().to_string());
+    }
+    let worker = app.state.spawn_ssf_worker();
+    let waiting = futures_util::future::join_all(
+        ids.iter()
+            .map(|id| poll_stream(&app, &rx, id, json!({"returnImmediately": false}))),
+    );
+    let signed_in = async {
+        tokio::time::sleep(StdDuration::from_millis(300)).await;
+        login(&app, "ada@a.test").await;
+    };
+    let (answers, ()) = tokio::time::timeout(StdDuration::from_secs(15), async {
+        tokio::join!(waiting, signed_in)
+    })
+    .await
+    .expect("every waiting poll answers");
+    for (status, body) in answers {
+        assert_eq!(status, 200);
+        assert_eq!(body["sets"].as_object().unwrap().len(), 1, "{body}");
+    }
+    worker.abort();
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_poll_reads_the_queue_a_few_times_only() {
+    let Some((pool, db)) = isolated_pool("ssf_poll_reads").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let wait = settings(json!({ "maxStreamsPerReceiver": 10, "poll": { "maxWaitSeconds": 6 } }));
+    let app = spawn(&pool, wait).await;
+    let (owner, _) = signup(&app, "ada@a.test", "A").await;
+    let (rx, _) = receiver(&app, &owner).await;
+    let mut ids = Vec::new();
+    for _ in 0..10 {
+        let stream = create_stream(&app, &rx, json!({})).await;
+        ids.push(stream["stream_id"].as_str().unwrap().to_string());
+    }
+    // PostgreSQL publishes a connection's counters once it is idle.
+    let scans = async || -> i64 {
+        tokio::time::sleep(StdDuration::from_millis(1500)).await;
+        sqlx::query_scalar(
+            "SELECT coalesce(seq_scan, 0) + coalesce(idx_scan, 0) FROM pg_stat_user_tables \
+             WHERE relname = 'hekatekey_ssf_deliveries'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let before = scans().await;
+    let polls = ids
+        .iter()
+        .map(|id| poll_stream(&app, &rx, id, json!({"returnImmediately": false})));
+    for (status, body) in futures_util::future::join_all(polls).await {
+        assert_eq!((status, &body["sets"]), (200, &json!({})));
+    }
+    let read = scans().await - before;
+    assert!(read <= 100, "{read} scans for ten polls of six seconds");
+    db.cleanup().await;
+}
+
 // ── push ─────────────────────────────────────────────────────────────────
 
 // req: ssf-6.1.1-a, rfc8417-5.1-c, ssf-8.1.2.1-c
@@ -1383,6 +1489,53 @@ async fn an_administrator_pausing_a_stream_announces_it_and_holds_events() {
             .0,
         404
     );
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_an_administrator_resumes_a_stream_an_administrator_stopped() {
+    let Some((pool, db)) = isolated_pool("ssf_held").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = spawn(&pool, settings(json!({}))).await;
+    let (owner, me) = signup(&app, "ada@a.test", "A").await;
+    let org = org_id(&me);
+    let (rx, _) = receiver(&app, &owner).await;
+    let id = create_stream(&app, &rx, json!({})).await["stream_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let by_admin = |status: &str| {
+        owner
+            .post(app.url(&format!(
+                "/admin/organizations/{org}/ssf/streams/{id}/status"
+            )))
+            .json(&json!({"status": status, "reason": "by an administrator"}))
+    };
+    let by_receiver = |status: &str| {
+        rx.post(app.url("/ssf/status"))
+            .json(&json!({"stream_id": id, "status": status}))
+    };
+
+    for stopped in ["paused", "disabled"] {
+        assert_eq!(call(by_admin(stopped)).await.0, 200);
+        for wanted in ["enabled", "paused", "disabled"] {
+            let (status, _, body) = call(by_receiver(wanted)).await;
+            assert_eq!(status, 403, "{stopped} to {wanted}: {body}");
+        }
+        let (_, _, body) = call(rx.get(app.url(&format!("/ssf/status?stream_id={id}")))).await;
+        assert_eq!(
+            body,
+            json!({"stream_id": id, "status": stopped, "reason": "by an administrator"})
+        );
+    }
+
+    // Enabled by an administrator, the status is the receiver's again.
+    assert_eq!(call(by_admin("enabled")).await.0, 200);
+    for wanted in ["paused", "enabled"] {
+        assert_eq!(call(by_receiver(wanted)).await.0, 200);
+    }
     db.cleanup().await;
 }
 
