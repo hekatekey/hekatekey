@@ -62,7 +62,7 @@ mod permissions;
 mod profile;
 mod realms;
 mod required_actions;
-mod roles;
+pub(crate) mod roles;
 pub(crate) use roles::group_administers;
 mod saml_clients;
 mod scope_mappings;

@@ -7,7 +7,7 @@ add rows to the Core feature total.
 | Backend | KeycloakStore | Authorization Services | Realm importer | Current evidence and next gap |
 |---|---|---|---|---|
 | Postgres | implemented | implemented | implemented | Reference adapter; shared storage contracts and server E2E suites |
-| MongoDB | implemented | implemented | implemented | Import, scopes, mappers, roles and token contracts validated locally; complete online/offline session coverage lands with PR #311 |
+| MongoDB | implemented | implemented | implemented | Import, scopes, mappers, roles, tokens and complete online/offline session contracts validated locally and in CI; #311 integrated |
 | Firestore MongoDB compatibility | same MongoDB adapter | same MongoDB adapter | same MongoDB adapter | The foundation ran against Firestore Enterprise; run and record the complete Keycloak contract and E2E suites on the real service |
 | DynamoDB | missing | missing | missing | 102 general identity contracts passed on DynamoDB Local; `keycloak` remains `None` in the test harness, and the Keycloak adapter still needs implementation |
 

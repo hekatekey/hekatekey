@@ -1686,7 +1686,17 @@ async fn scope_mappings_are_managed_as_in_keycloak() {
         assert_eq!(api.get(&realm).await, json!([]));
         assert_eq!(
             role_names(&api.get(&format!("{realm}/available")).await),
-            ["owner", "admin", "member", "viewer", "reader", "writer"]
+            [
+                "owner",
+                "admin",
+                "member",
+                "viewer",
+                "default-roles-acme",
+                "offline_access",
+                "reader",
+                "uma_authorization",
+                "writer"
+            ]
         );
         let mapped = api.post(&realm, json!([{ "id": writer["id"] }])).await;
         assert_eq!(mapped.status, 204, "{}", mapped.text);
@@ -1968,7 +1978,16 @@ async fn a_clients_scopes_are_evaluated_without_a_sign_in() {
     assert_eq!(roles("acme", "granted").await, json!([]));
     assert_eq!(
         role_names(&roles("acme", "not-granted").await),
-        ["owner", "admin", "member", "viewer", "auditor"]
+        [
+            "owner",
+            "admin",
+            "member",
+            "viewer",
+            "auditor",
+            "default-roles-acme",
+            "offline_access",
+            "uma_authorization"
+        ]
     );
     let unknown = api
         .try_get(&format!("{base}/scope-mappings/nowhere/granted"))
@@ -2253,6 +2272,9 @@ async fn offline_access_for_some_roles_is_theirs_alone() {
     let role = json!([api.get("/roles/traveller").await]);
     let scope = api.scope_id("offline_access").await;
     let to_scope = format!("/client-scopes/{scope}/scope-mappings/realm");
+    let built_in = api.get(&to_scope).await;
+    let removed = send(api.http.delete(api.url(&to_scope)).json(&built_in)).await;
+    assert_eq!(removed.status, 204, "{}", removed.text);
     assert_eq!(api.post(&to_scope, role.clone()).await.status, 204);
 
     let password = [

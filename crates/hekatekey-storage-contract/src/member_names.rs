@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::MemberNameStores as Stores;
 
-fn named(user_name: &str, email: Option<&str>) -> UserWrite {
+pub(crate) fn named(user_name: &str, email: Option<&str>) -> UserWrite {
     UserWrite {
         user_name: user_name.into(),
         user_name_key: user_name_key(user_name).unwrap(),

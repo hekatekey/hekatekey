@@ -25,9 +25,12 @@
 use std::collections::{HashMap, HashSet};
 
 use hekatekey_core::Error;
+use hekatekey_identity::keycloak_default_roles::default_role_id;
 pub use hekatekey_identity::keycloak_storage::RoleClaims;
 use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use uuid::Uuid;
+
+use crate::keycloak_default_role_store::held_default_role;
 
 /// The schema (idempotent; run by [`crate::schema::migrate`]).
 pub const MIGRATIONS: &str = r#"
@@ -236,8 +239,9 @@ pub(crate) async fn lock_names(
 
 /// `held`: the roles member or service account `$2` holds in organization
 /// `$1`, directly, through their groups and those groups' parents, and
-/// through composites.
-const HELD: &str = "WITH RECURSIVE own_groups AS ( \
+/// through composites. `$3` is the realm's default role.
+const HELD: &str = concat!(
+    "WITH RECURSIVE own_groups AS ( \
          SELECT group_id FROM hekatekey_group_members WHERE org_id = $1 AND user_id = $2 \
          UNION \
          SELECT sg.group_id FROM hekatekey_keycloak_service_account_groups sg \
@@ -253,11 +257,14 @@ const HELD: &str = "WITH RECURSIVE own_groups AS ( \
          SELECT role_id FROM hekatekey_keycloak_service_account_roles WHERE user_id = $2 \
          UNION \
          SELECT gr.role_id FROM hekatekey_keycloak_group_roles gr JOIN groups USING (group_id) \
-     ), held AS ( \
+         UNION ",
+    held_default_role!(),
+    " ), held AS ( \
          SELECT role_id FROM direct \
          UNION \
          SELECT c.child_id FROM hekatekey_keycloak_role_composites c JOIN held ON held.role_id = c.parent_id \
-     )";
+     )"
+);
 
 /// The ids of the roles `user_id` holds in organization `org_id`.
 pub async fn effective_roles(
@@ -271,6 +278,7 @@ pub async fn effective_roles(
     ))
     .bind(org_id)
     .bind(user_id)
+    .bind(default_role_id(org_id))
     .fetch_all(pool)
     .await
     .map_err(db_err)?;
@@ -288,6 +296,7 @@ pub async fn role_claims(pool: &PgPool, org_id: Uuid, user_id: Uuid) -> Result<R
     ))
     .bind(org_id)
     .bind(user_id)
+    .bind(default_role_id(org_id))
     .fetch_all(pool)
     .await
     .map_err(db_err)?;

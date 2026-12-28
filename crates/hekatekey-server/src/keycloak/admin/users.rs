@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use super::groups::{group_brief, group_paths};
 use super::required_actions;
-use super::roles::group_grants;
+use super::roles::{check_default_role, group_grants};
 use super::service_accounts::{self, account, account_to_change, Account};
 use super::{created, db, millis, page, search_term, typed, Admin, KcError, KcResult, Kind, Realm};
 use crate::auth::admin_routes::sign_out_in_org;
@@ -956,6 +956,7 @@ pub(super) async fn create(
         ));
     }
     service_accounts::check_username(&state, &realm, &username).await?;
+    check_default_role(&state, &admin, &realm).await?;
     let groups = groups_named(&state, &admin, &realm, &body).await?;
     let mut scim = json!({ "schemas": [USER_SCHEMA], "userName": username });
     let mut name = Map::new();

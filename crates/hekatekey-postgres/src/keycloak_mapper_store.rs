@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
+use hekatekey_identity::keycloak_default_roles::default_role_id;
 use hekatekey_identity::keycloak_storage::{
     MapperContainer, MapperWrite, RoleClaims, TokenConfiguration,
 };
@@ -18,6 +19,7 @@ use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
+use crate::keycloak_default_role_store::held_default_role;
 use crate::oidc_store::StoredProfile;
 
 /// The schema (idempotent; run by [`crate::schema::migrate`]).
@@ -364,6 +366,8 @@ pub async fn token_configuration(
          SELECT \
              coalesce((SELECT mappers FROM hekatekey_keycloak_client_scopes_seeded \
                        WHERE org_id = $1), FALSE) AS seeded, \
+             EXISTS (SELECT 1 FROM hekatekey_keycloak_roles \
+                     WHERE org_id = $1 AND role_id = $3) AS default_roles, \
              (SELECT keycloak_client_id FROM hekatekey_keycloak_clients \
               WHERE client_id = $2 AND org_id = $1) AS keycloak_client_id, \
              (SELECT metadata -> 'redirect_uris' FROM hekatekey_oauth_clients \
@@ -394,6 +398,7 @@ pub async fn token_configuration(
     ))
     .bind(org_id)
     .bind(client_id)
+    .bind(default_role_id(org_id))
     .fetch_one(pool)
     .await
     .map_err(db_err)?;
@@ -406,6 +411,7 @@ pub async fn token_configuration(
     let roles: Json<_> = row.try_get("roles").map_err(db_err)?;
     Ok(TokenConfiguration {
         seeded: row.try_get("seeded").map_err(db_err)?,
+        default_roles: row.try_get("default_roles").map_err(db_err)?,
         client_id: keycloak_id
             .filter(|id| !looks_like_client_id(id))
             .unwrap_or_else(|| client_id.to_string()),
@@ -432,7 +438,7 @@ pub async fn token_subject(
     user_id: Uuid,
 ) -> Result<Option<(Subject, RoleClaims)>, Error> {
     // `chain`: each group the user is a direct member of, then its parents.
-    let row = sqlx::query(
+    let row = sqlx::query(concat!(
         "WITH RECURSIVE own_groups AS ( \
              SELECT group_id FROM hekatekey_group_members WHERE org_id = $1 AND user_id = $2 \
              UNION \
@@ -457,7 +463,9 @@ pub async fn token_subject(
              SELECT role_id FROM hekatekey_keycloak_service_account_roles WHERE user_id = $2 \
              UNION \
              SELECT gr.role_id FROM hekatekey_keycloak_group_roles gr JOIN chain USING (group_id) \
-             UNION \
+             UNION ",
+        held_default_role!(),
+        "    UNION \
              SELECT c.child_id FROM hekatekey_keycloak_role_composites c \
              JOIN held ON held.role_id = c.parent_id \
          ) \
@@ -486,10 +494,11 @@ pub async fn token_subject(
          LEFT JOIN hekatekey_users u ON u.user_id = $2 AND sa.user_id IS NULL \
          LEFT JOIN hekatekey_scim_users s ON s.org_id = $1 AND s.user_id = u.user_id \
          LEFT JOIN hekatekey_keycloak_user_attributes a ON a.org_id = $1 AND a.user_id = u.user_id \
-         WHERE o.org_id = $1 AND (u.user_id IS NOT NULL OR sa.user_id IS NOT NULL)",
-    )
+         WHERE o.org_id = $1 AND (u.user_id IS NOT NULL OR sa.user_id IS NOT NULL)"
+    ))
     .bind(org_id)
     .bind(user_id)
+    .bind(default_role_id(org_id))
     .fetch_optional(pool)
     .await
     .map_err(db_err)?;

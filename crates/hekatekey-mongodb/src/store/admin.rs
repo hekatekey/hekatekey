@@ -29,7 +29,7 @@ use crate::db::{db_error, micros, Db};
 use crate::transaction;
 use crate::value::{now, uuid, uuids, Fields};
 
-const CHUNK: usize = 500;
+const CHUNK: usize = 30;
 
 #[derive(Clone, Debug)]
 pub struct MongoAdminStore {

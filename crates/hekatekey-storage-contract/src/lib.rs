@@ -214,6 +214,7 @@ macro_rules! identity_contract {
             administration::sign_ins_in_progress_end_where_the_event_was,
             administration::no_session_starts_from_a_sign_in_that_ended,
             administration::a_second_factor_is_confirmed_by_the_sign_in_that_began_it,
+            administration::a_second_factor_is_not_confirmed_by_a_proof_that_ended,
             administration::the_session_its_user_acts_in_stays_open_and_proves_no_more,
             administration::an_event_of_its_own_hides_no_other,
             administration::an_event_and_a_session_at_once_leave_none_open,
@@ -588,6 +589,9 @@ macro_rules! keycloak_session_contract {
         $crate::contract_tests! { $open;
             keycloak_sessions::the_sessions_listed_are_the_active_ones,
             keycloak_sessions::the_offline_sessions_listed_are_the_usable_ones,
+            keycloak_sessions::sessions_ended_all_at_once_are_not_listed,
+            keycloak_sessions::many_sessions_are_listed_a_page_at_a_time,
+            keycloak_sessions::a_listed_session_names_its_user_and_clients,
         }
     };
 }
