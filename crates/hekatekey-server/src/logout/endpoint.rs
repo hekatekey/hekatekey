@@ -33,9 +33,12 @@
 //! browser's session and user (and a matching `logout_hint`, if any). The
 //! pending request is stored, bound to the browser (the `hekatekey_browser`
 //! cookie), with its own CSRF token, and single-use. A browser without a
-//! session ends the live session that valid hint names, when the token was
-//! issued once that session had started, and then continues. A hint that
-//! names nothing goes straight on.
+//! session ends the live session that valid hint names only on a realm
+//! logout, or on the native logout when skip confirmation is on: the token
+//! was issued once that session had started, the session belongs to this
+//! realm (or to the client, unless it is shared), and a `logout_hint`, if
+//! any, is that same user. Otherwise it continues and the session stays. A
+//! hint that names nothing goes straight on.
 //!
 //! A `POST` from an RP is cross-site, so it carries no `SameSite=Lax`
 //! cookie: the request is stored unbound and the browser is sent to
@@ -438,13 +441,47 @@ async fn hint_names_session(
     if !sub_matches {
         return false;
     }
+    logout_hint_matches(state, request, session.org_id, session.user_id).await
+}
+
+/// `logout_hint`, when present, names this session's user.
+async fn logout_hint_matches(
+    state: &HekatekeyState,
+    request: &LogoutRequest,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> bool {
     match &request.logout_hint {
         None => true,
-        // Who the hint signs in as, in the session's organization.
-        Some(hint) => sign_in_name::member_id(state, session.org_id, hint)
+        Some(hint) => sign_in_name::member_id(state, org_id, hint)
             .await
-            .is_ok_and(|member| member == Some(session.user_id)),
+            .is_ok_and(|member| member == Some(user_id)),
     }
+}
+
+/// The session is in the realm this logout is for, or, on the native
+/// logout, in the client's organization unless the client is shared.
+async fn session_is_in_this_logout(
+    state: &HekatekeyState,
+    request: &LogoutRequest,
+    org_id: Uuid,
+) -> bool {
+    if let Some(realm) = crate::keycloak::current() {
+        return org_id == realm.org_id;
+    }
+    let Some(client_id) = request.client_id.as_deref() else {
+        return false;
+    };
+    let Ok(client) = crate::clients::lookup_client(state, client_id, None).await else {
+        return false;
+    };
+    let shared = state
+        .provider
+        .oidc
+        .client_policy(&client.client_id)
+        .await
+        .is_ok_and(|policy| policy.all_organizations);
+    shared || client.org_id == Some(org_id)
 }
 
 /// Keycloak answers 400, and does not sign the browser out, for these.
@@ -511,6 +548,12 @@ async fn session_named_by_hint(
     let Some(session) = find_by_ref(&sessions, sid) else {
         return Ok(NamedSession::Absent);
     };
+    if !logout_hint_matches(state, request, session.org_id, session.user_id).await {
+        return Ok(NamedSession::Absent);
+    }
+    if !session_is_in_this_logout(state, request, session.org_id).await {
+        return Ok(NamedSession::Absent);
+    }
     // Keycloak `checkTokenIssuedAt`: one second of slack, then 400.
     if request
         .hint_iat
@@ -614,7 +657,14 @@ async fn present(
     if logout_is_refused(&request) {
         return refused_logout(state, headers, locale, request.problem.as_deref()).await;
     }
+    // The same gate as a browser that already has a cookie: a realm logout,
+    // or the native logout when the operator turned confirmation off.
+    let hint_is_enough = settings.logout.skip_confirmation_with_id_token_hint
+        || crate::keycloak::current().is_some();
     let Some(session) = browser else {
+        if !hint_is_enough {
+            return finish(state, config, &request, client.as_ref(), None, locale).await;
+        }
         match session_named_by_hint(state, &request).await {
             Err(error) => return error.into_response(),
             Ok(NamedSession::Stale) => {
@@ -654,8 +704,6 @@ async fn present(
             }
         }
     };
-    let hint_is_enough = settings.logout.skip_confirmation_with_id_token_hint
-        || crate::keycloak::current().is_some();
     if hint_is_enough && hint_names_session(state, &request, &session).await {
         let ended = end_session(
             state,
