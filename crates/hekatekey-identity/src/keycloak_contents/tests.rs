@@ -191,7 +191,6 @@ fn each_unsupported_part_is_named_without_its_value() {
             client(json!({ "authenticationFlowBindingOverrides": { "browser": "hidden" } })),
             "authenticationFlowBindingOverrides",
         ),
-        (client(json!({ "notBefore": 1_700_000_000 })), "notBefore"),
     ];
     for (body, named) in cases {
         let refused = refused(body);

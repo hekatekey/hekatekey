@@ -221,12 +221,6 @@ const NOT_SUPPORTED: &[(Of, &str, Asks, &str)] = &[
     // Authentication flows and policies.
     (
         Of::Client,
-        "notBefore",
-        holds,
-        "a time before which its tokens do not hold",
-    ),
-    (
-        Of::Client,
         "authenticationFlowBindingOverrides",
         holds,
         "authentication flows of a client",

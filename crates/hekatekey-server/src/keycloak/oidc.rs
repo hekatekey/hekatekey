@@ -652,7 +652,7 @@ async fn token_response(
     }
     body.insert(
         "not-before-policy".into(),
-        json!(not_before(state, realm.org_id).await),
+        json!(not_before_policy(state, realm, &access).await),
     );
     if let Some(session) = session {
         body.insert("session_state".into(), session);
@@ -814,9 +814,57 @@ async fn introspection_response(
     body
 }
 
-/// The realm's `notBefore`, in epoch seconds; 0 when it has none. It is only
-/// told here: tokens are checked where they are read, so failing to read it
-/// does not fail the response.
+/// The later of the realm's `notBefore` and the client's. The access token
+/// names the client by its Keycloak `clientId`. Failing to read either clock
+/// does not fail the response: tokens are checked where they are read.
+async fn not_before_policy(
+    state: &HekatekeyState,
+    realm: &Realm,
+    access: &Map<String, Value>,
+) -> i64 {
+    let realm_clock = not_before(state, realm.org_id).await;
+    let claimed = access
+        .get("client_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    realm_clock.max(client_clock(state, realm, claimed).await)
+}
+
+/// The client's `notBefore` for the `client_id` claim, or 0.
+async fn client_clock(state: &HekatekeyState, realm: &Realm, claimed: &str) -> i64 {
+    use hekatekey_identity::oauth_client::looks_like_client_id;
+    use hekatekey_identity::token::FIRST_PARTY_CLIENT_ID;
+    if claimed.is_empty() || claimed == FIRST_PARTY_CLIENT_ID {
+        return 0;
+    }
+    let internal = if looks_like_client_id(claimed) {
+        Some(claimed.to_string())
+    } else {
+        match realm
+            .keycloak()
+            .hekatekey_client_id(realm.org_id, claimed)
+            .await
+        {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::error!(error = %e, "reading a client's notBefore");
+                return 0;
+            }
+        }
+    };
+    let Some(internal) = internal else {
+        return 0;
+    };
+    match crate::auth::token_routes::client_not_before(state, &internal).await {
+        Ok(seconds) => seconds,
+        Err(e) => {
+            tracing::error!(error = e.message(), "reading a client's notBefore");
+            0
+        }
+    }
+}
+
+/// The realm's `notBefore`, in epoch seconds; 0 when it has none.
 async fn not_before(state: &HekatekeyState, org_id: Uuid) -> i64 {
     match state.storage.admin.access_state(None, org_id).await {
         Ok(access) => access.tokens_not_before.map_or(0, |at| at.timestamp()),

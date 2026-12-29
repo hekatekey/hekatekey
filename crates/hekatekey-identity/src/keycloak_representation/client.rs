@@ -39,7 +39,25 @@ const EXTRA_KEYS: &[&str] = &[
     "alwaysDisplayInConsole",
     "fullScopeAllowed",
     "surrogateAuthRequired",
+    "notBefore",
 ];
+
+/// The client's `notBefore`, in epoch seconds. Missing, `0`, and anything
+/// outside `1..=i32::MAX` are no clock.
+pub fn not_before_seconds(extras: &Map<String, Value>) -> i64 {
+    extras
+        .get("notBefore")
+        .and_then(Value::as_i64)
+        .filter(|seconds| (1..=i64::from(i32::MAX)).contains(seconds))
+        .unwrap_or(0)
+}
+
+/// Whether a token from `issued_at` (epoch seconds) is older than
+/// `not_before`. The same second is accepted, as in Keycloak
+/// (`TokenManager.NotBeforeCheck`).
+pub fn issued_before(not_before: i64, issued_at: i64) -> bool {
+    not_before > 0 && issued_at < not_before
+}
 
 /// The representation id of a client.
 pub fn client_uuid(client_id: &str) -> Uuid {
@@ -170,7 +188,7 @@ pub fn representation(
         "alwaysDisplayInConsole": extras.get("alwaysDisplayInConsole").cloned().unwrap_or(Value::Bool(false)),
         "surrogateAuthRequired": extras.get("surrogateAuthRequired").cloned().unwrap_or(Value::Bool(false)),
         "nodeReRegistrationTimeout": -1,
-        "notBefore": 0,
+        "notBefore": not_before_seconds(extras),
         "attributes": attributes,
         "access": { "view": true, "configure": true, "manage": true }
     });
@@ -483,12 +501,45 @@ pub fn apply(body: &Map<String, Value>, base: ClientParts) -> Result<ClientParts
     if (body.get("fullScopeAllowed")).is_some_and(|full| !full.is_null() && !full.is_boolean()) {
         return Err(Refusal::invalid("fullScopeAllowed is true or false"));
     }
-    let extras = kept_fields(body, attributes, &metadata, extras);
+    let mut extras = kept_fields(body, attributes, &metadata, extras);
+    // `0` and `null` remove the key, so a later read is 0. An omitted field
+    // stays. A value outside `0..=i32::MAX` is the same refusal as a realm.
+    normalize_not_before(body, &mut extras)?;
     Ok(ClientParts {
         metadata,
         extras,
         policy,
     })
+}
+
+/// Store `notBefore` as a positive `i32` of epoch seconds, or drop it.
+fn normalize_not_before(
+    body: &Map<String, Value>,
+    extras: &mut Map<String, Value>,
+) -> Result<(), Refusal> {
+    match body.get("notBefore") {
+        None => Ok(()),
+        Some(Value::Null) => {
+            extras.remove("notBefore");
+            Ok(())
+        }
+        Some(value) => {
+            let seconds = value
+                .as_i64()
+                .filter(|seconds| (0..=i64::from(i32::MAX)).contains(seconds));
+            let Some(seconds) = seconds else {
+                return Err(Refusal::invalid(
+                    "notBefore: seconds since the epoch, or 0 for no limit",
+                ));
+            };
+            if seconds == 0 {
+                extras.remove("notBefore");
+            } else {
+                extras.insert("notBefore".into(), json!(seconds));
+            }
+            Ok(())
+        }
+    }
 }
 
 /// `rootUrl` from this update, or the one already stored when the update
@@ -699,6 +750,33 @@ mod tests {
         let again = asked(json!({ "name": "" }), parts.clone()).unwrap();
         assert!(!again.metadata.contains_key("client_name"));
         assert_eq!((again.extras, again.policy), (parts.extras, parts.policy));
+    }
+
+    #[test]
+    fn a_client_not_before_is_kept_until_cleared() {
+        let set = asked(
+            json!({ "notBefore": 1_700_000_000 }),
+            ClientParts::new(false),
+        )
+        .unwrap();
+        assert_eq!(set.extras["notBefore"].as_i64(), Some(1_700_000_000));
+        let kept = asked(json!({ "description": "still" }), set.clone()).unwrap();
+        assert_eq!(kept.extras["notBefore"].as_i64(), Some(1_700_000_000));
+        let cleared = asked(json!({ "notBefore": 0 }), kept.clone()).unwrap();
+        assert!(cleared.extras.get("notBefore").is_none());
+        let gone = asked(json!({ "notBefore": null }), set).unwrap();
+        assert!(gone.extras.get("notBefore").is_none());
+        let message = "notBefore: seconds since the epoch, or 0 for no limit";
+        let early = asked(json!({ "notBefore": -1 }), ClientParts::new(false)).unwrap_err();
+        assert_eq!(early.message(), message);
+        let huge = asked(
+            json!({ "notBefore": i64::from(i32::MAX) + 1 }),
+            ClientParts::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(huge.message(), message);
+        assert!(!issued_before(1_700_000_000, 1_700_000_000));
+        assert!(issued_before(1_700_000_000, 1_699_999_999));
     }
 
     #[test]

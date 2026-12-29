@@ -250,6 +250,7 @@ const CLIENT_KNOWN: &[&str] = &[
     "name",
     "description",
     "enabled",
+    "notBefore",
     "clientAuthenticatorType",
     "secret",
     "redirectUris",
@@ -285,7 +286,6 @@ const CLIENT_INERT: Inert = &[
     ("surrogateAuthRequired", FALSE),
     ("alwaysDisplayInConsole", FALSE),
     ("defaultRoles", EMPTY),
-    ("notBefore", ZERO),
     ("authorizationSettings", EMPTY),
     ("directGrantsOnly", FALSE),
     ("authenticationFlowBindingOverrides", EMPTY),
@@ -712,6 +712,9 @@ mod tests {
         }));
         assert_eq!(client_unknown(&body), ["wrong"]);
         assert_eq!(client_without_effect(&body), ["attributes.login_theme"]);
+        let timed = object(json!({ "clientId": "app", "notBefore": 1_700_000_000 }));
+        assert!(client_unknown(&timed).is_empty());
+        assert!(client_without_effect(&timed).is_empty());
         let honored = object(json!({
             "clientId": "app",
             "attributes": {

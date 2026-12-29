@@ -385,7 +385,17 @@ pub(super) async fn introspect_token(
         let standing = member_standing(auth, family.org_id, family.user_id)
             .await
             .map_err(|e| OAuthError::server("introspecting a token", e.message()))?;
-        let Some(role) = standing.role_for_token(record.created_at) else {
+        let client_clock = client_not_before(auth, &family.client_id)
+            .await
+            .map_err(|e| OAuthError::server("introspecting a token", e.message()))?;
+        let client_stale = hekatekey_identity::keycloak_representation::client::issued_before(
+            client_clock,
+            record.created_at.timestamp(),
+        );
+        let Some(role) = standing
+            .role_for_token(record.created_at)
+            .filter(|_| !client_stale)
+        else {
             return Ok(inactive());
         };
         let agent = match family.context.as_ref().and_then(|ctx| ctx.agent_id) {

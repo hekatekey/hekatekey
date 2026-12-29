@@ -114,7 +114,7 @@ use uuid::Uuid;
 
 use super::login_hardening::{record, ClientContext};
 use super::token_routes::{
-    audience_of, authenticate_token_client, issued_at, lifetimes_of, live_agent,
+    audience_of, authenticate_token_client, client_not_before, issued_at, lifetimes_of, live_agent,
     member_in_good_standing, member_standing, org_config, refresh_family_id, refresh_use,
     resolve_access_token, role_scopes, token_type_of, AudienceRule, ClaimExtras, OAuthError,
     TokenClient, TokenConfig, TokenRequest, TokenResponse,
@@ -1706,7 +1706,14 @@ async fn family_facts(
     let standing = member_standing(auth, family.org_id, family.user_id)
         .await
         .map_err(|_| OAuthError::server("checking membership", "membership check failed"))?;
-    if standing.is_stale(issued_at) {
+    let client_clock = client_not_before(auth, &family.client_id)
+        .await
+        .map_err(|e| OAuthError::server("checking access", e.message()))?;
+    let client_stale = hekatekey_identity::keycloak_representation::client::issued_before(
+        client_clock,
+        issued_at.timestamp(),
+    );
+    if standing.is_stale(issued_at) || client_stale {
         return Err(invalid_subject(
             "the token is older than its organization accepts",
         ));

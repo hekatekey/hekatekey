@@ -1167,8 +1167,17 @@ pub(crate) async fn oauth_client_refresh(
     let standing = member_standing(auth, family.org_id, family.user_id)
         .await
         .map_err(|_| OAuthError::server("checking access", "access check failed"))?;
-    // A used token goes on, to be recognized as reused.
-    if inspected.token.used_at.is_none() && standing.is_stale(inspected.token.created_at) {
+    // A used token goes on, to be recognized as reused. The client's clock
+    // is checked with the realm's; the same second is accepted.
+    let client_clock = crate::auth::token_routes::client_not_before(auth, &family.client_id)
+        .await
+        .map_err(|e| OAuthError::server("checking access", e.message()))?;
+    let stale = standing.is_stale(inspected.token.created_at)
+        || hekatekey_identity::keycloak_representation::client::issued_before(
+            client_clock,
+            inspected.token.created_at.timestamp(),
+        );
+    if inspected.token.used_at.is_none() && stale {
         return Err(OAuthError::stale_refresh_token());
     }
     let role = standing.role;

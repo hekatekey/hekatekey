@@ -877,6 +877,31 @@ pub(crate) fn issued_at(iat: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(iat, 0).unwrap_or(DateTime::<Utc>::MIN_UTC)
 }
 
+/// The OAuth client's `notBefore`, in epoch seconds. `0` when the client
+/// has none, is not an OAuth client, or this deployment has no Keycloak
+/// store. The first-party session client is not an OAuth client.
+pub(crate) async fn client_not_before(
+    auth: &HekatekeyState,
+    client_id: &str,
+) -> Result<i64, ApiError> {
+    if !hekatekey_identity::oauth_client::looks_like_client_id(client_id) {
+        return Ok(0);
+    }
+    let Some(store) = auth.storage.keycloak.as_deref() else {
+        return Ok(0);
+    };
+    let stored = store
+        .client_extras(client_id)
+        .await
+        .map_err(|e| internal_error("reading a client's notBefore", e))?;
+    Ok(match stored {
+        Some(serde_json::Value::Object(map)) => {
+            hekatekey_identity::keycloak_representation::client::not_before_seconds(&map)
+        }
+        _ => 0,
+    })
+}
+
 /// Whether a user may act in an organization, and with tokens from when.
 pub(crate) struct Standing {
     /// Their role, when they are an active, unsuspended member of an
@@ -1065,6 +1090,13 @@ pub(super) async fn live_principal(
         .is_denied(jti)
         .await
         .map_err(|e| internal_error("access token denylist", e))?
+    {
+        return Err(ApiError::invalid_token());
+    }
+    // The client's clock, beside the realm's (checked with the principal).
+    // The same second is accepted.
+    let client_clock = client_not_before(auth, &claims.client_id).await?;
+    if hekatekey_identity::keycloak_representation::client::issued_before(client_clock, claims.iat)
     {
         return Err(ApiError::invalid_token());
     }
