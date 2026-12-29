@@ -878,3 +878,182 @@ async fn oidc_response_parameters_in_a_redirect_uri_stay_refused() {
     );
     realm.db.cleanup().await;
 }
+
+/// `exclude.session.state.from.auth.response` and
+/// `exclude.issuer.from.auth.response` drop those parameters when the value
+/// is `true` in any letter case. Any other value leaves them. An error
+/// redirect never carries `session_state`, and drops `iss` under the same
+/// issuer attribute. `id.token.as.detached.signature` does not put an ID
+/// token on the redirect.
+#[tokio::test(flavor = "multi_thread")]
+async fn auth_response_omits_session_state_and_issuer_when_asked() {
+    let Some(realm) = Realm::new("kc_auth_response_excludes").await else {
+        return;
+    };
+
+    async fn answer(realm: &Realm, client_id: &str, prompt_none: bool) -> Landing {
+        let mut request = Authorize::new(client_id, REDIRECT).set("scope", "openid");
+        request = request
+            .remove("code_challenge")
+            .remove("code_challenge_method");
+        if prompt_none {
+            request = request.set("prompt", "none");
+        }
+        let url = request
+            .url(&realm.app.url("/realms/acme"))
+            .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+        let browser = Browser::new(&realm.app);
+        if prompt_none {
+            return browser.open(&url).await;
+        }
+        match browser.open(&url).await {
+            Landing::Page(page) if page.has("input#password") => {
+                browser.login(&page, &realm.owner.email, PASSWORD).await
+            }
+            other => other,
+        }
+    }
+
+    let plain = realm
+        .client(json!({
+            "clientId": "plain",
+            "redirectUris": [REDIRECT],
+            "secret": SECRET
+        }))
+        .await;
+    assert!(realm.get(&plain).await["attributes"]
+        .get("exclude.session.state.from.auth.response")
+        .is_none());
+    let ok = answer(&realm, "plain", false).await;
+    assert!(ok.param("code").is_some(), "{ok:?}");
+    assert!(ok.param("session_state").is_some(), "{ok:?}");
+    let iss = ok.param("iss").expect("iss");
+    assert!(iss.contains("/realms/acme"), "{iss}");
+    let quiet = answer(&realm, "plain", true).await;
+    assert_eq!(
+        quiet.param("error").as_deref(),
+        Some("login_required"),
+        "{quiet:?}"
+    );
+    assert!(quiet.param("session_state").is_none(), "{quiet:?}");
+    assert!(quiet.param("iss").is_some(), "{quiet:?}");
+
+    let created = realm
+        .call(
+            "POST",
+            CLIENTS,
+            json!({
+                "clientId": "no-state",
+                "redirectUris": [REDIRECT],
+                "secret": SECRET,
+                "attributes": { "exclude.session.state.from.auth.response": "true" }
+            }),
+        )
+        .await;
+    assert_eq!(created.status, 201, "{}", created.text);
+    let warning = created
+        .header("hekatekey-without-effect")
+        .unwrap_or_default();
+    assert!(!warning.contains("exclude.session.state"), "{warning}");
+    let path = format!(
+        "{CLIENTS}/{}",
+        created
+            .header("location")
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap()
+    );
+    assert_eq!(
+        realm.get(&path).await["attributes"]["exclude.session.state.from.auth.response"],
+        "true"
+    );
+    let dropped = answer(&realm, "no-state", false).await;
+    assert!(dropped.param("code").is_some(), "{dropped:?}");
+    assert!(dropped.param("session_state").is_none(), "{dropped:?}");
+    assert!(dropped.param("iss").is_some(), "{dropped:?}");
+
+    realm
+        .client(json!({
+            "clientId": "no-iss",
+            "redirectUris": [REDIRECT],
+            "secret": SECRET,
+            "attributes": { "exclude.issuer.from.auth.response": "true" }
+        }))
+        .await;
+    let no_iss = answer(&realm, "no-iss", false).await;
+    assert!(no_iss.param("code").is_some(), "{no_iss:?}");
+    assert!(no_iss.param("session_state").is_some(), "{no_iss:?}");
+    assert!(no_iss.param("iss").is_none(), "{no_iss:?}");
+    let no_iss_error = answer(&realm, "no-iss", true).await;
+    assert_eq!(
+        no_iss_error.param("error").as_deref(),
+        Some("login_required"),
+        "{no_iss_error:?}"
+    );
+    assert!(no_iss_error.param("iss").is_none(), "{no_iss_error:?}");
+    assert!(
+        no_iss_error.param("session_state").is_none(),
+        "{no_iss_error:?}"
+    );
+
+    realm
+        .client(json!({
+            "clientId": "shouted",
+            "redirectUris": [REDIRECT],
+            "secret": SECRET,
+            "attributes": {
+                "exclude.session.state.from.auth.response": "TRUE",
+                "exclude.issuer.from.auth.response": "True"
+            }
+        }))
+        .await;
+    let both = answer(&realm, "shouted", false).await;
+    assert!(both.param("code").is_some(), "{both:?}");
+    assert!(both.param("session_state").is_none(), "{both:?}");
+    assert!(both.param("iss").is_none(), "{both:?}");
+
+    realm
+        .client(json!({
+            "clientId": "kept-params",
+            "redirectUris": [REDIRECT],
+            "secret": SECRET,
+            "attributes": {
+                "exclude.session.state.from.auth.response": "false",
+                "exclude.issuer.from.auth.response": "false"
+            }
+        }))
+        .await;
+    let kept = answer(&realm, "kept-params", false).await;
+    assert!(kept.param("code").is_some(), "{kept:?}");
+    assert!(kept.param("session_state").is_some(), "{kept:?}");
+    assert!(kept.param("iss").is_some(), "{kept:?}");
+
+    let detached = realm
+        .call(
+            "POST",
+            CLIENTS,
+            json!({
+                "clientId": "detached",
+                "redirectUris": [REDIRECT],
+                "secret": SECRET,
+                "attributes": { "id.token.as.detached.signature": "true" }
+            }),
+        )
+        .await;
+    assert_eq!(detached.status, 201, "{}", detached.text);
+    let warning = detached
+        .header("hekatekey-without-effect")
+        .unwrap_or_default();
+    assert!(
+        warning.contains("id.token.as.detached.signature"),
+        "{warning}"
+    );
+    let front = answer(&realm, "detached", false).await;
+    assert!(front.param("id_token").is_none(), "{front:?}");
+    assert!(front.param("code").is_some(), "{front:?}");
+    assert!(front.param("session_state").is_some(), "{front:?}");
+    assert!(front.param("iss").is_some(), "{front:?}");
+
+    realm.db.cleanup().await;
+}

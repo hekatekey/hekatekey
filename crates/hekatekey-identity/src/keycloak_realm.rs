@@ -318,8 +318,6 @@ const CLIENT_ATTRIBUTES: Inert = &[
     ("client_credentials.use_refresh_token", OFF),
     ("consent.screen.text", EMPTY),
     ("display.on.consent.screen", OFF),
-    ("exclude.issuer.from.auth.response", OFF),
-    ("exclude.session.state.from.auth.response", OFF),
     ("external.token.enabled", OFF),
     ("external.token.idp", EMPTY),
     ("id.token.as.detached.signature", OFF),
@@ -730,6 +728,18 @@ mod tests {
         }));
         assert_eq!(client_unknown(&body), ["wrong"]);
         assert_eq!(client_without_effect(&body), ["attributes.login_theme"]);
+        let acting = object(json!({
+            "clientId": "app",
+            "attributes": {
+                "exclude.session.state.from.auth.response": "true",
+                "exclude.issuer.from.auth.response": "TRUE",
+                "id.token.as.detached.signature": "true"
+            }
+        }));
+        assert_eq!(
+            client_without_effect(&acting),
+            ["attributes.id.token.as.detached.signature"]
+        );
     }
 
     #[test]

@@ -68,8 +68,10 @@ pub(crate) struct ClientResponse<'a> {
 
 /// Answer the client: a redirect with the parameters in the query or the
 /// fragment, the form_post page (OAuth 2.0 Form Post Response Mode), or either of those
-/// carrying one signed JWT in `response` (JARM). `iss` is always added
-/// (RFC 9207) — inside the JWT for JARM.
+/// carrying one signed JWT in `response` (JARM). `iss` is added (RFC 9207)
+/// unless the client attribute `exclude.issuer.from.auth.response` is `true`.
+/// A JARM response keeps `iss` inside the JWT: Keycloak sets that claim
+/// after the flag, and the outer redirect is only `response`.
 pub(crate) async fn respond_to_client(
     state: &HekatekeyState,
     headers: &HeaderMap,
@@ -90,7 +92,11 @@ pub(crate) async fn respond_to_client(
         }
     } else {
         let mut all = reply.params;
-        all.push(("iss", reply.issuer.to_string()));
+        // Keycloak's JARM builder sets `iss` on the JWT after this flag, so
+        // the flag only drops the RFC 9207 parameter on a plain redirect.
+        if !client_flag(state, reply.client_id, EXCLUDE_ISSUER).await {
+            all.push(("iss", reply.issuer.to_string()));
+        }
         all
     };
     match reply.mode {
@@ -353,6 +359,29 @@ fn acr_loa_attribute(document: &Value) -> Option<&str> {
     document
         .pointer("/attributes/acr.loa.map")
         .and_then(Value::as_str)
+}
+
+const EXCLUDE_SESSION_STATE: &str = "exclude.session.state.from.auth.response";
+const EXCLUDE_ISSUER: &str = "exclude.issuer.from.auth.response";
+
+/// Keycloak `Boolean.parseBoolean`: only the word `true`, in any letter case.
+fn keycloak_true(document: &Value, name: &str) -> bool {
+    document
+        .pointer(&format!("/attributes/{name}"))
+        .and_then(Value::as_str)
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+}
+
+/// Whether client `client_id` stored `name` as `true`. A missing document
+/// leaves the parameter on the response.
+async fn client_flag(state: &HekatekeyState, client_id: &str, name: &str) -> bool {
+    state
+        .keycloak()
+        .client_extras(client_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|extras| keycloak_true(&extras, name))
 }
 
 /// Whether an existing session is not enough and the user must
@@ -1562,17 +1591,23 @@ pub(super) async fn issue_code(
     // Under a Keycloak realm, `session_state` is the session's `sid`, which
     // Keycloak's login status iframe checks against `KEYCLOAK_SESSION`.
     if request.openid {
-        let session_state = if crate::keycloak::current().is_some() {
-            Some(crate::keycloak::login_status::sid(session_id))
-        } else {
-            crate::logout::session::authorization_session_state(
-                &flow.client.client_id,
-                &request.effective_redirect_uri,
-                session_id,
-            )
-        };
-        if let Some(session_state) = session_state {
-            params.push(("session_state", session_state));
+        // Keycloak omits `session_state` only when the client attribute is
+        // `true`. The browser-state cookie still records the session.
+        let exclude_session_state =
+            client_flag(state, &flow.client.client_id, EXCLUDE_SESSION_STATE).await;
+        if !exclude_session_state {
+            let session_state = if crate::keycloak::current().is_some() {
+                Some(crate::keycloak::login_status::sid(session_id))
+            } else {
+                crate::logout::session::authorization_session_state(
+                    &flow.client.client_id,
+                    &request.effective_redirect_uri,
+                    session_id,
+                )
+            };
+            if let Some(session_state) = session_state {
+                params.push(("session_state", session_state));
+            }
         }
         let remembered = flow.browser.as_ref().is_some_and(|b| b.remember_me);
         let lasting = settings.tokens.sessions.cookie(remembered);
