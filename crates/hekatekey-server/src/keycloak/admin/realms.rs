@@ -725,6 +725,10 @@ fn check_fields(body: &Map<String, Value>) -> KcResult<()> {
     if let Some(texts) = body.get("localizationTexts") {
         super::localization::validate_realm_field(texts)?;
     }
+    let attributes = body.get("attributes").and_then(Value::as_object);
+    if let Err(reason) = keycloak_realm::short_verification_uri(attributes) {
+        return Err(KcError::bad_request(reason));
+    }
     match keycloak_realm::realm_refused(body) {
         Some(reason) => Err(KcError::bad_request(reason)),
         None => Ok(()),

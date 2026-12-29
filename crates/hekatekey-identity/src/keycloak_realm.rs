@@ -414,6 +414,65 @@ pub fn client_without_effect(body: &Map<String, Value>) -> Vec<String> {
     without_effect(body, CLIENT_INERT, CLIENT_ATTRIBUTES)
 }
 
+const VERIFICATION_URI: &str =
+    "attributes.shortVerificationUri: an https URL, or http on a loopback host, with no userinfo or fragment";
+
+/// The realm attribute `shortVerificationUri` when it may be shown to a
+/// device. Absent, null, or blank is none. Any other value that is not
+/// https, or http on a loopback host, is refused.
+pub fn short_verification_uri(
+    attributes: Option<&Map<String, Value>>,
+) -> Result<Option<String>, &'static str> {
+    let Some(value) = attributes.and_then(|given| given.get("shortVerificationUri")) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = value.as_str() else {
+        return Err(VERIFICATION_URI);
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if !accepted_verification_uri(text) {
+        return Err(VERIFICATION_URI);
+    }
+    Ok(Some(text.to_string()))
+}
+
+/// `raw` may replace the device verification URI: https, or http on a
+/// loopback host, with a host and neither userinfo nor a fragment.
+fn accepted_verification_uri(raw: &str) -> bool {
+    if raw.contains('#') {
+        return false;
+    }
+    let Some(rest) = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    if url.fragment().is_some() || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let loopback = match url.host() {
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => return false,
+    };
+    url.scheme() == "https" || (url.scheme() == "http" && loopback)
+}
+
 // ── lifetimes ────────────────────────────────────────────────────────────
 
 type Member = fn(&mut LifetimeOverrides) -> &mut Option<i64>;
@@ -667,6 +726,35 @@ mod tests {
                 absolute_lifetime: Duration::days(30),
             },
         )
+    }
+
+    #[test]
+    fn a_short_verification_uri_is_https_or_loopback_http() {
+        let given = |uri: &str| object(json!({ "shortVerificationUri": uri }));
+        assert_eq!(
+            short_verification_uri(Some(&given("https://verify.example.test/device"))).unwrap(),
+            Some("https://verify.example.test/device".to_string())
+        );
+        assert_eq!(
+            short_verification_uri(Some(&given(
+                "https://verify.example.test/device?from=realm"
+            )))
+            .unwrap(),
+            Some("https://verify.example.test/device?from=realm".to_string())
+        );
+        assert_eq!(
+            short_verification_uri(Some(&given("http://127.0.0.1:9/device"))).unwrap(),
+            Some("http://127.0.0.1:9/device".to_string())
+        );
+        assert_eq!(short_verification_uri(Some(&given("  "))).unwrap(), None);
+        for raw in [
+            "javascript:alert(1)",
+            "http://verify.example.test/device",
+            "https://user:pass@verify.example.test/device",
+            "https://verify.example.test/device#code",
+        ] {
+            assert!(short_verification_uri(Some(&given(raw))).is_err());
+        }
     }
 
     #[test]

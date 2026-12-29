@@ -10,7 +10,9 @@
 //!   itself with `client_id`); `scope`, `resource` (RFC 8707) and
 //!   `authorization_details` (RFC 9396) are validated as at the
 //!   authorization endpoint. Answers `device_code`, `user_code`,
-//!   `verification_uri` (`{issuer}/device`), `verification_uri_complete`,
+//!   `verification_uri` (`{issuer}/device`, or the realm's
+//!   `shortVerificationUri` when that is https or http on a loopback host),
+//!   `verification_uri_complete`,
 //!   `expires_in` and `interval`.
 //! - `GET|POST /device` (§3.3, [`device_page`], [`device_submit`]) — the
 //!   hosted page where the user types the code (or confirms the one the
@@ -330,6 +332,38 @@ async fn client_device_seconds(
     ))
 }
 
+/// The verification URI a device is shown. A realm attribute
+/// `shortVerificationUri` replaces `{issuer}/device` when it is https, or
+/// http on a loopback host, with no userinfo and no fragment. Blank is the
+/// issuer's page. A stored value that is not such a URL is not used.
+async fn realm_verification_uri(
+    state: &HekatekeyState,
+    org_id: Option<Uuid>,
+    default: String,
+) -> Result<String, OAuthError> {
+    let Some(org_id) = org_id else {
+        return Ok(default);
+    };
+    let Some(realm) = crate::keycloak::current() else {
+        return Ok(default);
+    };
+    if realm.org_id != org_id {
+        return Ok(default);
+    }
+    let document = state
+        .keycloak()
+        .realm_document(org_id)
+        .await
+        .map_err(|e| OAuthError::server("the realm verification URI", e))?;
+    let attributes = document.get("attributes").and_then(Value::as_object);
+    Ok(
+        hekatekey_identity::keycloak_realm::short_verification_uri(attributes)
+            .ok()
+            .flatten()
+            .unwrap_or(default),
+    )
+}
+
 /// `raw` as a whole integer from `min` to `max`, after trimming.
 /// Blank or anything else is none.
 fn bounded_seconds(raw: Option<&str>, min: i64, max: i64) -> Option<i64> {
@@ -452,7 +486,8 @@ async fn authorize_device(
             "no free user code",
         ));
     }
-    let verification_uri = config.endpoint_url("/device");
+    let verification_uri =
+        realm_verification_uri(state, client.org_id, config.endpoint_url("/device")).await?;
     let shown = format_user_code(&user_code);
     let complete = super::append_query(&verification_uri, &[("user_code", &shown)]);
     let mut response = (
