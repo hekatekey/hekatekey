@@ -25,7 +25,9 @@
 //!   until the user decides, `slow_down` (and five more seconds of
 //!   interval) when polled too fast, `access_denied`, `expired_token`, and
 //!   once approved the tokens (DPoP- or certificate-bound when the client
-//!   requires it), exactly once.
+//!   requires it), exactly once. An S256 `code_challenge` from the device
+//!   authorization is checked then: a missing or wrong `code_verifier`
+//!   is `invalid_grant` and leaves the code. `plain` is refused.
 //!
 //! # Brute force (§5.1)
 //!
@@ -48,7 +50,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::authorization::validate_resource_indicator;
+use hekatekey_identity::authorization::{
+    is_valid_pkce_value, validate_resource_indicator, verify_pkce, PKCE_METHOD_S256,
+};
 use hekatekey_identity::client::is_valid_scope_name;
 use hekatekey_identity::device::{
     format_user_code, generate_device_code, generate_user_code, hash_device_code,
@@ -105,6 +109,60 @@ pub struct DeviceAuthorizationResponse {
     pub verification_uri_complete: String,
     pub expires_in: i64,
     pub interval: i64,
+}
+
+/// The device's S256 challenge, or nothing when it sent none.
+/// `plain` and a malformed challenge are `invalid_request`.
+fn device_pkce(body: &[u8]) -> Result<(Option<String>, Option<String>), OAuthError> {
+    let params = Params::parse(body);
+    let challenge = params
+        .get("code_challenge")
+        .map_err(|_| OAuthError::invalid_request("`code_challenge` appears more than once"))?
+        .map(str::to_string);
+    let method = params
+        .get("code_challenge_method")
+        .map_err(|_| OAuthError::invalid_request("`code_challenge_method` appears more than once"))?
+        .map(str::to_string);
+    match (challenge.as_deref(), method.as_deref()) {
+        (None, Some(_)) => Err(OAuthError::invalid_request(
+            "code_challenge_method without code_challenge",
+        )),
+        (Some(_), Some(method)) if method != PKCE_METHOD_S256 => Err(OAuthError::invalid_request(
+            "code_challenge_method must be S256 (plain is not supported)",
+        )),
+        (Some(_), None) => Err(OAuthError::invalid_request(
+            "code_challenge_method is required (S256)",
+        )),
+        (Some(value), _) if !is_valid_pkce_value(value) => Err(OAuthError::invalid_request(
+            "code_challenge must be 43 to 128 unreserved characters",
+        )),
+        _ => Ok((challenge, method)),
+    }
+}
+
+/// A stored challenge needs its verifier. A verifier with no challenge is
+/// refused. Either failure leaves the device code for a later poll.
+fn check_device_pkce(stored: &DeviceRequest, verifier: Option<&str>) -> Result<(), OAuthError> {
+    match (&stored.code_challenge, verifier) {
+        (Some(challenge), Some(verifier)) => {
+            let method = stored.code_challenge_method.as_deref().unwrap_or_default();
+            if !verify_pkce(method, challenge, verifier) {
+                return Err(OAuthError::invalid_grant("code_verifier does not match"));
+            }
+        }
+        (Some(_), None) => {
+            return Err(OAuthError::invalid_grant(
+                "code_verifier is required (the authorization used PKCE)",
+            ))
+        }
+        (None, Some(_)) => {
+            return Err(OAuthError::invalid_grant(
+                "code_verifier was sent but the authorization used no PKCE",
+            ))
+        }
+        (None, None) => {}
+    }
+    Ok(())
 }
 
 fn not_enabled() -> OAuthError {
@@ -329,6 +387,7 @@ async fn authorize_device(
             "this client is not registered for the device_code grant",
         ));
     }
+    let (code_challenge, code_challenge_method) = device_pkce(body)?;
     let scopes = requested_scopes(state, client, request.scope.as_deref()).await?;
     let resources = requested_resources(state, client.org_id, &request.resource).await?;
     let authorization_details = match request.authorization_details.as_deref() {
@@ -369,6 +428,8 @@ async fn authorize_device(
                     scopes: scopes.clone(),
                     resources: resources.clone(),
                     authorization_details: authorization_details.clone(),
+                    code_challenge: code_challenge.clone(),
+                    code_challenge_method: code_challenge_method.clone(),
                 },
                 interval_seconds: interval,
                 expires_at,
@@ -645,6 +706,8 @@ pub async fn device_submit(
         openid: authorization.request.scopes.iter().any(|s| s == "openid"),
         scopes: authorization.request.scopes.clone(),
         nonce: None,
+        // PKCE stays on the stored device authorization. This interaction
+        // only approves it; the token endpoint checks the verifier.
         code_challenge: None,
         code_challenge_method: None,
         prompt: Prompt {
@@ -970,6 +1033,8 @@ pub(crate) async fn device_code_grant(
         }
         DeviceStatus::Approved => {}
     }
+    // Only an approved code is checked, and a mismatch does not spend it.
+    check_device_pkce(&authorization.request, request.code_verifier.as_deref())?;
     let grant = state
         .provider
         .device

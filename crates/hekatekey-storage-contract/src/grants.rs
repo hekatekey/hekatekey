@@ -276,6 +276,7 @@ fn device(hash: &str, user_code: &str, org_id: Option<Uuid>) -> NewDeviceAuthori
             scopes: strings(&["read"]),
             resources: Vec::new(),
             authorization_details: None,
+            ..DeviceRequest::default()
         },
         interval_seconds: 5,
         expires_at: now() + Duration::minutes(10),
