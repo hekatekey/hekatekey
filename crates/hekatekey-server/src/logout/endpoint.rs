@@ -48,7 +48,8 @@
 //! and the back-channel worker is woken to notify every RP of the session
 //! that registered a `backchannel_logout_uri`. RPs with a
 //! `frontchannel_logout_uri` are signed out by the next page, which loads
-//! each in an iframe (with `iss` and `sid`) and then continues to the
+//! each in an iframe (with `iss` and `sid`, unless that client set
+//! front-channel session required to false) and then continues to the
 //! post-logout redirect URI, if any.
 
 use axum::body::Bytes;
@@ -832,7 +833,15 @@ pub(crate) async fn frontchannel_urls(
             continue;
         };
         if let Some(uri) = &rp.metadata.frontchannel_logout_uri {
-            urls.push(frontchannel_logout_url(uri, &config.issuer, &sid));
+            // Keycloak adds iss and sid together, and only when the client
+            // requires the session. False omits both (§2: both or neither).
+            // Absent or true keeps them.
+            let url = if rp.metadata.frontchannel_logout_session_required == Some(false) {
+                uri.clone()
+            } else {
+                frontchannel_logout_url(uri, &config.issuer, &sid)
+            };
+            urls.push(url);
         }
     }
     urls
