@@ -168,7 +168,9 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         | "/clients/{id}/user-sessions"
         | "/clients/{id}/offline-session-count"
         | "/clients/{id}/offline-sessions" => Need::Each(&[READ_CLIENTS]),
-        "/clients/{id}/client-secret" => Need::Each(&[&[ManageClients]]),
+        "/clients/{id}/client-secret" | "/clients/{id}/client-secret/rotated" => {
+            Need::Each(&[&[ManageClients]])
+        }
         "/clients/{id}/roles/{name}/users" => Need::Each(&[READ_CLIENTS, SEARCH_USERS]),
         // These answer with a private key.
         "/clients/{id}/certificates/{attr}/generate"
@@ -608,6 +610,21 @@ mod tests {
             Method::GET,
             "/clients/{id}/client-secret",
             &[ViewClients]
+        ));
+        assert!(!allows(
+            Method::GET,
+            "/clients/{id}/client-secret/rotated",
+            &[ViewClients]
+        ));
+        assert!(allows(
+            Method::GET,
+            "/clients/{id}/client-secret/rotated",
+            &[ManageClients]
+        ));
+        assert!(allows(
+            Method::DELETE,
+            "/clients/{id}/client-secret/rotated",
+            &[ManageClients]
         ));
         assert!(!allows(Method::GET, "/roles/{name}/users", &[ViewRealm]));
         assert!(allows(

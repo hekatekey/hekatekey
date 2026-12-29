@@ -557,6 +557,10 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             &format!("{r}/clients/{{id}}/client-secret"),
             get(clients::get_secret).post(clients::regenerate_secret),
         )
+        .at(
+            &format!("{r}/clients/{{id}}/client-secret/rotated"),
+            get(clients::get_rotated_secret).delete(clients::delete_rotated_secret),
+        )
         .only(
             &format!("{r}/clients/{{id}}/installation/providers/{{provider_id}}"),
             get(installation::provider),

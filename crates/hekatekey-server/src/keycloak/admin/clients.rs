@@ -1001,6 +1001,68 @@ pub(super) async fn regenerate_secret(
     Ok(Json(json!({ "type": "secret", "value": value })))
 }
 
+/// The mask a client read shows for `client.secret.rotated`. The rotated
+/// secret is stored only as an Argon2id hash, so this route does not return
+/// the plaintext Keycloak would.
+const ROTATED_SECRET_MASK: &str = "**********";
+
+fn stores_rotated_secret(client: &OAuthClient) -> bool {
+    client
+        .metadata
+        .secret_rotated_hash
+        .as_deref()
+        .is_some_and(|hash| !hash.is_empty())
+}
+
+/// `GET /clients/{id}/client-secret/rotated`. No rotated hash is Keycloak's
+/// not-found. A stored hash is the mask, including when the secret is expired.
+pub(super) async fn get_rotated_secret(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id)): Path<(String, String)>,
+) -> KcResult<Json<Value>> {
+    let realm = admin.realm(&state, &realm).await?;
+    let client = with_secret(&state, &admin, &realm, &id).await?;
+    if !client.auth_method().uses_secret() {
+        return Err(KcError::bad_request(
+            "this client does not authenticate with a secret",
+        ));
+    }
+    if !stores_rotated_secret(&client) {
+        return Err(KcError::not_found("Client does not have a rotated secret"));
+    }
+    Ok(Json(
+        json!({ "type": "secret", "value": ROTATED_SECRET_MASK }),
+    ))
+}
+
+/// `DELETE /clients/{id}/client-secret/rotated`: drop the hash and both
+/// times, so the old secret cannot authenticate again. The same answer when
+/// there was nothing to drop.
+pub(super) async fn delete_rotated_secret(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id)): Path<(String, String)>,
+) -> KcResult<StatusCode> {
+    let realm = admin.realm(&state, &realm).await?;
+    let client = with_secret(&state, &admin, &realm, &id).await?;
+    if !client.auth_method().uses_secret() {
+        return Err(KcError::bad_request(
+            "this client does not authenticate with a secret",
+        ));
+    }
+    let mut metadata = client.metadata.clone();
+    metadata.secret_rotated_hash = None;
+    metadata.secret_rotated_creation_time = None;
+    metadata.secret_rotated_expiration_time = None;
+    state
+        .oauth
+        .store
+        .update_metadata(&client.client_id, &metadata)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// `GET /clients/{id}/service-account-user`: the user the client acts as
 /// with `client_credentials` ([`super::service_accounts`]).
 pub(super) async fn service_account_user(
