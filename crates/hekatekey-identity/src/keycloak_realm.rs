@@ -320,10 +320,6 @@ const CLIENT_ATTRIBUTES: Inert = &[
         "standard.token.exchange.allowTokenExpirationAfterSubjectTokenExpiration",
         OFF,
     ),
-    (
-        "standard.token.exchange.enableRefreshRequestedTokenType",
-        &["\"\"", "\"NO\""],
-    ),
     ("token.response.type.bearer.lower-case", OFF),
 ];
 

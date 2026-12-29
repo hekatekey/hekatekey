@@ -16,6 +16,11 @@
 //!   request.
 //! - `resource` / `audience` (repeatable), `scope`, `requested_token_type`
 //!   (`...:access_token`; `...:id-jag` is recognized and refused for now).
+//!   On a realm, `...:refresh_token` is issued only when the client attribute
+//!   `standard.token.exchange.enableRefreshRequestedTokenType` is exactly
+//!   `SAME_SESSION`, `use.refresh.tokens` is on, and the subject is that
+//!   same client's live online session. The new refresh token is another
+//!   family of that session. It does not outlive the subject token.
 //!
 //! # What gets issued
 //!
@@ -81,7 +86,8 @@ use hekatekey_identity::delegation::{
     NarrowingError, RequestedTokenType,
 };
 use hekatekey_identity::refresh::{
-    hash_refresh_token, is_family_live, looks_like_refresh_token, RefreshFamily,
+    family_absolute_expiry, generate_refresh_token, hash_refresh_token, is_family_live,
+    looks_like_refresh_token, next_idle_expiry, NewRefreshFamily, RefreshFamily,
 };
 use hekatekey_identity::role::Role;
 use hekatekey_identity::token::{
@@ -230,6 +236,11 @@ pub(crate) async fn grant(
             "issuing identity assertion grants (id-jag) is not supported yet",
         ));
     }
+    // Outside a realm this stays the access-token exchange. Keycloak's
+    // refresh requested type is a realm client attribute.
+    if requested_type == RequestedTokenType::RefreshToken && crate::keycloak::current().is_none() {
+        return Err(refresh_type_unsupported());
+    }
     let mut targets: Vec<String> = Vec::new();
     for resource in &request.resource {
         if !hekatekey_identity::delegation::is_absolute_uri_without_fragment(resource) {
@@ -354,6 +365,17 @@ pub(crate) async fn grant(
             ));
         }
     }
+
+    // A refresh token is another online family of this client's own live
+    // session. Checked before anything is minted. `id_token` stays refused.
+    let same_session = if requested_type == RequestedTokenType::RefreshToken {
+        if !holder || request.requested_actor.is_some() || request.actor_token.is_some() {
+            return Err(refresh_type_unsupported());
+        }
+        Some(same_session_refresh(auth, &config, &client, &subject).await?)
+    } else {
+        None
+    };
 
     let acting_agent: Option<Agent> = match (actor_token_agent, agent_of(&client)) {
         (Some(agent), _) => Some(agent),
@@ -535,18 +557,173 @@ pub(crate) async fn grant(
         event = event.actor_client(api_key.client_id);
     }
     record(auth, event).await;
+    let (refresh_token, issued_token_type) = match same_session {
+        Some(same) => {
+            let refresh = issue_same_session_refresh(auth, &config, &client, &same, proof).await?;
+            (Some(refresh), token_type::REFRESH_TOKEN)
+        }
+        None => (None, token_type::ACCESS_TOKEN),
+    };
     Ok(crate::oauth::code_grant::token_response_with_details(
         TokenResponse {
             access_token,
             token_type: token_type_of(&claims),
             expires_in: claims.exp - claims.iat,
-            refresh_token: None,
+            refresh_token,
             scope: claims.scope,
-            issued_token_type: Some(token_type::ACCESS_TOKEN.to_string()),
+            issued_token_type: Some(issued_token_type.to_string()),
             id_token: None,
         },
         details.as_ref(),
     ))
+}
+
+/// Why a refresh `requested_token_type` was refused. Same error as an
+/// unknown type: the client is not allowed to ask for one.
+fn refresh_type_unsupported() -> OAuthError {
+    OAuthError::invalid_request(
+        "requested_token_type must be urn:ietf:params:oauth:token-type:access_token",
+    )
+}
+
+/// The live online session a refresh token may be added to.
+struct SameSessionRefresh {
+    org_id: Uuid,
+    user_id: Uuid,
+    session_id: Uuid,
+    remember_me: bool,
+    session_expires_at: chrono::DateTime<Utc>,
+    scopes: ScopeSet,
+    context: Option<hekatekey_identity::refresh::GrantContext>,
+    subject_exp: i64,
+}
+
+const REFRESH_REQUESTED_ATTRIBUTE: &str = "standard.token.exchange.enableRefreshRequestedTokenType";
+
+/// `SAME_SESSION` is the only value Keycloak honors. Absent, `NO`, and any
+/// other spelling, including `true`, stay off.
+async fn refresh_requested_same_session(
+    client: &hekatekey_identity::oauth_client::OAuthClient,
+) -> Result<bool, OAuthError> {
+    let Some(realm) = crate::keycloak::current() else {
+        return Ok(false);
+    };
+    let extras = realm
+        .keycloak()
+        .client_extras(&client.client_id)
+        .await
+        .map_err(|e| OAuthError::server("the client's token exchange", e))?;
+    let value = extras
+        .as_ref()
+        .and_then(|extras| extras.pointer(&format!("/attributes/{REFRESH_REQUESTED_ATTRIBUTE}")))
+        .and_then(Value::as_str);
+    Ok(value == Some("SAME_SESSION"))
+}
+
+/// The subject's own online session, when this client may add a refresh
+/// token to it. Anything else is [`refresh_type_unsupported`] and creates
+/// no session.
+async fn same_session_refresh(
+    auth: &HekatekeyState,
+    config: &TokenConfig,
+    client: &TokenClient,
+    subject: &TokenFacts,
+) -> Result<SameSessionRefresh, OAuthError> {
+    let TokenClient::OAuth { client, .. } = client else {
+        return Err(refresh_type_unsupported());
+    };
+    if !refresh_requested_same_session(&client.client).await? {
+        return Err(refresh_type_unsupported());
+    }
+    if !client.client.metadata.issues_refresh_token() {
+        return Err(refresh_type_unsupported());
+    }
+    if subject.kind != TokenSubjectKind::User {
+        return Err(refresh_type_unsupported());
+    }
+    let Some(family_id) = subject.family_id else {
+        return Err(refresh_type_unsupported());
+    };
+    let status = auth
+        .tokens
+        .refresh_store()
+        .family_status(family_id)
+        .await
+        .map_err(|e| OAuthError::server("reading the session", e))?;
+    let Some(status) = status else {
+        return Err(refresh_type_unsupported());
+    };
+    if status.family.offline || status.family.client_id != client.client.client_id {
+        return Err(refresh_type_unsupported());
+    }
+    let Some(session) = status.session else {
+        return Err(refresh_type_unsupported());
+    };
+    if !session.is_active(&config.settings.sessions.rule(), Utc::now()) {
+        return Err(refresh_type_unsupported());
+    }
+    Ok(SameSessionRefresh {
+        org_id: status.family.org_id,
+        user_id: status.family.user_id,
+        session_id: status.family.session_id,
+        remember_me: session.remember_me,
+        session_expires_at: session.expires_at,
+        scopes: status.family.scopes,
+        context: status.family.context,
+        subject_exp: subject.exp,
+    })
+}
+
+/// A new online refresh family on `same`'s session. Its absolute end is the
+/// session's, and never later than the subject token.
+async fn issue_same_session_refresh(
+    auth: &HekatekeyState,
+    config: &TokenConfig,
+    client: &TokenClient,
+    same: &SameSessionRefresh,
+    proof: Option<&VerifiedProof>,
+) -> Result<String, OAuthError> {
+    let TokenClient::OAuth { client, .. } = client else {
+        return Err(refresh_type_unsupported());
+    };
+    let now = Utc::now();
+    let policy = config
+        .settings
+        .sessions
+        .refresh(false, same.remember_me, &client.lifetimes);
+    let subject_end = chrono::DateTime::from_timestamp(same.subject_exp, 0).unwrap_or(now);
+    let absolute = family_absolute_expiry(now, policy, same.session_expires_at).min(subject_end);
+    if absolute <= now {
+        return Err(refresh_type_unsupported());
+    }
+    let refresh_token = generate_refresh_token();
+    let family = auth
+        .tokens
+        .refresh_store()
+        .create_family(
+            NewRefreshFamily {
+                org_id: same.org_id,
+                user_id: same.user_id,
+                session_id: same.session_id,
+                scopes: same.scopes.clone(),
+                absolute_expires_at: absolute,
+                client_id: client.client.client_id.clone(),
+                offline: false,
+                context: same.context.clone(),
+            },
+            &hash_refresh_token(&refresh_token),
+            next_idle_expiry(now, policy.idle_timeout, absolute),
+        )
+        .await
+        .map_err(|e| OAuthError::server("starting a token family", e))?;
+    if let Some(proof) = proof {
+        auth.dpop
+            .bindings()
+            .bind_family(family.family_id, &proof.jkt)
+            .await
+            .map_err(|e| OAuthError::server("binding a token family", e))?;
+    }
+    Ok(refresh_token)
 }
 
 struct Outcome {
