@@ -250,7 +250,13 @@ pub fn attributes_of(metadata: &Map<String, Value>) -> Map<String, Value> {
             set(name, "true");
         }
     }
-    if metadata.get("require_signed_request_object") == Some(&Value::Bool(true)) {
+    if let Some(mode) = metadata
+        .get("request_object_required")
+        .and_then(Value::as_str)
+        .filter(|mode| *mode == "request only" || *mode == "request_uri only")
+    {
+        set(REQUEST_OBJECT_REQUIRED, mode);
+    } else if metadata.get("require_signed_request_object") == Some(&Value::Bool(true)) {
         set(REQUEST_OBJECT_REQUIRED, "request or request_uri");
     }
     if let Some(max_exp) = metadata
@@ -377,7 +383,16 @@ pub fn apply_attributes(
         front.map(|_| Value::Bool(session)),
     );
 
-    let signed = text(attributes, REQUEST_OBJECT_REQUIRED).is_some_and(|v| v != "not required");
+    let required = text(attributes, REQUEST_OBJECT_REQUIRED);
+    let exclusive = required.filter(|mode| *mode == "request only" || *mode == "request_uri only");
+    put(
+        metadata,
+        "request_object_required",
+        exclusive.map(Value::from),
+    );
+    // Any other value except `not required` still requires one of the two
+    // parameters. Keycloak's three phrases are the ones its admin UI sends.
+    let signed = required.is_some_and(|mode| mode != "not required");
     put(
         metadata,
         "require_signed_request_object",
@@ -558,6 +573,37 @@ mod tests {
         apply_attributes(&attributes, false, &mut metadata).unwrap();
         assert!(!metadata.contains_key("backchannel_logout_uri"));
         assert!(!metadata.contains_key("dpop_bound_access_tokens"));
+    }
+
+    #[test]
+    fn request_object_required_keeps_the_exclusive_mode() {
+        let mut metadata = base();
+        let uri_only = map(json!({ "request.object.required": "request_uri only" }));
+        apply_attributes(&uri_only, false, &mut metadata).unwrap();
+        assert_eq!(
+            metadata
+                .get("request_object_required")
+                .and_then(Value::as_str),
+            Some("request_uri only")
+        );
+        assert_eq!(metadata["require_signed_request_object"], json!(true));
+        assert_eq!(
+            attributes_of(&metadata)["request.object.required"],
+            json!("request_uri only")
+        );
+        let either = map(json!({ "request.object.required": "request or request_uri" }));
+        apply_attributes(&either, false, &mut metadata).unwrap();
+        assert!(metadata.get("request_object_required").is_none());
+        assert_eq!(
+            attributes_of(&metadata)["request.object.required"],
+            json!("request or request_uri")
+        );
+        let off = map(json!({ "request.object.required": "not required" }));
+        apply_attributes(&off, false, &mut metadata).unwrap();
+        assert!(metadata.get("require_signed_request_object").is_none());
+        assert!(attributes_of(&metadata)
+            .get("request.object.required")
+            .is_none());
     }
 
     #[test]

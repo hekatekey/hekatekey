@@ -364,6 +364,11 @@ pub struct ClientMetadata {
     /// RFC 9101 §10.5.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_signed_request_object: Option<bool>,
+    /// Keycloak `request.object.required` when it names one parameter:
+    /// `request only` or `request_uri only`. Absent means either parameter
+    /// satisfies a required request object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_object_required: Option<String>,
     /// OpenID Connect RP-Initiated Logout §3.1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_logout_redirect_uris: Option<Vec<String>>,
@@ -744,7 +749,7 @@ impl ClientMetadata {
 }
 
 /// Every metadata member [`ClientMetadata`] understands.
-const KNOWN_MEMBERS: [&str; 68] = [
+const KNOWN_MEMBERS: [&str; 69] = [
     "redirect_uris",
     "token_endpoint_auth_method",
     "token_endpoint_auth_signing_alg",
@@ -785,6 +790,7 @@ const KNOWN_MEMBERS: [&str; 68] = [
     "initiate_login_uri",
     "request_uris",
     "require_signed_request_object",
+    "request_object_required",
     "post_logout_redirect_uris",
     "backchannel_logout_uri",
     "backchannel_logout_session_required",

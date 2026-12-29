@@ -36,8 +36,8 @@ use hekatekey_identity::client_assertion::single_jwt;
 use hekatekey_identity::jose::{JwsAlgorithm, TimeRules, VerificationKeys};
 use hekatekey_identity::oauth_client::{is_https_url, OAuthClient};
 use hekatekey_identity::request_object::{
-    split_request, verify_request_object, JarError, JarSupport, RequestObjectRules,
-    RequestObjectSource, RequestParameters,
+    split_request_with, verify_request_object, JarError, JarSupport, RequestObjectRequired,
+    RequestObjectRules, RequestObjectSource, RequestParameters,
 };
 
 use super::authenticator::secret_label;
@@ -106,6 +106,7 @@ pub async fn verify_authorization_request(
         request,
         request_uri,
         crate::fapi::FapiProfile::None,
+        true,
     )
     .await
 }
@@ -123,6 +124,7 @@ pub async fn verify_authorization_request_under(
     request: Option<&str>,
     request_uri: Option<&str>,
     profile: crate::fapi::FapiProfile,
+    enforce_required_parameter: bool,
 ) -> Result<Option<RequestParameters>, JarError> {
     let settings = match client.org_id {
         Some(org) => state.org_settings(org).await,
@@ -135,12 +137,21 @@ pub async fn verify_authorization_request_under(
         by_reference: clients.request_by_reference,
         require_signed_request_object: clients.require_signed_request_object,
     };
-    let source = split_request(
+    // Keycloak applies `request only` / `request_uri only` on the
+    // authorization endpoint. PAR does not: a pushed request carries
+    // `request`, and `request_uri` is not a PAR parameter.
+    let required = if enforce_required_parameter {
+        RequestObjectRequired::exclusive(client.metadata.request_object_required.as_deref())
+    } else {
+        RequestObjectRequired::Either
+    };
+    let source = split_request_with(
         request,
         request_uri,
         client_id,
         support,
         client.metadata.require_signed_request_object == Some(true),
+        required,
     )?;
     if client_id.is_some_and(|id| id != client.client_id) {
         return Err(JarError::InvalidRequest(

@@ -307,6 +307,7 @@ async fn resolve_par_or_jar(
         params.get("request").ok().flatten(),
         params.get("request_uri").ok().flatten(),
         profile,
+        true,
     )
     .await
     {
