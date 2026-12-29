@@ -524,13 +524,48 @@ pub struct TokenConfiguration {
     pub known_audiences: Vec<String>,
 }
 
+/// Whether `token` selects `scope` among `scopes`. A parameterized scope
+/// binds only when its name is the longest parameterized prefix of `token`
+/// and its type accepts the value.
+fn binds_among(scopes: &[TokenScope], scope: &TokenScope, token: &str) -> bool {
+    if scope.is_parameterized() {
+        return longest_parameterized(scopes, token)
+            .is_some_and(|best| best.scope_id == scope.scope_id)
+            && scope.selects(token);
+    }
+    scope.selects(token)
+}
+
+/// The parameterized scope with the longest name of `name:value` in `token`.
+fn longest_parameterized<'a>(scopes: &'a [TokenScope], token: &str) -> Option<&'a TokenScope> {
+    scopes
+        .iter()
+        .filter(|scope| {
+            !scope.api
+                && scope.is_parameterized()
+                && crate::parameterized_scope::parameter(&scope.name, token).is_some()
+        })
+        .max_by_key(|scope| scope.name.len())
+}
+
 impl TokenConfiguration {
+    /// Whether `token` selects `scope`. A parameterized scope binds only
+    /// when its name is the longest parameterized prefix of `token`.
+    pub fn binds(&self, scope: &TokenScope, token: &str) -> bool {
+        binds_among(&self.scopes, scope, token)
+    }
+
     /// The scopes a request has: the default ones, and the optional ones
     /// `requested` names (`TokenManager.getRequestedClientScopes`).
+    /// Overlapping parameterized names bind only the longest prefix.
     pub fn asked<'a>(&'a self, requested: &'a [String]) -> impl Iterator<Item = &'a TokenScope> {
-        self.scopes
-            .iter()
-            .filter(|scope| !scope.optional || requested.iter().any(|token| scope.selects(token)))
+        let scopes = &self.scopes;
+        scopes.iter().filter(move |scope| {
+            !scope.optional
+                || requested
+                    .iter()
+                    .any(|token| binds_among(scopes, scope, token))
+        })
     }
 
     /// Those of [`Self::asked`] a token of someone who holds `held` has. A

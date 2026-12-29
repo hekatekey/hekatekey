@@ -223,7 +223,7 @@ pub(crate) async fn refused_username_scope(
         .filter(|scope| !scope.api && parameterized_scope::is_username(&scope.attributes))
     {
         for token in asked {
-            if scope.replaces_its_name(token) {
+            if configuration.binds(scope, token) {
                 let value = token
                     .strip_prefix(&scope.name)
                     .and_then(|rest| rest.strip_prefix(':'))
@@ -395,7 +395,10 @@ impl Source {
                     {
                         continue;
                     }
-                    if issued.iter().any(|token| scope.selects(token)) {
+                    if issued
+                        .iter()
+                        .any(|token| self.configuration.binds(scope, token))
+                    {
                         found.push(scope);
                     }
                 }

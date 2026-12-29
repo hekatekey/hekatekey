@@ -127,12 +127,18 @@ pub fn refused<'a>(
     scopes: impl IntoIterator<Item = (&'a str, &'a Map<String, Value>, bool)>,
     asked: &'a [String],
 ) -> Option<&'a str> {
-    for (name, attributes, api) in scopes {
-        if api || !flag(attributes) {
+    let scopes: Vec<_> = scopes.into_iter().collect();
+    for (name, attributes, api) in &scopes {
+        if *api || !flag(attributes) {
             continue;
         }
         let mut hits: Vec<&str> = Vec::new();
         for token in asked {
+            // A longer parameterized name owns this request. The shorter
+            // one neither grants it nor rejects its value.
+            if beaten(name, token, &scopes) {
+                continue;
+            }
             match accepts(attributes, name, token) {
                 Some(true) => hits.push(token.as_str()),
                 Some(false) => return Some(token.as_str()),
@@ -144,6 +150,14 @@ pub fn refused<'a>(
         }
     }
     None
+}
+
+/// `token` is `other:value` for a parameterized scope whose name is longer
+/// than `name`. Keycloak binds only that longest prefix.
+fn beaten(name: &str, token: &str, scopes: &[(&str, &Map<String, Value>, bool)]) -> bool {
+    scopes.iter().any(|(other, attributes, api)| {
+        !*api && other.len() > name.len() && flag(attributes) && parameter(other, token).is_some()
+    })
 }
 
 fn type_name(attributes: &Map<String, Value>) -> &str {
