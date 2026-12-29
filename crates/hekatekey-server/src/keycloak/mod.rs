@@ -7,9 +7,10 @@
 //! a *realm scope* ([`current`]) that changes four things and nothing
 //! else:
 //!
-//! - the issuer is `{issuer}/realms/{realm}` (so `iss`, the discovery
-//!   document, the `iss` authorization response parameter, the hosted
-//!   pages' URLs and every endpoint URL are under that prefix), and a token
+//! - the issuer is `{base}/realms/{realm}`, where `base` is an accepted
+//!   realm `frontendUrl` or else the deployment issuer (so `iss`, the
+//!   discovery document, the `iss` authorization response parameter, the
+//!   hosted pages' URLs and every endpoint URL are under that prefix), and a token
 //!   is accepted under the realm that issued it only — the issuer check every
 //!   verification already makes;
 //! - the realm's organization is the only one in play: a client, code,
@@ -103,7 +104,7 @@ impl Realm {
         org_id: Uuid,
     ) -> Result<Option<(Realm, String)>, ApiError> {
         let settings = state.org_settings(org_id).await?;
-        let Some(issuer) = settings.issuer.as_deref() else {
+        let Some(deployment) = settings.issuer.as_deref() else {
             return Ok(None);
         };
         let mut realm = Realm {
@@ -116,7 +117,7 @@ impl Realm {
             languages: settings.languages.clone(),
             storage: state.storage.clone(),
         };
-        let issuer = realm.issuer_under(issuer);
+        let issuer = realm.issuer_under(&issuer_base(state, org_id, deployment).await?);
         realm.issuer = issuer.clone();
         realm.default_audience = crate::auth::token_routes::TokenConfig::new(&issuer)
             .with_settings(settings.tokens.clone())
@@ -124,7 +125,8 @@ impl Realm {
         Ok(Some((realm, issuer)))
     }
 
-    /// The realm's issuer under the deployment's `issuer`.
+    /// The realm's issuer under `issuer`, which is the deployment issuer or
+    /// an accepted `frontendUrl`.
     pub fn issuer_under(&self, issuer: &str) -> String {
         format!("{}/realms/{}", issuer.trim_end_matches('/'), self.name)
     }
@@ -133,6 +135,28 @@ impl Realm {
     pub fn admin_api_audience(&self) -> String {
         hekatekey_identity::protocol_mapper::admin_api_audience(&self.issuer, &self.name)
     }
+}
+
+/// The issuer base for `org_id`. An accepted realm `frontendUrl` replaces
+/// the deployment issuer. Blank, or a stored value that is not https or
+/// loopback http without userinfo, query, or fragment, keeps `deployment`.
+async fn issuer_base(
+    state: &crate::HekatekeyState,
+    org_id: Uuid,
+    deployment: &str,
+) -> Result<String, ApiError> {
+    let document = state
+        .keycloak()
+        .realm_document(org_id)
+        .await
+        .map_err(|e| crate::internal_error("realm frontend URL", e))?;
+    let attributes = document
+        .get("attributes")
+        .and_then(serde_json::Value::as_object);
+    Ok(hekatekey_identity::keycloak_realm::frontend_url(attributes)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| deployment.to_string()))
 }
 
 /// The Keycloak storage. Only code reached through a Keycloak route calls

@@ -412,10 +412,10 @@ fn a_realm_that_asks_for_more_than_this_server_does_is_refused() {
         "otpPolicyLookAheadWindow",
         "otpPolicyPeriod",
         "sslRequired",
-        "attributes.frontendUrl",
     ] {
         assert!(told.contains(field), "{field}: {told:?}");
     }
+    assert!(!told.contains("attributes.frontendUrl"), "{told:?}");
     assert!(!told.contains("attributes.acr.loa.map"), "{told:?}");
 }
 

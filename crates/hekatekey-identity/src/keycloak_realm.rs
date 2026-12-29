@@ -228,7 +228,6 @@ const REALM_ATTRIBUTES: Inert = &[
         &["\"poll\"", "\"ping\""],
     ),
     ("realmReusableOtpCode", &["\"false\""]),
-    ("frontendUrl", EMPTY),
     ("acr.uri.map", &["\"\"", "\"{}\""]),
     (
         "client-policies.profiles",
@@ -471,6 +470,44 @@ fn accepted_verification_uri(raw: &str) -> bool {
         None => return false,
     };
     url.scheme() == "https" || (url.scheme() == "http" && loopback)
+}
+
+const FRONTEND_URL: &str = "attributes.frontendUrl: an https URL, or http on a loopback host, with a host and no userinfo, query, or fragment";
+
+/// The realm attribute `frontendUrl` when it may be the issuer base.
+/// Absent, null, or blank is none. Any other value that is not https, or
+/// http on a loopback host, with a host and no userinfo, query, or
+/// fragment, is refused. A query is refused: the issuer is an origin plus
+/// a path, not a page with parameters.
+pub fn frontend_url(
+    attributes: Option<&Map<String, Value>>,
+) -> Result<Option<String>, &'static str> {
+    let Some(value) = attributes.and_then(|given| given.get("frontendUrl")) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = value.as_str() else {
+        return Err(FRONTEND_URL);
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if !accepted_frontend_url(text) {
+        return Err(FRONTEND_URL);
+    }
+    Ok(Some(text.to_string()))
+}
+
+/// `raw` may replace the issuer base: https, or http on a loopback host,
+/// with a host and no userinfo, query, or fragment.
+fn accepted_frontend_url(raw: &str) -> bool {
+    if raw.contains('?') || !accepted_verification_uri(raw) {
+        return false;
+    }
+    matches!(url::Url::parse(raw), Ok(url) if url.query().is_none())
 }
 
 // ── lifetimes ────────────────────────────────────────────────────────────
@@ -758,6 +795,37 @@ mod tests {
     }
 
     #[test]
+    fn a_frontend_url_is_https_or_loopback_http_without_a_query() {
+        let given = |url: &str| object(json!({ "frontendUrl": url }));
+        assert_eq!(
+            frontend_url(Some(&given("https://login.example.test"))).unwrap(),
+            Some("https://login.example.test".to_string())
+        );
+        assert_eq!(
+            frontend_url(Some(&given("https://login.example.test/auth"))).unwrap(),
+            Some("https://login.example.test/auth".to_string())
+        );
+        assert_eq!(
+            frontend_url(Some(&given("http://127.0.0.1:9"))).unwrap(),
+            Some("http://127.0.0.1:9".to_string())
+        );
+        assert_eq!(
+            frontend_url(Some(&given("http://localhost"))).unwrap(),
+            Some("http://localhost".to_string())
+        );
+        assert_eq!(frontend_url(Some(&given("  "))).unwrap(), None);
+        for raw in [
+            "javascript:alert(1)",
+            "http://login.example.test",
+            "https://user:pass@login.example.test",
+            "https://login.example.test#fragment",
+            "https://login.example.test?from=realm",
+        ] {
+            assert!(frontend_url(Some(&given(raw))).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
     fn a_field_is_applied_reported_or_refused() {
         let body = object(json!({
             "realm": "acme", "verifyEmail": true, "loginTheme": null, "browserFlow": "browser",
@@ -779,7 +847,6 @@ mod tests {
             reported,
             [
                 "attributes._browser_header.xFrameOptions",
-                "attributes.frontendUrl",
                 "attributes.ssoSessionMaxLifespan",
                 "browserFlow",
                 "loginTheme",

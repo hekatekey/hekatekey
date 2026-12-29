@@ -525,8 +525,11 @@ pub(crate) async fn token_config(
         None => auth.global_settings().await?,
     };
     Ok(settings.issuer.as_deref().map(|issuer| {
+        // `Realm::load` already folded an accepted `frontendUrl` into
+        // `realm.issuer`. Recomputing from the deployment issuer would
+        // publish discovery and access tokens on a different host.
         let issuer = match &realm {
-            Some(realm) => realm.issuer_under(issuer),
+            Some(realm) => realm.issuer.clone(),
             None => issuer.to_string(),
         };
         TokenConfig::new(&issuer).with_settings(settings.tokens.clone())

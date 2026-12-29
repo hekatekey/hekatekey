@@ -260,7 +260,7 @@ async fn a_field_without_effect_is_reported_and_an_unknown_one_refused() {
             "attributes": { "frontendUrl": "https://id.acme.test", "team": "identity" }
         }))
         .await;
-    let expected = Some("registrationAllowed, loginTheme, attributes.frontendUrl");
+    let expected = Some("registrationAllowed, loginTheme");
     assert_eq!(set.header(WITHOUT_EFFECT).as_deref(), expected);
     let shown = world.admin(Method::GET, "", Value::Null).await;
     assert_eq!(shown.header(WITHOUT_EFFECT).as_deref(), expected);
