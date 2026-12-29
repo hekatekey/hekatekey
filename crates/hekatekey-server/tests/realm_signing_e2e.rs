@@ -1,13 +1,12 @@
 //! Per-realm signing algorithm overrides over real HTTP (issue #32):
-//! one realm can choose RS256, ES256 or PS256 (through Hekatekey's
-//! organization settings API or Keycloak's `defaultSignatureAlgorithm`)
-//! while other realms on the same deployment keep ML-DSA-65.
+//! a realm chooses ML-DSA-65 or ML-DSA-87 (through Hekatekey's organization
+//! settings API or Keycloak's `defaultSignatureAlgorithm`). RS256, ES256
+//! and PS256 are refused. A realm that sets nothing stays on ML-DSA-65.
 //!
 //! Covers access tokens, ID tokens, Keycloak wrapped refresh tokens, JWT
 //! introspection, JARM, discovery metadata, JWKS key ordering, realm
-//! `public_key` (active RS256 SPKI DER, as in Keycloak's PublicRealmResource),
-//! operator authorization, Terraform drift safety, and reverting to the
-//! deployment default.
+//! `public_key` (the published RS256 SPKI DER, as in Keycloak's
+//! PublicRealmResource), operator authorization, and Terraform drift safety.
 //!
 //! Skipped without `HEKATEKEY_TEST_DATABASE_URL`.
 
@@ -18,7 +17,6 @@ use testing::scim::send;
 use testing::{database, spawn, App};
 
 const REDIRECT: &str = "https://app.example.test/callback";
-const CLIENT_SECRET: &str = "realm-signing-secret-0123456789abcdef012345";
 
 fn realm_url(app: &App, realm: &str) -> String {
     app.url(&format!("/realms/{realm}"))
@@ -170,7 +168,7 @@ async fn introspect_jwt_in_realm(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn realms_choose_classical_signing_independently_while_others_keep_ml_dsa() {
+async fn realms_sign_only_with_ml_dsa() {
     let Some(db) = database("realm_signing_multi").await else {
         return;
     };
@@ -181,69 +179,46 @@ async fn realms_choose_classical_signing_independently_while_others_keep_ml_dsa(
     make_operator(&app, &ops).await;
     let ops_bearer = bearer_from_session(&app, &ops).await;
 
-    // "legacy-rsa" switched via native organization settings API.
-    let rsa_user = create_org_realm(&app, "rsa@example.com", "legacy-rsa").await;
-    let set_rsa = send(
-        ops.api
-            .put(app.url(&format!("/admin/organizations/{}/settings", rsa_user.org)))
-            .json(&json!({ "signingAlgorithm": "RS256" })),
-    )
-    .await;
-    assert_eq!(set_rsa.status, 200, "{}", set_rsa.text);
-    assert_eq!(set_rsa.body["overrides"]["signingAlgorithm"], "RS256");
-
-    // "legacy-ec" switched via Keycloak Admin API `defaultSignatureAlgorithm`.
-    let ec_user = create_org_realm(&app, "ec@example.com", "legacy-ec").await;
-    let set_ec = send(
-        ops_bearer
-            .put(app.url("/admin/realms/legacy-ec"))
-            .json(&json!({ "defaultSignatureAlgorithm": "ES256" })),
-    )
-    .await;
-    assert_eq!(set_ec.status, 204, "{}", set_ec.text);
-
-    // "legacy-pss" created via Keycloak Admin API with `defaultSignatureAlgorithm: PS256`.
-    let create_pss = send(ops_bearer.post(app.url("/admin/realms")).json(&json!({
-        "realm": "legacy-pss",
-        "displayName": "Legacy PSS",
+    let other = create_org_realm(&app, "other@example.com", "other").await;
+    for classical in ["RS256", "ES256", "PS256"] {
+        let refused = send(
+            ops.api
+                .put(app.url(&format!("/admin/organizations/{}/settings", other.org)))
+                .json(&json!({ "signingAlgorithm": classical })),
+        )
+        .await;
+        assert_eq!(refused.status, 400, "{classical}: {}", refused.text);
+        let refused = send(
+            ops_bearer
+                .put(app.url("/admin/realms/other"))
+                .json(&json!({ "defaultSignatureAlgorithm": classical })),
+        )
+        .await;
+        assert_eq!(refused.status, 400, "{classical}: {}", refused.text);
+    }
+    let create_classical = send(ops_bearer.post(app.url("/admin/realms")).json(&json!({
+        "realm": "classical-realm",
         "defaultSignatureAlgorithm": "PS256"
     })))
     .await;
-    assert_eq!(create_pss.status, 201, "{}", create_pss.text);
-    let create_pss_user = send(
-        ops_bearer
-            .post(app.url("/admin/realms/legacy-pss/users"))
-            .json(&json!({
-                "username": "pss@example.com",
-                "email": "pss@example.com",
-                "enabled": true,
-                "emailVerified": true,
-                "credentials": [{ "type": "password", "value": PASSWORD, "temporary": false }]
-            })),
-    )
-    .await;
-    assert_eq!(create_pss_user.status, 201, "{}", create_pss_user.text);
-    let create_pss_client = send(
-        ops_bearer
-            .post(app.url("/admin/realms/legacy-pss/clients"))
-            .json(&json!({
-                "clientId": "pss-app",
-                "redirectUris": [REDIRECT],
-                "standardFlowEnabled": true,
-                "secret": CLIENT_SECRET
-            })),
-    )
-    .await;
-    assert_eq!(create_pss_client.status, 201, "{}", create_pss_client.text);
+    assert_eq!(create_classical.status, 400, "{}", create_classical.text);
+    let orphan = send(ops_bearer.get(app.url("/admin/realms/classical-realm"))).await;
+    assert_eq!(orphan.status, 404, "{}", orphan.text);
 
-    // Register clients AFTER realm settings are applied so default
-    // `id_token_signed_response_alg` picks up each realm's algorithm.
+    let set_pq = send(
+        ops.api
+            .put(app.url(&format!("/admin/organizations/{}/settings", other.org)))
+            .json(&json!({ "signingAlgorithm": "ML-DSA-87" })),
+    )
+    .await;
+    assert_eq!(set_pq.status, 200, "{}", set_pq.text);
+    assert_eq!(set_pq.body["overrides"]["signingAlgorithm"], "ML-DSA-87");
+
+    // Register clients after the override so the default response algorithm
+    // is the realm's.
     let (modern_cid, modern_sec) = register(&app, &ops, web_client(REDIRECT)).await;
-    let (rsa_cid, rsa_sec) = register(&app, &rsa_user, web_client(REDIRECT)).await;
-    let (ec_cid, ec_sec) = register(&app, &ec_user, web_client(REDIRECT)).await;
+    let (other_cid, other_sec) = register(&app, &other, web_client(REDIRECT)).await;
 
-    // Verify Admin API representation: omitted on modern (Terraform zero-drift),
-    // populated on the three realms with overrides.
     let modern_repr = send(ops_bearer.get(app.url("/admin/realms/modern"))).await;
     assert_eq!(modern_repr.status, 200, "{}", modern_repr.text);
     assert!(
@@ -251,15 +226,9 @@ async fn realms_choose_classical_signing_independently_while_others_keep_ml_dsa(
         "default realm omits defaultSignatureAlgorithm to avoid Terraform drift: {}",
         modern_repr.body
     );
-    for (realm, expected) in [
-        ("legacy-rsa", "RS256"),
-        ("legacy-ec", "ES256"),
-        ("legacy-pss", "PS256"),
-    ] {
-        let repr = send(ops_bearer.get(app.url(&format!("/admin/realms/{realm}")))).await;
-        assert_eq!(repr.status, 200, "{}", repr.text);
-        assert_eq!(repr.body["defaultSignatureAlgorithm"], expected, "{realm}");
-    }
+    let other_repr = send(ops_bearer.get(app.url("/admin/realms/other"))).await;
+    assert_eq!(other_repr.status, 200, "{}", other_repr.text);
+    assert_eq!(other_repr.body["defaultSignatureAlgorithm"], "ML-DSA-87");
 
     let cases = [
         (
@@ -270,30 +239,15 @@ async fn realms_choose_classical_signing_independently_while_others_keep_ml_dsa(
             "ML-DSA-65",
         ),
         (
-            "legacy-rsa",
-            "rsa@example.com",
-            rsa_cid.as_str(),
-            rsa_sec.as_deref().unwrap(),
-            "RS256",
-        ),
-        (
-            "legacy-ec",
-            "ec@example.com",
-            ec_cid.as_str(),
-            ec_sec.as_deref().unwrap(),
-            "ES256",
-        ),
-        (
-            "legacy-pss",
-            "pss@example.com",
-            "pss-app",
-            CLIENT_SECRET,
-            "PS256",
+            "other",
+            "other@example.com",
+            other_cid.as_str(),
+            other_sec.as_deref().unwrap(),
+            "ML-DSA-87",
         ),
     ];
 
     let mut public_keys = std::collections::HashMap::new();
-    let mut rsa_access_token = String::new();
 
     for (realm, email, cid, secret, expected_alg) in cases {
         let base = realm_url(&app, realm);
@@ -393,49 +347,12 @@ async fn realms_choose_classical_signing_independently_while_others_keep_ml_dsa(
         let (jarm_hdr, jarm_claims) = verify_against_realm_jwks(&app, realm, &jarm_jwt).await;
         assert_eq!(jarm_hdr["alg"], expected_alg, "{realm} JARM alg");
         assert!(jarm_claims["code"].is_string());
-
-        if realm == "legacy-rsa" {
-            rsa_access_token = access.to_string();
-        }
     }
 
-    // Every realm publishes the same active RS256 SPKI DER in `public_key`
-    // (Keycloak's `PublicRealmResource` always returns the active RS256 key).
-    assert_eq!(public_keys["modern"], public_keys["legacy-rsa"]);
-    assert_eq!(public_keys["legacy-ec"], public_keys["legacy-rsa"]);
-    assert_eq!(public_keys["legacy-pss"], public_keys["legacy-rsa"]);
-
-    // Removing the organization's overrides reverts legacy-rsa to ML-DSA-65
-    // without invalidating previously minted RS256 tokens.
-    let reset = send(
-        ops.api
-            .delete(app.url(&format!("/admin/organizations/{}/settings", rsa_user.org))),
-    )
-    .await;
-    assert_eq!(reset.status, 204, "{}", reset.text);
-
-    let still_valid = reqwest::Client::new()
-        .get(format!(
-            "{}/protocol/openid-connect/userinfo",
-            realm_url(&app, "legacy-rsa")
-        ))
-        .bearer_auth(&rsa_access_token)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        still_valid.status().as_u16(),
-        200,
-        "RS256 token minted before reverting stays valid"
-    );
-
-    let after_reset = send(rsa_user.api.post(app.url("/auth/token"))).await;
-    assert_eq!(after_reset.status, 200, "{}", after_reset.text);
-    let (hdr, _) = decode_jwt(after_reset.body["access_token"].as_str().unwrap());
-    assert_eq!(hdr["alg"], "ML-DSA-65");
-
-    let repr = send(ops_bearer.get(app.url("/admin/realms/legacy-rsa"))).await;
-    assert!(repr.body.get("defaultSignatureAlgorithm").is_none());
+    // Every realm publishes the same RS256 SPKI DER in `public_key`
+    // (Keycloak's `PublicRealmResource` always returns that key). Signing
+    // stays on ML-DSA.
+    assert_eq!(public_keys["modern"], public_keys["other"]);
 
     db.cleanup().await;
 }
@@ -454,19 +371,31 @@ async fn split_signing_overrides_and_realm_admin_restrictions() {
     let tenant = create_org_realm(&app, "owner@example.com", "acme").await;
     let tenant_bearer = bearer_from_session(&app, &tenant).await;
 
-    // Split override: RS256 access tokens, ES256 signed responses.
+    for classical in ["RS256", "ES256", "PS256"] {
+        let refused = send(
+            ops.api
+                .put(app.url(&format!("/admin/organizations/{}/settings", tenant.org)))
+                .json(&json!({
+                    "signingAlgorithm": classical,
+                    "responseSigningAlgorithm": classical
+                })),
+        )
+        .await;
+        assert_eq!(refused.status, 400, "{classical}: {}", refused.text);
+    }
+
+    // Split override: ML-DSA-87 access tokens, ML-DSA-65 signed responses.
     let split = send(
         ops.api
             .put(app.url(&format!("/admin/organizations/{}/settings", tenant.org)))
             .json(&json!({
-                "signingAlgorithm": "RS256",
-                "responseSigningAlgorithm": "ES256"
+                "signingAlgorithm": "ML-DSA-87",
+                "responseSigningAlgorithm": "ML-DSA-65"
             })),
     )
     .await;
     assert_eq!(split.status, 200, "{}", split.text);
 
-    // JWKS orders RS256 first and ES256 second.
     let certs: Value = reqwest::get(format!(
         "{}/protocol/openid-connect/certs",
         realm_url(&app, "acme")
@@ -476,8 +405,8 @@ async fn split_signing_overrides_and_realm_admin_restrictions() {
     .json()
     .await
     .unwrap();
-    assert_eq!(certs["keys"][0]["alg"], "RS256");
-    assert_eq!(certs["keys"][1]["alg"], "ES256");
+    assert_eq!(certs["keys"][0]["alg"], "ML-DSA-87");
+    assert_eq!(certs["keys"][1]["alg"], "ML-DSA-65");
 
     let (cid, sec) = register(&app, &tenant, web_client(REDIRECT)).await;
     let secret = sec.as_deref().unwrap();
@@ -486,8 +415,8 @@ async fn split_signing_overrides_and_realm_admin_restrictions() {
         verify_against_realm_jwks(&app, "acme", tokens["access_token"].as_str().unwrap()).await;
     let (id_hdr, _) =
         verify_against_realm_jwks(&app, "acme", tokens["id_token"].as_str().unwrap()).await;
-    assert_eq!(at_hdr["alg"], "RS256");
-    assert_eq!(id_hdr["alg"], "ES256");
+    assert_eq!(at_hdr["alg"], "ML-DSA-87");
+    assert_eq!(id_hdr["alg"], "ML-DSA-65");
 
     let introspect_jwt = introspect_jwt_in_realm(
         &app,
@@ -498,17 +427,17 @@ async fn split_signing_overrides_and_realm_admin_restrictions() {
     )
     .await;
     let (int_hdr, _) = verify_against_realm_jwks(&app, "acme", &introspect_jwt).await;
-    assert_eq!(int_hdr["alg"], "ES256");
+    assert_eq!(int_hdr["alg"], "ML-DSA-65");
 
     let jarm_jwt = jarm_in_realm(&app, "acme", &tenant.email, &cid).await;
     let (jarm_hdr, _) = verify_against_realm_jwks(&app, "acme", &jarm_jwt).await;
-    assert_eq!(jarm_hdr["alg"], "ES256");
+    assert_eq!(jarm_hdr["alg"], "ML-DSA-65");
 
     // A realm owner (non-operator) cannot change `defaultSignatureAlgorithm`.
     let denied = send(
         tenant_bearer
             .put(app.url("/admin/realms/acme"))
-            .json(&json!({ "defaultSignatureAlgorithm": "PS256" })),
+            .json(&json!({ "defaultSignatureAlgorithm": "ML-DSA-65" })),
     )
     .await;
     assert_eq!(denied.status, 403, "{}", denied.text);
@@ -518,7 +447,7 @@ async fn split_signing_overrides_and_realm_admin_restrictions() {
     let mut repr = send(tenant_bearer.get(app.url("/admin/realms/acme")))
         .await
         .body;
-    assert_eq!(repr["defaultSignatureAlgorithm"], "RS256");
+    assert_eq!(repr["defaultSignatureAlgorithm"], "ML-DSA-87");
     repr["displayName"] = json!("Acme Renamed");
     let unchanged = send(tenant_bearer.put(app.url("/admin/realms/acme")).json(&repr)).await;
     assert_eq!(unchanged.status, 204, "{}", unchanged.text);
@@ -529,7 +458,7 @@ async fn split_signing_overrides_and_realm_admin_restrictions() {
     .await;
     assert_eq!(
         org_settings.body["overrides"]["responseSigningAlgorithm"],
-        "ES256"
+        "ML-DSA-65"
     );
 
     // Empty string is treated as omitted (Terraform unset).
@@ -563,7 +492,7 @@ async fn split_signing_overrides_and_realm_admin_restrictions() {
     // `/admin/realms/{realm}/keys` lists the realm's active signing algorithm.
     let keys = send(ops_bearer.get(app.url("/admin/realms/acme/keys"))).await;
     assert_eq!(keys.status, 200, "{}", keys.text);
-    assert!(keys.body["active"]["RS256"].is_string());
+    assert!(keys.body["active"]["ML-DSA-87"].is_string());
 
     db.cleanup().await;
 }

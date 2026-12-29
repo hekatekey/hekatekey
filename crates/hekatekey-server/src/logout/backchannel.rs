@@ -218,32 +218,20 @@ async fn signed_logout_token(
         return Ok(None);
     };
     let subjects = state.oauth.subject_resolver().await?;
-    // §2.6: signed like the RP's ID tokens (its registered algorithm, else
-    // the deployment's response default, ML-DSA-65 unless changed; PS256 or
-    // ES256 for a FAPI client), never `none`.
+    // §2.6: signed like the RP's ID tokens. ML-DSA-65 or ML-DSA-87 only.
     let registered = client
         .metadata
         .id_token_signed_response_alg
         .as_deref()
         .and_then(SigningAlgorithm::parse);
-    let alg = if crate::fapi::profile_for_org(state, &client, Some(logout.org_id))
+    let effective = state
+        .org_settings(client.org_id.unwrap_or(logout.org_id))
         .await
-        .map_err(|e| Error::Internal(format!("FAPI profile: {e:?}")))?
-        .is_fapi()
-    {
-        crate::fapi::fapi_signing_algorithm(registered)
-    } else {
-        match registered {
-            Some(alg) => alg,
-            None => {
-                let effective = state
-                    .org_settings(client.org_id.unwrap_or(logout.org_id))
-                    .await
-                    .map_err(|e| Error::Internal(format!("settings: {e:?}")))?;
-                effective.tokens.response_signing_algorithm
-            }
-        }
-    };
+        .map_err(|e| Error::Internal(format!("settings: {e:?}")))?;
+    let alg = crate::fapi::fapi_signing_algorithm(
+        registered,
+        effective.tokens.response_signing_algorithm,
+    );
     let mut claims = LogoutTokenClaims::new(
         &LogoutSubject {
             issuer: issuer.to_string(),

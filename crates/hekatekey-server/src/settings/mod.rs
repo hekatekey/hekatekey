@@ -502,23 +502,37 @@ mod tests {
         .to_string();
         assert!(bad.contains("signingAlgorithm"), "{bad}");
         assert!(bad.contains("responseSigningAlgorithm"), "{bad}");
-        assert!(parse_organization(&json!({ "signingAlgorithm": "rs256" })).is_err());
+        for classical in ["rs256", "RS256", "ES256", "PS256"] {
+            assert!(
+                parse_organization(&json!({ "signingAlgorithm": classical })).is_err(),
+                "{classical}"
+            );
+            assert!(
+                parse_organization(&json!({ "responseSigningAlgorithm": classical })).is_err(),
+                "{classical}"
+            );
+        }
+        assert!(parse_organization(&json!({ "signingAlgorithm": "ML-DSA-65" })).is_ok());
+        assert!(parse_organization(&json!({ "signingAlgorithm": "ML-DSA-87" })).is_ok());
 
-        let rsa_org = Uuid::now_v7();
+        let stored_classical = Uuid::now_v7();
         let split_org = Uuid::now_v7();
         let resp_only_org = Uuid::now_v7();
         let default_org = Uuid::now_v7();
         let snapshot = SettingsSnapshot::from_documents(
             None,
             &[
-                (rsa_org, json!({ "signingAlgorithm": "RS256" })),
+                (stored_classical, json!({ "signingAlgorithm": "RS256" })),
                 (
                     split_org,
-                    json!({ "signingAlgorithm": "ES256", "responseSigningAlgorithm": "PS256" }),
+                    json!({
+                        "signingAlgorithm": "ML-DSA-87",
+                        "responseSigningAlgorithm": "ML-DSA-65"
+                    }),
                 ),
                 (
                     resp_only_org,
-                    json!({ "responseSigningAlgorithm": "ES256" }),
+                    json!({ "responseSigningAlgorithm": "ML-DSA-87" }),
                 ),
             ],
         )
@@ -540,26 +554,29 @@ mod tests {
                 .response_signing_algorithm,
             SigningAlgorithm::MlDsa65
         );
-        // Setting signingAlgorithm alone switches both access tokens and default responses.
+        // A stored classical algorithm does not keep signing.
         assert_eq!(
-            snapshot.for_org(rsa_org).tokens.signing_algorithm,
-            SigningAlgorithm::Rs256
+            snapshot.for_org(stored_classical).tokens.signing_algorithm,
+            SigningAlgorithm::MlDsa65
         );
         assert_eq!(
-            snapshot.for_org(rsa_org).tokens.response_signing_algorithm,
-            SigningAlgorithm::Rs256
+            snapshot
+                .for_org(stored_classical)
+                .tokens
+                .response_signing_algorithm,
+            SigningAlgorithm::MlDsa65
         );
-        // Both can be chosen independently.
+        // The two post-quantum algorithms can be chosen independently.
         assert_eq!(
             snapshot.for_org(split_org).tokens.signing_algorithm,
-            SigningAlgorithm::Es256
+            SigningAlgorithm::MlDsa87
         );
         assert_eq!(
             snapshot
                 .for_org(split_org)
                 .tokens
                 .response_signing_algorithm,
-            SigningAlgorithm::Ps256
+            SigningAlgorithm::MlDsa65
         );
         // Setting only responseSigningAlgorithm keeps global access-token signing.
         assert_eq!(
@@ -571,7 +588,7 @@ mod tests {
                 .for_org(resp_only_org)
                 .tokens
                 .response_signing_algorithm,
-            SigningAlgorithm::Es256
+            SigningAlgorithm::MlDsa87
         );
     }
 }

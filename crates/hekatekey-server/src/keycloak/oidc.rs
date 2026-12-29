@@ -701,15 +701,21 @@ async fn wrap_refresh_token(
         }
     }
     // The access token's `sid` is the refresh family. Its scope does not
-    // tell: a refresh may ask for less than `offline_access`.
-    let family = access.get("sid").and_then(Value::as_str);
-    let offline = match family.and_then(|sid| Uuid::parse_str(sid).ok()) {
-        Some(family) => {
-            let status = state.tokens.refresh.family_status(family).await?;
-            status.is_some_and(|status| status.family.offline)
-        }
-        None => false,
+    // tell: a refresh may ask for less than `offline_access`. The pairwise
+    // mapper does not apply to a refresh token, so its `sub` stays the
+    // local user id even when the access token's was rewritten.
+    let family_id = access
+        .get("sid")
+        .and_then(Value::as_str)
+        .and_then(|sid| Uuid::parse_str(sid).ok());
+    let status = match family_id {
+        Some(family) => state.tokens.refresh.family_status(family).await?,
+        None => None,
     };
+    if let Some(user_id) = status.as_ref().map(|status| status.family.user_id) {
+        claims.insert("sub".into(), json!(user_id.to_string()));
+    }
+    let offline = status.is_some_and(|status| status.family.offline);
     claims.insert("typ".into(), json!(refresh_token_typ(offline)));
     claims.insert("rt".into(), json!(opaque));
     let token = state
@@ -757,14 +763,15 @@ async fn introspection_response(
         return body;
     }
     if let Some(token) = token {
-        match super::claims::introspection_claims(realm, &token.claims).await {
-            Ok(claims) => {
+        match super::claims::introspection_claims(realm, &token.claims, token.user_id).await {
+            Ok((claims, audiences)) => {
                 for name in ["auth_time", "acr", "amr"] {
                     body.remove(name);
                 }
                 for (name, value) in claims {
                     body.entry(name).or_insert(value);
                 }
+                super::claims::merge_mapped_audiences(realm, &mut body, audiences);
             }
             Err(e) => tracing::error!(error = %e, "the claims of an introspected token"),
         }
@@ -858,6 +865,7 @@ mod tests {
             name: "acme".into(),
             org_id: Uuid::nil(),
             default_audience: "https://id.example.test/realms/acme".into(),
+            issuer: "https://id.example.test/realms/acme".into(),
             api_scopes: Default::default(),
             security_headers: Default::default(),
             languages: Default::default(),

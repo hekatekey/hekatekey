@@ -15,6 +15,16 @@ use uuid::Uuid;
 
 const REDIRECT: &str = "https://app.example.test/callback";
 
+/// `aud` is absent, one string, or an array.
+fn audience_names(aud: &Value) -> Vec<&str> {
+    match aud {
+        Value::Null => Vec::new(),
+        Value::String(one) => vec![one.as_str()],
+        Value::Array(many) => many.iter().filter_map(Value::as_str).collect(),
+        other => panic!("aud: {other}"),
+    }
+}
+
 async fn realm(app: &App, email: &str, realm: &str) -> (User, String, String) {
     let user = signup(app, email, realm).await;
     let response = user
@@ -824,10 +834,7 @@ async fn the_account_api_refuses_delegated_agent_and_non_account_tokens() {
     let narrow_at = narrow_tokens["access_token"].as_str().unwrap();
     let narrow_claims = verify_with_jwks(&app, narrow_at).await;
     assert!(
-        !narrow_claims["aud"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("account")),
+        !audience_names(&narrow_claims["aud"]).contains(&"account"),
         "{narrow_claims}"
     );
     assert!(
@@ -838,7 +845,7 @@ async fn the_account_api_refuses_delegated_agent_and_non_account_tokens() {
         "{narrow_claims}"
     );
     let (status, _) = get_json(&account(&app, "acme", "/"), narrow_at).await;
-    assert_eq!(status, 403);
+    assert_eq!(status, 401);
     let update = http
         .post(account(&app, "acme", "/"))
         .bearer_auth(narrow_at)
@@ -846,7 +853,7 @@ async fn the_account_api_refuses_delegated_agent_and_non_account_tokens() {
         .send()
         .await
         .unwrap();
-    assert_eq!(update.status().as_u16(), 403);
+    assert_eq!(update.status().as_u16(), 401);
 
     // 2. A delegated user token obtained by an AI agent via RFC 8693 token
     //    exchange carries `act`, omits `account` from `aud` and
@@ -897,10 +904,7 @@ async fn the_account_api_refuses_delegated_agent_and_non_account_tokens() {
     let delegated_claims = verify_with_jwks(&app, delegated_at).await;
     assert!(delegated_claims.get("act").is_some(), "{delegated_claims}");
     assert!(
-        !delegated_claims["aud"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("account")),
+        !audience_names(&delegated_claims["aud"]).contains(&"account"),
         "{delegated_claims}"
     );
     assert!(
@@ -972,12 +976,9 @@ async fn the_account_api_honors_custom_default_audience_and_excludes_resource_to
     //    `account`, and opens the Account REST API.
     let openid_at = access_token(&app, "acme", &user, (&client_id, &secret)).await;
     let openid_claims = verify_with_jwks(&app, &openid_at).await;
-    let openid_aud = openid_claims["aud"].as_array().unwrap();
-    assert!(
-        openid_aud.contains(&json!(custom_audience)),
-        "{openid_claims}"
-    );
-    assert!(openid_aud.contains(&json!("account")), "{openid_claims}");
+    let openid_aud = audience_names(&openid_claims["aud"]);
+    assert!(!openid_aud.contains(&custom_audience), "{openid_claims}");
+    assert!(openid_aud.contains(&"account"), "{openid_claims}");
     assert!(
         openid_claims["resource_access"]["account"]["roles"]
             .as_array()
@@ -1005,15 +1006,9 @@ async fn the_account_api_honors_custom_default_audience_and_excludes_resource_to
     let resource_tokens = token(&app, "acme", (&client_id, &secret), &landing, &request).await;
     let resource_at = resource_tokens["access_token"].as_str().unwrap();
     let resource_claims = verify_with_jwks(&app, resource_at).await;
-    let resource_aud = resource_claims["aud"].as_array().unwrap();
-    assert!(
-        resource_aud.contains(&json!(other_resource)),
-        "{resource_claims}"
-    );
-    assert!(
-        !resource_aud.contains(&json!("account")),
-        "{resource_claims}"
-    );
+    let resource_aud = audience_names(&resource_claims["aud"]);
+    assert!(resource_aud.contains(&other_resource), "{resource_claims}");
+    assert!(!resource_aud.contains(&"account"), "{resource_claims}");
     assert!(
         resource_claims
             .get("resource_access")

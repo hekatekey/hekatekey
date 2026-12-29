@@ -160,7 +160,8 @@ pub struct MayAct {
 }
 
 /// `aud` may be one string or an array (RFC 7519 §4.1.3); this crate mints
-/// the single-string form and accepts both.
+/// the single-string form and accepts both. An empty audience is omitted
+/// from the token: Keycloak leaves `aud` out when no audience mapper adds one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Audience {
@@ -168,7 +169,20 @@ pub enum Audience {
     Many(Vec<String>),
 }
 
+impl Default for Audience {
+    fn default() -> Self {
+        Audience::Many(Vec::new())
+    }
+}
+
 impl Audience {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Audience::One(aud) => aud.is_empty(),
+            Audience::Many(auds) => auds.is_empty(),
+        }
+    }
+
     pub fn contains(&self, wanted: &str) -> bool {
         match self {
             Audience::One(aud) => aud == wanted,
@@ -186,18 +200,18 @@ impl Audience {
         }
     }
 
-    /// Whether this audience is for the deployment as a whole: it contains
-    /// `default_audience` and any other entry is only a Keycloak
-    /// compatibility audience (`azp` or `"account"` when `azp` is present).
+    /// Whether this audience is for the deployment as a whole: every entry is
+    /// the default audience, the issuing client (`azp`), or `"account"`.
+    /// Naming none of them is the same. Keycloak omits the issuer from
+    /// `aud`; a realm token that names no other resource is still for the realm.
     pub fn is_general(&self, default_audience: &str, azp: Option<&str>) -> bool {
         let compat = |aud: &str| {
             aud == default_audience || azp.is_some_and(|client| aud == client || aud == "account")
         };
-        self.contains(default_audience)
-            && match self {
-                Audience::One(aud) => compat(aud),
-                Audience::Many(auds) => auds.iter().all(|aud| compat(aud)),
-            }
+        match self {
+            Audience::One(aud) => aud.is_empty() || compat(aud),
+            Audience::Many(auds) => auds.iter().all(|aud| compat(aud)),
+        }
     }
 }
 
@@ -211,6 +225,8 @@ pub struct AccessTokenClaims {
     pub iss: String,
     /// The user id or client id (see [`Self::kind`]), as a UUID string.
     pub sub: String,
+    /// Absent when no audience was granted. A missing claim reads back as empty.
+    #[serde(default, skip_serializing_if = "Audience::is_empty")]
     pub aud: Audience,
     pub exp: i64,
     pub iat: i64,
@@ -567,6 +583,8 @@ pub struct VerifyOptions {
     pub audience: String,
     pub leeway: Duration,
     pub now: DateTime<Utc>,
+    /// Accept the token whatever `aud` it carries, including none.
+    pub skip_audience: bool,
 }
 
 impl VerifyOptions {
@@ -576,6 +594,7 @@ impl VerifyOptions {
             audience: audience.into(),
             leeway: Duration::seconds(DEFAULT_LEEWAY_SECONDS),
             now: Utc::now(),
+            skip_audience: false,
         }
     }
 }
@@ -610,7 +629,7 @@ pub fn verify_access_token(
     if claims.iss != options.issuer {
         return Err(TokenError::WrongIssuer);
     }
-    if !claims.aud.contains(&options.audience) {
+    if !options.skip_audience && !claims.aud.contains(&options.audience) {
         return Err(TokenError::WrongAudience);
     }
     let now = options.now.timestamp();

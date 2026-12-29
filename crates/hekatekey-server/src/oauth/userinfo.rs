@@ -26,7 +26,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hekatekey_identity::oidc::{claims_for, wants_organizations, ClaimsRequest, ORGANIZATIONS};
-use hekatekey_identity::protocol_mapper::SignIn;
+use hekatekey_identity::protocol_mapper::{is_session_note, SignIn};
 use hekatekey_identity::token::{TokenSubjectKind, FIRST_PARTY_CLIENT_ID};
 use serde_json::{json, Map, Value};
 
@@ -338,7 +338,12 @@ async fn answer(
             Some("openid"),
         );
     }
-    let Some(user_id) = claims.subject_uuid() else {
+    let user_id = if claims.kind == TokenSubjectKind::User {
+        resolved.family.as_ref().map(|family| family.user_id)
+    } else {
+        claims.subject_uuid()
+    };
+    let Some(user_id) = user_id else {
         return invalid_token();
     };
     let client = match crate::clients::lookup_client(state, &claims.client_id, None).await {
@@ -354,7 +359,8 @@ async fn answer(
         body.insert("sub".into(), json!(claims.sub));
         if let Some(realm) = &realm {
             let sign_in = SignIn::default();
-            if let Err(e) = extend_userinfo(realm, claims, sign_in, &mut body).await {
+            if let Err(e) = extend_userinfo(realm, claims, Some(user_id), sign_in, &mut body).await
+            {
                 return crate::internal_error("UserInfo claims", e).into_response();
             }
         }
@@ -392,10 +398,26 @@ async fn answer(
                 acr: claims.acr.clone(),
                 amr: claims.amr.clone(),
                 session_id: context.and_then(|context| context.sid.clone()),
+                nonce: context.and_then(|context| context.nonce.clone()),
                 claims_request: context.and_then(|context| context.claims.clone()),
-                ..SignIn::default()
+                notes: {
+                    let mut notes = context
+                        .map(|context| context.notes.clone())
+                        .unwrap_or_default();
+                    for (name, value) in &claims.extra {
+                        if is_session_note(name) {
+                            if let Some(text) = value.as_str() {
+                                notes
+                                    .entry(name.clone())
+                                    .or_insert_with(|| text.to_string());
+                            }
+                        }
+                    }
+                    notes
+                },
             };
-            if let Err(e) = extend_userinfo(realm, claims, sign_in, &mut body).await {
+            if let Err(e) = extend_userinfo(realm, claims, Some(user_id), sign_in, &mut body).await
+            {
                 return crate::internal_error("UserInfo claims", e).into_response();
             }
         }
@@ -420,21 +442,24 @@ async fn render(
     org_id: uuid::Uuid,
     mut body: Map<String, Value>,
 ) -> Response {
-    let mut signed = client
+    let registered = client
         .metadata
         .userinfo_signed_response_alg
         .as_deref()
         .and_then(hekatekey_identity::signing_key::SigningAlgorithm::parse);
-    // FAPI 2.0 §5.4.1: a FAPI client's signed UserInfo uses PS256 or ES256.
-    if signed.is_some() {
-        match crate::fapi::profile_for_org(state, client, Some(org_id)).await {
-            Ok(profile) if profile.is_fapi() => {
-                signed = Some(crate::fapi::fapi_signing_algorithm(signed))
-            }
-            Ok(_) => {}
+    // Signed only when the client asked for it. A stored classical name
+    // does not sign: the response uses the realm's post-quantum default.
+    let signed = if registered.is_some() {
+        match state.org_settings(org_id).await {
+            Ok(settings) => Some(crate::fapi::fapi_signing_algorithm(
+                registered,
+                settings.tokens.response_signing_algorithm,
+            )),
             Err(e) => return e.into_response(),
         }
-    }
+    } else {
+        None
+    };
     let mut response = match signed {
         Some(alg) => {
             let audience = match crate::keycloak::client_ids::published(&client.client_id).await {

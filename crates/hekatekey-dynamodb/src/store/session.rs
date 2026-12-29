@@ -10,6 +10,8 @@
 //! is required of the organization, on which every sign-in would contend: it is
 //! read again afterwards, and a session it no longer allows is taken back.
 
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use futures_util::{stream, StreamExt, TryStreamExt};
@@ -96,6 +98,11 @@ pub(crate) fn resolve(
         idle_expires_at: item.opt_time("idle_expires_at")?,
         remember_me: item.flag("remember_me")?,
         proved_at: item.time("proved_at")?,
+        notes: match item.opt_json("notes")? {
+            Some(value) => serde_json::from_value(value)
+                .map_err(|e| Error::Internal(format!("session notes: {e}")))?,
+            None => BTreeMap::new(),
+        },
     }))
 }
 
@@ -470,6 +477,24 @@ impl SessionStore for DynamoSessionStore {
             }
         }
         Err(lost_race("session"))
+    }
+
+    async fn set_session_notes(
+        &self,
+        session_id: Uuid,
+        notes: &BTreeMap<String, String>,
+    ) -> Result<(), Error> {
+        let stored = serde_json::to_string(notes)
+            .map_err(|e| Error::Internal(format!("session notes: {e}")))?;
+        self.table
+            .update(
+                session_key(session_id),
+                Expr::new("SET notes = :notes").value(":notes", stored),
+                Some(Expr::exists()),
+            )
+            .await?
+            .map(|_| ())
+            .ok_or_else(|| no_session(session_id))
     }
 
     async fn list_active_sessions_for_user(&self, user_id: Uuid) -> Result<Vec<Session>, Error> {

@@ -171,6 +171,245 @@ pub fn acr_level(acr: &str) -> Option<usize> {
     ACR_VALUES.iter().position(|value| *value == acr)
 }
 
+/// The level of authentication an `amr` reached: `2` when it contains `mfa`,
+/// otherwise `1`.
+pub fn loa_of_amr(amr: &[String]) -> i32 {
+    if amr.iter().any(|method| method == "mfa") {
+        2
+    } else {
+        1
+    }
+}
+
+/// Keycloak's `acr.loa.map` (`AcrUtils.parseAcrLoaMap`): a JSON object of
+/// names to integers, in the order the text names them. An empty string,
+/// invalid JSON, a non-object, or any value that is not an integer drops
+/// the whole map. Duplicate keys keep the first position and the last value.
+pub fn parse_acr_loa_map(raw: Option<&str>) -> Vec<(String, i32)> {
+    let Some(raw) = raw.filter(|text| !text.is_empty()) else {
+        return Vec::new();
+    };
+    let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let mut values = Vec::with_capacity(parsed.len());
+    for (key, value) in &parsed {
+        let Some(loa) = value.as_i64().and_then(|loa| i32::try_from(loa).ok()) else {
+            return Vec::new();
+        };
+        values.push((key.clone(), loa));
+    }
+    if values.is_empty() {
+        return Vec::new();
+    }
+    let by_name: BTreeMap<&str, i32> = values
+        .iter()
+        .map(|(key, loa)| (key.as_str(), *loa))
+        .collect();
+    let mut out = Vec::with_capacity(values.len());
+    if let Some(order) = json_object_keys(raw) {
+        for key in order {
+            if let Some(loa) = by_name.get(key.as_str()).copied() {
+                out.push((key, loa));
+            }
+        }
+    }
+    if out.len() != values.len() {
+        for (key, loa) in values {
+            if !out.iter().any(|(name, _)| name == &key) {
+                out.push((key, loa));
+            }
+        }
+    }
+    out
+}
+
+/// The client's map when it has any entry, otherwise the realm's
+/// (`AcrUtils.getAcrLoaMap`).
+pub fn effective_acr_loa_map(
+    client: &[(String, i32)],
+    realm: &[(String, i32)],
+) -> Vec<(String, i32)> {
+    if client.is_empty() {
+        realm.to_vec()
+    } else {
+        client.to_vec()
+    }
+}
+
+/// The level `acr` names: its map entry, or `Integer.parseInt` (no trim;
+/// `01` and `+1` parse, ` 1` does not).
+pub fn loa_of_acr(acr: &str, map: &[(String, i32)]) -> Option<i32> {
+    map.iter()
+        .find(|(name, _)| name == acr)
+        .map(|(_, loa)| *loa)
+        .or_else(|| acr.parse().ok())
+}
+
+/// Keycloak's `mapLoaToAcr`. `None` when the map or `requested` is empty.
+/// Otherwise the requested name whose level is the highest that `loa` still
+/// reaches. Equal levels keep the earlier name. A name missing from the map
+/// is read as an integer; anything else is skipped.
+pub fn map_loa_to_acr(loa: i32, map: &[(String, i32)], requested: &[String]) -> Option<String> {
+    if map.is_empty() || requested.is_empty() {
+        return None;
+    }
+    let mut chosen: Option<(&str, i32)> = None;
+    for acr_value in requested {
+        let Some(mapped) = loa_of_acr(acr_value, map) else {
+            continue;
+        };
+        let max_loa = chosen.map(|(_, level)| level).unwrap_or(-1);
+        if mapped > max_loa && loa >= mapped {
+            chosen = Some((acr_value, mapped));
+        }
+    }
+    chosen.map(|(name, _)| name.to_string())
+}
+
+/// The `acr` claim to issue. With no map this stays [`ACR_TWO_FACTOR`] or
+/// [`ACR_ONE_FACTOR`], so a deployment that never set a map keeps the URN
+/// existing clients and FAPI already check. With a map: the essential names,
+/// then the requested names, then every map key, then the level as text
+/// (`AcrProtocolMapper.getAcr`, without `enforceMinimumAcr`).
+pub fn issued_acr(
+    loa: i32,
+    map: &[(String, i32)],
+    essential: &[String],
+    requested: &[String],
+) -> String {
+    if map.is_empty() {
+        return (if loa >= 2 {
+            ACR_TWO_FACTOR
+        } else {
+            ACR_ONE_FACTOR
+        })
+        .to_string();
+    }
+    if let Some(acr) = map_loa_to_acr(loa, map, essential) {
+        return acr;
+    }
+    if let Some(acr) = map_loa_to_acr(loa, map, requested) {
+        return acr;
+    }
+    let keys: Vec<String> = map.iter().map(|(name, _)| name.clone()).collect();
+    map_loa_to_acr(loa, map, &keys).unwrap_or_else(|| loa.to_string())
+}
+
+/// Whether an essential `acr` was reached. An empty `essential` list always
+/// passes. With no map the achieved URN has to be one of the names, which is
+/// what FAPI checks. With a map, the names have to resolve to a level the
+/// sign-in reached.
+pub fn essential_acr_met(
+    loa: i32,
+    map: &[(String, i32)],
+    essential: &[String],
+    achieved_urn: &str,
+) -> bool {
+    if essential.is_empty() {
+        return true;
+    }
+    if map.is_empty() {
+        return essential.iter().any(|value| value == achieved_urn);
+    }
+    map_loa_to_acr(loa, map, essential).is_some()
+}
+
+/// Whether every requested name asks for a second factor: the two-factor URN,
+/// or a level (from the map, or parsed as an integer) of 2 or more. An
+/// unknown name does not.
+pub fn acr_values_want_two_factor(values: &[String], map: &[(String, i32)]) -> bool {
+    !values.is_empty()
+        && values.iter().all(|value| {
+            value == ACR_TWO_FACTOR || loa_of_acr(value, map).is_some_and(|level| level >= 2)
+        })
+}
+
+/// Keys of a JSON object, first occurrence, in the order the text writes them.
+/// `serde_json`'s map is sorted, and the workspace keeps `preserve_order` off.
+fn json_object_keys(raw: &str) -> Option<Vec<String>> {
+    let bytes = raw.as_bytes();
+    let mut i = skip_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    let mut keys = Vec::new();
+    loop {
+        i = skip_ws(bytes, i);
+        if bytes.get(i) == Some(&b'}') {
+            let end = skip_ws(bytes, i + 1);
+            return (end == bytes.len()).then_some(keys);
+        }
+        if !keys.is_empty() {
+            if bytes.get(i) != Some(&b',') {
+                return None;
+            }
+            i = skip_ws(bytes, i + 1);
+        }
+        let (key, next) = parse_json_string(bytes, i)?;
+        i = skip_ws(bytes, next);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        i = skip_ws(bytes, i + 1);
+        let mut stream = serde_json::Deserializer::from_slice(&bytes[i..]).into_iter::<Value>();
+        match stream.next() {
+            Some(Ok(_)) => i += stream.byte_offset(),
+            _ => return None,
+        }
+        if !keys.iter().any(|seen| seen == &key) {
+            keys.push(key);
+        }
+    }
+}
+
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn parse_json_string(bytes: &[u8], i: usize) -> Option<(String, usize)> {
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    let mut i = i + 1;
+    let mut out = String::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Some((out, i + 1)),
+            b'\\' => {
+                i += 1;
+                match *bytes.get(i)? {
+                    b'"' | b'\\' | b'/' => out.push(bytes[i] as char),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000c}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let hex = std::str::from_utf8(bytes.get(i + 1..i + 5)?).ok()?;
+                        let code = u32::from_str_radix(hex, 16).ok()?;
+                        out.push(char::from_u32(code)?);
+                        i += 4;
+                    }
+                    _ => return None,
+                }
+                i += 1;
+            }
+            _ => {
+                let rest = std::str::from_utf8(bytes.get(i..)?).ok()?;
+                let ch = rest.chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
 /// `at_hash` / `c_hash` / `rt_hash` (§3.1.3.6, §3.3.2.11): base64url of
 /// the left half of the hash of the ASCII value, the hash being the one the
 /// ID token's `alg` uses. SHA-256 for ES256, RS256 and PS256. ML-DSA signs
@@ -730,6 +969,72 @@ mod tests {
         assert_eq!(acr_for(&amr_for(Some("totp"))), ACR_TWO_FACTOR);
         assert!(acr_level(ACR_TWO_FACTOR) > acr_level(ACR_ONE_FACTOR));
         assert_eq!(acr_level("urn:other"), None);
+    }
+
+    #[test]
+    fn an_acr_loa_map_keeps_json_order_and_drops_a_bad_value() {
+        let tied = parse_acr_loa_map(Some(r#"{"b":1,"a":1}"#));
+        assert_eq!(tied, vec![("b".to_string(), 1), ("a".to_string(), 1)]);
+        assert_eq!(issued_acr(1, &tied, &[], &[]), "b");
+        let spaced = parse_acr_loa_map(Some("{\"b\": 1, \"a\": 1}"));
+        assert_eq!(spaced, tied);
+        let replaced = parse_acr_loa_map(Some(r#"{"b":1,"b":2}"#));
+        assert_eq!(replaced, vec![("b".to_string(), 2)]);
+
+        assert!(parse_acr_loa_map(Some(r#"{"silver":1,"gold":1.5}"#)).is_empty());
+        assert!(parse_acr_loa_map(Some(r#"{"silver":1,"gold":true}"#)).is_empty());
+        assert!(parse_acr_loa_map(Some(r#"{"a":2147483648}"#)).is_empty());
+        assert!(parse_acr_loa_map(Some("not-json")).is_empty());
+        assert!(parse_acr_loa_map(Some("{}")).is_empty());
+        assert!(parse_acr_loa_map(None).is_empty());
+        assert!(parse_acr_loa_map(Some("")).is_empty());
+
+        let realm = parse_acr_loa_map(Some(r#"{"silver":1,"gold":2}"#));
+        assert_eq!(effective_acr_loa_map(&[], &realm), realm);
+        let client = parse_acr_loa_map(Some(r#"{"bronze":1}"#));
+        assert_eq!(effective_acr_loa_map(&client, &realm), client);
+        assert_eq!(effective_acr_loa_map(&[], &realm), realm);
+
+        assert_eq!(issued_acr(1, &[], &[], &[]), ACR_ONE_FACTOR);
+        assert_eq!(issued_acr(2, &[], &[], &[]), ACR_TWO_FACTOR);
+        assert_eq!(loa_of_acr("01", &[]), Some(1));
+        assert_eq!(loa_of_acr("+1", &[]), Some(1));
+        assert_eq!(loa_of_acr(" 1", &[]), None);
+        assert_eq!(issued_acr(1, &realm, &[], &["1".to_string()]), "1");
+        assert_eq!(issued_acr(1, &realm, &[], &[]), "silver");
+        assert_eq!(issued_acr(2, &realm, &[], &[]), "gold");
+        assert_eq!(
+            issued_acr(1, &realm, &["silver".to_string()], &[]),
+            "silver"
+        );
+        assert!(!essential_acr_met(
+            1,
+            &realm,
+            &["gold".to_string()],
+            ACR_ONE_FACTOR
+        ));
+        assert!(essential_acr_met(
+            1,
+            &[],
+            &[ACR_ONE_FACTOR.to_string()],
+            ACR_ONE_FACTOR
+        ));
+        assert!(!essential_acr_met(
+            1,
+            &[],
+            &["silver".to_string()],
+            ACR_ONE_FACTOR
+        ));
+        assert!(acr_values_want_two_factor(&["2".to_string()], &[]));
+        assert!(acr_values_want_two_factor(
+            &[ACR_TWO_FACTOR.to_string()],
+            &[]
+        ));
+        assert!(!acr_values_want_two_factor(&["1".to_string()], &realm));
+        assert!(acr_values_want_two_factor(&["gold".to_string()], &realm));
+        assert!(!acr_values_want_two_factor(&["silver".to_string()], &realm));
+        assert_eq!(loa_of_amr(&amr_for(None)), 1);
+        assert_eq!(loa_of_amr(&amr_for(Some("totp"))), 2);
     }
 
     // req: oidc-core-5.1-a, oidc-core-5.1-h

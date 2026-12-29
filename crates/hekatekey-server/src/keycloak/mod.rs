@@ -80,6 +80,8 @@ pub struct Realm {
     /// The organization's configured default access-token audience
     /// (`TokenConfig::audience()`).
     pub(crate) default_audience: String,
+    /// `{frontend}/realms/{name}`, before a custom default audience.
+    pub issuer: String,
     /// The API scopes of the organization's catalog.
     pub(crate) api_scopes: hekatekey_identity::client::ScopeSet,
     pub(crate) security_headers: BrowserHeaders,
@@ -108,12 +110,14 @@ impl Realm {
             name: name.to_string(),
             org_id,
             default_audience: String::new(),
+            issuer: String::new(),
             api_scopes: settings.scope_catalog.scopes().clone(),
             security_headers: settings.security_headers.clone(),
             languages: settings.languages.clone(),
             storage: state.storage.clone(),
         };
         let issuer = realm.issuer_under(issuer);
+        realm.issuer = issuer.clone();
         realm.default_audience = crate::auth::token_routes::TokenConfig::new(&issuer)
             .with_settings(settings.tokens.clone())
             .audience();
@@ -123,6 +127,11 @@ impl Realm {
     /// The realm's issuer under the deployment's `issuer`.
     pub fn issuer_under(&self, issuer: &str) -> String {
         format!("{}/realms/{}", issuer.trim_end_matches('/'), self.name)
+    }
+
+    /// The Admin REST base URL this realm's admin-api audience mapper writes.
+    pub fn admin_api_audience(&self) -> String {
+        hekatekey_identity::protocol_mapper::admin_api_audience(&self.issuer, &self.name)
     }
 }
 
@@ -311,6 +320,7 @@ mod tests {
             name: "acme".into(),
             org_id: Uuid::nil(),
             default_audience: "https://id.example.test/realms/acme".into(),
+            issuer: "https://id.example.test/realms/acme".into(),
             api_scopes: Default::default(),
             security_headers: Default::default(),
             languages: Default::default(),

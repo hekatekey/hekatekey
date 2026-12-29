@@ -1905,6 +1905,7 @@ dependencies = [
  "criterion",
  "flate2",
  "hekatekey-core",
+ "md-5 0.10.6",
  "ml-dsa",
  "ml-kem",
  "proptest",

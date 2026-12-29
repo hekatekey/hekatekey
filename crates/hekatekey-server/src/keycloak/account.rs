@@ -9,7 +9,7 @@
 //! or DPoP access token of the realm (`401` without one; service accounts
 //! and agents are refused; delegated or handoff tokens are refused with
 //! `403`). Following Keycloak (`AccountLoader` / `AccountRestService`), the
-//! token must carry the `account` audience and the required `account` client
+//! token must carry the `account` audience (or this server's own audience) and the required `account` client
 //! role (`view-profile` or `manage-account` to read the profile;
 //! `manage-account` to update the profile or inspect/manage credentials,
 //! sessions and applications). A browser request (no JSON) gets `404`:
@@ -331,7 +331,7 @@ pub(super) async fn signed_in(
         &parts.headers,
     ));
     let resolved =
-        crate::auth::token_routes::principal_from_presented_token(state, token, dpop, &certificate)
+        crate::auth::token_routes::principal_of_any_audience(state, token, dpop, &certificate)
             .await
             .map_err(IntoResponse::into_response)?;
     let (user_id, session_id) = match resolved.principal {
@@ -359,6 +359,12 @@ pub(super) async fn signed_in(
             "Delegated or agent tokens are not allowed to access this service",
         );
         return Err(to_client(refusal, &resolved.claims.client_id));
+    }
+    // Keycloak's account client, or a token still addressed to this server.
+    let for_account = resolved.claims.aud.contains("account")
+        || resolved.claims.aud.contains(&realm.default_audience);
+    if !for_account {
+        return Err(error(StatusCode::UNAUTHORIZED, "Bearer token required"));
     }
     Ok(SignedIn {
         user_id,

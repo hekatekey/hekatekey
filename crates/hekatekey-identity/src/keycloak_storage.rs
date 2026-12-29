@@ -85,6 +85,191 @@ pub struct ClientScopeRow {
     pub representation: Value,
 }
 
+impl ClientScopeRow {
+    /// `ClientScopeModel.getProtocol`.
+    pub fn protocol(&self) -> Option<&str> {
+        self.representation.get("protocol").and_then(Value::as_str)
+    }
+
+    /// One string attribute (`ClientScopeModel.getAttribute`).
+    pub fn attribute(&self, name: &str) -> Option<&str> {
+        self.representation
+            .get("attributes")
+            .and_then(Value::as_object)
+            .and_then(|attributes| attributes.get(name))
+            .and_then(Value::as_str)
+    }
+}
+
+/// `ClientScopeModel.isIncludeInOpenIDProviderMetadata`: on unless the
+/// attribute is present and is not `true` (Java `Boolean.parseBoolean`,
+/// which accepts only that word, in either case).
+pub fn include_in_provider_metadata(value: Option<&str>) -> bool {
+    value.is_none_or(|value| value.eq_ignore_ascii_case("true"))
+}
+
+/// `OrderedModel.OrderedModelComparator.parseOrder`: a missing or
+/// non-numeric `gui.order` sorts as 10000. A number that does not fit in
+/// `i32` is non-numeric, as Java `Integer.parseInt` rejects it.
+pub fn gui_order_of(value: Option<&str>) -> i32 {
+    value.and_then(|value| value.parse().ok()).unwrap_or(10_000)
+}
+
+/// `scopes_supported` for a realm (`OIDCWellKnownProvider`): the OpenID
+/// Connect client scopes whose metadata flag is on, in `scopes`' order,
+/// with `openid` first when it is not already one of them. `extras` are
+/// names this server advertises that are not client scopes (the deployment
+/// catalog, `organizations`). A client scope with the flag off stays out,
+/// even when `extras` names it.
+pub fn discovery_scopes(scopes: &[ClientScopeRow], extras: &[String]) -> Vec<String> {
+    use crate::protocol_mapper::OPENID_CONNECT;
+
+    let mut names: Vec<String> = scopes
+        .iter()
+        .filter(|scope| scope.protocol() == Some(OPENID_CONNECT))
+        .filter(|scope| {
+            include_in_provider_metadata(scope.attribute("include.in.openid.provider.metadata"))
+        })
+        .map(|scope| scope.name.clone())
+        .collect();
+    if !names.iter().any(|name| name == "openid") {
+        names.insert(0, "openid".to_string());
+    }
+    let known: HashSet<&str> = scopes.iter().map(|scope| scope.name.as_str()).collect();
+    for extra in extras {
+        if extra != "openid" && !known.contains(extra.as_str()) && !names.iter().any(|n| n == extra)
+        {
+            names.push(extra.clone());
+        }
+    }
+    names
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn row(name: &str, protocol: &str, metadata: Option<&str>) -> ClientScopeRow {
+        let mut attributes = Map::new();
+        if let Some(metadata) = metadata {
+            attributes.insert(
+                "include.in.openid.provider.metadata".into(),
+                Value::String(metadata.into()),
+            );
+        }
+        ClientScopeRow {
+            scope_id: Uuid::nil(),
+            name: name.into(),
+            representation: json!({ "protocol": protocol, "attributes": attributes }),
+        }
+    }
+
+    #[test]
+    fn metadata_keeps_openid_first_and_drops_a_scope_switched_off() {
+        let scopes = vec![
+            row("zeta", "openid-connect", Some("false")),
+            row("alpha", "openid-connect", None),
+            row("later", "openid-connect", Some("TRUE")),
+            row("saml-only", "saml", None),
+            row("blank", "openid-connect", Some("")),
+        ];
+        let extras = [
+            "openid".into(),
+            "organizations".into(),
+            "zeta".into(),
+            "reports:read".into(),
+        ];
+        assert_eq!(
+            discovery_scopes(&scopes, &extras),
+            ["openid", "alpha", "later", "organizations", "reports:read"]
+        );
+        assert_eq!(gui_order_of(None), 10_000);
+        assert_eq!(gui_order_of(Some("20")), 20);
+        assert_eq!(gui_order_of(Some("nope")), 10_000);
+        assert_eq!(gui_order_of(Some(" 1")), 10_000);
+        assert_eq!(gui_order_of(Some("2147483648")), 10_000);
+        assert!(!include_in_provider_metadata(Some("false")));
+        assert!(include_in_provider_metadata(None));
+        assert!(include_in_provider_metadata(Some("TRUE")));
+    }
+}
+
+#[cfg(test)]
+mod organization_scope_tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::Map;
+    use uuid::Uuid;
+
+    use super::{TokenConfiguration, TokenScope};
+    use crate::protocol_mapper::{ProtocolMapper, ORGANIZATION_MEMBERSHIP};
+
+    fn membership() -> ProtocolMapper {
+        ProtocolMapper {
+            id: Uuid::nil(),
+            name: "organization".into(),
+            protocol: "openid-connect".into(),
+            protocol_mapper: ORGANIZATION_MEMBERSHIP.into(),
+            config: BTreeMap::new(),
+        }
+    }
+
+    fn scope(name: &str, optional: bool, mappers: Vec<ProtocolMapper>) -> TokenScope {
+        TokenScope {
+            scope_id: Uuid::nil(),
+            name: name.into(),
+            optional,
+            attributes: Map::new(),
+            mappers,
+            roles: Vec::new(),
+            api: false,
+        }
+    }
+
+    fn configuration(scopes: Vec<TokenScope>) -> TokenConfiguration {
+        TokenConfiguration {
+            scopes,
+            ..TokenConfiguration::default()
+        }
+    }
+
+    #[test]
+    fn a_parameter_selects_the_optional_organization_scope() {
+        let configuration = configuration(vec![scope("organization", true, vec![membership()])]);
+        let requested = vec!["openid".into(), "organization:acme".into()];
+        let asked: Vec<&str> = configuration
+            .asked(&requested)
+            .map(|scope| scope.name.as_str())
+            .collect();
+        assert_eq!(asked, ["organization"]);
+        let applied: Vec<&TokenScope> = configuration.asked(&requested).collect();
+        assert_eq!(
+            configuration.scope_claim(&requested, &applied),
+            "openid organization:acme"
+        );
+
+        let all = vec!["organization:*".into()];
+        let applied: Vec<&TokenScope> = configuration.asked(&all).collect();
+        assert_eq!(configuration.scope_claim(&all, &applied), "organization:*");
+
+        let bare = vec!["organization".into()];
+        let applied: Vec<&TokenScope> = configuration.asked(&bare).collect();
+        assert_eq!(configuration.scope_claim(&bare, &applied), "organization");
+
+        let reports = vec!["reports:read".into()];
+        let applied: Vec<&TokenScope> = configuration.asked(&reports).collect();
+        assert!(
+            applied.is_empty(),
+            "reports:read is not an organization scope"
+        );
+        assert_eq!(
+            configuration.scope_claim(&reports, &applied),
+            "reports:read"
+        );
+    }
+}
+
 /// A built-in client scope a realm starts with, and whether it is one of
 /// the realm's default (`Some(false)`) or optional (`Some(true)`) scopes.
 pub struct BuiltinScope {
@@ -221,6 +406,27 @@ impl TokenScope {
         self.attribute("consent.screen.text")
             .filter(|text| !text.trim().is_empty())
     }
+
+    /// Where it sits on the consent page (`gui.order`).
+    pub fn gui_order(&self) -> i32 {
+        gui_order_of(self.attribute("gui.order"))
+    }
+
+    /// Whether its mappers include Keycloak's organization membership mapper.
+    /// A request may then name it as `name`, `name:*` or `name:<alias>`.
+    pub fn supports_organizations(&self) -> bool {
+        crate::protocol_mapper::maps_organization_membership(&self.mappers)
+    }
+
+    /// The value of `name:<value>` when this scope supports organizations
+    /// and `value` is not empty. `*` is every organization the user belongs to.
+    pub fn organization_parameter<'a>(&self, token: &'a str) -> Option<&'a str> {
+        if !self.supports_organizations() {
+            return None;
+        }
+        let value = token.strip_prefix(&self.name)?.strip_prefix(':')?;
+        (!value.is_empty()).then_some(value)
+    }
 }
 
 /// What a client's tokens are made from, read in one statement.
@@ -255,8 +461,12 @@ impl TokenConfiguration {
     /// The scopes a request has: the default ones, and the optional ones
     /// `requested` names (`TokenManager.getRequestedClientScopes`).
     pub fn asked<'a>(&'a self, requested: &'a [String]) -> impl Iterator<Item = &'a TokenScope> {
-        let scopes = self.scopes.iter();
-        scopes.filter(|scope| !scope.optional || requested.contains(&scope.name))
+        self.scopes.iter().filter(|scope| {
+            !scope.optional
+                || requested.iter().any(|token| {
+                    token == &scope.name || scope.organization_parameter(token).is_some()
+                })
+        })
     }
 
     /// Those of [`Self::asked`] a token of someone who holds `held` has. A
@@ -305,17 +515,38 @@ impl TokenConfiguration {
     /// The token's `scope`: what was requested, less the client scopes kept
     /// out of it, and the applied scopes that belong in it.
     pub fn scope_claim(&self, requested: &[String], applied: &[&TokenScope]) -> String {
+        // A parameterized organization scope (`name:*`, `name:<alias>`)
+        // replaces the bare name. An API scope that happens to contain `:`
+        // is left as it was asked.
+        let parameter = |scope: &TokenScope, token: &str| {
+            !scope.api && scope.organization_parameter(token).is_some()
+        };
         let mut names: Vec<&str> = requested
             .iter()
             .map(String::as_str)
-            .filter(|name| !self.scopes.iter().any(|s| s.name == *name && !s.api))
+            .filter(|name| {
+                !self
+                    .scopes
+                    .iter()
+                    .any(|scope| !scope.api && (scope.name == *name || parameter(scope, name)))
+            })
             .collect();
-        names.extend(
-            applied
+        for scope in applied
+            .iter()
+            .copied()
+            .filter(|scope| scope.in_token_scope() && !scope.api)
+        {
+            let forms: Vec<&str> = requested
                 .iter()
-                .filter(|s| s.in_token_scope() && !s.api)
-                .map(|s| s.name.as_str()),
-        );
+                .map(String::as_str)
+                .filter(|token| parameter(scope, token))
+                .collect();
+            if forms.is_empty() {
+                names.push(scope.name.as_str());
+            } else {
+                names.extend(forms);
+            }
+        }
         names.sort_unstable();
         names.dedup();
         names.join(" ")

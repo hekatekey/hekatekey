@@ -7,6 +7,8 @@
 //! comment. Every caller that authenticates a request by session token
 //! must additionally check [`hekatekey_identity::session::is_session_active`].
 
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
@@ -378,6 +380,27 @@ impl SessionStore for PgSessionStore {
         let ended = ended.map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
         Ok(ended)
+    }
+
+    #[tracing::instrument(skip(self, notes))]
+    async fn set_session_notes(
+        &self,
+        session_id: Uuid,
+        notes: &BTreeMap<String, String>,
+    ) -> Result<(), Error> {
+        let result = sqlx::query("UPDATE hekatekey_sessions SET notes = $2 WHERE session_id = $1")
+            .bind(session_id)
+            .bind(sqlx::types::Json(notes))
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        if result.rows_affected() == 0 {
+            return Err(Error::not_found(
+                "Session",
+                session_ref(session_id).to_string(),
+            ));
+        }
+        Ok(())
     }
 
     #[tracing::instrument(skip(self), fields(%user_id))]

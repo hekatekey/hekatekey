@@ -163,16 +163,15 @@ pub struct DiscoveryDocument {
 }
 
 /// The algorithms this server signs ID tokens, UserInfo, JARM and
-/// introspection responses with, `default` first, then post-quantum before
-/// classical.
+/// introspection responses with, `default` first. Only ML-DSA-65 and
+/// ML-DSA-87. A classical `default` is published as ML-DSA-65.
 pub(crate) fn signed_response_algorithms(default: SigningAlgorithm) -> Vec<String> {
-    const ORDER: [SigningAlgorithm; 5] = [
-        SigningAlgorithm::MlDsa65,
-        SigningAlgorithm::MlDsa87,
-        SigningAlgorithm::Es256,
-        SigningAlgorithm::Ps256,
-        SigningAlgorithm::Rs256,
-    ];
+    const ORDER: [SigningAlgorithm; 2] = [SigningAlgorithm::MlDsa65, SigningAlgorithm::MlDsa87];
+    let default = if default.is_post_quantum() {
+        default
+    } else {
+        SigningAlgorithm::MlDsa65
+    };
     std::iter::once(default)
         .chain(ORDER.into_iter().filter(|alg| *alg != default))
         .map(|alg| alg.as_str().to_string())
@@ -207,9 +206,8 @@ pub fn discovery_document(
         .iter()
         .map(|alg| alg.as_str().to_string())
         .collect();
-    // What this server signs with, the configured response default first,
-    // then the rest post-quantum first (ML-DSA, then ES256, PS256, RS256:
-    // RS256 stays listed, OpenID Connect Discovery §3 requires it).
+    // What this server signs with: ML-DSA-65 and ML-DSA-87, the configured
+    // response default first. RS256 stays out of these lists.
     let algs = signed_response_algorithms(config.settings.response_signing_algorithm);
     let mut scopes = strings(&OPENID_SCOPES);
     scopes.extend(catalog.to_stored());
@@ -236,7 +234,7 @@ pub fn discovery_document(
         pushed_authorization_request_endpoint: config.endpoint_url(super::par::PAR_PATH),
         require_pushed_authorization_requests: oauth.require_pushed_authorization_requests,
         scopes_supported: scopes,
-        response_types_supported: strings(&["code"]),
+        response_types_supported: strings(&["code", "none"]),
         // Keycloak's list (`OIDCWellKnownProvider.java:83`).
         response_modes_supported: strings(&[
             "query",
@@ -317,9 +315,9 @@ pub fn discovery_document(
 }
 /// A deployment under a FAPI 2.0 profile advertises only what its clients
 /// may use (see `crate::fapi`): `private_key_jwt` and mutual TLS, PS256,
-/// ES256 and EdDSA (PS256 and ES256 for what it signs), pushed
-/// authorization requests only; and under Message Signing, signed request
-/// objects and the JWT response modes.
+/// ES256 and EdDSA for inbound signatures, and ML-DSA-65 or ML-DSA-87 for
+/// what this server signs. Pushed authorization requests only; under
+/// Message Signing, signed request objects and the JWT response modes.
 pub fn restrict_to_fapi(document: &mut DiscoveryDocument, profile: crate::fapi::FapiProfile) {
     let methods = |list: &mut Vec<String>| {
         list.retain(|method| {
@@ -337,13 +335,18 @@ pub fn restrict_to_fapi(document: &mut DiscoveryDocument, profile: crate::fapi::
     jws(&mut document.request_object_signing_alg_values_supported);
     jws(&mut document.dpop_signing_alg_values_supported);
     let signed = |list: &mut Vec<String>| {
-        list.retain(|alg| SigningAlgorithm::parse(alg).is_some_and(SigningAlgorithm::is_fapi))
+        list.retain(|alg| {
+            SigningAlgorithm::parse(alg).is_some_and(SigningAlgorithm::is_post_quantum)
+        })
     };
     signed(&mut document.id_token_signing_alg_values_supported);
     signed(&mut document.userinfo_signing_alg_values_supported);
     signed(&mut document.authorization_signing_alg_values_supported);
     signed(&mut document.introspection_signing_alg_values_supported);
     document.require_pushed_authorization_requests = true;
+    document
+        .response_types_supported
+        .retain(|response_type| response_type == "code");
     document
         .grant_types_supported
         .retain(|grant| grant != GRANT_PASSWORD);
@@ -419,6 +422,20 @@ pub async fn metadata_response(state: &HekatekeyState) -> Result<Response, ApiEr
     };
     let catalog = settings.scope_catalog.scopes().clone();
     let mut document = discovery_document(&config, &catalog, &settings.clients, &settings.oauth);
+    if let Some(realm) = crate::keycloak::current() {
+        crate::keycloak::admin::scopes::seed(state.keycloak(), realm.org_id)
+            .await
+            .map_err(|e| crate::internal_error("the realm's client scopes", e))?;
+        let rows = state
+            .keycloak()
+            .client_scopes(realm.org_id)
+            .await
+            .map_err(|e| crate::internal_error("the realm's client scopes", e))?;
+        document.scopes_supported = hekatekey_identity::keycloak_storage::discovery_scopes(
+            &rows,
+            &document.scopes_supported,
+        );
+    }
     // RFC 9728 §4: the deployment-wide registrations (an organization's
     // own resources are its business).
     document.protected_resources = super::resources::registered_resources(state, None).await?;
@@ -537,8 +554,25 @@ mod tests {
         );
         assert_eq!(
             json["response_types_supported"],
-            serde_json::json!(["code"])
+            serde_json::json!(["code", "none"])
         );
+        assert!(!json["response_types_supported"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| {
+                matches!(
+                    value.as_str(),
+                    Some(
+                        "token"
+                            | "id_token"
+                            | "id_token token"
+                            | "code id_token"
+                            | "code token"
+                            | "code id_token token"
+                    )
+                )
+            }));
         assert_eq!(
             json["subject_types_supported"],
             serde_json::json!(["public", "pairwise"])
@@ -548,10 +582,10 @@ mod tests {
             serde_json::json!(["S256"])
         );
         assert_eq!(json["authorization_response_iss_parameter_supported"], true);
-        assert!(json["id_token_signing_alg_values_supported"]
-            .as_array()
-            .unwrap()
-            .contains(&"RS256".into()));
+        assert_eq!(
+            json["id_token_signing_alg_values_supported"],
+            serde_json::json!(["ML-DSA-65", "ML-DSA-87"])
+        );
         let scopes = json["scopes_supported"].as_array().unwrap();
         for scope in ["openid", "offline_access", "profile", "reports:read"] {
             assert!(scopes.contains(&scope.into()), "{scope}");

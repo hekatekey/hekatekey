@@ -384,7 +384,14 @@ pub(super) async fn userinfo(
     let example = Example::new(&state, &admin, path, &query).await?;
     let mut body = Map::new();
     let sign_in = example.sign_in();
-    extend_userinfo(&example.realm, &example.claims, sign_in, &mut body).await?;
-    body.insert("sub".into(), json!(example.claims.sub));
+    extend_userinfo(
+        &example.realm,
+        &example.claims,
+        example.source.local_user_id(),
+        sign_in,
+        &mut body,
+    )
+    .await?;
+    body.entry("sub").or_insert(json!(example.claims.sub));
     Ok(Json(Value::Object(body)))
 }

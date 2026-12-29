@@ -4,12 +4,15 @@
 //!
 //! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
 
+use hekatekey_identity::mtls::certificate_thumbprint;
+use hekatekey_server::testing::oauth::DpopKey;
 use hekatekey_server::testing::oidc::{
     decode_jwt, make_operator, register, set_policy, signup, web_client, Authorize, Browser,
     Landing, User, PASSWORD,
 };
 use hekatekey_server::testing::scim::{send, Resp};
 use hekatekey_server::testing::{isolated_pool, spawn, App, TestDb};
+use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair};
 use serde_json::{json, Value};
 
 const REDIRECT: &str = "https://app.example.test/cb";
@@ -590,5 +593,176 @@ async fn a_disabled_client_can_do_nothing_until_it_is_enabled_again() {
         .client(json!({ "clientId": "off", "redirectUris": [REDIRECT], "enabled": false }))
         .await;
     assert_eq!(realm.get(&made).await["enabled"], false);
+    realm.db.cleanup().await;
+}
+
+/// A client certificate the token endpoint can see through the trusted proxy.
+struct IssuedCert {
+    header: String,
+    thumbprint: String,
+}
+
+fn issued_cert(ca_name: &str) -> (String, IssuedCert) {
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, ca_name);
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.distinguished_name.push(DnType::CommonName, "bound");
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let cert = params.signed_by(&key, &ca, &ca_key).unwrap();
+    let header = cert
+        .pem()
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (byte as char).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect();
+    (
+        ca.pem(),
+        IssuedCert {
+            header,
+            thumbprint: certificate_thumbprint(cert.der()),
+        },
+    )
+}
+
+/// `POST` the realm token endpoint for `client`.
+async fn realm_token(
+    app: &App,
+    client: &str,
+    form: &[(&str, &str)],
+    dpop: Option<&str>,
+    certificate: Option<&str>,
+) -> Resp {
+    let mut request = reqwest::Client::new()
+        .post(app.url("/realms/acme/protocol/openid-connect/token"))
+        .basic_auth(client, Some(SECRET))
+        .form(form);
+    if let Some(proof) = dpop {
+        request = request.header("DPoP", proof);
+    }
+    if let Some(certificate) = certificate {
+        request = request.header("X-Client-Cert", certificate);
+    }
+    send(request).await
+}
+
+/// The code from a confidential client's sign-in, with no PKCE.
+async fn code_for(realm: &Realm, client_id: &str) -> String {
+    let (landing, _) = realm.sign_in(client_id, false).await;
+    landing.param("code").expect("a code")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_set_to_require_bound_tokens_refuses_a_plain_bearer_token() {
+    let (ca_pem, certificate) = issued_cert("Acme Client CA");
+    let Some(realm) = Realm::with(
+        "kc_client_bound",
+        json!({
+            "trustedProxies": ["127.0.0.1"],
+            "mtls": {
+                "enabled": true,
+                "clientCertificateHeader": "X-Client-Cert",
+                "trustedCaCertificates": [ca_pem]
+            }
+        }),
+    )
+    .await
+    else {
+        return;
+    };
+    let token_url = realm.app.url("/realms/acme/protocol/openid-connect/token");
+
+    let dpop = realm
+        .client(json!({
+            "clientId": "dpop", "redirectUris": [REDIRECT], "secret": SECRET,
+            "attributes": { "dpop.bound.access.tokens": "true" }
+        }))
+        .await;
+    assert_eq!(
+        realm.get(&dpop).await["attributes"]["dpop.bound.access.tokens"],
+        "true"
+    );
+    let code = code_for(&realm, "dpop").await;
+    let code_form = [
+        ("grant_type", "authorization_code"),
+        ("code", code.as_str()),
+        ("redirect_uri", REDIRECT),
+    ];
+    let bare = realm_token(&realm.app, "dpop", &code_form, None, None).await;
+    assert_eq!(bare.status, 400, "{}", bare.text);
+    assert_eq!(bare.body["error"], "invalid_dpop_proof");
+    let key = DpopKey::generate();
+    let proof = key.proof("POST", &token_url, None, None);
+    let bound = realm_token(&realm.app, "dpop", &code_form, Some(&proof), None).await;
+    assert_eq!(bound.status, 200, "{}", bound.text);
+    assert_eq!(bound.body["token_type"], "DPoP");
+    let (_, claims) = decode_jwt(bound.body["access_token"].as_str().unwrap());
+    assert_eq!(claims["cnf"]["jkt"], key.thumbprint());
+    let refresh = bound.body["refresh_token"].as_str().unwrap().to_string();
+    let refresh_form = [
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh.as_str()),
+    ];
+    let again = realm_token(&realm.app, "dpop", &refresh_form, None, None).await;
+    assert_eq!(again.status, 400, "{}", again.text);
+    assert_eq!(again.body["error"], "invalid_dpop_proof");
+    let refreshed = realm_token(
+        &realm.app,
+        "dpop",
+        &refresh_form,
+        Some(&key.proof("POST", &token_url, None, None)),
+        None,
+    )
+    .await;
+    assert_eq!(refreshed.status, 200, "{}", refreshed.text);
+    assert_eq!(refreshed.body["token_type"], "DPoP");
+
+    let mtls = realm
+        .client(json!({
+            "clientId": "mtls", "redirectUris": [REDIRECT], "secret": SECRET,
+            "attributes": { "tls.client.certificate.bound.access.tokens": "true" }
+        }))
+        .await;
+    assert_eq!(
+        realm.get(&mtls).await["attributes"]["tls.client.certificate.bound.access.tokens"],
+        "true"
+    );
+    let code = code_for(&realm, "mtls").await;
+    let code_form = [
+        ("grant_type", "authorization_code"),
+        ("code", code.as_str()),
+        ("redirect_uri", REDIRECT),
+    ];
+    let bare = realm_token(&realm.app, "mtls", &code_form, None, None).await;
+    assert_eq!(bare.status, 400, "{}", bare.text);
+    assert_eq!(bare.body["error"], "invalid_request");
+    assert!(
+        bare.text
+            .contains("tls_client_certificate_bound_access_tokens"),
+        "{}",
+        bare.text
+    );
+    let bound = realm_token(
+        &realm.app,
+        "mtls",
+        &code_form,
+        None,
+        Some(&certificate.header),
+    )
+    .await;
+    assert_eq!(bound.status, 200, "{}", bound.text);
+    assert_eq!(bound.body["token_type"], "Bearer");
+    let (_, claims) = decode_jwt(bound.body["access_token"].as_str().unwrap());
+    assert_eq!(claims["cnf"]["x5t#S256"], certificate.thumbprint);
+
     realm.db.cleanup().await;
 }

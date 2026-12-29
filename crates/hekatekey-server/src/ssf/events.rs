@@ -591,28 +591,26 @@ pub async fn delegated_tokens_revoked(
 ) {
     use hekatekey_identity::token::TokenSubjectKind;
     let reason = "Revoked with every token exchanged from it (token exchange, RFC 8693)";
-    let Some(subject_id) = claims.subject_uuid() else {
-        return;
-    };
     match claims.kind {
         TokenSubjectKind::User => {
-            let session = match claims.sid {
-                Some(family) => state
-                    .tokens
-                    .refresh
-                    .family_status(family)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|status| status.family.session_id),
-                None => None,
-            };
-            let Some(mut subject) = account(state, subject_id).await else {
+            // `sub` may be a pairwise identifier. The grant names the account.
+            let Some(family_id) = claims.sid else {
                 return;
             };
-            if let Some(session) = session {
-                subject = subject.with_session_ref(session_ref(session));
-            }
+            let Some(status) = state
+                .tokens
+                .refresh
+                .family_status(family_id)
+                .await
+                .ok()
+                .flatten()
+            else {
+                return;
+            };
+            let Some(mut subject) = account(state, status.family.user_id).await else {
+                return;
+            };
+            subject = subject.with_session_ref(session_ref(status.family.session_id));
             state
                 .emit_security_event(
                     SecurityEvent::new(
@@ -626,6 +624,9 @@ pub async fn delegated_tokens_revoked(
                 .await;
         }
         TokenSubjectKind::Agent => {
+            let Some(subject_id) = claims.subject_uuid() else {
+                return;
+            };
             state
                 .emit_security_event(
                     SecurityEvent::new(

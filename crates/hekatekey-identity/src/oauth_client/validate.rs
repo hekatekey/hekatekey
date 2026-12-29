@@ -624,8 +624,8 @@ fn validate_response_signing_algs(
         // OpenID Connect Registration §2 names RS256 as the default; this
         // server deliberately registers the policy's first algorithm instead
         // (the deployment's response default, ML-DSA-65 unless changed), and
-        // echoes it so the client knows what it will receive. A client that
-        // cannot verify it registers `RS256` / `ES256` explicitly.
+        // echoes it so the client knows what it will receive. RS256, ES256
+        // and PS256 are not in that policy.
         None => {
             if let Some(first) = policy.id_token_algs.first() {
                 metadata.id_token_signed_response_alg = Some(first.clone());

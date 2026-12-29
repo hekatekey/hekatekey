@@ -160,10 +160,19 @@ pub(crate) async fn parse_request(
         client_id: client.client_id.clone(),
     };
     let response_mode = parse_response_mode(&client, profile, &resolved.params, &mut target)?;
-    validate_transport_and_response_type(state, &client, profile, &resolved, &target).await?;
+    let response_type_none =
+        validate_transport_and_response_type(state, &client, profile, &resolved, &target).await?;
 
     let (scopes, openid) = parse_scopes(state, &client, &resolved.params, &target).await?;
-    let pkce = parse_pkce(&client, &policy, profile, openid, &resolved.params, &target)?;
+    let pkce = parse_pkce(
+        &client,
+        &policy,
+        profile,
+        openid,
+        response_type_none,
+        &resolved.params,
+        &target,
+    )?;
     let oidc = parse_oidc_parameters(state, config, &client, &resolved.params, &target).await?;
     let resources =
         parse_resources(state, config, &client, &policy, &resolved.params, &target).await?;
@@ -205,6 +214,7 @@ pub(crate) async fn parse_request(
             fapi_profile: profile,
             kc_action: oidc.kc_action,
             idp_hint: oidc.idp_hint,
+            response_type_none,
         },
         client,
         policy,
@@ -397,7 +407,7 @@ async fn validate_transport_and_response_type(
     profile: crate::fapi::FapiProfile,
     resolved: &ResolvedParams,
     target: &RequestTarget,
-) -> Result<(), Rejection> {
+) -> Result<bool, Rejection> {
     if let Some((error, description)) = &resolved.object_error {
         return Err(target.error(error, description.clone()));
     }
@@ -443,23 +453,50 @@ async fn validate_transport_and_response_type(
             format!("{name} must appear at most once"),
         ));
     }
-    match get_param(&resolved.params, "response_type").as_deref() {
+    // `none` establishes the session and redirects with no code and no
+    // token (OAuth 2.0 Multiple Response Types). Implicit and hybrid types
+    // put a token in the front channel and stay refused.
+    let response_type_none = match get_param(&resolved.params, "response_type").as_deref() {
         None => return Err(target.error("invalid_request", "response_type is required")),
-        Some("code") => {}
+        Some("code") => false,
+        Some("none") => {
+            if profile.is_fapi() {
+                return Err(target.error(
+                    "unsupported_response_type",
+                    "response_type=none is not part of the FAPI 2.0 profile",
+                ));
+            }
+            true
+        }
+        Some(
+            "token"
+            | "id_token"
+            | "id_token token"
+            | "code id_token"
+            | "code token"
+            | "code id_token token",
+        ) => {
+            return Err(target.error(
+                "unsupported_response_type",
+                "implicit and hybrid response types are not supported",
+            ))
+        }
         Some(_) => {
             return Err(target.error(
                 "unsupported_response_type",
-                "only response_type=code is supported",
+                "only response_type=code and response_type=none are supported",
             ))
         }
-    }
-    if !client.allows_response_type("code") || !client.allows_grant(GRANT_AUTHORIZATION_CODE) {
+    };
+    if !response_type_none
+        && (!client.allows_response_type("code") || !client.allows_grant(GRANT_AUTHORIZATION_CODE))
+    {
         return Err(target.error(
             "unauthorized_client",
             "this client may not use the authorization code grant",
         ));
     }
-    Ok(())
+    Ok(response_type_none)
 }
 
 async fn parse_scopes(
@@ -525,6 +562,7 @@ fn parse_pkce(
     policy: &ClientPolicy,
     profile: crate::fapi::FapiProfile,
     openid: bool,
+    response_type_none: bool,
     params: &Params,
     target: &RequestTarget,
 ) -> Result<PkceParams, Rejection> {
@@ -565,7 +603,8 @@ fn parse_pkce(
             "code_challenge is required (PKCE with S256, FAPI 2.0)",
         ));
     }
-    if code_challenge.is_none() {
+    // No code is issued, so there is nothing for PKCE to bind.
+    if code_challenge.is_none() && !response_type_none {
         let confidential = client.client_type() == ClientType::Confidential;
         if !(confidential && openid && !policy.require_pkce) {
             return Err(target.error(

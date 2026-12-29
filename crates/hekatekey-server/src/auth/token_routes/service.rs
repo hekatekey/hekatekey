@@ -381,6 +381,12 @@ impl TokenService {
             })
             .unwrap_or_default();
         let jwks = self.jwks().await?;
+        if audiences.is_empty() {
+            let mut options = config.verify_options();
+            options.skip_audience = true;
+            let claims = verify_access_token(token, &jwks, &options)?;
+            return with_hekatekey_client_id(claims).await;
+        }
         for audience in audiences {
             let mut options = config.verify_options();
             options.audience = audience;
@@ -630,6 +636,17 @@ fn is_api_scope(api: &ScopeSet, scope: &str) -> bool {
 /// from a request presenting that TLS client certificate (RFC 8705 §3),
 /// whatever the scheme — and a certificate never replaces a DPoP proof,
 /// nor a proof a certificate.
+pub(crate) async fn principal_of_any_audience(
+    auth: &HekatekeyState,
+    token: &str,
+    dpop: Option<(&str, &str, &HeaderMap)>,
+    certificate: &PresentedCertificate,
+) -> Result<ResolvedToken, ApiError> {
+    let resolved = resolve_access_token(auth, token, AudienceRule::Any).await?;
+    check_binding(auth, &resolved.claims, token, dpop, certificate).await?;
+    Ok(resolved)
+}
+
 pub(crate) async fn principal_from_presented_token(
     auth: &HekatekeyState,
     token: &str,
@@ -673,11 +690,9 @@ pub(crate) async fn client_from_realm_token(
     certificate: &PresentedCertificate,
 ) -> Result<ResolvedToken, ApiError> {
     let org_id = realm.org_id;
-    let resolved = crate::keycloak::scoped(
-        realm,
-        resolve_access_token(auth, token, AudienceRule::Default),
-    )
-    .await?;
+    let resolved =
+        crate::keycloak::scoped(realm, resolve_access_token(auth, token, AudienceRule::Any))
+            .await?;
     if resolved.claims.kind != TokenSubjectKind::Client || resolved.claims.org_id != org_id {
         return Err(ApiError::invalid_token());
     }
@@ -988,6 +1003,44 @@ impl Live {
     }
 }
 
+/// `claims.sub` names `local`: it is that id, or the pairwise `sub` a mapper
+/// of the scopes this token was issued with writes for it.
+async fn subject_is_this_user(
+    auth: &HekatekeyState,
+    claims: &AccessTokenClaims,
+    local: Uuid,
+) -> Result<bool, ApiError> {
+    if claims.sub == local.to_string() {
+        return Ok(true);
+    }
+    let configuration = match auth
+        .keycloak()
+        .token_configuration(claims.org_id, &claims.client_id)
+        .await
+    {
+        Ok(configuration) => configuration,
+        Err(e) if e.is_not_found() => return Ok(false),
+        Err(e) => return Err(internal_error("token client configuration", e)),
+    };
+    let issued = crate::keycloak::claims::applied_scopes(claims);
+    let mut mappers: Vec<_> = configuration
+        .named(&issued)
+        .flat_map(|scope| scope.mappers.clone())
+        .collect();
+    mappers.extend(configuration.mappers);
+    let client = hekatekey_identity::protocol_mapper::TokenClient {
+        client_id: configuration.client_id,
+        redirect_uris: configuration.redirect_uris,
+        ..Default::default()
+    };
+    Ok(hekatekey_identity::protocol_mapper::accepts_pairwise_sub(
+        &mappers,
+        &client,
+        &local.to_string(),
+        &claims.sub,
+    ))
+}
+
 pub(super) async fn live_principal(
     auth: &HekatekeyState,
     claims: &AccessTokenClaims,
@@ -1032,7 +1085,13 @@ pub(super) async fn live_principal(
                     let live =
                         is_family_live(&status, &settings.tokens.sessions.rule(), Utc::now());
                     let family = status.family;
-                    if !live || family.org_id != claims.org_id || family.user_id != subject {
+                    if !live || family.org_id != claims.org_id {
+                        return Err(ApiError::invalid_token());
+                    }
+                    // `sub` is the user id, or the pairwise value this client's
+                    // mappers write for that id. A UUID that is neither is
+                    // another account.
+                    if !subject_is_this_user(auth, claims, family.user_id).await? {
                         return Err(ApiError::invalid_token());
                     }
                     family
@@ -1052,7 +1111,7 @@ pub(super) async fn live_principal(
                     return Err(ApiError::invalid_token());
                 }
             }
-            let role = member_standing(auth, org_id, subject)
+            let role = member_standing(auth, org_id, family.user_id)
                 .await?
                 .role_for_token(issued_at(claims.iat))
                 .ok_or_else(ApiError::invalid_token)?;
@@ -1065,7 +1124,7 @@ pub(super) async fn live_principal(
                 is_partial: claims.downscoped
                     || !family.scopes.intersect(&role_allowed).is_subset_of(&scopes),
                 principal: Principal::User {
-                    user_id: subject,
+                    user_id: family.user_id,
                     org_id,
                     role,
                     session_id: family.session_id,

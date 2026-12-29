@@ -312,11 +312,8 @@ impl GlobalSettings {
                 &tokens.response_signing_algorithm,
             ),
         ] {
-            if SigningAlgorithm::parse(value).is_none() {
-                errors.push(
-                    field,
-                    "must be `ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`",
-                );
+            if SigningAlgorithm::parse_selectable(value).is_none() {
+                errors.push(field, "must be `ML-DSA-65` or `ML-DSA-87`");
             }
         }
         errors.range(
@@ -591,11 +588,8 @@ impl OrganizationSettings {
             ("responseSigningAlgorithm", &self.response_signing_algorithm),
         ] {
             if let Some(alg) = value {
-                if SigningAlgorithm::parse(alg).is_none() {
-                    errors.push(
-                        field,
-                        "must be `ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`",
-                    );
+                if SigningAlgorithm::parse_selectable(alg).is_none() {
+                    errors.push(field, "must be `ML-DSA-65` or `ML-DSA-87`");
                 }
             }
         }

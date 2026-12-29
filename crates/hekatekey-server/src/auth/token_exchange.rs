@@ -23,9 +23,11 @@
 //! token: its scope a subset of the subject token's (and of the acting
 //! agent's ceiling), its audience a subset of the subject token's (a token
 //! for the deployment as a whole may be narrowed to any registered
-//! resource; one for a resource stays with that resource), its lifetime no
-//! longer than the subject token's. Which of three cases applies depends on
-//! who asks:
+//! resource; under a realm, `audience` may also name a client id the
+//! subject token already carries, which is Keycloak's standard token
+//! exchange, and that parameter does not add a client the token does not
+//! already name), its lifetime no longer than the subject token's. Which of
+//! three cases applies depends on who asks:
 //!
 //! - **Downscoping** — the token's own holder (the client it was issued to,
 //!   or, for a DPoP-bound token, whoever proves its key) narrows it. The
@@ -68,7 +70,7 @@
 //! token keeps that user's refresh family, so ending the sign-in ends them
 //! all.
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::agent::Agent;
@@ -605,6 +607,33 @@ fn narrowing_base(config: &TokenConfig, subject: &TokenFacts) -> Audience {
     }
 }
 
+/// The audience [`narrow_audience`] sees.
+///
+/// A requested client id that the subject token already carries stays in
+/// the base, including `azp`, which [`narrowing_base`] sets aside when it is
+/// only there for Keycloak clients. A general token stays general: callers
+/// register a client id only when the subject token already names it, so
+/// generality does not mint an audience the token did not have.
+fn base_for(config: &TokenConfig, subject: &TokenFacts, requested: &[String]) -> Audience {
+    let base = narrowing_base(config, subject);
+    if base.is_only(&config.audience()) {
+        return base;
+    }
+    let mut many = match base {
+        Audience::One(one) => vec![one],
+        Audience::Many(many) => many,
+    };
+    for target in requested {
+        if subject.aud.contains(target) && !many.iter().any(|aud| aud == target) {
+            many.push(target.clone());
+        }
+    }
+    match many.len() {
+        1 => Audience::One(many.remove(0)),
+        _ => Audience::Many(many),
+    }
+}
+
 fn grant_for(
     config: &TokenConfig,
     subject: &TokenFacts,
@@ -644,6 +673,85 @@ fn realm_context(subject: &TokenFacts) -> RealmContext {
         issued: Some(said.into_iter().chain(unsaid).collect()),
         ..RealmContext::default()
     }
+}
+
+/// Keycloak's answer when `audience` does not name a client (HTTP 400, not
+/// the 401 of a failed client authentication).
+fn audience_not_a_client(description: &str) -> OAuthError {
+    OAuthError::new(StatusCode::BAD_REQUEST, "invalid_client", description)
+}
+
+/// Audiences for an exchange.
+///
+/// A `resource` is already an absolute URI and stays on the RFC 8693 path.
+/// Under a realm, any other `audience` is a Keycloak `clientId`
+/// (`AbstractTokenExchangeProvider.getTargetAudienceClients`): an unknown id
+/// is `invalid_client` ("Audience not found"), a disabled client is
+/// `invalid_client` ("Client disabled"), and an enabled client the subject
+/// token does not already name is `invalid_request` ("Requested audience not
+/// available"). The parameter restricts; it does not add an audience.
+async fn exchange_targets(
+    auth: &HekatekeyState,
+    org_id: Uuid,
+    subject_aud: &Audience,
+    targets: &[String],
+) -> Result<(Vec<String>, Vec<String>), OAuthError> {
+    let mut registered = crate::oauth::resources::registered_resources(auth, Some(org_id))
+        .await
+        .map_err(|e| OAuthError::server("listing resources", e.message()))?;
+    let mut resolved = Vec::with_capacity(targets.len());
+    let mut missing: Vec<String> = Vec::new();
+    let in_realm = crate::keycloak::current().is_some();
+    for target in targets {
+        let absolute = hekatekey_identity::delegation::is_absolute_uri_without_fragment(target);
+        if absolute || registered.iter().any(|resource| resource == target) {
+            resolved.push(target.clone());
+            continue;
+        }
+        if !in_realm {
+            resolved.push(target.clone());
+            continue;
+        }
+        // The caller names the Keycloak `clientId`. The store keeps
+        // Hekatekey's own id. The token's `aud` keeps the name the caller
+        // sent.
+        let internal = match auth.keycloak().hekatekey_client_id(org_id, target).await {
+            Ok(Some(internal)) => internal,
+            Ok(None) => target.clone(),
+            Err(error) => {
+                return Err(OAuthError::server("looking up an audience client", error));
+            }
+        };
+        match auth.oauth.store.get_in_org(org_id, &internal).await {
+            Ok(client) if !client.enabled => {
+                return Err(audience_not_a_client("Client disabled"));
+            }
+            Ok(_) => {
+                let audience = target.clone();
+                if subject_aud.contains(&audience) {
+                    if !registered.iter().any(|resource| resource == &audience) {
+                        registered.push(audience.clone());
+                    }
+                    resolved.push(audience);
+                } else {
+                    missing.push(audience);
+                }
+            }
+            Err(error) if error.is_not_found() => {
+                return Err(audience_not_a_client("Audience not found"));
+            }
+            Err(error) => {
+                return Err(OAuthError::server("looking up an audience client", error));
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return Err(OAuthError::invalid_request(format!(
+            "Requested audience not available: {}",
+            missing.join(", ")
+        )));
+    }
+    Ok((resolved, registered))
 }
 
 struct DelegationInput<'a> {
@@ -710,13 +818,13 @@ async fn delegate(
     }
     let scopes = narrow_scopes(requested, &subject.scopes, &[&agent.allowed_scopes])
         .map_err(narrowing_error)?;
+    let (resolved, registered) =
+        exchange_targets(auth, subject.org_id, &subject.aud, targets).await?;
     let audiences = narrow_audience(
-        targets,
-        &narrowing_base(config, subject),
+        &resolved,
+        &base_for(config, subject, &resolved),
         &config.audience(),
-        &crate::oauth::resources::registered_resources(auth, Some(subject.org_id))
-            .await
-            .map_err(|e| OAuthError::server("listing resources", e.message()))?,
+        &registered,
     )
     .map_err(narrowing_error)?;
     refuse_other_resources(config, agent, &audiences)?;
@@ -794,13 +902,13 @@ async fn downscope(
     }
     let refs: Vec<&ScopeSet> = ceilings.iter().collect();
     let scopes = narrow_scopes(requested, &subject.scopes, &refs).map_err(narrowing_error)?;
+    let (resolved, registered) =
+        exchange_targets(auth, subject.org_id, &subject.aud, targets).await?;
     let audiences = narrow_audience(
-        targets,
-        &narrowing_base(config, subject),
+        &resolved,
+        &base_for(config, subject, &resolved),
         &config.audience(),
-        &crate::oauth::resources::registered_resources(auth, Some(subject.org_id))
-            .await
-            .map_err(|e| OAuthError::server("listing resources", e.message()))?,
+        &registered,
     )
     .map_err(narrowing_error)?;
     if let Some(agent) = agent_of(client) {
@@ -913,21 +1021,26 @@ async fn impersonate(
     }
     let scopes =
         narrow_scopes(requested, &subject.scopes, &[&api_key.scopes]).map_err(narrowing_error)?;
+    let (resolved, registered) =
+        exchange_targets(auth, subject.org_id, &subject.aud, targets).await?;
     let audiences = narrow_audience(
-        targets,
-        &narrowing_base(config, subject),
+        &resolved,
+        &base_for(config, subject, &resolved),
         &config.audience(),
-        &crate::oauth::resources::registered_resources(auth, Some(subject.org_id))
-            .await
-            .map_err(|e| OAuthError::server("listing resources", e.message()))?,
+        &registered,
     )
     .map_err(narrowing_error)?;
     let ttl = ttl_within(config, client, subject, None)?;
+    let mut realm = realm_context(subject);
+    realm.sign_in.notes.insert(
+        hekatekey_identity::protocol_mapper::IMPERSONATOR_CLIENT.to_string(),
+        api_key.client_id.to_string(),
+    );
     Ok(Outcome {
         mode: "impersonation",
         grant: grant_for(config, subject, scopes, api_key.client_id.to_string(), ttl),
         extras: ClaimExtras {
-            realm: realm_context(subject),
+            realm,
             cnf_jkt: proof.map(|p| p.jkt.clone()),
             cnf_x5t: None,
             act: subject.act.clone(),
@@ -986,9 +1099,13 @@ async fn access_token_facts(auth: &HekatekeyState, token: &str) -> Result<TokenF
     let client_scopes = ClientScopes::of_token(&claims).await.map_err(|_| ())?;
     // The member's role now, and no more than the token says.
     let role = role.and_then(|now| Some(now.lesser(client_scopes.role?)));
+    let sub = match &principal {
+        Principal::User { user_id, .. } => *user_id,
+        _ => claims.subject_uuid().ok_or(())?,
+    };
     Ok(TokenFacts {
         kind: claims.kind,
-        sub: claims.subject_uuid().ok_or(())?,
+        sub,
         org_id: claims.org_id,
         scopes,
         client_scopes,

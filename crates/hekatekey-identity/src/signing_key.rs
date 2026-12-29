@@ -182,6 +182,13 @@ impl SigningAlgorithm {
             _ => None,
         }
     }
+
+    /// Algorithms this server will sign with. A realm, an organization and
+    /// the deployment may choose only these. `parse` stays wider: it is the
+    /// verifier allowlist for tokens already issued and for inbound signatures.
+    pub fn parse_selectable(raw: &str) -> Option<Self> {
+        Self::parse(raw).filter(|alg| alg.is_post_quantum())
+    }
 }
 
 /// Where a key is in its life. See the module doc comment.

@@ -1334,7 +1334,7 @@ fn plan_settings(
         .map(str::trim)
         .filter(|alg| !alg.is_empty())
     {
-        if let Some(alg) = crate::signing_key::SigningAlgorithm::parse(raw) {
+        if let Some(alg) = crate::signing_key::SigningAlgorithm::parse_selectable(raw) {
             org.signing_algorithm = Some(alg.as_str().to_string());
             report.push(
                 Severity::Info,
@@ -1352,7 +1352,7 @@ fn plan_settings(
                 format!(
                     "Keycloak signed with {raw}, which Hekatekey does not sign with; tokens will \
                      use the deployment's tokens.signingAlgorithm (supported per-realm values: \
-                     ML-DSA-65, ML-DSA-87, ES256, RS256, PS256)"
+                     ML-DSA-65, ML-DSA-87)"
                 ),
             );
         }
@@ -3357,10 +3357,10 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.message == "without effect in Hekatekey: refreshTokenMaxReuse"));
-        assert_eq!(
-            plan.organization_settings.signing_algorithm.as_deref(),
-            Some("RS256")
-        );
+        assert_eq!(plan.organization_settings.signing_algorithm, None);
+        assert!(plan.findings.iter().any(|f| {
+            f.severity == Severity::Unmapped && f.subject == "realm.defaultSignatureAlgorithm"
+        }));
         let expected = BruteForce {
             failure_factor: 5,
             max_failure_wait_seconds: 600,

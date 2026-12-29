@@ -77,6 +77,7 @@ pub(super) async fn sign_in_for(
         kc_action: None,
         idp_hint: None,
         fapi_profile: crate::fapi::FapiProfile::None,
+        response_type_none: false,
     };
     let created = match interaction::create(
         state,

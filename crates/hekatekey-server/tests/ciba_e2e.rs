@@ -1666,10 +1666,7 @@ async fn under_fapi_ciba_is_poll_or_ping_signed_and_sender_constrained() {
     let (_, access) = decode_jwt(tokens["access_token"].as_str().unwrap());
     assert_eq!(access["cnf"]["jkt"], key.thumbprint());
     let (header, _) = decode_jwt(tokens["id_token"].as_str().unwrap());
-    assert!(
-        header["alg"] == "PS256" || header["alg"] == "ES256",
-        "{header}"
-    );
+    assert!(header["alg"] == "ML-DSA-65", "{header}");
     world.db.cleanup().await;
 }
 

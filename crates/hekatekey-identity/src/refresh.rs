@@ -54,6 +54,8 @@
 //! globally unique. That lookup is the one unscoped read here; everything a
 //! token grants comes from its family's `org_id`, never from the request.
 
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -157,6 +159,10 @@ pub struct GrantContext {
     /// made): its access tokens name the agent in `act` and `agent_id`.
     #[serde(default)]
     pub agent_id: Option<Uuid>,
+    /// Notes of the sign-in that protocol mappers read (`client_id`,
+    /// `clientHost`, `clientAddress`). Empty when the grant recorded none.
+    #[serde(default)]
+    pub notes: BTreeMap<String, String>,
 }
 
 /// One sign-in's chain of refresh tokens.

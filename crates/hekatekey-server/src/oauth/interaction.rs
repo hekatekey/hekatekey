@@ -16,6 +16,8 @@
 //! form and compared in constant time on every post, on top of the cookie
 //! binding.
 
+use std::collections::BTreeMap;
+
 use axum::http::{header, HeaderMap, HeaderValue};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -317,6 +319,11 @@ pub struct BrowserSession {
     pub expires_at: DateTime<Utc>,
     pub remember_me: bool,
     pub proof: Held,
+    /// The address of the browser that signed in, for session notes.
+    pub ip_address: Option<String>,
+    /// Notes recorded on the user session (an identity provider's alias and
+    /// the upstream username). Client id and address are added at issue time.
+    pub notes: BTreeMap<String, String>,
 }
 
 impl BrowserSession {
@@ -415,6 +422,8 @@ async fn find_session(
         expires_at: life.ends_at(&rule),
         remember_me: session.remember_me,
         proof: Held::by_session(&session),
+        ip_address: session.ip_address,
+        notes: session.notes,
     }))
 }
 

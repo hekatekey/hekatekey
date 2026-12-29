@@ -31,6 +31,16 @@ fn realm_url(app: &App, realm: &str) -> String {
     app.url(&format!("/realms/{realm}"))
 }
 
+/// `aud` is absent, one string, or an array.
+fn audience_names(aud: &Value) -> Vec<&str> {
+    match aud {
+        Value::Null => Vec::new(),
+        Value::String(one) => vec![one.as_str()],
+        Value::Array(many) => many.iter().filter_map(Value::as_str).collect(),
+        other => panic!("aud: {other}"),
+    }
+}
+
 async fn post(url: &str, client: (&str, &str), form: &[(&str, &str)]) -> (u16, Value) {
     let response = reqwest::Client::new()
         .post(url)
@@ -149,10 +159,16 @@ async fn a_keycloak_client_signs_in_refreshes_introspects_and_logs_out() {
     assert_eq!(at["iss"], base);
     assert_eq!(at["typ"], "Bearer");
     assert_eq!(at["azp"], client_id.as_str());
-    assert_eq!(
-        at["aud"],
-        json!([base, client_id, "account"]),
-        "the realm, the client, then Keycloak's account client"
+    assert_eq!(at["client_id"], client_id.as_str());
+    let aud = audience_names(&at["aud"]);
+    assert!(
+        !aud.iter()
+            .any(|name| *name == base.as_str() || *name == client_id),
+        "aud is the audiences the mappers add: {aud:?}"
+    );
+    assert!(
+        aud.contains(&"account"),
+        "the roles scope resolves the account client: {aud:?}"
     );
     assert_eq!(at["preferred_username"], "ada@example.com");
     assert_eq!(at["email"], "ada@example.com");
@@ -485,4 +501,92 @@ async fn a_realms_introspection_shows_the_scopes_the_role_holds_now() {
         }
     }
     db.cleanup().await;
+}
+
+/// `response_type=none` signs in and redirects with state and iss only.
+/// Implicit and hybrid types stay refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn response_type_none_redirects_without_a_token() {
+    let Some((pool, _db)) = isolated_pool("kc_oidc_none").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let (user, client_id, _secret) = realm(&app, "ada@example.com", "acme").await;
+    let base = realm_url(&app, "acme");
+    let discovery: Value = reqwest::get(format!("{base}/.well-known/openid-configuration"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        discovery["response_types_supported"],
+        json!(["code", "none"])
+    );
+    for banned in [
+        "token",
+        "id_token",
+        "id_token token",
+        "code id_token",
+        "code token",
+        "code id_token token",
+    ] {
+        assert!(
+            !discovery["response_types_supported"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|kind| kind == banned),
+            "{banned} is advertised"
+        );
+    }
+
+    let browser = Browser::new(&app);
+    let auth = |request: Authorize| {
+        request
+            .url(&base)
+            .replace("/oauth/authorize?", "/protocol/openid-connect/auth?")
+    };
+    for kind in [
+        "token",
+        "id_token",
+        "code id_token",
+        "code token",
+        "code id_token token",
+    ] {
+        let landing = browser
+            .open(&auth(
+                Authorize::new(&client_id, REDIRECT).set("response_type", kind),
+            ))
+            .await;
+        assert!(
+            landing.param("code").is_none() && landing.param("access_token").is_none(),
+            "{kind}"
+        );
+        assert_eq!(
+            landing.param("error").as_deref(),
+            Some("unsupported_response_type"),
+            "{kind}"
+        );
+        assert_eq!(landing.param("state").as_deref(), Some("st-123"));
+        assert_eq!(landing.param("iss").as_deref(), Some(base.as_str()));
+    }
+
+    let request = Authorize::new(&client_id, REDIRECT)
+        .set("response_type", "none")
+        .set("scope", "openid")
+        .set("prompt", "consent")
+        .set("state", "none-state");
+    let login = browser.open(&auth(request)).await.page();
+    let consent = browser.login(&login, &user.email, PASSWORD).await.page();
+    let landing = browser.approve(&consent).await;
+    let (url, _) = landing.clone().client();
+    assert!(url.starts_with(REDIRECT), "{url}");
+    assert_eq!(landing.param("state").as_deref(), Some("none-state"));
+    assert_eq!(landing.param("iss").as_deref(), Some(base.as_str()));
+    assert!(landing.param("code").is_none(), "{url}");
+    assert!(landing.param("access_token").is_none(), "{url}");
+    assert!(landing.param("id_token").is_none(), "{url}");
+    assert!(landing.param("token").is_none(), "{url}");
+    assert!(landing.param("error").is_none(), "{url}");
 }

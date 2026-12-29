@@ -67,11 +67,10 @@ pub const SUPPORTED_GRANT_TYPES: [&str; 5] = [
 /// Response types a client may register.
 pub const SUPPORTED_RESPONSE_TYPES: [&str; 1] = ["code"];
 
-/// `id_token_signed_response_alg` / `userinfo_signed_response_alg` values.
-/// Post-quantum first, then the classical algorithms for relying parties
-/// whose JOSE library cannot verify ML-DSA yet.
-pub const SUPPORTED_ID_TOKEN_ALGS: [&str; 5] =
-    ["ML-DSA-65", "ML-DSA-87", "ES256", "PS256", "RS256"];
+/// `id_token_signed_response_alg` / `userinfo_signed_response_alg` /
+/// `authorization_signed_response_alg` / `introspection_signed_response_alg`
+/// values this server will sign with.
+pub const SUPPORTED_ID_TOKEN_ALGS: [&str; 2] = ["ML-DSA-65", "ML-DSA-87"];
 
 /// OpenID Connect scopes (and `organizations`) a client may register
 /// besides the deployment's scope catalog.
@@ -178,9 +177,9 @@ pub(crate) fn token_hash(token: &str) -> String {
 
 /// The validation policy registrations are checked against, from the
 /// settings in force. Under a FAPI profile (`crate::fapi`) only
-/// `private_key_jwt` and the mTLS methods, no public clients, and PS256,
-/// ES256 or EdDSA (PS256 or ES256 for what this server signs, PS256 by
-/// default).
+/// `private_key_jwt` and the mTLS methods, and no public clients. Signed
+/// responses stay ML-DSA-65 or ML-DSA-87. Client assertions and request
+/// objects still use PS256, ES256 or EdDSA.
 pub fn registration_policy(settings: &EffectiveSettings) -> RegistrationPolicy {
     let mut policy = base_registration_policy(settings);
     if settings.fapi_profile.is_fapi() {
@@ -193,7 +192,6 @@ pub fn registration_policy(settings: &EffectiveSettings) -> RegistrationPolicy {
         policy
             .request_object_algs
             .retain(|alg| crate::fapi::is_fapi_algorithm(*alg));
-        policy.id_token_algs = vec!["PS256".to_string(), "ES256".to_string()];
         policy.allow_public_clients = false;
         // FAPI-CIBA §5.2.2: poll and ping only (push tokens would not be
         // sender-constrained).

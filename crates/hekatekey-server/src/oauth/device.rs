@@ -630,6 +630,7 @@ pub async fn device_submit(
         kc_action: None,
         idp_hint: None,
         fapi_profile: crate::fapi::FapiProfile::None,
+        response_type_none: false,
     };
     let client =
         crate::clients::lookup_client_even_disabled(&state, &authorization.client_id).await;

@@ -357,8 +357,8 @@ fn pages(realm: &mut Value, settings: &EffectiveSettings) {
 /// Set the per-organization settings `body` changes: the lifetimes (see
 /// [`set_lifetimes`]), the password rules and brute-force settings (see
 /// [`set_policies`]), the headers and languages of pages (see
-/// [`set_pages`]), `defaultSignatureAlgorithm` (`ML-DSA-65`,
-/// `ML-DSA-87`, `ES256`, `RS256` or `PS256`) and the sign-in switches (see
+/// [`set_pages`]), `defaultSignatureAlgorithm` (`ML-DSA-65` or
+/// `ML-DSA-87`) and the sign-in switches (see
 /// [`sign_in_switches`]). Changing settings is a platform operator's act, as
 /// at `PUT /admin/organizations/{id}/settings`.
 async fn apply_settings(
@@ -436,11 +436,10 @@ fn changed_settings(
     if let Some(raw) = algorithm {
         let wanted = raw
             .as_str()
-            .and_then(|raw| SigningAlgorithm::parse(raw.trim()))
+            .and_then(|raw| SigningAlgorithm::parse_selectable(raw.trim()))
             .ok_or_else(|| {
                 KcError::bad_request(
-                    "defaultSignatureAlgorithm: must be `ML-DSA-65`, `ML-DSA-87`, `ES256`, \
-                     `RS256` or `PS256`",
+                    "defaultSignatureAlgorithm: must be `ML-DSA-65` or `ML-DSA-87`",
                 )
             })?;
         // An operator who declares the realm's algorithm (Terraform's

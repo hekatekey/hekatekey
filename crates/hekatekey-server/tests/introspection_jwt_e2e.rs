@@ -169,7 +169,7 @@ async fn only_authenticated_callers_get_one_in_their_algorithm() {
     let (rs_id, rs_secret) = resource_server(
         &app,
         &user,
-        json!({ "introspection_signed_response_alg": "ES256" }),
+        json!({ "introspection_signed_response_alg": "ML-DSA-87" }),
     )
     .await;
     let (other_rs, other_secret) = resource_server(&app, &other, json!({})).await;
@@ -193,7 +193,7 @@ async fn only_authenticated_callers_get_one_in_their_algorithm() {
     assert_eq!(status, 401);
     // The registered algorithm.
     let (_, _, body) = introspect_jwt(&app, Some((&rs_id, &rs_secret)), access).await;
-    assert_eq!(decode_jwt(&body).0["alg"], "ES256");
+    assert_eq!(decode_jwt(&body).0["alg"], "ML-DSA-87");
     // A resource server of another organization learns nothing.
     let (_, _, body) = introspect_jwt(&app, Some((&other_rs, &other_secret)), access).await;
     let claims = verify_with_jwks(&app, &body).await;
@@ -205,6 +205,9 @@ async fn only_authenticated_callers_get_one_in_their_algorithm() {
         json!({ "introspection_encrypted_response_alg": "RSA-OAEP" }),
         json!({ "introspection_encrypted_response_enc": "A128CBC-HS256" }),
         json!({ "introspection_signed_response_alg": "none" }),
+        json!({ "introspection_signed_response_alg": "ES256" }),
+        json!({ "introspection_signed_response_alg": "PS256" }),
+        json!({ "introspection_signed_response_alg": "RS256" }),
     ] {
         let mut metadata = json!({ "client_name": "x", "grant_types": ["client_credentials"], "response_types": [] });
         for (k, v) in bad.as_object().unwrap() {
@@ -224,7 +227,7 @@ async fn only_authenticated_callers_get_one_in_their_algorithm() {
     let algs = metadata["introspection_signing_alg_values_supported"]
         .as_array()
         .unwrap();
-    assert!(algs.contains(&json!("RS256")) && algs.contains(&json!("PS256")));
+    assert_eq!(algs, &vec![json!("ML-DSA-65"), json!("ML-DSA-87")]);
     assert!(metadata
         .get("introspection_encryption_alg_values_supported")
         .is_none());

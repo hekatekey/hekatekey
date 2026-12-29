@@ -422,17 +422,26 @@ pub(crate) async fn scope_descriptions(
         None => Vec::new(),
     };
     let client_scope = |name: &str| client_scopes.iter().find(|s| s.name == name && !s.api);
-    Ok(scopes
+    // `OrderedModelComparator`: lower `gui.order` first. A scope with no
+    // order, or one that is not a client scope, sorts as 10000, and equal
+    // orders keep the order they were asked in.
+    let mut shown: Vec<(i32, Value)> = scopes
         .iter()
         .filter(|name| client_scope(name).is_none_or(|s| s.on_consent_screen()))
         .map(|scope| {
+            let order = client_scope(scope)
+                .map(|scope| scope.gui_order())
+                .unwrap_or(10_000);
             // `${…}` names a message of Keycloak's themes: the built-in
             // scopes, which have texts here.
             if let Some(text) = client_scope(scope)
                 .and_then(|s| s.consent_text())
                 .filter(|text| !text.starts_with("${"))
             {
-                return serde_json::json!({ "name": scope, "description": text });
+                return (
+                    order,
+                    serde_json::json!({ "name": scope, "description": text }),
+                );
             }
             let key = format!("scope.{scope}");
             let description = strings.get(&key).cloned().unwrap_or_else(|| {
@@ -441,7 +450,12 @@ pub(crate) async fn scope_descriptions(
                     strings.get("scope.api").cloned().unwrap_or_default()
                 )
             });
-            serde_json::json!({ "name": scope, "description": description })
+            (
+                order,
+                serde_json::json!({ "name": scope, "description": description }),
+            )
         })
-        .collect())
+        .collect();
+    shown.sort_by_key(|(order, _)| *order);
+    Ok(shown.into_iter().map(|(_, scope)| scope).collect())
 }

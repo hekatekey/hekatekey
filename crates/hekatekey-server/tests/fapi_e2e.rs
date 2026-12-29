@@ -217,10 +217,10 @@ async fn a_fapi_client_signs_in_through_par_and_gets_dpop_bound_tokens() {
     assert_eq!(tokens["token_type"], "DPoP");
     let (_, claims) = decode_jwt(tokens["access_token"].as_str().unwrap());
     assert_eq!(claims["cnf"]["jkt"], dpop.thumbprint());
-    // The ID token: PS256, never RS256, under FAPI (the client registered
-    // nothing, and registration under the profile defaults to PS256).
+    // The ID token is ML-DSA-65. The client registered nothing, and a FAPI
+    // profile does not switch the signature to PS256.
     let (header, _) = decode_jwt(tokens["id_token"].as_str().unwrap());
-    assert_eq!(header["alg"], "PS256");
+    assert_eq!(header["alg"], "ML-DSA-65");
 
     // Consent is asked again on the next authorization, whatever was
     // granted before.
@@ -308,6 +308,10 @@ async fn the_profile_refuses_what_it_forbids() {
         ),
         (
             base.clone().set("response_type", "code id_token"),
+            "unsupported_response_type",
+        ),
+        (
+            base.clone().set("response_type", "none"),
             "unsupported_response_type",
         ),
     ] {
@@ -584,7 +588,7 @@ async fn message_signing_requires_signed_requests_and_signed_responses() {
     let jwt = landing.param("response").expect("a JARM response");
     assert!(landing.param("iss").is_none(), "iss only inside the JWT");
     let (header, claims) = decode_jwt(&jwt);
-    assert_eq!(header["alg"], "PS256");
+    assert_eq!(header["alg"], "ML-DSA-65");
     verify_with_jwks(&app, &jwt).await;
     assert_eq!(claims["iss"], app.base);
     let (status, _, tokens) = redeem(
@@ -597,7 +601,7 @@ async fn message_signing_requires_signed_requests_and_signed_responses() {
     .await;
     assert_eq!(status, 200, "{tokens}");
     let id_token = tokens["id_token"].as_str().unwrap();
-    assert_eq!(decode_jwt(id_token).0["alg"], "PS256");
+    assert_eq!(decode_jwt(id_token).0["alg"], "ML-DSA-65");
     verify_with_jwks(&app, id_token).await;
     // A plain response mode is refused.
     let query = Authorize::new(&client.id, REDIRECT);
@@ -703,7 +707,7 @@ async fn the_switch_is_the_strictest_of_deployment_organization_and_client() {
         .await
         .unwrap();
     assert_eq!(
-        view["metadata"]["id_token_signed_response_alg"], "PS256",
+        view["metadata"]["id_token_signed_response_alg"], "ML-DSA-65",
         "{view}"
     );
     db.cleanup().await;
@@ -775,7 +779,7 @@ async fn the_metadata_of_a_fapi_deployment_offers_only_what_fapi_allows() {
         ] {
             let mut algs = list(name);
             algs.sort();
-            assert_eq!(algs, vec!["ES256", "PS256"], "{name}");
+            assert_eq!(algs, vec!["ML-DSA-65", "ML-DSA-87"], "{name}");
         }
         assert_eq!(doc["require_pushed_authorization_requests"], true);
         assert_eq!(doc["require_signed_request_object"], true);

@@ -41,6 +41,8 @@
 //! guarantee once, here, the same way it guarantees the org invariants in
 //! `rules.rs`.
 
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -126,6 +128,11 @@ pub struct Session {
     pub remember_me: bool,
     /// [`Proof::began_at`] of the sign-in it comes from.
     pub proved_at: DateTime<Utc>,
+    /// Notes a protocol mapper may read (`identity_provider`, and the
+    /// address notes a sign-in records elsewhere). Absent on a session
+    /// stored before the column existed.
+    #[serde(default)]
+    pub notes: BTreeMap<String, String>,
 }
 
 /// When the password a sign-in saw was set
@@ -435,6 +442,14 @@ pub trait SessionStore: Send + Sync {
     /// current limits the store does not know: a caller showing them keeps
     /// those [`is_session_active`] accepts.
     async fn list_active_sessions_for_user(&self, user_id: Uuid) -> Result<Vec<Session>, Error>;
+
+    /// Replace the notes on `session_id`. Does not create a session.
+    /// [`Error::NotFound`] when it is gone.
+    async fn set_session_notes(
+        &self,
+        session_id: Uuid,
+        notes: &BTreeMap<String, String>,
+    ) -> Result<(), Error>;
 }
 
 #[cfg(test)]
@@ -455,6 +470,7 @@ mod tests {
             idle_expires_at: None,
             remember_me: false,
             proved_at: Utc::now(),
+            notes: BTreeMap::new(),
         }
     }
 

@@ -538,8 +538,8 @@ starts again. Sessions go on.
 | `tokens.accessTokenTtlSeconds` | integer 60–3600 | `600` | global, **organization** (`accessTokenTtlSeconds`) | Access-token lifetime. An organization may shorten it, never lengthen it: a longer override is capped at the global value, because signing keys are retired on the global lifetime's schedule. |
 | `tokens.refreshIdleTimeoutSeconds` | integer 300–31536000 | `1209600` (14 days) | global, **organization** (`sessions`) | A refresh token unused this long expires. |
 | `tokens.refreshAbsoluteLifetimeSeconds` | integer ≥ idle timeout, ≤ 31536000 | `2592000` (30 days) | global, **organization** (`sessions`) | Hard limit of a refresh-token family; never past the session it came from. |
-| `tokens.signingAlgorithm` | string | `"ML-DSA-65"` | global, **organization** (`signingAlgorithm`) | `ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`: the algorithm access tokens are signed with. A key for each always exists and is published in the JWKS (the organization's active key is listed first). On an organization, setting `signingAlgorithm` also sets its default for signed responses unless `responseSigningAlgorithm` is set; through the Keycloak Admin API it is exposed as the realm's `defaultSignatureAlgorithm`. |
-| `tokens.responseSigningAlgorithm` | string | `"ML-DSA-65"` | global, **organization** (`responseSigningAlgorithm`) | Same values: the algorithm of ID tokens, JARM responses, back-channel logout tokens and JWT introspection responses for a client that registered none, and what a newly registered client gets as `id_token_signed_response_alg`. On an organization, omitting it follows the organization's `signingAlgorithm` when set, otherwise the global value. A client whose library cannot verify ML-DSA registers `ES256`, `PS256` or `RS256` (OpenID Connect Registration and RFC 9701 name RS256 as the default; Hekatekey deliberately does not). FAPI 2.0 clients always get PS256 or ES256. |
+| `tokens.signingAlgorithm` | string | `"ML-DSA-65"` | global, **organization** (`signingAlgorithm`) | `ML-DSA-65` or `ML-DSA-87`: the algorithm access tokens are signed with. `RS256`, `ES256` and `PS256` are refused. A stored classical name is ignored. Keys for the published set stay in the JWKS (the organization's active signing key is listed first). On an organization, setting `signingAlgorithm` also sets its default for signed responses unless `responseSigningAlgorithm` is set; through the Keycloak Admin API it is exposed as the realm's `defaultSignatureAlgorithm`. |
+| `tokens.responseSigningAlgorithm` | string | `"ML-DSA-65"` | global, **organization** (`responseSigningAlgorithm`) | `ML-DSA-65` or `ML-DSA-87`: the algorithm of ID tokens, JARM responses, back-channel logout tokens and JWT introspection responses for a client that registered none, and what a newly registered client gets as `id_token_signed_response_alg`. A client that names `RS256`, `ES256` or `PS256` on `id_token_signed_response_alg`, `userinfo_signed_response_alg`, `authorization_signed_response_alg` or `introspection_signed_response_alg` is refused. On an organization, omitting it follows the organization's `signingAlgorithm` when set, otherwise the global value. A stored classical name is ignored. |
 | `tokens.keyRetireGraceSeconds` | integer 0–86400 | `90` | global | How much longer than the access-token lifetime a rotated-out key stays in the JWKS. A safe floor (lifetime + key cache + clock leeway) always applies. A rotation publishes the new key before it signs: see [Rotating signing keys](#rotating-signing-keys). |
 | `tokens.clockLeewaySeconds` | integer 0–300 | `30` | global | Clock-skew tolerance on `exp`/`nbf`/`iat`. |
 | `tokens.keyAdminOrg` | UUID or `null` | `null` | global | Owners of this organization may list and rotate signing keys, the SAML ones included, besides platform operators; neither through an identity provider's sign-in. |
@@ -1188,14 +1188,16 @@ values. What changes for such a client:
 | Codes | at most 60 seconds, whatever `oauth.authorizationCodeTtlSeconds` says | same |
 | Consent | asked on every authorization (a remembered grant is not reused), unless the client is first party | same |
 | Refresh tokens | not rotated: a refresh returns the same refresh token | same |
-| Signed JWTs | ID tokens, signed UserInfo, JARM and JWT introspection in the client's registered PS256/ES256, PS256 otherwise | same |
+| Signed JWTs | ID tokens, signed UserInfo, JARM and JWT introspection with ML-DSA-65 or ML-DSA-87: the client's registered one when it is one of those, otherwise the response default | same |
 | Clock skew | JWTs `iat`/`nbf` up to 10 s ahead accepted, over 60 s refused (`tokens.clockLeewaySeconds` held to 10–60 s) | same |
 
 Registration into a deployment or organization under a FAPI profile
-refuses other authentication methods, public clients, and algorithms other
-than PS256, ES256 and EdDSA (PS256 or ES256 for what the server signs; ID
-tokens default to PS256). A deployment whose global profile is FAPI
-advertises only what FAPI allows in its metadata, and
+refuses other authentication methods and public clients. Signed responses
+are ML-DSA-65 or ML-DSA-87. Client authentication, request objects and
+DPoP proofs still use PS256, ES256 or EdDSA. ID tokens default to the
+response signing algorithm (ML-DSA-65 unless the realm chose ML-DSA-87).
+A deployment whose global profile is FAPI advertises only those inbound
+algorithms and the two post-quantum response algorithms, and
 `require_pushed_authorization_requests: true`.
 
 The TLS requirements (TLS 1.2+, BCP 195 cipher suites, HSTS) are the

@@ -405,7 +405,11 @@ fn a_realm_that_asks_for_more_than_this_server_does_is_refused() {
     let told = read_body(json!({
         "resetPasswordAllowed": false, "otpPolicyLookAheadWindow": 3, "otpPolicyPeriod": 60,
         "webAuthnPolicyPasswordlessUserVerificationRequirement": "required",
-        "sslRequired": "none", "attributes": { "acr.loa.map": "{\"gold\":2}" }
+        "sslRequired": "none",
+        "attributes": {
+            "acr.loa.map": "{\"gold\":2}",
+            "frontendUrl": "https://id.example"
+        }
     }));
     let told = told.ok().unwrap().left_out;
     for field in [
@@ -413,10 +417,11 @@ fn a_realm_that_asks_for_more_than_this_server_does_is_refused() {
         "otpPolicyLookAheadWindow",
         "otpPolicyPeriod",
         "sslRequired",
-        "attributes.acr.loa.map",
+        "attributes.frontendUrl",
     ] {
         assert!(told.contains(field), "{field}: {told:?}");
     }
+    assert!(!told.contains("attributes.acr.loa.map"), "{told:?}");
 }
 
 #[test]

@@ -73,22 +73,20 @@ What is post-quantum in Hekatekey, and what is not:
   install signs access tokens, ID tokens, JARM responses, back-channel logout
   tokens and JWT introspection responses with `ML-DSA-65`
   (`draft-ietf-jose-pqc-algorithms`, `kty: "AKP"` JWKs in
-  `/.well-known/jwks.json`). Discovery lists ML-DSA first in every
-  `*_signing_alg_values_supported`. `ML-DSA-87`, `ES256`, `PS256` and
-  `RS256` keys are published and rotated alongside.
-- **Classical opt-out, per client or globally.** Many JOSE libraries cannot
-  verify ML-DSA yet. A relying party that cannot registers
-  `id_token_signed_response_alg` (and `authorization_`,
-  `introspection_`, `userinfo_signed_response_alg`) as `ES256`, `PS256` or
-  `RS256`; a deployment can change the defaults with `tokens.signingAlgorithm`
-  (access tokens) and `tokens.responseSigningAlgorithm` (everything else).
-  This deliberately departs from OpenID Connect Registration §2 and RFC 9701
-  §6, which name RS256 as the default. Resource servers built on
-  `hekatekey-resource` accept ML-DSA-65/87, ES256, PS256 and RS256 by default.
-- **FAPI 2.0 clients stay classical.** FAPI 2.0 §5.4.1 allows only PS256,
-  ES256 and EdDSA, so a client under a FAPI profile gets PS256 or ES256
-  (what it registered, else PS256) for ID tokens, UserInfo, JARM, logout and
-  introspection responses, whatever the deployment default.
+  `/.well-known/jwks.json`). The signed-response discovery lists are only
+  `ML-DSA-65` and `ML-DSA-87`. `ES256`, `PS256` and `RS256` keys stay in
+  the JWKS so a token already issued with one of them still verifies.
+  Inbound signatures (client JWT, request objects, DPoP) still accept the
+  classical algorithms.
+- **This server signs with ML-DSA-65 or ML-DSA-87 only.** A realm chooses
+  between those two with `tokens.signingAlgorithm`, per-organization
+  `signingAlgorithm` / `responseSigningAlgorithm`, or the realm's
+  `defaultSignatureAlgorithm`. A client that names `RS256`, `ES256` or
+  `PS256` on a signed-response algorithm is refused, including under a
+  FAPI profile. This departs from OpenID Connect Registration §2, RFC 9701
+  §6 and FAPI 2.0 §5.4.1, which name a classical algorithm. Resource
+  servers built on `hekatekey-resource` still verify ML-DSA-65/87, ES256,
+  PS256 and RS256.
 - **`at_hash` / `c_hash` for ML-DSA** use SHAKE256 with 64 bytes of output,
   left half, as the OpenID Connect Token Hash Algorithm Implementer's Guide
   1.0 (draft 00) specifies. Libraries that hard-code SHA-256 will reject them.

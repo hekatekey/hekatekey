@@ -22,15 +22,19 @@ working client flow cannot hide a missing server or embedded-console feature.
 | Native iOS, iPadOS and Android | [Mobile](keycloak-parity/mobile.md) | No |
 | Postgres, MongoDB, Firestore and DynamoDB adapters | [Storage backends](keycloak-parity/storage-backends.md) | No |
 
-## Core feature matrix| Area | Rows | Implemented | Different | Partial | Missing | Open P0 | Open P1 | Open P2 |
-|---|---|---|---|---|---|---|---|---|
-| [OAuth 2.0, OpenID Connect, tokens and client policies](keycloak-parity/oidc.md) | 222 | 65 | 28 | 63 | 66 | 2 | 43 | 84 |
-| [Admin REST API, representations and realm import](keycloak-parity/admin-api.md) | 222 | 44 | 9 | 108 | 61 | 23 | 77 | 69 |
-| [Sign-in, account, credentials, pages and languages](keycloak-parity/authentication.md) | 177 | 26 | 17 | 52 | 82 | 23 | 76 | 35 |
-| [SAML, identity brokering, LDAP, organizations and SCIM](keycloak-parity/federation.md) | 184 | 30 | 21 | 63 | 70 | 19 | 42 | 72 |
-| [Authorization Services, admin permissions, workflows, events and sessions](keycloak-parity/authorization.md) | 123 | 21 | 12 | 36 | 54 | 18 | 40 | 32 |
-| [Configuration, CLI, clustering, Kubernetes, console and extensions](keycloak-parity/operations.md) | 191 | 14 | 38 | 72 | 67 | 3 | 81 | 55 |
-| **Total** | 1119 | 200 | 125 | 394 | 400 | 88 | 359 | 347 |
+## Core feature matrix
+
+| Area | Rows | Implemented | Different | Partial | Missing | Open P0 | Open P1 | Open P2 | In-scope | Exception |
+|---|---|---|---|---|---|---|---|---|---|---|
+| [OAuth 2.0, OpenID Connect, tokens and client policies](keycloak-parity/oidc.md) | 222 | 75 | 25 | 61 | 61 | 2 | 38 | 82 | 121 | 26 |
+| [Admin REST API, representations and realm import](keycloak-parity/admin-api.md) | 222 | 45 | 9 | 107 | 61 | 22 | 77 | 69 | 162 | 15 |
+| [Sign-in, account, credentials, pages and languages](keycloak-parity/authentication.md) | 177 | 26 | 17 | 52 | 82 | 23 | 76 | 35 | 144 | 7 |
+| [SAML, identity brokering, LDAP, organizations and SCIM](keycloak-parity/federation.md) | 184 | 30 | 21 | 63 | 70 | 19 | 42 | 72 | 147 | 7 |
+| [Authorization Services, admin permissions, workflows, events and sessions](keycloak-parity/authorization.md) | 123 | 21 | 12 | 36 | 54 | 18 | 40 | 32 | 94 | 8 |
+| [Configuration, CLI, clustering, Kubernetes, console and extensions](keycloak-parity/operations.md) | 191 | 14 | 38 | 72 | 67 | 3 | 81 | 55 | 158 | 19 |
+| **Total** | 1119 | 211 | 122 | 391 | 395 | 87 | 354 | 345 | 826 | 82 |
+
+`In-scope` and `Exception` count rows that are not `implemented`. An in-scope row still has to be built. An exception stays as it is. Fresh installs stay on ML-DSA-65. A realm chooses ML-DSA-65 or ML-DSA-87. RS256, ES256 and PS256 are not selectable. Other classical signatures, and Keycloak's JWE suite (ECDH-ES, RSA-OAEP, RSA1_5, and its content encryption), are exceptions. Preview and experimental stay in scope when they are not the weaker behavior.
 
 A row is a feature or a tight group of them, so the counts measure work and not
 a percentage of Keycloak. A feature that two areas touch (service accounts,
@@ -44,6 +48,7 @@ client scopes) has a row in each. Open means partial or missing.
 | Pri | **P0** breaks an application, library or automation written for Keycloak, or people notice it at sign-in after a migration; **P1** commonly used; **P2** rare, or preview, experimental or deprecated in Keycloak |
 | Effort | S (< 1 day), M (1 to 3 days), L (1 to 2 weeks), XL (more) |
 | Keycloak | Path in the Keycloak repository; its support level when it is not on by default |
+| Scope | `in-scope` (still required) or `exception` (criterion 5, or obsolete in a post-quantum deployment). Implemented rows use — |
 
 ## Order of work
 
@@ -71,14 +76,12 @@ P2 rows have no issue of their own; [#26](https://github.com/hekatekey/hekatekey
 
 ## Intentional differences worth stating up front
 
-- Default signing is **ML-DSA-65** (`kty: AKP`). Keycloak client libraries that
-  pick the first JWKS key or only understand RSA/EC (older keycloak-js
-  `public_key` use, keycloak-connect, `python-jose`) fail to verify tokens
-  unless the deployment or the realm switches to RS256, ES256 or PS256:
-  `tokens.signingAlgorithm` switches the whole deployment, and per-organization
-  `signingAlgorithm` / `responseSigningAlgorithm` (or the Keycloak realm's
-  `defaultSignatureAlgorithm`) switches one realm while other realms keep
-  ML-DSA-65.
+- Default signing is **ML-DSA-65** (`kty: AKP`). A deployment or a realm
+  chooses **ML-DSA-87** with `tokens.signingAlgorithm`, per-organization
+  `signingAlgorithm` / `responseSigningAlgorithm`, or the realm's
+  `defaultSignatureAlgorithm`. RS256, ES256 and PS256 are refused, including
+  when a client or a FAPI profile names them on a signed response. Keycloak
+  client libraries that only understand RSA or EC cannot verify these tokens.
 - OAuth 2.1: no implicit, no `plain` PKCE, no wildcard redirect URIs, and the
   password grant only for a realm client an administrator enables it for.
 

@@ -422,6 +422,17 @@ pub(crate) async fn issue_user_grant(
         claims: grant.claims.clone(),
         authorization_details: grant.authorization_details.clone(),
         agent_id: grant.agent_id,
+        notes: {
+            let client_id = crate::keycloak::client_ids::published(&client.client_id)
+                .await
+                .map_err(|e| OAuthError::server("the client", e))?;
+            let mut notes =
+                crate::keycloak::claims::session_notes(&client_id, session.ip_address.clone());
+            for (name, value) in &session.notes {
+                notes.entry(name.clone()).or_insert_with(|| value.clone());
+            }
+            notes
+        },
     };
     let refresh_token = generate_refresh_token();
     let family = auth
@@ -700,7 +711,7 @@ async fn issue(
         granted: Some(context.scopes.clone()),
         issued: None,
         roles: None,
-        sign_in: sign_in(context, nonce.clone()),
+        sign_in: sign_in(context),
     };
     let (access_token, claims) = auth
         .tokens
@@ -750,12 +761,12 @@ async fn issue(
 }
 
 /// The algorithm of `client`'s ID tokens: its registered
-/// `id_token_signed_response_alg`, else the deployment's
-/// `tokens.responseSigningAlgorithm` (`default`, ML-DSA-65 unless changed)
-/// or, under a FAPI profile, PS256 or ES256 (FAPI 2.0 §5.4.1 allows neither
-/// RS256 nor ML-DSA).
+/// `id_token_signed_response_alg` when that is ML-DSA-65 or ML-DSA-87,
+/// else `default` (the realm or deployment `tokens.responseSigningAlgorithm`).
+/// A stored RS256, ES256 or PS256 does not sign. `profile` is unused: FAPI
+/// does not switch this server back to a classical signature.
 pub(crate) fn id_token_algorithm(
-    profile: crate::fapi::FapiProfile,
+    _profile: crate::fapi::FapiProfile,
     client: &OAuthClient,
     default: SigningAlgorithm,
 ) -> SigningAlgorithm {
@@ -764,19 +775,20 @@ pub(crate) fn id_token_algorithm(
         .id_token_signed_response_alg
         .as_deref()
         .and_then(SigningAlgorithm::parse);
-    if profile.is_fapi() {
-        crate::fapi::fapi_signing_algorithm(registered)
-    } else {
-        registered.unwrap_or(default)
-    }
+    crate::fapi::fapi_signing_algorithm(registered, default)
 }
 
 /// The sign-in behind `context`, for protocol mappers.
-fn sign_in(context: &GrantContext, nonce: Option<String>) -> SignIn {
+///
+/// `nonce` is the one from the authorization. A refresh omits it from the
+/// ID token (OpenID Connect Core §12.2) and still hands it to the access
+/// token, which is where `oidc-nonce-backwards-compatible-mapper` reads it.
+fn sign_in(context: &GrantContext) -> SignIn {
     SignIn {
         session_id: context.sid.clone(),
-        nonce,
+        nonce: context.nonce.clone(),
         claims_request: context.claims.clone(),
+        notes: context.notes.clone(),
         ..SignIn::default()
     }
 }
@@ -886,7 +898,7 @@ async fn id_token_with(
                 },
             ),
             Some(role),
-            sign_in(context, nonce),
+            sign_in(context),
             &|name| {
                 requested.id_token.contains_key(name)
                     || (name == "auth_time" && client.requires_auth_time())

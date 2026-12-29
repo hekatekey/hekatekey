@@ -176,9 +176,9 @@ impl GlobalSettings {
                     ),
                 },
             ),
-            signing_algorithm: SigningAlgorithm::parse(&self.tokens.signing_algorithm)
+            signing_algorithm: SigningAlgorithm::parse_selectable(&self.tokens.signing_algorithm)
                 .unwrap_or(SigningAlgorithm::MlDsa65),
-            response_signing_algorithm: SigningAlgorithm::parse(
+            response_signing_algorithm: SigningAlgorithm::parse_selectable(
                 &self.tokens.response_signing_algorithm,
             )
             .unwrap_or(SigningAlgorithm::MlDsa65),
@@ -281,7 +281,7 @@ impl OrganizationSettings {
         if let Some(alg) = self
             .signing_algorithm
             .as_deref()
-            .and_then(SigningAlgorithm::parse)
+            .and_then(SigningAlgorithm::parse_selectable)
         {
             effective.tokens.signing_algorithm = alg;
             if self.response_signing_algorithm.is_none() {
@@ -291,7 +291,7 @@ impl OrganizationSettings {
         if let Some(alg) = self
             .response_signing_algorithm
             .as_deref()
-            .and_then(SigningAlgorithm::parse)
+            .and_then(SigningAlgorithm::parse_selectable)
         {
             effective.tokens.response_signing_algorithm = alg;
         }

@@ -403,7 +403,21 @@ async fn hint_names_session(
                 state.oauth.subject_resolver().await,
             ) {
                 (Ok(client), Ok(subjects)) => {
-                    subjects.subject_for(&client, session.user_id) == *sub
+                    if subjects.subject_for(&client, session.user_id) == *sub {
+                        true
+                    } else {
+                        match crate::keycloak::current() {
+                            Some(realm) => crate::keycloak::claims::pairwise_hint_matches(
+                                &realm,
+                                &client.client_id,
+                                session.user_id,
+                                sub,
+                            )
+                            .await
+                            .unwrap_or(false),
+                            None => false,
+                        }
+                    }
                 }
                 _ => false,
             }

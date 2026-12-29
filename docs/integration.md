@@ -60,11 +60,10 @@ What is supported, in short:
   Pushing can be required per client (`require_pushed_authorization_requests`
   metadata) or for the whole server (`oauth.requirePushedAuthorizationRequests`).
 - ID tokens are signed with the client's `id_token_signed_response_alg`
-  (`ML-DSA-65` by default, or `ML-DSA-87`, `PS256`, `ES256`, `RS256`; the
-  deployment sets the default with `tokens.responseSigningAlgorithm`). A
-  library that cannot verify ML-DSA needs one of the classical ones
-  registered for its client. Access tokens are RFC 9068 JWTs
-  (`typ: at+jwt`).
+  when that is `ML-DSA-65` or `ML-DSA-87` (`ML-DSA-65` by default; the
+  deployment sets the default with `tokens.responseSigningAlgorithm`).
+  `RS256`, `ES256` and `PS256` are refused at registration. Access tokens
+  are RFC 9068 JWTs (`typ: at+jwt`).
 - Codes live 60 seconds by default, are single-use, and bound to the
   client, redirect URI and PKCE verifier. Presenting a code twice revokes
   the tokens issued from it.

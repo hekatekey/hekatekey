@@ -45,9 +45,14 @@ const CUSTOM_AUDIENCE: &str = "included.custom.audience";
 const ROLE_CLIENT_ID: &str = "usermodel.clientRoleMapping.clientId";
 const CLIENT_ROLE_PREFIX: &str = "usermodel.clientRoleMapping.rolePrefix";
 const REALM_ROLE_PREFIX: &str = "usermodel.realmRoleMapping.rolePrefix";
+/// `OrganizationMembershipMapper.PROVIDER_ID`.
+pub const ORGANIZATION_MEMBERSHIP: &str = "oidc-organization-membership-mapper";
+
 const ORGANIZATION_ID: &str = "addOrganizationId";
 const ORGANIZATION_ATTRIBUTES: &str = "addOrganizationAttributes";
 const ORGANIZATION_DOMAIN: &str = "addOrganizationDomain";
+const SECTOR_IDENTIFIER_URI: &str = "sectorIdentifierUri";
+const PAIRWISE_SALT: &str = "pairwiseSubAlgorithmSalt";
 
 const CLIENT_ID_PLACEHOLDER: &str = "${client_id}";
 
@@ -89,6 +94,10 @@ enum Kind {
     Organization,
     ClaimsParameter,
     ClaimsParameterValue,
+    /// `oidc-sha256-pairwise-sub-mapper`: replaces `sub`.
+    PairwiseSub,
+    /// `oidc-admin-api-audience-mapper`: adds the realm Admin API URL to `aud`.
+    AdminApiAudience,
 }
 
 const KINDS: &[(&str, Kind)] = &[
@@ -111,12 +120,14 @@ const KINDS: &[(&str, Kind)] = &[
     ("oidc-sub-mapper", Kind::Sub),
     ("oidc-session-state-mapper", Kind::SessionState),
     ("oidc-nonce-backwards-compatible-mapper", Kind::Nonce),
-    ("oidc-organization-membership-mapper", Kind::Organization),
+    (ORGANIZATION_MEMBERSHIP, Kind::Organization),
     ("oidc-claims-param-token-mapper", Kind::ClaimsParameter),
     (
         "oidc-claims-param-value-idtoken-mapper",
         Kind::ClaimsParameterValue,
     ),
+    ("oidc-sha256-pairwise-sub-mapper", Kind::PairwiseSub),
+    ("oidc-admin-api-audience-mapper", Kind::AdminApiAudience),
 ];
 
 /// The mapper types that can be stored.
@@ -158,6 +169,84 @@ impl Kind {
                 | Kind::ClaimsParameterValue
         )
     }
+}
+
+/// Whether `mappers` include the organization membership mapper. A client
+/// scope that does is Keycloak's `organization` scope: a request may name
+/// it as `name`, `name:*` or `name:<alias>`.
+pub fn maps_organization_membership(mappers: &[ProtocolMapper]) -> bool {
+    mappers
+        .iter()
+        .any(|mapper| mapper.protocol_mapper == ORGANIZATION_MEMBERSHIP)
+}
+
+/// How a request named one organization scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OrganizationScopeForm {
+    /// `organization`: the user's only organization, or the one they picked.
+    Any,
+    /// `organization:*`: every organization the user belongs to.
+    All,
+    /// `organization:<alias>`, one or more.
+    Specific(Vec<String>),
+}
+
+/// Why those forms cannot be granted together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OrganizationScopeRefusal {
+    /// `organization`, `organization:*` and `organization:<alias>` were mixed.
+    Mixed,
+}
+
+/// The organization scope `scope_name` as `requested` names it.
+///
+/// `name` is [`OrganizationScopeForm::Any`], `name:*` is
+/// [`OrganizationScopeForm::All`], and each `name:<alias>` adds an alias.
+/// The same form may repeat. Two forms are [`OrganizationScopeRefusal::Mixed`].
+/// A token that is not this scope is ignored. `None` when the request does
+/// not name it.
+pub fn classify_organization_scope(
+    requested: &[String],
+    scope_name: &str,
+) -> Result<Option<OrganizationScopeForm>, OrganizationScopeRefusal> {
+    let prefix = format!("{scope_name}:");
+    let mut form: Option<OrganizationScopeForm> = None;
+    for token in requested {
+        let value = if token == scope_name {
+            ""
+        } else if let Some(value) = token.strip_prefix(&prefix) {
+            if value.is_empty() {
+                continue;
+            }
+            value
+        } else {
+            continue;
+        };
+        let next = if value.is_empty() {
+            OrganizationScopeForm::Any
+        } else if value == "*" {
+            OrganizationScopeForm::All
+        } else {
+            OrganizationScopeForm::Specific(vec![value.to_string()])
+        };
+        form = Some(match (form, next) {
+            (None, next) => next,
+            (
+                Some(OrganizationScopeForm::Specific(mut aliases)),
+                OrganizationScopeForm::Specific(more),
+            ) => {
+                for alias in more {
+                    if !aliases.contains(&alias) {
+                        aliases.push(alias);
+                    }
+                }
+                OrganizationScopeForm::Specific(aliases)
+            }
+            (Some(current), next) if current == next => current,
+            _ => return Err(OrganizationScopeRefusal::Mixed),
+        });
+    }
+    Ok(form)
 }
 
 /// The claim naming the client scopes a realm's token was issued with that
@@ -302,15 +391,34 @@ fn may_write(kind: Kind, mapper: &ProtocolMapper, path: &[String]) -> Result<(),
 
 const NOTE_AUTH_TIME: &str = "AUTH_TIME";
 
+/// `Details.IDENTITY_PROVIDER`: the provider's alias.
+pub const IDENTITY_PROVIDER: &str = "identity_provider";
+/// `Details.IDENTITY_PROVIDER_USERNAME`: the upstream username.
+pub const IDENTITY_PROVIDER_IDENTITY: &str = "identity_provider_identity";
+/// `ImpersonationSessionNote.IMPERSONATOR_CLIENT`: the impersonating client's id.
+pub const IMPERSONATOR_CLIENT: &str = "IMPERSONATOR_CLIENT";
+
 /// The session notes there is something to read from
-/// (`AuthenticationManager.AUTH_TIME`, `ServiceAccountConstants`).
+/// (`AuthenticationManager.AUTH_TIME`, `ServiceAccountConstants`,
+/// `IdentityBrokerService`, `ImpersonationSessionNote.IMPERSONATOR_CLIENT`).
+/// `IMPERSONATOR_ID` and `IMPERSONATOR_USERNAME` stay out: impersonation here
+/// is an API key, which has no user. `FEDERATED_ACCESS_TOKEN` stays out.
 const NOTES: &[&str] = &[
     NOTE_AUTH_TIME,
     "clientId",
     "client_id",
     "clientHost",
     "clientAddress",
+    IDENTITY_PROVIDER,
+    IDENTITY_PROVIDER_IDENTITY,
+    IMPERSONATOR_CLIENT,
 ];
+
+/// Whether a session-note mapper may read `name`, and whether a token extra
+/// of that name is one of those notes.
+pub fn is_session_note(name: &str) -> bool {
+    NOTES.contains(&name)
+}
 
 /// UserModel's properties a property mapper can read.
 const PROPERTIES: &[&str] = &[
@@ -490,9 +598,118 @@ pub fn validate(mapper: &ProtocolMapper) -> Result<(), String> {
                 may_write(kind, mapper, &claim_path(name))?;
             }
         }
+        Kind::PairwiseSub => {
+            if mapper.config(PAIRWISE_SALT).is_none() {
+                return Err(format!("{PAIRWISE_SALT} is required"));
+            }
+            if let Some(uri) = mapper.config(SECTOR_IDENTIFIER_URI) {
+                if uri_host(uri).is_none() {
+                    return Err(format!(
+                        "{SECTOR_IDENTIFIER_URI} must be an absolute URI with a host"
+                    ));
+                }
+            }
+        }
         _ => {}
     }
     Ok(())
+}
+
+/// Host of an absolute URI, lowercase and without the port. `None` when
+/// `raw` has no scheme or no host (`URI.getHost`).
+fn uri_host(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw).ok()?;
+    if url.scheme().is_empty() {
+        return None;
+    }
+    url.host_str().map(str::to_ascii_lowercase)
+}
+
+/// Host of a redirect. A relative one is `rootUrl` plus the path, with a
+/// leading slash left as it is.
+fn redirect_host(raw: &str, root: Option<&str>) -> Option<String> {
+    if let Some(host) = uri_host(raw) {
+        return Some(host);
+    }
+    let root = root?;
+    let relative = raw.trim();
+    if relative.is_empty() {
+        return None;
+    }
+    let joined = if relative.starts_with('/') {
+        format!("{root}{relative}")
+    } else {
+        format!("{root}/{relative}")
+    };
+    uri_host(&joined)
+}
+
+/// The sector Keycloak's pairwise mapper uses: the host of
+/// `sectorIdentifierUri` when that is set, else the single host shared by
+/// the client's redirects. Several hosts, or none, resolve to nothing.
+fn sector_host(mapper: &ProtocolMapper, client: &TokenClient) -> Option<String> {
+    if let Some(uri) = mapper.config(SECTOR_IDENTIFIER_URI) {
+        return uri_host(uri);
+    }
+    let mut hosts = Vec::<String>::new();
+    for uri in &client.redirect_uris {
+        let Some(host) = redirect_host(uri, client.root_url.as_deref()) else {
+            continue;
+        };
+        if !hosts.iter().any(|known| known == &host) {
+            hosts.push(host);
+        }
+    }
+    (hosts.len() == 1).then(|| hosts.remove(0))
+}
+
+fn pairwise_of(mapper: &ProtocolMapper, client: &TokenClient, local_sub: &str) -> Option<String> {
+    if Kind::of(&mapper.protocol_mapper) != Some(Kind::PairwiseSub) || local_sub.is_empty() {
+        return None;
+    }
+    let salt = mapper.config(PAIRWISE_SALT)?;
+    let sector = sector_host(mapper, client)?;
+    Some(crate::subject::keycloak_pairwise_sub(
+        &sector, local_sub, salt,
+    ))
+}
+
+/// The `sub` the pairwise mappers among `mappers` write for `local_sub`.
+/// The last mapper that resolves a sector wins. `None` when none does, and
+/// the token keeps the `sub` it already has.
+pub fn pairwise_subject(
+    mappers: &[ProtocolMapper],
+    client: &TokenClient,
+    local_sub: &str,
+) -> Option<String> {
+    let mut subject = None;
+    for mapper in mappers {
+        if mapper.protocol != OPENID_CONNECT {
+            continue;
+        }
+        if let Some(sub) = pairwise_of(mapper, client, local_sub) {
+            subject = Some(sub);
+        }
+    }
+    subject
+}
+
+/// Whether `presented` is the `sub` one of these pairwise mappers writes for
+/// `local_sub`. Each mapper is tried on its own, so a token issued when only
+/// some of them applied still names this user.
+pub fn accepts_pairwise_sub(
+    mappers: &[ProtocolMapper],
+    client: &TokenClient,
+    local_sub: &str,
+    presented: &str,
+) -> bool {
+    if presented.is_empty() {
+        return false;
+    }
+    mappers.iter().any(|mapper| {
+        mapper.protocol == OPENID_CONNECT
+            && pairwise_of(mapper, client, local_sub).as_deref() == Some(presented)
+    })
 }
 
 fn unsupported(protocol_mapper: &str) -> String {
@@ -500,12 +717,6 @@ fn unsupported(protocol_mapper: &str) -> String {
         return format!(
             "protocolMapper {protocol_mapper:?}: script mappers are not supported; no code \
              supplied by an administrator runs on this server"
-        );
-    }
-    if protocol_mapper.contains("pairwise") {
-        return format!(
-            "protocolMapper {protocol_mapper:?} is not supported: set the client's subject type \
-             to pairwise instead"
         );
     }
     format!("protocolMapper {protocol_mapper:?} is not supported")
@@ -538,7 +749,7 @@ impl ProtocolMapper {
             .as_object()
             .ok_or("a protocol mapper must be an object")?;
         let text = |name: &str| body.get(name).and_then(Value::as_str);
-        let mapper = Self {
+        let mut mapper = Self {
             id: Uuid::now_v7(),
             name: text("name").unwrap_or_default().to_string(),
             protocol: text("protocol").unwrap_or(OPENID_CONNECT).to_string(),
@@ -556,6 +767,19 @@ impl ProtocolMapper {
                 })
                 .collect(),
         };
+        // Keycloak's `validateAdditionalConfig` stores a generated salt when
+        // the administrator left it blank, so a later export keeps the same
+        // pairwise subjects.
+        if Kind::of(&mapper.protocol_mapper) == Some(Kind::PairwiseSub)
+            && mapper
+                .config
+                .get(PAIRWISE_SALT)
+                .is_none_or(|salt| salt.trim().is_empty())
+        {
+            mapper
+                .config
+                .insert(PAIRWISE_SALT.to_string(), Uuid::new_v4().to_string());
+        }
         validate(&mapper).map_err(|e| format!("Invalid protocol mapper configuration: {e}"))?;
         Ok(mapper)
     }
@@ -602,6 +826,11 @@ impl ProtocolMapper {
     /// Whether the mapper's configuration puts its claim in `target`
     /// (`OIDCAttributeMapperHelper.includeIn…`).
     fn included(&self, kind: Kind, target: Target) -> bool {
+        // The pairwise mapper has no access/id/userinfo switches. It always
+        // sets `sub` on the four tokens Keycloak's class implements.
+        if kind == Kind::PairwiseSub {
+            return true;
+        }
         let is = |key: &str| self.config.get(key).map(|v| v == "true");
         // Two mappers predate their switches and default to on.
         let default = matches!(kind, Kind::AllowedOrigins | Kind::AudienceResolve);
@@ -621,7 +850,11 @@ impl ProtocolMapper {
 fn applies(kind: Kind, target: Target) -> bool {
     match kind {
         Kind::Audience => target != Target::UserInfo,
-        Kind::AudienceResolve | Kind::AllowedOrigins | Kind::Nonce | Kind::Sub => {
+        Kind::AudienceResolve
+        | Kind::AdminApiAudience
+        | Kind::AllowedOrigins
+        | Kind::Nonce
+        | Kind::Sub => {
             matches!(target, Target::Access | Target::Introspection)
         }
         Kind::Acr | Kind::SessionState => target != Target::UserInfo,
@@ -682,6 +915,23 @@ pub struct TokenClient {
     /// Every `clientId` an audience mapper of this evaluation names and the
     /// realm has.
     pub known_audiences: Vec<String>,
+    /// Redirect URIs. A pairwise mapper with no sector URI uses their host
+    /// when they all share one.
+    pub redirect_uris: Vec<String>,
+    /// `rootUrl`, joined in front of a relative redirect before its host is read.
+    pub root_url: Option<String>,
+    /// `{frontend}/admin/realms/{realm}`, for the admin-api audience mapper.
+    pub admin_api_audience: Option<String>,
+}
+
+/// Keycloak `AdminApiAudienceMapper.getAdminApiAudience`: the frontend base
+/// of `issuer` (`{frontend}/realms/{realm}`) plus `/admin/realms/{realm}`,
+/// with no trailing slash.
+pub fn admin_api_audience(issuer: &str, realm: &str) -> String {
+    let issuer = issuer.trim().trim_end_matches('/');
+    let suffix = format!("/realms/{realm}");
+    let frontend = issuer.strip_suffix(&suffix).unwrap_or(issuer);
+    format!("{}/admin/realms/{realm}", frontend.trim_end_matches('/'))
 }
 
 /// What a set of mappers says.
@@ -690,6 +940,9 @@ pub struct Mapped {
     pub claims: Map<String, Value>,
     /// To add to `aud`, in order, without repeats.
     pub audiences: Vec<String>,
+    /// Keycloak's pairwise `sub`, when a pairwise mapper resolved a sector.
+    /// The last such mapper wins. Absent means the token keeps its own `sub`.
+    pub subject: Option<String>,
 }
 
 /// The `clientId`s the audience mappers among `mappers` name.
@@ -924,6 +1177,11 @@ impl Run<'_> {
                     self.audience(mapper, client);
                 }
             }
+            Kind::AdminApiAudience => {
+                if let Some(audience) = self.client.admin_api_audience.clone() {
+                    self.audience(mapper, audience);
+                }
+            }
             Kind::AllowedOrigins => {
                 if !self.client.allowed_origins.is_empty() {
                     self.set(
@@ -957,6 +1215,13 @@ impl Run<'_> {
             Kind::ClientRoles => self.client_roles(mapper),
             Kind::Organization => self.organization(mapper),
             Kind::ClaimsParameterValue => self.requested_value(mapper),
+            Kind::PairwiseSub => {
+                if !subject.id.is_empty() {
+                    if let Some(sub) = pairwise_of(mapper, self.client, &subject.id) {
+                        self.out.subject = Some(sub);
+                    }
+                }
+            }
             Kind::HardcodedRole | Kind::RoleName | Kind::Sub | Kind::ClaimsParameter => {}
         }
     }
@@ -1855,6 +2120,62 @@ mod tests {
     }
 
     #[test]
+    fn an_admin_api_audience_is_the_realm_admin_url() {
+        let issuer = "https://id.example.test/realms/acme";
+        let url = "https://id.example.test/admin/realms/acme";
+        assert_eq!(admin_api_audience(issuer, "acme"), url);
+        assert_eq!(admin_api_audience(&format!("{issuer}/"), "acme"), url);
+        let on = access(
+            "oidc-admin-api-audience-mapper",
+            &[
+                (IN_INTROSPECTION, "true"),
+                ("id.token.claim", "true"),
+                ("lightweight.claim", "true"),
+            ],
+        );
+        assert_eq!(validate(&on), Ok(()));
+        let client = TokenClient {
+            admin_api_audience: Some(url.into()),
+            ..TokenClient::default()
+        };
+        let run_at = |mappers: &[ProtocolMapper], target: Target| {
+            evaluate(
+                mappers,
+                target,
+                &client,
+                &Subject::default(),
+                &SignIn::default(),
+                (&RoleClaims::default()).into(),
+                usize::MAX,
+            )
+        };
+        assert_eq!(run_at(&[on.clone()], Target::Access).audiences, [url]);
+        assert_eq!(
+            run_at(&[on.clone()], Target::Introspection).audiences,
+            [url]
+        );
+        assert!(run_at(&[on.clone()], Target::Id).audiences.is_empty());
+        assert!(run_at(&[on], Target::UserInfo).audiences.is_empty());
+        let intro_only = mapper(
+            "oidc-admin-api-audience-mapper",
+            &[(IN_ACCESS, "false"), (IN_INTROSPECTION, "true")],
+        );
+        assert!(run_at(&[intro_only.clone()], Target::Access)
+            .audiences
+            .is_empty());
+        assert_eq!(
+            run_at(&[intro_only], Target::Introspection).audiences,
+            [url]
+        );
+        assert!(run_at(
+            &[mapper("oidc-admin-api-audience-mapper", &[])],
+            Target::Access
+        )
+        .audiences
+        .is_empty());
+    }
+
+    #[test]
     fn no_mapper_writes_a_claim_the_server_relies_on() {
         for claim in RESERVED_CLAIMS {
             let mapper = attribute(claim, "String", &[]);
@@ -1905,6 +2226,129 @@ mod tests {
         for mapper in refused {
             assert!(validate(&mapper).is_err(), "accepted {mapper:?}");
         }
+        for note in [
+            IDENTITY_PROVIDER,
+            IDENTITY_PROVIDER_IDENTITY,
+            IMPERSONATOR_CLIENT,
+        ] {
+            let accepted = mapper(
+                "oidc-usersessionmodel-note-mapper",
+                &[(CLAIM_NAME, "c"), (SESSION_NOTE, note)],
+            );
+            assert!(validate(&accepted).is_ok(), "{note}");
+            assert!(is_session_note(note));
+        }
+        assert!(!is_session_note("FEDERATED_ACCESS_TOKEN"));
+        assert!(!is_session_note("IMPERSONATOR_ID"));
+        assert!(!is_session_note("IMPERSONATOR_USERNAME"));
+    }
+
+    #[test]
+    fn a_pairwise_mapper_keeps_its_salt_and_sets_sub() {
+        let body = |config: Value| {
+            json!({
+                "name": "pairwise",
+                "protocol": "openid-connect",
+                "protocolMapper": "oidc-sha256-pairwise-sub-mapper",
+                "config": config
+            })
+        };
+        let kept = ProtocolMapper::parse(&body(json!({
+            "pairwiseSubAlgorithmSalt": "salt-0123456789abcdef",
+            "sectorIdentifierUri": "https://app.example.test/sector.json"
+        })))
+        .unwrap();
+        assert_eq!(kept.config(PAIRWISE_SALT), Some("salt-0123456789abcdef"));
+        let generated = ProtocolMapper::parse(&body(json!({
+            "sectorIdentifierUri": "https://App.Example.Test/sector.json"
+        })))
+        .unwrap();
+        let salt = generated.config(PAIRWISE_SALT).unwrap();
+        assert!(Uuid::parse_str(salt).is_ok(), "{salt}");
+        assert!(ProtocolMapper::parse(&body(json!({
+            "pairwiseSubAlgorithmSalt": "salt",
+            "sectorIdentifierUri": "not a uri"
+        })))
+        .is_err());
+
+        let local = "6f1c3b0e-2d4a-4c8e-9b7f-1a2b3c4d5e6f";
+        let subject = Subject {
+            id: local.into(),
+            ..Subject::default()
+        };
+        let client = TokenClient {
+            redirect_uris: vec!["https://web.example.test/cb".into()],
+            ..TokenClient::default()
+        };
+        let expected = "f4aa5950-c926-304b-b32e-1c57201ae990";
+        for target in [
+            Target::Access,
+            Target::Id,
+            Target::UserInfo,
+            Target::Introspection,
+        ] {
+            let mapped = evaluate(
+                &[kept.clone()],
+                target,
+                &client,
+                &subject,
+                &SignIn::default(),
+                (&RoleClaims::default()).into(),
+                usize::MAX,
+            );
+            assert_eq!(mapped.subject.as_deref(), Some(expected), "{target:?}");
+            assert!(mapped.claims.get("sub").is_none());
+        }
+        assert_eq!(
+            pairwise_subject(&[kept.clone()], &client, local).as_deref(),
+            Some(expected)
+        );
+        assert!(accepts_pairwise_sub(
+            &[kept.clone()],
+            &client,
+            local,
+            expected
+        ));
+        assert!(!accepts_pairwise_sub(
+            &[kept.clone()],
+            &client,
+            local,
+            local
+        ));
+
+        let redirects = ProtocolMapper::parse(&body(json!({
+            "pairwiseSubAlgorithmSalt": "salt-0123456789abcdef"
+        })))
+        .unwrap();
+        let one_host = TokenClient {
+            redirect_uris: vec![
+                "https://app.example.test/cb".into(),
+                "https://APP.example.test/other".into(),
+            ],
+            ..TokenClient::default()
+        };
+        assert_eq!(
+            pairwise_subject(&[redirects.clone()], &one_host, local).as_deref(),
+            Some(expected)
+        );
+        let relative = TokenClient {
+            redirect_uris: vec!["/cb".into()],
+            root_url: Some("https://app.example.test".into()),
+            ..TokenClient::default()
+        };
+        assert_eq!(
+            pairwise_subject(&[redirects.clone()], &relative, local).as_deref(),
+            Some(expected)
+        );
+        let split = TokenClient {
+            redirect_uris: vec![
+                "https://app.example.test/cb".into(),
+                "https://other.example.test/cb".into(),
+            ],
+            ..TokenClient::default()
+        };
+        assert_eq!(pairwise_subject(&[redirects], &split, local), None);
+        assert_eq!(pairwise_subject(&[kept], &client, ""), None);
     }
 
     #[test]
@@ -2008,5 +2452,45 @@ mod tests {
         let origins = mapper("oidc-allowed-origins-mapper", &[]).effective();
         assert_eq!(origins.config[IN_ACCESS], "true");
         assert_eq!(origins.config[IN_INTROSPECTION], "true");
+    }
+
+    #[test]
+    fn organization_scope_forms_do_not_mix() {
+        let asked = [
+            "openid".into(),
+            "organization:acme".into(),
+            "organization:other".into(),
+        ];
+        let form = classify_organization_scope(&asked, "organization").unwrap();
+        assert_eq!(
+            form,
+            Some(OrganizationScopeForm::Specific(vec![
+                "acme".into(),
+                "other".into()
+            ]))
+        );
+        assert_eq!(
+            classify_organization_scope(&["organization:*".into()], "organization").unwrap(),
+            Some(OrganizationScopeForm::All)
+        );
+        assert_eq!(
+            classify_organization_scope(&["organization".into()], "organization").unwrap(),
+            Some(OrganizationScopeForm::Any)
+        );
+        assert_eq!(
+            classify_organization_scope(
+                &["organization".into(), "organization:*".into()],
+                "organization"
+            ),
+            Err(OrganizationScopeRefusal::Mixed)
+        );
+        assert_eq!(
+            classify_organization_scope(&["reports:read".into()], "organization").unwrap(),
+            None
+        );
+        assert_eq!(
+            classify_organization_scope(&["organization:".into()], "organization").unwrap(),
+            None
+        );
     }
 }

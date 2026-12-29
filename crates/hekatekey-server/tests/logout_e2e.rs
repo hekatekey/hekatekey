@@ -1214,7 +1214,7 @@ async fn back_channel_logout_tokens_reach_every_rp_of_the_session_once() {
         logout_client(json!({
             "backchannel_logout_uri": rp.url("/a/logout?tenant=1"),
             "backchannel_logout_session_required": true,
-            "id_token_signed_response_alg": "ES256",
+            "id_token_signed_response_alg": "ML-DSA-87",
         })),
     )
     .await;
@@ -1272,7 +1272,7 @@ async fn back_channel_logout_tokens_reach_every_rp_of_the_session_once() {
     assert_eq!(received[0].path, "/a/logout?tenant=1", "query kept");
     assert_eq!(received[1].path, "/b/logout");
     for (delivery, tokens, client, alg) in [
-        (&received[0], &ta, &a, "ES256"),
+        (&received[0], &ta, &a, "ML-DSA-87"),
         (&received[1], &tb, &b, "ML-DSA-65"),
     ] {
         assert_eq!(delivery.headers[":method"], "POST");

@@ -169,7 +169,7 @@ async fn the_clients_algorithm_signs_and_the_metadata_says_so() {
     let user = signup(&app, "ada@example.com", "Acme").await;
     let browser = Browser::new(&app);
     let mut first = true;
-    for alg in ["ES256", "PS256"] {
+    for alg in ["ML-DSA-65", "ML-DSA-87"] {
         let mut metadata = web_client(REDIRECT);
         metadata["authorization_signed_response_alg"] = json!(alg);
         let (client_id, _) = register(&app, &user, metadata).await;
@@ -192,6 +192,9 @@ async fn the_clients_algorithm_signs_and_the_metadata_says_so() {
     for bad in [
         json!({ "authorization_signed_response_alg": "none" }),
         json!({ "authorization_signed_response_alg": "HS256" }),
+        json!({ "authorization_signed_response_alg": "ES256" }),
+        json!({ "authorization_signed_response_alg": "RS256" }),
+        json!({ "authorization_signed_response_alg": "PS256" }),
         json!({ "authorization_encrypted_response_alg": "RSA-OAEP" }),
         json!({ "authorization_encrypted_response_enc": "A128CBC-HS256" }),
     ] {
@@ -223,9 +226,7 @@ async fn the_clients_algorithm_signs_and_the_metadata_says_so() {
     let algs = metadata["authorization_signing_alg_values_supported"]
         .as_array()
         .unwrap();
-    for alg in ["ES256", "RS256", "PS256"] {
-        assert!(algs.contains(&json!(alg)), "{alg}");
-    }
+    assert_eq!(algs, &vec![json!("ML-DSA-65"), json!("ML-DSA-87")]);
     assert!(metadata
         .get("authorization_encryption_alg_values_supported")
         .is_none());

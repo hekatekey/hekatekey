@@ -11,7 +11,7 @@
 //! 2. A request object (`request`, or `request_uri` when the client
 //!    registered it) is verified, and then only its parameters are used
 //!    (RFC 9101 §5; `client_id` must agree with the query's).
-//! 3. Everything else — `response_type` (`code` only), `response_mode`
+//! 3. Everything else — `response_type` (`code`, or `none` with no token), `response_mode`
 //!    (`query`, `form_post`), repeated parameters, `scope`, PKCE, `prompt`,
 //!    `max_age`, `claims`, `id_token_hint`, `resource`, `organization` — is
 //!    answered at the redirect URI with `error`, `state` and `iss`
@@ -52,8 +52,8 @@ use hekatekey_identity::oauth_client::{
     ClientType, OAuthClient, GRANT_AUTHORIZATION_CODE, GRANT_REFRESH_TOKEN,
 };
 use hekatekey_identity::oidc::{
-    acr_for, acr_level, asking_for_auth_time, verify_id_token_hint, ClaimsRequest, ACR_TWO_FACTOR,
-    OPENID_SCOPES,
+    acr_for, acr_values_want_two_factor, asking_for_auth_time, essential_acr_met, issued_acr,
+    loa_of_amr, parse_acr_loa_map, verify_id_token_hint, ClaimsRequest, OPENID_SCOPES,
 };
 use hekatekey_identity::required_actions::RequiredAction;
 use serde::{Deserialize, Serialize};
@@ -203,6 +203,13 @@ pub struct AuthorizationRequest {
     /// redirect directly to it.
     #[serde(default)]
     pub idp_hint: Option<String>,
+    /// `response_type=none` (OAuth 2.0 Multiple Response Types): the user
+    /// signs in and the redirect carries no code and no token. Implicit and
+    /// hybrid types, which would put a token in the front channel, stay
+    /// refused. Missing on an interaction stored before this field means a
+    /// code is issued.
+    #[serde(default)]
+    pub response_type_none: bool,
 }
 
 impl AuthorizationRequest {
@@ -213,24 +220,40 @@ impl AuthorizationRequest {
             .unwrap_or_default()
     }
 
-    /// The `acr` values asked for, and whether they are essential.
-    fn requested_acr(&self) -> (Vec<String>, bool) {
+    /// Essential `acr` names, then the names used to choose the issued claim.
+    /// `defaults` is the client's `default.acr.values`. A request that names
+    /// no `acr_values` already carries those defaults, and Keycloak adds them
+    /// only when neither the parameter nor the claims name one, so a claims
+    /// list on top of the defaults replaces them.
+    fn acr_selection(&self, defaults: &[String]) -> (Vec<String>, Vec<String>) {
         let claims = self.claims_request();
-        if let Some(entry) = claims.id_token_acr() {
-            let values = entry.requested_strings();
-            if !values.is_empty() {
-                return (values, entry.is_essential());
-            }
-        }
-        (self.acr_values.clone(), false)
+        let claim_values = claims
+            .id_token_acr()
+            .map(|entry| entry.requested_strings())
+            .unwrap_or_default();
+        let essential = if claims
+            .id_token_acr()
+            .is_some_and(|entry| entry.is_essential())
+        {
+            claim_values.clone()
+        } else {
+            Vec::new()
+        };
+        let requested = if claim_values.is_empty() {
+            self.acr_values.clone()
+        } else if self.acr_values == defaults {
+            claim_values
+        } else {
+            let mut combined = self.acr_values.clone();
+            combined.extend(claim_values);
+            combined
+        };
+        (essential, requested)
     }
 
-    fn wants_two_factor(&self) -> bool {
-        let (values, _) = self.requested_acr();
-        !values.is_empty()
-            && values.iter().all(|value| {
-                acr_level(value) >= acr_level(ACR_TWO_FACTOR) && acr_level(value).is_some()
-            })
+    fn wants_two_factor(&self, map: &[(String, i32)], defaults: &[String]) -> bool {
+        let (_, requested) = self.acr_selection(defaults);
+        acr_values_want_two_factor(&requested, map)
     }
 }
 

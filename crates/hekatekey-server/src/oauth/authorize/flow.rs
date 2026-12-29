@@ -7,9 +7,9 @@ use super::*;
 pub(crate) const JARM_TTL_SECONDS: i64 = 300;
 
 /// JARM §2.1: the response parameters as one JWT for `client_id`, signed
-/// with its `authorization_signed_response_alg` (else its organization's or
-/// deployment's `responseSigningAlgorithm`; under a FAPI profile PS256 unless
-/// it registered PS256 or ES256). `iss` goes only inside the JWT (FAPI 2.0
+/// with its `authorization_signed_response_alg` when that is ML-DSA-65 or
+/// ML-DSA-87, else its organization's or deployment's
+/// `responseSigningAlgorithm`. `iss` goes only inside the JWT (FAPI 2.0
 /// Message Signing §5.4.1).
 pub(super) async fn jarm_response(
     state: &HekatekeyState,
@@ -27,27 +27,16 @@ pub(super) async fn jarm_response(
         .authorization_signed_response_alg
         .as_deref()
         .and_then(SigningAlgorithm::parse);
-    let alg = if crate::fapi::profile_for_org(state, &client, org_id)
-        .await?
-        .is_fapi()
-    {
-        crate::fapi::fapi_signing_algorithm(registered)
-    } else {
-        match registered {
-            Some(alg) => alg,
-            None => {
-                let effective_org = client
-                    .org_id
-                    .or(org_id)
-                    .or_else(|| crate::keycloak::current().map(|realm| realm.org_id));
-                let settings = match effective_org {
-                    Some(org_id) => state.org_settings(org_id).await?,
-                    None => state.global_settings().await?,
-                };
-                settings.tokens.response_signing_algorithm
-            }
-        }
+    let effective_org = client
+        .org_id
+        .or(org_id)
+        .or_else(|| crate::keycloak::current().map(|realm| realm.org_id));
+    let settings = match effective_org {
+        Some(org_id) => state.org_settings(org_id).await?,
+        None => state.global_settings().await?,
     };
+    let alg =
+        crate::fapi::fapi_signing_algorithm(registered, settings.tokens.response_signing_algorithm);
     let audience = crate::keycloak::client_ids::published(&client.client_id)
         .await
         .map_err(|e| crate::internal_error("client lookup", e))?;
@@ -339,6 +328,33 @@ pub(super) fn error(flow: &Flow, error: &'static str, description: &str) -> Reje
     })
 }
 
+/// The `acr.loa.map` in force: the client's when that JSON is a non-empty
+/// object of integers, otherwise the realm's. A missing document, a read
+/// error or invalid JSON is an empty map, and the issued `acr` stays the URN.
+async fn acr_loa_map(state: &HekatekeyState, client: &OAuthClient) -> Vec<(String, i32)> {
+    let extras = state
+        .keycloak()
+        .client_extras(&client.client_id)
+        .await
+        .ok()
+        .flatten();
+    let client_map = parse_acr_loa_map(extras.as_ref().and_then(acr_loa_attribute));
+    if !client_map.is_empty() {
+        return client_map;
+    }
+    let realm = match client.org_id {
+        Some(org_id) => state.keycloak().realm_document(org_id).await.ok(),
+        None => None,
+    };
+    parse_acr_loa_map(realm.as_ref().and_then(acr_loa_attribute))
+}
+
+fn acr_loa_attribute(document: &Value) -> Option<&str> {
+    document
+        .pointer("/attributes/acr.loa.map")
+        .and_then(Value::as_str)
+}
+
 /// Whether an existing session is not enough and the user must
 /// authenticate (again) for this request.
 pub(super) async fn needs_fresh_login(
@@ -389,7 +405,9 @@ pub(super) async fn needs_fresh_login(
     if !wanted.is_empty() && !wanted.contains(&subject) {
         return Ok(true);
     }
-    if request.wants_two_factor() && !session.amr.iter().any(|m| m == "mfa") {
+    let map = acr_loa_map(state, client).await;
+    let defaults = client.effective_acr_values(None);
+    if request.wants_two_factor(&map, &defaults) && !session.amr.iter().any(|m| m == "mfa") {
         let enrolled = state
             .hardening
             .mfa
@@ -529,9 +547,12 @@ pub(crate) async fn advance(
     if crate::auth::admin_routes::user_disabled(state, identity.user_id).await? {
         return Err(error(flow, "access_denied", "this account is disabled"));
     }
-    let (acr_values, acr_essential) = request.requested_acr();
-    let achieved = acr_for(&identity.amr).to_string();
-    if acr_essential && !acr_values.is_empty() && !acr_values.contains(&achieved) {
+    let map = acr_loa_map(state, &flow.client).await;
+    let defaults = flow.client.effective_acr_values(None);
+    let (essential, requested) = request.acr_selection(&defaults);
+    let loa = loa_of_amr(&identity.amr);
+    let achieved = issued_acr(loa, &map, &essential, &requested);
+    if !essential_acr_met(loa, &map, &essential, acr_for(&identity.amr)) {
         return Err(error(
             flow,
             "unmet_authentication_requirements",
@@ -1426,60 +1447,69 @@ pub(super) async fn issue_code(
     }
     let settings = state.org_settings(org_id).await?;
     let request = &flow.request;
-    // RFC 9396 §7.1: what is granted is what was asked, enriched.
-    let authorization_details = request
-        .authorization_details
-        .as_ref()
-        .and_then(Value::as_array)
-        .map(|entries| Value::Array(settings.grants.details.enrich(entries)));
-    let code = generate_authorization_code();
-    // FAPI 2.0 §5.3.2.1-11: at most 60 seconds.
-    let effective_fapi = crate::fapi::profile_for_org(state, &flow.client, Some(org_id))
-        .await?
-        .max(request.fapi_profile);
-    let code_ttl = if effective_fapi.is_fapi() {
-        settings.oauth.code_ttl.min(chrono::Duration::seconds(
-            crate::fapi::FAPI_MAX_CODE_TTL_SECONDS,
-        ))
+    // `response_type=none` (OAuth 2.0 Multiple Response Types): the browser
+    // session is enough. No code and no token. Implicit and hybrid types are
+    // refused earlier, because they would put a token in the front channel.
+    let issued_code = if request.response_type_none {
+        None
     } else {
-        settings.oauth.code_ttl
+        // RFC 9396 §7.1: what is granted is what was asked, enriched.
+        let authorization_details = request
+            .authorization_details
+            .as_ref()
+            .and_then(Value::as_array)
+            .map(|entries| Value::Array(settings.grants.details.enrich(entries)));
+        let code = generate_authorization_code();
+        // FAPI 2.0 §5.3.2.1-11: at most 60 seconds.
+        let effective_fapi = crate::fapi::profile_for_org(state, &flow.client, Some(org_id))
+            .await?
+            .max(request.fapi_profile);
+        let code_ttl = if effective_fapi.is_fapi() {
+            settings.oauth.code_ttl.min(chrono::Duration::seconds(
+                crate::fapi::FAPI_MAX_CODE_TTL_SECONDS,
+            ))
+        } else {
+            settings.oauth.code_ttl
+        };
+        let now = Utc::now();
+        let offline = request.scopes.iter().any(|scope| scope == "offline_access");
+        state
+            .provider
+            .authorization
+            .create_code(&AuthorizationCode {
+                code_hash: hash_authorization_code(&code),
+                client_id: flow.client.client_id.clone(),
+                redirect_uri: request.redirect_uri.clone(),
+                effective_redirect_uri: request.effective_redirect_uri.clone(),
+                user_id: identity.user_id,
+                org_id,
+                session_id,
+                scopes: request.scopes.clone(),
+                resources: request.resources.clone(),
+                code_challenge: request.code_challenge.clone(),
+                code_challenge_method: request.code_challenge_method.clone(),
+                nonce: request.nonce.clone(),
+                auth_time: identity.auth_time,
+                acr: Some(acr),
+                amr: identity.amr.clone(),
+                claims: match request.max_age {
+                    Some(_) => Some(asking_for_auth_time(request.claims.clone())),
+                    None => request.claims.clone(),
+                },
+                openid: request.openid,
+                offline_access: offline,
+                dpop_jkt: request.dpop_jkt.clone(),
+                authorization_details,
+                created_at: now,
+                expires_at: now + code_ttl,
+                consumed_at: None,
+            })
+            .await
+            .map_err(|e| crate::internal_error("storing the authorization code", e))?;
+        Some(code)
     };
-    let now = Utc::now();
-    let offline = request.scopes.iter().any(|scope| scope == "offline_access");
-    state
-        .provider
-        .authorization
-        .create_code(&AuthorizationCode {
-            code_hash: hash_authorization_code(&code),
-            client_id: flow.client.client_id.clone(),
-            redirect_uri: request.redirect_uri.clone(),
-            effective_redirect_uri: request.effective_redirect_uri.clone(),
-            user_id: identity.user_id,
-            org_id,
-            session_id,
-            scopes: request.scopes.clone(),
-            resources: request.resources.clone(),
-            code_challenge: request.code_challenge.clone(),
-            code_challenge_method: request.code_challenge_method.clone(),
-            nonce: request.nonce.clone(),
-            auth_time: identity.auth_time,
-            acr: Some(acr),
-            amr: identity.amr.clone(),
-            claims: match request.max_age {
-                Some(_) => Some(asking_for_auth_time(request.claims.clone())),
-                None => request.claims.clone(),
-            },
-            openid: request.openid,
-            offline_access: offline,
-            dpop_jkt: request.dpop_jkt.clone(),
-            authorization_details,
-            created_at: now,
-            expires_at: now + code_ttl,
-            consumed_at: None,
-        })
-        .await
-        .map_err(|e| crate::internal_error("storing the authorization code", e))?;
     // The RPs of this session: front- and back-channel logout reach them.
+    // `response_type=none` still signs the browser in, so the client is one of them.
     crate::logout::record_grant(
         state,
         session_id,
@@ -1497,10 +1527,14 @@ pub(super) async fn issue_code(
             .metadata(serde_json::json!({
                 "clientId": flow.client.client_id,
                 "scope": request.scopes.join(" "),
+                "responseType": if request.response_type_none { "none" } else { "code" },
             })),
     )
     .await;
-    let mut params = vec![("code", code)];
+    let mut params = Vec::new();
+    if let Some(code) = issued_code {
+        params.push(("code", code));
+    }
     if let Some(value) = &request.state {
         params.push(("state", value.clone()));
     }

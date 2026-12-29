@@ -720,17 +720,16 @@ pub(super) async fn update(
     )?;
     let mut wanted = wanted;
     if settings.fapi_profile.is_fapi() {
-        // Registered before the profile applied: responses are signed with
-        // one FAPI allows (`fapi_signing_algorithm`), so it is not kept.
+        // A stored classical signed-response algorithm is not kept. This
+        // server signs with ML-DSA-65 or ML-DSA-87.
         let before = client.metadata.to_json();
         for member in RESPONSE_ALGORITHMS {
             let kept = wanted
                 .get(member)
                 .filter(|alg| before.get(member) == Some(alg));
-            if kept
-                .and_then(Value::as_str)
-                .is_some_and(|alg| !crate::fapi::is_fapi_algorithm_name(alg))
-            {
+            if kept.and_then(Value::as_str).is_some_and(|alg| {
+                hekatekey_identity::signing_key::SigningAlgorithm::parse_selectable(alg).is_none()
+            }) {
                 wanted.remove(member);
             }
         }

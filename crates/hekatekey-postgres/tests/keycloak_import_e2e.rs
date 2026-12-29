@@ -354,8 +354,8 @@ async fn keycloak_users_sign_in_with_their_original_passwords_and_are_rehashed()
         "https://app.example.test/bye"
     );
     assert_eq!(
-        metadata["id_token_signed_response_alg"], "RS256",
-        "follows the imported realm's defaultSignatureAlgorithm"
+        metadata["id_token_signed_response_alg"], "ML-DSA-65",
+        "a classical defaultSignatureAlgorithm is not imported"
     );
     let grants: Vec<String> = serde_json::from_value(metadata["grant_types"].clone()).unwrap();
     assert!(grants.contains(&"client_credentials".to_string()));
@@ -382,7 +382,7 @@ async fn keycloak_users_sign_in_with_their_original_passwords_and_are_rehashed()
             .unwrap();
     assert_eq!(settings["accessTokenTtlSeconds"], 600);
     assert_eq!(settings["sessions"]["maxSeconds"], 36_000);
-    assert_eq!(settings["signingAlgorithm"], "RS256");
+    assert!(settings["signingAlgorithm"].is_null());
     assert_eq!(settings["loginWithEmailAllowed"], true);
     assert_eq!(settings["registrationEmailAsUsername"], false);
 

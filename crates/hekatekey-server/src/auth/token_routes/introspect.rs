@@ -76,12 +76,9 @@ pub(super) async fn caller(
             api_key: None,
             organization_wide,
             client_id: client.client.client_id.clone(),
-            // FAPI 2.0 §5.4.1: PS256 or ES256 for a FAPI client.
-            signing_alg: if client.profile.is_fapi() {
-                Some(crate::fapi::fapi_signing_algorithm(registered))
-            } else {
-                registered
-            },
+            // A classical registration does not sign. None falls through to
+            // the realm's post-quantum response default when a JWT is asked for.
+            signing_alg: registered.filter(|alg| alg.is_post_quantum()),
         }));
     }
     if let Some(presented) = presented_client(
@@ -124,9 +121,6 @@ pub(super) async fn caller(
                 {
                     return Err(OAuthError::invalid_client(false));
                 }
-                let (profile, _) = crate::fapi::profile_and_lifetimes(auth, &client)
-                    .await
-                    .map_err(|e| OAuthError::server("loading the client's profile", e.message()))?;
                 let organization_wide = client.source == ClientSource::Admin
                     && crate::auth::agent_routes::agent_for_client(auth, &client)
                         .await?
@@ -141,11 +135,7 @@ pub(super) async fn caller(
                     api_key: None,
                     organization_wide,
                     client_id: client.client_id,
-                    signing_alg: if profile.is_fapi() {
-                        Some(crate::fapi::fapi_signing_algorithm(registered))
-                    } else {
-                        registered
-                    },
+                    signing_alg: registered.filter(|alg| alg.is_post_quantum()),
                 }));
             }
             Ok(Some(Caller {
@@ -306,6 +296,8 @@ async fn published(client_id: &str) -> Result<String, OAuthError> {
 #[derive(Clone, Debug)]
 pub(crate) struct Introspected {
     pub(crate) claims: Arc<AccessTokenClaims>,
+    /// The account the token is for, when `sub` is a pairwise identifier.
+    pub(crate) user_id: Option<Uuid>,
 }
 
 /// Scope introspection to the caller's organization and authority (RFC 7662 §4):
@@ -454,14 +446,19 @@ pub(super) async fn introspect_token(
     let general = claims.aud.is_general(&config.audience(), azp);
     let caller_name = published(&caller.client_id).await?;
     let names_caller = claims.aud.contains(&caller.client_id) || claims.aud.contains(&caller_name);
+    // The client the token was issued to may introspect it. Keycloak does
+    // not put that client in `aud` unless a mapper names it.
+    let issued_to_caller = claims.client_id == caller.client_id;
     let authorized_caller = if let Some(resource) = &caller_resource {
         claims.aud.contains(resource)
+    } else if issued_to_caller {
+        true
     } else if !general {
         names_caller
     } else if caller.organization_wide {
         true
     } else {
-        claims.client_id == caller.client_id || names_caller
+        names_caller
     };
     if !authorized_caller {
         return Ok(inactive());
@@ -508,8 +505,13 @@ pub(super) async fn introspect_token(
         acr: claims.acr.clone(),
         authorization_details: claims.authorization_details.clone(),
     };
+    let user_id = match &principal {
+        Principal::User { user_id, .. } => Some(*user_id),
+        _ => None,
+    };
     let introspected = Introspected {
         claims: Arc::new(claims),
+        user_id,
     };
     Ok((answer, Some(introspected)))
 }
