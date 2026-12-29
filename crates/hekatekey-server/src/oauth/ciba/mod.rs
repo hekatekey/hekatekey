@@ -25,14 +25,20 @@
 //!   email or id), `id_token_hint` (an ID token this server issued to the
 //!   client — expired ones are accepted, §14) and `login_hint_token` (not
 //!   supported: `unknown_user_id`); the user must be an active member of
-//!   the client's organization (`unknown_user_id` otherwise).
+//!   the client's organization (`unknown_user_id` otherwise). On a realm,
+//!   `cibaAuthRequestedUserHint` selects that one hint; an unset attribute
+//!   still accepts any one of the three.
 //!   `binding_message` (at most 100 plain characters),
-//!   `requested_expiry` (number or string; capped by `ciba.maxExpirySeconds`),
+//!   `requested_expiry` (number or string; capped by `ciba.maxExpirySeconds`,
+//!   and on a realm also by `cibaExpiresIn` when that is 1 to 3600 seconds;
+//!   a shorter request is kept),
 //!   `acr_values`, `resource`, `authorization_details` and `claims` are
 //!   honored; `user_code` is not supported and ignored.
 //! - Answers `auth_req_id` (256 bits), `expires_in` and, for poll and ping,
-//!   `interval`. Errors are JSON (§13): 400, 401 `invalid_client`, 403
-//!   `access_denied` (an agent that may not act for the user).
+//!   `interval` (the realm's `cibaInterval` when it is 1 to 60 seconds,
+//!   otherwise the deployment's). Errors are JSON (§13): 400, 401
+//!   `invalid_client`, 403 `access_denied` (an agent that may not act for
+//!   the user).
 //!
 //! # The user's side
 //!

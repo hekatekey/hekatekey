@@ -221,10 +221,8 @@ const REALM_INERT: Inert = &[
 
 /// Realm attributes Keycloak acts on. Any other is the caller's own note.
 const REALM_ATTRIBUTES: Inert = &[
+    // The client names its own delivery mode. A realm mode is stored only.
     ("cibaBackchannelTokenDeliveryMode", &["\"poll\""]),
-    ("cibaExpiresIn", &[]),
-    ("cibaInterval", &[]),
-    ("cibaAuthRequestedUserHint", &["\"login_hint\""]),
     ("parRequestUriLifespan", &[]),
     ("realmReusableOtpCode", &["\"false\""]),
     ("frontendUrl", EMPTY),
