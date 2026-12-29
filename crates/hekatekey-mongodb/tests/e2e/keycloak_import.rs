@@ -389,5 +389,26 @@ async fn keycloak_import_new_realm_partial_replace_and_authorization_services() 
         Some(&eva_id)
     );
 
+    // A second replace, after a clock was stored, omits notBefore. Postgres
+    // drops the row with the membership. The clock must not survive.
+    let keycloak = MongoKeycloakStore::new(test.db.clone());
+    keycloak
+        .set_user_not_before(org_id, eva_id, 1)
+        .await
+        .unwrap();
+    let again = importer
+        .import(&partial_plan, &administrator_policy(), &partial_run)
+        .await
+        .unwrap();
+    assert!(!again.refused, "{:#?}", again.findings);
+    assert!(
+        keycloak
+            .user_not_before(org_id, &[eva_id])
+            .await
+            .unwrap()
+            .is_empty(),
+        "partial overwrite without notBefore keeps the previous clock"
+    );
+
     test.drop().await;
 }

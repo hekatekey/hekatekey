@@ -555,6 +555,14 @@ const STEPS: &[Step] = &[
         collections: &[USER_NOT_BEFORE],
         indexes: &[],
     },
+    // Member, account and organization deletes filter on these fields.
+    Step {
+        collections: &[],
+        indexes: &[
+            index(USER_NOT_BEFORE, &[("org_id", 1)]),
+            index(USER_NOT_BEFORE, &[("user_id", 1)]),
+        ],
+    },
 ];
 
 /// The version this binary brings a database to.

@@ -29,7 +29,7 @@ use crate::store::{
     REFRESH_FAMILIES, REFRESH_TOKENS, RESOURCES, REVOKED_ACCESS_TOKENS, SAML_LINKS,
     SAML_REALM_KEYS, SCIM_TOKENS, SCOPE_MAPPINGS, SERVICE_ACCOUNT_GROUPS, SESSIONS,
     SESSION_ACTIVITY, TOKEN_LINEAGE, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USER_ATTRIBUTES,
-    WEBAUTHN_CHALLENGES,
+    USER_NOT_BEFORE, WEBAUTHN_CHALLENGES,
 };
 use crate::transaction;
 use crate::tx::{Tx, TxError};
@@ -347,6 +347,7 @@ impl Pending {
                     AUTHORIZATION_CODES,
                     CONSENTS,
                     USER_ATTRIBUTES,
+                    USER_NOT_BEFORE,
                     BROKER_LINKS,
                     SAML_LINKS,
                     FEDERATED_IDENTITIES,
@@ -495,6 +496,7 @@ impl Pending {
             CONSENTS,
             RESOURCES,
             USER_ATTRIBUTES,
+            USER_NOT_BEFORE,
             BROKER_STATES,
             BROKER_LINKS,
             SAML_LINKS,

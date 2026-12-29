@@ -45,7 +45,7 @@ use super::required_actions;
 use super::{
     in_live_org, of_one_moment, BROKER_LINKS, FEDERATED_IDENTITIES, GROUPS, GROUP_MEMBERS,
     MEMBERSHIPS, MEMBER_REQUIRED_ACTIONS, ORGANIZATIONS, PLATFORM_ADMINS, SAML_LINKS, SCIM_TOKENS,
-    SCIM_USERS, SESSION_ACTIVITY, USERS, USER_ATTRIBUTES,
+    SCIM_USERS, SESSION_ACTIVITY, USERS, USER_ATTRIBUTES, USER_NOT_BEFORE,
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
@@ -1465,6 +1465,7 @@ impl ScimStore for MongoScimStore {
                 delete_scim_user(tx, scim).await?;
             }
             tx.delete(USER_ATTRIBUTES, doc! { "_id": &id }).await?;
+            tx.delete(USER_NOT_BEFORE, doc! { "_id": &id }).await?;
             tx.delete(MEMBER_REQUIRED_ACTIONS, doc! { "_id": &id })
                 .await?;
             super::directory::delete_member_link(tx, org_id, user_id).await?;
