@@ -118,8 +118,9 @@ fn not_enabled() -> OAuthError {
 /// Validate a requested `scope` for `client` the way the authorization
 /// endpoint does: OpenID Connect scopes (in a realm, the client's client
 /// scopes, the default ones added), and the API scopes the client
-/// registered (as far as the catalog still has them). `offline_access`
-/// is dropped unless it can yield a refresh token.
+/// registered (as far as the catalog still has them). Outside a realm,
+/// `offline_access` is dropped unless `openid` was asked. It is also
+/// dropped when it cannot yield a refresh token. A realm keeps it.
 pub(crate) async fn requested_scopes(
     state: &HekatekeyState,
     client: &OAuthClient,
@@ -148,18 +149,19 @@ pub(crate) async fn requested_scopes(
         }
         scopes.push(token.to_string());
     }
+    let mut from_realm = false;
     if let Some(found) = crate::keycloak::claims::requested_scopes(&client.client_id, &scopes, api)
         .await
         .map_err(|e| OAuthError::server("the client's scopes", e))?
     {
         scopes = found.map_err(|name| unavailable(&name))?;
+        from_realm = true;
     }
     scopes.sort();
     scopes.dedup();
-    // Same rule as the authorization endpoint: `offline_access` stays when
-    // `openid` was not asked, and is dropped only when no refresh token
-    // can be issued.
-    if !client.allows_grant(GRANT_REFRESH_TOKEN) {
+    // Same rule as the authorization endpoint.
+    let openid = scopes.iter().any(|scope| scope == "openid");
+    if (!from_realm && !openid) || !client.allows_grant(GRANT_REFRESH_TOKEN) {
         scopes.retain(|s| s != "offline_access");
     }
     Ok(scopes)

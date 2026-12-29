@@ -555,10 +555,11 @@ async fn parse_scopes(
         scopes.dedup();
     }
     let openid = scopes.iter().any(|scope| scope == "openid");
-    // `offline_access` is a client scope of its own. Keycloak keeps it when
-    // the request does not ask for `openid`. It is dropped only when the
+    // On a realm client Keycloak keeps `offline_access` when the request
+    // does not ask for `openid`. Outside a realm it is an OpenID scope and
+    // is dropped unless `openid` was asked. It is also dropped when the
     // client cannot be given a refresh token.
-    if !client.allows_grant(GRANT_REFRESH_TOKEN) {
+    if (!from_realm && !openid) || !client.allows_grant(GRANT_REFRESH_TOKEN) {
         scopes.retain(|scope| scope != "offline_access");
     }
     Ok((scopes, openid))
