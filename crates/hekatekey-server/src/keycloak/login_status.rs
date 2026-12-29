@@ -13,12 +13,10 @@
 //! (`login-status-iframe.ftl`). Under a realm the authorization response's
 //! `session_state` is the session's `sid`, as Keycloak's is.
 //!
-//! One difference inside the iframe: the `sid` of a Hekatekey access token
-//! is its refresh family, not the session (see `hekatekey_identity::token`),
-//! so when the hash of the `sid` posted is not the cookie, the iframe asks
-//! `…/session?sid=` once per `sid` for the cookie value of the session
-//! that family belongs to, and compares that. The answers keycloak-js sees
-//! are Keycloak's.
+//! The access token's `sid` is the session, so keycloak-js hashes it and the
+//! cookie matches. A token issued before that still carries the refresh
+//! family as `sid`, and `…/session?sid=` still resolves that family. The
+//! answers keycloak-js sees are Keycloak's.
 
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -322,9 +320,9 @@ pub(crate) async fn init(
 }
 
 /// `GET …/login-status-iframe.html/session?sid=`: the `KEYCLOAK_SESSION`
-/// value of the session the refresh family `sid` (an access token's `sid`)
-/// of the realm's organization belongs to, `404` for none. It reveals no
-/// more than the ID token's `sid` does: a one-way hash of it.
+/// value of the session a refresh family belongs to, for a token whose
+/// `sid` is still that family. `404` for none. It reveals no more than the
+/// ID token's `sid` does: a one-way hash of it.
 pub(crate) async fn session_of(
     state: &HekatekeyState,
     org_id: Uuid,

@@ -594,7 +594,7 @@ pub async fn delegated_tokens_revoked(
     match claims.kind {
         TokenSubjectKind::User => {
             // `sub` may be a pairwise identifier. The grant names the account.
-            let Some(family_id) = claims.sid else {
+            let Some(family_id) = crate::auth::token_routes::refresh_family_id(claims) else {
                 return;
             };
             let Some(status) = state

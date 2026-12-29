@@ -631,8 +631,8 @@ async fn token_response(
         .and_then(Value::as_str)
         .and_then(payload)
         .unwrap_or_default();
-    // The sign-in session: the ID token's `sid` (Hekatekey's access tokens
-    // carry their refresh family as `sid`, which is a different id).
+    // The sign-in session. The access token and the ID token carry the same
+    // `sid`.
     let session = body
         .get("id_token")
         .and_then(Value::as_str)
@@ -700,14 +700,21 @@ async fn wrap_refresh_token(
             claims.insert(name.into(), value.clone());
         }
     }
-    // The access token's `sid` is the refresh family. Its scope does not
-    // tell: a refresh may ask for less than `offline_access`. The pairwise
-    // mapper does not apply to a refresh token, so its `sub` stays the
-    // local user id even when the access token's was rewritten.
+    // A realm access token's `sid` is the user session. Its refresh family
+    // is `grant_id`. Outside a realm, `sid` is still the family. The scope
+    // does not tell: a refresh may ask for less than `offline_access`. The
+    // pairwise mapper does not apply to a refresh token, so its `sub` stays
+    // the local user id even when the access token's was rewritten.
     let family_id = access
-        .get("sid")
+        .get("grant_id")
         .and_then(Value::as_str)
-        .and_then(|sid| Uuid::parse_str(sid).ok());
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .or_else(|| {
+            access
+                .get("sid")
+                .and_then(Value::as_str)
+                .and_then(|sid| Uuid::parse_str(sid).ok())
+        });
     let status = match family_id {
         Some(family) => state.tokens.refresh.family_status(family).await?,
         None => None,

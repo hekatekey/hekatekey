@@ -26,13 +26,13 @@ working client flow cannot hide a missing server or embedded-console feature.
 
 | Area | Rows | Implemented | Different | Partial | Missing | Open P0 | Open P1 | Open P2 | In-scope | Exception |
 |---|---|---|---|---|---|---|---|---|---|---|
-| [OAuth 2.0, OpenID Connect, tokens and client policies](keycloak-parity/oidc.md) | 222 | 86 | 26 | 56 | 54 | 2 | 34 | 74 | 108 | 28 |
+| [OAuth 2.0, OpenID Connect, tokens and client policies](keycloak-parity/oidc.md) | 222 | 87 | 26 | 55 | 54 | 2 | 33 | 74 | 107 | 28 |
 | [Admin REST API, representations and realm import](keycloak-parity/admin-api.md) | 222 | 45 | 9 | 107 | 61 | 22 | 77 | 69 | 162 | 15 |
 | [Sign-in, account, credentials, pages and languages](keycloak-parity/authentication.md) | 177 | 26 | 17 | 52 | 82 | 23 | 76 | 35 | 144 | 7 |
 | [SAML, identity brokering, LDAP, organizations and SCIM](keycloak-parity/federation.md) | 184 | 30 | 21 | 63 | 70 | 19 | 42 | 72 | 147 | 7 |
 | [Authorization Services, admin permissions, workflows, events and sessions](keycloak-parity/authorization.md) | 123 | 21 | 12 | 36 | 54 | 18 | 40 | 32 | 94 | 8 |
 | [Configuration, CLI, clustering, Kubernetes, console and extensions](keycloak-parity/operations.md) | 191 | 14 | 38 | 72 | 67 | 3 | 81 | 55 | 158 | 19 |
-| **Total** | 1119 | 222 | 123 | 386 | 388 | 87 | 350 | 337 | 813 | 84 |
+| **Total** | 1119 | 223 | 123 | 385 | 388 | 87 | 349 | 337 | 812 | 84 |
 
 `In-scope` and `Exception` count rows that are not `implemented`. An in-scope row still has to be built. An exception stays as it is. Fresh installs stay on ML-DSA-65. A realm chooses ML-DSA-65 or ML-DSA-87. RS256, ES256 and PS256 are not selectable. Other classical signatures, and Keycloak's JWE suite (ECDH-ES, RSA-OAEP, RSA1_5, and its content encryption), are exceptions. Preview and experimental stay in scope when they are not the weaker behavior.
 

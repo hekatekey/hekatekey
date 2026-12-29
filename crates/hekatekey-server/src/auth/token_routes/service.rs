@@ -1041,6 +1041,18 @@ async fn subject_is_this_user(
     ))
 }
 
+/// The refresh family of `claims`. A realm access token keeps it in
+/// `grant_id` and uses `sid` for the user session. Any other token still
+/// keeps the family in `sid`.
+pub(crate) fn refresh_family_id(claims: &AccessTokenClaims) -> Option<Uuid> {
+    claims
+        .extra
+        .get("grant_id")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .or(claims.sid)
+}
+
 pub(super) async fn live_principal(
     auth: &HekatekeyState,
     claims: &AccessTokenClaims,
@@ -1073,7 +1085,7 @@ pub(super) async fn live_principal(
     }
     match claims.kind {
         TokenSubjectKind::User => {
-            let family = match claims.sid {
+            let family = match refresh_family_id(claims) {
                 Some(family_id) => {
                     let status = service
                         .refresh

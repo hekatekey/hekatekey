@@ -124,23 +124,11 @@ async fn the_code_comes_back_in_the_fragment_with_the_sid_as_session_state() {
         claims(tokens["id_token"].as_str().unwrap())["sid"],
         session_state
     );
-    // keycloak-js posts the access token's `sid` (Hekatekey's refresh
-    // family) to the iframe, which learns the session's cookie value.
+    // keycloak-js posts the access token's `sid` and hashes it. That sid is
+    // the session, so the hash is the `KEYCLOAK_SESSION` cookie.
     let access = claims(tokens["access_token"].as_str().unwrap());
+    assert_eq!(access["sid"], session_state);
     let iframe = format!("{base}/protocol/openid-connect/login-status-iframe.html");
-    let lookup: Value = reqwest::get(format!(
-        "{iframe}/session?sid={}",
-        access["sid"].as_str().unwrap()
-    ))
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
-    assert_eq!(
-        lookup["session"],
-        URL_SAFE_NO_PAD.encode(Sha384::digest(session_state.as_bytes()))
-    );
     let unknown = reqwest::get(format!("{iframe}/session?sid={}", uuid::Uuid::nil()))
         .await
         .unwrap();

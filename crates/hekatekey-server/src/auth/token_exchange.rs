@@ -99,9 +99,9 @@ use uuid::Uuid;
 use super::login_hardening::{record, ClientContext};
 use super::token_routes::{
     audience_of, authenticate_token_client, issued_at, lifetimes_of, live_agent,
-    member_in_good_standing, member_standing, org_config, refresh_use, resolve_access_token,
-    role_scopes, token_type_of, AudienceRule, ClaimExtras, OAuthError, TokenClient, TokenConfig,
-    TokenRequest, TokenResponse,
+    member_in_good_standing, member_standing, org_config, refresh_family_id, refresh_use,
+    resolve_access_token, role_scopes, token_type_of, AudienceRule, ClaimExtras, OAuthError,
+    TokenClient, TokenConfig, TokenRequest, TokenResponse,
 };
 use super::{HekatekeyState, Principal};
 use crate::keycloak::claims::{ClientScopes, RealmContext};
@@ -133,6 +133,9 @@ struct TokenFacts {
     /// The TLS client certificate it is bound to (RFC 8705).
     cnf_x5t: Option<String>,
     family_id: Option<Uuid>,
+    /// The user session, when `sid` on the subject token is that session
+    /// and the family lives in `grant_id`.
+    session_sid: Option<String>,
     /// Its `jti`, when it is an access token (lineage).
     jti: Option<Uuid>,
     exp: i64,
@@ -679,11 +682,13 @@ fn realm_context(subject: &TokenFacts) -> RealmContext {
         roles,
         ..
     } = subject.client_scopes.clone();
-    RealmContext {
+    let mut context = RealmContext {
         roles,
         issued: Some(said.into_iter().chain(unsaid).collect()),
         ..RealmContext::default()
-    }
+    };
+    context.sign_in.session_id = subject.session_sid.clone();
+    context
 }
 
 /// Keycloak's answer when `audience` does not name a client (HTTP 400, not
@@ -1131,7 +1136,14 @@ async fn access_token_facts(auth: &HekatekeyState, token: &str) -> Result<TokenF
         may_act: claims.may_act.clone(),
         cnf_jkt: claims.bound_jkt().map(str::to_string),
         cnf_x5t: claims.bound_x5t().map(str::to_string),
-        family_id: claims.sid,
+        family_id: refresh_family_id(&claims),
+        session_sid: claims
+            .extra
+            .get(GRANT_ID_CLAIM)
+            .and_then(Value::as_str)
+            .is_some()
+            .then(|| claims.sid.map(|id| id.to_string()))
+            .flatten(),
         jti: Uuid::parse_str(&claims.jti).ok(),
         exp: claims.exp,
         role,
@@ -1245,6 +1257,7 @@ async fn family_facts(
         cnf_jkt,
         cnf_x5t,
         family_id: Some(family.family_id),
+        session_sid: None,
         jti: None,
         exp,
         role,
@@ -1313,7 +1326,12 @@ async fn id_token_facts(
     let time = |name| claims.get(name).and_then(Value::as_i64).unwrap_or(0);
     let issued = issued_at(time("iat"));
     let expires = time("exp").min(judged.ends_at(&status.family).timestamp());
-    family_facts(auth, config, status.family, issued, expires).await
+    let mut facts = family_facts(auth, config, status.family, issued, expires).await?;
+    facts.session_sid = claims
+        .get("sid")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Ok(facts)
 }
 
 /// Verify a JWT this deployment signed that is NOT an access token (an ID

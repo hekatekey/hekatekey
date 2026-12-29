@@ -35,7 +35,7 @@
 //! | `client_scopes` | access | the client scopes the token was issued with that `scope` leaves out ([`APPLIED_SCOPES`]); absent when none |
 //! | `exchanged` | access | `true` in a token exchanged from another ([`EXCHANGED`]): it never has a role that one did not say |
 //! | `jti` | ID | a fresh id |
-//! | `sid` | access, ID, refresh | the sign-in; in an access token Hekatekey's refresh family (an id of its own, also good for revocation), in an ID token the browser session |
+//! | `sid` | access, ID, refresh | the browser session, the same value on every token of one sign-in. The refresh family of a realm access token is `grant_id` |
 //!
 //! Hekatekey's own claims (`org_id`, `role`, `kind`) stay too.
 //! Nothing here authorizes a request to Hekatekey: the Admin API reads the
@@ -788,6 +788,24 @@ pub(crate) async fn enrich_access_token(
     if asked_away {
         if let Some(Value::Object(access)) = claims.extra.get_mut("resource_access") {
             access.retain(|name, _| kept_audiences.iter().any(|kept| kept == name));
+        }
+    }
+    // Keycloak's `sid` is the user session (`TokenManager` copies
+    // `userSession.getId()` onto the access token and the ID token). The
+    // refresh family moves to `grant_id`, which revocation and token
+    // exchange already read.
+    if let (Some(session), Some(family)) = (
+        sign_in
+            .session_id
+            .as_deref()
+            .and_then(|sid| Uuid::parse_str(sid).ok()),
+        claims.sid,
+    ) {
+        if family != session {
+            claims
+                .extra
+                .insert("grant_id".into(), json!(family.to_string()));
+            claims.sid = Some(session);
         }
     }
     Ok(())
