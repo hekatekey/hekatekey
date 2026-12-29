@@ -644,6 +644,16 @@ pub const KEYS: &[(&str, &str, &str)] = &[
         "The application asked to return to an address that is not registered, so you will not be sent there.",
         "O aplicativo pediu para voltar a um endereço que não está registrado, então você não será levado até lá.",
     ),
+    (
+        "logout.problem.client_disabled",
+        "This application is disabled, so you were not signed out.",
+        "Este aplicativo está desativado, então você não foi desconectado.",
+    ),
+    (
+        "logout.problem.session_not_active",
+        "That sign-in ended before this request, so nothing was signed out.",
+        "Esse acesso terminou antes deste pedido, então nada foi desconectado.",
+    ),
     ("common.language", "Language", "Idioma"),
     (
         "common.secured_by",
