@@ -708,7 +708,8 @@ async fn lets(
     Ok(lets)
 }
 
-/// Whether a client of the organization is called `name` in Keycloak.
+/// Whether an enabled client of the organization is called `name` in Keycloak.
+/// A missing `enabled` is on, the same default as a new client.
 async fn is_client(tx: &mut Tx, org_id: Uuid, name: &str) -> Result<bool, TxError> {
     let org = org_id.to_string();
     let owner = name_value(&[&org, name]).owner_in(tx).await?;
@@ -718,7 +719,11 @@ async fn is_client(tx: &mut Tx, org_id: Uuid, name: &str) -> Result<bool, TxErro
         return Ok(false);
     };
     let called = client.opt_text("keycloak_client_id")?.unwrap_or(id);
-    Ok(called == name)
+    let enabled = client
+        .get("enabled")
+        .and_then(mongodb::bson::Bson::as_bool)
+        .unwrap_or(true);
+    Ok(called == name && enabled)
 }
 
 // ── who a token is about ─────────────────────────────────────────────────

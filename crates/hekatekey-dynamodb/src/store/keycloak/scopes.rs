@@ -1217,13 +1217,15 @@ impl DynamoKeycloakStore {
         let realm_clients = self.realm_client_items(org_id).await?;
         let mut known_audiences = Vec::new();
         for name in named {
+            // `disabled` is absent until the client is turned off.
             if realm_clients.iter().any(|item| {
                 let id = item.str("client_id").unwrap_or_default();
-                item.opt_str("keycloak_client_id")
+                let called = item
+                    .opt_str("keycloak_client_id")
                     .ok()
                     .flatten()
-                    .unwrap_or(id)
-                    == name
+                    .unwrap_or(id);
+                called == name && !item.flag("disabled").unwrap_or(true)
             }) {
                 known_audiences.push(name);
             }

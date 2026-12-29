@@ -390,7 +390,7 @@ pub async fn token_configuration(
              ARRAY(SELECT coalesce(k.keycloak_client_id, c.client_id) \
                    FROM hekatekey_oauth_clients c \
                    LEFT JOIN hekatekey_keycloak_clients k USING (client_id) \
-                   WHERE c.org_id = $1 AND coalesce(k.keycloak_client_id, c.client_id) IN \
+                   WHERE c.org_id = $1 AND c.enabled AND coalesce(k.keycloak_client_id, c.client_id) IN \
                        (SELECT m.config ->> 'included.client.audience' FROM mappers m)) \
                  AS known_audiences, \
              coalesce((SELECT (c.metadata -> 'use_lightweight_access_token') = 'true'::jsonb \
