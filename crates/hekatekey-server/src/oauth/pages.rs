@@ -433,7 +433,7 @@ pub(crate) fn client_context(client: &OAuthClient, locale: Locale) -> Value {
         "id": client.client_id,
         "name": client.display_name(Some(locale.tag())),
         "domain": client_domain(client),
-        "logo_url": null,
+        "logo_url": field("logo_uri"),
         "uri": field("client_uri"),
         "policy_uri": field("policy_uri"),
         "tos_uri": field("tos_uri"),

@@ -1275,6 +1275,37 @@ mod tests {
     }
 
     #[test]
+    fn the_consent_page_links_to_the_policy_and_the_terms() {
+        let mut context = fixture_context(Page::Consent);
+        context["client"]["logo_url"] = json!("https://app.example.test/logo.png");
+        context["client"]["policy_uri"] = json!("https://app.example.test/privacy");
+        context["client"]["tos_uri"] = json!("https://app.example.test/terms");
+        let html = render(&BUILT_IN_PAGES, Page::Consent, &context).unwrap();
+        let document = Html::parse_document(&html);
+        let attr = |selector_text: &str, name: &str| {
+            document
+                .select(&Selector::parse(selector_text).unwrap())
+                .next()
+                .and_then(|element| element.value().attr(name).map(str::to_string))
+        };
+        assert_eq!(
+            attr("img.ws-client-logo", "src").as_deref(),
+            Some("https://app.example.test/logo.png"),
+            "the consent page shows the client logo"
+        );
+        assert_eq!(
+            attr("a[href*='/privacy']", "href").as_deref(),
+            Some("https://app.example.test/privacy"),
+            "the consent page links to the policy"
+        );
+        assert_eq!(
+            attr("a[href*='/terms']", "href").as_deref(),
+            Some("https://app.example.test/terms"),
+            "the consent page links to the terms"
+        );
+    }
+
+    #[test]
     fn a_layout_override_keeps_the_contract_whatever_a_page_is_about() {
         let base = r#"<!doctype html><html><body>{% block content %}{% endblock %}</body></html>"#;
         let layer: Overrides = vec![("base.html".into(), base.into())];

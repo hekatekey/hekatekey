@@ -389,7 +389,11 @@ pub fn apply(body: &Map<String, Value>, base: ClientParts) -> Result<ClientParts
         };
     }
     if let Some(uris) = body.get("redirectUris") {
-        metadata.insert("redirect_uris".into(), uris.clone());
+        let root = requested_root(body, &extras);
+        metadata.insert(
+            "redirect_uris".into(),
+            resolve_redirect_uris(root.as_deref(), uris).map_err(Refusal::invalid)?,
+        );
     }
     let kind = body.get("clientAuthenticatorType").and_then(Value::as_str);
     let current_method = metadata
@@ -482,6 +486,95 @@ pub fn apply(body: &Map<String, Value>, base: ClientParts) -> Result<ClientParts
         extras,
         policy,
     })
+}
+
+/// `rootUrl` from this update, or the one already stored when the update
+/// leaves it out. An empty value clears it.
+fn requested_root<'a>(
+    body: &'a Map<String, Value>,
+    extras: &'a Map<String, Value>,
+) -> Option<&'a str> {
+    if body.contains_key("rootUrl") {
+        nonempty_str(body.get("rootUrl"))
+    } else {
+        nonempty_str(extras.get("rootUrl"))
+    }
+}
+
+fn nonempty_str(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+/// Redirect URIs as stored. One that starts with a single `/` is joined to
+/// `rootUrl`. Keycloak resolves that at request time; here the absolute URI
+/// is what authorization matches. `//host` is not a path. A relative URI
+/// needs an https root, or http on a loopback host.
+fn resolve_redirect_uris(root: Option<&str>, uris: &Value) -> Result<Value, String> {
+    let list = uris
+        .as_array()
+        .ok_or_else(|| "redirectUris must be a list".to_string())?;
+    let mut resolved = Vec::with_capacity(list.len());
+    for uri in list {
+        let raw = uri
+            .as_str()
+            .ok_or_else(|| "redirectUris must be strings".to_string())?
+            .trim();
+        resolved.push(resolve_redirect_uri(root, raw)?);
+    }
+    Ok(json!(resolved))
+}
+
+fn resolve_redirect_uri(root: Option<&str>, raw: &str) -> Result<String, String> {
+    if raw.starts_with('/') && !raw.starts_with("//") {
+        let root = root.ok_or_else(|| format!("{raw:?} is relative and rootUrl is not set"))?;
+        let base = safe_root(root)?;
+        return Ok(format!("{base}{raw}"));
+    }
+    Ok(raw.to_string())
+}
+
+/// An absolute https origin, or http on a loopback host, with no userinfo,
+/// query or fragment. A trailing slash on the path is dropped so `/callback`
+/// joins once.
+fn safe_root(raw: &str) -> Result<String, String> {
+    let url =
+        url::Url::parse(raw).map_err(|_| "rootUrl must be a valid absolute URL".to_string())?;
+    if url.fragment().is_some() {
+        return Err("rootUrl must not contain a fragment".into());
+    }
+    if url.query().is_some() {
+        return Err("rootUrl must not contain a query".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("rootUrl must not contain userinfo".into());
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "rootUrl must be an http or https URL with a host".to_string())?;
+    let loopback = match url.host() {
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    match url.scheme() {
+        "https" => {}
+        "http" if loopback => {}
+        "http" => {
+            return Err("rootUrl must use https (http only on a loopback host)".into());
+        }
+        _ => return Err("rootUrl must be an http or https URL".into()),
+    }
+    let port = match (url.scheme(), url.port()) {
+        ("https", None | Some(443)) | ("http", None | Some(80)) => String::new(),
+        (_, Some(port)) => format!(":{port}"),
+        _ => String::new(),
+    };
+    let path = url.path().trim_end_matches('/');
+    Ok(format!("{}://{host}{port}{path}", url.scheme()))
 }
 
 /// The fields of `body`, over the ones `kept` before, and those of its
@@ -603,6 +696,51 @@ mod tests {
         let again = asked(json!({ "name": "" }), parts.clone()).unwrap();
         assert!(!again.metadata.contains_key("client_name"));
         assert_eq!((again.extras, again.policy), (parts.extras, parts.policy));
+    }
+
+    #[test]
+    fn a_relative_redirect_resolves_against_an_https_root() {
+        let parts = asked(
+            json!({
+                "rootUrl": "https://app.example.test/",
+                "redirectUris": ["/callback"],
+                "attributes": {
+                    "logoUri": "https://app.example.test/logo.png",
+                    "policyUri": "https://app.example.test/privacy",
+                    "tosUri": "https://app.example.test/terms",
+                }
+            }),
+            ClientParts::new(false),
+        )
+        .unwrap();
+        assert_eq!(
+            parts.metadata["redirect_uris"],
+            json!(["https://app.example.test/callback"])
+        );
+        assert_eq!(
+            parts.metadata["logo_uri"],
+            "https://app.example.test/logo.png"
+        );
+        assert_eq!(
+            parts.metadata["policy_uri"],
+            "https://app.example.test/privacy"
+        );
+        assert_eq!(parts.metadata["tos_uri"], "https://app.example.test/terms");
+        assert_eq!(parts.extras["rootUrl"], "https://app.example.test/");
+
+        let missing = asked(
+            json!({ "rootUrl": "", "redirectUris": ["/callback"] }),
+            ClientParts::new(false),
+        );
+        assert!(missing.is_err(), "a relative redirect without rootUrl");
+        let http = asked(
+            json!({
+                "rootUrl": "http://evil.example",
+                "redirectUris": ["/callback"],
+            }),
+            ClientParts::new(false),
+        );
+        assert!(http.is_err(), "a non-loopback http rootUrl");
     }
 
     #[test]
