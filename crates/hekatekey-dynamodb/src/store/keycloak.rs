@@ -5,6 +5,7 @@
 //! password always change in the same write.
 
 mod accounts;
+mod defaults;
 mod scopes;
 mod subjects;
 
@@ -536,9 +537,9 @@ impl DynamoKeycloakStore {
         let Some(holder_key) = holder_key(org_id, holder) else {
             return Ok(Vec::new());
         };
-        if live(self.table.get(holder_key).await?)?.is_none() {
+        let Some(holder_item) = live(self.table.get(holder_key).await?)? else {
             return Ok(Vec::new());
-        }
+        };
         let mappings = query_org(&self.table, org_id, &holder_prefix(holder)).await?;
         let mut roles = Vec::new();
         for mapping in mappings {
@@ -552,7 +553,21 @@ impl DynamoKeycloakStore {
                 roles.push(role_from(&role)?);
             }
         }
+        if !matches!(holder, RoleHolder::Group(_))
+            && holder_item.opt_bool("default_role")?.unwrap_or(true)
+        {
+            let default_id = hekatekey_identity::keycloak_default_roles::default_role_id(org_id);
+            if let Some(role) = in_live_org(
+                &self.table,
+                self.table.get(role_key(org_id, default_id)).await?,
+            )
+            .await?
+            {
+                roles.push(role_from(&role)?);
+            }
+        }
         roles.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.role_id.cmp(&b.role_id)));
+        roles.dedup_by_key(|role| role.role_id);
         Ok(roles)
     }
 
@@ -589,7 +604,15 @@ impl DynamoKeycloakStore {
             bump(),
             Some(Expr::live()),
         );
-        tx.update(&self.table, holder_key, bump(), Some(Expr::live()));
+        let default_id = hekatekey_identity::keycloak_default_roles::default_role_id(org_id);
+        let holder_change = if role_id == default_id && !matches!(holder, RoleHolder::Group(_)) {
+            Expr::new("SET v = v + :one, default_role = :mapped")
+                .value(":one", 1)
+                .value(":mapped", mapped)
+        } else {
+            bump()
+        };
+        tx.update(&self.table, holder_key, holder_change, Some(Expr::live()));
         if mapped {
             let (kind, holder_id) = holder_parts(holder);
             let item = Item::new(mapping_key, "keycloak_role_mapping")
@@ -617,6 +640,25 @@ impl DynamoKeycloakStore {
                 && matches!(item.str("holder_kind")?, "user" | "service_account")
             {
                 members.push(item.uuid("holder_id")?);
+            }
+        }
+        if role_id == hekatekey_identity::keycloak_default_roles::default_role_id(org_id)
+            && in_live_org(
+                &self.table,
+                self.table.get(role_key(org_id, role_id)).await?,
+            )
+            .await?
+            .is_some()
+        {
+            for item in query_org(&self.table, org_id, "MEMBER#").await? {
+                if item.opt_bool("default_role")?.unwrap_or(true) {
+                    members.push(item.uuid("user_id")?);
+                }
+            }
+            for item in query_org(&self.table, org_id, "KC#SERVICE#").await? {
+                if item.opt_bool("default_role")?.unwrap_or(true) {
+                    members.push(item.uuid("user_id")?);
+                }
             }
         }
         members.sort_unstable();

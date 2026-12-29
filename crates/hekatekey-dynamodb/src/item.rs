@@ -180,11 +180,12 @@ impl Item {
     pub fn time(&self, name: &str) -> Result<DateTime<Utc>, Error> {
         self.opt_time(name)?.ok_or_else(|| self.bad(name))
     }
+    pub fn opt_bool(&self, name: &str) -> Result<Option<bool>, Error> {
+        self.read(name, |v| v.as_bool().ok().copied())
+    }
     /// An absent flag is `false`.
     pub fn flag(&self, name: &str) -> Result<bool, Error> {
-        Ok(self
-            .read(name, |v| v.as_bool().ok().copied())?
-            .unwrap_or(false))
+        Ok(self.opt_bool(name)?.unwrap_or(false))
     }
     pub fn opt_bytes(&self, name: &str) -> Result<Option<&[u8]>, Error> {
         self.read(name, |v| v.as_b().ok().map(Blob::as_ref))
