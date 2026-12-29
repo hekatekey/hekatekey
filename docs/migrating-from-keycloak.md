@@ -220,12 +220,13 @@ import rows of the
 - Keycloak's built-in clients (`account`, `account-console`, `admin-cli`,
   `broker`, `realm-management`, `security-admin-console`). Every realm has its
   own `realm-management`, so roles mapped from it are kept.
-- Bearer-only clients (register the API as a resource server),
-  `client-secret-jwt` and `client-x509` clients (register them
-  in Hekatekey: `client_secret_jwt` needs a secret sealed under the root key, and
-  Keycloak's X.509 subject is a regular expression), clients left with no OAuth
-  2.1 grant or no exact redirect URI, and clients the registration policy
-  refuses.
+- Bearer-only clients (register the API as a resource server) and
+  `client-x509` clients (register them in Hekatekey: Keycloak's X.509 subject
+  is a regular expression). A `client-secret-jwt` client is imported when the
+  command has the unseal passphrase; without it the client is left out, because
+  a hash alone cannot check the assertion. Clients left with no OAuth 2.1 grant
+  or no exact redirect URI, and clients the registration policy refuses, are
+  also skipped.
 - A second user with an email already used in the realm, and a user whose
   username is the email of another account.
 - A user whose username a member already has whom no import wrote, unless the

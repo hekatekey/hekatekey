@@ -341,7 +341,7 @@ async fn verify_client_secret(
 
 /// The label a client's secret is sealed under.
 pub(crate) fn secret_label(client_id: &str) -> String {
-    format!("oauth-client-secret:{client_id}")
+    hekatekey_identity::oauth_client::client_secret_seal_label(client_id)
 }
 
 /// Whether `client` is one of the realm the request came in under: its own, or

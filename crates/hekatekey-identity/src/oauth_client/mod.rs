@@ -169,6 +169,12 @@ impl TokenEndpointAuthMethod {
     }
 }
 
+/// The label a client's recoverable secret is sealed under. The token
+/// endpoint opens that seal with this same label.
+pub fn client_secret_seal_label(client_id: &str) -> String {
+    format!("oauth-client-secret:{client_id}")
+}
+
 /// `application_type` (OpenID Connect Registration §2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

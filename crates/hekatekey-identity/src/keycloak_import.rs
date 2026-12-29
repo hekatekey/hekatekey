@@ -57,8 +57,9 @@ use crate::languages::{self, Languages};
 use crate::ldap::component::STORAGE_PROVIDER;
 use crate::ldap::import::{self, PlannedDirectory, PlannedLink};
 use crate::oauth_client::{
-    ClientMetadata, RegistrationPolicy, CLIENT_ID_PREFIX, GRANT_AUTHORIZATION_CODE,
-    GRANT_CLIENT_CREDENTIALS, GRANT_PASSWORD, GRANT_REFRESH_TOKEN, MAX_ASSERTION_MAX_EXP_SECONDS,
+    client_secret_seal_label, ClientMetadata, RegistrationPolicy, TokenEndpointAuthMethod,
+    CLIENT_ID_PREFIX, GRANT_AUTHORIZATION_CODE, GRANT_CLIENT_CREDENTIALS, GRANT_PASSWORD,
+    GRANT_REFRESH_TOKEN, MAX_ASSERTION_MAX_EXP_SECONDS,
 };
 use crate::org_store::usable_email;
 use crate::password_rules::PasswordRules;
@@ -72,7 +73,7 @@ use crate::saml::UpdateSamlServiceProvider;
 use crate::session_lifetimes::{
     ClientLifetimes, LifetimeOverrides, MAX_LIFETIME_SECONDS, WHILE_SIGNED_IN,
 };
-use crate::signing_key::{KeyEncryptionKey, SealedPrivateKey};
+use crate::signing_key::{seal_private_key, KeyEncryptionKey, SealedPrivateKey};
 use crate::slug::{is_valid_slug, SLUG_RULE};
 use crate::storage::StoredClientPolicy;
 use crate::totp_seed::TotpSeedKeeper;
@@ -617,6 +618,49 @@ pub struct IssuedSecret {
     pub hash: String,
     pub sealed: Option<SealedPrivateKey>,
     pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// What [`seal_client_secret_jwt`] decided for one planned client.
+pub enum ImportedClientSecret {
+    /// This client does not authenticate with `client_secret_jwt`, or its
+    /// secret is already sealed.
+    Ready,
+    /// Leave the client out. A hash alone cannot check the HMAC assertion.
+    NeedsPassphrase,
+    /// Seal this under the client's stored id before the row is written.
+    Sealed(SealedPrivateKey),
+}
+
+/// Seal the plaintext secret of a `client_secret_jwt` client under `kek`,
+/// bound to the label the token endpoint opens. `kek` is the import's
+/// unseal key. A client that already carries a sealed secret is left as it is.
+pub fn seal_client_secret_jwt(
+    client: &PlannedClient,
+    stored_client_id: &str,
+    kek: Option<&KeyEncryptionKey>,
+) -> Result<ImportedClientSecret, Error> {
+    if client.metadata.auth_method() != TokenEndpointAuthMethod::ClientSecretJwt {
+        return Ok(ImportedClientSecret::Ready);
+    }
+    if client
+        .issued
+        .as_ref()
+        .is_some_and(|issued| issued.sealed.is_some())
+    {
+        return Ok(ImportedClientSecret::Ready);
+    }
+    let Some(kek) = kek else {
+        return Ok(ImportedClientSecret::NeedsPassphrase);
+    };
+    let Some(secret) = client.secret.as_deref().filter(|secret| !secret.is_empty()) else {
+        return Ok(ImportedClientSecret::NeedsPassphrase);
+    };
+    let sealed = seal_private_key(
+        kek,
+        &client_secret_seal_label(stored_client_id),
+        secret.as_bytes(),
+    )?;
+    Ok(ImportedClientSecret::Sealed(sealed))
 }
 
 /// The roles in the scope of a client or of a client scope.
@@ -1793,18 +1837,31 @@ fn plan_client(
     if client.public_client {
         metadata.token_endpoint_auth_method = Some("none".to_string());
     } else {
-        match client
+        let authenticator = client
             .client_authenticator_type
             .as_deref()
-            .unwrap_or("client-secret")
-        {
-            "client-secret" => {
-                metadata.token_endpoint_auth_method = Some("client_secret_basic".to_string());
+            .unwrap_or("client-secret");
+        match authenticator {
+            "client-secret" | "client-secret-jwt" => {
+                let hmac = authenticator == "client-secret-jwt";
+                metadata.token_endpoint_auth_method = Some(
+                    if hmac {
+                        "client_secret_jwt"
+                    } else {
+                        "client_secret_basic"
+                    }
+                    .to_string(),
+                );
                 report.push(
                     Severity::Info,
                     subject.clone(),
-                    "client secret: registered for client_secret_basic (Keycloak also accepted \
-                     client_secret_post)",
+                    if hmac {
+                        "client-secret-jwt: the secret is sealed when the import has the unseal \
+                         passphrase, and the client is left out without it"
+                    } else {
+                        "client secret: registered for client_secret_basic (Keycloak also \
+                         accepted client_secret_post)"
+                    },
                 );
                 match client.secret.as_deref() {
                     Some(s) if !s.is_empty() && !is_masked(s) => secret = Some(s.to_string()),
@@ -1848,8 +1905,8 @@ fn plan_client(
                     Severity::Skipped,
                     subject,
                     format!(
-                        "client authenticator `{other}` is not imported (client_secret_jwt needs \
-                         a sealed secret and mTLS a certificate subject: register it in Hekatekey)"
+                        "client authenticator `{other}` is not imported (mTLS needs a certificate \
+                         subject: register it in Hekatekey)"
                     ),
                 );
                 return None;

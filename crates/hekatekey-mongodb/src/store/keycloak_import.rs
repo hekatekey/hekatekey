@@ -32,9 +32,9 @@ use hekatekey_identity::keycloak_admin_roles::{
 };
 use hekatekey_identity::keycloak_contents::ScopeNames;
 use hekatekey_identity::keycloak_import::{
-    AdminGrant, Finding, GeneratedSecret, ImportPlan, ImportRun, ImportSummary, KeycloakImporter,
-    NewRealm, PlannedClient, PlannedClientScope, PlannedSamlClient, PlannedServiceAccount,
-    PlannedUser, Severity, TotpSeeds,
+    seal_client_secret_jwt, AdminGrant, Finding, GeneratedSecret, ImportPlan, ImportRun,
+    ImportSummary, ImportedClientSecret, KeycloakImporter, NewRealm, PlannedClient,
+    PlannedClientScope, PlannedSamlClient, PlannedServiceAccount, PlannedUser, Severity, TotpSeeds,
 };
 use hekatekey_identity::keycloak_representation::scope_mapping::ScopeOwner;
 use hekatekey_identity::keycloak_storage::{
@@ -1328,6 +1328,21 @@ async fn write_client(
         );
         return Ok(None);
     }
+    let sealed_now = match seal_client_secret_jwt(client, &client_id, run.kek.as_deref())? {
+        ImportedClientSecret::NeedsPassphrase => {
+            finding(
+                summary,
+                Severity::Skipped,
+                subject,
+                "client-secret-jwt needs --unseal-passphrase-file: without the sealed secret \
+                 the client cannot authenticate"
+                    .to_string(),
+            );
+            return Ok(None);
+        }
+        ImportedClientSecret::Sealed(sealed) => Some(sealed),
+        ImportedClientSecret::Ready => None,
+    };
     let metadata = match validate_metadata(client.metadata.clone(), policy) {
         Ok(metadata) => metadata,
         Err(e) => {
@@ -1453,7 +1468,9 @@ async fn write_client(
                     metadata,
                     source: ClientSource::Admin,
                     secret_hash: issued.map(|i| &i.hash).or(secret_hash).cloned(),
-                    sealed_secret: issued.and_then(|i| i.sealed.clone()),
+                    sealed_secret: sealed_now
+                        .clone()
+                        .or_else(|| issued.and_then(|i| i.sealed.clone())),
                     secret_expires_at: issued.and_then(|i| i.expires_at),
                     registration_token_hash: None,
                     created_by,
