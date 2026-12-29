@@ -905,6 +905,23 @@ pub(crate) async fn client_not_before(
     })
 }
 
+/// A user's `notBefore`, in epoch seconds. `0` when they have none, or this
+/// deployment has no Keycloak store.
+pub(crate) async fn user_not_before(
+    auth: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<i64, ApiError> {
+    let Some(store) = auth.storage.keycloak.as_deref() else {
+        return Ok(0);
+    };
+    let stored = store
+        .user_not_before(org_id, &[user_id])
+        .await
+        .map_err(|e| internal_error("reading a user's notBefore", e))?;
+    Ok(stored.get(&user_id).copied().unwrap_or(0))
+}
+
 /// Whether a user may act in an organization, and with tokens from when.
 pub(crate) struct Standing {
     /// Their role, when they are an active, unsuspended member of an
@@ -1139,6 +1156,15 @@ pub(super) async fn live_principal(
                     // mappers write for that id. A UUID that is neither is
                     // another account.
                     if !subject_is_this_user(auth, claims, family.user_id).await? {
+                        return Err(ApiError::invalid_token());
+                    }
+                    // The user's clock, beside the realm's and the client's.
+                    // The same second is accepted. Issuance itself does not
+                    // check it: a future clock still signs the user in.
+                    let user_clock = user_not_before(auth, family.org_id, family.user_id).await?;
+                    if hekatekey_identity::keycloak_representation::client::issued_before(
+                        user_clock, claims.iat,
+                    ) {
                         return Err(ApiError::invalid_token());
                     }
                     family

@@ -1726,6 +1726,37 @@ async fn write_user(
     .execute(&mut **tx)
     .await
     .map_err(db_err)?;
+    // Absent leaves a clock from an earlier import. 0 clears it.
+    if let Some(clock) = user.not_before {
+        let Some(seconds) = i32::try_from(clock).ok().filter(|seconds| *seconds >= 0) else {
+            return Err(Error::bad_request(
+                "notBefore: seconds since the epoch, or 0 for no limit",
+            ));
+        };
+        if seconds == 0 {
+            sqlx::query(
+                "DELETE FROM hekatekey_keycloak_user_not_before \
+                 WHERE org_id = $1 AND user_id = $2",
+            )
+            .bind(org_id)
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+        } else {
+            sqlx::query(
+                "INSERT INTO hekatekey_keycloak_user_not_before (org_id, user_id, not_before) \
+                 VALUES ($1, $2, $3) \
+                 ON CONFLICT (org_id, user_id) DO UPDATE SET not_before = EXCLUDED.not_before",
+            )
+            .bind(org_id)
+            .bind(user_id)
+            .bind(seconds)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+        }
+    }
     let held = roles.mapped(&user.realm_roles, &user.client_roles, clients);
     sqlx::query(
         "INSERT INTO hekatekey_keycloak_user_roles (org_id, user_id, role_id) \

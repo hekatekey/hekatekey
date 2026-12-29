@@ -116,8 +116,8 @@ use super::login_hardening::{record, ClientContext};
 use super::token_routes::{
     audience_of, authenticate_token_client, client_not_before, issued_at, lifetimes_of, live_agent,
     member_in_good_standing, member_standing, org_config, refresh_family_id, refresh_use,
-    resolve_access_token, role_scopes, token_type_of, AudienceRule, ClaimExtras, OAuthError,
-    TokenClient, TokenConfig, TokenRequest, TokenResponse,
+    resolve_access_token, role_scopes, token_type_of, user_not_before, AudienceRule, ClaimExtras,
+    OAuthError, TokenClient, TokenConfig, TokenRequest, TokenResponse,
 };
 use super::{HekatekeyState, Principal};
 use crate::keycloak::claims::{ClientScopes, RealmContext};
@@ -1709,11 +1709,15 @@ async fn family_facts(
     let client_clock = client_not_before(auth, &family.client_id)
         .await
         .map_err(|e| OAuthError::server("checking access", e.message()))?;
-    let client_stale = hekatekey_identity::keycloak_representation::client::issued_before(
-        client_clock,
-        issued_at.timestamp(),
-    );
-    if standing.is_stale(issued_at) || client_stale {
+    let user_clock = user_not_before(auth, family.org_id, family.user_id)
+        .await
+        .map_err(|e| OAuthError::server("checking access", e.message()))?;
+    let issued = issued_at.timestamp();
+    let client_stale =
+        hekatekey_identity::keycloak_representation::client::issued_before(client_clock, issued);
+    let user_stale =
+        hekatekey_identity::keycloak_representation::client::issued_before(user_clock, issued);
+    if standing.is_stale(issued_at) || client_stale || user_stale {
         return Err(invalid_subject(
             "the token is older than its organization accepts",
         ));

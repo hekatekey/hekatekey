@@ -1220,6 +1220,24 @@ pub trait KeycloakStore: Send + Sync {
         attributes: &Value,
     ) -> Result<(), Error>;
 
+    /// Each user's `notBefore`, in epoch seconds. Ids with no clock are
+    /// absent; callers treat that as 0. The clock is not an attribute:
+    /// replacing attributes leaves it.
+    async fn user_not_before(
+        &self,
+        org_id: Uuid,
+        user_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, i64>, Error>;
+
+    /// Store one user's `notBefore`. `0` clears it. Anything outside
+    /// `0..=i32::MAX` is refused. The user must belong to the organization.
+    async fn set_user_not_before(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        not_before: i64,
+    ) -> Result<(), Error>;
+
     /// What the user signs in with, and since when.
     async fn credential_dates(&self, user_id: Uuid) -> Result<CredentialDates, Error>;
 

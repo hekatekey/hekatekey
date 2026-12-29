@@ -413,6 +413,9 @@ pub struct UserExport {
     pub service_account_client_id: Option<String>,
     pub federated_identities: Vec<Value>,
     pub totp: bool,
+    /// Keycloak's user `notBefore`. Absent leaves an existing clock.
+    /// `Some(0)` clears it.
+    pub not_before: Option<i64>,
 }
 
 /// One Keycloak credential. `secretData` and `credentialData` are JSON
@@ -773,6 +776,8 @@ pub struct PlannedUser {
     /// What the user must do before signing in, when the import makes them a
     /// member.
     pub required_actions: Vec<RequiredAction>,
+    /// `None` leaves a clock already stored. `Some(0)` clears it.
+    pub not_before: Option<i64>,
 }
 
 impl std::fmt::Debug for PlannedUser {
@@ -2882,6 +2887,18 @@ fn plan_users(
             role = Role::Member;
         }
         report_admin_roles(&subject, &client_roles, report);
+        let not_before = match user.not_before {
+            None => None,
+            Some(seconds) if (0..=i64::from(i32::MAX)).contains(&seconds) => Some(seconds),
+            Some(_) => {
+                report.push(
+                    Severity::Error,
+                    subject.clone(),
+                    "notBefore: seconds since the epoch, or 0 for no limit".to_string(),
+                );
+                continue;
+            }
+        };
         let display_name = match (&user.first_name, &user.last_name) {
             (Some(f), Some(l)) => Some(format!("{f} {l}")),
             (Some(n), None) | (None, Some(n)) => Some(n.clone()),
@@ -2905,6 +2922,7 @@ fn plan_users(
             totp_secret_base32,
             directory: link,
             required_actions,
+            not_before,
         });
     }
     users

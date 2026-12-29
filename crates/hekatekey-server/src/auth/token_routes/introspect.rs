@@ -388,13 +388,19 @@ pub(super) async fn introspect_token(
         let client_clock = client_not_before(auth, &family.client_id)
             .await
             .map_err(|e| OAuthError::server("introspecting a token", e.message()))?;
+        let user_clock = user_not_before(auth, family.org_id, family.user_id)
+            .await
+            .map_err(|e| OAuthError::server("introspecting a token", e.message()))?;
+        let issued = record.created_at.timestamp();
         let client_stale = hekatekey_identity::keycloak_representation::client::issued_before(
             client_clock,
-            record.created_at.timestamp(),
+            issued,
         );
+        let user_stale =
+            hekatekey_identity::keycloak_representation::client::issued_before(user_clock, issued);
         let Some(role) = standing
             .role_for_token(record.created_at)
-            .filter(|_| !client_stale)
+            .filter(|_| !client_stale && !user_stale)
         else {
             return Ok(inactive());
         };

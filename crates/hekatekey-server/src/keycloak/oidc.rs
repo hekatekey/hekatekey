@@ -814,9 +814,11 @@ async fn introspection_response(
     body
 }
 
-/// The later of the realm's `notBefore` and the client's. The access token
-/// names the client by its Keycloak `clientId`. Failing to read either clock
-/// does not fail the response: tokens are checked where they are read.
+/// The later of the realm's `notBefore`, the client's and the user's. The
+/// access token names the client by its Keycloak `clientId` and the user by
+/// the refresh family (`grant_id`, or `sid` outside a realm). Failing to
+/// read a clock does not fail the response: tokens are checked where they
+/// are read.
 async fn not_before_policy(
     state: &HekatekeyState,
     realm: &Realm,
@@ -827,7 +829,48 @@ async fn not_before_policy(
         .get("client_id")
         .and_then(Value::as_str)
         .unwrap_or("");
-    realm_clock.max(client_clock(state, realm, claimed).await)
+    let user_clock = user_clock(state, realm.org_id, access).await;
+    realm_clock
+        .max(client_clock(state, realm, claimed).await)
+        .max(user_clock)
+}
+
+/// The user's `notBefore` for the refresh family the access token names, or
+/// 0 when there is none (a client-credentials token has no user).
+async fn user_clock(state: &HekatekeyState, org_id: Uuid, access: &Map<String, Value>) -> i64 {
+    let family_id = access
+        .get("grant_id")
+        .and_then(Value::as_str)
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .or_else(|| {
+            access
+                .get("sid")
+                .and_then(Value::as_str)
+                .and_then(|sid| Uuid::parse_str(sid).ok())
+        });
+    let Some(family_id) = family_id else {
+        return 0;
+    };
+    let status = match state.tokens.refresh.family_status(family_id).await {
+        Ok(status) => status,
+        Err(e) => {
+            tracing::error!(error = %e, "reading a user's notBefore");
+            return 0;
+        }
+    };
+    let Some(status) = status else {
+        return 0;
+    };
+    if status.family.org_id != org_id {
+        return 0;
+    }
+    match crate::auth::token_routes::user_not_before(state, org_id, status.family.user_id).await {
+        Ok(seconds) => seconds,
+        Err(e) => {
+            tracing::error!(error = e.message(), "reading a user's notBefore");
+            0
+        }
+    }
 }
 
 /// The client's `notBefore` for the `client_id` claim, or 0.

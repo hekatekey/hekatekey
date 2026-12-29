@@ -81,7 +81,7 @@ use super::{
     AUTHZ_SERVERS, CREDENTIALS, GROUPS, GROUP_MEMBERS, KEYCLOAK_ROLES, KEYCLOAK_ROLE_COMPOSITES,
     KEYCLOAK_ROLE_MAPPINGS, MEMBERSHIPS, MFA, OAUTH_CLIENTS, OAUTH_CLIENT_SECRETS, ORGANIZATIONS,
     PLATFORM_ADMINS, SAML_REALM_KEYS, SAML_SERVICE_PROVIDERS, SCIM_USERS, SCOPE_MAPPINGS,
-    SERVICE_ACCOUNTS, SETTINGS, USERS, USER_ATTRIBUTES,
+    SERVICE_ACCOUNTS, SETTINGS, USERS, USER_ATTRIBUTES, USER_NOT_BEFORE,
 };
 use crate::db::{db_error, micros, Db};
 use crate::plan::Applied;
@@ -2257,6 +2257,30 @@ async fn write_user(
         },
     )
     .await?;
+    // Absent leaves a clock from an earlier import. 0 clears it.
+    if let Some(clock) = user.not_before {
+        let Some(seconds) = i32::try_from(clock).ok().filter(|seconds| *seconds >= 0) else {
+            return Err(Error::bad_request(
+                "notBefore: seconds since the epoch, or 0 for no limit",
+            )
+            .into());
+        };
+        if seconds == 0 {
+            tx.delete(USER_NOT_BEFORE, doc! { "_id": &mid }).await?;
+        } else {
+            tx.put(
+                USER_NOT_BEFORE,
+                &mid,
+                doc! {
+                    "_id": &mid,
+                    "org_id": uuid(org_id),
+                    "user_id": uuid(user_id),
+                    "not_before": Bson::Int64(i64::from(seconds)),
+                },
+            )
+            .await?;
+        }
+    }
 
     // Role mappings.
     let held = ctx

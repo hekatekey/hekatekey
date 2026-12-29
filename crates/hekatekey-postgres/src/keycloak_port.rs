@@ -757,6 +757,69 @@ impl KeycloakStore for PgKeycloakStore {
         Ok(())
     }
 
+    async fn user_not_before(
+        &self,
+        org_id: Uuid,
+        user_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, i64>, Error> {
+        if user_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows: Vec<(Uuid, i32)> = sqlx::query_as(
+            "SELECT user_id, not_before FROM hekatekey_keycloak_user_not_before \
+             WHERE org_id = $1 AND user_id = ANY($2)",
+        )
+        .bind(org_id)
+        .bind(user_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, seconds)| (id, i64::from(seconds)))
+            .collect())
+    }
+
+    async fn set_user_not_before(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        not_before: i64,
+    ) -> Result<(), Error> {
+        let Some(seconds) = i32::try_from(not_before)
+            .ok()
+            .filter(|seconds| *seconds >= 0)
+        else {
+            return Err(Error::bad_request(
+                "notBefore: seconds since the epoch, or 0 for no limit",
+            ));
+        };
+        if seconds == 0 {
+            sqlx::query(
+                "DELETE FROM hekatekey_keycloak_user_not_before \
+                 WHERE org_id = $1 AND user_id = $2",
+            )
+            .bind(org_id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+            return Ok(());
+        }
+        sqlx::query(
+            "INSERT INTO hekatekey_keycloak_user_not_before (org_id, user_id, not_before) \
+             VALUES ($1, $2, $3) \
+             ON CONFLICT (org_id, user_id) DO UPDATE SET not_before = EXCLUDED.not_before",
+        )
+        .bind(org_id)
+        .bind(user_id)
+        .bind(seconds)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     async fn credential_dates(&self, user_id: Uuid) -> Result<CredentialDates, Error> {
         let password: Option<(String, DateTime<Utc>)> = sqlx::query_as(
             "SELECT password_hash, updated_at FROM hekatekey_credentials WHERE user_id = $1",

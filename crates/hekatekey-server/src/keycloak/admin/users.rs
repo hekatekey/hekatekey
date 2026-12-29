@@ -54,6 +54,8 @@ pub(super) struct Extras {
     proved: HashMap<Uuid, String>,
     required: HashMap<Uuid, Vec<RequiredAction>>,
     attributes: HashMap<Uuid, Map<String, Value>>,
+    /// Epoch seconds. Absent means 0.
+    not_before: HashMap<Uuid, i64>,
 }
 
 impl Extras {
@@ -89,6 +91,11 @@ pub(super) async fn extras(state: &HekatekeyState, org_id: Uuid, ids: &[Uuid]) -
             .map_err(db("reading verified emails"))?,
         None => HashMap::new(),
     };
+    let not_before = state
+        .keycloak()
+        .user_not_before(org_id, ids)
+        .await
+        .map_err(db("reading a user's notBefore"))?;
     Ok(Extras {
         verified,
         proved,
@@ -100,6 +107,7 @@ pub(super) async fn extras(state: &HekatekeyState, org_id: Uuid, ids: &[Uuid]) -
                 _ => None,
             })
             .collect(),
+        not_before,
     })
 }
 
@@ -169,7 +177,7 @@ pub(super) fn representation(record: &ScimUserRecord, extras: &Extras) -> Value 
         "totp": false,
         "disableableCredentialTypes": [],
         "requiredActions": extras.demanded(record.user_id),
-        "notBefore": 0,
+        "notBefore": extras.not_before.get(&record.user_id).copied().unwrap_or(0),
         "access": {
             "manageGroupMembership": true,
             "view": true,
@@ -1472,6 +1480,13 @@ pub(super) async fn logout(
         Account::Service(_) => return Ok(StatusCode::NO_CONTENT),
     };
     let user_id = current.user_id;
+    // Keycloak sets the clock to now and then ends the sessions, including
+    // offline ones. A service account returned above and keeps no clock.
+    state
+        .keycloak()
+        .set_user_not_before(realm.org_id, user_id, chrono::Utc::now().timestamp())
+        .await
+        .map_err(db("setting a user's notBefore"))?;
     sign_out_in_org(
         &state,
         realm.org_id,

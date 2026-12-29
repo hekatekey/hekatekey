@@ -22,7 +22,7 @@ struct Credentials {
     totp_secret_base32: Option<Zeroizing<String>>,
 }
 
-const KNOWN: [&str; 19] = [
+const KNOWN: [&str; 20] = [
     "id",
     "username",
     "email",
@@ -43,11 +43,11 @@ const KNOWN: [&str; 19] = [
     "disableableCredentialTypes",
     "access",
     "userProfileMetadata",
+    "notBefore",
 ];
 
-/// Reported: when they were made, and from when their tokens hold (none is
-/// carried over).
-const DROPPED: [&str; 2] = ["createdTimestamp", "notBefore"];
+/// Reported: when they were made. `notBefore` is stored on the user.
+const DROPPED: [&str; 1] = ["createdTimestamp"];
 
 impl Reader<'_> {
     pub(super) fn users(&mut self) {
@@ -143,6 +143,7 @@ impl Reader<'_> {
             totp_secret_base32: credentials.totp_secret_base32,
             directory: None,
             required_actions: Vec::new(),
+            not_before: self.not_before(subject, body),
         };
         self.contents.users.push(NewUser {
             user,
@@ -158,6 +159,24 @@ impl Reader<'_> {
         }
         self.left_out("users.id (not a UUID of Keycloak's: a new one is made)");
         None
+    }
+
+    /// `None` when the field is absent: an existing clock stays. `Some(0)`
+    /// clears it. Anything outside `0..=i32::MAX` refuses the user.
+    fn not_before(&mut self, subject: &str, body: &Map<String, Value>) -> Option<i64> {
+        match body.get("notBefore") {
+            None | Some(Value::Null) => None,
+            Some(value) => match value.as_i64() {
+                Some(seconds) if (0..=i64::from(i32::MAX)).contains(&seconds) => Some(seconds),
+                _ => {
+                    self.refused.invalid(
+                        subject,
+                        "notBefore: seconds since the epoch, or 0 for no limit",
+                    );
+                    None
+                }
+            },
+        }
     }
 
     fn attributes(
