@@ -1237,8 +1237,9 @@ impl Run<'_> {
                 self.write(kind, mapper, value.into_iter().collect());
             }
             Kind::Groups => {
-                // `useFullPath`: on unless switched off.
-                let full = mapper.config(FULL_PATH).is_none_or(|v| v == "true");
+                // Keycloak `useFullPath` is `"true".equals`. A missing key is
+                // the group name. `create` does not store the admin default.
+                let full = mapper.config(FULL_PATH) == Some("true");
                 let groups: Vec<Value> = subject
                     .groups
                     .iter()
@@ -2217,6 +2218,18 @@ mod tests {
             run(&[groups("false")], Target::Access, &subject),
             json!({"groups": ["child"]})
         );
+        let omitted = access("oidc-group-membership-mapper", &[(CLAIM_NAME, "groups")]);
+        assert_eq!(
+            run(&[omitted], Target::Access, &subject),
+            json!({"groups": ["child"]})
+        );
+        for stored in ["", "TRUE"] {
+            assert_eq!(
+                run(&[groups(stored)], Target::Access, &subject),
+                json!({"groups": ["child"]}),
+                "{stored:?}"
+            );
+        }
     }
 
     #[test]
