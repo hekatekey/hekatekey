@@ -766,3 +766,115 @@ async fn a_client_set_to_require_bound_tokens_refuses_a_plain_bearer_token() {
 
     realm.db.cleanup().await;
 }
+
+/// A redirect URI that already carries an OIDC response parameter is refused
+/// on create and on update, and at authorization if one was stored. The
+/// deprecated attribute `allow.oidc.params.in.redirect.uris` does not turn
+/// that off. A query parameter that is not one of those names still works.
+#[tokio::test(flavor = "multi_thread")]
+async fn oidc_response_parameters_in_a_redirect_uri_stay_refused() {
+    let Some(realm) = Realm::new("kc_redirect_params").await else {
+        return;
+    };
+    for uri in [
+        "https://app.example.test/cb?state=1",
+        "https://app.example.test/cb?STATE=1",
+        "https://app.example.test/cb?%73tate=1",
+        "https://app.example.test/cb?code=1",
+        "https://app.example.test/cb?session_state=s",
+        "https://app.example.test/cb?iss=https://idp.example.test",
+    ] {
+        let refused = realm
+            .call(
+                "POST",
+                CLIENTS,
+                json!({
+                    "clientId": "polluted",
+                    "redirectUris": [uri],
+                    "secret": SECRET,
+                    "attributes": { "allow.oidc.params.in.redirect.uris": "true" }
+                }),
+            )
+            .await;
+        assert_eq!(refused.status, 400, "{uri}: {}", refused.text);
+        assert!(
+            refused.text.contains("OIDC response parameter"),
+            "{uri}: {}",
+            refused.text
+        );
+    }
+
+    let logout = realm
+        .call(
+            "POST",
+            CLIENTS,
+            json!({
+                "clientId": "bye",
+                "redirectUris": [REDIRECT],
+                "secret": SECRET,
+                "attributes": {
+                    "allow.oidc.params.in.redirect.uris": "true",
+                    "post.logout.redirect.uris": "https://app.example.test/bye?error=1"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(logout.status, 400, "{}", logout.text);
+    assert!(
+        logout.text.contains("OIDC response parameter"),
+        "{}",
+        logout.text
+    );
+
+    let kept = "https://app.example.test/cb?from=desk";
+    let path = realm
+        .client(json!({
+            "clientId": "kept",
+            "redirectUris": [kept],
+            "secret": SECRET,
+            "attributes": {
+                "allow.oidc.params.in.redirect.uris": "true",
+                "post.logout.redirect.uris": "https://app.example.test/bye?from=desk"
+            }
+        }))
+        .await;
+    assert_eq!(realm.get(&path).await["redirectUris"], json!([kept]));
+    let updated = realm
+        .call(
+            "PUT",
+            &path,
+            json!({ "redirectUris": ["https://app.example.test/cb?id_token=x"] }),
+        )
+        .await;
+    assert_eq!(updated.status, 400, "{}", updated.text);
+    assert_eq!(realm.get(&path).await["redirectUris"], json!([kept]));
+
+    let mut request = Authorize::new("kept", kept).set("scope", "openid email");
+    request = request
+        .remove("code_challenge")
+        .remove("code_challenge_method");
+    let url = request
+        .url(&realm.app.url("/realms/acme"))
+        .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+    let browser = Browser::new(&realm.app);
+    let opened = browser.open(&url).await;
+    let landing = match opened {
+        Landing::Page(page) if page.has("input#password") => {
+            browser.login(&page, &realm.owner.email, PASSWORD).await
+        }
+        other => other,
+    };
+    let (redirected, params) = landing.client();
+    assert!(redirected.contains("from=desk"), "{redirected}");
+    assert_eq!(
+        params.iter().filter(|(name, _)| name == "code").count(),
+        1,
+        "{params:?}"
+    );
+    assert_eq!(
+        params.iter().filter(|(name, _)| name == "state").count(),
+        1,
+        "{params:?}"
+    );
+    realm.db.cleanup().await;
+}

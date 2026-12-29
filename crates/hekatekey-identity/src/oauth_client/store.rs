@@ -114,6 +114,9 @@ impl OAuthClient {
     /// that for a native client's `http` loopback IP literal redirect any
     /// port is accepted (RFC 8252 §7.3).
     pub fn redirect_uri_matches(&self, redirect_uri: &str) -> bool {
+        if redirect_uri_carries_oidc_response_param(redirect_uri) {
+            return false;
+        }
         if self
             .metadata
             .redirect_uris
@@ -144,6 +147,9 @@ impl OAuthClient {
 
     /// Whether `uri` is a registered post-logout redirect URI (exact).
     pub fn post_logout_redirect_uri_matches(&self, uri: &str) -> bool {
+        if redirect_uri_carries_oidc_response_param(uri) {
+            return false;
+        }
         self.metadata
             .post_logout_redirect_uris
             .iter()

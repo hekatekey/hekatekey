@@ -1580,6 +1580,15 @@ fn plan_uris(
             continue;
         }
         match resolve_uri(client, uri) {
+            Ok(uri) if crate::oauth_client::redirect_uri_carries_oidc_response_param(&uri) => {
+                report.push(
+                    Severity::Changed,
+                    subject,
+                    format!(
+                        "{field} {uri:?} dropped: it already contains an OIDC response parameter"
+                    ),
+                );
+            }
             Ok(uri) if !out.contains(&uri) => out.push(uri),
             Ok(_) => {}
             Err(e) => report.push(Severity::Changed, subject, format!("{field} dropped: {e}")),
@@ -3064,6 +3073,43 @@ mod tests {
             vec!["https://spa.test/cb"]
         );
         assert!(plan.clients[0].policy.require_pkce);
+    }
+
+    #[test]
+    fn a_redirect_that_already_carries_an_oidc_response_parameter_is_dropped() {
+        let e = export(serde_json::json!({
+            "realm": "test",
+            "clients": [{
+                "clientId": "web",
+                "redirectUris": [
+                    "https://w.test/cb",
+                    "https://w.test/cb?state=kept",
+                    "https://w.test/cb?from=desk"
+                ],
+                "attributes": {
+                    "allow.oidc.params.in.redirect.uris": "true",
+                    "post.logout.redirect.uris": "https://w.test/bye?iss=x##https://w.test/bye?from=desk"
+                }
+            }]
+        }));
+        let plan = plan_import(&e, &ImportOptions::default(), &mut || "x".to_string());
+        assert!(!plan.is_blocked());
+        let metadata = &plan.clients[0].metadata;
+        assert_eq!(
+            metadata.redirect_uris,
+            vec![
+                "https://w.test/cb".to_string(),
+                "https://w.test/cb?from=desk".to_string()
+            ]
+        );
+        assert_eq!(
+            metadata.post_logout_redirect_uris.as_deref(),
+            Some(["https://w.test/bye?from=desk".to_string()].as_slice())
+        );
+        assert!(plan.findings.iter().any(|finding| {
+            finding.severity == Severity::Changed
+                && finding.message.contains("OIDC response parameter")
+        }));
     }
 
     #[test]

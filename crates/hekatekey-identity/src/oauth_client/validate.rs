@@ -81,6 +81,53 @@ pub(super) fn is_loopback_ip_literal(url: &url::Url) -> bool {
 /// Schemes never accepted anywhere a URI is registered.
 pub(super) const FORBIDDEN_SCHEMES: [&str; 5] = ["javascript", "data", "vbscript", "file", "about"];
 
+/// OIDC and Keycloak response parameter names. A redirect URI that already
+/// carries one duplicates it when this server appends the response (HTTP
+/// parameter pollution, CVE-2026-9689). Keycloak 26.8.4 refuses these.
+/// `allow.oidc.params.in.redirect.uris` does not turn the check off: that
+/// opt-out is deprecated and removed in Keycloak 27.
+const OIDC_RESPONSE_PARAMS: &[&str] = &[
+    "code",
+    "id_token",
+    "access_token",
+    "token_type",
+    "expires_in",
+    "state",
+    "iss",
+    "error",
+    "error_description",
+    "session_state",
+    "response",
+    "kc_action",
+    "kc_action_status",
+];
+
+fn component_carries_oidc_response_param(raw: &str) -> bool {
+    // Parse as a query so percent-decoding matches Keycloak's
+    // `UriUtils.decodeQueryString` (one decode, names compared ignoring case).
+    let probe = format!("https://redirect.invalid/?{raw}");
+    url::Url::parse(&probe).is_ok_and(|url| {
+        url.query_pairs().any(|(name, _)| {
+            OIDC_RESPONSE_PARAMS
+                .iter()
+                .any(|param| name.eq_ignore_ascii_case(param))
+        })
+    })
+}
+
+/// Whether `raw` already has an OIDC response parameter in its query or its
+/// fragment. A value this server cannot parse is left to the other checks.
+pub fn redirect_uri_carries_oidc_response_param(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    url.query()
+        .is_some_and(component_carries_oidc_response_param)
+        || url
+            .fragment()
+            .is_some_and(component_carries_oidc_response_param)
+}
+
 /// An absolute URL without a fragment.
 pub(super) fn parse_absolute(raw: &str) -> Option<url::Url> {
     if raw.contains('#') || raw.trim() != raw || raw.is_empty() {
@@ -120,7 +167,11 @@ pub fn validate_redirect_uri(raw: &str, app: ApplicationType) -> Result<(), Stri
                 || (scheme != "http" && scheme != "https" && scheme.contains('.'))
         }
     };
-    if ok {
+    if ok && redirect_uri_carries_oidc_response_param(raw) {
+        Err(format!(
+            "{raw:?} must not contain an OIDC response parameter in the query or the fragment"
+        ))
+    } else if ok {
         Ok(())
     } else if app == ApplicationType::Web {
         Err(format!(

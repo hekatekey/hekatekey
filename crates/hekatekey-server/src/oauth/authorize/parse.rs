@@ -910,7 +910,7 @@ pub(crate) fn resolve_redirect_uri(
             .redirect_uri_matches(requested)
             .then(|| requested.to_string()),
         None => match client.metadata.redirect_uris.as_slice() {
-            [only] => Some(only.clone()),
+            [only] if client.redirect_uri_matches(only) => Some(only.clone()),
             _ => None,
         },
     }
