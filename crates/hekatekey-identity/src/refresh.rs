@@ -155,6 +155,12 @@ pub struct GrantContext {
     /// access token of the family carries.
     #[serde(default)]
     pub authorization_details: Option<serde_json::Value>,
+    /// Client scopes a token exchange limited this family to. Absent on a
+    /// sign-in, so a refresh still applies the client's default scopes.
+    /// Present on a family started by token exchange: a refresh applies
+    /// these and no other client scope.
+    #[serde(default)]
+    pub issued: Option<Vec<String>>,
     /// The agent the user delegated this grant to (a CIBA request an agent
     /// made): its access tokens name the agent in `act` and `agent_id`.
     #[serde(default)]

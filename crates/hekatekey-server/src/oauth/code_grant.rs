@@ -421,6 +421,7 @@ pub(crate) async fn issue_user_grant(
         sid: Some(session_ref(grant.session_id).to_string()),
         claims: grant.claims.clone(),
         authorization_details: grant.authorization_details.clone(),
+        issued: None,
         agent_id: grant.agent_id,
         notes: {
             let client_id = crate::keycloak::client_ids::published(&client.client_id)
@@ -710,7 +711,7 @@ async fn issue(
         source: source.clone(),
         requested: Some(scopes.to_vec()),
         granted: Some(context.scopes.clone()),
-        issued: None,
+        issued: context.issued.clone(),
         roles: None,
         sign_in: sign_in(context),
     };

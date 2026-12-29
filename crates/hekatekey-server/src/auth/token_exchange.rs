@@ -20,7 +20,10 @@
 //!   `standard.token.exchange.enableRefreshRequestedTokenType` is exactly
 //!   `SAME_SESSION`, `use.refresh.tokens` is on, and the subject is that
 //!   same client's live online session. The new refresh token is another
-//!   family of that session. It does not outlive the subject token.
+//!   family of that session. It keeps the scopes, audiences and
+//!   authorization details of the token just issued, and the client
+//!   certificate when that token is bound to one. It does not outlive the
+//!   subject token.
 //!
 //! # What gets issued
 //!
@@ -91,8 +94,8 @@ use hekatekey_identity::refresh::{
 };
 use hekatekey_identity::role::Role;
 use hekatekey_identity::token::{
-    parse_scope_string, AccessTokenGrant, ActorClaim, Audience, MayAct, TokenSubjectKind,
-    FIRST_PARTY_CLIENT_ID,
+    parse_scope_string, AccessTokenClaims, AccessTokenGrant, ActorClaim, Audience, MayAct,
+    TokenSubjectKind, FIRST_PARTY_CLIENT_ID,
 };
 use hekatekey_resource::dpop::VerifiedProof;
 use hekatekey_resource::jose::{
@@ -463,7 +466,7 @@ pub(crate) async fn grant(
     let mut outcome = outcome;
     // What is handed to an agent is the agent's to present, not the client's.
     if client_x5t.is_some() && outcome.mode != "handoff" {
-        outcome.extras.cnf_x5t = client_x5t;
+        outcome.extras.cnf_x5t = client_x5t.clone();
     }
     // RFC 9396: the subject's authorization details, narrowed by the
     // request's when it sends any, and filtered to the issued audiences (§9.1).
@@ -556,14 +559,26 @@ pub(crate) async fn grant(
     if let TokenClient::ApiKey(api_key) = &client {
         event = event.actor_client(api_key.client_id);
     }
-    record(auth, event).await;
     let (refresh_token, issued_token_type) = match same_session {
         Some(same) => {
-            let refresh = issue_same_session_refresh(auth, &config, &client, &same, proof).await?;
+            let refresh = issue_same_session_refresh(
+                auth,
+                &config,
+                &client,
+                &same,
+                &claims,
+                details.as_ref(),
+                proof,
+                client_x5t.as_deref(),
+            )
+            .await?;
             (Some(refresh), token_type::REFRESH_TOKEN)
         }
         None => (None, token_type::ACCESS_TOKEN),
     };
+    // After the refresh family exists, so a refusal does not record an
+    // exchange that the client never received.
+    record(auth, event).await;
     Ok(crate::oauth::code_grant::token_response_with_details(
         TokenResponse {
             access_token,
@@ -593,7 +608,8 @@ struct SameSessionRefresh {
     session_id: Uuid,
     remember_me: bool,
     session_expires_at: chrono::DateTime<Utc>,
-    scopes: ScopeSet,
+    /// The sign-in's session facts (time, acr, nonce, sid). The scopes,
+    /// audiences and authorization details are replaced by the exchanged token.
     context: Option<hekatekey_identity::refresh::GrantContext>,
     subject_exp: i64,
 }
@@ -668,20 +684,49 @@ async fn same_session_refresh(
         session_id: status.family.session_id,
         remember_me: session.remember_me,
         session_expires_at: session.expires_at,
-        scopes: status.family.scopes,
         context: status.family.context,
         subject_exp: subject.exp,
     })
 }
 
+/// Scopes the exchanged access token carries: those in `scope`, and the
+/// client scopes that claim leaves out. A later refresh of this family
+/// reissues these, not the sign-in that the subject token was narrowed from.
+fn issued_scope_names(claims: &AccessTokenClaims) -> Vec<String> {
+    let mut names: Vec<String> = claims
+        .scope
+        .split_whitespace()
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect();
+    if let Some(extra) = claims
+        .extra
+        .get(hekatekey_identity::protocol_mapper::APPLIED_SCOPES)
+        .and_then(Value::as_array)
+    {
+        for name in extra.iter().filter_map(Value::as_str) {
+            if !names.iter().any(|have| have == name) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// A new online refresh family on `same`'s session. Its absolute end is the
-/// session's, and never later than the subject token.
+/// session's, and never later than the subject token. Its grant is the
+/// exchanged token's, so a refresh cannot widen what this exchange narrowed.
 async fn issue_same_session_refresh(
     auth: &HekatekeyState,
     config: &TokenConfig,
     client: &TokenClient,
     same: &SameSessionRefresh,
+    issued: &AccessTokenClaims,
+    authorization_details: Option<&Value>,
     proof: Option<&VerifiedProof>,
+    x5t: Option<&str>,
 ) -> Result<String, OAuthError> {
     let TokenClient::OAuth { client, .. } = client else {
         return Err(refresh_type_unsupported());
@@ -697,6 +742,17 @@ async fn issue_same_session_refresh(
         return Err(refresh_type_unsupported());
     }
     let refresh_token = generate_refresh_token();
+    let scopes = issued_scope_names(issued);
+    let mut context = same.context.clone().unwrap_or_default();
+    context.openid = scopes.iter().any(|scope| scope == "openid");
+    context.scopes = scopes.clone();
+    // Stops a refresh from applying default client scopes this exchange left out.
+    context.issued = Some(scopes.clone());
+    context.resources = match &issued.aud {
+        Audience::One(one) => vec![one.clone()],
+        Audience::Many(many) => many.clone(),
+    };
+    context.authorization_details = authorization_details.cloned();
     let family = auth
         .tokens
         .refresh_store()
@@ -705,11 +761,11 @@ async fn issue_same_session_refresh(
                 org_id: same.org_id,
                 user_id: same.user_id,
                 session_id: same.session_id,
-                scopes: same.scopes.clone(),
+                scopes: ScopeSet::from_stored(&scopes),
                 absolute_expires_at: absolute,
                 client_id: client.client.client_id.clone(),
                 offline: false,
-                context: same.context.clone(),
+                context: Some(context),
             },
             &hash_refresh_token(&refresh_token),
             next_idle_expiry(now, policy.idle_timeout, absolute),
@@ -722,6 +778,10 @@ async fn issue_same_session_refresh(
             .bind_family(family.family_id, &proof.jkt)
             .await
             .map_err(|e| OAuthError::server("binding a token family", e))?;
+    }
+    if let Some(x5t) = x5t {
+        super::token_routes::bind_refresh_family_to_certificate(auth, family.family_id, x5t)
+            .await?;
     }
     Ok(refresh_token)
 }
