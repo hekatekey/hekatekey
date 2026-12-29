@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 use crate::backchannel::GRANT_CIBA;
 use crate::delegation::TOKEN_EXCHANGE_GRANT;
 use crate::device::GRANT_DEVICE_CODE;
-use crate::oauth_client::{GRANT_AUTHORIZATION_CODE, GRANT_REFRESH_TOKEN};
+use crate::oauth_client::{GRANT_AUTHORIZATION_CODE, GRANT_JWT_BEARER, GRANT_REFRESH_TOKEN};
 
 pub const POST_LOGOUT_REDIRECT_URIS: &str = "post.logout.redirect.uris";
 pub const PKCE_METHOD: &str = "pkce.code.challenge.method";
@@ -140,6 +140,7 @@ const GRANTS: &[(&str, &str)] = &[
     ),
     ("oidc.ciba.grant.enabled", GRANT_CIBA),
     ("standard.token.exchange.enabled", TOKEN_EXCHANGE_GRANT),
+    ("oauth2.jwt.authorization.grant.enabled", GRANT_JWT_BEARER),
 ];
 
 fn strings(value: Option<&Value>) -> Vec<&str> {
@@ -557,6 +558,21 @@ mod tests {
         apply_attributes(&attributes, false, &mut metadata).unwrap();
         assert!(!metadata.contains_key("backchannel_logout_uri"));
         assert!(!metadata.contains_key("dpop_bound_access_tokens"));
+    }
+
+    #[test]
+    fn the_jwt_authorization_grant_follows_its_switch() {
+        let mut metadata = base();
+        let on = map(json!({ "oauth2.jwt.authorization.grant.enabled": "true" }));
+        apply_attributes(&on, false, &mut metadata).unwrap();
+        assert!(strings(metadata.get("grant_types")).contains(&GRANT_JWT_BEARER));
+        assert_eq!(
+            attributes_of(&metadata)["oauth2.jwt.authorization.grant.enabled"],
+            json!("true")
+        );
+        let off = map(json!({ "oauth2.jwt.authorization.grant.enabled": "false" }));
+        apply_attributes(&off, false, &mut metadata).unwrap();
+        assert!(!strings(metadata.get("grant_types")).contains(&GRANT_JWT_BEARER));
     }
 
     #[test]
