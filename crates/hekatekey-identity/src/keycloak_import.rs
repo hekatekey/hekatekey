@@ -1896,11 +1896,15 @@ fn plan_client(
                                     if crate::saml::jwk_from_certificate_pem(pem).is_ok() =>
                                 {
                                     metadata.jwt_credential_certificate = Some(pem.to_string());
+                                    metadata.jwt_credential_kid =
+                                        client.attribute("jwt.credential.kid").map(str::to_string);
                                 }
                                 (None, Some(pem))
                                     if crate::saml::jwk_from_public_key_pem(pem).is_ok() =>
                                 {
                                     metadata.jwt_credential_public_key = Some(pem.to_string());
+                                    metadata.jwt_credential_kid =
+                                        client.attribute("jwt.credential.kid").map(str::to_string);
                                 }
                                 (Some(_), Some(_)) => {
                                     report.push(
