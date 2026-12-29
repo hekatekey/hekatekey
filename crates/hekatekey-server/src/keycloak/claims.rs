@@ -179,7 +179,7 @@ pub(crate) async fn requested_scopes(
             || configuration
                 .scopes
                 .iter()
-                .any(|scope| !scope.api && scope.selects(name))
+                .any(|scope| !scope.api && configuration.binds(scope, name))
     };
     let unknown = asked.iter().find(|name| !known(name));
     Ok(Some(match unknown {
@@ -477,7 +477,14 @@ impl Source {
             admin_api_audience: Some(self.admin_api_audience.clone()),
             ..TokenClient::default()
         };
-        bind_parameterized(realm, &applied, scopes.requested, &mut client).await?;
+        bind_parameterized(
+            realm,
+            configuration,
+            &applied,
+            scopes.requested,
+            &mut client,
+        )
+        .await?;
         let roles = configuration.roles_in_scope(&applied, held.roles.clone());
         let roles = TokenRoles {
             held: &roles,
@@ -499,6 +506,7 @@ impl Source {
 /// and service accounts their mappers may read.
 async fn bind_parameterized(
     realm: &Realm,
+    configuration: &TokenConfiguration,
     applied: &[&TokenScope],
     requested: &[String],
     client: &mut TokenClient,
@@ -528,6 +536,7 @@ async fn bind_parameterized(
         }
         let values: Vec<String> = requested
             .iter()
+            .filter(|token| configuration.binds(scope, token))
             .filter_map(|token| {
                 parameterized_scope::parameter(&scope.name, token).map(str::to_string)
             })
@@ -885,7 +894,7 @@ pub(crate) fn known_scopes(
                 .configuration
                 .scopes
                 .iter()
-                .any(|scope| scope.selects(name))
+                .any(|scope| source.configuration.binds(scope, name))
         })
     };
     let known = |name: &str| OPENID_SCOPES.contains(&name) || api.allows(name) || of_client(name);

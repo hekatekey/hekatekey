@@ -2,6 +2,9 @@
 //! prefix of a request: `read:account:victim` is the scope `read:account`
 //! with value `victim`, and the shorter scope `read` does not also bind.
 //! A request that only the shorter name matches still binds that scope.
+//! One request may name both: `read:account:victim` and `read:other` bind
+//! `victim` and `other`. A longer scope left out of the token `scope` does
+//! not lend its value to the shorter name.
 //! Skipped without `HEKATEKEY_TEST_DATABASE_URL`.
 
 use hekatekey_server::testing::oidc::{verify_with_jwks, Browser, PASSWORD};
@@ -34,6 +37,15 @@ fn scope(name: &str, kind: &str, claim: &str) -> Value {
             }
         }]
     })
+}
+
+fn scope_names(claims: &Value) -> Vec<&str> {
+    claims["scope"]
+        .as_str()
+        .unwrap_or("")
+        .split(' ')
+        .filter(|name| !name.is_empty())
+        .collect()
 }
 
 fn error_of(body: &Value) -> String {
@@ -146,6 +158,60 @@ async fn the_longest_parameterized_scope_prefix_binds() {
         Some("invalid_scope"),
         "a longer scope that rejects the value is not replaced by a shorter one"
     );
+
+    let both = sign_in(&world, "openid read:account:victim read:other").await;
+    let access = verify_with_jwks(&world.app, both["access_token"].as_str().unwrap()).await;
+    assert_eq!(
+        access["short"],
+        json!("other"),
+        "a shorter scope keeps only the value it owns"
+    );
+    assert_eq!(
+        access["long"],
+        json!("victim"),
+        "the longer scope keeps its value in the same request"
+    );
+
+    world.done().await;
+}
+
+/// `read:account` stays out of the token `scope`. The shorter scope `read`
+/// is selected by `read:other` and must not also emit `read:account:victim`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shorter_scope_does_not_copy_a_prefix_left_out_of_the_token() {
+    let Some(world) = world("kc_param_prefix_claim").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let mut hidden = scope("read:account", "string", "long");
+    hidden["attributes"]["include.in.token.scope"] = json!("false");
+    for (name, body) in [
+        ("read", scope("read", "string", "short")),
+        ("read:account", hidden),
+    ] {
+        let made = world.admin(Method::POST, "/client-scopes", body).await;
+        assert_eq!(made.status, 201, "{name}: {}", error_of(&made.body));
+    }
+    let set = world
+        .set_client(json!({ "optionalClientScopes": ["read", "read:account"] }))
+        .await;
+    assert_eq!(set.status, 204, "{}", error_of(&set.body));
+
+    let tokens = sign_in(&world, "openid read:other read:account:victim").await;
+    let access = verify_with_jwks(&world.app, tokens["access_token"].as_str().unwrap()).await;
+    let names = scope_names(&access);
+    assert!(
+        !names.contains(&"read:account:victim"),
+        "a scope left out of the token does not lend its value to a shorter prefix: {}",
+        access["scope"]
+    );
+    assert!(
+        names.contains(&"read:other"),
+        "the shorter scope still names its own value: {}",
+        access["scope"]
+    );
+    assert_eq!(access["long"], json!("victim"));
+    assert_eq!(access["short"], json!("other"));
 
     world.done().await;
 }

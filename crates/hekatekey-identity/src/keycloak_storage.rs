@@ -308,6 +308,67 @@ mod organization_scope_tests {
             ]
         );
     }
+
+    fn string_scope(id: u128, name: &str) -> TokenScope {
+        let mut scope = scope(name, true, Vec::new());
+        scope.scope_id = Uuid::from_u128(id);
+        scope
+            .attributes
+            .insert("is.parameterized.scope".into(), serde_json::json!("true"));
+        scope.attributes.insert(
+            "parameterized.scope.type".into(),
+            serde_json::json!("string"),
+        );
+        scope
+    }
+
+    #[test]
+    fn a_shorter_prefix_does_not_own_the_longer_one() {
+        let short = string_scope(1, "read");
+        let mut long = string_scope(2, "read:account");
+        long.attributes
+            .insert("include.in.token.scope".into(), serde_json::json!("false"));
+        let configuration = configuration(vec![short, long]);
+        let requested = vec![
+            "openid".into(),
+            "read:other".into(),
+            "read:account:victim".into(),
+        ];
+        let applied: Vec<&TokenScope> = configuration.asked(&requested).collect();
+        let claim = configuration.scope_claim(&requested, &applied);
+        assert!(claim.split(' ').any(|name| name == "read:other"), "{claim}");
+        assert!(
+            !claim.split(' ').any(|name| name == "read:account:victim"),
+            "{claim}"
+        );
+        let scopes = configuration.scopes.clone();
+        let read = scopes.iter().find(|scope| scope.name == "read").unwrap();
+        let account = scopes
+            .iter()
+            .find(|scope| scope.name == "read:account")
+            .unwrap();
+        assert!(!configuration.binds(read, "read:account:victim"));
+        assert!(configuration.binds(account, "read:account:victim"));
+        assert!(configuration.binds(read, "read:other"));
+    }
+
+    #[test]
+    fn a_shorter_scope_does_not_bind_a_value_the_longer_one_rejects() {
+        let short = string_scope(3, "count");
+        let mut long = scope("count:max", true, Vec::new());
+        long.scope_id = Uuid::from_u128(4);
+        long.attributes
+            .insert("is.parameterized.scope".into(), serde_json::json!("true"));
+        long.attributes.insert(
+            "parameterized.scope.type".into(),
+            serde_json::json!("integer"),
+        );
+        let configuration = configuration(vec![short, long]);
+        let scopes = configuration.scopes.clone();
+        assert!(scopes
+            .iter()
+            .all(|scope| !configuration.binds(scope, "count:max:nope")));
+    }
 }
 
 /// A built-in client scope a realm starts with, and whether it is one of
@@ -596,6 +657,17 @@ impl TokenConfiguration {
         self.scopes.iter().filter(|s| names.contains(&s.name))
     }
 
+    /// `name:value` this scope owns. A parameterized scope owns a request
+    /// only when its name is the longest parameterized prefix. An
+    /// organization scope still owns `name:value`.
+    fn owns_value(&self, scope: &TokenScope, token: &str) -> bool {
+        if scope.is_parameterized() {
+            self.binds(scope, token)
+        } else {
+            scope.replaces_its_name(token)
+        }
+    }
+
     /// `requested` with the default scopes that belong in the token's
     /// `scope` or on the consent page, sorted.
     pub fn with_defaults(&self, requested: &[String]) -> Vec<String> {
@@ -621,14 +693,14 @@ impl TokenConfiguration {
         }) {
             let mut wanted = Vec::new();
             for token in requested {
-                if scope.replaces_its_name(token) && !wanted.iter().any(|have| have == token) {
+                if self.owns_value(scope, token) && !wanted.iter().any(|have| have == token) {
                     wanted.push(token.clone());
                 }
             }
             let positions: Vec<usize> = names
                 .iter()
                 .enumerate()
-                .filter(|(_, token)| scope.replaces_its_name(token))
+                .filter(|(_, token)| self.owns_value(scope, token))
                 .map(|(index, _)| index)
                 .collect();
             if positions.len() != wanted.len() {
@@ -643,10 +715,12 @@ impl TokenConfiguration {
     /// The token's `scope`: what was requested, less the client scopes kept
     /// out of it, and the applied scopes that belong in it.
     pub fn scope_claim(&self, requested: &[String], applied: &[&TokenScope]) -> String {
-        // `name:value` (a parameterized scope, or an organization scope)
-        // replaces the bare name. An API scope that happens to contain `:`
-        // is left as it was asked.
-        let parameter = |scope: &TokenScope, token: &str| scope.replaces_its_name(token);
+        // `name:value` replaces the bare name. A parameterized scope owns
+        // only the longest prefix, so a shorter name does not copy that
+        // request into the claim. An organization scope still owns
+        // `name:value`. An API scope that happens to contain `:` is left
+        // as it was asked.
+        let parameter = |scope: &TokenScope, token: &str| self.owns_value(scope, token);
         let mut names: Vec<&str> = requested
             .iter()
             .map(String::as_str)
@@ -686,14 +760,14 @@ impl TokenConfiguration {
         {
             let mut wanted = Vec::new();
             for token in &requested_order {
-                if scope.replaces_its_name(token) && !wanted.contains(token) {
+                if self.owns_value(scope, token) && !wanted.contains(token) {
                     wanted.push(*token);
                 }
             }
             let positions: Vec<usize> = names
                 .iter()
                 .enumerate()
-                .filter(|(_, token)| scope.replaces_its_name(token))
+                .filter(|(_, token)| self.owns_value(scope, token))
                 .map(|(index, _)| index)
                 .collect();
             if positions.len() != wanted.len() {
