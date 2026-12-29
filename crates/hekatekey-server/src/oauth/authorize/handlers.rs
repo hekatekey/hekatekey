@@ -60,7 +60,12 @@ pub(super) async fn start(
         .split(' ')
         .map(str::to_string)
         .collect();
-    let locale = crate::ui::render::locale_for(headers, &ui_locales, None);
+    let kc_locale = crate::ui::render::selected_kc_locale(params.get("kc_locale").ok().flatten());
+    let locale = crate::ui::render::locale_for(
+        headers,
+        &ui_locales,
+        kc_locale.map(crate::ui::i18n::Locale::tag),
+    );
     let (request, client, policy) =
         match parse_request(state, &config, params, headers, Origin::Front).await {
             Ok(parsed) => parsed,
@@ -103,10 +108,16 @@ pub(super) async fn start(
         Err(e) => return e.into_response(),
     };
     let hint = matches!(step, Step::Login).then(|| take_hint(&mut flow.request));
-    let created = match interaction::create(state, &secret, flow.request.clone(), ttl).await {
+    let mut created = match interaction::create(state, &secret, flow.request.clone(), ttl).await {
         Ok(created) => created,
         Err(e) => return e.into_response(),
     };
+    if let Some(picked) = kc_locale {
+        created.state.locale = Some(picked.tag().to_string());
+        if let Err(e) = interaction::save(state, &created).await {
+            return e.into_response();
+        }
+    }
     let mut cookies = std::mem::take(&mut flow.cookies);
     cookies.extend(binding_cookie);
 

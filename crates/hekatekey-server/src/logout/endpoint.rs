@@ -103,6 +103,10 @@ pub struct LogoutRequest {
     pub state: Option<String>,
     #[serde(default)]
     pub ui_locales: Vec<String>,
+    /// The page locale a `kc_locale` link selected. Set only when it was
+    /// exactly a supported locale and internationalization was on.
+    #[serde(default)]
+    pub locale: Option<String>,
     #[serde(default)]
     pub logout_hint: Option<String>,
     /// `sid`, `sub` and `iat` of a verified `id_token_hint`.
@@ -170,6 +174,8 @@ pub(crate) async fn parse_request(
         .take(MAX_UI_LOCALES_COUNT)
         .map(str::to_string)
         .collect();
+    request.locale = render::selected_kc_locale(get("kc_locale").as_deref())
+        .map(|locale| locale.tag().to_string());
     request.state = get("state").filter(|v| v.len() <= 2048);
     request.logout_hint = get("logout_hint").filter(|v| v.len() <= 320);
 
@@ -633,7 +639,7 @@ async fn present(
     request: LogoutRequest,
     stored: Option<Uuid>,
 ) -> Response {
-    let locale = render::locale_for(headers, &request.ui_locales, None);
+    let locale = render::locale_for(headers, &request.ui_locales, request.locale.as_deref());
     let settings = match state.global_settings().await {
         Ok(settings) => settings,
         Err(e) => return e.into_response(),
@@ -888,7 +894,7 @@ pub async fn logout_confirm(
         Ok(false) => return expired_page(&state, &headers, fallback_locale).await,
         Err(e) => return crate::internal_error("completing a logout request", e).into_response(),
     }
-    let locale = render::locale_for(&headers, &request.ui_locales, None);
+    let locale = render::locale_for(&headers, &request.ui_locales, request.locale.as_deref());
     let browser = match interaction::browser_session_to_end(&state, &headers).await {
         Ok(browser) => browser,
         Err(e) => return e.into_response(),
@@ -1085,7 +1091,11 @@ pub(crate) async fn signed_out(
 ) -> Result<Response, crate::ApiError> {
     let mut request = request.clone();
     let client = scoped_client_of(state, &mut request, Some(org_id)).await;
-    let locale = render::locale_for(&HeaderMap::new(), &request.ui_locales, None);
+    let locale = render::locale_for(
+        &HeaderMap::new(),
+        &request.ui_locales,
+        request.locale.as_deref(),
+    );
     Ok(last_page(state, &request, client.as_ref(), Some(org_id), locale).await)
 }
 

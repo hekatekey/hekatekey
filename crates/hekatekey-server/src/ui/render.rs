@@ -59,6 +59,23 @@ pub fn locale_for(headers: &HeaderMap, ui_locales: &[String], explicit: Option<&
     i18n::negotiate(&offered, ui_locales, accept).unwrap_or_else(otherwise)
 }
 
+/// Keycloak's `kc_locale` on a link. The page locale when this realm has
+/// internationalization on and `value` is exactly one supported locale the
+/// pages are written in. A native route, a switched-off realm, `pt` when
+/// the supported tag is `pt-BR`, and any other value are ignored.
+pub fn selected_kc_locale(value: Option<&str>) -> Option<Locale> {
+    let value = value.filter(|value| !value.is_empty())?;
+    let realm = crate::keycloak::current()?;
+    if !realm.languages.enabled {
+        return None;
+    }
+    if !realm.languages.supported.iter().any(|tag| tag == value) {
+        return None;
+    }
+    let locale = Locale::parse_exact(value)?;
+    offered_locales().contains(&locale).then_some(locale)
+}
+
 /// The language of a page for a browser that asks for none it comes in.
 fn otherwise() -> Locale {
     let own = crate::keycloak::current().and_then(|realm| {
