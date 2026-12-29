@@ -25,7 +25,7 @@ use chrono::{DateTime, Datelike as _, Duration, Utc};
 use roxmltree::Node;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
-use x509_cert::der::Decode as _;
+use x509_cert::der::{Decode as _, Encode as _};
 
 use super::c14n::{canonicalize_exclusive, element_text, parse_xml_strict, validate_unique_ids};
 use super::{
@@ -317,6 +317,36 @@ fn rsa_jwk(raw: &[u8]) -> Result<serde_json::Value, SamlError> {
         "e": b64url(unsigned(exponent.as_bytes())),
         "use": "sig",
     }))
+}
+
+/// Keycloak `KeyUtils.createKeyId`: base64url SHA-256 of the
+/// SubjectPublicKeyInfo, without padding (`Base64Url.java:32`).
+fn key_id(spki_der: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(spki_der))
+}
+
+/// That id for a `BEGIN PUBLIC KEY` PEM. The hashed bytes are the PEM body.
+pub fn key_id_from_public_key_pem(pem: &str) -> Result<String, SamlError> {
+    let der = pem_body(
+        pem,
+        "-----BEGIN PUBLIC KEY-----",
+        "-----END PUBLIC KEY-----",
+    )?;
+    Ok(key_id(&der))
+}
+
+/// That id for the public key inside a certificate. Keycloak hashes
+/// `X509Certificate.getPublicKey().getEncoded()`, the SubjectPublicKeyInfo.
+pub fn key_id_from_certificate_pem(pem: &str) -> Result<String, SamlError> {
+    let der = parse_x509_cert_der(pem)?;
+    let cert = x509_cert::Certificate::from_der(&der)
+        .map_err(|e| SamlError::InvalidCertificate(format!("malformed X.509 DER: {e}")))?;
+    let spki = cert
+        .tbs_certificate
+        .subject_public_key_info
+        .to_der()
+        .map_err(|e| SamlError::InvalidCertificate(format!("encoding the public key: {e}")))?;
+    Ok(key_id(&spki))
 }
 
 /// A public JWK for a PEM `SubjectPublicKeyInfo` (`BEGIN PUBLIC KEY`):
@@ -959,5 +989,8 @@ mod tests {
         assert!(jws
             .verify(VerificationKeys::Public(&set), &[JwsAlgorithm::Rs256])
             .is_ok());
+        let expected = URL_SAFE_NO_PAD.encode(Sha256::digest(&der));
+        assert_eq!(key_id_from_public_key_pem(&pem).unwrap(), expected);
+        assert_eq!(key_id_from_certificate_pem(&certificate).unwrap(), expected);
     }
 }

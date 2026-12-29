@@ -52,8 +52,8 @@ pub fn sector_identifier_uris(metadata: &ClientMetadata) -> Vec<String> {
 }
 
 /// `jwt.credential.kid` names the one key from a certificate or a public
-/// key. Keycloak sets it in `ClientPublicKeyLoader.getSignatureValidationKey`.
-/// No attribute leaves the key without a `kid`.
+/// key. Keycloak sets it in `ClientPublicKeyLoader.getSignatureValidationKey`,
+/// and derives one from the key bytes when the attribute is absent.
 fn stamp_credential_kid(mut jwk: serde_json::Value, kid: Option<&str>) -> serde_json::Value {
     if let Some(kid) = kid.filter(|kid| !kid.is_empty()) {
         if let Some(object) = jwk.as_object_mut() {
@@ -129,8 +129,9 @@ impl OAuthClient {
     pub fn certificate_keys(&self) -> Option<JwkSet> {
         let pem = self.metadata.jwt_credential_certificate.as_deref()?;
         let jwk = crate::saml::jwk_from_certificate_pem(pem).ok()?;
+        let kid = self.credential_kid(crate::saml::key_id_from_certificate_pem(pem).ok());
         parse_public_jwk_set(&serde_json::json!({
-            "keys": [stamp_credential_kid(jwk, self.metadata.jwt_credential_kid.as_deref())]
+            "keys": [stamp_credential_kid(jwk, kid.as_deref())]
         }))
         .ok()
     }
@@ -140,10 +141,21 @@ impl OAuthClient {
     pub fn public_key_keys(&self) -> Option<JwkSet> {
         let pem = self.metadata.jwt_credential_public_key.as_deref()?;
         let jwk = crate::saml::jwk_from_public_key_pem(pem).ok()?;
+        let kid = self.credential_kid(crate::saml::key_id_from_public_key_pem(pem).ok());
         parse_public_jwk_set(&serde_json::json!({
-            "keys": [stamp_credential_kid(jwk, self.metadata.jwt_credential_kid.as_deref())]
+            "keys": [stamp_credential_kid(jwk, kid.as_deref())]
         }))
         .ok()
+    }
+
+    /// The attribute wins. Otherwise the kid is the one derived from the key.
+    fn credential_kid(&self, derived: Option<String>) -> Option<String> {
+        self.metadata
+            .jwt_credential_kid
+            .as_deref()
+            .filter(|kid| !kid.is_empty())
+            .map(str::to_string)
+            .or(derived)
     }
 
     /// The certificate, or the public key when the certificate is absent.

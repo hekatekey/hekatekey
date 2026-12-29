@@ -311,9 +311,8 @@ pub struct ClientMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwt_credential_public_key: Option<String>,
     /// `jwt.credential.kid` of that certificate or public key
-    /// (`ClientPublicKeyLoader.getSignatureValidationKey`). Absent means the
-    /// derived key has no `kid`. Keycloak would still derive one from the
-    /// key bytes.
+    /// (`ClientPublicKeyLoader.getSignatureValidationKey`). Absent means
+    /// verification uses the base64url SHA-256 of the SubjectPublicKeyInfo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwt_credential_kid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

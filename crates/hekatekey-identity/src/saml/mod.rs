@@ -60,8 +60,9 @@ pub use store::{
 pub use xmldsig::{
     build_self_signed_cert, cert_pem_to_base64_body, certificate_fingerprint, der_to_pem,
     extract_public_key_from_der, extract_public_key_from_pem, jwk_from_certificate_pem,
-    jwk_from_public_key_pem, parse_x509_cert_der, sign_enveloped_xml, verify_enveloped_signature,
-    SamlSigningAlgorithm, SamlXmlSigner, X509PublicKey,
+    jwk_from_public_key_pem, key_id_from_certificate_pem, key_id_from_public_key_pem,
+    parse_x509_cert_der, sign_enveloped_xml, verify_enveloped_signature, SamlSigningAlgorithm,
+    SamlXmlSigner, X509PublicKey,
 };
 
 // ── SAML 2.0 & XMLDSig standard URIs ─────────────────────────────────────
