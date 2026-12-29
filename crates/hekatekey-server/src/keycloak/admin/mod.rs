@@ -531,6 +531,10 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             get(roles::realm_role_users),
         )
         .at(
+            &format!("{r}/roles/{{name}}/groups"),
+            get(roles::realm_role_groups),
+        )
+        .at(
             &format!("{r}/roles-by-id/{{id}}"),
             get(roles::get_by_id)
                 .put(roles::update_by_id)

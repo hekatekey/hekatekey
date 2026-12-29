@@ -153,6 +153,7 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
             &[&[ManageRealm]],
         ),
         "/roles/{name}/users" => Need::Each(&[READ_REALM, SEARCH_USERS]),
+        "/roles/{name}/groups" => Need::Each(&[READ_REALM, SEARCH_GROUPS]),
         "/roles/{name}" | "/roles/{name}/composites" => either(&[READ_REALM], &[&[ManageRealm]]),
         // The role's container decides (`Admin::check_role`).
         "/roles-by-id/{id}" | "/roles-by-id/{id}/composites" => either(
@@ -631,6 +632,18 @@ mod tests {
             Method::GET,
             "/roles/{name}/users",
             &[ViewRealm, ViewUsers]
+        ));
+        assert!(!allows(Method::GET, "/roles/{name}/groups", &[ViewRealm]));
+        assert!(!allows(Method::GET, "/roles/{name}/groups", &[QueryGroups]));
+        assert!(allows(
+            Method::GET,
+            "/roles/{name}/groups",
+            &[ViewRealm, QueryGroups]
+        ));
+        assert!(allows(
+            Method::GET,
+            "/roles/{name}/groups",
+            &[ManageRealm, ViewUsers]
         ));
         assert!(!allows(Method::PUT, "/users/profile", &[ManageUsers]));
         assert!(!allows(Method::DELETE, "/events", &[ViewEvents]));

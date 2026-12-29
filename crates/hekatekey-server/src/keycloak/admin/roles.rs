@@ -18,6 +18,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::group::Group;
 use hekatekey_identity::keycloak_admin_roles::{built_in_client_ids, AdminRoles};
 use hekatekey_identity::keycloak_default_roles::default_role_id;
 use hekatekey_identity::keycloak_representation::{client::client_uuid, role};
@@ -1456,6 +1457,17 @@ pub(super) struct RoleQuery {
     max: Option<i64>,
 }
 
+/// `GET /roles/{name}/groups`: `first` and `max` page the list, and
+/// `briefRepresentation` defaults to the short form.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RoleGroupQuery {
+    first: Option<i64>,
+    max: Option<i64>,
+    #[serde(default, deserialize_with = "super::lenient_bool")]
+    brief_representation: Option<bool>,
+}
+
 async fn list_in(
     state: &HekatekeyState,
     realm: &Realm,
@@ -1881,4 +1893,90 @@ pub(super) async fn client_role_users(
     let container = client_container(&state, &realm, &id).await?;
     let role = by_name(&state, &realm, &container, &name).await?;
     role_users(&state, &admin, &realm, &role, &q).await
+}
+
+/// The groups that hold `role` directly, in Keycloak's group order (name,
+/// then path). A parent mapping or a composite does not count.
+async fn groups_holding(
+    state: &HekatekeyState,
+    realm: &Realm,
+    role: &AnyRole,
+    brief: bool,
+) -> KcResult<Vec<Value>> {
+    let wanted = role.id(realm.org_id);
+    let paths = super::groups::group_paths(state, realm.org_id).await?;
+    let attributes = if brief {
+        None
+    } else {
+        Some(
+            state
+                .keycloak()
+                .group_attributes(realm.org_id)
+                .await
+                .map_err(db("reading group attributes"))?,
+        )
+    };
+    let mut holders = Vec::new();
+    for (path, group) in &paths {
+        let rows = direct(state, realm.org_id, RoleHolder::Group(group.group_id)).await?;
+        if !rows.iter().any(|row| row.role_id == wanted) {
+            continue;
+        }
+        let mut value = group_holding(group, path);
+        if !brief {
+            let (realm_roles, client_roles) = group_role_view(state, realm, group.group_id).await?;
+            value["realmRoles"] = realm_roles;
+            value["clientRoles"] = client_roles;
+            value["attributes"] = attributes
+                .as_ref()
+                .and_then(|all| all.get(&group.group_id).cloned())
+                .unwrap_or_else(|| json!({}));
+        }
+        holders.push(value);
+    }
+    holders.sort_by(|left, right| {
+        left["name"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(right["name"].as_str().unwrap_or(""))
+            .then_with(|| {
+                left["path"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(right["path"].as_str().unwrap_or(""))
+            })
+    });
+    Ok(holders)
+}
+
+/// Keycloak's brief group on this route: id, name, path, and parent when
+/// there is one. Roles and attributes stay off until the caller asks.
+fn group_holding(group: &Group, path: &str) -> Value {
+    let mut value = json!({
+        "id": group.group_id,
+        "name": group.name,
+        "path": path,
+    });
+    if let Some(parent) = group.parent_group_id {
+        value["parentId"] = json!(parent);
+    }
+    value
+}
+
+pub(super) async fn realm_role_groups(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, name)): Path<(String, String)>,
+    Query(q): Query<RoleGroupQuery>,
+) -> KcResult<Json<Value>> {
+    let realm = admin.realm(&state, &realm).await?;
+    let role = by_name(&state, &realm, &Container::Realm, &name).await?;
+    let brief = q.brief_representation.unwrap_or(true);
+    let holders = groups_holding(&state, &realm, &role, brief).await?;
+    // Keycloak's default page is 100. A negative `max` is unbounded.
+    Ok(Json(Value::Array(page(
+        holders,
+        q.first,
+        q.max.or(Some(100)),
+    ))))
 }
