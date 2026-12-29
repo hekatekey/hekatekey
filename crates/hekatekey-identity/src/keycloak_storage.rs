@@ -291,8 +291,22 @@ mod organization_scope_tests {
             configuration.scope_claim(&requested, &applied),
             "contract:42 contract:7 openid"
         );
+        let flipped = vec!["openid".into(), "contract:7".into(), "contract:42".into()];
+        let applied: Vec<&TokenScope> = configuration.asked(&flipped).collect();
+        assert_eq!(
+            configuration.scope_claim(&flipped, &applied),
+            "contract:7 contract:42 openid"
+        );
         let bare = vec!["contract".into()];
         assert!(configuration.asked(&bare).next().is_none());
+        assert_eq!(
+            configuration.with_defaults(&flipped),
+            [
+                "contract:7".to_string(),
+                "contract:42".to_string(),
+                "openid".into()
+            ]
+        );
     }
 }
 
@@ -559,7 +573,36 @@ impl TokenConfiguration {
         );
         all.sort();
         all.dedup();
+        self.restore_parameter_order(&mut all, requested);
         all
+    }
+
+    /// Put each scope's `name:value` tokens back into the order `requested`
+    /// asked for them. The list stays sorted; only those values move, and
+    /// only among the places the sort gave that scope.
+    fn restore_parameter_order(&self, names: &mut [String], requested: &[String]) {
+        for scope in self.scopes.iter().filter(|scope| {
+            !scope.api && (scope.is_parameterized() || scope.supports_organizations())
+        }) {
+            let mut wanted = Vec::new();
+            for token in requested {
+                if scope.replaces_its_name(token) && !wanted.iter().any(|have| have == token) {
+                    wanted.push(token.clone());
+                }
+            }
+            let positions: Vec<usize> = names
+                .iter()
+                .enumerate()
+                .filter(|(_, token)| scope.replaces_its_name(token))
+                .map(|(index, _)| index)
+                .collect();
+            if positions.len() != wanted.len() {
+                continue;
+            }
+            for (index, token) in positions.into_iter().zip(wanted) {
+                names[index] = token;
+            }
+        }
     }
 
     /// The token's `scope`: what was requested, less the client scopes kept
@@ -595,8 +638,36 @@ impl TokenConfiguration {
                 names.extend(forms);
             }
         }
+        let requested_order = names.clone();
         names.sort_unstable();
         names.dedup();
+        // Two values of one scope stay in the order they were asked, in the
+        // slots the sort gave that scope. Introspection reads this string
+        // back and has no other copy of the request.
+        for scope in applied
+            .iter()
+            .copied()
+            .filter(|scope| scope.is_parameterized() || scope.supports_organizations())
+        {
+            let mut wanted = Vec::new();
+            for token in &requested_order {
+                if scope.replaces_its_name(token) && !wanted.contains(token) {
+                    wanted.push(*token);
+                }
+            }
+            let positions: Vec<usize> = names
+                .iter()
+                .enumerate()
+                .filter(|(_, token)| scope.replaces_its_name(token))
+                .map(|(index, _)| index)
+                .collect();
+            if positions.len() != wanted.len() {
+                continue;
+            }
+            for (index, token) in positions.into_iter().zip(wanted) {
+                names[index] = token;
+            }
+        }
         names.join(" ")
     }
 

@@ -18,6 +18,8 @@ pub const SCOPE_TYPE: &str = "parameterized.scope.type";
 pub const REGEXP: &str = "parameterized.scope.regexp";
 pub const DYNAMIC_REGEXP: &str = "dynamic.scope.regexp";
 pub const REPEATABLE: &str = "parameterized.scope.repeatable";
+/// `ClientScopeModel` attribute `isAllowUserDataAccess` reads.
+pub const ALLOW_USER_DATA: &str = "parameterized.scope.allow.user.data";
 
 /// A requested parameter longer than this is refused.
 pub const MAX_PARAMETER_LEN: usize = 256;
@@ -110,6 +112,12 @@ pub fn repeatable(attributes: &Map<String, Value>) -> bool {
 
 pub fn is_username(attributes: &Map<String, Value>) -> bool {
     flag(attributes) && type_name(attributes) == "username"
+}
+
+/// Whether an administrator opted in to copying the target user's data.
+/// Absent means off. There is no FGAP `users().canView` to stand in for it.
+pub fn allow_user_data(attributes: &Map<String, Value>) -> bool {
+    flag(attributes) && truthy(attributes.get(ALLOW_USER_DATA))
 }
 
 /// A requested token whose parameter the type rejects, or the second request

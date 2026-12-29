@@ -98,7 +98,26 @@ enum Kind {
     PairwiseSub,
     /// `oidc-admin-api-audience-mapper`: adds the realm Admin API URL to `aud`.
     AdminApiAudience,
+    /// `oidc-parameterized-scope-mapper`: the scope parameter, as a claim.
+    ParameterizedValue,
+    /// `oidc-parameterized-scope-audience-mapper`: the parameter, added to `aud`.
+    ParameterizedAudience,
+    /// `oidc-parameterized-scope-client-sub-mapper`: service-account id of the
+    /// client the parameter names.
+    ParameterizedClientSub,
+    /// `oidc-parameterized-scope-user-property-mapper`: a property of the user
+    /// a username parameter names, and only then.
+    ParameterizedUserProperty,
 }
+
+/// `ParameterizedScopeMapper.PROVIDER_ID`.
+pub const PARAMETERIZED_SCOPE: &str = "oidc-parameterized-scope-mapper";
+/// `ParameterizedScopeAudienceMapper.PROVIDER_ID`.
+pub const PARAMETERIZED_AUDIENCE: &str = "oidc-parameterized-scope-audience-mapper";
+/// `ParameterizedScopeClientSubMapper.PROVIDER_ID`.
+pub const PARAMETERIZED_CLIENT_SUB: &str = "oidc-parameterized-scope-client-sub-mapper";
+/// `ParameterizedScopeUserPropertyMapper.PROVIDER_ID`.
+pub const PARAMETERIZED_USER_PROPERTY: &str = "oidc-parameterized-scope-user-property-mapper";
 
 const KINDS: &[(&str, Kind)] = &[
     ("oidc-usermodel-attribute-mapper", Kind::UserAttribute),
@@ -128,6 +147,10 @@ const KINDS: &[(&str, Kind)] = &[
     ),
     ("oidc-sha256-pairwise-sub-mapper", Kind::PairwiseSub),
     ("oidc-admin-api-audience-mapper", Kind::AdminApiAudience),
+    (PARAMETERIZED_SCOPE, Kind::ParameterizedValue),
+    (PARAMETERIZED_AUDIENCE, Kind::ParameterizedAudience),
+    (PARAMETERIZED_CLIENT_SUB, Kind::ParameterizedClientSub),
+    (PARAMETERIZED_USER_PROPERTY, Kind::ParameterizedUserProperty),
 ];
 
 /// The mapper types that can be stored.
@@ -167,6 +190,9 @@ impl Kind {
                 | Kind::ClientRoles
                 | Kind::RealmRoles
                 | Kind::ClaimsParameterValue
+                | Kind::ParameterizedValue
+                | Kind::ParameterizedClientSub
+                | Kind::ParameterizedUserProperty
         )
     }
 }
@@ -531,6 +557,11 @@ pub fn validate(mapper: &ProtocolMapper) -> Result<(), String> {
                 ));
             }
         }
+        // A profile attribute or a built-in property. The scope type decides
+        // later whether any user's value is copied.
+        Kind::ParameterizedUserProperty => {
+            required(USER_ATTRIBUTE)?;
+        }
         Kind::HardcodedClaim => {
             let value = mapper
                 .config
@@ -849,7 +880,11 @@ impl ProtocolMapper {
 /// Keycloak class implements).
 fn applies(kind: Kind, target: Target) -> bool {
     match kind {
-        Kind::Audience => target != Target::UserInfo,
+        Kind::Audience
+        | Kind::ParameterizedValue
+        | Kind::ParameterizedAudience
+        | Kind::ParameterizedClientSub
+        | Kind::ParameterizedUserProperty => target != Target::UserInfo,
         Kind::AudienceResolve
         | Kind::AdminApiAudience
         | Kind::AllowedOrigins
@@ -906,6 +941,27 @@ pub struct SignIn {
     pub notes: BTreeMap<String, String>,
 }
 
+/// One parameterized client scope as this token was asked for it.
+///
+/// A mapper finds the grant whose `mapper_ids` contain its id: Keycloak
+/// resolves the parameterized client scope that holds the mapper, then the
+/// parameter values of that scope.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParameterizedGrant {
+    pub mapper_ids: Vec<Uuid>,
+    /// `parameterized.scope.type`.
+    pub scope_type: String,
+    /// `TokenManager.isRepeatableScope`. Boolean is never repeatable.
+    pub repeatable: bool,
+    /// `parameterized.scope.allow.user.data`. Off unless an administrator set it.
+    pub allow_user_data: bool,
+    /// Non-blank parameter values, in request order.
+    pub values: Vec<String>,
+    /// Target users for `values`, and only where copying that user is allowed.
+    /// `None` entries are skipped.
+    pub users: Vec<Option<Subject>>,
+}
+
 /// The client a token is for.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TokenClient {
@@ -922,6 +978,12 @@ pub struct TokenClient {
     pub root_url: Option<String>,
     /// `{frontend}/admin/realms/{realm}`, for the admin-api audience mapper.
     pub admin_api_audience: Option<String>,
+    /// Parameterized scopes this evaluation can see. Empty means those
+    /// mappers write nothing.
+    pub parameterized: Vec<ParameterizedGrant>,
+    /// Keycloak `clientId` to the service-account user id, for the client-sub
+    /// mapper. A missing client, or one without a service account, is absent.
+    pub service_account_subs: BTreeMap<String, String>,
 }
 
 /// Keycloak `AdminApiAudienceMapper.getAdminApiAudience`: the frontend base
@@ -1222,7 +1284,76 @@ impl Run<'_> {
                     }
                 }
             }
+            Kind::ParameterizedValue
+            | Kind::ParameterizedAudience
+            | Kind::ParameterizedClientSub
+            | Kind::ParameterizedUserProperty => self.parameterized(kind, mapper),
             Kind::HardcodedRole | Kind::RoleName | Kind::Sub | Kind::ClaimsParameter => {}
+        }
+    }
+
+    /// The parameterized scope this mapper hangs on, when the token asked for it.
+    fn grant(&self, mapper: &ProtocolMapper) -> Option<&ParameterizedGrant> {
+        self.client
+            .parameterized
+            .iter()
+            .find(|grant| grant.mapper_ids.contains(&mapper.id))
+    }
+
+    /// Keycloak's parameterized-scope mappers. `multivalued` comes from
+    /// `TokenManager.isRepeatableScope`, not from the stored config.
+    /// The user-property mapper copies nothing unless the scope type is
+    /// username and `parameterized.scope.allow.user.data` is on: Keycloak
+    /// 26.8.4 returns unless the type is username, then skips the value
+    /// unless `canAccessTargetUser`. This server has no FGAP `canView`, so
+    /// the attribute is the only way in.
+    fn parameterized(&mut self, kind: Kind, mapper: &ProtocolMapper) {
+        let Some(grant) = self.grant(mapper) else {
+            return;
+        };
+        let values = grant.values.clone();
+        let repeatable = grant.repeatable;
+        let scope_type = grant.scope_type.clone();
+        let allow_user_data = grant.allow_user_data;
+        let users = grant.users.clone();
+        match kind {
+            Kind::ParameterizedAudience => {
+                for value in values {
+                    self.audience(mapper, value);
+                }
+            }
+            Kind::ParameterizedClientSub => {
+                let ids: Vec<String> = values
+                    .iter()
+                    .filter_map(|client_id| {
+                        self.client.service_account_subs.get(client_id).cloned()
+                    })
+                    .collect();
+                self.write_at(kind, mapper, None, ids, repeatable);
+            }
+            Kind::ParameterizedUserProperty => {
+                if scope_type != "username" || !allow_user_data {
+                    return;
+                }
+                let name = mapper.config(USER_ATTRIBUTE).unwrap_or("");
+                if name.is_empty() {
+                    return;
+                }
+                let mut resolved = Vec::new();
+                for user in users.iter().flatten() {
+                    let found = user.attribute(name, false);
+                    if !found.is_empty() {
+                        resolved.extend(found);
+                        continue;
+                    }
+                    if let Some(property) = user.property(&property_name(name)) {
+                        resolved.push(property);
+                    }
+                }
+                self.write_at(kind, mapper, None, resolved, repeatable);
+            }
+            Kind::ParameterizedValue => self.write_at(kind, mapper, None, values, repeatable),
+            _ => {}
         }
     }
 
@@ -1242,7 +1373,7 @@ impl Run<'_> {
     /// Convert `values` as the mapper says and write them to its claim
     /// (`mapAttributeValue`, `mapClaim`).
     fn write(&mut self, kind: Kind, mapper: &ProtocolMapper, values: Vec<String>) {
-        self.write_at(kind, mapper, None, values);
+        self.write_at(kind, mapper, None, values, mapper.flag(MULTIVALUED));
     }
 
     fn write_at(
@@ -1251,9 +1382,10 @@ impl Run<'_> {
         mapper: &ProtocolMapper,
         client: Option<&str>,
         values: Vec<String>,
+        multivalued: bool,
     ) {
         let json_type = mapper.config(JSON_TYPE);
-        let value = if mapper.flag(MULTIVALUED) {
+        let value = if multivalued {
             let all: Vec<Value> = values
                 .iter()
                 .filter_map(|v| convert(json_type, v))
@@ -1321,7 +1453,7 @@ impl Run<'_> {
         prefix: &str,
     ) {
         let roles = roles.iter().map(|r| format!("{prefix}{r}")).collect();
-        self.write_at(kind, mapper, client, roles);
+        self.write_at(kind, mapper, client, roles, mapper.flag(MULTIVALUED));
     }
 
     fn client_roles(&mut self, mapper: &ProtocolMapper) {
@@ -2492,5 +2624,162 @@ mod tests {
             classify_organization_scope(&["organization:".into()], "organization").unwrap(),
             None
         );
+    }
+
+    fn on(kind: &str, config: &[(&str, &str)]) -> ProtocolMapper {
+        let mut mapper = mapper(kind, config);
+        for (key, value) in [
+            (IN_ACCESS, "true"),
+            (IN_ID, "true"),
+            (IN_INTROSPECTION, "true"),
+        ] {
+            mapper.config.entry(key.into()).or_insert(value.into());
+        }
+        mapper
+    }
+
+    #[test]
+    fn parameterized_scope_mappers_write_the_grant() {
+        let label = on(
+            PARAMETERIZED_SCOPE,
+            &[(CLAIM_NAME, "label"), (JSON_TYPE, "String")],
+        );
+        let mut quiet = on(
+            PARAMETERIZED_SCOPE,
+            &[(CLAIM_NAME, "quiet"), (JSON_TYPE, "String")],
+        );
+        quiet.config.insert(IN_ID.into(), "false".into());
+        quiet.config.insert(IN_INTROSPECTION.into(), "false".into());
+        let stolen = on(
+            PARAMETERIZED_USER_PROPERTY,
+            &[
+                (CLAIM_NAME, "stolen"),
+                (USER_ATTRIBUTE, "department"),
+                (JSON_TYPE, "String"),
+            ],
+        );
+        let flag = on(
+            PARAMETERIZED_SCOPE,
+            &[(CLAIM_NAME, "flag"), (JSON_TYPE, "boolean")],
+        );
+        let heard = on(PARAMETERIZED_AUDIENCE, &[]);
+        let actor = on(
+            PARAMETERIZED_CLIENT_SUB,
+            &[(CLAIM_NAME, "actor"), (JSON_TYPE, "String")],
+        );
+        let hidden = on(
+            PARAMETERIZED_USER_PROPERTY,
+            &[
+                (CLAIM_NAME, "hidden"),
+                (USER_ATTRIBUTE, "department"),
+                (JSON_TYPE, "String"),
+            ],
+        );
+        let seen = on(
+            PARAMETERIZED_USER_PROPERTY,
+            &[
+                (CLAIM_NAME, "seen"),
+                (USER_ATTRIBUTE, "department"),
+                (JSON_TYPE, "String"),
+            ],
+        );
+        for mapper in [
+            &label, &quiet, &stolen, &flag, &heard, &actor, &hidden, &seen,
+        ] {
+            assert_eq!(validate(mapper), Ok(()));
+        }
+        assert!(validate(&on(PARAMETERIZED_USER_PROPERTY, &[(CLAIM_NAME, "seen")])).is_err());
+
+        let bob = Subject {
+            attributes: json!({ "department": ["press"] })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            ..Subject::default()
+        };
+        let client = TokenClient {
+            parameterized: vec![
+                ParameterizedGrant {
+                    mapper_ids: vec![label.id, quiet.id, stolen.id],
+                    scope_type: "string".into(),
+                    repeatable: true,
+                    allow_user_data: true,
+                    values: vec!["west".into(), "east".into()],
+                    users: vec![Some(bob.clone())],
+                },
+                ParameterizedGrant {
+                    mapper_ids: vec![flag.id],
+                    scope_type: "boolean".into(),
+                    repeatable: false,
+                    values: vec!["TRUE".into(), "false".into()],
+                    ..ParameterizedGrant::default()
+                },
+                ParameterizedGrant {
+                    mapper_ids: vec![heard.id],
+                    scope_type: "string".into(),
+                    values: vec!["https://api.example.test".into()],
+                    ..ParameterizedGrant::default()
+                },
+                ParameterizedGrant {
+                    mapper_ids: vec![actor.id],
+                    scope_type: "string".into(),
+                    values: vec!["robot".into(), "missing".into()],
+                    ..ParameterizedGrant::default()
+                },
+                ParameterizedGrant {
+                    mapper_ids: vec![hidden.id],
+                    scope_type: "username".into(),
+                    values: vec!["bob".into()],
+                    users: vec![Some(bob.clone())],
+                    ..ParameterizedGrant::default()
+                },
+                ParameterizedGrant {
+                    mapper_ids: vec![seen.id],
+                    scope_type: "username".into(),
+                    repeatable: false,
+                    allow_user_data: true,
+                    values: vec!["bob".into()],
+                    users: vec![Some(bob)],
+                },
+            ],
+            service_account_subs: BTreeMap::from([("robot".into(), "sa-robot".into())]),
+            ..TokenClient::default()
+        };
+        let mappers = [label, quiet, stolen, flag, heard, actor, hidden, seen];
+        let run = |target: Target| {
+            evaluate(
+                &mappers,
+                target,
+                &client,
+                &Subject::default(),
+                &SignIn::default(),
+                (&RoleClaims::default()).into(),
+                usize::MAX,
+            )
+        };
+        let access = run(Target::Access);
+        assert_eq!(access.claims["label"], json!(["west", "east"]));
+        assert_eq!(access.claims["quiet"], json!(["west", "east"]));
+        assert_eq!(access.claims["flag"], json!(true));
+        assert!(access.claims.get("stolen").is_none());
+        assert_eq!(access.audiences, ["https://api.example.test"]);
+        assert_eq!(access.claims["actor"], json!("sa-robot"));
+        assert!(access.claims.get("hidden").is_none());
+        assert_eq!(access.claims["seen"], json!("press"));
+
+        let id = run(Target::Id);
+        assert_eq!(id.claims["label"], json!(["west", "east"]));
+        assert!(id.claims.get("quiet").is_none());
+        assert_eq!(id.claims["seen"], json!("press"));
+        assert_eq!(id.audiences, ["https://api.example.test"]);
+
+        let introspection = run(Target::Introspection);
+        assert_eq!(introspection.claims["label"], json!(["west", "east"]));
+        assert!(introspection.claims.get("quiet").is_none());
+        assert_eq!(introspection.claims["actor"], json!("sa-robot"));
+
+        let userinfo = run(Target::UserInfo);
+        assert!(userinfo.claims.is_empty());
+        assert!(userinfo.audiences.is_empty());
     }
 }

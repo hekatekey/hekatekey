@@ -371,7 +371,8 @@ pub(super) async fn id_token(
         &|_| false,
         &mut claims,
         example.id_token_alg,
-    )?;
+    )
+    .await?;
     Ok(Json(json!(claims)))
 }
 

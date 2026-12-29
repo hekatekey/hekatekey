@@ -51,8 +51,9 @@ use hekatekey_identity::oidc::{IdTokenClaims, OPENID_SCOPES, ORGANIZATIONS};
 use hekatekey_identity::parameterized_scope;
 use hekatekey_identity::protocol_mapper::{
     accepts_pairwise_sub, classify_organization_scope, evaluate, is_session_note, Mapped,
-    OrganizationScopeForm, OrganizationScopeRefusal, ProtocolMapper, SignIn, Subject, Target,
-    TokenClient, TokenRoles, APPLIED_SCOPES, EXCHANGED,
+    OrganizationScopeForm, OrganizationScopeRefusal, ParameterizedGrant, ProtocolMapper, SignIn,
+    Subject, Target, TokenClient, TokenRoles, APPLIED_SCOPES, EXCHANGED, PARAMETERIZED_AUDIENCE,
+    PARAMETERIZED_CLIENT_SUB, PARAMETERIZED_SCOPE, PARAMETERIZED_USER_PROPERTY,
 };
 use hekatekey_identity::role::Role;
 use hekatekey_identity::signing_key::SigningAlgorithm;
@@ -382,7 +383,22 @@ impl Source {
     /// The client scopes that apply.
     fn applied<'a>(&'a self, scopes: Scopes<'a>, held: &'a RoleClaims) -> Vec<&'a TokenScope> {
         match scopes.issued {
-            Some(issued) => self.configuration.named(issued).collect(),
+            Some(issued) => {
+                // A stored token names a parameterized scope as `name:value`,
+                // not by the scope's bare name.
+                let mut found: Vec<&TokenScope> = self.configuration.named(issued).collect();
+                for scope in &self.configuration.scopes {
+                    if !scope.is_parameterized()
+                        || found.iter().any(|have| have.scope_id == scope.scope_id)
+                    {
+                        continue;
+                    }
+                    if issued.iter().any(|token| scope.selects(token)) {
+                        found.push(scope);
+                    }
+                }
+                found
+            }
             None => self
                 .configuration
                 .applied(scopes.requested, scopes.granted, held)
@@ -432,13 +448,14 @@ impl Source {
 
     /// Run the mappers of the client and of the scopes that apply, for
     /// `target` and at most so many bytes of claims.
-    fn mapped(
+    async fn mapped(
         &self,
+        realm: &Realm,
         (target, budget): (Target, usize),
         scopes: Scopes<'_>,
         sign_in: &SignIn,
         held: &Held,
-    ) -> Mapped {
+    ) -> Result<Mapped, Error> {
         let configuration = &self.configuration;
         let applied = self.applied(scopes, &held.roles);
         let mappers: Vec<ProtocolMapper> = applied
@@ -447,7 +464,7 @@ impl Source {
             .chain(&configuration.mappers)
             .cloned()
             .collect();
-        let client = TokenClient {
+        let mut client = TokenClient {
             client_id: configuration.client_id.clone(),
             allowed_origins: allowed_origins(configuration),
             known_audiences: configuration.known_audiences.clone(),
@@ -455,12 +472,13 @@ impl Source {
             admin_api_audience: Some(self.admin_api_audience.clone()),
             ..TokenClient::default()
         };
+        bind_parameterized(realm, &applied, scopes.requested, &mut client).await?;
         let roles = configuration.roles_in_scope(&applied, held.roles.clone());
         let roles = TokenRoles {
             held: &roles,
             only: held.only.as_ref(),
         };
-        evaluate(
+        Ok(evaluate(
             &mappers,
             target,
             &client,
@@ -468,8 +486,128 @@ impl Source {
             sign_in,
             roles,
             budget,
-        )
+        ))
     }
+}
+
+/// Attach the parameterized scopes `applied` was asked for, and the users
+/// and service accounts their mappers may read.
+async fn bind_parameterized(
+    realm: &Realm,
+    applied: &[&TokenScope],
+    requested: &[String],
+    client: &mut TokenClient,
+) -> Result<(), Error> {
+    let mut grants = Vec::new();
+    let mut subs = Vec::new();
+    let mut user_grants: Vec<(usize, Vec<String>)> = Vec::new();
+    for scope in applied {
+        if !scope.is_parameterized() {
+            continue;
+        }
+        let mappers: Vec<&ProtocolMapper> = scope
+            .mappers
+            .iter()
+            .filter(|mapper| {
+                matches!(
+                    mapper.protocol_mapper.as_str(),
+                    PARAMETERIZED_SCOPE
+                        | PARAMETERIZED_AUDIENCE
+                        | PARAMETERIZED_CLIENT_SUB
+                        | PARAMETERIZED_USER_PROPERTY
+                )
+            })
+            .collect();
+        if mappers.is_empty() {
+            continue;
+        }
+        let values: Vec<String> = requested
+            .iter()
+            .filter_map(|token| {
+                parameterized_scope::parameter(&scope.name, token).map(str::to_string)
+            })
+            .collect();
+        if mappers
+            .iter()
+            .any(|mapper| mapper.protocol_mapper == PARAMETERIZED_CLIENT_SUB)
+        {
+            subs.extend(values.iter().cloned());
+        }
+        let index = grants.len();
+        if mappers
+            .iter()
+            .any(|mapper| mapper.protocol_mapper == PARAMETERIZED_USER_PROPERTY)
+            && parameterized_scope::is_username(&scope.attributes)
+            && parameterized_scope::allow_user_data(&scope.attributes)
+        {
+            user_grants.push((index, values.clone()));
+        }
+        let scope_type = scope
+            .attributes
+            .get(parameterized_scope::SCOPE_TYPE)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        grants.push(ParameterizedGrant {
+            mapper_ids: mappers.iter().map(|mapper| mapper.id).collect(),
+            scope_type,
+            repeatable: parameterized_scope::repeatable(&scope.attributes),
+            allow_user_data: parameterized_scope::allow_user_data(&scope.attributes),
+            values,
+            users: Vec::new(),
+        });
+    }
+    for (index, values) in user_grants {
+        let mut users = Vec::with_capacity(values.len());
+        for value in values {
+            users.push(target_user(realm, &value).await?);
+        }
+        grants[index].users = users;
+    }
+    if !subs.is_empty() {
+        client.service_account_subs = service_account_subs(realm, &subs).await?;
+    }
+    client.parameterized = grants;
+    Ok(())
+}
+
+/// The user a username parameter names, when one exists.
+///
+/// Login with email is the realm default. Authorize already refused a
+/// parameter this realm does not resolve, including when login with email
+/// is off.
+async fn target_user(realm: &Realm, parameter: &str) -> Result<Option<Subject>, Error> {
+    let Some(id) = resolve_username(realm, parameter, true).await? else {
+        return Ok(None);
+    };
+    Ok(realm
+        .keycloak()
+        .token_subject(realm.org_id, id)
+        .await?
+        .map(|(subject, _)| subject))
+}
+
+/// Service-account user ids for the Keycloak `clientId`s in `clients`.
+async fn service_account_subs(
+    realm: &Realm,
+    clients: &[String],
+) -> Result<BTreeMap<String, String>, Error> {
+    let known = realm.keycloak().keycloak_client_ids(realm.org_id).await?;
+    let mut subs = BTreeMap::new();
+    for client_id in clients {
+        if subs.contains_key(client_id) {
+            continue;
+        }
+        let internal = known
+            .iter()
+            .find(|(_, published)| *published == client_id)
+            .map(|(id, _)| id.as_str())
+            .unwrap_or(client_id.as_str());
+        if let Some(account) = realm.keycloak().client_service_account(internal).await? {
+            subs.insert(client_id.clone(), account.user_id.to_string());
+        }
+    }
+    Ok(subs)
 }
 
 /// Add Keycloak's claims to an access token about to be signed: what its
@@ -570,15 +708,18 @@ pub(crate) async fn enrich_access_token(
         claims.extra.insert(APPLIED_SCOPES.into(), json!(unsaid));
     }
     claims.aud = Audience::Many(audiences.clone());
-    let mapped = source.mapped(
-        (Target::Access, claim_budget(alg, claims)?),
-        scopes,
-        &sign_in,
-        &Held {
-            roles: held,
-            only: context.roles,
-        },
-    );
+    let mapped = source
+        .mapped(
+            realm,
+            (Target::Access, claim_budget(alg, claims)?),
+            scopes,
+            &sign_in,
+            &Held {
+                roles: held,
+                only: context.roles,
+            },
+        )
+        .await?;
     // A token asked for one resource, or handed to another party, is for
     // that alone. A normal realm token is only what the mappers named,
     // including `account` and a custom audience equal to this server's.
@@ -858,7 +999,15 @@ impl ClientScopes {
             issued: None,
         };
         let target = (Target::Access, usize::MAX);
-        let mapped = source.mapped(target, asked, &SignIn::default(), &held.clone().into());
+        let mapped = source
+            .mapped(
+                &realm,
+                target,
+                asked,
+                &SignIn::default(),
+                &held.clone().into(),
+            )
+            .await?;
         let (said, unsaid): (Vec<&TokenScope>, Vec<&TokenScope>) = applied
             .into_iter()
             .partition(|scope| scope.in_token_scope() && !scope.api);
@@ -965,12 +1114,12 @@ pub(crate) fn service_account_notes(
 /// Add Keycloak's claims to an ID token about to be signed. `asked` are the
 /// claims the `claims` parameter asked for in it, which stay whatever the
 /// mappers say.
-pub(crate) fn enrich_id_token(
+pub(crate) async fn enrich_id_token(
     realm: &Realm,
     (source, scopes): (&Source, Scopes<'_>),
     role: Option<Role>,
     mut sign_in: SignIn,
-    asked: &dyn Fn(&str) -> bool,
+    asked: &(dyn Fn(&str) -> bool + Sync),
     claims: &mut IdTokenClaims,
     alg: SigningAlgorithm,
 ) -> Result<(), Error> {
@@ -979,7 +1128,9 @@ pub(crate) fn enrich_id_token(
     sign_in.amr = claims.amr.clone();
     let budget = claim_budget(alg, claims)?;
     let held = source.held(role, false).into();
-    let mapped = source.mapped((Target::Id, budget), scopes, &sign_in, &held);
+    let mapped = source
+        .mapped(realm, (Target::Id, budget), scopes, &sign_in, &held)
+        .await?;
     if let Some(sub) = mapped.subject.clone() {
         claims.sub = sub;
     }
@@ -1036,7 +1187,15 @@ pub(crate) async fn extend_userinfo(
     let issued = applied_scopes(claims);
     let scopes = Scopes::issued(&issued);
     let held = source.held_by(claims, false);
-    let mapped = source.mapped((Target::UserInfo, usize::MAX), scopes, &sign_in, &held);
+    let mapped = source
+        .mapped(
+            realm,
+            (Target::UserInfo, usize::MAX),
+            scopes,
+            &sign_in,
+            &held,
+        )
+        .await?;
     source.name_member(body, &mapped.claims);
     let subject = (claims.kind == TokenSubjectKind::User)
         .then(|| mapped.subject.clone())
@@ -1101,7 +1260,9 @@ pub(crate) async fn introspection_claims(
         token.aud.contains("account") && names(&token.scope).iter().any(|s| s == "openid");
     let held = source.held_by(token, allows_account);
     let target = (Target::Introspection, usize::MAX);
-    let mapped = source.mapped(target, scopes, &sign_in, &held);
+    let mapped = source
+        .mapped(realm, target, scopes, &sign_in, &held)
+        .await?;
     let audiences = mapped.audiences;
     let mut claims = mapped.claims;
     claims.remove("client_id");

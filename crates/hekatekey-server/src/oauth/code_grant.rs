@@ -906,6 +906,7 @@ async fn id_token_with(
             &mut claims,
             alg,
         )
+        .await
         .map_err(|e| crate::internal_error("the ID token's claims", e))?;
     }
     auth.tokens
@@ -979,6 +980,7 @@ pub(crate) async fn service_account_id_token(
             &mut claims,
             alg,
         )
+        .await
         .map_err(|e| OAuthError::server("the ID token's claims", e))?;
     }
     auth.tokens

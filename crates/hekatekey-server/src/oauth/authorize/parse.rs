@@ -540,14 +540,20 @@ async fn parse_scopes(
         scopes.push(token.to_string());
     }
     // In a realm the OpenID Connect scopes are the client's client scopes.
+    // `with_defaults` already sorted them and kept each parameterized
+    // scope's values in the order the request named them.
+    let mut from_realm = false;
     if let Some(found) = crate::keycloak::claims::requested_scopes(&client.client_id, &scopes, api)
         .await
         .map_err(|e| crate::internal_error("the client's scopes", e))?
     {
         scopes = found.map_err(|name| unavailable(&name))?;
+        from_realm = true;
     }
-    scopes.sort();
-    scopes.dedup();
+    if !from_realm {
+        scopes.sort();
+        scopes.dedup();
+    }
     let openid = scopes.iter().any(|scope| scope == "openid");
     // offline_access is ignored unless a refresh token can come of it
     // (OpenID Connect Core §11): the client must hold the refresh grant.
