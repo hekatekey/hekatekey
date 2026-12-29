@@ -824,10 +824,17 @@ const GRANT_EXTENSION_MEMBERS: [&str; 5] = [
     "backchannel_user_code_parameter",
     "authorization_details_types",
 ];
-/// Response modes a client may register in `response_modes` (the ones the
-/// authorization endpoint serves: RFC 6749 query, OAuth 2.0 Form Post, and
-/// JARM's `query.jwt`, `form_post.jwt` and `jwt`).
-pub const RESPONSE_MODES: [&str; 5] = ["query", "form_post", "jwt", "query.jwt", "form_post.jwt"];
+/// Response modes a client may register in `response_modes`: the ones the
+/// authorization endpoint serves (`OIDCResponseMode`).
+pub const RESPONSE_MODES: [&str; 7] = [
+    "query",
+    "fragment",
+    "form_post",
+    "jwt",
+    "query.jwt",
+    "fragment.jwt",
+    "form_post.jwt",
+];
 
 mod validate;
 #[allow(unused_imports)]
