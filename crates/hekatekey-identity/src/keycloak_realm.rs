@@ -223,7 +223,6 @@ const REALM_INERT: Inert = &[
 const REALM_ATTRIBUTES: Inert = &[
     // The client names its own delivery mode. A realm mode is stored only.
     ("cibaBackchannelTokenDeliveryMode", &["\"poll\""]),
-    ("parRequestUriLifespan", &[]),
     ("realmReusableOtpCode", &["\"false\""]),
     ("frontendUrl", EMPTY),
     ("acr.uri.map", &["\"\"", "\"{}\""]),
