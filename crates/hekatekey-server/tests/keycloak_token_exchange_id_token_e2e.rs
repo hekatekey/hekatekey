@@ -7,6 +7,7 @@
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use hekatekey_identity::audit::AuditEventType;
 use hekatekey_server::testing::oidc::{Browser, Landing, PASSWORD};
 use hekatekey_server::testing::realm::{world, World, REDIRECT};
 use hekatekey_server::testing::scim::Resp;
@@ -85,6 +86,38 @@ async fn exchange_puts_the_id_token_in_access_token() {
         issued_exp > 0 && issued_exp <= subject_exp,
         true,
         "the ID token does not outlive the subject"
+    );
+    let subject_claims = segment(&access, 1);
+    let issued_claims = segment(&issued, 1);
+    for name in ["auth_time", "acr", "amr"] {
+        assert_eq!(
+            issued_claims.get(name),
+            subject_claims.get(name),
+            "{name} follows the subject token"
+        );
+    }
+    let exchanged_events = world.db.audited(Some(AuditEventType::TokenExchanged)).await;
+    assert_eq!(exchanged_events.len(), 1, "one exchange was recorded");
+    let recorded = &exchanged_events[0].metadata;
+    assert_eq!(
+        recorded.get("jti").and_then(Value::as_str),
+        claim_str(&issued, "jti").as_deref(),
+        "the audit names the issued ID token"
+    );
+    assert_eq!(
+        recorded.get("parentJti").and_then(Value::as_str),
+        claim_str(&access, "jti").as_deref(),
+        "the audit names the subject token"
+    );
+    assert_eq!(
+        recorded.get("audience"),
+        issued_claims.get("aud"),
+        "the audit names the issued audience"
+    );
+    assert_eq!(
+        recorded.get("bound"),
+        Some(&json!(false)),
+        "the issued ID token is not bound"
     );
     world.done().await;
 }

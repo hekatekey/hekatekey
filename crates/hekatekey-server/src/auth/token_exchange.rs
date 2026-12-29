@@ -80,7 +80,10 @@
 //! lineage row: revoking the subject access token (RFC 7009) revokes every
 //! token exchanged from it, recursively, and a token exchanged from a user's
 //! token keeps that user's refresh family, so ending the sign-in ends them
-//! all.
+//! all. An ID token exchange records the issued ID token's `jti`, not the
+//! access token minted to decide its scope and expiry.
+
+use std::collections::BTreeMap;
 
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
@@ -94,7 +97,7 @@ use hekatekey_identity::delegation::{
 };
 use hekatekey_identity::refresh::{
     family_absolute_expiry, generate_refresh_token, hash_refresh_token, is_family_live,
-    looks_like_refresh_token, next_idle_expiry, NewRefreshFamily, RefreshFamily,
+    looks_like_refresh_token, next_idle_expiry, GrantContext, NewRefreshFamily, RefreshFamily,
 };
 use hekatekey_identity::role::Role;
 use hekatekey_identity::token::{
@@ -158,6 +161,14 @@ struct TokenFacts {
     authorization_details: Option<Value>,
     /// Whether this token (or one it was exchanged from) was downscoped.
     downscoped: bool,
+    /// When the user last authenticated, from the token or its grant.
+    auth_time: Option<i64>,
+    /// Authentication context class of that sign-in.
+    acr: Option<String>,
+    /// Authentication methods of that sign-in.
+    amr: Option<Vec<String>>,
+    /// Notes of the sign-in. They live on the refresh family, not the JWT.
+    notes: BTreeMap<String, String>,
 }
 
 fn invalid_subject(why: &str) -> OAuthError {
@@ -530,18 +541,42 @@ pub(crate) async fn grant(
         )
         .await
         .map_err(|e| OAuthError::server("minting an access token", e))?;
-    let jti = Uuid::parse_str(&claims.jti).map_err(|e| OAuthError::server("jti", e))?;
-    let expires_at = claims
+    let access_jti = Uuid::parse_str(&claims.jti).map_err(|e| OAuthError::server("jti", e))?;
+    let access_expires = claims
         .expires_at()
         .ok_or_else(|| OAuthError::server("minting an access token", "bad exp"))?;
+    // Issue the ID token before lineage or the audit. A refusal writes
+    // neither, and the recorded jti is the issued ID token's, not this
+    // access token's.
+    let exchanged_id = if requested_type == RequestedTokenType::IdToken {
+        Some(issue_exchanged_id_token(auth, &config, &client, &subject, &claims).await?)
+    } else {
+        None
+    };
+    let (lineage_jti, lineage_exp, audit_jti, audit_aud, audit_bound) = match &exchanged_id {
+        Some(id) => (
+            id.jti,
+            id.expires_at,
+            id.jti.to_string(),
+            id.aud.clone(),
+            false,
+        ),
+        None => (
+            access_jti,
+            access_expires,
+            claims.jti.clone(),
+            serde_json::json!(claims.aud),
+            claims.cnf.is_some(),
+        ),
+    };
     auth.dpop
         .bindings()
         .record_lineage(
-            jti,
+            lineage_jti,
             claims.org_id,
             subject.jti,
             subject.family_id,
-            expires_at,
+            lineage_exp,
         )
         .await
         .map_err(|e| OAuthError::server("recording token lineage", e))?;
@@ -564,11 +599,11 @@ pub(crate) async fn grant(
             "subjectKind": subject.kind.as_str(),
             "clientId": client_id,
             "actors": actors,
-            "audience": claims.aud,
+            "audience": audit_aud,
             "scope": claims.scope,
-            "jti": claims.jti,
+            "jti": audit_jti,
             "parentJti": subject.jti,
-            "bound": claims.cnf.is_some(),
+            "bound": audit_bound,
         }));
     if subject.kind == TokenSubjectKind::User {
         event = event.target_user(subject.sub);
@@ -576,11 +611,6 @@ pub(crate) async fn grant(
     if let TokenClient::ApiKey(api_key) = &client {
         event = event.actor_client(api_key.client_id);
     }
-    let exchanged_id = if requested_type == RequestedTokenType::IdToken {
-        Some(issue_exchanged_id_token(auth, &config, &client, &subject, &claims).await?)
-    } else {
-        None
-    };
     let (refresh_token, issued_token_type) = if exchanged_id.is_some() {
         (None, token_type::ID_TOKEN)
     } else if let Some(same) = same_session {
@@ -637,6 +667,9 @@ fn refresh_type_unsupported() -> OAuthError {
 struct ExchangedIdToken {
     token: String,
     expires_in: i64,
+    jti: Uuid,
+    expires_at: DateTime<Utc>,
+    aud: Value,
 }
 
 /// The ID token Keycloak returns for `requested_token_type` `...:id_token`.
@@ -679,12 +712,21 @@ async fn issue_exchanged_id_token(
         oauth_client,
         config.settings.response_signing_algorithm,
     );
-    let auth_time = access
-        .auth_time
-        .and_then(|stamp| chrono::DateTime::from_timestamp(stamp, 0))
-        .unwrap_or_else(Utc::now);
+    let known_auth_time = access.auth_time.or(subject.auth_time);
+    let auth_time_at = known_auth_time.and_then(|stamp| DateTime::from_timestamp(stamp, 0));
+    // `IdTokenGrant.auth_time` cannot be absent. A placeholder is cleared
+    // below when the subject and its grant recorded none.
+    let auth_time = auth_time_at.unwrap_or_else(Utc::now);
+    let acr = access.acr.clone().or_else(|| subject.acr.clone());
+    let amr = access
+        .amr
+        .clone()
+        .or_else(|| subject.amr.clone())
+        .unwrap_or_default();
+    let jti = Uuid::new_v4();
     let mut extra = Map::new();
     extra.insert("org_id".into(), Value::String(subject.org_id.to_string()));
+    extra.insert("jti".into(), Value::String(jti.to_string()));
     if let Some(family) = subject.family_id {
         extra.insert(GRANT_ID_CLAIM.into(), Value::String(family.to_string()));
     }
@@ -695,8 +737,8 @@ async fn issue_exchanged_id_token(
             client_id: published,
             auth_time,
             nonce: None,
-            acr: access.acr.clone(),
-            amr: access.amr.clone().unwrap_or_default(),
+            acr,
+            amr,
             sid: access.sid.map(|id| id.to_string()),
             access_token: None,
             code: None,
@@ -706,6 +748,9 @@ async fn issue_exchanged_id_token(
         },
         Utc::now(),
     );
+    if auth_time_at.is_none() {
+        id_claims.auth_time = None;
+    }
     if id_claims.exp > access.exp {
         id_claims.exp = access.exp;
     }
@@ -714,10 +759,14 @@ async fn issue_exchanged_id_token(
     }
     let names = issued_scope_names(access);
     let sign_in = hekatekey_identity::protocol_mapper::SignIn {
-        auth_time: access.auth_time,
-        acr: access.acr.clone(),
-        amr: access.amr.clone(),
-        session_id: access.sid.map(|id| id.to_string()),
+        auth_time: auth_time_at.map(|stamp| stamp.timestamp()),
+        acr: id_claims.acr.clone(),
+        amr: id_claims.amr.clone(),
+        session_id: access
+            .sid
+            .map(|id| id.to_string())
+            .or_else(|| subject.session_sid.clone()),
+        notes: subject.notes.clone(),
         ..hekatekey_identity::protocol_mapper::SignIn::default()
     };
     crate::keycloak::claims::enrich_id_token(
@@ -747,9 +796,22 @@ async fn issue_exchanged_id_token(
         )
         .await
         .map_err(|e| OAuthError::server("signing the ID token", e))?;
+    let issued_jti = id_claims
+        .extra
+        .get("jti")
+        .and_then(Value::as_str)
+        .and_then(|raw| Uuid::parse_str(raw).ok())
+        .ok_or_else(|| OAuthError::server("the ID token's jti", "missing"))?;
+    let expires_at = DateTime::from_timestamp(id_claims.exp, 0)
+        .ok_or_else(|| OAuthError::server("the ID token's exp", "bad exp"))?;
+    let aud = serde_json::to_value(&id_claims.aud)
+        .map_err(|e| OAuthError::server("the ID token's audience", e))?;
     Ok(ExchangedIdToken {
         token,
         expires_in: id_claims.exp - id_claims.iat,
+        jti: issued_jti,
+        expires_at,
+        aud,
     })
 }
 
@@ -1069,9 +1131,9 @@ fn grant_for(
         family_id: subject.family_id,
         ttl,
         more_audiences: Vec::new(),
-        auth_time: None,
-        acr: None,
-        amr: None,
+        auth_time: subject.auth_time,
+        acr: subject.acr.clone(),
+        amr: subject.amr.clone(),
     }
 }
 
@@ -1090,6 +1152,10 @@ fn realm_context(subject: &TokenFacts) -> RealmContext {
         ..RealmContext::default()
     };
     context.sign_in.session_id = subject.session_sid.clone();
+    context.sign_in.auth_time = subject.auth_time;
+    context.sign_in.acr = subject.acr.clone();
+    context.sign_in.amr = subject.amr.clone();
+    context.sign_in.notes = subject.notes.clone();
     context
 }
 
@@ -1475,6 +1541,26 @@ async fn impersonate(
 /// The ID token claim naming the grant (the refresh family) it came from.
 pub(crate) const GRANT_ID_CLAIM: &str = "grant_id";
 
+/// Sign-in claims a refresh family recorded. Notes are not on the JWT.
+fn recorded_sign_in(
+    context: Option<&GrantContext>,
+) -> (
+    Option<i64>,
+    Option<String>,
+    Option<Vec<String>>,
+    BTreeMap<String, String>,
+) {
+    let Some(context) = context else {
+        return (None, None, None, BTreeMap::new());
+    };
+    (
+        context.auth_time.map(|stamp| stamp.timestamp()),
+        context.acr.clone(),
+        (!context.amr.is_empty()).then(|| context.amr.clone()),
+        context.notes.clone(),
+    )
+}
+
 async fn subject_facts(
     auth: &HekatekeyState,
     config: &TokenConfig,
@@ -1521,6 +1607,22 @@ async fn access_token_facts(auth: &HekatekeyState, token: &str) -> Result<TokenF
         Principal::User { user_id, .. } => *user_id,
         _ => claims.subject_uuid().ok_or(())?,
     };
+    let family_id = refresh_family_id(&claims);
+    // A missing family, or a store error, does not reject the token. Notes
+    // exist only on the grant, so they stay empty when it cannot be read.
+    let recorded = match family_id {
+        Some(id) => auth
+            .tokens
+            .refresh_store()
+            .family_status(id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|status| status.family.context),
+        None => None,
+    };
+    let (recorded_auth_time, recorded_acr, recorded_amr, notes) =
+        recorded_sign_in(recorded.as_ref());
     Ok(TokenFacts {
         kind: claims.kind,
         sub,
@@ -1538,7 +1640,7 @@ async fn access_token_facts(auth: &HekatekeyState, token: &str) -> Result<TokenF
         may_act: claims.may_act.clone(),
         cnf_jkt: claims.bound_jkt().map(str::to_string),
         cnf_x5t: claims.bound_x5t().map(str::to_string),
-        family_id: refresh_family_id(&claims),
+        family_id,
         session_sid: claims
             .extra
             .get(GRANT_ID_CLAIM)
@@ -1551,6 +1653,10 @@ async fn access_token_facts(auth: &HekatekeyState, token: &str) -> Result<TokenF
         role,
         authorization_details: claims.authorization_details.clone(),
         downscoped: claims.downscoped,
+        auth_time: claims.auth_time.or(recorded_auth_time),
+        acr: claims.acr.clone().or(recorded_acr),
+        amr: claims.amr.clone().or(recorded_amr),
+        notes,
     })
 }
 
@@ -1644,6 +1750,7 @@ async fn family_facts(
         .await
         .map_err(|e| OAuthError::server("the client's scopes", e))?;
     let role = client_scopes.role;
+    let (auth_time, acr, amr, notes) = recorded_sign_in(context);
     Ok(TokenFacts {
         kind: TokenSubjectKind::User,
         sub: family.user_id,
@@ -1664,6 +1771,10 @@ async fn family_facts(
         exp,
         role,
         downscoped: false,
+        auth_time,
+        acr,
+        amr,
+        notes,
     })
 }
 
