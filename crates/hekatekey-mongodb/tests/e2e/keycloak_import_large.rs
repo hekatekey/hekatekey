@@ -533,6 +533,7 @@ async fn a_replaced_client_keeps_nothing_of_the_old_one() {
         offline_access: false,
         dpop_jkt: None,
         authorization_details: None,
+        additional_params: Default::default(),
         created_at: at,
         expires_at: at + Duration::minutes(5),
         consumed_at: None,

@@ -49,7 +49,7 @@ use hekatekey_identity::oidc::{
     claims_for, wants_organizations, ClaimsRequest, IdTokenClaims, IdTokenGrant, ID_TOKEN_TYP,
     ORGANIZATIONS,
 };
-use hekatekey_identity::protocol_mapper::SignIn;
+use hekatekey_identity::protocol_mapper::{SignIn, CLIENT_REQUEST_PARAM_PREFIX};
 use hekatekey_identity::refresh::{
     family_absolute_expiry, generate_refresh_token, hash_refresh_token, next_idle_expiry,
     FamilyRevocationReason, GrantContext, NewRefreshFamily, RefreshExchange, RefreshFamily,
@@ -223,6 +223,7 @@ pub(crate) async fn authorization_code_grant(
             openid: code_record.openid,
             offline_access: code_record.offline_access,
             authorization_details: code_record.authorization_details.clone(),
+            additional_params: code_record.additional_params.clone(),
             agent_id: None,
             push_auth_req_id: None,
         },
@@ -281,6 +282,8 @@ pub(crate) struct UserGrant {
     pub offline_access: bool,
     /// RFC 9396, as granted (enriched).
     pub authorization_details: Option<Value>,
+    /// Extra authorization parameters, by name.
+    pub additional_params: std::collections::BTreeMap<String, String>,
     /// The agent the user delegated the grant to.
     pub agent_id: Option<Uuid>,
     /// CIBA push mode (§10.3.1): the `auth_req_id` the ID token names, and
@@ -453,6 +456,10 @@ pub(crate) async fn issue_user_grant(
                 crate::keycloak::claims::session_notes(&client_id, session.ip_address.clone());
             for (name, value) in &session.notes {
                 notes.entry(name.clone()).or_insert_with(|| value.clone());
+            }
+            for (name, value) in &grant.additional_params {
+                let note = format!("{CLIENT_REQUEST_PARAM_PREFIX}{name}");
+                notes.entry(note).or_insert_with(|| value.clone());
             }
             notes
         },

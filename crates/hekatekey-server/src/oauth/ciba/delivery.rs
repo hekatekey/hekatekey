@@ -955,6 +955,7 @@ pub(super) async fn issue(
             openid: true,
             offline_access: offline,
             authorization_details: grant.authorization_details,
+            additional_params: Default::default(),
             agent_id: grant.agent_id,
             push_auth_req_id,
         },

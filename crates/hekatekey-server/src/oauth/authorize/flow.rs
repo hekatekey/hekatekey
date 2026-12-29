@@ -1592,6 +1592,7 @@ pub(super) async fn issue_code(
                 offline_access: offline,
                 dpop_jkt: request.dpop_jkt.clone(),
                 authorization_details,
+                additional_params: request.additional_params.clone(),
                 created_at: now,
                 expires_at: now + code_ttl,
                 consumed_at: None,

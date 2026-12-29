@@ -441,10 +441,21 @@ const NOTES: &[&str] = &[
     IMPERSONATOR_CLIENT,
 ];
 
+/// Prefix of the client-session note that holds one extra authorization
+/// parameter (`LOGIN_SESSION_NOTE_ADDITIONAL_REQ_PARAMS_PREFIX`).
+pub const CLIENT_REQUEST_PARAM_PREFIX: &str = "client_request_param_";
+
 /// Whether a session-note mapper may read `name`, and whether a token extra
-/// of that name is one of those notes.
+/// of that name is one of those notes. `client_request_param_<name>` is an
+/// extra authorization parameter. The prefix alone is not a note.
 pub fn is_session_note(name: &str) -> bool {
-    NOTES.contains(&name)
+    NOTES.contains(&name) || is_client_request_param(name)
+}
+
+/// An extra authorization parameter stored as a client-session note.
+pub fn is_client_request_param(name: &str) -> bool {
+    name.strip_prefix(CLIENT_REQUEST_PARAM_PREFIX)
+        .is_some_and(|rest| !rest.is_empty())
 }
 
 /// UserModel's properties a property mapper can read.
@@ -584,9 +595,9 @@ pub fn validate(mapper: &ProtocolMapper) -> Result<(), String> {
         }
         Kind::SessionNote => {
             let note = required(SESSION_NOTE)?;
-            if !NOTES.contains(&note.as_str()) {
+            if !is_session_note(&note) {
                 return Err(format!(
-                    "{SESSION_NOTE}: there is no session note {note:?} ({})",
+                    "{SESSION_NOTE}: there is no session note {note:?} ({}, or {CLIENT_REQUEST_PARAM_PREFIX}<name>)",
                     NOTES.join(", ")
                 ));
             }
@@ -2399,6 +2410,19 @@ mod tests {
         assert!(!is_session_note("FEDERATED_ACCESS_TOKEN"));
         assert!(!is_session_note("IMPERSONATOR_ID"));
         assert!(!is_session_note("IMPERSONATOR_USERNAME"));
+        let extra = mapper(
+            "oidc-usersessionmodel-note-mapper",
+            &[
+                (CLAIM_NAME, "c"),
+                (SESSION_NOTE, "client_request_param_custom"),
+            ],
+        );
+        assert!(validate(&extra).is_ok());
+        assert!(is_session_note("client_request_param_custom"));
+        assert!(is_client_request_param("client_request_param_custom"));
+        assert!(!is_session_note("client_request_param_"));
+        assert!(!is_client_request_param("client_request_param_"));
+        assert!(!is_session_note("client_request_param"));
     }
 
     #[test]

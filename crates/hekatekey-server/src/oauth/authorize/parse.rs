@@ -215,6 +215,7 @@ pub(crate) async fn parse_request(
             kc_action: oidc.kc_action,
             idp_hint: oidc.idp_hint,
             response_type_none,
+            additional_params: super::additional::kept_additional_params(&resolved.params),
         },
         client,
         policy,

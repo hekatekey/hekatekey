@@ -102,6 +102,7 @@ impl World {
             offline_access: false,
             dpop_jkt: None,
             authorization_details: None,
+            additional_params: Default::default(),
             created_at: at,
             expires_at: at + Duration::minutes(1),
             consumed_at: None,

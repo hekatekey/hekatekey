@@ -208,6 +208,7 @@ pub(crate) async fn password_grant(
         nonce: None,
         claims: None,
         authorization_details: None,
+        additional_params: Default::default(),
         agent_id: None,
         push_auth_req_id: None,
     };

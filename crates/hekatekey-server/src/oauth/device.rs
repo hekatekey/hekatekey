@@ -739,6 +739,7 @@ pub async fn device_submit(
         idp_hint: None,
         fapi_profile: crate::fapi::FapiProfile::None,
         response_type_none: false,
+        additional_params: Default::default(),
     };
     let client =
         crate::clients::lookup_client_even_disabled(&state, &authorization.client_id).await;
@@ -1070,6 +1071,7 @@ pub(crate) async fn device_code_grant(
             openid,
             offline_access: offline,
             authorization_details: grant.authorization_details,
+            additional_params: Default::default(),
             agent_id: None,
             push_auth_req_id: None,
         },

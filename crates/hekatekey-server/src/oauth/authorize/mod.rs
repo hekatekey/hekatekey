@@ -210,6 +210,11 @@ pub struct AuthorizationRequest {
     /// code is issued.
     #[serde(default)]
     pub response_type_none: bool,
+    /// Extra authorization parameters (`additionalReqParams`). A session-note
+    /// mapper reads each as `client_request_param_<name>`. Absent on an
+    /// interaction stored before this field.
+    #[serde(default)]
+    pub additional_params: BTreeMap<String, String>,
 }
 
 impl AuthorizationRequest {
@@ -338,6 +343,7 @@ fn page(code: &'static str, description_key: &'static str) -> Rejection {
     }
 }
 
+mod additional;
 mod parse;
 #[allow(unused_imports)]
 pub use parse::*;

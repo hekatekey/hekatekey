@@ -52,10 +52,11 @@ use hekatekey_identity::keycloak_storage::{
 use hekatekey_identity::oidc::{IdTokenClaims, OPENID_SCOPES, ORGANIZATIONS};
 use hekatekey_identity::parameterized_scope;
 use hekatekey_identity::protocol_mapper::{
-    accepts_pairwise_sub, classify_organization_scope, evaluate_mode, is_session_note, Mapped,
-    OrganizationScopeForm, OrganizationScopeRefusal, ParameterizedGrant, ProtocolMapper, SignIn,
-    Subject, Target, TokenClient, TokenRoles, APPLIED_SCOPES, EXCHANGED, PARAMETERIZED_AUDIENCE,
-    PARAMETERIZED_CLIENT_SUB, PARAMETERIZED_SCOPE, PARAMETERIZED_USER_PROPERTY,
+    accepts_pairwise_sub, classify_organization_scope, evaluate_mode, is_client_request_param,
+    is_session_note, Mapped, OrganizationScopeForm, OrganizationScopeRefusal, ParameterizedGrant,
+    ProtocolMapper, SignIn, Subject, Target, TokenClient, TokenRoles, APPLIED_SCOPES, EXCHANGED,
+    PARAMETERIZED_AUDIENCE, PARAMETERIZED_CLIENT_SUB, PARAMETERIZED_SCOPE,
+    PARAMETERIZED_USER_PROPERTY,
 };
 use hekatekey_identity::role::Role;
 use hekatekey_identity::signing_key::SigningAlgorithm;
@@ -1260,6 +1261,46 @@ pub(crate) async fn extend_userinfo(
     Ok(())
 }
 
+/// Extra authorization parameters of the grant that issued `token`, as
+/// `client_request_param_<name>`. Other grant notes stay out.
+async fn issued_request_notes(
+    realm: &Realm,
+    token: &AccessTokenClaims,
+) -> Result<BTreeMap<String, String>, Error> {
+    let family_id = if token.extra.contains_key("grant_id") {
+        token
+            .extra
+            .get("grant_id")
+            .and_then(Value::as_str)
+            .and_then(|id| Uuid::parse_str(id).ok())
+    } else {
+        token.sid
+    };
+    let Some(family_id) = family_id else {
+        return Ok(BTreeMap::new());
+    };
+    let Some(status) = realm
+        .storage
+        .refresh_tokens
+        .family_status(family_id)
+        .await?
+    else {
+        return Ok(BTreeMap::new());
+    };
+    if status.family.org_id != realm.org_id {
+        return Ok(BTreeMap::new());
+    }
+    let Some(context) = status.family.context.as_ref() else {
+        return Ok(BTreeMap::new());
+    };
+    Ok(context
+        .notes
+        .iter()
+        .filter(|(name, _)| is_client_request_param(name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect())
+}
+
 /// `auth_time`, `acr` and `amr` of the grant that issued `token`.
 ///
 /// A realm access token names that grant in `grant_id` (`sid` is the
@@ -1329,6 +1370,12 @@ pub(crate) async fn introspection_claims(
         "client_id".to_string(),
         source.configuration.client_id.clone(),
     );
+    // The extra authorization parameters are client-session notes. They are
+    // not claims of the access token, so introspection reads them from the
+    // grant. A value already on the token wins.
+    for (name, value) in issued_request_notes(realm, token).await? {
+        notes.entry(name).or_insert(value);
+    }
     // The access token drops acr, amr and auth_time when their mappers leave
     // them out. Introspection still reads the sign-in (`AcrProtocolMapper`
     // uses the user session, not the access token's copy).
