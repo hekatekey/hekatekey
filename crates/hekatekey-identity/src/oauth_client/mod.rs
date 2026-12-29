@@ -310,6 +310,12 @@ pub struct ClientMetadata {
     /// `jwt.credential.public.key`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwt_credential_public_key: Option<String>,
+    /// `jwt.credential.kid` of that certificate or public key
+    /// (`ClientPublicKeyLoader.getSignatureValidationKey`). Absent means the
+    /// derived key has no `kid`. Keycloak would still derive one from the
+    /// key bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwt_credential_kid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub software_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -717,7 +723,7 @@ impl ClientMetadata {
 }
 
 /// Every metadata member [`ClientMetadata`] understands.
-const KNOWN_MEMBERS: [&str; 64] = [
+const KNOWN_MEMBERS: [&str; 65] = [
     "redirect_uris",
     "token_endpoint_auth_method",
     "token_endpoint_auth_signing_alg",
@@ -735,6 +741,7 @@ const KNOWN_MEMBERS: [&str; 64] = [
     "jwks",
     "jwt_credential_certificate",
     "jwt_credential_public_key",
+    "jwt_credential_kid",
     "software_id",
     "software_version",
     "software_statement",

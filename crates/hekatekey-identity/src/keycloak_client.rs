@@ -274,6 +274,9 @@ pub fn attributes_of(metadata: &Map<String, Value>) -> Map<String, Value> {
     {
         set("jwt.credential.public.key", pem);
     }
+    if let Some(kid) = metadata.get("jwt_credential_kid").and_then(Value::as_str) {
+        set("jwt.credential.kid", kid);
+    }
     // Without the attribute Keycloak allows the redirect URIs; `-` is none.
     let redirects = strings(metadata.get("redirect_uris"));
     let post_logout = strings(metadata.get("post_logout_redirect_uris"));
@@ -397,6 +400,10 @@ pub fn apply_attributes(
         "jwt_credential_public_key",
         public_key.map(Value::from),
     );
+    // The loader uses this kid for the certificate or the public key above.
+    // A JWKS keeps the kids published in the set.
+    let kid = text(attributes, "jwt.credential.kid");
+    put(metadata, "jwt_credential_kid", kid.map(Value::from));
 
     if text(attributes, "x509.allow.regex.pattern.comparison") == Some("true") {
         return Err(
@@ -528,6 +535,24 @@ mod tests {
         assert_eq!(
             attributes_of(&metadata)["jwt.credential.public.key"],
             json!(pem)
+        );
+        let before = metadata.clone();
+        apply_attributes(&attributes_of(&metadata), false, &mut metadata).unwrap();
+        assert_eq!(metadata, before);
+    }
+
+    #[test]
+    fn a_kid_attribute_is_stored_and_read_back() {
+        let attributes = map(json!({
+            "jwt.credential.public.key": "-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----",
+            "jwt.credential.kid": "credential-1",
+        }));
+        let mut metadata = base();
+        apply_attributes(&attributes, false, &mut metadata).unwrap();
+        assert_eq!(metadata["jwt_credential_kid"], json!("credential-1"));
+        assert_eq!(
+            attributes_of(&metadata)["jwt.credential.kid"],
+            json!("credential-1")
         );
         let before = metadata.clone();
         apply_attributes(&attributes_of(&metadata), false, &mut metadata).unwrap();

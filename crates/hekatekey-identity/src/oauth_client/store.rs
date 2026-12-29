@@ -51,6 +51,21 @@ pub fn sector_identifier_uris(metadata: &ClientMetadata) -> Vec<String> {
     uris
 }
 
+/// `jwt.credential.kid` names the one key from a certificate or a public
+/// key. Keycloak sets it in `ClientPublicKeyLoader.getSignatureValidationKey`.
+/// No attribute leaves the key without a `kid`.
+fn stamp_credential_kid(mut jwk: serde_json::Value, kid: Option<&str>) -> serde_json::Value {
+    if let Some(kid) = kid.filter(|kid| !kid.is_empty()) {
+        if let Some(object) = jwk.as_object_mut() {
+            object.insert(
+                "kid".to_string(),
+                serde_json::Value::String(kid.to_string()),
+            );
+        }
+    }
+    jwk
+}
+
 impl OAuthClient {
     /// CIBA Core §4: how this client gets backchannel results, when it
     /// registered for them.
@@ -114,7 +129,10 @@ impl OAuthClient {
     pub fn certificate_keys(&self) -> Option<JwkSet> {
         let pem = self.metadata.jwt_credential_certificate.as_deref()?;
         let jwk = crate::saml::jwk_from_certificate_pem(pem).ok()?;
-        parse_public_jwk_set(&serde_json::json!({ "keys": [jwk] })).ok()
+        parse_public_jwk_set(&serde_json::json!({
+            "keys": [stamp_credential_kid(jwk, self.metadata.jwt_credential_kid.as_deref())]
+        }))
+        .ok()
     }
 
     /// The public key in `jwt.credential.public.key`, when it is a
@@ -122,7 +140,10 @@ impl OAuthClient {
     pub fn public_key_keys(&self) -> Option<JwkSet> {
         let pem = self.metadata.jwt_credential_public_key.as_deref()?;
         let jwk = crate::saml::jwk_from_public_key_pem(pem).ok()?;
-        parse_public_jwk_set(&serde_json::json!({ "keys": [jwk] })).ok()
+        parse_public_jwk_set(&serde_json::json!({
+            "keys": [stamp_credential_kid(jwk, self.metadata.jwt_credential_kid.as_deref())]
+        }))
+        .ok()
     }
 
     /// The certificate, or the public key when the certificate is absent.
