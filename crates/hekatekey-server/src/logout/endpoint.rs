@@ -929,8 +929,14 @@ async fn last_page(
     org: Option<Uuid>,
     locale: Locale,
 ) -> Response {
-    if let Some(target) = request.redirect_target() {
-        return crate::oauth::see_other(&target);
+    // Keycloak shows the signed-out page, with the post-logout URI as a
+    // continue link, when the client asks for confirmation. The session is
+    // already ended. The page does not navigate on its own.
+    let confirm =
+        client.is_some_and(|client| client.metadata.logout_confirmation_enabled == Some(true));
+    let target = request.redirect_target();
+    if let Some(target) = target.as_deref().filter(|_| !confirm) {
+        return crate::oauth::see_other(target);
     }
     let problem = problem_text(state, org, locale, request.problem.as_deref()).await;
     render::render_page(
@@ -941,6 +947,7 @@ async fn last_page(
         json!({
             "cancelled": false,
             "problem": problem,
+            "continue": target.filter(|_| confirm),
             "client": client.map(|c| crate::oauth::pages::client_context(c, locale)),
         }),
         StatusCode::OK,

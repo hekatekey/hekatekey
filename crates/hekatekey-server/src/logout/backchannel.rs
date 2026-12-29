@@ -243,6 +243,14 @@ async fn signed_logout_token(
         Utc::now(),
         settings.logout_token_ttl,
     );
+    if client.metadata.backchannel_logout_revoke_offline_tokens == Some(true) {
+        // Keycloak puts this on the Logout Token. It does not revoke
+        // offline families here; that stays the deployment policy.
+        claims.events.insert(
+            "revoke_offline_access".to_string(),
+            serde_json::Value::Bool(true),
+        );
+    }
     if crate::keycloak::current().is_some() {
         claims.typ = Some("Logout".into());
     }

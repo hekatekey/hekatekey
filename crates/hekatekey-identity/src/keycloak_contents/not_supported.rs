@@ -237,12 +237,6 @@ const NOT_SUPPORTED: &[(Of, &str, Asks, &str)] = &[
         holds,
         "a secret's own expiry",
     ),
-    (
-        Of::ClientAttributes,
-        "backchannel.logout.revoke.offline.tokens",
-        holds,
-        "a logout that ends offline access",
-    ),
     (Of::Realm, "clientPolicies", holds, "client policies"),
     (Of::Realm, "clientProfiles", holds, "client policies"),
     (

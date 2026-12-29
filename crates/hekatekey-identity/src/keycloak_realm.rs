@@ -305,7 +305,6 @@ const CLIENT_ATTRIBUTES: Inert = &[
     ("allow.token.introspection.without.audience.check", OFF),
     ("allow.userinfo.with.lightweight.access.token", OFF),
     ("authentication-flow-level-of-authentication", EMPTY),
-    ("backchannel.logout.revoke.offline.tokens", OFF),
     ("client.introspection.response.allow.jwt.claim.enabled", OFF),
     ("client.use.lightweight.access.token.enabled", OFF),
     ("client.secret.creation.time", &[]),
@@ -315,7 +314,6 @@ const CLIENT_ATTRIBUTES: Inert = &[
     ("external.token.idp", EMPTY),
     ("id.token.as.detached.signature", OFF),
     ("login_theme", EMPTY),
-    ("logout.confirmation.enabled", OFF),
     ("oauth2.jwt.authorization.grant.audience", EMPTY),
     ("oauth2.jwt.authorization.grant.enabled", OFF),
     ("oauth2.jwt.authorization.grant.idp", EMPTY),
@@ -719,6 +717,14 @@ mod tests {
         }));
         assert_eq!(client_unknown(&body), ["wrong"]);
         assert_eq!(client_without_effect(&body), ["attributes.login_theme"]);
+        let honored = object(json!({
+            "clientId": "app",
+            "attributes": {
+                "logout.confirmation.enabled": "true",
+                "backchannel.logout.revoke.offline.tokens": "true",
+            }
+        }));
+        assert!(client_without_effect(&honored).is_empty());
         let acting = object(json!({
             "clientId": "app",
             "attributes": {

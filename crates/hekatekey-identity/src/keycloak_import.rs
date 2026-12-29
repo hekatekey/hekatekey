@@ -2103,6 +2103,12 @@ fn plan_client(
         metadata.backchannel_logout_session_required =
             Some(client.attribute("backchannel.logout.session.required") != Some("false"));
     }
+    if let Some(value) = client.attribute("logout.confirmation.enabled") {
+        metadata.logout_confirmation_enabled = Some(value == "true");
+    }
+    if let Some(value) = client.attribute("backchannel.logout.revoke.offline.tokens") {
+        metadata.backchannel_logout_revoke_offline_tokens = Some(value == "true");
+    }
     if let Some(raw) = client.attribute("post.logout.redirect.uris") {
         let mut listed: Vec<String> = Vec::new();
         for uri in raw.split("##").filter(|u| !u.is_empty()) {

@@ -107,6 +107,11 @@ const FLAGS: &[(&str, &str)] = &[
         "backchannel.logout.session.required",
         "backchannel_logout_session_required",
     ),
+    (
+        "backchannel.logout.revoke.offline.tokens",
+        "backchannel_logout_revoke_offline_tokens",
+    ),
+    ("logout.confirmation.enabled", "logout_confirmation_enabled"),
     ("dpop.bound.access.tokens", "dpop_bound_access_tokens"),
     (
         "tls.client.certificate.bound.access.tokens",

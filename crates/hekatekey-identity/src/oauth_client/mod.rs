@@ -358,6 +358,15 @@ pub struct ClientMetadata {
     pub backchannel_logout_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backchannel_logout_session_required: Option<bool>,
+    /// Keycloak `backchannel.logout.revoke.offline.tokens`. When true, the
+    /// Logout Token carries `events.revoke_offline_access`. It does not
+    /// revoke offline refresh families on this server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backchannel_logout_revoke_offline_tokens: Option<bool>,
+    /// Keycloak `logout.confirmation.enabled`. When true, a valid
+    /// post-logout redirect is a continue link on the signed-out page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logout_confirmation_enabled: Option<bool>,
     /// OpenID Connect Front-Channel Logout §2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frontchannel_logout_uri: Option<String>,
@@ -690,7 +699,7 @@ impl ClientMetadata {
 }
 
 /// Every metadata member [`ClientMetadata`] understands.
-const KNOWN_MEMBERS: [&str; 58] = [
+const KNOWN_MEMBERS: [&str; 60] = [
     "redirect_uris",
     "token_endpoint_auth_method",
     "token_endpoint_auth_signing_alg",
@@ -731,6 +740,8 @@ const KNOWN_MEMBERS: [&str; 58] = [
     "post_logout_redirect_uris",
     "backchannel_logout_uri",
     "backchannel_logout_session_required",
+    "backchannel_logout_revoke_offline_tokens",
+    "logout_confirmation_enabled",
     "frontchannel_logout_uri",
     "frontchannel_logout_session_required",
     "dpop_bound_access_tokens",

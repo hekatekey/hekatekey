@@ -11,5 +11,6 @@
   <p class="ws-subtitle">{{ t["logout.done_help"] }}</p>
   {% endif %}
   {% if problem %}<div class="ws-alert" role="alert" id="logout-problem">{{ problem }}</div>{% endif %}
+  {% if continue %}<p class="ws-note"><a id="logout-continue" href="{{ continue }}">{{ t["logout.continue"] }}</a></p>{% endif %}
 </div>
 {% endblock %}
