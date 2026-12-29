@@ -16,14 +16,18 @@
 //!   request.
 //! - `resource` / `audience` (repeatable), `scope`, `requested_token_type`
 //!   (`...:access_token`; `...:id-jag` is recognized and refused for now).
-//!   On a realm, `...:refresh_token` is issued only when the client attribute
+//!   On a realm, `...:id_token` is issued for the holder's own access token:
+//!   the ID token is the `access_token` field, `token_type` is `N_A`, and
+//!   `issued_token_type` is the ID token type. `...:refresh_token` is issued
+//!   only when the client attribute
 //!   `standard.token.exchange.enableRefreshRequestedTokenType` is exactly
 //!   `SAME_SESSION`, `use.refresh.tokens` is on, and the subject is that
 //!   same client's live online session. The new refresh token is another
 //!   family of that session. It keeps the scopes, audiences and
 //!   authorization details of the token just issued, and the client
-//!   certificate when that token is bound to one. It does not outlive the
-//!   subject token.
+//!   certificate when that token is bound to one. A later refresh that names
+//!   a subset of those scopes issues only that subset. Neither token
+//!   outlives the subject token.
 //!
 //! # What gets issued
 //!
@@ -240,8 +244,12 @@ pub(crate) async fn grant(
         ));
     }
     // Outside a realm this stays the access-token exchange. Keycloak's
-    // refresh requested type is a realm client attribute.
-    if requested_type == RequestedTokenType::RefreshToken && crate::keycloak::current().is_none() {
+    // refresh and ID-token requested types are realm token exchange.
+    if matches!(
+        requested_type,
+        RequestedTokenType::RefreshToken | RequestedTokenType::IdToken
+    ) && crate::keycloak::current().is_none()
+    {
         return Err(refresh_type_unsupported());
     }
     let mut targets: Vec<String> = Vec::new();
@@ -370,7 +378,16 @@ pub(crate) async fn grant(
     }
 
     // A refresh token is another online family of this client's own live
-    // session. Checked before anything is minted. `id_token` stays refused.
+    // session. An ID token is only for that same holder. Checked before
+    // anything is minted.
+    if requested_type == RequestedTokenType::IdToken
+        && (!holder
+            || request.requested_actor.is_some()
+            || request.actor_token.is_some()
+            || subject.kind != TokenSubjectKind::User)
+    {
+        return Err(refresh_type_unsupported());
+    }
     let same_session = if requested_type == RequestedTokenType::RefreshToken {
         if !holder || request.requested_actor.is_some() || request.actor_token.is_some() {
             return Err(refresh_type_unsupported());
@@ -559,33 +576,47 @@ pub(crate) async fn grant(
     if let TokenClient::ApiKey(api_key) = &client {
         event = event.actor_client(api_key.client_id);
     }
-    let (refresh_token, issued_token_type) = match same_session {
-        Some(same) => {
-            let refresh = issue_same_session_refresh(
-                auth,
-                SameSessionRefreshInput {
-                    config: &config,
-                    client: &client,
-                    same: &same,
-                    issued: &claims,
-                    authorization_details: details.as_ref(),
-                    proof,
-                    x5t: client_x5t.as_deref(),
-                },
-            )
-            .await?;
-            (Some(refresh), token_type::REFRESH_TOKEN)
-        }
-        None => (None, token_type::ACCESS_TOKEN),
+    let exchanged_id = if requested_type == RequestedTokenType::IdToken {
+        Some(issue_exchanged_id_token(auth, &config, &client, &subject, &claims).await?)
+    } else {
+        None
     };
-    // After the refresh family exists, so a refusal does not record an
-    // exchange that the client never received.
+    let (refresh_token, issued_token_type) = if exchanged_id.is_some() {
+        (None, token_type::ID_TOKEN)
+    } else if let Some(same) = same_session {
+        let refresh = issue_same_session_refresh(
+            auth,
+            SameSessionRefreshInput {
+                config: &config,
+                client: &client,
+                same: &same,
+                issued: &claims,
+                authorization_details: details.as_ref(),
+                proof,
+                x5t: client_x5t.as_deref(),
+            },
+        )
+        .await?;
+        (Some(refresh), token_type::REFRESH_TOKEN)
+    } else {
+        (None, token_type::ACCESS_TOKEN)
+    };
+    // After the refresh family or the ID token exists, so a refusal does
+    // not record an exchange that the client never received.
     record(auth, event).await;
+    let (access_token, token_type, expires_in) = match exchanged_id {
+        Some(id) => (id.token, "N_A".to_string(), id.expires_in),
+        None => (
+            access_token,
+            token_type_of(&claims),
+            claims.exp - claims.iat,
+        ),
+    };
     Ok(crate::oauth::code_grant::token_response_with_details(
         TokenResponse {
             access_token,
-            token_type: token_type_of(&claims),
-            expires_in: claims.exp - claims.iat,
+            token_type,
+            expires_in,
             refresh_token,
             scope: claims.scope,
             issued_token_type: Some(issued_token_type.to_string()),
@@ -601,6 +632,125 @@ fn refresh_type_unsupported() -> OAuthError {
     OAuthError::invalid_request(
         "requested_token_type must be urn:ietf:params:oauth:token-type:access_token",
     )
+}
+
+struct ExchangedIdToken {
+    token: String,
+    expires_in: i64,
+}
+
+/// The ID token Keycloak returns for `requested_token_type` `...:id_token`.
+/// It takes the access token's expiry, so it does not outlive the subject,
+/// and it carries the scopes that access token was given.
+async fn issue_exchanged_id_token(
+    auth: &HekatekeyState,
+    config: &TokenConfig,
+    client: &TokenClient,
+    subject: &TokenFacts,
+    access: &AccessTokenClaims,
+) -> Result<ExchangedIdToken, OAuthError> {
+    let TokenClient::OAuth {
+        client: authenticated,
+        ..
+    } = client
+    else {
+        return Err(refresh_type_unsupported());
+    };
+    let realm = crate::keycloak::current().ok_or_else(refresh_type_unsupported)?;
+    let oauth_client = &authenticated.client;
+    let source =
+        crate::keycloak::claims::Source::load(&realm, &oauth_client.client_id, Some(subject.sub))
+            .await
+            .map_err(|e| OAuthError::server("the client's scopes and the user", e))?;
+    let settings = auth
+        .org_settings(subject.org_id)
+        .await
+        .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?;
+    let subjects = auth
+        .oauth
+        .subject_resolver()
+        .await
+        .map_err(|e| OAuthError::server("subject identifiers", e))?;
+    let published = crate::keycloak::client_ids::published(&oauth_client.client_id)
+        .await
+        .map_err(|e| OAuthError::server("client lookup", e))?;
+    let alg = crate::oauth::code_grant::id_token_algorithm(
+        authenticated.profile,
+        oauth_client,
+        config.settings.response_signing_algorithm,
+    );
+    let auth_time = access
+        .auth_time
+        .and_then(|stamp| chrono::DateTime::from_timestamp(stamp, 0))
+        .unwrap_or_else(Utc::now);
+    let mut extra = Map::new();
+    extra.insert("org_id".into(), Value::String(subject.org_id.to_string()));
+    if let Some(family) = subject.family_id {
+        extra.insert(GRANT_ID_CLAIM.into(), Value::String(family.to_string()));
+    }
+    let mut id_claims = hekatekey_identity::oidc::IdTokenClaims::new(
+        hekatekey_identity::oidc::IdTokenGrant {
+            issuer: config.issuer.clone(),
+            subject: subjects.subject_for(oauth_client, subject.sub),
+            client_id: published,
+            auth_time,
+            nonce: None,
+            acr: access.acr.clone(),
+            amr: access.amr.clone().unwrap_or_default(),
+            sid: access.sid.map(|id| id.to_string()),
+            access_token: None,
+            code: None,
+            alg,
+            ttl: settings.oauth.id_token_ttl,
+            extra,
+        },
+        Utc::now(),
+    );
+    if id_claims.exp > access.exp {
+        id_claims.exp = access.exp;
+    }
+    if id_claims.exp <= id_claims.iat {
+        return Err(refresh_type_unsupported());
+    }
+    let names = issued_scope_names(access);
+    let sign_in = hekatekey_identity::protocol_mapper::SignIn {
+        auth_time: access.auth_time,
+        acr: access.acr.clone(),
+        amr: access.amr.clone(),
+        session_id: access.sid.map(|id| id.to_string()),
+        ..hekatekey_identity::protocol_mapper::SignIn::default()
+    };
+    crate::keycloak::claims::enrich_id_token(
+        &realm,
+        (
+            &source,
+            crate::keycloak::claims::Scopes {
+                requested: &names,
+                granted: Some(&names),
+                issued: Some(&names),
+            },
+        ),
+        access.role,
+        sign_in,
+        &|name| name == "auth_time" && oauth_client.requires_auth_time(),
+        &mut id_claims,
+        alg,
+    )
+    .await
+    .map_err(|e| OAuthError::server("the ID token's claims", e))?;
+    let token = auth
+        .tokens
+        .sign(
+            alg,
+            Some(hekatekey_identity::oidc::ID_TOKEN_TYP),
+            &id_claims,
+        )
+        .await
+        .map_err(|e| OAuthError::server("signing the ID token", e))?;
+    Ok(ExchangedIdToken {
+        token,
+        expires_in: id_claims.exp - id_claims.iat,
+    })
 }
 
 /// The live online session a refresh token may be added to.
