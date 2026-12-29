@@ -48,6 +48,7 @@ use hekatekey_identity::keycloak_storage::{
     service_account_username, RoleClaims, TokenConfiguration, TokenScope,
 };
 use hekatekey_identity::oidc::{IdTokenClaims, OPENID_SCOPES, ORGANIZATIONS};
+use hekatekey_identity::parameterized_scope;
 use hekatekey_identity::protocol_mapper::{
     accepts_pairwise_sub, classify_organization_scope, evaluate, is_session_note, Mapped,
     OrganizationScopeForm, OrganizationScopeRefusal, ProtocolMapper, SignIn, Subject, Target,
@@ -172,18 +173,109 @@ pub(crate) async fn requested_scopes(
         name == "openid"
             || name == ORGANIZATIONS
             || api(name)
-            || configuration.scopes.iter().any(|scope| {
-                !scope.api && (scope.name == name || scope.organization_parameter(name).is_some())
-            })
+            || configuration
+                .scopes
+                .iter()
+                .any(|scope| !scope.api && scope.selects(name))
     };
     let unknown = asked.iter().find(|name| !known(name));
     Ok(Some(match unknown {
         Some(name) => Err(name.clone()),
-        None => match refused_organization_scope(&configuration, asked, &realm.name) {
+        None => match refused_organization_scope(&configuration, asked, &realm.name)
+            .or_else(|| refused_parameterized_scope(&configuration, asked))
+        {
             Some(name) => Err(name),
             None => Ok(configuration.with_defaults(asked)),
         },
     }))
+}
+
+/// A parameterized `name:value` the type rejects, or a second value of a
+/// scope that is not repeatable. Username existence is checked once the
+/// user has signed in.
+fn refused_parameterized_scope(
+    configuration: &TokenConfiguration,
+    asked: &[String],
+) -> Option<String> {
+    let scopes = configuration
+        .scopes
+        .iter()
+        .map(|scope| (scope.name.as_str(), &scope.attributes, scope.api));
+    parameterized_scope::refused(scopes, asked).map(str::to_string)
+}
+
+/// A username parameter that does not name another enabled member.
+/// Keycloak resolves the user when the session exists (`UsernameScopeType`).
+pub(crate) async fn refused_username_scope(
+    realm: &Realm,
+    client_id: &str,
+    asked: &[String],
+    user_id: Uuid,
+    login_with_email: bool,
+) -> Result<Option<String>, Error> {
+    let configuration = configuration(realm, client_id).await?;
+    for scope in configuration
+        .scopes
+        .iter()
+        .filter(|scope| !scope.api && parameterized_scope::is_username(&scope.attributes))
+    {
+        for token in asked {
+            if scope.replaces_its_name(token) {
+                let value = token
+                    .strip_prefix(&scope.name)
+                    .and_then(|rest| rest.strip_prefix(':'))
+                    .map(str::trim)
+                    .unwrap_or("");
+                let found = resolve_username(realm, value, login_with_email).await?;
+                let enabled = match found {
+                    Some(id) => member_enabled(realm, id).await?,
+                    None => false,
+                };
+                if !enabled || found == Some(user_id) {
+                    return Ok(Some(token.clone()));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn resolve_username(
+    realm: &Realm,
+    parameter: &str,
+    login_with_email: bool,
+) -> Result<Option<Uuid>, Error> {
+    use hekatekey_identity::scim::precis::user_name_key;
+    let Some(key) = user_name_key(parameter) else {
+        return Ok(None);
+    };
+    if let Some(id) = realm
+        .storage
+        .scim
+        .member_named(realm.org_id, &key, false)
+        .await?
+    {
+        return Ok(Some(id));
+    }
+    if login_with_email && parameter.contains('@') {
+        return realm
+            .storage
+            .scim
+            .member_named(realm.org_id, &key, true)
+            .await;
+    }
+    Ok(None)
+}
+
+async fn member_enabled(realm: &Realm, user_id: Uuid) -> Result<bool, Error> {
+    let (membership, access) = realm
+        .storage
+        .admin
+        .member_standing(realm.org_id, user_id)
+        .await?;
+    Ok(membership.is_some()
+        && access.user_disabled_at.is_none()
+        && access.membership_suspended_at.is_none())
 }
 
 /// An organization scope the request named in a way Keycloak refuses.
@@ -647,7 +739,7 @@ pub(crate) fn known_scopes(
                 .configuration
                 .scopes
                 .iter()
-                .any(|scope| scope.name == name || scope.organization_parameter(name).is_some())
+                .any(|scope| scope.selects(name))
         })
     };
     let known = |name: &str| OPENID_SCOPES.contains(&name) || api.allows(name) || of_client(name);

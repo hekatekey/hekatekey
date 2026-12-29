@@ -961,6 +961,25 @@ pub(crate) async fn advance(
         scopes.retain(|scope| offered.contains(scope));
     }
     flow.request.scopes = scopes.clone();
+    if let Some(realm) = crate::keycloak::current() {
+        let login_with_email = state.org_settings(org_id).await?.login_with_email_allowed;
+        if let Some(token) = crate::keycloak::claims::refused_username_scope(
+            &realm,
+            &flow.client.client_id,
+            &scopes,
+            identity.user_id,
+            login_with_email,
+        )
+        .await
+        .map_err(|e| crate::internal_error("a parameterized username", e))?
+        {
+            return Err(error(
+                flow,
+                "invalid_scope",
+                &format!("the scope `{token}` is not available to this client"),
+            ));
+        }
+    }
     // Under a FAPI profile every authorization is its own decision: the
     // user consents each time (FAPI 2.0 §5.3.2.2-13, an informed decision
     // per request), never on a remembered grant.

@@ -5,6 +5,7 @@ use serde_json::{json, Map, Value};
 use super::{mapper, Refusal};
 use crate::keycloak_storage::ClientScopeRow;
 use crate::oidc::ORGANIZATIONS;
+use crate::parameterized_scope;
 use crate::protocol_mapper::{ProtocolMapper, OPENID_CONNECT};
 
 /// A full ClientScopeRepresentation.
@@ -81,14 +82,10 @@ pub fn parse(
             )))
         }
     }
-    let parameterized = scope
-        .get("attributes")
-        .and_then(|attributes| attributes.get("is.parameterized.scope"))
-        .is_some_and(|v| v == "true" || v == true);
-    if parameterized {
-        return Err(Refusal::invalid(
-            "parameterized scopes (is.parameterized.scope) are not supported",
-        ));
+    if let Some(attributes) = scope.get("attributes").and_then(Value::as_object) {
+        if let Some(message) = parameterized_scope::refuse_definition(attributes) {
+            return Err(Refusal::invalid(message));
+        }
     }
     scope.remove("id");
     Ok((name, Value::Object(scope), mappers))
@@ -122,8 +119,23 @@ mod tests {
             json!({"name": "organizations"}),
             json!({"name": "a", "protocol": "saml"}),
             json!({"name": "a", "attributes": {"is.parameterized.scope": "true"}}),
+            json!({"name": "a", "attributes": {"is.parameterized.scope": "true", "parameterized.scope.type": "user-delegation"}}),
         ] {
             assert!(parse_json(scope.clone()).is_err(), "{scope}");
         }
+    }
+
+    #[test]
+    fn a_string_parameterized_scope_is_stored() {
+        let (name, stored) = parse_json(json!({
+            "name": "contract",
+            "attributes": {
+                "is.parameterized.scope": "true",
+                "parameterized.scope.type": "string"
+            }
+        }))
+        .unwrap();
+        assert_eq!(name, "contract");
+        assert_eq!(stored["attributes"]["parameterized.scope.type"], "string");
     }
 }

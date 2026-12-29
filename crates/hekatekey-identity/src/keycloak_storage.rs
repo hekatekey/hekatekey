@@ -268,6 +268,32 @@ mod organization_scope_tests {
             "reports:read"
         );
     }
+
+    #[test]
+    fn a_parameter_selects_an_optional_parameterized_scope() {
+        let mut contract = scope("contract", true, Vec::new());
+        contract
+            .attributes
+            .insert("is.parameterized.scope".into(), serde_json::json!("true"));
+        contract.attributes.insert(
+            "parameterized.scope.type".into(),
+            serde_json::json!("integer"),
+        );
+        let configuration = configuration(vec![contract]);
+        let requested = vec!["openid".into(), "contract:42".into(), "contract:7".into()];
+        let asked: Vec<&str> = configuration
+            .asked(&requested)
+            .map(|scope| scope.name.as_str())
+            .collect();
+        assert_eq!(asked, ["contract"]);
+        let applied: Vec<&TokenScope> = configuration.asked(&requested).collect();
+        assert_eq!(
+            configuration.scope_claim(&requested, &applied),
+            "contract:42 contract:7 openid"
+        );
+        let bare = vec!["contract".into()];
+        assert!(configuration.asked(&bare).next().is_none());
+    }
 }
 
 /// A built-in client scope a realm starts with, and whether it is one of
@@ -421,11 +447,38 @@ impl TokenScope {
     /// The value of `name:<value>` when this scope supports organizations
     /// and `value` is not empty. `*` is every organization the user belongs to.
     pub fn organization_parameter<'a>(&self, token: &'a str) -> Option<&'a str> {
-        if !self.supports_organizations() {
+        if !self.supports_organizations() || self.is_parameterized() {
             return None;
         }
         let value = token.strip_prefix(&self.name)?.strip_prefix(':')?;
         (!value.is_empty()).then_some(value)
+    }
+
+    /// `ClientScopeModel.isParameterizedScope`.
+    pub fn is_parameterized(&self) -> bool {
+        crate::parameterized_scope::flag(&self.attributes)
+    }
+
+    /// `name:value` replaces this scope's bare name in the token.
+    /// An API scope that merely contains `:` is not one of these.
+    pub fn replaces_its_name(&self, token: &str) -> bool {
+        if self.api {
+            return false;
+        }
+        if self.is_parameterized() {
+            return crate::parameterized_scope::accepts(&self.attributes, &self.name, token)
+                == Some(true);
+        }
+        self.organization_parameter(token).is_some()
+    }
+
+    /// Whether a request token selects this scope. A parameterized scope is
+    /// selected only by `name:value`, never by the bare name.
+    pub fn selects(&self, token: &str) -> bool {
+        if self.is_parameterized() {
+            return self.replaces_its_name(token);
+        }
+        token == self.name || self.organization_parameter(token).is_some()
     }
 }
 
@@ -461,12 +514,9 @@ impl TokenConfiguration {
     /// The scopes a request has: the default ones, and the optional ones
     /// `requested` names (`TokenManager.getRequestedClientScopes`).
     pub fn asked<'a>(&'a self, requested: &'a [String]) -> impl Iterator<Item = &'a TokenScope> {
-        self.scopes.iter().filter(|scope| {
-            !scope.optional
-                || requested.iter().any(|token| {
-                    token == &scope.name || scope.organization_parameter(token).is_some()
-                })
-        })
+        self.scopes
+            .iter()
+            .filter(|scope| !scope.optional || requested.iter().any(|token| scope.selects(token)))
     }
 
     /// Those of [`Self::asked`] a token of someone who holds `held` has. A
@@ -515,12 +565,10 @@ impl TokenConfiguration {
     /// The token's `scope`: what was requested, less the client scopes kept
     /// out of it, and the applied scopes that belong in it.
     pub fn scope_claim(&self, requested: &[String], applied: &[&TokenScope]) -> String {
-        // A parameterized organization scope (`name:*`, `name:<alias>`)
+        // `name:value` (a parameterized scope, or an organization scope)
         // replaces the bare name. An API scope that happens to contain `:`
         // is left as it was asked.
-        let parameter = |scope: &TokenScope, token: &str| {
-            !scope.api && scope.organization_parameter(token).is_some()
-        };
+        let parameter = |scope: &TokenScope, token: &str| scope.replaces_its_name(token);
         let mut names: Vec<&str> = requested
             .iter()
             .map(String::as_str)

@@ -20,6 +20,7 @@ use crate::oauth_client::{
     OAuthClient, TokenEndpointAuthMethod, GRANT_AUTHORIZATION_CODE, GRANT_CLIENT_CREDENTIALS,
     GRANT_PASSWORD, GRANT_REFRESH_TOKEN,
 };
+use crate::parameterized_scope;
 use crate::session_lifetimes::{ClientLifetimes, SessionLifetimes};
 use crate::storage::StoredClientPolicy;
 use crate::web_origin::is_origin;
@@ -221,6 +222,11 @@ pub fn given_scopes(
                 .ok_or_else(|| {
                     Refusal::invalid(format!("{key}: the realm has no client scope {name}"))
                 })?;
+            if !optional && parameterized_scope::stored(scope) {
+                return Err(Refusal::invalid(
+                    "Can't assign a Parameterized Scope to a Client as a Default Scope",
+                ));
+            }
             if !links.iter().any(|(id, _)| *id == scope.scope_id) {
                 links.push((scope.scope_id, optional));
             }
@@ -666,6 +672,17 @@ mod tests {
             Ok(Some(vec![(a, false), (b, true)]))
         );
         assert!(given(json!({ "defaultClientScopes": ["c"] })).is_err());
+        let mut parameterized = scope("p");
+        parameterized.representation = json!({
+            "attributes": {
+                "is.parameterized.scope": "true",
+                "parameterized.scope.type": "string"
+            }
+        });
+        let realm = [scope("a"), parameterized];
+        let given = |body: Value| given_scopes(body.as_object().unwrap(), &realm);
+        assert!(given(json!({ "defaultClientScopes": ["p"] })).is_err());
+        assert!(given(json!({ "optionalClientScopes": ["p"] })).is_ok());
     }
 
     #[test]

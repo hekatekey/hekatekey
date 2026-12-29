@@ -20,6 +20,7 @@ use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::client_scope;
 use hekatekey_identity::keycloak_representation::scope::{parse, representation, summary};
 use hekatekey_identity::keycloak_storage::{ClientScopeRow, KeycloakStore, MapperContainer};
+use hekatekey_identity::parameterized_scope;
 use hekatekey_identity::protocol_mapper::ProtocolMapper;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -300,6 +301,11 @@ async fn set_realm_default(
     let realm = admin.realm(state, realm).await?;
     admin.check_token_settings(true)?;
     let scope = find_or_404(state, &realm, id).await?;
+    if !optional && parameterized_scope::stored(&scope) {
+        return Err(KcError::bad_request(
+            "Can't assign a Parameterized Scope to a Client as a Default Scope",
+        ));
+    }
     settle_clients(state, &realm).await?;
     state
         .keycloak()
@@ -450,6 +456,11 @@ async fn link(
     admin.check_token_settings(true)?;
     let client = client_to_change(state, admin, &realm, &client).await?;
     let scope = find_or_404(state, &realm, &scope).await?;
+    if add && !optional && parameterized_scope::stored(&scope) {
+        return Err(KcError::bad_request(
+            "Can't assign a Parameterized Scope to a Client as a Default Scope",
+        ));
+    }
     // The client's current scopes (the realm's, the first time).
     state
         .keycloak()

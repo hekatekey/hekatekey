@@ -181,6 +181,7 @@ pub mod oauth_client;
 pub mod oidc;
 pub mod org_store;
 pub mod par;
+pub mod parameterized_scope;
 pub mod password_policy;
 pub mod password_reset;
 pub mod password_rules;
