@@ -246,6 +246,44 @@ pub async fn device_authorization(
     }
 }
 
+/// The client's device lifespan and polling interval, when each is an
+/// integer inside the realm's bounds (60 to 3600 seconds, every 1 to 60).
+/// A longer code, or a poll every 0 seconds, is ignored: the realm's stays.
+async fn client_device_seconds(
+    client: &OAuthClient,
+) -> Result<(Option<i64>, Option<i64>), OAuthError> {
+    let Some(realm) = crate::keycloak::current() else {
+        return Ok((None, None));
+    };
+    let extras = realm
+        .keycloak()
+        .client_extras(&client.client_id)
+        .await
+        .map_err(|e| OAuthError::server("the client's device lifetimes", e))?;
+    let attr = |name: &str| {
+        extras
+            .as_ref()
+            .and_then(|extras| extras.pointer(&format!("/attributes/{name}")))
+            .and_then(Value::as_str)
+    };
+    Ok((
+        bounded_seconds(attr("oauth2.device.code.lifespan"), 60, 3600),
+        bounded_seconds(attr("oauth2.device.polling.interval"), 1, 60),
+    ))
+}
+
+/// `raw` as a whole integer from `min` to `max`, after trimming.
+/// Blank or anything else is none.
+fn bounded_seconds(raw: Option<&str>, min: i64, max: i64) -> Option<i64> {
+    let text = raw?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    text.parse::<i64>()
+        .ok()
+        .filter(|seconds| (min..=max).contains(seconds))
+}
+
 async fn authorize_device(
     state: &HekatekeyState,
     headers: &HeaderMap,
@@ -304,14 +342,17 @@ async fn authorize_device(
             Some(Value::Array(entries))
         }
     };
-    // How long, and how often it may ask: its organization's.
+    // How long, and how often it may ask: the realm's, unless the client
+    // names an integer inside the same bounds.
     let grants = &settings_of(state, client.org_id)
         .await
         .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?
         .grants;
+    let (lifespan, polling) = client_device_seconds(client).await?;
     let device_code = generate_device_code();
-    let expires_at = Utc::now() + grants.device_code_ttl;
-    let interval = grants.device_interval;
+    let expires_at =
+        Utc::now() + lifespan.map_or(grants.device_code_ttl, chrono::Duration::seconds);
+    let interval = polling.unwrap_or(grants.device_interval);
     let mut user_code = String::new();
     let mut stored = false;
     for _ in 0..5 {

@@ -320,8 +320,6 @@ const CLIENT_ATTRIBUTES: Inert = &[
     ("id.token.as.detached.signature", OFF),
     ("login_theme", EMPTY),
     ("logout.confirmation.enabled", OFF),
-    ("oauth2.device.code.lifespan", EMPTY),
-    ("oauth2.device.polling.interval", EMPTY),
     ("oauth2.jwt.authorization.grant.audience", EMPTY),
     ("oauth2.jwt.authorization.grant.enabled", OFF),
     ("oauth2.jwt.authorization.grant.idp", EMPTY),
