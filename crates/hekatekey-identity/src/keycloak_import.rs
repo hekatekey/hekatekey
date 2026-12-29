@@ -596,6 +596,13 @@ pub struct PlannedClient {
     /// Whether [`Self::secret`] was generated because the export masked
     /// Keycloak's.
     pub secret_generated: bool,
+    /// Plaintext `client.secret.rotated`, hashed before the row is written.
+    /// `None` when the export has none, or only a mask.
+    pub rotated_secret: Option<String>,
+    /// The export masked `client.secret.rotated`. On update the stored hash
+    /// stays, and so does a creation or expiration time this metadata omits.
+    /// On create a mask stores nothing.
+    pub rotated_secret_masked: bool,
     /// [`Self::secret`] made ready before the import.
     pub issued: Option<IssuedSecret>,
     /// Consent, PKCE, its lifetimes, and its CORS origins besides the
@@ -686,6 +693,23 @@ impl std::fmt::Debug for PlannedClient {
             .field("keycloak_client_id", &self.keycloak_client_id)
             .field("client_id", &self.client_id)
             .finish_non_exhaustive()
+    }
+}
+
+/// A re-import whose `client.secret.rotated` is only a mask keeps the hash
+/// already stored, and any creation or expiration time the new metadata left
+/// out. The caller sets a new plaintext hash before this runs.
+pub fn keep_masked_rotated_secret(metadata: &mut ClientMetadata, stored: &ClientMetadata) {
+    if metadata.secret_rotated_hash.is_none() {
+        metadata
+            .secret_rotated_hash
+            .clone_from(&stored.secret_rotated_hash);
+    }
+    if metadata.secret_rotated_creation_time.is_none() {
+        metadata.secret_rotated_creation_time = stored.secret_rotated_creation_time;
+    }
+    if metadata.secret_rotated_expiration_time.is_none() {
+        metadata.secret_rotated_expiration_time = stored.secret_rotated_expiration_time;
     }
 }
 
@@ -1574,6 +1598,29 @@ fn is_masked(secret: &str) -> bool {
     !secret.is_empty() && secret.chars().all(|c| c == '*')
 }
 
+/// Epoch seconds from a client attribute. A non-integer is reported and left
+/// in the extras. Zero counts as set: a rotated secret with creation time 0
+/// is still tried.
+fn rotated_epoch(
+    client: &ClientExport,
+    name: &str,
+    subject: &str,
+    report: &mut Report,
+) -> Option<i64> {
+    let raw = client.attribute(name)?;
+    match raw.parse::<i64>() {
+        Ok(seconds) => Some(seconds),
+        Err(_) => {
+            report.push(
+                Severity::Changed,
+                subject,
+                format!("{name} ({raw:?}) is not epoch seconds and was not imported"),
+            );
+            None
+        }
+    }
+}
+
 fn resolve_uri(client: &ClientExport, raw: &str) -> Result<String, String> {
     if raw.starts_with('/') {
         match client.root_url.as_deref() {
@@ -2158,6 +2205,28 @@ fn plan_client(
             ),
         }
     }
+    // Hashed by the store before the transaction. A mask keeps the stored
+    // hash on update; absent or empty clears it, because the metadata is
+    // replaced whole. The plaintext is removed below so it is not an extra.
+    let mut rotated_secret = None;
+    let mut rotated_secret_masked = false;
+    match client.attribute("client.secret.rotated") {
+        Some(value) if is_masked(value) => rotated_secret_masked = true,
+        Some(value) => rotated_secret = Some(value.to_string()),
+        None => {}
+    }
+    metadata.secret_rotated_creation_time = rotated_epoch(
+        client,
+        "client.secret.rotated.creation.time",
+        &subject,
+        report,
+    );
+    metadata.secret_rotated_expiration_time = rotated_epoch(
+        client,
+        "client.secret.rotated.expiration.time",
+        &subject,
+        report,
+    );
     if let Some(raw) = client.attribute("post.logout.redirect.uris") {
         let mut listed: Vec<String> = Vec::new();
         for uri in raw.split("##").filter(|u| !u.is_empty()) {
@@ -2259,6 +2328,7 @@ fn plan_client(
     body.insert("fullScopeAllowed".into(), full.into());
     let mut attributes: Map<String, Value> = client.attributes.clone().into_iter().collect();
     attributes.remove("token.endpoint.auth.signing.max.exp");
+    attributes.remove("client.secret.rotated");
     let extras = kept_fields(&body, attributes, &metadata.to_json(), Map::new());
     Some(PlannedClient {
         keycloak_client_id: client.client_id.clone(),
@@ -2266,6 +2336,8 @@ fn plan_client(
         metadata,
         secret,
         secret_generated,
+        rotated_secret,
+        rotated_secret_masked,
         issued: None,
         policy: StoredClientPolicy {
             first_party: !client.consent_required,

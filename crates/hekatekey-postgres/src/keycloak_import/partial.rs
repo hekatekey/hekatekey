@@ -74,7 +74,7 @@ async fn write(
     policy: &RegistrationPolicy,
     run: &ImportRun,
     there: &There,
-    hashes: &BTreeMap<String, String>,
+    hashes: &ImportedSecrets,
     ended: &mut Ended,
     summary: &mut ImportSummary,
 ) -> Result<(), Error> {

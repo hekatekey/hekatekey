@@ -289,6 +289,8 @@ async fn client(
         metadata,
         secret: None,
         secret_generated: false,
+        rotated_secret: None,
+        rotated_secret_masked: false,
         issued,
         policy: new.parts.policy,
         extras: new.parts.extras,

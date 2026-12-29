@@ -33,9 +33,9 @@ use hekatekey_identity::keycloak_admin_roles::{
 };
 use hekatekey_identity::keycloak_contents::{NewScope, ScopeNames};
 use hekatekey_identity::keycloak_import::{
-    seal_client_secret_jwt, AdminGrant, Finding, GeneratedSecret, ImportPlan, ImportRun,
-    ImportSummary, ImportedClientSecret, NewRealm, PlannedClient, PlannedSamlClient,
-    PlannedServiceAccount, PlannedUser, Severity, TotpSeeds,
+    keep_masked_rotated_secret, seal_client_secret_jwt, AdminGrant, Finding, GeneratedSecret,
+    ImportPlan, ImportRun, ImportSummary, ImportedClientSecret, NewRealm, PlannedClient,
+    PlannedSamlClient, PlannedServiceAccount, PlannedUser, Severity, TotpSeeds,
 };
 use hekatekey_identity::keycloak_representation::scope_mapping::ScopeOwner;
 use hekatekey_identity::keycloak_storage::{
@@ -43,8 +43,8 @@ use hekatekey_identity::keycloak_storage::{
 };
 use hekatekey_identity::ldap::store::Link;
 use hekatekey_identity::oauth_client::{
-    client_subject_uuid, validate_metadata, ClientSource, NewOAuthClient, RegistrationPolicy,
-    GRANT_CLIENT_CREDENTIALS,
+    client_subject_uuid, validate_metadata, ClientMetadata, ClientSource, NewOAuthClient,
+    RegistrationPolicy, GRANT_CLIENT_CREDENTIALS,
 };
 use hekatekey_identity::oidc::OPENID_SCOPES;
 use hekatekey_identity::saml::keycloak_key::ExportedKey;
@@ -619,19 +619,36 @@ fn refused(mut summary: ImportSummary, subject: &str, message: &str) -> ImportSu
     summary
 }
 
-/// The hash of every secret that has none yet, by Keycloak `clientId`.
-async fn secret_hashes(plan: &ImportPlan) -> Result<BTreeMap<String, String>, Error> {
-    let secrets: Vec<(String, String)> = plan
-        .clients
-        .iter()
-        .filter(|client| client.issued.is_none())
-        .filter_map(|client| Some((client.keycloak_client_id.clone(), client.secret.clone()?)))
-        .collect();
+/// Hashes of secrets that still need one, by Keycloak `clientId`. A hash is
+/// slow on purpose, so both are made before the transaction.
+struct ImportedSecrets {
+    current: BTreeMap<String, String>,
+    rotated: BTreeMap<String, String>,
+}
+
+async fn secret_hashes(plan: &ImportPlan) -> Result<ImportedSecrets, Error> {
+    let mut current = Vec::new();
+    let mut rotated = Vec::new();
+    for client in &plan.clients {
+        if client.issued.is_none() {
+            if let Some(secret) = client.secret.clone() {
+                current.push((client.keycloak_client_id.clone(), secret));
+            }
+        }
+        if let Some(secret) = client.rotated_secret.clone() {
+            rotated.push((client.keycloak_client_id.clone(), secret));
+        }
+    }
     let hashed = tokio::task::spawn_blocking(move || {
-        secrets
+        let current = current
             .into_iter()
             .map(|(client, secret)| Ok((client, hash_client_secret(&secret)?)))
-            .collect()
+            .collect::<Result<BTreeMap<_, _>, Error>>()?;
+        let rotated = rotated
+            .into_iter()
+            .map(|(client, secret)| Ok((client, hash_client_secret(&secret)?)))
+            .collect::<Result<BTreeMap<_, _>, Error>>()?;
+        Ok(ImportedSecrets { current, rotated })
     });
     hashed.await.map_err(|e| Error::Internal(e.to_string()))?
 }
@@ -980,11 +997,11 @@ async fn write_client(
     client: &PlannedClient,
     policy: &RegistrationPolicy,
     run: &ImportRun,
-    hashes: &BTreeMap<String, String>,
+    hashes: &ImportedSecrets,
     summary: &mut ImportSummary,
 ) -> Result<Option<String>, Error> {
     let created_by = run.new_realm.as_ref().and_then(|new| new.created_by);
-    let secret_hash = hashes.get(&client.keycloak_client_id);
+    let secret_hash = hashes.current.get(&client.keycloak_client_id);
     // A client the realm already has under this clientId (created through
     // the Admin API, or by an earlier import) keeps its Hekatekey id.
     let client_id =
@@ -1019,7 +1036,7 @@ async fn write_client(
         ImportedClientSecret::Sealed(sealed) => Some(sealed),
         ImportedClientSecret::Ready => None,
     };
-    let metadata = match validate_metadata(client.metadata.clone(), policy) {
+    let mut metadata = match validate_metadata(client.metadata.clone(), policy) {
         Ok(metadata) => metadata,
         Err(e) => {
             finding(
@@ -1031,6 +1048,9 @@ async fn write_client(
             return Ok(None);
         }
     };
+    if let Some(hash) = hashes.rotated.get(&client.keycloak_client_id) {
+        metadata.secret_rotated_hash = Some(hash.clone());
+    }
     let asked: Vec<&str> = client
         .metadata
         .scope
@@ -1082,6 +1102,18 @@ async fn write_client(
                     NEEDS_CONFIDENTIAL.to_string(),
                 );
                 return Ok(None);
+            }
+            if client.rotated_secret_masked {
+                let stored: Option<Json<ClientMetadata>> = sqlx::query_scalar(
+                    "SELECT metadata FROM hekatekey_oauth_clients WHERE client_id = $1",
+                )
+                .bind(&client_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(db_err)?;
+                if let Some(Json(stored)) = stored {
+                    keep_masked_rotated_secret(&mut metadata, &stored);
+                }
             }
             sqlx::query(
                 "UPDATE hekatekey_oauth_clients SET metadata = $2, updated_at = now() WHERE client_id = $1",

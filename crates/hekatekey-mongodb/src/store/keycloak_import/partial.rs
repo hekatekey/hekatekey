@@ -25,7 +25,7 @@ use super::{
     planned_or_raced, relied_on_elsewhere_in_tx, secret_hashes, stands_in_the_way, too_large,
     write_client, write_client_claims, write_groups, write_order, write_role_composites,
     write_roles, write_saml_client, write_service_account, write_user, ClientsAndRoles, Ended,
-    RoleIds, ServiceAccountCtx, UserWriteCtx, IN_BATCH,
+    ImportedSecrets, RoleIds, ServiceAccountCtx, UserWriteCtx, IN_BATCH,
 };
 use crate::db::Db;
 use crate::plan::Applied;
@@ -156,7 +156,7 @@ async fn plan_partial(
     policy: &RegistrationPolicy,
     run: &ImportRun,
     partial: &PartialRun,
-    hashes: &BTreeMap<String, String>,
+    hashes: &ImportedSecrets,
     replaced: &mut Leftovers,
 ) -> Result<ImportSummary, TxError> {
     let org_id = partial.org_id;
@@ -203,7 +203,7 @@ struct PartialWriteCtx<'a> {
     policy: &'a RegistrationPolicy,
     run: &'a ImportRun,
     there: &'a There,
-    hashes: &'a BTreeMap<String, String>,
+    hashes: &'a ImportedSecrets,
     ended: &'a mut Ended,
     summary: &'a mut ImportSummary,
 }
