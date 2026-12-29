@@ -243,6 +243,11 @@ async fn signed_logout_token(
         Utc::now(),
         settings.logout_token_ttl,
     );
+    // Keycloak includes sid unless the client set this attribute to false.
+    // sub stays, so the token still names the person.
+    if client.metadata.backchannel_logout_session_required == Some(false) {
+        claims.sid = None;
+    }
     if client.metadata.backchannel_logout_revoke_offline_tokens == Some(true) {
         // Keycloak puts this on the Logout Token. It does not revoke
         // offline families here; that stays the deployment policy.

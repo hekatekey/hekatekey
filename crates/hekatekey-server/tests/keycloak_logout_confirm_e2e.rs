@@ -3,7 +3,8 @@
 //! a continue link and does not redirect. `false` still redirects.
 //! `backchannel.logout.revoke.offline.tokens` true adds
 //! `revoke_offline_access` to the Logout Token. It does not revoke local
-//! offline families. The token still carries `sid`.
+//! offline families. The token still carries `sid` unless
+//! `backchannel.logout.session.required` is false.
 //! Skipped without `HEKATEKEY_TEST_DATABASE_URL`.
 
 use hekatekey_server::testing::oidc::{verify_with_jwks, Browser, PASSWORD};
