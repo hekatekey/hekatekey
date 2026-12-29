@@ -12252,6 +12252,7 @@
               "require_request_uri_registration",
               "require_signed_request_object",
               "authorization_grant_profiles_supported",
+              "prompt_values_supported",
               "display_values_supported",
               "claim_types_supported",
               "claims_supported",
@@ -12395,6 +12396,13 @@
               "organization_parameter_supported": {
                 "type": "boolean",
                 "description": "Vendor extension: the authorization endpoint accepts\n`organization=<id or slug>` (see docs/integration.md)."
+              },
+              "prompt_values_supported": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "OpenID Connect Discovery. Keycloak's default is `none`, `login`,\n`consent` (`OIDCWellKnownProvider.getPromptValuesSupported`). It\nadds `create` only when the realm allows registration. Registration\nis not offered, so `create` stays off this list."
               },
               "protected_resources": {
                 "type": "array",
