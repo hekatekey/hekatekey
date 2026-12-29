@@ -1334,7 +1334,7 @@ async fn write_client(
                 summary,
                 Severity::Skipped,
                 subject,
-                "client-secret-jwt needs --unseal-passphrase-file: without the sealed secret \
+                "client-secret-jwt needs the unseal passphrase: without the sealed secret \
                  the client cannot authenticate"
                     .to_string(),
             );
@@ -1428,6 +1428,9 @@ async fn write_client(
                 let stored = tx
                     .find(OAUTH_CLIENT_SECRETS, doc! { "_id": &client_id })
                     .await?;
+                let has_seal = stored.as_ref().is_some_and(|stored| {
+                    stored.get("sealed").and_then(Bson::as_document).is_some()
+                });
                 let stored_hash = stored.map(|s| s.text("secret_hash")).transpose()?;
                 if !is_secret_of(secret, stored_hash).await? {
                     if let Some(hash) = secret_hash {
@@ -1443,10 +1446,22 @@ async fn write_client(
                             },
                         )
                         .await?;
-                        let sdoc = oauth_client::secret_document(&client_id, hash, None, next_rev);
+                        let sdoc = oauth_client::secret_document(
+                            &client_id,
+                            hash,
+                            sealed_now.as_ref(),
+                            next_rev,
+                        );
                         tx.put(OAUTH_CLIENT_SECRETS, client_id.as_str(), sdoc)
                             .await?;
                     }
+                } else if let Some(sealed) = sealed_now.as_ref().filter(|_| !has_seal) {
+                    tx.update(
+                        OAUTH_CLIENT_SECRETS,
+                        client_id.as_str(),
+                        doc! { "$set": { "sealed": super::signing_key::sealed_document(sealed) } },
+                    )
+                    .await?;
                 }
             } else if client.secret_generated {
                 finding(
@@ -1455,6 +1470,24 @@ async fn write_client(
                     subject.clone(),
                     "already imported: its Hekatekey secret is kept".to_string(),
                 );
+                if sealed_now.is_some() {
+                    let stored = tx
+                        .find(OAUTH_CLIENT_SECRETS, doc! { "_id": &client_id })
+                        .await?;
+                    let has_seal = stored.as_ref().is_some_and(|stored| {
+                        stored.get("sealed").and_then(Bson::as_document).is_some()
+                    });
+                    if !has_seal {
+                        finding(
+                            summary,
+                            Severity::Info,
+                            subject.clone(),
+                            "client-secret-jwt keeps that secret, and the export has no readable \
+                             secret to seal, so an assertion cannot be checked"
+                                .to_string(),
+                        );
+                    }
+                }
             }
             summary.clients_updated += 1;
         }

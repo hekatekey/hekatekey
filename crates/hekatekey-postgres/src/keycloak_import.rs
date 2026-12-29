@@ -1010,7 +1010,7 @@ async fn write_client(
                 summary,
                 Severity::Skipped,
                 subject,
-                "client-secret-jwt needs --unseal-passphrase-file: without the sealed secret \
+                "client-secret-jwt needs the unseal passphrase: without the sealed secret \
                  the client cannot authenticate"
                     .to_string(),
             );
@@ -1103,7 +1103,23 @@ async fn write_client(
                 .fetch_optional(&mut **tx)
                 .await
                 .map_err(db_err)?;
-                if !stored.is_some_and(|h| verify_client_secret_hash(secret, &h)) {
+                let has_seal: bool = sqlx::query_scalar(
+                    "SELECT sealed_kek_id IS NOT NULL FROM hekatekey_oauth_client_secrets \
+                     WHERE client_id = $1",
+                )
+                .bind(&client_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(db_err)?
+                .unwrap_or(false);
+                let same = stored.is_some_and(|h| verify_client_secret_hash(secret, &h));
+                let seal = sealed_now.as_ref();
+                if seal.is_some() && (!same || !has_seal) {
+                    if let Some(hash) = secret_hash {
+                        crate::oauth_client_store::upsert_secret_in(tx, &client_id, hash, seal)
+                            .await?;
+                    }
+                } else if !same {
                     sqlx::query(
                         "INSERT INTO hekatekey_oauth_client_secrets (client_id, secret_hash) VALUES ($1, $2) \
                          ON CONFLICT (client_id) DO UPDATE SET secret_hash = EXCLUDED.secret_hash, \
@@ -1122,6 +1138,27 @@ async fn write_client(
                     subject.clone(),
                     "already imported: its Hekatekey secret is kept".to_string(),
                 );
+                if sealed_now.is_some() {
+                    let has_seal: bool = sqlx::query_scalar(
+                        "SELECT sealed_kek_id IS NOT NULL FROM hekatekey_oauth_client_secrets \
+                         WHERE client_id = $1",
+                    )
+                    .bind(&client_id)
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(db_err)?
+                    .unwrap_or(false);
+                    if !has_seal {
+                        finding(
+                            summary,
+                            Severity::Info,
+                            subject.clone(),
+                            "client-secret-jwt keeps that secret, and the export has no readable \
+                             secret to seal, so an assertion cannot be checked"
+                                .to_string(),
+                        );
+                    }
+                }
             }
             summary.clients_updated += 1;
         }

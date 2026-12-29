@@ -170,6 +170,39 @@ pub(crate) async fn insert_in(
     Ok(())
 }
 
+/// Insert or replace the secret of `client_id`, including its seal, inside
+/// the caller's transaction. A client-secret-jwt re-import uses this so a
+/// rotated secret and a first seal of an existing secret are the one the
+/// token endpoint opens.
+pub(crate) async fn upsert_secret_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    client_id: &str,
+    hash: &str,
+    sealed: Option<&SealedPrivateKey>,
+) -> Result<(), Error> {
+    let (kek, dek, dek_nonce, ciphertext, nonce) = sealed_columns(sealed);
+    sqlx::query(
+        "INSERT INTO hekatekey_oauth_client_secrets (client_id, secret_hash, sealed_kek_id, \
+         sealed_wrapped_dek, sealed_dek_nonce, sealed_ciphertext, sealed_nonce) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+         ON CONFLICT (client_id) DO UPDATE SET secret_hash = EXCLUDED.secret_hash, \
+         sealed_kek_id = EXCLUDED.sealed_kek_id, sealed_wrapped_dek = EXCLUDED.sealed_wrapped_dek, \
+         sealed_dek_nonce = EXCLUDED.sealed_dek_nonce, sealed_ciphertext = EXCLUDED.sealed_ciphertext, \
+         sealed_nonce = EXCLUDED.sealed_nonce, rotated_at = now()",
+    )
+    .bind(client_id)
+    .bind(hash)
+    .bind(kek)
+    .bind(dek)
+    .bind(dek_nonce)
+    .bind(ciphertext)
+    .bind(nonce)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
 impl PgOAuthClientStore {
     /// [`OAuthClientStore::get`] and [`OAuthClientStore::secret_hash`] in
     /// one statement — what authenticating a client by its secret reads.
