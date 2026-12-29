@@ -262,6 +262,12 @@ pub fn attributes_of(metadata: &Map<String, Value>) -> Map<String, Value> {
         set(JWKS_STRING, &jwks.to_string());
         set(USE_JWKS_STRING, "true");
     }
+    if let Some(pem) = metadata
+        .get("jwt_credential_certificate")
+        .and_then(Value::as_str)
+    {
+        set("jwt.credential.certificate", pem);
+    }
     // Without the attribute Keycloak allows the redirect URIs; `-` is none.
     let redirects = strings(metadata.get("redirect_uris"));
     let post_logout = strings(metadata.get("post_logout_redirect_uris"));
@@ -370,6 +376,14 @@ pub fn apply_attributes(
         .transpose()?;
     put(metadata, "jwks_uri", url.map(Value::from));
     put(metadata, "jwks", keys);
+    // Keycloak uses this only when neither JWKS source above is in force.
+    // The key itself is read at authentication, not copied into `jwks`.
+    let certificate = text(attributes, "jwt.credential.certificate");
+    put(
+        metadata,
+        "jwt_credential_certificate",
+        certificate.map(Value::from),
+    );
 
     if text(attributes, "x509.allow.regex.pattern.comparison") == Some("true") {
         return Err(
@@ -473,6 +487,22 @@ mod tests {
             let got = metadata.get("post_logout_redirect_uris").cloned();
             assert_eq!(got.unwrap_or(Value::Null), expected, "{value:?}");
         }
+    }
+
+    #[test]
+    fn a_certificate_attribute_is_stored_and_read_back() {
+        let pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----";
+        let attributes = map(json!({ "jwt.credential.certificate": pem }));
+        let mut metadata = base();
+        apply_attributes(&attributes, false, &mut metadata).unwrap();
+        assert_eq!(metadata["jwt_credential_certificate"], json!(pem));
+        assert_eq!(
+            attributes_of(&metadata)["jwt.credential.certificate"],
+            json!(pem)
+        );
+        let before = metadata.clone();
+        apply_attributes(&attributes_of(&metadata), false, &mut metadata).unwrap();
+        assert_eq!(metadata, before);
     }
 
     #[test]

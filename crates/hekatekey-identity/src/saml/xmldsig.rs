@@ -19,7 +19,7 @@ use aws_lc_rs::signature::{
     EcdsaKeyPair, KeyPair as _, RsaKeyPair, UnparsedPublicKey, ECDSA_P256_SHA256_FIXED,
     ECDSA_P256_SHA256_FIXED_SIGNING, RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256,
 };
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use chrono::{DateTime, Datelike as _, Duration, Utc};
 use roxmltree::Node;
@@ -247,6 +247,62 @@ impl X509PublicKey {
             )),
         }
     }
+}
+
+/// A public JWK for the certificate's key: RSA or P-256, `use: sig`, and
+/// no `alg` or `kid`. The assertion's header chooses the algorithm. A
+/// header without `kid` matches this only key.
+pub fn jwk_from_certificate_pem(pem: &str) -> Result<serde_json::Value, SamlError> {
+    let der = parse_x509_cert_der(pem)?;
+    let key = extract_public_key_from_der(&der)?;
+    let cert = x509_cert::Certificate::from_der(&der)
+        .map_err(|e| SamlError::InvalidCertificate(format!("malformed X.509 DER: {e}")))?;
+    let raw = cert
+        .tbs_certificate
+        .subject_public_key_info
+        .subject_public_key
+        .raw_bytes();
+    match key {
+        X509PublicKey::Rsa(_) => rsa_jwk(raw),
+        X509PublicKey::EcP256(point) => Ok(serde_json::json!({
+            "kty": "EC",
+            "crv": "P-256",
+            "x": b64url(&point[1..33]),
+            "y": b64url(&point[33..65]),
+            "use": "sig",
+        })),
+    }
+}
+
+fn b64url(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Unsigned big-endian, without the leading zeros ASN.1 adds for the sign bit.
+fn unsigned(bytes: &[u8]) -> &[u8] {
+    let start = bytes.iter().position(|byte| *byte != 0).unwrap_or(0);
+    if start >= bytes.len() {
+        &bytes[bytes.len().saturating_sub(1)..]
+    } else {
+        &bytes[start..]
+    }
+}
+
+fn rsa_jwk(raw: &[u8]) -> Result<serde_json::Value, SamlError> {
+    let seq =
+        x509_cert::der::asn1::SequenceOf::<x509_cert::der::asn1::UintRef<'_>, 2>::from_der(raw)
+            .map_err(|e| SamlError::InvalidCertificate(format!("malformed RSA public key: {e}")))?;
+    let (Some(modulus), Some(exponent)) = (seq.get(0), seq.get(1)) else {
+        return Err(SamlError::InvalidCertificate(
+            "incomplete RSA public key in certificate".into(),
+        ));
+    };
+    Ok(serde_json::json!({
+        "kty": "RSA",
+        "n": b64url(unsigned(modulus.as_bytes())),
+        "e": b64url(unsigned(exponent.as_bytes())),
+        "use": "sig",
+    }))
 }
 
 /// An in-process XMLDSig signer backed by `aws-lc-rs`, paired with its X.509 certificate.
@@ -728,4 +784,37 @@ fn extract_inclusive_prefixes(parent: Node<'_, '_>) -> Result<Vec<String>, SamlE
 fn decode_xml_base64(raw: &str) -> Result<Vec<u8>, base64::DecodeError> {
     let clean: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
     STANDARD.decode(&clean)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jose::{
+        parse_public_jwk_set, test_rsa_pkcs8, CompactJws, JwsAlgorithm, JwsSigningKey,
+        VerificationKeys,
+    };
+    use crate::signing_key::SigningAlgorithm;
+
+    #[test]
+    fn a_certificate_jwk_verifies_the_key_inside_it() {
+        let pkcs8 = test_rsa_pkcs8();
+        let pem = build_self_signed_cert(
+            &pkcs8,
+            SigningAlgorithm::Rs256,
+            "web",
+            chrono::Utc::now(),
+            "web",
+        )
+        .unwrap();
+        let jwk = jwk_from_certificate_pem(&pem).unwrap();
+        let set = parse_public_jwk_set(&serde_json::json!({ "keys": [jwk] })).unwrap();
+        let key = JwsSigningKey::rsa_from_pkcs8(JwsAlgorithm::Rs256, &pkcs8).unwrap();
+        let token = key
+            .sign(&serde_json::json!({}), &serde_json::json!({ "ok": true }))
+            .unwrap();
+        let jws = CompactJws::parse(&token).unwrap();
+        assert!(jws
+            .verify(VerificationKeys::Public(&set), &[JwsAlgorithm::Rs256])
+            .is_ok());
+    }
 }

@@ -1888,15 +1888,20 @@ fn plan_client(
                         .map(serde_json::from_str::<Value>)
                     {
                         Some(Ok(jwks)) => metadata.jwks = Some(jwks),
-                        _ => {
-                            report.push(
-                                Severity::Skipped,
-                                subject,
-                                "signed-JWT authentication with a certificate attribute only: \
-                                 register its JWKS in Hekatekey",
-                            );
-                            return None;
-                        }
+                        _ => match client.attribute("jwt.credential.certificate") {
+                            Some(pem) if crate::saml::jwk_from_certificate_pem(pem).is_ok() => {
+                                metadata.jwt_credential_certificate = Some(pem.to_string());
+                            }
+                            _ => {
+                                report.push(
+                                    Severity::Skipped,
+                                    subject,
+                                    "signed-JWT authentication needs a JWKS or \
+                                     jwt.credential.certificate",
+                                );
+                                return None;
+                            }
+                        },
                     },
                 }
             }

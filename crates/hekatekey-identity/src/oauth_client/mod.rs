@@ -301,6 +301,10 @@ pub struct ClientMetadata {
     pub jwks_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwks: Option<Value>,
+    /// PEM X.509 certificate that is the `private_key_jwt` key when `jwks`
+    /// and `jwks_uri` are absent (Keycloak `jwt.credential.certificate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwt_credential_certificate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub software_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -708,7 +712,7 @@ impl ClientMetadata {
 }
 
 /// Every metadata member [`ClientMetadata`] understands.
-const KNOWN_MEMBERS: [&str; 62] = [
+const KNOWN_MEMBERS: [&str; 63] = [
     "redirect_uris",
     "token_endpoint_auth_method",
     "token_endpoint_auth_signing_alg",
@@ -724,6 +728,7 @@ const KNOWN_MEMBERS: [&str; 62] = [
     "policy_uri",
     "jwks_uri",
     "jwks",
+    "jwt_credential_certificate",
     "software_id",
     "software_version",
     "software_statement",

@@ -108,6 +108,15 @@ impl OAuthClient {
             .and_then(|jwks| parse_public_jwk_set(jwks).ok())
     }
 
+    /// The public key in `jwt.credential.certificate`, when it is a
+    /// certificate this server can verify with. Absent, or not a
+    /// certificate, is no key: authentication then fails.
+    pub fn certificate_keys(&self) -> Option<JwkSet> {
+        let pem = self.metadata.jwt_credential_certificate.as_deref()?;
+        let jwk = crate::saml::jwk_from_certificate_pem(pem).ok()?;
+        parse_public_jwk_set(&serde_json::json!({ "keys": [jwk] })).ok()
+    }
+
     /// Whether `redirect_uri` is registered for this client: an exact
     /// string comparison, code point by code point, with no normalization
     /// (RFC 6749 §3.1.2.3, OpenID Connect Registration §2 and §6) — except

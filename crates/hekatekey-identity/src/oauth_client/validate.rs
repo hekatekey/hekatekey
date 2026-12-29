@@ -607,13 +607,21 @@ fn validate_client_keys(
             return Err(RegistrationError::metadata("jwks_uri must be an https URL"));
         }
     }
+    let certificate = metadata
+        .jwt_credential_certificate
+        .as_deref()
+        .is_some_and(|pem| crate::saml::jwk_from_certificate_pem(pem).is_ok());
     if method == TokenEndpointAuthMethod::PrivateKeyJwt
         && metadata.jwks.is_none()
         && metadata.jwks_uri.is_none()
+        && !certificate
     {
-        return Err(RegistrationError::metadata(
-            "private_key_jwt needs jwks or jwks_uri",
-        ));
+        let why = if metadata.jwt_credential_certificate.is_some() {
+            "jwt.credential.certificate is not an RSA or P-256 X.509 certificate"
+        } else {
+            "private_key_jwt needs jwks, jwks_uri, or jwt.credential.certificate"
+        };
+        return Err(RegistrationError::metadata(why));
     }
     validate_mtls_metadata(metadata, method)?;
     validate_grant_extension_metadata(metadata, method, policy)
