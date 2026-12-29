@@ -173,6 +173,16 @@ fn text<'a>(attributes: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
         .filter(|v| !v.is_empty())
 }
 
+/// Keycloak `Boolean.parseBoolean` for `use.refresh.tokens`.
+/// Absent, or empty after trim, is `None`: refresh tokens are issued.
+/// `true` in any letter case is `Some(true)`. Any other value is `Some(false)`.
+pub fn use_refresh_tokens_enabled(value: Option<&str>) -> Option<bool> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.eq_ignore_ascii_case("true"))
+}
+
 /// Epoch seconds, including `0` and a negative value. A non-integer is refused.
 fn epoch_seconds(attributes: &Map<String, Value>, name: &str) -> Result<Option<i64>, String> {
     match text(attributes, name) {
@@ -248,6 +258,9 @@ pub fn attributes_of(metadata: &Map<String, Value>) -> Map<String, Value> {
         if let Some(value) = metadata.get(*member).and_then(Value::as_bool) {
             set(name, if value { "true" } else { "false" });
         }
+    }
+    if let Some(value) = metadata.get("use_refresh_tokens").and_then(Value::as_bool) {
+        set(USE_REFRESH_TOKENS, if value { "true" } else { "false" });
     }
     // Absent means false here and true in Keycloak: say it.
     if metadata.contains_key("frontchannel_logout_uri")
@@ -388,12 +401,13 @@ pub fn apply_attributes(
     for (name, grant) in GRANTS {
         set_grant(metadata, grant, text(attributes, name) == Some("true"));
     }
-    let code = strings(metadata.get("grant_types")).contains(&GRANT_AUTHORIZATION_CODE);
-    match text(attributes, USE_REFRESH_TOKENS) {
-        Some("false") => set_grant(metadata, GRANT_REFRESH_TOKEN, false),
-        Some("true") if code => set_grant(metadata, GRANT_REFRESH_TOKEN, true),
-        _ => {}
-    }
+    // The refresh grant stays. Issuance omits the token when this is false.
+    // Absent means Keycloak still issues one (`isUseRefreshToken`).
+    put(
+        metadata,
+        "use_refresh_tokens",
+        use_refresh_tokens_enabled(text(attributes, USE_REFRESH_TOKENS)).map(Value::Bool),
+    );
 
     let front = text(attributes, FRONTCHANNEL_LOGOUT_URL).filter(|_| frontchannel_logout);
     put(metadata, "frontchannel_logout_uri", front.map(Value::from));

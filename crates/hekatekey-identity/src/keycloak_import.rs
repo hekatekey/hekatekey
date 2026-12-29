@@ -1945,13 +1945,14 @@ fn plan_client(
         }
     }
 
-    // Grants.
+    // Grants. `use.refresh.tokens` does not remove the refresh grant:
+    // Keycloak still accepts an old refresh token and omits the new one.
+    metadata.use_refresh_tokens =
+        crate::keycloak_client::use_refresh_tokens_enabled(client.attribute("use.refresh.tokens"));
     let mut grants = Vec::new();
     if client.standard_flow_enabled.unwrap_or(true) {
         grants.push(GRANT_AUTHORIZATION_CODE.to_string());
-        if client.attribute("use.refresh.tokens") != Some("false") {
-            grants.push(GRANT_REFRESH_TOKEN.to_string());
-        }
+        grants.push(GRANT_REFRESH_TOKEN.to_string());
     }
     let asked = client.rest.get("authorizationServicesEnabled") == Some(&json!(true));
     if asked && client.public_client {
@@ -1992,7 +1993,7 @@ fn plan_client(
     if client.direct_access_grants_enabled {
         grants.push(GRANT_PASSWORD.to_string());
         let refresh = GRANT_REFRESH_TOKEN.to_string();
-        if client.attribute("use.refresh.tokens") != Some("false") && !grants.contains(&refresh) {
+        if !grants.contains(&refresh) {
             grants.push(refresh);
         }
     }

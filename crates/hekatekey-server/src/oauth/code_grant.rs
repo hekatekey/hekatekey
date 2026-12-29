@@ -481,7 +481,8 @@ pub(crate) async fn issue_user_grant(
     }
     let mut issuing = context.clone();
     issuing.authorization_details = details.clone();
-    let returns_refresh_token = client.allows_grant(GRANT_REFRESH_TOKEN);
+    let returns_refresh_token =
+        client.allows_grant(GRANT_REFRESH_TOKEN) && client.metadata.issues_refresh_token();
     let mut id_extra = Map::new();
     if let Some(auth_req_id) = &grant.push_auth_req_id {
         id_extra.insert(
@@ -1257,7 +1258,11 @@ pub(crate) async fn oauth_client_refresh(
             token_type: token_type_of(&issued.claims),
             access_token: issued.access_token,
             expires_in: issued.claims.exp - issued.claims.iat,
-            refresh_token: Some(next),
+            refresh_token: authenticated
+                .client
+                .metadata
+                .issues_refresh_token()
+                .then_some(next),
             scope: issued.claims.scope,
             id_token: issued.id_token,
             issued_token_type: None,

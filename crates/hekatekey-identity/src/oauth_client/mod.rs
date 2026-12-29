@@ -491,6 +491,10 @@ pub struct ClientMetadata {
     /// client that issued the access token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_userinfo_with_lightweight_access_token: Option<bool>,
+    /// Keycloak `use.refresh.tokens` (`Boolean.parseBoolean`).
+    /// Absent means a refresh token is issued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_refresh_tokens: Option<bool>,
     /// `client_name#fr` → value, for every [`LOCALIZABLE_FIELDS`] member
     /// sent with a language tag. Keys are kept exactly as sent.
     #[serde(flatten)]
@@ -749,6 +753,12 @@ impl ClientMetadata {
         }
     }
 
+    /// Keycloak `OIDCAdvancedConfigWrapper.isUseRefreshToken`.
+    /// Absent issues a refresh token.
+    pub fn issues_refresh_token(&self) -> bool {
+        self.use_refresh_tokens.unwrap_or(true)
+    }
+
     pub fn response_types(&self) -> Vec<String> {
         self.response_types
             .clone()
@@ -757,7 +767,7 @@ impl ClientMetadata {
 }
 
 /// Every metadata member [`ClientMetadata`] understands.
-const KNOWN_MEMBERS: [&str; 71] = [
+const KNOWN_MEMBERS: [&str; 72] = [
     "redirect_uris",
     "token_endpoint_auth_method",
     "token_endpoint_auth_signing_alg",
@@ -829,6 +839,7 @@ const KNOWN_MEMBERS: [&str; 71] = [
     "introspection_encrypted_response_enc",
     "use_lightweight_access_token",
     "allow_userinfo_with_lightweight_access_token",
+    "use_refresh_tokens",
 ];
 
 /// Metadata members of the device, CIBA and RAR extensions (kept apart
