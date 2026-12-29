@@ -52,7 +52,7 @@ use hekatekey_identity::keycloak_storage::{
 use hekatekey_identity::oidc::{IdTokenClaims, OPENID_SCOPES, ORGANIZATIONS};
 use hekatekey_identity::parameterized_scope;
 use hekatekey_identity::protocol_mapper::{
-    accepts_pairwise_sub, classify_organization_scope, evaluate, is_session_note, Mapped,
+    accepts_pairwise_sub, classify_organization_scope, evaluate_mode, is_session_note, Mapped,
     OrganizationScopeForm, OrganizationScopeRefusal, ParameterizedGrant, ProtocolMapper, SignIn,
     Subject, Target, TokenClient, TokenRoles, APPLIED_SCOPES, EXCHANGED, PARAMETERIZED_AUDIENCE,
     PARAMETERIZED_CLIENT_SUB, PARAMETERIZED_SCOPE, PARAMETERIZED_USER_PROPERTY,
@@ -490,7 +490,8 @@ impl Source {
             held: &roles,
             only: held.only.as_ref(),
         };
-        Ok(evaluate(
+        let lightweight = target == Target::Access && configuration.use_lightweight_access_token;
+        Ok(evaluate_mode(
             &mappers,
             target,
             &client,
@@ -498,6 +499,7 @@ impl Source {
             sign_in,
             roles,
             budget,
+            lightweight,
         ))
     }
 }
@@ -807,6 +809,23 @@ pub(crate) async fn enrich_access_token(
                 .insert("grant_id".into(), json!(family.to_string()));
             claims.sid = Some(session);
         }
+    }
+    // The mark is a replay-store row, not a prefix of `jti` and not a claim.
+    // A token issued while the flag was off stays ordinary if the flag is
+    // turned on later. Refresh mints a new `jti` and stamps that one.
+    if source.configuration.use_lightweight_access_token {
+        let Some(until) = chrono::DateTime::from_timestamp(claims.exp, 0) else {
+            return Err(Error::Internal("access token exp is not a time".into()));
+        };
+        realm
+            .storage
+            .jwt_replay
+            .record(
+                hekatekey_identity::storage::LIGHTWEIGHT_ACCESS,
+                &claims.jti,
+                until,
+            )
+            .await?;
     }
     Ok(())
 }

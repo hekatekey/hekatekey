@@ -67,6 +67,18 @@ impl JwtReplayStore for MongoJwtReplayStore {
         }
     }
 
+    #[tracing::instrument(skip(self, jti))]
+    async fn contains(&self, namespace: &str, jti: &str) -> Result<bool, Error> {
+        let id = hashed(&[namespace, jti]);
+        let found = self
+            .db
+            .collection::<Document>(JWT_REPLAY)
+            .find_one(doc! { "_id": &id, "expires_at": { "$gte": micros(now()) } })
+            .await
+            .map_err(db_error)?;
+        Ok(found.is_some())
+    }
+
     #[tracing::instrument(skip(self))]
     async fn purge_expired(&self, before: DateTime<Utc>) -> Result<u64, Error> {
         // Bound the scan by the indexed `ttl` field while keeping exact

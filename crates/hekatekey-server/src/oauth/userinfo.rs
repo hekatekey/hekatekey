@@ -353,6 +353,30 @@ async fn answer(
         }
         Err(_) => return invalid_token(),
     };
+    // The issuing client's option, read now. The stamp was written when the
+    // token was issued, so turning the flag off later still refuses it.
+    match state
+        .storage()
+        .jwt_replay
+        .contains(hekatekey_identity::storage::LIGHTWEIGHT_ACCESS, &claims.jti)
+        .await
+    {
+        Ok(true)
+            if !client
+                .metadata
+                .allow_userinfo_with_lightweight_access_token
+                .unwrap_or(false) =>
+        {
+            return bearer_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+                "Lightweight access token not allowed for userinfo endpoint",
+                None,
+            );
+        }
+        Ok(_) => {}
+        Err(e) => return crate::internal_error("lightweight access token", e).into_response(),
+    }
     let mut body: Map<String, Value> = Map::new();
     let realm = crate::keycloak::current();
     if service_account {

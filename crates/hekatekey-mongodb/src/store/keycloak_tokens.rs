@@ -623,13 +623,25 @@ async fn configuration_in(
         Some(policy) => (policy.texts("web_origins")?, policy.flag("first_party")?),
         None => (Vec::new(), false),
     };
-    let (name, redirect_uris) = match &client {
+    let (
+        name,
+        redirect_uris,
+        use_lightweight_access_token,
+        allow_userinfo_with_lightweight_access_token,
+    ) = match &client {
         Some(client) => {
             let metadata: ClientMetadata = client.json("metadata")?;
             let name = client.opt_text("keycloak_client_id")?;
-            (name.filter(|_| of_realm), metadata.redirect_uris)
+            (
+                name.filter(|_| of_realm),
+                metadata.redirect_uris,
+                metadata.use_lightweight_access_token.unwrap_or(false),
+                metadata
+                    .allow_userinfo_with_lightweight_access_token
+                    .unwrap_or(false),
+            )
         }
-        None => (None, Vec::new()),
+        None => (None, Vec::new(), false, false),
     };
     Ok(TokenConfiguration {
         seeded: seeded == Some(true),
@@ -645,6 +657,8 @@ async fn configuration_in(
         web_origins,
         asks_consent: !first_party,
         known_audiences,
+        use_lightweight_access_token,
+        allow_userinfo_with_lightweight_access_token,
     })
 }
 

@@ -30,6 +30,7 @@ const JSON_TYPE: &str = "jsonType.label";
 const MULTIVALUED: &str = "multivalued";
 const AGGREGATE: &str = "aggregate.attrs";
 const IN_ACCESS: &str = "access.token.claim";
+const IN_LIGHTWEIGHT: &str = "lightweight.claim";
 const IN_ID: &str = "id.token.claim";
 const IN_USERINFO: &str = "userinfo.token.claim";
 const IN_INTROSPECTION: &str = "introspection.token.claim";
@@ -601,8 +602,8 @@ pub fn validate(mapper: &ProtocolMapper) -> Result<(), String> {
         // `sub` is in every token here, and the introspection response: a
         // mapper that says otherwise would not be honoured.
         Kind::Sub
-            if !mapper.included(kind, Target::Access)
-                || !mapper.included(kind, Target::Introspection) =>
+            if !mapper.included(kind, Target::Access, false)
+                || !mapper.included(kind, Target::Introspection, false) =>
         {
             return Err(format!(
                 "every access token and introspection response carries `sub`: \
@@ -842,7 +843,7 @@ impl ProtocolMapper {
             ] {
                 mapper
                     .config
-                    .insert(key.into(), self.included(kind, target).to_string());
+                    .insert(key.into(), self.included(kind, target, false).to_string());
             }
             return mapper;
         }
@@ -856,7 +857,11 @@ impl ProtocolMapper {
 
     /// Whether the mapper's configuration puts its claim in `target`
     /// (`OIDCAttributeMapperHelper.includeIn…`).
-    fn included(&self, kind: Kind, target: Target) -> bool {
+    ///
+    /// When `lightweight` is true, the access token uses `lightweight.claim`
+    /// instead of `access.token.claim`. That switch is exactly `"true"` and
+    /// defaults to off, including for audience-resolve and allowed-origins.
+    fn included(&self, kind: Kind, target: Target, lightweight: bool) -> bool {
         // The pairwise mapper has no access/id/userinfo switches. It always
         // sets `sub` on the four tokens Keycloak's class implements.
         if kind == Kind::PairwiseSub {
@@ -866,6 +871,7 @@ impl ProtocolMapper {
         // Two mappers predate their switches and default to on.
         let default = matches!(kind, Kind::AllowedOrigins | Kind::AudienceResolve);
         match target {
+            Target::Access if lightweight => is(IN_LIGHTWEIGHT).unwrap_or(false),
             Target::Access => is(IN_ACCESS).unwrap_or(default),
             Target::Id => is(IN_ID).unwrap_or(false),
             Target::UserInfo => is(IN_USERINFO).or_else(|| is(IN_ID)).unwrap_or(false),
@@ -1046,6 +1052,26 @@ pub fn evaluate(
     roles: TokenRoles<'_>,
     budget: usize,
 ) -> Mapped {
+    evaluate_mode(
+        mappers, target, client, subject, sign_in, roles, budget, false,
+    )
+}
+
+/// [`evaluate`] for a client with lightweight access tokens on.
+///
+/// `lightweight` changes only the access token: `lightweight.claim` replaces
+/// `access.token.claim`. The ID token, UserInfo and introspection keep
+/// their own switches.
+pub fn evaluate_mode(
+    mappers: &[ProtocolMapper],
+    target: Target,
+    client: &TokenClient,
+    subject: &Subject,
+    sign_in: &SignIn,
+    roles: TokenRoles<'_>,
+    budget: usize,
+    lightweight: bool,
+) -> Mapped {
     let mut ordered: Vec<(Kind, &ProtocolMapper)> = mappers
         .iter()
         .filter(|m| m.protocol == OPENID_CONNECT)
@@ -1079,7 +1105,7 @@ pub fn evaluate(
         run.roles = run.roles.common_with(only);
     }
     for (kind, mapper) in ordered {
-        if applies(kind, target) && mapper.included(kind, target) {
+        if applies(kind, target) && mapper.included(kind, target, lightweight) {
             run.apply(kind, mapper);
         }
     }

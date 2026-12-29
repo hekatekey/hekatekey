@@ -583,6 +583,10 @@ pub struct TokenConfiguration {
     pub asks_consent: bool,
     /// The `clientId`s the mappers name as audiences that exist.
     pub known_audiences: Vec<String>,
+    /// Keycloak `client.use.lightweight.access.token.enabled`.
+    pub use_lightweight_access_token: bool,
+    /// Keycloak `allow.userinfo.with.lightweight.access.token`.
+    pub allow_userinfo_with_lightweight_access_token: bool,
 }
 
 /// Whether `token` selects `scope` among `scopes`. A parameterized scope

@@ -1255,15 +1255,24 @@ impl DynamoKeycloakStore {
             serde_json::Value::String(allowed) => allowed.eq_ignore_ascii_case("false"),
             _ => false,
         });
-        let (stored_name, redirect_uris) = match &client {
+        let (
+            stored_name,
+            redirect_uris,
+            use_lightweight_access_token,
+            allow_userinfo_with_lightweight_access_token,
+        ) = match &client {
             Some(item) => {
                 let metadata: ClientMetadata = from_json(item, "metadata")?;
                 (
                     item.opt_str("keycloak_client_id")?.filter(|_| of_realm),
                     metadata.redirect_uris,
+                    metadata.use_lightweight_access_token.unwrap_or(false),
+                    metadata
+                        .allow_userinfo_with_lightweight_access_token
+                        .unwrap_or(false),
                 )
             }
-            None => (None, Vec::new()),
+            None => (None, Vec::new(), false, false),
         };
         let name = stored_name
             .filter(|name| !looks_like_client_id(name))
@@ -1286,6 +1295,8 @@ impl DynamoKeycloakStore {
             web_origins: Vec::new(),
             asks_consent: true,
             known_audiences,
+            use_lightweight_access_token,
+            allow_userinfo_with_lightweight_access_token,
         })
     }
 }

@@ -392,7 +392,13 @@ pub async fn token_configuration(
                    LEFT JOIN hekatekey_keycloak_clients k USING (client_id) \
                    WHERE c.org_id = $1 AND coalesce(k.keycloak_client_id, c.client_id) IN \
                        (SELECT m.config ->> 'included.client.audience' FROM mappers m)) \
-                 AS known_audiences \
+                 AS known_audiences, \
+             coalesce((SELECT (c.metadata -> 'use_lightweight_access_token') = 'true'::jsonb \
+                       FROM hekatekey_oauth_clients c WHERE c.client_id = $2), FALSE) \
+                 AS use_lightweight_access_token, \
+             coalesce((SELECT (c.metadata -> 'allow_userinfo_with_lightweight_access_token') = 'true'::jsonb \
+                       FROM hekatekey_oauth_clients c WHERE c.client_id = $2), FALSE) \
+                 AS allow_userinfo_with_lightweight_access_token \
          FROM (SELECT 1) one \
          LEFT JOIN hekatekey_oauth_client_policies p ON p.client_id = $2"
     ))
@@ -423,6 +429,12 @@ pub async fn token_configuration(
         web_origins: web_origins.unwrap_or_default(),
         asks_consent: !first_party.unwrap_or(false),
         known_audiences: row.try_get("known_audiences").map_err(db_err)?,
+        use_lightweight_access_token: row
+            .try_get("use_lightweight_access_token")
+            .map_err(db_err)?,
+        allow_userinfo_with_lightweight_access_token: row
+            .try_get("allow_userinfo_with_lightweight_access_token")
+            .map_err(db_err)?,
     })
 }
 

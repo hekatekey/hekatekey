@@ -102,6 +102,18 @@ const TEXT: &[(&str, &str)] = &[
     ),
 ];
 
+/// Keycloak `Boolean.parseBoolean`, not the exact `"true"` of [`FLAGS`].
+const LIGHTWEIGHT: &[(&str, &str)] = &[
+    (
+        "client.use.lightweight.access.token.enabled",
+        "use_lightweight_access_token",
+    ),
+    (
+        "allow.userinfo.with.lightweight.access.token",
+        "allow_userinfo_with_lightweight_access_token",
+    ),
+];
+
 const FLAGS: &[(&str, &str)] = &[
     (
         "backchannel.logout.session.required",
@@ -232,6 +244,11 @@ pub fn attributes_of(metadata: &Map<String, Value>) -> Map<String, Value> {
             set(name, if value { "true" } else { "false" });
         }
     }
+    for (name, member) in LIGHTWEIGHT {
+        if let Some(value) = metadata.get(*member).and_then(Value::as_bool) {
+            set(name, if value { "true" } else { "false" });
+        }
+    }
     // Absent means false here and true in Keycloak: say it.
     if metadata.contains_key("frontchannel_logout_uri")
         && !metadata.contains_key("frontchannel_logout_session_required")
@@ -352,6 +369,10 @@ pub fn apply_attributes(
     }
     for (name, member) in FLAGS {
         let value = text(attributes, name).map(|v| Value::Bool(v == "true"));
+        put(metadata, member, value);
+    }
+    for (name, member) in LIGHTWEIGHT {
+        let value = text(attributes, name).map(|v| Value::Bool(v.eq_ignore_ascii_case("true")));
         put(metadata, member, value);
     }
     for (name, member) in LISTS {

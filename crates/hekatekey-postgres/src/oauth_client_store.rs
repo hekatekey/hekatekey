@@ -647,6 +647,20 @@ impl PgJwtReplayStore {
             .map_err(db_err)?;
         Ok(deleted.rows_affected())
     }
+
+    /// Whether `jti` is recorded in `namespace` and has not expired.
+    pub async fn contains(&self, namespace: &str, jti: &str) -> Result<bool, Error> {
+        let found: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM hekatekey_jwt_replay \
+             WHERE namespace = $1 AND jti = $2 AND expires_at >= now())",
+        )
+        .bind(namespace)
+        .bind(jti)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(found)
+    }
 }
 
 // ── federated identities ─────────────────────────────────────────────────

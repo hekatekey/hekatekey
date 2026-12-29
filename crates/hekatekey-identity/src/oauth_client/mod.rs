@@ -483,6 +483,14 @@ pub struct ClientMetadata {
     pub introspection_encrypted_response_alg: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub introspection_encrypted_response_enc: Option<String>,
+    /// Keycloak `client.use.lightweight.access.token.enabled`
+    /// (`Boolean.parseBoolean`: only `true`, in any letter case).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_lightweight_access_token: Option<bool>,
+    /// Keycloak `allow.userinfo.with.lightweight.access.token`, read on the
+    /// client that issued the access token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_userinfo_with_lightweight_access_token: Option<bool>,
     /// `client_name#fr` → value, for every [`LOCALIZABLE_FIELDS`] member
     /// sent with a language tag. Keys are kept exactly as sent.
     #[serde(flatten)]
@@ -749,7 +757,7 @@ impl ClientMetadata {
 }
 
 /// Every metadata member [`ClientMetadata`] understands.
-const KNOWN_MEMBERS: [&str; 69] = [
+const KNOWN_MEMBERS: [&str; 71] = [
     "redirect_uris",
     "token_endpoint_auth_method",
     "token_endpoint_auth_signing_alg",
@@ -819,6 +827,8 @@ const KNOWN_MEMBERS: [&str; 69] = [
     "introspection_signed_response_alg",
     "introspection_encrypted_response_alg",
     "introspection_encrypted_response_enc",
+    "use_lightweight_access_token",
+    "allow_userinfo_with_lightweight_access_token",
 ];
 
 /// Metadata members of the device, CIBA and RAR extensions (kept apart
