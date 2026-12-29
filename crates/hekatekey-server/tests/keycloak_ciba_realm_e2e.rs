@@ -3,8 +3,8 @@
 //! deployment's bounds (1 to 3600 seconds, every 1 to 60). A longer
 //! `requested_expiry` is cut to that lifetime. `cibaAuthRequestedUserHint`
 //! selects the one hint the request must send. Blank, or a value outside
-//! the bounds, leaves the deployment's. The delivery mode stays the
-//! client's. Skipped without `HEKATEKEY_TEST_DATABASE_URL`.
+//! the bounds, leaves the deployment's. A client that names `poll` keeps
+//! it when the realm says `ping`. Skipped without `HEKATEKEY_TEST_DATABASE_URL`.
 
 use hekatekey_server::testing;
 
@@ -213,8 +213,8 @@ async fn a_realms_ciba_policy_sets_the_lifetime_the_interval_and_the_hint() {
         .await;
     let idle = ping.header("hekatekey-without-effect").unwrap_or_default();
     assert!(
-        idle.contains("cibaBackchannelTokenDeliveryMode"),
-        "the delivery mode is still stored and not applied"
+        !idle.contains("cibaBackchannelTokenDeliveryMode"),
+        "ping is a realm delivery mode"
     );
     assert!(!idle.contains("cibaExpiresIn"), "the lifetime is applied");
     let still_poll = bc_authorize(

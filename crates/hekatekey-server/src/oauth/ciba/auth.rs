@@ -336,6 +336,18 @@ struct RealmCibaPolicy {
     expires_in: Option<i64>,
     interval: Option<i64>,
     hint: Option<RealmHint>,
+    /// The realm's delivery mode. `Absent` is not a realm request.
+    delivery: RealmDelivery,
+}
+
+/// `cibaBackchannelTokenDeliveryMode`. Keycloak's supported policy modes
+/// are poll and ping; an unset attribute is poll.
+#[derive(Clone, Copy)]
+enum RealmDelivery {
+    Absent,
+    Poll,
+    Ping,
+    Unsupported,
 }
 
 #[derive(Clone, Copy)]
@@ -352,6 +364,7 @@ impl RealmCibaPolicy {
             expires_in: None,
             interval: None,
             hint: None,
+            delivery: RealmDelivery::Absent,
         }
     }
 }
@@ -377,7 +390,32 @@ async fn realm_ciba_policy(
         expires_in: bounded_attribute(attr("cibaExpiresIn"), 1, 3600),
         interval: bounded_attribute(attr("cibaInterval"), 1, 60),
         hint: realm_hint(attr("cibaAuthRequestedUserHint")),
+        delivery: realm_delivery(attr("cibaBackchannelTokenDeliveryMode")),
     })
+}
+
+/// poll and ping, or poll when the attribute is absent. Anything else,
+/// including push, is not a realm CIBA mode.
+fn realm_delivery(value: Option<&Value>) -> RealmDelivery {
+    match attribute_text(value).as_deref() {
+        None | Some("poll") => RealmDelivery::Poll,
+        Some("ping") => RealmDelivery::Ping,
+        Some(_) => RealmDelivery::Unsupported,
+    }
+}
+
+/// The mode a client with the CIBA grant and no mode of its own inherits.
+fn realm_backed_mode(realm: RealmDelivery) -> Result<DeliveryMode, OAuthError> {
+    match realm {
+        RealmDelivery::Poll => Ok(DeliveryMode::Poll),
+        RealmDelivery::Ping => Ok(DeliveryMode::Ping),
+        RealmDelivery::Unsupported => Err(OAuthError::invalid_request(
+            "unsupported CIBA backchannel token delivery mode",
+        )),
+        RealmDelivery::Absent => Err(OAuthError::unauthorized_client(
+            "this client is not registered for backchannel authentication",
+        )),
+    }
 }
 
 /// A realm attribute as text: a trimmed string, or a JSON number.
@@ -496,6 +534,13 @@ pub(super) async fn authenticate_request(
     let mode = match (&agent, client.backchannel_delivery_mode()) {
         (Some(_), None) => DeliveryMode::Poll,
         (_, Some(mode)) if mode == DeliveryMode::Push || client.allows_grant(GRANT_CIBA) => mode,
+        (None, None) if client.allows_grant(GRANT_CIBA) => {
+            let org_id = client.org_id.ok_or_else(|| {
+                OAuthError::unauthorized_client("a client of no organization cannot use CIBA")
+            })?;
+            let policy = realm_ciba_policy(state, org_id).await?;
+            realm_backed_mode(policy.delivery)?
+        }
         _ => {
             return Err(OAuthError::unauthorized_client(
                 "this client is not registered for backchannel authentication",

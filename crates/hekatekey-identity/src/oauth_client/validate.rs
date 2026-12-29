@@ -28,6 +28,9 @@ pub struct RegistrationPolicy {
     /// `backchannel_token_delivery_mode` (FAPI-CIBA §5.2.2 allows only
     /// `poll` and `ping`).
     pub allow_backchannel_push: bool,
+    /// Keycloak's realm CIBA policy names the delivery mode when the client
+    /// attribute is blank. Dynamic registration still requires the mode.
+    pub realm_supplies_ciba_delivery_mode: bool,
 }
 
 impl Default for RegistrationPolicy {
@@ -49,6 +52,7 @@ impl Default for RegistrationPolicy {
             display_uris_on_redirect_host: true,
             allow_public_clients: true,
             allow_backchannel_push: true,
+            realm_supplies_ciba_delivery_mode: false,
         }
     }
 }
@@ -265,7 +269,8 @@ pub(super) fn validate_mtls_metadata(
 /// CIBA Core §4 and RFC 9396 §10 client metadata:
 ///
 /// - a client registered for the CIBA grant must name its
-///   `backchannel_token_delivery_mode`; a `poll` or `ping` client must hold
+///   `backchannel_token_delivery_mode`, unless the policy lets the realm
+///   supply it; a `poll` or `ping` client must hold
 ///   the CIBA grant; `ping` and `push` need an `https`
 ///   `backchannel_client_notification_endpoint`;
 /// - CIBA needs client authentication: a public client cannot use it;
@@ -295,9 +300,14 @@ pub(super) fn validate_grant_extension_metadata(
             ))
         })?),
     };
-    if ciba_grant && mode.is_none() {
+    if ciba_grant && mode.is_none() && !policy.realm_supplies_ciba_delivery_mode {
         return Err(RegistrationError::metadata(
             "the CIBA grant type needs backchannel_token_delivery_mode",
+        ));
+    }
+    if ciba_grant && mode.is_none() && method == TokenEndpointAuthMethod::None {
+        return Err(RegistrationError::metadata(
+            "CIBA needs client authentication: a public client cannot use it",
         ));
     }
     if let Some(mode) = mode {
@@ -351,7 +361,9 @@ pub(super) fn validate_grant_extension_metadata(
                 "a pairwise poll or ping CIBA client needs a jwks_uri (its host is the sector identifier)",
             ));
         }
-    } else if metadata.backchannel_client_notification_endpoint.is_some() {
+    } else if metadata.backchannel_client_notification_endpoint.is_some()
+        && !policy.realm_supplies_ciba_delivery_mode
+    {
         return Err(RegistrationError::metadata(
             "backchannel_client_notification_endpoint needs backchannel_token_delivery_mode",
         ));

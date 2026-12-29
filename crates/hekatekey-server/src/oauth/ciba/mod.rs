@@ -14,8 +14,10 @@
 //! - The client authenticates exactly as at the token endpoint (§7.1; a
 //!   client assertion may also name this endpoint as its audience). It must
 //!   have registered the CIBA grant with a `backchannel_token_delivery_mode`
-//!   (or `push`); an agent's client may use `poll` without registering
-//!   anything, for users its `mayActFor` covers.
+//!   (or `push`). On a realm, a blank mode uses
+//!   `cibaBackchannelTokenDeliveryMode` (`poll` or `ping`; an unset
+//!   attribute is `poll`). An agent's client may use `poll` without
+//!   registering anything, for users its `mayActFor` covers.
 //! - A client that registered `backchannel_authentication_request_signing_alg`
 //!   must send its parameters in a signed `request` object (§7.1.1): signed
 //!   by one of its keys with that (asymmetric) algorithm, `aud` this

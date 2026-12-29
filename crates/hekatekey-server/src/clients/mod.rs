@@ -209,6 +209,9 @@ pub fn administrator_policy(settings: &EffectiveSettings) -> RegistrationPolicy 
     if !settings.fapi_profile.is_fapi() {
         policy.grant_types.push(GRANT_PASSWORD.to_string());
     }
+    // A blank client delivery mode uses the realm's CIBA policy. A client
+    // registering itself still has to name the mode.
+    policy.realm_supplies_ciba_delivery_mode = true;
     policy
 }
 
@@ -291,6 +294,7 @@ fn base_registration_policy(settings: &EffectiveSettings) -> RegistrationPolicy 
         display_uris_on_redirect_host: settings.clients.display_uris_on_redirect_host,
         allow_public_clients: settings.clients.allow_public_clients,
         allow_backchannel_push: true,
+        realm_supplies_ciba_delivery_mode: false,
     }
 }
 
