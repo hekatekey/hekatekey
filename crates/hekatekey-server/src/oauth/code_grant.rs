@@ -319,6 +319,28 @@ pub(crate) fn narrow_authorization_details(
     Ok(Some(Value::Array(requested)))
 }
 
+/// A refresh that names scopes keeps only those names in an exchange's
+/// issued list. A stored `name:value` stays when the request names it or
+/// its base, and a stored base stays when the request names `name:value`.
+fn narrow_issued_scopes(issued: &[String], requested: &[String]) -> Vec<String> {
+    issued
+        .iter()
+        .filter(|name| requested.iter().any(|asked| scope_names_match(name, asked)))
+        .cloned()
+        .collect()
+}
+
+fn scope_names_match(issued: &str, asked: &str) -> bool {
+    issued == asked
+        || parameterized_base(issued) == Some(asked)
+        || parameterized_base(asked) == Some(issued)
+}
+
+fn parameterized_base(token: &str) -> Option<&str> {
+    let (name, value) = token.split_once(':')?;
+    (!name.is_empty() && !value.is_empty()).then_some(name)
+}
+
 /// A token response with `authorization_details` added (RFC 9396 §7: the
 /// granted details are returned with the tokens).
 pub(crate) fn token_response_with_details(
@@ -1147,6 +1169,13 @@ pub(crate) async fn oauth_client_refresh(
     let mut issuing = context.clone();
     issuing.authorization_details =
         narrow_authorization_details(context.authorization_details.as_ref(), request)?;
+    // An exchange stores the scopes it issued. A refresh that asks for
+    // fewer of them must not hand that full list to the mappers.
+    if request.scope.is_some() {
+        if let Some(issued) = issuing.issued.as_mut() {
+            *issued = narrow_issued_scopes(issued, &scopes);
+        }
+    }
     let issued = match role {
         // OpenID Connect Core §12.2: a refreshed ID token keeps iss, sub,
         // aud, azp and auth_time, and carries no nonce.

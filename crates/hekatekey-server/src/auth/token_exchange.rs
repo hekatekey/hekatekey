@@ -563,13 +563,15 @@ pub(crate) async fn grant(
         Some(same) => {
             let refresh = issue_same_session_refresh(
                 auth,
-                &config,
-                &client,
-                &same,
-                &claims,
-                details.as_ref(),
-                proof,
-                client_x5t.as_deref(),
+                SameSessionRefreshInput {
+                    config: &config,
+                    client: &client,
+                    same: &same,
+                    issued: &claims,
+                    authorization_details: details.as_ref(),
+                    proof,
+                    x5t: client_x5t.as_deref(),
+                },
             )
             .await?;
             (Some(refresh), token_type::REFRESH_TOKEN)
@@ -715,19 +717,32 @@ fn issued_scope_names(claims: &AccessTokenClaims) -> Vec<String> {
     names
 }
 
+struct SameSessionRefreshInput<'a> {
+    config: &'a TokenConfig,
+    client: &'a TokenClient,
+    same: &'a SameSessionRefresh,
+    issued: &'a AccessTokenClaims,
+    authorization_details: Option<&'a Value>,
+    proof: Option<&'a VerifiedProof>,
+    x5t: Option<&'a str>,
+}
+
 /// A new online refresh family on `same`'s session. Its absolute end is the
 /// session's, and never later than the subject token. Its grant is the
 /// exchanged token's, so a refresh cannot widen what this exchange narrowed.
 async fn issue_same_session_refresh(
     auth: &HekatekeyState,
-    config: &TokenConfig,
-    client: &TokenClient,
-    same: &SameSessionRefresh,
-    issued: &AccessTokenClaims,
-    authorization_details: Option<&Value>,
-    proof: Option<&VerifiedProof>,
-    x5t: Option<&str>,
+    input: SameSessionRefreshInput<'_>,
 ) -> Result<String, OAuthError> {
+    let SameSessionRefreshInput {
+        config,
+        client,
+        same,
+        issued,
+        authorization_details,
+        proof,
+        x5t,
+    } = input;
     let TokenClient::OAuth { client, .. } = client else {
         return Err(refresh_type_unsupported());
     };

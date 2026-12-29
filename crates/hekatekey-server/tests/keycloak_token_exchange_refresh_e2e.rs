@@ -2,7 +2,8 @@
 //! `standard.token.exchange.enableRefreshRequestedTokenType` is exactly
 //! `SAME_SESSION` and `use.refresh.tokens` is on. The refresh token is a
 //! new online family of that same session, and a later refresh of it stays
-//! inside the scopes the exchange issued. Any other value stays
+//! inside the scopes the exchange issued. A refresh that names fewer of
+//! them issues only those. Any other value stays
 //! `invalid_request` and creates no session.
 //! Skipped without `HEKATEKEY_TEST_DATABASE_URL`.
 
@@ -190,6 +191,68 @@ async fn same_session_refresh_keeps_the_narrowed_scope() {
         has_scope(&refreshed.body, "email"),
         false,
         "refresh does not restore email"
+    );
+    world.done().await;
+}
+
+// req: oidc-exchange-refresh-narrowed-again
+#[tokio::test(flavor = "multi_thread")]
+async fn same_session_refresh_honors_a_narrower_scope() {
+    let Some(world) = world("kc_exchange_refresh_again").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let browser = Browser::new(&world.app);
+    let on = set_attributes(
+        &world,
+        json!({ EXCHANGE_ENABLED: "true", REFRESH_ENABLED: "SAME_SESSION" }),
+    )
+    .await;
+    assert_eq!(on.status, 204, "set SAME_SESSION: {}", on.status);
+
+    let signed = sign_in_with(&world, &browser, "openid profile email").await;
+    let access = text(&signed, "access_token");
+    assert_eq!(access.is_empty(), false, "sign-in returned an access token");
+
+    let exchanged = exchange(&world, &access).await;
+    assert_eq!(
+        exchanged.status, 200,
+        "exchange status {}",
+        exchanged.status
+    );
+    assert_eq!(
+        has_scope(&exchanged.body, "profile"),
+        true,
+        "exchange keeps profile"
+    );
+    assert_eq!(
+        has_scope(&exchanged.body, "email"),
+        true,
+        "exchange keeps email"
+    );
+    let refresh = text(&exchanged.body, "refresh_token");
+    assert_eq!(
+        refresh.is_empty(),
+        false,
+        "exchange returned a refresh token"
+    );
+    let refreshed = world
+        .token(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh.as_str()),
+            ("scope", "profile"),
+        ])
+        .await;
+    assert_eq!(refreshed.status, 200, "refresh status {}", refreshed.status);
+    assert_eq!(
+        has_scope(&refreshed.body, "profile"),
+        true,
+        "refresh keeps profile"
+    );
+    assert_eq!(
+        has_scope(&refreshed.body, "email"),
+        false,
+        "refresh drops email"
     );
     world.done().await;
 }
