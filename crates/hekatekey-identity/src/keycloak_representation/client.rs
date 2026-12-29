@@ -388,6 +388,9 @@ pub fn apply(body: &Map<String, Value>, base: ClientParts) -> Result<ClientParts
             None => metadata.remove("client_name"),
         };
     }
+    if let Some(root) = nonempty_str(body.get("rootUrl")) {
+        safe_root(root).map_err(Refusal::invalid)?;
+    }
     if let Some(uris) = body.get("redirectUris") {
         let root = requested_root(body, &extras);
         metadata.insert(
@@ -741,6 +744,17 @@ mod tests {
             ClientParts::new(false),
         );
         assert!(http.is_err(), "a non-loopback http rootUrl");
+        let script = asked(
+            json!({
+                "rootUrl": "javascript:alert(1)",
+                "redirectUris": ["https://app.example.test/callback"],
+            }),
+            ClientParts::new(false),
+        );
+        assert!(
+            script.is_err(),
+            "an unsafe rootUrl beside an absolute redirect"
+        );
     }
 
     #[test]

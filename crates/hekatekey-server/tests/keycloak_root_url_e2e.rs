@@ -1,9 +1,10 @@
 //! A client's `rootUrl` resolves a redirect URI that starts with `/`.
-//! `logoUri`, `policyUri` and `tosUri` are the logo and the links on the
-//! consent page. `baseUrl` and `adminUrl` are stored and returned. A relative
-//! URI without a safe root, a non-loopback http root, a protocol-relative
-//! URI and a script logo are refused. Skipped without
-//! `HEKATEKEY_TEST_DATABASE_URL`.
+//! `policyUri` and `tosUri` are the links on the consent page. An external
+//! `logoUri` is stored and is not hotlinked: the page keeps the avatar.
+//! `baseUrl` and `adminUrl` are stored and returned. A relative URI without
+//! a safe root, a non-loopback http root, a protocol-relative URI, a script
+//! logo and an unsafe root beside an absolute redirect are refused. Skipped
+//! without `HEKATEKEY_TEST_DATABASE_URL`.
 
 use hekatekey_server::testing;
 
@@ -95,10 +96,13 @@ async fn a_relative_redirect_resolves_against_root_url_and_the_consent_page_show
     let browser = Browser::new(&world.app);
     let (opened, _) = world.authorize(&browser, "openid").await;
     let page = consent_page(&browser, opened).await;
-    assert_eq!(
-        page.attr("img.ws-client-logo", "src").as_deref(),
-        Some(LOGO),
-        "the consent page shows the client logo"
+    assert!(
+        page.attr("img.ws-client-logo", "src").is_none(),
+        "an external logo is not hotlinked"
+    );
+    assert!(
+        page.has("span.ws-client-avatar"),
+        "the avatar stays when the logo is external"
     );
     assert_eq!(
         page.attr("a[href*='/privacy']", "href").as_deref(),
@@ -132,6 +136,13 @@ async fn a_relative_redirect_resolves_against_root_url_and_the_consent_page_show
         (
             "a script logo",
             json!({ "attributes": { "logoUri": "javascript:alert(1)" } }),
+        ),
+        (
+            "an unsafe rootUrl beside an absolute redirect",
+            json!({
+                "rootUrl": "javascript:alert(1)",
+                "redirectUris": ["https://app.example.test/callback"],
+            }),
         ),
     ] {
         let refused = world.set_client(body).await;

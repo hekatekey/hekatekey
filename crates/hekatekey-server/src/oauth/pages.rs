@@ -433,11 +433,30 @@ pub(crate) fn client_context(client: &OAuthClient, locale: Locale) -> Value {
         "id": client.client_id,
         "name": client.display_name(Some(locale.tag())),
         "domain": client_domain(client),
-        "logo_url": field("logo_uri"),
+        "logo_url": page_logo(field("logo_uri")),
         "uri": field("client_uri"),
         "policy_uri": field("policy_uri"),
         "tos_uri": field("tos_uri"),
     })
+}
+
+/// A logo the hosted page may put in `img src`. The page policy is
+/// `img-src 'self' data:`. An external URL is left unset: the browser would
+/// block it, the avatar would disappear, and the request would tell the
+/// client the person's address before they consent.
+fn page_logo(uri: Option<String>) -> Option<String> {
+    let uri = uri?;
+    let uri = uri.trim();
+    let path = uri.starts_with('/') && !uri.starts_with("//");
+    let image = [
+        "data:image/png;",
+        "data:image/jpeg;",
+        "data:image/gif;",
+        "data:image/webp;",
+    ]
+    .iter()
+    .any(|prefix| uri.starts_with(prefix));
+    (path || image).then(|| uri.to_string())
 }
 
 async fn page_context(
