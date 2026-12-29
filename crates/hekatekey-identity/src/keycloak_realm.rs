@@ -305,7 +305,6 @@ const CLIENT_ATTRIBUTES: Inert = &[
     ("allow.token.introspection.without.audience.check", OFF),
     ("allow.userinfo.with.lightweight.access.token", OFF),
     ("authentication-flow-level-of-authentication", EMPTY),
-    ("client.introspection.response.allow.jwt.claim.enabled", OFF),
     ("client.use.lightweight.access.token.enabled", OFF),
     ("client.secret.creation.time", &[]),
     ("client.secret.expiration.time", EMPTY),
@@ -722,6 +721,7 @@ mod tests {
             "attributes": {
                 "logout.confirmation.enabled": "true",
                 "backchannel.logout.revoke.offline.tokens": "true",
+                "client.introspection.response.allow.jwt.claim.enabled": "true",
             }
         }));
         assert!(client_without_effect(&honored).is_empty());

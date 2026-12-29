@@ -2109,6 +2109,9 @@ fn plan_client(
     if let Some(value) = client.attribute("backchannel.logout.revoke.offline.tokens") {
         metadata.backchannel_logout_revoke_offline_tokens = Some(value == "true");
     }
+    if let Some(value) = client.attribute("client.introspection.response.allow.jwt.claim.enabled") {
+        metadata.introspection_response_jwt_claim = Some(value == "true");
+    }
     if let Some(raw) = client.attribute("post.logout.redirect.uris") {
         let mut listed: Vec<String> = Vec::new();
         for uri in raw.split("##").filter(|u| !u.is_empty()) {

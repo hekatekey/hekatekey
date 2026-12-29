@@ -358,6 +358,11 @@ pub struct IntrospectionResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Vec<Object>>)]
     pub authorization_details: Option<serde_json::Value>,
+    /// Keycloak `client.introspection.response.allow.jwt.claim.enabled`:
+    /// the presented access token, when `Accept` is exactly `application/jwt`.
+    /// Absent for every other request. This is not an RFC 9701 response.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jwt: Option<String>,
 }
 
 pub use crate::oauth::discovery::DiscoveryDocument;

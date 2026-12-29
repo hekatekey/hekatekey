@@ -21,6 +21,9 @@ pub(super) struct Caller {
     /// The OAuth client's `introspection_signed_response_alg` (RFC 9701
     /// §6).
     signing_alg: Option<SigningAlgorithm>,
+    /// Keycloak `client.introspection.response.allow.jwt.claim.enabled`
+    /// is exactly true on the authenticated client.
+    jwt_claim: bool,
 }
 
 /// The client calling introspection: an OAuth client or an API key's client
@@ -79,6 +82,7 @@ pub(super) async fn caller(
             // A classical registration does not sign. None falls through to
             // the realm's post-quantum response default when a JWT is asked for.
             signing_alg: registered.filter(|alg| alg.is_post_quantum()),
+            jwt_claim: client.client.metadata.introspection_response_jwt_claim == Some(true),
         }));
     }
     if let Some(presented) = presented_client(
@@ -93,6 +97,7 @@ pub(super) async fn caller(
             organization_wide: true,
             client_id: client.client_id.to_string(),
             signing_alg: None,
+            jwt_claim: false,
         }));
     }
     match principal {
@@ -136,6 +141,7 @@ pub(super) async fn caller(
                     organization_wide,
                     client_id: client.client_id,
                     signing_alg: registered.filter(|alg| alg.is_post_quantum()),
+                    jwt_claim: client.metadata.introspection_response_jwt_claim == Some(true),
                 }));
             }
             Ok(Some(Caller {
@@ -144,6 +150,7 @@ pub(super) async fn caller(
                 organization_wide: true,
                 client_id: client_id.to_string(),
                 signing_alg: None,
+                jwt_claim: false,
             }))
         }
         _ => Ok(None),
@@ -153,6 +160,17 @@ pub(super) async fn caller(
 /// The media type (and, without `application/`, the JWT `typ`) of a
 /// JWT introspection response (RFC 9701 §5).
 pub const INTROSPECTION_JWT_MEDIA_TYPE: &str = "application/token-introspection+jwt";
+
+/// Keycloak adds `jwt` only when the whole `Accept` header is exactly
+/// `application/jwt` (`AccessTokenIntrospectionProvider`, 26.8.4). A list,
+/// a parameter, or RFC 9701's `application/token-introspection+jwt` does not.
+fn accept_is_exactly_application_jwt(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(header::ACCEPT).iter();
+    let Some(only) = values.next() else {
+        return false;
+    };
+    values.next().is_none() && only.to_str().ok() == Some("application/jwt")
+}
 
 /// Whether the request's `Accept` asks for a JWT response (RFC 9701 §4).
 pub(super) fn wants_introspection_jwt(headers: &HeaderMap) -> bool {
@@ -242,10 +260,16 @@ pub async fn introspect(
     let audience = published(&caller.client_id).await?;
     let signing_alg = caller.signing_alg;
     let caller_org_id = caller.org_id;
+    let jwt_claim = caller.jwt_claim;
     if jwt && crate::keycloak::current().is_some_and(|realm| realm.org_id != caller_org_id) {
         return Err(OAuthError::invalid_client(false).into());
     }
-    let (body, introspected) = introspect_token(auth, &config, caller, token).await?;
+    let (mut body, introspected) = introspect_token(auth, &config, caller, token).await?;
+    // The caller already presented this access token. Echoing it keeps
+    // `exp` and `jti`. A new signature would be another credential.
+    if !jwt && accept_is_exactly_application_jwt(&headers) && jwt_claim && introspected.is_some() {
+        body.jwt = Some(token.to_string());
+    }
     let mut response = if jwt {
         let alg = match signing_alg {
             Some(alg) => alg,
@@ -504,6 +528,7 @@ pub(super) async fn introspect_token(
         auth_time: claims.auth_time,
         acr: claims.acr.clone(),
         authorization_details: claims.authorization_details.clone(),
+        jwt: None,
     };
     let user_id = match &principal {
         Principal::User { user_id, .. } => Some(*user_id),

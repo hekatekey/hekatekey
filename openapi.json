@@ -13628,6 +13628,13 @@
               "null"
             ]
           },
+          "jwt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Keycloak `client.introspection.response.allow.jwt.claim.enabled`:\nthe presented access token, when `Accept` is exactly `application/jwt`.\nAbsent for every other request. This is not an RFC 9701 response."
+          },
           "kind": {
             "type": [
               "string",
@@ -14671,7 +14678,7 @@
               "string",
               "null"
             ],
-            "description": "`ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`: the\nalgorithm ID tokens, JARM responses, back-channel logout tokens and\nJWT introspection responses for clients of this organization that\nregistered none are signed with. Absent/`null` follows this\norganization's `signingAlgorithm` when set, otherwise the global\n`tokens.responseSigningAlgorithm`.",
+            "description": "`ML-DSA-65` or `ML-DSA-87`: the algorithm ID tokens, JARM responses,\nback-channel logout tokens and JWT introspection responses for\nclients of this organization that registered none are signed with.\nAbsent/`null` follows this organization's `signingAlgorithm` when\nset, otherwise the global `tokens.responseSigningAlgorithm`. A stored\nclassical name is ignored.",
             "default": null
           },
           "securityHeaders": {
@@ -14693,7 +14700,7 @@
               "string",
               "null"
             ],
-            "description": "`ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`: the\nalgorithm access tokens of this organization are signed with. Also\nbecomes this organization's default for signed responses unless\n`responseSigningAlgorithm` is set.",
+            "description": "`ML-DSA-65` or `ML-DSA-87`: the algorithm access tokens of this\norganization are signed with. Also becomes this organization's\ndefault for signed responses unless `responseSigningAlgorithm` is set.\nA stored classical name is ignored.",
             "default": null
           },
           "theme": {
@@ -16939,12 +16946,12 @@
           },
           "responseSigningAlgorithm": {
             "type": "string",
-            "description": "`ML-DSA-65` (default), `ML-DSA-87`, `ES256`, `RS256` or `PS256`:\nthe algorithm of ID tokens, JARM responses, logout tokens and JWT\nintrospection responses for clients that registered none. A client\ncan still register its own (`id_token_signed_response_alg` and\nfriends), e.g. `ES256` when its library cannot verify ML-DSA. FAPI\n2.0 clients always get PS256 or ES256.",
+            "description": "`ML-DSA-65` (default) or `ML-DSA-87`: the algorithm of ID tokens,\nJARM responses, logout tokens and JWT introspection responses for\nclients that registered none.",
             "default": "ML-DSA-65"
           },
           "signingAlgorithm": {
             "type": "string",
-            "description": "`ML-DSA-65` (default), `ML-DSA-87`, `ES256`, `RS256` or `PS256`:\nthe algorithm access tokens are signed with.",
+            "description": "`ML-DSA-65` (default) or `ML-DSA-87`: the algorithm access tokens\nare signed with.",
             "default": "ML-DSA-65"
           }
         },

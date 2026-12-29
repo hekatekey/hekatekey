@@ -112,6 +112,10 @@ const FLAGS: &[(&str, &str)] = &[
         "backchannel_logout_revoke_offline_tokens",
     ),
     ("logout.confirmation.enabled", "logout_confirmation_enabled"),
+    (
+        "client.introspection.response.allow.jwt.claim.enabled",
+        "introspection_response_jwt_claim",
+    ),
     ("dpop.bound.access.tokens", "dpop_bound_access_tokens"),
     (
         "tls.client.certificate.bound.access.tokens",

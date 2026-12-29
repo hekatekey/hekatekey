@@ -367,6 +367,11 @@ pub struct ClientMetadata {
     /// post-logout redirect is a continue link on the signed-out page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logout_confirmation_enabled: Option<bool>,
+    /// Keycloak `client.introspection.response.allow.jwt.claim.enabled`.
+    /// When true, introspection of an active access token includes `jwt`
+    /// (the presented access token) if `Accept` is exactly `application/jwt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub introspection_response_jwt_claim: Option<bool>,
     /// OpenID Connect Front-Channel Logout §2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frontchannel_logout_uri: Option<String>,
@@ -699,7 +704,7 @@ impl ClientMetadata {
 }
 
 /// Every metadata member [`ClientMetadata`] understands.
-const KNOWN_MEMBERS: [&str; 60] = [
+const KNOWN_MEMBERS: [&str; 61] = [
     "redirect_uris",
     "token_endpoint_auth_method",
     "token_endpoint_auth_signing_alg",
@@ -742,6 +747,7 @@ const KNOWN_MEMBERS: [&str; 60] = [
     "backchannel_logout_session_required",
     "backchannel_logout_revoke_offline_tokens",
     "logout_confirmation_enabled",
+    "introspection_response_jwt_claim",
     "frontchannel_logout_uri",
     "frontchannel_logout_session_required",
     "dpop_bound_access_tokens",
