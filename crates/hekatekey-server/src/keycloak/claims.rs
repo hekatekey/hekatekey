@@ -8,6 +8,8 @@
 //! | Claim | Scope | Value |
 //! |-------|-------|-------|
 //! | `preferred_username` | `profile` | the Keycloak username an import brought, else the user's email (Keycloak's default with "email as username"); `service-account-{clientId}` (lowercase) for a client's own token |
+//! | `upn` | `microprofile-jwt` | the same username, only when that optional scope was requested |
+//! | `groups` | `microprofile-jwt` | the realm roles, the same names as `realm_access.roles`, only when that optional scope was requested |
 //! | `name`, `given_name`, …, `email`, `email_verified` | `profile`, `email` | the account's |
 //! | `allowed-origins` | `web-origins` | the client's web origins: its redirect URIs' origins and its policy's `webOrigins` (Keycloak's `+` included); absent when none |
 //! | `realm_access.roles` | `roles` | the member's Hekatekey role in the organization (`owner`, `admin`, `member`, `viewer`, `super_admin`), then the other realm roles they hold by name (directly, through a group or a parent group, and through composites), then Keycloak's default composite `default-roles-{realm}` with its members `offline_access` and `uma_authorization` |
