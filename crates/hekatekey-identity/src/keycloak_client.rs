@@ -160,6 +160,17 @@ fn text<'a>(attributes: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
         .filter(|v| !v.is_empty())
 }
 
+/// Epoch seconds, including `0` and a negative value. A non-integer is refused.
+fn epoch_seconds(attributes: &Map<String, Value>, name: &str) -> Result<Option<i64>, String> {
+    match text(attributes, name) {
+        None => Ok(None),
+        Some(raw) => raw
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| format!("{name}: must be epoch seconds")),
+    }
+}
+
 fn put(metadata: &mut Map<String, Value>, member: &str, value: Option<Value>) {
     match value {
         Some(value) => metadata.insert(member.to_string(), value),
@@ -253,6 +264,35 @@ pub fn attributes_of(metadata: &Map<String, Value>) -> Map<String, Value> {
         .filter(|seconds| *seconds > 0)
     {
         set("client.secret.expiration.time", &seconds.to_string());
+    }
+    // The hash stays in metadata. A read shows a mask, including while the
+    // plaintext is still waiting to be hashed, so the secret is not kept
+    // beside the metadata.
+    let rotated_stored = metadata
+        .get("secret_rotated_hash")
+        .and_then(Value::as_str)
+        .is_some_and(|hash| !hash.is_empty())
+        || metadata
+            .get("secret_rotated_plaintext")
+            .and_then(Value::as_str)
+            .is_some_and(|secret| !secret.is_empty());
+    if rotated_stored {
+        set("client.secret.rotated", "**********");
+    }
+    if let Some(seconds) = metadata
+        .get("secret_rotated_creation_time")
+        .and_then(Value::as_i64)
+    {
+        set("client.secret.rotated.creation.time", &seconds.to_string());
+    }
+    if let Some(seconds) = metadata
+        .get("secret_rotated_expiration_time")
+        .and_then(Value::as_i64)
+    {
+        set(
+            "client.secret.rotated.expiration.time",
+            &seconds.to_string(),
+        );
     }
     if let Some(uri) = metadata.get("jwks_uri").and_then(Value::as_str) {
         set(JWKS_URL, uri);
@@ -354,6 +394,37 @@ pub fn apply_attributes(
         }
     };
     put(metadata, "secret_expiration_time", expiration);
+
+    // `**` is the mask a read emits. A new secret stays plaintext only until
+    // the caller hashes it. `from_json` drops that temporary member.
+    match text(attributes, "client.secret.rotated") {
+        None => {
+            metadata.remove("secret_rotated_plaintext");
+            metadata.remove("secret_rotated_hash");
+        }
+        Some(value) if value.starts_with("**") => {
+            metadata.remove("secret_rotated_plaintext");
+        }
+        Some(value) => {
+            metadata.insert(
+                "secret_rotated_plaintext".into(),
+                Value::String(value.to_string()),
+            );
+            metadata.remove("secret_rotated_hash");
+        }
+    }
+    let creation = epoch_seconds(attributes, "client.secret.rotated.creation.time")?;
+    put(
+        metadata,
+        "secret_rotated_creation_time",
+        creation.map(Value::from),
+    );
+    let rotated_expiration = epoch_seconds(attributes, "client.secret.rotated.expiration.time")?;
+    put(
+        metadata,
+        "secret_rotated_expiration_time",
+        rotated_expiration.map(Value::from),
+    );
 
     let max_exp = text(attributes, TOKEN_ENDPOINT_AUTH_SIGNING_MAX_EXP)
         .map(|raw| {

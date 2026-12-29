@@ -504,19 +504,36 @@ pub async fn authenticate(
                 .as_deref()
                 .or(credentials.basic.as_ref().map(|(_, s)| s.as_str()))
                 .unwrap_or_default();
-            let verified =
-                verify_client_secret(state, &client.client_id, stored_secret_hash, secret).await?;
-            if !verified || secret.is_empty() {
+            if secret.is_empty() {
                 return Err(ClientAuthError::client(
                     "client authentication failed",
                     via_basic,
                 ));
             }
+            // Keycloak returns before trying the rotated secret when the
+            // current one is expired.
             if client.secret_expired(now) {
                 return Err(ClientAuthError::client(
                     "the client secret has expired",
                     via_basic,
                 ));
+            }
+            let verified =
+                verify_client_secret(state, &client.client_id, stored_secret_hash, secret).await?;
+            if !verified {
+                let rotated = client.rotated_secret_hash(now).map(str::to_string);
+                let rotated_ok = match rotated {
+                    Some(hash) => {
+                        verify_client_secret(state, &client.client_id, Some(hash), secret).await?
+                    }
+                    None => false,
+                };
+                if !rotated_ok {
+                    return Err(ClientAuthError::client(
+                        "client authentication failed",
+                        via_basic,
+                    ));
+                }
             }
         }
         TokenEndpointAuthMethod::ClientSecretJwt | TokenEndpointAuthMethod::PrivateKeyJwt => {

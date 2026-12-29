@@ -387,9 +387,23 @@ pub struct ClientMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub introspection_response_jwt_claim: Option<bool>,
     /// Keycloak `client.secret.expiration.time`: epoch seconds. Only a value
-    /// above zero expires the current secret. The rotated secret is separate.
+    /// above zero expires the current secret. An expired current secret is
+    /// refused before the rotated secret is tried.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_expiration_time: Option<i64>,
+    /// Argon2id hash of Keycloak `client.secret.rotated`. Never the secret,
+    /// and not returned on a client read (that read shows a mask).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_rotated_hash: Option<String>,
+    /// Keycloak `client.secret.rotated.creation.time`, epoch seconds.
+    /// `0` counts as set. Absent means the rotated secret is not tried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_rotated_creation_time: Option<i64>,
+    /// Keycloak `client.secret.rotated.expiration.time`, epoch seconds.
+    /// Absent, or a value strictly before now, means it is expired. The same
+    /// second is still valid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_rotated_expiration_time: Option<i64>,
     /// OpenID Connect Front-Channel Logout §2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frontchannel_logout_uri: Option<String>,
@@ -604,6 +618,14 @@ impl ClientMetadata {
         }
     }
 
+    /// [`Self::to_json`] without the rotated-secret hash. Storage keeps the
+    /// hash; a registration response and the native admin view do not.
+    pub fn to_public_json(&self) -> Map<String, Value> {
+        let mut map = self.to_json();
+        map.remove("secret_rotated_hash");
+        map
+    }
+
     /// A localized variant of `field` for `language`, matched
     /// case-insensitively (RFC 7591 §2.2: language tags are
     /// case-insensitive), falling back to the untagged value.
@@ -722,7 +744,7 @@ impl ClientMetadata {
 }
 
 /// Every metadata member [`ClientMetadata`] understands.
-const KNOWN_MEMBERS: [&str; 65] = [
+const KNOWN_MEMBERS: [&str; 68] = [
     "redirect_uris",
     "token_endpoint_auth_method",
     "token_endpoint_auth_signing_alg",
@@ -770,6 +792,9 @@ const KNOWN_MEMBERS: [&str; 65] = [
     "logout_confirmation_enabled",
     "introspection_response_jwt_claim",
     "secret_expiration_time",
+    "secret_rotated_hash",
+    "secret_rotated_creation_time",
+    "secret_rotated_expiration_time",
     "frontchannel_logout_uri",
     "frontchannel_logout_session_required",
     "dpop_bound_access_tokens",

@@ -312,6 +312,25 @@ impl OAuthClient {
                 .secret_expiration_time
                 .is_some_and(|seconds| seconds > 0 && seconds < now.timestamp())
     }
+
+    /// The Argon2id hash of the rotated secret when Keycloak would compare
+    /// it: both the hash and a creation time are set, and the expiration is
+    /// present and not strictly before `now`. A missing expiration is expired.
+    /// The same second is still valid.
+    pub fn rotated_secret_hash(&self, now: DateTime<Utc>) -> Option<&str> {
+        let hash = self
+            .metadata
+            .secret_rotated_hash
+            .as_deref()
+            .filter(|hash| !hash.is_empty())?;
+        if self.metadata.secret_rotated_creation_time.is_none() {
+            return None;
+        }
+        self.metadata
+            .secret_rotated_expiration_time
+            .is_some_and(|seconds| seconds >= now.timestamp())
+            .then_some(hash)
+    }
 }
 
 // ── storage ──────────────────────────────────────────────────────────────

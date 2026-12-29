@@ -522,6 +522,8 @@ async fn make(
         )?;
         parts
     };
+    let mut wanted = wanted;
+    absorb_rotated_secret(&mut wanted).await?;
     let metadata = prepare_metadata(
         &state,
         &settings,
@@ -735,6 +737,7 @@ pub(super) async fn update(
             }
         }
     }
+    absorb_rotated_secret(&mut wanted).await?;
     let metadata = prepare_metadata(
         &state,
         &settings,
@@ -839,6 +842,23 @@ pub(super) async fn update(
     log_without_effect("client", ids.of(&client.client_id), &inert);
     let response = StatusCode::NO_CONTENT.into_response();
     Ok(without_effect(response, &inert))
+}
+
+/// Replace `secret_rotated_plaintext` with its Argon2id hash. A mask leaves
+/// the stored hash alone. The plaintext is not a metadata member.
+pub(super) async fn absorb_rotated_secret(metadata: &mut Map<String, Value>) -> KcResult<()> {
+    let Some(plain) = metadata.remove("secret_rotated_plaintext") else {
+        return Ok(());
+    };
+    let Some(plain) = plain.as_str().filter(|secret| !secret.is_empty()) else {
+        metadata.remove("secret_rotated_hash");
+        return Ok(());
+    };
+    let hash = crate::auth::argon2_pool::hash_client_secret(plain.to_string())
+        .await
+        .map_err(|e| KcError::internal("hashing the rotated client secret", e))?;
+    metadata.insert("secret_rotated_hash".into(), Value::String(hash));
+    Ok(())
 }
 
 async fn set_secret(

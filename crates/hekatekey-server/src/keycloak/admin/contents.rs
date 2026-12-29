@@ -257,7 +257,11 @@ async fn client(
     check_policy(admin, &before, wanted, fapi, &settings.tokens)
         .map_err(|e| problem(e.status, &e.message))?;
     let policy = administrator_policy(settings);
-    let metadata = prepare_metadata(state, settings, &policy, &new.parts.metadata)
+    let mut raw = new.parts.metadata.clone();
+    super::clients::absorb_rotated_secret(&mut raw)
+        .await
+        .map_err(|e| problem(e.status, &e.message))?;
+    let metadata = prepare_metadata(state, settings, &policy, &raw)
         .await
         .map_err(|_| {
             let message = "its software statement or its sector_identifier_uri was refused";

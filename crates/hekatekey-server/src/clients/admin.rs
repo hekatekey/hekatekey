@@ -71,7 +71,7 @@ pub struct OAuthClientView {
 
 fn view(client: OAuthClient, secret: Option<String>) -> OAuthClientView {
     OAuthClientView {
-        metadata: client.metadata.to_json(),
+        metadata: client.metadata.to_public_json(),
         client_id: client.client_id,
         organization_id: client.org_id,
         source: match client.source {

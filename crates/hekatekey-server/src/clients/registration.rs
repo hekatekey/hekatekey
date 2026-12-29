@@ -129,7 +129,7 @@ pub(crate) fn client_information(
             let path = format!("/oauth/register/{}", client.client_id);
             format!("{issuer}{}", crate::keycloak::public_path(&path))
         }),
-        metadata: client.metadata.to_json(),
+        metadata: client.metadata.to_public_json(),
     }
 }
 
