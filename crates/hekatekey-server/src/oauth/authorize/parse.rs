@@ -555,9 +555,10 @@ async fn parse_scopes(
         scopes.dedup();
     }
     let openid = scopes.iter().any(|scope| scope == "openid");
-    // offline_access is ignored unless a refresh token can come of it
-    // (OpenID Connect Core §11): the client must hold the refresh grant.
-    if !openid || !client.allows_grant(GRANT_REFRESH_TOKEN) {
+    // `offline_access` is a client scope of its own. Keycloak keeps it when
+    // the request does not ask for `openid`. It is dropped only when the
+    // client cannot be given a refresh token.
+    if !client.allows_grant(GRANT_REFRESH_TOKEN) {
         scopes.retain(|scope| scope != "offline_access");
     }
     Ok((scopes, openid))

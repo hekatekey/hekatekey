@@ -156,8 +156,10 @@ pub(crate) async fn requested_scopes(
     }
     scopes.sort();
     scopes.dedup();
-    let openid = scopes.iter().any(|s| s == "openid");
-    if !openid || !client.allows_grant(GRANT_REFRESH_TOKEN) {
+    // Same rule as the authorization endpoint: `offline_access` stays when
+    // `openid` was not asked, and is dropped only when no refresh token
+    // can be issued.
+    if !client.allows_grant(GRANT_REFRESH_TOKEN) {
         scopes.retain(|s| s != "offline_access");
     }
     Ok(scopes)
