@@ -305,7 +305,6 @@ const CLIENT_ATTRIBUTES: Inert = &[
     ("access.token.signed.response.alg", EMPTY),
     ("access.token.header.type.rfc9068", ON),
     ("acr.uri.map", &["\"\"", "\"{}\""]),
-    ("minimum.acr.value", EMPTY),
     ("allow.oidc.params.in.redirect.uris", OFF),
     ("allow.token.introspection.without.audience.check", OFF),
     ("allow.userinfo.with.lightweight.access.token", OFF),

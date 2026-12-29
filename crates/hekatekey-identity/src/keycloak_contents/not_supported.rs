@@ -233,12 +233,6 @@ const NOT_SUPPORTED: &[(Of, &str, Asks, &str)] = &[
     ),
     (
         Of::ClientAttributes,
-        "minimum.acr.value",
-        holds,
-        "a minimum authentication level",
-    ),
-    (
-        Of::ClientAttributes,
         "client.secret.expiration.time",
         holds,
         "a secret's own expiry",

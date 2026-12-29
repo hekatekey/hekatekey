@@ -53,7 +53,7 @@ use hekatekey_identity::oauth_client::{
 };
 use hekatekey_identity::oidc::{
     acr_for, acr_values_want_two_factor, asking_for_auth_time, essential_acr_met, issued_acr,
-    loa_of_amr, parse_acr_loa_map, verify_id_token_hint, ClaimsRequest, OPENID_SCOPES,
+    loa_of_acr, loa_of_amr, parse_acr_loa_map, verify_id_token_hint, ClaimsRequest, OPENID_SCOPES,
 };
 use hekatekey_identity::required_actions::RequiredAction;
 use serde::{Deserialize, Serialize};

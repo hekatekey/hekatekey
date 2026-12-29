@@ -361,6 +361,28 @@ fn acr_loa_attribute(document: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
+/// LoA named by the client attribute `minimum.acr.value`
+/// (`AcrUtils.getLoaForAcr` on the map already in force). An empty or
+/// unmapped name is not a floor: Keycloak warns and leaves the request as it
+/// was.
+async fn minimum_loa(
+    state: &HekatekeyState,
+    client: &OAuthClient,
+    map: &[(String, i32)],
+) -> Option<i32> {
+    let extras = state
+        .keycloak()
+        .client_extras(&client.client_id)
+        .await
+        .ok()
+        .flatten()?;
+    let name = extras
+        .pointer("/attributes/minimum.acr.value")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())?;
+    loa_of_acr(name, map)
+}
+
 const EXCLUDE_SESSION_STATE: &str = "exclude.session.state.from.auth.response";
 const EXCLUDE_ISSUER: &str = "exclude.issuer.from.auth.response";
 
@@ -436,7 +458,16 @@ pub(super) async fn needs_fresh_login(
     }
     let map = acr_loa_map(state, client).await;
     let defaults = client.effective_acr_values(None);
-    if request.wants_two_factor(&map, &defaults) && !session.amr.iter().any(|m| m == "mfa") {
+    let achieved = loa_of_amr(&session.amr);
+    // The second factor reaches level 2. A minimum above this session and at
+    // most that level is a step-up for someone who enrolled. A higher floor,
+    // or a user who is not enrolled, cannot be met that way.
+    let floor_needs_mfa = minimum_loa(state, client, &map)
+        .await
+        .is_some_and(|level| achieved < level && achieved < 2 && level <= 2);
+    if (request.wants_two_factor(&map, &defaults) || floor_needs_mfa)
+        && !session.amr.iter().any(|m| m == "mfa")
+    {
         let enrolled = state
             .hardening
             .mfa
@@ -586,6 +617,19 @@ pub(crate) async fn advance(
             flow,
             "unmet_authentication_requirements",
             "the requested authentication context cannot be met",
+        ));
+    }
+    // `minimum.acr.value` is a floor, not a preference. A voluntary `acr_values`
+    // above the sign-in still issues the level that was reached. A mapped
+    // minimum above it does not: the flow cannot continue.
+    if minimum_loa(state, &flow.client, &map)
+        .await
+        .is_some_and(|floor| loa < floor)
+    {
+        return Err(error(
+            flow,
+            "unmet_authentication_requirements",
+            "the sign-in does not reach the minimum authentication level",
         ));
     }
 
