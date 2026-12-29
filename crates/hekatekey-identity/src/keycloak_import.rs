@@ -2277,16 +2277,15 @@ fn plan_client(
         });
     let protocol_mappers = plan_mappers(&client.protocol_mappers, &subject, report);
 
-    // CORS.
-    let redirect_origins: BTreeSet<String> = metadata
-        .redirect_uris
-        .iter()
-        .filter_map(|u| origin_of(u))
-        .collect();
+    // CORS. `+` is stored and expanded at issuance, so an explicit origin
+    // that matches a redirect stays in the list.
     let mut web_origins = Vec::new();
     for origin in &client.web_origins {
         if origin == "+" {
-            continue; // the redirect URIs' origins, which Hekatekey always allows
+            if !web_origins.iter().any(|kept| kept == "+") {
+                web_origins.push("+".to_string());
+            }
+            continue;
         }
         if origin.contains('*') {
             report.push(
@@ -2297,12 +2296,11 @@ fn plan_client(
             continue;
         }
         match origin_of(origin) {
-            Some(canonical) if !redirect_origins.contains(&canonical) => {
+            Some(canonical) => {
                 if !web_origins.contains(&canonical) {
-                    web_origins.push(canonical)
+                    web_origins.push(canonical);
                 }
             }
-            Some(_) => {}
             None => report.push(
                 Severity::Changed,
                 subject.clone(),
@@ -3334,7 +3332,7 @@ mod tests {
             ]
         );
         assert_eq!(c.secret.as_deref(), Some("s"));
-        assert_eq!(c.policy.web_origins, vec!["https://other.test"]);
+        assert_eq!(c.policy.web_origins, vec!["+", "https://other.test"]);
         assert!(c.client_id.starts_with("wsc_"));
         assert!(crate::oauth_client::looks_like_client_id(&c.client_id));
         assert_eq!(c.client_id, hekatekey_client_id("test", "web"));

@@ -64,13 +64,20 @@ pub fn client_uuid(client_id: &str) -> Uuid {
     Uuid::new_v5(&CLIENT_NAMESPACE, client_id.as_bytes())
 }
 
-/// The origins `webOrigins` names besides the redirect URIs' own (`+`),
-/// which are always allowed.
+/// The stored `webOrigins`: explicit origins, and `+` when it is written.
+/// `+` is Keycloak's include-redirects sentinel. It is kept so a later
+/// token expands the redirect URIs only then.
 fn origins(value: &Value) -> Result<Vec<String>, String> {
     let mut origins = Vec::new();
     for raw in value.as_array().into_iter().flatten() {
         let raw = raw.as_str().unwrap_or_default();
-        if raw == "+" || raw.is_empty() {
+        if raw.is_empty() {
+            continue;
+        }
+        if raw == "+" {
+            if !origins.iter().any(|origin| origin == "+") {
+                origins.push("+".to_string());
+            }
             continue;
         }
         let origin = raw.trim_end_matches('/').to_ascii_lowercase();
@@ -743,7 +750,7 @@ mod tests {
             ])
         );
         assert!(!parts.policy.first_party && parts.policy.require_pkce);
-        assert_eq!(parts.policy.web_origins, ["https://b.test"]);
+        assert_eq!(parts.policy.web_origins, ["+", "https://b.test"]);
         assert_eq!(parts.extras["description"], "Ours");
         assert_eq!(parts.extras["attributes"], json!({ "acme.owner": "ops" }));
         // What is left out stays.

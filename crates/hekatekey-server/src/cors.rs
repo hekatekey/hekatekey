@@ -14,8 +14,10 @@
 //!
 //! The token, pushed authorization request, device authorization, UserInfo,
 //! introspection and revocation endpoints answer an origin **allowed for the client the
-//! request authenticated as**: the origins of its registered `http(s)` redirect
-//! URIs, and the `webOrigins` of its provider policy. Rejected or rate-limited
+//! request authenticated as**. On a native `/oauth` request that is every
+//! `http(s)` redirect origin plus `webOrigins`. Under a realm, an admin
+//! client follows Keycloak: redirect origins count only when `webOrigins`
+//! contains `+`. Rejected or rate-limited
 //! requests that did not authenticate a client never trigger a client lookup
 //! or metadata document fetch. The allowed origin is
 //! echoed (`Vary: Origin`) with `Access-Control-Expose-Headers` for
@@ -55,7 +57,7 @@ use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use hekatekey_identity::oauth_client::OAuthClient;
+use hekatekey_identity::oauth_client::{ClientSource, OAuthClient};
 
 use crate::keycloak::oidc::is_admin_api;
 use crate::keycloak::Realm;
@@ -143,11 +145,28 @@ fn origin_of(uri: &str) -> Option<String> {
 }
 
 /// Whether `origin` may read answers to `client`'s requests.
+///
+/// A Keycloak admin client reached under its realm follows
+/// `WebOriginsUtils.resolveValidWebOrigins`: redirect origins count only
+/// when `webOrigins` contains `+`. Native `/oauth` requests, and a dynamic
+/// client, keep every redirect origin so a browser at that origin can call
+/// the token endpoint without the sentinel.
 async fn origin_allowed_for_client(
     state: &HekatekeyState,
     client: &OAuthClient,
     origin: &str,
 ) -> bool {
+    let Ok(policy) = crate::oauth::resources::client_policy(state, client).await else {
+        return false;
+    };
+    if crate::keycloak::current().is_some() && client.source == ClientSource::Admin {
+        return hekatekey_identity::web_origin::resolve_web_origins(
+            &client.metadata.redirect_uris,
+            &policy.web_origins,
+        )
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(origin));
+    }
     if client
         .metadata
         .redirect_uris
@@ -157,14 +176,10 @@ async fn origin_allowed_for_client(
     {
         return true;
     }
-    crate::oauth::resources::client_policy(state, client)
-        .await
-        .is_ok_and(|policy| {
-            policy
-                .web_origins
-                .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case(origin))
-        })
+    policy
+        .web_origins
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(origin))
 }
 
 /// Whether `origin` may read answers to `client_id`'s requests.

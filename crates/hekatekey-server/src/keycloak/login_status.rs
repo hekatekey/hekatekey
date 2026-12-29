@@ -23,6 +23,7 @@ use axum::response::{IntoResponse, Response};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use hekatekey_identity::admin::session_ref;
+use hekatekey_identity::oauth_client::ClientSource;
 use sha2::{Digest, Sha384};
 use uuid::Uuid;
 
@@ -271,9 +272,10 @@ fn framable(script: &str, query: Option<&str>) -> Response {
 
 /// `GET …/login-status-iframe.html/init?client_id=&origin=`: `204` when
 /// the enabled client `client_id` (already resolved to Hekatekey's id)
-/// belongs to `org_id` (or `all_organizations`) and allows `origin` (its
-/// redirect origins and web origins, or the server's own origin), else
-/// `403` (`LoginStatusIframeEndpoint.preCheck`).
+/// belongs to `org_id` (or `all_organizations`) and allows `origin`. An
+/// admin client allows a resolved web origin (`+` expands redirect URIs)
+/// or the server's own origin. A dynamic client also allows each redirect
+/// origin. Otherwise `403` (`LoginStatusIframeEndpoint.preCheck`).
 pub(crate) async fn init(
     state: &HekatekeyState,
     org_id: Uuid,
@@ -297,22 +299,40 @@ pub(crate) async fn init(
         return StatusCode::FORBIDDEN.into_response();
     }
     let own_origin = hekatekey_identity::session_management::origin_of(issuer);
-    let redirect_allowed = client
-        .metadata
-        .redirect_uris
-        .iter()
-        .filter_map(|uri| hekatekey_identity::session_management::origin_of(uri))
-        .any(|allowed| allowed.eq_ignore_ascii_case(origin));
-    let web_origin_allowed = policy
-        .web_origins
-        .iter()
-        .any(|allowed| allowed.eq_ignore_ascii_case(origin));
-    if own_origin
-        .as_deref()
-        .is_some_and(|own| own.eq_ignore_ascii_case(origin))
-        || redirect_allowed
-        || web_origin_allowed
-    {
+    // An admin client uses the same resolution as the token claim, plus the
+    // issuer origin (`LoginStatusIframeEndpoint.preCheck`). A dynamic client
+    // keeps every redirect origin: keycloak-js registers one that way.
+    let allowed = if client.source == ClientSource::Admin {
+        let mut resolved = hekatekey_identity::web_origin::resolve_web_origins(
+            &client.metadata.redirect_uris,
+            &policy.web_origins,
+        );
+        if let Some(own) = own_origin {
+            if !resolved.iter().any(|item| item.eq_ignore_ascii_case(&own)) {
+                resolved.push(own);
+            }
+        }
+        resolved
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case(origin))
+    } else {
+        let redirect_allowed = client
+            .metadata
+            .redirect_uris
+            .iter()
+            .filter_map(|uri| hekatekey_identity::session_management::origin_of(uri))
+            .any(|allowed| allowed.eq_ignore_ascii_case(origin));
+        let web_origin_allowed = policy
+            .web_origins
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(origin));
+        own_origin
+            .as_deref()
+            .is_some_and(|own| own.eq_ignore_ascii_case(origin))
+            || redirect_allowed
+            || web_origin_allowed
+    };
+    if allowed {
         StatusCode::NO_CONTENT.into_response()
     } else {
         StatusCode::FORBIDDEN.into_response()

@@ -198,8 +198,9 @@ async fn the_login_status_iframe_and_its_origin_check_are_keycloaks() {
         .unwrap();
     assert_eq!(hekatekey.status().as_u16(), 404);
 
-    // `/init`: 204 for an origin of the client, else 403
-    // (`LoginStatusIframeEndpoint.preCheck`).
+    // `/init`: 204 for a resolved web origin or the server's own origin,
+    // else 403 (`LoginStatusIframeEndpoint.preCheck`). This client has no
+    // `webOrigins`, so `+` is absent and the redirect origin is not allowed.
     let init = |client: &str, origin: &str| {
         let url = format!(
             "{oidc}/login-status-iframe.html/init?{}",
@@ -210,7 +211,7 @@ async fn the_login_status_iframe_and_its_origin_check_are_keycloaks() {
         let http = http.clone();
         async move { http.get(url).send().await.unwrap().status().as_u16() }
     };
-    assert_eq!(init(&client_id, "https://app.example.test").await, 204);
+    assert_eq!(init(&client_id, "https://app.example.test").await, 403);
     assert_eq!(init(&client_id, "https://evil.example.test").await, 403);
     assert_eq!(init("wsc_unknown", "https://app.example.test").await, 403);
     assert_eq!(

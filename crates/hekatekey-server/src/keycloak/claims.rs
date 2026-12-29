@@ -11,7 +11,7 @@
 //! | `upn` | `microprofile-jwt` | the same username, only when that optional scope was requested |
 //! | `groups` | `microprofile-jwt` | the realm roles, the same names as `realm_access.roles`, only when that optional scope was requested |
 //! | `name`, `given_name`, …, `email`, `email_verified` | `profile`, `email` | the account's |
-//! | `allowed-origins` | `web-origins` | the client's web origins: its redirect URIs' origins and its policy's `webOrigins` (Keycloak's `+` included); absent when none |
+//! | `allowed-origins` | `web-origins` | the resolved web origins: redirect origins only when `webOrigins` contains `+`, then the explicit origins; absent when that list is empty |
 //! | `realm_access.roles` | `roles` | the member's Hekatekey role in the organization (`owner`, `admin`, `member`, `viewer`, `super_admin`), then the other realm roles they hold by name (directly, through a group or a parent group, and through composites), then Keycloak's default composite `default-roles-{realm}` with its members `offline_access` and `uma_authorization` |
 //! | `resource_access.{clientId}.roles` | `roles` | the client roles they hold the same way, by Keycloak `clientId`; and `account`: `manage-account`, `manage-account-links`, `view-profile` — what every Keycloak user holds on the built-in `account` client; a member manages their own account here too (not in the tokens of a client without the full scope) |
 //! | `auth_time`, `acr` | `basic`, `acr` | the sign-in's |
@@ -1108,36 +1108,13 @@ pub fn refresh_token_typ(offline: bool) -> &'static str {
 pub(crate) const REFRESH_TYP: &str = "Refresh";
 pub(crate) const OFFLINE_TYP: &str = "Offline";
 
-/// The origin (`scheme://host[:port]`, lowercase) of an `http(s)` URI.
-fn origin_of(uri: &str) -> Option<String> {
-    let url = url::Url::parse(uri).ok()?;
-    if url.scheme() != "https" && url.scheme() != "http" {
-        return None;
-    }
-    Some(url.origin().ascii_serialization().to_ascii_lowercase())
-}
-
-/// `allowed-origins`: the client's redirect URIs' origins, then its
-/// policy's `webOrigins`, without repeats (Keycloak
-/// `AllowedWebOriginsProtocolMapper`, with `+` for the redirect URIs).
+/// `allowed-origins`: Keycloak `WebOriginsUtils.resolveValidWebOrigins`.
+/// Redirect origins are included only when `webOrigins` contains `+`.
 fn allowed_origins(configuration: &TokenConfiguration) -> Vec<String> {
-    let mut origins: Vec<String> = Vec::new();
-    for origin in configuration
-        .redirect_uris
-        .iter()
-        .filter_map(|uri| origin_of(uri))
-        .chain(
-            configuration
-                .web_origins
-                .iter()
-                .map(|o| o.to_ascii_lowercase()),
-        )
-    {
-        if !origins.contains(&origin) {
-            origins.push(origin);
-        }
-    }
-    origins
+    hekatekey_identity::web_origin::resolve_web_origins(
+        &configuration.redirect_uris,
+        &configuration.web_origins,
+    )
 }
 
 /// The notes Keycloak keeps of who asked, and from where
@@ -1484,15 +1461,6 @@ mod tests {
     fn offline_access_refresh_tokens_are_typ_offline() {
         assert_eq!(refresh_token_typ(true), "Offline");
         assert_eq!(refresh_token_typ(false), "Refresh");
-    }
-
-    #[test]
-    fn origins_are_scheme_host_and_port() {
-        assert_eq!(
-            origin_of("https://App.example.test:8443/cb?x=1").as_deref(),
-            Some("https://app.example.test:8443")
-        );
-        assert_eq!(origin_of("com.example.app:/cb"), None);
     }
 
     #[test]
