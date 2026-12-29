@@ -2112,6 +2112,20 @@ fn plan_client(
     if let Some(value) = client.attribute("client.introspection.response.allow.jwt.claim.enabled") {
         metadata.introspection_response_jwt_claim = Some(value == "true");
     }
+    if let Some(raw) = client.attribute("client.secret.expiration.time") {
+        match raw.parse::<i64>() {
+            Ok(seconds) if seconds > 0 => metadata.secret_expiration_time = Some(seconds),
+            Ok(_) => {}
+            Err(_) => report.push(
+                Severity::Changed,
+                subject.clone(),
+                format!(
+                    "client.secret.expiration.time ({raw:?}) is not epoch seconds and was not \
+                     imported"
+                ),
+            ),
+        }
+    }
     if let Some(raw) = client.attribute("post.logout.redirect.uris") {
         let mut listed: Vec<String> = Vec::new();
         for uri in raw.split("##").filter(|u| !u.is_empty()) {

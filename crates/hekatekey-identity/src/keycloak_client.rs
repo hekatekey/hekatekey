@@ -247,6 +247,13 @@ pub fn attributes_of(metadata: &Map<String, Value>) -> Map<String, Value> {
     {
         set(TOKEN_ENDPOINT_AUTH_SIGNING_MAX_EXP, &max_exp.to_string());
     }
+    if let Some(seconds) = metadata
+        .get("secret_expiration_time")
+        .and_then(Value::as_i64)
+        .filter(|seconds| *seconds > 0)
+    {
+        set("client.secret.expiration.time", &seconds.to_string());
+    }
     if let Some(uri) = metadata.get("jwks_uri").and_then(Value::as_str) {
         set(JWKS_URL, uri);
         set(USE_JWKS_URL, "true");
@@ -320,6 +327,18 @@ pub fn apply_attributes(
         "require_signed_request_object",
         signed.then_some(Value::Bool(true)),
     );
+
+    let expiration = match text(attributes, "client.secret.expiration.time") {
+        None => None,
+        Some(raw) => {
+            let seconds = raw
+                .parse::<i64>()
+                .map_err(|_| "client.secret.expiration.time: must be epoch seconds".to_string())?;
+            // Keycloak expires the secret only when the value is above zero.
+            (seconds > 0).then_some(Value::from(seconds))
+        }
+    };
+    put(metadata, "secret_expiration_time", expiration);
 
     let max_exp = text(attributes, TOKEN_ENDPOINT_AUTH_SIGNING_MAX_EXP)
         .map(|raw| {

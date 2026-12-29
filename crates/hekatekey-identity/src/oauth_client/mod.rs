@@ -372,6 +372,10 @@ pub struct ClientMetadata {
     /// (the presented access token) if `Accept` is exactly `application/jwt`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub introspection_response_jwt_claim: Option<bool>,
+    /// Keycloak `client.secret.expiration.time`: epoch seconds. Only a value
+    /// above zero expires the current secret. The rotated secret is separate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_expiration_time: Option<i64>,
     /// OpenID Connect Front-Channel Logout §2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frontchannel_logout_uri: Option<String>,
@@ -704,7 +708,7 @@ impl ClientMetadata {
 }
 
 /// Every metadata member [`ClientMetadata`] understands.
-const KNOWN_MEMBERS: [&str; 61] = [
+const KNOWN_MEMBERS: [&str; 62] = [
     "redirect_uris",
     "token_endpoint_auth_method",
     "token_endpoint_auth_signing_alg",
@@ -748,6 +752,7 @@ const KNOWN_MEMBERS: [&str; 61] = [
     "backchannel_logout_revoke_offline_tokens",
     "logout_confirmation_enabled",
     "introspection_response_jwt_claim",
+    "secret_expiration_time",
     "frontchannel_logout_uri",
     "frontchannel_logout_session_required",
     "dpop_bound_access_tokens",

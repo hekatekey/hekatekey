@@ -307,7 +307,6 @@ const CLIENT_ATTRIBUTES: Inert = &[
     ("authentication-flow-level-of-authentication", EMPTY),
     ("client.use.lightweight.access.token.enabled", OFF),
     ("client.secret.creation.time", &[]),
-    ("client.secret.expiration.time", EMPTY),
     ("client_credentials.use_refresh_token", OFF),
     ("external.token.enabled", OFF),
     ("external.token.idp", EMPTY),
@@ -722,6 +721,7 @@ mod tests {
                 "logout.confirmation.enabled": "true",
                 "backchannel.logout.revoke.offline.tokens": "true",
                 "client.introspection.response.allow.jwt.claim.enabled": "true",
+                "client.secret.expiration.time": "1",
             }
         }));
         assert!(client_without_effect(&honored).is_empty());

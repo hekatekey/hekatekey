@@ -238,9 +238,16 @@ impl OAuthClient {
             .unwrap_or_else(|| self.client_id.clone())
     }
 
-    /// Whether the secret has expired at `now`.
+    /// Whether the secret has expired at `now`. The column is the
+    /// registration lifetime. `client.secret.expiration.time` is epoch
+    /// seconds and, as in Keycloak, expires only when it is above zero and
+    /// strictly before `now`.
     pub fn secret_expired(&self, now: DateTime<Utc>) -> bool {
         self.secret_expires_at.is_some_and(|at| at <= now)
+            || self
+                .metadata
+                .secret_expiration_time
+                .is_some_and(|seconds| seconds > 0 && seconds < now.timestamp())
     }
 }
 

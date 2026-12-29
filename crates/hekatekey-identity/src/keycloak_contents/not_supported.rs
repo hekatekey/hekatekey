@@ -231,12 +231,6 @@ const NOT_SUPPORTED: &[(Of, &str, Asks, &str)] = &[
         holds,
         "authentication flows of a client",
     ),
-    (
-        Of::ClientAttributes,
-        "client.secret.expiration.time",
-        holds,
-        "a secret's own expiry",
-    ),
     (Of::Realm, "clientPolicies", holds, "client policies"),
     (Of::Realm, "clientProfiles", holds, "client policies"),
     (
