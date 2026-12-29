@@ -169,7 +169,9 @@ pub struct TokenSettings {
     /// a session lasts a week, and a refresh token 14 days without use and
     /// 30 in all, never past its session.
     pub sessions: SessionLifetimes,
-    /// The JWS algorithm of access tokens. ML-DSA-65 or ML-DSA-87.
+    /// The JWS algorithm of access tokens when the client set none.
+    /// ML-DSA-65 or ML-DSA-87. A client's `access.token.signed.response.alg`
+    /// selects the other of those two; RS256, ES256 and PS256 are refused.
     pub signing_algorithm: SigningAlgorithm,
     /// The JWS algorithm of ID tokens and of every other signed response
     /// (JARM, back-channel logout tokens, JWT introspection responses) for

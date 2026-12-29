@@ -647,7 +647,14 @@ pub(crate) async fn agent_client_credentials(
     let (access_token, claims) = auth
         .tokens
         .mint_with(
-            config.access_token_alg(),
+            crate::fapi::access_token_algorithm(
+                client
+                    .client
+                    .metadata
+                    .access_token_signed_response_alg
+                    .as_deref(),
+                config.access_token_alg(),
+            ),
             agent_grant(&config, agent, client, scopes),
             ClaimExtras {
                 cnf_jkt: proof.map(|p| p.jkt.clone()),

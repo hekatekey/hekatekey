@@ -179,6 +179,17 @@ pub fn fapi_signing_algorithm(
         })
 }
 
+/// The algorithm of a client's access tokens. `registered` is
+/// `access_token_signed_response_alg` (Keycloak
+/// `access.token.signed.response.alg`). Only ML-DSA-65 and ML-DSA-87 are
+/// used. A missing name, or a stored RS256, ES256 or PS256, keeps `default`.
+pub fn access_token_algorithm(
+    registered: Option<&str>,
+    default: SigningAlgorithm,
+) -> SigningAlgorithm {
+    fapi_signing_algorithm(registered.and_then(SigningAlgorithm::parse), default)
+}
+
 /// Longest an authorization code of a FAPI client lives (§5.3.2.1-11).
 pub const FAPI_MAX_CODE_TTL_SECONDS: i64 = 60;
 
@@ -322,6 +333,18 @@ mod tests {
         assert_eq!(
             fapi_signing_algorithm(None, SigningAlgorithm::Ps256),
             SigningAlgorithm::MlDsa65
+        );
+        assert_eq!(
+            access_token_algorithm(Some("ML-DSA-87"), SigningAlgorithm::MlDsa65),
+            SigningAlgorithm::MlDsa87
+        );
+        assert_eq!(
+            access_token_algorithm(Some("RS256"), SigningAlgorithm::MlDsa65),
+            SigningAlgorithm::MlDsa65
+        );
+        assert_eq!(
+            access_token_algorithm(None, SigningAlgorithm::MlDsa87),
+            SigningAlgorithm::MlDsa87
         );
     }
 }

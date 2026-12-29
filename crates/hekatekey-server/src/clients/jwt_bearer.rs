@@ -419,7 +419,14 @@ async fn client_credentials(
     let (access_token, claims) = state
         .tokens
         .mint_with(
-            config.access_token_alg(),
+            crate::fapi::access_token_algorithm(
+                client
+                    .client
+                    .metadata
+                    .access_token_signed_response_alg
+                    .as_deref(),
+                config.access_token_alg(),
+            ),
             AccessTokenGrant {
                 issuer: config.issuer.clone(),
                 audience: config.audience(),
@@ -811,7 +818,14 @@ async fn jwt_bearer(
     let (access_token, claims) = state
         .tokens
         .mint_with(
-            config.access_token_alg(),
+            crate::fapi::access_token_algorithm(
+                client
+                    .client
+                    .metadata
+                    .access_token_signed_response_alg
+                    .as_deref(),
+                config.access_token_alg(),
+            ),
             AccessTokenGrant {
                 issuer: config.issuer.clone(),
                 audience: config.audience(),

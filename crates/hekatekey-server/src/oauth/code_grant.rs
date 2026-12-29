@@ -716,7 +716,10 @@ async fn issue(
     let (access_token, claims) = auth
         .tokens
         .mint_with(
-            config.access_token_alg(),
+            crate::fapi::access_token_algorithm(
+                client.metadata.access_token_signed_response_alg.as_deref(),
+                config.access_token_alg(),
+            ),
             grant,
             ClaimExtras {
                 cnf_jkt: proof.map(|p| p.jkt.clone()),

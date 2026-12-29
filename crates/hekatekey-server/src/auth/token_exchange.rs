@@ -464,10 +464,21 @@ pub(crate) async fn grant(
             .map(Value::Array)
     };
     outcome.extras.authorization_details = details.clone();
+    let access_alg = match &client {
+        TokenClient::OAuth { client, .. } => crate::fapi::access_token_algorithm(
+            client
+                .client
+                .metadata
+                .access_token_signed_response_alg
+                .as_deref(),
+            config.access_token_alg(),
+        ),
+        TokenClient::ApiKey(_) | TokenClient::Public => config.access_token_alg(),
+    };
     let (access_token, claims) = auth
         .tokens
         .mint_with_downscoped(
-            config.access_token_alg(),
+            access_alg,
             outcome.grant,
             outcome.extras,
             outcome.mode == "downscope" || subject.downscoped,

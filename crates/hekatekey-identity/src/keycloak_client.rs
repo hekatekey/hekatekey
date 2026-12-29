@@ -56,6 +56,10 @@ const TEXT: &[(&str, &str)] = &[
         "id_token_signed_response_alg",
     ),
     (
+        "access.token.signed.response.alg",
+        "access_token_signed_response_alg",
+    ),
+    (
         "id.token.encrypted.response.alg",
         "id_token_encrypted_response_alg",
     ),

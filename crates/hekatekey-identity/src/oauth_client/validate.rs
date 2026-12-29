@@ -694,6 +694,15 @@ fn validate_response_signing_algs(
         }
         other => signing_alg("id_token_signed_response_alg", other)?,
     }
+    if metadata.access_token_signed_response_alg.as_deref() == Some("none") {
+        return Err(RegistrationError::metadata(
+            "access_token_signed_response_alg must not be none",
+        ));
+    }
+    signing_alg(
+        "access_token_signed_response_alg",
+        &metadata.access_token_signed_response_alg,
+    )?;
     signing_alg(
         "userinfo_signed_response_alg",
         &metadata.userinfo_signed_response_alg,

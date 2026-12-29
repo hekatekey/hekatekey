@@ -311,6 +311,10 @@ pub struct ClientMetadata {
     pub subject_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id_token_signed_response_alg: Option<String>,
+    /// Keycloak `access.token.signed.response.alg`. Not an RFC 7591
+    /// parameter. Only ML-DSA-65 and ML-DSA-87 are signed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token_signed_response_alg: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id_token_encrypted_response_alg: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -680,7 +684,7 @@ impl ClientMetadata {
 }
 
 /// Every metadata member [`ClientMetadata`] understands.
-const KNOWN_MEMBERS: [&str; 57] = [
+const KNOWN_MEMBERS: [&str; 58] = [
     "redirect_uris",
     "token_endpoint_auth_method",
     "token_endpoint_auth_signing_alg",
@@ -703,6 +707,7 @@ const KNOWN_MEMBERS: [&str; 57] = [
     "sector_identifier_uri",
     "subject_type",
     "id_token_signed_response_alg",
+    "access_token_signed_response_alg",
     "id_token_encrypted_response_alg",
     "id_token_encrypted_response_enc",
     "userinfo_signed_response_alg",

@@ -299,7 +299,6 @@ const ON: &[&str] = &["\"\"", "\"true\""];
 /// Client attributes Keycloak acts on and this server does not. Any other
 /// that is not acted on is the caller's own note.
 const CLIENT_ATTRIBUTES: Inert = &[
-    ("access.token.signed.response.alg", EMPTY),
     ("access.token.header.type.rfc9068", ON),
     ("acr.uri.map", &["\"\"", "\"{}\""]),
     ("allow.oidc.params.in.redirect.uris", OFF),

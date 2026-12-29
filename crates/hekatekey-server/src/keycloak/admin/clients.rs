@@ -287,8 +287,9 @@ pub(super) async fn policy(
 }
 
 /// The algorithms responses to a client are signed with.
-const RESPONSE_ALGORITHMS: [&str; 3] = [
+const RESPONSE_ALGORITHMS: [&str; 4] = [
     "id_token_signed_response_alg",
+    "access_token_signed_response_alg",
     "userinfo_signed_response_alg",
     "authorization_signed_response_alg",
 ];

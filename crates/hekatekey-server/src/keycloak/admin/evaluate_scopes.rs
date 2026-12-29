@@ -244,7 +244,11 @@ impl Example {
             requested: Some(requested.clone()),
             ..RealmContext::default()
         };
-        enrich_access_token(&tokens, &mut claims, config.access_token_alg(), context).await?;
+        let access_alg = crate::fapi::access_token_algorithm(
+            client.metadata.access_token_signed_response_alg.as_deref(),
+            config.access_token_alg(),
+        );
+        enrich_access_token(&tokens, &mut claims, access_alg, context).await?;
         let id_token_alg = id_token_algorithm(
             crate::fapi::profile_for(state, &client)
                 .await
