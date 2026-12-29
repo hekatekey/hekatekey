@@ -315,8 +315,6 @@ const CLIENT_ATTRIBUTES: Inert = &[
     ("client.secret.creation.time", &[]),
     ("client.secret.expiration.time", EMPTY),
     ("client_credentials.use_refresh_token", OFF),
-    ("consent.screen.text", EMPTY),
-    ("display.on.consent.screen", OFF),
     ("external.token.enabled", OFF),
     ("external.token.idp", EMPTY),
     ("id.token.as.detached.signature", OFF),

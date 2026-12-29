@@ -289,11 +289,10 @@ pub(super) async fn render_approval(
         Ok(scopes) => scopes,
         Err(e) => return e.into_response(),
     };
-    let descriptions =
-        match authorize::scope_descriptions(&client.client_id, &scopes, &strings).await {
-            Ok(descriptions) => descriptions,
-            Err(e) => return e.into_response(),
-        };
+    let descriptions = match authorize::scope_descriptions(&client, &scopes, &strings).await {
+        Ok(descriptions) => descriptions,
+        Err(e) => return e.into_response(),
+    };
     let base = render::base_path(state).await;
     let page = format!("{base}/approve/{}", request.approval_id);
     let sign_in = interaction.map(|id| format!("interaction={id}"));

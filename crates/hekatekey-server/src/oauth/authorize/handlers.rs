@@ -406,12 +406,14 @@ pub(crate) async fn flow_for(
 
 /// Descriptions for the consent screen, per scope. In a realm a client scope
 /// is shown with its own text, or not at all, as it says
-/// (`display.on.consent.screen`, `consent.screen.text`).
+/// (`display.on.consent.screen`, `consent.screen.text`). A client is a line
+/// of its own only when its attribute is the word `true`.
 pub(crate) async fn scope_descriptions(
-    client_id: &str,
+    client: &OAuthClient,
     scopes: &[String],
     strings: &BTreeMap<String, String>,
 ) -> Result<Vec<Value>, ApiError> {
+    let client_id = client.client_id.as_str();
     let client_scopes = match crate::keycloak::current() {
         Some(realm) => {
             crate::keycloak::claims::configuration(&realm, client_id)
@@ -456,6 +458,51 @@ pub(crate) async fn scope_descriptions(
             )
         })
         .collect();
+    if let Some((order, text)) = client_consent_line(client).await? {
+        shown.push((
+            order,
+            serde_json::json!({ "name": client_id, "description": text }),
+        ));
+    }
     shown.sort_by_key(|(order, _)| *order);
     Ok(shown.into_iter().map(|(_, scope)| scope).collect())
+}
+
+/// The client as one consent line (`ClientModel.isDisplayOnConsentScreen`).
+/// Off unless `display.on.consent.screen` is the word `true`. The text is
+/// `consent.screen.text` when it is not blank, else the client name, else
+/// the Keycloak `clientId`.
+async fn client_consent_line(client: &OAuthClient) -> Result<Option<(i32, String)>, ApiError> {
+    let Some(realm) = crate::keycloak::current() else {
+        return Ok(None);
+    };
+    let extras = realm
+        .keycloak()
+        .client_extras(&client.client_id)
+        .await
+        .map_err(|e| crate::internal_error("the client's consent line", e))?;
+    let attr = |name: &str| {
+        extras
+            .as_ref()
+            .and_then(|extras| extras.pointer(&format!("/attributes/{name}")))
+            .and_then(Value::as_str)
+    };
+    if !attr("display.on.consent.screen").is_some_and(|value| value.eq_ignore_ascii_case("true")) {
+        return Ok(None);
+    }
+    let order = hekatekey_identity::keycloak_storage::gui_order_of(attr("gui.order"));
+    let text = match attr("consent.screen.text") {
+        Some(text) if !text.trim().is_empty() => text.to_string(),
+        _ => match client
+            .metadata
+            .localized_value("client_name", None)
+            .filter(|name| !name.trim().is_empty())
+        {
+            Some(name) => name.to_string(),
+            None => crate::keycloak::client_ids::published(&client.client_id)
+                .await
+                .map_err(|e| crate::internal_error("the client's id", e))?,
+        },
+    };
+    Ok(Some((order, text)))
 }
