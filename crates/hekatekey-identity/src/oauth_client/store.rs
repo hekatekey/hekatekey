@@ -117,6 +117,27 @@ impl OAuthClient {
         parse_public_jwk_set(&serde_json::json!({ "keys": [jwk] })).ok()
     }
 
+    /// The public key in `jwt.credential.public.key`, when it is a
+    /// SubjectPublicKeyInfo this server can verify with.
+    pub fn public_key_keys(&self) -> Option<JwkSet> {
+        let pem = self.metadata.jwt_credential_public_key.as_deref()?;
+        let jwk = crate::saml::jwk_from_public_key_pem(pem).ok()?;
+        parse_public_jwk_set(&serde_json::json!({ "keys": [jwk] })).ok()
+    }
+
+    /// The certificate, or the public key when the certificate is absent.
+    /// Both set is no key: Keycloak refuses that pair.
+    pub fn credential_keys(&self) -> Option<JwkSet> {
+        match (
+            self.metadata.jwt_credential_certificate.is_some(),
+            self.metadata.jwt_credential_public_key.is_some(),
+        ) {
+            (true, false) => self.certificate_keys(),
+            (false, true) => self.public_key_keys(),
+            _ => None,
+        }
+    }
+
     /// Whether `redirect_uri` is registered for this client: an exact
     /// string comparison, code point by code point, with no normalization
     /// (RFC 6749 §3.1.2.3, OpenID Connect Registration §2 and §6) — except

@@ -268,6 +268,12 @@ pub fn attributes_of(metadata: &Map<String, Value>) -> Map<String, Value> {
     {
         set("jwt.credential.certificate", pem);
     }
+    if let Some(pem) = metadata
+        .get("jwt_credential_public_key")
+        .and_then(Value::as_str)
+    {
+        set("jwt.credential.public.key", pem);
+    }
     // Without the attribute Keycloak allows the redirect URIs; `-` is none.
     let redirects = strings(metadata.get("redirect_uris"));
     let post_logout = strings(metadata.get("post_logout_redirect_uris"));
@@ -384,6 +390,13 @@ pub fn apply_attributes(
         "jwt_credential_certificate",
         certificate.map(Value::from),
     );
+    // The same loader uses this only when the certificate above is absent.
+    let public_key = text(attributes, "jwt.credential.public.key");
+    put(
+        metadata,
+        "jwt_credential_public_key",
+        public_key.map(Value::from),
+    );
 
     if text(attributes, "x509.allow.regex.pattern.comparison") == Some("true") {
         return Err(
@@ -498,6 +511,22 @@ mod tests {
         assert_eq!(metadata["jwt_credential_certificate"], json!(pem));
         assert_eq!(
             attributes_of(&metadata)["jwt.credential.certificate"],
+            json!(pem)
+        );
+        let before = metadata.clone();
+        apply_attributes(&attributes_of(&metadata), false, &mut metadata).unwrap();
+        assert_eq!(metadata, before);
+    }
+
+    #[test]
+    fn a_public_key_attribute_is_stored_and_read_back() {
+        let pem = "-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----";
+        let attributes = map(json!({ "jwt.credential.public.key": pem }));
+        let mut metadata = base();
+        apply_attributes(&attributes, false, &mut metadata).unwrap();
+        assert_eq!(metadata["jwt_credential_public_key"], json!(pem));
+        assert_eq!(
+            attributes_of(&metadata)["jwt.credential.public.key"],
             json!(pem)
         );
         let before = metadata.clone();

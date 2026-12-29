@@ -611,17 +611,38 @@ fn validate_client_keys(
         .jwt_credential_certificate
         .as_deref()
         .is_some_and(|pem| crate::saml::jwk_from_certificate_pem(pem).is_ok());
+    let public_key = metadata
+        .jwt_credential_public_key
+        .as_deref()
+        .is_some_and(|pem| crate::saml::jwk_from_public_key_pem(pem).is_ok());
     if method == TokenEndpointAuthMethod::PrivateKeyJwt
         && metadata.jwks.is_none()
         && metadata.jwks_uri.is_none()
-        && !certificate
+        && !(certificate || public_key)
     {
-        let why = if metadata.jwt_credential_certificate.is_some() {
+        let why = if metadata.jwt_credential_certificate.is_some()
+            && metadata.jwt_credential_public_key.is_some()
+        {
+            "jwt.credential.certificate and jwt.credential.public.key must not both be set"
+        } else if metadata.jwt_credential_certificate.is_some() {
             "jwt.credential.certificate is not an RSA or P-256 X.509 certificate"
+        } else if metadata.jwt_credential_public_key.is_some() {
+            "jwt.credential.public.key is not an RSA or P-256 SubjectPublicKeyInfo"
         } else {
-            "private_key_jwt needs jwks, jwks_uri, or jwt.credential.certificate"
+            "private_key_jwt needs jwks, jwks_uri, jwt.credential.certificate, \
+             or jwt.credential.public.key"
         };
         return Err(RegistrationError::metadata(why));
+    }
+    if method == TokenEndpointAuthMethod::PrivateKeyJwt
+        && metadata.jwks.is_none()
+        && metadata.jwks_uri.is_none()
+        && metadata.jwt_credential_certificate.is_some()
+        && metadata.jwt_credential_public_key.is_some()
+    {
+        return Err(RegistrationError::metadata(
+            "jwt.credential.certificate and jwt.credential.public.key must not both be set",
+        ));
     }
     validate_mtls_metadata(metadata, method)?;
     validate_grant_extension_metadata(metadata, method, policy)

@@ -133,8 +133,9 @@ impl OAuthClients {
 
     /// A client's public keys: `jwks` as registered, or fetched from its
     /// `jwks_uri` (`force`: refetch, throttled — for key rotation), or the
-    /// certificate in `jwt.credential.certificate` when neither is set.
-    /// `None` when it registered none of them.
+    /// certificate in `jwt.credential.certificate`, or
+    /// `jwt.credential.public.key` when the certificate is absent.
+    /// `None` when it registered none of them, or both of those two.
     pub async fn client_keys(
         &self,
         client: &OAuthClient,
@@ -156,7 +157,7 @@ impl OAuthClients {
                 .await
                 .map(Some);
         }
-        Ok(client.certificate_keys().map(Arc::new))
+        Ok(client.credential_keys().map(Arc::new))
     }
 }
 
