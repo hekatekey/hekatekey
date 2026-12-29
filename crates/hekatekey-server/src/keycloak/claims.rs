@@ -1260,6 +1260,47 @@ pub(crate) async fn extend_userinfo(
     Ok(())
 }
 
+/// `auth_time`, `acr` and `amr` of the grant that issued `token`.
+///
+/// A realm access token names that grant in `grant_id` (`sid` is the
+/// session). Any other token still uses `sid` as the family. Missing or
+/// another realm's family yields an empty sign-in, and the caller keeps
+/// what the access token itself still carries.
+async fn issued_sign_in(realm: &Realm, token: &AccessTokenClaims) -> Result<SignIn, Error> {
+    let family_id = if token.extra.contains_key("grant_id") {
+        token
+            .extra
+            .get("grant_id")
+            .and_then(Value::as_str)
+            .and_then(|id| Uuid::parse_str(id).ok())
+    } else {
+        token.sid
+    };
+    let Some(family_id) = family_id else {
+        return Ok(SignIn::default());
+    };
+    let Some(status) = realm
+        .storage
+        .refresh_tokens
+        .family_status(family_id)
+        .await?
+    else {
+        return Ok(SignIn::default());
+    };
+    if status.family.org_id != realm.org_id {
+        return Ok(SignIn::default());
+    }
+    let Some(context) = status.family.context.as_ref() else {
+        return Ok(SignIn::default());
+    };
+    Ok(SignIn {
+        auth_time: context.auth_time.map(|at| at.timestamp()),
+        acr: context.acr.clone(),
+        amr: (!context.amr.is_empty()).then(|| context.amr.clone()),
+        ..SignIn::default()
+    })
+}
+
 /// The claims a realm's introspection adds for the live access token
 /// `token`, of the scopes it was issued with, and its subject's username.
 pub(crate) async fn introspection_claims(
@@ -1288,10 +1329,14 @@ pub(crate) async fn introspection_claims(
         "client_id".to_string(),
         source.configuration.client_id.clone(),
     );
+    // The access token drops acr, amr and auth_time when their mappers leave
+    // them out. Introspection still reads the sign-in (`AcrProtocolMapper`
+    // uses the user session, not the access token's copy).
+    let recorded = issued_sign_in(realm, token).await?;
     let sign_in = SignIn {
-        auth_time: token.auth_time,
-        acr: token.acr.clone(),
-        amr: token.amr.clone(),
+        auth_time: token.auth_time.or(recorded.auth_time),
+        acr: token.acr.clone().or(recorded.acr),
+        amr: token.amr.clone().or(recorded.amr),
         session_id: token
             .extra
             .get("session_state")
