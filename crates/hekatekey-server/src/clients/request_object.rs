@@ -27,9 +27,11 @@
 //!   ([`crate::keycloak::client_ids`]); the parameters returned carry the
 //!   Hekatekey id.
 //! - Replay: a `jti` already seen for the client is refused
-//!   (`clients.requestObjects.rejectReplayedJti`), which requires an `exp`
-//!   within `clients.assertions.maxLifetimeSeconds` so the used `jti` is
-//!   remembered until `exp`.
+//!   (`clients.requestObjects.rejectReplayedJti`). An `exp` is remembered
+//!   until it passes, and is bounded by
+//!   `clients.assertions.maxLifetimeSeconds`. Without `exp` the `jti` is
+//!   remembered for that same lifetime. Keycloak requires `exp` only under
+//!   `secure-request-object`; the FAPI profiles are that check.
 
 use chrono::Utc;
 use hekatekey_identity::client_assertion::single_jwt;
@@ -263,10 +265,15 @@ pub async fn verify_authorization_request_under(
         .insert("client_id".into(), client.client_id.clone().into());
     if clients.reject_replayed_request_objects {
         if let Some(jti) = &parameters.jti {
-            let exp = parameters.exp.ok_or_else(|| {
-                JarError::InvalidRequestObject("a request object with jti must include exp".into())
-            })?;
-            let until = rules.time.accepted_until(exp);
+            // `exp` is required only when the FAPI profile is on
+            // (`TimeRules::require_exp`), which is this server's
+            // `secure-request-object`. A `jti` without `exp` is still
+            // remembered, for the assertion lifetime, so it cannot be replayed
+            // without a bound.
+            let until = match parameters.exp {
+                Some(exp) => rules.time.accepted_until(exp),
+                None => now + clients.assertion_max_lifetime,
+            };
             let first_use = state
                 .oauth
                 .replay
