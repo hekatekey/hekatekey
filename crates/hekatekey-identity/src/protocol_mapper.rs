@@ -1668,7 +1668,17 @@ impl Run<'_> {
     }
 
     fn client_roles(&mut self, mapper: &ProtocolMapper) {
-        let prefix = mapper.config(CLIENT_ROLE_PREFIX).unwrap_or_default();
+        // `setClaim` prefixes when the prefix is not null and not
+        // `isEmpty`. A prefix of spaces is still that prefix.
+        // `config` drops a trim-empty string, so the stored map is read.
+        // With no client id, a trim-empty prefix is not substituted. A
+        // space has no `${client_id}` in it, so the later replace leaves it.
+        let prefix = mapper
+            .config
+            .get(CLIENT_ROLE_PREFIX)
+            .map(String::as_str)
+            .filter(|prefix| !prefix.is_empty())
+            .unwrap_or("");
         match mapper.config(ROLE_CLIENT_ID) {
             Some(client) => {
                 if let Some(roles) = self.roles.clients.get(client).cloned() {
