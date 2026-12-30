@@ -1569,15 +1569,82 @@ pub(super) async fn groups(
     Ok(Json(Value::Array(page(groups, q.first, q.max))))
 }
 
+#[derive(Deserialize, Default)]
+pub(super) struct GroupCountQuery {
+    search: Option<String>,
+}
+
 pub(super) async fn groups_count(
     State(state): State<HekatekeyState>,
     admin: Admin,
     Path((realm, id)): Path<(String, String)>,
+    Query(q): Query<GroupCountQuery>,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
     let current = account(&state, realm.org_id, &id).await?;
     let mine = groups_of(&state, &realm, &current).await?;
-    Ok(Json(json!({ "count": mine.len() })))
+    // Keycloak's UserResource.getGroupMembershipCount: a null or empty
+    // search counts every group the user belongs to. A non-empty search
+    // is an unescaped SQL LIKE of `%search%` on the group name.
+    let n = match q.search.as_deref() {
+        None | Some("") => mine.len(),
+        Some(search) => {
+            let paths = group_paths(&state, realm.org_id).await?;
+            paths
+                .iter()
+                .filter(|(_, group)| mine.contains(&group.group_id))
+                .filter(|(_, group)| name_like(&group.name, search))
+                .count()
+        }
+    };
+    Ok(Json(json!({ "count": n })))
+}
+
+/// Keycloak's `getGroupsCount(realm, ids, search)`: case-insensitive
+/// `LIKE '%search%'`, with `%` and `_` as wildcards and no escape.
+fn name_like(name: &str, search: &str) -> bool {
+    let name: Vec<char> = name.to_lowercase().chars().collect();
+    let mut pattern = Vec::with_capacity(search.len() + 2);
+    pattern.push('%');
+    pattern.extend(search.to_lowercase().chars());
+    pattern.push('%');
+    like_match(&name, &pattern)
+}
+
+/// SQL `LIKE` with no escape character. `%` is any run, `_` is one character.
+fn like_match(text: &[char], pattern: &[char]) -> bool {
+    fn go(text: &[char], pattern: &[char]) -> bool {
+        let mut ti = 0;
+        let mut pi = 0;
+        while pi < pattern.len() {
+            if pattern[pi] == '%' {
+                if pi + 1 == pattern.len() {
+                    return true;
+                }
+                for skip in ti..=text.len() {
+                    if go(&text[skip..], &pattern[pi + 1..]) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if pattern[pi] == '_' {
+                if ti >= text.len() {
+                    return false;
+                }
+                ti += 1;
+                pi += 1;
+                continue;
+            }
+            if ti >= text.len() || text[ti] != pattern[pi] {
+                return false;
+            }
+            ti += 1;
+            pi += 1;
+        }
+        ti == text.len()
+    }
+    go(text, pattern)
 }
 
 async fn group_in_realm(state: &HekatekeyState, realm: &Realm, raw: &str) -> KcResult<Uuid> {
