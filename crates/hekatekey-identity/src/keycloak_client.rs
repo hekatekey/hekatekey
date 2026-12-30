@@ -398,8 +398,14 @@ pub fn apply_attributes(
         });
         put(metadata, member, value);
     }
+    // Keycloak `Boolean.parseBoolean`: only the word true, in any letter case.
+    // `text` already trims. `yes` and every other word stay off.
     for (name, grant) in GRANTS {
-        set_grant(metadata, grant, text(attributes, name) == Some("true"));
+        set_grant(
+            metadata,
+            grant,
+            text(attributes, name).is_some_and(|value| value.eq_ignore_ascii_case("true")),
+        );
     }
     // The refresh grant stays. Issuance omits the token when this is false.
     // Absent means Keycloak still issues one (`isUseRefreshToken`).
@@ -653,6 +659,12 @@ mod tests {
         );
         let off = map(json!({ "oauth2.jwt.authorization.grant.enabled": "false" }));
         apply_attributes(&off, false, &mut metadata).unwrap();
+        assert!(!strings(metadata.get("grant_types")).contains(&GRANT_JWT_BEARER));
+        let upper = map(json!({ "oauth2.jwt.authorization.grant.enabled": "TRUE" }));
+        apply_attributes(&upper, false, &mut metadata).unwrap();
+        assert!(strings(metadata.get("grant_types")).contains(&GRANT_JWT_BEARER));
+        let yes = map(json!({ "oauth2.jwt.authorization.grant.enabled": "yes" }));
+        apply_attributes(&yes, false, &mut metadata).unwrap();
         assert!(!strings(metadata.get("grant_types")).contains(&GRANT_JWT_BEARER));
     }
 
