@@ -713,16 +713,43 @@ pub fn authorization_services(
     Ok(AuthorizationServices { enabled, settings })
 }
 
+/// Why [`is_valid_client_id`] refused `clientId`.
+pub const CLIENT_ID_REFUSAL: &str =
+    "clientId: 1 to 255 characters of letters, digits, space and - . _ ~ : / @, and not an http(s) URL";
+
+/// Keycloak rejects only a blank `clientId`, so `/`, `@` and a space are
+/// accepted. Control characters stay out: they inject headers. An `http` or
+/// `https` URL stays out: it is a metadata document, not a registered id.
 pub fn is_valid_client_id(raw: &str) -> bool {
     (1..=255).contains(&raw.len())
+        && !crate::cimd::is_metadata_document_client_id(raw)
         && raw
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-._~:".contains(c))
+            .all(|c| c.is_ascii_alphanumeric() || "-._~:/@ ".contains(c))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_client_id_may_hold_a_slash_an_at_sign_or_a_space() {
+        for id in ["a", "app/name", "app@name", "app name", "A1-._~:"] {
+            assert!(is_valid_client_id(id), "{id}");
+        }
+        for id in [
+            "",
+            "app\nname",
+            "app\rname",
+            "app\tname",
+            "https://app.example/client",
+            "http://127.0.0.1/cb",
+            "app!",
+        ] {
+            assert!(!is_valid_client_id(id), "{id}");
+        }
+        assert!(!is_valid_client_id(&"a".repeat(256)));
+    }
 
     fn asked(body: Value, base: ClientParts) -> Result<ClientParts, Refusal> {
         apply(body.as_object().unwrap(), base)

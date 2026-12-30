@@ -37,7 +37,7 @@ use hekatekey_identity::keycloak_import::hekatekey_client_id;
 use hekatekey_identity::keycloak_realm;
 use hekatekey_identity::keycloak_representation::client::{
     self, apply, authorization_services, check_session_limits, client_uuid, given_scopes,
-    is_valid_client_id, representation, show_token_settings, ClientParts,
+    is_valid_client_id, representation, show_token_settings, ClientParts, CLIENT_ID_REFUSAL,
 };
 use hekatekey_identity::keycloak_representation::{flag, mapper};
 use hekatekey_identity::keycloak_storage::MapperContainer;
@@ -491,9 +491,7 @@ async fn make(
     let authorization = authorization_services(&mut body, false)?;
     let body = body;
     if !is_valid_client_id(&keycloak_id) {
-        return Err(KcError::bad_request(
-            "clientId: 1 to 255 characters of letters, digits and - . _ ~ :",
-        ));
+        return Err(KcError::bad_request(CLIENT_ID_REFUSAL));
     }
     let exists = || KcError::conflict(format!("Client {keycloak_id} already exists"));
     let client_id = hekatekey_client_id(&realm.name, &keycloak_id);

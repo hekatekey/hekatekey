@@ -687,8 +687,7 @@ impl Reader<'_> {
     fn client(&mut self, subject: &str, id: &str, body: &Map<String, Value>) {
         self.client_fields(subject, id, body);
         if !client::is_valid_client_id(id) {
-            let message = "clientId: 1 to 255 characters of letters, digits and - . _ ~ :";
-            return self.refused.invalid(subject, message);
+            return self.refused.invalid(subject, client::CLIENT_ID_REFUSAL);
         }
         let parts = match client::create(body, ClientParts::new(self.rules.fapi)) {
             Ok(parts) => parts,
