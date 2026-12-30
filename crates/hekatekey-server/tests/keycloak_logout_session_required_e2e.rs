@@ -1,8 +1,9 @@
 //! `backchannel.logout.session.required` false omits `sid` from the Logout
-//! Token. `frontchannel.logout.session.required` false omits `iss` and `sid`
-//! from the front-channel iframe URL
-//! (`FrontChannelLogoutHandler.createFrontChannelLogoutUrl`, default true).
-//! Absent or `true` keeps them. Skipped without `HEKATEKEY_TEST_DATABASE_URL`.
+//! Token. `frontchannel.logout.session.required` absent, or the word `true`
+//! in any letter case, keeps `iss` and `sid` on the front-channel iframe URL
+//! (`FrontChannelLogoutHandler.createFrontChannelLogoutUrl`). Any other
+//! present value, including `false` and `yes`, omits both. Skipped without
+//! `HEKATEKEY_TEST_DATABASE_URL`.
 
 use hekatekey_server::testing::oidc::{verify_with_jwks, Browser, Page, PASSWORD};
 use hekatekey_server::testing::realm::{world, world_reaching, World, REDIRECT};
@@ -235,6 +236,69 @@ async fn session_required_false_omits_sid_from_the_front_channel_url() {
     assert!(
         has_name(&restored, "tenant") && has_name(&restored, "iss") && has_name(&restored, "sid"),
         "session required true omits iss or sid"
+    );
+    world.done().await;
+}
+
+// req: oidc-frontchannel-logout-session-required-case
+#[tokio::test(flavor = "multi_thread")]
+async fn false_in_any_case_omits_sid_from_the_front_channel_url() {
+    let Some(world) = world("kc_fc_case").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let pointed = world
+        .set_client(json!({
+            "frontchannelLogout": true,
+            "attributes": {
+                "frontchannel.logout.url": "https://app.example.test/fc?tenant=1"
+            }
+        }))
+        .await;
+    assert_eq!(pointed.status, 204, "{}", error_of(&pointed.body));
+
+    // Keycloak `isFrontChannelLogoutSessionRequired`: absent stays on, and
+    // every other value is `Boolean.parseBoolean` (only the word true).
+    let off = world
+        .set_client(json!({
+            "attributes": { "frontchannel.logout.session.required": "FALSE" }
+        }))
+        .await;
+    assert_eq!(off.status, 204, "{}", error_of(&off.body));
+    let omitted = frame_query_names(&front_channel_page(&world).await);
+    assert!(has_name(&omitted, "tenant"), "the registered query is gone");
+    assert!(
+        !has_name(&omitted, "sid"),
+        "session required FALSE still puts sid on the front-channel url"
+    );
+    assert!(
+        !has_name(&omitted, "iss"),
+        "session required FALSE still puts iss on the front-channel url"
+    );
+
+    let yes = world
+        .set_client(json!({
+            "attributes": { "frontchannel.logout.session.required": "yes" }
+        }))
+        .await;
+    assert_eq!(yes.status, 204, "{}", error_of(&yes.body));
+    let still = frame_query_names(&front_channel_page(&world).await);
+    assert!(has_name(&still, "tenant"), "the registered query is gone");
+    assert!(
+        !has_name(&still, "sid") && !has_name(&still, "iss"),
+        "session required yes still puts iss or sid on the front-channel url"
+    );
+
+    let on = world
+        .set_client(json!({
+            "attributes": { "frontchannel.logout.session.required": "TRUE" }
+        }))
+        .await;
+    assert_eq!(on.status, 204, "{}", error_of(&on.body));
+    let restored = frame_query_names(&front_channel_page(&world).await);
+    assert!(
+        has_name(&restored, "tenant") && has_name(&restored, "iss") && has_name(&restored, "sid"),
+        "session required TRUE omits iss or sid"
     );
     world.done().await;
 }

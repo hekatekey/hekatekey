@@ -420,7 +420,13 @@ pub fn apply_attributes(
 
     let front = text(attributes, FRONTCHANNEL_LOGOUT_URL).filter(|_| frontchannel_logout);
     put(metadata, "frontchannel_logout_uri", front.map(Value::from));
-    let session = text(attributes, FRONTCHANNEL_LOGOUT_SESSION) != Some("false");
+    // Keycloak `isFrontChannelLogoutSessionRequired`: absent stays on.
+    // Any present value is `Boolean.parseBoolean` (only the word true, any
+    // case). `text` already trims. `yes`, `false` and `FALSE` omit iss and sid.
+    let session = match text(attributes, FRONTCHANNEL_LOGOUT_SESSION) {
+        None => true,
+        Some(value) => value.eq_ignore_ascii_case("true"),
+    };
     put(
         metadata,
         "frontchannel_logout_session_required",
@@ -617,6 +623,43 @@ mod tests {
         apply_attributes(&attributes, false, &mut metadata).unwrap();
         assert!(!metadata.contains_key("backchannel_logout_uri"));
         assert!(!metadata.contains_key("dpop_bound_access_tokens"));
+    }
+
+    #[test]
+    fn frontchannel_logout_session_follows_parse_boolean() {
+        let mut metadata = base();
+        let apply = |metadata: &mut Map<String, Value>, session: Option<&str>| {
+            let mut attributes = map(json!({
+                "frontchannel.logout.url": "https://app.test/fc",
+            }));
+            if let Some(session) = session {
+                attributes.insert(
+                    FRONTCHANNEL_LOGOUT_SESSION.into(),
+                    Value::String(session.to_string()),
+                );
+            }
+            apply_attributes(&attributes, true, metadata).unwrap();
+        };
+        apply(&mut metadata, Some("FALSE"));
+        assert_eq!(
+            metadata["frontchannel_logout_session_required"],
+            json!(false)
+        );
+        apply(&mut metadata, Some("yes"));
+        assert_eq!(
+            metadata["frontchannel_logout_session_required"],
+            json!(false)
+        );
+        apply(&mut metadata, Some("TRUE"));
+        assert_eq!(
+            metadata["frontchannel_logout_session_required"],
+            json!(true)
+        );
+        apply(&mut metadata, None);
+        assert_eq!(
+            metadata["frontchannel_logout_session_required"],
+            json!(true)
+        );
     }
 
     #[test]
