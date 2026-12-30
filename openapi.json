@@ -14518,6 +14518,17 @@
             "description": "Whether this organization allows impersonation by token exchange.",
             "default": null
           },
+          "amrReferences": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "object"
+            },
+            "description": "Authenticator AMR references imported from a realm file\n(`default.reference.value` and `default.reference.maxAge` on\n`auth-username-password-form` and `auth-otp-form`). Absent, or an\nempty list, leaves the session's own `amr`. A non-empty list\nreplaces `amr` on access and ID tokens while each reference is still\ninside its max age.",
+            "default": null
+          },
           "authorizationCodeTtlSeconds": {
             "type": [
               "integer",

@@ -1038,6 +1038,7 @@ mod tests {
             api_scopes: Default::default(),
             security_headers: Default::default(),
             languages: Default::default(),
+            amr_references: Vec::new(),
             storage: std::sync::Arc::new(hekatekey_postgres::storage(
                 sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap(),
             )),

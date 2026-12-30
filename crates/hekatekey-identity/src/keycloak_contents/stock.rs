@@ -132,6 +132,42 @@ impl Stock {
             .collect()
     }
 
+    /// Whether Keycloak already ships an authenticator config of this alias.
+    pub(super) fn has_authenticator_config(&self, alias: &str) -> bool {
+        self.find(&["authenticatorConfig"], "alias", alias)
+            .is_some()
+    }
+
+    /// `given` is a stock flow once `authenticatorConfig` links in `allowed`
+    /// are removed. A new alias, a changed requirement, or a stock link that
+    /// was rewritten stays unequal.
+    pub(super) fn flow_is_stock_plus_amr(&self, given: &Value, allowed: &BTreeSet<String>) -> bool {
+        let Some(alias) = given.get("alias").and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(own) = self.find(&["authenticationFlows"], "alias", alias) else {
+            return false;
+        };
+        let mut stripped = given.clone();
+        if let Some(executions) = stripped
+            .get_mut("authenticationExecutions")
+            .and_then(Value::as_array_mut)
+        {
+            for execution in executions {
+                let link = execution
+                    .get("authenticatorConfig")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if link.is_some_and(|alias| allowed.contains(&alias)) {
+                    if let Some(object) = execution.as_object_mut() {
+                        object.remove("authenticatorConfig");
+                    }
+                }
+            }
+        }
+        own == &plain(&stripped)
+    }
+
     /// Keycloak's own item called `name` of a list, if there is one.
     fn find(&self, pointer: &[&str], key: &str, name: &str) -> Option<&Value> {
         let mut items = self.items(pointer).iter();

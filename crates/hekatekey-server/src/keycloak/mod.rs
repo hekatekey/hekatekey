@@ -87,6 +87,9 @@ pub struct Realm {
     pub(crate) api_scopes: hekatekey_identity::client::ScopeSet,
     pub(crate) security_headers: BrowserHeaders,
     pub(crate) languages: Languages,
+    /// Authenticator AMR references copied at load. Empty keeps the
+    /// session's own `amr`.
+    pub(crate) amr_references: Vec<hekatekey_identity::keycloak_import::AmrReference>,
     /// The stores, for the claims the realm adds to tokens.
     pub(crate) storage: Arc<Storage>,
 }
@@ -115,6 +118,7 @@ impl Realm {
             api_scopes: settings.scope_catalog.scopes().clone(),
             security_headers: settings.security_headers.clone(),
             languages: settings.languages.clone(),
+            amr_references: settings.amr_references.clone(),
             storage: state.storage.clone(),
         };
         let issuer = realm.issuer_under(&issuer_base(state, org_id, deployment).await?);
@@ -348,6 +352,7 @@ mod tests {
             api_scopes: Default::default(),
             security_headers: Default::default(),
             languages: Default::default(),
+            amr_references: Vec::new(),
             storage: Arc::new(hekatekey_postgres::storage(
                 sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap(),
             )),

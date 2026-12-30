@@ -589,4 +589,13 @@ pub struct OrganizationSettings {
     /// (default `true`; Keycloak's `resetPasswordAllowed`). An administrator
     /// may still send one.
     pub reset_password_allowed: Option<bool>,
+    /// Authenticator AMR references imported from a realm file
+    /// (`default.reference.value` and `default.reference.maxAge` on
+    /// `auth-username-password-form` and `auth-otp-form`). Absent, or an
+    /// empty list, leaves the session's own `amr`. A non-empty list
+    /// replaces `amr` on access and ID tokens while each reference is still
+    /// inside its max age.
+    #[schema(value_type = Option<Vec<Object>>)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amr_references: Option<Vec<hekatekey_identity::keycloak_import::AmrReference>>,
 }

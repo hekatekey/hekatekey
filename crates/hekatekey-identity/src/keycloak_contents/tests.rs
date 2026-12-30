@@ -89,6 +89,60 @@ fn a_changed_built_in_is_refused() {
     }
 }
 
+/// A new AMR config on the stock forms flow is still Keycloak's own flow.
+#[test]
+fn an_amr_reference_on_a_stock_flow_is_accepted() {
+    let mut realm = stock_realm();
+    realm["authenticatorConfig"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "alias": "password-amr",
+            "config": {
+                "default.reference.value": "password",
+                "default.reference.maxAge": "120"
+            }
+        }));
+    let forms = realm["authenticationFlows"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|flow| flow["alias"] == "forms")
+        .unwrap();
+    forms["authenticationExecutions"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|execution| execution["authenticator"] == "auth-username-password-form")
+        .unwrap()["authenticatorConfig"] = json!("password-amr");
+    let contents = read_body(Value::Object(realm)).expect("an AMR link stays stock");
+    assert!(contents.left_out.contains("authenticationFlows"));
+    assert!(contents.left_out.contains("authenticatorConfig"));
+}
+
+/// Another key on that config is not an AMR reference.
+#[test]
+fn an_amr_config_with_another_key_is_refused() {
+    let mut realm = stock_realm();
+    realm["authenticatorConfig"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "alias": "password-amr",
+            "config": {
+                "default.reference.value": "password",
+                "default.reference.maxAge": "120",
+                "other": "no"
+            }
+        }));
+    let refused = refused(Value::Object(realm));
+    assert_eq!(refused.unsupported.len(), 1, "{refused:?}");
+    assert!(
+        refused.unsupported[0].starts_with("authenticatorConfig"),
+        "{refused:?}"
+    );
+}
+
 /// No collection of a realm goes by unseen.
 #[test]
 fn every_collection_is_read_or_refused() {

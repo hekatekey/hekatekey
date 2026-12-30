@@ -667,6 +667,21 @@ async fn service_account_subs(
     Ok(subs)
 }
 
+/// Replace `sign_in.amr` when the realm stored at least one authenticator
+/// reference. An empty stored list leaves the session's own methods.
+fn apply_amr_references(realm: &Realm, sign_in: &mut SignIn) {
+    let internal = sign_in.amr.as_deref().unwrap_or(&[]);
+    let Some(issued) = hekatekey_identity::keycloak_import::amr_from_references(
+        internal,
+        sign_in.auth_time,
+        &realm.amr_references,
+        chrono::Utc::now().timestamp(),
+    ) else {
+        return;
+    };
+    sign_in.amr = Some(issued);
+}
+
 /// Add Keycloak's claims to an access token about to be signed: what its
 /// mappers say, from `source` or read here.
 pub(crate) async fn enrich_access_token(
@@ -701,12 +716,13 @@ pub(crate) async fn enrich_access_token(
         // Nothing maps the roles of the built-in `account` client to a
         // restricted client's scope.
         && !source.configuration.restricted;
-    let sign_in = SignIn {
+    let mut sign_in = SignIn {
         auth_time: claims.auth_time.take(),
         acr: claims.acr.take(),
         amr: claims.amr.take(),
         ..context.sign_in
     };
+    apply_amr_references(realm, &mut sign_in);
     let held = source.held(claims.role, allows_account);
     if context.roles.is_some() {
         claims.extra.insert(EXCHANGED.into(), json!(true));
@@ -1195,6 +1211,7 @@ pub(crate) async fn enrich_id_token(
     sign_in.auth_time = claims.auth_time;
     sign_in.acr = claims.acr.clone();
     sign_in.amr = claims.amr.clone();
+    apply_amr_references(realm, &mut sign_in);
     let budget = claim_budget(alg, claims)?;
     let held = source.held(role, false).into();
     let mapped = source
@@ -1212,6 +1229,8 @@ pub(crate) async fn enrich_id_token(
     }
     if !kept("amr") {
         claims.amr = None;
+    } else {
+        claims.amr = sign_in.amr.clone();
     }
     if !mapped.audiences.is_empty() {
         let mut audiences: Vec<String> = match &claims.aud {

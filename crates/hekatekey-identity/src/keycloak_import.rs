@@ -298,7 +298,10 @@ pub struct RealmExport {
     pub users: Vec<UserExport>,
     pub identity_providers: Vec<Value>,
     pub smtp_server: BTreeMap<String, Value>,
-    pub authentication_flows: Vec<FlowExport>,
+    /// `None` when the export omits the collection, so a partial import does
+    /// not clear references already stored. `Some`, including an empty list,
+    /// replaces them.
+    pub authentication_flows: Option<Vec<FlowExport>>,
     pub required_actions: Vec<RequiredActionExport>,
     pub components: BTreeMap<String, Vec<Value>>,
     /// Everything else, by its Keycloak name.
@@ -353,6 +356,8 @@ pub struct FlowExport {
     pub alias: String,
     pub top_level: bool,
     pub built_in: bool,
+    #[serde(default)]
+    pub authentication_executions: Vec<Value>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -532,6 +537,138 @@ pub struct ImportOptions {
     pub slug: Option<String>,
 }
 
+/// Keycloak `Constants.AUTHENTICATION_EXECUTION_REFERENCE_VALUE`.
+pub const AMR_REFERENCE_VALUE: &str = "default.reference.value";
+/// Keycloak `Constants.AUTHENTICATION_EXECUTION_REFERENCE_MAX_AGE`.
+pub const AMR_REFERENCE_MAX_AGE: &str = "default.reference.maxAge";
+
+const AMR_PASSWORD_FORM: &str = "auth-username-password-form";
+const AMR_OTP_FORM: &str = "auth-otp-form";
+
+/// One `default.reference.value` linked from an authenticator execution.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AmrReference {
+    /// Keycloak authenticator provider id (`auth-username-password-form`).
+    pub authenticator: String,
+    /// The reference written on `amr` while it is still inside the max age.
+    pub value: String,
+    /// Raw `default.reference.maxAge`. Absent is Keycloak's `"0"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age: Option<String>,
+}
+
+/// References linked from `flows`, in execution priority. A config is kept
+/// only when every key is `default.reference.value` or
+/// `default.reference.maxAge`. An empty value is kept so issuance can drop
+/// it and still know a reference was configured.
+pub fn amr_references(flows: &[FlowExport], configs: Option<&Value>) -> Vec<AmrReference> {
+    let mut by_alias = BTreeMap::new();
+    if let Some(items) = configs.and_then(Value::as_array) {
+        for item in items {
+            let Some(alias) = item.get("alias").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(config) = item.get("config").and_then(Value::as_object) else {
+                continue;
+            };
+            let only_reference = config
+                .keys()
+                .all(|key| key == AMR_REFERENCE_VALUE || key == AMR_REFERENCE_MAX_AGE);
+            if !only_reference {
+                continue;
+            }
+            by_alias.insert(alias.to_string(), config);
+        }
+    }
+    let mut references = Vec::new();
+    for flow in flows {
+        let mut executions = flow.authentication_executions.clone();
+        executions.sort_by_key(|execution| {
+            execution
+                .get("priority")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+        });
+        for execution in executions {
+            let Some(alias) = execution.get("authenticatorConfig").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(config) = by_alias.get(alias) else {
+                continue;
+            };
+            let Some(authenticator) = execution.get("authenticator").and_then(Value::as_str) else {
+                continue;
+            };
+            if authenticator.is_empty() {
+                continue;
+            }
+            let Some(value) = config.get(AMR_REFERENCE_VALUE).and_then(Value::as_str) else {
+                continue;
+            };
+            references.push(AmrReference {
+                authenticator: authenticator.to_string(),
+                value: value.to_string(),
+                max_age: config
+                    .get(AMR_REFERENCE_MAX_AGE)
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            });
+        }
+    }
+    references
+}
+
+/// The `amr` claim when `references` is not empty.
+///
+/// `None` means nothing was configured, so the caller keeps the session's
+/// own list (`pwd`, `otp`, `mfa`). `Some` replaces that list: a password
+/// completion contributes the password form's reference, then an OTP
+/// completion contributes the OTP form's. An empty value is dropped. A max
+/// age that is not an integer is dropped. A missing max age is `"0"`, valid
+/// only in the same second as `auth_time`. `Some([])` is an empty claim.
+pub fn amr_from_references(
+    internal: &[String],
+    auth_time: Option<i64>,
+    references: &[AmrReference],
+    now: i64,
+) -> Option<Vec<String>> {
+    if references.is_empty() {
+        return None;
+    }
+    let mut issued = Vec::new();
+    for (authenticator, completed) in [
+        (
+            AMR_PASSWORD_FORM,
+            internal.iter().any(|method| method == "pwd"),
+        ),
+        (AMR_OTP_FORM, internal.iter().any(|method| method == "otp")),
+    ] {
+        if !completed {
+            continue;
+        }
+        for reference in references
+            .iter()
+            .filter(|reference| reference.authenticator == authenticator)
+        {
+            if reference.value.is_empty() {
+                continue;
+            }
+            let max_age = reference.max_age.as_deref().unwrap_or("0");
+            let Ok(max_age) = max_age.parse::<i32>() else {
+                continue;
+            };
+            let Some(auth_time) = auth_time else {
+                continue;
+            };
+            if auth_time.saturating_add(i64::from(max_age)) >= now {
+                issued.push(reference.value.clone());
+            }
+        }
+    }
+    Some(issued)
+}
+
 /// Organization-level settings (Hekatekey's `OrganizationSettings`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -570,6 +707,10 @@ pub struct OrganizationSettingsPatch {
     pub verify_email: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset_password_allowed: Option<bool>,
+    /// Authenticator AMR references. `None` leaves a stored list alone.
+    /// `Some`, including empty, replaces it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amr_references: Option<Vec<AmrReference>>,
 }
 
 /// Settings that are deployment-wide in Hekatekey (`GlobalSettings`). The
@@ -1463,9 +1604,16 @@ fn plan_settings(
              hekatekey.toml) delivers",
         );
     }
+    if let Some(flows) = &export.authentication_flows {
+        org.amr_references = Some(amr_references(
+            flows,
+            export.rest.get("authenticatorConfig"),
+        ));
+    }
     let custom_flows: Vec<&str> = export
         .authentication_flows
         .iter()
+        .flatten()
         .filter(|f| f.top_level && !f.built_in)
         .map(|f| f.alias.as_str())
         .collect();
@@ -3877,6 +4025,125 @@ mod tests {
             }),
             "expected finding naming saml_assertion_consumer_url_post, got: {:?}",
             plan.findings
+        );
+    }
+
+    #[test]
+    fn an_amr_reference_is_kept_when_the_flows_are_present() {
+        let with_password = export(json!({
+            "realm": "test",
+            "authenticationFlows": [{
+                "alias": "forms",
+                "topLevel": false,
+                "builtIn": true,
+                "authenticationExecutions": [{
+                    "authenticator": "auth-username-password-form",
+                    "authenticatorConfig": "password-amr",
+                    "priority": 10
+                }]
+            }],
+            "authenticatorConfig": [{
+                "alias": "password-amr",
+                "config": {
+                    "default.reference.value": "password",
+                    "default.reference.maxAge": "120"
+                }
+            }]
+        }));
+        let plan = plan_import(&with_password, &ImportOptions::default(), &mut || {
+            "x".to_string()
+        });
+        assert_eq!(
+            plan.organization_settings.amr_references,
+            Some(vec![AmrReference {
+                authenticator: "auth-username-password-form".into(),
+                value: "password".into(),
+                max_age: Some("120".into()),
+            }])
+        );
+
+        let absent = export(json!({ "realm": "test" }));
+        let plan = plan_import(&absent, &ImportOptions::default(), &mut || "x".to_string());
+        assert_eq!(plan.organization_settings.amr_references, None);
+
+        let cleared = export(json!({
+            "realm": "test",
+            "authenticationFlows": [],
+            "authenticatorConfig": []
+        }));
+        let plan = plan_import(&cleared, &ImportOptions::default(), &mut || "x".to_string());
+        assert_eq!(plan.organization_settings.amr_references, Some(vec![]));
+    }
+
+    #[test]
+    fn amr_from_references_keeps_a_valid_password_reference() {
+        let now = 1_700_000_000_i64;
+        let password = AmrReference {
+            authenticator: "auth-username-password-form".into(),
+            value: "password".into(),
+            max_age: Some("120".into()),
+        };
+        let otp = AmrReference {
+            authenticator: "auth-otp-form".into(),
+            value: "totp".into(),
+            max_age: Some("120".into()),
+        };
+        assert_eq!(
+            amr_from_references(&["pwd".into()], Some(now), &[], now),
+            None
+        );
+        assert_eq!(
+            amr_from_references(&["pwd".into()], Some(now), &[password.clone()], now),
+            Some(vec!["password".into()])
+        );
+        let expired = AmrReference {
+            max_age: Some("-1".into()),
+            ..password.clone()
+        };
+        assert_eq!(
+            amr_from_references(&["pwd".into()], Some(now), &[expired], now),
+            Some(vec![])
+        );
+        assert_eq!(
+            amr_from_references(&["pwd".into()], Some(now), &[otp.clone()], now),
+            Some(vec![])
+        );
+        let empty = AmrReference {
+            value: String::new(),
+            ..password.clone()
+        };
+        assert_eq!(
+            amr_from_references(&["pwd".into()], Some(now), &[empty], now),
+            Some(vec![])
+        );
+        let bad = AmrReference {
+            max_age: Some("nope".into()),
+            ..password.clone()
+        };
+        assert_eq!(
+            amr_from_references(&["pwd".into()], Some(now), &[bad], now),
+            Some(vec![])
+        );
+        let missing_age = AmrReference {
+            max_age: None,
+            ..password.clone()
+        };
+        assert_eq!(
+            amr_from_references(&["pwd".into()], Some(now), &[missing_age.clone()], now),
+            Some(vec!["password".into()])
+        );
+        assert_eq!(
+            amr_from_references(&["pwd".into()], Some(now - 1), &[missing_age], now),
+            Some(vec![])
+        );
+        assert_eq!(
+            amr_from_references(
+                &["pwd".into(), "otp".into()],
+                Some(now),
+                &[otp, password],
+                now
+            ),
+            Some(vec!["password".into(), "totp".into()])
         );
     }
 }

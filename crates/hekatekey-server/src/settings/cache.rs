@@ -100,6 +100,7 @@ impl GlobalSettings {
             registration_email_as_username: false,
             verify_email: false,
             reset_password_allowed: true,
+            amr_references: Vec::new(),
             logout: self.logout.to_effective(),
             password_policy: PasswordPolicy {
                 min_length: self.password_policy.min_length,
@@ -343,6 +344,9 @@ impl OrganizationSettings {
         if let Some(reset) = self.reset_password_allowed {
             effective.reset_password_allowed = reset;
         }
+        if let Some(references) = &self.amr_references {
+            effective.amr_references = references.clone();
+        }
         effective
     }
 }
@@ -403,6 +407,8 @@ pub struct EffectiveSettings {
     pub registration_email_as_username: bool,
     pub verify_email: bool,
     pub reset_password_allowed: bool,
+    /// Authenticator AMR references. Empty keeps the session's own `amr`.
+    pub amr_references: Vec<hekatekey_identity::keycloak_import::AmrReference>,
     /// OpenID Connect logout (deployment-wide).
     pub logout: crate::logout::settings::LogoutSettings,
     /// NIST SP 800-63B-4 password length and breached-password policy.
