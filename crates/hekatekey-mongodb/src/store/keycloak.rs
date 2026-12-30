@@ -1691,9 +1691,19 @@ pub(super) async fn named_claims(
             )
             .await?;
         for doc in &docs {
-            if let Some(kc) = doc.opt_text("keycloak_client_id")? {
-                client_names.insert(doc.text("_id")?, kc);
+            // Missing `enabled` is on. A disabled client is not a container.
+            let enabled = doc
+                .get("enabled")
+                .and_then(mongodb::bson::Bson::as_bool)
+                .unwrap_or(true);
+            if !enabled {
+                continue;
             }
+            let id = doc.text("_id")?;
+            let name = doc
+                .opt_text("keycloak_client_id")?
+                .unwrap_or_else(|| id.clone());
+            client_names.insert(id, name);
         }
     }
     for chunk in saml_ids.chunks(IN) {
@@ -1719,7 +1729,16 @@ pub(super) async fn named_claims(
                 realm_set.insert(role.name);
             }
             Some(cid) => {
-                let display = client_names.get(&cid).cloned().unwrap_or(cid);
+                // `RoleResolveUtil.addToToken` skips a missing or disabled
+                // OAuth client. A SAML provider stays; it is not that client.
+                let display = if cid.starts_with("saml:") {
+                    client_names.get(&cid).cloned().unwrap_or(cid)
+                } else {
+                    let Some(name) = client_names.get(&cid).cloned() else {
+                        continue;
+                    };
+                    name
+                };
                 client_sets.entry(display).or_default().insert(role.name);
             }
         }

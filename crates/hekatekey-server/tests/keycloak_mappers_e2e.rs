@@ -3379,6 +3379,98 @@ async fn hardcoded_claim_reaches_the_token_response_when_the_switch_is_on() {
     db.cleanup().await;
 }
 
+/// A role whose client is disabled is left out of `resource_access` and of
+/// the audience `oidc-audience-resolve-mapper` adds
+/// (`RoleResolveUtil.addToToken`). A realm role stays. Turning the client
+/// back on puts the client role and that audience back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disabled_clients_role_leaves_the_token() {
+    let (app, db, _) = setup!("kc_dis_role");
+    let api = acme(&app).await;
+    let user = ada(&api, json!({})).await;
+    let other = api.web("api", json!({})).await;
+    api.create(
+        &format!("/clients/{other}/roles"),
+        json!({ "name": "call" }),
+    )
+    .await;
+    let call = api.get(&format!("/clients/{other}/roles/call")).await;
+    let mapped = api
+        .post(
+            &format!("/users/{user}/role-mappings/clients/{other}"),
+            json!([call]),
+        )
+        .await;
+    assert_eq!(mapped.status, 204, "{}", mapped.text);
+    api.create("/roles", json!({ "name": "reader" })).await;
+    let reader = api.get("/roles/reader").await;
+    let realm = api
+        .post(
+            &format!("/users/{user}/role-mappings/realm"),
+            json!([reader]),
+        )
+        .await;
+    assert_eq!(realm.status, 204, "{}", realm.text);
+    api.web("web", json!({})).await;
+
+    let on = sign_in(&app, "web", "openid").await;
+    assert_eq!(
+        on.access["resource_access"]["api"]["roles"],
+        json!(["call"]),
+        "an enabled client role is in the token: {}",
+        on.access
+    );
+    assert!(
+        audience_of(&on.access["aud"]).contains(&"api"),
+        "an enabled client is a resolved audience: {}",
+        on.access["aud"]
+    );
+    assert!(
+        strings(&on.access["realm_access"]["roles"]).contains(&"reader"),
+        "the realm role is in the token: {}",
+        on.access
+    );
+
+    let off = api
+        .put(&format!("/clients/{other}"), json!({ "enabled": false }))
+        .await;
+    assert_eq!(off.status, 204, "{}", off.text);
+    let hidden = sign_in(&app, "web", "openid").await;
+    assert!(
+        hidden.access["resource_access"].get("api").is_none(),
+        "a disabled client role stays in the token: {}",
+        hidden.access
+    );
+    assert!(
+        !audience_of(&hidden.access["aud"]).contains(&"api"),
+        "a disabled client stays a resolved audience: {}",
+        hidden.access["aud"]
+    );
+    assert!(
+        strings(&hidden.access["realm_access"]["roles"]).contains(&"reader"),
+        "the realm role stays: {}",
+        hidden.access
+    );
+
+    let back = api
+        .put(&format!("/clients/{other}"), json!({ "enabled": true }))
+        .await;
+    assert_eq!(back.status, 204, "{}", back.text);
+    let again = sign_in(&app, "web", "openid").await;
+    assert_eq!(
+        again.access["resource_access"]["api"]["roles"],
+        json!(["call"]),
+        "the client role returns: {}",
+        again.access
+    );
+    assert!(
+        audience_of(&again.access["aud"]).contains(&"api"),
+        "the resolved audience returns: {}",
+        again.access["aud"]
+    );
+    db.cleanup().await;
+}
+
 /// `AudienceResolveProtocolMapper` and `AllowedWebOriginsProtocolMapper`
 /// include the claim in introspection when `introspection.token.claim` is
 /// absent, even if `access.token.claim` is false. An explicit false leaves

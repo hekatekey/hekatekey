@@ -299,12 +299,15 @@ pub async fn effective_roles(
 
 /// The roles `user_id` holds in organization `org_id` ([`RoleClaims`]).
 pub async fn role_claims(pool: &PgPool, org_id: Uuid, user_id: Uuid) -> Result<RoleClaims, Error> {
+    // `RoleResolveUtil.addToToken` drops a role whose OAuth client is missing
+    // or disabled. A realm role and a SAML role have no `client_id`.
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(&format!(
         "{HELD} SELECT DISTINCT r.name, coalesce(kc.keycloak_client_id, sp.entity_id, r.client_id) \
          FROM held JOIN hekatekey_keycloak_roles r USING (role_id) \
          LEFT JOIN hekatekey_keycloak_clients kc ON kc.client_id = r.client_id \
          LEFT JOIN hekatekey_saml_service_providers sp ON sp.id = r.saml_client_id \
-         WHERE r.org_id = $1 ORDER BY 1",
+         LEFT JOIN hekatekey_oauth_clients oc ON oc.client_id = r.client_id \
+         WHERE r.org_id = $1 AND (r.client_id IS NULL OR oc.enabled) ORDER BY 1",
     ))
     .bind(org_id)
     .bind(user_id)

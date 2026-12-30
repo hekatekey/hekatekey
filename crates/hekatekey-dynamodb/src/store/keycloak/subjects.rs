@@ -317,6 +317,7 @@ impl DynamoKeycloakStore {
     pub async fn role_claims(&self, org_id: Uuid, user_id: Uuid) -> Result<RoleClaims, Error> {
         let held = self.effective_roles(org_id, user_id).await?;
         let client_names = self.keycloak_client_ids(org_id).await?;
+        let enabled = self.enabled_client_ids(org_id).await?;
         let mut claims = RoleClaims::default();
         for role in self.all_roles(org_id).await? {
             if !held.contains(&role.role_id) {
@@ -325,6 +326,9 @@ impl DynamoKeycloakStore {
             match role.client_id {
                 None => claims.realm.push(role.name),
                 Some(client_id) => {
+                    if !enabled.contains(&client_id) {
+                        continue;
+                    }
                     let name = client_names.get(&client_id).unwrap_or(&client_id);
                     claims
                         .clients

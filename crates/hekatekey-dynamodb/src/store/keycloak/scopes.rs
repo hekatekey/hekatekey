@@ -1091,6 +1091,19 @@ impl DynamoKeycloakStore {
         Ok(ids)
     }
 
+    /// OAuth clients that exist and are enabled. An absent `disabled` flag is
+    /// enabled. A role of anyone else is left out of the token
+    /// (`RoleResolveUtil.addToToken`).
+    pub async fn enabled_client_ids(&self, org_id: Uuid) -> Result<HashSet<String>, Error> {
+        let mut ids = HashSet::new();
+        for item in self.realm_client_items(org_id).await? {
+            if !item.flag("disabled")? {
+                ids.insert(item.str("client_id")?.to_string());
+            }
+        }
+        Ok(ids)
+    }
+
     pub async fn keycloak_client_id(
         &self,
         org_id: Uuid,

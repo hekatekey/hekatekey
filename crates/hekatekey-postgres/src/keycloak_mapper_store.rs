@@ -500,7 +500,8 @@ pub async fn token_subject(
                  FROM held JOIN hekatekey_keycloak_roles r USING (role_id) \
                  LEFT JOIN hekatekey_keycloak_clients kc ON kc.client_id = r.client_id \
                  LEFT JOIN hekatekey_saml_service_providers sp ON sp.id = r.saml_client_id \
-                 WHERE r.org_id = $1) AS roles \
+                 LEFT JOIN hekatekey_oauth_clients oc ON oc.client_id = r.client_id \
+                 WHERE r.org_id = $1 AND (r.client_id IS NULL OR oc.enabled)) AS roles \
          FROM hekatekey_organizations o \
          LEFT JOIN hekatekey_keycloak_service_accounts sa ON sa.org_id = $1 AND sa.user_id = $2 \
          LEFT JOIN hekatekey_users u ON u.user_id = $2 AND sa.user_id IS NULL \
