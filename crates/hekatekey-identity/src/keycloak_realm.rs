@@ -313,7 +313,6 @@ const CLIENT_ATTRIBUTES: Inert = &[
     ("external.token.idp", EMPTY),
     ("id.token.as.detached.signature", OFF),
     ("login_theme", EMPTY),
-    ("oauth2.jwt.authorization.grant.audience", EMPTY),
     (
         "standard.token.exchange.allowTokenExpirationAfterSubjectTokenExpiration",
         OFF,

@@ -2063,7 +2063,6 @@ fn plan_client(
     // JWT authorization grant. Keycloak `getJWTAuthorizationGrantEnabled`
     // is `Boolean.parseBoolean` (only the word true, any case). Absent stays
     // off. `attribute` does not trim, so a padded word stays off.
-    // `.audience` stays ignored.
     if client
         .attribute("oauth2.jwt.authorization.grant.enabled")
         .is_some_and(|value| value.eq_ignore_ascii_case("true"))
@@ -2079,6 +2078,17 @@ fn plan_client(
         .and_then(Value::as_str)
     {
         metadata.jwt_authorization_grant_idp = Some(value.to_string());
+    }
+    // The audience map. Keycloak deserializes a JSON list of `{key,value}`
+    // and groups by identity-provider alias. `attribute` drops an empty
+    // string, so read the map: an empty value is present and refuses.
+    // The raw string is kept, including spaces. Absent stays unset.
+    if let Some(value) = client
+        .attributes
+        .get("oauth2.jwt.authorization.grant.audience")
+        .and_then(Value::as_str)
+    {
+        metadata.jwt_authorization_grant_audience = Some(value.to_string());
     }
     // Standard token exchange. Keycloak `isStandardTokenExchangeEnabled`
     // is `Boolean.parseBoolean` (only the word true, any case). Absent stays

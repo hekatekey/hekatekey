@@ -500,6 +500,12 @@ pub struct ClientMetadata {
     /// empty, is the `##` list the assertion issuer must be in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwt_authorization_grant_idp: Option<String>,
+    /// Keycloak `oauth2.jwt.authorization.grant.audience`, kept as stored.
+    /// Absent keeps the issuer and the token endpoint. A present value,
+    /// including empty, is the JSON `{key,value}` list. A key equal to the
+    /// assertion issuer replaces those default audiences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwt_authorization_grant_audience: Option<String>,
     /// `client_name#fr` → value, for every [`LOCALIZABLE_FIELDS`] member
     /// sent with a language tag. Keys are kept exactly as sent.
     #[serde(flatten)]
@@ -772,7 +778,7 @@ impl ClientMetadata {
 }
 
 /// Every metadata member [`ClientMetadata`] understands.
-const KNOWN_MEMBERS: [&str; 73] = [
+const KNOWN_MEMBERS: [&str; 74] = [
     "redirect_uris",
     "token_endpoint_auth_method",
     "token_endpoint_auth_signing_alg",
@@ -846,6 +852,7 @@ const KNOWN_MEMBERS: [&str; 73] = [
     "allow_userinfo_with_lightweight_access_token",
     "use_refresh_tokens",
     "jwt_authorization_grant_idp",
+    "jwt_authorization_grant_audience",
 ];
 
 /// Metadata members of the device, CIBA and RAR extensions (kept apart

@@ -201,6 +201,42 @@ fn cfg_delimiter_pieces(raw: &str) -> Vec<&str> {
     pieces
 }
 
+/// Keycloak `MapperTypeSerializer.deserialize` for
+/// `oauth2.jwt.authorization.grant.audience`, looked up by `issuer`.
+///
+/// The stored value is a JSON list of `{key,value}` objects. Values whose
+/// `key` equals `issuer` come back in encounter order (`Ok(Some)`, even
+/// when that list is empty). `Ok(None)` when no pair uses `issuer`: the
+/// caller keeps the issuer and the token endpoint. Anything that is not
+/// that list is Keycloak's deserialize error, including an empty string.
+pub fn jwt_grant_audience_list(raw: &str, issuer: &str) -> Result<Option<Vec<String>>, String> {
+    let refused = || format!("Could not deserialize json: {raw}");
+    let Some(items) = serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|value| value.as_array().cloned())
+    else {
+        return Err(refused());
+    };
+    let mut matched = Vec::new();
+    let mut saw_issuer = false;
+    for item in items {
+        let Some(pair) = item.as_object() else {
+            return Err(refused());
+        };
+        let (Some(key), Some(value)) = (
+            pair.get("key").and_then(Value::as_str),
+            pair.get("value").and_then(Value::as_str),
+        ) else {
+            return Err(refused());
+        };
+        if key == issuer {
+            saw_issuer = true;
+            matched.push(value.to_string());
+        }
+    }
+    Ok(saw_issuer.then_some(matched))
+}
+
 /// The value of an attribute; Keycloak reads an empty one as absent.
 fn text<'a>(attributes: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
     attributes
@@ -316,6 +352,12 @@ pub fn attributes_of(metadata: &Map<String, Value>) -> Map<String, Value> {
         .and_then(Value::as_str)
     {
         set("oauth2.jwt.authorization.grant.idp", value);
+    }
+    if let Some(value) = metadata
+        .get("jwt_authorization_grant_audience")
+        .and_then(Value::as_str)
+    {
+        set("oauth2.jwt.authorization.grant.audience", value);
     }
     let grants = strings(metadata.get("grant_types"));
     for (name, grant) in GRANTS {
@@ -458,6 +500,13 @@ pub fn apply_attributes(
         metadata,
         "jwt_authorization_grant_idp",
         text(attributes, "oauth2.jwt.authorization.grant.idp").map(Value::from),
+    );
+    // Admin trims, then drops a blank value. A realm file keeps the raw
+    // JSON, including an empty string, and does not trim.
+    put(
+        metadata,
+        "jwt_authorization_grant_audience",
+        text(attributes, "oauth2.jwt.authorization.grant.audience").map(Value::from),
     );
     // The refresh grant stays. Issuance omits the token when this is false.
     // Absent means Keycloak still issues one (`isUseRefreshToken`).
@@ -810,6 +859,52 @@ mod tests {
         let blank = map(json!({ "oauth2.jwt.authorization.grant.idp": "   " }));
         apply_attributes(&blank, false, &mut metadata).unwrap();
         assert!(metadata.get("jwt_authorization_grant_idp").is_none());
+    }
+
+    #[test]
+    fn the_jwt_grant_audience_list_groups_pairs_by_issuer() {
+        let raw = r#"[{"key":"https://idp.example","value":"allowed-aud"},{"key":"other","value":"no"},{"key":"https://idp.example","value":"allowed-aud2"}]"#;
+        assert_eq!(
+            jwt_grant_audience_list(raw, "https://idp.example").unwrap(),
+            Some(vec!["allowed-aud".to_string(), "allowed-aud2".to_string()])
+        );
+        assert_eq!(jwt_grant_audience_list(raw, "missing").unwrap(), None);
+        assert_eq!(
+            jwt_grant_audience_list("[]", "https://idp.example").unwrap(),
+            None
+        );
+        assert_eq!(
+            jwt_grant_audience_list("not-json", "https://idp.example").unwrap_err(),
+            "Could not deserialize json: not-json"
+        );
+        assert_eq!(
+            jwt_grant_audience_list("", "https://idp.example").unwrap_err(),
+            "Could not deserialize json: "
+        );
+        assert_eq!(
+            jwt_grant_audience_list("{}", "https://idp.example").unwrap_err(),
+            "Could not deserialize json: {}"
+        );
+        assert!(jwt_grant_audience_list(r#"[{"key":"a"}]"#, "a").is_err());
+        assert!(jwt_grant_audience_list(r#"[{"key":1,"value":"a"}]"#, "a").is_err());
+        assert!(jwt_grant_audience_list(r#"["x"]"#, "a").is_err());
+
+        let mut metadata = base();
+        let listed = map(json!({
+            "oauth2.jwt.authorization.grant.audience": "  [{\"key\":\"https://idp.example\",\"value\":\"allowed-aud\"}]  "
+        }));
+        apply_attributes(&listed, false, &mut metadata).unwrap();
+        assert_eq!(
+            metadata["jwt_authorization_grant_audience"],
+            json!(r#"[{"key":"https://idp.example","value":"allowed-aud"}]"#)
+        );
+        assert_eq!(
+            attributes_of(&metadata)["oauth2.jwt.authorization.grant.audience"],
+            json!(r#"[{"key":"https://idp.example","value":"allowed-aud"}]"#)
+        );
+        let blank = map(json!({ "oauth2.jwt.authorization.grant.audience": "   " }));
+        apply_attributes(&blank, false, &mut metadata).unwrap();
+        assert!(metadata.get("jwt_authorization_grant_audience").is_none());
     }
 
     #[test]

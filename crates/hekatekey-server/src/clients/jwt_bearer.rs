@@ -527,7 +527,7 @@ async fn jwt_bearer(
     }
     // Keycloak requires the identity-provider alias. This server has the
     // assertion issuer, so the list is compared to `iss`. Absent does not
-    // limit the grant. `.audience` stays unused.
+    // limit the grant.
     if let Some(allowed) = client
         .client
         .metadata
@@ -540,12 +540,35 @@ async fn jwt_bearer(
             ));
         }
     }
+    // Keycloak keys this map by the identity-provider alias. This server
+    // looks up the assertion issuer. A matching list replaces the issuer
+    // and the token endpoint. No matching key, and an absent attribute,
+    // keep those defaults. Bad JSON refuses before the signature check.
+    let custom_audiences = match client
+        .client
+        .metadata
+        .jwt_authorization_grant_audience
+        .as_deref()
+    {
+        Some(raw) => {
+            hekatekey_identity::keycloak_client::jwt_grant_audience_list(raw, &issuer_name)
+                .map_err(OAuthError::invalid_grant)?
+        }
+        None => None,
+    };
+    let restrict_audiences = custom_audiences.is_some();
     let config = org_config(state, org_id).await?;
     let now = Utc::now();
-    let mut audiences = vec![config.issuer.clone(), config.endpoint("/oauth/token")];
-    if let Some(alias) = &config.settings.mtls.base_url {
-        audiences.push(format!("{alias}/oauth/token"));
-    }
+    let audiences = match custom_audiences {
+        Some(list) => list,
+        None => {
+            let mut audiences = vec![config.issuer.clone(), config.endpoint("/oauth/token")];
+            if let Some(alias) = &config.settings.mtls.base_url {
+                audiences.push(format!("{alias}/oauth/token"));
+            }
+            audiences
+        }
+    };
     let rules = AssertionRules {
         audiences,
         allowed_algs: issuer.algorithms.clone(),
@@ -567,7 +590,7 @@ async fn jwt_bearer(
             .await
             .map_err(|e| OAuthError::server("client lookup", e))?;
     let presenting = Some(presenting.as_str());
-    let grant = match &issuer.keys {
+    let verified = match &issuer.keys {
         IssuerKeys::Inline(keys) => verify_authorization_grant(
             &jws,
             &issuer.issuer,
@@ -607,8 +630,26 @@ async fn jwt_bearer(
             }
             result
         }
+    };
+    // Keycloak checks any allowed audience first, then refuses more than
+    // one. That second check applies only when this client's list names
+    // the assertion issuer. The default grant still accepts any match.
+    let grant = match verified {
+        Err(AssertionError::WrongAudience) if restrict_audiences => {
+            return Err(OAuthError::invalid_grant("Invalid token audience"));
+        }
+        other => other.map_err(grant_error)?,
+    };
+    if restrict_audiences {
+        let presented = match grant.claims.get("aud") {
+            Some(serde_json::Value::String(_)) => 1,
+            Some(serde_json::Value::Array(items)) => items.len(),
+            _ => 0,
+        };
+        if presented > 1 {
+            return Err(OAuthError::invalid_grant("Multiple audiences not allowed"));
+        }
     }
-    .map_err(grant_error)?;
     if grant.id_jag && !issuer.id_jag {
         return Err(OAuthError::invalid_grant(
             "identity assertion grants from this issuer are not accepted",
