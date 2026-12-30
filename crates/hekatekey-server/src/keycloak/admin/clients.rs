@@ -36,8 +36,9 @@ use hekatekey_identity::keycloak_admin_roles::{
 use hekatekey_identity::keycloak_import::hekatekey_client_id;
 use hekatekey_identity::keycloak_realm;
 use hekatekey_identity::keycloak_representation::client::{
-    self, apply, authorization_services, check_session_limits, client_uuid, given_scopes,
-    is_valid_client_id, representation, show_token_settings, ClientParts, CLIENT_ID_REFUSAL,
+    self, apply, attribute_query, authorization_services, check_session_limits, client_uuid,
+    given_scopes, is_valid_client_id, representation, show_token_settings, ClientParts,
+    CLIENT_ID_REFUSAL,
 };
 use hekatekey_identity::keycloak_representation::{flag, mapper};
 use hekatekey_identity::keycloak_storage::MapperContainer;
@@ -364,6 +365,8 @@ pub(super) struct ClientQuery {
     client_id: Option<String>,
     #[serde(default, deserialize_with = "super::lenient_bool")]
     search: Option<bool>,
+    /// `name:value` pairs. Present, it wins over `clientId` and `search`.
+    q: Option<String>,
     first: Option<i64>,
     max: Option<i64>,
 }
@@ -379,6 +382,11 @@ pub(super) async fn list(
     if !admin.sees_clients() {
         return Ok(Json(json!([])));
     }
+    // Keycloak: a present `q` wins over clientId and search.
+    let fields = match q.q.as_deref() {
+        Some(raw) => Some(attribute_query(raw).map_err(KcError::bad_request)?),
+        None => None,
+    };
     let clients = org_clients(&state, &realm).await?;
     scopes::all(&state, &realm).await?;
     let ids = ClientIds::load(&state, &realm).await?;
@@ -392,16 +400,39 @@ pub(super) async fn list(
     let mut out = Vec::new();
     for client in &clients {
         let keycloak_id = ids.of(&client.client_id);
-        if asked_for(keycloak_id) {
-            out.push(full(&state, &admin, &realm, client, keycloak_id).await?);
+        match &fields {
+            None if !asked_for(keycloak_id) => {}
+            None => out.push(full(&state, &admin, &realm, client, keycloak_id).await?),
+            Some(wanted) => {
+                let shown = full(&state, &admin, &realm, client, keycloak_id).await?;
+                if attribute_match(&shown, wanted) {
+                    out.push(shown);
+                }
+            }
         }
     }
     for sp in saml_clients::all(&state, &realm).await? {
-        if asked_for(&sp.entity_id) {
-            out.push(saml_clients::representation(&sp));
+        let shown = saml_clients::representation(&sp);
+        let keep = match &fields {
+            Some(wanted) => attribute_match(&shown, wanted),
+            None => asked_for(&sp.entity_id),
+        };
+        if keep {
+            out.push(shown);
         }
     }
     Ok(Json(Value::Array(page(out, q.first, q.max))))
+}
+
+/// Every `name:value` equals the string in the representation's attributes.
+fn attribute_match(shown: &Value, fields: &HashMap<String, String>) -> bool {
+    let attributes = shown.get("attributes").and_then(Value::as_object);
+    fields.iter().all(|(name, wanted)| {
+        attributes
+            .and_then(|map| map.get(name))
+            .and_then(Value::as_str)
+            == Some(wanted.as_str())
+    })
 }
 
 /// The realm's clients as an export has them, but the one every realm has.

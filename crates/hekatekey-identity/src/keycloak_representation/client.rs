@@ -6,6 +6,8 @@
 //! takes them back from there. The parts without a place (`rootUrl`,
 //! `description`, other attributes, ...) are stored as they are and returned.
 
+use std::collections::HashMap;
+
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
@@ -728,6 +730,74 @@ pub fn is_valid_client_id(raw: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "-._~:/@ ".contains(c))
 }
 
+const UNTERMINATED_ESCAPE: &str = "Invalid search query: unterminated escape sequence";
+
+/// Keycloak `SearchQueryUtils.getFields`: the `q` parameter of `GET /clients`.
+///
+/// Pairs are `name:value`, separated by spaces. Quotes wrap a name or a value
+/// that contains a space. A backslash escapes a quote or another backslash;
+/// a backslash at the end is refused. A token with no colon is skipped. When
+/// a name is repeated, the last value wins.
+pub fn attribute_query(query: &str) -> Result<HashMap<String, String>, &'static str> {
+    let chars: Vec<char> = query.trim().chars().collect();
+    let mut fields = HashMap::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let (name, next) = read_search_token(&chars, i, true)?;
+        i = next;
+        if i >= chars.len() || chars[i] == ' ' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let (value, next) = read_search_token(&chars, i, false)?;
+        i = next + 1;
+        fields.insert(name, value);
+    }
+    Ok(fields)
+}
+
+/// One name or value, as `SearchQueryUtils.getFields` reads it.
+///
+/// `stop_at_colon` is the name: the loop ends on `:`. A value does not.
+fn read_search_token(
+    chars: &[char],
+    mut i: usize,
+    stop_at_colon: bool,
+) -> Result<(String, usize), &'static str> {
+    let mut in_quotes = false;
+    let mut internal = false;
+    let mut token = String::new();
+    while i < chars.len() && !(stop_at_colon && chars[i] == ':') {
+        if chars[i] == '\\' {
+            if i + 1 >= chars.len() {
+                return Err(UNTERMINATED_ESCAPE);
+            }
+            if chars[i + 1] == '"' {
+                i += 1;
+            } else if chars[i + 1] == '\\' {
+                i += 2;
+                continue;
+            }
+        } else if chars[i] == '"' {
+            if !in_quotes && !token.is_empty() {
+                internal = true;
+            } else if internal {
+                internal = false;
+            } else {
+                in_quotes = !in_quotes;
+                i += 1;
+                continue;
+            }
+        } else if chars[i] == ' ' && !in_quotes {
+            break;
+        }
+        token.push(chars[i]);
+        i += 1;
+    }
+    Ok((token, i))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -967,6 +1037,69 @@ mod tests {
             let refused = asked(body.clone(), ClientParts::new(false)).unwrap_err();
             let invalid = matches!(refused, Refusal::Invalid(_));
             assert_eq!(invalid, supported, "{body}: {refused:?}");
+        }
+    }
+
+    #[test]
+    fn an_attribute_query_is_keycloaks() {
+        let parsed = |query| attribute_query(query).unwrap();
+        let mut one = HashMap::new();
+        one.insert("key1".into(), "val1".into());
+        one.insert("key2".into(), "val 2".into());
+        one.insert("key3".into(), "val3".into());
+        assert_eq!(
+            parsed("   key1:val1 nokey key2:\"val 2\" key3:val3   "),
+            one
+        );
+        assert_eq!(
+            parsed("   key1:val1   "),
+            HashMap::from([("key1".into(), "val1".into())])
+        );
+        assert_eq!(
+            parsed("   key1:\"val1\"   "),
+            HashMap::from([("key1".into(), "val1".into())])
+        );
+        assert_eq!(
+            parsed("key1:val=\"123456\""),
+            HashMap::from([("key1".into(), "val=\"123456\"".into())])
+        );
+        assert_eq!(
+            parsed("key1:\"val=\\\"12 34 56\\\"\""),
+            HashMap::from([("key1".into(), "val=\"12 34 56\"".into())])
+        );
+        assert_eq!(
+            parsed("   \"key 1\":val1"),
+            HashMap::from([("key 1".into(), "val1".into())])
+        );
+        assert_eq!(
+            parsed("\"key \\\"1\\\"\":val1"),
+            HashMap::from([("key \"1\"".into(), "val1".into())])
+        );
+        assert_eq!(
+            parsed("\"key \\\"1\\\"\":\"val \\\"1\\\"\""),
+            HashMap::from([("key \"1\"".into(), "val \"1\"".into())])
+        );
+        assert_eq!(
+            parsed("key\"1\":val1"),
+            HashMap::from([("key\"1\"".into(), "val1".into())])
+        );
+        assert_eq!(
+            parsed("k:val1"),
+            HashMap::from([("k".into(), "val1".into())])
+        );
+        assert_eq!(
+            parsed("key:val\\\\"),
+            HashMap::from([("key".into(), "val".into())])
+        );
+        assert_eq!(
+            parsed("key:\\\\"),
+            HashMap::from([("key".into(), "".into())])
+        );
+        assert!(parsed("\"key \\\"1\\\"\"").is_empty());
+        assert!(parsed("\"key \\\"").is_empty());
+        assert!(parsed("key \"").is_empty());
+        for query in ["key:val\\", "key\\", "key:\"val\\", "\\"] {
+            assert_eq!(attribute_query(query), Err(UNTERMINATED_ESCAPE), "{query}");
         }
     }
 }
