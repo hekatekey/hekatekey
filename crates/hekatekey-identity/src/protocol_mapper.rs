@@ -1542,7 +1542,7 @@ impl Run<'_> {
             None => name.to_string(),
         };
         let path = claim_path(&name);
-        self.put_at(kind, mapper, &path, value, multivalued);
+        self.put_at(kind, mapper, &path, value, multivalued, true);
     }
 
     fn put_at(
@@ -1552,6 +1552,7 @@ impl Run<'_> {
         path: &[String],
         value: Value,
         multivalued: bool,
+        promote_scalar: bool,
     ) {
         if self.target == Target::TokenResponse {
             let first = path.first().map(String::as_str).unwrap_or("");
@@ -1563,7 +1564,13 @@ impl Run<'_> {
         if let Err(why) = may_write(kind, mapper, path) {
             skipped(mapper, &why);
         } else if self.fits(mapper, path, &value) {
-            insert_at(&mut self.out.claims, path, value, multivalued);
+            insert_at(
+                &mut self.out.claims,
+                path,
+                value,
+                multivalued,
+                promote_scalar,
+            );
         }
     }
 
@@ -1600,7 +1607,8 @@ impl Run<'_> {
     }
 
     /// Roles as `realm_access.roles`, `resource_access.{client}.roles` or any
-    /// other claim, joined with what an earlier mapper wrote there.
+    /// other claim. A list joins a list already there. A value that is not a
+    /// list is replaced (`AbstractUserRoleMappingMapper.mapClaim`).
     fn write_roles(
         &mut self,
         kind: Kind,
@@ -1609,10 +1617,38 @@ impl Run<'_> {
         roles: &[String],
         prefix: &str,
     ) {
-        let roles = roles.iter().map(|r| format!("{prefix}{r}")).collect();
+        let roles: Vec<String> = roles.iter().map(|r| format!("{prefix}{r}")).collect();
         // `isMultivalued` is `"true".equals`. `TRUE` writes one role.
         let multivalued = mapper.config.get(MULTIVALUED).is_some_and(|v| v == "true");
-        self.write_at(kind, mapper, client, roles, multivalued);
+        if !multivalued {
+            self.write_at(kind, mapper, client, roles, false);
+            return;
+        }
+        let json_type = mapper.config(JSON_TYPE);
+        let all: Vec<Value> = roles
+            .iter()
+            .filter_map(|value| convert(json_type, value))
+            .collect();
+        if all.is_empty() {
+            return;
+        }
+        let Some(name) = mapper.config(CLAIM_NAME) else {
+            return;
+        };
+        let name = match client {
+            Some(client) => name.replace(CLIENT_ID_PLACEHOLDER, &escape(client)),
+            None => name.to_string(),
+        };
+        // `addAll` runs only when the claim is already a collection. Do not
+        // keep a string in that list.
+        self.put_at(
+            kind,
+            mapper,
+            &claim_path(&name),
+            Value::Array(all),
+            true,
+            false,
+        );
     }
 
     fn client_roles(&mut self, mapper: &ProtocolMapper) {
@@ -1687,7 +1723,7 @@ impl Run<'_> {
         let path = claim_path(mapper.config(CLAIM_NAME).unwrap_or("organization"));
         // The organization value is already the whole claim. Joining applies
         // only when both sides are lists, which is what this mapper wrote before.
-        self.put_at(Kind::Organization, mapper, &path, value, false);
+        self.put_at(Kind::Organization, mapper, &path, value, false, true);
     }
 
     /// `firstName` and `lastName` joined. Empty when both are empty.
@@ -1817,8 +1853,16 @@ fn java_integer<T: std::str::FromStr>(raw: &str) -> Option<T> {
 /// `JsonUtils.mapClaim`: a value that is not a list is kept and the new
 /// value is added to that set. A single-valued write replaces. Two lists
 /// still join when the write is not multivalued, so an organization claim
-/// keeps the list it already built.
-fn insert_at(claims: &mut Map<String, Value>, path: &[String], value: Value, multivalued: bool) {
+/// keeps the list it already built. `promote_scalar` is false for a role
+/// list: `AbstractUserRoleMappingMapper.mapClaim` replaces a value that is
+/// not already a collection.
+fn insert_at(
+    claims: &mut Map<String, Value>,
+    path: &[String],
+    value: Value,
+    multivalued: bool,
+    promote_scalar: bool,
+) {
     let Some((last, parents)) = path.split_last() else {
         return;
     };
@@ -1834,6 +1878,10 @@ fn insert_at(claims: &mut Map<String, Value>, path: &[String], value: Value, mul
     }
     if multivalued {
         if let Some(existing) = object.get(last).cloned() {
+            if !promote_scalar && !matches!(existing, Value::Array(_)) {
+                object.insert(last.clone(), value);
+                return;
+            }
             let mut items = match existing {
                 Value::Array(items) => items,
                 other => vec![other],
