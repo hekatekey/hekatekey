@@ -1549,8 +1549,13 @@ impl Run<'_> {
             ("country", "country"),
             ("formatted", "formatted"),
         ] {
+            // A present name, including "", is the attribute. Only a
+            // missing key falls back to the claim name. `config` drops a
+            // trim-empty string, so the stored map is read.
             let attribute = mapper
-                .config(&format!("user.attribute.{part}"))
+                .config
+                .get(&format!("user.attribute.{part}"))
+                .map(String::as_str)
                 .unwrap_or(part);
             // `AddressMapper` calls `user.getFirstAttribute`, not
             // `resolveAttribute`. A group attribute stays out. The user's
