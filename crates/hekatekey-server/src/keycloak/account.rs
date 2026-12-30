@@ -11,8 +11,9 @@
 //! `403`). Following Keycloak (`AccountLoader` / `AccountRestService`), the
 //! token must carry the `account` audience (or this server's own audience) and the required `account` client
 //! role (`view-profile` or `manage-account` to read the profile;
-//! `manage-account` to update the profile or inspect/manage credentials,
-//! sessions and applications). A browser request (no JSON) gets `404`:
+//! `manage-account` to update the profile or inspect credentials and
+//! sessions; `manage-account` or `view-applications` to list applications).
+//! A browser request (no JSON) gets `404`:
 //! Hekatekey has no account console under the realm. A first path segment
 //! shaped like a version (`v` and a digit, then `[0-9A-Za-z_-]*`,
 //! `AccountLoader.getVersionedAccountRestService`) is an API version.
@@ -28,7 +29,7 @@
 //! | `GET /sessions`, `GET /sessions/devices`  | the user's sessions in the realm                |
 //! | `DELETE /sessions[?current=true]`         | sign out the other (or all) sessions; `204`     |
 //! | `DELETE /sessions/{id}`                   | sign out one session; `204`                     |
-//! | `GET /applications`                       | the clients the user consented to               |
+//! | `GET /applications`                       | consents, plus a client on an active session    |
 //! | `GET /groups`                             | the user's direct groups, brief by default       |
 //! | `GET /supportedLocales`                   | the realm's stored `supportedLocales`            |
 //! | `GET /linked-accounts`                    | enabled OIDC and SAML providers (linked or not) |
@@ -185,8 +186,11 @@ async fn answer(
         | (&Method::GET, "/credentials")
         | (&Method::GET, "/sessions")
         | (&Method::GET, "/sessions/devices")
-        | (&Method::DELETE, "/sessions")
-        | (&Method::GET, "/applications") => &["manage-account"],
+        | (&Method::DELETE, "/sessions") => &["manage-account"],
+        // `AccountRestService.applications`: `MANAGE_ACCOUNT` or
+        // `VIEW_APPLICATIONS`. `view-applications` is not issued; a token
+        // that carries it may read this list.
+        (&Method::GET, "/applications") => &["manage-account", "view-applications"],
         (&Method::DELETE, rest) if rest.starts_with("/sessions/") => &["manage-account"],
         (&Method::DELETE, rest)
             if rest
@@ -1159,8 +1163,10 @@ async fn sign_out_sessions(
 
 // ── applications ─────────────────────────────────────────────────────────
 
-/// `AccountRestService.applications`: the clients the user granted
-/// consent to in the realm, by their Keycloak `clientId`.
+/// `AccountRestService.applications` (`AccountRestService.java:571`):
+/// consents in the realm, plus a client recorded on an active session
+/// even when it has no consent (`inUse`). Offline sessions and
+/// `alwaysDisplayInConsole` stay out.
 async fn applications(
     state: &HekatekeyState,
     realm: &Realm,
@@ -1177,8 +1183,20 @@ async fn applications(
         .keycloak_client_ids(realm.org_id)
         .await
         .map_err(|e| crate::internal_error("reading client ids", e))?;
+    let mut in_use = HashSet::new();
+    for session in realm_sessions(state, realm, user).await? {
+        let ids = state
+            .logout
+            .store
+            .clients_of_session(session.session_id)
+            .await
+            .map_err(|e| crate::internal_error("listing the session's clients", e))?;
+        in_use.extend(ids);
+    }
+    let mut seen = HashSet::new();
     let mut body = Vec::new();
     for consent in consents.iter().filter(|c| c.org_id == realm.org_id) {
+        seen.insert(consent.client_id.clone());
         let client = crate::clients::lookup_client_even_disabled(state, &consent.client_id)
             .await
             .ok();
@@ -1186,7 +1204,7 @@ async fn applications(
             "clientId": names.get(&consent.client_id).unwrap_or(&consent.client_id),
             "clientName": client.as_ref().map(|c| c.display_name(None)),
             "userConsentRequired": true,
-            "inUse": false,
+            "inUse": in_use.contains(&consent.client_id),
             "offlineAccess": consent.scopes.iter().any(|s| s == "offline_access"),
             "effectiveUrl": client.as_ref().and_then(|c| c.metadata.client_uri.clone()),
             "consent": {
@@ -1194,6 +1212,32 @@ async fn applications(
                 "createdDate": millis(consent.granted_at),
                 "lastUpdatedDate": millis(consent.updated_at),
             },
+        }));
+    }
+    let mut extras = Vec::new();
+    for id in in_use {
+        if id.is_empty() || seen.contains(&id) {
+            continue;
+        }
+        let client = match crate::clients::lookup_client_even_disabled(state, &id).await {
+            Ok(client) => client,
+            Err(_) => continue,
+        };
+        if client.org_id.is_some_and(|org| org != realm.org_id) {
+            continue;
+        }
+        let client_id = names.get(&id).cloned().unwrap_or(id);
+        extras.push((client_id, client));
+    }
+    extras.sort_by(|left, right| left.0.cmp(&right.0));
+    for (client_id, client) in extras {
+        body.push(json!({
+            "clientId": client_id,
+            "clientName": client.display_name(None),
+            "userConsentRequired": false,
+            "inUse": true,
+            "offlineAccess": false,
+            "effectiveUrl": client.metadata.client_uri,
         }));
     }
     Ok(Json(Value::Array(body)).into_response())
