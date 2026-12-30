@@ -910,6 +910,15 @@ async fn id_token_with(
         .await
         .map_err(|e| crate::internal_error("client lookup", e))?;
     let now = Utc::now();
+    // Keycloak TokenManager.generateIDToken copies the access token exp,
+    // including when access.token.lifespan shortened that token. A native
+    // client keeps oauth.idTokenTtlSeconds.
+    let realm_token = in_realm.is_some();
+    let ttl = if realm_token {
+        chrono::Duration::seconds((access_exp - now.timestamp()).max(1))
+    } else {
+        auth.org_settings(family.org_id).await?.oauth.id_token_ttl
+    };
     let mut claims = IdTokenClaims::new(
         IdTokenGrant {
             issuer: config.issuer.clone(),
@@ -923,14 +932,14 @@ async fn id_token_with(
             access_token: Some(access_token.to_string()),
             code: None,
             alg,
-            ttl: chrono::Duration::seconds((access_exp - now.timestamp()).max(1)),
+            ttl,
             extra,
         },
         now,
     );
-    // Keycloak TokenManager.generateIDToken copies the access token exp,
-    // including when access.token.lifespan shortened that token.
-    claims.exp = access_exp;
+    if realm_token {
+        claims.exp = access_exp;
+    }
     if let (Some(realm), Some((source, scopes, role))) = (crate::keycloak::current(), in_realm) {
         enrich_id_token(
             &realm,
@@ -988,6 +997,16 @@ pub(crate) async fn service_account_id_token(
         config.settings.response_signing_algorithm,
     );
     let now = Utc::now();
+    let realm_token = in_realm.is_some();
+    let ttl = if realm_token {
+        chrono::Duration::seconds((access.exp - now.timestamp()).max(1))
+    } else {
+        auth.org_settings(access.org_id)
+            .await
+            .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?
+            .oauth
+            .id_token_ttl
+    };
     let mut claims = IdTokenClaims::new(
         IdTokenGrant {
             issuer: config.issuer.clone(),
@@ -1001,12 +1020,14 @@ pub(crate) async fn service_account_id_token(
             access_token: Some(access_token.to_string()),
             code: None,
             alg,
-            ttl: chrono::Duration::seconds((access.exp - now.timestamp()).max(1)),
+            ttl,
             extra,
         },
         now,
     );
-    claims.exp = access.exp;
+    if realm_token {
+        claims.exp = access.exp;
+    }
     if let (Some(realm), Some((source, scopes, sign_in))) = (crate::keycloak::current(), in_realm) {
         let scopes = Scopes {
             requested: scopes,
