@@ -11,7 +11,7 @@
 //! with it ([`super::contents`]); later it is managed through its own
 //! endpoints, as in Keycloak's `RealmAdminResource.updateRealm`.
 
-use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -28,6 +28,7 @@ use hekatekey_identity::password_rules::PasswordRules;
 use hekatekey_identity::signing_key::SigningAlgorithm;
 use hekatekey_identity::slug::{is_valid_slug, SLUG_RULE};
 use hekatekey_identity::storage::SettingsScope;
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
@@ -641,10 +642,34 @@ fn master() -> Value {
     realm_json(MASTER_REALM, MASTER_REALM, "Hekatekey", true)
 }
 
+/// Keycloak's `ModelToRepresentation.toBriefRepresentation`: `id`, `realm`,
+/// `displayName`, `displayNameHtml` and `enabled`. A null field is left out.
+fn brief_realm(full: &Value) -> Value {
+    let mut brief = Map::new();
+    if let Some(object) = full.as_object() {
+        for key in ["id", "realm", "displayName", "displayNameHtml", "enabled"] {
+            if let Some(value) = object.get(key).filter(|value| !value.is_null()) {
+                brief.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    Value::Object(brief)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RealmListQuery {
+    #[serde(default, deserialize_with = "super::lenient_bool")]
+    brief_representation: Option<bool>,
+}
+
 pub(super) async fn list(
     State(state): State<HekatekeyState>,
     admin: Admin,
+    Query(query): Query<RealmListQuery>,
 ) -> KcResult<Json<Value>> {
+    // Keycloak defaults `briefRepresentation` to false.
+    let brief = query.brief_representation.unwrap_or(false);
     let rows = state
         .keycloak()
         .realms()
@@ -652,12 +677,20 @@ pub(super) async fn list(
         .map_err(db("listing realms"))?;
     let mut realms = Vec::new();
     if admin.operator {
-        realms.push(master());
+        let master = master();
+        realms.push(if brief { brief_realm(&master) } else { master });
     }
     for org in rows.into_iter().filter(|org| admin.lists(org.org_id)) {
         realms.push(if admin.sees_realm() {
-            representation(&state, &org).await?
+            let full = representation(&state, &org).await?;
+            if brief {
+                brief_realm(&full)
+            } else {
+                full
+            }
         } else {
+            // An administrator who cannot view the realm gets the name only,
+            // whether or not the brief form was asked for.
             json!({ "realm": realm_name(org.org_id, org.slug) })
         });
     }
