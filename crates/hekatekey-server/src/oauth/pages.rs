@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 
 use axum::body::Bytes;
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use hekatekey_identity::audit::AuditEventType;
@@ -84,6 +84,40 @@ pub(crate) async fn remember_chosen_locale(
         .await
         .map_err(|e| crate::internal_error("storing the user locale", e))?;
     Ok(())
+}
+
+/// Keycloak's `UpdateUserLocaleAction` once the user is known. An accepted
+/// `locale` attribute is copied onto [`render::LOCALE_COOKIE`]. With none, a
+/// cookie this request already carried is cleared. The anonymous page does
+/// not read the attribute; the next sign-in reads the cookie.
+pub(crate) async fn locale_cookie_for_user(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    user_id: Uuid,
+) -> Result<Option<HeaderValue>, ApiError> {
+    let Some(realm) = crate::keycloak::current() else {
+        return Ok(None);
+    };
+    let secure = state.global_settings().await?.auth.secure_cookies;
+    let stored = state
+        .keycloak()
+        .user_attributes(realm.org_id, &[user_id])
+        .await
+        .map_err(|e| crate::internal_error("reading user attributes", e))?;
+    let tag = stored
+        .get(&user_id)
+        .and_then(Value::as_object)
+        .and_then(|map| map.get("locale"))
+        .and_then(Value::as_array)
+        .and_then(|values| values.first())
+        .and_then(Value::as_str);
+    if let Some(picked) = render::selected_kc_locale(tag) {
+        return Ok(render::locale_cookie(secure, picked.tag()));
+    }
+    if crate::auth::cookie_value(headers, render::LOCALE_COOKIE).is_some() {
+        return Ok(render::clear_locale_cookie(secure));
+    }
+    Ok(None)
 }
 
 /// What a step did.

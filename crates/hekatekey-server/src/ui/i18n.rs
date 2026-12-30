@@ -1,8 +1,10 @@
 //! The hosted pages' languages and every string they show.
 //!
-//! Two locales, `en` and `pt-BR`. The locale of a page is the first
-//! supported entry of the authorization request's `ui_locales`, else the
-//! best `Accept-Language` match, else English ([`negotiate`]).
+//! Two locales, `en` and `pt-BR`. The locale of a page is an explicit
+//! choice, then `ui_locales`, then the `KEYCLOAK_LOCALE` cookie when it is
+//! exactly a supported tag and internationalization is on, then the best
+//! `Accept-Language` match, else the realm default. [`negotiate`] does the
+//! `ui_locales` and `Accept-Language` steps.
 //!
 //! Every string has a key ([`KEYS`]); a theme may override any of them per
 //! locale (`theme.text` in the settings documents, see

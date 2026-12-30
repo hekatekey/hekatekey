@@ -332,13 +332,17 @@ pub async fn logout_get(
             Err(e) => return crate::internal_error("loading a logout request", e).into_response(),
         };
         let request: LogoutRequest = serde_json::from_value(row.state).unwrap_or_default();
-        return present(&state, &headers, &client_ctx, &config, request, Some(id)).await;
+        let chosen = request.locale.clone();
+        let response = present(&state, &headers, &client_ctx, &config, request, Some(id)).await;
+        return render::with_chosen_locale_cookie(&state, response, chosen.as_deref()).await;
     }
     let request = match parse_request(&state, &headers, &config, &params).await {
         Ok(request) => request,
         Err(response) => return response,
     };
-    present(&state, &headers, &client_ctx, &config, request, None).await
+    let chosen = request.locale.clone();
+    let response = present(&state, &headers, &client_ctx, &config, request, None).await;
+    render::with_chosen_locale_cookie(&state, response, chosen.as_deref()).await
 }
 
 /// The end-session endpoint, `POST` with a form body (§2). The request is

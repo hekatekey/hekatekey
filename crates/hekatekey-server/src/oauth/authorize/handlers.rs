@@ -91,11 +91,22 @@ pub(super) async fn start(
     let step = match advance(state, headers, client_ctx, &mut flow).await {
         Ok(step) => step,
         Err(rejection) => {
-            return rejection_response(state, headers, client_ctx, rejection, locale).await
+            let response = rejection_response(state, headers, client_ctx, rejection, locale).await;
+            return crate::ui::render::with_chosen_locale_cookie(
+                state,
+                response,
+                kc_locale.map(|picked| picked.tag()),
+            )
+            .await;
         }
     };
     if let Step::Done(response) = step {
-        return response;
+        return crate::ui::render::with_chosen_locale_cookie(
+            state,
+            response,
+            kc_locale.map(|picked| picked.tag()),
+        )
+        .await;
     }
     // A page is needed: store the interaction, bound to this browser.
     let secure = match state.global_settings().await {
@@ -120,6 +131,11 @@ pub(super) async fn start(
     }
     let mut cookies = std::mem::take(&mut flow.cookies);
     cookies.extend(binding_cookie);
+    if let Some(picked) = kc_locale {
+        if let Some(cookie) = crate::ui::render::locale_cookie(secure, picked.tag()) {
+            cookies.push(cookie);
+        }
+    }
 
     if let Some(hint) = hint {
         if let Some(url) = provider_to_go_to(state, &flow, hint.as_deref(), created.id).await {

@@ -620,6 +620,15 @@ pub(crate) async fn advance(
             .await
             .map_err(Rejection::Server)?;
     }
+    if flow.in_browser {
+        if let Some(cookie) =
+            crate::oauth::pages::locale_cookie_for_user(state, headers, identity.user_id)
+                .await
+                .map_err(Rejection::Server)?
+        {
+            flow.cookies.push(cookie);
+        }
+    }
     let map = acr_loa_map(state, &flow.client).await;
     let defaults = flow.client.effective_acr_values(None);
     let (essential, requested) = request.acr_selection(&defaults);

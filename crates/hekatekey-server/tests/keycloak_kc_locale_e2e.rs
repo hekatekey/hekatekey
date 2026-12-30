@@ -33,6 +33,11 @@ async fn a_link_with_kc_locale_picks_the_page() {
         "kc_locale beats ui_locales"
     );
 
+    // The link above stored KEYCLOAK_LOCALE. These cases use a browser that
+    // has not, so only the tag on this request can select the page.
+    let mut browser = Browser::new(&world.app);
+    browser.accept_language = Some("en".to_string());
+
     let login = login_page(&world, &browser, &[("kc_locale", "pt")]).await;
     assert_eq!(
         login.attr("html", "lang").as_deref(),
