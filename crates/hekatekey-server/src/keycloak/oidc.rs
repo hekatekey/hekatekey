@@ -18,8 +18,9 @@
 //!
 //! And `GET /realms/{realm}` answers Keycloak's realm public information;
 //! keycloak-js's third-party-cookie check and login status iframe are
-//! Keycloak's (see [`super::login_status`]), and its `register()` lands on
-//! Keycloak's "registration not allowed" page.
+//! Keycloak's (see [`super::login_status`]), its `register()` lands on
+//! Keycloak's "registration not allowed" page, and `forgot-credentials`
+//! redirects to the password reset page.
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{Request, State};
@@ -243,7 +244,11 @@ async fn serve(
         }
         if matches!(
             tail.as_str(),
-            LOGIN_STATUS_IFRAME | LOGIN_STATUS_INIT | LOGIN_STATUS_SESSION | REGISTRATIONS
+            LOGIN_STATUS_IFRAME
+                | LOGIN_STATUS_INIT
+                | LOGIN_STATUS_SESSION
+                | REGISTRATIONS
+                | FORGOT_CREDENTIALS
         ) {
             if !matches!(*request.method(), Method::GET | Method::HEAD) {
                 return StatusCode::METHOD_NOT_ALLOWED.into_response();
@@ -257,7 +262,11 @@ async fn serve(
                     let sid = query_param(query, "sid");
                     super::login_status::session_of(&state, realm.org_id, sid.as_deref()).await
                 }
-                _ => registrations(&state, &realm, &parts.headers).await,
+                REGISTRATIONS => registrations(&state, &realm, &parts.headers).await,
+                FORGOT_CREDENTIALS => {
+                    forgot_credentials(&state, &realm, &issuer, &parts.headers).await
+                }
+                _ => unreachable!("the path was one of the constants above"),
             };
         }
         if let Some(rest) = tail.strip_prefix("/broker/") {
@@ -293,6 +302,7 @@ const LOGIN_STATUS_IFRAME: &str = "/protocol/openid-connect/login-status-iframe.
 const LOGIN_STATUS_INIT: &str = "/protocol/openid-connect/login-status-iframe.html/init";
 const LOGIN_STATUS_SESSION: &str = "/protocol/openid-connect/login-status-iframe.html/session";
 const REGISTRATIONS: &str = "/protocol/openid-connect/registrations";
+const FORGOT_CREDENTIALS: &str = "/protocol/openid-connect/forgot-credentials";
 
 /// The value of query parameter `name` in `query`.
 fn query_param(query: Option<&str>, name: &str) -> Option<String> {
@@ -325,6 +335,49 @@ async fn login_status_init(
         origin.as_deref(),
     )
     .await
+}
+
+/// Keycloak's forgot-credentials (`OIDCLoginProtocolService.java:168`,
+/// `AuthorizationEndpoint.forgotCredentials`). Reset off is a 400 before
+/// the query is read. Reset on redirects to the native reset page.
+async fn forgot_credentials(
+    state: &HekatekeyState,
+    realm: &Realm,
+    issuer: &str,
+    headers: &HeaderMap,
+) -> Response {
+    let allowed = match state.org_settings(realm.org_id).await {
+        Ok(settings) => settings.reset_password_allowed,
+        Err(error) => return error.into_response(),
+    };
+    if !allowed {
+        let locale = crate::ui::render::locale_for(headers, &[], None);
+        return crate::ui::render::error_page(
+            state,
+            headers,
+            Some(realm.org_id),
+            locale,
+            "invalid_request",
+            "error.reset_not_allowed",
+        )
+        .await;
+    }
+    let prefix = issuer_path(issuer);
+    let location = if prefix.is_empty() {
+        format!("/realms/{}/login/reset-password", realm.name)
+    } else {
+        format!("{prefix}/login/reset-password")
+    };
+    (StatusCode::FOUND, [(header::LOCATION, location)]).into_response()
+}
+
+/// The path of `issuer` (`/realms/acme` for `https://id.example/realms/acme`).
+fn issuer_path(issuer: &str) -> &str {
+    let rest = issuer.split_once("://").map_or(issuer, |(_, rest)| rest);
+    match rest.find('/') {
+        Some(start) => rest[start..].trim_end_matches('/'),
+        None => "",
+    }
 }
 
 /// keycloak-js's `register()` (`OIDCLoginProtocolService.java:159`):
