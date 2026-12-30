@@ -59,8 +59,8 @@ use crate::ldap::component::STORAGE_PROVIDER;
 use crate::ldap::import::{self, PlannedDirectory, PlannedLink};
 use crate::oauth_client::{
     client_secret_seal_label, ClientMetadata, RegistrationPolicy, TokenEndpointAuthMethod,
-    CLIENT_ID_PREFIX, GRANT_AUTHORIZATION_CODE, GRANT_CLIENT_CREDENTIALS, GRANT_PASSWORD,
-    GRANT_REFRESH_TOKEN, MAX_ASSERTION_MAX_EXP_SECONDS,
+    CLIENT_ID_PREFIX, GRANT_AUTHORIZATION_CODE, GRANT_CLIENT_CREDENTIALS, GRANT_JWT_BEARER,
+    GRANT_PASSWORD, GRANT_REFRESH_TOKEN, MAX_ASSERTION_MAX_EXP_SECONDS,
 };
 use crate::org_store::usable_email;
 use crate::password_rules::PasswordRules;
@@ -2058,6 +2058,16 @@ fn plan_client(
         .is_some_and(|value| value.eq_ignore_ascii_case("true"))
     {
         grants.push(GRANT_DEVICE_CODE.to_string());
+    }
+    // JWT authorization grant. Keycloak `getJWTAuthorizationGrantEnabled`
+    // is `Boolean.parseBoolean` (only the word true, any case). Absent stays
+    // off. `attribute` does not trim, so a padded word stays off.
+    // `.idp` and `.audience` stay ignored.
+    if client
+        .attribute("oauth2.jwt.authorization.grant.enabled")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    {
+        grants.push(GRANT_JWT_BEARER.to_string());
     }
     if client.attribute("oidc.ciba.grant.enabled") == Some("true") {
         report.push(
