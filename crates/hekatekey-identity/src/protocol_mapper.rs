@@ -343,6 +343,20 @@ const RESERVED_CLAIMS: &[&str] = &[
     "token_type",
 ];
 
+/// Fields of the token endpoint JSON a mapper must not replace
+/// (`OIDCAttributeMapperHelper` response property setters).
+const RESPONSE_FIELDS: &[&str] = &[
+    "access_token",
+    "token_type",
+    "session_state",
+    "expires_in",
+    "id_token",
+    "refresh_token",
+    "refresh_expires_in",
+    "not-before-policy",
+    "scope",
+];
+
 /// Whether no mapper may write `claim` (the first segment of a claim path).
 pub fn is_reserved_claim(claim: &str) -> bool {
     RESERVED_CLAIMS.contains(&claim)
@@ -531,11 +545,6 @@ pub fn validate(mapper: &ProtocolMapper) -> Result<(), String> {
     let Some(kind) = Kind::of(&mapper.protocol_mapper) else {
         return Err(unsupported(&mapper.protocol_mapper));
     };
-    if mapper.flag(IN_TOKEN_RESPONSE) {
-        return Err(format!(
-            "{IN_TOKEN_RESPONSE}: claims in the token response itself are not supported"
-        ));
-    }
     if let Some(json_type) = mapper.config(JSON_TYPE) {
         if !JSON_TYPES.contains(&json_type) {
             return Err(format!(
@@ -772,6 +781,11 @@ pub enum Target {
     Id,
     UserInfo,
     Introspection,
+    /// The token endpoint JSON, outside the access token
+    /// (`OIDCAccessTokenResponseMapper`). Only a hardcoded claim and a
+    /// session note implement it. The switch is exactly `"true"` and
+    /// defaults to off.
+    TokenResponse,
 }
 
 impl ProtocolMapper {
@@ -882,6 +896,8 @@ impl ProtocolMapper {
             Target::Introspection => is(IN_INTROSPECTION)
                 .or_else(|| is(IN_ACCESS))
                 .unwrap_or(false),
+            // `"true".equals`: absent, `TRUE` and `false` all stay off.
+            Target::TokenResponse => is(IN_TOKEN_RESPONSE).unwrap_or(false),
         }
     }
 }
@@ -889,6 +905,12 @@ impl ProtocolMapper {
 /// Which targets a type writes to at all (the token mapper interfaces each
 /// Keycloak class implements).
 fn applies(kind: Kind, target: Target) -> bool {
+    // `HardcodedClaim` and `UserSessionNoteMapper` implement
+    // `OIDCAccessTokenResponseMapper`. The other types do not, so the
+    // switch on them is stored and ignored.
+    if target == Target::TokenResponse {
+        return matches!(kind, Kind::HardcodedClaim | Kind::SessionNote);
+    }
     match kind {
         Kind::Audience
         | Kind::ParameterizedValue
@@ -1437,6 +1459,13 @@ impl Run<'_> {
     }
 
     fn put_at(&mut self, kind: Kind, mapper: &ProtocolMapper, path: &[String], value: Value) {
+        if self.target == Target::TokenResponse {
+            let first = path.first().map(String::as_str).unwrap_or("");
+            // A known response field, or a path under one, is ignored.
+            if RESPONSE_FIELDS.contains(&first) {
+                return;
+            }
+        }
         if let Err(why) = may_write(kind, mapper, path) {
             skipped(mapper, &why);
         } else if self.fits(mapper, path, &value) {
@@ -1582,7 +1611,7 @@ impl Run<'_> {
         let section = match self.target {
             Target::Id => "id_token",
             Target::UserInfo => "userinfo",
-            Target::Access | Target::Introspection => return,
+            Target::Access | Target::Introspection | Target::TokenResponse => return,
         };
         let Some(claims) = self
             .sign_in
@@ -2449,7 +2478,6 @@ mod tests {
             mapper("oidc-audience-mapper", &[]),
             mapper("oidc-sub-mapper", &[(IN_ACCESS, "false")]),
             attribute("c", "decimal", &[]),
-            attribute("c", "String", &[(IN_TOKEN_RESPONSE, "true")]),
             attribute("a..b", "String", &[]),
             ProtocolMapper {
                 protocol: "saml".into(),
@@ -2487,6 +2515,116 @@ mod tests {
         assert!(!is_session_note("client_request_param_"));
         assert!(!is_client_request_param("client_request_param_"));
         assert!(!is_session_note("client_request_param"));
+    }
+
+    #[test]
+    fn the_token_response_switch_is_exactly_true() {
+        let subject = user(json!({"a": ["forged"]}));
+        let on = mapper(
+            "oidc-hardcoded-claim-mapper",
+            &[
+                (CLAIM_NAME, "department"),
+                (CLAIM_VALUE, "eng"),
+                (JSON_TYPE, "String"),
+                (IN_ACCESS, "false"),
+                (IN_TOKEN_RESPONSE, "true"),
+            ],
+        );
+        assert!(validate(&on).is_ok());
+        assert_eq!(
+            run(&[on.clone()], Target::TokenResponse, &subject)["department"],
+            "eng"
+        );
+        assert!(run(&[on], Target::Access, &subject)
+            .as_object()
+            .unwrap()
+            .get("department")
+            .is_none());
+        for stored in ["false", "TRUE", "yes"] {
+            let off = mapper(
+                "oidc-hardcoded-claim-mapper",
+                &[
+                    (CLAIM_NAME, "department"),
+                    (CLAIM_VALUE, "eng"),
+                    (JSON_TYPE, "String"),
+                    (IN_TOKEN_RESPONSE, stored),
+                ],
+            );
+            assert!(
+                run(&[off], Target::TokenResponse, &subject)
+                    .as_object()
+                    .unwrap()
+                    .is_empty(),
+                "{stored}"
+            );
+        }
+        let absent = mapper(
+            "oidc-hardcoded-claim-mapper",
+            &[
+                (CLAIM_NAME, "department"),
+                (CLAIM_VALUE, "eng"),
+                (JSON_TYPE, "String"),
+            ],
+        );
+        assert!(run(&[absent], Target::TokenResponse, &subject)
+            .as_object()
+            .unwrap()
+            .is_empty());
+        let flagged = attribute("c", "String", &[(IN_TOKEN_RESPONSE, "true")]);
+        assert!(validate(&flagged).is_ok());
+        assert!(run(&[flagged.clone()], Target::TokenResponse, &subject)
+            .as_object()
+            .unwrap()
+            .get("c")
+            .is_none());
+        assert_eq!(run(&[flagged], Target::Access, &subject)["c"], "forged");
+        let reserved = mapper(
+            "oidc-hardcoded-claim-mapper",
+            &[
+                (CLAIM_NAME, "access_token"),
+                (CLAIM_VALUE, "nope"),
+                (JSON_TYPE, "String"),
+                (IN_TOKEN_RESPONSE, "true"),
+            ],
+        );
+        assert!(validate(&reserved).is_ok());
+        assert!(run(&[reserved], Target::TokenResponse, &subject)
+            .as_object()
+            .unwrap()
+            .is_empty());
+        let note = mapper(
+            "oidc-usersessionmodel-note-mapper",
+            &[
+                (CLAIM_NAME, "from"),
+                (SESSION_NOTE, "client_id"),
+                (IN_ACCESS, "false"),
+                (IN_TOKEN_RESPONSE, "true"),
+            ],
+        );
+        let sign_in = SignIn {
+            notes: BTreeMap::from([("client_id".into(), "web".into())]),
+            ..SignIn::default()
+        };
+        let response = evaluate(
+            &[note.clone()],
+            Target::TokenResponse,
+            &TokenClient::default(),
+            &subject,
+            &sign_in,
+            (&RoleClaims::default()).into(),
+            usize::MAX,
+        );
+        assert_eq!(response.claims.get("from"), Some(&json!("web")));
+        let access = evaluate(
+            &[note],
+            Target::Access,
+            &TokenClient::default(),
+            &subject,
+            &sign_in,
+            (&RoleClaims::default()).into(),
+            usize::MAX,
+        );
+        assert!(access.claims.get("from").is_none());
     }
 
     #[test]

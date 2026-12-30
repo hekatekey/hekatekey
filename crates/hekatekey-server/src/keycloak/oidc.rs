@@ -657,6 +657,27 @@ async fn token_response(
     if let Some(session) = session {
         body.insert("session_state".into(), session);
     }
+    // After the fields the server assigns, so a mapper cannot replace them.
+    if let Some(raw) = body.get("access_token").and_then(Value::as_str) {
+        let raw = raw.to_string();
+        if let Some(map) = payload(&raw) {
+            match serde_json::from_value::<hekatekey_identity::token::AccessTokenClaims>(
+                Value::Object(map),
+            ) {
+                Ok(claims) => match super::claims::token_response_claims(realm, &claims).await {
+                    Ok(extra) => {
+                        for (name, value) in extra {
+                            body.entry(name).or_insert(value);
+                        }
+                    }
+                    Err(e) => tracing::error!(error = %e, "claims on the token response"),
+                },
+                Err(e) => {
+                    tracing::error!(error = %e, "access token claims for the token response")
+                }
+            }
+        }
+    }
     body
 }
 

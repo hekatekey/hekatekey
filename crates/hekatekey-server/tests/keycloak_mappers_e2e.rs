@@ -3307,6 +3307,78 @@ async fn set_output_switches(api: &Api<'_>, scope: &str, kind: &str, introspecti
     assert_eq!(updated.status, 204, "{kind}: {}", updated.text);
 }
 
+/// `access.tokenResponse.claim` is exactly `true`: the claim is a field of
+/// the token endpoint JSON, not of the access token (`HardcodedClaim`).
+#[tokio::test(flavor = "multi_thread")]
+async fn hardcoded_claim_reaches_the_token_response_when_the_switch_is_on() {
+    let (app, db, _) = setup!("kc_tok_resp");
+    let api = acme(&app).await;
+    ada(&api, json!({})).await;
+    let claim = json!({
+        "claim.name": "department",
+        "claim.value": "eng",
+        "jsonType.label": "String",
+        "access.token.claim": "false",
+        "id.token.claim": "false",
+        "userinfo.token.claim": "false",
+        "introspection.token.claim": "false",
+        "access.tokenResponse.claim": "true"
+    });
+    let client = api
+        .web(
+            "web",
+            json!({
+                "protocolMappers": [mapper(
+                    "department",
+                    "oidc-hardcoded-claim-mapper",
+                    claim
+                )]
+            }),
+        )
+        .await;
+    let seen = sign_in(&app, "web", "openid").await;
+    assert_eq!(
+        seen.raw["department"], "eng",
+        "the token response drops the hardcoded claim: {}",
+        seen.raw
+    );
+    assert!(seen.access.get("department").is_none(), "{}", seen.access);
+    assert!(seen.id.get("department").is_none(), "{}", seen.id);
+    assert!(
+        seen.userinfo.get("department").is_none(),
+        "{}",
+        seen.userinfo
+    );
+    assert!(
+        seen.introspection.get("department").is_none(),
+        "{}",
+        seen.introspection
+    );
+    assert!(seen.raw["access_token"].as_str().is_some());
+    assert_eq!(seen.raw["token_type"], "Bearer");
+
+    let models = format!("/clients/{client}/protocol-mappers/models");
+    let stored = api.get(&models).await;
+    let found = stored
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["name"] == "department")
+        .expect("department");
+    let id = found["id"].as_str().unwrap();
+    let mut off = found.clone();
+    off["config"]["access.tokenResponse.claim"] = json!("false");
+    let updated = api.put(&format!("{models}/{id}"), off).await;
+    assert_eq!(updated.status, 204, "{}", updated.text);
+    let again = sign_in(&app, "web", "openid").await;
+    assert!(
+        again.raw.get("department").is_none(),
+        "an explicit false still writes it: {}",
+        again.raw
+    );
+    db.cleanup().await;
+}
+
 /// `AudienceResolveProtocolMapper` and `AllowedWebOriginsProtocolMapper`
 /// include the claim in introspection when `introspection.token.claim` is
 /// absent, even if `access.token.claim` is false. An explicit false leaves

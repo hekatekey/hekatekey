@@ -1355,8 +1355,78 @@ async fn issued_sign_in(realm: &Realm, token: &AccessTokenClaims) -> Result<Sign
         auth_time: context.auth_time.map(|at| at.timestamp()),
         acr: context.acr.clone(),
         amr: (!context.amr.is_empty()).then(|| context.amr.clone()),
+        notes: context.notes.clone(),
         ..SignIn::default()
     })
+}
+
+/// Claims the token endpoint JSON carries beside the tokens
+/// (`TokenManager.transformAccessTokenResponse`). A hardcoded claim and a
+/// session note with `access.tokenResponse.claim` exactly `true`. Other
+/// mappers ignore that switch. The access token names the client by its
+/// Keycloak `clientId`; the mappers are stored under Hekatekey's id.
+/// Failure to read them does not fail the tokens: the caller logs it.
+pub(crate) async fn token_response_claims(
+    realm: &Realm,
+    token: &AccessTokenClaims,
+) -> Result<Map<String, Value>, Error> {
+    // [`client_ids::from_claim`] is what verification does before
+    // introspection, so a client mapper is found the same way.
+    let Some(client_id) = super::client_ids::from_claim(&token.client_id).await? else {
+        return Ok(Map::new());
+    };
+    let source = Source::load(realm, &client_id, token.subject_uuid()).await?;
+    let issued = applied_scopes(token);
+    let scopes = Scopes::issued(&issued);
+    let mut notes = token
+        .extra
+        .iter()
+        .filter_map(|(name, value)| {
+            let text = value.as_str()?.to_string();
+            is_session_note(name).then_some((name.clone(), text))
+        })
+        .collect::<BTreeMap<_, _>>();
+    notes.insert(
+        "client_id".to_string(),
+        source.configuration.client_id.clone(),
+    );
+    for (name, value) in issued_request_notes(realm, token).await? {
+        notes.entry(name).or_insert(value);
+    }
+    let recorded = issued_sign_in(realm, token).await?;
+    for (name, value) in recorded.notes {
+        notes.entry(name).or_insert(value);
+    }
+    let sign_in = SignIn {
+        auth_time: token.auth_time.or(recorded.auth_time),
+        acr: token.acr.clone().or(recorded.acr),
+        amr: token.amr.clone().or(recorded.amr),
+        session_id: token
+            .extra
+            .get("session_state")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        nonce: token
+            .extra
+            .get("nonce")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        notes,
+        ..SignIn::default()
+    };
+    let allows_account =
+        token.aud.contains("account") && names(&token.scope).iter().any(|s| s == "openid");
+    let held = source.held_by(token, allows_account);
+    let mapped = source
+        .mapped(
+            realm,
+            (Target::TokenResponse, usize::MAX),
+            scopes,
+            &sign_in,
+            &held,
+        )
+        .await?;
+    Ok(mapped.claims)
 }
 
 /// The claims a realm's introspection adds for the live access token
