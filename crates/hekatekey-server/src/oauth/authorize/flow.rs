@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::*;
 
 // ── responses ────────────────────────────────────────────────────────────
@@ -306,6 +308,10 @@ pub(super) struct Identity {
     /// The only organization a federated sign-in holds in.
     federated_org: Option<Uuid>,
     proof: Held,
+    /// Authenticator provider id → unix seconds, for a sign-in that just
+    /// finished. Written onto the new session. Empty when an older session
+    /// is reused: its note already has the times.
+    execution_times: BTreeMap<String, i64>,
 }
 
 pub(super) fn error(flow: &Flow, error: &'static str, description: &str) -> Rejection {
@@ -543,6 +549,7 @@ pub(crate) async fn advance(
             amr: done.amr,
             fresh: true,
             federated_org: done.federated_org,
+            execution_times: done.execution_times,
         }
     } else if flow
         .interaction
@@ -579,6 +586,7 @@ pub(crate) async fn advance(
                 federated_org: crate::auth::federated::is_federated(&session.amr)
                     .then_some(session.org_id),
                 proof: session.proof,
+                execution_times: BTreeMap::new(),
             },
             None if prompt_none => {
                 return Err(error(flow, "login_required", "the user is not signed in"))
@@ -1464,6 +1472,19 @@ pub(super) async fn establish_session(
         second_factor,
     )
     .await;
+    if !identity.execution_times.is_empty() {
+        let note = serde_json::to_string(&identity.execution_times)
+            .map_err(|e| crate::internal_error("recording authenticator times", e))?;
+        let notes = BTreeMap::from([(
+            hekatekey_identity::keycloak_import::AMR_COMPLETED_NOTE.to_string(),
+            note,
+        )]);
+        state
+            .sessions
+            .set_session_notes(new.session_id, &notes)
+            .await
+            .map_err(|e| crate::internal_error("recording authenticator times", e))?;
+    }
     flow.cookies.push(new.cookie.clone());
     if identity.fresh {
         login_hardening::record_sign_in(

@@ -512,6 +512,7 @@ pub(crate) async fn authenticate(
         amr: signed_in.amr,
         federated_org: Some(org_id),
         evidence: Some(evidence),
+        execution_times: std::collections::BTreeMap::new(),
     });
     interaction.state.organization_id = Some(org_id);
     interaction.state.session_id = session_id;

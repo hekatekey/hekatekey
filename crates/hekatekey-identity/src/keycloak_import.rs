@@ -542,10 +542,14 @@ pub const AMR_REFERENCE_VALUE: &str = "default.reference.value";
 /// Keycloak `Constants.AUTHENTICATION_EXECUTION_REFERENCE_MAX_AGE`.
 pub const AMR_REFERENCE_MAX_AGE: &str = "default.reference.maxAge";
 
-const AMR_PASSWORD_FORM: &str = "auth-username-password-form";
-const AMR_OTP_FORM: &str = "auth-otp-form";
+pub const AMR_PASSWORD_FORM: &str = "auth-username-password-form";
+pub const AMR_OTP_FORM: &str = "auth-otp-form";
 const AMR_WEBAUTHN_PASSWORDLESS: &str = "webauthn-authenticator-passwordless";
 const AMR_PASSKEYS: &str = "passkeys-authenticator";
+/// User-session note: authenticator provider id → unix seconds it completed.
+/// Keycloak stores execution ids in `authenticators-completed`. This server
+/// has one password form and one OTP form, so the provider id is the key.
+pub const AMR_COMPLETED_NOTE: &str = "authenticators-completed";
 
 /// One `default.reference.value` linked from an authenticator execution.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -624,17 +628,28 @@ pub fn amr_references(flows: &[FlowExport], configs: Option<&Value>) -> Vec<AmrR
 /// The `amr` claim when `references` is not empty.
 ///
 /// `None` means nothing was configured, so the caller keeps the session's
-/// own list. `Some` replaces that list. A password completion contributes
-/// the password form's reference, then an OTP completion contributes the
-/// OTP form's. A passwordless passkey (`hwk` and not `pwd`) then contributes
-/// `webauthn-authenticator-passwordless` and `passkeys-authenticator`, in
-/// the order they were stored. The second-factor `webauthn-authenticator`
-/// is not one of those. An empty value is dropped. A max age that is not an
-/// integer is dropped. A missing max age is `"0"`, valid only in the same
-/// second as `auth_time`. `Some([])` is an empty claim.
+/// own list. `Some` replaces that list. Every completed form ages from
+/// `auth_time`. [`amr_from_references_at`] ages the password form and the
+/// OTP form from their own completion times.
 pub fn amr_from_references(
     internal: &[String],
     auth_time: Option<i64>,
+    references: &[AmrReference],
+    now: i64,
+) -> Option<Vec<String>> {
+    amr_from_references_at(internal, auth_time, &BTreeMap::new(), references, now)
+}
+
+/// [`amr_from_references`], with a completion time per authenticator provider
+/// id. A missing clock falls back to `auth_time`. A passwordless passkey
+/// (`hwk` and not `pwd`) still ages from `auth_time`. The second-factor
+/// `webauthn-authenticator` is not matched. An empty value is dropped. A max
+/// age that is not an integer is dropped. A missing max age is `"0"`, valid
+/// only in the same second as that form's clock. `Some([])` is an empty claim.
+pub fn amr_from_references_at(
+    internal: &[String],
+    auth_time: Option<i64>,
+    clocks: &BTreeMap<String, i64>,
     references: &[AmrReference],
     now: i64,
 ) -> Option<Vec<String>> {
@@ -652,7 +667,8 @@ pub fn amr_from_references(
         if !completed {
             continue;
         }
-        push_matching(&mut issued, references, authenticator, auth_time, now);
+        let at = clocks.get(authenticator).copied().or(auth_time);
+        push_matching(&mut issued, references, authenticator, at, now);
     }
     let passwordless = internal.iter().any(|method| method == "hwk")
         && !internal.iter().any(|method| method == "pwd");
@@ -669,6 +685,24 @@ pub fn amr_from_references(
         }
     }
     Some(issued)
+}
+
+/// Completion times stored in [`AMR_COMPLETED_NOTE`]. A missing or unreadable
+/// note is an empty map, so issuance falls back to the session clock.
+pub fn amr_execution_clocks(note: Option<&str>) -> BTreeMap<String, i64> {
+    let Some(note) = note.filter(|note| !note.is_empty()) else {
+        return BTreeMap::new();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(note) else {
+        return BTreeMap::new();
+    };
+    let Some(object) = value.as_object() else {
+        return BTreeMap::new();
+    };
+    object
+        .iter()
+        .filter_map(|(authenticator, at)| Some((authenticator.clone(), at.as_i64()?)))
+        .collect()
 }
 
 fn push_matching(
@@ -4172,10 +4206,27 @@ mod tests {
             amr_from_references(
                 &["pwd".into(), "otp".into()],
                 Some(now),
-                &[otp, password],
+                &[otp.clone(), password.clone()],
                 now
             ),
             Some(vec!["password".into(), "totp".into()])
+        );
+        let mut clocks = BTreeMap::new();
+        clocks.insert(AMR_PASSWORD_FORM.to_string(), now - 10);
+        clocks.insert(AMR_OTP_FORM.to_string(), now);
+        let short = AmrReference {
+            max_age: Some("1".into()),
+            ..password
+        };
+        assert_eq!(
+            amr_from_references_at(
+                &["pwd".into(), "otp".into()],
+                Some(now),
+                &clocks,
+                &[short, otp],
+                now
+            ),
+            Some(vec!["totp".into()])
         );
     }
 

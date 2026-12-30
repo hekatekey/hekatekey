@@ -65,6 +65,10 @@ pub struct Authenticated {
     /// The account as it was then. Without it the sign-in is not finished.
     #[serde(default)]
     pub evidence: Option<Evidence>,
+    /// Unix seconds when each authenticator form completed, keyed by the
+    /// Keycloak provider id. Empty when this sign-in has one clock.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub execution_times: BTreeMap<String, i64>,
 }
 
 /// A password that checked out, waiting for the second factor.
@@ -80,6 +84,9 @@ pub struct PendingSecondFactor {
     /// See [`Authenticated::evidence`].
     #[serde(default)]
     pub evidence: Option<Evidence>,
+    /// When the password form completed. The OTP form completes later.
+    #[serde(default)]
+    pub completed_at: Option<DateTime<Utc>>,
 }
 
 /// What the interaction has established so far. Stored as JSON.

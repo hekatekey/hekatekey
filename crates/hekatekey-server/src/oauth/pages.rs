@@ -12,6 +12,8 @@
 //! password), disabled accounts, the single-use MFA challenge, and the
 //! audit trail.
 
+use std::collections::BTreeMap;
+
 use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -192,6 +194,7 @@ pub(crate) async fn login(
             challenge_hash: hash,
             federated_org,
             evidence: Some(evidence),
+            completed_at: Some(Utc::now()),
         });
     } else {
         interaction.state.authenticated = Some(Authenticated {
@@ -200,6 +203,7 @@ pub(crate) async fn login(
             amr: signed_in_by(amr_for(None), federated_org),
             federated_org,
             evidence: Some(evidence),
+            execution_times: BTreeMap::new(),
         });
     }
     interaction::save(state, interaction).await?;
@@ -304,12 +308,27 @@ pub(crate) async fn second_factor(
     )
     .await;
     interaction.state.pending_second_factor = None;
+    let auth_time = Utc::now();
+    let mut execution_times = BTreeMap::new();
+    if method == "totp" {
+        if let Some(completed_at) = pending.completed_at {
+            execution_times.insert(
+                hekatekey_identity::keycloak_import::AMR_PASSWORD_FORM.to_string(),
+                completed_at.timestamp(),
+            );
+        }
+        execution_times.insert(
+            hekatekey_identity::keycloak_import::AMR_OTP_FORM.to_string(),
+            auth_time.timestamp(),
+        );
+    }
     interaction.state.authenticated = Some(Authenticated {
         user_id: pending.user_id,
-        auth_time: Utc::now(),
+        auth_time,
         amr: signed_in_by(amr_for(Some(method)), pending.federated_org),
         federated_org: pending.federated_org,
         evidence: pending.evidence,
+        execution_times,
     });
     interaction::save(state, interaction).await?;
     Ok(Outcome::Advanced)

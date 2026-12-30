@@ -671,9 +671,16 @@ async fn service_account_subs(
 /// reference. An empty stored list leaves the session's own methods.
 fn apply_amr_references(realm: &Realm, sign_in: &mut SignIn) {
     let internal = sign_in.amr.as_deref().unwrap_or(&[]);
-    let Some(issued) = hekatekey_identity::keycloak_import::amr_from_references(
+    let clocks = hekatekey_identity::keycloak_import::amr_execution_clocks(
+        sign_in
+            .notes
+            .get(hekatekey_identity::keycloak_import::AMR_COMPLETED_NOTE)
+            .map(String::as_str),
+    );
+    let Some(issued) = hekatekey_identity::keycloak_import::amr_from_references_at(
         internal,
         sign_in.auth_time,
+        &clocks,
         &realm.amr_references,
         chrono::Utc::now().timestamp(),
     ) else {
