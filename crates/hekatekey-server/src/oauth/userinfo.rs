@@ -411,12 +411,12 @@ async fn answer(
     };
     body.insert("sub".into(), json!(subjects.subject_for(&client, user_id)));
     let userinfo = (!requested.userinfo.is_empty()).then_some(&requested.userinfo);
-    // In a realm the client scopes' mappers say what they release; what the
-    // `claims` parameter asked for by name comes all the same.
+    // A native client releases every named claim. A realm adds a standard
+    // claim from this parameter only through `oidc-claims-param-token-mapper`,
+    // and only when `essential` is boolean true. Scope mappers still run.
     match &realm {
         None => body.extend(claims_for(&profile, &scopes, userinfo)),
         Some(realm) => {
-            body.extend(claims_for(&profile, &[], userinfo));
             let sign_in = SignIn {
                 auth_time: claims.auth_time,
                 acr: claims.acr.clone(),

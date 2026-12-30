@@ -858,12 +858,16 @@ async fn id_token_with(
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "tokens are not configured"))?;
     let settings = auth.org_settings(family.org_id).await?;
     // Claims a `claims` request asked for in the ID token itself.
+    // A realm adds a standard claim from this parameter only through
+    // `oidc-claims-param-token-mapper`, and only when `essential` is
+    // boolean true. A native client still releases every named claim the
+    // profile has (OpenID Connect Core §5.5).
     let requested = context
         .claims
         .as_ref()
         .and_then(|value| ClaimsRequest::from_value(value).ok())
         .unwrap_or_default();
-    let mut extra: Map<String, Value> = if requested.id_token.is_empty() {
+    let mut extra: Map<String, Value> = if requested.id_token.is_empty() || in_realm.is_some() {
         Map::new()
     } else {
         let profile = super::profile::member_profile(auth, family.org_id, family.user_id)

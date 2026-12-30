@@ -621,16 +621,6 @@ pub fn validate(mapper: &ProtocolMapper) -> Result<(), String> {
                  {IN_ACCESS} and {IN_INTROSPECTION} cannot be false"
             ));
         }
-        // The `claims` parameter is honoured with or without the mapper.
-        Kind::ClaimsParameter
-            if [IN_ID, IN_USERINFO]
-                .iter()
-                .any(|key| mapper.config(key) == Some("false")) =>
-        {
-            return Err(format!(
-                "the claims parameter is always honoured: {IN_ID} and {IN_USERINFO} cannot be false"
-            ));
-        }
         Kind::Organization => {
             for key in [ORGANIZATION_ATTRIBUTES, ORGANIZATION_DOMAIN] {
                 if mapper.flag(key) {
@@ -912,8 +902,8 @@ fn applies(kind: Kind, target: Target) -> bool {
         Kind::Acr | Kind::SessionState => target != Target::UserInfo,
         Kind::Amr => matches!(target, Target::Access | Target::Id),
         Kind::ClaimsParameterValue => target == Target::Id,
-        // Already honoured by the endpoints themselves.
-        Kind::ClaimsParameter => false,
+        // `ClaimsParameterTokenMapper` implements the ID token and UserInfo.
+        Kind::ClaimsParameter => matches!(target, Target::Id | Target::UserInfo),
         _ => true,
     }
 }
@@ -1103,6 +1093,7 @@ pub fn evaluate_mode(
         roles: roles.held.clone(),
         out: Mapped::default(),
         budget,
+        target,
     };
     // Always: the role mappers after them decide what is written.
     for (kind, mapper) in &ordered {
@@ -1163,6 +1154,7 @@ struct Run<'a> {
     out: Mapped,
     /// The bytes still free for claims and audiences.
     budget: usize,
+    target: Target,
 }
 
 impl Run<'_> {
@@ -1207,18 +1199,7 @@ impl Run<'_> {
                 self.write(kind, mapper, value.into_iter().collect());
             }
             Kind::FullName => {
-                let parts: Vec<&str> = [&subject.profile.given_name, &subject.profile.family_name]
-                    .into_iter()
-                    .flatten()
-                    .map(String::as_str)
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                // An account may have only a display name here.
-                let name = if parts.is_empty() {
-                    subject.profile.name.clone().unwrap_or_default()
-                } else {
-                    parts.join(" ")
-                };
+                let name = self.full_name();
                 if !name.is_empty() {
                     self.set(mapper, "name", name.into());
                 }
@@ -1315,6 +1296,7 @@ impl Run<'_> {
             Kind::ClientRoles => self.client_roles(mapper),
             Kind::Organization => self.organization(mapper),
             Kind::ClaimsParameterValue => self.requested_value(mapper),
+            Kind::ClaimsParameter => self.requested_standard(mapper),
             Kind::PairwiseSub => {
                 if !subject.id.is_empty() {
                     if let Some(sub) = pairwise_of(mapper, self.client, &subject.id) {
@@ -1326,7 +1308,7 @@ impl Run<'_> {
             | Kind::ParameterizedAudience
             | Kind::ParameterizedClientSub
             | Kind::ParameterizedUserProperty => self.parameterized(kind, mapper),
-            Kind::HardcodedRole | Kind::RoleName | Kind::Sub | Kind::ClaimsParameter => {}
+            Kind::HardcodedRole | Kind::RoleName | Kind::Sub => {}
         }
     }
 
@@ -1565,6 +1547,70 @@ impl Run<'_> {
         };
         let path = claim_path(mapper.config(CLAIM_NAME).unwrap_or("organization"));
         self.put_at(Kind::Organization, mapper, &path, value);
+    }
+
+    /// `firstName` and `lastName` joined, else the display name.
+    /// `FullNameMapper.setClaim` does the same.
+    fn full_name(&self) -> String {
+        let parts: Vec<&str> = [
+            &self.subject.profile.given_name,
+            &self.subject.profile.family_name,
+        ]
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .filter(|part| !part.is_empty())
+        .collect();
+        if parts.is_empty() {
+            self.subject.profile.name.clone().unwrap_or_default()
+        } else {
+            parts.join(" ")
+        }
+    }
+
+    /// Standard claims named in the `claims` parameter whose `essential` is
+    /// boolean true (`ClaimsParameterTokenMapper.putClaims`). A missing
+    /// `essential`, a false one, or any other JSON type stays out. Only
+    /// `name`, `given_name`, `family_name`, `preferred_username` and `email`
+    /// are copied; the other supported names are already on the token.
+    fn requested_standard(&mut self, mapper: &ProtocolMapper) {
+        let section = match self.target {
+            Target::Id => "id_token",
+            Target::UserInfo => "userinfo",
+            Target::Access | Target::Introspection => return,
+        };
+        let Some(claims) = self
+            .sign_in
+            .claims_request
+            .as_ref()
+            .and_then(|request| request.get(section))
+            .and_then(Value::as_object)
+        else {
+            return;
+        };
+        for name in [
+            "name",
+            "given_name",
+            "family_name",
+            "preferred_username",
+            "email",
+        ] {
+            if claims.get(name).and_then(|entry| entry.get("essential")) != Some(&Value::Bool(true))
+            {
+                continue;
+            }
+            let value = match name {
+                "name" => self.full_name(),
+                "given_name" => self.subject.profile.given_name.clone().unwrap_or_default(),
+                "family_name" => self.subject.profile.family_name.clone().unwrap_or_default(),
+                "preferred_username" => self.subject.username.clone().unwrap_or_default(),
+                "email" => self.subject.profile.email.clone().unwrap_or_default(),
+                _ => String::new(),
+            };
+            if !value.is_empty() {
+                self.set(mapper, name, Value::String(value));
+            }
+        }
     }
 
     /// An essential claim the client asked for with a value
