@@ -407,8 +407,10 @@ async fn create_role(
         return Err(taken());
     }
     // Resolved before anything is written: a refused composite leaves no
-    // role behind.
-    let children = match body
+    // role behind. `composites.client` is Keycloak's map of clientId to
+    // role names (`RoleContainerResource.doCreateRole`). An unknown client
+    // is skipped. A missing role of a known client is 404.
+    let mut children = match body
         .get("composites")
         .and_then(|c| c.get("realm"))
         .and_then(Value::as_array)
@@ -419,6 +421,7 @@ async fn create_role(
         }
         None => Vec::new(),
     };
+    children.extend(composites_from_clients(state, realm, &body).await?);
     check_roles(state, admin, realm, &children).await?;
     defaults(state, realm.org_id).await?;
     let id = Uuid::now_v7();
@@ -554,6 +557,80 @@ async fn delete_role(
         )
         .await;
     Ok(())
+}
+
+/// Client roles named by `composites.client` on role create.
+async fn composites_from_clients(
+    state: &HekatekeyState,
+    realm: &Realm,
+    body: &serde_json::Map<String, Value>,
+) -> KcResult<Vec<AnyRole>> {
+    let listed = match body.get("composites").and_then(|c| c.get("client")) {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            return Err(KcError::bad_request(
+                "composites.client is a map of clientId to role names",
+            ));
+        }
+    };
+    if listed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let clients = org_clients(state, realm).await?;
+    let ids = ClientIds::load(state, realm).await?;
+    let providers = saml_clients::all(state, realm).await?;
+    let mut out = Vec::new();
+    for (public_id, names) in listed {
+        let Some(names) = names.as_array() else {
+            return Err(KcError::bad_request(
+                "composites.client values are arrays of role names",
+            ));
+        };
+        let Some(container) = container_for_client_id(&ids, &clients, &providers, public_id) else {
+            continue;
+        };
+        for name in names {
+            let Some(name) = name.as_str() else {
+                return Err(KcError::bad_request(
+                    "composites.client values are arrays of role names",
+                ));
+            };
+            let role = match by_name(state, realm, &container, name).await {
+                Ok(role) => role,
+                Err(error) if error.status() == StatusCode::NOT_FOUND => {
+                    return Err(KcError::not_found(format!(
+                        "Client Role with name {name} does not exist"
+                    )));
+                }
+                Err(error) => return Err(error),
+            };
+            out.push(role);
+        }
+    }
+    Ok(out)
+}
+
+/// The client whose Keycloak `clientId` is `public_id`, if the realm has one.
+fn container_for_client_id(
+    ids: &ClientIds,
+    clients: &[OAuthClient],
+    providers: &[hekatekey_identity::saml::models::SamlServiceProvider],
+    public_id: &str,
+) -> Option<Container> {
+    let internal = ids.hekatekey(public_id);
+    if let Some(client) = clients.iter().find(|client| client.client_id == internal) {
+        return Some(Container::Client(Box::new(client.clone())));
+    }
+    for provider in providers {
+        let id = crate::saml::sign_in::client_id(provider.id);
+        if id == internal || provider.entity_id == public_id {
+            return Some(Container::Client(Box::new(saml_clients::as_client(
+                provider,
+            ))));
+        }
+    }
+    None
 }
 
 fn composites_refused() -> KcError {
