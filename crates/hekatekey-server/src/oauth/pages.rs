@@ -382,6 +382,12 @@ pub(crate) async fn decide_consent(
         if let Some(offered) = &interaction.state.offered_scopes {
             scopes.retain(|scope| offered.contains(scope));
         }
+        // The token of this sign-in still carries the always-consent value.
+        // The stored grant does not, so the next sign-in asks again.
+        let stored =
+            crate::keycloak::claims::scopes_to_store(&interaction.state.request.client_id, &scopes)
+                .await
+                .map_err(|e| crate::internal_error("always-consent scopes", e))?;
         state
             .provider
             .authorization
@@ -389,7 +395,7 @@ pub(crate) async fn decide_consent(
                 *user_id,
                 &interaction.state.request.client_id,
                 *org_id,
-                &scopes,
+                &stored,
             )
             .await
             .map_err(|e| crate::internal_error("storing consent", e))?;

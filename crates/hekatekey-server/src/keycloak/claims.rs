@@ -187,6 +187,7 @@ pub(crate) async fn requested_scopes(
         Some(name) => Err(name.clone()),
         None => match refused_organization_scope(&configuration, asked, &realm.name)
             .or_else(|| refused_parameterized_scope(&configuration, asked))
+            .or_else(|| refused_always_consent(&configuration, asked))
         {
             Some(name) => Err(name),
             None => Ok(configuration.with_defaults(asked)),
@@ -206,6 +207,45 @@ fn refused_parameterized_scope(
         .iter()
         .map(|scope| (scope.name.as_str(), &scope.attributes, scope.api));
     parameterized_scope::refused(scopes, asked).map(str::to_string)
+}
+
+/// A parameterized scope with `always.display.consent` requested by a client
+/// that does not ask for consent. Keycloak `TokenManager.isValidScope`
+/// rejects it before login. `prompt=consent` does not waive the check.
+fn refused_always_consent(configuration: &TokenConfiguration, asked: &[String]) -> Option<String> {
+    if configuration.asks_consent {
+        return None;
+    }
+    asked
+        .iter()
+        .find(|token| always_consent_token(configuration, token))
+        .cloned()
+}
+
+fn always_consent_token(configuration: &TokenConfiguration, token: &str) -> bool {
+    configuration.scopes.iter().any(|scope| {
+        !scope.api
+            && configuration.binds(scope, token)
+            && parameterized_scope::always_consent(&scope.attributes)
+    })
+}
+
+/// Scopes to keep on a stored consent grant. An always-consent value is
+/// asked every time and is not stored (`LoginActionsService.checkGranted`).
+/// Outside a realm the list is unchanged.
+pub(crate) async fn scopes_to_store(
+    client_id: &str,
+    scopes: &[String],
+) -> Result<Vec<String>, Error> {
+    let Some(realm) = super::current() else {
+        return Ok(scopes.to_vec());
+    };
+    let configuration = configuration(&realm, client_id).await?;
+    Ok(scopes
+        .iter()
+        .filter(|token| !always_consent_token(&configuration, token))
+        .cloned()
+        .collect())
 }
 
 /// A username parameter that does not name another enabled member.

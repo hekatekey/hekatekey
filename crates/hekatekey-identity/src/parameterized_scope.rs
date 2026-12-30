@@ -6,6 +6,9 @@
 //! (weakness #50470). `user-delegation` and `client-delegation` are refused.
 //! Keycloak grants them only after FGAP v2 `delegate`, and this server has
 //! no such permission. Accepting the scope would widen impersonation.
+//! `always.display.consent` on a parameterized scope that is shown means the
+//! user is asked every time. A client that does not ask consent cannot
+//! request it.
 
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -20,6 +23,10 @@ pub const DYNAMIC_REGEXP: &str = "dynamic.scope.regexp";
 pub const REPEATABLE: &str = "parameterized.scope.repeatable";
 /// `ClientScopeModel` attribute `isAllowUserDataAccess` reads.
 pub const ALLOW_USER_DATA: &str = "parameterized.scope.allow.user.data";
+/// `ClientScopeModel.IS_ALWAYS_CONSENT`.
+pub const ALWAYS_CONSENT: &str = "always.display.consent";
+/// `ClientScopeModel.DISPLAY_ON_CONSENT_SCREEN`.
+pub const DISPLAY_ON_CONSENT: &str = "display.on.consent.screen";
 
 /// A requested parameter longer than this is refused.
 pub const MAX_PARAMETER_LEN: usize = 256;
@@ -112,6 +119,21 @@ pub fn repeatable(attributes: &Map<String, Value>) -> bool {
 
 pub fn is_username(attributes: &Map<String, Value>) -> bool {
     flag(attributes) && type_name(attributes) == "username"
+}
+
+/// Keycloak `ClientScopeModel.isAlwaysConsent`: the scope is parameterized,
+/// it is shown on the consent screen (absent means shown), and
+/// `always.display.consent` is the word true. A scope that is not
+/// parameterized ignores the attribute. `yes` is not true.
+pub fn always_consent(attributes: &Map<String, Value>) -> bool {
+    if !flag(attributes) {
+        return false;
+    }
+    let shown = match attributes.get(DISPLAY_ON_CONSENT) {
+        None => true,
+        Some(value) => truthy(Some(value)),
+    };
+    shown && truthy(attributes.get(ALWAYS_CONSENT))
 }
 
 /// Whether an administrator opted in to copying the target user's data.
@@ -265,5 +287,27 @@ mod tests {
         assert_eq!(refused(scopes, &twice), Some("flag:false"));
         let numbers = vec!["contract:42".into(), "contract:7".into()];
         assert_eq!(refused(scopes, &numbers), None);
+    }
+
+    #[test]
+    fn always_consent_is_a_shown_parameterized_scope_with_the_word_true() {
+        let mut shown = attrs("integer");
+        assert!(!always_consent(&shown));
+        shown.insert(ALWAYS_CONSENT.into(), Value::String("true".into()));
+        assert!(always_consent(&shown));
+        shown.insert(ALWAYS_CONSENT.into(), Value::String("TRUE".into()));
+        assert!(always_consent(&shown));
+        shown.insert(ALWAYS_CONSENT.into(), Value::String("yes".into()));
+        assert!(!always_consent(&shown));
+
+        shown.insert(ALWAYS_CONSENT.into(), Value::String("true".into()));
+        shown.insert(DISPLAY_ON_CONSENT.into(), Value::String("false".into()));
+        assert!(!always_consent(&shown));
+        shown.insert(DISPLAY_ON_CONSENT.into(), Value::String("TRUE".into()));
+        assert!(always_consent(&shown));
+
+        let mut plain = Map::new();
+        plain.insert(ALWAYS_CONSENT.into(), Value::String("true".into()));
+        assert!(!always_consent(&plain));
     }
 }
