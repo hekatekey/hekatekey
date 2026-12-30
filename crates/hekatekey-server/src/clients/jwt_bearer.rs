@@ -525,6 +525,21 @@ async fn jwt_bearer(
             "this client may not present assertions from that issuer",
         ));
     }
+    // Keycloak requires the identity-provider alias. This server has the
+    // assertion issuer, so the list is compared to `iss`. Absent does not
+    // limit the grant. `.audience` stays unused.
+    if let Some(allowed) = client
+        .client
+        .metadata
+        .jwt_authorization_grant_idp
+        .as_deref()
+    {
+        if !hekatekey_identity::keycloak_client::cfg_delimiter_contains(allowed, &issuer_name) {
+            return Err(OAuthError::invalid_grant(
+                "Identity Provider is not allowed for the client",
+            ));
+        }
+    }
     let config = org_config(state, org_id).await?;
     let now = Utc::now();
     let mut audiences = vec![config.issuer.clone(), config.endpoint("/oauth/token")];

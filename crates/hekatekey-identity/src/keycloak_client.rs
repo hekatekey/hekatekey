@@ -165,6 +165,42 @@ fn strings(value: Option<&Value>) -> Vec<&str> {
         .collect()
 }
 
+/// Whether `piece` is one item of a Keycloak `##` list
+/// (`Constants.CFG_DELIMITER_PATTERN`, `\s*##\s*`). Whitespace belongs to
+/// the delimiter only. The ends of `raw` are not trimmed. A trailing empty
+/// piece is dropped, as in Java `String.split`.
+pub fn cfg_delimiter_contains(raw: &str, piece: &str) -> bool {
+    cfg_delimiter_pieces(raw).iter().any(|item| *item == piece)
+}
+
+fn cfg_delimiter_pieces(raw: &str) -> Vec<&str> {
+    let bytes = raw.as_bytes();
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'#' && index + 1 < bytes.len() && bytes[index + 1] == b'#' {
+            let mut left = index;
+            while left > start && bytes[left - 1].is_ascii_whitespace() {
+                left -= 1;
+            }
+            pieces.push(&raw[start..left]);
+            index += 2;
+            while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+                index += 1;
+            }
+            start = index;
+        } else {
+            index += 1;
+        }
+    }
+    pieces.push(&raw[start..]);
+    while pieces.len() > 1 && pieces.last() == Some(&"") {
+        pieces.pop();
+    }
+    pieces
+}
+
 /// The value of an attribute; Keycloak reads an empty one as absent.
 fn text<'a>(attributes: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
     attributes
@@ -274,6 +310,12 @@ pub fn attributes_of(metadata: &Map<String, Value>) -> Map<String, Value> {
         if !list.is_empty() {
             set(name, &list.join("##"));
         }
+    }
+    if let Some(value) = metadata
+        .get("jwt_authorization_grant_idp")
+        .and_then(Value::as_str)
+    {
+        set("oauth2.jwt.authorization.grant.idp", value);
     }
     let grants = strings(metadata.get("grant_types"));
     for (name, grant) in GRANTS {
@@ -410,6 +452,13 @@ pub fn apply_attributes(
             text(attributes, name).is_some_and(|value| value.eq_ignore_ascii_case("true")),
         );
     }
+    // Admin trims, then drops a blank value, so a blank list is absent.
+    // A realm file keeps the raw string, including empty, and does not trim.
+    put(
+        metadata,
+        "jwt_authorization_grant_idp",
+        text(attributes, "oauth2.jwt.authorization.grant.idp").map(Value::from),
+    );
     // The refresh grant stays. Issuance omits the token when this is false.
     // Absent means Keycloak still issues one (`isUseRefreshToken`).
     put(
@@ -723,6 +772,44 @@ mod tests {
         let yes = map(json!({ "oauth2.jwt.authorization.grant.enabled": "yes" }));
         apply_attributes(&yes, false, &mut metadata).unwrap();
         assert!(!strings(metadata.get("grant_types")).contains(&GRANT_JWT_BEARER));
+    }
+
+    #[test]
+    fn the_jwt_grant_idp_list_keeps_keycloak_delimiter_rules() {
+        assert!(cfg_delimiter_contains(
+            "https://idp.example",
+            "https://idp.example"
+        ));
+        assert!(cfg_delimiter_contains(
+            "other ## https://idp.example",
+            "https://idp.example"
+        ));
+        assert!(!cfg_delimiter_contains("other-idp", "https://idp.example"));
+        assert!(!cfg_delimiter_contains("", "https://idp.example"));
+        assert!(!cfg_delimiter_contains(
+            " https://idp.example",
+            "https://idp.example"
+        ));
+        assert!(!cfg_delimiter_contains("a##", ""));
+        assert_eq!(cfg_delimiter_pieces("##"), vec![""]);
+        assert_eq!(cfg_delimiter_pieces("a##b##"), vec!["a", "b"]);
+
+        let mut metadata = base();
+        let listed = map(json!({
+            "oauth2.jwt.authorization.grant.idp": " other ## https://idp.example "
+        }));
+        apply_attributes(&listed, false, &mut metadata).unwrap();
+        assert_eq!(
+            metadata["jwt_authorization_grant_idp"],
+            json!("other ## https://idp.example")
+        );
+        assert_eq!(
+            attributes_of(&metadata)["oauth2.jwt.authorization.grant.idp"],
+            json!("other ## https://idp.example")
+        );
+        let blank = map(json!({ "oauth2.jwt.authorization.grant.idp": "   " }));
+        apply_attributes(&blank, false, &mut metadata).unwrap();
+        assert!(metadata.get("jwt_authorization_grant_idp").is_none());
     }
 
     #[test]
