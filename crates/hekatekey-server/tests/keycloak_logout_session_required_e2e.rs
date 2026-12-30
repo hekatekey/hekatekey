@@ -2,15 +2,31 @@
 //! Token. `frontchannel.logout.session.required` absent, or the word `true`
 //! in any letter case, keeps `iss` and `sid` on the front-channel iframe URL
 //! (`FrontChannelLogoutHandler.createFrontChannelLogoutUrl`). Any other
-//! present value, including `false` and `yes`, omits both. Skipped without
+//! present value, including `false` and `yes`, omits both. A realm file
+//! follows the same rule through `plan_import`. Skipped without
 //! `HEKATEKEY_TEST_DATABASE_URL`.
 
-use hekatekey_server::testing::oidc::{verify_with_jwks, Browser, Page, PASSWORD};
+use std::sync::Arc;
+
+use hekatekey_identity::keycloak_import::{
+    parse_realm_export, plan_import, ImportOptions, ImportRun, TotpSeeds,
+};
+use hekatekey_identity::seal::RootKey;
+use hekatekey_identity::signing_key::KeyEncryptionKey;
+use hekatekey_server::clients::administrator_policy;
+use hekatekey_server::settings::SettingsCache;
+use hekatekey_server::testing::oidc::{
+    signup, verify_with_jwks, Authorize, Browser, Page, PASSWORD,
+};
 use hekatekey_server::testing::realm::{world, world_reaching, World, REDIRECT};
+use hekatekey_server::testing::scim::send;
 use hekatekey_server::testing::tls::{Route, TestHttps};
-use hekatekey_server::testing::App;
+use hekatekey_server::testing::{database, spawn_with, App, Stored, TestDb};
 
 use serde_json::{json, Value};
+
+const FC_CLIENT: &str = "fc-file";
+const FC_SECRET: &str = "fc-secret-0123456789abcdef0123456789abcdef";
 
 const BACKCHANNEL_LOGOUT: &str = "http://schemas.openid.net/event/backchannel-logout";
 
@@ -301,6 +317,198 @@ async fn false_in_any_case_omits_sid_from_the_front_channel_url() {
         "session required TRUE omits iss or sid"
     );
     world.done().await;
+}
+
+struct FileRealm {
+    db: TestDb,
+    app: App,
+    kek: Arc<KeyEncryptionKey>,
+}
+
+async fn file_realm(label: &str) -> Option<FileRealm> {
+    let Some(db) = database(label).await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return None;
+    };
+    let root = RootKey::generate();
+    let kek = Arc::new(root.key_encryption_key());
+    let app = spawn_with(&db, json!({}), None, Some(root)).await;
+    let owner = signup(&app, "owner@example.com", "Acme").await;
+    let slug = send(
+        owner
+            .api
+            .put(app.url("/organizations/current/slug"))
+            .json(&json!({ "slug": "acme" })),
+    )
+    .await;
+    assert_eq!(slug.status, 200, "slug");
+    Some(FileRealm { db, app, kek })
+}
+
+/// The realm-file path (`plan_import` and the storage importer), not partial
+/// import. `session` is the raw attribute; absent leaves it out.
+async fn import_frontchannel_file(realm: &FileRealm, session: Option<&str>) {
+    let mut attributes = serde_json::Map::new();
+    attributes.insert(
+        "frontchannel.logout.url".into(),
+        json!("https://app.example.test/fc?tenant=1"),
+    );
+    if let Some(session) = session {
+        attributes.insert(
+            "frontchannel.logout.session.required".into(),
+            json!(session),
+        );
+    }
+    let export = json!({
+        "realm": "acme",
+        "clients": [{
+            "clientId": FC_CLIENT,
+            "enabled": true,
+            "publicClient": false,
+            "protocol": "openid-connect",
+            "secret": FC_SECRET,
+            "clientAuthenticatorType": "client-secret",
+            "standardFlowEnabled": true,
+            "implicitFlowEnabled": false,
+            "directAccessGrantsEnabled": false,
+            "serviceAccountsEnabled": false,
+            "consentRequired": false,
+            "frontchannelLogout": true,
+            "redirectUris": [REDIRECT],
+            "attributes": attributes,
+        }],
+    });
+    let parsed = parse_realm_export(export.to_string().as_bytes()).expect("realm file");
+    let plan = plan_import(&parsed, &ImportOptions::default(), &mut || {
+        "generated".to_string()
+    });
+    assert!(
+        plan.clients
+            .iter()
+            .any(|client| client.keycloak_client_id == FC_CLIENT),
+        "the realm file keeps the client"
+    );
+    let snapshot = SettingsCache::with_storage(&realm.db.storage())
+        .snapshot()
+        .await
+        .expect("settings");
+    let policy = administrator_policy(&snapshot.global());
+    let run = ImportRun {
+        kek: Some(Arc::clone(&realm.kek)),
+        ..ImportRun::new(TotpSeeds::AsTheyCame)
+    };
+    let importer = realm
+        .db
+        .storage()
+        .keycloak_importer
+        .clone()
+        .expect("importer");
+    let summary = importer.import(&plan, &policy, &run).await.expect("import");
+    assert!(
+        summary.clients_created + summary.clients_updated >= 1,
+        "the client was not imported"
+    );
+}
+
+async fn imported_front_channel_page(realm: &FileRealm) -> Page {
+    let browser = Browser::new(&realm.app);
+    let request = Authorize::new(FC_CLIENT, REDIRECT);
+    let url = request
+        .url(&realm.app.url("/realms/acme"))
+        .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+    let opened = browser.open(&url).await;
+    assert!(
+        opened.param("error").is_none(),
+        "{}",
+        opened.param("error").unwrap_or_default()
+    );
+    let after = browser
+        .login(&opened.page(), "owner@example.com", PASSWORD)
+        .await;
+    let landing = if after.param("code").is_some() {
+        after
+    } else {
+        let approved = browser.approve(&after.page()).await;
+        assert!(
+            approved.param("error").is_none(),
+            "{}",
+            approved.param("error").unwrap_or_default()
+        );
+        approved
+    };
+    let code = landing.param("code").expect("a code");
+    let answer = send(
+        reqwest::Client::new()
+            .post(realm.app.url("/realms/acme/protocol/openid-connect/token"))
+            .basic_auth(FC_CLIENT, Some(FC_SECRET))
+            .form(&[
+                ("grant_type", "authorization_code"),
+                ("code", code.as_str()),
+                ("redirect_uri", REDIRECT),
+                ("code_verifier", request.verifier.as_deref().unwrap()),
+            ]),
+    )
+    .await;
+    assert_eq!(answer.status, 200, "{}", error_of(&answer.body));
+    let id_token = answer.body["id_token"].as_str().expect("an id token");
+    browser
+        .get(&logout_url(
+            &realm.app,
+            &[("id_token_hint", id_token), ("client_id", FC_CLIENT)],
+        ))
+        .await
+}
+
+// req: oidc-frontchannel-logout-session-import
+#[tokio::test(flavor = "multi_thread")]
+async fn an_imported_false_omits_sid_from_the_front_channel_url() {
+    let Some(realm) = file_realm("kc_fc_file").await else {
+        return;
+    };
+    // `plan_import` stores the session as required whenever the URL is set.
+    // Keycloak omits iss and sid for any value other than the word true.
+    import_frontchannel_file(&realm, Some("false")).await;
+    let omitted = frame_query_names(&imported_front_channel_page(&realm).await);
+    assert!(has_name(&omitted, "tenant"), "the imported query is gone");
+    assert!(
+        !has_name(&omitted, "sid"),
+        "an imported false still puts sid on the front-channel url"
+    );
+    assert!(
+        !has_name(&omitted, "iss"),
+        "an imported false still puts iss on the front-channel url"
+    );
+
+    import_frontchannel_file(&realm, Some("FALSE")).await;
+    let upper = frame_query_names(&imported_front_channel_page(&realm).await);
+    assert!(has_name(&upper, "tenant"), "the imported query is gone");
+    assert!(
+        !has_name(&upper, "sid") && !has_name(&upper, "iss"),
+        "an imported FALSE still puts iss or sid on the front-channel url"
+    );
+
+    import_frontchannel_file(&realm, Some("yes")).await;
+    let yes = frame_query_names(&imported_front_channel_page(&realm).await);
+    assert!(has_name(&yes, "tenant"), "the imported query is gone");
+    assert!(
+        !has_name(&yes, "sid") && !has_name(&yes, "iss"),
+        "an imported yes still puts iss or sid on the front-channel url"
+    );
+
+    import_frontchannel_file(&realm, Some("TRUE")).await;
+    let on = frame_query_names(&imported_front_channel_page(&realm).await);
+    assert!(
+        has_name(&on, "tenant") && has_name(&on, "iss") && has_name(&on, "sid"),
+        "an imported TRUE omits iss or sid"
+    );
+
+    import_frontchannel_file(&realm, None).await;
+    let kept = frame_query_names(&imported_front_channel_page(&realm).await);
+    assert!(
+        has_name(&kept, "tenant") && has_name(&kept, "iss") && has_name(&kept, "sid"),
+        "an imported client with no session attribute omits iss or sid"
+    );
+    realm.db.cleanup().await;
 }
 
 async fn delivered(world: &World, rp: &TestHttps) -> Value {

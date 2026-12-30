@@ -2179,7 +2179,14 @@ fn plan_client(
     if client.frontchannel_logout {
         if let Some(url) = client.attribute("frontchannel.logout.url") {
             metadata.frontchannel_logout_uri = Some(url.to_string());
-            metadata.frontchannel_logout_session_required = Some(true);
+            // Keycloak `isFrontChannelLogoutSessionRequired`: absent stays on.
+            // A present value is `Boolean.parseBoolean` (only the word true,
+            // any case). `attribute` does not trim, so a padded word stays off.
+            let session = match client.attribute("frontchannel.logout.session.required") {
+                None => true,
+                Some(value) => value.eq_ignore_ascii_case("true"),
+            };
+            metadata.frontchannel_logout_session_required = Some(session);
         }
     }
     if let Some(url) = client.attribute("backchannel.logout.url") {
