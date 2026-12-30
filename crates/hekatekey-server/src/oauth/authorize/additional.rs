@@ -1,9 +1,11 @@
 //! Extra authorization parameters, as Keycloak keeps them
 //! (`AuthzEndpointRequestParser.extractAdditionalReqParams`) at the
 //! defaults: five parameters, a name and a value of at most 2000
-//! characters, a blank value ignored, control characters stripped, and
-//! anything past the limit dropped. Fail-fast stays off. PAR uses this
-//! same drop.
+//! characters, a blank value ignored, and control characters stripped.
+//! The browser authorize path drops anything past the limit. PAR rejects
+//! it, because its parser is fail-fast: a sixth parameter, a long name, or
+//! a long sanitized value is `invalid_request`. The limits are not
+//! deployment settings.
 //!
 //! Known protocol parameters are not stored. `display` is one of them, so
 //! it is not also `client_request_param_display`.
@@ -58,8 +60,28 @@ static LITERAL_CONTROL: LazyLock<Regex> =
 static SGR: LazyLock<Regex> = LazyLock::new(|| Regex::new("\\[([0-9;]*)m").expect("sgr"));
 
 /// Parameters to keep, in the order they were sent. A repeated name replaces
-/// its value and does not take another slot.
+/// its value and does not take another slot. Past the limit, the parameter
+/// is dropped.
 pub(super) fn kept_additional_params(params: &Params) -> BTreeMap<String, String> {
+    match collect_additional_params(params, false) {
+        Ok(kept) => kept,
+        Err(_) => unreachable!("the authorize path drops a parameter instead of rejecting it"),
+    }
+}
+
+/// PAR's parser (`ParEndpointRequestParserProcessor`, `forceFailFast`).
+/// The same limits, but an excess or oversized parameter is
+/// `invalid_request` with Keycloak's message.
+pub(super) fn require_additional_params(
+    params: &Params,
+) -> Result<BTreeMap<String, String>, String> {
+    collect_additional_params(params, true)
+}
+
+fn collect_additional_params(
+    params: &Params,
+    fail_fast: bool,
+) -> Result<BTreeMap<String, String>, String> {
     let mut kept: Vec<(String, String)> = Vec::new();
     for (name, value) in params.pairs() {
         if KNOWN.contains(&name.as_str()) || java_blank(value) {
@@ -67,13 +89,30 @@ pub(super) fn kept_additional_params(params: &Params) -> BTreeMap<String, String
         }
         let replacing = kept.iter().position(|(stored, _)| stored == name);
         if replacing.is_none() && kept.len() >= MAX_NUMBER {
+            if fail_fast {
+                return Err(format!(
+                    "The maximum number of allowed parameters ({MAX_NUMBER}) is exceeded."
+                ));
+            }
             continue;
         }
-        if name.chars().count() > MAX_LEN {
+        let name_len = name.chars().count();
+        if name_len > MAX_LEN {
+            if fail_fast {
+                return Err(format!(
+                    "The OIDC additional parameter name is longer ({name_len}) than allowed ({MAX_LEN})."
+                ));
+            }
             continue;
         }
         let sanitized = remove_control_characters(value);
-        if sanitized.chars().count() > MAX_LEN {
+        let value_len = sanitized.chars().count();
+        if value_len > MAX_LEN {
+            if fail_fast {
+                return Err(format!(
+                    "The OIDC additional parameter '{name}'s size is longer ({value_len}) than allowed ({MAX_LEN})."
+                ));
+            }
             continue;
         }
         if let Some(index) = replacing {
@@ -82,7 +121,7 @@ pub(super) fn kept_additional_params(params: &Params) -> BTreeMap<String, String
             kept.push((name.clone(), sanitized));
         }
     }
-    kept.into_iter().collect()
+    Ok(kept.into_iter().collect())
 }
 
 /// `StringUtil.removeControlCharacters`. `%20` and `%2F` stay encoded.
@@ -165,5 +204,33 @@ mod tests {
         assert!(!kept.contains_key("blank"));
         assert!(!kept.contains_key("empty"));
         assert!(!kept.contains_key(&long));
+    }
+
+    #[test]
+    fn par_rejects_the_sixth_and_an_oversized_name_or_value() {
+        let six: Vec<(String, String)> =
+            (1..=6).map(|n| (format!("p{n}"), n.to_string())).collect();
+        let rejected = require_additional_params(&Params::from_pairs(six)).unwrap_err();
+        assert_eq!(
+            rejected,
+            "The maximum number of allowed parameters (5) is exceeded."
+        );
+
+        let long_name = "n".repeat(2001);
+        let rejected =
+            require_additional_params(&Params::from_pairs(vec![(long_name, "x".into())]))
+                .unwrap_err();
+        assert_eq!(
+            rejected,
+            "The OIDC additional parameter name is longer (2001) than allowed (2000)."
+        );
+
+        let rejected =
+            require_additional_params(&Params::from_pairs(vec![("big".into(), "v".repeat(2001))]))
+                .unwrap_err();
+        assert_eq!(
+            rejected,
+            "The OIDC additional parameter 'big's size is longer (2001) than allowed (2000)."
+        );
     }
 }

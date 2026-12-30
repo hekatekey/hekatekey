@@ -133,6 +133,10 @@ pub(crate) async fn parse_request(
     headers: &HeaderMap,
     origin: Origin,
 ) -> Result<(AuthorizationRequest, OAuthClient, ClientPolicy), Rejection> {
+    // PAR answers the caller, so an excess or oversized parameter is
+    // `invalid_request`. The browser path still drops it. Captured before
+    // `origin` moves into the client lookup.
+    let fail_fast = matches!(origin, Origin::Pushed { .. });
     // 1. The client and where to answer it.
     let resolved_client = resolve_client_and_profile(state, &params, origin).await?;
     let client = resolved_client.client;
@@ -215,7 +219,12 @@ pub(crate) async fn parse_request(
             kc_action: oidc.kc_action,
             idp_hint: oidc.idp_hint,
             response_type_none,
-            additional_params: super::additional::kept_additional_params(&resolved.params),
+            additional_params: if fail_fast {
+                super::additional::require_additional_params(&resolved.params)
+                    .map_err(|description| target.error("invalid_request", description))?
+            } else {
+                super::additional::kept_additional_params(&resolved.params)
+            },
         },
         client,
         policy,
