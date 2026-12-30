@@ -987,15 +987,26 @@ mod tests {
         }
         let shown = lifetimes_of(&own, &deployment);
         assert_eq!(shown["clientSessionMaxLifespan"], 0);
-        // The idle limit is still the deployment's, until told otherwise.
-        assert_eq!(shown["clientSessionIdleTimeout"], 7200);
+        // Neither the realm nor the deployment set an idle, so the session
+        // idle is Keycloak's 30 minutes and the client session follows it.
+        assert_eq!(shown["ssoSessionIdleTimeout"], 1800);
+        assert_eq!(shown["clientSessionIdleTimeout"], 0);
+        let body = object(json!({ "ssoSessionIdleTimeoutRememberMe": 10_000 }));
+        let own = set_lifetimes(&body, &own, &deployment).unwrap();
+        let body = object(json!({ "clientSessionIdleTimeout": 60 }));
+        let own = set_lifetimes(&body, &own, &deployment).unwrap();
+        let policy = own
+            .apply(&deployment)
+            .refresh(false, true, &ClientLifetimes::default());
+        assert_eq!(policy.idle_timeout, Duration::seconds(60));
+        // Zero follows the remembered session, which is the longer idle.
         let body = object(json!({ "clientSessionIdleTimeout": 0 }));
         let own = set_lifetimes(&body, &own, &deployment).unwrap();
         assert_eq!(own.client_idle_seconds, Some(0));
         let policy = own
             .apply(&deployment)
             .refresh(false, true, &ClientLifetimes::default());
-        assert_eq!(policy.idle_timeout, Duration::days(1));
+        assert_eq!(policy.idle_timeout, Duration::seconds(10_000));
     }
 
     #[test]

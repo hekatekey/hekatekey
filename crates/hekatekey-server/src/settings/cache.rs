@@ -18,7 +18,7 @@ use hekatekey_identity::password_rules::PasswordRules;
 use hekatekey_identity::rate_limit::RateLimitPolicy;
 use hekatekey_identity::refresh::RefreshPolicy;
 use hekatekey_identity::role::Role;
-use hekatekey_identity::session_lifetimes::SessionLifetimes;
+use hekatekey_identity::session_lifetimes::{LifetimeOverrides, SessionLifetimes};
 use hekatekey_identity::signing_key::SigningAlgorithm;
 use hekatekey_identity::storage::SettingsScope;
 use hekatekey_identity::storage::{SettingsStore, Storage};
@@ -234,9 +234,10 @@ impl OrganizationSettings {
     /// `global` with these overrides applied.
     pub fn apply(&self, global: &EffectiveSettings) -> EffectiveSettings {
         let mut effective = global.clone();
-        if let Some(own) = &self.sessions {
-            effective.tokens.sessions = own.apply(&global.tokens.sessions);
-        }
+        // Absent session overrides still apply: an idle nobody set is
+        // Keycloak's 30 minutes, not the deployment refresh idle.
+        let sessions = self.sessions.clone().unwrap_or_default();
+        effective.tokens.sessions = sessions.apply(&global.tokens.sessions);
         if let Some(own) = &self.security_headers {
             effective.security_headers = own.clone();
         }
@@ -555,10 +556,15 @@ impl SettingsSnapshot {
     /// The settings in force for `org_id`: its overrides over the global
     /// settings, or the global settings.
     pub fn for_org(&self, org_id: Uuid) -> Arc<EffectiveSettings> {
-        self.organizations
-            .get(&org_id)
-            .cloned()
-            .unwrap_or_else(|| self.global.clone())
+        if let Some(own) = self.organizations.get(&org_id) {
+            return own.clone();
+        }
+        // A realm with no settings document still has Keycloak's idle
+        // default. The global settings themselves stay the deployment's.
+        let mut effective = (*self.global).clone();
+        effective.tokens.sessions =
+            LifetimeOverrides::default().apply(&self.global.tokens.sessions);
+        Arc::new(effective)
     }
 }
 

@@ -253,11 +253,13 @@ normalized: trimmed, without a trailing slash.
 
 `sessions` in an organization's settings; the realm's Admin API changes the
 same values under Keycloak's names. All are seconds, from 1 to 315360000 (ten
-years), and what is absent follows the deployment.
+years), and what is absent follows the deployment. An idle that neither the
+organization nor the deployment sets is 1800 seconds, Keycloak's default, and
+the refresh token uses that idle.
 
 | Field | Keycloak | Meaning |
 |---|---|---|
-| `idleSeconds` | `ssoSessionIdleTimeout` | A session unused this long ends. |
+| `idleSeconds` | `ssoSessionIdleTimeout` | A session unused this long ends. Absent, when the deployment idle is also absent: 1800 seconds. |
 | `maxSeconds` | `ssoSessionMaxLifespan` | A session ends this long after the sign-in. |
 | `rememberMe` | `rememberMe` | `true`: the sign-in page asks, and a session not to be remembered ends with the browser window. `false`: all do. Absent: nobody is asked and the cookie stays as long as the session. |
 | `rememberMeIdleSeconds`, `rememberMeMaxSeconds` | `ssoSessionIdleTimeoutRememberMe`, `ssoSessionMaxLifespanRememberMe` | Those of a remembered session, when longer. |

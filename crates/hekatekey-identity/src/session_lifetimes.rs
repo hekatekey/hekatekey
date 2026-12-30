@@ -35,6 +35,11 @@ pub struct ClientLifetimes {
 /// The longest session or refresh lifetime that can be set: ten years.
 pub const MAX_LIFETIME_SECONDS: i64 = 315_360_000;
 
+/// Keycloak `Constants.DEFAULT_SESSION_IDLE_TIMEOUT`. A realm that stores
+/// no positive SSO idle, and a deployment with no idle of its own, uses
+/// this. `SessionExpirationUtils.getSsoSessionIdleTimeout` does the same.
+pub const KEYCLOAK_DEFAULT_SESSION_IDLE_SECONDS: i64 = 1800;
+
 /// An access token lifetime that asks for as long as the session: it is the
 /// longest the deployment gives, within the session.
 pub const WHILE_SIGNED_IN: i64 = -1;
@@ -343,12 +348,18 @@ impl LifetimeOverrides {
             None if session.iter().any(Option::is_some) => None,
             None => inherited,
         };
-        let (idle, max) = (self.idle_seconds, self.max_seconds);
+        let (mut idle, max) = (self.idle_seconds, self.max_seconds);
         let (remembered_idle, remembered_max) =
             (self.remember_me_idle_seconds, self.remember_me_max_seconds);
+        // No realm idle and no deployment idle: Keycloak's 30 minutes.
+        // It counts as the session's idle, so the refresh token does not
+        // keep the deployment's longer refresh idle.
+        if idle.is_none() && deployment.idle.is_none() {
+            idle = Some(KEYCLOAK_DEFAULT_SESSION_IDLE_SECONDS);
+        }
         SessionLifetimes {
             max: seconds(self.max_seconds).unwrap_or(deployment.max),
-            idle: seconds(self.idle_seconds).or(deployment.idle),
+            idle: seconds(idle).or(deployment.idle),
             remember_me: self.remember_me.or(deployment.remember_me),
             remember_me_max: seconds(self.remember_me_max_seconds),
             remember_me_idle: seconds(self.remember_me_idle_seconds),
@@ -473,6 +484,17 @@ mod tests {
         own.client_max_seconds = Some(-1);
         let fields: Vec<&str> = own.problems().into_iter().map(|(f, _)| f).collect();
         assert_eq!(fields, ["clientMaxSeconds", "maxSeconds"]);
+    }
+
+    #[test]
+    fn an_unset_idle_is_keycloaks_thirty_minutes() {
+        let deployment =
+            SessionLifetimes::new(Duration::hours(168), None, RefreshPolicy::default());
+        let effective = LifetimeOverrides::default().apply(&deployment);
+        assert_eq!(effective.idle, Some(Duration::seconds(1800)));
+        assert_eq!(effective.max, Duration::hours(168));
+        let policy = effective.refresh(false, false, &ClientLifetimes::default());
+        assert_eq!(policy.idle_timeout, Duration::seconds(1800));
     }
 
     #[test]
