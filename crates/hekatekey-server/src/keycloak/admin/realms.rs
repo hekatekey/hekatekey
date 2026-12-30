@@ -111,7 +111,7 @@ struct Lifetime {
     in_force: fn(&EffectiveSettings) -> i64,
 }
 
-const LIFETIMES: [Lifetime; 6] = [
+const LIFETIMES: [Lifetime; 7] = [
     Lifetime {
         field: "accessCodeLifespan",
         range: (10, 600),
@@ -123,6 +123,12 @@ const LIFETIMES: [Lifetime; 6] = [
         range: (60, 3600),
         own: |own| &mut own.interaction_ttl_seconds,
         in_force: |settings| settings.oauth.interaction_ttl.num_seconds(),
+    },
+    Lifetime {
+        field: "accessCodeLifespanUserAction",
+        range: (60, 3600),
+        own: |own| &mut own.user_action_ttl_seconds,
+        in_force: |settings| settings.oauth.user_action_ttl.num_seconds(),
     },
     Lifetime {
         field: "oauth2DeviceCodeLifespan",

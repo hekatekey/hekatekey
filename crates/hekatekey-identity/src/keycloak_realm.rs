@@ -37,6 +37,7 @@ const REALM_KNOWN: &[&str] = &[
     "clientOfflineSessionMaxLifespan",
     "accessCodeLifespan",
     "accessCodeLifespanLogin",
+    "accessCodeLifespanUserAction",
     "actionTokenGeneratedByAdminLifespan",
     "actionTokenGeneratedByUserLifespan",
     "oauth2DeviceCodeLifespan",
@@ -126,7 +127,6 @@ const REALM_INERT: Inert = &[
     ("refreshTokenMaxReuse", ZERO),
     // There is no implicit flow.
     ("accessTokenLifespanForImplicitFlow", &[]),
-    ("accessCodeLifespanUserAction", &[]),
     ("sslRequired", &["\"external\""]),
     ("passwordCredentialGrantAllowed", FALSE),
     ("registrationAllowed", FALSE),

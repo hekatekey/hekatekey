@@ -70,6 +70,9 @@ use hekatekey_identity::par::PushedRequestStore;
 use hekatekey_identity::storage::{AuthorizationStorage, OidcStore, Storage, UiStore};
 use std::sync::Arc;
 
+/// Keycloak `Constants.DEFAULT_ACCESS_CODE_LIFESPAN_USER_ACTION`.
+pub const DEFAULT_USER_ACTION_TTL_SECONDS: i64 = 300;
+
 /// The OAuth provider's tunables, from the `oauth` settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OAuthConfig {
@@ -78,6 +81,9 @@ pub struct OAuthConfig {
     /// How long a sign-in started at the authorization endpoint may take.
     /// Default 15 minutes.
     pub interaction_ttl: Duration,
+    /// How long a required action stays open after the sign-in started.
+    /// Keycloak's `accessCodeLifespanUserAction`. Default 5 minutes.
+    pub user_action_ttl: Duration,
     /// Lifetime of an ID token. Default one hour.
     pub id_token_ttl: Duration,
     /// Lifetime of a pushed authorization request. Default 60 seconds.
@@ -96,6 +102,7 @@ impl Default for OAuthConfig {
                 hekatekey_identity::authorization::DEFAULT_CODE_TTL_SECONDS,
             ),
             interaction_ttl: Duration::minutes(15),
+            user_action_ttl: Duration::seconds(DEFAULT_USER_ACTION_TTL_SECONDS),
             id_token_ttl: Duration::hours(1),
             pushed_request_ttl: Duration::seconds(
                 hekatekey_identity::par::DEFAULT_REQUEST_URI_TTL_SECONDS,

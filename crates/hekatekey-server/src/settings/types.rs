@@ -486,6 +486,10 @@ pub struct OrganizationSettings {
     /// How long a sign-in at a client of this organization may take (60 to
     /// 3600 seconds).
     pub interaction_ttl_seconds: Option<i64>,
+    /// How long a required action stays open after that sign-in started
+    /// (60 to 3600 seconds). Keycloak's `accessCodeLifespanUserAction`.
+    /// Absent: five minutes. A longer value does not outlive the sign-in.
+    pub user_action_ttl_seconds: Option<i64>,
     /// How long a device code is good (60 to 3600 seconds).
     pub device_code_ttl_seconds: Option<i64>,
     /// How often a device may ask for its tokens (1 to 60 seconds).

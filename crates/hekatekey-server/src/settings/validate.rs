@@ -559,6 +559,12 @@ impl OrganizationSettings {
                 3600,
             ),
             (
+                "userActionTtlSeconds",
+                self.user_action_ttl_seconds,
+                60,
+                3600,
+            ),
+            (
                 "deviceCodeTtlSeconds",
                 self.device_code_ttl_seconds,
                 60,

@@ -746,6 +746,8 @@ pub struct OrganizationSettingsPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interaction_ttl_seconds: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_action_ttl_seconds: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub device_code_ttl_seconds: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_interval_seconds: Option<i64>,
@@ -1385,6 +1387,12 @@ fn plan_lifetimes(export: &RealmExport, org: &mut OrganizationSettingsPatch, rep
         (
             "accessCodeLifespanLogin",
             &mut org.interaction_ttl_seconds,
+            60,
+            3600,
+        ),
+        (
+            "accessCodeLifespanUserAction",
+            &mut org.user_action_ttl_seconds,
             60,
             3600,
         ),

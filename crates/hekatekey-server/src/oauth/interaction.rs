@@ -200,6 +200,9 @@ impl InteractionState {
 pub struct Interaction {
     pub id: Uuid,
     pub state: InteractionState,
+    /// When the sign-in started. Keycloak's user-action clock counts from
+    /// this, not from when its page was opened.
+    pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
 }
 
@@ -232,7 +235,8 @@ pub(crate) async fn create(
 ) -> Result<Interaction, ApiError> {
     let id = Uuid::new_v4();
     let interaction_state = InteractionState::new(request, random_token());
-    let expires_at = Utc::now() + ttl;
+    let created_at = Utc::now();
+    let expires_at = created_at + ttl;
     let document = serde_json::to_value(&interaction_state)
         .map_err(|e| crate::internal_error("storing an interaction", e))?;
     state
@@ -250,6 +254,7 @@ pub(crate) async fn create(
     Ok(Interaction {
         id,
         state: interaction_state,
+        created_at,
         expires_at,
     })
 }
@@ -293,6 +298,7 @@ pub(crate) async fn load_bound(
     Ok(Some(Interaction {
         id: row.interaction_id,
         state: interaction_state,
+        created_at: row.created_at,
         expires_at: row.expires_at,
     }))
 }

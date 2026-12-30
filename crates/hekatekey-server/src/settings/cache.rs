@@ -71,6 +71,7 @@ impl GlobalSettings {
             oauth: crate::oauth::OAuthConfig {
                 code_ttl: Duration::seconds(self.oauth.authorization_code_ttl_seconds),
                 interaction_ttl: Duration::seconds(self.oauth.interaction_ttl_seconds),
+                user_action_ttl: Duration::seconds(crate::oauth::DEFAULT_USER_ACTION_TTL_SECONDS),
                 id_token_ttl: Duration::seconds(self.oauth.id_token_ttl_seconds),
                 pushed_request_ttl: Duration::seconds(self.oauth.pushed_request_ttl_seconds),
                 require_pushed_authorization_requests: self
@@ -258,6 +259,10 @@ impl OrganizationSettings {
             (
                 &mut effective.oauth.interaction_ttl,
                 self.interaction_ttl_seconds,
+            ),
+            (
+                &mut effective.oauth.user_action_ttl,
+                self.user_action_ttl_seconds,
             ),
             (
                 &mut effective.grants.device_code_ttl,
