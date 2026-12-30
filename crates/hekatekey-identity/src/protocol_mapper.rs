@@ -869,16 +869,19 @@ impl ProtocolMapper {
             return true;
         }
         let is = |key: &str| self.config.get(key).map(|v| v == "true");
-        // Two mappers predate their switches and default to on.
+        // Two mappers predate their switches and default to on. Their
+        // introspection switch does not follow the access-token one: a
+        // missing key stays on even when access is `"false"`.
         let default = matches!(kind, Kind::AllowedOrigins | Kind::AudienceResolve);
         match target {
             Target::Access if lightweight => is(IN_LIGHTWEIGHT).unwrap_or(false),
             Target::Access => is(IN_ACCESS).unwrap_or(default),
             Target::Id => is(IN_ID).unwrap_or(false),
             Target::UserInfo => is(IN_USERINFO).or_else(|| is(IN_ID)).unwrap_or(false),
+            Target::Introspection if default => is(IN_INTROSPECTION).unwrap_or(true),
             Target::Introspection => is(IN_INTROSPECTION)
                 .or_else(|| is(IN_ACCESS))
-                .unwrap_or(default),
+                .unwrap_or(false),
         }
     }
 }
@@ -2734,6 +2737,60 @@ mod tests {
         let origins = mapper("oidc-allowed-origins-mapper", &[]).effective();
         assert_eq!(origins.config[IN_ACCESS], "true");
         assert_eq!(origins.config[IN_INTROSPECTION], "true");
+    }
+
+    #[test]
+    fn older_mappers_keep_introspection_when_only_the_access_switch_is_false() {
+        let mut held = RoleClaims::default();
+        held.clients.insert("api".into(), vec!["call".into()]);
+        let roles = TokenRoles::from(&held);
+        let client = TokenClient {
+            client_id: "web".into(),
+            allowed_origins: vec!["https://app.example.test".into()],
+            ..TokenClient::default()
+        };
+        let seen = |kind: &str, config: &[(&str, &str)], target: Target| {
+            evaluate(
+                &[mapper(kind, config)],
+                target,
+                &client,
+                &Subject::default(),
+                &SignIn::default(),
+                roles,
+                usize::MAX,
+            )
+        };
+        let absent = [(IN_ACCESS, "false")];
+        let off = [(IN_ACCESS, "false"), (IN_INTROSPECTION, "false")];
+        let resolve = "oidc-audience-resolve-mapper";
+        assert_eq!(
+            seen(resolve, &absent, Target::Introspection).audiences,
+            ["api"]
+        );
+        assert!(seen(resolve, &absent, Target::Access).audiences.is_empty());
+        assert!(seen(resolve, &off, Target::Introspection)
+            .audiences
+            .is_empty());
+        let origins = "oidc-allowed-origins-mapper";
+        assert_eq!(
+            seen(origins, &absent, Target::Introspection).claims["allowed-origins"],
+            json!(["https://app.example.test"])
+        );
+        assert!(seen(origins, &absent, Target::Access)
+            .claims
+            .get("allowed-origins")
+            .is_none());
+        assert!(seen(origins, &off, Target::Introspection)
+            .claims
+            .get("allowed-origins")
+            .is_none());
+        let shown = mapper(resolve, &absent).effective();
+        assert_eq!(shown.config[IN_ACCESS], "false");
+        assert_eq!(shown.config[IN_INTROSPECTION], "true");
+        assert_eq!(
+            mapper(origins, &absent).effective().config[IN_INTROSPECTION],
+            "true"
+        );
     }
 
     #[test]

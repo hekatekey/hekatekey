@@ -3274,3 +3274,109 @@ async fn an_acr_loa_map_names_the_issued_acr() {
     assert_eq!(fallback.id["acr"], "silver", "{}", fallback.id);
     db.cleanup().await;
 }
+
+/// Leave `access.token.claim` false. `introspection` is written only when
+/// `Some`; an absent key is what the two older mappers treat as on.
+async fn set_output_switches(api: &Api<'_>, scope: &str, kind: &str, introspection: Option<&str>) {
+    let scope_id = api.scope_id(scope).await;
+    let path = format!("/client-scopes/{scope_id}/protocol-mappers/models");
+    let models = api.get(&path).await;
+    let found = models
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["protocolMapper"] == kind)
+        .unwrap_or_else(|| panic!("{kind} on {scope}"));
+    let id = found["id"].as_str().unwrap();
+    let name = found["name"].as_str().unwrap();
+    let mut config = json!({ "access.token.claim": "false" });
+    if let Some(value) = introspection {
+        config["introspection.token.claim"] = json!(value);
+    }
+    let updated = api
+        .put(
+            &format!("{path}/{id}"),
+            json!({
+                "name": name,
+                "protocol": "openid-connect",
+                "protocolMapper": kind,
+                "config": config
+            }),
+        )
+        .await;
+    assert_eq!(updated.status, 204, "{kind}: {}", updated.text);
+}
+
+/// `AudienceResolveProtocolMapper` and `AllowedWebOriginsProtocolMapper`
+/// include the claim in introspection when `introspection.token.claim` is
+/// absent, even if `access.token.claim` is false. An explicit false leaves
+/// both off. The access token stays off in either case.
+#[tokio::test(flavor = "multi_thread")]
+async fn audience_resolve_and_allowed_origins_stay_on_introspection_when_the_key_is_absent() {
+    let (app, db, _) = setup!("kc_aud_intro");
+    let api = acme(&app).await;
+    let user = ada(&api, json!({})).await;
+    let other = api.web("api", json!({})).await;
+    api.create(
+        &format!("/clients/{other}/roles"),
+        json!({ "name": "call" }),
+    )
+    .await;
+    let call = api.get(&format!("/clients/{other}/roles/call")).await;
+    let mapped = api
+        .post(
+            &format!("/users/{user}/role-mappings/clients/{other}"),
+            json!([call]),
+        )
+        .await;
+    assert_eq!(mapped.status, 204, "{}", mapped.text);
+    api.web("web", json!({ "webOrigins": ["https://app.example.test"] }))
+        .await;
+
+    set_output_switches(&api, "roles", "oidc-audience-resolve-mapper", None).await;
+    set_output_switches(&api, "web-origins", "oidc-allowed-origins-mapper", None).await;
+
+    let seen = sign_in(&app, "web", "openid").await;
+    assert!(
+        !audience_of(&seen.access["aud"]).contains(&"api"),
+        "access token keeps the resolved audience: {}",
+        seen.access["aud"]
+    );
+    assert!(
+        seen.access.get("allowed-origins").is_none(),
+        "access token keeps allowed-origins: {}",
+        seen.access
+    );
+    assert!(
+        audience_of(&seen.introspection["aud"]).contains(&"api"),
+        "introspection drops the resolved audience when the key is absent: {}",
+        seen.introspection["aud"]
+    );
+    assert_eq!(
+        seen.introspection["allowed-origins"],
+        json!(["https://app.example.test"]),
+        "introspection drops allowed-origins when the key is absent: {}",
+        seen.introspection
+    );
+
+    set_output_switches(&api, "roles", "oidc-audience-resolve-mapper", Some("false")).await;
+    set_output_switches(
+        &api,
+        "web-origins",
+        "oidc-allowed-origins-mapper",
+        Some("false"),
+    )
+    .await;
+    let hidden = sign_in(&app, "web", "openid").await;
+    assert!(
+        !audience_of(&hidden.introspection["aud"]).contains(&"api"),
+        "an explicit false still writes the audience: {}",
+        hidden.introspection["aud"]
+    );
+    assert!(
+        hidden.introspection.get("allowed-origins").is_none(),
+        "an explicit false still writes allowed-origins: {}",
+        hidden.introspection
+    );
+    db.cleanup().await;
+}
