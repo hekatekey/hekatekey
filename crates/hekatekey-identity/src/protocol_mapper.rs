@@ -1223,7 +1223,23 @@ impl Run<'_> {
         match kind {
             Kind::UserAttribute => {
                 let name = mapper.config(USER_ATTRIBUTE).unwrap_or_default();
-                let values = subject.attribute(name, mapper.flag(AGGREGATE));
+                let aggregate = mapper.flag(AGGREGATE);
+                // `getAttributeStream` is `Stream.of(null)` when the account
+                // column is empty. `mapAttributeValue` drops that null unless
+                // `multivalued` is the exact word true, which keeps one JSON
+                // null. A stored attribute and a group stay out.
+                if mapper.config.get(MULTIVALUED).is_some_and(|v| v == "true")
+                    && !aggregate
+                    && matches!(name, "username" | "email" | "firstName" | "lastName")
+                    && subject
+                        .property(name)
+                        .filter(|value| !value.is_empty())
+                        .is_none()
+                {
+                    self.put(kind, mapper, None, Value::Array(vec![Value::Null]), true);
+                    return;
+                }
+                let values = subject.attribute(name, aggregate);
                 self.write(kind, mapper, values);
             }
             Kind::UserProperty => {
