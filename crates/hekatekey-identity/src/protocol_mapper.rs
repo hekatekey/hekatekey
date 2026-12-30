@@ -1430,20 +1430,23 @@ impl Run<'_> {
     /// Convert `values` as the mapper says and write them to its claim
     /// (`mapAttributeValue`, `mapClaim`).
     fn write(&mut self, kind: Kind, mapper: &ProtocolMapper, values: Vec<String>) {
-        // Keycloak passes a user attribute as a collection. With `multivalued`
-        // exactly on, `mapAttributeValue` keeps a value that does not convert
-        // as null in that list. A single string (a property, a note, a
-        // hardcoded claim) is still omitted.
-        if kind == Kind::UserAttribute
-            && mapper.config.get(MULTIVALUED).is_some_and(|v| v == "true")
-        {
-            let json_type = mapper.config(JSON_TYPE);
-            let all: Vec<Value> = values
-                .iter()
-                .map(|v| convert(json_type, v).unwrap_or(Value::Null))
-                .collect();
-            if !all.is_empty() {
-                self.put(kind, mapper, None, Value::Array(all));
+        // Keycloak passes a user attribute as a collection. `isMultivalued`
+        // is `"true".equals`, so `TRUE` is one value: the first attribute.
+        // With the exact word, `mapAttributeValue` keeps a value that does
+        // not convert as null in that list. A single string (a property, a
+        // note, a hardcoded claim) still uses `flag` and omits a failure.
+        if kind == Kind::UserAttribute {
+            if mapper.config.get(MULTIVALUED).is_some_and(|v| v == "true") {
+                let json_type = mapper.config(JSON_TYPE);
+                let all: Vec<Value> = values
+                    .iter()
+                    .map(|v| convert(json_type, v).unwrap_or(Value::Null))
+                    .collect();
+                if !all.is_empty() {
+                    self.put(kind, mapper, None, Value::Array(all));
+                }
+            } else {
+                self.write_at(kind, mapper, None, values, false);
             }
             return;
         }
@@ -2262,6 +2265,13 @@ mod tests {
         assert_eq!(
             run(&[all.clone(), all], Target::Access, &subject),
             json!({"c": [1, 2]})
+        );
+        // `"true".equals`: `TRUE` is not multivalued, so only the first value.
+        let upper = attribute("c", "int", &[(MULTIVALUED, "TRUE")]);
+        let subject = user(json!({"a": ["8", "9"]}));
+        assert_eq!(
+            run(std::slice::from_ref(&upper), Target::Access, &subject),
+            json!({"c": 8})
         );
     }
 
