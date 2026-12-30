@@ -1679,7 +1679,16 @@ impl Run<'_> {
             .map(String::as_str)
             .filter(|prefix| !prefix.is_empty())
             .unwrap_or("");
-        match mapper.config(ROLE_CLIENT_ID) {
+        // A client id is set when it is not null and not `isEmpty`.
+        // A client id of spaces is still that id. `config` drops a
+        // trim-empty string, so the stored map is read. No such client
+        // means the claim stays off. An empty string is still every client.
+        match mapper
+            .config
+            .get(ROLE_CLIENT_ID)
+            .map(String::as_str)
+            .filter(|client| !client.is_empty())
+        {
             Some(client) => {
                 if let Some(roles) = self.roles.clients.get(client).cloned() {
                     self.write_roles(Kind::ClientRoles, mapper, Some(client), &roles, prefix);
