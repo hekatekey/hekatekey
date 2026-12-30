@@ -545,19 +545,19 @@ pub(super) async fn introspect_token(
     let names_caller = claims.aud.contains(&caller.client_id) || claims.aud.contains(&caller_name);
     // Keycloak requires the authenticating client id in `aud` and does not
     // put the issuing client there unless a mapper names it. The issuing
-    // client may still read its own token. The skip-audience attribute is
-    // not a way through.
+    // client may still read its own general-audience token. A token bound
+    // to another resource stays hidden from a caller that is not that
+    // resource, even when this client issued it. The skip-audience
+    // attribute is not a way through.
     let issued_to_caller = claims.client_id == caller.client_id;
     let realm_client = crate::keycloak::current().is_some() && caller.api_key.is_none();
     let authorized_caller = if let Some(resource) = &caller_resource {
         claims.aud.contains(resource)
-    } else if realm_client {
-        names_caller || issued_to_caller
-    } else if issued_to_caller {
-        true
     } else if !general {
         names_caller
-    } else if caller.organization_wide {
+    } else if realm_client {
+        names_caller || issued_to_caller
+    } else if issued_to_caller || caller.organization_wide {
         true
     } else {
         names_caller

@@ -810,8 +810,21 @@ pub(super) async fn create(
     if !admin.operator {
         return Err(KcError::forbidden());
     }
-    let body = typed(Kind::Realm, whole_realm(&state, request).await?)?;
+    let mut body = typed(Kind::Realm, whole_realm(&state, request).await?)?;
     check_fields(&body)?;
+    // Keycloak writes RS256 on every export. A representation that also
+    // carries clients or users is that export: RS256 is not a request to
+    // sign with RSA, so the new realm keeps the deployment algorithm.
+    // A body that only names RS256 is still refused below. ES256, PS256 and
+    // any other name are refused. An update that names RS256 is refused.
+    let stock_rs256 = (body.get("clients").is_some() || body.get("users").is_some())
+        && body
+            .get(SIGNING_ALGORITHM)
+            .and_then(Value::as_str)
+            .is_some_and(|alg| alg.trim() == "RS256");
+    if stock_rs256 {
+        body.remove(SIGNING_ALGORITHM);
+    }
     let name = body
         .get("realm")
         .and_then(Value::as_str)

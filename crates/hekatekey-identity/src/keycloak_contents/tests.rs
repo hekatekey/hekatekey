@@ -36,7 +36,6 @@ fn what_every_realm_has_is_left_out() {
     assert!(contents.scopes.iter().any(|scope| scope.name == "profile"));
     for left_out in [
         "authenticationFlows",
-        "clientScopes.kc-admin-api.protocolMappers.admin-api-audience",
         "clients.account",
         "defaultRole",
         "id",

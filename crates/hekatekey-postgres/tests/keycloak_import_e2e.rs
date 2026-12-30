@@ -51,6 +51,9 @@ const PASSWORDS: [(&str, &str); 4] = [
 fn administrator_policy() -> RegistrationPolicy {
     let mut policy = RegistrationPolicy::default();
     policy.grant_types.push(GRANT_PASSWORD.to_string());
+    // The server lists ML-DSA first. The crate default still lists RS256,
+    // and a client with no algorithm is given that first name.
+    policy.id_token_algs = vec!["ML-DSA-65".to_string(), "ML-DSA-87".to_string()];
     policy
 }
 

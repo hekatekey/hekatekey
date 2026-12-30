@@ -127,7 +127,11 @@ async fn organization_scope_names_the_realm_organization() {
     .await
     .expect("organization:acme is the realm's organization");
     let claim = organization_claim(&app, &tokens).await;
-    assert_eq!(claim, json!(["acme"]), "the membership mapper lists the alias");
+    assert_eq!(
+        claim,
+        json!(["acme"]),
+        "the membership mapper lists the alias"
+    );
     let access = verify_with_jwks(&app, tokens["access_token"].as_str().unwrap()).await;
     let names = scope_names(&access);
     assert!(
