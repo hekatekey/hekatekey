@@ -70,6 +70,7 @@ pub(crate) mod scopes;
 pub(crate) mod service_accounts;
 mod sessions;
 pub mod settings;
+mod smtp;
 mod token;
 pub(super) mod users;
 
@@ -798,6 +799,10 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
         .at(
             &format!("{r}/testLDAPConnection"),
             post(components::test_connection),
+        )
+        .at(
+            &format!("{r}/testSMTPConnection"),
+            post(smtp::test_connection),
         )
         .at(
             &format!("{r}/user-storage/{{id}}/name"),

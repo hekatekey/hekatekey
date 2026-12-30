@@ -210,7 +210,7 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         // LDAP directories; the handlers ask for a full administrator
         // where one is added or changed.
         "/components" | "/components/{id}" => either(&[READ_REALM], &[&[ManageRealm]]),
-        "/testLDAPConnection" => Need::Each(&[&[ManageRealm]]),
+        "/testLDAPConnection" | "/testSMTPConnection" => Need::Each(&[&[ManageRealm]]),
         "/user-storage/{id}/name" | "/user-storage/{id}/status" => {
             either(&[READ_USERS], &[&[ManageUsers]])
         }
