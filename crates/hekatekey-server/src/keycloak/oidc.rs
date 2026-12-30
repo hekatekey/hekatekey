@@ -660,6 +660,47 @@ async fn token_response(
     body
 }
 
+/// The refresh token's `scope`. Names in `client_scopes` are granted
+/// scopes the access token left out. A bare name is skipped when the
+/// access scope already has that name or a `name:value` form, so a
+/// parameterized scope is not listed twice. With nothing to add, the
+/// access token's scope string is kept, including its order.
+fn refresh_scope(access: &Map<String, Value>) -> Option<String> {
+    let said = access.get("scope").and_then(Value::as_str);
+    let mut names: Vec<String> = said
+        .unwrap_or("")
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let mut added = false;
+    let hidden = access
+        .get(hekatekey_identity::protocol_mapper::APPLIED_SCOPES)
+        .and_then(Value::as_array);
+    if let Some(hidden) = hidden {
+        for value in hidden {
+            let Some(name) = value.as_str().filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            let present = names.iter().any(|have| {
+                have == name
+                    || have
+                        .strip_prefix(name)
+                        .is_some_and(|rest| rest.starts_with(':'))
+            });
+            if !present {
+                names.push(name.to_string());
+                added = true;
+            }
+        }
+    }
+    if !added {
+        return said.map(str::to_string);
+    }
+    names.sort();
+    names.dedup();
+    Some(names.join(" "))
+}
+
 /// The refresh token as Keycloak shapes it: a JWT of the realm, wrapping
 /// Hekatekey's opaque token in `rt`; and its lifetime in seconds.
 async fn wrap_refresh_token(
@@ -695,10 +736,19 @@ async fn wrap_refresh_token(
     claims.insert("jti".into(), json!(Uuid::new_v4().to_string()));
     claims.insert("iss".into(), json!(issuer));
     claims.insert("aud".into(), json!(issuer));
-    for name in ["sub", "azp", "sid", "scope"] {
+    for name in ["sub", "azp", "sid"] {
         if let Some(value) = access.get(name) {
             claims.insert(name.into(), value.clone());
         }
+    }
+    // Keycloak's first refresh token uses `getScopeString(true)`, so a
+    // granted client scope stays even when `include.in.token.scope` is
+    // false. Those names are already on the access token as
+    // `client_scopes`. A later refresh copies that scope while the grant
+    // is unchanged. The access token and the token response keep the
+    // filtered scope.
+    if let Some(scope) = refresh_scope(access) {
+        claims.insert("scope".into(), json!(scope));
     }
     // A realm access token's `sid` is the user session. Its refresh family
     // is `grant_id`. Outside a realm, `sid` is still the family. The scope
