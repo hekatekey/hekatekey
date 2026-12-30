@@ -102,7 +102,7 @@ const TEXT: &[(&str, &str)] = &[
     ),
 ];
 
-/// Keycloak `Boolean.parseBoolean`, not the exact `"true"` of [`FLAGS`].
+/// Keycloak `Boolean.parseBoolean`, the same rule as [`FLAGS`].
 const LIGHTWEIGHT: &[(&str, &str)] = &[
     (
         "client.use.lightweight.access.token.enabled",
@@ -114,6 +114,7 @@ const LIGHTWEIGHT: &[(&str, &str)] = &[
     ),
 ];
 
+/// Keycloak `Boolean.parseBoolean`: only the word true, in any letter case.
 const FLAGS: &[(&str, &str)] = &[
     (
         "backchannel.logout.session.required",
@@ -381,7 +382,9 @@ pub fn apply_attributes(
         put(metadata, member, value.map(Value::from));
     }
     for (name, member) in FLAGS {
-        let value = text(attributes, name).map(|v| Value::Bool(v == "true"));
+        // `text` already trims. `yes` and every other word stay off.
+        let value =
+            text(attributes, name).map(|value| Value::Bool(value.eq_ignore_ascii_case("true")));
         put(metadata, member, value);
     }
     for (name, member) in LIGHTWEIGHT {
@@ -614,6 +617,17 @@ mod tests {
         apply_attributes(&attributes, false, &mut metadata).unwrap();
         assert!(!metadata.contains_key("backchannel_logout_uri"));
         assert!(!metadata.contains_key("dpop_bound_access_tokens"));
+    }
+
+    #[test]
+    fn a_flag_accepts_any_case_of_true() {
+        let mut metadata = base();
+        let upper = map(json!({ "dpop.bound.access.tokens": "TRUE" }));
+        apply_attributes(&upper, false, &mut metadata).unwrap();
+        assert_eq!(metadata["dpop_bound_access_tokens"], json!(true));
+        let yes = map(json!({ "dpop.bound.access.tokens": "yes" }));
+        apply_attributes(&yes, false, &mut metadata).unwrap();
+        assert_eq!(metadata["dpop_bound_access_tokens"], json!(false));
     }
 
     #[test]

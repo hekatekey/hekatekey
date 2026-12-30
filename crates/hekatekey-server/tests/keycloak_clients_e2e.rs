@@ -678,6 +678,47 @@ async fn code_for(realm: &Realm, client_id: &str) -> String {
     landing.param("code").expect("a code")
 }
 
+// req: oidc-dpop-true-case
+#[tokio::test(flavor = "multi_thread")]
+async fn true_in_any_case_requires_a_dpop_proof() {
+    let Some(realm) = Realm::new("kc_dpop_true").await else {
+        return;
+    };
+    let code_form = [
+        ("grant_type", "authorization_code"),
+        ("code", ""),
+        ("redirect_uri", REDIRECT),
+    ];
+
+    let _ = realm
+        .client(json!({
+            "clientId": "dpop", "redirectUris": [REDIRECT], "secret": SECRET,
+            "attributes": { "dpop.bound.access.tokens": "TRUE" }
+        }))
+        .await;
+    let code = code_for(&realm, "dpop").await;
+    let mut form = code_form;
+    form[1].1 = code.as_str();
+    let bare = realm_token(&realm.app, "dpop", &form, None, None).await;
+    assert_eq!(
+        bare.status, 400,
+        "TRUE requires a DPoP proof the way Boolean.parseBoolean does: {}",
+        bare.text
+    );
+    assert_eq!(bare.body["error"], "invalid_dpop_proof");
+
+    let _ = realm
+        .client(json!({
+            "clientId": "plain", "redirectUris": [REDIRECT], "secret": SECRET,
+            "attributes": { "dpop.bound.access.tokens": "yes" }
+        }))
+        .await;
+    let code = code_for(&realm, "plain").await;
+    form[1].1 = code.as_str();
+    let open = realm_token(&realm.app, "plain", &form, None, None).await;
+    assert_eq!(open.status, 200, "yes does not require DPoP: {}", open.text);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_set_to_require_bound_tokens_refuses_a_plain_bearer_token() {
     let (ca_pem, certificate) = issued_cert("Acme Client CA");
