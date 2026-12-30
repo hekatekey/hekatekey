@@ -463,8 +463,9 @@ pub(crate) fn profile_fields(record: &ScimUserRecord) -> Value {
 }
 
 /// Keycloak's default user profile (`keycloak-default-user-profile.json`):
-/// the four attributes, the user name read-only.
-fn profile_metadata() -> Value {
+/// the four attributes. The user name is writable only when the realm allows
+/// it and the name is not the email (`AccountRestServiceTest.testEditUsernameAllowed`).
+fn profile_metadata(edit_username: bool, email_as_username: bool) -> Value {
     let attribute = |name: &str, required: bool, read_only: bool| {
         json!({
             "name": name,
@@ -477,13 +478,23 @@ fn profile_metadata() -> Value {
     };
     json!({
         "attributes": [
-            attribute("username", true, true),
+            attribute("username", !email_as_username, email_as_username || !edit_username),
             attribute("email", true, false),
             attribute("firstName", true, false),
             attribute("lastName", true, false),
         ],
         "groups": [],
     })
+}
+
+/// `editUsernameAllowed` on the stored realm. Absent means false.
+async fn edit_username_allowed(state: &HekatekeyState, org_id: Uuid) -> Result<bool, ApiError> {
+    let document = state
+        .keycloak()
+        .realm_document(org_id)
+        .await
+        .map_err(|e| crate::internal_error("reading the realm", e))?;
+    Ok(document.get("editUsernameAllowed").and_then(Value::as_bool) == Some(true))
 }
 
 async fn account(
@@ -535,7 +546,10 @@ async fn account(
     let without_metadata = form_urlencoded::parse(query.as_bytes())
         .any(|(name, value)| name == "userProfileMetadata" && value == "false");
     if !without_metadata {
-        body["userProfileMetadata"] = profile_metadata();
+        let settings = state.org_settings(realm.org_id).await?;
+        let edit_username = edit_username_allowed(state, realm.org_id).await?;
+        body["userProfileMetadata"] =
+            profile_metadata(edit_username, settings.registration_email_as_username);
     }
     Ok(Json(body).into_response())
 }
@@ -605,12 +619,15 @@ async fn is_directorys(
     Ok(link.is_some_and(|link| link.org_id == org_id))
 }
 
-/// Update `email`, `firstName` and `lastName` from a UserRepresentation, as
-/// Keycloak's default user profile validates them (all three required, the
-/// email well-formed); the user name is read-only (it follows the email with
-/// `registrationEmailAsUsername`) and other attributes are unmanaged, so both
-/// are ignored. `Ok(Err(…))` is a validation failure. The account's email is
-/// not changed from a `session_id` whose sign-in something ended.
+/// Update `email`, `firstName`, `lastName` and, when `editUsernameAllowed`,
+/// `username` from a UserRepresentation, as Keycloak's default user profile
+/// validates them (the three names required, the email well-formed). With
+/// `registrationEmailAsUsername` the user name follows the email. A different
+/// user name while editing is off is `readOnlyUsernameMessage`
+/// (`UsernameMutationValidator`), unless that name is the new email. Other
+/// attributes are unmanaged and ignored. `Ok(Err(…))` is a validation
+/// failure. The account's email is not changed from a `session_id` whose
+/// sign-in something ended.
 pub(crate) async fn update_profile(
     state: &HekatekeyState,
     org_id: Uuid,
@@ -663,10 +680,9 @@ pub(crate) async fn update_profile(
         |path: &str, value: Value| json!({ "op": "replace", "path": path, "value": value });
     let mut operations = Vec::new();
     let settings = state.org_settings(org_id).await?;
-    // The user name is the account's email, so it changes with it or not at
-    // all (`DefaultAttributes.java:446`). Keycloak keeps both silently where
-    // the user may not change them; here the change is refused. A directory
-    // names its own members.
+    // With `registrationEmailAsUsername` the user name follows the email
+    // (`DefaultAttributes.java:446`). Otherwise it changes only when
+    // `editUsernameAllowed`. A directory names its own members.
     let email = email.to_ascii_lowercase();
     let same_email = self::email(&record).is_some_and(|own| own.eq_ignore_ascii_case(&email));
     let changes_email = !same_email
@@ -677,11 +693,32 @@ pub(crate) async fn update_profile(
     let renames = settings.registration_email_as_username
         && !same_email
         && !is_directorys(state, org_id, user_id).await?;
+    // `UsernameMutationValidator`: a different user name is refused while
+    // editing is off, unless that name is the new email. Editing on applies
+    // it, except when the name is the email.
+    let edit_username = edit_username_allowed(state, org_id).await?;
+    let requested_username = field("username");
+    let username_differs = requested_username
+        .as_deref()
+        .is_some_and(|next| !next.eq_ignore_ascii_case(&record.user_name()));
+    let follows_email = settings.registration_email_as_username
+        && requested_username
+            .as_deref()
+            .is_some_and(|next| next.eq_ignore_ascii_case(&email));
+    if username_differs && !edit_username && !follows_email {
+        return Ok(Err(vec![FieldError {
+            field: "username",
+            message: "readOnlyUsernameMessage",
+        }]));
+    }
+    let set_username =
+        edit_username && !settings.registration_email_as_username && username_differs;
     // Confirmed as it is: a directory that keeps it takes no change, not even
-    // of the letter case.
+    // of the letter case. A user-name-only change is still a change.
     let same = document_text(&record, &["name", "givenName"]) == Some(first.as_str())
         && document_text(&record, &["name", "familyName"]) == Some(last.as_str())
-        && same_email;
+        && same_email
+        && !set_username;
     if same {
         return Ok(Ok(()));
     }
@@ -700,6 +737,9 @@ pub(crate) async fn update_profile(
     }
     if renames {
         operations.push(replace("userName", Value::String(email.clone())));
+    } else if set_username {
+        let next = requested_username.expect("set_username implies a username");
+        operations.push(replace("userName", Value::String(next)));
     } else if record.provisioned.is_none() {
         operations.push(replace("userName", Value::String(record.user_name())));
     }

@@ -1379,3 +1379,111 @@ async fn the_versioned_account_path_is_v1alpha1() {
 
     db.cleanup().await;
 }
+
+fn username_read_only(profile: &Value) -> bool {
+    profile["userProfileMetadata"]["attributes"]
+        .as_array()
+        .expect("profile metadata")
+        .iter()
+        .find(|attribute| attribute["name"] == "username")
+        .expect("username attribute")["readOnly"]
+        .as_bool()
+        .unwrap()
+}
+
+async fn set_realm(app: &App, owner: &User, body: Value) {
+    let token: Value = owner
+        .api
+        .post(app.url("/auth/token"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let response = reqwest::Client::new()
+        .put(app.url("/admin/realms/acme"))
+        .bearer_auth(token["access_token"].as_str().unwrap())
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 204, "{body}");
+}
+
+// req: keycloak-edit-username
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_renames_only_when_the_realm_allows_it() {
+    let Some((pool, db)) = isolated_pool("kc_edit_username").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let (user, client_id, secret) = realm(&app, "ada@example.com", "acme").await;
+    let token = access_token(&app, "acme", &user, (&client_id, &secret)).await;
+    let http = reqwest::Client::new();
+
+    set_realm(&app, &user, json!({ "editUsernameAllowed": true })).await;
+    let (status, me) = get_json(&account(&app, "acme", "/"), &token).await;
+    assert_eq!(status, 200, "{me}");
+    // `UsernameMutationValidator` / the default profile: the name is writable.
+    assert!(!username_read_only(&me), "{me}");
+
+    let renamed = http
+        .post(account(&app, "acme", "/"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "username": "ada-renamed",
+            "email": "ada@example.com",
+            "firstName": "Ada",
+            "lastName": "Lovelace",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(renamed.status().as_u16(), 204);
+    let (_, me) = get_json(&account(&app, "acme", "/"), &token).await;
+    assert_eq!(me["username"], "ada-renamed");
+    assert_eq!(me["email"], "ada@example.com");
+
+    set_realm(&app, &user, json!({ "editUsernameAllowed": false })).await;
+    let (_, locked) = get_json(&account(&app, "acme", "/"), &token).await;
+    assert!(username_read_only(&locked), "{locked}");
+    let refused = http
+        .post(account(&app, "acme", "/"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "username": "should-not-change",
+            "email": "ada@example.com",
+            "firstName": "Ada",
+            "lastName": "Lovelace",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status().as_u16(), 400);
+    let errors: Value = refused.json().await.unwrap();
+    assert_eq!(errors["errorMessage"], "readOnlyUsernameMessage");
+    let (_, me) = get_json(&account(&app, "acme", "/"), &token).await;
+    assert_eq!(me["username"], "ada-renamed");
+
+    // The same name, or no name, still updates the rest of the profile.
+    let kept = http
+        .post(account(&app, "acme", "/"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "username": "ada-renamed",
+            "email": "ada@example.com",
+            "firstName": "Augusta",
+            "lastName": "Lovelace",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(kept.status().as_u16(), 204);
+    let (_, me) = get_json(&account(&app, "acme", "/"), &token).await;
+    assert_eq!(me["firstName"], "Augusta");
+    assert_eq!(me["username"], "ada-renamed");
+
+    db.cleanup().await;
+}
