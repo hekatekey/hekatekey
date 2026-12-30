@@ -82,7 +82,7 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         // Deleting the realm is not the realm's to grant.
         "" if method == Method::DELETE => Need::Full,
         "" => Need::Each(&[&[ManageRealm]]),
-        "/keys" => Need::Each(&[READ_REALM]),
+        "/keys" | "/credential-registrators" => Need::Each(&[READ_REALM]),
         "/push-revocation" | "/clear-realm-cache" | "/clear-user-cache" | "/clear-keys-cache"
         | "/clear-crl-cache" => Need::Each(&[&[ManageRealm]]),
         "/localization" | "/localization/{locale}" | "/localization/{locale}/{key}" => {
@@ -596,6 +596,21 @@ mod tests {
 
     #[test]
     fn reading_does_not_write_and_one_area_is_not_another() {
+        assert!(allows(
+            Method::GET,
+            "/credential-registrators",
+            &[ViewRealm]
+        ));
+        assert!(allows(
+            Method::GET,
+            "/credential-registrators",
+            &[ManageRealm]
+        ));
+        assert!(!allows(
+            Method::GET,
+            "/credential-registrators",
+            &[ViewUsers]
+        ));
         assert!(allows(Method::GET, "/users/{id}", &[ViewUsers]));
         assert!(!allows(Method::PUT, "/users/{id}", &[ViewUsers]));
         assert!(allows(

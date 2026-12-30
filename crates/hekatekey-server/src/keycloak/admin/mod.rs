@@ -758,6 +758,11 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             &format!("{r}/identity-provider/instances/{{alias}}/export"),
             get(identity_providers::export),
         )
+        // required actions that register a credential
+        .at(
+            &format!("{r}/credential-registrators"),
+            get(required_actions::credential_registrators),
+        )
         // required actions
         .at(
             &format!("{r}/authentication/required-actions"),

@@ -59,6 +59,16 @@ impl RequiredAction {
         self != RequiredAction::DeleteAccount
     }
 
+    /// Whether registering it stores a credential (`CredentialRegistrator`).
+    /// Configure OTP and WebAuthn Register do. Update Password, the profile,
+    /// email verification, terms and delete account do not.
+    pub fn registers_credential(self) -> bool {
+        matches!(
+            self,
+            RequiredAction::ConfigureTotp | RequiredAction::WebAuthnRegister
+        )
+    }
+
     /// Whether it sets how the account signs in, which a session vouched for
     /// by an identity provider may not do.
     pub fn changes_credentials(self) -> bool {
