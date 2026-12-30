@@ -39,6 +39,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::backchannel::GRANT_CIBA;
 use crate::broker::NewIdentityProvider;
 use crate::browser_headers::BrowserHeaders;
 use crate::brute_force::{self, BruteForce};
@@ -2322,12 +2323,14 @@ fn plan_client(
     {
         grants.push(TOKEN_EXCHANGE_GRANT.to_string());
     }
-    if client.attribute("oidc.ciba.grant.enabled") == Some("true") {
-        report.push(
-            Severity::Unmapped,
-            subject.clone(),
-            "CIBA: register the client's backchannel settings in Hekatekey after import",
-        );
+    // CIBA. Keycloak `CibaConfig.isOIDCCIBAGrantEnabled` is
+    // `Boolean.parseBoolean` (only the word true, any case). Absent stays
+    // off. `attribute` does not trim, so a padded word stays off.
+    if client
+        .attribute("oidc.ciba.grant.enabled")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    {
+        grants.push(GRANT_CIBA.to_string());
     }
     if grants.is_empty() {
         report.push(
