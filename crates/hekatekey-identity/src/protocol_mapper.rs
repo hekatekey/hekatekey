@@ -1430,6 +1430,23 @@ impl Run<'_> {
     /// Convert `values` as the mapper says and write them to its claim
     /// (`mapAttributeValue`, `mapClaim`).
     fn write(&mut self, kind: Kind, mapper: &ProtocolMapper, values: Vec<String>) {
+        // Keycloak passes a user attribute as a collection. With `multivalued`
+        // exactly on, `mapAttributeValue` keeps a value that does not convert
+        // as null in that list. A single string (a property, a note, a
+        // hardcoded claim) is still omitted.
+        if kind == Kind::UserAttribute
+            && mapper.config.get(MULTIVALUED).is_some_and(|v| v == "true")
+        {
+            let json_type = mapper.config(JSON_TYPE);
+            let all: Vec<Value> = values
+                .iter()
+                .map(|v| convert(json_type, v).unwrap_or(Value::Null))
+                .collect();
+            if !all.is_empty() {
+                self.put(kind, mapper, None, Value::Array(all));
+            }
+            return;
+        }
         self.write_at(kind, mapper, None, values, mapper.flag(MULTIVALUED));
     }
 
@@ -2207,7 +2224,7 @@ mod tests {
             );
             assert_eq!(claims, json!({"org": {"dept": expected}}), "{json_type}");
         }
-        // What does not convert is left out, not written as null.
+        // A single-valued claim leaves out what does not convert.
         // `Long.valueOf` and `Integer.valueOf` reject a surrounding space.
         for (json_type, raw) in [
             ("long", "x"),
@@ -2230,6 +2247,17 @@ mod tests {
     #[test]
     fn multivalued_attributes_are_lists_and_join_at_one_claim() {
         let all = attribute("c", "int", &[(MULTIVALUED, "true")]);
+        // A value `Integer.valueOf` rejects stays in the list as null.
+        let subject = user(json!({"a": ["8", " 7"]}));
+        assert_eq!(
+            run(std::slice::from_ref(&all), Target::Access, &subject),
+            json!({"c": [8, null]})
+        );
+        let subject = user(json!({"a": [" 7"]}));
+        assert_eq!(
+            run(std::slice::from_ref(&all), Target::Access, &subject),
+            json!({"c": [null]})
+        );
         let subject = user(json!({"a": ["1", "2"]}));
         assert_eq!(
             run(&[all.clone(), all], Target::Access, &subject),
