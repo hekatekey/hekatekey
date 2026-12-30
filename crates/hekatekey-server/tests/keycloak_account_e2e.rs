@@ -1487,3 +1487,44 @@ async fn the_owner_renames_only_when_the_realm_allows_it() {
 
     db.cleanup().await;
 }
+
+/// The client of the current session, as `SessionResource` lists it.
+fn session_client<'a>(sessions: &'a Value, client_id: &str) -> Option<&'a Value> {
+    let current = sessions
+        .as_array()?
+        .iter()
+        .find(|session| session["current"] == true)?;
+    current["clients"]
+        .as_array()?
+        .iter()
+        .find(|client| client["clientId"] == client_id)
+}
+
+// req: keycloak-session-clients
+#[tokio::test(flavor = "multi_thread")]
+async fn the_account_session_lists_the_client_that_signed_in() {
+    let Some((pool, db)) = isolated_pool("kc_session_clients").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let (user, client_id, secret) = realm(&app, "ada@example.com", "acme").await;
+    let token = access_token(&app, "acme", &user, (&client_id, &secret)).await;
+
+    let (status, sessions) = get_json(&account(&app, "acme", "/sessions"), &token).await;
+    assert_eq!(status, 200, "{sessions}");
+    let client = session_client(&sessions, &client_id).expect("the sign-in client");
+    assert_eq!(client["clientName"], "Reports App");
+
+    let (status, devices) = get_json(&account(&app, "acme", "/sessions/devices"), &token).await;
+    assert_eq!(status, 200, "{devices}");
+    let nested = devices
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|device| session_client(&device["sessions"], &client_id));
+    let nested = nested.expect("the sign-in client on the device");
+    assert_eq!(nested["clientName"], "Reports App");
+
+    db.cleanup().await;
+}

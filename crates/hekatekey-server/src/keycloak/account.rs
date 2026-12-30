@@ -903,7 +903,7 @@ fn device_of(user_agent: Option<&str>) -> (String, String, bool) {
 }
 
 /// `SessionRepresentation` (times in seconds, as Keycloak's).
-fn session_json(session: &Session, current: Uuid) -> Value {
+fn session_json(session: &Session, current: Uuid, clients: &[Value]) -> Value {
     let (browser, os, _) = device_of(session.user_agent.as_deref());
     json!({
         "id": session_ref(session.session_id),
@@ -914,8 +914,33 @@ fn session_json(session: &Session, current: Uuid) -> Value {
         "browser": browser,
         "os": os,
         "current": session.session_id == current,
-        "clients": [],
+        "clients": clients,
     })
+}
+
+/// The clients that signed in through `session`, as
+/// `SessionResource.createSessionRepresentation` lists them: `clientId`
+/// and `clientName` only. A client that no longer exists is left out.
+async fn session_clients(state: &HekatekeyState, session_id: Uuid) -> Result<Vec<Value>, ApiError> {
+    let ids = state
+        .logout
+        .store
+        .clients_of_session(session_id)
+        .await
+        .map_err(|e| crate::internal_error("listing the session's clients", e))?;
+    let mut clients = Vec::with_capacity(ids.len());
+    for id in ids {
+        let found = match crate::clients::lookup_client_even_disabled(state, &id).await {
+            Ok(client) => client,
+            Err(crate::clients::ClientLookupError::Unknown) => continue,
+            Err(e) => return Err(crate::internal_error("reading a session client", e)),
+        };
+        clients.push(json!({
+            "clientId": id,
+            "clientName": found.display_name(None),
+        }));
+    }
+    Ok(clients)
 }
 
 async fn sessions(
@@ -924,12 +949,12 @@ async fn sessions(
     user: &AccountUser,
 ) -> Result<Response, ApiError> {
     let list = realm_sessions(state, realm, user).await?;
-    Ok(Json(Value::Array(
-        list.iter()
-            .map(|s| session_json(s, user.session_id))
-            .collect(),
-    ))
-    .into_response())
+    let mut body = Vec::with_capacity(list.len());
+    for session in &list {
+        let clients = session_clients(state, session.session_id).await?;
+        body.push(session_json(session, user.session_id, &clients));
+    }
+    Ok(Json(Value::Array(body)).into_response())
 }
 
 /// `SessionResource.devices`: the sessions grouped by browser and system.
@@ -950,25 +975,28 @@ async fn devices(
             None => devices.push((browser, os, mobile, vec![session])),
         }
     }
-    let body: Vec<Value> = devices
-        .into_iter()
-        .map(|(browser, os, mobile, sessions)| {
-            let latest = sessions
-                .iter()
-                .max_by_key(|s| s.last_seen_at)
-                .expect("a device has a session");
-            json!({
-                "id": session_ref(latest.session_id),
-                "ipAddress": latest.ip_address,
-                "os": os,
-                "browser": browser,
-                "lastAccess": seconds(latest.last_seen_at),
-                "current": sessions.iter().any(|s| s.session_id == user.session_id),
-                "mobile": mobile,
-                "sessions": sessions.iter().map(|s| session_json(s, user.session_id)).collect::<Vec<_>>(),
-            })
-        })
-        .collect();
+    let mut body = Vec::with_capacity(devices.len());
+    for (browser, os, mobile, sessions) in devices {
+        let latest = sessions
+            .iter()
+            .max_by_key(|s| s.last_seen_at)
+            .expect("a device has a session");
+        let mut nested = Vec::with_capacity(sessions.len());
+        for session in &sessions {
+            let clients = session_clients(state, session.session_id).await?;
+            nested.push(session_json(session, user.session_id, &clients));
+        }
+        body.push(json!({
+            "id": session_ref(latest.session_id),
+            "ipAddress": latest.ip_address,
+            "os": os,
+            "browser": browser,
+            "lastAccess": seconds(latest.last_seen_at),
+            "current": sessions.iter().any(|s| s.session_id == user.session_id),
+            "mobile": mobile,
+            "sessions": nested,
+        }));
+    }
     Ok(Json(Value::Array(body)).into_response())
 }
 
