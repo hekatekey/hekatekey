@@ -1258,13 +1258,17 @@ impl Run<'_> {
                 }
             }
             Kind::Audience => {
-                let audience = match mapper.config(CLIENT_AUDIENCE) {
+                // Keycloak `setClaim` treats a present `included.client.audience`,
+                // including "", as the client id. A missing or disabled client
+                // adds nothing and does not fall back to the custom audience.
+                // `config` drops a trim-empty string, so the stored map is read.
+                let audience = match mapper.config.get(CLIENT_AUDIENCE) {
                     Some(client) => self
                         .client
                         .known_audiences
                         .iter()
                         .any(|known| known == client)
-                        .then_some(client),
+                        .then(|| client.as_str()),
                     None => mapper.config(CUSTOM_AUDIENCE),
                 };
                 if let Some(audience) = audience {
@@ -2376,6 +2380,26 @@ mod tests {
             Target::Access,
         );
         assert_eq!(mapped.audiences, ["api.v1", "https://x.example"]);
+    }
+
+    #[test]
+    fn an_empty_client_audience_does_not_fall_back() {
+        let empty = access(
+            "oidc-audience-mapper",
+            &[
+                (CLIENT_AUDIENCE, ""),
+                (CUSTOM_AUDIENCE, "https://custom.example.test"),
+            ],
+        );
+        let blank = access(
+            "oidc-audience-mapper",
+            &[
+                (CLIENT_AUDIENCE, "   "),
+                (CUSTOM_AUDIENCE, "https://custom.example.test"),
+            ],
+        );
+        assert!(with_roles(&[empty], Target::Access).audiences.is_empty());
+        assert!(with_roles(&[blank], Target::Access).audiences.is_empty());
     }
 
     #[test]
