@@ -13,11 +13,16 @@
 //! role (`view-profile` or `manage-account` to read the profile;
 //! `manage-account` to update the profile or inspect/manage credentials,
 //! sessions and applications). A browser request (no JSON) gets `404`:
-//! Hekatekey has no account console under the realm.
+//! Hekatekey has no account console under the realm. A first path segment
+//! shaped like a version (`v` and a digit, then `[0-9A-Za-z_-]*`,
+//! `AccountLoader.getVersionedAccountRestService`) is an API version.
+//! Keycloak 26.8.4 publishes only `v1alpha1` (`AccountRestApiVersion`);
+//! that segment is this same API. Any other version is `404`
+//! `API version not found`, after the bearer check.
 //!
 //! | Keycloak                                  | Here                                            |
 //! |-------------------------------------------|-------------------------------------------------|
-//! | `GET /`                                   | the UserRepresentation, with `userProfileMetadata` |
+//! | `GET /` and `GET /v1alpha1`               | the UserRepresentation, with `userProfileMetadata` |
 //! | `POST /`                                  | update `firstName`, `lastName`, `email`; `204`  |
 //! | `GET /credentials`                        | the `password` and `otp` containers             |
 //! | `GET /sessions`, `GET /sessions/devices`  | the user's sessions in the realm                |
@@ -31,6 +36,7 @@
 //! `delete_account` application-initiated action
 //! (`crate::ui::required_action`).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use axum::body::{to_bytes, Body};
@@ -100,8 +106,43 @@ pub(crate) async fn handle(
         Ok(user) => user,
         Err(response) => return response,
     };
-    let response = answer(state, realm, tail, &user, parts, body).await;
+    let tail = match without_account_version(tail) {
+        Ok(tail) => tail,
+        Err(response) => return to_client(response, &user.client_id),
+    };
+    let response = answer(state, realm, tail.as_ref(), &user, parts, body).await;
     to_client(response, &user.client_id)
+}
+
+/// `AccountLoader.getVersionedAccountRestService`: strip `v1alpha1`, or
+/// refuse any other version-shaped first segment. A segment that is not a
+/// version stays on the unversioned router.
+fn without_account_version(tail: &str) -> Result<Cow<'_, str>, Response> {
+    let rest = tail.trim_start_matches('/');
+    if rest.is_empty() {
+        return Ok(Cow::Borrowed(tail));
+    }
+    let (segment, after) = rest.split_once('/').unwrap_or((rest, ""));
+    if !is_account_api_version(segment) {
+        return Ok(Cow::Borrowed(tail));
+    }
+    if segment != "v1alpha1" {
+        return Err(error(StatusCode::NOT_FOUND, "API version not found"));
+    }
+    if after.is_empty() {
+        Ok(Cow::Borrowed(""))
+    } else {
+        Ok(Cow::Owned(format!("/{after}")))
+    }
+}
+
+/// Keycloak's path `{version : v\\d[0-9a-zA-Z_\\-]*}`: `v`, one ASCII digit,
+/// then ASCII letters, digits, `_` or `-`.
+fn is_account_api_version(segment: &str) -> bool {
+    let mut chars = segment.chars();
+    chars.next() == Some('v')
+        && chars.next().is_some_and(|digit| digit.is_ascii_digit())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// `response`, readable by the pages of the client a verified token is for.

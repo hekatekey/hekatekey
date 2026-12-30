@@ -1330,3 +1330,52 @@ async fn account_linked_accounts_lists_and_unlinks_with_lockout_guard() {
 
     db.cleanup().await;
 }
+
+// req: keycloak-account-version
+#[tokio::test(flavor = "multi_thread")]
+async fn the_versioned_account_path_is_v1alpha1() {
+    let Some((pool, db)) = isolated_pool("kc_account_version").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let (user, client_id, secret) = realm(&app, "ada@example.com", "acme").await;
+    let token = access_token(&app, "acme", &user, (&client_id, &secret)).await;
+
+    // Auth runs before the version check (`AccountLoader.getAccountRestService`).
+    let anonymous = reqwest::Client::new()
+        .get(account(&app, "acme", "/v1alpha1"))
+        .header("accept", "application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status().as_u16(), 401);
+
+    let (status, plain) = get_json(&account(&app, "acme", "/"), &token).await;
+    assert_eq!(status, 200, "{plain}");
+
+    // `AccountLoader.getVersionedAccountRestService`: only v1alpha1 is the API.
+    let (status, versioned) = get_json(&account(&app, "acme", "/v1alpha1"), &token).await;
+    assert_eq!(status, 200, "{versioned}");
+    assert_eq!(versioned["id"], plain["id"]);
+    assert_eq!(versioned["username"], plain["username"]);
+    assert_eq!(versioned["id"], user.user_id.as_str());
+
+    let (_, credentials) = get_json(&account(&app, "acme", "/credentials"), &token).await;
+    let (status, versioned_credentials) =
+        get_json(&account(&app, "acme", "/v1alpha1/credentials"), &token).await;
+    assert_eq!(status, 200, "{versioned_credentials}");
+    assert_eq!(versioned_credentials, credentials);
+
+    // Another version-shaped segment is not the API.
+    let (status, unknown) = get_json(&account(&app, "acme", "/v2"), &token).await;
+    assert_eq!(status, 404, "{unknown}");
+    assert_eq!(unknown["error"], "API version not found");
+
+    // A segment that is not a version stays on the unversioned router.
+    let (status, wrong_case) = get_json(&account(&app, "acme", "/V1alpha1"), &token).await;
+    assert_eq!(status, 404, "{wrong_case}");
+    assert_eq!(wrong_case["error"], "no such account resource");
+
+    db.cleanup().await;
+}
