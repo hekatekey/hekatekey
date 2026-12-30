@@ -7,7 +7,7 @@ use hekatekey_server::testing::oidc::{
     decode_jwt, exchange, register, signup, web_client, Authorize, Browser, PASSWORD,
 };
 use hekatekey_server::testing::realm::world;
-use hekatekey_server::testing::{isolated_pool, spawn};
+use hekatekey_server::testing::{database, spawn};
 use serde_json::{json, Value};
 
 const REDIRECT: &str = "https://app.example.test/callback";
@@ -40,11 +40,11 @@ async fn an_id_token_expires_with_the_access_token() {
 /// lifetime. It does not shrink to the access token.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_native_id_token_keeps_the_deployment_lifetime() {
-    let Some((pool, db)) = isolated_pool("nat_idttl").await else {
+    let Some(db) = database("nat_idttl").await else {
         eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let (client_id, secret) = register(&app, &user, web_client(REDIRECT)).await;
     let secret = secret.expect("a confidential client gets a secret");
