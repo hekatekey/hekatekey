@@ -1598,7 +1598,9 @@ impl Run<'_> {
         prefix: &str,
     ) {
         let roles = roles.iter().map(|r| format!("{prefix}{r}")).collect();
-        self.write_at(kind, mapper, client, roles, mapper.flag(MULTIVALUED));
+        // `isMultivalued` is `"true".equals`. `TRUE` writes one role.
+        let multivalued = mapper.config.get(MULTIVALUED).is_some_and(|v| v == "true");
+        self.write_at(kind, mapper, client, roles, multivalued);
     }
 
     fn client_roles(&mut self, mapper: &ProtocolMapper) {
