@@ -507,8 +507,7 @@ async fn requests_are_validated_and_errors_are_json() {
             .all(|c| matches!(c as u32, 0x20..=0x21 | 0x23..=0x5B | 0x5D..=0x7E)));
     }
     let _ = other_org;
-    // Unknown parameters are ignored; requested_expiry as a string;
-    // user_code (unsupported) is ignored too.
+    // Unknown parameters are ignored; requested_expiry as a string.
     let (status, body) = bc_authorize(
         &world,
         &client,
@@ -516,13 +515,26 @@ async fn requests_are_validated_and_errors_are_json() {
             ("scope", "openid"),
             ("login_hint", "ada@example.com"),
             ("requested_expiry", "120"),
-            ("user_code", "1234"),
             ("frobnicate", "1"),
         ],
     )
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["expires_in"], 120);
+    // Keycloak refuses a present user_code. This server does not check it.
+    let (status, body) = bc_authorize(
+        &world,
+        &client,
+        &[
+            ("scope", "openid"),
+            ("login_hint", "ada@example.com"),
+            ("user_code", "1234"),
+        ],
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"], "invalid_request");
+    assert_eq!(body["error_description"], "User code not supported");
     // A wrong secret: 401 invalid_client; client_secret_post works as at
     // the token endpoint.
     let (status, _, body) = post_form(

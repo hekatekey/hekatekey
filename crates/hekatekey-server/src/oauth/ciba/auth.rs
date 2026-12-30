@@ -587,6 +587,21 @@ pub(super) async fn authenticate_request(
         }
         None => Source::Form(params.clone()),
     };
+    // Keycloak BackchannelAuthenticationEndpoint refuses a present
+    // user_code. This server does not issue or check one. A repeated
+    // form key counts as present. A JSON null does not.
+    let user_code_sent = match &source {
+        Source::Form(params) => params
+            .get("user_code")
+            .map(|value| value.is_some())
+            .unwrap_or(true),
+        Source::Object(claims) => claims
+            .get("user_code")
+            .is_some_and(|value| !value.is_null()),
+    };
+    if user_code_sent {
+        return Err(OAuthError::invalid_request("User code not supported"));
+    }
     let scope = source.get("scope")?;
     let scopes = requested_scopes(state, &client, scope.as_deref()).await?;
     if !scopes.iter().any(|s| s == "openid") {

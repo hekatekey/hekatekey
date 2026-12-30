@@ -232,6 +232,40 @@ async fn a_realms_ciba_policy_sets_the_lifetime_the_interval_and_the_hint() {
     world.done().await;
 }
 
+// Keycloak BackchannelAuthenticationEndpoint rejects a present user_code
+// with invalid_request. This server used to ignore it and return 200.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_code_is_refused() {
+    let Some(world) = world_with("kc_ciba_usercode", json!({ "ciba": { "enabled": true } })).await
+    else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let set = world
+        .set_client(json!({
+            "attributes": {
+                "oidc.ciba.grant.enabled": "true",
+                "ciba.backchannel.token.delivery.mode": "poll"
+            }
+        }))
+        .await;
+    assert_eq!(set.status, 204, "enable ciba: {}", set.status);
+
+    let refused = bc_authorize(
+        &world,
+        &[
+            ("scope", "openid"),
+            ("login_hint", "owner@example.com"),
+            ("user_code", "1234"),
+        ],
+    )
+    .await;
+    assert_eq!(refused.status, 400, "user_code: {:?}", refused.body);
+    assert_eq!(refused.body["error"], "invalid_request");
+    assert_eq!(refused.body["error_description"], "User code not supported");
+    world.done().await;
+}
+
 async fn bc_authorize(world: &World, form: &[(&str, &str)]) -> Resp {
     let path = "/realms/acme/protocol/openid-connect/ext/ciba/auth";
     send(

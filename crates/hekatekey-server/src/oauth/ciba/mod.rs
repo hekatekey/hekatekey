@@ -35,7 +35,8 @@
 //!   and on a realm also by `cibaExpiresIn` when that is 1 to 3600 seconds;
 //!   a shorter request is kept),
 //!   `acr_values`, `resource`, `authorization_details` and `claims` are
-//!   honored; `user_code` is not supported and ignored.
+//!   honored; a present `user_code` is `invalid_request`
+//!   (`User code not supported`). User codes are not issued or checked.
 //! - Answers `auth_req_id` (256 bits), `expires_in` and, for poll and ping,
 //!   `interval` (the realm's `cibaInterval` when it is 1 to 60 seconds,
 //!   otherwise the deployment's). Errors are JSON (§13): 400, 401
