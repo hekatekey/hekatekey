@@ -172,6 +172,57 @@ fn accept_is_exactly_application_jwt(headers: &HeaderMap) -> bool {
     values.next().is_none() && only.to_str().ok() == Some("application/jwt")
 }
 
+/// The `jwt` string on an introspection response.
+///
+/// An ordinary access token is the one the caller presented. A lightweight
+/// access token left mapper claims out. Keycloak signs those claims back
+/// onto `jwt` (`session.tokens().encode`) and keeps `sub`, `exp` and `jti`.
+/// `username` stays on the JSON body: Keycloak adds it after encoding.
+async fn introspection_jwt(
+    auth: &HekatekeyState,
+    config: &TokenConfig,
+    presented: &str,
+    introspected: &Introspected,
+) -> Result<String, OAuthError> {
+    let Some(realm) = crate::keycloak::current() else {
+        return Ok(presented.to_string());
+    };
+    let lightweight = auth
+        .storage()
+        .jwt_replay
+        .contains(
+            hekatekey_identity::storage::LIGHTWEIGHT_ACCESS,
+            &introspected.claims.jti,
+        )
+        .await
+        .map_err(|e| OAuthError::server("introspecting a token", e))?;
+    if !lightweight {
+        return Ok(presented.to_string());
+    }
+    let (mapped, _) = crate::keycloak::claims::introspection_claims(
+        &realm,
+        &introspected.claims,
+        introspected.user_id,
+    )
+    .await
+    .map_err(|e| OAuthError::server("introspecting a token", e))?;
+    let mut claims = introspected.claims.as_ref().clone();
+    for (name, value) in mapped {
+        if name == "username" {
+            continue;
+        }
+        claims.extra.entry(name).or_insert(value);
+    }
+    auth.tokens
+        .sign(
+            config.settings.signing_algorithm,
+            Some(hekatekey_identity::token::ACCESS_TOKEN_TYP),
+            &claims,
+        )
+        .await
+        .map_err(|e| OAuthError::server("signing the introspection jwt", e))
+}
+
 /// Whether the request's `Accept` asks for a JWT response (RFC 9701 §4).
 pub(super) fn wants_introspection_jwt(headers: &HeaderMap) -> bool {
     headers
@@ -265,10 +316,12 @@ pub async fn introspect(
         return Err(OAuthError::invalid_client(false).into());
     }
     let (mut body, introspected) = introspect_token(auth, &config, caller, token).await?;
-    // The caller already presented this access token. Echoing it keeps
-    // `exp` and `jti`. A new signature would be another credential.
-    if !jwt && accept_is_exactly_application_jwt(&headers) && jwt_claim && introspected.is_some() {
-        body.jwt = Some(token.to_string());
+    // An ordinary access token is echoed. A lightweight one is signed again
+    // with the introspection claims it left out.
+    if !jwt && accept_is_exactly_application_jwt(&headers) && jwt_claim {
+        if let Some(live) = introspected.as_ref() {
+            body.jwt = Some(introspection_jwt(auth, &config, token, live).await?);
+        }
     }
     let mut response = if jwt {
         let alg = match signing_alg {
