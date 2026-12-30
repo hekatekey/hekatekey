@@ -29,6 +29,7 @@
 //! | `DELETE /sessions[?current=true]`         | sign out the other (or all) sessions; `204`     |
 //! | `DELETE /sessions/{id}`                   | sign out one session; `204`                     |
 //! | `GET /applications`                       | the clients the user consented to               |
+//! | `GET /groups`                             | the user's direct groups, brief by default       |
 //! | `GET /supportedLocales`                   | the realm's stored `supportedLocales`            |
 //! | `GET /linked-accounts`                    | enabled OIDC and SAML providers (linked or not) |
 //! | `DELETE /linked-accounts/{alias}`         | unlink a provider when another factor remains; `204` |
@@ -50,6 +51,7 @@ use chrono::{DateTime, Utc};
 use hekatekey_identity::admin::session_ref;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::broker::{FederatedIdentityLink, IdentityProvider, ProviderPreset};
+use hekatekey_identity::group::Group;
 use hekatekey_identity::org_store::usable_email;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::saml::SamlIdentityProvider;
@@ -193,6 +195,10 @@ async fn answer(
         {
             &["manage-account"]
         }
+        // `AccountRestService.groupMemberships`: `MANAGE_ACCOUNT` or
+        // `VIEW_GROUPS`. `view-groups` is not issued; a token that carries
+        // it may read this list.
+        (&Method::GET, "/groups") => &["manage-account", "view-groups"],
         _ => return error(StatusCode::NOT_FOUND, "no such account resource"),
     };
     if !user.has_any_role(required_roles) {
@@ -245,6 +251,7 @@ async fn answer(
             sign_out_sessions(state, realm, user, Some(id), false).await
         }
         (&Method::GET, "/applications") => applications(state, realm, user).await,
+        (&Method::GET, "/groups") => account_groups(state, realm, user, &query).await,
         (&Method::GET, "/linked-accounts") => linked_accounts(state, realm, user, &query).await,
         (&Method::DELETE, rest)
             if rest
@@ -779,6 +786,105 @@ pub(crate) async fn update_profile(
         }])),
         Err(e) => Err(scim_error(e)),
     }
+}
+
+// ── groups ───────────────────────────────────────────────────────────────
+
+/// `AccountRestService.groupMemberships` (`AccountRestService.java:561`).
+/// Direct membership only. `briefRepresentation` defaults to true; JAX-RS
+/// `Boolean.valueOf` is true only for the word `true`, any case. The brief
+/// body is id, name, path and parentId (`ObjectMapperResolver` omits nulls,
+/// so a missing description or parent is absent). The full body also has
+/// realm roles, client roles and attributes. Role mappings are not stored
+/// on the group row, so those two fields are empty.
+async fn account_groups(
+    state: &HekatekeyState,
+    realm: &Realm,
+    user: &AccountUser,
+    query: &str,
+) -> Result<Response, ApiError> {
+    let brief = brief_groups(query);
+    let mine = state
+        .storage
+        .groups
+        .list_groups_for_user(realm.org_id, user.user_id)
+        .await
+        .map_err(|e| crate::internal_error("listing the user's groups", e))?;
+    let all = state
+        .storage
+        .groups
+        .list_groups_for_org(realm.org_id)
+        .await
+        .map_err(|e| crate::internal_error("listing groups", e))?;
+    let attributes = if brief {
+        HashMap::new()
+    } else {
+        state
+            .keycloak()
+            .group_attributes(realm.org_id)
+            .await
+            .map_err(|e| crate::internal_error("reading group attributes", e))?
+    };
+    let mut listed: Vec<Value> = mine
+        .iter()
+        .map(|group| account_group(group, &all, brief, &attributes))
+        .collect();
+    listed.sort_by(|left, right| left["path"].as_str().cmp(&right["path"].as_str()));
+    Ok(Json(listed).into_response())
+}
+
+/// Absent, or the word `true` in any case, keeps the brief representation.
+fn brief_groups(query: &str) -> bool {
+    form_urlencoded::parse(query.as_bytes())
+        .find(|(name, _)| name == "briefRepresentation")
+        .is_none_or(|(_, value)| value.eq_ignore_ascii_case("true"))
+}
+
+fn account_group(
+    group: &Group,
+    all: &[Group],
+    brief: bool,
+    attributes: &HashMap<Uuid, Value>,
+) -> Value {
+    let mut value = json!({
+        "id": group.group_id,
+        "name": group.name,
+        "path": group_path(all, group),
+    });
+    if let Some(parent) = group.parent_group_id {
+        value["parentId"] = json!(parent);
+    }
+    if !brief {
+        value["realmRoles"] = json!([]);
+        value["clientRoles"] = json!({});
+        value["attributes"] = attributes
+            .get(&group.group_id)
+            .filter(|stored| stored.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+    }
+    value
+}
+
+/// `/parent/child`, walking `parent_group_id`. A cycle stops at 64 steps,
+/// the same guard the admin group list uses.
+fn group_path(groups: &[Group], group: &Group) -> String {
+    let mut names = vec![group.name.clone()];
+    let mut parent = group.parent_group_id;
+    let mut guard = 0;
+    while let Some(id) = parent {
+        guard += 1;
+        if guard > 64 {
+            break;
+        }
+        let Some(found) = groups.iter().find(|candidate| candidate.group_id == id) else {
+            break;
+        };
+        names.push(found.name.clone());
+        parent = found.parent_group_id;
+    }
+    names.reverse();
+    format!("/{}", names.join("/"))
 }
 
 // ── credentials ──────────────────────────────────────────────────────────

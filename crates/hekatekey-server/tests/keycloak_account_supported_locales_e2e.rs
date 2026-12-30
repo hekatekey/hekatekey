@@ -1,7 +1,7 @@
 //! Account API `GET /supportedLocales` (`AccountRestService.java:236`).
 //! The list is the realm's stored `supportedLocales`, including while
 //! internationalization is off and including a tag the pages are not written
-//! in. `GET /groups` and `GET /organizations` stay absent.
+//! in. `GET /organizations` stays absent.
 //! Skipped without `HEKATEKEY_TEST_DATABASE_URL`.
 
 use hekatekey_server::testing::oidc::Browser;
@@ -37,9 +37,8 @@ async fn the_account_api_lists_the_realms_supported_locales() {
     let (status, body) = account_get(&world, "/v1alpha1/supportedLocales", access).await;
     assert_eq!((status, body), (200, json!(["pt-BR", "en", "de"])));
 
-    let (groups, _) = account_get(&world, "/groups", access).await;
     let (organizations, _) = account_get(&world, "/organizations", access).await;
-    assert_eq!((groups, organizations), (404, 404));
+    assert_eq!(organizations, 404);
 
     // The same list, once internationalization is on.
     world
