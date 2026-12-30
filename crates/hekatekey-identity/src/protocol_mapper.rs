@@ -1565,10 +1565,12 @@ impl Run<'_> {
             skipped(mapper, &why);
         } else if self.fits(mapper, path, &value) {
             // A role list uses `addAll`, which writes a role again. An access
-            // token's `realm_access.roles` and `resource_access.{client}.roles`
-            // go through `Access.addRole`, which is a set.
-            let repeat =
-                !promote_scalar && !(self.target == Target::Access && access_role_claim(path));
+            // token and introspection receive an `AccessToken`, so
+            // `realm_access.roles` and `resource_access.{client}.roles` go
+            // through `Access.addRole`, which is a set.
+            let repeat = !promote_scalar
+                && !(matches!(self.target, Target::Access | Target::Introspection)
+                    && access_role_claim(path));
             insert_at(
                 &mut self.out.claims,
                 path,
@@ -1871,7 +1873,8 @@ fn access_role_claim(path: &[String]) -> bool {
 /// keeps the list it already built. `promote_scalar` is false for a role
 /// list: `AbstractUserRoleMappingMapper.mapClaim` replaces a value that is
 /// not already a collection. `repeat` is that role list's `addAll`: a role
-/// already in the list is written again, except on an access-token role set.
+/// already in the list is written again, except on an access-token or
+/// introspection role set.
 fn insert_at(
     claims: &mut Map<String, Value>,
     path: &[String],
