@@ -570,6 +570,10 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             get(clients::get_rotated_secret).delete(clients::delete_rotated_secret),
         )
         .only(
+            &format!("{r}/clients/{{id}}/registration-access-token"),
+            post(clients::registration_access_token),
+        )
+        .only(
             &format!("{r}/clients/{{id}}/installation/providers/{{provider_id}}"),
             get(installation::provider),
         )

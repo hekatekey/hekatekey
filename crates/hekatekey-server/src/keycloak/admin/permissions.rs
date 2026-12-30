@@ -171,9 +171,10 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         | "/clients/{id}/user-sessions"
         | "/clients/{id}/offline-session-count"
         | "/clients/{id}/offline-sessions" => Need::Each(&[READ_CLIENTS]),
-        "/clients/{id}/client-secret" | "/clients/{id}/client-secret/rotated" => {
-            Need::Each(&[&[ManageClients]])
-        }
+        // `ClientResource.regenerateRegistrationAccessToken` calls `requireManage`.
+        "/clients/{id}/client-secret"
+        | "/clients/{id}/client-secret/rotated"
+        | "/clients/{id}/registration-access-token" => Need::Each(&[&[ManageClients]]),
         "/clients/{id}/roles/{name}/users" => Need::Each(&[READ_CLIENTS, SEARCH_USERS]),
         // These answer with a private key.
         "/clients/{id}/certificates/{attr}/generate"
@@ -627,6 +628,16 @@ mod tests {
         assert!(allows(
             Method::DELETE,
             "/clients/{id}/client-secret/rotated",
+            &[ManageClients]
+        ));
+        assert!(!allows(
+            Method::POST,
+            "/clients/{id}/registration-access-token",
+            &[ViewClients]
+        ));
+        assert!(allows(
+            Method::POST,
+            "/clients/{id}/registration-access-token",
             &[ManageClients]
         ));
         assert!(!allows(Method::GET, "/roles/{name}/users", &[ViewRealm]));

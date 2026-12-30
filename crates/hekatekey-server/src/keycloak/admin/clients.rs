@@ -42,7 +42,8 @@ use hekatekey_identity::keycloak_representation::client::{
 use hekatekey_identity::keycloak_representation::{flag, mapper};
 use hekatekey_identity::keycloak_storage::MapperContainer;
 use hekatekey_identity::oauth_client::{
-    generate_client_secret, ClientSource, NewOAuthClient, OAuthClient, TokenEndpointAuthMethod,
+    generate_client_secret, generate_registration_access_token, ClientSource, NewOAuthClient,
+    OAuthClient, TokenEndpointAuthMethod,
 };
 use hekatekey_identity::protocol_mapper::ProtocolMapper;
 use hekatekey_identity::saml::keycloak::is_saml;
@@ -977,6 +978,29 @@ pub(super) async fn get_secret(
         Some(value) => json!({ "type": "secret", "value": value }),
         None => json!({ "type": "secret" }),
     }))
+}
+
+/// `POST /clients/{id}/registration-access-token`: a new registration
+/// access token. The previous one stops reading the client
+/// (`ClientResource.regenerateRegistrationAccessToken`).
+pub(super) async fn registration_access_token(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id)): Path<(String, String)>,
+) -> KcResult<Json<Value>> {
+    let realm = admin.realm(&state, &realm).await?;
+    let client = client_by_uuid(&state, &realm, &id).await?;
+    let token = generate_registration_access_token();
+    state
+        .oauth
+        .store
+        .set_registration_token(&client.client_id, &crate::clients::token_hash(&token))
+        .await?;
+    scopes::all(&state, &realm).await?;
+    let ids = ClientIds::load(&state, &realm).await?;
+    let mut shown = full(&state, &admin, &realm, &client, ids.of(&client.client_id)).await?;
+    shown["registrationAccessToken"] = Value::String(token);
+    Ok(Json(shown))
 }
 
 /// `POST /clients/{id}/client-secret`: a new secret; the old one stops
