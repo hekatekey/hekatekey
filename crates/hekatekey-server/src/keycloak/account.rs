@@ -29,6 +29,7 @@
 //! | `DELETE /sessions[?current=true]`         | sign out the other (or all) sessions; `204`     |
 //! | `DELETE /sessions/{id}`                   | sign out one session; `204`                     |
 //! | `GET /applications`                       | the clients the user consented to               |
+//! | `GET /supportedLocales`                   | the realm's stored `supportedLocales`            |
 //! | `GET /linked-accounts`                    | enabled OIDC and SAML providers (linked or not) |
 //! | `DELETE /linked-accounts/{alias}`         | unlink a provider when another factor remains; `204` |
 //!
@@ -168,6 +169,12 @@ async fn answer(
     };
     let query = parts.uri.query().unwrap_or_default().to_string();
     let path = tail.trim_end_matches('/');
+    // `AccountRestService.supportedLocales` (`AccountRestService.java:236`):
+    // the stored set, with no account role, including while
+    // internationalization is off and including a tag no page is written in.
+    if parts.method == Method::GET && path == "/supportedLocales" {
+        return Json(realm.languages.supported.clone()).into_response();
+    }
     let required_roles: &[&str] = match (&parts.method, path) {
         (&Method::GET, "") | (&Method::GET, "/linked-accounts") => {
             &["manage-account", "view-profile"]
