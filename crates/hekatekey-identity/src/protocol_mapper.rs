@@ -1583,8 +1583,9 @@ impl Run<'_> {
         self.put_at(Kind::Organization, mapper, &path, value);
     }
 
-    /// `firstName` and `lastName` joined, else the display name.
-    /// `FullNameMapper.setClaim` does the same.
+    /// `firstName` and `lastName` joined. Empty when both are empty.
+    /// `FullNameMapper.setClaim` omits `name` in that case. The account
+    /// display name is not the claim.
     fn full_name(&self) -> String {
         let parts: Vec<&str> = [
             &self.subject.profile.given_name,
@@ -1595,11 +1596,7 @@ impl Run<'_> {
         .map(String::as_str)
         .filter(|part| !part.is_empty())
         .collect();
-        if parts.is_empty() {
-            self.subject.profile.name.clone().unwrap_or_default()
-        } else {
-            parts.join(" ")
-        }
+        parts.join(" ")
     }
 
     /// Standard claims named in the `claims` parameter whose `essential` is
@@ -2780,6 +2777,19 @@ mod tests {
                 "email_verified": true,
             })
         );
+    }
+
+    #[test]
+    fn a_display_name_is_not_the_full_name_claim() {
+        let mut subject = user(json!({}));
+        subject.profile.name = Some("Shown Name".into());
+        let claims = run(&builtin_mappers("profile"), Target::Id, &subject);
+        assert!(claims.get("name").is_none(), "{claims}");
+
+        subject.profile.given_name = Some("Ada".into());
+        subject.profile.family_name = Some("Lovelace".into());
+        let claims = run(&builtin_mappers("profile"), Target::Access, &subject);
+        assert_eq!(claims["name"], "Ada Lovelace");
     }
 
     #[test]
