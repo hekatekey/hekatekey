@@ -894,11 +894,12 @@ async fn write_client_claims(
     let subject = format!("client:{}", client.keycloak_client_id);
     if let Some(names) = &client.scopes {
         let mut links = scope_links(names, scopes, &subject, summary);
-        // What its own tokens say of the request comes from this scope.
         if let Some(id) = scopes.get("service_account") {
-            if uses_client_credentials(client) && !links.iter().any(|(linked, _)| linked == id) {
-                links.push((*id, false));
-            }
+            client_scope::reconcile_service_account_scope(
+                &mut links,
+                *id,
+                uses_client_credentials(client),
+            );
         }
         keycloak_admin_store::set_client_scope_links_in(tx, client_id, &links).await?;
     }

@@ -1086,11 +1086,12 @@ async fn write_client_claims(
     let mut links = None;
     if let Some(names) = &client.scopes {
         let mut linked = scope_links(names, scopes, &subject, summary);
-        // What its own tokens say of the request comes from this scope.
         if let Some(id) = scopes.get(SERVICE_ACCOUNT_SCOPE) {
-            if uses_client_credentials(client) && !linked.iter().any(|(linked, _)| linked == id) {
-                linked.push((*id, false));
-            }
+            client_scope::reconcile_service_account_scope(
+                &mut linked,
+                *id,
+                uses_client_credentials(client),
+            );
         }
         let own = ScopeLinks::of_client(org_id, client_id, &linked);
         keycloak::has_own_scopes_in_tx(tx, client_id).await?;

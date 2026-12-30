@@ -29,6 +29,7 @@ use std::collections::HashMap;
 
 use crate::oauth::resources::ClientPolicy;
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::client_scope;
 use hekatekey_identity::keycloak_admin_roles::{
     broker_client_id, built_in_client_ids, realm_management_client_id, AdminRole, BROKER,
 };
@@ -210,9 +211,10 @@ fn same_links(a: &[(Uuid, bool)], b: &[(Uuid, bool)]) -> bool {
     a.len() == b.len() && a.iter().all(|link| b.contains(link))
 }
 
-/// Store the scopes and protocol mappers a representation gives. A client
-/// that just got its service account gets the scope of that name too
-/// (`ClientManager.enableServiceAccount`).
+/// Store the scopes and protocol mappers a representation gives. While the
+/// service account is on, `service_account` is a default scope of the
+/// client; turning the account off removes that link
+/// (`ClientManager.updateClientServiceAccount`).
 async fn store_token_settings(
     state: &HekatekeyState,
     realm: &Realm,
@@ -230,12 +232,25 @@ async fn store_token_settings(
         // A client's scopes are the realm's of when it was created.
         None => store.client_scope_links(realm.org_id, client_id).await?,
     };
-    if service_account_enabled {
-        let scopes = scopes::all(state, realm).await?;
-        if let Some(scope) = scopes.iter().find(|s| s.name == "service_account") {
-            if !links.iter().any(|(id, _)| *id == scope.scope_id) {
+    let known = scopes::all(state, realm).await?;
+    if let Some(scope) = known.iter().find(|s| s.name == "service_account") {
+        let mut next = links.clone();
+        client_scope::reconcile_service_account_scope(
+            &mut next,
+            scope.scope_id,
+            service_account_enabled,
+        );
+        if !same_links(&links, &next) {
+            if service_account_enabled {
                 store
                     .set_client_scope_link(client_id, scope.scope_id, false)
+                    .await?;
+            } else {
+                store
+                    .remove_client_scope_link(client_id, scope.scope_id, false)
+                    .await?;
+                store
+                    .remove_client_scope_link(client_id, scope.scope_id, true)
                     .await?;
             }
         }
@@ -813,8 +828,7 @@ pub(super) async fn update(
         &client.client_id,
         client_scopes,
         protocol_mappers,
-        service_accounts::is_enabled(&updated.metadata)
-            && !service_accounts::is_enabled(&client.metadata),
+        service_accounts::is_enabled(&updated.metadata),
     )
     .await?;
     if wanted == Some(true) {
