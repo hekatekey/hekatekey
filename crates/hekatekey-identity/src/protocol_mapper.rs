@@ -1260,7 +1260,9 @@ impl Run<'_> {
                     .map(|g| Value::from(if full { g.path.clone() } else { g.name.clone() }))
                     .collect();
                 if !groups.is_empty() {
-                    self.put(kind, mapper, None, Value::Array(groups));
+                    // `GroupMembershipMapper` forces `multivalued` to true
+                    // and passes the list through `mapClaim`.
+                    self.put(kind, mapper, None, Value::Array(groups), true);
                 }
             }
             Kind::Audience => {
@@ -1442,7 +1444,7 @@ impl Run<'_> {
                     .map(|v| convert(json_type, v).unwrap_or(Value::Null))
                     .collect();
                 if !all.is_empty() {
-                    self.put(kind, mapper, None, Value::Array(all));
+                    self.put(kind, mapper, None, Value::Array(all), true);
                 }
             } else {
                 self.write_at(kind, mapper, None, values, false);
@@ -1452,13 +1454,13 @@ impl Run<'_> {
         // A property, a note, or a hardcoded claim is one string.
         // `mapAttributeValue` does not wrap it. `mapClaim` stores that
         // string on the first write even when `multivalued` is the exact
-        // word true. A later mapper joins a set only for that word.
+        // word true. A later multivalued write, including a list, joins a set.
         let multivalued = mapper.config.get(MULTIVALUED).is_some_and(|v| v == "true");
         self.write_scalar(kind, mapper, values, multivalued);
     }
 
     /// One string claim. A failed conversion is omitted. Exact `multivalued`
-    /// joins a later value into a set; the first write stays a scalar.
+    /// asks `mapClaim` to join a later value; the first write stays a scalar.
     fn write_scalar(
         &mut self,
         kind: Kind,
@@ -1470,28 +1472,7 @@ impl Run<'_> {
         let Some(value) = values.first().and_then(|raw| convert(json_type, raw)) else {
             return;
         };
-        if !multivalued {
-            self.put(kind, mapper, None, value);
-            return;
-        }
-        let Some(name) = mapper.config(CLAIM_NAME) else {
-            return;
-        };
-        let path = claim_path(name);
-        let merged = match claim_at(&self.out.claims, &path) {
-            Some(existing) => {
-                let mut items = match existing {
-                    Value::Array(items) => items.clone(),
-                    other => vec![other.clone()],
-                };
-                if !items.contains(&value) {
-                    items.push(value);
-                }
-                Value::Array(items)
-            }
-            None => value,
-        };
-        self.put(kind, mapper, None, merged);
+        self.put(kind, mapper, None, value, multivalued);
     }
 
     fn write_at(
@@ -1513,11 +1494,18 @@ impl Run<'_> {
             values.first().and_then(|v| convert(json_type, v))
         };
         if let Some(value) = value {
-            self.put(kind, mapper, client, value);
+            self.put(kind, mapper, client, value, multivalued);
         }
     }
 
-    fn put(&mut self, kind: Kind, mapper: &ProtocolMapper, client: Option<&str>, value: Value) {
+    fn put(
+        &mut self,
+        kind: Kind,
+        mapper: &ProtocolMapper,
+        client: Option<&str>,
+        value: Value,
+        multivalued: bool,
+    ) {
         let Some(name) = mapper.config(CLAIM_NAME) else {
             return;
         };
@@ -1526,10 +1514,17 @@ impl Run<'_> {
             None => name.to_string(),
         };
         let path = claim_path(&name);
-        self.put_at(kind, mapper, &path, value);
+        self.put_at(kind, mapper, &path, value, multivalued);
     }
 
-    fn put_at(&mut self, kind: Kind, mapper: &ProtocolMapper, path: &[String], value: Value) {
+    fn put_at(
+        &mut self,
+        kind: Kind,
+        mapper: &ProtocolMapper,
+        path: &[String],
+        value: Value,
+        multivalued: bool,
+    ) {
         if self.target == Target::TokenResponse {
             let first = path.first().map(String::as_str).unwrap_or("");
             // A known response field, or a path under one, is ignored.
@@ -1540,7 +1535,7 @@ impl Run<'_> {
         if let Err(why) = may_write(kind, mapper, path) {
             skipped(mapper, &why);
         } else if self.fits(mapper, path, &value) {
-            insert_at(&mut self.out.claims, path, value);
+            insert_at(&mut self.out.claims, path, value, multivalued);
         }
     }
 
@@ -1651,7 +1646,9 @@ impl Run<'_> {
             json!([alias])
         };
         let path = claim_path(mapper.config(CLAIM_NAME).unwrap_or("organization"));
-        self.put_at(Kind::Organization, mapper, &path, value);
+        // The organization value is already the whole claim. Joining applies
+        // only when both sides are lists, which is what this mapper wrote before.
+        self.put_at(Kind::Organization, mapper, &path, value, false);
     }
 
     /// `firstName` and `lastName` joined. Empty when both are empty.
@@ -1730,7 +1727,13 @@ impl Run<'_> {
             return;
         }
         if let Some(value) = requested.get("value").and_then(Value::as_str) {
-            self.put(Kind::ClaimsParameterValue, mapper, None, json!(value));
+            self.put(
+                Kind::ClaimsParameterValue,
+                mapper,
+                None,
+                json!(value),
+                false,
+            );
         }
     }
 }
@@ -1770,19 +1773,13 @@ fn java_integer<T: std::str::FromStr>(raw: &str) -> Option<T> {
     }
 }
 
-/// The claim already stored at `path`, when every parent is an object.
-fn claim_at<'a>(claims: &'a Map<String, Value>, path: &[String]) -> Option<&'a Value> {
-    let (last, parents) = path.split_last()?;
-    let mut object = claims;
-    for segment in parents {
-        object = object.get(segment)?.as_object()?;
-    }
-    object.get(last)
-}
-
-/// Write `value` at `path`, making the objects on the way. Lists join; a
-/// path through something that is not an object writes nothing.
-fn insert_at(claims: &mut Map<String, Value>, path: &[String], value: Value) {
+/// Write `value` at `path`, making the objects on the way. A path through
+/// something that is not an object writes nothing. `multivalued` is
+/// `JsonUtils.mapClaim`: a value that is not a list is kept and the new
+/// value is added to that set. A single-valued write replaces. Two lists
+/// still join when the write is not multivalued, so an organization claim
+/// keeps the list it already built.
+fn insert_at(claims: &mut Map<String, Value>, path: &[String], value: Value, multivalued: bool) {
     let Some((last, parents)) = path.split_last() else {
         return;
     };
@@ -1794,6 +1791,25 @@ fn insert_at(claims: &mut Map<String, Value>, path: &[String], value: Value) {
         match next {
             Value::Object(next) => object = next,
             _ => return,
+        }
+    }
+    if multivalued {
+        if let Some(existing) = object.get(last).cloned() {
+            let mut items = match existing {
+                Value::Array(items) => items,
+                other => vec![other],
+            };
+            let incoming = match value {
+                Value::Array(more) => more,
+                one => vec![one],
+            };
+            for item in incoming {
+                if !items.contains(&item) {
+                    items.push(item);
+                }
+            }
+            object.insert(last.clone(), Value::Array(items));
+            return;
         }
     }
     match (object.get_mut(last), value) {
