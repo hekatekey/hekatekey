@@ -773,6 +773,7 @@ async fn issue(
                 context,
                 IdTokenInput {
                     access_token: &access_token,
+                    access_exp: claims.exp,
                     nonce,
                     more: id_extra,
                     in_realm: source
@@ -830,6 +831,8 @@ fn sign_in(context: &GrantContext) -> SignIn {
 /// What one ID token of a grant is made with.
 struct IdTokenInput<'a> {
     access_token: &'a str,
+    /// `exp` of the access token just minted for this grant.
+    access_exp: i64,
     nonce: Option<String>,
     /// Claims of its own (CIBA push mode's).
     more: Map<String, Value>,
@@ -848,6 +851,7 @@ async fn id_token_with(
 ) -> Result<String, ApiError> {
     let IdTokenInput {
         access_token,
+        access_exp,
         nonce,
         more,
         in_realm,
@@ -856,7 +860,6 @@ async fn id_token_with(
     let config = crate::auth::token_routes::token_config(auth, Some(family.org_id))
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "tokens are not configured"))?;
-    let settings = auth.org_settings(family.org_id).await?;
     // Claims a `claims` request asked for in the ID token itself.
     // A realm adds a standard claim from this parameter only through
     // `oidc-claims-param-token-mapper`, and only when `essential` is
@@ -906,6 +909,7 @@ async fn id_token_with(
     let client_id = crate::keycloak::client_ids::published(&client.client_id)
         .await
         .map_err(|e| crate::internal_error("client lookup", e))?;
+    let now = Utc::now();
     let mut claims = IdTokenClaims::new(
         IdTokenGrant {
             issuer: config.issuer.clone(),
@@ -919,11 +923,14 @@ async fn id_token_with(
             access_token: Some(access_token.to_string()),
             code: None,
             alg,
-            ttl: settings.oauth.id_token_ttl,
+            ttl: chrono::Duration::seconds((access_exp - now.timestamp()).max(1)),
             extra,
         },
-        Utc::now(),
+        now,
     );
+    // Keycloak TokenManager.generateIDToken copies the access token exp,
+    // including when access.token.lifespan shortened that token.
+    claims.exp = access_exp;
     if let (Some(realm), Some((source, scopes, role))) = (crate::keycloak::current(), in_realm) {
         enrich_id_token(
             &realm,
@@ -965,10 +972,6 @@ pub(crate) async fn service_account_id_token(
     access_token: &str,
     in_realm: Option<(&Source, &[String], SignIn)>,
 ) -> Result<String, OAuthError> {
-    let settings = auth
-        .org_settings(access.org_id)
-        .await
-        .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?;
     let client_id = crate::keycloak::client_ids::published(&authenticated.client.client_id)
         .await
         .map_err(|e| OAuthError::server("client lookup", e))?;
@@ -998,11 +1001,12 @@ pub(crate) async fn service_account_id_token(
             access_token: Some(access_token.to_string()),
             code: None,
             alg,
-            ttl: settings.oauth.id_token_ttl,
+            ttl: chrono::Duration::seconds((access.exp - now.timestamp()).max(1)),
             extra,
         },
         now,
     );
+    claims.exp = access.exp;
     if let (Some(realm), Some((source, scopes, sign_in))) = (crate::keycloak::current(), in_realm) {
         let scopes = Scopes {
             requested: scopes,

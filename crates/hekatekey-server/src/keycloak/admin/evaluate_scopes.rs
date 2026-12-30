@@ -338,7 +338,6 @@ pub(super) async fn id_token(
     Query(query): Query<Evaluated>,
 ) -> KcResult<Json<Value>> {
     let example = Example::new(&state, &admin, path, &query).await?;
-    let settings = state.org_settings(example.realm.org_id).await?;
     let now = Utc::now();
     let mut extra = Map::new();
     extra.insert("org_id".into(), json!(example.realm.org_id));
@@ -355,11 +354,12 @@ pub(super) async fn id_token(
             access_token: None,
             code: None,
             alg: example.id_token_alg,
-            ttl: settings.oauth.id_token_ttl,
+            ttl: chrono::Duration::seconds((example.claims.exp - now.timestamp()).max(1)),
             extra,
         },
         now,
     );
+    claims.exp = example.claims.exp;
     enrich_id_token(
         &example.realm,
         (
