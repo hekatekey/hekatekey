@@ -607,6 +607,11 @@ pub(crate) async fn advance(
     if crate::auth::admin_routes::user_disabled(state, identity.user_id).await? {
         return Err(error(flow, "access_denied", "this account is disabled"));
     }
+    if let Some(interaction) = flow.interaction.as_ref() {
+        crate::oauth::pages::remember_chosen_locale(state, interaction, identity.user_id)
+            .await
+            .map_err(Rejection::Server)?;
+    }
     let map = acr_loa_map(state, &flow.client).await;
     let defaults = flow.client.effective_acr_values(None);
     let (essential, requested) = request.acr_selection(&defaults);

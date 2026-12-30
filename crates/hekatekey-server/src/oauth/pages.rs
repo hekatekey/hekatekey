@@ -41,6 +41,49 @@ use crate::ApiError;
 
 // ── shared operations ────────────────────────────────────────────────────
 
+/// Keycloak's `UpdateUserLocaleAction.evaluateTriggers`: once the user is
+/// known, the language they chose on the page is stored as their `locale`
+/// attribute. The page keeps that choice on the interaction. The same value
+/// is left as it is. A tag this realm did not accept is not stored.
+pub(crate) async fn remember_chosen_locale(
+    state: &HekatekeyState,
+    interaction: &Interaction,
+    user_id: Uuid,
+) -> Result<(), ApiError> {
+    let Some(tag) = interaction.state.locale.as_deref() else {
+        return Ok(());
+    };
+    let Some(picked) = render::selected_kc_locale(Some(tag)) else {
+        return Ok(());
+    };
+    let Some(realm) = crate::keycloak::current() else {
+        return Ok(());
+    };
+    let tag = picked.tag();
+    let stored = state
+        .keycloak()
+        .user_attributes(realm.org_id, &[user_id])
+        .await
+        .map_err(|e| crate::internal_error("reading user attributes", e))?;
+    let existing = stored.get(&user_id).and_then(Value::as_object);
+    let already = existing
+        .and_then(|map| map.get("locale"))
+        .and_then(Value::as_array)
+        .and_then(|values| values.first())
+        .and_then(Value::as_str);
+    if already == Some(tag) {
+        return Ok(());
+    }
+    let mut attributes = existing.cloned().unwrap_or_default();
+    attributes.insert("locale".to_string(), json!([tag]));
+    state
+        .keycloak()
+        .set_user_attributes(realm.org_id, user_id, &Value::Object(attributes))
+        .await
+        .map_err(|e| crate::internal_error("storing the user locale", e))?;
+    Ok(())
+}
+
 /// What a step did.
 pub(crate) enum Outcome {
     /// Done; move on.
