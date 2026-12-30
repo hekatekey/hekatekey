@@ -246,6 +246,10 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             &format!("{r}/clients/{{id}}/optional-client-scopes/{{scope}}"),
             put(scopes::add_client_optional).delete(scopes::remove_client_optional),
         )
+        .only(
+            &format!("{r}/clients/{{id}}/available-client-scopes"),
+            get(scopes::client_available),
+        )
         // protocol mappers
         .at(
             &format!("{r}/clients/{{id}}/protocol-mappers/models"),

@@ -120,6 +120,8 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         | "/clients/{id}/optional-client-scopes/{scope}" => {
             either(&[READ_CLIENTS], &[&[ManageClients], &[ManageRealm]])
         }
+        // `ClientResource.getAvailableClientScopes` calls `requireManage`.
+        "/clients/{id}/available-client-scopes" => Need::Each(&[&[ManageClients]]),
         _ if route.starts_with("/clients/{id}/scope-mappings")
             || route.starts_with("/client-scopes/{id}/scope-mappings") =>
         {

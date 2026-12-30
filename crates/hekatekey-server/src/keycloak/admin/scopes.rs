@@ -1,6 +1,7 @@
 //! `/admin/realms/{realm}/client-scopes`, the realm's
 //! `default-default-client-scopes` and `default-optional-client-scopes`,
-//! and each client's `default-client-scopes` and `optional-client-scopes`
+//! and each client's `default-client-scopes`, `optional-client-scopes`
+//! and `available-client-scopes`
 //! (Keycloak `RealmAdminResource.java:230-369`, `ClientScopesResource.java`,
 //! `ClientScopeResource.java`, `ClientResource.java:418-530`).
 //!
@@ -515,6 +516,21 @@ pub(super) async fn client_optionals(
     Ok(Json(
         client_scopes(&state, &admin, &realm, &client, true).await?,
     ))
+}
+
+/// Every client scope of the realm, assigned or not
+/// (`ClientResource.getAvailableClientScopes`).
+pub(super) async fn client_available(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, client)): Path<(String, String)>,
+) -> KcResult<Json<Value>> {
+    let realm = admin.realm(&state, &realm).await?;
+    client_by_uuid(&state, &realm, &client).await?;
+    let scopes = all(&state, &realm).await?;
+    Ok(Json(Value::Array(
+        scopes.iter().map(|scope| summary(scope, true)).collect(),
+    )))
 }
 
 pub(super) async fn add_client_default(
