@@ -588,10 +588,16 @@ pub fn validate(mapper: &ProtocolMapper) -> Result<(), String> {
                 .config
                 .get(CLAIM_VALUE)
                 .ok_or_else(|| format!("{CLAIM_VALUE} is required"))?;
-            if convert(mapper.config(JSON_TYPE), value).is_none() {
+            let json_type = mapper.config(JSON_TYPE);
+            // Keycloak stores the string. A long or int that is a number only
+            // after trimming is still stored; issuance leaves it off.
+            let parses = convert(json_type, value).is_some()
+                || (matches!(json_type, Some("long" | "int"))
+                    && convert(json_type, value.trim()).is_some());
+            if !parses {
                 return Err(format!(
                     "{CLAIM_VALUE}: not a {}",
-                    mapper.config(JSON_TYPE).unwrap_or("String")
+                    json_type.unwrap_or("String")
                 ));
             }
         }
@@ -1684,12 +1690,22 @@ fn escape(name: &str) -> String {
 fn convert(json_type: Option<&str>, raw: &str) -> Option<Value> {
     match json_type {
         Some("boolean") => Some(Value::Bool(raw.eq_ignore_ascii_case("true"))),
-        Some("long") => raw.trim().parse::<i64>().ok().map(Value::from),
-        Some("int") => raw.trim().parse::<i32>().ok().map(Value::from),
+        // Keycloak `Long.valueOf` / `Integer.valueOf` do not trim.
+        Some("long") => java_integer::<i64>(raw).map(Value::from),
+        Some("int") => java_integer::<i32>(raw).map(Value::from),
         Some("JSON") => serde_json::from_str(raw)
             .ok()
             .filter(|value| shallow(value, MAX_CLAIM_DEPTH)),
         _ => Some(raw.into()),
+    }
+}
+
+/// A surrounding space is not part of a Java integer literal.
+fn java_integer<T: std::str::FromStr>(raw: &str) -> Option<T> {
+    if raw != raw.trim() {
+        None
+    } else {
+        raw.parse().ok()
     }
 }
 
@@ -2192,13 +2208,22 @@ mod tests {
             assert_eq!(claims, json!({"org": {"dept": expected}}), "{json_type}");
         }
         // What does not convert is left out, not written as null.
-        for (json_type, raw) in [("long", "x"), ("int", "9000000000"), ("JSON", "{")] {
+        // `Long.valueOf` and `Integer.valueOf` reject a surrounding space.
+        for (json_type, raw) in [
+            ("long", "x"),
+            ("int", "9000000000"),
+            ("JSON", "{"),
+            ("int", " 7"),
+            ("int", "7 "),
+            ("long", " 9"),
+            ("long", "9 "),
+        ] {
             let claims = run(
                 &[attribute("c", json_type, &[])],
                 Target::Access,
                 &user(json!({"a": [raw]})),
             );
-            assert_eq!(claims, json!({}), "{json_type}");
+            assert_eq!(claims, json!({}), "{json_type} {raw:?}");
         }
     }
 
