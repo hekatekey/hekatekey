@@ -1899,13 +1899,15 @@ impl Subject {
 
     /// The user's own values of an attribute.
     fn own_attribute(&self, name: &str) -> Vec<String> {
-        // `UserAdapter.getAttributeStream` returns the account column for
-        // these names. A stored attribute of the same name is not read
-        // when that column is set.
+        // `UserAdapter.getAttributeStream` returns `Stream.of(column)` for
+        // these names, one element even when the column is null. A stored
+        // attribute of the same name is not read.
         if matches!(name, "username" | "email" | "firstName" | "lastName") {
-            if let Some(value) = self.property(name).filter(|value| !value.is_empty()) {
-                return vec![value];
-            }
+            return self
+                .property(name)
+                .filter(|value| !value.is_empty())
+                .into_iter()
+                .collect();
         }
         // Whether a number is verified is about the number beside it: both
         // come from the same place.
@@ -1925,6 +1927,11 @@ impl Subject {
     /// first group's that has any (its parents' when it has none itself);
     /// with `aggregate`, all of them together.
     fn attribute(&self, name: &str, aggregate: bool) -> Vec<String> {
+        // That column stream is never empty, so an empty account field still
+        // keeps a group attribute out unless aggregate is on.
+        if !aggregate && matches!(name, "username" | "email" | "firstName" | "lastName") {
+            return self.own_attribute(name);
+        }
         let mut values = self.own_attribute(name);
         if !values.is_empty() && !aggregate {
             return values;
