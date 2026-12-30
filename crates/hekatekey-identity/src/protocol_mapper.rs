@@ -1357,7 +1357,15 @@ impl Run<'_> {
             ),
             Kind::RealmRoles => {
                 let roles = self.roles.realm.clone();
-                let prefix = mapper.config(REALM_ROLE_PREFIX).unwrap_or_default();
+                // `setClaim` prefixes when the prefix is not null and not
+                // `isEmpty`. A prefix of spaces is still that prefix.
+                // `config` drops a trim-empty string, so the stored map is read.
+                let prefix = mapper
+                    .config
+                    .get(REALM_ROLE_PREFIX)
+                    .map(String::as_str)
+                    .filter(|prefix| !prefix.is_empty())
+                    .unwrap_or("");
                 self.write_roles(kind, mapper, None, &roles, prefix);
             }
             Kind::ClientRoles => self.client_roles(mapper),
