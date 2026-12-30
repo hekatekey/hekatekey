@@ -12,6 +12,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::{flag, mapper, Refusal};
+use crate::keycloak_admin_roles::{BROKER, REALM_MANAGEMENT};
 use crate::keycloak_client::{
     apply_attributes, attributes_of, post_logout_uris, set_grant, PKCE_METHOD,
     POST_LOGOUT_REDIRECT_URIS,
@@ -29,6 +30,9 @@ use crate::web_origin::is_origin;
 
 /// The namespace of client representation ids.
 const CLIENT_NAMESPACE: Uuid = Uuid::from_u128(0x6b9f_1d3e_8a4c_4f0e_9d2b_7c5a_3e1f_0a01);
+
+/// Keycloak `Constants.REALM_CLIENT`. Computed on read, never stored.
+const REALM_CLIENT: &str = "realm_client";
 
 /// Keys of a ClientRepresentation kept as they are.
 const EXTRA_KEYS: &[&str] = &[
@@ -149,6 +153,13 @@ fn attributes(
     all
 }
 
+/// Keycloak `ModelToRepresentation.isRealmClient` for a normal realm: only
+/// `realm-management` and `broker`. There is no admin realm, so a client id
+/// ending in `-realm` is not one.
+fn is_realm_client(client_id: &str) -> bool {
+    client_id == REALM_MANAGEMENT || client_id == BROKER
+}
+
 fn frontchannel_logout(metadata: &Map<String, Value>, extras: &Map<String, Value>) -> bool {
     flag(extras, "frontchannelLogout")
         .unwrap_or_else(|| metadata.contains_key("frontchannel_logout_uri"))
@@ -171,7 +182,12 @@ pub fn representation(
             .cloned()
             .unwrap_or_else(|| Value::Array(vec![]))
     };
-    let attributes = attributes(&metadata, extras, policy);
+    let mut attributes = attributes(&metadata, extras, policy);
+    // `String.valueOf(boolean)`: always present, and it replaces a stored value.
+    attributes.insert(
+        REALM_CLIENT.into(),
+        is_realm_client(keycloak_id).to_string().into(),
+    );
     // As written (with `+`) while it still says what is in force.
     let web_origins = extras
         .get("webOrigins")
@@ -348,6 +364,8 @@ pub fn apply(body: &Map<String, Value>, base: ClientParts) -> Result<ClientParts
         mut policy,
     } = base;
     let mut attributes = attributes(&base, &extras, &policy);
+    // Keycloak skips this key on write. A value already stored is dropped too.
+    attributes.remove(REALM_CLIENT);
     let uses_frontchannel =
         flag(body, "frontchannelLogout").unwrap_or_else(|| frontchannel_logout(&base, &extras));
     if let Some(protocol) = body.get("protocol").and_then(Value::as_str) {
@@ -472,6 +490,9 @@ pub fn apply(body: &Map<String, Value>, base: ClientParts) -> Result<ClientParts
         .into_iter()
         .flatten()
     {
+        if name == REALM_CLIENT {
+            continue;
+        }
         match value {
             Value::Null => attributes.remove(name),
             Value::String(s) if s.trim().is_empty() => attributes.remove(name),
@@ -854,6 +875,30 @@ mod tests {
         let again = asked(json!({ "name": "" }), parts.clone()).unwrap();
         assert!(!again.metadata.contains_key("client_name"));
         assert_eq!((again.extras, again.policy), (parts.extras, parts.policy));
+    }
+
+    #[test]
+    fn realm_client_is_not_stored() {
+        let written = asked(
+            json!({ "attributes": { "realm_client": "true", "acme.note": "kept" } }),
+            ClientParts::new(false),
+        )
+        .unwrap();
+        let attrs = written.extras["attributes"].as_object().unwrap();
+        assert!(attrs.get("realm_client").is_none());
+        assert_eq!(attrs.get("acme.note").and_then(Value::as_str), Some("kept"));
+
+        let mut base = ClientParts::new(false);
+        base.extras.insert(
+            "attributes".into(),
+            json!({ "realm_client": "true", "acme.note": "kept" }),
+        );
+        let cleared = asked(json!({ "description": "still" }), base).unwrap();
+        let attrs = cleared.extras["attributes"].as_object().unwrap();
+        assert!(attrs.get("realm_client").is_none());
+        assert_eq!(attrs.get("acme.note").and_then(Value::as_str), Some("kept"));
+        assert!(!is_realm_client("web"));
+        assert!(is_realm_client("realm-management") && is_realm_client("broker"));
     }
 
     #[test]
