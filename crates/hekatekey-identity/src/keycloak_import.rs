@@ -43,6 +43,7 @@ use crate::broker::NewIdentityProvider;
 use crate::browser_headers::BrowserHeaders;
 use crate::brute_force::{self, BruteForce};
 use crate::credential::{MAX_HASH_BYTES, MAX_PBKDF2_ITERATIONS};
+use crate::device::GRANT_DEVICE_CODE;
 use crate::keycloak_admin_roles::{AdminRole, REALM_MANAGEMENT};
 use crate::keycloak_contents::partial::ResourceType;
 use crate::keycloak_contents::{NewScope, ScopeNames};
@@ -2049,12 +2050,14 @@ fn plan_client(
             grants.push(refresh);
         }
     }
-    if client.attribute("oauth2.device.authorization.grant.enabled") == Some("true") {
-        report.push(
-            Severity::Unmapped,
-            subject.clone(),
-            "device authorization grant: enable it for the client in Hekatekey after import",
-        );
+    // Device authorization. Keycloak `isOAuth2DeviceAuthorizationGrantEnabled`
+    // is `Boolean.parseBoolean` (only the word true, any case). Absent stays
+    // off. `attribute` does not trim, so a padded word stays off.
+    if client
+        .attribute("oauth2.device.authorization.grant.enabled")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    {
+        grants.push(GRANT_DEVICE_CODE.to_string());
     }
     if client.attribute("oidc.ciba.grant.enabled") == Some("true") {
         report.push(
