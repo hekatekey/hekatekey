@@ -307,7 +307,6 @@ const CLIENT_ATTRIBUTES: Inert = &[
     ("allow.oidc.params.in.redirect.uris", OFF),
     ("allow.token.introspection.without.audience.check", OFF),
     ("authentication-flow-level-of-authentication", EMPTY),
-    ("client.secret.creation.time", &[]),
     ("client_credentials.use_refresh_token", OFF),
     ("external.token.enabled", OFF),
     ("external.token.idp", EMPTY),

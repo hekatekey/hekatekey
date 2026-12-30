@@ -552,7 +552,7 @@ async fn make(
     let settings = state.org_settings(realm.org_id).await?;
     let ClientParts {
         metadata: wanted,
-        extras,
+        mut extras,
         policy,
     } = {
         let base = ClientParts::new(settings.fapi_profile.is_fapi());
@@ -598,6 +598,11 @@ async fn make(
     } else {
         None
     };
+    // `generateSecret` writes the time. A representation that already set it
+    // wins, because Keycloak applies attributes after the secret.
+    if secret.is_some() && !body_supplies_secret(&body) {
+        stamp_generated_secret(&mut extras, &body);
+    }
     service_accounts::check_name(&keycloak_id)?;
     service_accounts::check(&state, &realm, &keycloak_id, &metadata).await?;
     if service_accounts::is_enabled(&metadata) {
@@ -739,7 +744,7 @@ pub(super) async fn update(
     let current_policy = policy(&state, &client.client_id).await?;
     let ClientParts {
         metadata: wanted,
-        extras,
+        mut extras,
         policy,
     } = apply(
         &body,
@@ -801,6 +806,7 @@ pub(super) async fn update(
         .get("secret")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty() && !s.starts_with("**"));
+    let mut minted = false;
     // A signed-JWT check reads the secret itself, which a client made
     // elsewhere may have only as a hash.
     let unreadable = metadata.auth_method() == TokenEndpointAuthMethod::ClientSecretJwt
@@ -821,8 +827,12 @@ pub(super) async fn update(
             None => false,
         };
         if !same {
+            minted = given.is_none();
             set_secret(&state, &client.client_id, &settings, plaintext).await?;
         }
+    }
+    if minted {
+        stamp_generated_secret(&mut extras, &body);
     }
     // Keycloak drops it when the field is not given; here only when told to,
     // like every other field of an update. Off with the metadata, which may be
@@ -903,6 +913,60 @@ pub(super) async fn absorb_rotated_secret(metadata: &mut Map<String, Value>) -> 
         .map_err(|e| KcError::internal("hashing the rotated client secret", e))?;
     metadata.insert("secret_rotated_hash".into(), Value::String(hash));
     Ok(())
+}
+
+/// Keycloak `ClientSecretConstants.CLIENT_SECRET_CREATION_TIME`.
+const CLIENT_SECRET_CREATION_TIME: &str = "client.secret.creation.time";
+
+fn body_supplies_secret(body: &Map<String, Value>) -> bool {
+    body.get("secret")
+        .and_then(Value::as_str)
+        .is_some_and(|secret| !secret.is_empty())
+}
+
+/// The representation set `client.secret.creation.time` to a value Keycloak
+/// would store. Empty and null are removed, so `generateSecret`'s time stays.
+fn representation_sets_creation_time(body: &Map<String, Value>) -> bool {
+    match body
+        .get("attributes")
+        .and_then(Value::as_object)
+        .and_then(|attributes| attributes.get(CLIENT_SECRET_CREATION_TIME))
+    {
+        Some(Value::String(value)) => !value.trim().is_empty(),
+        Some(Value::Null) | None => false,
+        Some(_) => true,
+    }
+}
+
+/// `generateSecret` writes the time first. A time in this representation
+/// overwrites it; a time only stored from before does not survive a new secret.
+fn stamp_generated_secret(extras: &mut Map<String, Value>, body: &Map<String, Value>) {
+    if representation_sets_creation_time(body) {
+        return;
+    }
+    stamp_secret_creation_time(extras, true);
+}
+
+/// Unix seconds, the string `KeycloakModelUtils.generateSecret` stores.
+fn stamp_secret_creation_time(extras: &mut Map<String, Value>, overwrite: bool) {
+    let now = Value::String(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0)
+            .to_string(),
+    );
+    let Some(Value::Object(attributes)) = extras.get_mut("attributes") else {
+        let mut attributes = Map::new();
+        attributes.insert(CLIENT_SECRET_CREATION_TIME.into(), now);
+        extras.insert("attributes".into(), Value::Object(attributes));
+        return;
+    };
+    // A representation's attributes run after `generateSecret`, so a time
+    // already written from this body stays. Regeneration has no such body.
+    if overwrite || !attributes.contains_key(CLIENT_SECRET_CREATION_TIME) {
+        attributes.insert(CLIENT_SECRET_CREATION_TIME.into(), now);
+    }
 }
 
 async fn set_secret(
@@ -1055,6 +1119,9 @@ pub(super) async fn regenerate_secret(
         generate_client_secret(),
     )
     .await?;
+    let mut stored = extras(&state, &client.client_id).await?;
+    stamp_secret_creation_time(&mut stored, true);
+    store_extras(&state, &client.client_id, stored).await?;
     audit(
         &state,
         AuditEventType::ClientSecretRotated,
