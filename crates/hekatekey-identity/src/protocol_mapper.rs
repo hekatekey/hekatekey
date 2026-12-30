@@ -1226,17 +1226,29 @@ impl Run<'_> {
                 let aggregate = mapper.flag(AGGREGATE);
                 // `getAttributeStream` is `Stream.of(null)` when the account
                 // column is empty. `mapAttributeValue` drops that null unless
-                // `multivalued` is the exact word true, which keeps one JSON
-                // null. A stored attribute and a group stay out.
+                // `multivalued` is the exact word true. With aggregate on,
+                // `resolveAttribute` keeps that null and adds the group
+                // values. `write` would drop the null, so this path writes
+                // the list itself. A stored attribute of the same name is
+                // not read.
                 if mapper.config.get(MULTIVALUED).is_some_and(|v| v == "true")
-                    && !aggregate
                     && matches!(name, "username" | "email" | "firstName" | "lastName")
                     && subject
                         .property(name)
                         .filter(|value| !value.is_empty())
                         .is_none()
                 {
-                    self.put(kind, mapper, None, Value::Array(vec![Value::Null]), true);
+                    let mut items = vec![Value::Null];
+                    if aggregate {
+                        let json_type = mapper.config(JSON_TYPE);
+                        items.extend(
+                            subject
+                                .attribute(name, true)
+                                .into_iter()
+                                .map(|value| convert(json_type, &value).unwrap_or(Value::Null)),
+                        );
+                    }
+                    self.put(kind, mapper, None, Value::Array(items), true);
                     return;
                 }
                 let values = subject.attribute(name, aggregate);
