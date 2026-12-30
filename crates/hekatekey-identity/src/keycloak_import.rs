@@ -2175,6 +2175,17 @@ fn plan_client(
         }
     }
 
+    // Sender-constrained tokens. Keycloak `isUseDPoP` and `isUseMtlsHokToken`
+    // are `Boolean.parseBoolean` (only the word true, any case). Absent stays
+    // unset. `attribute` does not trim, so a padded word stays off.
+    if let Some(value) = client.attribute("dpop.bound.access.tokens") {
+        metadata.dpop_bound_access_tokens = Some(value.eq_ignore_ascii_case("true"));
+    }
+    if let Some(value) = client.attribute("tls.client.certificate.bound.access.tokens") {
+        metadata.tls_client_certificate_bound_access_tokens =
+            Some(value.eq_ignore_ascii_case("true"));
+    }
+
     // Logout.
     if client.frontchannel_logout {
         if let Some(url) = client.attribute("frontchannel.logout.url") {
