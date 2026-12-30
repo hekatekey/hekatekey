@@ -390,6 +390,7 @@ fn oauth_routes() -> OpenApiRouter<HekatekeyState> {
         ))
         .routes(routes!(device::device_authorization))
         .routes(routes!(device::device_page, device::device_submit))
+        .route("/device/status", axum::routing::get(device::device_status))
         .routes(routes!(ciba::backchannel_authentication))
         .routes(routes!(ciba::approve_page, ciba::approve_submit))
         .routes(routes!(ciba::list_approvals))

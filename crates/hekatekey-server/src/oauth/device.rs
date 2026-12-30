@@ -21,7 +21,10 @@
 //!   picker — ending on the consent page, which for a device always asks
 //!   (§5.4: remote phishing), shows the client, its domain, the code and a
 //!   warning, and never reuses an earlier consent. Approving or declining
-//!   ends on an outcome page; the device learns it by polling.
+//!   ends on an outcome page. A realm redirects to
+//!   `GET /realms/{realm}/device/status` ([`device_status`]); an organization
+//!   with no slug keeps the page inline. The device learns the decision by
+//!   polling.
 //! - `POST /oauth/token` with `grant_type=urn:ietf:params:oauth:grant-type:
 //!   device_code` (§3.4–3.5, [`device_code_grant`]) — `authorization_pending`
 //!   until the user decides, `slow_down` (and five more seconds of
@@ -888,7 +891,15 @@ pub(crate) async fn approve(
         .map_err(|e| crate::internal_error("approving a device", e))?;
     if !approved {
         let _ = state.sessions.revoke_session(session.session_id).await;
-        let response = outcome_page(state, Some(org_id), locale, "device", "expired", None).await;
+        let response = device_result(
+            state,
+            org_id,
+            locale,
+            "expired",
+            Some("expired_token"),
+            None,
+        )
+        .await;
         return Ok(Some(interaction::with_cookies(
             response,
             std::mem::take(&mut flow.cookies),
@@ -916,12 +927,12 @@ pub(crate) async fn approve(
             })),
     )
     .await;
-    let response = outcome_page(
+    let response = device_result(
         state,
-        Some(org_id),
+        org_id,
         locale,
-        "device",
         "approved",
+        None,
         Some(flow.client.display_name(Some(locale.tag())).to_string()),
     )
     .await;
@@ -967,14 +978,15 @@ pub(crate) async fn ended_without_approval(
             return crate::internal_error("reading a device authorization", e).into_response()
         }
     };
-    if let Err(e) = state
+    let recorded = match state
         .provider
         .device
         .deny(device_code_hash, Utc::now())
         .await
     {
-        return crate::internal_error("recording a declined device", e).into_response();
-    }
+        Ok(recorded) => recorded,
+        Err(e) => return crate::internal_error("recording a declined device", e).into_response(),
+    };
     login_hardening::record(
         state,
         client_ctx
@@ -986,7 +998,107 @@ pub(crate) async fn ended_without_approval(
             })),
     )
     .await;
-    outcome_page(state, None, locale, "device", "denied", None).await
+    // Keycloak maps a denial of a code that is already gone to expired_token.
+    // Any other ending of this flow stays the denial page.
+    let (outcome, query) = if error == "access_denied" && !recorded {
+        ("expired", Some("expired_token"))
+    } else {
+        ("denied", Some("access_denied"))
+    };
+    let org_id = match authorization.as_ref() {
+        Some(found) => organization_of(state, &found.client_id).await,
+        None => None,
+    };
+    match org_id {
+        Some(org_id) => device_result(state, org_id, locale, outcome, query, None).await,
+        None => outcome_page(state, None, locale, "device", outcome, None).await,
+    }
+}
+
+/// The realm of `client_id`, when that client still belongs to one.
+async fn organization_of(state: &HekatekeyState, client_id: &str) -> Option<Uuid> {
+    crate::clients::lookup_client_even_disabled(state, client_id)
+        .await
+        .ok()
+        .and_then(|client| client.org_id)
+}
+
+/// A realm shows the decision at `/realms/{realm}/device/status`. An
+/// organization with no slug keeps the outcome on this response. The
+/// consent form is posted to the global issuer, so the realm name is the
+/// organization's slug when the request itself is not under `/realms`.
+async fn device_result(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    locale: Locale,
+    outcome: &str,
+    error: Option<&str>,
+    client_name: Option<String>,
+) -> Response {
+    if let Some(redirect) = realm_status(state, org_id, error).await {
+        return redirect;
+    }
+    outcome_page(state, Some(org_id), locale, "device", outcome, client_name).await
+}
+
+/// `303` to the realm status page, or `None` when `org_id` has no slug.
+async fn realm_status(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    error: Option<&str>,
+) -> Option<Response> {
+    let name = if let Some(realm) = crate::keycloak::current() {
+        realm.name
+    } else {
+        match state.storage.oidc.organization_slug(org_id).await {
+            Ok(Some(name)) if !name.is_empty() => name,
+            _ => return None,
+        }
+    };
+    if name.is_empty() {
+        return None;
+    }
+    let path = format!("/realms/{name}/device/status");
+    let location = match error {
+        Some(error) => super::append_query(&path, &[("error", error)]),
+        None => path,
+    };
+    Some(super::see_other(&location))
+}
+
+/// Keycloak's `DeviceEndpoint.status`. An empty error is success.
+fn status_outcome(error: Option<&str>) -> &'static str {
+    match error.map(str::trim).filter(|error| !error.is_empty()) {
+        None => "approved",
+        Some("access_denied") => "denied",
+        Some("expired_token") => "expired",
+        Some(_) => "failed",
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DeviceStatusQuery {
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// The page after a realm device verification. No session is required.
+pub(crate) async fn device_status(
+    State(state): State<HekatekeyState>,
+    headers: HeaderMap,
+    Query(query): Query<DeviceStatusQuery>,
+) -> Response {
+    let locale = render::locale_for(&headers, &[], None);
+    let org = crate::keycloak::current().map(|realm| realm.org_id);
+    outcome_page(
+        &state,
+        org,
+        locale,
+        "device",
+        status_outcome(query.error.as_deref()),
+        None,
+    )
+    .await
 }
 
 // ── the token endpoint ───────────────────────────────────────────────────

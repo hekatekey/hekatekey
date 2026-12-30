@@ -157,6 +157,7 @@ pub fn authenticates_itself(path: &str) -> bool {
             | "/login/reset-password"
             | "/consent"
             | "/device"
+            | "/device/status"
             | "/oauth/logout"
             | "/oauth/logout/confirm"
             | "/oauth/check_session"
