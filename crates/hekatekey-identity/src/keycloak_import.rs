@@ -2191,14 +2191,24 @@ fn plan_client(
     }
     if let Some(url) = client.attribute("backchannel.logout.url") {
         metadata.backchannel_logout_uri = Some(url.to_string());
-        metadata.backchannel_logout_session_required =
-            Some(client.attribute("backchannel.logout.session.required") != Some("false"));
+        // Keycloak `isBackchannelLogoutSessionRequired` is `Boolean.parseBoolean`.
+        // Absent is off. Only the word true, any case, keeps `sid`.
+        // `attribute` does not trim, so a padded word stays off.
+        metadata.backchannel_logout_session_required = Some(
+            client
+                .attribute("backchannel.logout.session.required")
+                .is_some_and(|value| value.eq_ignore_ascii_case("true")),
+        );
     }
     if let Some(value) = client.attribute("logout.confirmation.enabled") {
-        metadata.logout_confirmation_enabled = Some(value == "true");
+        // Keycloak `isLogoutConfirmationEnabled` defaults to false and then
+        // uses `Boolean.parseBoolean` (only the word true, any case).
+        metadata.logout_confirmation_enabled = Some(value.eq_ignore_ascii_case("true"));
     }
     if let Some(value) = client.attribute("backchannel.logout.revoke.offline.tokens") {
-        metadata.backchannel_logout_revoke_offline_tokens = Some(value == "true");
+        // Keycloak `getBackchannelLogoutRevokeOfflineTokens` is the same rule.
+        metadata.backchannel_logout_revoke_offline_tokens =
+            Some(value.eq_ignore_ascii_case("true"));
     }
     if let Some(value) = client.attribute("client.introspection.response.allow.jwt.claim.enabled") {
         metadata.introspection_response_jwt_claim = Some(value == "true");

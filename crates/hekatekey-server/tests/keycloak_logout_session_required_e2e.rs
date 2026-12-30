@@ -22,11 +22,14 @@ use hekatekey_server::testing::realm::{world, world_reaching, World, REDIRECT};
 use hekatekey_server::testing::scim::send;
 use hekatekey_server::testing::tls::{Route, TestHttps};
 use hekatekey_server::testing::{database, spawn_with, App, Stored, TestDb};
+use hekatekey_server::HekatekeyState;
 
 use serde_json::{json, Value};
 
 const FC_CLIENT: &str = "fc-file";
 const FC_SECRET: &str = "fc-secret-0123456789abcdef0123456789abcdef";
+const WORD_CLIENT: &str = "word-file";
+const WORD_SECRET: &str = "word-secret-0123456789abcdef0123456789ab";
 
 const BACKCHANNEL_LOGOUT: &str = "http://schemas.openid.net/event/backchannel-logout";
 
@@ -345,6 +348,175 @@ async fn file_realm(label: &str) -> Option<FileRealm> {
     Some(FileRealm { db, app, kek })
 }
 
+/// [`file_realm`] that can deliver a Logout Token to `rp`.
+async fn file_realm_reaching(label: &str, rp: &TestHttps) -> Option<FileRealm> {
+    let Some(db) = database(label).await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return None;
+    };
+    let root = RootKey::generate();
+    let kek = Arc::new(root.key_encryption_key());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("local addr"));
+    hekatekey_server::testing::store_settings(
+        &db,
+        &hekatekey_server::testing::merged_settings(&base, &json!({})),
+    )
+    .await;
+    let state = HekatekeyState::with_storage(db.storage()).with_outbound(rp.outbound());
+    state.install_root_key(&root);
+    let app = hekatekey_server::testing::serve(state, listener, base);
+    let owner = signup(&app, "owner@example.com", "Acme").await;
+    let slug = send(
+        owner
+            .api
+            .put(app.url("/organizations/current/slug"))
+            .json(&json!({ "slug": "acme" })),
+    )
+    .await;
+    assert_eq!(slug.status, 200, "slug");
+    Some(FileRealm { db, app, kek })
+}
+
+fn word_attributes(pairs: &[(&str, &str)]) -> serde_json::Map<String, Value> {
+    pairs
+        .iter()
+        .map(|(name, value)| ((*name).to_string(), json!(value)))
+        .collect()
+}
+
+/// Realm-file import of `word-file`. Re-import replaces the client metadata.
+async fn import_logout_file(realm: &FileRealm, attributes: serde_json::Map<String, Value>) {
+    let export = json!({
+        "realm": "acme",
+        "clients": [{
+            "clientId": WORD_CLIENT,
+            "enabled": true,
+            "publicClient": false,
+            "protocol": "openid-connect",
+            "secret": WORD_SECRET,
+            "clientAuthenticatorType": "client-secret",
+            "standardFlowEnabled": true,
+            "implicitFlowEnabled": false,
+            "directAccessGrantsEnabled": false,
+            "serviceAccountsEnabled": false,
+            "consentRequired": false,
+            "frontchannelLogout": false,
+            "redirectUris": [REDIRECT],
+            "attributes": attributes,
+        }],
+    });
+    let parsed = parse_realm_export(export.to_string().as_bytes()).expect("realm file");
+    let plan = plan_import(&parsed, &ImportOptions::default(), &mut || {
+        "generated".to_string()
+    });
+    assert!(
+        plan.clients
+            .iter()
+            .any(|client| client.keycloak_client_id == WORD_CLIENT),
+        "the realm file keeps the client"
+    );
+    let snapshot = SettingsCache::with_storage(&realm.db.storage())
+        .snapshot()
+        .await
+        .expect("settings");
+    let policy = administrator_policy(&snapshot.global());
+    let run = ImportRun {
+        kek: Some(Arc::clone(&realm.kek)),
+        ..ImportRun::new(TotpSeeds::AsTheyCame)
+    };
+    let importer = realm
+        .db
+        .storage()
+        .keycloak_importer
+        .clone()
+        .expect("importer");
+    let summary = importer.import(&plan, &policy, &run).await.expect("import");
+    assert!(
+        summary.clients_created + summary.clients_updated >= 1,
+        "the client was not imported"
+    );
+}
+
+async fn imported_tokens(realm: &FileRealm) -> (Browser, Value) {
+    let browser = Browser::new(&realm.app);
+    let request = Authorize::new(WORD_CLIENT, REDIRECT);
+    let url = request
+        .url(&realm.app.url("/realms/acme"))
+        .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+    let opened = browser.open(&url).await;
+    assert!(
+        opened.param("error").is_none(),
+        "{}",
+        opened.param("error").unwrap_or_default()
+    );
+    let after = browser
+        .login(&opened.page(), "owner@example.com", PASSWORD)
+        .await;
+    let landing = if after.param("code").is_some() {
+        after
+    } else {
+        let approved = browser.approve(&after.page()).await;
+        assert!(
+            approved.param("error").is_none(),
+            "{}",
+            approved.param("error").unwrap_or_default()
+        );
+        approved
+    };
+    let code = landing.param("code").expect("a code");
+    let answer = send(
+        reqwest::Client::new()
+            .post(realm.app.url("/realms/acme/protocol/openid-connect/token"))
+            .basic_auth(WORD_CLIENT, Some(WORD_SECRET))
+            .form(&[
+                ("grant_type", "authorization_code"),
+                ("code", code.as_str()),
+                ("redirect_uri", REDIRECT),
+                ("code_verifier", request.verifier.as_deref().unwrap()),
+            ]),
+    )
+    .await;
+    assert_eq!(answer.status, 200, "{}", error_of(&answer.body));
+    (browser, answer.body)
+}
+
+async fn imported_logout(realm: &FileRealm, state: &str) -> Page {
+    let (browser, tokens) = imported_tokens(realm).await;
+    let id_token = tokens["id_token"].as_str().expect("an id token");
+    browser
+        .get(&logout_url(
+            &realm.app,
+            &[
+                ("id_token_hint", id_token),
+                ("client_id", WORD_CLIENT),
+                ("post_logout_redirect_uri", REDIRECT),
+                ("state", state),
+            ],
+        ))
+        .await
+}
+
+async fn imported_logout_claims(realm: &FileRealm, rp: &TestHttps) -> Value {
+    let before = rp.requests("/logout").len();
+    let (browser, tokens) = imported_tokens(realm).await;
+    let id_token = tokens["id_token"].as_str().expect("an id token");
+    let page = browser
+        .get(&logout_url(
+            &realm.app,
+            &[("id_token_hint", id_token), ("client_id", WORD_CLIENT)],
+        ))
+        .await;
+    assert_eq!(page.status, 200, "the browser session ended");
+    let report = realm.app.state.run_logout_worker_once().await.unwrap();
+    assert_eq!(report.delivered, 1, "the logout token was delivered");
+    let requests = rp.requests("/logout");
+    assert_eq!(requests.len(), before + 1, "one new logout request");
+    logout_claims(&realm.app, &requests[before].1).await
+}
+
 /// The realm-file path (`plan_import` and the storage importer), not partial
 /// import. `session` is the raw attribute; absent leaves it out.
 async fn import_frontchannel_file(realm: &FileRealm, session: Option<&str>) {
@@ -528,4 +700,184 @@ async fn delivered(world: &World, rp: &TestHttps) -> Value {
     let requests = rp.requests("/logout");
     assert_eq!(requests.len(), before + 1, "one new logout request");
     logout_claims(&world.app, &requests[before].1).await
+}
+
+// req: keycloak-logout-confirmation-import
+#[tokio::test(flavor = "multi_thread")]
+async fn an_imported_true_in_any_case_asks_for_logout_confirmation() {
+    let Some(realm) = file_realm("kc_imp_confirm").await else {
+        return;
+    };
+    // Keycloak `isLogoutConfirmationEnabled` is `Boolean.parseBoolean`.
+    // Only the word true, any case, keeps the person on the signed-out page.
+    import_logout_file(
+        &realm,
+        word_attributes(&[
+            ("post.logout.redirect.uris", REDIRECT),
+            ("logout.confirmation.enabled", "TRUE"),
+        ]),
+    )
+    .await;
+    let page = imported_logout(&realm, "stay").await;
+    assert_eq!(page.status, 200, "an imported TRUE still redirects");
+    assert!(
+        page.location().is_none(),
+        "an imported TRUE still redirects"
+    );
+    let href = page
+        .attr("#logout-continue", "href")
+        .expect("a continue link");
+    assert!(
+        href.starts_with(REDIRECT) && href.contains("state=stay"),
+        "the continue link drops the post-logout uri or state"
+    );
+
+    import_logout_file(
+        &realm,
+        word_attributes(&[
+            ("post.logout.redirect.uris", REDIRECT),
+            ("logout.confirmation.enabled", "true"),
+        ]),
+    )
+    .await;
+    let lower = imported_logout(&realm, "lower").await;
+    assert_eq!(lower.status, 200, "an imported true redirects");
+
+    for word in ["FALSE", "yes", " true "] {
+        import_logout_file(
+            &realm,
+            word_attributes(&[
+                ("post.logout.redirect.uris", REDIRECT),
+                ("logout.confirmation.enabled", word),
+            ]),
+        )
+        .await;
+        let gone = imported_logout(&realm, "go").await;
+        assert_eq!(gone.status, 303, "an imported {word} stays on the page");
+        let location = gone.location().expect("a post-logout redirect");
+        assert!(
+            location.starts_with(REDIRECT) && location.contains("state=go"),
+            "an imported {word} drops the post-logout uri or state"
+        );
+    }
+    realm.db.cleanup().await;
+}
+
+// req: keycloak-backchannel-logout-session-import
+#[tokio::test(flavor = "multi_thread")]
+async fn an_imported_false_in_any_case_omits_sid_from_the_logout_token() {
+    let rp = TestHttps::start().await;
+    rp.set("/logout", Route::text("", "text/plain"));
+    let Some(realm) = file_realm_reaching("kc_imp_bcsid", &rp).await else {
+        return;
+    };
+    let url = rp.url("/logout");
+    // Keycloak `isBackchannelLogoutSessionRequired` is `Boolean.parseBoolean`.
+    // Absent is off. Only the word true, any case, keeps sid.
+    import_logout_file(
+        &realm,
+        word_attributes(&[
+            ("backchannel.logout.url", &url),
+            ("backchannel.logout.session.required", "FALSE"),
+        ]),
+    )
+    .await;
+    let omitted = imported_logout_claims(&realm, &rp).await;
+    assert!(omitted["sub"].is_string());
+    assert!(
+        omitted.get("sid").is_none(),
+        "an imported FALSE still puts sid on the logout token"
+    );
+
+    import_logout_file(
+        &realm,
+        word_attributes(&[
+            ("backchannel.logout.url", &url),
+            ("backchannel.logout.session.required", "yes"),
+        ]),
+    )
+    .await;
+    let yes = imported_logout_claims(&realm, &rp).await;
+    assert!(
+        yes.get("sid").is_none(),
+        "an imported yes still puts sid on the logout token"
+    );
+
+    import_logout_file(&realm, word_attributes(&[("backchannel.logout.url", &url)])).await;
+    let absent = imported_logout_claims(&realm, &rp).await;
+    assert!(
+        absent.get("sid").is_none(),
+        "an imported client with no session attribute still puts sid on the logout token"
+    );
+
+    import_logout_file(
+        &realm,
+        word_attributes(&[
+            ("backchannel.logout.url", &url),
+            ("backchannel.logout.session.required", "TRUE"),
+        ]),
+    )
+    .await;
+    let kept = imported_logout_claims(&realm, &rp).await;
+    assert!(
+        kept["sid"].is_string(),
+        "an imported TRUE omits sid from the logout token"
+    );
+    realm.db.cleanup().await;
+}
+
+// req: keycloak-backchannel-logout-revoke-offline-import
+#[tokio::test(flavor = "multi_thread")]
+async fn an_imported_true_in_any_case_adds_the_revoke_offline_event() {
+    let rp = TestHttps::start().await;
+    rp.set("/logout", Route::text("", "text/plain"));
+    let Some(realm) = file_realm_reaching("kc_imp_revoke", &rp).await else {
+        return;
+    };
+    let url = rp.url("/logout");
+    // Keycloak `getBackchannelLogoutRevokeOfflineTokens` is `Boolean.parseBoolean`.
+    import_logout_file(
+        &realm,
+        word_attributes(&[
+            ("backchannel.logout.url", &url),
+            ("backchannel.logout.revoke.offline.tokens", "TRUE"),
+        ]),
+    )
+    .await;
+    let on = imported_logout_claims(&realm, &rp).await;
+    assert_eq!(on["events"][BACKCHANNEL_LOGOUT], json!({}));
+    assert_eq!(
+        on["events"]["revoke_offline_access"],
+        json!(true),
+        "an imported TRUE omits revoke_offline_access"
+    );
+
+    import_logout_file(
+        &realm,
+        word_attributes(&[
+            ("backchannel.logout.url", &url),
+            ("backchannel.logout.revoke.offline.tokens", "yes"),
+        ]),
+    )
+    .await;
+    let yes = imported_logout_claims(&realm, &rp).await;
+    assert!(
+        yes["events"].get("revoke_offline_access").is_none(),
+        "an imported yes adds revoke_offline_access"
+    );
+
+    import_logout_file(
+        &realm,
+        word_attributes(&[
+            ("backchannel.logout.url", &url),
+            ("backchannel.logout.revoke.offline.tokens", " true "),
+        ]),
+    )
+    .await;
+    let padded = imported_logout_claims(&realm, &rp).await;
+    assert!(
+        padded["events"].get("revoke_offline_access").is_none(),
+        "an imported padded word adds revoke_offline_access"
+    );
+    realm.db.cleanup().await;
 }
