@@ -899,7 +899,9 @@ fn applies(kind: Kind, target: Target) -> bool {
         | Kind::Sub => {
             matches!(target, Target::Access | Target::Introspection)
         }
-        Kind::Acr | Kind::SessionState => target != Target::UserInfo,
+        // `AcrProtocolMapper` has no UserInfo. `SessionStateMapper` does.
+        Kind::Acr => target != Target::UserInfo,
+        Kind::SessionState => true,
         Kind::Amr => matches!(target, Target::Access | Target::Id),
         Kind::ClaimsParameterValue => target == Target::Id,
         // `ClaimsParameterTokenMapper` implements the ID token and UserInfo.
@@ -2679,6 +2681,45 @@ mod tests {
             json!({"auth_time": 1_700_000_000, "acr": "1", "amr": ["pwd"],
                    "session_state": "s", "nonce": "n"})
         );
+    }
+
+    #[test]
+    fn session_state_reaches_userinfo_with_the_same_switch_as_keycloak() {
+        let sign_in = SignIn {
+            session_id: Some("s".into()),
+            nonce: Some("n".into()),
+            ..SignIn::default()
+        };
+        let held = RoleClaims::default();
+        let roles = TokenRoles::from(&held);
+        let userinfo = |mapper: ProtocolMapper| {
+            evaluate(
+                &[mapper],
+                Target::UserInfo,
+                &TokenClient::default(),
+                &Subject::default(),
+                &sign_in,
+                roles,
+                usize::MAX,
+            )
+        };
+        let on = userinfo(mapper(
+            "oidc-session-state-mapper",
+            &[(IN_ACCESS, "true"), (IN_ID, "true"), (IN_USERINFO, "true")],
+        ));
+        assert_eq!(on.claims.get("session_state"), Some(&json!("s")));
+        let followed = userinfo(mapper("oidc-session-state-mapper", &[(IN_ID, "true")]));
+        assert_eq!(followed.claims.get("session_state"), Some(&json!("s")));
+        let off = userinfo(mapper(
+            "oidc-session-state-mapper",
+            &[(IN_ID, "true"), (IN_USERINFO, "false")],
+        ));
+        assert!(off.claims.get("session_state").is_none());
+        let nonce = userinfo(mapper(
+            "oidc-nonce-backwards-compatible-mapper",
+            &[(IN_USERINFO, "true")],
+        ));
+        assert!(nonce.claims.get("nonce").is_none());
     }
 
     #[test]

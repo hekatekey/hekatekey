@@ -2771,6 +2771,71 @@ async fn old_adapters_read_session_state_and_nonce_from_the_access_token() {
     db.cleanup().await;
 }
 
+/// Keycloak `SessionStateMapper` implements UserInfo. With
+/// `userinfo.token.claim` true, or with that key absent while the ID-token
+/// switch is true, UserInfo carries `session_state` (the same id as the
+/// token response). An explicit false leaves it off. `nonce` stays off
+/// UserInfo: that mapper does not implement it.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_state_mapper_writes_userinfo_when_the_switch_is_on() {
+    let (app, db, _) = setup!("kc_ss_userinfo");
+    let api = acme(&app).await;
+    ada(&api, json!({})).await;
+    let session_mapper = |userinfo: Option<bool>| {
+        let mut config = json!({
+            "access.token.claim": "true",
+            "id.token.claim": "true",
+            "introspection.token.claim": "true"
+        });
+        if let Some(on) = userinfo {
+            config["userinfo.token.claim"] = json!(if on { "true" } else { "false" });
+        }
+        mapper("session", "oidc-session-state-mapper", config)
+    };
+    api.web(
+        "shown",
+        json!({ "protocolMappers": [session_mapper(Some(true))] }),
+    )
+    .await;
+    api.web(
+        "followed",
+        json!({ "protocolMappers": [session_mapper(None)] }),
+    )
+    .await;
+    api.web(
+        "hidden",
+        json!({ "protocolMappers": [session_mapper(Some(false))] }),
+    )
+    .await;
+
+    let shown = sign_in(&app, "shown", "openid").await;
+    let session = shown.raw["session_state"].as_str().expect("session_state");
+    assert_eq!(shown.access["session_state"], session);
+    assert_eq!(shown.id["session_state"], session);
+    assert_eq!(shown.introspection["session_state"], session);
+    assert_eq!(shown.userinfo["session_state"], session);
+    assert!(shown.userinfo.get("nonce").is_none(), "{}", shown.userinfo);
+
+    let followed = sign_in(&app, "followed", "openid").await;
+    let followed_session = followed.raw["session_state"]
+        .as_str()
+        .expect("session_state");
+    assert_eq!(followed.userinfo["session_state"], followed_session);
+
+    let hidden = sign_in(&app, "hidden", "openid").await;
+    assert!(
+        hidden.access.get("session_state").is_some(),
+        "{}",
+        hidden.access
+    );
+    assert!(
+        hidden.userinfo.get("session_state").is_none(),
+        "{}",
+        hidden.userinfo
+    );
+    db.cleanup().await;
+}
+
 fn session_note(name: &str, note: &str, claim: &str, json_type: &str) -> Value {
     mapper(
         name,
