@@ -325,12 +325,16 @@ pub(crate) struct Introspected {
 }
 
 /// Scope introspection to the caller's organization and authority (RFC 7662 §4):
-/// resource-bound API keys see only tokens addressed to their resource,
-/// admin-provisioned confidential OAuth clients and default organization API
-/// keys see default-audience access tokens of their organization, agents,
-/// dynamically registered and metadata-document OAuth clients see only access
-/// tokens issued to themselves or explicitly addressed to them in `aud`, and refresh tokens
-/// are visible only to the owning client (or a default organization API key for
+/// resource-bound API keys see only tokens addressed to their resource.
+/// On a realm, an OAuth client sees an access token only when its client id
+/// is in `aud`, or when the token was issued to that client
+/// (`AccessTokenIntrospectionProvider.verifyAudience`). The attribute
+/// `allow.token.introspection.without.audience.check` is not honored.
+/// Elsewhere, admin-provisioned confidential OAuth clients and default
+/// organization API keys see default-audience access tokens of their
+/// organization. Agents and dynamically registered clients see only tokens
+/// issued to themselves or addressed to them in `aud`. Refresh tokens are
+/// visible only to the owning client (or a default organization API key for
 /// first-party sessions).
 pub(super) async fn introspect_token(
     auth: &HekatekeyState,
@@ -486,11 +490,16 @@ pub(super) async fn introspect_token(
     let general = claims.aud.is_general(&config.audience(), azp);
     let caller_name = published(&caller.client_id).await?;
     let names_caller = claims.aud.contains(&caller.client_id) || claims.aud.contains(&caller_name);
-    // The client the token was issued to may introspect it. Keycloak does
-    // not put that client in `aud` unless a mapper names it.
+    // Keycloak requires the authenticating client id in `aud` and does not
+    // put the issuing client there unless a mapper names it. The issuing
+    // client may still read its own token. The skip-audience attribute is
+    // not a way through.
     let issued_to_caller = claims.client_id == caller.client_id;
+    let realm_client = crate::keycloak::current().is_some() && caller.api_key.is_none();
     let authorized_caller = if let Some(resource) = &caller_resource {
         claims.aud.contains(resource)
+    } else if realm_client {
+        names_caller || issued_to_caller
     } else if issued_to_caller {
         true
     } else if !general {

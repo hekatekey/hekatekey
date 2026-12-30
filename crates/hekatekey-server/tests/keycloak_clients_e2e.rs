@@ -515,6 +515,23 @@ async fn a_disabled_client_can_do_nothing_until_it_is_enabled_again() {
     };
     let path = realm.client(body("web")).await;
     realm.client(body("api")).await;
+    // `api` has to be in `aud`: another client cannot introspect otherwise.
+    let mapped = realm
+        .call(
+            "POST",
+            &format!("{path}/protocol-mappers/models"),
+            json!({
+                "name": "api",
+                "protocol": "openid-connect",
+                "protocolMapper": "oidc-audience-mapper",
+                "config": {
+                    "included.client.audience": "api",
+                    "access.token.claim": "true"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(mapped.status, 201, "{}", mapped.text);
     let endpoint = |name: &str| {
         realm
             .app
