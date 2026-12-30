@@ -1564,12 +1564,18 @@ impl Run<'_> {
         if let Err(why) = may_write(kind, mapper, path) {
             skipped(mapper, &why);
         } else if self.fits(mapper, path, &value) {
+            // A role list uses `addAll`, which writes a role again. An access
+            // token's `realm_access.roles` and `resource_access.{client}.roles`
+            // go through `Access.addRole`, which is a set.
+            let repeat =
+                !promote_scalar && !(self.target == Target::Access && access_role_claim(path));
             insert_at(
                 &mut self.out.claims,
                 path,
                 value,
                 multivalued,
                 promote_scalar,
+                repeat,
             );
         }
     }
@@ -1848,6 +1854,15 @@ fn java_integer<T: std::str::FromStr>(raw: &str) -> Option<T> {
     }
 }
 
+/// `checkAccessToken` writes these paths with `Access.addRole` (a set).
+fn access_role_claim(path: &[String]) -> bool {
+    match path {
+        [realm, roles] if realm == "realm_access" && roles == "roles" => true,
+        [resource, _, roles] if resource == "resource_access" && roles == "roles" => true,
+        _ => false,
+    }
+}
+
 /// Write `value` at `path`, making the objects on the way. A path through
 /// something that is not an object writes nothing. `multivalued` is
 /// `JsonUtils.mapClaim`: a value that is not a list is kept and the new
@@ -1855,13 +1870,15 @@ fn java_integer<T: std::str::FromStr>(raw: &str) -> Option<T> {
 /// still join when the write is not multivalued, so an organization claim
 /// keeps the list it already built. `promote_scalar` is false for a role
 /// list: `AbstractUserRoleMappingMapper.mapClaim` replaces a value that is
-/// not already a collection.
+/// not already a collection. `repeat` is that role list's `addAll`: a role
+/// already in the list is written again, except on an access-token role set.
 fn insert_at(
     claims: &mut Map<String, Value>,
     path: &[String],
     value: Value,
     multivalued: bool,
     promote_scalar: bool,
+    repeat: bool,
 ) {
     let Some((last, parents)) = path.split_last() else {
         return;
@@ -1891,7 +1908,7 @@ fn insert_at(
                 one => vec![one],
             };
             for item in incoming {
-                if !items.contains(&item) {
+                if repeat || !items.contains(&item) {
                     items.push(item);
                 }
             }
