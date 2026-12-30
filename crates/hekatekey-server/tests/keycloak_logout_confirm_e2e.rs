@@ -7,7 +7,7 @@
 //! `backchannel.logout.session.required` is false.
 //! Skipped without `HEKATEKEY_TEST_DATABASE_URL`.
 
-use hekatekey_server::testing::oidc::{verify_with_jwks, Browser, PASSWORD};
+use hekatekey_server::testing::oidc::{verify_with_jwks, Browser, Page, PASSWORD};
 use hekatekey_server::testing::realm::{world, world_reaching, World, REDIRECT};
 use hekatekey_server::testing::tls::{Route, TestHttps};
 use hekatekey_server::testing::App;
@@ -155,6 +155,96 @@ async fn logout_confirmation_shows_a_continue_link_instead_of_redirecting() {
         "the redirect keeps the post-logout uri"
     );
     assert!(location.contains("state=still"), "the redirect keeps state");
+    world.done().await;
+}
+
+fn iframe_srcs(page: &Page) -> Vec<String> {
+    page.html()
+        .select(&scraper::Selector::parse("iframe").unwrap())
+        .filter_map(|frame| frame.value().attr("src").map(str::to_string))
+        .collect()
+}
+
+async fn frontchannel_logout(world: &World, state: &str) -> Page {
+    let browser = Browser::new(&world.app);
+    let tokens = sign_in(world, &browser).await;
+    let id_token = tokens["id_token"].as_str().expect("an id token");
+    browser
+        .get(&logout_url(
+            &world.app,
+            &[
+                ("id_token_hint", id_token),
+                ("client_id", "web"),
+                ("post_logout_redirect_uri", REDIRECT),
+                ("state", state),
+            ],
+        ))
+        .await
+}
+
+// req: keycloak-logout-confirmation-frontchannel
+#[tokio::test(flavor = "multi_thread")]
+async fn confirmed_frontchannel_logout_does_not_continue_on_its_own() {
+    let Some(world) = world("kc_fc_confirm").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let turned_on = world
+        .set_client(json!({
+            "frontchannelLogout": true,
+            "attributes": {
+                "frontchannel.logout.url": "https://app.example.test/fc?tenant=1",
+                "logout.confirmation.enabled": "true"
+            }
+        }))
+        .await;
+    assert_eq!(turned_on.status, 204, "{}", error_of(&turned_on.body));
+
+    let page = frontchannel_logout(&world, "stay").await;
+    assert_eq!(page.status, 200, "the front-channel page stays");
+    assert!(
+        page.location().is_none(),
+        "the front-channel page redirects"
+    );
+    let frames = iframe_srcs(&page);
+    assert_eq!(frames.len(), 1, "the front-channel iframe is gone");
+    assert!(
+        frames[0].contains("tenant=1"),
+        "the registered front-channel query is gone"
+    );
+    assert!(
+        page.attr("body", "data-continue").is_none(),
+        "a confirmed front-channel logout still continues on its own"
+    );
+    let href = page
+        .attr("#logout-continue", "href")
+        .expect("a continue link");
+    assert!(
+        href.starts_with(REDIRECT),
+        "the continue link keeps the post-logout uri"
+    );
+    assert!(href.contains("state=stay"), "the continue link keeps state");
+    assert!(
+        !page.body.contains("<noscript>"),
+        "the continue link is hidden from a browser with a script"
+    );
+
+    let turned_off = world
+        .set_client(json!({
+            "attributes": { "logout.confirmation.enabled": "false" }
+        }))
+        .await;
+    assert_eq!(turned_off.status, 204, "{}", error_of(&turned_off.body));
+    let again = frontchannel_logout(&world, "go").await;
+    assert_eq!(again.status, 200, "the front-channel page stays");
+    assert_eq!(iframe_srcs(&again).len(), 1, "the iframe is gone");
+    let onward = again
+        .attr("body", "data-continue")
+        .expect("without confirmation the page still continues");
+    assert!(
+        onward.starts_with(REDIRECT) && onward.contains("state=go"),
+        "the automatic continue drops the post-logout uri or state"
+    );
     world.done().await;
 }
 

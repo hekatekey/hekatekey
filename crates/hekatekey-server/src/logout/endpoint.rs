@@ -55,8 +55,11 @@
 //! that registered a `backchannel_logout_uri`. RPs with a
 //! `frontchannel_logout_uri` are signed out by the next page, which loads
 //! each in an iframe (with `iss` and `sid`, unless that client set
-//! front-channel session required to false) and then continues to the
-//! post-logout redirect URI, if any.
+//! front-channel session required to false). When the client that started
+//! the logout has confirmation on, and no SAML provider is still waiting,
+//! that page shows a continue link and does not navigate on its own.
+//! Otherwise it continues to the post-logout redirect URI, or to the next
+//! SAML provider, when either exists.
 
 use axum::body::Bytes;
 use axum::extract::{Form, RawQuery, State};
@@ -1129,6 +1132,11 @@ async fn finish(
     let org = Some(ended.org_id);
     let frames = frontchannel_urls(state, config, &ended).await;
     let stops = std::mem::take(&mut ended.saml);
+    // Confirmation asks the person to leave. The iframes still sign the
+    // other clients out. A SAML chain is the next hop, so that page keeps
+    // moving on its own.
+    let hold = stops.is_empty()
+        && client.is_some_and(|client| client.metadata.logout_confirmation_enabled == Some(true));
     let response = if !frames.is_empty() {
         let next = if stops.is_empty() {
             Ok(request.redirect_target())
@@ -1141,6 +1149,11 @@ async fn finish(
             Ok(next) => {
                 let origins: Vec<String> = frames.iter().filter_map(|f| origin_of(f)).collect();
                 let problem = problem_text(state, org, locale, request.problem.as_deref()).await;
+                let frontchannel = if hold {
+                    json!({ "frames": frames, "link": next })
+                } else {
+                    json!({ "frames": frames, "continue": next })
+                };
                 render::render_frontchannel_page(
                     state,
                     org,
@@ -1149,7 +1162,7 @@ async fn finish(
                         "cancelled": false,
                         "problem": problem,
                         "client": client.map(|c| crate::oauth::pages::client_context(c, locale)),
-                        "frontchannel": { "frames": frames, "continue": next },
+                        "frontchannel": frontchannel,
                     }),
                     &origins,
                 )

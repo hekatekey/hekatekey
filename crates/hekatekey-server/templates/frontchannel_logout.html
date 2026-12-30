@@ -29,7 +29,7 @@
           <h1 class="ws-title">{{ t["logout.done_heading"] }}</h1>
           <p class="ws-subtitle">{% if frontchannel.continue %}{{ t["logout.signing_out_apps"] }}{% else %}{{ t["logout.done_help"] }}{% endif %}</p>
           {% if problem %}<div class="ws-alert" role="alert" id="logout-problem">{{ problem }}</div>{% endif %}
-          {% if frontchannel.continue %}<noscript><p class="ws-note"><a id="logout-continue" href="{{ frontchannel.continue }}">{{ t["logout.continue"] }}</a></p></noscript>{% endif %}
+          {% if frontchannel.link %}<p class="ws-note"><a id="logout-continue" href="{{ frontchannel.link }}">{{ t["logout.continue"] }}</a></p>{% else %}{% if frontchannel.continue %}<noscript><p class="ws-note"><a id="logout-continue" href="{{ frontchannel.continue }}">{{ t["logout.continue"] }}</a></p></noscript>{% endif %}{% endif %}
         </div>
         <div class="ws-frames" aria-hidden="true">
           {% for frame in frontchannel.frames %}<iframe class="ws-frontchannel" src="{{ frame }}" title="" tabindex="-1" referrerpolicy="no-referrer"></iframe>
