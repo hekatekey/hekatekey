@@ -1552,7 +1552,11 @@ impl Run<'_> {
             let attribute = mapper
                 .config(&format!("user.attribute.{part}"))
                 .unwrap_or(part);
-            let value = self.subject.attribute(attribute, false).into_iter().next();
+            // `AddressMapper` calls `user.getFirstAttribute`, not
+            // `resolveAttribute`. A group attribute stays out. The user's
+            // own stored value, or the account field of that name, is the
+            // first one written.
+            let value = self.subject.own_attribute(attribute).into_iter().next();
             if let Some(value) = value {
                 address.insert(member.into(), value.into());
             }
