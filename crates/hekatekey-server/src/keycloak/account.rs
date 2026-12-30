@@ -30,6 +30,7 @@
 //! | `DELETE /sessions[?current=true]`         | sign out the other (or all) sessions; `204`     |
 //! | `DELETE /sessions/{id}`                   | sign out one session; `204`                     |
 //! | `GET /applications`                       | consents, plus a client on an active session    |
+//! | `DELETE /applications/{clientId}/sessions` | end that client's active sessions; unknown is 204 |
 //! | `GET /groups`                             | the user's direct groups, brief by default       |
 //! | `GET /supportedLocales`                   | the realm's stored `supportedLocales`            |
 //! | `GET /linked-accounts`                    | enabled OIDC and SAML providers (linked or not) |
@@ -191,6 +192,12 @@ async fn answer(
         // `VIEW_APPLICATIONS`. `view-applications` is not issued; a token
         // that carries it may read this list.
         (&Method::GET, "/applications") => &["manage-account", "view-applications"],
+        // `AccountRestService.revokeApplicationSessions`: `MANAGE_ACCOUNT`.
+        // The path exists before the client is looked up: an unknown client
+        // is 204, not 404.
+        (&Method::DELETE, path) if application_sessions_client(path).is_some() => {
+            &["manage-account"]
+        }
         (&Method::DELETE, rest) if rest.starts_with("/sessions/") => &["manage-account"],
         (&Method::DELETE, rest)
             if rest
@@ -255,6 +262,10 @@ async fn answer(
             sign_out_sessions(state, realm, user, Some(id), false).await
         }
         (&Method::GET, "/applications") => applications(state, realm, user).await,
+        (&Method::DELETE, path) if application_sessions_client(path).is_some() => {
+            let client_id = application_sessions_client(path).expect("the role arm matched");
+            revoke_application_sessions(state, realm, user, client_id).await
+        }
         (&Method::GET, "/groups") => account_groups(state, realm, user, &query).await,
         (&Method::GET, "/linked-accounts") => linked_accounts(state, realm, user, &query).await,
         (&Method::DELETE, rest)
@@ -1241,6 +1252,61 @@ async fn applications(
         }));
     }
     Ok(Json(Value::Array(body)).into_response())
+}
+
+/// The `{clientId}` of `DELETE /applications/{clientId}/sessions`.
+/// `Some("")` is still this route: Keycloak answers 204 for a client id
+/// it does not have.
+fn application_sessions_client(path: &str) -> Option<&str> {
+    path.strip_prefix("/applications/")?
+        .strip_suffix("/sessions")
+}
+
+/// `AccountRestService.revokeApplicationSessions`
+/// (`AccountRestService.java:408`): 204 when the realm has no such client.
+/// An active session that signed in through the client is ended entirely,
+/// so its token stops working. Offline sessions stay.
+async fn revoke_application_sessions(
+    state: &HekatekeyState,
+    realm: &Realm,
+    user: &AccountUser,
+    client_id: &str,
+) -> Result<Response, ApiError> {
+    let storage = state
+        .keycloak()
+        .hekatekey_client_id(realm.org_id, client_id)
+        .await
+        .map_err(|e| crate::internal_error("reading the client id", e))?;
+    let Some(storage) = storage.filter(|id| !id.is_empty()) else {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    };
+    let sessions = realm_sessions(state, realm, user).await?;
+    for session in sessions {
+        let ids = state
+            .logout
+            .store
+            .clients_of_session(session.session_id)
+            .await
+            .map_err(|e| crate::internal_error("listing the session's clients", e))?;
+        if !ids.iter().any(|id| id == &storage || id == client_id) {
+            continue;
+        }
+        state
+            .sessions
+            .revoke_session(session.session_id)
+            .await
+            .map_err(|e| crate::internal_error("revoking a session", e))?;
+        crate::ssf::events::session_revoked(
+            state,
+            user.user_id,
+            realm.org_id,
+            session.session_id,
+            hekatekey_identity::security_event::InitiatingEntity::User,
+            "Signed out an application from the account API",
+        )
+        .await;
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 // ── linked accounts ──────────────────────────────────────────────────────
