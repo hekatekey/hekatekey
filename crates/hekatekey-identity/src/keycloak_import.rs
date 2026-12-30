@@ -544,6 +544,8 @@ pub const AMR_REFERENCE_MAX_AGE: &str = "default.reference.maxAge";
 
 const AMR_PASSWORD_FORM: &str = "auth-username-password-form";
 const AMR_OTP_FORM: &str = "auth-otp-form";
+const AMR_WEBAUTHN_PASSWORDLESS: &str = "webauthn-authenticator-passwordless";
+const AMR_PASSKEYS: &str = "passkeys-authenticator";
 
 /// One `default.reference.value` linked from an authenticator execution.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -622,11 +624,14 @@ pub fn amr_references(flows: &[FlowExport], configs: Option<&Value>) -> Vec<AmrR
 /// The `amr` claim when `references` is not empty.
 ///
 /// `None` means nothing was configured, so the caller keeps the session's
-/// own list (`pwd`, `otp`, `mfa`). `Some` replaces that list: a password
-/// completion contributes the password form's reference, then an OTP
-/// completion contributes the OTP form's. An empty value is dropped. A max
-/// age that is not an integer is dropped. A missing max age is `"0"`, valid
-/// only in the same second as `auth_time`. `Some([])` is an empty claim.
+/// own list. `Some` replaces that list. A password completion contributes
+/// the password form's reference, then an OTP completion contributes the
+/// OTP form's. A passwordless passkey (`hwk` and not `pwd`) then contributes
+/// `webauthn-authenticator-passwordless` and `passkeys-authenticator`, in
+/// the order they were stored. The second-factor `webauthn-authenticator`
+/// is not one of those. An empty value is dropped. A max age that is not an
+/// integer is dropped. A missing max age is `"0"`, valid only in the same
+/// second as `auth_time`. `Some([])` is an empty claim.
 pub fn amr_from_references(
     internal: &[String],
     auth_time: Option<i64>,
@@ -647,26 +652,53 @@ pub fn amr_from_references(
         if !completed {
             continue;
         }
-        for reference in references
-            .iter()
-            .filter(|reference| reference.authenticator == authenticator)
-        {
-            if reference.value.is_empty() {
+        push_matching(&mut issued, references, authenticator, auth_time, now);
+    }
+    let passwordless = internal.iter().any(|method| method == "hwk")
+        && !internal.iter().any(|method| method == "pwd");
+    if passwordless {
+        for reference in references {
+            if reference.authenticator != AMR_WEBAUTHN_PASSWORDLESS
+                && reference.authenticator != AMR_PASSKEYS
+            {
                 continue;
             }
-            let max_age = reference.max_age.as_deref().unwrap_or("0");
-            let Ok(max_age) = max_age.parse::<i32>() else {
-                continue;
-            };
-            let Some(auth_time) = auth_time else {
-                continue;
-            };
-            if auth_time.saturating_add(i64::from(max_age)) >= now {
-                issued.push(reference.value.clone());
+            if let Some(value) = reference_value(reference, auth_time, now) {
+                issued.push(value);
             }
         }
     }
     Some(issued)
+}
+
+fn push_matching(
+    issued: &mut Vec<String>,
+    references: &[AmrReference],
+    authenticator: &str,
+    auth_time: Option<i64>,
+    now: i64,
+) {
+    for reference in references
+        .iter()
+        .filter(|reference| reference.authenticator == authenticator)
+    {
+        if let Some(value) = reference_value(reference, auth_time, now) {
+            issued.push(value);
+        }
+    }
+}
+
+/// The reference value when it is still inside the max age.
+fn reference_value(reference: &AmrReference, auth_time: Option<i64>, now: i64) -> Option<String> {
+    if reference.value.is_empty() {
+        return None;
+    }
+    let max_age = reference.max_age.as_deref().unwrap_or("0");
+    let Ok(max_age) = max_age.parse::<i32>() else {
+        return None;
+    };
+    let auth_time = auth_time?;
+    (auth_time.saturating_add(i64::from(max_age)) >= now).then(|| reference.value.clone())
 }
 
 /// Organization-level settings (Hekatekey's `OrganizationSettings`).
@@ -4145,5 +4177,73 @@ mod tests {
             ),
             Some(vec!["password".into(), "totp".into()])
         );
+    }
+
+    #[test]
+    fn amr_from_references_keeps_a_valid_passwordless_reference() {
+        let now = 1_700_000_000_i64;
+        let passkey = AmrReference {
+            authenticator: "passkeys-authenticator".into(),
+            value: "passkey".into(),
+            max_age: Some("120".into()),
+        };
+        let webauthn = AmrReference {
+            authenticator: "webauthn-authenticator-passwordless".into(),
+            value: "webauthn".into(),
+            max_age: Some("120".into()),
+        };
+        let second = AmrReference {
+            authenticator: "webauthn-authenticator".into(),
+            value: "second".into(),
+            max_age: Some("120".into()),
+        };
+        let session = ["hwk".to_string(), "user".to_string(), "mfa".to_string()];
+        assert_eq!(
+            amr_from_references(&session, Some(now), &[passkey.clone()], now),
+            Some(vec!["passkey".into()])
+        );
+        assert_eq!(
+            amr_from_references(&session, Some(now), &[webauthn.clone()], now),
+            Some(vec!["webauthn".into()])
+        );
+        assert_eq!(
+            amr_from_references(
+                &session,
+                Some(now),
+                &[passkey.clone(), webauthn.clone()],
+                now
+            ),
+            Some(vec!["passkey".into(), "webauthn".into()])
+        );
+        assert_eq!(
+            amr_from_references(&session, Some(now), &[webauthn, passkey.clone()], now),
+            Some(vec!["webauthn".into(), "passkey".into()])
+        );
+        assert_eq!(
+            amr_from_references(&session, Some(now), &[second], now),
+            Some(vec![])
+        );
+        assert_eq!(
+            amr_from_references(&["pwd".into()], Some(now), &[passkey.clone()], now),
+            Some(vec![])
+        );
+        assert_eq!(
+            amr_from_references(
+                &["pwd".into(), "hwk".into(), "mfa".into()],
+                Some(now),
+                &[passkey.clone()],
+                now
+            ),
+            Some(vec![])
+        );
+        let expired = AmrReference {
+            max_age: Some("-1".into()),
+            ..passkey
+        };
+        assert_eq!(
+            amr_from_references(&session, Some(now), &[expired], now),
+            Some(vec![])
+        );
+        assert_eq!(amr_from_references(&session, Some(now), &[], now), None);
     }
 }
