@@ -1894,6 +1894,14 @@ impl Subject {
 
     /// The user's own values of an attribute.
     fn own_attribute(&self, name: &str) -> Vec<String> {
+        // `UserAdapter.getAttributeStream` returns the account column for
+        // these names. A stored attribute of the same name is not read
+        // when that column is set.
+        if matches!(name, "username" | "email" | "firstName" | "lastName") {
+            if let Some(value) = self.property(name).filter(|value| !value.is_empty()) {
+                return vec![value];
+            }
+        }
         // Whether a number is verified is about the number beside it: both
         // come from the same place.
         let stored = if name == "phoneNumberVerified" {
