@@ -43,6 +43,7 @@ use crate::broker::NewIdentityProvider;
 use crate::browser_headers::BrowserHeaders;
 use crate::brute_force::{self, BruteForce};
 use crate::credential::{MAX_HASH_BYTES, MAX_PBKDF2_ITERATIONS};
+use crate::delegation::TOKEN_EXCHANGE_GRANT;
 use crate::device::GRANT_DEVICE_CODE;
 use crate::keycloak_admin_roles::{AdminRole, REALM_MANAGEMENT};
 use crate::keycloak_contents::partial::ResourceType;
@@ -2068,6 +2069,16 @@ fn plan_client(
         .is_some_and(|value| value.eq_ignore_ascii_case("true"))
     {
         grants.push(GRANT_JWT_BEARER.to_string());
+    }
+    // Standard token exchange. Keycloak `isStandardTokenExchangeEnabled`
+    // is `Boolean.parseBoolean` (only the word true, any case). Absent stays
+    // off. `attribute` does not trim, so a padded word stays off. A client
+    // that is only listed in the subject token `aud` still cannot exchange it.
+    if client
+        .attribute("standard.token.exchange.enabled")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    {
+        grants.push(TOKEN_EXCHANGE_GRANT.to_string());
     }
     if client.attribute("oidc.ciba.grant.enabled") == Some("true") {
         report.push(
