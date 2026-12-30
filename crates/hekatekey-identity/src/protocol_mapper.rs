@@ -1433,8 +1433,7 @@ impl Run<'_> {
         // Keycloak passes a user attribute as a collection. `isMultivalued`
         // is `"true".equals`, so `TRUE` is one value: the first attribute.
         // With the exact word, `mapAttributeValue` keeps a value that does
-        // not convert as null in that list. A single string (a property, a
-        // note, a hardcoded claim) still uses `flag` and omits a failure.
+        // not convert as null in that list.
         if kind == Kind::UserAttribute {
             if mapper.config.get(MULTIVALUED).is_some_and(|v| v == "true") {
                 let json_type = mapper.config(JSON_TYPE);
@@ -1450,7 +1449,49 @@ impl Run<'_> {
             }
             return;
         }
-        self.write_at(kind, mapper, None, values, mapper.flag(MULTIVALUED));
+        // A property, a note, or a hardcoded claim is one string.
+        // `mapAttributeValue` does not wrap it. `mapClaim` stores that
+        // string on the first write even when `multivalued` is the exact
+        // word true. A later mapper joins a set only for that word.
+        let multivalued = mapper.config.get(MULTIVALUED).is_some_and(|v| v == "true");
+        self.write_scalar(kind, mapper, values, multivalued);
+    }
+
+    /// One string claim. A failed conversion is omitted. Exact `multivalued`
+    /// joins a later value into a set; the first write stays a scalar.
+    fn write_scalar(
+        &mut self,
+        kind: Kind,
+        mapper: &ProtocolMapper,
+        values: Vec<String>,
+        multivalued: bool,
+    ) {
+        let json_type = mapper.config(JSON_TYPE);
+        let Some(value) = values.first().and_then(|raw| convert(json_type, raw)) else {
+            return;
+        };
+        if !multivalued {
+            self.put(kind, mapper, None, value);
+            return;
+        }
+        let Some(name) = mapper.config(CLAIM_NAME) else {
+            return;
+        };
+        let path = claim_path(name);
+        let merged = match claim_at(&self.out.claims, &path) {
+            Some(existing) => {
+                let mut items = match existing {
+                    Value::Array(items) => items.clone(),
+                    other => vec![other.clone()],
+                };
+                if !items.contains(&value) {
+                    items.push(value);
+                }
+                Value::Array(items)
+            }
+            None => value,
+        };
+        self.put(kind, mapper, None, merged);
     }
 
     fn write_at(
@@ -1727,6 +1768,16 @@ fn java_integer<T: std::str::FromStr>(raw: &str) -> Option<T> {
     } else {
         raw.parse().ok()
     }
+}
+
+/// The claim already stored at `path`, when every parent is an object.
+fn claim_at<'a>(claims: &'a Map<String, Value>, path: &[String]) -> Option<&'a Value> {
+    let (last, parents) = path.split_last()?;
+    let mut object = claims;
+    for segment in parents {
+        object = object.get(segment)?.as_object()?;
+    }
+    object.get(last)
 }
 
 /// Write `value` at `path`, making the objects on the way. Lists join; a
