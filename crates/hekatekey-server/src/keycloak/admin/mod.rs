@@ -393,6 +393,10 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             &format!("{r}/users/{{id}}/credentials/{{credential}}"),
             delete(credentials::delete),
         )
+        .only(
+            &format!("{r}/users/{{id}}/configured-user-storage-credential-types"),
+            get(credentials::storage_credential_types),
+        )
         .at(
             &format!("{r}/users/{{id}}/federated-identity"),
             get(federated_identity::list),
