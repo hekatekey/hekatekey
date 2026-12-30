@@ -27,6 +27,7 @@ struct FileRealm {
     db: TestDb,
     app: App,
     kek: Arc<KeyEncryptionKey>,
+    token: String,
 }
 
 async fn file_realm(label: &str) -> Option<FileRealm> {
@@ -52,7 +53,17 @@ async fn file_realm(label: &str) -> Option<FileRealm> {
     )
     .await;
     assert_eq!(slug.status, 200, "slug");
-    Some(FileRealm { db, app, kek })
+    let token = send(owner.api.post(app.url("/auth/token"))).await;
+    assert_eq!(token.status, 200, "session token: {}", token.text);
+    Some(FileRealm {
+        db,
+        app,
+        kek,
+        token: token.body["access_token"]
+            .as_str()
+            .expect("access token")
+            .to_string(),
+    })
 }
 
 /// Realm-file import. Re-import replaces the client metadata.
@@ -175,6 +186,62 @@ async fn a_realm_file_true_registers_the_ciba_grant() {
         absent.body["error"]
     );
     assert_eq!(absent.body["error"], "unauthorized_client");
+
+    realm.db.cleanup().await;
+}
+
+/// A realm file stores `" true "` and leaves the grant off. A later Admin
+/// update that does not mention the attribute must not trim that stored
+/// word into `true` and register the grant.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_admin_update_keeps_a_padded_ciba_grant_off() {
+    let Some(realm) = file_realm("kc_ciba_pad").await else {
+        return;
+    };
+
+    import_client(&realm, word(" true ")).await;
+    let before = bc_authorize(&realm).await;
+    assert_eq!(
+        before.status, 400,
+        "a padded word stays off before the update: {}",
+        before.body["error"]
+    );
+    assert_eq!(before.body["error"], "unauthorized_client");
+
+    let listed = send(
+        reqwest::Client::new()
+            .get(
+                realm
+                    .app
+                    .url(&format!("/admin/realms/acme/clients?clientId={CLIENT}")),
+            )
+            .bearer_auth(&realm.token),
+    )
+    .await;
+    assert_eq!(
+        listed.status, 200,
+        "list the imported client: {}",
+        listed.text
+    );
+    let id = listed.body[0]["id"]
+        .as_str()
+        .expect("the imported client has an id");
+    let renamed = send(
+        reqwest::Client::new()
+            .put(realm.app.url(&format!("/admin/realms/acme/clients/{id}")))
+            .bearer_auth(&realm.token)
+            .json(&json!({ "name": "Renamed" })),
+    )
+    .await;
+    assert_eq!(renamed.status, 204, "rename: {}", renamed.text);
+
+    let after = bc_authorize(&realm).await;
+    assert_eq!(
+        after.status, 400,
+        "a name-only update keeps the padded CIBA grant off: {}",
+        after.body["error"]
+    );
+    assert_eq!(after.body["error"], "unauthorized_client");
 
     realm.db.cleanup().await;
 }

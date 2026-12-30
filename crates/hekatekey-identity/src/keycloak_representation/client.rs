@@ -14,7 +14,7 @@ use uuid::Uuid;
 use super::{flag, mapper, Refusal};
 use crate::keycloak_admin_roles::{BROKER, REALM_MANAGEMENT};
 use crate::keycloak_client::{
-    apply_attributes, attributes_of, post_logout_uris, set_grant, PKCE_METHOD,
+    apply_attributes, attributes_of, post_logout_uris, set_grant, stray_grant_switch, PKCE_METHOD,
     POST_LOGOUT_REDIRECT_URIS,
 };
 use crate::keycloak_realm::{self, client_lifetimes};
@@ -150,6 +150,9 @@ fn attributes(
     all.extend(keycloak_realm::client_lifetime_attributes(
         &policy.lifetimes,
     ));
+    // A padded `true` for a grant that is off has no home in `grant_types`.
+    // Leaving it here makes the next update trim it on.
+    all.retain(|name, value| !stray_grant_switch(name, value, metadata));
     all
 }
 
@@ -687,6 +690,7 @@ pub(crate) fn kept_fields(
         POST_LOGOUT_REDIRECT_URIS => value.as_str().is_some_and(|v| v.contains('+')),
         PKCE_METHOD => public,
         name if keycloak_realm::is_client_lifetime(name) => false,
+        name if stray_grant_switch(name, value, metadata) => false,
         _ => !in_force.contains_key(name),
     });
     kept.insert("attributes".into(), Value::Object(attributes));
@@ -875,6 +879,52 @@ mod tests {
         let again = asked(json!({ "name": "" }), parts.clone()).unwrap();
         assert!(!again.metadata.contains_key("client_name"));
         assert_eq!((again.extras, again.policy), (parts.extras, parts.policy));
+    }
+
+    #[test]
+    fn a_padded_true_grant_stays_off_when_the_update_omits_it() {
+        let mut base = ClientParts::new(false);
+        base.metadata.insert(
+            "grant_types".into(),
+            json!(["authorization_code", "refresh_token"]),
+        );
+        base.extras.insert(
+            "attributes".into(),
+            json!({
+                "oidc.ciba.grant.enabled": " true ",
+                "oauth2.device.authorization.grant.enabled": " true ",
+                "standard.token.exchange.enabled": " TRUE ",
+                "oauth2.jwt.authorization.grant.enabled": "true",
+                "acme.note": "keep",
+            }),
+        );
+        let parts = asked(json!({ "name": "Renamed" }), base).unwrap();
+        assert_eq!(parts.metadata["client_name"], "Renamed");
+        assert_eq!(
+            parts.metadata["grant_types"],
+            json!(["authorization_code", "refresh_token"])
+        );
+        assert_eq!(parts.extras["attributes"], json!({ "acme.note": "keep" }));
+
+        // The Admin API still trims a value this request sends.
+        let turned = asked(
+            json!({ "attributes": { "oidc.ciba.grant.enabled": " true " } }),
+            parts,
+        )
+        .unwrap();
+        let grants = turned.metadata["grant_types"].as_array().unwrap();
+        assert!(
+            grants
+                .iter()
+                .any(|grant| grant == "urn:openid:params:grant-type:ciba"),
+            "an Admin value of padded true still registers CIBA"
+        );
+        assert!(
+            !grants
+                .iter()
+                .any(|grant| grant == "urn:ietf:params:oauth:grant-type:device_code"),
+            "the device grant stays off"
+        );
     }
 
     #[test]

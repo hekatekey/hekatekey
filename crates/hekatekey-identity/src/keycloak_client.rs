@@ -274,6 +274,24 @@ fn put(metadata: &mut Map<String, Value>, member: &str, value: Option<Value>) {
     };
 }
 
+/// A grant switch that is off in `metadata` while `value` is the word true
+/// after trimming.
+///
+/// The four grant attributes live in `grant_types`. A realm file leaves a
+/// padded word off, because `Boolean.parseBoolean` does not trim. Keeping
+/// that word beside the client makes the next Admin update trim it and
+/// register the grant. `false` and `yes` are not this shape. A value the
+/// request itself sends is applied later, and the Admin API still trims it.
+pub fn stray_grant_switch(name: &str, value: &Value, metadata: &Map<String, Value>) -> bool {
+    let Some((_, grant)) = GRANTS.iter().find(|(attr, _)| *attr == name) else {
+        return false;
+    };
+    let on = strings(metadata.get("grant_types")).contains(grant);
+    !on && value
+        .as_str()
+        .is_some_and(|raw| raw.trim().eq_ignore_ascii_case("true"))
+}
+
 /// Add or remove `grant` in the metadata's grant types.
 pub fn set_grant(metadata: &mut Map<String, Value>, grant: &str, on: bool) {
     let mut grants = strings(metadata.get("grant_types"));
