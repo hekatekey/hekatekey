@@ -393,10 +393,13 @@ pub fn realm_without_effect(body: &Map<String, Value>) -> Vec<String> {
     out.extend(members("smtpServer", smtp_server::without_effect));
     let given = body.get("attributes").and_then(Value::as_object);
     for name in given.into_iter().flat_map(Map::keys) {
-        // A field written as an attribute, or a security header.
+        // A field written as an attribute, a security header, or a
+        // per-action lifespan other than the reset link the user asks for.
         let field = REALM_KNOWN.contains(&name.as_str())
             || REALM_INERT.iter().any(|(field, _)| field == name)
-            || name.starts_with("_browser_header.");
+            || name.starts_with("_browser_header.")
+            || (name.starts_with(USER_ACTION_LIFESPAN_PREFIX)
+                && name != RESET_CREDENTIALS_LIFESPAN);
         if field {
             out.push(format!("attributes.{name}"));
         }
@@ -505,6 +508,43 @@ fn accepted_frontend_url(raw: &str) -> bool {
         return false;
     }
     matches!(url::Url::parse(raw), Ok(url) if url.query().is_none())
+}
+
+const USER_ACTION_LIFESPAN_PREFIX: &str = "actionTokenGeneratedByUserLifespan.";
+
+/// Realm attribute for the password-reset link the user asks for.
+const RESET_CREDENTIALS_LIFESPAN: &str = "actionTokenGeneratedByUserLifespan.reset-credentials";
+
+const RESET_CREDENTIALS_LIFESPAN_RULE: &str =
+    "attributes.actionTokenGeneratedByUserLifespan.reset-credentials: an integer from 60 to 86400";
+
+/// How many seconds `actionTokenGeneratedByUserLifespan.reset-credentials`
+/// says the reset link the user asks for lasts. Absent, null, or blank is
+/// none, so the user lifespan applies. A non-string, or a value outside
+/// 60 to 86400, is refused.
+pub fn reset_credentials_lifespan(
+    attributes: Option<&Map<String, Value>>,
+) -> Result<Option<i64>, &'static str> {
+    let Some(value) = attributes.and_then(|given| given.get(RESET_CREDENTIALS_LIFESPAN)) else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = value.as_str() else {
+        return Err(RESET_CREDENTIALS_LIFESPAN_RULE);
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let Ok(seconds) = text.parse::<i64>() else {
+        return Err(RESET_CREDENTIALS_LIFESPAN_RULE);
+    };
+    if !(60..=86_400).contains(&seconds) {
+        return Err(RESET_CREDENTIALS_LIFESPAN_RULE);
+    }
+    Ok(Some(seconds))
 }
 
 // ── lifetimes ────────────────────────────────────────────────────────────
@@ -850,6 +890,28 @@ mod tests {
                 "registrationAllowed",
             ]
         );
+        let override_lifespan = object(json!({
+            "attributes": {
+                "note": "ours",
+                "actionTokenGeneratedByUserLifespan.reset-credentials": "120",
+                "actionTokenGeneratedByUserLifespan.verify-email": "90",
+            }
+        }));
+        assert_eq!(
+            realm_without_effect(&override_lifespan),
+            ["attributes.actionTokenGeneratedByUserLifespan.verify-email"]
+        );
+        let mut given = Map::new();
+        given.insert(RESET_CREDENTIALS_LIFESPAN.to_string(), json!("120"));
+        assert_eq!(reset_credentials_lifespan(Some(&given)).unwrap(), Some(120));
+        given.insert(RESET_CREDENTIALS_LIFESPAN.to_string(), json!("  "));
+        assert_eq!(reset_credentials_lifespan(Some(&given)).unwrap(), None);
+        given.insert(RESET_CREDENTIALS_LIFESPAN.to_string(), json!(""));
+        assert_eq!(reset_credentials_lifespan(Some(&given)).unwrap(), None);
+        given.insert(RESET_CREDENTIALS_LIFESPAN.to_string(), json!("30"));
+        assert!(reset_credentials_lifespan(Some(&given)).is_err());
+        given.insert(RESET_CREDENTIALS_LIFESPAN.to_string(), json!(120));
+        assert!(reset_credentials_lifespan(Some(&given)).is_err());
         assert!(realm_refused(&object(json!({ "privateKey": "x" }))).is_some());
         assert!(realm_refused(&object(json!({ "privateKey": null }))).is_none());
     }

@@ -771,6 +771,9 @@ fn check_fields(body: &Map<String, Value>) -> KcResult<()> {
     if let Err(reason) = keycloak_realm::frontend_url(attributes) {
         return Err(KcError::bad_request(reason));
     }
+    if let Err(reason) = keycloak_realm::reset_credentials_lifespan(attributes) {
+        return Err(KcError::bad_request(reason));
+    }
     match keycloak_realm::realm_refused(body) {
         Some(reason) => Err(KcError::bad_request(reason)),
         None => Ok(()),

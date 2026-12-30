@@ -259,24 +259,47 @@ async fn may_reset(
 
 /// How long a reset link `user_id` asks for is good: `org_id`'s own, or the
 /// shortest among the account's organizations when none is named.
+/// `actionTokenGeneratedByUserLifespan.reset-credentials`, when it is an
+/// integer from 60 to 86400, replaces that organization's user lifespan.
 async fn link_ttl(
     auth: &HekatekeyState,
     org_id: Option<Uuid>,
     user_id: Uuid,
 ) -> Result<Duration, ApiError> {
     if let Some(org_id) = org_id {
-        return Ok(auth.org_settings(org_id).await?.user_link_ttl);
+        return user_reset_ttl(auth, org_id).await;
     }
     let mut shortest: Option<Duration> = None;
     for organization in super::routes::active_organizations(auth, user_id).await? {
-        let settings = auth.org_settings(organization.organization_id).await?;
-        let ttl = settings.user_link_ttl;
+        let ttl = user_reset_ttl(auth, organization.organization_id).await?;
         shortest = Some(shortest.map_or(ttl, |shortest| shortest.min(ttl)));
     }
     match shortest {
         Some(ttl) => Ok(ttl),
         None => Ok(auth.global_settings().await?.user_link_ttl),
     }
+}
+
+/// The reset link `org_id` gives a user who asks: the per-action override,
+/// or the user lifespan when that attribute is absent, blank, or not an
+/// integer in range.
+async fn user_reset_ttl(auth: &HekatekeyState, org_id: Uuid) -> Result<Duration, ApiError> {
+    let settings = auth.org_settings(org_id).await?;
+    let document = auth
+        .keycloak()
+        .realm_document(org_id)
+        .await
+        .map_err(|e| internal_error("password reset: reading the realm", e))?;
+    let attributes = document
+        .get("attributes")
+        .and_then(serde_json::Value::as_object);
+    let lasting = hekatekey_identity::keycloak_realm::reset_credentials_lifespan(attributes)
+        .ok()
+        .flatten();
+    Ok(match lasting {
+        Some(seconds) => Duration::seconds(seconds),
+        None => settings.user_link_ttl,
+    })
 }
 
 /// What became of a request for a reset link. Whoever asked for their own
