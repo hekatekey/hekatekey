@@ -335,8 +335,9 @@ fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Load the browser session when it is active, belongs to `realm.org_id`, and
-/// the user is an active member of `realm.org_id`.
+/// Load the browser session when it is active, belongs to `realm.org_id`, the
+/// user is an active member of `realm.org_id`, and no required actions block
+/// access to the Account Console.
 async fn active_realm_session(
     state: &HekatekeyState,
     realm: &Realm,
@@ -357,33 +358,73 @@ async fn active_realm_session(
         Err(e) if e.status() == StatusCode::NOT_FOUND => None,
         Err(e) => return Err(e),
     };
-    Ok(member.map(|_| session))
+    let Some(_) = member else {
+        return Ok(None);
+    };
+    if has_blocking_account_demands(state, realm.org_id, session.user_id, &session.amr).await? {
+        return Ok(None);
+    }
+    Ok(Some(session))
 }
 
-/// Validate a local `return_to` path strictly under `/realms/{realm}/account`
-/// (rejects scheme, host, protocol-relative `//`, backslashes, and control
-/// characters — zero open redirect).
-fn safe_return_to(realm: &Realm, raw: Option<&str>) -> String {
-    let default = format!("/realms/{}/account", realm.name);
+/// Fail-closed check for pending required actions or unsatisfied mandatory MFA
+/// on `realm.org_id`.
+async fn has_blocking_account_demands(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+    amr: &[String],
+) -> Result<bool, ApiError> {
+    let demands = crate::auth::required_actions::demands(state, org_id, user_id, amr).await?;
+    if !demands.asked.is_empty() {
+        return Ok(true);
+    }
+    if super::admin::authentication_flows::mfa_required(state, org_id).await? {
+        let totp = state
+            .hardening
+            .mfa
+            .is_totp_enabled(user_id)
+            .await
+            .map_err(|e| crate::internal_error("reading MFA status", e))?;
+        let passkeys = state
+            .storage
+            .webauthn
+            .list_credentials_for_account(user_id)
+            .await
+            .map_err(|e| crate::internal_error("reading WebAuthn credentials", e))?;
+        if !totp && passkeys.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Validate a local `return_to` path against a strict allowlist of canonical
+/// Account Console routes (rejecting query strings, fragments, percent
+/// encoding, path traversal segments, backslashes, and control characters).
+fn safe_return_to(realm_name: &str, raw: Option<&str>) -> String {
+    let default = format!("/realms/{realm_name}/account");
     let Some(candidate) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return default;
     };
     if candidate.len() > MAX_RETURN_TO_LEN
-        || candidate.starts_with("//")
+        || candidate.contains('?')
+        || candidate.contains('#')
+        || candidate.contains('%')
         || candidate.contains('\\')
         || candidate.chars().any(char::is_control)
     {
         return default;
     }
-    let (path_only, _) = candidate.split_once('?').unwrap_or((candidate, ""));
-    let valid_prefix = path_only == default
-        || path_only
-            .strip_prefix(&default)
-            .is_some_and(|rest| rest.starts_with('/') && !rest.starts_with("/login"));
-    if valid_prefix {
-        candidate.to_string()
-    } else {
-        default
+    let Some(rest) = candidate.strip_prefix(&default) else {
+        return default;
+    };
+    match rest {
+        "" | "/" => default,
+        "/personal-info" | "/signing-in" | "/device-activity" | "/linked-accounts" => {
+            format!("{default}{rest}")
+        }
+        _ => default,
     }
 }
 
@@ -393,7 +434,7 @@ fn redirect_to_login(realm: &Realm, path: &str, query: &str) -> Response {
     } else {
         format!("/realms/{}/account{path}?{query}", realm.name)
     };
-    let return_to = safe_return_to(realm, Some(&raw_return));
+    let return_to = safe_return_to(&realm.name, Some(&raw_return));
     let target = crate::oauth::append_query(
         &format!("/realms/{}/account/login", realm.name),
         &[("return_to", return_to.as_str())],
@@ -486,7 +527,7 @@ async fn login_page(
     let return_param = form_urlencoded::parse(query.as_bytes())
         .find(|(k, _)| k == "return_to")
         .map(|(_, v)| v.into_owned());
-    let return_to = safe_return_to(realm, return_param.as_deref());
+    let return_to = safe_return_to(&realm.name, return_param.as_deref());
     let sign_in_with = sign_in_name::asked_for(state, Some(realm.org_id))
         .await
         .unwrap_or("username_or_email");
@@ -535,7 +576,7 @@ async fn login_submit(
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let params = Params::parse(&bytes);
-    let return_to = safe_return_to(realm, params.get("return_to").ok().flatten());
+    let return_to = safe_return_to(&realm.name, params.get("return_to").ok().flatten());
     let return_query = format!(
         "return_to={}",
         form_urlencoded::byte_serialize(return_to.as_bytes()).collect::<String>()
@@ -819,11 +860,11 @@ async fn login_submit(
             .await;
         }
     };
-    if must_change
-        || crate::auth::admin_routes::user_disabled(state, user.user_id)
-            .await
-            .unwrap_or(true)
-    {
+    let disabled = match crate::auth::admin_routes::user_disabled(state, user.user_id).await {
+        Ok(disabled) => disabled,
+        Err(e) => return e.into_response(),
+    };
+    if must_change || disabled {
         return login_page(
             state,
             realm,
@@ -835,10 +876,11 @@ async fn login_submit(
         )
         .await;
     }
-    let is_member = matches!(
-        account::member(state, realm.org_id, user.user_id).await,
-        Ok(record) if record.status == MemberStatus::Active
-    );
+    let is_member = match account::member(state, realm.org_id, user.user_id).await {
+        Ok(record) => record.status == MemberStatus::Active,
+        Err(e) if e.status() == StatusCode::NOT_FOUND => false,
+        Err(e) => return e.into_response(),
+    };
     if !is_member {
         return login_page(
             state,
@@ -853,7 +895,8 @@ async fn login_submit(
     }
 
     // If TOTP is enabled, require second-factor verification before starting a
-    // session. If WebAuthn passkeys are enrolled without TOTP, refuse
+    // session. If WebAuthn passkeys are enrolled without TOTP, or if the realm
+    // requires MFA and the user has no enrolled second factor, refuse
     // password-only sign-in here so a second factor can never be bypassed.
     let totp = match state.hardening.mfa.is_totp_enabled(user.user_id).await {
         Ok(enabled) => enabled,
@@ -868,7 +911,12 @@ async fn login_submit(
         Ok(creds) => !creds.is_empty(),
         Err(e) => return crate::internal_error("reading WebAuthn credentials", e).into_response(),
     };
-    if has_passkeys && !totp {
+    let mandatory_mfa =
+        match super::admin::authentication_flows::mfa_required(state, realm.org_id).await {
+            Ok(required) => required,
+            Err(e) => return e.into_response(),
+        };
+    if (has_passkeys && !totp) || (mandatory_mfa && !totp && !has_passkeys) {
         return login_page(
             state,
             realm,
@@ -965,6 +1013,22 @@ async fn finish_account_login(
     locale: Locale,
     return_query: &str,
 ) -> Response {
+    match has_blocking_account_demands(state, realm.org_id, user_id, &signed_in.amr).await {
+        Ok(true) => {
+            return login_page(
+                state,
+                realm,
+                headers,
+                locale,
+                return_query,
+                Some("login.error.account"),
+                None,
+            )
+            .await;
+        }
+        Ok(false) => {}
+        Err(e) => return e.into_response(),
+    }
     let started = match try_start_session(state, user_id, realm.org_id, client_ctx, signed_in).await
     {
         Ok(Some(session)) => session,
@@ -1384,10 +1448,11 @@ async fn post_change_password(
         )
         .await;
     }
-    if is_federated_session(state, session.session_id)
-        .await
-        .unwrap_or(true)
-    {
+    let federated = match is_federated_session(state, session.session_id).await {
+        Ok(f) => f,
+        Err(e) => return e.into_response(),
+    };
+    if federated {
         return render_console(
             state,
             realm,
@@ -1643,10 +1708,11 @@ async fn post_disable_totp(
         )
         .await;
     }
-    if is_federated_session(state, session.session_id)
-        .await
-        .unwrap_or(true)
-    {
+    let federated = match is_federated_session(state, session.session_id).await {
+        Ok(f) => f,
+        Err(e) => return e.into_response(),
+    };
+    if federated {
         return render_console(
             state,
             realm,
@@ -1661,15 +1727,20 @@ async fn post_disable_totp(
         )
         .await;
     }
-    let mandatory = super::admin::authentication_flows::mfa_required(state, realm.org_id)
-        .await
-        .unwrap_or(false);
-    let passkeys = state
+    let mandatory =
+        match super::admin::authentication_flows::mfa_required(state, realm.org_id).await {
+            Ok(required) => required,
+            Err(e) => return e.into_response(),
+        };
+    let passkeys = match state
         .storage
         .webauthn
         .list_credentials_for_account(session.user_id)
         .await
-        .unwrap_or_default();
+    {
+        Ok(list) => list,
+        Err(e) => return crate::internal_error("listing passkeys", e).into_response(),
+    };
     if mandatory && passkeys.is_empty() {
         return render_console(
             state,
@@ -1804,10 +1875,11 @@ async fn post_delete_passkey(
         )
         .await;
     }
-    if is_federated_session(state, session.session_id)
-        .await
-        .unwrap_or(true)
-    {
+    let federated = match is_federated_session(state, session.session_id).await {
+        Ok(f) => f,
+        Err(e) => return e.into_response(),
+    };
+    if federated {
         return render_console(
             state,
             realm,
@@ -1843,11 +1915,11 @@ async fn post_delete_passkey(
         .await;
     };
 
-    let has_password = state
-        .credentials
-        .get_password_hash(session.user_id)
-        .await
-        .is_ok();
+    let has_password = match state.credentials.get_password_hash(session.user_id).await {
+        Ok(_) => true,
+        Err(e) if e.is_not_found() => false,
+        Err(e) => return crate::internal_error("reading password status", e).into_response(),
+    };
     if has_password {
         let current = params
             .get("currentPassword")
@@ -1903,15 +1975,15 @@ async fn post_delete_passkey(
     }
 
     let other_passkeys = passkeys.len() > 1;
-    let mandatory = super::admin::authentication_flows::mfa_required(state, realm.org_id)
-        .await
-        .unwrap_or(false);
-    let totp = state
-        .hardening
-        .mfa
-        .is_totp_enabled(session.user_id)
-        .await
-        .unwrap_or(false);
+    let mandatory =
+        match super::admin::authentication_flows::mfa_required(state, realm.org_id).await {
+            Ok(required) => required,
+            Err(e) => return e.into_response(),
+        };
+    let totp = match state.hardening.mfa.is_totp_enabled(session.user_id).await {
+        Ok(enabled) => enabled,
+        Err(e) => return crate::internal_error("reading MFA status", e).into_response(),
+    };
     if mandatory && !totp && !other_passkeys {
         return render_console(
             state,
@@ -1928,16 +2000,21 @@ async fn post_delete_passkey(
         .await;
     }
     if !has_password && !other_passkeys {
-        let enabled_ids: HashSet<Uuid> = account::all_realm_providers(state, realm.org_id)
-            .await
-            .unwrap_or_default()
+        let providers = match account::all_realm_providers(state, realm.org_id).await {
+            Ok(list) => list,
+            Err(e) => return e.into_response(),
+        };
+        let enabled_ids: HashSet<Uuid> = providers
             .into_iter()
             .filter(|p| p.enabled)
             .map(|p| p.id)
             .collect();
-        let has_enabled_idp = account::user_federated_links(state, realm.org_id, session.user_id)
-            .await
-            .unwrap_or_default()
+        let links = match account::user_federated_links(state, realm.org_id, session.user_id).await
+        {
+            Ok(list) => list,
+            Err(e) => return e.into_response(),
+        };
+        let has_enabled_idp = links
             .into_iter()
             .any(|l| enabled_ids.contains(&l.provider_id));
         if !has_enabled_idp {
@@ -2320,4 +2397,62 @@ async fn post_logout(
         crate::oauth::see_other(&format!("/realms/{}/account/login", realm.name)),
         cookies,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_return_to_allows_only_canonical_console_routes() {
+        assert_eq!(safe_return_to("acme", None), "/realms/acme/account");
+        assert_eq!(
+            safe_return_to("acme", Some("/realms/acme/account")),
+            "/realms/acme/account"
+        );
+        assert_eq!(
+            safe_return_to("acme", Some("/realms/acme/account/")),
+            "/realms/acme/account"
+        );
+        assert_eq!(
+            safe_return_to("acme", Some("/realms/acme/account/personal-info")),
+            "/realms/acme/account/personal-info"
+        );
+        assert_eq!(
+            safe_return_to("acme", Some("/realms/acme/account/signing-in")),
+            "/realms/acme/account/signing-in"
+        );
+        assert_eq!(
+            safe_return_to("acme", Some("/realms/acme/account/device-activity")),
+            "/realms/acme/account/device-activity"
+        );
+        assert_eq!(
+            safe_return_to("acme", Some("/realms/acme/account/linked-accounts")),
+            "/realms/acme/account/linked-accounts"
+        );
+    }
+
+    #[test]
+    fn safe_return_to_rejects_traversal_encoding_and_query_strings() {
+        for bad in [
+            "https://evil.example/phish",
+            "//evil.example/phish",
+            "/realms/acme/account/../protocol/openid-connect/auth?client_id=x",
+            "/realms/acme/account/../protocol/openid-connect/auth",
+            "/realms/acme/account/%2e%2e/protocol/openid-connect/auth",
+            "/realms/acme/account/personal-info%2f..%2f..%2fprotocol/openid-connect/auth",
+            "/realms/acme/account/personal-info?evil=1",
+            "/realms/acme/account/personal-info#frag",
+            "/realms/acme/account/login",
+            "/realms/acme/account/unknown",
+            "/realms/other/account/personal-info",
+            "/realms/acme/account\\..\\protocol",
+        ] {
+            assert_eq!(
+                safe_return_to("acme", Some(bad)),
+                "/realms/acme/account",
+                "rejected candidate must fall back to /realms/acme/account: {bad}"
+            );
+        }
+    }
 }

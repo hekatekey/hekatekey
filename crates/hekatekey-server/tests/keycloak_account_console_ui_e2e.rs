@@ -688,3 +688,381 @@ async fn account_console_linked_accounts_unlinks_and_blocks_removing_sole_method
 
     world.done().await;
 }
+
+async fn admin_with_token(
+    world: &World,
+    admin_token: &str,
+    method: Method,
+    path: &str,
+    body: Value,
+) -> (u16, String) {
+    let http = reqwest::Client::new();
+    let resp = http
+        .request(method, world.app.url(&format!("/admin/realms/acme{path}")))
+        .bearer_auth(admin_token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap();
+    (status, text)
+}
+
+async fn set_browser_execution_requirement(
+    world: &World,
+    admin_token: &str,
+    provider_id: &str,
+    requirement: &str,
+) {
+    let (status, text) = admin_with_token(
+        world,
+        admin_token,
+        Method::GET,
+        "/authentication/flows/browser/executions",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200, "{text}");
+    let list: Value = serde_json::from_str(&text).unwrap();
+    let mut execution = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["providerId"] == provider_id)
+        .unwrap_or_else(|| panic!("missing browser execution {provider_id}"))
+        .clone();
+    execution["requirement"] = json!(requirement);
+    let (status, text) = admin_with_token(
+        world,
+        admin_token,
+        Method::PUT,
+        "/authentication/flows/browser/executions",
+        execution,
+    )
+    .await;
+    assert_eq!(status, 204, "{text}");
+}
+
+fn has_session_cookie(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|cookie| cookie.starts_with("hekatekey_session="))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_console_return_to_rejects_traversal_percent_encoding_and_query_params() {
+    let Some(world) = world("kc_p0_account_return_to").await else {
+        return;
+    };
+    create_member(&world, "ada", "ada@example.com", "Ada", "Lovelace", true).await;
+
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Unauthenticated request with arbitrary query string drops the query on redirect.
+    let unauth_query = http
+        .get(world.app.url("/realms/acme/account/personal-info?evil=1"))
+        .header("accept", "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_query.status(), 303);
+    let unauth_loc = unauth_query.headers()["location"].to_str().unwrap();
+    assert!(
+        !unauth_loc.contains("evil=1"),
+        "free-form query must not survive redirect: {unauth_loc}"
+    );
+    assert_eq!(
+        unauth_loc,
+        "/realms/acme/account/login?return_to=%2Frealms%2Facme%2Faccount"
+    );
+
+    let payloads = [
+        "/realms/acme/account/../protocol/openid-connect/auth?client_id=x",
+        "/realms/acme/account/%2e%2e/protocol/openid-connect/auth",
+        "/realms/acme/account/personal-info?evil=1",
+    ];
+
+    for payload in payloads {
+        let browser = Browser::new(&world.app);
+        let encoded: String = form_urlencoded::byte_serialize(payload.as_bytes()).collect();
+        let login_page = browser
+            .get(&format!("/realms/acme/account/login?return_to={encoded}"))
+            .await;
+        assert_eq!(login_page.status, 200);
+        assert_eq!(
+            login_page.attr("input[name=return_to]", "value").as_deref(),
+            Some("/realms/acme/account"),
+            "GET login must neutralize unsafe return_to: {payload}"
+        );
+
+        let csrf = login_page.attr("input[name=csrf]", "value").unwrap();
+        let posted = browser
+            .post_form(
+                "/realms/acme/account/login",
+                &[
+                    ("csrf".into(), csrf),
+                    ("return_to".into(), payload.into()),
+                    ("email".into(), "ada@example.com".into()),
+                    ("password".into(), PASSWORD.into()),
+                ],
+            )
+            .await;
+        assert_eq!(posted.status, 303, "{}", posted.body);
+        let loc = posted.headers["location"].to_str().unwrap();
+        assert_eq!(
+            loc, "/realms/acme/account",
+            "POST login must fall back to canonical /realms/acme/account for {payload}"
+        );
+        assert!(!loc.contains(".."));
+        assert!(!loc.contains("%2e"));
+        assert!(!loc.contains('?'));
+    }
+
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_console_login_blocks_mandatory_mfa_unverified_email_and_required_actions() {
+    let Some(world) = world("kc_p0_account_login_demands").await else {
+        return;
+    };
+
+    // Mint an admin token before toggling realm-wide verifyEmail / mandatory MFA.
+    let token_resp: Value = world
+        .owner
+        .api
+        .post(world.app.url("/auth/token"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let admin_token = token_resp["access_token"].as_str().unwrap().to_string();
+
+    // 1. Realm verifyEmail=true with emailVerified=false blocks login without session cookie.
+    let unverified = world
+        .admin(
+            Method::POST,
+            "/users",
+            json!({
+                "username": "unverified",
+                "email": "unverified@example.com",
+                "firstName": "Un",
+                "lastName": "Verified",
+                "enabled": true,
+                "emailVerified": false,
+                "credentials": [{ "type": "password", "value": PASSWORD }],
+            }),
+        )
+        .await;
+    assert_eq!(unverified.status, 201, "{}", unverified.text);
+    let (status, text) = admin_with_token(
+        &world,
+        &admin_token,
+        Method::PUT,
+        "",
+        json!({ "verifyEmail": true }),
+    )
+    .await;
+    assert_eq!(status, 204, "{text}");
+
+    let browser_verify = Browser::new(&world.app);
+    let page = browser_verify.get("/realms/acme/account/login").await;
+    let csrf = page.attr("input[name=csrf]", "value").unwrap();
+    let refused_verify = browser_verify
+        .post_form(
+            "/realms/acme/account/login",
+            &[
+                ("csrf".into(), csrf),
+                ("return_to".into(), "/realms/acme/account".into()),
+                ("email".into(), "unverified@example.com".into()),
+                ("password".into(), PASSWORD.into()),
+            ],
+        )
+        .await;
+    assert_eq!(refused_verify.status, 400, "{}", refused_verify.body);
+    assert!(
+        !has_session_cookie(&refused_verify.headers),
+        "refused verifyEmail login must never set a session cookie"
+    );
+    assert_eq!(browser_verify.get("/realms/acme/account").await.status, 303);
+
+    let (status, text) = admin_with_token(
+        &world,
+        &admin_token,
+        Method::PUT,
+        "",
+        json!({ "verifyEmail": false }),
+    )
+    .await;
+    assert_eq!(status, 204, "{text}");
+
+    // 2. Pending required actions (UPDATE_PASSWORD and CONFIGURE_TOTP) block login
+    //    AND fail closed on an existing Account Console session.
+    let req_user_id = create_member(
+        &world,
+        "reqact",
+        "reqact@example.com",
+        "Req",
+        "Action",
+        true,
+    )
+    .await;
+
+    for action in ["UPDATE_PASSWORD", "CONFIGURE_TOTP"] {
+        let put = world
+            .admin(
+                Method::PUT,
+                &format!("/users/{req_user_id}"),
+                json!({
+                    "username": "reqact",
+                    "email": "reqact@example.com",
+                    "firstName": "Req",
+                    "lastName": "Action",
+                    "enabled": true,
+                    "emailVerified": true,
+                    "requiredActions": [action],
+                }),
+            )
+            .await;
+        assert_eq!(put.status, 204, "{}", put.text);
+
+        let browser_req = Browser::new(&world.app);
+        let page = browser_req.get("/realms/acme/account/login").await;
+        let csrf = page.attr("input[name=csrf]", "value").unwrap();
+        let refused_req = browser_req
+            .post_form(
+                "/realms/acme/account/login",
+                &[
+                    ("csrf".into(), csrf),
+                    ("return_to".into(), "/realms/acme/account".into()),
+                    ("email".into(), "reqact@example.com".into()),
+                    ("password".into(), PASSWORD.into()),
+                ],
+            )
+            .await;
+        assert_eq!(
+            refused_req.status, 400,
+            "pending {action} must block login: {}",
+            refused_req.body
+        );
+        assert!(
+            !has_session_cookie(&refused_req.headers),
+            "pending {action} must never set a session cookie"
+        );
+        assert_eq!(browser_req.get("/realms/acme/account").await.status, 303);
+    }
+
+    // Clear required actions, sign in cleanly, then demand UPDATE_PASSWORD:
+    // existing console session must fail closed (redirect to login).
+    let cleared = world
+        .admin(
+            Method::PUT,
+            &format!("/users/{req_user_id}"),
+            json!({
+                "username": "reqact",
+                "email": "reqact@example.com",
+                "firstName": "Req",
+                "lastName": "Action",
+                "enabled": true,
+                "emailVerified": true,
+                "requiredActions": [],
+            }),
+        )
+        .await;
+    assert_eq!(cleared.status, 204, "{}", cleared.text);
+
+    let active_browser = Browser::new(&world.app);
+    sign_in_realm_browser(&world, &active_browser, "reqact@example.com", PASSWORD).await;
+    assert_eq!(active_browser.get("/realms/acme/account").await.status, 200);
+
+    let demanded_later = world
+        .admin(
+            Method::PUT,
+            &format!("/users/{req_user_id}"),
+            json!({
+                "username": "reqact",
+                "email": "reqact@example.com",
+                "firstName": "Req",
+                "lastName": "Action",
+                "enabled": true,
+                "emailVerified": true,
+                "requiredActions": ["UPDATE_PASSWORD"],
+            }),
+        )
+        .await;
+    assert_eq!(demanded_later.status, 204, "{}", demanded_later.text);
+    assert_eq!(
+        active_browser.get("/realms/acme/account").await.status,
+        303,
+        "existing console session must fail closed once required action is demanded"
+    );
+
+    // 3. Mandatory MFA (auth-otp-form or webauthn-authenticator REQUIRED) with
+    //    no enrolled factor blocks both new logins and existing password-only sessions.
+    create_member(&world, "nomfa", "nomfa@example.com", "No", "Mfa", true).await;
+    let existing_nomfa = Browser::new(&world.app);
+    sign_in_realm_browser(&world, &existing_nomfa, "nomfa@example.com", PASSWORD).await;
+    assert_eq!(existing_nomfa.get("/realms/acme/account").await.status, 200);
+
+    set_browser_execution_requirement(&world, &admin_token, "auth-otp-form", "REQUIRED").await;
+
+    // Existing password-only session must fail closed now that MFA is mandatory.
+    assert_eq!(existing_nomfa.get("/realms/acme/account").await.status, 303);
+
+    let browser_otp = Browser::new(&world.app);
+    let page = browser_otp.get("/realms/acme/account/login").await;
+    let csrf = page.attr("input[name=csrf]", "value").unwrap();
+    let refused = browser_otp
+        .post_form(
+            "/realms/acme/account/login",
+            &[
+                ("csrf".into(), csrf),
+                ("return_to".into(), "/realms/acme/account".into()),
+                ("email".into(), "nomfa@example.com".into()),
+                ("password".into(), PASSWORD.into()),
+            ],
+        )
+        .await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert!(
+        !has_session_cookie(&refused.headers),
+        "refused mandatory-MFA login must never set a session cookie"
+    );
+    assert_eq!(browser_otp.get("/realms/acme/account").await.status, 303);
+
+    // Also verify webauthn-authenticator REQUIRED blocks password-only login without a factor.
+    set_browser_execution_requirement(&world, &admin_token, "auth-otp-form", "ALTERNATIVE").await;
+    set_browser_execution_requirement(&world, &admin_token, "webauthn-authenticator", "REQUIRED")
+        .await;
+
+    let browser_wa = Browser::new(&world.app);
+    let page = browser_wa.get("/realms/acme/account/login").await;
+    let csrf = page.attr("input[name=csrf]", "value").unwrap();
+    let refused_wa = browser_wa
+        .post_form(
+            "/realms/acme/account/login",
+            &[
+                ("csrf".into(), csrf),
+                ("return_to".into(), "/realms/acme/account".into()),
+                ("email".into(), "nomfa@example.com".into()),
+                ("password".into(), PASSWORD.into()),
+            ],
+        )
+        .await;
+    assert_eq!(refused_wa.status, 400, "{}", refused_wa.body);
+    assert!(
+        !has_session_cookie(&refused_wa.headers),
+        "refused webauthn-required login must never set a session cookie"
+    );
+    assert_eq!(browser_wa.get("/realms/acme/account").await.status, 303);
+
+    world.done().await;
+}
