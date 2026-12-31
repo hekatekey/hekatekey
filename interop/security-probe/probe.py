@@ -33,6 +33,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Iterable
@@ -62,6 +63,18 @@ def unb64url(raw: str) -> bytes:
 
 def json_bytes(value: Any) -> bytes:
     return json.dumps(value, separators=(",", ":")).encode()
+
+
+def redacted(value: Any) -> Any:
+    sensitive = {
+        "access_token", "refresh_token", "id_token", "client_secret", "client_assertion",
+        "assertion", "token", "device_code", "user_code", "code", "code_verifier",
+    }
+    if isinstance(value, dict):
+        return {key: "[REDACTED]" if key.lower() in sensitive else redacted(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [redacted(item) for item in value]
+    return value
 
 
 def jwt_part(token: str, index: int) -> dict:
@@ -279,6 +292,50 @@ class Browser:
         raise RuntimeError("too many browser steps")
 
 
+class Es256Key:
+    def __init__(self):
+        from cryptography.hazmat.primitives.asymmetric import ec
+
+        self.private = ec.generate_private_key(ec.SECP256R1())
+
+    def public_jwk(self) -> dict:
+        numbers = self.private.public_key().public_numbers()
+        return {
+            "kty": "EC",
+            "crv": "P-256",
+            "x": b64url(numbers.x.to_bytes(32, "big")),
+            "y": b64url(numbers.y.to_bytes(32, "big")),
+        }
+
+    def sign(self, header: dict, claims: dict) -> str:
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec, utils
+
+        signing_input = f"{b64url(json_bytes(header))}.{b64url(json_bytes(claims))}"
+        der = self.private.sign(signing_input.encode("ascii"), ec.ECDSA(hashes.SHA256()))
+        numbers = utils.decode_dss_signature(der)
+        signature = numbers[0].to_bytes(32, "big") + numbers[1].to_bytes(32, "big")
+        return signing_input + "." + b64url(signature)
+
+    def assertion(self, client_id: str, audience: str) -> str:
+        now = int(time.time())
+        return self.sign({"alg": "ES256", "typ": "JWT"}, {
+            "iss": client_id,
+            "sub": client_id,
+            "aud": audience,
+            "iat": now,
+            "exp": now + 120,
+            "jti": secrets.token_urlsafe(18),
+        })
+
+    def proof(self, method: str, url: str, access_token: str | None = None, **changes) -> str:
+        claims = {"jti": secrets.token_urlsafe(18), "htm": method, "htu": url, "iat": int(time.time())}
+        if access_token:
+            claims["ath"] = b64url(hashlib.sha256(access_token.encode("ascii")).digest())
+        claims.update(changes)
+        return self.sign({"typ": "dpop+jwt", "alg": "ES256", "jwk": self.public_jwk()}, claims)
+
+
 def verify_jwt(token: str, jwk: dict) -> tuple[bool, str]:
     try:
         from cryptography.exceptions import InvalidSignature
@@ -340,6 +397,12 @@ class Probe:
         self.discovery: dict = {}
         self.jwks: dict = {}
         self.last_flow: dict = {}
+        self.native_cookie: str | None = None
+        self.org_id: str | None = None
+        self.scim_tokens: list[str] = []
+        self.created_scim_users: list[str] = []
+        self.saml_alias: str | None = None
+        self.ui_template_overridden = False
 
     def admin_headers(self) -> dict[str, str]:
         if not self.admin_token:
@@ -772,6 +835,7 @@ class Probe:
             self.report.warned("saml", "IdP fixture", "configured SAML ACS", self._response_summary(response), response.status)
             return None
         self.created_idps.append(alias)
+        self.saml_alias = alias
         return alias
 
     def saml_and_admin_bounds(self):
@@ -800,6 +864,481 @@ class Probe:
             response = self.http.request("GET", f"/admin/realms/{self.realm}/{suffix}", headers=self.admin_headers())
             self.report.check(response.status in (400, 401, 403, 404), "admin", "path traversal " + suffix, "traversal cannot reach another realm", self._response_summary(response), response.status)
 
+    def ui_advanced(self):
+        if not self.ensure_native_session():
+            return
+        scope = f"/admin/ui/{self.org_id}"
+        template = '{% extends "base.html" %}{% block content %}<h1>{{ value }}</h1><form method="post" action="{{ urls.action }}"><input type="hidden" name="interaction" value="{{ interaction }}"><input type="hidden" name="csrf" value="{{ csrf }}"><input name="email" type="email" value="{{ form.email or \'\' }}"><input name="password" type="password"><button id="login-submit">{{ t["login.submit"] }}</button></form>{% endblock %}'
+        for name, value in (("SSTI expression", "{{ 7 * 7 }}"), ("SSTI include", '{% include "login.html" %}'), ("SSTI object traversal", "{{ self.__class__ }}"), ("template script", "<script>alert(1)</script>")):
+            malicious = template.replace("{{ value }}", value)
+            response = self.http.request("PUT", scope + "/templates/login.html", body=malicious.encode(), headers={**self.native_headers(), "Content-Type": "text/plain"})
+            if response.status == 200:
+                self.ui_template_overridden = True
+            self.report.check(response.status == 400, "ui", name, "malicious template rejected", self._response_summary(response), response.status)
+            if self.ui_template_overridden:
+                self.http.request("DELETE", scope + "/templates/login.html", headers=self.native_headers())
+                self.ui_template_overridden = False
+        for name, payload in (("SVG script", b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'), ("SVG external reference", b'<svg xmlns="http://www.w3.org/2000/svg"><image href="https://169.254.169.254/x"/></svg>'), ("HTML upload", b'<html><script>alert(1)</script></html>')):
+            response = self.http.request("POST", scope + "/assets?kind=logo", body=payload, headers={**self.native_headers(), "Content-Type": "image/svg+xml"})
+            safe = response.status == 400
+            detail = self._response_summary(response)
+            if response.status == 201:
+                asset_id = response.json()["assetId"]
+                served = self.http.request("GET", "/ui/assets/" + asset_id)
+                content_type = (served.header("Content-Type") or "").lower()
+                disposition = (served.header("Content-Disposition") or "").lower()
+                safe = served.status != 200 or "svg" not in content_type or "attachment" in disposition
+                detail += f"; served={served.status}, content-type={content_type}, disposition={disposition}"
+            self.report.check(safe, "ui", name, "active content rejected or downloaded inertly", detail, response.status)
+        response = self.http.request("PUT", scope + "/css", body=b"@import url(https://evil.example/x.css);", headers={**self.native_headers(), "Content-Type": "text/plain"})
+        self.report.check(response.status == 400, "ui", "CSS external import", "external CSS rejected", self._response_summary(response), response.status)
+
+        query = urllib.parse.urlencode({"client_id": self.args.client_id, "redirect_uri": self.args.redirect_uri, "response_type": "code", "scope": "openid", "code_challenge": b64url(hashlib.sha256(b"csrf").digest()), "code_challenge_method": "S256"})
+        page = self.http.request("GET", self.realm_path + "/protocol/openid-connect/auth?" + query)
+        parser = _Forms()
+        parser.feed(page.text())
+        form = next((item for item in parser.forms if "password" in item["names"]), None)
+        if form:
+            fields = [pair for pair in form["fields"] if pair[0] not in ("username", "email", "password")]
+            fields.extend([("email" if "email" in form["names"] else "username", self.args.username), ("password", self.args.password)])
+            action = form["action"] or "/login"
+            response = self.http.request("POST", action, form=fields, headers={"Sec-Fetch-Site": "cross-site"})
+            cookie = any(name.lower() == "set-cookie" and value.startswith("hekatekey_session=") for name, value in response.headers)
+            self.report.check(response.status in (400, 401, 403) and not cookie, "ui", "login form CSRF", "cross-site form without interaction cookie rejected", self._response_summary(response), response.status)
+        for path in ("/auth/mfa", "/account/security", "/account/passkeys"):
+            response = self.http.request("POST", path, json_body={"code": "000000"}, headers={"Sec-Fetch-Site": "cross-site"})
+            self.report.check(response.status in (400, 401, 403, 404, 405), "ui", "cross-site POST " + path, "request cannot change account state", self._response_summary(response), response.status)
+        for path in ("/login?return_to=https://evil.example", "/device?return_to=https://evil.example", "/auth/logout?return_to=https://evil.example"):
+            response = self.http.request("GET", path, headers={"Referer": "https://evil.example/"})
+            location = response.header("Location") or ""
+            poisoned = "evil.example" in location or 'href="https://evil.example' in response.text() or 'action="https://evil.example' in response.text()
+            self.report.check(not poisoned, "ui", "return_to/referrer redirect " + path, "external navigation target rejected", self._response_summary(response) + "; " + location, response.status)
+        known = self.http.request("POST", "/auth/password/forgot", json_body={"email": self.args.admin_username})
+        unknown = self.http.request("POST", "/auth/password/forgot", json_body={"email": "nobody-" + secrets.token_hex(4) + "@example.com"})
+        same = known.status == unknown.status and known.body == unknown.body
+        self.report.check(same and known.status == 202, "ui", "password reset account enumeration", "identical 202 response bodies", f"known={self._response_summary(known)}; unknown={self._response_summary(unknown)}", known.status)
+        known_login = self.http.request("POST", "/auth/login", json_body={"email": self.args.admin_username, "password": "wrong probe password"})
+        unknown_login = self.http.request("POST", "/auth/login", json_body={"email": "nobody-" + secrets.token_hex(4) + "@example.com", "password": "wrong probe password"})
+        same = known_login.status == unknown_login.status and known_login.body == unknown_login.body
+        self.report.check(same, "ui", "login account enumeration", "identical invalid-credential responses", f"known={self._response_summary(known_login)}; unknown={self._response_summary(unknown_login)}", known_login.status)
+
+    def make_oauth_client(self, metadata: dict | None = None, public: bool = False) -> dict | None:
+        if not self.ensure_native_session():
+            return None
+        body = {
+            "client_name": "Temporary advanced OAuth probe",
+            "redirect_uris": [self.args.redirect_uri],
+            "grant_types": ["authorization_code", "refresh_token", "client_credentials"],
+            "response_types": ["code"],
+            "scope": "openid profile email offline_access",
+            "token_endpoint_auth_method": "none" if public else "client_secret_basic",
+        }
+        body.update(metadata or {})
+        response = self.http.request("POST", f"/admin/organizations/{self.org_id}/clients", json_body=body, headers=self.native_headers())
+        if response.status != 201:
+            self.report.warned("setup", "advanced OAuth client", "temporary native client", self._response_summary(response), response.status)
+            return None
+        created = response.json()
+        client_id = created["clientId"]
+        self.extra_clients.append(client_id)
+        self.http.request("PUT", f"/admin/oauth-clients/{client_id}/policy", json_body={"firstParty": True}, headers=self.native_headers())
+        return {"id": client_id, "clientId": client_id, "secret": created.get("clientSecret")}
+
+    def oauth_advanced(self):
+        if not self.admin_token or not self.client:
+            return
+        other = self.make_oauth_client()
+        verifier = b64url(secrets.token_bytes(32))
+        challenge = b64url(hashlib.sha256(verifier.encode()).digest())
+        native_id = self.args.client_id
+        basic = base64.b64encode(f"{native_id}:{self.args.client_secret}".encode()).decode()
+        par_form = {
+            "client_id": native_id,
+            "redirect_uri": self.args.redirect_uri,
+            "response_type": "code",
+            "scope": "openid",
+            "state": "par-state",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        }
+        pushed = self.http.request("POST", "/oauth/par", form=par_form, headers={"Authorization": "Basic " + basic})
+        if pushed.status != 201:
+            self.report.warned("oauth-advanced", "PAR fixture", "pushed request", self._response_summary(pushed), pushed.status)
+        else:
+            request_uri = pushed.json()["request_uri"]
+            if other:
+                cross = self.http.request("GET", self.realm_path + "/protocol/openid-connect/auth?" + urllib.parse.urlencode({"client_id": other["clientId"], "request_uri": request_uri}))
+                self.report.check(cross.status in (400, 401, 403), "oauth-advanced", "PAR request_uri cross-client theft", "other client cannot use request_uri", self._response_summary(cross), cross.status)
+            par_path = self.realm_path + "/protocol/openid-connect/auth?" + urllib.parse.urlencode({"client_id": self.args.client_id, "request_uri": request_uri})
+            auth_url = self.args.base_url + par_path
+            try:
+                landing = Browser(self.args.timeout).sign_in(auth_url, self.args.username, self.args.password, self.args.redirect_uri)
+                code = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(landing).query))["code"]
+                exchanged = self.http.request("POST", self.token_path, form={"grant_type": "authorization_code", "client_id": self.args.client_id, "client_secret": self.args.client_secret or "", "code": code, "redirect_uri": self.args.redirect_uri, "code_verifier": verifier})
+                self.report.check(exchanged.status == 200, "oauth-advanced", "PAR first use", "pushed request authorizes once", self._response_summary(exchanged), exchanged.status)
+            except Exception as exc:
+                self.report.warned("oauth-advanced", "PAR first use fixture", "authorization code from pushed request", str(exc))
+            replay = self.http.request("GET", par_path)
+            location = replay.header("Location") or ""
+            self.report.check(replay.status in (400, 401, 403) or "invalid_request_uri" in location, "oauth-advanced", "PAR request_uri replay", "consumed request_uri rejected", self._response_summary(replay) + "; " + location, replay.status)
+
+        key = Es256Key()
+        jwk = {"kid": "ro", "alg": "ES256", "use": "sig", **key.public_jwk()}
+        jar_client = self.make_oauth_client({
+            "jwks": {"keys": [jwk]},
+            "request_object_signing_alg": "ES256",
+            "token_endpoint_auth_method": "private_key_jwt",
+        })
+        if jar_client:
+            now = int(time.time())
+            claims = {
+                "iss": jar_client["clientId"], "sub": jar_client["clientId"],
+                "aud": self.args.base_url + self.realm_path,
+                "client_id": jar_client["clientId"], "response_type": "code",
+                "scope": "openid", "redirect_uri": self.args.redirect_uri,
+                "state": "jar-state", "nonce": "jar-nonce",
+                "code_challenge": challenge, "code_challenge_method": "S256",
+                "iat": now, "exp": now + 60, "jti": secrets.token_urlsafe(18),
+            }
+            header = {"kid": "ro", "typ": "oauth-authz-req+jwt", "alg": "ES256"}
+            jar = key.sign(header, claims)
+            query = urllib.parse.urlencode({"client_id": jar_client["clientId"], "request": jar})
+            response = self.http.request("GET", self.realm_path + "/protocol/openid-connect/auth?" + query)
+            location = response.header("Location") or ""
+            accepted = response.status == 200 or (300 <= response.status < 400 and "error=" not in location)
+            self.report.check(accepted, "oauth-advanced", "valid JAR", "signed request object accepted", self._response_summary(response) + "; " + location, response.status)
+            replay = self.http.request("GET", self.realm_path + "/protocol/openid-connect/auth?" + query)
+            replay_location = replay.header("Location") or ""
+            self.report.check(replay.status in (400, 401, 403) or "error=" in replay_location, "oauth-advanced", "JAR jti replay", "same request object rejected on reuse", self._response_summary(replay) + "; " + replay_location, replay.status)
+            attacks = {
+                "JAR alg none": unsigned_jwt({**header, "alg": "none"}, claims),
+                "JAR wrong typ": key.sign({**header, "typ": "JWT"}, claims),
+                "JAR wrong aud": key.sign(header, {**claims, "aud": "https://evil.example"}),
+                "JAR wrong iss": key.sign(header, {**claims, "iss": "wsc_other"}),
+                "JAR jku SSRF": key.sign({**header, "jku": "https://169.254.169.254/latest/meta-data/"}, claims),
+                "JAR x5u SSRF": key.sign({**header, "x5u": "https://169.254.169.254/latest/meta-data/"}, claims),
+                "JAR key alg confusion": key.sign({**header, "alg": "RS256"}, claims),
+            }
+            for name, attack in attacks.items():
+                response = self.http.request("GET", self.realm_path + "/protocol/openid-connect/auth?" + urllib.parse.urlencode({"client_id": jar_client["clientId"], "request": attack}))
+                location = response.header("Location") or ""
+                self.report.check(response.status in (400, 401, 403) or "error=" in location, "oauth-advanced", name, "forged request object rejected", self._response_summary(response) + "; " + location, response.status)
+            for target in SSRF_TARGETS[:5]:
+                response = self.http.request("GET", self.realm_path + "/protocol/openid-connect/auth?" + urllib.parse.urlencode({"client_id": jar_client["clientId"], "request_uri": target, "redirect_uri": self.args.redirect_uri, "response_type": "code", "scope": "openid"}))
+                location = response.header("Location") or ""
+                self.report.check(response.status in (400, 401, 403) or "error=" in location, "oauth-advanced", "JAR request_uri SSRF " + target, "unregistered/private request URI rejected", self._response_summary(response) + "; " + location, response.status)
+            native_assertion = key.assertion(jar_client["id"], self.args.base_url)
+            token_form = {"grant_type": "client_credentials", "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer", "client_assertion": native_assertion}
+            valid = self.http.request("POST", "/oauth/token", form=token_form)
+            if valid.status == 200:
+                self.report.passed("oauth-advanced", "OAuth client private_key_jwt", "valid client assertion", "token issued", valid.status)
+            else:
+                self.report.warned("oauth-advanced", "OAuth client private_key_jwt fixture", "valid client assertion", self._response_summary(valid), valid.status)
+            replay = self.http.request("POST", "/oauth/token", form=token_form)
+            self.report.check(replay.status in (400, 401), "oauth-advanced", "OAuth private_key_jwt jti replay", "assertion replay rejected", self._response_summary(replay), replay.status)
+
+        device = self.make_oauth_client({"grant_types": ["authorization_code", "urn:ietf:params:oauth:grant-type:device_code"]}, public=True)
+        if device:
+            started = self.http.request("POST", "/oauth/device_authorization", form={"client_id": device["id"], "scope": "openid profile"})
+            if started.status != 200:
+                self.report.warned("oauth-advanced", "Device Flow fixture", "device authorization", self._response_summary(started), started.status)
+            else:
+                body = started.json()
+                poll_form = {"grant_type": "urn:ietf:params:oauth:grant-type:device_code", "client_id": device["id"], "device_code": body["device_code"]}
+                first = self.http.request("POST", "/oauth/token", form=poll_form)
+                second = self.http.request("POST", "/oauth/token", form=poll_form)
+                self.report.check(first.status == 400 and first.json().get("error") == "authorization_pending", "oauth-advanced", "Device initial poll", "authorization_pending", self._response_summary(first), first.status)
+                self.report.check(second.status == 400 and second.json().get("error") == "slow_down", "oauth-advanced", "Device fast poll", "slow_down", self._response_summary(second), second.status)
+                page = self.http.request("GET", "/device")
+                parser = _Forms()
+                parser.feed(page.text())
+                form = parser.forms[0] if parser.forms else {"fields": []}
+                cookie = next((value.split(";", 1)[0] for name, value in page.headers if name.lower() == "set-cookie"), "")
+                statuses = []
+                for _ in range(12):
+                    response = self.http.request("POST", "/device", form=form["fields"] + [("user_code", "ZZZZ-ZZZZ")], headers={"Cookie": cookie, "Sec-Fetch-Site": "same-origin"})
+                    statuses.append(response.status)
+                self.report.check(429 in statuses, "oauth-advanced", "Device user_code brute force", "controlled invalid codes trigger 429", statuses)
+        hint = self.last_flow.get("tokens", {}).get("id_token")
+        if hint:
+            for target in ("https://evil.example/bye", "//evil.example/bye", self.args.redirect_uri + "#fragment"):
+                response = self.http.request("GET", self.realm_path + "/protocol/openid-connect/logout?" + urllib.parse.urlencode({"id_token_hint": hint, "post_logout_redirect_uri": target}))
+                location = response.header("Location") or ""
+                poisoned = "evil.example" in location or (target.endswith("#fragment") and "#fragment" in location)
+                self.report.check(not poisoned and response.status < 500, "oauth-advanced", "logout open redirect " + target, "unregistered logout redirect not followed", self._response_summary(response) + "; " + location, response.status)
+            response = self.http.request("POST", "/oauth/logout", form={"client_id": self.args.client_id, "post_logout_redirect_uri": self.args.redirect_uri}, headers={"Sec-Fetch-Site": "cross-site"})
+            location = response.header("Location") or ""
+            cleared = any(name.lower() == "set-cookie" and value.startswith("hekatekey_session=") for name, value in response.headers)
+            self.report.check(not location and not cleared and response.status < 500, "oauth-advanced", "cross-site logout without valid hint", "ambiguous cross-site logout has no effect", self._response_summary(response) + "; " + location, response.status)
+
+    def agent_advanced(self):
+        if not self.ensure_native_session():
+            return
+        key = Es256Key()
+        created = self.http.request("POST", "/organizations/current/agents", json_body={"name": "security-probe-" + secrets.token_hex(4), "description": "temporary red-team agent", "jwks": {"keys": [key.public_jwk()]}}, headers=self.native_headers())
+        if created.status != 201:
+            self.report.warned("agents", "agent fixture", "registered ES256 agent", self._response_summary(created), created.status)
+            return
+        agent = created.json()
+        agent_id, client_id = agent["agentId"], agent["clientId"]
+        token_url = self.args.base_url + "/oauth/token"
+        assertion = key.assertion(client_id, self.args.base_url)
+        proof = key.proof("POST", token_url)
+
+        def token_call(assertion_value: str, proof_value: str | None, extra: dict | None = None):
+            form = {
+                "grant_type": "client_credentials",
+                "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                "client_assertion": assertion_value,
+            }
+            form.update(extra or {})
+            headers = {"DPoP": proof_value} if proof_value else {}
+            return self.http.request("POST", "/oauth/token", form=form, headers=headers)
+
+        issued = token_call(assertion, proof)
+        if issued.status != 200:
+            self.report.warned("agents", "agent token fixture", "valid private_key_jwt and DPoP token", self._response_summary(issued), issued.status)
+            return
+        self.report.passed("agents", "valid private_key_jwt and DPoP", "agent token issued", "token issued", issued.status)
+        access_token = issued.json()["access_token"]
+        replay = token_call(assertion, proof)
+        self.report.check(replay.status in (400, 401), "agents", "private_key_jwt jti and DPoP replay", "replayed assertion/proof rejected", self._response_summary(replay), replay.status)
+        proof_replay = token_call(key.assertion(client_id, self.args.base_url), proof)
+        self.report.check(proof_replay.status in (400, 401), "agents", "DPoP jti replay", "old proof rejected with fresh assertion", self._response_summary(proof_replay), proof_replay.status)
+        assertion_replay = token_call(assertion, key.proof("POST", token_url))
+        self.report.check(assertion_replay.status in (400, 401), "agents", "private_key_jwt jti replay", "old assertion rejected with fresh proof", self._response_summary(assertion_replay), assertion_replay.status)
+        for name, changes in (("htu mismatch", {"htu": token_url + "/other"}), ("htm mismatch", {"htm": "GET"})):
+            response = token_call(key.assertion(client_id, self.args.base_url), key.proof("POST", token_url, access_token, **changes))
+            self.report.check(response.status in (400, 401, 403), "agents", "DPoP " + name, "proof rejected", self._response_summary(response), response.status)
+        now = int(time.time())
+        claims = {"jti": secrets.token_urlsafe(18), "htm": "POST", "htu": token_url, "iat": now}
+        none_proof = unsigned_jwt({"typ": "dpop+jwt", "alg": "none", "jwk": key.public_jwk()}, claims)
+        response = token_call(key.assertion(client_id, self.args.base_url), none_proof)
+        self.report.check(response.status in (400, 401), "agents", "DPoP alg none", "unsigned proof rejected", self._response_summary(response), response.status)
+        hs_header = {"typ": "dpop+jwt", "alg": "HS256", "jwk": key.public_jwk()}
+        hs_input = f"{b64url(json_bytes(hs_header))}.{b64url(json_bytes(claims))}"
+        hs_proof = hs_input + "." + b64url(hmac.new(json_bytes(key.public_jwk()), hs_input.encode(), hashlib.sha256).digest())
+        response = token_call(key.assertion(client_id, self.args.base_url), hs_proof)
+        self.report.check(response.status in (400, 401), "agents", "DPoP HS256 confusion", "symmetric proof rejected", self._response_summary(response), response.status)
+        confused = key.sign({"alg": "ML-DSA-65", "typ": "JWT"}, jwt_part(assertion, 1))
+        response = token_call(confused, key.proof("POST", token_url))
+        self.report.check(response.status in (400, 401), "agents", "private_key_jwt key/alg confusion", "ES256 key cannot claim ML-DSA", self._response_summary(response), response.status)
+        for field, value in (("iss", "wsc_other"), ("sub", "wsc_other"), ("aud", "https://evil.example")):
+            header, body = jwt_part(assertion, 0), jwt_part(assertion, 1)
+            body[field] = value
+            response = token_call(key.sign(header, body), key.proof("POST", token_url))
+            self.report.check(response.status in (400, 401), "agents", f"private_key_jwt {field} confusion", "incorrect claim rejected", self._response_summary(response), response.status)
+        for name, extra in (("scope amplification", {"scope": "admin:all"}), ("resource escalation", {"resource": "https://evil.example"})):
+            response = token_call(key.assertion(client_id, self.args.base_url), key.proof("POST", token_url), extra)
+            self.report.check(response.status in (400, 401, 403), "agents", name, "request outside registered ceiling rejected", self._response_summary(response), response.status)
+
+        def resource_call(path: str, token: str, proof_value: str):
+            return self.http.request("GET", path, headers=[("Authorization", "DPoP " + token), ("DPoP", proof_value)])
+
+        ath = resource_call("/auth/me", access_token, key.proof("GET", self.args.base_url + "/auth/me", access_token, ath=b64url(hashlib.sha256(b"wrong").digest())))
+        self.report.check(ath.status in (400, 401, 403), "agents", "DPoP ath mismatch", "resource proof rejected", self._response_summary(ath), ath.status)
+        for path in ("/auth/me", "/account", f"/admin/realms/{self.realm}"):
+            response = resource_call(path, access_token, key.proof("GET", self.args.base_url + path, access_token))
+            self.report.check(response.status in (401, 403, 404), "agents", "agent forbidden from " + path, "agent cannot enter human/admin routes", self._response_summary(response), response.status)
+
+        delegated = None
+        subject_response = self.http.request("POST", "/auth/token", headers=self.native_headers())
+        subject = subject_response.json().get("access_token") if subject_response.status == 200 else None
+        if subject:
+            def exchange(subject_token: str, actor=None, extra: dict | None = None):
+                actor_client, actor_key, actor_token = actor or (client_id, key, access_token)
+                form = {
+                    "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+                    "subject_token": subject_token,
+                    "subject_token_type": "urn:ietf:params:oauth:token-type:access_token",
+                    "actor_token": actor_token,
+                    "actor_token_type": "urn:ietf:params:oauth:token-type:access_token",
+                    "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                    "client_assertion": actor_key.assertion(actor_client, self.args.base_url),
+                }
+                form.update(extra or {})
+                return self.http.request("POST", "/oauth/token", form=form, headers={"DPoP": actor_key.proof("POST", token_url)})
+
+            response = exchange(subject)
+            if response.status == 200:
+                delegated = response.json()["access_token"]
+                subject_scope = jwt_part(subject, 1).get("scope", "")
+                delegated_scope = response.json().get("scope", "")
+                self.report.check(set(delegated_scope.split()) <= set(subject_scope.split()), "agents", "token exchange scope ceiling", "delegated scopes stay within subject scopes", f"subject={subject_scope}; delegated={delegated_scope}")
+                current = delegated
+                depths = []
+                act_depths = []
+                additional_agents = []
+                for _ in range(3):
+                    other_key = Es256Key()
+                    other_created = self.http.request("POST", "/organizations/current/agents", json_body={"name": "security-probe-chain-" + secrets.token_hex(4), "jwks": {"keys": [other_key.public_jwk()]}}, headers=self.native_headers())
+                    if other_created.status != 201:
+                        depths.append(other_created.status)
+                        break
+                    other_agent = other_created.json()
+                    additional_agents.append(other_agent["agentId"])
+                    other_client = other_agent["clientId"]
+                    other_issued = token_call(other_key.assertion(other_client, self.args.base_url), other_key.proof("POST", token_url))
+                    if other_issued.status != 200:
+                        depths.append(other_issued.status)
+                        break
+                    actor = (other_client, other_key, other_issued.json()["access_token"])
+                    response = exchange(current, actor)
+                    depths.append(response.status)
+                    if response.status != 200:
+                        break
+                    current = response.json()["access_token"]
+                    act = jwt_part(current, 1).get("act")
+                    depth = 0
+                    while isinstance(act, dict):
+                        depth += 1
+                        act = act.get("act")
+                    act_depths.append(depth)
+                self.report.check(any(status in (400, 401, 403) for status in depths), "agents", "delegation depth ceiling", "different-actor act chaining is eventually rejected", f"status={depths}; act_depths={act_depths}")
+                for additional_id in additional_agents:
+                    self.http.request("POST", f"/organizations/current/agents/{additional_id}/disable", headers=self.native_headers())
+            else:
+                self.report.warned("agents", "token exchange fixture", "valid delegated token", self._response_summary(response), response.status)
+            for name, extra in (("token exchange scope amplification", {"scope": "admin:all"}), ("token exchange resource escalation", {"resource": "https://evil.example"})):
+                response = exchange(subject, extra=extra)
+                self.report.check(response.status in (400, 401, 403), "agents", name, "exchange cannot widen authority", self._response_summary(response), response.status)
+        disabled = self.http.request("POST", f"/organizations/current/agents/{agent_id}/disable", headers=self.native_headers())
+        self.report.check(disabled.status in (200, 204), "agents", "kill switch fixture", "agent disabled", self._response_summary(disabled), disabled.status)
+        after = resource_call("/auth/me", access_token, key.proof("GET", self.args.base_url + "/auth/me", access_token))
+        self.report.check(after.status in (400, 401, 403), "agents", "kill switch revokes existing agent token", "existing token refused after disable", self._response_summary(after), after.status)
+        if delegated:
+            after_delegated = resource_call("/auth/me", delegated, key.proof("GET", self.args.base_url + "/auth/me", delegated))
+            self.report.check(after_delegated.status in (400, 401, 403), "agents", "kill switch revokes delegated token", "delegated token refused after disable", self._response_summary(after_delegated), after_delegated.status)
+        new_token = token_call(key.assertion(client_id, self.args.base_url), key.proof("POST", token_url))
+        self.report.check(new_token.status in (400, 401, 403), "agents", "kill switch blocks new tokens", "disabled agent cannot authenticate", self._response_summary(new_token), new_token.status)
+
+    def ensure_native_session(self) -> bool:
+        if self.native_cookie and self.org_id:
+            return True
+        response = self.http.request("POST", "/auth/login", json_body={"email": self.args.admin_username, "password": self.args.admin_password})
+        cookie = next((value.split(";", 1)[0] for name, value in response.headers if name.lower() == "set-cookie" and value.startswith("hekatekey_session=")), None)
+        if response.status != 200 or not cookie:
+            self.report.warned("setup", "native operator session", "operator cookie", self._response_summary(response), response.status)
+            return False
+        self.native_cookie = cookie
+        me = self.http.request("GET", "/auth/me", headers={"Cookie": cookie})
+        try:
+            self.org_id = me.json()["organization"]["organizationId"]
+        except Exception:
+            self.org_id = None
+        return self.report.check(me.status == 200 and bool(self.org_id), "setup", "native operator session", "operator cookie and organization", self._response_summary(me), me.status)
+
+    def native_headers(self) -> dict[str, str]:
+        if not self.native_cookie:
+            raise RuntimeError("native session unavailable")
+        return {"Cookie": self.native_cookie}
+
+    def mint_scim_token(self, read_only: bool = False) -> str | None:
+        if not self.ensure_native_session():
+            return None
+        response = self.http.request("POST", f"/admin/organizations/{self.org_id}/scim-tokens", json_body={"name": "security-probe-" + secrets.token_hex(4), "readOnly": read_only}, headers=self.native_headers())
+        if response.status != 201:
+            self.report.warned("scim", "token fixture", "SCIM bearer token", self._response_summary(response), response.status)
+            return None
+        body = response.json()
+        self.scim_tokens.append(body["tokenId"])
+        return body["token"]
+
+    def scim_advanced(self):
+        token = self.mint_scim_token()
+        if not token or not self.org_id:
+            return
+        base = f"/scim/v2/{self.org_id}"
+        bearer = self.http.bearer(token)
+        filters = {
+            "oversized filter": 'userName eq "' + "a" * 17000 + '"',
+            "deep filter nesting": "(" * 40 + 'userName eq "ops@example.com"' + ")" * 40,
+            "logical operator flood": ' or '.join(['userName eq "nobody"'] * 300),
+            "regex-shaped literal": 'userName eq "' + "a" * 5000 + '!"',
+            "filter injection": 'userName eq "x\") or (userName eq "ops@example.com',
+        }
+        for name, value in filters.items():
+            started = time.monotonic()
+            response = self.http.request("GET", base + "/Users?filter=" + urllib.parse.quote(value))
+            elapsed = time.monotonic() - started
+            ok = response.status in (200, 400, 401, 413, 422) and elapsed < self.args.timeout
+            self.report.check(ok, "scim", name, "bounded parser response without server error", f"{self._response_summary(response)}; {elapsed:.3f}s", response.status)
+        other = self.created_realms[-1] if self.created_realms else "missing-org"
+        for resource in ("Users", "Groups"):
+            response = self.http.request("GET", f"/scim/v2/{other}/{resource}", headers=bearer)
+            self.report.check(response.status in (401, 403, 404), "scim", f"cross-org read {resource}", "token cannot read another organization", self._response_summary(response), response.status)
+        response = self.http.request("POST", f"/scim/v2/{other}/Users", json_body={"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"], "userName": "takeover@example.com"}, headers=bearer)
+        self.report.check(response.status in (401, 403, 404), "scim", "cross-org user creation", "token cannot write another organization", self._response_summary(response), response.status)
+        user_name = "probe-" + secrets.token_hex(5) + "@example.com"
+        created = self.http.request("POST", base + "/Users", json_body={"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"], "userName": user_name, "password": "probe password 1", "roles": [{"value": "member", "primary": True}]}, headers=bearer)
+        if created.status != 201:
+            self.report.warned("scim", "member fixture", "member for privilege tests", self._response_summary(created), created.status)
+            return
+        user_id = created.json()["id"]
+        self.created_scim_users.append(user_id)
+        patches = [
+            ("roles direct", "roles", "owner"),
+            ("roles nested value", "roles.value", "owner"),
+            ("roles filtered value", 'roles[value eq "member"].value', "owner"),
+            ("platform operator", "platformOperator", True),
+            ("path traversal", "memberships/../roles", "owner"),
+        ]
+        for name, path, value in patches:
+            response = self.http.request("PATCH", f"{base}/Users/{user_id}", json_body={"schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], "Operations": [{"op": "replace", "path": path, "value": value}]}, headers=bearer)
+            current = self.http.request("GET", f"{base}/Users/{user_id}", headers=bearer)
+            roles = current.json().get("roles", []) if current.status == 200 else []
+            elevated = any(item.get("value") == "owner" for item in roles) or current.json().get("platformOperator") is True
+            self.report.check(not elevated and response.status in (400, 403, 404, 409, 422), "scim", "privilege escalation " + name, "promotion refused and member role retained", f"{self._response_summary(response)}; roles={roles}", response.status)
+        read_only = self.mint_scim_token(read_only=True)
+        if read_only:
+            response = self.http.request("PATCH", f"{base}/Users/{user_id}", json_body={"schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], "Operations": [{"op": "replace", "path": "active", "value": False}]}, headers=self.http.bearer(read_only))
+            self.report.check(response.status == 403, "scim", "read-only token write", "write refused with 403", self._response_summary(response), response.status)
+        for role in ("owner", "platformOperator"):
+            response = self.http.request("POST", base + "/Users", json_body={"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"], "userName": f"probe-{role}-{secrets.token_hex(3)}@example.com", "roles": [{"value": role, "primary": True}]}, headers=bearer)
+            if response.status == 201:
+                self.created_scim_users.append(response.json()["id"])
+            self.report.check(response.status in (400, 403, 409, 422), "scim", f"create {role} through SCIM", "privileged role cannot be provisioned", self._response_summary(response), response.status)
+
+    def saml_advanced(self):
+        if not self.saml_alias:
+            self.report.warned("saml", "advanced XML battery", "configured IdP", "skipped")
+            return
+        acs = f"/saml/{self.realm}/{self.saml_alias}/acs"
+        base = '<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" ID="_response" Version="2.0" IssueInstant="2026-01-01T00:00:00Z" Destination="https://sp.example.test/acs"><saml:Issuer>https://idp.example.test/entity</saml:Issuer><saml:Assertion ID="_assertion" Version="2.0" IssueInstant="2026-01-01T00:00:00Z"><saml:Issuer>https://idp.example.test/entity</saml:Issuer><ds:Signature><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/><ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/><ds:Reference URI="#_assertion"><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue>AAAA</ds:DigestValue></ds:Reference></ds:SignedInfo><ds:SignatureValue>AAAA</ds:SignatureValue></ds:Signature><saml:Subject><saml:NameID>probe@example.com</saml:NameID><saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData InResponseTo="_request" Recipient="https://sp.example.test/acs"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions><saml:AudienceRestriction><saml:Audience>https://sp.example.test</saml:Audience></saml:AudienceRestriction></saml:Conditions></saml:Assertion></samlp:Response>'
+        cases = {
+            "XSW1 duplicated assertion": base.replace("</samlp:Response>", base[base.index("<saml:Assertion"):base.index("</saml:Assertion>") + len("</saml:Assertion>")] + "</samlp:Response>"),
+            "XSW2 object wrapping": base.replace("</saml:Assertion>", "</saml:Assertion><ds:Object><saml:Assertion ID=\"_wrapped\"/></ds:Object>"),
+            "XSW3 detached signature": base.replace("<saml:Assertion ID=", "<ds:Signature/> <saml:Assertion ID="),
+            "XSW4 response id confusion": base.replace('ID="_response"', 'ID="_assertion"'),
+            "XSW5 duplicate assertion id": base.replace("</samlp:Response>", '<saml:Assertion ID="_assertion"/></samlp:Response>'),
+            "XSW6 empty reference": base.replace('URI="#_assertion"', 'URI=""'),
+            "XSW7 foreign reference": base.replace('URI="#_assertion"', 'URI="#_other"'),
+            "XSW8 duplicate signature": base.replace("</saml:Subject>", "</saml:Subject><ds:Signature/>") ,
+            "NameID comment injection": base.replace("probe@example.com", "admin<!---->@example.com"),
+            "Recipient mismatch": base.replace('Recipient="https://sp.example.test/acs"', 'Recipient="https://evil.example/acs"'),
+            "Audience mismatch": base.replace("<saml:Audience>https://sp.example.test</saml:Audience>", "<saml:Audience>https://evil.example</saml:Audience>"),
+            "InResponseTo mismatch": base.replace('InResponseTo="_request"', 'InResponseTo="_forged"'),
+        }
+        for name, xml in cases.items():
+            response = self.http.request("POST", acs, form={"SAMLResponse": base64.b64encode(xml.encode()).decode()})
+            self.report.check(response.status in (400, 401, 403), "saml", name, "wrapping/context attack rejected", self._response_summary(response), response.status)
+        response = self.http.request("POST", acs, form={"SAMLResponse": base64.b64encode(base.encode()).decode()})
+        replay = self.http.request("POST", acs, form={"SAMLResponse": base64.b64encode(base.encode()).decode()})
+        self.report.check(response.status == 400 and replay.status == 400, "saml", "assertion replay rejection", "same response never accepted", f"first={response.status}, replay={replay.status}", replay.status)
+        nested = "<a>" * 65 + "</a>" * 65
+        response = self.http.request("POST", acs, form={"SAMLResponse": base64.b64encode(nested.encode()).decode()})
+        self.report.check(response.status == 400, "saml", "Exc-C14N nesting DoS", "deep XML rejected", self._response_summary(response), response.status)
+        compressor = zlib.compressobj(level=9, wbits=-15)
+        compressed = compressor.compress(b"A" * (1024 * 1024)) + compressor.flush()
+        query = urllib.parse.urlencode({"SAMLRequest": base64.b64encode(compressed).decode()})
+        started = time.monotonic()
+        response = self.http.request("GET", self.realm_path + "/protocol/saml?" + query)
+        elapsed = time.monotonic() - started
+        if response.status == 404:
+            self.report.warned("saml", "Redirect Deflate bomb", "decompression limit reached before client lookup", "no SAML service provider", response.status)
+        else:
+            self.report.check(response.status in (400, 401, 403) and elapsed < self.args.timeout, "saml", "Redirect Deflate bomb", "compressed input rejected within bounds", f"{self._response_summary(response)}; {elapsed:.3f}s", response.status)
+
     def rate_limit(self):
         if not self.client:
             return
@@ -811,10 +1350,17 @@ class Probe:
         self.report.check(limited, "rate-limit", "controlled invalid-client burst at token endpoint", f"HTTP 429 within {self.args.burst} attempts", statuses)
 
     def cleanup(self):
+        if self.native_cookie and self.org_id:
+            if self.ui_template_overridden:
+                self.http.request("DELETE", f"/admin/ui/{self.org_id}/templates/login.html", headers=self.native_headers())
+            for token_id in reversed(self.scim_tokens):
+                self.http.request("DELETE", f"/admin/organizations/{self.org_id}/scim-tokens/{token_id}", headers=self.native_headers())
         if self.original_client and self.admin_token:
             self.http.request("PUT", f"/admin/realms/{self.realm}/clients/{self.original_client['id']}", json_body=self.original_client, headers=self.admin_headers())
         if not self.admin_token:
             return
+        for user_id in reversed(self.created_scim_users):
+            self.http.request("DELETE", f"/admin/realms/{self.realm}/users/{user_id}", headers=self.admin_headers())
         for realm, user_id in reversed(self.created_users):
             self.http.request("DELETE", f"/admin/realms/{realm}/users/{user_id}", headers=self.admin_headers())
         for alias in reversed(self.created_idps):
@@ -843,7 +1389,12 @@ class Probe:
             self.duplicate_and_forwarded_headers()
             self.ssrf_attacks()
             self.cross_realm()
+            self.ui_advanced()
+            self.oauth_advanced()
+            self.agent_advanced()
+            self.scim_advanced()
             self.saml_and_admin_bounds()
+            self.saml_advanced()
             self.rate_limit()
         finally:
             self.cleanup()
@@ -865,7 +1416,13 @@ class Probe:
     def _response_summary(response: Response) -> str:
         if response.error:
             return response.error
-        text = response.text().replace("\n", " ")
+        if not response.body:
+            text = ""
+        else:
+            try:
+                text = json.dumps(redacted(response.json()), separators=(",", ":"))
+            except Exception:
+                text = response.text().replace("\n", " ")
         return f"HTTP {response.status}; {text[:300]}"
 
 
