@@ -6216,6 +6216,97 @@
         ]
       }
     },
+    "/login/broker-verify-link": {
+      "get": {
+        "tags": [
+          "oauth"
+        ],
+        "summary": "First broker login: display the email account-link confirmation page\n(`idp-email-verification` / `IdpVerifyAccountLink`).",
+        "operationId": "verify_link_page",
+        "parameters": [
+          {
+            "name": "token",
+            "in": "query",
+            "description": "The signed single-use account-link verification token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Confirmation page",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid, expired, or ineligible token",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      },
+      "post": {
+        "tags": [
+          "oauth"
+        ],
+        "summary": "First broker login: atomically consume an `IdpVerifyAccountLink` action\ntoken, link the external identity (replacing any prior link when confirmed),\nand establish the federated session.",
+        "operationId": "verify_link_submit",
+        "requestBody": {
+          "description": "token, optional confirm_override",
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Account linked and federated session established",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "303": {
+            "description": "Resumes the active OAuth interaction with the linked federated session"
+          },
+          "400": {
+            "description": "Invalid, expired, replayed, or unconfirmed override token",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
     "/login/mfa": {
       "get": {
         "tags": [

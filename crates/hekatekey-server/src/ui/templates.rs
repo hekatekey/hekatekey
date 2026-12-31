@@ -88,6 +88,10 @@ pub const BUILT_IN: &[(&str, &str)] = &[
         "broker_confirm_link.html",
         include_str!("../../templates/broker_confirm_link.html"),
     ),
+    (
+        "broker_verify_link.html",
+        include_str!("../../templates/broker_verify_link.html"),
+    ),
     ("account.html", include_str!("../../templates/account.html")),
     (
         "account_login.html",
@@ -143,6 +147,8 @@ pub enum Page {
     BrokerReview,
     /// First broker login: confirm linking to an existing local account.
     BrokerConfirmLink,
+    /// First broker login: confirm account link from signed email action token.
+    BrokerVerifyLink,
     /// Hosted Keycloak-compatible Account Console.
     Account,
     /// Direct sign-in form for the hosted Account Console.
@@ -184,6 +190,7 @@ impl Page {
             Page::UpdateEmail => "update_email.html",
             Page::BrokerReview => "broker_review.html",
             Page::BrokerConfirmLink => "broker_confirm_link.html",
+            Page::BrokerVerifyLink => "broker_verify_link.html",
             Page::Account => "account.html",
             Page::AccountLogin => "account_login.html",
         }
@@ -210,6 +217,7 @@ impl Page {
             Page::UpdateEmail => "update_email",
             Page::BrokerReview => "broker_review",
             Page::BrokerConfirmLink => "broker_confirm_link",
+            Page::BrokerVerifyLink => "broker_verify_link",
             Page::Account => "account",
             Page::AccountLogin => "account_login",
         }
@@ -243,6 +251,7 @@ impl PageTemplates {
                 | Page::UpdateEmail
                 | Page::BrokerReview
                 | Page::BrokerConfirmLink
+                | Page::BrokerVerifyLink
                 | Page::Account
                 | Page::AccountLogin
         );
@@ -430,6 +439,7 @@ pub fn fixture_context(page: Page) -> Value {
         Page::Register => json!({
             "form": {"username": "ada", "error": null},
             "email_as_username": false,
+            "password_required": true,
         }),
         Page::Mfa => json!({"form": {"error": null}, "totp": true}),
         Page::Organization => json!({
@@ -514,8 +524,20 @@ pub fn fixture_context(page: Page) -> Value {
             "broker": {
                 "provider_name": "Corp IdP",
                 "email": "ada@fixture.example",
+                "has_password": true,
+                "override_link": false,
+                "email_verification_available": true,
                 "requires_totp": false,
                 "webauthn": null,
+            },
+        }),
+        Page::BrokerVerifyLink => json!({
+            "broker_verify": {
+                "token": "t",
+                "provider_name": "Corp IdP",
+                "email": "ada@fixture.example",
+                "override_link": false,
+                "completed": false,
             },
         }),
         Page::Account => json!({
@@ -608,6 +630,10 @@ pub fn contract(page: Page) -> &'static [&'static str] {
             "button#broker-review-submit",
         ],
         Page::BrokerConfirmLink => &["input[name=password]", "button#broker-confirm-link-submit"],
+        Page::BrokerVerifyLink => &[
+            "#broker-verify-link-heading",
+            "button#broker-verify-link-submit",
+        ],
         Page::Account => &["#nav-personal-info", "#personal-info-submit"],
         Page::AccountLogin => &["#account-login-form", "button#account-login-submit"],
     }

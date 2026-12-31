@@ -25,6 +25,7 @@
     <label class="ws-label" for="lastName">{{ t["register.last_name"] }}</label>
     <input class="ws-input" id="lastName" name="lastName" type="text" autocomplete="family-name" maxlength="320">
   </div>
+  {% if password_required is not defined or password_required %}
   <div class="ws-field">
     <label class="ws-label" for="password">{{ t["register.password"] }}</label>
     <input class="ws-input" id="password" name="password" type="password" autocomplete="new-password" required>
@@ -33,6 +34,7 @@
     <label class="ws-label" for="password-confirm">{{ t["register.password_confirm"] }}</label>
     <input class="ws-input" id="password-confirm" name="password-confirm" type="password" autocomplete="new-password" required>
   </div>
+  {% endif %}
   <button class="ws-button" id="register-submit" type="submit">{{ t["register.submit"] }}</button>
 </form>
 <p class="ws-note"><a id="register-sign-in" href="{{ urls.restart }}">{{ t["register.sign_in"] }}</a></p>

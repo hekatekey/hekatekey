@@ -1,0 +1,26 @@
+{% extends "base_builtin.html" %}
+{% block title %}{{ t["broker.confirm_link.title"] }}{% endblock %}
+{% block content %}
+{% if broker_verify.completed %}
+<h1 class="ws-title" id="broker-verify-link-success">Account linked</h1>
+<p class="ws-subtitle">Your account <strong>{{ broker_verify.email }}</strong> is now linked with <strong>{{ broker_verify.provider_name }}</strong>.</p>
+{% else %}
+<h1 class="ws-title" id="broker-verify-link-heading">{{ t["broker.confirm_link.heading"] }}</h1>
+<p class="ws-subtitle">Confirm linking <strong>{{ broker_verify.email }}</strong> with <strong>{{ broker_verify.provider_name }}</strong>.</p>
+{% if broker_verify.override_link %}
+<div class="ws-alert" role="alert" id="broker-override-link-warning">This account is already linked to a different identity on {{ broker_verify.provider_name }}. Continuing will replace the existing link.</div>
+{% endif %}
+<form class="ws-form" method="post" action="{{ urls.action }}">
+  <input type="hidden" name="token" value="{{ broker_verify.token }}">
+  {% if broker_verify.override_link %}
+  <div class="ws-field">
+    <label class="ws-label" for="confirm-override">
+      <input id="confirm-override" name="confirm_override" type="checkbox" value="1" required>
+      Replace the existing {{ broker_verify.provider_name }} link for this account
+    </label>
+  </div>
+  {% endif %}
+  <button class="ws-button" id="broker-verify-link-submit" type="submit">{{ t["broker.confirm_link.submit"] }}</button>
+</form>
+{% endif %}
+{% endblock %}

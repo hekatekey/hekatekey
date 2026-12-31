@@ -163,6 +163,7 @@ pub(super) fn validate_realm_field(value: &Value) -> KcResult<()> {
                 )));
             };
             validate_value(text)?;
+            crate::ui::email_templates::validate_entry(k, text).map_err(KcError::bad_request)?;
             total = total.saturating_add(k.len()).saturating_add(text.len());
             if total > MAX_REALM_LOCALIZATION_BYTES {
                 return Err(KcError::bad_request(format!(
@@ -365,6 +366,7 @@ pub(super) async fn upsert_locale(
     for (k, v) in &incoming {
         validate_key(k)?;
         validate_value(v)?;
+        crate::ui::email_templates::validate_entry(k, v).map_err(KcError::bad_request)?;
     }
 
     state
@@ -447,6 +449,7 @@ pub(super) async fn put_key(
     let text = String::from_utf8(body.to_vec())
         .map_err(|_| KcError::bad_request("localization text must be valid UTF-8"))?;
     validate_value(&text)?;
+    crate::ui::email_templates::validate_entry(&key, &text).map_err(KcError::bad_request)?;
 
     state
         .keycloak()

@@ -14,8 +14,10 @@ use std::collections::BTreeMap;
 use hekatekey_identity::languages::Languages;
 use hekatekey_identity::mailer::{compose, public_link, EmailMessage, Look, Part};
 use hekatekey_identity::required_actions::{RealmAction, RequiredAction};
+use serde_json::json;
 use uuid::Uuid;
 
+use super::email_templates::{apply_override, EmailTemplateKind, RealmEmailTemplates};
 use super::i18n::{self, Locale};
 use super::render;
 use crate::keycloak::mail;
@@ -27,6 +29,7 @@ pub(crate) struct Letters {
     locale: Locale,
     look: Look,
     strings: BTreeMap<String, String>,
+    templates: RealmEmailTemplates,
 }
 
 /// The language `org_id` writes to `user_id` in, who is not there to ask:
@@ -106,9 +109,28 @@ impl Letters {
             false => vec![&global.text],
         };
         let logo = issuer.as_deref().zip(theme.logo_asset_id);
+        let templates = match (org, state.storage.keycloak.as_deref()) {
+            (Some(org_id), Some(kc)) => {
+                let default_locale = state
+                    .org_settings(org_id)
+                    .await
+                    .ok()
+                    .and_then(|s| s.languages.fallback.clone());
+                match kc.realm_document(org_id).await {
+                    Ok(doc) => RealmEmailTemplates::from_realm_document(
+                        &doc,
+                        locale,
+                        default_locale.as_deref(),
+                    ),
+                    Err(_) => RealmEmailTemplates::default(),
+                }
+            }
+            _ => RealmEmailTemplates::default(),
+        };
         Letters {
             locale,
             strings: i18n::strings(locale, &layers),
+            templates,
             look: Look {
                 language: locale.tag().to_string(),
                 name,
@@ -153,18 +175,128 @@ impl Letters {
 
     /// The single-use link that confirms a new account email.
     pub(crate) fn update_email(&self, to: &str, link: &str, minutes: i64) -> EmailMessage {
-        let minutes = minutes.to_string();
+        let minutes_str = minutes.to_string();
         let parts = [
             self.text("email.update.why", &[]),
             self.link("email.update.link", link),
-            self.text("email.update.once", &[("minutes", &minutes)]),
+            self.text("email.update.once", &[("minutes", &minutes_str)]),
             self.text("email.update.ignore", &[]),
         ];
-        compose(
+        let fallback = compose(
             to,
             &self.look,
             &self.say("email.update.subject", &[]),
             &parts,
+        );
+        let context = json!({
+            "organization": self.look.name,
+            "realmName": self.look.name,
+            "locale": self.locale.tag(),
+            "email": to,
+            "newEmail": to,
+            "link": link,
+            "minutes": minutes,
+            "linkExpiration": minutes,
+        });
+        apply_override(
+            self.templates
+                .get(EmailTemplateKind::EmailUpdateConfirmation),
+            &context,
+            fallback,
+            &self.look,
+        )
+    }
+
+    /// The single-use link that verifies an account's email address
+    /// (`email-verification`).
+    #[allow(dead_code)]
+    pub(crate) fn email_verification(&self, to: &str, link: &str, minutes: i64) -> EmailMessage {
+        let minutes_str = minutes.to_string();
+        let parts = [
+            self.text("email.verify.subject", &[]),
+            self.link("email.verify.subject", link),
+            self.text("email.link_once", &[("minutes", &minutes_str)]),
+            self.text("email.ignore", &[]),
+        ];
+        let fallback = compose(
+            to,
+            &self.look,
+            &self.say("email.verify.subject", &[]),
+            &parts,
+        );
+        let context = json!({
+            "organization": self.look.name,
+            "realmName": self.look.name,
+            "locale": self.locale.tag(),
+            "email": to,
+            "link": link,
+            "minutes": minutes,
+            "linkExpiration": minutes,
+        });
+        apply_override(
+            self.templates.get(EmailTemplateKind::EmailVerification),
+            &context,
+            fallback,
+            &self.look,
+        )
+    }
+
+    /// The single-use link that confirms linking an external identity provider
+    /// account (`identity-provider-link` / `IdpVerifyAccountLink`).
+    pub(crate) fn identity_provider_link(
+        &self,
+        to: &str,
+        provider_name: &str,
+        link: &str,
+        minutes: i64,
+    ) -> EmailMessage {
+        let minutes_str = minutes.to_string();
+        let (subject, why, link_label, once) = match self.locale {
+            Locale::PtBr | Locale::Pt => (
+                format!("Vincular conta {provider_name}"),
+                format!(
+                    "Alguém solicitou vincular sua conta em {} com o provedor de identidade {}.",
+                    self.look.name, provider_name
+                ),
+                "Confirmar vinculação de conta".to_string(),
+                format!("Este link é de uso único e expira em {minutes_str} minutos."),
+            ),
+            _ => (
+                format!("Link {provider_name} account"),
+                format!(
+                    "Someone requested to link your {} account with the {} identity provider.",
+                    self.look.name, provider_name
+                ),
+                "Confirm account link".to_string(),
+                format!("This link can be used once and expires in {minutes_str} minutes."),
+            ),
+        };
+        let parts = [
+            Part::Text(why),
+            Part::Link {
+                label: link_label,
+                url: link.to_string(),
+            },
+            Part::Text(once),
+            self.text("email.ignore", &[]),
+        ];
+        let fallback = compose(to, &self.look, &subject, &parts);
+        let context = json!({
+            "organization": self.look.name,
+            "realmName": self.look.name,
+            "locale": self.locale.tag(),
+            "email": to,
+            "providerName": provider_name,
+            "identityProviderDisplayName": provider_name,
+            "link": link,
+            "minutes": minutes,
+            "linkExpiration": minutes,
+        });
+        apply_override(
+            self.templates.get(EmailTemplateKind::IdentityProviderLink),
+            &context,
+            fallback,
+            &self.look,
         )
     }
 
@@ -177,35 +309,67 @@ impl Letters {
         link: &str,
         minutes: i64,
     ) -> EmailMessage {
-        let minutes = minutes.to_string();
+        let minutes_str = minutes.to_string();
         let parts = [
             self.text("email.first.why", &[("organization", organization)]),
             self.link("email.first.link", link),
-            self.text("email.link_once", &[("minutes", &minutes)]),
+            self.text("email.link_once", &[("minutes", &minutes_str)]),
         ];
-        compose(
+        let fallback = compose(
             to,
             &self.look,
             &self.say("email.first.subject", &[]),
             &parts,
+        );
+        let action_label = self.action(&RealmAction::initial(RequiredAction::UpdatePassword));
+        let context = json!({
+            "organization": organization,
+            "realmName": organization,
+            "locale": self.locale.tag(),
+            "email": to,
+            "actions": [action_label.clone()],
+            "requiredActions": action_label,
+            "link": link,
+            "minutes": minutes,
+            "linkExpiration": minutes,
+        });
+        apply_override(
+            self.templates.get(EmailTemplateKind::ExecuteActions),
+            &context,
+            fallback,
+            &self.look,
         )
     }
 
     /// The code that proves an address.
     pub(crate) fn verification(&self, to: &str, code: &str, minutes: i64) -> EmailMessage {
-        let minutes = minutes.to_string();
+        let minutes_str = minutes.to_string();
         let parts = [
             self.text("email.verify.why", &[]),
             Part::Code(code.to_string()),
-            self.text("email.verify.how", &[("minutes", &minutes)]),
+            self.text("email.verify.how", &[("minutes", &minutes_str)]),
             self.text("email.ignore", &[]),
         ];
-        compose(
+        let fallback = compose(
             to,
             &self.look,
             &self.say("email.verify.subject", &[]),
             &parts,
-        )
+        );
+        let context = json!({
+            "organization": self.look.name,
+            "realmName": self.look.name,
+            "locale": self.locale.tag(),
+            "email": to,
+            "code": code,
+            "minutes": minutes,
+            "linkExpiration": minutes,
+        });
+        let ov = self
+            .templates
+            .get(EmailTemplateKind::EmailVerificationWithCode)
+            .or_else(|| self.templates.get(EmailTemplateKind::EmailVerification));
+        apply_override(ov, &context, fallback, &self.look)
     }
 
     /// What an organization asks of a member when they next sign in; and a
@@ -218,9 +382,10 @@ impl Letters {
         actions: &[&RealmAction],
         new_password: Option<(&str, i64)>,
     ) -> EmailMessage {
+        let action_names: Vec<String> = actions.iter().map(|own| self.action(own)).collect();
         let mut parts = vec![
             self.text("email.actions.why", &[("organization", organization)]),
-            Part::List(actions.iter().map(|own| self.action(own)).collect()),
+            Part::List(action_names.clone()),
         ];
         if let Some((link, minutes)) = new_password {
             let minutes = minutes.to_string();
@@ -229,7 +394,28 @@ impl Letters {
             parts.push(self.text("email.reset.once", &[("minutes", &minutes)]));
         }
         let subject = self.say("email.actions.subject", &[]);
-        compose(to, &self.look, &subject, &parts)
+        let fallback = compose(to, &self.look, &subject, &parts);
+        let (link, minutes) = match new_password {
+            Some((link, mins)) => (link, Some(mins)),
+            None => ("", None),
+        };
+        let context = json!({
+            "organization": organization,
+            "realmName": organization,
+            "locale": self.locale.tag(),
+            "email": to,
+            "actions": action_names,
+            "requiredActions": action_names.join(", "),
+            "link": link,
+            "minutes": minutes,
+            "linkExpiration": minutes,
+        });
+        apply_override(
+            self.templates.get(EmailTemplateKind::ExecuteActions),
+            &context,
+            fallback,
+            &self.look,
+        )
     }
 
     /// The name an administrator gave the action, or else its page's.
@@ -271,6 +457,7 @@ mod tests {
             locale,
             look: Look::default(),
             strings: i18n::strings(locale, &[]),
+            templates: RealmEmailTemplates::default(),
         }
     }
 

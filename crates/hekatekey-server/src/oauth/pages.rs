@@ -503,7 +503,37 @@ fn flash_text(
     if let Some(decoded) = crate::ui::password_errors::decode_flash(locale, key) {
         return Some(decoded);
     }
-    i18n::strings(locale, theme_texts).get(key).cloned()
+    if let Some(found) = i18n::strings(locale, theme_texts).get(key).cloned() {
+        return Some(found);
+    }
+    let pt = matches!(locale, Locale::Pt | Locale::PtBr);
+    match key {
+        "broker.confirm_link.email_sent" => Some(if pt {
+            "Um link de verificação foi enviado para o seu e-mail. Abra-o para concluir a vinculação da sua conta."
+        } else {
+            "A verification link has been sent to your email address. Open it to finish linking your account."
+        }
+        .to_string()),
+        "broker.error.confirm_override_required" => Some(if pt {
+            "Confirme que deseja substituir o vínculo existente do provedor de identidade antes de continuar."
+        } else {
+            "Confirm that you want to replace the existing identity provider link before continuing."
+        }
+        .to_string()),
+        "broker.error.email_not_verified" => Some(if pt {
+            "A confirmação por e-mail exige um endereço de e-mail verificado na conta existente."
+        } else {
+            "Email link confirmation requires a verified email address on the existing account."
+        }
+        .to_string()),
+        "broker.error.verify_link_token" => Some(if pt {
+            "Esta confirmação de vinculação de conta é inválida, expirou ou já foi usada."
+        } else {
+            "This account link confirmation is invalid, expired, or has already been used."
+        }
+        .to_string()),
+        _ => None,
+    }
 }
 
 /// The interaction a page is about. A request that allows no page
@@ -1379,6 +1409,19 @@ pub async fn register_page(
         None => None,
     };
     let email_as_username = settings.is_some_and(|s| s.registration_email_as_username);
+    let password_required = match org_id {
+        Some(org_id) => {
+            match crate::keycloak::admin::authentication_flows::registration_password_required(
+                &state, org_id,
+            )
+            .await
+            {
+                Ok(required) => required,
+                Err(e) => return e.into_response(),
+            }
+        }
+        None => true,
+    };
     render_step_page(
         &state,
         &headers,
@@ -1388,6 +1431,7 @@ pub async fn register_page(
         |interaction| {
             json!({
                 "email_as_username": email_as_username,
+                "password_required": password_required,
                 "form": {
                     "username": interaction.state.login_name.clone(),
                 },
@@ -1469,36 +1513,56 @@ pub async fn register_submit(
         Ok(settings) => settings,
         Err(e) => return e.into_response(),
     };
+    let password_required =
+        match crate::keycloak::admin::authentication_flows::registration_password_required(
+            &state, org_id,
+        )
+        .await
+        {
+            Ok(required) => required,
+            Err(e) => return e.into_response(),
+        };
     if settings.registration_email_as_username {
         username = email.clone();
     }
-    if password != confirmation {
+    if password_required {
+        if password != confirmation {
+            let response = back_to(
+                &state,
+                &mut interaction,
+                "/login/register",
+                "action.error.password_mismatch",
+            )
+            .await;
+            return interaction::with_cookies(response, cookies);
+        }
+        // Check password policy before checking account existence so specific
+        // policy reasons never reveal whether an email is already registered.
+        let holder = crate::auth::new_password::Holder::Member {
+            org_id,
+            user_name: (!username.is_empty()).then_some(username.as_str()),
+            email: (!email.is_empty()).then_some(email.as_str()),
+        };
+        match crate::auth::new_password::check_violations(&state, holder, &password).await {
+            Ok(Ok(())) => {}
+            Ok(Err(violations)) => {
+                let flash = crate::ui::password_errors::encode_flash(&violations);
+                let response = back_to(&state, &mut interaction, "/login/register", &flash).await;
+                return interaction::with_cookies(response, cookies);
+            }
+            Err(e) => return e.into_response(),
+        }
+    } else if hekatekey_identity::org_store::usable_email(&email).is_none() {
         let response = back_to(
             &state,
             &mut interaction,
             "/login/register",
-            "action.error.password_mismatch",
+            "register.error",
         )
         .await;
         return interaction::with_cookies(response, cookies);
     }
-    // Check password policy before checking account existence so specific
-    // policy reasons never reveal whether an email is already registered.
-    let holder = crate::auth::new_password::Holder::Member {
-        org_id,
-        user_name: (!username.is_empty()).then_some(username.as_str()),
-        email: (!email.is_empty()).then_some(email.as_str()),
-    };
-    match crate::auth::new_password::check_violations(&state, holder, &password).await {
-        Ok(Ok(())) => {}
-        Ok(Err(violations)) => {
-            let flash = crate::ui::password_errors::encode_flash(&violations);
-            let response = back_to(&state, &mut interaction, "/login/register", &flash).await;
-            return interaction::with_cookies(response, cookies);
-        }
-        Err(e) => return e.into_response(),
-    }
-    let scim = json!({
+    let mut scim = json!({
         "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
         "userName": username,
         "emails": [{ "value": email, "primary": true, "type": "work" }],
@@ -1506,8 +1570,10 @@ pub async fn register_submit(
             "givenName": field("firstName"),
             "familyName": field("lastName"),
         },
-        "password": password,
     });
+    if password_required {
+        scim["password"] = json!(password);
+    }
     match state.orgs.get_user_by_email(&email).await {
         Ok(_) => {
             let response = back_to(
@@ -1537,7 +1603,16 @@ pub async fn register_submit(
         client: client_ctx.clone(),
         user_name_is_email: false,
     };
-    let created = match service::create_user_who_must_be_new(&ctx, &scim, &[]).await {
+    let initial_actions: &[hekatekey_identity::required_actions::RequiredAction] =
+        if password_required {
+            &[]
+        } else {
+            &[
+                hekatekey_identity::required_actions::RequiredAction::VerifyEmail,
+                hekatekey_identity::required_actions::RequiredAction::UpdatePassword,
+            ]
+        };
+    let created = match service::create_user_who_must_be_new(&ctx, &scim, initial_actions).await {
         Ok(created) => created,
         Err(e) if e.status >= 500 => {
             return ApiError::new(
