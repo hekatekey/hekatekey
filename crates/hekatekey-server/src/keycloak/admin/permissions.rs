@@ -133,7 +133,10 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
             either(&[READ_CLIENTS], &[&[ManageClients], &[ManageRealm]])
         }
         // users
-        "/authentication/required-actions"
+        "/authentication/flows"
+        | "/authentication/flows/{id}"
+        | "/authentication/flows/{alias}/executions"
+        | "/authentication/required-actions"
         | "/authentication/required-actions/{alias}"
         | "/authentication/required-actions/{alias}/raise-priority"
         | "/authentication/required-actions/{alias}/lower-priority"

@@ -406,6 +406,14 @@ async fn a_session_that_proves_no_more_changes_no_credential() {
     assert_eq!(enabled.await.status, 204);
     let storage = world.app.state.storage();
     let user = ann.id.parse().unwrap();
+    let actions = [
+        "UPDATE_PASSWORD",
+        "CONFIGURE_TOTP",
+        "UPDATE_PROFILE",
+        "delete_account",
+    ];
+    let (browser, consent) = ann.at_consent(PASSWORD).await;
+    browser.approve(&consent).await;
     let passkey = storage.webauthn.create_credential(NewWebAuthnCredential {
         account_id: user,
         credential_id: b"one".to_vec(),
@@ -418,14 +426,6 @@ async fn a_session_that_proves_no_more_changes_no_credential() {
         backup_state: false,
     });
     let passkey = passkey.await.unwrap().id;
-    let actions = [
-        "UPDATE_PASSWORD",
-        "CONFIGURE_TOTP",
-        "UPDATE_PROFILE",
-        "delete_account",
-    ];
-    let (browser, consent) = ann.at_consent(PASSWORD).await;
-    browser.approve(&consent).await;
     let mut open = Vec::new();
     for name in actions {
         let page = action(world, &browser, name).await;
