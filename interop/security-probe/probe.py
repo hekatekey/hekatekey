@@ -1678,11 +1678,19 @@ class Probe:
         # Client attempts to downgrade realm's gold (LoA 2) to LoA 1.
         client_update = copy.deepcopy(tmp_client)
         client_update.setdefault("attributes", {})["acr.loa.map"] = '{"gold":1}'
-        self.http.request(
+        client_put = self.http.request(
             "PUT",
             f"/admin/realms/{tmp_realm}/clients/{tmp_client['id']}",
             json_body=client_update,
             headers=self.admin_headers(),
+        )
+        self.report.check(
+            client_put.status in (200, 204),
+            battery,
+            "configure client acr.loa.map override",
+            "HTTP 200/204",
+            self._response_summary(client_put),
+            client_put.status,
         )
 
         browser = Browser(self.args.timeout, self.args.insecure)
@@ -2362,6 +2370,52 @@ class Probe:
             "HTTP 400/413/422 without server error",
             self._response_summary(oversized_group),
             oversized_group.status,
+        )
+
+        # 10. Reserved saml.persistent.name.id.for.<unconfigured> attribute rejected on users and groups.
+        reserved_user = self.http.request(
+            "POST",
+            f"/admin/realms/{tmp_realm}/users",
+            json_body={
+                "username": "reserved-attr-user",
+                "email": "reserved@switches.example.test",
+                "enabled": True,
+                "attributes": {"saml.persistent.name.id.for.https://unconfigured.example.invalid": ["G-1"]},
+            },
+            headers=self.admin_headers(),
+        )
+        alice_list = self.http.request(
+            "GET",
+            f"/admin/realms/{tmp_realm}/users?username=alice&exact=true",
+            headers=self.admin_headers(),
+        )
+        alice_id = alice_list.json()[0]["id"] if alice_list.status == 200 and alice_list.json() else None
+        reserved_put = (
+            self.http.request(
+                "PUT",
+                f"/admin/realms/{tmp_realm}/users/{alice_id}",
+                json_body={"attributes": {"saml.persistent.name.id.for.https://unconfigured.example.invalid": ["G-2"]}},
+                headers=self.admin_headers(),
+            )
+            if alice_id
+            else Response(0, [], b"", "alice lookup failed")
+        )
+        reserved_group = self.http.request(
+            "POST",
+            f"/admin/realms/{tmp_realm}/groups",
+            json_body={
+                "name": "reserved-attr-group",
+                "attributes": {"saml.persistent.name.id.for.https://unconfigured.example.invalid": ["G-3"]},
+            },
+            headers=self.admin_headers(),
+        )
+        self.report.check(
+            reserved_user.status == 400 and reserved_put.status == 400 and reserved_group.status == 400,
+            battery,
+            "reserved SAML persistent NameID attribute rejected for unconfigured SPs and groups",
+            "HTTP 400 on POST user, PUT user, and POST group",
+            f"post_user={reserved_user.status}, put_user={reserved_put.status}, post_group={reserved_group.status}",
+            reserved_put.status,
         )
 
     def saml_hardening(self):

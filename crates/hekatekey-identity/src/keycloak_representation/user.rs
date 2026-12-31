@@ -119,6 +119,42 @@ pub const MAX_ATTR_VALUE_LEN: usize = 4_096;
 /// user or group representation (64 KiB, well below NoSQL item size limits).
 pub const MAX_ATTR_TOTAL_BYTES: usize = 65_536;
 
+/// Prefix of SAML persistent NameID user attributes (`saml.persistent.name.id.for.`).
+pub const PERSISTENT_NAME_ID_PREFIX: &str = "saml.persistent.name.id.for.";
+
+/// If `name` is a SAML persistent NameID attribute (`saml.persistent.name.id.for.<target>`),
+/// returns `Some(<target>)`.
+pub fn persistent_name_id_target(name: &str) -> Option<&str> {
+    name.strip_prefix(PERSISTENT_NAME_ID_PREFIX)
+}
+
+/// Validate `incoming` attributes together with any server-preserved
+/// `saml.persistent.name.id.for.*` entries from `existing` so repeated updates
+/// cannot accumulate attributes past [`MAX_ATTR_KEYS`] or
+/// [`MAX_ATTR_TOTAL_BYTES`]. Returns the normalized `incoming` object.
+pub fn merged_attributes(
+    incoming: &Value,
+    existing: Option<&Map<String, Value>>,
+) -> Result<Value, Refusal> {
+    let normalized = attributes(incoming)?;
+    let Some(existing_map) = existing else {
+        return Ok(normalized);
+    };
+    let Some(incoming_map) = normalized.as_object() else {
+        return Ok(normalized);
+    };
+    let mut merged = incoming_map.clone();
+    for (name, value) in existing_map {
+        if persistent_name_id_target(name).is_some() && !merged.contains_key(name) {
+            merged.insert(name.clone(), value.clone());
+        }
+    }
+    if merged.len() != incoming_map.len() {
+        let _ = attributes(&Value::Object(merged))?;
+    }
+    Ok(normalized)
+}
+
 /// `attributes` as they are kept: names to lists of strings.
 pub fn attributes(attributes: &Value) -> Result<Value, Refusal> {
     let Value::Object(map) = attributes else {
@@ -330,5 +366,41 @@ mod tests {
             too_large_total.insert(format!("c{i}"), json!([chunk.clone()]));
         }
         assert!(attributes(&Value::Object(too_large_total)).is_err());
+
+        // Preserved `saml.persistent.name.id.for.*` attributes count toward merged bounds.
+        assert_eq!(
+            persistent_name_id_target("saml.persistent.name.id.for.https://sp.test"),
+            Some("https://sp.test")
+        );
+        assert_eq!(persistent_name_id_target("department"), None);
+
+        let mut existing = Map::new();
+        for i in 0..MAX_ATTR_KEYS {
+            existing.insert(format!("{PERSISTENT_NAME_ID_PREFIX}sp-{i}"), json!(["G-1"]));
+        }
+        let incoming = json!({ "extra": ["v"] });
+        assert!(merged_attributes(&incoming, Some(&existing)).is_err());
+
+        // Merged total byte ceiling is enforced across preserved + incoming keys.
+        let mut existing_big = Map::new();
+        let kept_chunks = MAX_ATTR_TOTAL_BYTES / MAX_ATTR_VALUE_LEN;
+        for i in 0..kept_chunks {
+            existing_big.insert(
+                format!("{PERSISTENT_NAME_ID_PREFIX}sp-{i}"),
+                json!(["p".repeat(MAX_ATTR_VALUE_LEN - 64)]),
+            );
+        }
+        let incoming_overflow = json!({ "extra": ["q".repeat(MAX_ATTR_VALUE_LEN)] });
+        assert!(merged_attributes(&incoming_overflow, Some(&existing_big)).is_err());
+
+        // When combined size and key count stay within bounds, merge succeeds.
+        let mut existing_small = Map::new();
+        existing_small.insert(
+            format!("{PERSISTENT_NAME_ID_PREFIX}https://sp.test"),
+            json!(["G-abc"]),
+        );
+        let merged_ok =
+            merged_attributes(&json!({ "team": ["blue"] }), Some(&existing_small)).unwrap();
+        assert_eq!(merged_ok["team"], json!(["blue"]));
     }
 }

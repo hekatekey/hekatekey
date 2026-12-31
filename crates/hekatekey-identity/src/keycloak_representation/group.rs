@@ -18,8 +18,20 @@ pub fn name(body: &Map<String, Value>) -> Result<String, Refusal> {
 
 /// The attributes it sets, all of them; `None` where it says nothing.
 pub fn attributes(body: &Map<String, Value>) -> Result<Option<Value>, Refusal> {
-    let given = body.get("attributes").filter(|value| !value.is_null());
-    given.map(user::attributes).transpose()
+    let Some(given) = body.get("attributes").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let normalized = user::attributes(given)?;
+    if let Some(map) = normalized.as_object() {
+        for key in map.keys() {
+            if user::persistent_name_id_target(key).is_some() {
+                return Err(Refusal::invalid(format!(
+                    "attribute '{key}' is reserved for user SAML persistent NameIDs"
+                )));
+            }
+        }
+    }
+    Ok(Some(normalized))
 }
 
 /// The description it sets: `None` when absent, `Some(None)` when cleared
@@ -37,5 +49,23 @@ pub fn description(body: &Map<String, Value>) -> Result<Option<Option<String>>, 
             Ok(Some((!text.is_empty()).then(|| text.clone())))
         }
         Some(_) => Err(Refusal::invalid("description must be a string")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn group_attributes_reject_reserved_saml_persistent_name_id_prefix() {
+        let valid = json!({ "attributes": { "team": ["core"] } });
+        assert!(attributes(valid.as_object().unwrap()).unwrap().is_some());
+
+        let reserved = json!({
+            "attributes": { "saml.persistent.name.id.for.https://sp.test": ["G-1"] }
+        });
+        assert!(attributes(reserved.as_object().unwrap()).is_err());
     }
 }
