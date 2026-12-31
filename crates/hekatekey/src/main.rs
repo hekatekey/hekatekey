@@ -13,6 +13,7 @@ mod cli;
 mod config;
 mod import_keycloak;
 mod init;
+mod mcp;
 mod openapi;
 mod realm_files;
 mod serve;

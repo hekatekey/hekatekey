@@ -19,6 +19,7 @@ path = "src/main.rs"
 hekatekey-core = { workspace = true }
 hekatekey-dynamodb = { workspace = true }
 hekatekey-identity = { workspace = true }
+hekatekey-mcp = { workspace = true }
 hekatekey-mongodb = { workspace = true }
 hekatekey-firestore = { workspace = true }
 hekatekey-postgres = { workspace = true }
