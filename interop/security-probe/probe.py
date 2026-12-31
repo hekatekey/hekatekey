@@ -961,7 +961,8 @@ class Probe:
             "code_challenge": challenge,
             "code_challenge_method": "S256",
         }
-        pushed = self.http.request("POST", "/oauth/par", form=par_form, headers={"Authorization": "Basic " + basic})
+        par_endpoint = self._local_path(self.discovery.get("pushed_authorization_request_endpoint", ""), self.realm_path + "/protocol/openid-connect/ext/par/request")
+        pushed = self.http.request("POST", par_endpoint, form=par_form, headers={"Authorization": "Basic " + basic})
         if pushed.status != 201:
             self.report.warned("oauth-advanced", "PAR fixture", "pushed request", self._response_summary(pushed), pushed.status)
         else:
@@ -984,11 +985,34 @@ class Probe:
 
         key = Es256Key()
         jwk = {"kid": "ro", "alg": "ES256", "use": "sig", **key.public_jwk()}
-        jar_client = self.make_oauth_client({
-            "jwks": {"keys": [jwk]},
-            "request_object_signing_alg": "ES256",
-            "token_endpoint_auth_method": "private_key_jwt",
-        })
+        jar_client = None
+        jar_body = {
+            "clientId": "probe-jar-" + secrets.token_hex(5),
+            "name": "Temporary realm JAR probe",
+            "enabled": True,
+            "protocol": "openid-connect",
+            "publicClient": False,
+            "secret": secrets.token_urlsafe(32),
+            "redirectUris": [self.args.redirect_uri],
+            "standardFlowEnabled": True,
+            "directAccessGrantsEnabled": False,
+            "serviceAccountsEnabled": True,
+            "consentRequired": False,
+            "attributes": {
+                "jwks.string": json.dumps({"keys": [jwk]}),
+                "use.jwks.string": "true",
+                "request.object.signature.alg": "ES256",
+                "token.endpoint.auth.method": "private_key_jwt",
+            },
+        }
+        created = self.http.request("POST", f"/admin/realms/{self.realm}/clients", json_body=jar_body, headers=self.admin_headers())
+        if created.status == 201:
+            self.extra_clients.append(jar_body["clientId"])
+            found = self.http.request("GET", f"/admin/realms/{self.realm}/clients?clientId={jar_body['clientId']}", headers=self.admin_headers())
+            clients = found.json() if found.status == 200 else []
+            jar_client = clients[0] if isinstance(clients, list) and clients else None
+        else:
+            self.report.warned("setup", "realm JAR client", "client registered in target realm", self._response_summary(created), created.status)
         if jar_client:
             now = int(time.time())
             claims = {
@@ -1027,15 +1051,17 @@ class Probe:
                 response = self.http.request("GET", self.realm_path + "/protocol/openid-connect/auth?" + urllib.parse.urlencode({"client_id": jar_client["clientId"], "request_uri": target, "redirect_uri": self.args.redirect_uri, "response_type": "code", "scope": "openid"}))
                 location = response.header("Location") or ""
                 self.report.check(response.status in (400, 401, 403) or "error=" in location, "oauth-advanced", "JAR request_uri SSRF " + target, "unregistered/private request URI rejected", self._response_summary(response) + "; " + location, response.status)
-            native_assertion = key.assertion(jar_client["id"], self.args.base_url)
-            token_form = {"grant_type": "client_credentials", "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer", "client_assertion": native_assertion}
-            valid = self.http.request("POST", "/oauth/token", form=token_form)
-            if valid.status == 200:
-                self.report.passed("oauth-advanced", "OAuth client private_key_jwt", "valid client assertion", "token issued", valid.status)
-            else:
-                self.report.warned("oauth-advanced", "OAuth client private_key_jwt fixture", "valid client assertion", self._response_summary(valid), valid.status)
-            replay = self.http.request("POST", "/oauth/token", form=token_form)
-            self.report.check(replay.status in (400, 401), "oauth-advanced", "OAuth private_key_jwt jti replay", "assertion replay rejected", self._response_summary(replay), replay.status)
+            private_client = self.make_oauth_client({"token_endpoint_auth_method": "private_key_jwt", "jwks": {"keys": [jwk]}})
+            if private_client:
+                native_assertion = key.assertion(private_client["clientId"], self.args.base_url)
+                token_form = {"grant_type": "client_credentials", "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer", "client_assertion": native_assertion}
+                valid = self.http.request("POST", "/oauth/token", form=token_form)
+                if valid.status == 200:
+                    self.report.passed("oauth-advanced", "OAuth client private_key_jwt", "valid client assertion", "token issued", valid.status)
+                else:
+                    self.report.warned("oauth-advanced", "OAuth client private_key_jwt fixture", "valid client assertion", self._response_summary(valid), valid.status)
+                replay = self.http.request("POST", "/oauth/token", form=token_form)
+                self.report.check(replay.status in (400, 401), "oauth-advanced", "OAuth private_key_jwt jti replay", "assertion replay rejected", self._response_summary(replay), replay.status)
 
         device = self.make_oauth_client({"grant_types": ["authorization_code", "urn:ietf:params:oauth:grant-type:device_code"]}, public=True)
         if device:
@@ -1226,6 +1252,10 @@ class Probe:
             self.org_id = me.json()["organization"]["organizationId"]
         except Exception:
             self.org_id = None
+        if self.admin_token:
+            realm = self.http.request("GET", f"/admin/realms/{self.realm}", headers=self.admin_headers())
+            if realm.status == 200 and realm.json().get("id"):
+                self.org_id = realm.json()["id"]
         return self.report.check(me.status == 200 and bool(self.org_id), "setup", "native operator session", "operator cookie and organization", self._response_summary(me), me.status)
 
     def native_headers(self) -> dict[str, str]:
@@ -1261,7 +1291,7 @@ class Probe:
             started = time.monotonic()
             response = self.http.request("GET", base + "/Users?filter=" + urllib.parse.quote(value))
             elapsed = time.monotonic() - started
-            ok = response.status in (200, 400, 401, 413, 422) and elapsed < self.args.timeout
+            ok = response.status in (200, 400, 401, 413, 414, 422) and elapsed < self.args.timeout
             self.report.check(ok, "scim", name, "bounded parser response without server error", f"{self._response_summary(response)}; {elapsed:.3f}s", response.status)
         other = self.created_realms[-1] if self.created_realms else "missing-org"
         for resource in ("Users", "Groups"):

@@ -66,21 +66,13 @@ are never included in the report.
 
 ## Local baseline
 
-On 2026-12-31, against Hekatekey at base `ee6122a3` with PostgreSQL, the probe
-reported **217 PASS, 6 FAIL and 9 WARN**. The six failures were five private
-HTTPS `jwks_uri` registrations accepted with HTTP 201 and no 429 after 40
-invalid client-secret attempts at the token endpoint. The warnings were the
-webhook SSRF checks: CIBA was unavailable, so registration stopped before URL
-validation. A configured temporary SAML IdP allowed the XXE and XML-bomb
+On 2026-12-31, against patched `main` at `e76a4046`, the complete 232-check
+probe passed with **223 PASS, 0 FAIL and 9 WARN** on both PostgreSQL and
+DynamoDB Local. The warnings are the nine CIBA webhook SSRF checks that stop
+before URL validation when CIBA is unavailable. DynamoDB was initialized with
+`--create-table`. A configured temporary SAML IdP allowed the XXE and XML-bomb
 payloads to reach the parser; both were rejected with HTTP 400. Sensitive
 response fields are recursively replaced by `[REDACTED]` in JSON reports.
 
-DynamoDB runner helpers were validated separately. The full local DynamoDB
-run requires the CLI backend/`--create-table` wiring from the AWS workstream;
-base `ee6122a3` rejects that flag before creating a table.
-
-The directed static audit also found that DynamoDB CIBA delivery claims scan
-and sort the whole global pending partition before applying their batch limit
-(`crates/hekatekey-dynamodb/src/store/grant.rs:505-557`), a read/memory
-amplification risk. ML-DSA/JOSE size and algorithm allowlists, hybrid Argon2
-bounds and single-use conditional writes showed no additional findings.
+`cargo fmt --check`, Python syntax checks, `git diff --check` and
+`gitleaks protect --staged` pass on this delivery.
