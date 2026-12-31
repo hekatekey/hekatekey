@@ -52,6 +52,53 @@ fn previous(item: Option<&Item>) -> Result<Vec<Value>, Error> {
     }
 }
 
+/// Stage a password replacement and retired-password history update onto `tx`
+/// with optimistic conditions on both the current credential and history items.
+/// Returns `Ok(false)` when `seen` does not match the currently stored password.
+pub(super) async fn stage_password_hash(
+    table: &crate::table::Table,
+    tx: &mut Tx,
+    user_id: Uuid,
+    password_hash: &str,
+    keep: usize,
+    seen: Option<PasswordSeen>,
+) -> Result<bool, Error> {
+    let current = table.get(credential_key(user_id)).await?;
+    let found = PasswordSeen(current.as_ref().map(set_at).transpose()?);
+    if seen.is_some_and(|seen| seen != found) {
+        return Ok(false);
+    }
+    let stored = table.get(previous_key(user_id)).await?;
+    let unchanged = match &current {
+        Some(item) => Expr::new("password_hash = :current AND set_at = :set_at")
+            .value(":current", item.str("password_hash")?)
+            .value(":set_at", set_at(item)?),
+        None => Expr::absent(),
+    };
+    let item = credential_item(user_id, password_hash, found.0);
+    tx.put(table, item, Some(unchanged));
+
+    let mut passwords = previous(stored.as_ref())?;
+    if let Some(current) = &current {
+        let retired = json!({
+            "hash": current.str("password_hash")?, "setAt": set_at(current)?,
+        });
+        passwords.insert(0, retired);
+    }
+    passwords.truncate(keep);
+    if stored.is_some() || !passwords.is_empty() {
+        let (condition, revision) = match &stored {
+            Some(item) => (Expr::at_revision(item.revision()?), item.revision()? + 1),
+            None => (Expr::absent(), 1),
+        };
+        let item = Item::new(previous_key(user_id), "previous_passwords")
+            .with(REVISION, revision)
+            .with("passwords", &Value::Array(passwords));
+        tx.put(table, item, Some(condition));
+    }
+    Ok(true)
+}
+
 #[async_trait]
 impl CredentialStore for DynamoCredentialStore {
     async fn set_password_hash(
@@ -62,40 +109,12 @@ impl CredentialStore for DynamoCredentialStore {
         seen: Option<PasswordSeen>,
     ) -> Result<bool, Error> {
         for attempt in 0..MAX_RACES {
-            let current = self.table.get(credential_key(user_id)).await?;
-            let found = PasswordSeen(current.as_ref().map(set_at).transpose()?);
-            if seen.is_some_and(|seen| seen != found) {
-                return Ok(false);
-            }
-            let stored = self.table.get(previous_key(user_id)).await?;
             let mut tx = Tx::new();
             let user = tx.check(&self.table, user_key(user_id), Expr::exists());
-            let unchanged = match &current {
-                Some(item) => Expr::new("password_hash = :current AND set_at = :set_at")
-                    .value(":current", item.str("password_hash")?)
-                    .value(":set_at", set_at(item)?),
-                None => Expr::absent(),
-            };
-            let item = credential_item(user_id, password_hash, found.0);
-            tx.put(&self.table, item, Some(unchanged));
-
-            let mut passwords = previous(stored.as_ref())?;
-            if let Some(current) = &current {
-                let retired = json!({
-                    "hash": current.str("password_hash")?, "setAt": set_at(current)?,
-                });
-                passwords.insert(0, retired);
-            }
-            passwords.truncate(keep);
-            if stored.is_some() || !passwords.is_empty() {
-                let (condition, revision) = match &stored {
-                    Some(item) => (Expr::at_revision(item.revision()?), item.revision()? + 1),
-                    None => (Expr::absent(), 1),
-                };
-                let item = Item::new(previous_key(user_id), "previous_passwords")
-                    .with(REVISION, revision)
-                    .with("passwords", &Value::Array(passwords));
-                tx.put(&self.table, item, Some(condition));
+            if !stage_password_hash(&self.table, &mut tx, user_id, password_hash, keep, seen)
+                .await?
+            {
+                return Ok(false);
             }
             match self.table.commit(tx).await {
                 Ok(()) => return Ok(true),

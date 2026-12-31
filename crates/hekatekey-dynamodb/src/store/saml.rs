@@ -38,7 +38,36 @@ store! {
 
 const SAML_KEYS_PK: &str = "SAML_KEYS";
 const SAML_PARTICIPANT_WORK_PK: &str = "SAML_SLO";
-const MAX_SLO_SCAN_PAGES: usize = 64;
+
+/// Place every unfinished SAML SLO participant of `session_id` into the `Work`
+/// index so [`DynamoSamlStore::claim_ended_participants`] discovers it in
+/// O(revoked) without ever scanning live sessions.
+pub(crate) async fn enqueue_ended_participants(
+    table: &crate::table::Table,
+    session_id: Uuid,
+) -> Result<(), Error> {
+    let ptrs = table.query(&session_pk(session_id), "SAMLPART#").await?;
+    if ptrs.is_empty() {
+        return Ok(());
+    }
+    let keys: Vec<Key> = ptrs
+        .iter()
+        .map(|p| Ok(participant_key(p.uuid("participant_id")?)))
+        .collect::<Result<_, Error>>()?;
+    let items = table.get_many(&keys).await?;
+    for item in items.into_iter().flatten() {
+        if item.opt_time("finished_at")?.is_some() {
+            continue;
+        }
+        let next_at = item.opt_time("next_attempt_at")?.unwrap_or_else(now);
+        let update = Expr::new("SET wpk = :wpk, wsk = :wsk")
+            .value(":wpk", SAML_PARTICIPANT_WORK_PK)
+            .value(":wsk", time_key(next_at));
+        let cond = Expr::exists().and("attribute_not_exists(finished_at)");
+        let _ = table.update(item.key()?, update, Some(cond)).await?;
+    }
+    Ok(())
+}
 
 fn saml_idp_key(id: Uuid) -> Key {
     Key::meta(format!("SAMLIDP#{id}"))
@@ -926,8 +955,6 @@ impl SamlSessionStore for DynamoSamlStore {
             .with("attempts", 0_i64)
             .with("created_at", ts)
             .with("next_attempt_at", ts)
-            .with("wpk", SAML_PARTICIPANT_WORK_PK)
-            .with("wsk", time_key(ts))
             .with_ttl(ts + Duration::days(30));
         let sess_ptr = Item::new(
             session_participant_key(participant.session_id, id),
@@ -949,6 +976,23 @@ impl SamlSessionStore for DynamoSamlStore {
             .commit(tx)
             .await
             .map_err(|e| e.unexpected("record SAML participant"))?;
+        // Store-load check after persisting: only index in `Work` if the
+        // session is already gone or revoked. Concurrent revocation observes
+        // the `SAMLPART#` pointer and calls `enqueue_ended_participants`.
+        let ended = match self.table.get(session_key(participant.session_id)).await? {
+            None => true,
+            Some(s) => s.opt_time("revoked_at")?.is_some(),
+        };
+        if ended {
+            let update = Expr::new("SET wpk = :wpk, wsk = :wsk")
+                .value(":wpk", SAML_PARTICIPANT_WORK_PK)
+                .value(":wsk", time_key(ts));
+            let cond = Expr::exists().and("attribute_not_exists(finished_at)");
+            let _ = self
+                .table
+                .update(participant_key(id), update, Some(cond))
+                .await?;
+        }
         Ok(())
     }
 
@@ -1091,7 +1135,7 @@ impl SamlSessionStore for DynamoSamlStore {
         let mut cursor: Option<PageStart> = None;
         let mut out = Vec::new();
 
-        for _ in 0..MAX_SLO_SCAN_PAGES {
+        loop {
             let (keys, next_cursor) = self
                 .table
                 .query_index_page(

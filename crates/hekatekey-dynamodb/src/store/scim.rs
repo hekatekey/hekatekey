@@ -5,10 +5,10 @@ use std::collections::{HashMap, HashSet};
 use async_trait::async_trait;
 use hekatekey_core::Error;
 use hekatekey_identity::admin::acts_on;
-use hekatekey_identity::credential::CredentialStore;
 use hekatekey_identity::group::GroupStore;
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::role::{MemberStatus, Role};
+use hekatekey_identity::rules::MemberStanding;
 use hekatekey_identity::scim::precis::user_name_key;
 use hekatekey_identity::scim::store::{
     AccountEmail, CreatedUser, DeletedUser, GroupMember, GroupWrite, ProvisionedUser,
@@ -20,12 +20,14 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::admin::DynamoAdminStore;
-use super::credential::DynamoCredentialStore;
-use super::group::{group_key, DynamoGroupStore};
+use super::credential::stage_password_hash;
+use super::group::{group_key, group_member_key, user_group_key, DynamoGroupStore};
 use super::org::{
     create_member_with_suspension, create_user, email_sentinel, membership_from, normalized,
-    tied_to_member, user_by_email, user_from, DynamoOrganizationStore,
+    tie_to_member, tied_to_member, user_by_email, user_from, DynamoOrganizationStore,
 };
+use super::owners;
+use super::session::next_event;
 use super::{
     activity_key, from_json, live, lost_race, member_key, now, org_key, org_pk, query_org, to_json,
     user_key, user_org_key, user_pk, MAX_RACES,
@@ -594,8 +596,66 @@ impl ScimStore for DynamoScimStore {
             .and_then(|item| item.flag("owns_account").ok())
             .unwrap_or(false);
 
+        let next_role = write.role.unwrap_or(membership.role);
+        let role_changed = next_role != membership.role;
+        let next_suspended = write
+            .active
+            .map(|active| !active)
+            .unwrap_or(current_suspended);
+        let suspension_changed = next_suspended != current_suspended;
+
         let mut tx = Tx::new();
-        let member_check = tx.check(&self.table, member_key(org_id, user_id), Expr::exists());
+        let member_action = if role_changed || suspension_changed {
+            let change = owners::check_change(
+                &self.table,
+                &mut tx,
+                (org_id, user_id),
+                None,
+                move |standing| {
+                    Some(MemberStanding {
+                        role: next_role,
+                        suspended: next_suspended,
+                        ..standing
+                    })
+                },
+            )
+            .await?;
+            let member_update = match (role_changed, suspension_changed, next_suspended) {
+                (true, true, true) => {
+                    let (at, _) = next_event(Some(&change.member))?;
+                    Expr::new(
+                        "SET member_role = :role, suspended_at = if_not_exists(suspended_at, :susp_at), \
+                         sign_ins_since = :susp_at",
+                    )
+                    .value(":role", next_role.as_str())
+                    .value(":susp_at", at)
+                }
+                (true, true, false) => Expr::new("SET member_role = :role REMOVE suspended_at")
+                    .value(":role", next_role.as_str()),
+                (true, false, _) => {
+                    Expr::new("SET member_role = :role").value(":role", next_role.as_str())
+                }
+                (false, true, true) => {
+                    let (at, _) = next_event(Some(&change.member))?;
+                    Expr::new(
+                        "SET suspended_at = if_not_exists(suspended_at, :susp_at), \
+                         sign_ins_since = :susp_at",
+                    )
+                    .value(":susp_at", at)
+                }
+                (false, true, false) => Expr::new("REMOVE suspended_at"),
+                (false, false, _) => unreachable!("guarded by role_changed || suspension_changed"),
+            };
+            tx.update(
+                &self.table,
+                member_key(org_id, user_id),
+                member_update,
+                Some(change.unchanged),
+            )
+        } else {
+            tx.check(&self.table, member_key(org_id, user_id), Expr::exists())
+        };
+
         let mut username_claim = None;
         if old_key.as_deref() != Some(write.user_name_key.as_str()) {
             if let Some(old) = &old_key {
@@ -678,6 +738,21 @@ impl ScimStore for DynamoScimStore {
             }
         }
 
+        if let Some(hash) = &write.password_hash {
+            if user_update_idx.is_none() {
+                tx.check(&self.table, user_key(user_id), Expr::exists());
+            }
+            stage_password_hash(
+                &self.table,
+                &mut tx,
+                user_id,
+                hash,
+                write.keep_passwords,
+                None,
+            )
+            .await?;
+        }
+
         let next_scim = Item::new(scim_user_key(org_id, user_id), "scim_user")
             .with("org_id", org_id)
             .with("user_id", user_id)
@@ -714,7 +789,6 @@ impl ScimStore for DynamoScimStore {
 
         match self.table.commit(tx).await {
             Ok(()) => {}
-            Err(e) if e.failed_at(member_check) => return Err(ScimStoreError::NotFound),
             Err(e) if e.failed_at(scim_put) => return Err(ScimStoreError::RevisionMismatch),
             Err(e) if username_claim.is_some_and(|idx| e.failed_at(idx)) => {
                 return Err(ScimStoreError::Uniqueness(
@@ -726,41 +800,25 @@ impl ScimStore for DynamoScimStore {
                     "an account with this email already exists".to_string(),
                 ));
             }
+            Err(e) if e.failed_at(member_action) => {
+                return match self.table.get(member_key(org_id, user_id)).await? {
+                    None => Err(ScimStoreError::NotFound),
+                    Some(_) => Err(ScimStoreError::RevisionMismatch),
+                };
+            }
             Err(e) if user_update_idx.is_some_and(|idx| e.failed_at(idx)) => {
                 return Err(ScimStoreError::RevisionMismatch);
             }
+            Err(TxError::Condition(_)) => return Err(ScimStoreError::RevisionMismatch),
             Err(e) => return Err(ScimStoreError::Storage(e.unexpected("update scim user"))),
         }
 
-        let mut outcome = UserUpdate::default();
-        if let Some(hash) = &write.password_hash {
-            DynamoCredentialStore::new(self.table.clone())
-                .set_password_hash(user_id, hash, write.keep_passwords, None)
-                .await?;
-            outcome.password_changed = true;
-        }
-        if let Some(new_role) = write.role {
-            if new_role != membership.role {
-                DynamoOrganizationStore::new(self.table.clone())
-                    .change_member_role(org_id, user_id, new_role)
-                    .await?;
-                outcome.role_changed = true;
-            }
-        }
-        if let Some(active) = write.active {
-            let want_suspended = !active;
-            if want_suspended != current_suspended {
-                use hekatekey_identity::admin::UserAdminStore;
-                DynamoAdminStore::new(self.table.clone())
-                    .set_member_suspended(org_id, user_id, want_suspended)
-                    .await?;
-                if want_suspended {
-                    outcome.deactivated = true;
-                } else {
-                    outcome.reactivated = true;
-                }
-            }
-        }
+        let outcome = UserUpdate {
+            password_changed: write.password_hash.is_some(),
+            role_changed,
+            deactivated: suspension_changed && next_suspended,
+            reactivated: suspension_changed && !next_suspended,
+        };
         Ok(outcome)
     }
 
@@ -1033,13 +1091,17 @@ impl ScimStore for DynamoScimStore {
             }
         }
 
-        // Enforce optimistic concurrency (`scim_rev`) and liveness on the group
-        // item so a concurrent delete or update cannot be silently overwritten.
+        // Put group metadata, `scim_rev`, `scim_ext`, and member edge changes
+        // into the same transaction whenever they fit within DynamoDB's
+        // 100-action TransactWriteItems limit; for larger deltas, guard every
+        // follow-up edge chunk against `Expr::live() AND scim_rev = :new_rev`.
+        let ts = now();
+        let next_rev = existing.revision + 1;
         let update = Expr::new("SET #name = :name, scim_rev = :rev, updated_at = :now")
             .name("#name", "name")
             .value(":name", write.display_name.as_str())
-            .value(":rev", existing.revision + 1)
-            .value(":now", now());
+            .value(":rev", next_rev)
+            .value(":now", ts);
         let cond = if expected_revision == 0 {
             Expr::live()
                 .and("attribute_not_exists(scim_rev) OR scim_rev = :expected_rev")
@@ -1049,25 +1111,14 @@ impl ScimStore for DynamoScimStore {
                 .and("scim_rev = :expected_rev")
                 .value(":expected_rev", expected_revision)
         };
-        if self
-            .table
-            .update(group_key(org_id, group_id), update, Some(cond))
-            .await?
-            .is_none()
-        {
-            return match live(self.table.get(group_key(org_id, group_id)).await?)? {
-                None => Err(ScimStoreError::NotFound),
-                Some(_) => Err(ScimStoreError::RevisionMismatch),
-            };
-        }
 
-        let store = DynamoGroupStore::new(self.table.clone());
-        for uid in to_add {
-            store.add_group_member(org_id, group_id, uid).await?;
-        }
-        for uid in to_remove {
-            store.remove_group_member(org_id, group_id, uid).await?;
-        }
+        // Pack as many edge mutations as fit into the main `scim_rev` tx (3
+        // fixed actions: org check, group update, scim_ext write/delete).
+        let mut add_iter = to_add.into_iter().peekable();
+        let mut rem_iter = to_remove.into_iter().peekable();
+        let mut tx = Tx::new();
+        let org_check = tx.check(&self.table, org_key(org_id), Expr::live());
+        let group_update = tx.update(&self.table, group_key(org_id, group_id), update, Some(cond));
         if let Some(ext) = &write.external_id {
             let ext_item = Item::new(
                 scim_ext_key(org_id, &write.domain, "GROUP", group_id),
@@ -1075,11 +1126,115 @@ impl ScimStore for DynamoScimStore {
             )
             .with("target_id", group_id)
             .with("external_id", ext.as_str());
-            self.table.put(ext_item, None).await?;
+            tx.put(&self.table, ext_item, None);
         } else {
-            self.table
-                .delete_many(&[scim_ext_key(org_id, &write.domain, "GROUP", group_id)])
-                .await?;
+            tx.delete(
+                &self.table,
+                scim_ext_key(org_id, &write.domain, "GROUP", group_id),
+                None,
+            );
+        }
+
+        let mut actions_used: usize = 3;
+        let mut member_checks: Vec<(usize, Uuid)> = Vec::new();
+        while actions_used + 3 <= MAX_ACTIONS {
+            let Some(uid) = add_iter.next() else { break };
+            let m_idx = tie_to_member(&self.table, &mut tx, org_id, uid);
+            member_checks.push((m_idx, uid));
+            let gm = Item::new(group_member_key(org_id, group_id, uid), "group_member")
+                .with("group_id", group_id)
+                .with("user_id", uid)
+                .with("added_at", ts);
+            tx.put(&self.table, gm, None);
+            let ug = Item::new(user_group_key(org_id, uid, group_id), "user_group")
+                .with("group_id", group_id);
+            tx.put(&self.table, ug, None);
+            actions_used += 3;
+        }
+        while actions_used + 2 <= MAX_ACTIONS {
+            let Some(uid) = rem_iter.next() else { break };
+            tx.delete(&self.table, group_member_key(org_id, group_id, uid), None);
+            tx.delete(&self.table, user_group_key(org_id, uid, group_id), None);
+            actions_used += 2;
+        }
+
+        match self.table.commit(tx).await {
+            Ok(()) => {}
+            Err(e) if e.failed_at(org_check) => return Err(ScimStoreError::NotFound),
+            Err(e) if e.failed_at(group_update) => {
+                return match live(self.table.get(group_key(org_id, group_id)).await?)? {
+                    None => Err(ScimStoreError::NotFound),
+                    Some(_) => Err(ScimStoreError::RevisionMismatch),
+                };
+            }
+            Err(e) => {
+                for (m_idx, uid) in member_checks {
+                    if e.failed_at(m_idx) {
+                        return Err(ScimStoreError::InvalidValue(format!(
+                            "user {uid} is not a member of this organization"
+                        )));
+                    }
+                }
+                return Err(ScimStoreError::Storage(e.unexpected("update scim group")));
+            }
+        }
+
+        // For very large group deltas exceeding 100 actions, apply remaining
+        // edges in chunks conditioned on the group still being live at `next_rev`.
+        while add_iter.peek().is_some() || rem_iter.peek().is_some() {
+            let mut chunk_tx = Tx::new();
+            let chunk_org = chunk_tx.check(&self.table, org_key(org_id), Expr::live());
+            let chunk_group = chunk_tx.check(
+                &self.table,
+                group_key(org_id, group_id),
+                Expr::live()
+                    .and("scim_rev = :new_rev")
+                    .value(":new_rev", next_rev),
+            );
+            let mut used: usize = 2;
+            let mut chunk_members: Vec<(usize, Uuid)> = Vec::new();
+            while used + 3 <= MAX_ACTIONS {
+                let Some(uid) = add_iter.next() else { break };
+                let m_idx = tie_to_member(&self.table, &mut chunk_tx, org_id, uid);
+                chunk_members.push((m_idx, uid));
+                let gm = Item::new(group_member_key(org_id, group_id, uid), "group_member")
+                    .with("group_id", group_id)
+                    .with("user_id", uid)
+                    .with("added_at", ts);
+                chunk_tx.put(&self.table, gm, None);
+                let ug = Item::new(user_group_key(org_id, uid, group_id), "user_group")
+                    .with("group_id", group_id);
+                chunk_tx.put(&self.table, ug, None);
+                used += 3;
+            }
+            while used + 2 <= MAX_ACTIONS {
+                let Some(uid) = rem_iter.next() else { break };
+                chunk_tx.delete(&self.table, group_member_key(org_id, group_id, uid), None);
+                chunk_tx.delete(&self.table, user_group_key(org_id, uid, group_id), None);
+                used += 2;
+            }
+            match self.table.commit(chunk_tx).await {
+                Ok(()) => {}
+                Err(e) if e.failed_at(chunk_org) => return Err(ScimStoreError::NotFound),
+                Err(e) if e.failed_at(chunk_group) => {
+                    return match live(self.table.get(group_key(org_id, group_id)).await?)? {
+                        None => Err(ScimStoreError::NotFound),
+                        Some(_) => Err(ScimStoreError::RevisionMismatch),
+                    };
+                }
+                Err(e) => {
+                    for (m_idx, uid) in chunk_members {
+                        if e.failed_at(m_idx) {
+                            return Err(ScimStoreError::InvalidValue(format!(
+                                "user {uid} is not a member of this organization"
+                            )));
+                        }
+                    }
+                    return Err(ScimStoreError::Storage(
+                        e.unexpected("update scim group members"),
+                    ));
+                }
+            }
         }
         Ok(())
     }

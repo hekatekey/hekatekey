@@ -25,7 +25,28 @@ store! {
 
 const ENDED_GRANTS_PARTITION: &str = "LOGOUT_GRANT";
 const BACKCHANNEL_WORK_PARTITION: &str = "LOGOUT_BC";
-const MAX_GRANT_SCAN_PAGES: usize = 64;
+
+/// Place every unhandled OIDC client grant of `session_id` into the `Work`
+/// index so [`DynamoLogoutStore::ended_grants`] discovers it in O(revoked)
+/// without ever scanning live sessions.
+pub(crate) async fn enqueue_ended_grants(
+    table: &crate::table::Table,
+    session_id: Uuid,
+) -> Result<(), Error> {
+    let items = table.query(&session_pk(session_id), "CLIENT#").await?;
+    for item in items {
+        if item.opt_time("handled_at")?.is_some() {
+            continue;
+        }
+        let created_at = item.opt_time("created_at")?.unwrap_or_else(now);
+        let update = Expr::new("SET wpk = :wpk, wsk = :wsk")
+            .value(":wpk", ENDED_GRANTS_PARTITION)
+            .value(":wsk", time_key(created_at));
+        let cond = Expr::exists().and("attribute_not_exists(handled_at)");
+        let _ = table.update(item.key()?, update, Some(cond)).await?;
+    }
+    Ok(())
+}
 
 fn session_client_key(session_id: Uuid, client_id: &str) -> Key {
     Key::new(
@@ -87,17 +108,29 @@ impl LogoutStore for DynamoLogoutStore {
             .as_ref()
             .and_then(|item| item.opt_time("created_at").ok().flatten())
             .unwrap_or(ts);
-        let item = Item::new(key, "session_client")
+        let item = Item::new(key.clone(), "session_client")
             .with("session_id", session_id)
             .with("client_id", client_id)
             .with("user_id", user_id)
             .with("org_id", org_id)
             .with_opt("realm", realm)
             .with("created_at", created_at)
-            .with("wpk", ENDED_GRANTS_PARTITION)
-            .with("wsk", time_key(created_at))
             .with_ttl(ts + Duration::days(30));
         self.table.put(item, None).await?;
+        // Store-load check after persisting: only index in `Work` if the
+        // session is already gone or revoked. Concurrent revocation observes
+        // the `CLIENT#` item and calls `enqueue_ended_grants`.
+        let ended = match self.table.get(session_key(session_id)).await? {
+            None => true,
+            Some(s) => s.opt_time("revoked_at")?.is_some(),
+        };
+        if ended {
+            let update = Expr::new("SET wpk = :wpk, wsk = :wsk")
+                .value(":wpk", ENDED_GRANTS_PARTITION)
+                .value(":wsk", time_key(created_at));
+            let cond = Expr::exists().and("attribute_not_exists(handled_at)");
+            let _ = self.table.update(key, update, Some(cond)).await?;
+        }
         Ok(())
     }
 
@@ -119,7 +152,7 @@ impl LogoutStore for DynamoLogoutStore {
         let mut cursor: Option<PageStart> = None;
         let mut out = Vec::new();
 
-        for _ in 0..MAX_GRANT_SCAN_PAGES {
+        loop {
             let (keys, next_cursor) = self
                 .table
                 .query_index_page(

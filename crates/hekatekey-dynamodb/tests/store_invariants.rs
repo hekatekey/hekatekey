@@ -212,27 +212,72 @@ async fn email_change_resets_verification_propagates_errors_and_checks_revision(
         "failed update must not advance revision"
     );
 
-    // 4. Stale revision is rejected atomically.
+    // 4. Stale revision with role + suspension + password leaves everything untouched.
+    let mut stale_write = user_write(
+        "eve",
+        AccountEmail::Set(Some("eve4@a.test".into())),
+        Some(false),
+    );
+    stale_write.role = Some(Role::Admin);
+    stale_write.password_hash = Some("stale-hash".into());
     let stale = s
         .scim
-        .update_user(
-            org,
-            eve,
-            rev1,
-            &user_write("eve", AccountEmail::Set(Some("eve4@a.test".into())), None),
-        )
+        .update_user(org, eve, rev1, &stale_write)
         .await
         .unwrap_err();
     assert!(matches!(stale, ScimStoreError::RevisionMismatch));
+    let after_stale = s.scim.get_user(org, "default", eve).await.unwrap().unwrap();
+    assert_eq!(after_stale.role, Role::Member);
+    assert!(after_stale.suspended_at.is_none());
+    assert!(s.credentials.get_password_hash(eve).await.is_err());
+
+    // 4b. Duplicate email with role + suspension + password aborts atomically
+    //     without changing role, suspension, password, or revision.
+    let mut conflict_write = user_write(
+        "eve",
+        AccountEmail::Set(Some("taken@a.test".into())),
+        Some(false),
+    );
+    conflict_write.role = Some(Role::Admin);
+    conflict_write.password_hash = Some("conflict-hash".into());
+    let conflict = s
+        .scim
+        .update_user(org, eve, rev2, &conflict_write)
+        .await
+        .unwrap_err();
+    assert!(matches!(conflict, ScimStoreError::Uniqueness(_)));
+    let after_conflict = s.scim.get_user(org, "default", eve).await.unwrap().unwrap();
+    assert_eq!(after_conflict.role, Role::Member);
+    assert!(after_conflict.suspended_at.is_none());
+    assert!(s.credentials.get_password_hash(eve).await.is_err());
+
+    // 4c. Valid update with role + suspension + password commits atomically.
+    let mut atomic_write = user_write("eve", AccountEmail::Keep, Some(false));
+    atomic_write.role = Some(Role::Admin);
+    atomic_write.password_hash = Some("atomic-hash-1".into());
+    let atomic_out = s
+        .scim
+        .update_user(org, eve, rev2, &atomic_write)
+        .await
+        .unwrap();
+    assert!(atomic_out.role_changed);
+    assert!(atomic_out.deactivated);
+    assert!(atomic_out.password_changed);
+    let after_atomic = s.scim.get_user(org, "default", eve).await.unwrap().unwrap();
+    assert_eq!(after_atomic.role, Role::Admin);
+    assert!(after_atomic.suspended_at.is_some());
+    assert_eq!(
+        s.credentials.get_password_hash(eve).await.unwrap(),
+        "atomic-hash-1"
+    );
+    let rev3 = after_atomic.revision;
+    assert_eq!(rev3, rev2 + 1);
 
     // 5. Removing email releases the email sentinel and clears email_verified.
+    let mut clear_write = user_write("eve", AccountEmail::Set(None), Some(true));
+    clear_write.role = Some(Role::Member);
     s.scim
-        .update_user(
-            org,
-            eve,
-            rev2,
-            &user_write("eve", AccountEmail::Set(None), None),
-        )
+        .update_user(org, eve, rev3, &clear_write)
         .await
         .unwrap();
     let cleared = s.oidc.user_profile(eve).await.unwrap().unwrap();
@@ -370,7 +415,7 @@ async fn scim_inactive_creation_atomic_deletion_and_group_revision_guard() {
         .unwrap();
     assert_eq!(g2.revision, 2);
 
-    // Stale revision rejected.
+    // Stale revision rejected without mutating member edges.
     let stale_g = s
         .scim
         .update_group(
@@ -388,6 +433,54 @@ async fn scim_inactive_creation_atomic_deletion_and_group_revision_guard() {
         .await
         .unwrap_err();
     assert!(matches!(stale_g, ScimStoreError::RevisionMismatch));
+    let still_intact = s
+        .scim
+        .get_group(org, "default", gid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_intact.revision, 2);
+    assert_eq!(still_intact.members.len(), 1);
+    assert_eq!(still_intact.members[0].user_id, recreated.user_id);
+
+    // Valid revision atomically swaps membership edges in the same transaction.
+    let member_two = s
+        .scim
+        .create_user(
+            org,
+            &user_write(
+                "member-two",
+                AccountEmail::Set(Some("m2@a.test".into())),
+                Some(true),
+            ),
+        )
+        .await
+        .unwrap()
+        .user_id;
+    s.scim
+        .update_group(
+            org,
+            gid,
+            2,
+            &GroupWrite {
+                display_name: "Platform".into(),
+                domain: "default".into(),
+                external_id: None,
+                members: vec![member_two],
+                acting_as: Role::Admin,
+            },
+        )
+        .await
+        .unwrap();
+    let g3 = s
+        .scim
+        .get_group(org, "default", gid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(g3.revision, 3);
+    assert_eq!(g3.members.len(), 1);
+    assert_eq!(g3.members[0].user_id, member_two);
 
     // Delete group, then attempt update with previous revision -> NotFound, not resurrected.
     s.scim.delete_group(org, gid, Role::Admin).await.unwrap();
@@ -396,7 +489,7 @@ async fn scim_inactive_creation_atomic_deletion_and_group_revision_guard() {
         .update_group(
             org,
             gid,
-            2,
+            3,
             &GroupWrite {
                 display_name: "Resurrected".into(),
                 domain: "default".into(),
@@ -695,9 +788,9 @@ async fn backchannel_logout_and_saml_slo_paginate_past_active_sessions() {
     let sp_id = Uuid::now_v7();
     let now_ts = Utc::now();
 
-    // Seed 80 active sessions ahead of the revoked session so a single bounded
-    // Work-index page (limit=4..64) cannot reach the revoked session without paginating.
-    for i in 0..80 {
+    // Seed 150 active sessions ahead of the revoked session. Because live
+    // sessions are never indexed into `Work`, zero head-of-line scanning occurs.
+    for i in 0..150 {
         let sess = s
             .sessions
             .create_session(NewSession {
@@ -773,27 +866,96 @@ async fn backchannel_logout_and_saml_slo_paginate_past_active_sessions() {
         .unwrap();
     s.sessions.revoke_session(revoked.session_id).await.unwrap();
 
-    // Both back-channel OIDC logout and SAML SLO must paginate past all 80 active
-    // entries and discover the revoked session even with a small limit.
-    let grants = s.logout.ended_grants(1).await.unwrap();
-    assert_eq!(
-        grants.len(),
-        1,
-        "expected paginated ended_grants to find revoked session"
-    );
+    // Verify zero live-session entries appear in `ended_grants` / `claim_ended_participants`,
+    // and verify bulk `revoke_all_sessions_for_user` also enqueues Work entries.
+    let bulk_user = s
+        .scim
+        .create_user(
+            org,
+            &user_write(
+                "bulk-u",
+                AccountEmail::Set(Some("bulk@a.test".into())),
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .user_id;
+    let bulk_sess = s
+        .sessions
+        .create_session(NewSession {
+            session_id: Uuid::now_v7(),
+            user_id: bulk_user,
+            org_id: org,
+            limits: SessionLimits::lasting(Duration::hours(1)),
+            ip_address: None,
+            user_agent: None,
+            proof: Proof {
+                began_at: now_ts,
+                password: None,
+                own_event: None,
+            },
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    s.logout
+        .record_session_client(
+            bulk_sess.session_id,
+            "rp-bulk",
+            bulk_user,
+            org,
+            Some("acme"),
+        )
+        .await
+        .unwrap();
+    s.saml
+        .record_participant(&NewSamlParticipant {
+            org_id: org,
+            session_id: bulk_sess.session_id,
+            user_id: bulk_user,
+            sp_id,
+            idp_entity_id: "https://idp.test".into(),
+            session_index: "idx-bulk".into(),
+            name_id: "bulk-u".into(),
+            name_id_format: NAMEID_FORMAT_PERSISTENT.into(),
+        })
+        .await
+        .unwrap();
+    // Before revoking `bulk_user`, neither `ended_grants` nor `claim_ended_participants`
+    // sees `bulk_sess` (only `revoked` is visible).
+    let grants = s.logout.ended_grants(10).await.unwrap();
+    assert_eq!(grants.len(), 1);
     assert_eq!(grants[0].session_id, revoked.session_id);
+    assert!(s.logout.end_grant(&grants[0], None).await.unwrap());
 
     let claimed = s
         .saml
-        .claim_ended_participants(1, Duration::seconds(60))
+        .claim_ended_participants(10, Duration::seconds(60))
         .await
         .unwrap();
-    assert_eq!(
-        claimed.len(),
-        1,
-        "expected paginated claim_ended_participants to find revoked session"
-    );
+    assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].participant.session_id, revoked.session_id);
+
+    // Revoking all sessions for `bulk_user` enqueues both its OIDC grant and SAML participant.
+    assert_eq!(
+        s.sessions
+            .revoke_all_sessions_for_user(bulk_user)
+            .await
+            .unwrap(),
+        1
+    );
+    let bulk_grants = s.logout.ended_grants(10).await.unwrap();
+    assert_eq!(bulk_grants.len(), 1);
+    assert_eq!(bulk_grants[0].session_id, bulk_sess.session_id);
+
+    let bulk_claimed = s
+        .saml
+        .claim_ended_participants(10, Duration::seconds(60))
+        .await
+        .unwrap();
+    assert_eq!(bulk_claimed.len(), 1);
+    assert_eq!(bulk_claimed[0].participant.session_id, bulk_sess.session_id);
 
     support::drop_table(table).await;
 }

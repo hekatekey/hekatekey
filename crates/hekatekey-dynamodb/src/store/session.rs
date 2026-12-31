@@ -280,6 +280,21 @@ pub(crate) async fn stamp_revoked(table: &Table, scope: Scope) -> Result<u64, Er
         let updated = table
             .update(session_key(session_id), revoked, Some(older))
             .await?;
+        let should_enqueue = if updated.is_some() {
+            true
+        } else {
+            // If a previous pass already stamped `revoked_at` before failing to
+            // enqueue logout work, retry idempotently without ever indexing a
+            // live session created after `epoch`.
+            table
+                .get(session_key(session_id))
+                .await?
+                .is_some_and(|item| item.opt_time("revoked_at").ok().flatten().is_some())
+        };
+        if should_enqueue {
+            super::logout::enqueue_ended_grants(table, session_id).await?;
+            super::saml::enqueue_ended_participants(table, session_id).await?;
+        }
         Ok::<u64, Error>(u64::from(updated.is_some()))
     }))
     .buffer_unordered(CONCURRENCY)
@@ -436,8 +451,10 @@ impl SessionStore for DynamoSessionStore {
         self.table
             .update(session_key(session_id), revoked, Some(Expr::exists()))
             .await?
-            .map(|_| ())
-            .ok_or_else(|| no_session(session_id))
+            .ok_or_else(|| no_session(session_id))?;
+        super::logout::enqueue_ended_grants(&self.table, session_id).await?;
+        super::saml::enqueue_ended_participants(&self.table, session_id).await?;
+        Ok(())
     }
 
     async fn revoke_all_sessions_for_user(&self, user_id: Uuid) -> Result<u64, Error> {
