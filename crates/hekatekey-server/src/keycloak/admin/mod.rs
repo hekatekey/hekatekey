@@ -1387,8 +1387,23 @@ impl Admin {
 
 // ── helpers ──────────────────────────────────────────────────────────────
 
+/// Percent-encode the realm segment of an Admin API path.
+fn canonical_realm_path(path: &str) -> String {
+    let Some(rest) = path.strip_prefix("/admin/realms/") else {
+        return path.to_string();
+    };
+    let (realm, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    let realm = crate::keycloak::realm_path_segment(realm);
+    if tail.is_empty() {
+        format!("/admin/realms/{realm}")
+    } else {
+        format!("/admin/realms/{realm}/{tail}")
+    }
+}
+
 /// The absolute URL of `path` on this server, for a `Location` header.
 pub(crate) async fn absolute(state: &HekatekeyState, path: &str) -> String {
+    let path = canonical_realm_path(path);
     let base = match state.global_settings().await {
         Ok(settings) => settings
             .issuer
@@ -1397,7 +1412,7 @@ pub(crate) async fn absolute(state: &HekatekeyState, path: &str) -> String {
             .unwrap_or_default(),
         Err(_) => String::new(),
     };
-    format!("{}{path}", base.trim_end_matches('/'))
+    format!("{}{}", base.trim_end_matches('/'), path)
 }
 
 /// 201 Created with `Location` set to `path`.

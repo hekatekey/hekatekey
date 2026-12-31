@@ -754,7 +754,7 @@ pub(super) async fn get(
 }
 
 fn checked_name(raw: &str) -> KcResult<String> {
-    let name = raw.trim();
+    let name = raw;
     if name.eq_ignore_ascii_case(MASTER_REALM) {
         return Err(KcError::conflict("Conflict detected. See logs for details"));
     }

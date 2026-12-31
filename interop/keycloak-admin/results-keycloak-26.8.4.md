@@ -1,11 +1,13 @@
 # Keycloak 26.8.4 Admin API differential result
 
-Run on 2026-12-31 against Keycloak 26.8.4 and Hekatekey at base `ee6122a3`,
-with PostgreSQL.
+Run on 2026-12-31 against Keycloak 26.8.4 and Hekatekey based on `bf76f197`,
+with PostgreSQL. The expanded driver covers all six stock clients and their
+roles, authentication flow listing/copy/deletion, and organization CRUD and
+membership (including the official client's plain-text member id body).
 
 | Tool | Hekatekey | Keycloak |
 |---|---|---|
-| `@keycloak/keycloak-admin-client` | 78/78 | 78/78 |
+| `@keycloak/keycloak-admin-client` | 95/95 | 95/95 |
 | `python-keycloak` | 88/88 | 84/88 |
 | Terraform apply, empty second plan, destroy | pass | pass |
 

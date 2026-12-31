@@ -8,7 +8,7 @@ Hekatekey binary, and against a real Keycloak to compare:
 
 | Tool | Driver | What it does |
 |---|---|---|
-| `@keycloak/keycloak-admin-client` (npm) | `admin-client.mjs` | 78 steps: admin-cli sign-in, realm (unmapped fields kept, events config), clients and secrets, service account, realm and client roles with a composite, a group tree, users (CRUD, search, count, paging, reset password, credentials, user profile), group and role mappings, client scopes (CRUD, realm and client default/optional), attack detection, keys, events, admin events, sessions, logout, logout-all, push-revocation, deletes |
+| `@keycloak/keycloak-admin-client` (npm) | `admin-client.mjs` | 95 steps: admin-cli sign-in, realm (unmapped fields kept, events config), clients and secrets, all six built-in clients and their stock roles, service account, realm and client roles with a composite, a group tree, users (CRUD, search, count, paging, reset password, credentials, user profile), group and role mappings, client scopes (CRUD, realm and client default/optional), attack detection, keys, events, admin events, sessions, logout, logout-all, push-revocation, authentication flow listing/copy/deletion, organization CRUD and membership, deletes |
 | `python-keycloak` `KeycloakAdmin` (PyPI) | `python_keycloak_check.py` | 88 steps over the same ground, through python-keycloak's own calls |
 | `keycloak/keycloak` Terraform provider | `terraform/main.tf` | `apply` of a realm (with attributes), its events config, a client scope with a user attribute mapper and a role mapped to it, the realm's and a client's scope assignments, a confidential client without the full scope, with a role in its scope and audience, group, role and hardcoded claim mappers, realm, client and composite roles, a group tree, group roles, a user with a password, groups and roles; then a `plan` that must be empty; then `destroy` |
 | Official Keycloak `kcadm.sh` CLI (26.8.4) | `kcadm_check.sh` | 42 steps through the official `/opt/keycloak/bin/kcadm.sh` (via `quay.io/keycloak/keycloak:26.8.4` Docker image or `$KCADM_BIN`): `--help`, `config credentials` (password grant on `master`/`admin-cli`, and `client_credentials` on a non-`master` realm verified denied `403` before `realm-management`/`realm-admin` and allowed after), `create`/`get`/`update`/`delete` realms, clients, roles and users, `set-password` (verified via real password-grant login), `get-roles`, `add-roles`, and `remove-roles` |
@@ -78,7 +78,7 @@ with the `realm-admin` scope, need no setting.
 ## Results
 
 [The 2026-12-31 Keycloak 26.8.4 result](results-keycloak-26.8.4.md) records
-78/78 Node and 88/88 Python checks passing on Hekatekey, Terraform passing on
+95/95 Node and 88/88 Python checks passing on Hekatekey, Terraform passing on
 both targets, every Keycloak-side driver failure and every representation
 difference. The official Keycloak 26.8.4 `kcadm.sh` CLI suite
 (`interop/keycloak-admin/kcadm_check.sh`) records **42/42** passing against
@@ -97,7 +97,7 @@ Hekatekey's real ones: 600 s access tokens, refresh families that rotate
   (`/realms/{realm}/protocol/openid-connect/*`) accept as `client_id`, in
   the body or HTTP Basic. Hekatekey's own `/oauth/token` takes only the
   `wsc_` id.
-- Realm names must be slugs (lowercase letters, digits, hyphens).
+- Realm names preserve ASCII letters of both cases, digits, `-`, `_`, `.` and internal spaces (including repeated spaces); spaces are `%20` in realm URLs. Leading or trailing spaces, controls, non-ASCII characters and path separators are refused.
 - `duplicateEmailsAllowed: true` is refused (400): an email names one account
   of the deployment, whatever realms it belongs to. An email that belongs to
   an account outside the realm is refused for a new user (409) until that

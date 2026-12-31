@@ -19,9 +19,8 @@ use std::collections::HashSet;
 use axum::http::Method;
 use hekatekey_identity::admin::acts_on;
 use hekatekey_identity::keycloak_admin_roles::AdminRole::{self, *};
-use hekatekey_identity::keycloak_admin_roles::{
-    broker_client_id, realm_management_client_id, AdminRoles, BROKER, REALM_MANAGEMENT,
-};
+use hekatekey_identity::keycloak_admin_roles::{built_in_client_ids, AdminRoles};
+use hekatekey_identity::keycloak_import::BUILT_IN_CLIENTS;
 use hekatekey_identity::keycloak_storage::RoleHolder;
 use hekatekey_identity::oauth_client::OAuthClient;
 use hekatekey_identity::protocol_mapper::ProtocolMapper;
@@ -566,16 +565,14 @@ impl Admin {
     }
 }
 
-/// The `realm-management` and `broker` clients and their roles are the same in
-/// every realm and not anyone's to change. A client an administrator named
-/// `broker` before there was that is not it.
+/// The stock clients and their roles are the same in every realm and not
+/// anyone's to change. A client an administrator named `broker` before there
+/// was that is not it.
 pub(super) fn check_not_built_in(realm: &Realm, client_id: Option<&str>) -> KcResult<()> {
-    let built_in = [
-        (REALM_MANAGEMENT, realm_management_client_id(realm.org_id)),
-        (BROKER, broker_client_id(realm.org_id)),
-    ];
-    let found = built_in
-        .iter()
+    let ids = built_in_client_ids(realm.org_id);
+    let found = BUILT_IN_CLIENTS
+        .into_iter()
+        .zip(ids.iter())
         .find(|(_, id)| Some(id.as_str()) == client_id);
     match found {
         Some((name, _)) => Err(KcError::bad_request(format!(

@@ -10,7 +10,20 @@ use std::collections::HashSet;
 
 use uuid::Uuid;
 
-use crate::keycloak_import::hekatekey_client_id;
+use crate::keycloak_import::{hekatekey_client_id, BUILT_IN_CLIENTS};
+
+/// The Keycloak `clientId` of the account client and its built-in roles.
+pub const ACCOUNT: &str = "account";
+pub const ACCOUNT_ROLES: [&str; 8] = [
+    "manage-account",
+    "manage-account-links",
+    "manage-consent",
+    "view-consent",
+    "view-applications",
+    "view-profile",
+    "delete-account",
+    "view-groups",
+];
 
 /// The Keycloak `clientId` of the client the roles belong to.
 pub const REALM_MANAGEMENT: &str = "realm-management";
@@ -132,17 +145,40 @@ pub const READ_TOKEN: &str = "read-token";
 
 /// The Hekatekey id of the realm's `broker` client.
 pub fn broker_client_id(org_id: Uuid) -> String {
-    hekatekey_client_id(&org_id.to_string(), BROKER)
+    built_in_client_id(org_id, BROKER)
+}
+
+/// The Hekatekey id of one of the realm's built-in clients.
+pub fn built_in_client_id(org_id: Uuid, name: &str) -> String {
+    hekatekey_client_id(&org_id.to_string(), name)
 }
 
 /// The Hekatekey ids of the clients every realm has.
-pub fn built_in_client_ids(org_id: Uuid) -> [String; 2] {
-    [realm_management_client_id(org_id), broker_client_id(org_id)]
+pub fn built_in_client_ids(org_id: Uuid) -> [String; 6] {
+    BUILT_IN_CLIENTS.map(|name| built_in_client_id(org_id, name))
+}
+
+/// The id of an `account` client role in the realm.
+pub fn account_role_id(org_id: Uuid, name: &str) -> Uuid {
+    let mut key = org_id.as_bytes().to_vec();
+    key.extend_from_slice(ACCOUNT.as_bytes());
+    key.push(0);
+    key.extend_from_slice(name.as_bytes());
+    Uuid::new_v5(&NAMESPACE, &key)
+}
+
+/// The roles an `account` client role contains directly.
+pub fn account_role_composites(name: &str) -> &'static [&'static str] {
+    match name {
+        "manage-account" => &["manage-account-links"],
+        "manage-consent" => &["view-consent"],
+        _ => &[],
+    }
 }
 
 /// The Hekatekey id of the realm's `realm-management` client.
 pub fn realm_management_client_id(org_id: Uuid) -> String {
-    hekatekey_client_id(&org_id.to_string(), REALM_MANAGEMENT)
+    built_in_client_id(org_id, REALM_MANAGEMENT)
 }
 
 /// The admin roles someone holds, with everything `realm-admin` stands for
@@ -196,6 +232,23 @@ mod tests {
             realm_management_client_id(acme),
             realm_management_client_id(globex)
         );
+    }
+
+    #[test]
+    fn every_stock_client_and_account_role_has_a_stable_identity() {
+        let org = Uuid::now_v7();
+        assert_eq!(built_in_client_ids(org).len(), BUILT_IN_CLIENTS.len());
+        for name in ACCOUNT_ROLES {
+            assert_eq!(account_role_id(org, name), account_role_id(org, name));
+            for child in account_role_composites(name) {
+                assert!(ACCOUNT_ROLES.contains(child));
+            }
+        }
+        assert_eq!(
+            account_role_composites("manage-account"),
+            ["manage-account-links"]
+        );
+        assert_eq!(account_role_composites("manage-consent"), ["view-consent"]);
     }
 
     #[test]

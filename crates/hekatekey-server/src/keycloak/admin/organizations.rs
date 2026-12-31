@@ -183,9 +183,11 @@ pub(super) async fn add_member(
     State(state): State<HekatekeyState>,
     admin: Admin,
     Path((realm, id)): Path<(String, String)>,
-    Json(body): Json<Value>,
+    body: String,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
+    let text = body.trim();
+    let body = serde_json::from_str(text).unwrap_or_else(|_| json!(text));
     let member = member_body(&body)?;
     let record = users::record(&state, realm.org_id, &member).await?;
     admin

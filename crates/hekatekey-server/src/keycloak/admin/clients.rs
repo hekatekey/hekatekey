@@ -30,18 +30,21 @@ use std::collections::HashMap;
 use crate::oauth::resources::ClientPolicy;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_admin_roles::{
-    broker_client_id, built_in_client_ids, realm_management_client_id, AdminRole, BROKER,
+    account_role_composites, account_role_id, broker_client_id, built_in_client_id,
+    built_in_client_ids, realm_management_client_id, AdminRole, ACCOUNT, ACCOUNT_ROLES, BROKER,
+    REALM_MANAGEMENT,
 };
-use hekatekey_identity::keycloak_import::hekatekey_client_id;
+use hekatekey_identity::keycloak_import::{hekatekey_client_id, BUILT_IN_CLIENTS};
 use hekatekey_identity::keycloak_realm;
 use hekatekey_identity::keycloak_representation::client::{
     self, apply, authorization_services, check_session_limits, client_uuid, given_scopes,
     is_valid_client_id, representation, show_token_settings, ClientParts,
 };
 use hekatekey_identity::keycloak_representation::{flag, mapper};
-use hekatekey_identity::keycloak_storage::MapperContainer;
+use hekatekey_identity::keycloak_storage::{KeycloakRole, MapperContainer};
 use hekatekey_identity::oauth_client::{
-    generate_client_secret, ClientSource, NewOAuthClient, OAuthClient, TokenEndpointAuthMethod,
+    generate_client_secret, ClientMetadata, ClientSource, NewOAuthClient, OAuthClient,
+    TokenEndpointAuthMethod,
 };
 use hekatekey_identity::protocol_mapper::ProtocolMapper;
 use hekatekey_identity::saml::keycloak::is_saml;
@@ -62,6 +65,84 @@ use crate::auth::token_routes::TokenSettings;
 use crate::clients::registration::{audit, current_secret, issue_given_secret, prepare_metadata};
 use crate::saml::sign_in::client_id as saml_client_id;
 use crate::{HekatekeyState, Principal};
+
+async fn seed_stock_client(state: &HekatekeyState, org_id: Uuid, name: &str) -> KcResult<()> {
+    let client_id = built_in_client_id(org_id, name);
+    if state.oauth.store.get(&client_id).await?.is_none() {
+        let (grant_types, response_types) = if name == "admin-cli" {
+            (vec!["password"], Vec::new())
+        } else {
+            (vec!["authorization_code", "refresh_token"], vec!["code"])
+        };
+        let metadata = ClientMetadata::from_json(&json!({
+            "client_name": format!("${{client_{name}}}"),
+            "grant_types": grant_types,
+            "response_types": response_types,
+            "token_endpoint_auth_method": "none"
+        }))
+        .map_err(|e| KcError::internal("the built-in client metadata", e.description))?;
+        let made = state
+            .oauth
+            .store
+            .create(NewOAuthClient {
+                client_id: client_id.clone(),
+                org_id,
+                metadata,
+                source: ClientSource::Admin,
+                secret_hash: None,
+                sealed_secret: None,
+                secret_expires_at: None,
+                registration_token_hash: None,
+                created_by: None,
+            })
+            .await;
+        if let Err(e) = made {
+            if state.oauth.store.get(&client_id).await?.is_none() {
+                return Err(db("creating a built-in client")(e));
+            }
+        }
+    }
+    if !state
+        .keycloak()
+        .set_keycloak_client_id(org_id, name, &client_id)
+        .await?
+        && state
+            .keycloak()
+            .hekatekey_client_id(org_id, name)
+            .await?
+            .as_deref()
+            != Some(client_id.as_str())
+    {
+        return Err(KcError::conflict(format!(
+            "another client already has the built-in clientId {name}"
+        )));
+    }
+    if name != ACCOUNT {
+        return Ok(());
+    }
+    for role_name in ACCOUNT_ROLES {
+        let role = KeycloakRole {
+            role_id: account_role_id(org_id, role_name),
+            client_id: Some(client_id.clone()),
+            name: role_name.to_string(),
+            description: Some(format!("${{role_{role_name}}}")),
+            attributes: json!({}),
+        };
+        state.keycloak().create_role(org_id, &role).await?;
+    }
+    for parent in ACCOUNT_ROLES {
+        for child in account_role_composites(parent) {
+            state
+                .keycloak()
+                .add_composite(
+                    account_role_id(org_id, parent),
+                    account_role_id(org_id, child),
+                )
+                .await?;
+        }
+    }
+    Ok(())
+}
 
 /// The organization's clients, the built-in ones among them.
 pub(super) async fn org_clients(
@@ -92,7 +173,26 @@ pub(super) async fn org_clients(
         let seeded = state.keycloak().seed_broker(org_id).await;
         seeded.map_err(db("creating the broker client"))?;
     }
-    if !(management || broker || stale_broker) {
+    let mut seeded = management || broker || stale_broker;
+    for name in BUILT_IN_CLIENTS {
+        if matches!(name, REALM_MANAGEMENT | BROKER) {
+            continue;
+        }
+        let id = built_in_client_id(org_id, name);
+        if missing(id) {
+            let named = state.keycloak().hekatekey_client_id(org_id, name).await?;
+            if named.is_none() {
+                seed_stock_client(state, org_id, name).await?;
+                seeded = true;
+            } else if named
+                .as_deref()
+                .is_some_and(|nid| !clients.iter().any(|c| c.client_id == nid))
+            {
+                seeded = true;
+            }
+        }
+    }
+    if !seeded {
         return Ok(clients);
     }
     Ok(state.oauth.store.list(org_id).await?)
@@ -193,6 +293,11 @@ async fn full(
         &extras(state, &client.client_id).await?,
         &policy,
     );
+    if matches!(keycloak_id, BROKER | REALM_MANAGEMENT)
+        && built_in_client_id(realm.org_id, keycloak_id) == client.client_id
+    {
+        value["bearerOnly"] = json!(true);
+    }
     if client.auth_method().uses_secret()
         && !state.is_sealed()
         && admin.holds(&[AdminRole::ManageClients])
