@@ -59,7 +59,7 @@ timeout_seconds = 10                   # default
 
 [otp.webhook]                          # optional; generic HMAC-SHA256 signed HTTPS webhook
 url = "https://notify.example.com/otp"
-signing_secret_file = "otp-webhook-secret"  # used for X-HekateKey-Signature: sha256=<hex>
+signing_secret_file = "otp-webhook-secret"  # used for X-Hekatekey-Signature: sha256=<hex>
 channels = ["sms"]                     # channels routed to this webhook ("sms", "whatsapp", "telegram", "email")
 timeout_seconds = 10                   # default
 
@@ -106,8 +106,8 @@ over `rustls` + `aws-lc-rs` with zero third-party aggregators:
 ### Signed OTP Webhook (`[otp.webhook]`)
 
 When `[otp.webhook]` is configured, HekateKey sends a JSON `POST` payload
-(`{"channel", "recipient", "code", "purpose", "ttlSeconds", "locale", "organizationId"}`)
-signed with `X-HekateKey-Timestamp` and `X-HekateKey-Signature: sha256=<hmac-hex>`
+(`{"channel", "recipient", "code", "purpose", "ttlSeconds", "locale", "realm"}`)
+signed with `X-Hekatekey-Timestamp` and `X-Hekatekey-Signature: sha256=<hmac-hex>`
 computed over `<timestamp>.<raw-body>` using `signing_secret_file` (or `signing_secret_env` / `signing_secret`), subject to the
 outbound SSRF guard.
 

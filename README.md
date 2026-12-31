@@ -336,10 +336,11 @@ For unattended initialization, pass `hekatekey init --seed seed.toml`; for
 scale-to-zero **AWS Lambda Web Functions** over DynamoDB, see
 [deploy/aws-lambda/README.md](https://github.com/hekatekey/hekatekey/blob/main/deploy/aws-lambda/README.md)
 and [docs/configuration.md](https://github.com/hekatekey/hekatekey/blob/main/docs/configuration.md).
-The standalone `hekatekey` CLI reads **no environment variables** at runtime
-(settings live in the database and `hekatekey.toml`); the serverless
-`hekatekey-lambda` runtime reads `HEKATEKEY_*` environment variables for Lambda
-cold-start configuration.
+`hekatekey serve` reads **no implicit environment variables** at runtime (only
+explicit TOML `*_env` secret references, clearing `PG*` libpq vars on start;
+settings live in the database and `hekatekey.toml`); `hekatekey-lambda` and
+`hekatekey mcp` read explicit `HEKATEKEY_*` environment variables with
+`Zeroizing` secret handling.
 
 ## Sealed Start
 
@@ -353,7 +354,7 @@ JWKS, introspection, and revocation work immediately, while token issuance and
 key rotation answer `503` until unsealed via `--unseal-passphrase-file <path>`
 (plus optional `--unseal-ml-kem-seed-file <path>`) or `POST /admin/unseal`.
 
-## Workspace Architecture (11 Crates)
+## Workspace Architecture (12 Crates)
 
 | Crate (`crates.io`) | Responsibility |
 |---|---|
@@ -366,6 +367,7 @@ key rotation answer `503` until unsealed via `--unseal-passphrase-file <path>`
 | [`hekatekey-storage-contract`](https://github.com/hekatekey/hekatekey/tree/main/crates/hekatekey-storage-contract) | Shared contract test suite verified across all four storage adapters. |
 | [`hekatekey-resource`](https://crates.io/crates/hekatekey-resource) | Resource-server SDK (axum layer, offline `ML-DSA-65/87`/`ES256`/`RS256`/`PS256` & introspection verification, DPoP, mTLS binding, RFC 9728 metadata). |
 | [`hekatekey-server`](https://crates.io/crates/hekatekey-server) | Embeddable HTTP server (`router`, `HekatekeyState`, 41-locale hosted UI, Hosted Account Console, Admin Console at `/console`, SMTP mailer, Hexagonal OTP adapters). |
+| [`hekatekey-mcp`](https://github.com/hekatekey/hekatekey/tree/main/crates/hekatekey-mcp) | Official MCP stdio JSON-RPC 2.0 server (`47` tools, `--read-only`, Bearer & `client_credentials`, zero new dependencies). |
 | [`hekatekey`](https://crates.io/crates/hekatekey) | Standalone `hekatekey` CLI binary (`init`, `serve`, `import-keycloak`, `openapi`, `mcp`). |
 | [`hekatekey-lambda`](https://github.com/hekatekey/hekatekey/tree/main/crates/hekatekey-lambda) | Native ARM64 AWS Lambda Web Functions binary (`bootstrap`) wrapping `hekatekey-server` directly over Function URLs, API Gateway, and ALB. |
 

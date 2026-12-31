@@ -337,8 +337,8 @@ Passkeys:
    }
    ```
 
-   Codes are single-use, hashed at rest, and expire after `[otp].ttl_seconds`
-   (default 300 s). Once the interaction state becomes `complete`, navigate the
+   Codes are single-use, HMAC-SHA256 hashed at rest, and expire after 5 minutes
+   (300 s). Once the interaction state becomes `complete`, navigate the
    browser to `redirectTo` as in standard headless sign-in.
 
 ## Self-service phone verification (`scope=openid phone`)

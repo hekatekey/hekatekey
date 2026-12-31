@@ -19,7 +19,7 @@ window.HEKATEKEY_DOCS_I18N = {
       'ciba-rar': 'CIBA, Device Flow & RAR',
       'scim-ssf': 'SCIM 2.0 & Shared Signals',
       'ui-console': 'Hosted UI, Account & Console',
-      'crates-sdk': '11 Crates & Axum SDK',
+      'crates-sdk': '12 Crates & Axum SDK',
       conformance: 'OIDF & Keycloak Interop'
     },
     s: {
@@ -89,7 +89,7 @@ window.HEKATEKEY_DOCS_I18N = {
       ui_p2: 'The embedded <strong>Admin Console</strong> at <code>/console</code> requires no build step and manages unseal, signing-key rotation (including PQC keys), organizations, members, sessions, OAuth clients, API keys, AI agents, RFC 8707 resources, SCIM tokens, audit logs, deployment settings, and live <strong>HekateKey UI Studio</strong> previews.',
 
       crates_k: 'Rust Workspace',
-      crates_h: '11 Crates & Axum Resource SDK',
+      crates_h: '12 Crates & Axum Resource SDK',
       crates_th1: 'Crate', crates_th2: 'Version', crates_th3: 'Purpose',
       crates_r1: 'Shared error types across the workspace.',
       crates_r2: 'Pure domain logic, OAuth/OIDC/FAPI/UMA/SCIM/SSF rules, <code>aws-lc-rs</code> + <code>ML-DSA-65/87</code> + <code>ML-KEM-768</code>, storage traits.',
@@ -125,7 +125,7 @@ window.HEKATEKEY_DOCS_I18N = {
       'ciba-rar': 'CIBA, Device Flow e RAR',
       'scim-ssf': 'SCIM 2.0 e Shared Signals',
       'ui-console': 'UI Hospedada, Account e Console',
-      'crates-sdk': '11 Crates e SDK Axum',
+      'crates-sdk': '12 Crates e SDK Axum',
       conformance: 'OIDF e Interop Keycloak'
     },
     s: {
@@ -195,7 +195,7 @@ window.HEKATEKEY_DOCS_I18N = {
       ui_p2: 'O <strong>Admin Console</strong> embutido em <code>/console</code> dispensa etapa de build e gerencia unseal, rotação de chaves (incluindo PQC), organizações, membros, sessões, clientes OAuth, API keys, agentes de IA, recursos RFC 8707, tokens SCIM, logs de auditoria e o <strong>HekateKey UI Studio</strong> ao vivo.',
 
       crates_k: 'Workspace Rust',
-      crates_h: '11 Crates e SDK Axum',
+      crates_h: '12 Crates e SDK Axum',
       crates_th1: 'Crate', crates_th2: 'Versão', crates_th3: 'Finalidade',
       crates_r1: 'Tipos de erro compartilhados em todo o workspace.',
       crates_r2: 'Domínio puro, regras OAuth/OIDC/FAPI/UMA/SCIM/SSF, <code>aws-lc-rs</code> + <code>ML-DSA-65/87</code> + <code>ML-KEM-768</code> e traits de armazenamento.',
@@ -231,7 +231,7 @@ window.HEKATEKEY_DOCS_I18N = {
       'ciba-rar': 'CIBA, Device Flow y RAR',
       'scim-ssf': 'SCIM 2.0 y Shared Signals',
       'ui-console': 'UI Alojada, Account y Consola',
-      'crates-sdk': '11 Crates y SDK Axum',
+      'crates-sdk': '12 Crates y SDK Axum',
       conformance: 'OIDF e Interop Keycloak'
     },
     s: {
@@ -279,7 +279,7 @@ window.HEKATEKEY_DOCS_I18N = {
       ui_k: 'Interfaces', ui_h: 'UI Alojada, Account Console y Consola Admin',
       ui_p1: 'Páginas alojadas y <strong>Account Console</strong> (<code>/realms/{realm}/account</code>) en <strong>41 idiomas</strong> (con <code>dir="rtl"</code> para árabe y persa), QR SVG TOTP en Rust puro, cero JavaScript y CSP estricto.',
       ui_p2: 'La <strong>Consola Admin</strong> integrada en <code>/console</code> gestiona unseal, rotación PQC, organizaciones, clientes, agentes IA, auditoría y <strong>HekateKey UI Studio</strong>.',
-      crates_k: 'Workspace Rust', crates_h: '11 Crates y SDK Axum',
+      crates_k: 'Workspace Rust', crates_h: '12 Crates y SDK Axum',
       crates_th1: 'Crate', crates_th2: 'Versión', crates_th3: 'Propósito',
       crates_r1: 'Tipos de error compartidos.',
       crates_r2: 'Lógica pura de dominio y criptografía <code>aws-lc-rs</code> + <code>ML-DSA</code> + <code>ML-KEM-768</code>.',
@@ -313,7 +313,7 @@ window.HEKATEKEY_DOCS_I18N = {
       'ciba-rar': 'CIBA, Device Flow & RAR',
       'scim-ssf': 'SCIM 2.0 & Shared Signals',
       'ui-console': 'UI Hébergée, Account & Console',
-      'crates-sdk': '11 Crates & SDK Axum',
+      'crates-sdk': '12 Crates & SDK Axum',
       conformance: 'OIDF & Interop Keycloak'
     },
     s: {
@@ -356,7 +356,7 @@ window.HEKATEKEY_DOCS_I18N = {
       ui_k: 'Interfaces', ui_h: 'UI Hébergée, Account Console & Console Admin',
       ui_p1: 'Pages hébergées et <strong>Account Console</strong> (<code>/realms/{realm}/account</code>) en <strong>41 langues</strong> (dont <code>dir="rtl"</code> arabe/persan), QR SVG TOTP en Rust pur, zéro JavaScript et CSP strict.',
       ui_p2: 'La <strong>Console Admin</strong> embarquée à <code>/console</code> gère unseal, rotation PQC, organisations, clients, agents IA, journaux d’audit et <strong>HekateKey UI Studio</strong>.',
-      crates_k: 'Workspace Rust', crates_h: '11 Crates & SDK Axum',
+      crates_k: 'Workspace Rust', crates_h: '12 Crates & SDK Axum',
       crates_th1: 'Crate', crates_th2: 'Version', crates_th3: 'Rôle',
       crates_r1: 'Types d’erreurs partagés.',
       crates_r2: 'Domaine pur et cryptographie <code>aws-lc-rs</code> + <code>ML-DSA</code> + <code>ML-KEM-768</code>.',
@@ -390,7 +390,7 @@ window.HEKATEKEY_DOCS_I18N = {
       'ciba-rar': 'CIBA, Device Flow & RAR',
       'scim-ssf': 'SCIM 2.0 & Shared Signals',
       'ui-console': 'Hosted UI, Account & Konsole',
-      'crates-sdk': '11 Crates & Axum SDK',
+      'crates-sdk': '12 Crates & Axum SDK',
       conformance: 'OIDF & Keycloak-Interop'
     },
     s: {
@@ -433,7 +433,7 @@ window.HEKATEKEY_DOCS_I18N = {
       ui_k: 'Oberflächen', ui_h: 'Hosted UI, Account Console & Admin-Konsole',
       ui_p1: 'Gehostete Seiten und <strong>Account Console</strong> (<code>/realms/{realm}/account</code>) in <strong>41 Sprachen</strong> (inkl. <code>dir="rtl"</code> für Arabisch/Persisch), reine Rust-SVG-TOTP-QR-Codes, Zero-JS und strikte CSP.',
       ui_p2: 'Die integrierte <strong>Admin-Konsole</strong> unter <code>/console</code> verwaltet Unseal, PQC-Rotation, Organisationen, Clients, KI-Agenten, Audit-Logs und <strong>HekateKey UI Studio</strong>.',
-      crates_k: 'Rust-Workspace', crates_h: '11 Crates & Axum SDK',
+      crates_k: 'Rust-Workspace', crates_h: '12 Crates & Axum SDK',
       crates_th1: 'Crate', crates_th2: 'Version', crates_th3: 'Zweck',
       crates_r1: 'Gemeinsame Fehlertypen.',
       crates_r2: 'Reine Domänenlogik und <code>aws-lc-rs</code> + <code>ML-DSA</code> + <code>ML-KEM-768</code>.',

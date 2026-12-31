@@ -281,7 +281,7 @@ dialog.search-dialog::backdrop { background: rgba(0, 0, 0, 0.52); backdrop-filte
       <div class="nav-group-hd" data-doc-grp="3">UI, SDK &amp; Reference</div>
       <ul>
         <li><a href="#ui-console" data-doc-nav="ui-console">Hosted UI, Account &amp; Console</a></li>
-        <li><a href="#crates-sdk" data-doc-nav="crates-sdk">11 Crates &amp; Axum SDK</a></li>
+        <li><a href="#crates-sdk" data-doc-nav="crates-sdk">12 Crates &amp; Axum SDK</a></li>
         <li><a href="#conformance" data-doc-nav="conformance">OIDF &amp; Keycloak Interop</a></li>
       </ul>
     </div>
@@ -296,7 +296,7 @@ dialog.search-dialog::backdrop { background: rgba(0, 0, 0, 0.52); backdrop-filte
         <table>
           <thead><tr><th data-doc-s="overview_th1">Guarantee</th><th data-doc-s="overview_th2">Enforcement</th></tr></thead>
           <tbody>
-            <tr><td><strong data-doc-s="overview_r1k">Zero environment variables (CLI)</strong></td><td data-doc-html="overview_r1v">The standalone <code>hekatekey</code> binary reads no env vars at runtime and clears <code>PG*</code> libpq vars on start; all tunables live validated in <code>hekatekey_settings</code>. Serverless <code>hekatekey-lambda</code> reads explicit <code>HEKATEKEY_*</code> env vars with <code>Zeroizing</code> secret handling.</td></tr>
+            <tr><td><strong data-doc-s="overview_r1k">Zero implicit env vars (<code>serve</code>)</strong></td><td data-doc-html="overview_r1v"><code>hekatekey serve</code> reads no implicit env vars at runtime (only explicit TOML <code>*_env</code> secret references) and clears <code>PG*</code> libpq vars on start; tunables live validated in <code>hekatekey_settings</code>. Serverless <code>hekatekey-lambda</code> and <code>hekatekey mcp</code> read explicit <code>HEKATEKEY_*</code> env vars with <code>Zeroizing</code> secret handling.</td></tr>
             <tr><td><strong data-doc-s="overview_r2k">Pure domain crate &amp; 4 backends</strong></td><td data-doc-html="overview_r2v"><code>hekatekey-identity</code> performs zero I/O; storage is strictly behind traits verified by <code>hekatekey-storage-contract</code> across <code>hekatekey-postgres</code>, <code>hekatekey-mongodb</code>, <code>hekatekey-dynamodb</code>, and <code>hekatekey-firestore</code>.</td></tr>
             <tr><td><strong data-doc-s="overview_r3k">Organization isolation</strong></td><td data-doc-html="overview_r3v">Every multi-tenant query scopes by <code>org_id</code>; cross-org existence is indistinguishable from non-existence.</td></tr>
             <tr><td><strong data-doc-s="overview_r4k">Post-quantum &amp; zero OpenSSL</strong></td><td data-doc-html="overview_r4v">Unified on pure <code>rustls</code> + <code>aws-lc-rs</code> (TLS 1.3 <code>X25519MLKEM768</code>, <code>--tls-pqc-only</code>, <code>ML-DSA-65/87</code> FIPS 204, <code>tokens.pqcOnly</code>) + <code>ML-KEM-768</code> hybrid seal (FIPS 203). Zero OpenSSL, zero <code>ring</code>, zero <code>rsa 0.9</code>, zero <code>p256</code>.</td></tr>
@@ -436,7 +436,7 @@ pqcOnly = false # set true to enforce ML-DSA-65/87 only</code></pre>
 
     <section class="doc-section" id="crates-sdk">
       <div class="doc-kicker" data-doc-s="crates_k">Rust Workspace</div>
-      <h2><span data-doc-s="crates_h">11 Crates &amp; Axum Resource SDK</span> <a class="anchor-link" href="#crates-sdk">#</a></h2>
+      <h2><span data-doc-s="crates_h">12 Crates &amp; Axum Resource SDK</span> <a class="anchor-link" href="#crates-sdk">#</a></h2>
       <div class="table-wrap">
         <table>
           <thead><tr><th data-doc-s="crates_th1">Crate</th><th data-doc-s="crates_th2">Version</th><th data-doc-s="crates_th3">Purpose</th></tr></thead>
@@ -450,6 +450,7 @@ pqcOnly = false # set true to enforce ML-DSA-65/87 only</code></pre>
             <tr><td><code>hekatekey-storage-contract</code></td><td>0.7.0</td><td>Shared storage contract test suite verified across all four adapters.</td></tr>
             <tr><td><code>hekatekey-resource</code></td><td>0.7.0</td><td data-doc-html="crates_r4">Resource-server SDK with Axum layer: offline <code>ML-DSA-65/87</code>/<code>ES256</code>/<code>RS256</code>/<code>PS256</code> &amp; introspection, DPoP, mTLS binding, RFC 9728 metadata.</td></tr>
             <tr><td><code>hekatekey-server</code></td><td>0.7.0</td><td data-doc-html="crates_r5">Embeddable HTTP server (<code>router</code>, <code>HekateKeyState</code>), 41-locale hosted UI, Account Console, <code>/console</code>, SMTP mailer, and Hexagonal OTP adapters.</td></tr>
+            <tr><td><code>hekatekey-mcp</code></td><td>0.7.0</td><td>Official MCP stdio JSON-RPC 2.0 server (47 tools, <code>--read-only</code>, Bearer &amp; <code>client_credentials</code>).</td></tr>
             <tr><td><code>hekatekey</code></td><td>0.7.0</td><td data-doc-html="crates_r6">Standalone <code>hekatekey</code> CLI binary (<code>init</code>, <code>serve</code>, <code>import-keycloak</code>, <code>openapi</code>, <code>mcp</code>).</td></tr>
             <tr><td><code>hekatekey-lambda</code></td><td>0.7.0</td><td>Native ARM64 AWS Lambda Web Functions binary (<code>bootstrap</code>) for Function URLs, API Gateway, and ALB.</td></tr>
           </tbody>
