@@ -19,7 +19,7 @@ use chrono::{DateTime, Utc};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::browser_headers::BrowserHeaders;
 use hekatekey_identity::brute_force::{is_brute_force, BruteForce};
-use hekatekey_identity::keycloak_contents::LeftOut;
+use hekatekey_identity::keycloak_contents::{LeftOut, NewOrganization};
 use hekatekey_identity::keycloak_import::{ImportPlan, ImportRun, NewRealm};
 use hekatekey_identity::keycloak_realm::{self, REALM_COLLECTIONS};
 use hekatekey_identity::keycloak_storage::KeycloakRealm;
@@ -838,7 +838,7 @@ pub(super) async fn create(
     let settings = changed_settings(&admin, &own, &deployment, &body)?;
     let in_force = settings.apply(&deployment);
     let org_id = Uuid::now_v7();
-    let (plan, left_out) =
+    let (plan, organizations, left_out) =
         contents::plan(&state, &admin, (org_id, &name), &in_force, &body).await?;
 
     let mail = mail::change(&body, None).map_err(KcError::bad_request)?;
@@ -873,6 +873,7 @@ pub(super) async fn create(
         settings: in_force,
         plan,
         realm: new_realm,
+        organizations,
         left_out,
         body,
     };
@@ -888,6 +889,7 @@ struct NewContents {
     settings: EffectiveSettings,
     plan: ImportPlan,
     realm: NewRealm,
+    organizations: Vec<NewOrganization>,
     left_out: LeftOut,
     body: Map<String, Value>,
 }
@@ -895,13 +897,40 @@ struct NewContents {
 /// Write the realm and tell it; what of its own fields has no effect. A
 /// realm that is written is an answer of success, whatever fails after.
 async fn write_new(state: HekatekeyState, admin: Admin, new: NewContents) -> KcResult<Vec<String>> {
-    let NewContents { plan, body, .. } = new;
+    let NewContents {
+        plan,
+        organizations,
+        body,
+        ..
+    } = new;
     let (org_id, enabled, name) = (new.realm.org_id, new.realm.enabled, &plan.slug);
     let run = ImportRun {
         new_realm: Some(new.realm),
         ..ImportRun::new(contents::totp_seeds(&state)?)
     };
     let summary = contents::write(&state, &new.settings, &plan, run).await?;
+
+    // Grant the built-in `uma_protection` client role to any imported resource
+    // server's service account so the UMA Protection API works immediately.
+    for client in &plan.clients {
+        if client.authorization.is_some() {
+            if let Err(e) =
+                crate::keycloak::uma::grant_protection(&state, org_id, &client.client_id).await
+            {
+                tracing::error!(
+                    %org_id,
+                    client_id = %client.client_id,
+                    error = %e,
+                    "keycloak admin: granting uma_protection on imported client"
+                );
+            }
+        }
+    }
+
+    // Store imported Keycloak organizations on the realm document.
+    if !organizations.is_empty() {
+        super::organizations::apply_imported(&state, org_id, &organizations, &[], &summary).await?;
+    }
 
     // What follows reads the settings of the new realm.
     if let Err(e) = state.settings.reload().await {
@@ -930,6 +959,7 @@ async fn write_new(state: HekatekeyState, admin: Admin, new: NewContents) -> KcR
         "roles": summary.roles,
         "groups": summary.groups,
         "users": summary.users_created,
+        "organizations": organizations.len(),
         "identityProviders": providers,
         "adminGrants": summary.admin_grants,
         "leftOut": left_out,

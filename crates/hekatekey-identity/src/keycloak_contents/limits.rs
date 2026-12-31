@@ -51,6 +51,7 @@ impl Count {
             "identityProviders",
             "users",
             "groups",
+            "organizations",
         ] {
             count.items += of_field(field).map_or(0, Vec::len);
         }
@@ -63,6 +64,17 @@ impl Count {
             count.links += names(client, "defaultClientScopes");
             count.links += names(client, "optionalClientScopes");
             count.links += list(client, "protocolMappers").len();
+            if let Some(authz) = client.get("authorizationSettings") {
+                count.links += list(authz, "scopes").len()
+                    + list(authz, "resources").len()
+                    + list(authz, "policies").len();
+            }
+        }
+        for org in each("organizations") {
+            count.links += list(org, "domains").len()
+                + list(org, "members").len()
+                + list(org, "identityProviders").len()
+                + names(org, "attributes");
         }
         for scope in each("clientScopes") {
             count.links += list(scope, "protocolMappers").len();

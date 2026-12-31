@@ -5,11 +5,17 @@
 //! not get clients or an issuer of their own. Domains are stored and do not
 //! change sign-in.
 
+use std::collections::{BTreeMap, HashMap};
+
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hekatekey_core::Error;
+use hekatekey_identity::keycloak_contents::partial::{KnownOrganization, ResourceType};
+use hekatekey_identity::keycloak_contents::NewOrganization;
+use hekatekey_identity::keycloak_import::ImportSummary;
+use hekatekey_identity::scim::precis::user_name_key;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -777,6 +783,171 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Known organizations of `realm` for `partialImport` conflict detection.
+pub(super) async fn known(
+    state: &HekatekeyState,
+    realm: &Realm,
+) -> KcResult<Vec<KnownOrganization>> {
+    let orgs = load(state, realm).await?;
+    Ok(orgs
+        .into_iter()
+        .filter_map(|org| {
+            let id = text(&org, "id").and_then(|raw| Uuid::parse_str(&raw).ok())?;
+            let name = text(&org, "name")?;
+            let alias = text(&org, "alias").unwrap_or_else(|| name.clone());
+            Some(KnownOrganization { id, name, alias })
+        })
+        .collect())
+}
+
+/// Apply imported Keycloak organizations onto the realm document, resolving
+/// member usernames/ids and identity provider aliases against the realm.
+pub(super) async fn apply_imported(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    imported: &[NewOrganization],
+    replaced_ids: &[Uuid],
+    summary: &ImportSummary,
+) -> KcResult<BTreeMap<String, Uuid>> {
+    if imported.is_empty() && replaced_ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let records = users::all_records(state, org_id).await?;
+    let mut by_id: HashMap<Uuid, String> = HashMap::with_capacity(records.len());
+    let mut by_name: HashMap<String, String> = HashMap::with_capacity(records.len());
+    for record in &records {
+        let id_str = record.user_id.to_string();
+        by_id.insert(record.user_id, id_str.clone());
+        if let Some(key) = user_name_key(&record.user_name()) {
+            by_name.insert(key, id_str);
+        }
+    }
+    for ((kind, name), id) in &summary.written {
+        if *kind == ResourceType::User {
+            let id_str = id.to_string();
+            by_id.entry(*id).or_insert_with(|| id_str.clone());
+            if let Some(key) = user_name_key(name) {
+                by_name.entry(key).or_insert(id_str);
+            }
+        }
+    }
+
+    let mut provider_aliases: HashMap<String, String> = HashMap::new();
+    for provider in state.storage.identity_providers.list(org_id).await? {
+        provider_aliases.insert(provider.alias.to_ascii_lowercase(), provider.alias);
+    }
+    for provider in state.storage.saml.list_providers(org_id).await? {
+        provider_aliases.insert(provider.alias.to_ascii_lowercase(), provider.alias);
+    }
+
+    let mut drafted = Vec::with_capacity(imported.len());
+    let mut written_ids = BTreeMap::new();
+    for org in imported {
+        let id = org.id.unwrap_or_else(Uuid::now_v7);
+        let id_str = id.to_string();
+        let mut resolved_members = Vec::with_capacity(org.members.len());
+        for member in &org.members {
+            let found = member
+                .id
+                .and_then(|uid| by_id.get(&uid).cloned())
+                .or_else(|| {
+                    member
+                        .username
+                        .as_deref()
+                        .and_then(user_name_key)
+                        .and_then(|key| by_name.get(&key).cloned())
+                });
+            if let Some(member_id) = found {
+                if !resolved_members.contains(&member_id) {
+                    resolved_members.push(member_id);
+                }
+            }
+        }
+        let mut resolved_providers = Vec::with_capacity(org.identity_providers.len());
+        for alias in &org.identity_providers {
+            let canonical = provider_aliases
+                .get(&alias.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or_else(|| alias.clone());
+            if !resolved_providers
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&canonical))
+            {
+                resolved_providers.push(canonical);
+            }
+        }
+        let domains: Vec<Value> = org
+            .domains
+            .iter()
+            .map(|d| json!({ "name": d.name, "verified": d.verified }))
+            .collect();
+        let mut attrs = Map::new();
+        for (k, v) in &org.attributes {
+            attrs.insert(k.clone(), json!(v));
+        }
+        let mut entry = json!({
+            "id": id_str,
+            "name": org.name,
+            "alias": org.alias,
+            "enabled": org.enabled,
+            "domains": domains,
+            "attributes": Value::Object(attrs),
+            "members": resolved_members,
+            "identityProviders": resolved_providers,
+        });
+        if let Some(description) = &org.description {
+            entry["description"] = json!(description);
+        }
+        if let Some(redirect_url) = &org.redirect_url {
+            entry["redirectUrl"] = json!(redirect_url);
+        }
+        written_ids.insert(org.name.clone(), id);
+        drafted.push(entry);
+    }
+
+    let replaced_strings: Vec<String> = replaced_ids.iter().map(Uuid::to_string).collect();
+    state
+        .keycloak()
+        .update_realm_document(org_id, &|doc| {
+            let mut existing = read_orgs(doc);
+            if !replaced_strings.is_empty() {
+                existing
+                    .retain(|org| text(org, "id").is_none_or(|id| !replaced_strings.contains(&id)));
+            }
+            if existing.len() + drafted.len() > MAX_ORGS {
+                return Err(Error::bad_request("too many organizations"));
+            }
+            for entry in &drafted {
+                let name = text(entry, "name").unwrap_or_default();
+                let alias = text(entry, "alias").unwrap_or_default();
+                unique(&existing, &name, &alias, None)?;
+                existing.push(entry.clone());
+            }
+            write_orgs(doc, existing);
+            Ok(())
+        })
+        .await?;
+    Ok(written_ids)
+}
+
+/// Export Keycloak organizations for `POST /partial-export`.
+pub(super) async fn export(state: &HekatekeyState, realm: &Realm) -> KcResult<Vec<Value>> {
+    let orgs = load(state, realm).await?;
+    if orgs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(orgs.len());
+    for org in orgs {
+        let mut shown = public(&org, false);
+        let providers: Vec<Value> = provider_ids(&org).into_iter().map(provider_json).collect();
+        if !providers.is_empty() {
+            shown["identityProviders"] = Value::Array(providers);
+        }
+        out.push(shown);
+    }
+    Ok(out)
 }
 
 async fn created_at(

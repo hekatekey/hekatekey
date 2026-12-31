@@ -384,8 +384,14 @@ async fn kept(world: &World, studio: &str) {
         "{}",
         exported.text
     );
+    let exported_orgs = exported.body["organizations"]
+        .as_array()
+        .expect("partial-export includes organizations");
+    assert_eq!(exported_orgs.len(), 2, "{}", exported.text);
     assert!(
-        exported.body.get("organizations").is_none(),
+        exported_orgs
+            .iter()
+            .any(|org| org["name"] == "Studio" && org.get("members").is_none()),
         "{}",
         exported.text
     );
