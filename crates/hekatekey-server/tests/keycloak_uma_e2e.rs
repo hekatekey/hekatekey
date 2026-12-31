@@ -349,7 +349,9 @@ async fn resources(world: &World, stage: &Stage) {
     );
     let by_id = query(world, &stage.pat, &format!("_id={}", stage.album)).await;
     assert_eq!(id_list(&by_id), vec![stage.album.clone()]);
-    let negative = query(world, &stage.pat, "first=-1").await;
+    let sentinel = query(world, &stage.pat, "first=-1&max=-1").await;
+    assert_eq!(sentinel.status, 200, "{}", sentinel.text);
+    let negative = query(world, &stage.pat, "first=-2").await;
     assert_eq!(negative.status, 400, "{}", negative.text);
     let matched = query(world, &stage.pat, "matchingUri=/ALBUMS/1").await;
     assert_eq!(id_list(&matched), vec![stage.album.clone()]);
@@ -643,14 +645,24 @@ async fn rejected(world: &World, stage: &Stage) {
         400,
         "invalid_scope",
     );
-    for (name, value) in [
-        ("claim_token", "x"),
-        ("claim_token_format", "urn:ietf:params:oauth:token-type:jwt"),
-        ("submit_request", "true"),
-        ("pct", "x"),
-        ("rpt", "x"),
-        ("permission_resource_format", "uri"),
-        ("permission_resource_matching_uri", "true"),
+    for (name, value, expected_error) in [
+        ("claim_token", "x", "invalid_request"),
+        (
+            "claim_token_format",
+            "urn:ietf:params:oauth:token-type:jwt",
+            "invalid_request",
+        ),
+        ("submit_request", "not-a-bool", "invalid_request"),
+        ("pct", "x", "invalid_grant"),
+        ("rpt", "x", "invalid_grant"),
+        ("permission_resource_format", "bogus", "invalid_request"),
+        (
+            "permission_resource_matching_uri",
+            "true",
+            "invalid_request",
+        ),
+        ("response_include_resource_name", "maybe", "invalid_request"),
+        ("response_permissions_limit", "0", "invalid_request"),
     ] {
         let answer = grant_fields(
             world,
@@ -664,7 +676,7 @@ async fn rejected(world: &World, stage: &Stage) {
             ],
         )
         .await;
-        denied_grant(&answer, 400, "invalid_request");
+        denied_grant(&answer, 400, expected_error);
     }
     let allowed = grant_fields(
         world,

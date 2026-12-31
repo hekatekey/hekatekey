@@ -478,6 +478,46 @@ pub(super) async fn token_grant(
             ))
             .await
         }
+        // Keycloak UMA 2.0 `AuthzClient.authorization(userAccessToken)` calls
+        // the token endpoint with `Authorization: Bearer <access_token>` and no
+        // client credentials. Never fall back here if any client credentials
+        // were presented.
+        crate::keycloak::uma::GRANT
+            if crate::keycloak::current().is_some()
+                && presented.is_none()
+                && credentials.basic.is_none()
+                && request.client_id.is_none()
+                && request.client_secret.is_none()
+                && request.client_assertion.is_none()
+                && request.client_assertion_type.is_none() =>
+        {
+            if headers.get_all(header::AUTHORIZATION).iter().count() > 1 {
+                return Err(OAuthError::invalid_request(
+                    "multiple Authorization headers are not allowed",
+                ));
+            }
+            let bearer = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| {
+                    v.strip_prefix("Bearer ")
+                        .or_else(|| v.strip_prefix("bearer "))
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                });
+            if let Some(bearer_token) = bearer {
+                return Box::pin(crate::keycloak::uma::bearer_ticket_grant(
+                    auth,
+                    bearer_token,
+                    &request,
+                    proof,
+                ))
+                .await;
+            }
+            Err(OAuthError::invalid_client(
+                headers.contains_key(header::AUTHORIZATION),
+            ))
+        }
         // Only the realm's clients have these, and this is none of them.
         // A published id that did not resolve stays off the OAuth-client
         // path, so password and UMA report invalid_client.
