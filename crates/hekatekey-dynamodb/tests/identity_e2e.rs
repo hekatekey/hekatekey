@@ -824,6 +824,12 @@ async fn backfill_migrates_and_deduplicates_legacy_verified_phones() {
         return;
     };
     let s = hekatekey_dynamodb::storage(table.clone());
+    let org_id = s
+        .orgs
+        .create_organization("LegacyBackfillOrg")
+        .await
+        .unwrap()
+        .org_id;
     let dup_a = Uuid::now_v7();
     let dup_b = Uuid::now_v7();
     let unique_u = Uuid::now_v7();
@@ -836,6 +842,10 @@ async fn backfill_migrates_and_deduplicates_legacy_verified_phones() {
         (other_u, "other@example.test"),
     ] {
         s.orgs.upsert_user(id, Some(email), None).await.unwrap();
+        s.orgs
+            .add_member(org_id, id, Role::Member, MemberStatus::Active)
+            .await
+            .unwrap();
     }
 
     // Write legacy pre-v0.8.0 profile JSON directly without `verified_phone_number`

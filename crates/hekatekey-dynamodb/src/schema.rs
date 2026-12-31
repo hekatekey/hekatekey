@@ -1,13 +1,13 @@
 //! The table: created by `hekatekey init --create-table`, or by the
 //! operator's own tooling and then checked.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 use aws_sdk_dynamodb::types::{
-    AttributeDefinition, AttributeValue, BillingMode, GlobalSecondaryIndex, KeySchemaElement,
-    KeyType, PointInTimeRecoverySpecification, Projection, ProjectionType, ScalarAttributeType,
-    TableStatus, TimeToLiveSpecification, TimeToLiveStatus,
+    AttributeDefinition, BillingMode, GlobalSecondaryIndex, KeySchemaElement, KeyType,
+    PointInTimeRecoverySpecification, Projection, ProjectionType, ScalarAttributeType, TableStatus,
+    TimeToLiveSpecification, TimeToLiveStatus,
 };
 use hekatekey_core::Error;
 use hekatekey_identity::otp_channel::normalize_e164;
@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::item::{Item, TTL};
 use crate::key::Key;
-use crate::store::{oidc::phone_sentinel, user_key, MAX_RACES};
+use crate::store::{lost_race, oidc::phone_sentinel, org_pk, user_key, MAX_RACES};
 use crate::table::{sdk_error, Table};
 use crate::tx::{backoff, Expr, Tx};
 
@@ -321,9 +321,9 @@ fn plan_verified_phone_backfill(items: &[Item]) -> Result<DynamoVerifiedPhonePla
                     by_canonical
                         .entry(canonical)
                         .or_default()
-                        .push((user_id, existing_vphone));
+                        .push((user_id, profile_phone));
                 }
-                None => plan.clear_verified.push((user_id, existing_vphone)),
+                None => plan.clear_verified.push((user_id, profile_phone)),
             }
         } else if existing_vphone.is_some() {
             plan.unset_stale.push(user_id);
@@ -332,8 +332,8 @@ fn plan_verified_phone_backfill(items: &[Item]) -> Result<DynamoVerifiedPhonePla
 
     for (canonical, owners) in by_canonical {
         if owners.len() > 1 {
-            for (user_id, existing_vphone) in owners {
-                plan.clear_verified.push((user_id, existing_vphone));
+            for (user_id, profile_phone) in owners {
+                plan.clear_verified.push((user_id, profile_phone));
             }
         } else if let Some((user_id, _)) = owners.into_iter().next() {
             plan.ensure_canonical.push((user_id, canonical));
@@ -343,43 +343,53 @@ fn plan_verified_phone_backfill(items: &[Item]) -> Result<DynamoVerifiedPhonePla
     Ok(plan)
 }
 
-async fn scan_user_items(table: &Table) -> Result<Vec<Item>, Error> {
-    let mut users = Vec::new();
-    let mut start_key = None;
-    loop {
-        let output = Box::pin(
-            table
-                .client()
-                .scan()
-                .table_name(table.name())
-                .consistent_read(true)
-                .filter_expression("begins_with(pk, :user_prefix) AND sk = :meta")
-                .expression_attribute_values(":user_prefix", AttributeValue::S("USER#".to_string()))
-                .expression_attribute_values(":meta", AttributeValue::S("META".to_string()))
-                .set_exclusive_start_key(start_key)
-                .send(),
-        )
-        .await
-        .map_err(|e| sdk_error("Scan", e))?;
-        for attrs in output.items.unwrap_or_default() {
-            users.push(Item::from_attributes(attrs));
-        }
-        start_key = output.last_evaluated_key.filter(|k| !k.is_empty());
-        if start_key.is_none() {
-            break;
+/// Enumerate every organization member account using only `Query` +
+/// `BatchGetItem` (never `dynamodb:Scan`, which least-privilege AWS Lambda IAM
+/// policies intentionally do not grant).
+async fn query_member_user_items(table: &Table) -> Result<Vec<Item>, Error> {
+    let mut user_ids = BTreeSet::new();
+    for org_item in table.query("ORGANIZATIONS", "").await? {
+        let org_id = org_item.uuid("org_id")?;
+        for member in table.query(&org_pk(org_id), "MEMBER#").await? {
+            user_ids.insert(member.uuid("user_id")?);
         }
     }
-    Ok(users)
+    if user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let keys: Vec<Key> = user_ids.into_iter().map(user_key).collect();
+    Ok(table.get_many(&keys).await?.into_iter().flatten().collect())
 }
 
-async fn clear_user_verified_phone(table: &Table, user_id: Uuid) -> Result<(), Error> {
+async fn clear_user_verified_phone(
+    table: &Table,
+    user_id: Uuid,
+    expected_phone: Option<Option<&str>>,
+) -> Result<(), Error> {
     let owner = user_id.to_string();
     for attempt in 0..MAX_RACES {
         let Some(user) = table.get(user_key(user_id)).await? else {
             return Ok(());
         };
         let old_vphone = user.opt_str("verified_phone_number")?.map(str::to_string);
-        let rewritten = rewrite_profile_json(user.opt_str("profile")?, false, None);
+        let raw_profile = user.opt_str("profile")?;
+        if let Some(expected) = expected_phone {
+            let parsed: Option<serde_json::Value> =
+                raw_profile.and_then(|s| serde_json::from_str(s).ok());
+            let cur_verified = parsed
+                .as_ref()
+                .and_then(|v| v.get("phone_number_verified"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let cur_phone = parsed
+                .as_ref()
+                .and_then(|v| v.get("phone_number"))
+                .and_then(serde_json::Value::as_str);
+            if !cur_verified || cur_phone != expected {
+                return Ok(());
+            }
+        }
+        let rewritten = rewrite_profile_json(raw_profile, false, None);
         let mut tx = Tx::new();
         let mut release = None;
         if let Some(old) = old_vphone.as_deref() {
@@ -411,7 +421,7 @@ async fn clear_user_verified_phone(table: &Table, user_id: Uuid) -> Result<(), E
             Err(e) => return Err(e.unexpected("backfill clear verified phone")),
         }
     }
-    Ok(())
+    Err(lost_race("backfill_clear_verified_phone"))
 }
 
 async fn ensure_user_verified_phone(
@@ -437,6 +447,16 @@ async fn ensure_user_verified_phone(
         if !still_verified {
             return Ok(false);
         }
+        let current_canonical = parsed
+            .as_ref()
+            .and_then(|v| v.get("phone_number"))
+            .and_then(serde_json::Value::as_str)
+            .or(old_vphone.as_deref())
+            .and_then(|s| normalize_e164(s).ok());
+        if current_canonical.as_deref() != Some(canonical) {
+            // A concurrent profile update changed this account's phone number.
+            return Ok(false);
+        }
 
         let sentinel_owner = phone_sentinel(&[canonical]).owner(table).await?;
         let mut tx = Tx::new();
@@ -457,7 +477,7 @@ async fn ensure_user_verified_phone(
             }
             Some(_) => {
                 // Another account already claimed this sentinel: fail closed.
-                clear_user_verified_phone(table, user_id).await?;
+                clear_user_verified_phone(table, user_id, None).await?;
                 return Ok(false);
             }
             None => {
@@ -497,7 +517,7 @@ async fn ensure_user_verified_phone(
             Ok(()) => return Ok(true),
             Err(e) if claim.is_some_and(|idx| e.failed_at(idx)) => {
                 // Sentinel raced with another live owner: fail closed.
-                clear_user_verified_phone(table, user_id).await?;
+                clear_user_verified_phone(table, user_id, None).await?;
                 return Ok(false);
             }
             Err(e) if e.failed_at(put) || release_old.is_some_and(|idx| e.failed_at(idx)) => {
@@ -506,7 +526,7 @@ async fn ensure_user_verified_phone(
             Err(e) => return Err(e.unexpected("backfill verified phone")),
         }
     }
-    Ok(false)
+    Err(lost_race("backfill_verified_phone"))
 }
 
 /// One-time idempotent backfill of `verified_phone_number` attributes and
@@ -520,14 +540,14 @@ pub async fn backfill_verified_phones(table: &Table) -> Result<(), Error> {
         return Ok(());
     }
 
-    let users = scan_user_items(table).await?;
+    let users = query_member_user_items(table).await?;
     let plan = plan_verified_phone_backfill(&users)?;
 
-    for (user_id, _) in &plan.clear_verified {
-        clear_user_verified_phone(table, *user_id).await?;
+    for (user_id, expected_phone) in &plan.clear_verified {
+        clear_user_verified_phone(table, *user_id, Some(expected_phone.as_deref())).await?;
     }
     for user_id in &plan.unset_stale {
-        clear_user_verified_phone(table, *user_id).await?;
+        clear_user_verified_phone(table, *user_id, None).await?;
     }
     let mut backfilled = 0_usize;
     for (user_id, canonical) in &plan.ensure_canonical {

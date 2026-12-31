@@ -1408,7 +1408,7 @@ async fn prepare_verified_phone_unique(conn: &mut sqlx::PgConnection) -> Result<
     .fetch_all(&mut *conn)
     .await?;
 
-    let mut invalid_ids: Vec<uuid::Uuid> = Vec::new();
+    let mut invalid_rows: Vec<(uuid::Uuid, Option<String>)> = Vec::new();
     let mut by_canonical: HashMap<String, Vec<(uuid::Uuid, String)>> = HashMap::new();
     for (user_id, raw_phone) in rows {
         match raw_phone.as_deref().and_then(|raw| {
@@ -1422,55 +1422,61 @@ async fn prepare_verified_phone_unique(conn: &mut sqlx::PgConnection) -> Result<
                     .or_default()
                     .push((user_id, original));
             }
-            None => invalid_ids.push(user_id),
+            None => invalid_rows.push((user_id, raw_phone)),
         }
     }
 
-    let mut duplicate_ids: Vec<uuid::Uuid> = Vec::new();
-    let mut to_canonicalize: Vec<(uuid::Uuid, String)> = Vec::new();
+    let mut duplicate_rows: Vec<(uuid::Uuid, Option<String>)> = Vec::new();
+    let mut to_canonicalize: Vec<(uuid::Uuid, String, String)> = Vec::new();
     for (canonical, owners) in by_canonical {
         if owners.len() > 1 {
-            for (user_id, _) in owners {
-                duplicate_ids.push(user_id);
+            for (user_id, original) in owners {
+                duplicate_rows.push((user_id, Some(original)));
             }
         } else if let Some((user_id, original)) = owners.into_iter().next() {
             if original != canonical {
-                to_canonicalize.push((user_id, canonical));
+                to_canonicalize.push((user_id, original, canonical));
             }
         }
     }
 
-    for user_id in invalid_ids.iter().chain(duplicate_ids.iter()) {
+    for (user_id, scanned_phone) in invalid_rows.iter().chain(duplicate_rows.iter()) {
         sqlx::query(
             "UPDATE hekatekey_users \
              SET profile = jsonb_set(COALESCE(profile, '{}'::jsonb), '{phone_number_verified}', 'false'::jsonb, true) \
-             WHERE user_id = $1",
+             WHERE user_id = $1 \
+               AND (profile->>'phone_number') IS NOT DISTINCT FROM $2 \
+               AND profile->>'phone_number_verified' = 'true'",
         )
         .bind(user_id)
+        .bind(scanned_phone.as_deref())
         .execute(&mut *conn)
         .await?;
     }
-    for (user_id, canonical) in &to_canonicalize {
+    for (user_id, original, canonical) in &to_canonicalize {
         sqlx::query(
             "UPDATE hekatekey_users \
-             SET profile = jsonb_set(COALESCE(profile, '{}'::jsonb), '{phone_number}', to_jsonb($2::text), true) \
-             WHERE user_id = $1",
+             SET profile = jsonb_set(COALESCE(profile, '{}'::jsonb), '{phone_number}', to_jsonb($3::text), true) \
+             WHERE user_id = $1 \
+               AND (profile->>'phone_number') IS NOT DISTINCT FROM $2 \
+               AND profile->>'phone_number_verified' = 'true'",
         )
         .bind(user_id)
+        .bind(original)
         .bind(canonical)
         .execute(&mut *conn)
         .await?;
     }
 
-    if !invalid_ids.is_empty() {
+    if !invalid_rows.is_empty() {
         tracing::warn!(
-            count = invalid_ids.len(),
+            count = invalid_rows.len(),
             "cleared phone_number_verified on accounts with non-E.164 or missing phone numbers during migration 0040"
         );
     }
-    if !duplicate_ids.is_empty() {
+    if !duplicate_rows.is_empty() {
         tracing::warn!(
-            count = duplicate_ids.len(),
+            count = duplicate_rows.len(),
             "cleared phone_number_verified on accounts sharing duplicate verified phone numbers during migration 0040; affected users must re-verify"
         );
     }
