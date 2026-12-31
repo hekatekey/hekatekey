@@ -1414,6 +1414,40 @@ async fn uma_authz_client_bearer_grant_and_unpaged_sentinel() {
         assert_eq!(bad.status, 400, "{bad_q}: {}", bad.text);
     }
 
+    // 1b. Official `keycloak-authz-client:26.x` / `PolicyEnforcer` query shapes
+    //     where `matchingUri` is a boolean (`true`/`false`) modifying `uri`.
+    let by_name = send(pat_client.get(world.app.url(&format!(
+        "/realms/acme/authz/protection/resource_set?name=Orders&owner={}&matchingUri=false&exactName=true&deep=true&max=-1",
+        RS_A.0
+    ))))
+    .await;
+    assert_eq!(by_name.status, 200, "{}", by_name.text);
+    let by_name_arr = by_name.body.as_array().unwrap();
+    assert_eq!(by_name_arr.len(), 1, "{}", by_name.text);
+    assert_eq!(by_name_arr[0]["_id"], orders_id);
+    assert_eq!(by_name_arr[0]["name"], "Orders");
+
+    let by_matching_uri = send(pat_client.get(world.app.url(
+        "/realms/acme/authz/protection/resource_set?uri=%2Fapi%2Forders%2F42&matchingUri=true&exactName=false&deep=true&max=-1",
+    )))
+    .await;
+    assert_eq!(by_matching_uri.status, 200, "{}", by_matching_uri.text);
+    let by_uri_arr = by_matching_uri.body.as_array().unwrap();
+    assert_eq!(by_uri_arr.len(), 1, "{}", by_matching_uri.text);
+    assert_eq!(by_uri_arr[0]["_id"], orders_id);
+
+    let eager_load = send(pat_client.get(world.app.url(
+        "/realms/acme/authz/protection/resource_set?matchingUri=false&exactName=false&deep=true&max=-1",
+    )))
+    .await;
+    assert_eq!(eager_load.status, 200, "{}", eager_load.text);
+    let eager_arr = eager_load.body.as_array().unwrap();
+    assert!(
+        eager_arr.iter().any(|r| r["_id"] == orders_id),
+        "{}",
+        eager_load.text
+    );
+
     // 2. Bearer UMA grant without client credentials (`audience` + `permission`),
     //    matching `AuthzClient.authorization(userAccessToken).authorize(req)`.
     let token_url = world.app.url("/realms/acme/protocol/openid-connect/token");

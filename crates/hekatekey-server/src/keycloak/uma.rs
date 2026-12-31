@@ -2778,10 +2778,11 @@ fn list_filter(query: &str) -> Result<ListFilter, HttpError> {
     } else {
         raw_max
     };
-    let id = match params.get("_id") {
+    let non_empty = |name: &str| params.get(name).filter(|value| !value.is_empty()).cloned();
+    let id = match non_empty("_id") {
         None => None,
         Some(value) => {
-            Some(Uuid::parse_str(value).map_err(|_| HttpError::bad("`_id` must be a uuid"))?)
+            Some(Uuid::parse_str(&value).map_err(|_| HttpError::bad("`_id` must be a uuid"))?)
         }
     };
     let flag = |name: &str| {
@@ -2789,14 +2790,24 @@ fn list_filter(query: &str) -> Result<ListFilter, HttpError> {
             .get(name)
             .is_some_and(|value| value.eq_ignore_ascii_case("true"))
     };
+    // In Keycloak's `keycloak-authz-client` and `PolicyEnforcer`, `matchingUri`
+    // is a boolean flag (`true` / `false`) modifying the `uri` parameter. Also
+    // accept a direct URI string in `matchingUri` for clients that pass it there.
+    let raw_uri = non_empty("uri");
+    let (uri, matching_uri) = match non_empty("matchingUri") {
+        None => (raw_uri, None),
+        Some(v) if v.eq_ignore_ascii_case("false") => (raw_uri, None),
+        Some(v) if v.eq_ignore_ascii_case("true") => (None, raw_uri),
+        Some(direct_uri) => (None, Some(direct_uri)),
+    };
     Ok(ListFilter {
-        name: params.get("name").cloned(),
+        name: non_empty("name"),
         exact: flag("exactName"),
-        uri: params.get("uri").cloned(),
-        matching_uri: params.get("matchingUri").cloned(),
-        owner: params.get("owner").cloned(),
-        kind: params.get("type").cloned(),
-        scope: params.get("scope").cloned(),
+        uri,
+        matching_uri,
+        owner: non_empty("owner"),
+        kind: non_empty("type"),
+        scope: non_empty("scope"),
         id,
         deep: flag("deep"),
         first,
@@ -2837,7 +2848,8 @@ async fn read_matching(
         name: filter.exact.then(|| filter.name.clone()).flatten(),
         name_like: (!filter.exact).then(|| filter.name.clone()).flatten(),
         kinds: filter.kind.clone().map(|kind| vec![kind]),
-        uri: filter.matching_uri.clone().or_else(|| filter.uri.clone()),
+        uri: if matching { None } else { filter.uri.clone() },
+        with_uris: matching,
         owner,
         any_scope,
         first: if matching { 0 } else { filter.first },
@@ -2853,12 +2865,31 @@ async fn read_matching(
     };
     let mut resources = found.into_iter().next().unwrap_or_default();
     if let Some(wanted) = &filter.matching_uri {
-        resources.retain(|resource| {
-            resource
-                .uris
+        let wanted_norm = uri::normalize(wanted);
+        let exact: Vec<Resource> = resources
+            .iter()
+            .filter(|resource| {
+                resource.uris.iter().any(|u| {
+                    u.eq_ignore_ascii_case(wanted)
+                        || (wanted_norm.is_some() && uri::normalize(u) == wanted_norm)
+                })
+            })
+            .cloned()
+            .collect();
+        resources = if !exact.is_empty() {
+            exact
+        } else {
+            let patterns = resources
                 .iter()
-                .any(|uri| uri.eq_ignore_ascii_case(wanted))
-        });
+                .flat_map(|r| r.uris.iter().map(String::as_str));
+            match uri::best_match(patterns, wanted).map(str::to_string) {
+                Some(best) => resources
+                    .into_iter()
+                    .filter(|r| r.uris.iter().any(|u| u == &best))
+                    .collect(),
+                None => Vec::new(),
+            }
+        };
         let start = filter.first.max(0) as usize;
         resources = resources
             .into_iter()
