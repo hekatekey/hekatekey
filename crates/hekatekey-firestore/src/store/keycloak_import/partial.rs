@@ -25,7 +25,7 @@ use super::{
     planned_or_raced, relied_on_elsewhere_in_tx, secret_hashes, stands_in_the_way, too_large,
     write_client, write_client_claims, write_groups, write_order, write_role_composites,
     write_roles, write_saml_client, write_service_account, write_user, ClientsAndRoles, Ended,
-    RoleIds, ServiceAccountCtx, UserWriteCtx, IN_BATCH,
+    ImportedSecrets, RoleIds, ServiceAccountCtx, UserWriteCtx, IN_BATCH,
 };
 use crate::db::Db;
 use crate::plan::Applied;
@@ -39,7 +39,8 @@ use crate::store::{
     KEYCLOAK_ROLE_COMPOSITES, KEYCLOAK_ROLE_MAPPINGS, LOCKOUTS, LOGOUT_PARTICIPANTS, MEMBERSHIPS,
     MEMBER_REQUIRED_ACTIONS, MFA, MFA_CHALLENGES, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES,
     ORGANIZATIONS, PASSWORD_RESETS, PUSHED_REQUESTS, REFRESH_FAMILIES, REFRESH_TOKENS, SAML_LINKS,
-    SCIM_USERS, SESSIONS, SESSION_ACTIVITY, USERS, USER_ATTRIBUTES, WEBAUTHN_CHALLENGES,
+    SCIM_USERS, SESSIONS, SESSION_ACTIVITY, USERS, USER_ATTRIBUTES, USER_NOT_BEFORE,
+    WEBAUTHN_CHALLENGES,
 };
 use crate::transaction;
 use crate::tx::{backoff, Tx, TxError, MAX_ATTEMPTS};
@@ -171,7 +172,7 @@ async fn plan_partial(
     policy: &RegistrationPolicy,
     run: &ImportRun,
     partial: &PartialRun,
-    hashes: &BTreeMap<String, String>,
+    hashes: &ImportedSecrets,
     replaced: &mut Leftovers,
 ) -> Result<ImportSummary, TxError> {
     let org_id = partial.org_id;
@@ -219,7 +220,7 @@ struct PartialWriteCtx<'a> {
     policy: &'a RegistrationPolicy,
     run: &'a ImportRun,
     there: &'a There,
-    hashes: &'a BTreeMap<String, String>,
+    hashes: &'a ImportedSecrets,
     ended: &'a mut Ended,
     jobs: &'a mut Vec<Pending>,
     summary: &'a mut ImportSummary,
@@ -920,6 +921,7 @@ async fn delete_user(
             AUTHORIZATION_CODES,
             CONSENTS,
             USER_ATTRIBUTES,
+            USER_NOT_BEFORE,
             BROKER_LINKS,
             SAML_LINKS,
             FEDERATED_IDENTITIES,

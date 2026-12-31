@@ -656,13 +656,25 @@ async fn configuration_in(
         Some(policy) => (policy.texts("web_origins")?, policy.flag("first_party")?),
         None => (Vec::new(), false),
     };
-    let (name, redirect_uris) = match &client {
+    let (
+        name,
+        redirect_uris,
+        use_lightweight_access_token,
+        allow_userinfo_with_lightweight_access_token,
+    ) = match &client {
         Some(client) => {
             let metadata: ClientMetadata = client.json("metadata")?;
             let name = client.opt_text("keycloak_client_id")?;
-            (name.filter(|_| of_realm), metadata.redirect_uris)
+            (
+                name.filter(|_| of_realm),
+                metadata.redirect_uris,
+                metadata.use_lightweight_access_token.unwrap_or(false),
+                metadata
+                    .allow_userinfo_with_lightweight_access_token
+                    .unwrap_or(false),
+            )
         }
-        None => (None, Vec::new()),
+        None => (None, Vec::new(), false, false),
     };
     Ok(TokenConfiguration {
         seeded: seeded == Some(true),
@@ -678,6 +690,8 @@ async fn configuration_in(
         web_origins,
         asks_consent: !first_party,
         known_audiences,
+        use_lightweight_access_token,
+        allow_userinfo_with_lightweight_access_token,
     })
 }
 
@@ -727,7 +741,8 @@ async fn lets(
     Ok(lets)
 }
 
-/// Whether a client of the organization is called `name` in Keycloak.
+/// Whether an enabled client of the organization is called `name` in Keycloak.
+/// A missing `enabled` is on, the same default as a new client.
 async fn is_client(tx: &mut Tx, org_id: Uuid, name: &str) -> Result<bool, TxError> {
     let org = org_id.to_string();
     let owner = name_value(&[&org, name]).owner_in(tx).await?;
@@ -737,7 +752,11 @@ async fn is_client(tx: &mut Tx, org_id: Uuid, name: &str) -> Result<bool, TxErro
         return Ok(false);
     };
     let called = client.opt_text("keycloak_client_id")?.unwrap_or(id);
-    Ok(called == name)
+    let enabled = client
+        .get("enabled")
+        .and_then(bson::Bson::as_bool)
+        .unwrap_or(true);
+    Ok(called == name && enabled)
 }
 
 // ── who a token is about ─────────────────────────────────────────────────

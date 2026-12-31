@@ -28,6 +28,9 @@ pub struct RegistrationPolicy {
     /// `backchannel_token_delivery_mode` (FAPI-CIBA §5.2.2 allows only
     /// `poll` and `ping`).
     pub allow_backchannel_push: bool,
+    /// Keycloak's realm CIBA policy names the delivery mode when the client
+    /// attribute is blank. Dynamic registration still requires the mode.
+    pub realm_supplies_ciba_delivery_mode: bool,
 }
 
 impl Default for RegistrationPolicy {
@@ -49,6 +52,7 @@ impl Default for RegistrationPolicy {
             display_uris_on_redirect_host: true,
             allow_public_clients: true,
             allow_backchannel_push: true,
+            realm_supplies_ciba_delivery_mode: false,
         }
     }
 }
@@ -80,6 +84,53 @@ pub(super) fn is_loopback_ip_literal(url: &url::Url) -> bool {
 
 /// Schemes never accepted anywhere a URI is registered.
 pub(super) const FORBIDDEN_SCHEMES: [&str; 5] = ["javascript", "data", "vbscript", "file", "about"];
+
+/// OIDC and Keycloak response parameter names. A redirect URI that already
+/// carries one duplicates it when this server appends the response (HTTP
+/// parameter pollution, CVE-2026-9689). Keycloak 26.8.4 refuses these.
+/// `allow.oidc.params.in.redirect.uris` does not turn the check off: that
+/// opt-out is deprecated and removed in Keycloak 27.
+const OIDC_RESPONSE_PARAMS: &[&str] = &[
+    "code",
+    "id_token",
+    "access_token",
+    "token_type",
+    "expires_in",
+    "state",
+    "iss",
+    "error",
+    "error_description",
+    "session_state",
+    "response",
+    "kc_action",
+    "kc_action_status",
+];
+
+fn component_carries_oidc_response_param(raw: &str) -> bool {
+    // Parse as a query so percent-decoding matches Keycloak's
+    // `UriUtils.decodeQueryString` (one decode, names compared ignoring case).
+    let probe = format!("https://redirect.invalid/?{raw}");
+    url::Url::parse(&probe).is_ok_and(|url| {
+        url.query_pairs().any(|(name, _)| {
+            OIDC_RESPONSE_PARAMS
+                .iter()
+                .any(|param| name.eq_ignore_ascii_case(param))
+        })
+    })
+}
+
+/// Whether `raw` already has an OIDC response parameter in its query or its
+/// fragment. A value this server cannot parse is left to the other checks.
+pub fn redirect_uri_carries_oidc_response_param(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    url.query()
+        .is_some_and(component_carries_oidc_response_param)
+        || url
+            .fragment()
+            .is_some_and(component_carries_oidc_response_param)
+}
 
 /// An absolute URL without a fragment.
 pub(super) fn parse_absolute(raw: &str) -> Option<url::Url> {
@@ -120,7 +171,11 @@ pub fn validate_redirect_uri(raw: &str, app: ApplicationType) -> Result<(), Stri
                 || (scheme != "http" && scheme != "https" && scheme.contains('.'))
         }
     };
-    if ok {
+    if ok && redirect_uri_carries_oidc_response_param(raw) {
+        Err(format!(
+            "{raw:?} must not contain an OIDC response parameter in the query or the fragment"
+        ))
+    } else if ok {
         Ok(())
     } else if app == ApplicationType::Web {
         Err(format!(
@@ -253,7 +308,8 @@ pub(super) fn validate_mtls_metadata(
 /// CIBA Core §4 and RFC 9396 §10 client metadata:
 ///
 /// - a client registered for the CIBA grant must name its
-///   `backchannel_token_delivery_mode`; a `poll` or `ping` client must hold
+///   `backchannel_token_delivery_mode`, unless the policy lets the realm
+///   supply it; a `poll` or `ping` client must hold
 ///   the CIBA grant; `ping` and `push` need an `https`
 ///   `backchannel_client_notification_endpoint`;
 /// - CIBA needs client authentication: a public client cannot use it;
@@ -283,9 +339,14 @@ pub(super) fn validate_grant_extension_metadata(
             ))
         })?),
     };
-    if ciba_grant && mode.is_none() {
+    if ciba_grant && mode.is_none() && !policy.realm_supplies_ciba_delivery_mode {
         return Err(RegistrationError::metadata(
             "the CIBA grant type needs backchannel_token_delivery_mode",
+        ));
+    }
+    if ciba_grant && mode.is_none() && method == TokenEndpointAuthMethod::None {
+        return Err(RegistrationError::metadata(
+            "CIBA needs client authentication: a public client cannot use it",
         ));
     }
     if let Some(mode) = mode {
@@ -339,7 +400,9 @@ pub(super) fn validate_grant_extension_metadata(
                 "a pairwise poll or ping CIBA client needs a jwks_uri (its host is the sector identifier)",
             ));
         }
-    } else if metadata.backchannel_client_notification_endpoint.is_some() {
+    } else if metadata.backchannel_client_notification_endpoint.is_some()
+        && !policy.realm_supplies_ciba_delivery_mode
+    {
         return Err(RegistrationError::metadata(
             "backchannel_client_notification_endpoint needs backchannel_token_delivery_mode",
         ));
@@ -600,12 +663,41 @@ fn validate_client_keys(
             return Err(RegistrationError::metadata("jwks_uri must be an https URL"));
         }
     }
+    let certificate = metadata
+        .jwt_credential_certificate
+        .as_deref()
+        .is_some_and(|pem| crate::saml::jwk_from_certificate_pem(pem).is_ok());
+    let public_key = metadata
+        .jwt_credential_public_key
+        .as_deref()
+        .is_some_and(|pem| crate::saml::jwk_from_public_key_pem(pem).is_ok());
     if method == TokenEndpointAuthMethod::PrivateKeyJwt
         && metadata.jwks.is_none()
         && metadata.jwks_uri.is_none()
+        && !(certificate || public_key)
+    {
+        let why = if metadata.jwt_credential_certificate.is_some()
+            && metadata.jwt_credential_public_key.is_some()
+        {
+            "jwt.credential.certificate and jwt.credential.public.key must not both be set"
+        } else if metadata.jwt_credential_certificate.is_some() {
+            "jwt.credential.certificate is not an RSA or P-256 X.509 certificate"
+        } else if metadata.jwt_credential_public_key.is_some() {
+            "jwt.credential.public.key is not an RSA or P-256 SubjectPublicKeyInfo"
+        } else {
+            "private_key_jwt needs jwks, jwks_uri, jwt.credential.certificate, \
+             or jwt.credential.public.key"
+        };
+        return Err(RegistrationError::metadata(why));
+    }
+    if method == TokenEndpointAuthMethod::PrivateKeyJwt
+        && metadata.jwks.is_none()
+        && metadata.jwks_uri.is_none()
+        && metadata.jwt_credential_certificate.is_some()
+        && metadata.jwt_credential_public_key.is_some()
     {
         return Err(RegistrationError::metadata(
-            "private_key_jwt needs jwks or jwks_uri",
+            "jwt.credential.certificate and jwt.credential.public.key must not both be set",
         ));
     }
     validate_mtls_metadata(metadata, method)?;
@@ -668,8 +760,8 @@ fn validate_response_signing_algs(
         // OpenID Connect Registration §2 names RS256 as the default; this
         // server deliberately registers the policy's first algorithm instead
         // (the deployment's response default, ML-DSA-65 unless changed), and
-        // echoes it so the client knows what it will receive. A client that
-        // cannot verify it registers `RS256` / `ES256` explicitly.
+        // echoes it so the client knows what it will receive. RS256, ES256
+        // and PS256 are not in that policy.
         None => {
             if let Some(first) = policy.id_token_algs.first() {
                 metadata.id_token_signed_response_alg = Some(first.clone());
@@ -687,6 +779,15 @@ fn validate_response_signing_algs(
         }
         other => signing_alg("id_token_signed_response_alg", other)?,
     }
+    if metadata.access_token_signed_response_alg.as_deref() == Some("none") {
+        return Err(RegistrationError::metadata(
+            "access_token_signed_response_alg must not be none",
+        ));
+    }
+    signing_alg(
+        "access_token_signed_response_alg",
+        &metadata.access_token_signed_response_alg,
+    )?;
     signing_alg(
         "userinfo_signed_response_alg",
         &metadata.userinfo_signed_response_alg,

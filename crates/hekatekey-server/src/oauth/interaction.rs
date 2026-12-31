@@ -16,6 +16,8 @@
 //! form and compared in constant time on every post, on top of the cookie
 //! binding.
 
+use std::collections::BTreeMap;
+
 use axum::http::{header, HeaderMap, HeaderValue};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -69,6 +71,10 @@ pub struct Authenticated {
     /// class from secondary MFA).
     #[serde(default)]
     pub primary_otp_channel: Option<OtpChannel>,
+    /// Unix seconds when each authenticator form completed, keyed by the
+    /// Keycloak provider id. Empty when this sign-in has one clock.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub execution_times: BTreeMap<String, i64>,
 }
 
 /// A primary factor that checked out, waiting for the second factor.
@@ -92,6 +98,9 @@ pub struct PendingSecondFactor {
     /// be reused as the second factor).
     #[serde(default)]
     pub primary_otp_channel: Option<OtpChannel>,
+    /// When the password form completed. The OTP form completes later.
+    #[serde(default)]
+    pub completed_at: Option<DateTime<Utc>>,
 }
 
 /// Which first-broker-login step is awaiting user input.
@@ -332,6 +341,9 @@ impl InteractionState {
 pub struct Interaction {
     pub id: Uuid,
     pub state: InteractionState,
+    /// When the sign-in started. Keycloak's user-action clock counts from
+    /// this, not from when its page was opened.
+    pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
 }
 
@@ -364,7 +376,8 @@ pub(crate) async fn create(
 ) -> Result<Interaction, ApiError> {
     let id = Uuid::new_v4();
     let interaction_state = InteractionState::new(request, random_token());
-    let expires_at = Utc::now() + ttl;
+    let created_at = Utc::now();
+    let expires_at = created_at + ttl;
     let document = serde_json::to_value(&interaction_state)
         .map_err(|e| crate::internal_error("storing an interaction", e))?;
     state
@@ -382,6 +395,7 @@ pub(crate) async fn create(
     Ok(Interaction {
         id,
         state: interaction_state,
+        created_at,
         expires_at,
     })
 }
@@ -425,6 +439,7 @@ pub(crate) async fn load_bound(
     Ok(Some(Interaction {
         id: row.interaction_id,
         state: interaction_state,
+        created_at: row.created_at,
         expires_at: row.expires_at,
     }))
 }
@@ -458,6 +473,11 @@ pub struct BrowserSession {
     pub expires_at: DateTime<Utc>,
     pub remember_me: bool,
     pub proof: Held,
+    /// The address of the browser that signed in, for session notes.
+    pub ip_address: Option<String>,
+    /// Notes recorded on the user session (an identity provider's alias and
+    /// the upstream username). Client id and address are added at issue time.
+    pub notes: BTreeMap<String, String>,
 }
 
 impl BrowserSession {
@@ -556,6 +576,8 @@ async fn find_session(
         expires_at: life.ends_at(&rule),
         remember_me: session.remember_me,
         proof: Held::by_session(&session),
+        ip_address: session.ip_address,
+        notes: session.notes,
     }))
 }
 

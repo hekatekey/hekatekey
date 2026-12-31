@@ -188,6 +188,7 @@ pub(crate) const SAML_ASSERTIONS: &str = "saml_assertions";
 pub(crate) const SAML_SIGNING_KEYS: &str = "saml_signing_keys";
 pub(crate) const SAML_REALM_KEYS: &str = "saml_realm_keys";
 pub(crate) const USER_ATTRIBUTES: &str = "user_attributes";
+pub(crate) const USER_NOT_BEFORE: &str = "user_not_before";
 pub(crate) const IDENTITY_PROVIDERS: &str = "identity_providers";
 pub(crate) const BROKER_STATES: &str = "broker_auth_states";
 pub(crate) const BROKER_LINKS: &str = "broker_federated_identities";

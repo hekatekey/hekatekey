@@ -271,6 +271,8 @@ pub(super) async fn tied_to_member(
     for mapping in mappings {
         tied.push((mapping.key()?, None));
     }
+    tied.push((keycloak::user_attributes_key(org_id, user_id), None));
+    tied.push((keycloak::user_not_before_key(org_id, user_id), None));
     Ok(tied)
 }
 

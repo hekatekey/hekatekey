@@ -74,6 +74,7 @@ pub(crate) mod scopes;
 pub(crate) mod service_accounts;
 mod sessions;
 pub mod settings;
+mod smtp;
 mod token;
 pub(super) mod users;
 mod whoami;
@@ -310,6 +311,10 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             &format!("{r}/clients/{{id}}/optional-client-scopes/{{scope}}"),
             put(scopes::add_client_optional).delete(scopes::remove_client_optional),
         )
+        .only(
+            &format!("{r}/clients/{{id}}/available-client-scopes"),
+            get(scopes::client_available),
+        )
         // protocol mappers
         .at(
             &format!("{r}/clients/{{id}}/protocol-mappers/models"),
@@ -452,6 +457,10 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
         .only(
             &format!("{r}/users/{{id}}/credentials/{{credential}}"),
             delete(credentials::delete),
+        )
+        .only(
+            &format!("{r}/users/{{id}}/configured-user-storage-credential-types"),
+            get(credentials::storage_credential_types),
         )
         .at(
             &format!("{r}/users/{{id}}/federated-identity"),
@@ -604,6 +613,10 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             get(roles::realm_role_users),
         )
         .at(
+            &format!("{r}/roles/{{name}}/groups"),
+            get(roles::realm_role_groups),
+        )
+        .at(
             &format!("{r}/roles-by-id/{{id}}"),
             get(roles::get_by_id)
                 .put(roles::update_by_id)
@@ -629,6 +642,14 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
         .at(
             &format!("{r}/clients/{{id}}/client-secret"),
             get(clients::get_secret).post(clients::regenerate_secret),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/client-secret/rotated"),
+            get(clients::get_rotated_secret).delete(clients::delete_rotated_secret),
+        )
+        .only(
+            &format!("{r}/clients/{{id}}/registration-access-token"),
+            post(clients::registration_access_token),
         )
         .only(
             &format!("{r}/clients/{{id}}/installation/providers/{{provider_id}}"),
@@ -829,6 +850,11 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             &format!("{r}/identity-provider/instances/{{alias}}/mapper-types"),
             get(idp_mappers::types),
         )
+        // required actions that register a credential
+        .at(
+            &format!("{r}/credential-registrators"),
+            get(required_actions::credential_registrators),
+        )
         // required actions
         .at(
             &format!("{r}/authentication/required-actions"),
@@ -860,6 +886,10 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
         .at(
             &format!("{r}/testLDAPConnection"),
             post(components::test_connection),
+        )
+        .at(
+            &format!("{r}/testSMTPConnection"),
+            post(smtp::test_connection),
         )
         .at(
             &format!("{r}/user-storage/{{id}}/name"),

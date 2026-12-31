@@ -37,10 +37,11 @@
 //!   first party.
 //! - **No refresh-token rotation** (§5.3.2.1-9): a refresh returns the
 //!   same refresh token, still bound to the client and its key.
-//! - **JWT algorithms** PS256, ES256 or EdDSA (§5.4.1): request objects,
-//!   client assertions, DPoP proofs; ID tokens, signed UserInfo and JARM
-//!   responses are signed with the client's registered algorithm when it
-//!   is PS256 or ES256, otherwise with PS256.
+//! - **Inbound JWTs** use PS256, ES256 or EdDSA (§5.4.1): request objects,
+//!   client assertions and DPoP proofs. ID tokens, signed UserInfo, JARM,
+//!   logout and JWT introspection are signed with ML-DSA-65 or ML-DSA-87
+//!   only ([`fapi_signing_algorithm`]). A registered RS256, ES256 or PS256
+//!   is refused at registration and is not used to sign.
 //! - **JWT clock skew**: `iat`/`nbf` up to 10 s in the future accepted,
 //!   more than 60 s refused (§5.3.2.1-12) — the clock leeway applied to a
 //!   FAPI client's JWTs is `tokens.clockLeewaySeconds` held to 10–60 s.
@@ -167,6 +168,22 @@ pub fn fapi_signing_algorithm(registered: Option<SigningAlgorithm>) -> SigningAl
     registered
         .filter(|alg| alg.is_fapi())
         .unwrap_or(SigningAlgorithm::Ps256)
+}
+
+/// The algorithm of a client's access tokens. `registered` is
+/// `access_token_signed_response_alg` (Keycloak
+/// `access.token.signed.response.alg`). Under `pqc_only`, only ML-DSA-65 and
+/// ML-DSA-87 are used; otherwise any supported signing algorithm is honored,
+/// falling back to `default`.
+pub fn access_token_algorithm(
+    registered: Option<&str>,
+    default: SigningAlgorithm,
+    pqc_only: bool,
+) -> SigningAlgorithm {
+    match registered.and_then(SigningAlgorithm::parse) {
+        Some(alg) if !pqc_only || alg.is_post_quantum() => alg,
+        _ => default,
+    }
 }
 
 /// Longest an authorization code of a FAPI client lives (§5.3.2.1-11).
@@ -307,6 +324,26 @@ mod tests {
             fapi_signing_algorithm(Some(SigningAlgorithm::Es256)),
             SigningAlgorithm::Es256
         );
+        assert_eq!(
+            fapi_signing_algorithm(Some(SigningAlgorithm::MlDsa87)),
+            SigningAlgorithm::Ps256
+        );
         assert_eq!(fapi_signing_algorithm(None), SigningAlgorithm::Ps256);
+        assert_eq!(
+            access_token_algorithm(Some("ML-DSA-87"), SigningAlgorithm::MlDsa65, true),
+            SigningAlgorithm::MlDsa87
+        );
+        assert_eq!(
+            access_token_algorithm(Some("RS256"), SigningAlgorithm::MlDsa65, true),
+            SigningAlgorithm::MlDsa65
+        );
+        assert_eq!(
+            access_token_algorithm(Some("RS256"), SigningAlgorithm::MlDsa65, false),
+            SigningAlgorithm::Rs256
+        );
+        assert_eq!(
+            access_token_algorithm(None, SigningAlgorithm::MlDsa87, false),
+            SigningAlgorithm::MlDsa87
+        );
     }
 }

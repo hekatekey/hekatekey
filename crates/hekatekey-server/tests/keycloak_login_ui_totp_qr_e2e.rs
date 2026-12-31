@@ -366,7 +366,8 @@ async fn password_policy_displays_specific_localized_reasons_across_forms() {
 
     // 3. Account Console password change shows specific policy reasons.
     let acct_browser = Browser::new(&world.app);
-    let (acct_landing, request) = world.authorize(&acct_browser, "openid").await;
+    let (acct_landing, request) =
+        authorize_extra(&world, &acct_browser, "openid", &[("kc_locale", "en")]).await;
     let signed = acct_browser
         .login(&acct_landing.page(), "ada@example.com", PASSWORD)
         .await;

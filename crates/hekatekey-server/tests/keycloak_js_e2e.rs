@@ -124,23 +124,11 @@ async fn the_code_comes_back_in_the_fragment_with_the_sid_as_session_state() {
         claims(tokens["id_token"].as_str().unwrap())["sid"],
         session_state
     );
-    // keycloak-js posts the access token's `sid` (Hekatekey's refresh
-    // family) to the iframe, which learns the session's cookie value.
+    // keycloak-js posts the access token's `sid` and hashes it. That sid is
+    // the session, so the hash is the `KEYCLOAK_SESSION` cookie.
     let access = claims(tokens["access_token"].as_str().unwrap());
+    assert_eq!(access["sid"], session_state);
     let iframe = format!("{base}/protocol/openid-connect/login-status-iframe.html");
-    let lookup: Value = reqwest::get(format!(
-        "{iframe}/session?sid={}",
-        access["sid"].as_str().unwrap()
-    ))
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
-    assert_eq!(
-        lookup["session"],
-        URL_SAFE_NO_PAD.encode(Sha384::digest(session_state.as_bytes()))
-    );
     let unknown = reqwest::get(format!("{iframe}/session?sid={}", uuid::Uuid::nil()))
         .await
         .unwrap();
@@ -210,8 +198,9 @@ async fn the_login_status_iframe_and_its_origin_check_are_keycloaks() {
         .unwrap();
     assert_eq!(hekatekey.status().as_u16(), 404);
 
-    // `/init`: 204 for an origin of the client, else 403
-    // (`LoginStatusIframeEndpoint.preCheck`).
+    // `/init`: 204 for a resolved web origin or the server's own origin,
+    // else 403 (`LoginStatusIframeEndpoint.preCheck`). This client has no
+    // `webOrigins`, so `+` is absent and the redirect origin is not allowed.
     let init = |client: &str, origin: &str| {
         let url = format!(
             "{oidc}/login-status-iframe.html/init?{}",
@@ -222,7 +211,7 @@ async fn the_login_status_iframe_and_its_origin_check_are_keycloaks() {
         let http = http.clone();
         async move { http.get(url).send().await.unwrap().status().as_u16() }
     };
-    assert_eq!(init(&client_id, "https://app.example.test").await, 204);
+    assert_eq!(init(&client_id, "https://app.example.test").await, 403);
     assert_eq!(init(&client_id, "https://evil.example.test").await, 403);
     assert_eq!(init("wsc_unknown", "https://app.example.test").await, 403);
     assert_eq!(
@@ -574,6 +563,15 @@ kc.init({{ onLoad: "login-required", pkceMethod: "S256", checkLoginIframeInterva
             }),
         )
         .await;
+        make_operator(&app, &user).await;
+        let policy = user
+            .api
+            .put(app.url(&format!("/admin/oauth-clients/{client_id}/policy")))
+            .json(&json!({ "webOrigins": ["+"] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(policy.status().as_u16(), 200);
         slot.set(client_id.clone()).unwrap();
 
         let profile = std::env::temp_dir().join(format!("hekatekey-kcjs-{}", uuid::Uuid::new_v4()));

@@ -268,7 +268,7 @@ async fn a_client_can_be_held_to_the_response_modes_it_registered() {
         }
     }
     let mut bad = web_client(REDIRECT);
-    bad["response_modes"] = json!(["fragment"]);
+    bad["response_modes"] = json!(["web_message"]);
     let response = user
         .api
         .post(app.url(&format!("/admin/organizations/{}/clients", user.org)))

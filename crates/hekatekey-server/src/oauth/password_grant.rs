@@ -123,7 +123,10 @@ pub(crate) async fn password_grant(
     let password = request.password.as_deref().unwrap_or_default();
     let at = Some(org_id);
     let name = name.to_lowercase();
-    let checked = sign_in::check(state, at, &name, known, password, client_ctx).await;
+    let checked = Box::pin(sign_in::check(
+        state, at, &name, known, password, client_ctx,
+    ))
+    .await;
     let Verified {
         user,
         federated_org,
@@ -239,6 +242,7 @@ pub(crate) async fn password_grant(
         authorization_details: None,
         agent_id: None,
         push_auth_req_id: None,
+        additional_params: Default::default(),
     };
     let issued = issue_user_grant(state, client_ctx, authenticated, grant, request, proof).await;
     // No browser holds this session: with nothing issued, or only what
@@ -373,6 +377,7 @@ async fn x509_direct_grant(
         authorization_details: None,
         agent_id: None,
         push_auth_req_id: None,
+        additional_params: Default::default(),
     };
     let issued = issue_user_grant(state, client_ctx, authenticated, grant, request, proof).await;
     if issued

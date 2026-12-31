@@ -530,6 +530,7 @@ pub(crate) async fn authenticate(
         federated_org: Some(org_id),
         evidence: Some(evidence),
         primary_otp_channel: None,
+        execution_times: std::collections::BTreeMap::new(),
     });
     interaction.state.organization_id = Some(org_id);
     interaction.state.session_id = session_id;

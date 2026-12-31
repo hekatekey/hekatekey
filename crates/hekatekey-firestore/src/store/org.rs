@@ -28,7 +28,7 @@ use super::{
     directory, of_one_moment, owners, password_reset, required_actions, session, BROKER_LINKS,
     CREDENTIALS, FEDERATED_IDENTITIES, GROUP_MEMBERS, KEYCLOAK_ROLE_MAPPINGS, MEMBERSHIPS,
     MEMBER_REQUIRED_ACTIONS, MFA, ORGANIZATIONS, PLATFORM_ADMINS, SAML_LINKS, SCIM_USERS, USERS,
-    USER_ATTRIBUTES,
+    USER_ATTRIBUTES, USER_NOT_BEFORE,
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
@@ -407,6 +407,7 @@ async fn end_membership(
         tx.delete(SCIM_USERS, own.clone()).await?;
     }
     tx.delete(USER_ATTRIBUTES, own.clone()).await?;
+    tx.delete(USER_NOT_BEFORE, own.clone()).await?;
     tx.delete(MEMBER_REQUIRED_ACTIONS, own).await?;
     directory::delete_member_link(tx, org_id, user_id).await?;
     for collection in [FEDERATED_IDENTITIES, BROKER_LINKS, SAML_LINKS] {

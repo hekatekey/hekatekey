@@ -14,7 +14,7 @@
 //! organization was suspended, deleted, or marked `sign_ins_since` /
 //! `tokens_not_before` concurrently.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use async_trait::async_trait;
 use bson::{doc, Document};
@@ -34,7 +34,7 @@ use super::{
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
 use crate::tx::{Tx, TxError};
-use crate::value::{date, now, uuid, uuids, Fields};
+use crate::value::{date, json, now, uuid, uuids, Fields};
 use crate::work::Job;
 
 /// Sessions remain stored this long after expiry so late reads see them as
@@ -147,6 +147,7 @@ pub(crate) fn resolve_session(
         idle_expires_at: document.opt_at("idle_expires_at")?,
         remember_me: document.flag("remember_me")?,
         proved_at: document.at("proved_at")?,
+        notes: document.opt_json("notes")?.unwrap_or_default(),
     }))
 }
 
@@ -853,6 +854,28 @@ impl SessionStore for FirestoreSessionStore {
                     Ok(SignInsEnded { at, before })
                 }
             }
+        })
+    }
+
+    #[tracing::instrument(skip(self, notes))]
+    async fn set_session_notes(
+        &self,
+        session_id: Uuid,
+        notes: &BTreeMap<String, String>,
+    ) -> Result<(), Error> {
+        let stored = json(notes)?;
+        transaction!(&self.db, |tx| {
+            let Some(_) = tx.find(SESSIONS, doc! { "_id": uuid(session_id) }).await? else {
+                return Err(no_session(session_id).into());
+            };
+            let stored = stored.clone();
+            tx.update(
+                SESSIONS,
+                uuid(session_id),
+                doc! { "$set": { "notes": stored } },
+            )
+            .await?;
+            Ok(())
         })
     }
 

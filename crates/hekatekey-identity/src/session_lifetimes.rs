@@ -35,6 +35,11 @@ pub struct ClientLifetimes {
 /// The longest session or refresh lifetime that can be set: ten years.
 pub const MAX_LIFETIME_SECONDS: i64 = 315_360_000;
 
+/// Keycloak `Constants.DEFAULT_SESSION_IDLE_TIMEOUT`. A realm that stores
+/// no positive SSO idle, and a deployment with no idle of its own, uses
+/// this. `SessionExpirationUtils.getSsoSessionIdleTimeout` does the same.
+pub const KEYCLOAK_DEFAULT_SESSION_IDLE_SECONDS: i64 = 1800;
+
 /// An access token lifetime that asks for as long as the session: it is the
 /// longest the deployment gives, within the session.
 pub const WHILE_SIGNED_IN: i64 = -1;
@@ -343,22 +348,43 @@ impl LifetimeOverrides {
             None if session.iter().any(Option::is_some) => None,
             None => inherited,
         };
-        let (idle, max) = (self.idle_seconds, self.max_seconds);
+        let (mut idle, max) = (self.idle_seconds, self.max_seconds);
         let (remembered_idle, remembered_max) =
             (self.remember_me_idle_seconds, self.remember_me_max_seconds);
+        // No realm idle and no deployment idle: Keycloak's 30 minutes.
+        // Preserve a strictly shorter deployment refresh idle so applying the
+        // fallback never widens an operator-configured shorter refresh timeout.
+        let fallback_idle = idle.is_none() && deployment.idle.is_none();
+        if fallback_idle {
+            idle = Some(KEYCLOAK_DEFAULT_SESSION_IDLE_SECONDS);
+        }
+        let default_cap = Duration::seconds(KEYCLOAK_DEFAULT_SESSION_IDLE_SECONDS);
+        let client_idle = if fallback_idle && self.client_idle_seconds.is_none() {
+            deployment.client_idle.filter(|d| *d < default_cap)
+        } else {
+            client(self.client_idle_seconds, &[idle], deployment.client_idle)
+        };
+        let remembered_client_idle =
+            if fallback_idle && self.client_idle_seconds.is_none() && remembered_idle.is_none() {
+                deployment
+                    .remembered_client_idle
+                    .filter(|d| *d < default_cap)
+            } else {
+                client(
+                    self.client_idle_seconds,
+                    &[idle, remembered_idle],
+                    deployment.remembered_client_idle,
+                )
+            };
         SessionLifetimes {
             max: seconds(self.max_seconds).unwrap_or(deployment.max),
-            idle: seconds(self.idle_seconds).or(deployment.idle),
+            idle: seconds(idle).or(deployment.idle),
             remember_me: self.remember_me.or(deployment.remember_me),
             remember_me_max: seconds(self.remember_me_max_seconds),
             remember_me_idle: seconds(self.remember_me_idle_seconds),
-            client_idle: client(self.client_idle_seconds, &[idle], deployment.client_idle),
+            client_idle,
             client_max: client(self.client_max_seconds, &[max], deployment.client_max),
-            remembered_client_idle: client(
-                self.client_idle_seconds,
-                &[idle, remembered_idle],
-                deployment.remembered_client_idle,
-            ),
+            remembered_client_idle,
             remembered_client_max: client(
                 self.client_max_seconds,
                 &[max, remembered_max],
@@ -473,6 +499,17 @@ mod tests {
         own.client_max_seconds = Some(-1);
         let fields: Vec<&str> = own.problems().into_iter().map(|(f, _)| f).collect();
         assert_eq!(fields, ["clientMaxSeconds", "maxSeconds"]);
+    }
+
+    #[test]
+    fn an_unset_idle_is_keycloaks_thirty_minutes() {
+        let deployment =
+            SessionLifetimes::new(Duration::hours(168), None, RefreshPolicy::default());
+        let effective = LifetimeOverrides::default().apply(&deployment);
+        assert_eq!(effective.idle, Some(Duration::seconds(1800)));
+        assert_eq!(effective.max, Duration::hours(168));
+        let policy = effective.refresh(false, false, &ClientLifetimes::default());
+        assert_eq!(policy.idle_timeout, Duration::seconds(1800));
     }
 
     #[test]

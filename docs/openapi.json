@@ -15551,6 +15551,15 @@
             "description": "Whether this organization offers token exchange.",
             "default": null
           },
+          "userActionTtlSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long a required action stays open after that sign-in started\n(60 to 3600 seconds). Keycloak's `accessCodeLifespanUserAction`.\nAbsent: five minutes. A longer value does not outlive the sign-in.",
+            "default": null
+          },
           "userLinkTtlSeconds": {
             "type": [
               "integer",

@@ -71,7 +71,7 @@ pub struct OAuthClientView {
 
 fn view(client: OAuthClient, secret: Option<String>) -> OAuthClientView {
     OAuthClientView {
-        metadata: client.metadata.to_json(),
+        metadata: client.metadata.to_public_json(),
         client_id: client.client_id,
         organization_id: client.org_id,
         source: match client.source {
@@ -283,6 +283,12 @@ pub async fn create_client(
 ) -> Result<(StatusCode, Json<OAuthClientView>), AdminError> {
     require_client_admin(&state, &user, org_id).await?;
     let body = body_object(body)?;
+    if body.contains_key("secret_rotated_hash") {
+        return Err(AdminError::Api(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "secret_rotated_hash is managed by the server and must not be sent",
+        )));
+    }
     let settings = state.org_settings(org_id).await?;
     let metadata = prepare_metadata(&state, &settings, &administrator_policy(&settings), &body)
         .await
@@ -396,10 +402,19 @@ pub async fn update_client(
         .into());
     }
     let body = body_object(body)?;
+    if body.contains_key("secret_rotated_hash") {
+        return Err(AdminError::Api(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "secret_rotated_hash is managed by the server and must not be sent",
+        )));
+    }
     let settings = state.org_settings(org_id).await?;
-    let metadata = prepare_metadata(&state, &settings, &administrator_policy(&settings), &body)
+    let mut metadata = prepare_metadata(&state, &settings, &administrator_policy(&settings), &body)
         .await
         .map_err(AdminError::Response)?;
+    metadata.secret_rotated_hash = client.metadata.secret_rotated_hash.clone();
+    metadata.secret_rotated_creation_time = client.metadata.secret_rotated_creation_time;
+    metadata.secret_rotated_expiration_time = client.metadata.secret_rotated_expiration_time;
     check_resource_server(&state, &client.client_id, &metadata)
         .await
         .map_err(AdminError::Response)?;

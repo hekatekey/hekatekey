@@ -35,6 +35,8 @@ pub struct ResetPageQuery {
     pub interaction: Option<Uuid>,
     #[serde(default)]
     pub lang: Option<String>,
+    #[serde(default)]
+    pub kc_locale: Option<String>,
 }
 
 struct Frame {
@@ -49,14 +51,18 @@ async fn frame(
     headers: &HeaderMap,
     interaction: Option<Interaction>,
     lang: Option<&str>,
+    kc_locale: Option<&str>,
 ) -> Frame {
     let base = render::base_path(state).await;
-    let locale = match lang.and_then(super::i18n::Locale::from_tag) {
-        Some(locale) => locale,
-        None => match &interaction {
+    let locale = if let Some(locale) = lang.and_then(super::i18n::Locale::from_tag) {
+        locale
+    } else if let Some(picked) = render::selected_kc_locale(kc_locale) {
+        picked
+    } else {
+        match &interaction {
             Some(interaction) => pages::locale_of(headers, interaction),
             None => render::locale_for(headers, &[], None),
-        },
+        }
     };
     let org = match &interaction {
         Some(interaction) => pages::theme_org(state, interaction, None).await,
@@ -144,8 +150,16 @@ pub async fn reset_password_page(
         Some(id) => interaction::load(&state, id, &headers).await.ok().flatten(),
         None => None,
     };
-    let frame = frame(&state, &headers, interaction, query.lang.as_deref()).await;
-    match query
+    let chosen = query.kc_locale.clone();
+    let frame = frame(
+        &state,
+        &headers,
+        interaction,
+        query.lang.as_deref(),
+        query.kc_locale.as_deref(),
+    )
+    .await;
+    let response = match query
         .token
         .as_deref()
         .filter(|token| !token.trim().is_empty())
@@ -175,22 +189,22 @@ pub async fn reset_password_page(
             }
             Err(e) => e.into_response(),
         },
-        None => {
-            let allowed = match allowed_here(&state, frame.org).await {
-                Ok(allowed) => allowed,
-                Err(e) => return e.into_response(),
-            };
-            let view = ResetView {
-                mode: "ask",
-                allowed,
-                email: None,
-                token: None,
-                error: None,
-                name: None,
-            };
-            render_reset(&state, &frame, view, StatusCode::OK).await
-        }
-    }
+        None => match allowed_here(&state, frame.org).await {
+            Ok(allowed) => {
+                let view = ResetView {
+                    mode: "ask",
+                    allowed,
+                    email: None,
+                    token: None,
+                    error: None,
+                    name: None,
+                };
+                render_reset(&state, &frame, view, StatusCode::OK).await
+            }
+            Err(e) => e.into_response(),
+        },
+    };
+    render::with_chosen_locale_cookie(&state, response, chosen.as_deref()).await
 }
 
 #[utoipa::path(post, path = "/login/reset-password", security(()), tag = "oauth",
@@ -223,7 +237,7 @@ pub async fn reset_password_submit(
         }
     }
     let lang = params.get("lang").ok().flatten().map(str::to_string);
-    let frame = frame(&state, &headers, interaction, lang.as_deref()).await;
+    let frame = frame(&state, &headers, interaction, lang.as_deref(), None).await;
 
     if let Some(token) = params.get("token").ok().flatten() {
         let password = params.get("password").ok().flatten().unwrap_or("");

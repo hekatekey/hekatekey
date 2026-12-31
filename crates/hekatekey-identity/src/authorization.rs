@@ -41,6 +41,8 @@
 //! for the organization a token is issued in (or globally), and becomes the
 //! access token's `aud`.
 
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -153,6 +155,11 @@ pub struct AuthorizationCode {
     /// RFC 9396: the authorization details the user approved (enriched).
     #[serde(default)]
     pub authorization_details: Option<serde_json::Value>,
+    /// Extra authorization parameters, by name. A session-note mapper reads
+    /// each as `client_request_param_<name>`. Absent on a code stored before
+    /// this field.
+    #[serde(default)]
+    pub additional_params: BTreeMap<String, String>,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub consumed_at: Option<DateTime<Utc>>,

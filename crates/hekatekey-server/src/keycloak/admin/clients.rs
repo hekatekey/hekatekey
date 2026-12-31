@@ -29,6 +29,7 @@ use std::collections::HashMap;
 
 use crate::oauth::resources::ClientPolicy;
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::client_scope;
 use hekatekey_identity::keycloak_admin_roles::{
     account_role_composites, account_role_id, broker_client_id, built_in_client_id,
     built_in_client_ids, realm_management_client_id, AdminRole, ACCOUNT, ACCOUNT_ROLES, BROKER,
@@ -37,14 +38,15 @@ use hekatekey_identity::keycloak_admin_roles::{
 use hekatekey_identity::keycloak_import::{hekatekey_client_id, BUILT_IN_CLIENTS};
 use hekatekey_identity::keycloak_realm;
 use hekatekey_identity::keycloak_representation::client::{
-    self, apply, authorization_services, check_session_limits, client_uuid, given_scopes,
-    is_valid_client_id, representation, show_token_settings, ClientParts,
+    self, apply, attribute_query, authorization_services, check_session_limits, client_uuid,
+    given_scopes, is_valid_client_id, representation, show_token_settings, ClientParts,
+    CLIENT_ID_REFUSAL,
 };
 use hekatekey_identity::keycloak_representation::{flag, mapper};
 use hekatekey_identity::keycloak_storage::{KeycloakRole, MapperContainer};
 use hekatekey_identity::oauth_client::{
-    generate_client_id, generate_client_secret, ClientMetadata, ClientSource, NewOAuthClient,
-    OAuthClient, TokenEndpointAuthMethod,
+    generate_client_id, generate_client_secret, generate_registration_access_token, ClientMetadata,
+    ClientSource, NewOAuthClient, OAuthClient, TokenEndpointAuthMethod,
 };
 use hekatekey_identity::protocol_mapper::ProtocolMapper;
 use hekatekey_identity::saml::keycloak::is_saml;
@@ -325,9 +327,10 @@ fn same_links(a: &[(Uuid, bool)], b: &[(Uuid, bool)]) -> bool {
     a.len() == b.len() && a.iter().all(|link| b.contains(link))
 }
 
-/// Store the scopes and protocol mappers a representation gives. A client
-/// that just got its service account gets the scope of that name too
-/// (`ClientManager.enableServiceAccount`).
+/// Store the scopes and protocol mappers a representation gives. While the
+/// service account is on, `service_account` is a default scope of the
+/// client; turning the account off removes that link
+/// (`ClientManager.updateClientServiceAccount`).
 async fn store_token_settings(
     state: &HekatekeyState,
     realm: &Realm,
@@ -345,12 +348,25 @@ async fn store_token_settings(
         // A client's scopes are the realm's of when it was created.
         None => store.client_scope_links(realm.org_id, client_id).await?,
     };
-    if service_account_enabled {
-        let scopes = scopes::all(state, realm).await?;
-        if let Some(scope) = scopes.iter().find(|s| s.name == "service_account") {
-            if !links.iter().any(|(id, _)| *id == scope.scope_id) {
+    let known = scopes::all(state, realm).await?;
+    if let Some(scope) = known.iter().find(|s| s.name == "service_account") {
+        let mut next = links.clone();
+        client_scope::reconcile_service_account_scope(
+            &mut next,
+            scope.scope_id,
+            service_account_enabled,
+        );
+        if !same_links(&links, &next) {
+            if service_account_enabled {
                 store
                     .set_client_scope_link(client_id, scope.scope_id, false)
+                    .await?;
+            } else {
+                store
+                    .remove_client_scope_link(client_id, scope.scope_id, false)
+                    .await?;
+                store
+                    .remove_client_scope_link(client_id, scope.scope_id, true)
                     .await?;
             }
         }
@@ -402,8 +418,9 @@ pub(super) async fn policy(
 }
 
 /// The algorithms responses to a client are signed with.
-const RESPONSE_ALGORITHMS: [&str; 3] = [
+const RESPONSE_ALGORITHMS: [&str; 4] = [
     "id_token_signed_response_alg",
+    "access_token_signed_response_alg",
     "userinfo_signed_response_alg",
     "authorization_signed_response_alg",
 ];
@@ -469,6 +486,8 @@ pub(super) struct ClientQuery {
     client_id: Option<String>,
     #[serde(default, deserialize_with = "super::lenient_bool")]
     search: Option<bool>,
+    /// `name:value` pairs. Present, it wins over `clientId` and `search`.
+    q: Option<String>,
     first: Option<i64>,
     max: Option<i64>,
 }
@@ -484,6 +503,11 @@ pub(super) async fn list(
     if !admin.sees_clients() {
         return Ok(Json(json!([])));
     }
+    // Keycloak: a present `q` wins over clientId and search.
+    let fields = match q.q.as_deref() {
+        Some(raw) => Some(attribute_query(raw).map_err(KcError::bad_request)?),
+        None => None,
+    };
     let clients = org_clients(&state, &realm).await?;
     scopes::all(&state, &realm).await?;
     let ids = ClientIds::load(&state, &realm).await?;
@@ -497,16 +521,39 @@ pub(super) async fn list(
     let mut out = Vec::new();
     for client in &clients {
         let keycloak_id = ids.of(&client.client_id);
-        if asked_for(keycloak_id) {
-            out.push(full(&state, &admin, &realm, client, keycloak_id).await?);
+        match &fields {
+            None if !asked_for(keycloak_id) => {}
+            None => out.push(full(&state, &admin, &realm, client, keycloak_id).await?),
+            Some(wanted) => {
+                let shown = full(&state, &admin, &realm, client, keycloak_id).await?;
+                if attribute_match(&shown, wanted) {
+                    out.push(shown);
+                }
+            }
         }
     }
     for sp in saml_clients::all(&state, &realm).await? {
-        if asked_for(&sp.entity_id) {
-            out.push(saml_clients::representation(&sp));
+        let shown = saml_clients::representation(&sp);
+        let keep = match &fields {
+            Some(wanted) => attribute_match(&shown, wanted),
+            None => asked_for(&sp.entity_id),
+        };
+        if keep {
+            out.push(shown);
         }
     }
     Ok(Json(Value::Array(page(out, q.first, q.max))))
+}
+
+/// Every `name:value` equals the string in the representation's attributes.
+fn attribute_match(shown: &Value, fields: &HashMap<String, String>) -> bool {
+    let attributes = shown.get("attributes").and_then(Value::as_object);
+    fields.iter().all(|(name, wanted)| {
+        attributes
+            .and_then(|map| map.get(name))
+            .and_then(Value::as_str)
+            == Some(wanted.as_str())
+    })
 }
 
 /// The realm's clients as an export has them, but the one every realm has.
@@ -607,10 +654,7 @@ async fn make(
         return Err(KcError::forbidden());
     }
     if !is_valid_client_id(&keycloak_id) {
-        return Err(KcError::bad_request(
-            "clientId: 1 to 255 safe URI characters (letters, digits, - . _ ~ : / without \
-             traversal, query, fragment or percent-encoding)",
-        ));
+        return Err(KcError::bad_request(CLIENT_ID_REFUSAL));
     }
     let exists = || KcError::conflict(format!("Client {keycloak_id} already exists"));
     if BUILT_IN_CLIENTS.contains(&keycloak_id.as_str()) {
@@ -674,7 +718,7 @@ async fn make(
     let settings = state.org_settings(realm.org_id).await?;
     let ClientParts {
         metadata: wanted,
-        extras,
+        mut extras,
         policy,
     } = {
         let base = ClientParts::new(settings.fapi_profile.is_fapi());
@@ -689,6 +733,8 @@ async fn make(
         )?;
         parts
     };
+    let mut wanted = wanted;
+    absorb_rotated_secret(&mut wanted).await?;
     let metadata = prepare_metadata(
         &state,
         &settings,
@@ -728,6 +774,11 @@ async fn make(
     } else {
         None
     };
+    // `generateSecret` writes the time. A representation that already set it
+    // wins, because Keycloak applies attributes after the secret.
+    if secret.is_some() && !body_supplies_secret(&body) {
+        stamp_generated_secret(&mut extras, &body);
+    }
     service_accounts::check_name(&keycloak_id)?;
     service_accounts::check(&state, &realm, &keycloak_id, None, &metadata).await?;
     if service_accounts::is_enabled(&metadata) {
@@ -902,7 +953,7 @@ pub(super) async fn update(
     let current_policy = policy(&state, &client.client_id).await?;
     let ClientParts {
         metadata: wanted,
-        extras,
+        mut extras,
         policy,
     } = apply(
         &body,
@@ -930,22 +981,22 @@ pub(super) async fn update(
         &settings.tokens,
     )?;
     let mut wanted = wanted;
-    if settings.fapi_profile.is_fapi() {
-        // Registered before the profile applied: responses are signed with
-        // one FAPI allows (`fapi_signing_algorithm`), so it is not kept.
+    if settings.tokens.pqc_only {
+        // Under strict PQC-only mode, a stored classical signed-response
+        // algorithm is not kept.
         let before = client.metadata.to_json();
         for member in RESPONSE_ALGORITHMS {
             let kept = wanted
                 .get(member)
                 .filter(|alg| before.get(member) == Some(alg));
-            if kept
-                .and_then(Value::as_str)
-                .is_some_and(|alg| !crate::fapi::is_fapi_algorithm_name(alg))
-            {
+            if kept.and_then(Value::as_str).is_some_and(|alg| {
+                hekatekey_identity::signing_key::SigningAlgorithm::parse_selectable(alg).is_none()
+            }) {
                 wanted.remove(member);
             }
         }
     }
+    absorb_rotated_secret(&mut wanted).await?;
     let metadata = prepare_metadata(
         &state,
         &settings,
@@ -993,6 +1044,7 @@ pub(super) async fn update(
         .get("secret")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty() && !s.starts_with("**"));
+    let mut minted = false;
     // A signed-JWT check reads the secret itself, which a client made
     // elsewhere may have only as a hash.
     let unreadable = metadata.auth_method() == TokenEndpointAuthMethod::ClientSecretJwt
@@ -1013,8 +1065,12 @@ pub(super) async fn update(
             None => false,
         };
         if !same {
+            minted = given.is_none();
             set_secret(&state, &client.client_id, &settings, plaintext).await?;
         }
+    }
+    if minted {
+        stamp_generated_secret(&mut extras, &body);
     }
     // Keycloak drops it when the field is not given; here only when told to,
     // like every other field of an update. Off with the metadata, which may be
@@ -1050,8 +1106,7 @@ pub(super) async fn update(
         &client.client_id,
         client_scopes,
         protocol_mappers,
-        service_accounts::is_enabled(&updated.metadata)
-            && !service_accounts::is_enabled(&client.metadata),
+        service_accounts::is_enabled(&updated.metadata),
     )
     .await?;
     if wanted == Some(true) {
@@ -1080,6 +1135,77 @@ pub(super) async fn update(
     log_without_effect("client", effective_keycloak_id, &inert);
     let response = StatusCode::NO_CONTENT.into_response();
     Ok(without_effect(response, &inert))
+}
+
+/// Replace `secret_rotated_plaintext` with its Argon2id hash. A mask leaves
+/// the stored hash alone. The plaintext is not a metadata member.
+pub(super) async fn absorb_rotated_secret(metadata: &mut Map<String, Value>) -> KcResult<()> {
+    let Some(plain) = metadata.remove("secret_rotated_plaintext") else {
+        return Ok(());
+    };
+    let Some(plain) = plain.as_str().filter(|secret| !secret.is_empty()) else {
+        metadata.remove("secret_rotated_hash");
+        return Ok(());
+    };
+    let hash = crate::auth::argon2_pool::hash_client_secret(plain.to_string())
+        .await
+        .map_err(|e| KcError::internal("hashing the rotated client secret", e))?;
+    metadata.insert("secret_rotated_hash".into(), Value::String(hash));
+    Ok(())
+}
+
+/// Keycloak `ClientSecretConstants.CLIENT_SECRET_CREATION_TIME`.
+const CLIENT_SECRET_CREATION_TIME: &str = "client.secret.creation.time";
+
+fn body_supplies_secret(body: &Map<String, Value>) -> bool {
+    body.get("secret")
+        .and_then(Value::as_str)
+        .is_some_and(|secret| !secret.is_empty())
+}
+
+/// The representation set `client.secret.creation.time` to a value Keycloak
+/// would store. Empty and null are removed, so `generateSecret`'s time stays.
+fn representation_sets_creation_time(body: &Map<String, Value>) -> bool {
+    match body
+        .get("attributes")
+        .and_then(Value::as_object)
+        .and_then(|attributes| attributes.get(CLIENT_SECRET_CREATION_TIME))
+    {
+        Some(Value::String(value)) => !value.trim().is_empty(),
+        Some(Value::Null) | None => false,
+        Some(_) => true,
+    }
+}
+
+/// `generateSecret` writes the time first. A time in this representation
+/// overwrites it; a time only stored from before does not survive a new secret.
+fn stamp_generated_secret(extras: &mut Map<String, Value>, body: &Map<String, Value>) {
+    if representation_sets_creation_time(body) {
+        return;
+    }
+    stamp_secret_creation_time(extras, true);
+}
+
+/// Unix seconds, the string `KeycloakModelUtils.generateSecret` stores.
+fn stamp_secret_creation_time(extras: &mut Map<String, Value>, overwrite: bool) {
+    let now = Value::String(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0)
+            .to_string(),
+    );
+    let Some(Value::Object(attributes)) = extras.get_mut("attributes") else {
+        let mut attributes = Map::new();
+        attributes.insert(CLIENT_SECRET_CREATION_TIME.into(), now);
+        extras.insert("attributes".into(), Value::Object(attributes));
+        return;
+    };
+    // A representation's attributes run after `generateSecret`, so a time
+    // already written from this body stays. Regeneration has no such body.
+    if overwrite || !attributes.contains_key(CLIENT_SECRET_CREATION_TIME) {
+        attributes.insert(CLIENT_SECRET_CREATION_TIME.into(), now);
+    }
 }
 
 async fn set_secret(
@@ -1188,6 +1314,29 @@ pub(super) async fn get_secret(
     }))
 }
 
+/// `POST /clients/{id}/registration-access-token`: a new registration
+/// access token. The previous one stops reading the client
+/// (`ClientResource.regenerateRegistrationAccessToken`).
+pub(super) async fn registration_access_token(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id)): Path<(String, String)>,
+) -> KcResult<Json<Value>> {
+    let realm = admin.realm(&state, &realm).await?;
+    let client = client_to_change(&state, &admin, &realm, &id).await?;
+    let token = generate_registration_access_token();
+    state
+        .oauth
+        .store
+        .set_registration_token(&client.client_id, &crate::clients::token_hash(&token))
+        .await?;
+    scopes::all(&state, &realm).await?;
+    let ids = ClientIds::load(&state, &realm).await?;
+    let mut shown = full(&state, &admin, &realm, &client, ids.of(&client.client_id)).await?;
+    shown["registrationAccessToken"] = Value::String(token);
+    Ok(Json(shown))
+}
+
 /// `POST /clients/{id}/client-secret`: a new secret; the old one stops
 /// working at once.
 pub(super) async fn regenerate_secret(
@@ -1211,6 +1360,9 @@ pub(super) async fn regenerate_secret(
         generate_client_secret(),
     )
     .await?;
+    let mut stored = extras(&state, &client.client_id).await?;
+    stamp_secret_creation_time(&mut stored, true);
+    store_extras(&state, &client.client_id, stored).await?;
     audit(
         &state,
         AuditEventType::ClientSecretRotated,
@@ -1222,6 +1374,68 @@ pub(super) async fn regenerate_secret(
     )
     .await;
     Ok(Json(json!({ "type": "secret", "value": value })))
+}
+
+/// The mask a client read shows for `client.secret.rotated`. The rotated
+/// secret is stored only as an Argon2id hash, so this route does not return
+/// the plaintext Keycloak would.
+const ROTATED_SECRET_MASK: &str = "**********";
+
+fn stores_rotated_secret(client: &OAuthClient) -> bool {
+    client
+        .metadata
+        .secret_rotated_hash
+        .as_deref()
+        .is_some_and(|hash| !hash.is_empty())
+}
+
+/// `GET /clients/{id}/client-secret/rotated`. No rotated hash is Keycloak's
+/// not-found. A stored hash is the mask, including when the secret is expired.
+pub(super) async fn get_rotated_secret(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id)): Path<(String, String)>,
+) -> KcResult<Json<Value>> {
+    let realm = admin.realm(&state, &realm).await?;
+    let client = with_secret(&state, &admin, &realm, &id).await?;
+    if !client.auth_method().uses_secret() {
+        return Err(KcError::bad_request(
+            "this client does not authenticate with a secret",
+        ));
+    }
+    if !stores_rotated_secret(&client) {
+        return Err(KcError::not_found("Client does not have a rotated secret"));
+    }
+    Ok(Json(
+        json!({ "type": "secret", "value": ROTATED_SECRET_MASK }),
+    ))
+}
+
+/// `DELETE /clients/{id}/client-secret/rotated`: drop the hash and both
+/// times, so the old secret cannot authenticate again. The same answer when
+/// there was nothing to drop.
+pub(super) async fn delete_rotated_secret(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id)): Path<(String, String)>,
+) -> KcResult<StatusCode> {
+    let realm = admin.realm(&state, &realm).await?;
+    let client = with_secret(&state, &admin, &realm, &id).await?;
+    if !client.auth_method().uses_secret() {
+        return Err(KcError::bad_request(
+            "this client does not authenticate with a secret",
+        ));
+    }
+    let mut metadata = client.metadata.clone();
+    metadata.secret_rotated_hash = None;
+    metadata.secret_rotated_creation_time = None;
+    metadata.secret_rotated_expiration_time = None;
+    state
+        .oauth
+        .store
+        .update_metadata(&client.client_id, &metadata)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `GET /clients/{id}/service-account-user`: the user the client acts as

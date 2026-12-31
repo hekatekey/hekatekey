@@ -18,6 +18,16 @@ use uuid::Uuid;
 const REDIRECT: &str = "https://app.example.test/callback";
 const CLIENT: &str = "acme-web";
 
+/// `aud` is absent, one string, or an array.
+fn audience_names(aud: &Value) -> Vec<&str> {
+    match aud {
+        Value::Null => Vec::new(),
+        Value::String(one) => vec![one.as_str()],
+        Value::Array(many) => many.iter().filter_map(Value::as_str).collect(),
+        other => panic!("aud: {other}"),
+    }
+}
+
 /// An organization whose slug is `realm`, and its owner.
 async fn realm(app: &App, email: &str, realm: &str) -> User {
     let user = signup(app, email, realm).await;
@@ -118,8 +128,8 @@ async fn a_client_that_signs_everything_uses_its_client_id_throughout() {
                 "token_endpoint_auth_method": "private_key_jwt",
                 "jwks": key.jwks(),
                 "require_signed_request_object": true,
-                "authorization_signed_response_alg": "ES256",
-                "userinfo_signed_response_alg": "ES256",
+                "authorization_signed_response_alg": "ML-DSA-65",
+                "userinfo_signed_response_alg": "ML-DSA-65",
                 "post_logout_redirect_uris": ["https://app.example.test/bye"],
             }),
         ),
@@ -223,7 +233,13 @@ async fn a_client_that_signs_everything_uses_its_client_id_throughout() {
     let at = verify_with_jwks(&app, access).await;
     assert_eq!(at["azp"], CLIENT);
     assert_eq!(at["client_id"], CLIENT);
-    assert_eq!(at["aud"], json!([base, CLIENT, "account"]));
+    let aud = audience_names(&at["aud"]);
+    assert!(
+        !aud.iter()
+            .any(|name| *name == base.as_str() || *name == CLIENT),
+        "aud is the audiences the mappers add: {aud:?}"
+    );
+    assert!(aud.contains(&"account"), "{aud:?}");
     let refresh = tokens["refresh_token"].as_str().unwrap();
     let rt = verify_with_jwks(&app, refresh).await;
     assert_eq!(rt["typ"], "Offline", "offline_access was granted");
@@ -587,7 +603,7 @@ async fn a_shared_client_does_not_take_a_client_id_of_another_realm() {
     let at = decode_jwt(tokens["access_token"].as_str().unwrap()).1;
     assert_eq!(at["azp"], shared.as_str());
     assert_eq!(at["client_id"], shared.as_str());
-    assert!(!at["aud"].as_array().unwrap().contains(&json!(CLIENT)));
+    assert!(!audience_names(&at["aud"]).contains(&CLIENT));
     db.cleanup().await;
 }
 

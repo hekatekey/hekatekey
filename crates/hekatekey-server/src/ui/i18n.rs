@@ -1,9 +1,11 @@
 //! The hosted pages' languages and every string they show.
 //!
 //! All 41 Keycloak 26.8.4 login locales are supported, with `dir="rtl"` for
-//! Arabic (`ar`) and Persian (`fa`). The locale of a page is the first
-//! supported entry of the authorization request's `ui_locales`, else the
-//! best `Accept-Language` match, else English ([`negotiate`]).
+//! Arabic (`ar`) and Persian (`fa`). The locale of a page is an explicit
+//! choice, then `ui_locales`, then the `KEYCLOAK_LOCALE` cookie when it is
+//! exactly a supported tag and internationalization is on, then the best
+//! `Accept-Language` match, else the realm default. [`negotiate`] does the
+//! `ui_locales` and `Accept-Language` steps.
 //!
 //! Every string has a key ([`KEYS`]); a theme may override any of them per
 //! locale (`theme.text` in the settings documents, see
@@ -864,23 +866,46 @@ pub const KEYS: &[(&str, &str, &str)] = &[
         "Your new address is verified. Sign in again.",
         "Seu novo endereço foi verificado. Entre novamente.",
     ),
-    ("result.device.approved.heading", "Device connected", "Dispositivo conectado"),
+    ("result.device.title", "Device Login", "Login por dispositivo"),
+    (
+        "result.device.approved.heading",
+        "Device Login Successful",
+        "Login por dispositivo bem-sucedido",
+    ),
     (
         "result.device.approved",
-        "You can go back to your device: it continues on its own.",
-        "Você pode voltar ao seu dispositivo: ele continua sozinho.",
+        "You may close this browser window and go back to your device.",
+        "Você pode fechar esta janela do navegador e voltar ao seu dispositivo.",
     ),
-    ("result.device.denied.heading", "Access declined", "Acesso recusado"),
+    (
+        "result.device.denied.heading",
+        "Device Login Failed",
+        "Falha no login por dispositivo",
+    ),
     (
         "result.device.denied",
-        "The device was not given access. You can close this page.",
-        "O dispositivo não recebeu acesso. Você pode fechar esta página.",
+        "Consent denied for connecting the device.",
+        "Consentimento negado para conectar o dispositivo.",
     ),
-    ("result.device.expired.heading", "This code has expired", "Este código expirou"),
+    (
+        "result.device.expired.heading",
+        "Device Login Failed",
+        "Falha no login por dispositivo",
+    ),
     (
         "result.device.expired",
-        "Start again on your device to get a new code.",
-        "Comece de novo no dispositivo para obter um novo código.",
+        "The code has expired. Please go back to your device and try connecting again.",
+        "O código expirou. Por favor, volte ao seu dispositivo e tente conectar novamente.",
+    ),
+    (
+        "result.device.failed.heading",
+        "Device Login Failed",
+        "Falha no login por dispositivo",
+    ),
+    (
+        "result.device.failed",
+        "You may close this browser window and go back to your device and try connecting again.",
+        "Você pode fechar esta janela do navegador, voltar ao seu dispositivo e tentar conectar novamente.",
     ),
     ("result.approval.approved.heading", "Approved", "Aprovado"),
     (
@@ -1085,6 +1110,16 @@ pub const KEYS: &[(&str, &str, &str)] = &[
         "logout.problem.unregistered_redirect",
         "The application asked to return to an address that is not registered, so you will not be sent there.",
         "O aplicativo pediu para voltar a um endereço que não está registrado, então você não será levado até lá.",
+    ),
+    (
+        "logout.problem.client_disabled",
+        "This application is disabled, so you were not signed out.",
+        "Este aplicativo está desativado, então você não foi desconectado.",
+    ),
+    (
+        "logout.problem.session_not_active",
+        "That sign-in ended before this request, so nothing was signed out.",
+        "Esse acesso terminou antes deste pedido, então nada foi desconectado.",
     ),
     ("common.language", "Language", "Idioma"),
     (

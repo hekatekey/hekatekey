@@ -77,6 +77,8 @@ pub(super) async fn sign_in_for(
         kc_action: None,
         idp_hint: None,
         fapi_profile: crate::fapi::FapiProfile::None,
+        response_type_none: false,
+        additional_params: Default::default(),
     };
     let created = match interaction::create(
         state,
@@ -288,11 +290,10 @@ pub(super) async fn render_approval(
         Ok(scopes) => scopes,
         Err(e) => return e.into_response(),
     };
-    let descriptions =
-        match authorize::scope_descriptions(&client.client_id, &scopes, &strings).await {
-            Ok(descriptions) => descriptions,
-            Err(e) => return e.into_response(),
-        };
+    let descriptions = match authorize::scope_descriptions(&client, &scopes, &strings).await {
+        Ok(descriptions) => descriptions,
+        Err(e) => return e.into_response(),
+    };
     let base = render::base_path(state).await;
     let page = format!("{base}/approve/{}", request.approval_id);
     let sign_in = interaction.map(|id| format!("interaction={id}"));

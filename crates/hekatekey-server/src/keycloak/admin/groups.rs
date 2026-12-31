@@ -180,19 +180,129 @@ pub(super) async fn list(
     Ok(Json(Value::Array(page(top, q.first, q.max))))
 }
 
+#[derive(Deserialize, Default)]
+pub(super) struct CountQuery {
+    search: Option<String>,
+    #[serde(default, deserialize_with = "super::lenient_bool")]
+    top: Option<bool>,
+}
+
 pub(super) async fn count(
     State(state): State<HekatekeyState>,
     admin: Admin,
     Path(realm): Path<String>,
+    Query(q): Query<CountQuery>,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
     if !admin.sees_users() {
         return Ok(Json(json!({ "count": 0 })));
     }
     let all = group_paths(&state, realm.org_id).await?;
-    Ok(Json(
-        json!({ "count": all.iter().filter(|(_, g)| g.parent_group_id.is_none()).count() }),
-    ))
+    // Keycloak's GroupsResource.getGroupCount: a present search, even an
+    // empty one, counts name matches and ignores top. Otherwise top=true
+    // counts groups with no parent, and the default counts every group.
+    let n = match q.search {
+        Some(search) => all
+            .iter()
+            .filter(|(_, group)| name_contains(&group.name, &search))
+            .count(),
+        None => {
+            let only_top = q.top.unwrap_or(false);
+            all.iter()
+                .filter(|(_, group)| !only_top || group.parent_group_id.is_none())
+                .count()
+        }
+    };
+    Ok(Json(json!({ "count": n })))
+}
+
+/// Keycloak's `searchForGroupByNameStream` with `exact` false: `*` is the
+/// only wildcard, and `\`, `%` and `_` stay literal.
+fn name_contains(name: &str, search: &str) -> bool {
+    let mut pattern = String::from('%');
+    for ch in search.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                pattern.push('\\');
+                pattern.push(ch);
+            }
+            '*' => pattern.push('%'),
+            other => pattern.push(other),
+        }
+    }
+    pattern.push('%');
+    sql_like(&name.to_lowercase(), &pattern.to_lowercase())
+}
+
+/// SQL `LIKE` with `\` as the escape. `%` is any run, `_` is one character.
+/// Iterative two-pointer matcher in O(|text| * |pattern|) worst-case time and
+/// O(1) extra space to avoid exponential backtracking on repeated wildcards.
+fn sql_like(text: &str, pattern: &str) -> bool {
+    #[derive(Clone, Copy)]
+    enum Token {
+        Any,
+        One,
+        Literal(char),
+    }
+
+    let mut tokens = Vec::new();
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let Some(next) = chars.next() else {
+                    return false;
+                };
+                tokens.push(Token::Literal(next));
+            }
+            '%' => {
+                if !matches!(tokens.last(), Some(Token::Any)) {
+                    tokens.push(Token::Any);
+                }
+            }
+            '_' => tokens.push(Token::One),
+            other => tokens.push(Token::Literal(other)),
+        }
+    }
+
+    let text: Vec<char> = text.chars().collect();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+
+    while ti < text.len() {
+        if pi < tokens.len() {
+            match tokens[pi] {
+                Token::Any => {
+                    star = Some((pi, ti));
+                    pi += 1;
+                    continue;
+                }
+                Token::One => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                Token::Literal(c) if text[ti] == c => {
+                    ti += 1;
+                    pi += 1;
+                    continue;
+                }
+                Token::Literal(_) => {}
+            }
+        }
+        if let Some((star_pi, star_ti)) = star {
+            let next_ti = star_ti + 1;
+            star = Some((star_pi, next_ti));
+            ti = next_ti;
+            pi = star_pi + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < tokens.len() && matches!(tokens[pi], Token::Any) {
+        pi += 1;
+    }
+    pi == tokens.len()
 }
 
 pub(super) async fn get(

@@ -40,6 +40,30 @@ pub fn sector_identifier(client: &OAuthClient) -> Option<String> {
         .or_else(|| crate::oauth_client::ciba_sector_uri(&client.metadata).and_then(host))
 }
 
+/// Keycloak's `SHA256PairwiseSubMapper.generateSub`: SHA-256 of the sector,
+/// the local user id and the mapper's salt, then the UUID Keycloak prints
+/// (`UUID.nameUUIDFromBytes` of that digest). The salt stays inside the
+/// SHA-256. The UUID step is the claim text a migrated client already has,
+/// not a signature and not a password hash.
+pub fn keycloak_pairwise_sub(sector: &str, local_sub: &str, salt: &str) -> String {
+    let mut sha = Sha256::new();
+    sha.update(sector.as_bytes());
+    sha.update(local_sub.as_bytes());
+    sha.update(salt.as_bytes());
+    let digest = sha.finalize();
+    let named = {
+        use md5::Digest;
+        let mut md = md5::Md5::new();
+        md.update(digest.as_slice());
+        md.finalize()
+    };
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&named);
+    bytes[6] = (bytes[6] & 0x0f) | 0x30;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes).to_string()
+}
+
 /// Computes `sub` values.
 pub struct SubjectResolver {
     salt: Zeroizing<Vec<u8>>,
@@ -151,6 +175,26 @@ mod tests {
         assert_ne!(
             SubjectResolver::new(&[8u8; 32]).subject_for(&a1, user),
             sub_a1
+        );
+    }
+
+    /// `SHA256PairwiseSubMapper` of Keycloak 26.8.4, checked against an
+    /// independent SHA-256 then `UUID.nameUUIDFromBytes`.
+    #[test]
+    fn keycloak_pairwise_sub_is_the_uuid_of_the_salted_sha256() {
+        let sub = keycloak_pairwise_sub(
+            "app.example.test",
+            "6f1c3b0e-2d4a-4c8e-9b7f-1a2b3c4d5e6f",
+            "salt-0123456789abcdef",
+        );
+        assert_eq!(sub, "f4aa5950-c926-304b-b32e-1c57201ae990");
+        assert_ne!(
+            sub,
+            keycloak_pairwise_sub(
+                "other.example.test",
+                "6f1c3b0e-2d4a-4c8e-9b7f-1a2b3c4d5e6f",
+                "salt-0123456789abcdef",
+            )
         );
     }
 }

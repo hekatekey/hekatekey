@@ -120,6 +120,27 @@ impl Default for JarSupport {
     }
 }
 
+/// Keycloak `request.object.required` on the authorization endpoint.
+/// [`Either`] keeps the boolean rule. The other two name one parameter
+/// (`AuthorizationEndpointRequestParserProcessor`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestObjectRequired {
+    Either,
+    Request,
+    RequestUri,
+}
+
+impl RequestObjectRequired {
+    /// `request only` and `request_uri only`. Every other value is [`Either`].
+    pub fn exclusive(value: Option<&str>) -> Self {
+        match value {
+            Some("request only") => Self::Request,
+            Some("request_uri only") => Self::RequestUri,
+            _ => Self::Either,
+        }
+    }
+}
+
 /// §5: classify an authorization request's `request` / `request_uri`,
 /// requiring `client_id` alongside either and refusing both at once, and
 /// §10.5: when the server or the client (`client_requires`) requires
@@ -131,6 +152,43 @@ pub fn split_request(
     support: JarSupport,
     client_requires: bool,
 ) -> Result<RequestObjectSource, JarError> {
+    split_request_with(
+        request,
+        request_uri,
+        client_id,
+        support,
+        client_requires,
+        RequestObjectRequired::Either,
+    )
+}
+
+/// [`split_request`] plus Keycloak's exclusive `request.object.required`.
+pub fn split_request_with(
+    request: Option<&str>,
+    request_uri: Option<&str>,
+    client_id: Option<&str>,
+    support: JarSupport,
+    client_requires: bool,
+    required: RequestObjectRequired,
+) -> Result<RequestObjectSource, JarError> {
+    if request.is_some() && request_uri.is_some() {
+        return Err(JarError::InvalidRequest(
+            "request and request_uri must not both be present".into(),
+        ));
+    }
+    match required {
+        RequestObjectRequired::Request if request.is_none() => {
+            return Err(JarError::InvalidRequest(
+                "Client is required to use 'request' parameter.".into(),
+            ));
+        }
+        RequestObjectRequired::RequestUri if request_uri.is_none() => {
+            return Err(JarError::InvalidRequest(
+                "Client is required to use 'request_uri' parameter.".into(),
+            ));
+        }
+        _ => {}
+    }
     let source = match (request, request_uri) {
         (Some(_), Some(_)) => {
             return Err(JarError::InvalidRequest(
@@ -615,6 +673,47 @@ mod tests {
             ..JarSupport::default()
         };
         assert!(plain(strict, false).is_err());
+    }
+
+    #[test]
+    fn request_object_required_picks_one_parameter() {
+        let support = JarSupport::default();
+        let request_only = split_request_with(
+            None,
+            Some("https://app.example.test/jar"),
+            Some(CLIENT),
+            support,
+            true,
+            RequestObjectRequired::Request,
+        )
+        .unwrap_err();
+        assert_eq!(request_only.code(), "invalid_request");
+        assert_eq!(
+            request_only.description(),
+            "Client is required to use 'request' parameter."
+        );
+        let uri_only = split_request_with(
+            Some("not-a-jwt"),
+            None,
+            Some(CLIENT),
+            support,
+            true,
+            RequestObjectRequired::RequestUri,
+        )
+        .unwrap_err();
+        assert_eq!(
+            uri_only.description(),
+            "Client is required to use 'request_uri' parameter."
+        );
+        assert!(split_request_with(
+            Some("object"),
+            None,
+            Some(CLIENT),
+            support,
+            true,
+            RequestObjectRequired::Either,
+        )
+        .is_ok());
     }
 
     // req: rfc9101-5-e, rfc9101-6.3-b

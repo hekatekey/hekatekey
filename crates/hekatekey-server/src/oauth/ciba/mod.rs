@@ -14,8 +14,10 @@
 //! - The client authenticates exactly as at the token endpoint (§7.1; a
 //!   client assertion may also name this endpoint as its audience). It must
 //!   have registered the CIBA grant with a `backchannel_token_delivery_mode`
-//!   (or `push`); an agent's client may use `poll` without registering
-//!   anything, for users its `mayActFor` covers.
+//!   (or `push`). On a realm, a blank mode uses
+//!   `cibaBackchannelTokenDeliveryMode` (`poll` or `ping`; an unset
+//!   attribute is `poll`). An agent's client may use `poll` without
+//!   registering anything, for users its `mayActFor` covers.
 //! - A client that registered `backchannel_authentication_request_signing_alg`
 //!   must send its parameters in a signed `request` object (§7.1.1): signed
 //!   by one of its keys with that (asymmetric) algorithm, `aud` this
@@ -25,14 +27,21 @@
 //!   email or id), `id_token_hint` (an ID token this server issued to the
 //!   client — expired ones are accepted, §14) and `login_hint_token` (not
 //!   supported: `unknown_user_id`); the user must be an active member of
-//!   the client's organization (`unknown_user_id` otherwise).
+//!   the client's organization (`unknown_user_id` otherwise). On a realm,
+//!   `cibaAuthRequestedUserHint` selects that one hint; an unset attribute
+//!   still accepts any one of the three.
 //!   `binding_message` (at most 100 plain characters),
-//!   `requested_expiry` (number or string; capped by `ciba.maxExpirySeconds`),
+//!   `requested_expiry` (number or string; capped by `ciba.maxExpirySeconds`,
+//!   and on a realm also by `cibaExpiresIn` when that is 1 to 3600 seconds;
+//!   a shorter request is kept),
 //!   `acr_values`, `resource`, `authorization_details` and `claims` are
-//!   honored; `user_code` is not supported and ignored.
+//!   honored; a present `user_code` is `invalid_request`
+//!   (`User code not supported`). User codes are not issued or checked.
 //! - Answers `auth_req_id` (256 bits), `expires_in` and, for poll and ping,
-//!   `interval`. Errors are JSON (§13): 400, 401 `invalid_client`, 403
-//!   `access_denied` (an agent that may not act for the user).
+//!   `interval` (the realm's `cibaInterval` when it is 1 to 60 seconds,
+//!   otherwise the deployment's). Errors are JSON (§13): 400, 401
+//!   `invalid_client`, 403 `access_denied` (an agent that may not act for
+//!   the user).
 //!
 //! # The user's side
 //!

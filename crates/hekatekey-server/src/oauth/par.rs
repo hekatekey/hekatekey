@@ -42,7 +42,9 @@ use axum::Json;
 use chrono::Utc;
 use hekatekey_identity::par::{generate_request_uri, hash_request_uri, PushedRequest};
 use serde::Serialize;
+use serde_json::Value;
 use utoipa::ToSchema;
+use uuid::Uuid;
 
 use super::authorize::{parse_request, Origin, Rejection};
 use super::params::Params;
@@ -271,6 +273,7 @@ async fn push(
                     Some(object),
                     None,
                     profile,
+                    false,
                 )
                 .await
                 .map_err(|e| OAuthError::new(StatusCode::BAD_REQUEST, e.code(), e.description()))?
@@ -347,13 +350,20 @@ async fn push(
     .await
     .map_err(rejection_error)?;
 
-    // 7. Store and answer.
-    let ttl = state
+    // 7. Store and answer. On a realm, parRequestUriLifespan from 1 to 599
+    // seconds is this request's lifetime. A blank, a non-integer, or a
+    // value outside that range leaves the deployment's. A native push has
+    // no realm, so it keeps the deployment's. Never 600 seconds or more.
+    let deployment = state
         .global_settings()
         .await
         .map_err(|e| OAuthError::server("loading settings", e.message()))?
         .oauth
         .pushed_request_ttl;
+    let ttl = match realm_par_lifespan(state, client.org_id).await? {
+        Some(seconds) => chrono::Duration::seconds(seconds),
+        None => deployment,
+    };
     let request_uri = generate_request_uri();
     let now = Utc::now();
     state
@@ -375,6 +385,58 @@ async fn push(
         request_uri,
         expires_in: ttl.num_seconds(),
     })
+}
+
+/// Seconds a realm named for a pushed request, when this request came in
+/// under that realm and `parRequestUriLifespan` is a whole integer from 1
+/// to 599. A native `/oauth/par` has none. A blank, a non-integer, or a
+/// value outside that range is none, and the deployment's lifetime stays.
+/// A lifetime of 600 seconds or more is not honored.
+async fn realm_par_lifespan(
+    state: &HekatekeyState,
+    org_id: Option<Uuid>,
+) -> Result<Option<i64>, OAuthError> {
+    let Some(org_id) = org_id else {
+        return Ok(None);
+    };
+    let Some(realm) = crate::keycloak::current() else {
+        return Ok(None);
+    };
+    if realm.org_id != org_id {
+        return Ok(None);
+    }
+    let document = state
+        .keycloak()
+        .realm_document(org_id)
+        .await
+        .map_err(|e| OAuthError::server("the realm's PAR lifespan", e))?;
+    Ok(bounded_lifespan(
+        document
+            .get("attributes")
+            .and_then(|value| value.get("parRequestUriLifespan")),
+    ))
+}
+
+/// A realm attribute as text: a trimmed string, or a JSON number.
+/// Blank is none.
+fn attribute_text(value: Option<&Value>) -> Option<String> {
+    let text = match value? {
+        Value::String(text) => text.trim().to_string(),
+        Value::Number(number) => number.to_string(),
+        _ => return None,
+    };
+    (!text.is_empty()).then_some(text)
+}
+
+/// `parRequestUriLifespan` as a whole integer from 1 to 599. Anything else
+/// is none. FAPI 2.0 requires `expires_in` under 600 seconds.
+fn bounded_lifespan(value: Option<&Value>) -> Option<i64> {
+    attribute_text(value)?
+        .parse::<i64>()
+        .ok()
+        .filter(|seconds| {
+            (1..=hekatekey_identity::par::MAX_REQUEST_URI_TTL_SECONDS).contains(seconds)
+        })
 }
 
 /// Delete long-expired pushed requests now and then (they are useless a

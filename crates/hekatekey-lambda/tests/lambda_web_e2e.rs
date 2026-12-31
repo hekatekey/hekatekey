@@ -673,7 +673,16 @@ async fn lambda_keycloak_realm_discovery_client_and_token_e2e_inner() {
                     "publicClient": false,
                     "standardFlowEnabled": false,
                     "serviceAccountsEnabled": true,
-                    "secret": kc_client_secret
+                    "secret": kc_client_secret,
+                    "protocolMappers": [{
+                        "name": "backend-svc-audience",
+                        "protocol": "openid-connect",
+                        "protocolMapper": "oidc-audience-mapper",
+                        "config": {
+                            "included.client.audience": "backend-svc",
+                            "access.token.claim": "true"
+                        }
+                    }]
                 })
                 .to_string(),
             ),
@@ -726,15 +735,7 @@ async fn lambda_keycloak_realm_discovery_client_and_token_e2e_inner() {
         &realm_jwks_parsed,
         &TokenValidation::new(&realm_issuer, "backend-svc"),
         chrono::Utc::now().timestamp(),
-    )
-    .or_else(|_| {
-        verify_jwt(
-            &realm_jwt,
-            &realm_jwks_parsed,
-            &TokenValidation::new(&realm_issuer, &realm_issuer),
-            chrono::Utc::now().timestamp(),
-        )
-    });
+    );
     assert!(
         verified.is_ok(),
         "realm token verification failed: {verified:?}"

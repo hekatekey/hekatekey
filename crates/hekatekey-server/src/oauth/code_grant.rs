@@ -49,7 +49,7 @@ use hekatekey_identity::oidc::{
     claims_for, wants_organizations, ClaimsRequest, IdTokenClaims, IdTokenGrant, ID_TOKEN_TYP,
     ORGANIZATIONS,
 };
-use hekatekey_identity::protocol_mapper::SignIn;
+use hekatekey_identity::protocol_mapper::{SignIn, CLIENT_REQUEST_PARAM_PREFIX};
 use hekatekey_identity::refresh::{
     family_absolute_expiry, generate_refresh_token, hash_refresh_token, next_idle_expiry,
     FamilyRevocationReason, GrantContext, NewRefreshFamily, RefreshExchange, RefreshFamily,
@@ -223,6 +223,7 @@ pub(crate) async fn authorization_code_grant(
             openid: code_record.openid,
             offline_access: code_record.offline_access,
             authorization_details: code_record.authorization_details.clone(),
+            additional_params: code_record.additional_params.clone(),
             agent_id: None,
             push_auth_req_id: None,
         },
@@ -281,6 +282,8 @@ pub(crate) struct UserGrant {
     pub offline_access: bool,
     /// RFC 9396, as granted (enriched).
     pub authorization_details: Option<Value>,
+    /// Extra authorization parameters, by name.
+    pub additional_params: std::collections::BTreeMap<String, String>,
     /// The agent the user delegated the grant to.
     pub agent_id: Option<Uuid>,
     /// CIBA push mode (§10.3.1): the `auth_req_id` the ID token names, and
@@ -317,6 +320,28 @@ pub(crate) fn narrow_authorization_details(
         ));
     }
     Ok(Some(Value::Array(requested)))
+}
+
+/// A refresh that names scopes keeps only those names in an exchange's
+/// issued list. A stored `name:value` stays when the request names it or
+/// its base, and a stored base stays when the request names `name:value`.
+fn narrow_issued_scopes(issued: &[String], requested: &[String]) -> Vec<String> {
+    issued
+        .iter()
+        .filter(|name| requested.iter().any(|asked| scope_names_match(name, asked)))
+        .cloned()
+        .collect()
+}
+
+fn scope_names_match(issued: &str, asked: &str) -> bool {
+    issued == asked
+        || parameterized_base(issued) == Some(asked)
+        || parameterized_base(asked) == Some(issued)
+}
+
+fn parameterized_base(token: &str) -> Option<&str> {
+    let (name, value) = token.split_once(':')?;
+    (!name.is_empty() && !value.is_empty()).then_some(name)
 }
 
 /// A token response with `authorization_details` added (RFC 9396 §7: the
@@ -421,7 +446,25 @@ pub(crate) async fn issue_user_grant(
         sid: Some(session_ref(grant.session_id).to_string()),
         claims: grant.claims.clone(),
         authorization_details: grant.authorization_details.clone(),
+        issued: None,
         agent_id: grant.agent_id,
+        notes: {
+            let client_id = crate::keycloak::client_ids::published(&client.client_id)
+                .await
+                .map_err(|e| OAuthError::server("the client", e))?;
+            let mut notes =
+                crate::keycloak::claims::session_notes(&client_id, session.ip_address.clone());
+            for (name, value) in &session.notes {
+                notes.entry(name.clone()).or_insert_with(|| value.clone());
+            }
+            for (name, value) in &grant.additional_params {
+                let note = format!("{CLIENT_REQUEST_PARAM_PREFIX}{name}");
+                notes.entry(note).or_insert_with(|| value.clone());
+            }
+            notes
+        },
+        downscoped: false,
+        role_ceiling: None,
     };
     let refresh_token = generate_refresh_token();
     let family = auth
@@ -470,7 +513,8 @@ pub(crate) async fn issue_user_grant(
     }
     let mut issuing = context.clone();
     issuing.authorization_details = details.clone();
-    let returns_refresh_token = client.allows_grant(GRANT_REFRESH_TOKEN);
+    let returns_refresh_token =
+        client.allows_grant(GRANT_REFRESH_TOKEN) && client.metadata.issues_refresh_token();
     let mut id_extra = Map::new();
     if let Some(auth_req_id) = &grant.push_auth_req_id {
         id_extra.insert(
@@ -694,14 +738,18 @@ async fn issue(
         source: source.clone(),
         requested: Some(scopes.to_vec()),
         granted: Some(context.scopes.clone()),
-        issued: None,
+        issued: context.issued.clone(),
         roles: None,
-        sign_in: sign_in(context, nonce.clone()),
+        sign_in: sign_in(context),
     };
     let (access_token, claims) = auth
         .tokens
-        .mint_with(
-            config.access_token_alg(),
+        .mint_with_downscoped(
+            crate::fapi::access_token_algorithm(
+                client.metadata.access_token_signed_response_alg.as_deref(),
+                config.access_token_alg(),
+                config.settings.pqc_only,
+            ),
             grant,
             ClaimExtras {
                 cnf_jkt: proof.map(|p| p.jkt.clone()),
@@ -712,6 +760,7 @@ async fn issue(
                 realm,
                 ..ClaimExtras::default()
             },
+            context.downscoped,
         )
         .await
         .map_err(|e| OAuthError::server("minting an access token", e))?;
@@ -724,6 +773,7 @@ async fn issue(
                 context,
                 IdTokenInput {
                     access_token: &access_token,
+                    access_exp: claims.exp,
                     nonce,
                     more: id_extra,
                     in_realm: source
@@ -746,10 +796,10 @@ async fn issue(
 }
 
 /// The algorithm of `client`'s ID tokens: its registered
-/// `id_token_signed_response_alg`, else the deployment's
-/// `tokens.responseSigningAlgorithm` (`default`, ML-DSA-65 unless changed)
-/// or, under a FAPI profile, PS256 or ES256 (FAPI 2.0 §5.4.1 allows neither
-/// RS256 nor ML-DSA).
+/// `id_token_signed_response_alg` when that is ML-DSA-65 or ML-DSA-87,
+/// else `default` (the realm or deployment `tokens.responseSigningAlgorithm`).
+/// A stored RS256, ES256 or PS256 does not sign. `profile` is unused: FAPI
+/// does not switch this server back to a classical signature.
 pub(crate) fn id_token_algorithm(
     profile: crate::fapi::FapiProfile,
     client: &OAuthClient,
@@ -773,11 +823,16 @@ pub(crate) fn id_token_algorithm(
 }
 
 /// The sign-in behind `context`, for protocol mappers.
-fn sign_in(context: &GrantContext, nonce: Option<String>) -> SignIn {
+///
+/// `nonce` is the one from the authorization. A refresh omits it from the
+/// ID token (OpenID Connect Core §12.2) and still hands it to the access
+/// token, which is where `oidc-nonce-backwards-compatible-mapper` reads it.
+fn sign_in(context: &GrantContext) -> SignIn {
     SignIn {
         session_id: context.sid.clone(),
-        nonce,
+        nonce: context.nonce.clone(),
         claims_request: context.claims.clone(),
+        notes: context.notes.clone(),
         ..SignIn::default()
     }
 }
@@ -785,6 +840,8 @@ fn sign_in(context: &GrantContext, nonce: Option<String>) -> SignIn {
 /// What one ID token of a grant is made with.
 struct IdTokenInput<'a> {
     access_token: &'a str,
+    /// `exp` of the access token just minted for this grant.
+    access_exp: i64,
     nonce: Option<String>,
     /// Claims of its own (CIBA push mode's).
     more: Map<String, Value>,
@@ -803,6 +860,7 @@ async fn id_token_with(
 ) -> Result<String, ApiError> {
     let IdTokenInput {
         access_token,
+        access_exp,
         nonce,
         more,
         in_realm,
@@ -811,14 +869,17 @@ async fn id_token_with(
     let config = crate::auth::token_routes::token_config(auth, Some(family.org_id))
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "tokens are not configured"))?;
-    let settings = auth.org_settings(family.org_id).await?;
     // Claims a `claims` request asked for in the ID token itself.
+    // A realm adds a standard claim from this parameter only through
+    // `oidc-claims-param-token-mapper`, and only when `essential` is
+    // boolean true. A native client still releases every named claim the
+    // profile has (OpenID Connect Core §5.5).
     let requested = context
         .claims
         .as_ref()
         .and_then(|value| ClaimsRequest::from_value(value).ok())
         .unwrap_or_default();
-    let mut extra: Map<String, Value> = if requested.id_token.is_empty() {
+    let mut extra: Map<String, Value> = if requested.id_token.is_empty() || in_realm.is_some() {
         Map::new()
     } else {
         let profile = super::profile::member_profile(auth, family.org_id, family.user_id)
@@ -853,6 +914,16 @@ async fn id_token_with(
     let client_id = crate::keycloak::client_ids::published(&client.client_id)
         .await
         .map_err(|e| crate::internal_error("client lookup", e))?;
+    let now = Utc::now();
+    // Keycloak TokenManager.generateIDToken copies the access token exp,
+    // including when access.token.lifespan shortened that token. A native
+    // client keeps oauth.idTokenTtlSeconds.
+    let realm_token = in_realm.is_some();
+    let ttl = if realm_token {
+        chrono::Duration::seconds((access_exp - now.timestamp()).max(1))
+    } else {
+        auth.org_settings(family.org_id).await?.oauth.id_token_ttl
+    };
     let mut claims = IdTokenClaims::new(
         IdTokenGrant {
             issuer: config.issuer.clone(),
@@ -866,11 +937,14 @@ async fn id_token_with(
             access_token: Some(access_token.to_string()),
             code: None,
             alg,
-            ttl: settings.oauth.id_token_ttl,
+            ttl,
             extra,
         },
-        Utc::now(),
+        now,
     );
+    if realm_token {
+        claims.exp = access_exp;
+    }
     if let (Some(realm), Some((source, scopes, role))) = (crate::keycloak::current(), in_realm) {
         enrich_id_token(
             &realm,
@@ -883,7 +957,7 @@ async fn id_token_with(
                 },
             ),
             Some(role),
-            sign_in(context, nonce),
+            sign_in(context),
             &|name| {
                 requested.id_token.contains_key(name)
                     || (name == "auth_time" && client.requires_auth_time())
@@ -891,6 +965,7 @@ async fn id_token_with(
             &mut claims,
             alg,
         )
+        .await
         .map_err(|e| crate::internal_error("the ID token's claims", e))?;
     }
     auth.tokens
@@ -911,10 +986,6 @@ pub(crate) async fn service_account_id_token(
     access_token: &str,
     in_realm: Option<(&Source, &[String], SignIn)>,
 ) -> Result<String, OAuthError> {
-    let settings = auth
-        .org_settings(access.org_id)
-        .await
-        .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?;
     let client_id = crate::keycloak::client_ids::published(&authenticated.client.client_id)
         .await
         .map_err(|e| OAuthError::server("client lookup", e))?;
@@ -927,6 +998,16 @@ pub(crate) async fn service_account_id_token(
             .max(authenticated.profile);
     let alg = id_token_algorithm(effective_profile, &authenticated.client, config);
     let now = Utc::now();
+    let realm_token = in_realm.is_some();
+    let ttl = if realm_token {
+        chrono::Duration::seconds((access.exp - now.timestamp()).max(1))
+    } else {
+        auth.org_settings(access.org_id)
+            .await
+            .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?
+            .oauth
+            .id_token_ttl
+    };
     let mut claims = IdTokenClaims::new(
         IdTokenGrant {
             issuer: config.issuer.clone(),
@@ -940,11 +1021,14 @@ pub(crate) async fn service_account_id_token(
             access_token: Some(access_token.to_string()),
             code: None,
             alg,
-            ttl: settings.oauth.id_token_ttl,
+            ttl,
             extra,
         },
         now,
     );
+    if realm_token {
+        claims.exp = access.exp;
+    }
     if let (Some(realm), Some((source, scopes, sign_in))) = (crate::keycloak::current(), in_realm) {
         let scopes = Scopes {
             requested: scopes,
@@ -960,6 +1044,7 @@ pub(crate) async fn service_account_id_token(
             &mut claims,
             alg,
         )
+        .await
         .map_err(|e| OAuthError::server("the ID token's claims", e))?;
     }
     auth.tokens
@@ -1112,15 +1197,37 @@ pub(crate) async fn oauth_client_refresh(
     let standing = member_standing(auth, family.org_id, family.user_id)
         .await
         .map_err(|_| OAuthError::server("checking access", "access check failed"))?;
-    // A used token goes on, to be recognized as reused.
-    if inspected.token.used_at.is_none() && standing.is_stale(inspected.token.created_at) {
+    // A used token goes on, to be recognized as reused. The client's clock
+    // and the user's are checked with the realm's; the same second is
+    // accepted.
+    let client_clock = crate::auth::token_routes::client_not_before(auth, &family.client_id)
+        .await
+        .map_err(|e| OAuthError::server("checking access", e.message()))?;
+    let user_clock =
+        crate::auth::token_routes::user_not_before(auth, family.org_id, family.user_id)
+            .await
+            .map_err(|e| OAuthError::server("checking access", e.message()))?;
+    let issued = inspected.token.created_at.timestamp();
+    let stale = standing.is_stale(inspected.token.created_at)
+        || hekatekey_identity::keycloak_representation::client::issued_before(client_clock, issued)
+        || hekatekey_identity::keycloak_representation::client::issued_before(user_clock, issued);
+    if inspected.token.used_at.is_none() && stale {
         return Err(OAuthError::stale_refresh_token());
     }
-    let role = standing.role;
+    let role = standing
+        .role
+        .map(|role| context.role_ceiling.map_or(role, |cap| role.lesser(cap)));
     let config = org_config(auth, status.family.org_id).await?;
     let mut issuing = context.clone();
     issuing.authorization_details =
         narrow_authorization_details(context.authorization_details.as_ref(), request)?;
+    // An exchange stores the scopes it issued. A refresh that asks for
+    // fewer of them must not hand that full list to the mappers.
+    if request.scope.is_some() {
+        if let Some(issued) = issuing.issued.as_mut() {
+            *issued = narrow_issued_scopes(issued, &scopes);
+        }
+    }
     let issued = match role {
         // OpenID Connect Core §12.2: a refreshed ID token keeps iss, sub,
         // aud, azp and auth_time, and carries no nonce.
@@ -1233,7 +1340,11 @@ pub(crate) async fn oauth_client_refresh(
             token_type: token_type_of(&issued.claims),
             access_token: issued.access_token,
             expires_in: issued.claims.exp - issued.claims.iat,
-            refresh_token: Some(next),
+            refresh_token: authenticated
+                .client
+                .metadata
+                .issues_refresh_token()
+                .then_some(next),
             scope: issued.claims.scope,
             id_token: issued.id_token,
             issued_token_type: None,

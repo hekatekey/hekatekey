@@ -7,9 +7,10 @@
 //! a *realm scope* ([`current`]) that changes four things and nothing
 //! else:
 //!
-//! - the issuer is `{issuer}/realms/{realm}` (so `iss`, the discovery
-//!   document, the `iss` authorization response parameter, the hosted
-//!   pages' URLs and every endpoint URL are under that prefix), and a token
+//! - the issuer is `{base}/realms/{realm}`, where `base` is an accepted
+//!   realm `frontendUrl` or else the deployment issuer (so `iss`, the
+//!   discovery document, the `iss` authorization response parameter, the
+//!   hosted pages' URLs and every endpoint URL are under that prefix), and a token
 //!   is accepted under the realm that issued it only — the issuer check every
 //!   verification already makes;
 //! - the realm's organization is the only one in play: a client, code,
@@ -82,10 +83,17 @@ pub struct Realm {
     /// The organization's configured default access-token audience
     /// (`TokenConfig::audience()`).
     pub(crate) default_audience: String,
+    /// `{frontend}/realms/{name}`, before a custom default audience.
+    pub issuer: String,
     /// The API scopes of the organization's catalog.
     pub(crate) api_scopes: hekatekey_identity::client::ScopeSet,
     pub(crate) security_headers: BrowserHeaders,
     pub(crate) languages: Languages,
+    /// Authenticator AMR references copied at load. Empty keeps the
+    /// session's own `amr`.
+    pub(crate) amr_references: Vec<hekatekey_identity::keycloak_import::AmrReference>,
+    /// Whether this realm allows email lookup when resolving usernames.
+    pub(crate) login_with_email_allowed: bool,
     /// The stores, for the claims the realm adds to tokens.
     pub(crate) storage: Arc<Storage>,
 }
@@ -112,26 +120,31 @@ impl Realm {
         org_id: Uuid,
     ) -> Result<Option<(Realm, String)>, ApiError> {
         let settings = state.org_settings(org_id).await?;
-        let Some(issuer) = settings.issuer.as_deref() else {
+        let Some(deployment) = settings.issuer.as_deref() else {
             return Ok(None);
         };
         let mut realm = Realm {
             name: name.to_string(),
             org_id,
             default_audience: String::new(),
+            issuer: String::new(),
             api_scopes: settings.scope_catalog.scopes().clone(),
             security_headers: settings.security_headers.clone(),
             languages: settings.languages.clone(),
+            amr_references: settings.amr_references.clone(),
+            login_with_email_allowed: settings.login_with_email_allowed,
             storage: state.storage.clone(),
         };
-        let issuer = realm.issuer_under(issuer);
+        let issuer = realm.issuer_under(&issuer_base(state, org_id, deployment).await?);
+        realm.issuer = issuer.clone();
         realm.default_audience = crate::auth::token_routes::TokenConfig::new(&issuer)
             .with_settings(settings.tokens.clone())
             .audience();
         Ok(Some((realm, issuer)))
     }
 
-    /// The realm's issuer under the deployment's `issuer`.
+    /// The realm's issuer under `issuer`, which is the deployment issuer or
+    /// an accepted `frontendUrl`.
     pub fn issuer_under(&self, issuer: &str) -> String {
         format!(
             "{}/realms/{}",
@@ -139,6 +152,33 @@ impl Realm {
             realm_path_segment(&self.name)
         )
     }
+
+    /// The Admin REST base URL this realm's admin-api audience mapper writes.
+    pub fn admin_api_audience(&self) -> String {
+        hekatekey_identity::protocol_mapper::admin_api_audience(&self.issuer, &self.name)
+    }
+}
+
+/// The issuer base for `org_id`. An accepted realm `frontendUrl` replaces
+/// the deployment issuer. Blank, or a stored value that is not https or
+/// loopback http without userinfo, query, or fragment, keeps `deployment`.
+async fn issuer_base(
+    state: &crate::HekatekeyState,
+    org_id: Uuid,
+    deployment: &str,
+) -> Result<String, ApiError> {
+    let document = state
+        .keycloak()
+        .realm_document(org_id)
+        .await
+        .map_err(|e| crate::internal_error("realm frontend URL", e))?;
+    let attributes = document
+        .get("attributes")
+        .and_then(serde_json::Value::as_object);
+    Ok(hekatekey_identity::keycloak_realm::frontend_url(attributes)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| deployment.to_string()))
 }
 
 /// The Keycloak storage. Only code reached through a Keycloak route calls
@@ -326,9 +366,12 @@ mod tests {
             name: "acme".into(),
             org_id: Uuid::nil(),
             default_audience: "https://id.example.test/realms/acme".into(),
+            issuer: "https://id.example.test/realms/acme".into(),
             api_scopes: Default::default(),
             security_headers: Default::default(),
             languages: Default::default(),
+            amr_references: Vec::new(),
+            login_with_email_allowed: true,
             storage: Arc::new(hekatekey_postgres::storage(
                 sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap(),
             )),

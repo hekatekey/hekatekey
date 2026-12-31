@@ -1,5 +1,37 @@
 //! Web origins (RFC 6454), as CORS and client policies name them.
 
+/// Keycloak's `+`: include the origins of the client's redirect URIs
+/// (`Constants.INCLUDE_REDIRECTS`). It is not an origin and not a wildcard.
+pub const INCLUDE_REDIRECTS: &str = "+";
+
+/// Keycloak `WebOriginsUtils.resolveValidWebOrigins`. Redirect origins are
+/// added only when `web_origins` contains [`INCLUDE_REDIRECTS`], and only
+/// for `http` and `https` redirect URIs. Explicit origins follow, in the
+/// order they were stored. `+` itself is left out. Duplicates drop.
+pub fn resolve_web_origins(redirect_uris: &[String], web_origins: &[String]) -> Vec<String> {
+    let mut resolved = Vec::new();
+    if web_origins.iter().any(|origin| origin == INCLUDE_REDIRECTS) {
+        for uri in redirect_uris {
+            if let Some(origin) = crate::session_management::origin_of(uri) {
+                push_origin(&mut resolved, origin);
+            }
+        }
+    }
+    for origin in web_origins {
+        if origin == INCLUDE_REDIRECTS || origin.is_empty() {
+            continue;
+        }
+        push_origin(&mut resolved, origin.to_ascii_lowercase());
+    }
+    resolved
+}
+
+fn push_origin(resolved: &mut Vec<String>, origin: String) {
+    if !resolved.contains(&origin) {
+        resolved.push(origin);
+    }
+}
+
 /// Whether `raw` is an origin: `scheme://host[:port]`, `https` unless it is a
 /// loopback one.
 pub fn is_origin(raw: &str) -> bool {
@@ -31,7 +63,7 @@ pub fn is_origin(raw: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_origin;
+    use super::{is_origin, resolve_web_origins};
 
     #[test]
     fn origins_allow_https_and_loopback_without_userinfo() {
@@ -55,5 +87,38 @@ mod tests {
         ] {
             assert!(!is_origin(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn plus_includes_redirect_origins_and_an_explicit_list_does_not() {
+        let redirects = vec![
+            "https://app.example.test/callback".to_string(),
+            "https://app.example.test/other".to_string(),
+            "https://App.example.test:443/cb".to_string(),
+            "com.example.app:/callback".to_string(),
+        ];
+        assert_eq!(
+            resolve_web_origins(&redirects, &["https://other.example.test".to_string()]),
+            vec!["https://other.example.test".to_string()]
+        );
+        assert_eq!(
+            resolve_web_origins(&redirects, &["+".to_string()]),
+            vec!["https://app.example.test".to_string()]
+        );
+        assert_eq!(
+            resolve_web_origins(
+                &redirects,
+                &[
+                    "+".to_string(),
+                    "https://other.example.test".to_string(),
+                    "https://app.example.test".to_string(),
+                ]
+            ),
+            vec![
+                "https://app.example.test".to_string(),
+                "https://other.example.test".to_string(),
+            ]
+        );
+        assert!(resolve_web_origins(&redirects, &[]).is_empty());
     }
 }

@@ -340,6 +340,7 @@ normalized: trimmed, without a trailing slash.
 | `sessionIdleTimeoutSeconds` | integer 60–31536000 or `null` | `null` | global | A session unused this long ends. `null`: only its lifetime ends it. An organization has `sessions.idleSeconds`. |
 | `userLinkTtlSeconds` | integer 60–86400 | `3600` | **organization** only | How long the link of a password reset asked for on the organization's own pages is good. On the deployment's pages, the shortest among the account's organizations. |
 | `adminLinkTtlSeconds` | integer 60–86400 | `3600` | **organization** only | The same for one an administrator sent (`execute-actions-email`, whose `lifespan` wins). |
+| `userActionTtlSeconds` | integer 60–3600 | `300` | **organization** only | How long a required action at `/login/action` stays open after the sign-in started. A longer value does not outlive the sign-in (`interactionTtlSeconds`). |
 | `loginWithEmailAllowed` | bool | `true` | **organization** only | Whether members may sign in to this organization with their email besides their user name. `false`: the user name only (a member who was never given one keeps signing in with the email, which is then the user name). Only where the organization is known: its realm endpoints and its own clients. Also changed by the realm's Admin API. |
 | `registrationEmailAsUsername` | bool | `false` | **organization** only | The realm Admin and Account APIs take the email as the user name: a `username` sent is not used, and a user without an email is refused. The name changes only together with the email of the account itself, so not for an account the organization did not create or shares with another one. |
 
@@ -347,11 +348,13 @@ normalized: trimmed, without a trailing slash.
 
 `sessions` in an organization's settings; the realm's Admin API changes the
 same values under Keycloak's names. All are seconds, from 1 to 315360000 (ten
-years), and what is absent follows the deployment.
+years), and what is absent follows the deployment. An idle that neither the
+organization nor the deployment sets is 1800 seconds, Keycloak's default, and
+the refresh token uses that idle.
 
 | Field | Keycloak | Meaning |
 |---|---|---|
-| `idleSeconds` | `ssoSessionIdleTimeout` | A session unused this long ends. |
+| `idleSeconds` | `ssoSessionIdleTimeout` | A session unused this long ends. Absent, when the deployment idle is also absent: 1800 seconds. |
 | `maxSeconds` | `ssoSessionMaxLifespan` | A session ends this long after the sign-in. |
 | `rememberMe` | `rememberMe` | `true`: the sign-in page asks, and a session not to be remembered ends with the browser window. `false`: all do. Absent: nobody is asked and the cookie stays as long as the session. |
 | `rememberMeIdleSeconds`, `rememberMeMaxSeconds` | `ssoSessionIdleTimeoutRememberMe`, `ssoSessionMaxLifespanRememberMe` | Those of a remembered session, when longer. |
@@ -1127,7 +1130,7 @@ the last table.
 | `clients.requestObjects.byValue` / `byReference` | bool | `true` / `true` | Accept `request` / `request_uri` (advertised as `request_parameter_supported` / `request_uri_parameter_supported`). A `request_uri` is fetched only when it is registered in the client's `request_uris`. |
 | `clients.requestObjects.requireSigned` | bool | `false` | Every authorization request must be a signed request object (`require_signed_request_object`). A client can also require it for itself with the client metadata of the same name. |
 | `clients.requestObjects.requireAudience` | bool | `false` | Refuse request objects without an `aud` naming the issuer (an `aud` that names something else is always refused). |
-| `clients.requestObjects.rejectReplayedJti` | bool | `true` | Refuse a request object whose `jti` was already used by the same client; requires `exp` on any request object carrying `jti`, bounded by `clients.assertions.maxLifetimeSeconds`. One without a `jti` can be used until it expires; the FAPI profiles require `nbf` and `exp`, at most 60 minutes apart, and leave `jti` to the client, as FAPI 2.0 Message Signing §5.3.1 does. |
+| `clients.requestObjects.rejectReplayedJti` | bool | `true` | Refuse a request object whose `jti` was already used by the same client. `exp` is required only under the FAPI profiles. Without `exp` the `jti` is remembered for `clients.assertions.maxLifetimeSeconds`. One without a `jti` can be used until it expires; the FAPI profiles require `nbf` and `exp`, at most 60 minutes apart, and leave `jti` to the client, as FAPI 2.0 Message Signing §5.3.1 does. |
 | `clients.requestObjects.fetchTimeoutMs` / `maxBytes` | integers | `5000` / `65536` | Bounds on fetching a `request_uri`. |
 | `clients.assertions.maxLifetimeSeconds` | integer 60–86400 | `3600` | How far in the future a client assertion's, JWT grant's, or request object's `exp` may be; bounds how long a used `jti` is remembered. |
 | `clients.assertions.jwksFetchTimeoutMs` | integer 100–30000 | `5000` | Timeout of fetching a client's or trusted issuer's `jwks_uri`. |
@@ -1319,14 +1322,16 @@ values. What changes for such a client:
 | Codes | at most 60 seconds, whatever `oauth.authorizationCodeTtlSeconds` says | same |
 | Consent | asked on every authorization (a remembered grant is not reused), unless the client is first party | same |
 | Refresh tokens | not rotated: a refresh returns the same refresh token | same |
-| Signed JWTs | ID tokens, signed UserInfo, JARM and JWT introspection in the client's registered PS256/ES256, PS256 otherwise | same |
+| Signed JWTs | ID tokens, signed UserInfo, JARM and JWT introspection with ML-DSA-65 or ML-DSA-87: the client's registered one when it is one of those, otherwise the response default | same |
 | Clock skew | JWTs `iat`/`nbf` up to 10 s ahead accepted, over 60 s refused (`tokens.clockLeewaySeconds` held to 10–60 s) | same |
 
 Registration into a deployment or organization under a FAPI profile
-refuses other authentication methods, public clients, and algorithms other
-than PS256, ES256 and EdDSA (PS256 or ES256 for what the server signs; ID
-tokens default to PS256). A deployment whose global profile is FAPI
-advertises only what FAPI allows in its metadata, and
+refuses other authentication methods and public clients. Signed responses
+are ML-DSA-65 or ML-DSA-87. Client authentication, request objects and
+DPoP proofs still use PS256, ES256 or EdDSA. ID tokens default to the
+response signing algorithm (ML-DSA-65 unless the realm chose ML-DSA-87).
+A deployment whose global profile is FAPI advertises only those inbound
+algorithms and the two post-quantum response algorithms, and
 `require_pushed_authorization_requests: true`.
 
 The TLS requirements (TLS 1.2+, BCP 195 cipher suites, HSTS) are the

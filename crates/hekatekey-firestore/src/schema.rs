@@ -39,7 +39,7 @@ use crate::store::{
     SERVICE_ACCOUNTS, SERVICE_ACCOUNT_GROUPS, SESSIONS, SESSION_ACTIVITY, SETTINGS, SIGNING_KEYS,
     SIGNING_KEY_SECRETS, SSF_DELIVERIES, SSF_SIGNING_KEYS, SSF_STREAMS, SSF_STREAM_SUBJECTS,
     SSF_STREAM_SUBJECT_KEYS, TOKEN_LINEAGE, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USERS,
-    USER_ATTRIBUTES, WEBAUTHN_CHALLENGES, WEBAUTHN_CREDENTIALS,
+    USER_ATTRIBUTES, USER_NOT_BEFORE, WEBAUTHN_CHALLENGES, WEBAUTHN_CREDENTIALS,
 };
 use crate::transaction;
 use crate::tx::LOCKS;
@@ -574,6 +574,20 @@ const STEPS: &[Step] = &[
     Step {
         collections: &[],
         indexes: &[index(USERS, &[("verified_phone_number", 1)])],
+    },
+    // A user's notBefore, beside their attributes so replacing those does
+    // not clear the clock.
+    Step {
+        collections: &[USER_NOT_BEFORE],
+        indexes: &[],
+    },
+    // Member, account and organization deletes filter on these fields.
+    Step {
+        collections: &[],
+        indexes: &[
+            index(USER_NOT_BEFORE, &[("org_id", 1)]),
+            index(USER_NOT_BEFORE, &[("user_id", 1)]),
+        ],
     },
 ];
 
@@ -1136,7 +1150,7 @@ mod tests {
 
     #[test]
     fn schema_version_includes_promoted_field_backfill_step() {
-        assert_eq!(VERSION, 26);
+        assert_eq!(VERSION, 28);
     }
 
     #[test]

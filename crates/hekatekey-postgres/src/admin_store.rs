@@ -10,6 +10,8 @@
 //! `WHERE` clause (never only through a join), so a member or session of
 //! another organization can never be read or changed through this store.
 
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
@@ -125,7 +127,7 @@ fn member_record_from_row(row: &sqlx::postgres::PgRow) -> Result<MemberRecord, E
 pub(crate) const SESSION_COLUMNS: &str = "session_id, user_id, org_id, created_at, last_seen_at, \
                                expires_at, revoked_at, ip_address, user_agent, \
                                idle_expires_at, remember_me, \
-                               COALESCE(proved_at, created_at) AS proved_at";
+                               COALESCE(proved_at, created_at) AS proved_at, notes";
 
 pub(crate) fn session_from_row(row: &sqlx::postgres::PgRow) -> Result<Session, Error> {
     Ok(Session {
@@ -141,6 +143,10 @@ pub(crate) fn session_from_row(row: &sqlx::postgres::PgRow) -> Result<Session, E
         idle_expires_at: row.try_get("idle_expires_at").map_err(db_err)?,
         remember_me: row.try_get("remember_me").map_err(db_err)?,
         proved_at: row.try_get("proved_at").map_err(db_err)?,
+        notes: row
+            .try_get::<sqlx::types::Json<BTreeMap<String, String>>, _>("notes")
+            .map_err(db_err)?
+            .0,
     })
 }
 

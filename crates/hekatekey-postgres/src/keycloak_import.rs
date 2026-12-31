@@ -36,8 +36,9 @@ use hekatekey_identity::keycloak_admin_roles::{
 use hekatekey_identity::keycloak_contents::{NewScope, ScopeNames};
 use hekatekey_identity::keycloak_default_roles::default_role_id;
 use hekatekey_identity::keycloak_import::{
-    render_imported_organizations, seal_client_secret, AdminGrant, Finding, GeneratedSecret,
-    ImportPlan, ImportRun, ImportSummary, NewRealm, PlannedClient, PlannedSamlClient,
+    keep_masked_rotated_secret, render_imported_organizations, seal_client_secret,
+    seal_client_secret_jwt, AdminGrant, Finding, GeneratedSecret, ImportPlan, ImportRun,
+    ImportSummary, ImportedClientSecret, NewRealm, PlannedClient, PlannedSamlClient,
     PlannedServiceAccount, PlannedUser, Severity, TotpSeeds,
 };
 use hekatekey_identity::keycloak_representation::scope_mapping::ScopeOwner;
@@ -48,8 +49,8 @@ use hekatekey_identity::keycloak_storage::{
 };
 use hekatekey_identity::ldap::store::Link;
 use hekatekey_identity::oauth_client::{
-    client_subject_uuid, validate_metadata, ClientSource, NewOAuthClient, RegistrationPolicy,
-    TokenEndpointAuthMethod, GRANT_CLIENT_CREDENTIALS,
+    client_subject_uuid, validate_metadata, ClientMetadata, ClientSource, NewOAuthClient,
+    RegistrationPolicy, TokenEndpointAuthMethod, GRANT_CLIENT_CREDENTIALS,
 };
 use hekatekey_identity::oidc::OPENID_SCOPES;
 use hekatekey_identity::saml::keycloak_key::ExportedKey;
@@ -650,19 +651,36 @@ fn refused(mut summary: ImportSummary, subject: &str, message: &str) -> ImportSu
     summary
 }
 
-/// The hash of every secret that has none yet, by Keycloak `clientId`.
-async fn secret_hashes(plan: &ImportPlan) -> Result<BTreeMap<String, String>, Error> {
-    let secrets: Vec<(String, String)> = plan
-        .clients
-        .iter()
-        .filter(|client| client.issued.is_none())
-        .filter_map(|client| Some((client.keycloak_client_id.clone(), client.secret.clone()?)))
-        .collect();
+/// Hashes of secrets that still need one, by Keycloak `clientId`. A hash is
+/// slow on purpose, so both are made before the transaction.
+struct ImportedSecrets {
+    current: BTreeMap<String, String>,
+    rotated: BTreeMap<String, String>,
+}
+
+async fn secret_hashes(plan: &ImportPlan) -> Result<ImportedSecrets, Error> {
+    let mut current = Vec::new();
+    let mut rotated = Vec::new();
+    for client in &plan.clients {
+        if client.issued.is_none() {
+            if let Some(secret) = client.secret.clone() {
+                current.push((client.keycloak_client_id.clone(), secret));
+            }
+        }
+        if let Some(secret) = client.rotated_secret.clone() {
+            rotated.push((client.keycloak_client_id.clone(), secret));
+        }
+    }
     let hashed = tokio::task::spawn_blocking(move || {
-        secrets
+        let current = current
             .into_iter()
             .map(|(client, secret)| Ok((client, hash_client_secret(&secret)?)))
-            .collect()
+            .collect::<Result<BTreeMap<_, _>, Error>>()?;
+        let rotated = rotated
+            .into_iter()
+            .map(|(client, secret)| Ok((client, hash_client_secret(&secret)?)))
+            .collect::<Result<BTreeMap<_, _>, Error>>()?;
+        Ok(ImportedSecrets { current, rotated })
     });
     hashed.await.map_err(|e| Error::Internal(e.to_string()))?
 }
@@ -918,11 +936,12 @@ async fn write_client_claims(
         .map_err(db_err)?;
         let oidc_scopes: HashMap<String, Uuid> = oidc_rows.into_iter().collect();
         let mut links = scope_links(names, &oidc_scopes, &subject, summary);
-        // What its own tokens say of the request comes from this scope.
         if let Some(id) = oidc_scopes.get("service_account") {
-            if uses_client_credentials(client) && !links.iter().any(|(linked, _)| linked == id) {
-                links.push((*id, false));
-            }
+            client_scope::reconcile_service_account_scope(
+                &mut links,
+                *id,
+                uses_client_credentials(client),
+            );
         }
         keycloak_admin_store::set_client_scope_links_in(tx, client_id, &links).await?;
     }
@@ -1021,11 +1040,11 @@ async fn write_client(
     client: &PlannedClient,
     policy: &RegistrationPolicy,
     run: &ImportRun,
-    hashes: &BTreeMap<String, String>,
+    hashes: &ImportedSecrets,
     summary: &mut ImportSummary,
 ) -> Result<Option<String>, Error> {
     let created_by = run.new_realm.as_ref().and_then(|new| new.created_by);
-    let secret_hash = hashes.get(&client.keycloak_client_id);
+    let secret_hash = hashes.current.get(&client.keycloak_client_id);
     // A client the realm already has under this clientId (created through
     // the Admin API, or by an earlier import) keeps its Hekatekey id.
     let client_id =
@@ -1045,7 +1064,22 @@ async fn write_client(
         );
         return Ok(None);
     }
-    let metadata = match validate_metadata(client.metadata.clone(), policy) {
+    let sealed_now = match seal_client_secret_jwt(client, &client_id, run.kek.as_deref())? {
+        ImportedClientSecret::NeedsPassphrase => {
+            finding(
+                summary,
+                Severity::Skipped,
+                subject,
+                "client-secret-jwt needs the unseal passphrase: without the sealed secret \
+                 the client cannot authenticate"
+                    .to_string(),
+            );
+            return Ok(None);
+        }
+        ImportedClientSecret::Sealed(sealed) => Some(sealed),
+        ImportedClientSecret::Ready => None,
+    };
+    let mut metadata = match validate_metadata(client.metadata.clone(), policy) {
         Ok(metadata) => metadata,
         Err(e) => {
             finding(
@@ -1057,6 +1091,9 @@ async fn write_client(
             return Ok(None);
         }
     };
+    if let Some(hash) = hashes.rotated.get(&client.keycloak_client_id) {
+        metadata.secret_rotated_hash = Some(hash.clone());
+    }
     let asked: Vec<&str> = client
         .metadata
         .scope
@@ -1109,6 +1146,18 @@ async fn write_client(
                 );
                 return Ok(None);
             }
+            if client.rotated_secret_masked {
+                let stored: Option<Json<ClientMetadata>> = sqlx::query_scalar(
+                    "SELECT metadata FROM hekatekey_oauth_clients WHERE client_id = $1",
+                )
+                .bind(&client_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(db_err)?;
+                if let Some(Json(stored)) = stored {
+                    keep_masked_rotated_secret(&mut metadata, &stored);
+                }
+            }
             sqlx::query(
                 "UPDATE hekatekey_oauth_clients SET metadata = $2, updated_at = now() WHERE client_id = $1",
             )
@@ -1129,7 +1178,23 @@ async fn write_client(
                 .fetch_optional(&mut **tx)
                 .await
                 .map_err(db_err)?;
-                if !stored.is_some_and(|h| verify_client_secret_hash(secret, &h)) {
+                let has_seal: bool = sqlx::query_scalar(
+                    "SELECT sealed_kek_id IS NOT NULL FROM hekatekey_oauth_client_secrets \
+                     WHERE client_id = $1",
+                )
+                .bind(&client_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(db_err)?
+                .unwrap_or(false);
+                let same = stored.is_some_and(|h| verify_client_secret_hash(secret, &h));
+                let seal = sealed_now.as_ref();
+                if seal.is_some() && (!same || !has_seal) {
+                    if let Some(hash) = secret_hash {
+                        crate::oauth_client_store::upsert_secret_in(tx, &client_id, hash, seal)
+                            .await?;
+                    }
+                } else if !same {
                     sqlx::query(
                         "INSERT INTO hekatekey_oauth_client_secrets (client_id, secret_hash) VALUES ($1, $2) \
                          ON CONFLICT (client_id) DO UPDATE SET secret_hash = EXCLUDED.secret_hash, \
@@ -1148,6 +1213,27 @@ async fn write_client(
                     subject.clone(),
                     "already imported: its Hekatekey secret is kept".to_string(),
                 );
+                if sealed_now.is_some() {
+                    let has_seal: bool = sqlx::query_scalar(
+                        "SELECT sealed_kek_id IS NOT NULL FROM hekatekey_oauth_client_secrets \
+                         WHERE client_id = $1",
+                    )
+                    .bind(&client_id)
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(db_err)?
+                    .unwrap_or(false);
+                    if !has_seal {
+                        finding(
+                            summary,
+                            Severity::Info,
+                            subject.clone(),
+                            "client-secret-jwt keeps that secret, and the export has no readable \
+                             secret to seal, so an assertion cannot be checked"
+                                .to_string(),
+                        );
+                    }
+                }
             }
             summary.clients_updated += 1;
         }
@@ -1187,7 +1273,7 @@ async fn write_client(
                     metadata,
                     source: ClientSource::Admin,
                     secret_hash: issued.map(|issued| &issued.hash).or(secret_hash).cloned(),
-                    sealed_secret,
+                    sealed_secret: sealed_now.clone().or(sealed_secret),
                     secret_expires_at: issued.and_then(|issued| issued.expires_at),
                     registration_token_hash: None,
                     created_by,
@@ -1717,6 +1803,37 @@ async fn write_user(
     .execute(&mut **tx)
     .await
     .map_err(db_err)?;
+    // Absent leaves a clock from an earlier import. 0 clears it.
+    if let Some(clock) = user.not_before {
+        let Some(seconds) = i32::try_from(clock).ok().filter(|seconds| *seconds >= 0) else {
+            return Err(Error::bad_request(
+                "notBefore: seconds since the epoch, or 0 for no limit",
+            ));
+        };
+        if seconds == 0 {
+            sqlx::query(
+                "DELETE FROM hekatekey_keycloak_user_not_before \
+                 WHERE org_id = $1 AND user_id = $2",
+            )
+            .bind(org_id)
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+        } else {
+            sqlx::query(
+                "INSERT INTO hekatekey_keycloak_user_not_before (org_id, user_id, not_before) \
+                 VALUES ($1, $2, $3) \
+                 ON CONFLICT (org_id, user_id) DO UPDATE SET not_before = EXCLUDED.not_before",
+            )
+            .bind(org_id)
+            .bind(user_id)
+            .bind(seconds)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+        }
+    }
     let held = roles.mapped(&user.realm_roles, &user.client_roles, clients);
     sqlx::query(
         "INSERT INTO hekatekey_keycloak_user_roles (org_id, user_id, role_id) \

@@ -161,7 +161,7 @@ impl ClientPolicy {
             }
         }
         for origin in &self.web_origins {
-            if !is_origin(origin) {
+            if origin != "+" && !is_origin(origin) {
                 problems.push(format!(
                     "webOrigins: `{origin}` is not an origin (scheme://host[:port], https unless loopback)"
                 ));

@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use hekatekey_core::Error;
 use hekatekey_identity::keycloak_storage::RealmMailServer;
-use hekatekey_identity::mailer::Mailer;
+use hekatekey_identity::mailer::{EmailMessage, Mailer};
 use hekatekey_identity::signing_key::SealedPrivateKey;
 use hekatekey_identity::smtp_server::{
     kept, same_login, Sender, SmtpSecurity, SmtpServer, MASKED, PASSWORD,
@@ -174,6 +174,120 @@ async fn own(state: &HekatekeyState, org_id: Uuid) -> Result<Option<SmtpMailer>,
     .map_err(failed)
 }
 
+/// Send `message` through the server named in `settings`. A password of
+/// [`MASKED`] is the realm's saved basic password when `settings` names the
+/// same login. Anything else about the send is `Err`; the route says only
+/// that the email was not sent.
+pub(crate) async fn send_test(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    settings: &Map<String, Value>,
+    message: &EmailMessage,
+) -> Result<(), String> {
+    let mut settings = settings.clone();
+    if settings.get(PASSWORD).and_then(Value::as_str) == Some(MASKED) {
+        if let Some(stored) = saved_server(state, org_id).await? {
+            if same_basic_login(&settings, &stored.fields) {
+                if let Some(sealed) = stored.password {
+                    let opened = state
+                        .tokens
+                        .open_secret(&label(org_id), &sealed)
+                        .map_err(|e| e.to_string())?;
+                    let password = String::from_utf8_lossy(&opened).into_owned();
+                    settings.insert(PASSWORD.to_string(), Value::String(password));
+                }
+            }
+        }
+    }
+    let Some(server) = SmtpServer::parse(&settings)? else {
+        return Err("smtpServer.host: required".to_string());
+    };
+    let password = match &server.user {
+        None => None,
+        Some(_) => {
+            let password = settings
+                .get(PASSWORD)
+                .and_then(Value::as_str)
+                .filter(|password| !password.is_empty())
+                .ok_or_else(|| format!("{FIELD}.{PASSWORD}: required with `auth`"))?;
+            Some(password.to_string())
+        }
+    };
+    let started = Instant::now();
+    let addresses = state
+        .outbound
+        .smtp_addresses(&server.host, server.timeout)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mailbox = |sender: Sender| crate::smtp::mailbox(sender.name, &sender.address);
+    let mailer = SmtpMailer::new(SmtpConfig {
+        host: server.host,
+        addresses: Some(addresses),
+        port: server.port,
+        from: mailbox(server.from)?,
+        reply_to: server.reply_to.map(mailbox).transpose()?,
+        envelope_from: server.envelope_from,
+        username: server.user,
+        password,
+        tls: match server.security {
+            SmtpSecurity::Tls => SmtpTls::Wrapper,
+            SmtpSecurity::StartTls => SmtpTls::StartTls,
+            SmtpSecurity::None => SmtpTls::None,
+        },
+        timeout: server.timeout.saturating_sub(started.elapsed()),
+        trusted_cas: state.outbound.trusted_cas().to_vec(),
+    })?;
+    mailer.send(message).await.map_err(|e| e.to_string())
+}
+
+async fn saved_server(
+    state: &HekatekeyState,
+    org_id: Uuid,
+) -> Result<Option<RealmMailServer>, String> {
+    let Some(store) = state.storage.keycloak.as_deref() else {
+        return Ok(None);
+    };
+    store
+        .realm_mail_server(org_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Whether `settings` may use the password kept with `stored`. Keycloak
+/// reuses it only for the same basic login: `auth` is the word `true` in
+/// any case, and the host, port, user, protection and sender match as
+/// written. A missing member is `false`, `25`, `basic` or empty.
+fn same_basic_login(settings: &Map<String, Value>, stored: &Map<String, Value>) -> bool {
+    let word = |fields: &Map<String, Value>, name: &str, default: &str| match fields.get(name) {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Bool(value)) => value.to_string(),
+        Some(Value::Number(value)) => value.to_string(),
+        _ => default.to_string(),
+    };
+    let auth =
+        |fields: &Map<String, Value>| word(fields, "auth", "false").eq_ignore_ascii_case("true");
+    let basic = |fields: &Map<String, Value>| {
+        word(fields, "authType", "basic").eq_ignore_ascii_case("basic")
+    };
+    let same =
+        |name: &str, default: &str| word(settings, name, default) == word(stored, name, default);
+    auth(settings)
+        && auth(stored)
+        && basic(settings)
+        && basic(stored)
+        && same("host", "")
+        && same("port", "25")
+        && same("user", "")
+        && same("ssl", "false")
+        && same("starttls", "false")
+        && same("from", "")
+        && same("replyTo", "")
+        && same("envelopeFrom", "")
+        && same("authTokenUrl", "")
+        && same("authTokenClientId", "")
+        && same("authTokenScope", "")
+}
+
 /// Who delivers `org_id`'s mail: its own server, or the deployment's when it
 /// has none. An own server that cannot be used is an error, never a reason
 /// to send as someone else.
@@ -232,6 +346,25 @@ pub(crate) async fn mailer_of_account(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_masked_password_is_reused_only_for_the_same_basic_login() {
+        let stored = json!({
+            "host": "localhost", "port": "3025", "ssl": "false", "auth": "true",
+            "user": "acme", "from": "id@acme.test"
+        });
+        let stored = stored.as_object().unwrap();
+        let mut same = stored.clone();
+        same.insert(PASSWORD.to_string(), json!(MASKED));
+        assert!(same_basic_login(&same, stored));
+        same.insert("from".to_string(), json!("other@acme.test"));
+        assert!(!same_basic_login(&same, stored));
+        same.insert("from".to_string(), json!("id@acme.test"));
+        same.insert("authType".to_string(), json!("token"));
+        assert!(!same_basic_login(&same, stored));
+        same.insert("authType".to_string(), json!("BASIC"));
+        assert!(same_basic_login(&same, stored));
+    }
 
     fn of(smtp: Value, before: &Value) -> Result<Option<Change>, String> {
         let sealed = before.get(PASSWORD).map(|_| SealedPrivateKey {

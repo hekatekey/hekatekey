@@ -31,7 +31,9 @@ use hekatekey_identity::keycloak_representation::client::client_uuid;
 use hekatekey_identity::keycloak_storage::{KeycloakRole, KeycloakStore, RoleHolder};
 use hekatekey_identity::oauth_client::client_subject_uuid;
 use hekatekey_identity::role::Role;
-use hekatekey_identity::token::{typ_matches, AccessTokenGrant, Audience, TokenSubjectKind};
+use hekatekey_identity::token::{
+    typ_matches, AccessTokenClaims, AccessTokenGrant, Audience, TokenSubjectKind,
+};
 use hekatekey_resource::dpop::VerifiedProof;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -41,7 +43,7 @@ use super::admin::authorization_directory;
 use super::{client_ids, Realm};
 use crate::auth::login_hardening::{enforce_oauth_rate_limit, ClientContext};
 use crate::auth::token_routes::{
-    issued_at, member_in_good_standing, org_config, principal_from_presented_token, token_type_of,
+    issued_at, member_in_good_standing, org_config, principal_of_any_audience, token_type_of,
     ClaimExtras, OAuthError, TokenRequest,
 };
 use crate::clients::authenticator::AuthenticatedClient;
@@ -216,10 +218,17 @@ pub(crate) async fn bearer_ticket_grant(
         ));
     }
     let options = parse_uma_options(request)?;
-    let (subject, caller_client_id, caller_published) =
+    let (subject, caller_client_id, caller_published, bearer_claims) =
         verify_bearer_subject(state, &realm, bearer_token).await?;
     let (rs_client_id, rs_published) =
         resolve_bearer_resource_server(state, &realm, request).await?;
+    if !token_audience_allowed(state, &realm, &bearer_claims, &rs_client_id, &rs_published).await? {
+        return Err(OAuthError::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+            "bearer token audience does not allow this resource server",
+        ));
+    }
     let caller = UmaCaller {
         rs_client_id,
         rs_published,
@@ -240,14 +249,40 @@ struct UmaCaller {
     bearer_subject: Option<Subject>,
 }
 
+async fn token_audience_allowed(
+    state: &HekatekeyState,
+    realm: &Realm,
+    claims: &AccessTokenClaims,
+    rs_client_id: &str,
+    rs_published: &str,
+) -> Result<bool, OAuthError> {
+    let config = org_config(state, realm.org_id).await?;
+    let azp = claims.extra.get("azp").and_then(Value::as_str);
+    if claims.aud.is_general(&config.audience(), azp) {
+        return Ok(true);
+    }
+    // When a token carries a narrowed audience (e.g. an RFC 8707 `resource`
+    // parameter), the issuing client (`azp`) may still appear in `aud`. That
+    // self-reference must not count as targeting the issuing client's own
+    // resource-server or Protection API endpoints.
+    let rs_is_azp = claims.client_id == rs_client_id
+        || claims.client_id == rs_published
+        || azp == Some(rs_client_id)
+        || azp == Some(rs_published);
+    if rs_is_azp {
+        return Ok(false);
+    }
+    Ok(claims.aud.contains(rs_client_id) || claims.aud.contains(rs_published))
+}
+
 async fn verify_bearer_subject(
     state: &HekatekeyState,
     realm: &Realm,
     bearer_token: &str,
-) -> Result<(Subject, String, String), OAuthError> {
+) -> Result<(Subject, String, String, AccessTokenClaims), OAuthError> {
     let invalid = |msg: &str| OAuthError::new(StatusCode::UNAUTHORIZED, "invalid_token", msg);
     let resolved =
-        principal_from_presented_token(state, bearer_token, None, &PresentedCertificate::default())
+        principal_of_any_audience(state, bearer_token, None, &PresentedCertificate::default())
             .await
             .map_err(|_| invalid("bearer access token is not valid"))?;
     if resolved.claims.org_id != realm.org_id {
@@ -321,7 +356,7 @@ async fn verify_bearer_subject(
             return Err(invalid("bearer token must be a user or a client"));
         }
     };
-    Ok((subject, caller_client_id, caller_published))
+    Ok((subject, caller_client_id, caller_published, resolved.claims))
 }
 
 async fn resolve_bearer_resource_server(
@@ -457,6 +492,7 @@ async fn ticket_grant_inner(
                 state,
                 realm,
                 &caller.rs_client_id,
+                &caller.rs_published,
                 request.subject_token.as_deref(),
             )
             .await?
@@ -1544,6 +1580,7 @@ async fn subject_of(
     state: &HekatekeyState,
     realm: &Realm,
     client_id: &str,
+    rs_published: &str,
     subject_token: Option<&str>,
 ) -> Result<Subject, OAuthError> {
     let Some(token) = subject_token else {
@@ -1566,10 +1603,9 @@ async fn subject_of(
             token_client: None,
         });
     };
-    let resolved =
-        principal_from_presented_token(state, token, None, &PresentedCertificate::default())
-            .await
-            .map_err(|_| OAuthError::invalid_grant("subject_token is not valid"))?;
+    let resolved = principal_of_any_audience(state, token, None, &PresentedCertificate::default())
+        .await
+        .map_err(|_| OAuthError::invalid_grant("subject_token is not valid"))?;
     if resolved.claims.org_id != realm.org_id {
         return Err(OAuthError::invalid_grant(
             "subject_token belongs to another realm",
@@ -1585,6 +1621,11 @@ async fn subject_of(
         return Err(OAuthError::invalid_grant(
             "subject_token must be a full user or client access token, not a delegated, \
              downscoped, or requesting party token",
+        ));
+    }
+    if !token_audience_allowed(state, realm, &resolved.claims, client_id, rs_published).await? {
+        return Err(OAuthError::invalid_grant(
+            "subject_token audience does not allow this resource server",
         ));
     }
     let id = resolved
@@ -2742,16 +2783,34 @@ async fn pat(state: &HekatekeyState, realm: &Realm, headers: &HeaderMap) -> Resu
             "a protection API token is required",
         ));
     };
-    let resolved =
-        principal_from_presented_token(state, token, None, &PresentedCertificate::default())
-            .await
-            .map_err(|_| HttpError::unauthorized("the protection API token is not valid"))?;
-    if resolved.claims.org_id != realm.org_id || resolved.claims.kind != TokenSubjectKind::Client {
+    let resolved = principal_of_any_audience(state, token, None, &PresentedCertificate::default())
+        .await
+        .map_err(|_| HttpError::unauthorized("the protection API token is not valid"))?;
+    if resolved.claims.org_id != realm.org_id
+        || resolved.claims.kind != TokenSubjectKind::Client
+        || resolved.claims.downscoped
+        || resolved.claims.act.is_some()
+        || resolved.claims.agent_id.is_some()
+        || resolved.claims.may_act.is_some()
+        || resolved.is_partial
+        || resolved.claims.extra.contains_key("authorization")
+    {
         return Err(HttpError::forbidden(
             "the protection API token is not a client token of this realm",
         ));
     }
     let client_id = resolved.claims.client_id.clone();
+    let published = client_ids::published(&client_id)
+        .await
+        .map_err(|e| HttpError::internal(e.to_string()))?;
+    let aud_ok = token_audience_allowed(state, realm, &resolved.claims, &client_id, &published)
+        .await
+        .map_err(|_| HttpError::internal("loading token configuration"))?;
+    if !aud_ok {
+        return Err(HttpError::unauthorized(
+            "the protection API token audience does not allow this resource server",
+        ));
+    }
     let store = authz_store(state)?;
     let Some(settings) = store
         .settings(&client_id)
@@ -2789,9 +2848,6 @@ async fn pat(state: &HekatekeyState, realm: &Realm, headers: &HeaderMap) -> Resu
     if !held.contains(&role.role_id) {
         return Err(HttpError::forbidden("uma_protection is required"));
     }
-    let published = client_ids::published(&client_id)
-        .await
-        .map_err(|e| HttpError::internal(e.to_string()))?;
     Ok(Pat {
         client_id,
         published,

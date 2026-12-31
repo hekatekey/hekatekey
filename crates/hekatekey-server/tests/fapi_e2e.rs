@@ -310,6 +310,10 @@ async fn the_profile_refuses_what_it_forbids() {
             base.clone().set("response_type", "code id_token"),
             "unsupported_response_type",
         ),
+        (
+            base.clone().set("response_type", "none"),
+            "unsupported_response_type",
+        ),
     ] {
         let mut form = owned(&request);
         client.auth(&app, &mut form);

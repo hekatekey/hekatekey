@@ -51,6 +51,21 @@ pub fn sector_identifier_uris(metadata: &ClientMetadata) -> Vec<String> {
     uris
 }
 
+/// `jwt.credential.kid` names the one key from a certificate or a public
+/// key. Keycloak sets it in `ClientPublicKeyLoader.getSignatureValidationKey`,
+/// and derives one from the key bytes when the attribute is absent.
+fn stamp_credential_kid(mut jwk: serde_json::Value, kid: Option<&str>) -> serde_json::Value {
+    if let Some(kid) = kid.filter(|kid| !kid.is_empty()) {
+        if let Some(object) = jwk.as_object_mut() {
+            object.insert(
+                "kid".to_string(),
+                serde_json::Value::String(kid.to_string()),
+            );
+        }
+    }
+    jwk
+}
+
 impl OAuthClient {
     /// CIBA Core §4: how this client gets backchannel results, when it
     /// registered for them.
@@ -108,12 +123,63 @@ impl OAuthClient {
             .and_then(|jwks| parse_public_jwk_set(jwks).ok())
     }
 
+    /// The public key in `jwt.credential.certificate`, when it is a
+    /// certificate this server can verify with. Absent, or not a
+    /// certificate, is no key: authentication then fails.
+    pub fn certificate_keys(&self) -> Option<JwkSet> {
+        let pem = self.metadata.jwt_credential_certificate.as_deref()?;
+        let jwk = crate::saml::jwk_from_certificate_pem(pem).ok()?;
+        let kid = self.credential_kid(crate::saml::key_id_from_certificate_pem(pem).ok());
+        parse_public_jwk_set(&serde_json::json!({
+            "keys": [stamp_credential_kid(jwk, kid.as_deref())]
+        }))
+        .ok()
+    }
+
+    /// The public key in `jwt.credential.public.key`, when it is a
+    /// SubjectPublicKeyInfo this server can verify with.
+    pub fn public_key_keys(&self) -> Option<JwkSet> {
+        let pem = self.metadata.jwt_credential_public_key.as_deref()?;
+        let jwk = crate::saml::jwk_from_public_key_pem(pem).ok()?;
+        let kid = self.credential_kid(crate::saml::key_id_from_public_key_pem(pem).ok());
+        parse_public_jwk_set(&serde_json::json!({
+            "keys": [stamp_credential_kid(jwk, kid.as_deref())]
+        }))
+        .ok()
+    }
+
+    /// The attribute wins. Otherwise the kid is the one derived from the key.
+    fn credential_kid(&self, derived: Option<String>) -> Option<String> {
+        self.metadata
+            .jwt_credential_kid
+            .as_deref()
+            .filter(|kid| !kid.is_empty())
+            .map(str::to_string)
+            .or(derived)
+    }
+
+    /// The certificate, or the public key when the certificate is absent.
+    /// Both set is no key: Keycloak refuses that pair.
+    pub fn credential_keys(&self) -> Option<JwkSet> {
+        match (
+            self.metadata.jwt_credential_certificate.is_some(),
+            self.metadata.jwt_credential_public_key.is_some(),
+        ) {
+            (true, false) => self.certificate_keys(),
+            (false, true) => self.public_key_keys(),
+            _ => None,
+        }
+    }
+
     /// Whether `redirect_uri` is registered for this client: an exact
     /// string comparison, code point by code point, with no normalization
     /// (RFC 6749 §3.1.2.3, OpenID Connect Registration §2 and §6) — except
     /// that for a native client's `http` loopback IP literal redirect any
     /// port is accepted (RFC 8252 §7.3).
     pub fn redirect_uri_matches(&self, redirect_uri: &str) -> bool {
+        if redirect_uri_carries_oidc_response_param(redirect_uri) {
+            return false;
+        }
         if self
             .metadata
             .redirect_uris
@@ -144,6 +210,9 @@ impl OAuthClient {
 
     /// Whether `uri` is a registered post-logout redirect URI (exact).
     pub fn post_logout_redirect_uri_matches(&self, uri: &str) -> bool {
+        if redirect_uri_carries_oidc_response_param(uri) {
+            return false;
+        }
         self.metadata
             .post_logout_redirect_uris
             .iter()
@@ -232,9 +301,33 @@ impl OAuthClient {
             .unwrap_or_else(|| self.client_id.clone())
     }
 
-    /// Whether the secret has expired at `now`.
+    /// Whether the secret has expired at `now`. The column is the
+    /// registration lifetime. `client.secret.expiration.time` is epoch
+    /// seconds and, as in Keycloak, expires only when it is above zero and
+    /// strictly before `now`.
     pub fn secret_expired(&self, now: DateTime<Utc>) -> bool {
         self.secret_expires_at.is_some_and(|at| at <= now)
+            || self
+                .metadata
+                .secret_expiration_time
+                .is_some_and(|seconds| seconds > 0 && seconds < now.timestamp())
+    }
+
+    /// The Argon2id hash of the rotated secret when Keycloak would compare
+    /// it: both the hash and a creation time are set, and the expiration is
+    /// present and not strictly before `now`. A missing expiration is expired.
+    /// The same second is still valid.
+    pub fn rotated_secret_hash(&self, now: DateTime<Utc>) -> Option<&str> {
+        let hash = self
+            .metadata
+            .secret_rotated_hash
+            .as_deref()
+            .filter(|hash| !hash.is_empty())?;
+        self.metadata.secret_rotated_creation_time?;
+        self.metadata
+            .secret_rotated_expiration_time
+            .is_some_and(|seconds| seconds >= now.timestamp())
+            .then_some(hash)
     }
 }
 

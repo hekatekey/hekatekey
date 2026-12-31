@@ -18,6 +18,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::group::Group;
 use hekatekey_identity::keycloak_admin_roles::{built_in_client_ids, AdminRoles};
 use hekatekey_identity::keycloak_default_roles::default_role_id;
 use hekatekey_identity::keycloak_representation::{client::client_uuid, role};
@@ -406,18 +407,22 @@ async fn create_role(
         return Err(taken());
     }
     // Resolved before anything is written: a refused composite leaves no
-    // role behind.
-    let children = match body
+    // role behind. `composites.client` is Keycloak's map of clientId to
+    // role names (`RoleContainerResource.doCreateRole`). An unknown client
+    // is skipped. A missing role of a known client is 404.
+    let mut children = match body
         .get("composites")
         .and_then(|c| c.get("realm"))
         .and_then(Value::as_array)
     {
-        Some(names) => {
+        Some(names) if !names.is_empty() => {
+            admin.check_role(false, true)?;
             let named: Vec<Value> = names.iter().map(|n| json!({ "name": n })).collect();
             resolve(state, realm, Some(&Container::Realm), &Value::Array(named)).await?
         }
-        None => Vec::new(),
+        _ => Vec::new(),
     };
+    children.extend(composites_from_clients(state, admin, realm, &body).await?);
     check_roles(state, admin, realm, &children).await?;
     defaults(state, realm.org_id).await?;
     let id = Uuid::now_v7();
@@ -553,6 +558,82 @@ async fn delete_role(
         )
         .await;
     Ok(())
+}
+
+/// Client roles named by `composites.client` on role create.
+async fn composites_from_clients(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &Realm,
+    body: &serde_json::Map<String, Value>,
+) -> KcResult<Vec<AnyRole>> {
+    let listed = match body.get("composites").and_then(|c| c.get("client")) {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            return Err(KcError::bad_request(
+                "composites.client is a map of clientId to role names",
+            ));
+        }
+    };
+    if listed.is_empty() {
+        return Ok(Vec::new());
+    }
+    admin.check_role(true, true)?;
+    let clients = org_clients(state, realm).await?;
+    let ids = ClientIds::load(state, realm).await?;
+    let providers = saml_clients::all(state, realm).await?;
+    let mut out = Vec::new();
+    for (public_id, names) in listed {
+        let Some(names) = names.as_array() else {
+            return Err(KcError::bad_request(
+                "composites.client values are arrays of role names",
+            ));
+        };
+        let Some(container) = container_for_client_id(&ids, &clients, &providers, public_id) else {
+            continue;
+        };
+        for name in names {
+            let Some(name) = name.as_str() else {
+                return Err(KcError::bad_request(
+                    "composites.client values are arrays of role names",
+                ));
+            };
+            let role = match by_name(state, realm, &container, name).await {
+                Ok(role) => role,
+                Err(error) if error.status() == StatusCode::NOT_FOUND => {
+                    return Err(KcError::not_found(format!(
+                        "Client Role with name {name} does not exist"
+                    )));
+                }
+                Err(error) => return Err(error),
+            };
+            out.push(role);
+        }
+    }
+    Ok(out)
+}
+
+/// The client whose Keycloak `clientId` is `public_id`, if the realm has one.
+fn container_for_client_id(
+    ids: &ClientIds,
+    clients: &[OAuthClient],
+    providers: &[hekatekey_identity::saml::models::SamlServiceProvider],
+    public_id: &str,
+) -> Option<Container> {
+    let internal = ids.hekatekey(public_id);
+    if let Some(client) = clients.iter().find(|client| client.client_id == internal) {
+        return Some(Container::Client(Box::new(client.clone())));
+    }
+    for provider in providers {
+        let id = crate::saml::sign_in::client_id(provider.id);
+        if id == internal || provider.entity_id == public_id {
+            return Some(Container::Client(Box::new(saml_clients::as_client(
+                provider,
+            ))));
+        }
+    }
+    None
 }
 
 fn composites_refused() -> KcError {
@@ -1488,6 +1569,17 @@ pub(super) struct RoleQuery {
     max: Option<i64>,
 }
 
+/// `GET /roles/{name}/groups`: `first` and `max` page the list, and
+/// `briefRepresentation` defaults to the short form.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RoleGroupQuery {
+    first: Option<i64>,
+    max: Option<i64>,
+    #[serde(default, deserialize_with = "super::lenient_bool")]
+    brief_representation: Option<bool>,
+}
+
 async fn list_in(
     state: &HekatekeyState,
     realm: &Realm,
@@ -1940,4 +2032,93 @@ pub(super) async fn client_role_users(
     let container = client_container(&state, &realm, &id).await?;
     let role = by_name(&state, &realm, &container, &name).await?;
     role_users(&state, &admin, &realm, &role, &q).await
+}
+
+/// The groups that hold `role` directly, in Keycloak's group order (name,
+/// then path). A parent mapping or a composite does not count.
+async fn groups_holding(
+    state: &HekatekeyState,
+    realm: &Realm,
+    role: &AnyRole,
+    brief: bool,
+) -> KcResult<Vec<Value>> {
+    let wanted = role.id(realm.org_id);
+    let paths = super::groups::group_paths(state, realm.org_id).await?;
+    let attributes = if brief {
+        None
+    } else {
+        Some(
+            state
+                .keycloak()
+                .group_attributes(realm.org_id)
+                .await
+                .map_err(db("reading group attributes"))?,
+        )
+    };
+    let mut holders = Vec::new();
+    for (path, group) in &paths {
+        let rows = direct(state, realm.org_id, RoleHolder::Group(group.group_id)).await?;
+        if !rows.iter().any(|row| row.role_id == wanted) {
+            continue;
+        }
+        let mut value = group_holding(group, path);
+        if !brief {
+            let (realm_roles, client_roles) = group_role_view(state, realm, group.group_id).await?;
+            value["realmRoles"] = realm_roles;
+            value["clientRoles"] = client_roles;
+            value["attributes"] = attributes
+                .as_ref()
+                .and_then(|all| all.get(&group.group_id).cloned())
+                .unwrap_or_else(|| json!({}));
+        }
+        holders.push(value);
+    }
+    holders.sort_by(|left, right| {
+        left["name"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(right["name"].as_str().unwrap_or(""))
+            .then_with(|| {
+                left["path"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(right["path"].as_str().unwrap_or(""))
+            })
+    });
+    Ok(holders)
+}
+
+/// Keycloak's brief group on this route: id, name, path, and parent when
+/// there is one. Roles and attributes stay off until the caller asks.
+fn group_holding(group: &Group, path: &str) -> Value {
+    let mut value = json!({
+        "id": group.group_id,
+        "name": group.name,
+        "path": path,
+    });
+    if let Some(parent) = group.parent_group_id {
+        value["parentId"] = json!(parent);
+    }
+    value
+}
+
+pub(super) async fn realm_role_groups(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, name)): Path<(String, String)>,
+    Query(q): Query<RoleGroupQuery>,
+) -> KcResult<Json<Value>> {
+    let realm = admin.realm(&state, &realm).await?;
+    let role = by_name(&state, &realm, &Container::Realm, &name).await?;
+    if !admin.sees_users() {
+        return Ok(Json(json!([])));
+    }
+    let brief = q.brief_representation.unwrap_or(true);
+    let holders = groups_holding(&state, &realm, &role, brief).await?;
+    // Keycloak's default page is 100. A negative `max` is unbounded.
+    Ok(Json(Value::Array(page(
+        holders,
+        q.first,
+        q.max.or(Some(100)),
+    ))))
 }

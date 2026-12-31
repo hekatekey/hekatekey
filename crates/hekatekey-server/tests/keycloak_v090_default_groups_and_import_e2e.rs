@@ -1118,7 +1118,8 @@ async fn cli_realm_import_persists_disabled_client_secret_jwt_device_ciba_and_re
         summary_no_kek
             .findings
             .iter()
-            .any(|f| f.message.contains("client_secret_jwt")),
+            .any(|f| f.message.contains("client_secret_jwt")
+                || f.message.contains("client-secret-jwt")),
         "{:?}",
         summary_no_kek.findings
     );

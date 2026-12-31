@@ -1148,6 +1148,7 @@ mod tests {
             idle_expires_at: None,
             remember_me: false,
             proved_at: now,
+            notes: Default::default(),
         };
         let view = session_view(&session, session.session_id);
         assert!(view.current);

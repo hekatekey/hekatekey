@@ -603,4 +603,21 @@ impl KeycloakStore for DynamoKeycloakStore {
     ) -> Result<u64, Error> {
         DynamoKeycloakStore::revoke_client_offline_families(self, org_id, user_id, client_id).await
     }
+
+    async fn user_not_before(
+        &self,
+        org_id: Uuid,
+        user_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, i64>, Error> {
+        DynamoKeycloakStore::user_not_before(self, org_id, user_ids).await
+    }
+
+    async fn set_user_not_before(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        not_before: i64,
+    ) -> Result<(), Error> {
+        DynamoKeycloakStore::set_user_not_before(self, org_id, user_id, not_before).await
+    }
 }

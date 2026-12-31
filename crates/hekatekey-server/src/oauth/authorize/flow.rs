@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::*;
 
 // ── responses ────────────────────────────────────────────────────────────
@@ -7,9 +9,9 @@ use super::*;
 pub(crate) const JARM_TTL_SECONDS: i64 = 300;
 
 /// JARM §2.1: the response parameters as one JWT for `client_id`, signed
-/// with its `authorization_signed_response_alg` (else its organization's or
-/// deployment's `responseSigningAlgorithm`; under a FAPI profile PS256 unless
-/// it registered PS256 or ES256). `iss` goes only inside the JWT (FAPI 2.0
+/// with its `authorization_signed_response_alg` when that is ML-DSA-65 or
+/// ML-DSA-87, else its organization's or deployment's
+/// `responseSigningAlgorithm`. `iss` goes only inside the JWT (FAPI 2.0
 /// Message Signing §5.4.1).
 pub(super) async fn jarm_response(
     state: &HekatekeyState,
@@ -79,8 +81,10 @@ pub(crate) struct ClientResponse<'a> {
 
 /// Answer the client: a redirect with the parameters in the query or the
 /// fragment, the form_post page (OAuth 2.0 Form Post Response Mode), or either of those
-/// carrying one signed JWT in `response` (JARM). `iss` is always added
-/// (RFC 9207) — inside the JWT for JARM.
+/// carrying one signed JWT in `response` (JARM). `iss` is added (RFC 9207)
+/// unless the client attribute `exclude.issuer.from.auth.response` is `true`.
+/// A JARM response keeps `iss` inside the JWT: Keycloak sets that claim
+/// after the flag, and the outer redirect is only `response`.
 pub(crate) async fn respond_to_client(
     state: &HekatekeyState,
     headers: &HeaderMap,
@@ -101,7 +105,11 @@ pub(crate) async fn respond_to_client(
         }
     } else {
         let mut all = reply.params;
-        all.push(("iss", reply.issuer.to_string()));
+        // Keycloak's JARM builder sets `iss` on the JWT after this flag, so
+        // the flag only drops the RFC 9207 parameter on a plain redirect.
+        if !client_flag(state, reply.client_id, EXCLUDE_ISSUER).await {
+            all.push(("iss", reply.issuer.to_string()));
+        }
         all
     };
     match reply.mode {
@@ -257,6 +265,9 @@ pub(crate) struct Flow {
     /// target organization and challenge to persist onto the newly created
     /// interaction.
     pub pending_step_up: Option<(Uuid, interaction::PendingSecondFactor)>,
+    /// Accepted `kc_locale` parameter carried from the initial authorization
+    /// request so SSO flows without a hosted-page interaction still store it.
+    pub kc_locale: Option<Locale>,
 }
 
 /// An organization the user may pick.
@@ -319,6 +330,10 @@ pub(super) struct Identity {
     /// The only organization a federated sign-in holds in.
     federated_org: Option<Uuid>,
     proof: Held,
+    /// Authenticator provider id → unix seconds, for a sign-in that just
+    /// finished. Written onto the new session. Empty when an older session
+    /// is reused: its note already has the times.
+    execution_times: BTreeMap<String, i64>,
 }
 
 pub(super) fn error(flow: &Flow, error: &'static str, description: &str) -> Rejection {
@@ -345,6 +360,58 @@ pub(super) fn error(flow: &Flow, error: &'static str, description: &str) -> Reje
         description: description.to_string(),
         client_id: flow.client.client_id.clone(),
     })
+}
+
+/// Configured `(name, loa)` floor from `minimum.acr.value`
+/// (`AcrUtils.getLoaForAcr` on the map already in force). An empty or
+/// unmapped name is not a floor: Keycloak warns and leaves the request as it
+/// was.
+async fn minimum_acr(
+    state: &HekatekeyState,
+    client: &OAuthClient,
+    map: &AcrLoaMap,
+) -> Result<Option<(String, u32)>, ApiError> {
+    let Some(keycloak) = state.storage.keycloak.as_deref() else {
+        return Ok(None);
+    };
+    let Some(extras) = keycloak
+        .client_extras(&client.client_id)
+        .await
+        .map_err(|e| crate::internal_error("reading client attributes", e))?
+    else {
+        return Ok(None);
+    };
+    let Some(name) = extras
+        .pointer("/attributes/minimum.acr.value")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+    else {
+        return Ok(None);
+    };
+    Ok(map.loa_for_acr(name).map(|level| (name.to_string(), level)))
+}
+
+const EXCLUDE_SESSION_STATE: &str = "exclude.session.state.from.auth.response";
+const EXCLUDE_ISSUER: &str = "exclude.issuer.from.auth.response";
+
+/// Keycloak `Boolean.parseBoolean`: only the word `true`, in any letter case.
+fn keycloak_true(document: &Value, name: &str) -> bool {
+    document
+        .pointer(&format!("/attributes/{name}"))
+        .and_then(Value::as_str)
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+}
+
+/// Whether client `client_id` stored `name` as `true`. A missing document
+/// leaves the parameter on the response.
+async fn client_flag(state: &HekatekeyState, client_id: &str, name: &str) -> bool {
+    state
+        .keycloak()
+        .client_extras(client_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|extras| keycloak_true(&extras, name))
 }
 
 /// Whether an existing session is not enough and the user must
@@ -517,6 +584,7 @@ pub(crate) async fn advance(
             amr: done.amr,
             fresh: true,
             federated_org: done.federated_org,
+            execution_times: done.execution_times,
         }
     } else if flow
         .interaction
@@ -562,6 +630,7 @@ pub(crate) async fn advance(
                 federated_org: crate::auth::federated::is_restricted(&session.amr)
                     .then_some(session.org_id),
                 proof: session.proof,
+                execution_times: BTreeMap::new(),
             },
             None if prompt_none => {
                 return Err(error(flow, "login_required", "the user is not signed in"))
@@ -757,6 +826,31 @@ pub(crate) async fn advance(
     if crate::auth::evidence::not_yet(state, org_id).await? {
         return Err(page("access_denied", "error.sign_in_not_yet"));
     }
+    // Persist the user's chosen locale only after org membership, ACR, and
+    // FAPI checks succeed so non-members never hit a membership 500 and SSO
+    // flows without an interaction still honor `kc_locale`. Restricted
+    // (impersonated or federated) sessions never mutate the user's profile.
+    if crate::keycloak::current().is_some_and(|realm| realm.org_id == org_id)
+        && !crate::auth::federated::is_restricted(&identity.amr)
+    {
+        let chosen_tag = flow
+            .interaction
+            .as_ref()
+            .and_then(|interaction| interaction.state.locale.as_deref())
+            .or_else(|| flow.kc_locale.map(Locale::tag));
+        crate::oauth::pages::remember_chosen_locale_tag(state, chosen_tag, identity.user_id)
+            .await
+            .map_err(Rejection::Server)?;
+    }
+    if flow.in_browser {
+        if let Some(cookie) =
+            crate::oauth::pages::locale_cookie_for_user(state, headers, identity.user_id)
+                .await
+                .map_err(Rejection::Server)?
+        {
+            flow.cookies.push(cookie);
+        }
+    }
     let in_progress = forget_ended_sign_in(state, client_ctx, flow, Some(org_id)).await?;
     if matches!(in_progress, InProgress::Ended) {
         return Ok(Step::Login);
@@ -867,14 +961,47 @@ pub(crate) async fn advance(
         ));
     }
 
-    // Level-of-Authentication (LoA) step-up and `acr.loa.map` resolution.
+    // Level-of-Authentication (LoA) step-up, `acr.loa.map`, `default.acr.values`,
+    // and `minimum.acr.value` resolution.
     let loa_map = acr_loa_map(state, &flow.client, org_id).await?;
-    let (acr_values, acr_essential) = request.requested_acr();
+    let defaults = flow.client.effective_acr_values(None);
+    let (essential, requested) = request.acr_selection(&defaults);
+    let acr_essential = !essential.is_empty();
     let achieved_loa = session_loa(&identity.amr);
-    let required_loa = loa_map.min_requested_loa(&acr_values);
+    let minimum = minimum_acr(state, &flow.client, &loa_map).await?;
+    // Keycloak `AuthorizationEndpoint.java:379-386`: essential ACR claims
+    // strictly below the client's `minimum.acr.value` are rejected.
+    if let Some((_, floor)) = &minimum {
+        if acr_essential
+            && essential.iter().any(|name| {
+                loa_map
+                    .loa_for_acr(name)
+                    .is_some_and(|level| level < *floor)
+            })
+        {
+            return Err(error(
+                flow,
+                "invalid_request",
+                "essential acr claim is below the client's minimum.acr.value",
+            ));
+        }
+    }
+    let acr_values = if acr_essential {
+        essential.clone()
+    } else {
+        requested.clone()
+    };
+    let min_req = loa_map.min_requested_loa(&acr_values);
+    let floor_loa = minimum.as_ref().map(|(_, floor)| *floor);
+    let required_loa = match (min_req, floor_loa) {
+        (Some(req), Some(floor)) => Some(req.max(floor)),
+        (Some(req), None) => Some(req),
+        (None, Some(floor)) => Some(floor),
+        (None, None) => None,
+    };
     if acr_essential
         && !acr_values.is_empty()
-        && !required_loa.is_some_and(|loa| loa <= MAX_ACHIEVABLE_LOA)
+        && !min_req.is_some_and(|loa| loa <= MAX_ACHIEVABLE_LOA)
     {
         return Err(error(
             flow,
@@ -923,7 +1050,7 @@ pub(crate) async fn advance(
             if prompt_none {
                 return Err(error(
                     flow,
-                    if acr_essential {
+                    if acr_essential || floor_loa.is_some_and(|floor| achieved_loa < floor) {
                         "unmet_authentication_requirements"
                     } else {
                         "interaction_required"
@@ -988,6 +1115,7 @@ pub(crate) async fn advance(
                 evidence: Some(evidence),
                 primary_amr,
                 primary_otp_channel,
+                completed_at: Some(identity.auth_time),
             };
             if let Some(interaction) = flow.interaction.as_mut() {
                 interaction.state.authenticated = None;
@@ -999,8 +1127,10 @@ pub(crate) async fn advance(
             }
             return Ok(Step::SecondFactor);
         }
-        let allow_enroll = crate::keycloak::current().is_some()
-            || (!loa_map.is_empty() && acr_values.iter().any(|value| loa_map.contains(value)));
+        let floor_unmet = floor_loa.is_some_and(|floor| achieved_loa < floor);
+        let allow_enroll = !floor_unmet
+            && (crate::keycloak::current().is_some()
+                || (!loa_map.is_empty() && acr_values.iter().any(|value| loa_map.contains(value))));
         if allow_enroll && required_loa.is_some_and(|loa| loa <= MAX_ACHIEVABLE_LOA) {
             let blocked = crate::auth::required_actions::barriers(
                 state,
@@ -1022,18 +1152,43 @@ pub(crate) async fn advance(
                 .await;
             }
         }
-        if acr_essential {
+        if acr_essential || floor_unmet {
             return Err(error(
                 flow,
                 "unmet_authentication_requirements",
-                "the requested authentication context cannot be met",
+                if floor_unmet {
+                    "the sign-in does not reach the minimum authentication level"
+                } else {
+                    "the requested authentication context cannot be met"
+                },
             ));
         }
     }
-    let achieved = loa_map.emit_acr(&acr_values, achieved_loa, acr_essential);
+    // `AcrUtils.enforceMinimumAcr`: drop voluntary requested values below the
+    // floor and upgrade to the configured minimum name when none meet it.
+    let enforced_values: Vec<String> = match &minimum {
+        Some((min_name, floor)) if !acr_essential => {
+            let kept: Vec<String> = acr_values
+                .iter()
+                .filter(|name| {
+                    loa_map
+                        .loa_for_acr(name)
+                        .is_none_or(|level| level >= *floor)
+                })
+                .cloned()
+                .collect();
+            if kept.is_empty() {
+                vec![min_name.clone()]
+            } else {
+                kept
+            }
+        }
+        _ => acr_values.clone(),
+    };
+    let achieved = loa_map.emit_acr(&enforced_values, achieved_loa, acr_essential);
     if acr_essential
-        && !acr_values.is_empty()
-        && !loa_map.satisfies_essential(&acr_values, achieved_loa, &achieved)
+        && !essential.is_empty()
+        && !loa_map.satisfies_essential(&essential, achieved_loa, &achieved)
     {
         return Err(error(
             flow,
@@ -1186,6 +1341,25 @@ pub(crate) async fn advance(
         scopes.retain(|scope| offered.contains(scope));
     }
     flow.request.scopes = scopes.clone();
+    if let Some(realm) = crate::keycloak::current() {
+        let login_with_email = state.org_settings(org_id).await?.login_with_email_allowed;
+        if let Some(token) = crate::keycloak::claims::refused_username_scope(
+            &realm,
+            &flow.client.client_id,
+            &scopes,
+            identity.user_id,
+            login_with_email,
+        )
+        .await
+        .map_err(|e| crate::internal_error("a parameterized username", e))?
+        {
+            return Err(error(
+                flow,
+                "invalid_scope",
+                &format!("the scope `{token}` is not available to this client"),
+            ));
+        }
+    }
     // Under a FAPI profile every authorization is its own decision: the
     // user consents each time (FAPI 2.0 §5.3.2.2-13, an informed decision
     // per request), never on a remembered grant.
@@ -1194,6 +1368,9 @@ pub(crate) async fn advance(
     } else if request.prompt.consent
         || per_request
         || request.fapi_profile.max(org_profile).is_fapi()
+        || crate::keycloak::claims::has_always_consent_scope(&flow.client.client_id, &scopes)
+            .await
+            .map_err(|e| crate::internal_error("checking always-consent scopes", e))?
     {
         true
     } else {
@@ -1601,6 +1778,19 @@ pub(super) async fn establish_session(
         second_factor,
     )
     .await;
+    if !identity.execution_times.is_empty() {
+        let note = serde_json::to_string(&identity.execution_times)
+            .map_err(|e| crate::internal_error("recording authenticator times", e))?;
+        let notes = BTreeMap::from([(
+            hekatekey_identity::keycloak_import::AMR_COMPLETED_NOTE.to_string(),
+            note,
+        )]);
+        state
+            .sessions
+            .set_session_notes(new.session_id, &notes)
+            .await
+            .map_err(|e| crate::internal_error("recording authenticator times", e))?;
+    }
     flow.cookies.push(new.cookie.clone());
     if identity.fresh {
         let x509_meta = if identity.amr.iter().any(|m| m == "x509") {
@@ -1708,60 +1898,70 @@ pub(super) async fn issue_code(
     }
     let settings = state.org_settings(org_id).await?;
     let request = &flow.request;
-    // RFC 9396 §7.1: what is granted is what was asked, enriched.
-    let authorization_details = request
-        .authorization_details
-        .as_ref()
-        .and_then(Value::as_array)
-        .map(|entries| Value::Array(settings.grants.details.enrich(entries)));
-    let code = generate_authorization_code();
-    // FAPI 2.0 §5.3.2.1-11: at most 60 seconds.
-    let effective_fapi = crate::fapi::profile_for_org(state, &flow.client, Some(org_id))
-        .await?
-        .max(request.fapi_profile);
-    let code_ttl = if effective_fapi.is_fapi() {
-        settings.oauth.code_ttl.min(chrono::Duration::seconds(
-            crate::fapi::FAPI_MAX_CODE_TTL_SECONDS,
-        ))
+    // `response_type=none` (OAuth 2.0 Multiple Response Types): the browser
+    // session is enough. No code and no token. Implicit and hybrid types are
+    // refused earlier, because they would put a token in the front channel.
+    let issued_code = if request.response_type_none {
+        None
     } else {
-        settings.oauth.code_ttl
+        // RFC 9396 §7.1: what is granted is what was asked, enriched.
+        let authorization_details = request
+            .authorization_details
+            .as_ref()
+            .and_then(Value::as_array)
+            .map(|entries| Value::Array(settings.grants.details.enrich(entries)));
+        let code = generate_authorization_code();
+        // FAPI 2.0 §5.3.2.1-11: at most 60 seconds.
+        let effective_fapi = crate::fapi::profile_for_org(state, &flow.client, Some(org_id))
+            .await?
+            .max(request.fapi_profile);
+        let code_ttl = if effective_fapi.is_fapi() {
+            settings.oauth.code_ttl.min(chrono::Duration::seconds(
+                crate::fapi::FAPI_MAX_CODE_TTL_SECONDS,
+            ))
+        } else {
+            settings.oauth.code_ttl
+        };
+        let now = Utc::now();
+        let offline = request.scopes.iter().any(|scope| scope == "offline_access");
+        state
+            .provider
+            .authorization
+            .create_code(&AuthorizationCode {
+                code_hash: hash_authorization_code(&code),
+                client_id: flow.client.client_id.clone(),
+                redirect_uri: request.redirect_uri.clone(),
+                effective_redirect_uri: request.effective_redirect_uri.clone(),
+                user_id: identity.user_id,
+                org_id,
+                session_id,
+                scopes: request.scopes.clone(),
+                resources: request.resources.clone(),
+                code_challenge: request.code_challenge.clone(),
+                code_challenge_method: request.code_challenge_method.clone(),
+                nonce: request.nonce.clone(),
+                auth_time: identity.auth_time,
+                acr: Some(acr),
+                amr: identity.amr.clone(),
+                claims: match request.max_age {
+                    Some(_) => Some(asking_for_auth_time(request.claims.clone())),
+                    None => request.claims.clone(),
+                },
+                openid: request.openid,
+                offline_access: offline,
+                dpop_jkt: request.dpop_jkt.clone(),
+                authorization_details,
+                additional_params: request.additional_params.clone(),
+                created_at: now,
+                expires_at: now + code_ttl,
+                consumed_at: None,
+            })
+            .await
+            .map_err(|e| crate::internal_error("storing the authorization code", e))?;
+        Some(code)
     };
-    let now = Utc::now();
-    let offline = request.scopes.iter().any(|scope| scope == "offline_access");
-    state
-        .provider
-        .authorization
-        .create_code(&AuthorizationCode {
-            code_hash: hash_authorization_code(&code),
-            client_id: flow.client.client_id.clone(),
-            redirect_uri: request.redirect_uri.clone(),
-            effective_redirect_uri: request.effective_redirect_uri.clone(),
-            user_id: identity.user_id,
-            org_id,
-            session_id,
-            scopes: request.scopes.clone(),
-            resources: request.resources.clone(),
-            code_challenge: request.code_challenge.clone(),
-            code_challenge_method: request.code_challenge_method.clone(),
-            nonce: request.nonce.clone(),
-            auth_time: identity.auth_time,
-            acr: Some(acr),
-            amr: identity.amr.clone(),
-            claims: match request.max_age {
-                Some(_) => Some(asking_for_auth_time(request.claims.clone())),
-                None => request.claims.clone(),
-            },
-            openid: request.openid,
-            offline_access: offline,
-            dpop_jkt: request.dpop_jkt.clone(),
-            authorization_details,
-            created_at: now,
-            expires_at: now + code_ttl,
-            consumed_at: None,
-        })
-        .await
-        .map_err(|e| crate::internal_error("storing the authorization code", e))?;
     // The RPs of this session: front- and back-channel logout reach them.
+    // `response_type=none` still signs the browser in, so the client is one of them.
     crate::logout::record_grant(
         state,
         session_id,
@@ -1779,10 +1979,14 @@ pub(super) async fn issue_code(
             .metadata(serde_json::json!({
                 "clientId": flow.client.client_id,
                 "scope": request.scopes.join(" "),
+                "responseType": if request.response_type_none { "none" } else { "code" },
             })),
     )
     .await;
-    let mut params = vec![("code", code)];
+    let mut params = Vec::new();
+    if let Some(code) = issued_code {
+        params.push(("code", code));
+    }
     if let Some(value) = &request.state {
         params.push(("state", value.clone()));
     }
@@ -1791,17 +1995,23 @@ pub(super) async fn issue_code(
     // Under a Keycloak realm, `session_state` is the session's `sid`, which
     // Keycloak's login status iframe checks against `KEYCLOAK_SESSION`.
     if request.openid {
-        let session_state = if crate::keycloak::current().is_some() {
-            Some(crate::keycloak::login_status::sid(session_id))
-        } else {
-            crate::logout::session::authorization_session_state(
-                &flow.client.client_id,
-                &request.effective_redirect_uri,
-                session_id,
-            )
-        };
-        if let Some(session_state) = session_state {
-            params.push(("session_state", session_state));
+        // Keycloak omits `session_state` only when the client attribute is
+        // `true`. The browser-state cookie still records the session.
+        let exclude_session_state =
+            client_flag(state, &flow.client.client_id, EXCLUDE_SESSION_STATE).await;
+        if !exclude_session_state {
+            let session_state = if crate::keycloak::current().is_some() {
+                Some(crate::keycloak::login_status::sid(session_id))
+            } else {
+                crate::logout::session::authorization_session_state(
+                    &flow.client.client_id,
+                    &request.effective_redirect_uri,
+                    session_id,
+                )
+            };
+            if let Some(session_state) = session_state {
+                params.push(("session_state", session_state));
+            }
         }
         let remembered = flow.browser.as_ref().is_some_and(|b| b.remember_me);
         let lasting = settings.tokens.sessions.cookie(remembered);

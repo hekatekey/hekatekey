@@ -67,6 +67,8 @@ pub(super) struct Extras {
     proved: HashMap<Uuid, String>,
     required: HashMap<Uuid, Vec<RequiredAction>>,
     attributes: HashMap<Uuid, Map<String, Value>>,
+    /// Epoch seconds. Absent means 0.
+    not_before: HashMap<Uuid, i64>,
 }
 
 impl Extras {
@@ -102,6 +104,11 @@ pub(super) async fn extras(state: &HekatekeyState, org_id: Uuid, ids: &[Uuid]) -
             .map_err(db("reading verified emails"))?,
         None => HashMap::new(),
     };
+    let not_before = state
+        .keycloak()
+        .user_not_before(org_id, ids)
+        .await
+        .map_err(db("reading a user's notBefore"))?;
     Ok(Extras {
         verified,
         proved,
@@ -113,6 +120,7 @@ pub(super) async fn extras(state: &HekatekeyState, org_id: Uuid, ids: &[Uuid]) -
                 _ => None,
             })
             .collect(),
+        not_before,
     })
 }
 
@@ -182,7 +190,7 @@ pub(super) fn representation(record: &ScimUserRecord, extras: &Extras) -> Value 
         "totp": false,
         "disableableCredentialTypes": [],
         "requiredActions": extras.demanded(record.user_id),
-        "notBefore": 0,
+        "notBefore": extras.not_before.get(&record.user_id).copied().unwrap_or(0),
         "access": {
             "manageGroupMembership": true,
             "view": true,
@@ -1787,6 +1795,13 @@ pub(super) async fn logout(
         Account::Service(_) => return Ok(StatusCode::NO_CONTENT),
     };
     let user_id = current.user_id;
+    // Keycloak sets the clock to now and then ends the sessions, including
+    // offline ones. A service account returned above and keeps no clock.
+    state
+        .keycloak()
+        .set_user_not_before(realm.org_id, user_id, chrono::Utc::now().timestamp())
+        .await
+        .map_err(db("setting a user's notBefore"))?;
     sign_out_in_org(
         &state,
         realm.org_id,
@@ -2039,15 +2054,83 @@ pub(super) async fn groups(
     Ok(Json(Value::Array(page(groups, q.first, q.max))))
 }
 
+#[derive(Deserialize, Default)]
+pub(super) struct GroupCountQuery {
+    search: Option<String>,
+}
+
 pub(super) async fn groups_count(
     State(state): State<HekatekeyState>,
     admin: Admin,
     Path((realm, id)): Path<(String, String)>,
+    Query(q): Query<GroupCountQuery>,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
     let current = account(&state, realm.org_id, &id).await?;
     let mine = groups_of(&state, &realm, &current).await?;
-    Ok(Json(json!({ "count": mine.len() })))
+    // Keycloak's UserResource.getGroupMembershipCount: a null or empty
+    // search counts every group the user belongs to. A non-empty search
+    // is an unescaped SQL LIKE of `%search%` on the group name.
+    let n = match q.search.as_deref() {
+        None | Some("") => mine.len(),
+        Some(search) => {
+            let paths = group_paths(&state, realm.org_id).await?;
+            paths
+                .iter()
+                .filter(|(_, group)| mine.contains(&group.group_id))
+                .filter(|(_, group)| name_like(&group.name, search))
+                .count()
+        }
+    };
+    Ok(Json(json!({ "count": n })))
+}
+
+/// Keycloak's `getGroupsCount(realm, ids, search)`: case-insensitive
+/// `LIKE '%search%'`, with `%` and `_` as wildcards and no escape.
+fn name_like(name: &str, search: &str) -> bool {
+    let name: Vec<char> = name.to_lowercase().chars().collect();
+    let mut pattern = Vec::with_capacity(search.len() + 2);
+    pattern.push('%');
+    pattern.extend(search.to_lowercase().chars());
+    pattern.push('%');
+    like_match(&name, &pattern)
+}
+
+/// SQL `LIKE` with no escape character. `%` is any run, `_` is one character.
+/// Iterative two-pointer matcher in O(|text| * |pattern|) worst-case time.
+fn like_match(text: &[char], pattern: &[char]) -> bool {
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+
+    while ti < text.len() {
+        if pi < pattern.len() {
+            if pattern[pi] == '%' {
+                while pi + 1 < pattern.len() && pattern[pi + 1] == '%' {
+                    pi += 1;
+                }
+                star = Some((pi, ti));
+                pi += 1;
+                continue;
+            }
+            if pattern[pi] == '_' || text[ti] == pattern[pi] {
+                ti += 1;
+                pi += 1;
+                continue;
+            }
+        }
+        if let Some((star_pi, star_ti)) = star {
+            let next_ti = star_ti + 1;
+            star = Some((star_pi, next_ti));
+            ti = next_ti;
+            pi = star_pi + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == '%' {
+        pi += 1;
+    }
+    pi == pattern.len()
 }
 
 async fn group_in_realm(state: &HekatekeyState, realm: &Realm, raw: &str) -> KcResult<Uuid> {

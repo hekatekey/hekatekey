@@ -259,6 +259,7 @@ fn device(hash: &str, expires_at: DateTime<Utc>) -> NewDeviceAuthorization {
             scopes: Vec::new(),
             resources: Vec::new(),
             authorization_details: None,
+            ..DeviceRequest::default()
         },
         interval_seconds: 5,
         expires_at,

@@ -218,9 +218,7 @@ async fn signed_logout_token(
         return Ok(None);
     };
     let subjects = state.oauth.subject_resolver().await?;
-    // §2.6: signed like the RP's ID tokens (its registered algorithm, else
-    // the deployment's response default, ML-DSA-65 unless changed; PS256 or
-    // ES256 for a FAPI client), never `none`.
+    // §2.6: signed like the RP's ID tokens. ML-DSA-65 or ML-DSA-87 only.
     let registered = client
         .metadata
         .id_token_signed_response_alg
@@ -255,6 +253,19 @@ async fn signed_logout_token(
         Utc::now(),
         settings.logout_token_ttl,
     );
+    // Keycloak includes sid unless the client set this attribute to false.
+    // sub stays, so the token still names the person.
+    if client.metadata.backchannel_logout_session_required == Some(false) {
+        claims.sid = None;
+    }
+    if client.metadata.backchannel_logout_revoke_offline_tokens == Some(true) {
+        // Keycloak puts this on the Logout Token. It does not revoke
+        // offline families here; that stays the deployment policy.
+        claims.events.insert(
+            "revoke_offline_access".to_string(),
+            serde_json::Value::Bool(true),
+        );
+    }
     if crate::keycloak::current().is_some() {
         claims.typ = Some("Logout".into());
     }

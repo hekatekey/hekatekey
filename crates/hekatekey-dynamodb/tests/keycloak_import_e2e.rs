@@ -12,7 +12,7 @@ use hekatekey_dynamodb::store::{
     DynamoScimStore, DynamoWebAuthnStore,
 };
 use hekatekey_identity::admin::UserAdminStore;
-use hekatekey_identity::client::hash_client_secret;
+use hekatekey_identity::client::{hash_client_secret, verify_client_secret_hash};
 use hekatekey_identity::group::GroupStore;
 use hekatekey_identity::keycloak_contents::partial::ResourceType;
 use hekatekey_identity::keycloak_import::{
@@ -2147,6 +2147,336 @@ async fn dynamodb_cli_import_p0_entities_and_full_rollback_of_doc_composites_and
     assert!(
         !comp_after.iter().any(|n| n == "rolled-back-role"),
         "defaultRole composite must be rolled back: {comp_after:?}"
+    );
+
+    guard.cleanup().await;
+}
+
+#[tokio::test]
+async fn user_not_before_import_rollback_and_member_removal_cleanup() {
+    let Some((stores, guard)) = open().await else {
+        return;
+    };
+    let table = guard.0.clone();
+    let kc = DynamoKeycloakStore::new(table.clone());
+    let orgs = DynamoOrganizationStore::new(table.clone());
+    let policy = RegistrationPolicy::default();
+    let run = ImportRun::new(TotpSeeds::AsTheyCame);
+
+    // 1. Import a user with a positive `notBefore` clock and attributes.
+    let export: RealmExport = serde_json::from_value(json!({
+        "realm": "dynamo-nb-parity",
+        "enabled": true,
+        "users": [{
+            "username": "alice",
+            "email": "alice@dynamo-nb.test",
+            "enabled": true,
+            "emailVerified": true,
+            "notBefore": 1_700_000_000,
+            "attributes": { "dept": ["sec"] }
+        }]
+    }))
+    .unwrap();
+    let plan = plan_import(&export, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    assert!(!plan.is_blocked(), "{:?}", plan.findings);
+    let summary = stores.importer.import(&plan, &policy, &run).await.unwrap();
+    assert!(!summary.refused, "{:?}", summary.findings);
+    let org_id = summary.org_id;
+    let alice_id = *summary
+        .written
+        .get(&(ResourceType::User, "alice".to_string()))
+        .expect("alice uid");
+    assert_eq!(
+        kc.user_not_before(org_id, &[alice_id])
+            .await
+            .unwrap()
+            .get(&alice_id)
+            .copied(),
+        Some(1_700_000_000)
+    );
+
+    // 2. Link an existing org member with a prior `notBefore` clock, then trigger
+    //    a mid-import failure via an invalid negative `notBefore` on a second user.
+    //    Rollback must restore the linked member's exact prior `notBefore`.
+    let bob = orgs
+        .upsert_user(Uuid::now_v7(), Some("bob@dynamo-nb.test"), Some("Bob"))
+        .await
+        .unwrap();
+    orgs.add_member(org_id, bob.user_id, Role::Member, MemberStatus::Active)
+        .await
+        .unwrap();
+    kc.set_user_not_before(org_id, bob.user_id, 1_650_000_000)
+        .await
+        .unwrap();
+
+    let bad_export: RealmExport = serde_json::from_value(json!({
+        "realm": "dynamo-nb-parity",
+        "enabled": true,
+        "users": [
+            {
+                "username": "bob-linked",
+                "email": "bob@dynamo-nb.test",
+                "enabled": true,
+                "notBefore": 1_800_000_000
+            },
+            {
+                "username": "bad-clock",
+                "email": "bad@dynamo-nb.test",
+                "enabled": true,
+                "notBefore": 1_750_000_000
+            }
+        ]
+    }))
+    .unwrap();
+    let mut bad_plan = plan_import(&bad_export, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    bad_plan.users[1].not_before = Some(-1);
+    let err = stores.importer.import(&bad_plan, &policy, &run).await;
+    assert!(err.is_err(), "negative notBefore must fail and roll back");
+    assert_eq!(
+        kc.user_not_before(org_id, &[bob.user_id])
+            .await
+            .unwrap()
+            .get(&bob.user_id)
+            .copied(),
+        Some(1_650_000_000),
+        "rollback must restore prior notBefore on linked user"
+    );
+
+    // 3. Importing `notBefore: 0` on a linked member clears the clock.
+    let clear_export: RealmExport = serde_json::from_value(json!({
+        "realm": "dynamo-nb-parity",
+        "enabled": true,
+        "users": [{
+            "username": "bob-linked",
+            "email": "bob@dynamo-nb.test",
+            "enabled": true,
+            "notBefore": 0
+        }]
+    }))
+    .unwrap();
+    let clear_plan = plan_import(&clear_export, &ImportOptions::default(), &mut || {
+        "secret".to_string()
+    });
+    let cleared = stores
+        .importer
+        .import(&clear_plan, &policy, &run)
+        .await
+        .unwrap();
+    assert!(!cleared.refused, "{:?}", cleared.findings);
+    assert!(
+        kc.user_not_before(org_id, &[bob.user_id])
+            .await
+            .unwrap()
+            .is_empty(),
+        "notBefore: 0 must clear existing clock"
+    );
+
+    // 4. Removing a member clears `KC#USER_NOT_BEFORE` and `KC#USER_ATTR`, so
+    //    re-adding the same user to the org does not inherit stale state.
+    orgs.remove_member(org_id, alice_id).await.unwrap();
+    orgs.add_member(org_id, alice_id, Role::Member, MemberStatus::Active)
+        .await
+        .unwrap();
+    assert!(
+        kc.user_not_before(org_id, &[alice_id])
+            .await
+            .unwrap()
+            .is_empty(),
+        "remove_member must clear user notBefore"
+    );
+    assert!(
+        kc.user_attributes(org_id, &[alice_id])
+            .await
+            .unwrap()
+            .is_empty(),
+        "remove_member must clear user attributes"
+    );
+
+    guard.cleanup().await;
+}
+
+#[tokio::test]
+async fn client_rotated_secret_masked_seal_jwt_update_and_service_account_scope() {
+    let Some((stores, guard)) = open().await else {
+        return;
+    };
+    let table = guard.0.clone();
+    let kc = DynamoKeycloakStore::new(table.clone());
+    let clients = DynamoOAuthClientStore::new(table.clone());
+    let policy = RegistrationPolicy::default();
+    let kek = Arc::new(KeyEncryptionKey::from_bytes(&[0x66; 32]).unwrap());
+
+    // 1. Initial import: confidential client with plaintext `client.secret.rotated`,
+    //    `serviceAccountsEnabled: true`, and `defaultClientScopes: ["profile"]`.
+    //    Also include a `client-secret-jwt` client imported without KEK to confirm
+    //    fail-closed skip.
+    let initial_export: RealmExport = serde_json::from_value(json!({
+        "realm": "dynamo-client-parity",
+        "enabled": true,
+        "clients": [
+            {
+                "clientId": "svc-app",
+                "enabled": true,
+                "publicClient": false,
+                "secret": "initial-secret-1",
+                "serviceAccountsEnabled": true,
+                "standardFlowEnabled": true,
+                "redirectUris": ["https://svc.dynamo-client.test/cb"],
+                "defaultClientScopes": ["profile"],
+                "attributes": {
+                    "client.secret.rotated": "prior-rotated-secret",
+                    "client.secret.rotated.expiration.time": "1900000000"
+                }
+            },
+            {
+                "clientId": "no-kek-jwt",
+                "enabled": true,
+                "publicClient": false,
+                "clientAuthenticatorType": "client-secret-jwt",
+                "secret": "jwt-secret-without-kek",
+                "standardFlowEnabled": true,
+                "redirectUris": ["https://nokek.dynamo-client.test/cb"]
+            }
+        ]
+    }))
+    .unwrap();
+    let initial_plan = plan_import(&initial_export, &ImportOptions::default(), &mut || {
+        "generated".to_string()
+    });
+    assert!(!initial_plan.is_blocked(), "{:?}", initial_plan.findings);
+
+    let no_kek_run = ImportRun::new(TotpSeeds::AsTheyCame);
+    let summary1 = stores
+        .importer
+        .import(&initial_plan, &policy, &no_kek_run)
+        .await
+        .unwrap();
+    assert!(!summary1.refused, "{:?}", summary1.findings);
+    assert_eq!(summary1.clients_created, 1);
+    assert!(
+        summary1.findings.iter().any(|f| f
+            .message
+            .contains("client-secret-jwt needs the unseal passphrase")),
+        "{:?}",
+        summary1.findings
+    );
+    let org_id = summary1.org_id;
+    assert!(
+        kc.hekatekey_client_id(org_id, "no-kek-jwt")
+            .await
+            .unwrap()
+            .is_none(),
+        "client-secret-jwt without KEK must not be stored"
+    );
+
+    let cid = kc
+        .hekatekey_client_id(org_id, "svc-app")
+        .await
+        .unwrap()
+        .expect("svc-app created");
+    let stored1 = clients.get(&cid).await.unwrap().expect("stored client");
+    let rot_hash1 = stored1
+        .metadata
+        .secret_rotated_hash
+        .as_deref()
+        .expect("rotated secret hash persisted");
+    assert!(verify_client_secret_hash("prior-rotated-secret", rot_hash1));
+    assert_eq!(
+        stored1.metadata.secret_rotated_expiration_time,
+        Some(1_900_000_000)
+    );
+
+    let sa_scope_id = kc
+        .client_scopes(org_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.name == "service_account")
+        .expect("service_account builtin scope seeded")
+        .scope_id;
+    let links1 = kc.client_scope_links(org_id, &cid).await.unwrap();
+    assert!(
+        links1.contains(&(sa_scope_id, false)),
+        "serviceAccountsEnabled=true must reconcile service_account as default scope: {links1:?}"
+    );
+
+    // 2. Re-import the same client with masked `client.secret.rotated: "**********"`,
+    //    upgrading to `client-secret-jwt` with KEK and disabling service accounts.
+    let update_export: RealmExport = serde_json::from_value(json!({
+        "realm": "dynamo-client-parity",
+        "enabled": true,
+        "clients": [{
+            "clientId": "svc-app",
+            "enabled": true,
+            "publicClient": false,
+            "clientAuthenticatorType": "client-secret-jwt",
+            "secret": "updated-jwt-secret-2",
+            "serviceAccountsEnabled": false,
+            "standardFlowEnabled": true,
+            "redirectUris": ["https://svc.dynamo-client.test/cb"],
+            "defaultClientScopes": ["profile", "service_account"],
+            "attributes": {
+                "client.secret.rotated": "**********"
+            }
+        }]
+    }))
+    .unwrap();
+    let update_plan = plan_import(&update_export, &ImportOptions::default(), &mut || {
+        "generated".to_string()
+    });
+    assert!(!update_plan.is_blocked(), "{:?}", update_plan.findings);
+
+    let mut kek_run = ImportRun::new(TotpSeeds::AsTheyCame);
+    kek_run.kek = Some(kek.clone());
+    let summary2 = stores
+        .importer
+        .import(&update_plan, &policy, &kek_run)
+        .await
+        .unwrap();
+    assert!(!summary2.refused, "{:?}", summary2.findings);
+    assert_eq!(summary2.clients_updated, 1);
+
+    let stored2 = clients.get(&cid).await.unwrap().expect("updated client");
+    assert_eq!(
+        stored2.metadata.secret_rotated_hash.as_deref(),
+        Some(rot_hash1),
+        "masked rotated secret must preserve stored rotated secret hash"
+    );
+    assert_eq!(
+        stored2.metadata.secret_rotated_expiration_time,
+        Some(1_900_000_000),
+        "masked rotated secret must preserve expiration time"
+    );
+    let updated_hash = clients
+        .secret_hash(&cid)
+        .await
+        .unwrap()
+        .expect("updated secret hash");
+    assert!(verify_client_secret_hash(
+        "updated-jwt-secret-2",
+        &updated_hash
+    ));
+    let sealed = clients
+        .sealed_secret(&cid)
+        .await
+        .unwrap()
+        .expect("re-imported client-secret-jwt must seal its secret under KEK");
+    let opened = open_private_key(
+        &KeyEncryptionKeyRing::new(KeyEncryptionKey::from_bytes(&[0x66; 32]).unwrap()),
+        &hekatekey_identity::oauth_client::client_secret_seal_label(&cid),
+        &sealed,
+    )
+    .unwrap();
+    assert_eq!(opened.as_slice(), b"updated-jwt-secret-2");
+
+    let links2 = kc.client_scope_links(org_id, &cid).await.unwrap();
+    assert!(
+        !links2.iter().any(|(sid, _)| *sid == sa_scope_id),
+        "serviceAccountsEnabled=false must remove service_account scope: {links2:?}"
     );
 
     guard.cleanup().await;

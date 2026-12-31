@@ -57,7 +57,7 @@ use super::{
     KEYCLOAK_ROLE_COMPOSITES, KEYCLOAK_ROLE_MAPPINGS, MEMBERSHIPS, MFA, OAUTH_CLIENTS,
     OAUTH_CLIENT_POLICIES, ORGANIZATIONS, PLATFORM_ADMINS, REALM_DEFAULT_SCOPES, REALM_SETTINGS,
     REFRESH_FAMILIES, SAML_SERVICE_PROVIDERS, SCOPE_MAPPINGS, SERVICE_ACCOUNTS,
-    SERVICE_ACCOUNT_GROUPS, USERS, USER_ATTRIBUTES,
+    SERVICE_ACCOUNT_GROUPS, USERS, USER_ATTRIBUTES, USER_NOT_BEFORE,
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
@@ -1730,9 +1730,19 @@ pub(super) async fn named_claims(
             )
             .await?;
         for doc in &docs {
-            if let Some(kc) = doc.opt_text("keycloak_client_id")? {
-                client_names.insert(doc.text("_id")?, kc);
+            // Missing `enabled` is on. A disabled client is not a container.
+            let enabled = doc
+                .get("enabled")
+                .and_then(bson::Bson::as_bool)
+                .unwrap_or(true);
+            if !enabled {
+                continue;
             }
+            let id = doc.text("_id")?;
+            let name = doc
+                .opt_text("keycloak_client_id")?
+                .unwrap_or_else(|| id.clone());
+            client_names.insert(id, name);
         }
     }
     for chunk in saml_ids.chunks(IN) {
@@ -1758,7 +1768,16 @@ pub(super) async fn named_claims(
                 realm_set.insert(role.name);
             }
             Some(cid) => {
-                let display = client_names.get(&cid).cloned().unwrap_or(cid);
+                // `RoleResolveUtil.addToToken` skips a missing or disabled
+                // OAuth client. A SAML provider stays; it is not that client.
+                let display = if cid.starts_with("saml:") {
+                    client_names.get(&cid).cloned().unwrap_or(cid)
+                } else {
+                    let Some(name) = client_names.get(&cid).cloned() else {
+                        continue;
+                    };
+                    name
+                };
                 client_sets.entry(display).or_default().insert(role.name);
             }
         }
@@ -3256,6 +3275,69 @@ impl KeycloakStore for FirestoreKeycloakStore {
                 },
             )
             .await
+        })
+    }
+
+    #[tracing::instrument(skip(self, user_ids), fields(%org_id))]
+    async fn user_not_before(
+        &self,
+        org_id: Uuid,
+        user_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, i64>, Error> {
+        if user_ids.is_empty() || !self.org_is_live(org_id).await? {
+            return Ok(HashMap::new());
+        }
+        let mut out = HashMap::new();
+        for chunk in user_ids.chunks(IN) {
+            let ids: Vec<String> = chunk.iter().map(|uid| member_id(org_id, *uid)).collect();
+            let docs = self
+                .db
+                .list(USER_NOT_BEFORE, doc! { "_id": { "$in": ids } })
+                .await?;
+            for doc in &docs {
+                out.insert(doc.uuid("user_id")?, doc.int("not_before")?);
+            }
+        }
+        Ok(out)
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %user_id, not_before))]
+    async fn set_user_not_before(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        not_before: i64,
+    ) -> Result<(), Error> {
+        let Some(seconds) = i32::try_from(not_before)
+            .ok()
+            .filter(|seconds| *seconds >= 0)
+        else {
+            return Err(Error::bad_request(
+                "notBefore: seconds since the epoch, or 0 for no limit",
+            ));
+        };
+        let id = member_id(org_id, user_id);
+        transaction!(&self.db, |tx| {
+            require_org(tx, org_id).await?;
+            if !tx.touch(MEMBERSHIPS, id.as_str()).await? {
+                return Err(Error::not_found("Membership", format!("{org_id}/{user_id}")).into());
+            }
+            if seconds == 0 {
+                tx.delete(USER_NOT_BEFORE, doc! { "_id": &id }).await?;
+            } else {
+                tx.put(
+                    USER_NOT_BEFORE,
+                    &id,
+                    doc! {
+                        "_id": &id,
+                        "org_id": uuid(org_id),
+                        "user_id": uuid(user_id),
+                        "not_before": Bson::Int64(i64::from(seconds)),
+                    },
+                )
+                .await?;
+            }
+            Ok(())
         })
     }
 

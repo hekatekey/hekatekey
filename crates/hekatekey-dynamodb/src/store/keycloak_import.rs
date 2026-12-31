@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::admin::UserAdminStore;
 use hekatekey_identity::authorization::ConsentStore;
-use hekatekey_identity::client::hash_client_secret;
+use hekatekey_identity::client::{hash_client_secret, verify_client_secret_hash};
 use hekatekey_identity::client_scope;
 use hekatekey_identity::credential::CredentialStore;
 use hekatekey_identity::group::GroupStore;
@@ -17,8 +17,9 @@ use hekatekey_identity::idp_mapper;
 use hekatekey_identity::keycloak_contents::partial::ResourceType;
 use hekatekey_identity::keycloak_default_roles::default_role_id;
 use hekatekey_identity::keycloak_import::{
-    render_imported_organizations, seal_client_secret, Finding, GeneratedSecret, ImportPlan,
-    ImportRun, ImportSummary, KeycloakImporter, PlannedUser, Severity, TotpSeeds,
+    keep_masked_rotated_secret, render_imported_organizations, seal_client_secret_jwt, Finding,
+    GeneratedSecret, ImportPlan, ImportRun, ImportSummary, ImportedClientSecret, KeycloakImporter,
+    PlannedClient, PlannedUser, Severity, TotpSeeds,
 };
 use hekatekey_identity::keycloak_representation::client::client_uuid;
 use hekatekey_identity::keycloak_representation::scope as scope_repr;
@@ -29,7 +30,7 @@ use hekatekey_identity::keycloak_storage::{
 };
 use hekatekey_identity::oauth_client::{
     validate_metadata, ClientSource, NewOAuthClient, OAuthClientStore, RegistrationPolicy,
-    TokenEndpointAuthMethod,
+    TokenEndpointAuthMethod, GRANT_CLIENT_CREDENTIALS,
 };
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::protocol_mapper::OPENID_CONNECT;
@@ -115,10 +116,18 @@ fn second_factor_of(user: &PlannedUser) -> Result<Option<MfaToStore>, Error> {
     mfa_to_store(totp, !user.recovery_code_hashes.is_empty())
 }
 
+fn uses_client_credentials(client: &PlannedClient) -> bool {
+    client
+        .metadata
+        .grant_types()
+        .iter()
+        .any(|grant| grant == GRANT_CLIENT_CREDENTIALS)
+}
+
 /// Snapshot of an existing organization member before SCIM linking, so a
 /// rollback restores the SCIM link, prior role / suspension state, prior user
-/// attributes, and removes any role mappings or group memberships added by the
-/// failed import.
+/// attributes and `notBefore` clock, and removes any role mappings or group
+/// memberships added by the failed import.
 struct LinkedUserUndo {
     user_id: Uuid,
     user_name_key: String,
@@ -126,6 +135,8 @@ struct LinkedUserUndo {
     prior_suspended_at: Option<DateTime<Utc>>,
     attributes_modified: bool,
     prior_attributes: Option<Item>,
+    not_before_modified: bool,
+    prior_not_before: Option<Item>,
     added_roles: Vec<Uuid>,
     added_groups: Vec<Uuid>,
     prior_consents: Vec<(String, Option<Item>)>,
@@ -270,6 +281,20 @@ impl ImportUndo {
                     }
                 };
                 record(attr_res);
+            }
+            if linked.not_before_modified {
+                let nb_res = match linked.prior_not_before {
+                    Some(prior_item) => table.put(prior_item, None).await.map(|_| ()),
+                    None => {
+                        table
+                            .delete_many(&[super::keycloak::user_not_before_key(
+                                self.org_id,
+                                linked.user_id,
+                            )])
+                            .await
+                    }
+                };
+                record(nb_res);
             }
             record(
                 scim.unlink_scim_user(self.org_id, linked.user_id, &linked.user_name_key)
@@ -722,13 +747,17 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                     ));
                 }
                 if strict
-                    && client.issued.is_none()
+                    && client
+                        .issued
+                        .as_ref()
+                        .is_none_or(|issued| issued.sealed.is_none())
                     && validated.auth_method() == TokenEndpointAuthMethod::ClientSecretJwt
-                    && (run.kek.is_none() || client.secret.is_none())
+                    && (run.kek.is_none() || client.secret.as_deref().is_none_or(str::is_empty))
                 {
                     return Ok(refused_finding(
                         &client.keycloak_client_id,
-                        "client_secret_jwt needs a sealed secret: pass --unseal-passphrase-file",
+                        "client-secret-jwt needs the unseal passphrase: without the sealed secret \
+                         the client cannot authenticate",
                     ));
                 }
             }
@@ -1074,7 +1103,10 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                         summary.client_scopes += 1;
                     }
                 }
-            } else if !plan.client_scopes.is_empty() || plan.default_client_scopes.is_some() {
+            } else if !plan.client_scopes.is_empty()
+                || plan.default_client_scopes.is_some()
+                || plan.clients.iter().any(|c| c.scopes.is_some())
+            {
                 kc.seed_client_scopes(org_id, &client_scope::builtins())
                     .await?;
                 for existing in kc.client_scopes(org_id).await? {
@@ -1156,7 +1188,7 @@ impl KeycloakImporter for DynamoKeycloakImporter {
             // Import OAuth / OIDC clients (using atomic `create_with_enabled`
             // and treating `set_keycloak_client_id` returning `Ok(false)` as a
             // refusal that triggers full `ImportUndo` rollback).
-            for (client, validated) in plan.clients.iter().zip(validated_clients) {
+            for (client, mut validated) in plan.clients.iter().zip(validated_clients) {
                 let subject = format!("client:{}", client.keycloak_client_id);
                 if saml
                     .get_service_provider_by_entity_id(org_id, &client.keycloak_client_id)
@@ -1174,10 +1206,87 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                 let existing_id = kc
                     .hekatekey_client_id(org_id, &client.keycloak_client_id)
                     .await?;
+                let target_client_id = existing_id
+                    .as_deref()
+                    .unwrap_or(client.client_id.as_str());
+                let sealed_now =
+                    match seal_client_secret_jwt(client, target_client_id, run.kek.as_deref())? {
+                        ImportedClientSecret::NeedsPassphrase => {
+                            push_finding(
+                                &mut summary,
+                                Severity::Skipped,
+                                subject,
+                                "client-secret-jwt needs the unseal passphrase: without the \
+                                 sealed secret the client cannot authenticate",
+                            );
+                            continue;
+                        }
+                        ImportedClientSecret::Sealed(sealed) => Some(sealed),
+                        ImportedClientSecret::Ready => None,
+                    };
+                if let Some(rotated) = client.rotated_secret.as_deref() {
+                    validated.secret_rotated_hash = Some(hash_client_secret(rotated)?);
+                }
                 let client_id = match existing_id {
                     Some(existing_id) => {
+                        if client.rotated_secret_masked {
+                            if let Some(stored) = clients.get(&existing_id).await? {
+                                keep_masked_rotated_secret(&mut validated, &stored.metadata);
+                            }
+                        }
                         clients.update_metadata(&existing_id, &validated).await?;
                         clients.set_enabled(&existing_id, client.enabled).await?;
+                        let seal = sealed_now
+                            .as_ref()
+                            .or_else(|| client.issued.as_ref().and_then(|i| i.sealed.as_ref()));
+                        if let Some(secret) = client
+                            .secret
+                            .as_deref()
+                            .filter(|_| !client.secret_generated)
+                        {
+                            let stored_hash = clients.secret_hash(&existing_id).await?;
+                            let has_seal = clients.sealed_secret(&existing_id).await?.is_some();
+                            let same = stored_hash
+                                .as_deref()
+                                .is_some_and(|h| verify_client_secret_hash(secret, h));
+                            if seal.is_some() && (!same || !has_seal) {
+                                let hash = match &client.issued {
+                                    Some(issued) => issued.hash.clone(),
+                                    None => hash_client_secret(secret)?,
+                                };
+                                let expires = client.issued.as_ref().and_then(|i| i.expires_at);
+                                clients
+                                    .set_secret(&existing_id, Some((&hash, seal)), expires)
+                                    .await?;
+                            } else if !same {
+                                let hash = match &client.issued {
+                                    Some(issued) => issued.hash.clone(),
+                                    None => hash_client_secret(secret)?,
+                                };
+                                let expires = client.issued.as_ref().and_then(|i| i.expires_at);
+                                clients
+                                    .set_secret(&existing_id, Some((&hash, None)), expires)
+                                    .await?;
+                            }
+                        } else if client.secret_generated {
+                            push_finding(
+                                &mut summary,
+                                Severity::Info,
+                                subject.clone(),
+                                "already imported: its Hekatekey secret is kept",
+                            );
+                            if seal.is_some()
+                                && clients.sealed_secret(&existing_id).await?.is_none()
+                            {
+                                push_finding(
+                                    &mut summary,
+                                    Severity::Info,
+                                    subject.clone(),
+                                    "client-secret-jwt keeps that secret, and the export has no \
+                                     readable secret to seal, so an assertion cannot be checked",
+                                );
+                            }
+                        }
                         summary.clients_updated += 1;
                         existing_id
                     }
@@ -1185,42 +1294,17 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                         let (secret_hash, sealed_secret, secret_expires_at) = match &client.issued {
                             Some(issued) => (
                                 Some(issued.hash.clone()),
-                                issued.sealed.clone(),
+                                issued.sealed.clone().or(sealed_now),
                                 issued.expires_at,
                             ),
-                            None => {
-                                let sealed = if validated.auth_method()
-                                    == TokenEndpointAuthMethod::ClientSecretJwt
-                                {
-                                    match (&run.kek, client.secret.as_deref()) {
-                                        (Some(kek), Some(secret)) => Some(seal_client_secret(
-                                            kek,
-                                            &client.client_id,
-                                            secret,
-                                        )?),
-                                        _ => {
-                                            push_finding(
-                                                &mut summary,
-                                                Severity::Skipped,
-                                                format!("client:{}", client.keycloak_client_id),
-                                                "client_secret_jwt needs a sealed secret: pass \
-                                                 --unseal-passphrase-file",
-                                            );
-                                            continue;
-                                        }
-                                    }
-                                } else {
-                                    None
-                                };
-                                (
-                                    match &client.secret {
-                                        Some(secret) => Some(hash_client_secret(secret)?),
-                                        None => None,
-                                    },
-                                    sealed,
-                                    None,
-                                )
-                            }
+                            None => (
+                                match &client.secret {
+                                    Some(secret) => Some(hash_client_secret(secret)?),
+                                    None => None,
+                                },
+                                sealed_now,
+                                None,
+                            ),
                         };
                         let new_client = NewOAuthClient {
                             client_id: client.client_id.clone(),
@@ -1290,6 +1374,13 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                                 links.push((sid, true));
                             }
                         }
+                    }
+                    if let Some(&sid) = oidc_scope_ids.get("service_account") {
+                        client_scope::reconcile_service_account_scope(
+                            &mut links,
+                            sid,
+                            uses_client_credentials(client),
+                        );
                     }
                     kc.set_client_scope_links(&client_id, &links).await?;
                 }
@@ -1621,6 +1712,8 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                                     prior_suspended_at,
                                     attributes_modified: false,
                                     prior_attributes: None,
+                                    not_before_modified: false,
+                                    prior_not_before: None,
                                     added_roles: Vec::new(),
                                     added_groups: Vec::new(),
                                     prior_consents: Vec::new(),
@@ -1667,6 +1760,8 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                         prior_suspended_at,
                         attributes_modified: false,
                         prior_attributes: None,
+                        not_before_modified: false,
+                        prior_not_before: None,
                         added_roles: Vec::new(),
                         added_groups: Vec::new(),
                         prior_consents: Vec::new(),
@@ -1699,6 +1794,28 @@ impl KeycloakImporter for DynamoKeycloakImporter {
                         })
                         .collect();
                     kc.set_user_attributes(org_id, created.user_id, &Value::Object(attrs))
+                        .await?;
+                }
+                // Absent leaves a clock from an earlier import. 0 clears it.
+                if let Some(clock) = user.not_before {
+                    let Some(seconds) = i32::try_from(clock).ok().filter(|seconds| *seconds >= 0)
+                    else {
+                        return Err(Error::bad_request(
+                            "notBefore: seconds since the epoch, or 0 for no limit",
+                        ));
+                    };
+                    if let Some(idx) = linked_idx {
+                        let prior_nb = self
+                            .table
+                            .get(super::keycloak::user_not_before_key(
+                                org_id,
+                                created.user_id,
+                            ))
+                            .await?;
+                        undo.linked_users[idx].prior_not_before = prior_nb;
+                        undo.linked_users[idx].not_before_modified = true;
+                    }
+                    kc.set_user_not_before(org_id, created.user_id, i64::from(seconds))
                         .await?;
                 }
                 let prior_role_ids: HashSet<Uuid> = if linked_idx.is_some()

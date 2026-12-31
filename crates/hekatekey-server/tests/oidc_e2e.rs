@@ -1406,7 +1406,7 @@ async fn userinfo_answers_bearer_requests_with_the_granted_claims() {
 
     // A client registered for signed UserInfo gets a JWT.
     let mut signed = web_client(REDIRECT);
-    signed["userinfo_signed_response_alg"] = json!("ES256");
+    signed["userinfo_signed_response_alg"] = json!("ML-DSA-65");
     let (signed_id, signed_secret) = register(&app, &user, signed).await;
     let request = Authorize::new(&signed_id, REDIRECT).set("scope", "openid profile phone address");
     let tokens = tokens_for(
@@ -1427,7 +1427,7 @@ async fn userinfo_answers_bearer_requests_with_the_granted_claims() {
     assert_eq!(response.headers()["content-type"], "application/jwt");
     let jwt = response.text().await.unwrap();
     let (header, _) = decode_jwt(&jwt);
-    assert_eq!(header["alg"], "ES256");
+    assert_eq!(header["alg"], "ML-DSA-65");
     let claims = verify_with_jwks(&app, &jwt).await;
     assert_eq!(claims["iss"], issuer(&app));
     assert_eq!(claims["aud"], signed_id.as_str());
@@ -2642,7 +2642,7 @@ async fn post_requests_default_scopes_long_values_and_per_client_id_token_algori
     // client without it gets no offline access.
     let mut no_refresh = web_client(REDIRECT);
     no_refresh["grant_types"] = json!(["authorization_code"]);
-    no_refresh["id_token_signed_response_alg"] = json!("ES256");
+    no_refresh["id_token_signed_response_alg"] = json!("ML-DSA-87");
     let (plain_id, plain_secret) = register(&app, &user, no_refresh).await;
     let request = Authorize::new(&plain_id, REDIRECT).set("scope", "openid offline_access");
     let code = code_for(&app, &browser, &user, &request).await;
@@ -2660,12 +2660,12 @@ async fn post_requests_default_scopes_long_values_and_per_client_id_token_algori
     assert!(tokens.get("refresh_token").is_none());
     let (header, _) = decode_jwt(tokens["id_token"].as_str().unwrap());
     assert_eq!(
-        header["alg"], "ES256",
+        header["alg"], "ML-DSA-87",
         "the client's registered ID token algorithm"
     );
-    // PS256 (RSASSA-PSS) has an RSA key of its own in the JWKS.
+    // ML-DSA-87 has its own key in the JWKS.
     let mut pss = web_client(REDIRECT);
-    pss["id_token_signed_response_alg"] = json!("PS256");
+    pss["id_token_signed_response_alg"] = json!("ML-DSA-87");
     let (pss_id, pss_secret) = register(&app, &user, pss).await;
     let request = Authorize::new(&pss_id, REDIRECT);
     let code = code_for(&app, &browser, &user, &request).await;
@@ -2681,7 +2681,7 @@ async fn post_requests_default_scopes_long_values_and_per_client_id_token_algori
     .await;
     let id_token = tokens["id_token"].as_str().unwrap();
     let (header, _) = decode_jwt(id_token);
-    assert_eq!(header["alg"], "PS256");
+    assert_eq!(header["alg"], "ML-DSA-87");
     verify_with_jwks(&app, id_token).await;
     let jwks: Value = reqwest::get(app.url("/.well-known/jwks.json"))
         .await
@@ -2697,7 +2697,7 @@ async fn post_requests_default_scopes_long_values_and_per_client_id_token_algori
         .unwrap();
     assert_eq!(
         (key["kty"].as_str(), key["alg"].as_str()),
-        (Some("RSA"), Some("PS256"))
+        (Some("AKP"), Some("ML-DSA-87"))
     );
     // Scope values are separated by single spaces; a tab is not a separator.
     let landing = browser

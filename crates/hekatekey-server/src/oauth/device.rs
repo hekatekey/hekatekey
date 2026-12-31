@@ -10,7 +10,9 @@
 //!   itself with `client_id`); `scope`, `resource` (RFC 8707) and
 //!   `authorization_details` (RFC 9396) are validated as at the
 //!   authorization endpoint. Answers `device_code`, `user_code`,
-//!   `verification_uri` (`{issuer}/device`), `verification_uri_complete`,
+//!   `verification_uri` (`{issuer}/device`, or the realm's
+//!   `shortVerificationUri` when that is https or http on a loopback host),
+//!   `verification_uri_complete`,
 //!   `expires_in` and `interval`.
 //! - `GET|POST /device` (§3.3, [`device_page`], [`device_submit`]) — the
 //!   hosted page where the user types the code (or confirms the one the
@@ -19,13 +21,18 @@
 //!   picker — ending on the consent page, which for a device always asks
 //!   (§5.4: remote phishing), shows the client, its domain, the code and a
 //!   warning, and never reuses an earlier consent. Approving or declining
-//!   ends on an outcome page; the device learns it by polling.
+//!   ends on an outcome page. A realm redirects to
+//!   `GET /realms/{realm}/device/status` ([`device_status`]); an organization
+//!   with no slug keeps the page inline. The device learns the decision by
+//!   polling.
 //! - `POST /oauth/token` with `grant_type=urn:ietf:params:oauth:grant-type:
 //!   device_code` (§3.4–3.5, [`device_code_grant`]) — `authorization_pending`
 //!   until the user decides, `slow_down` (and five more seconds of
 //!   interval) when polled too fast, `access_denied`, `expired_token`, and
 //!   once approved the tokens (DPoP- or certificate-bound when the client
-//!   requires it), exactly once.
+//!   requires it), exactly once. An S256 `code_challenge` from the device
+//!   authorization is checked then: a missing or wrong `code_verifier`
+//!   is `invalid_grant` and leaves the code. `plain` is refused.
 //!
 //! # Brute force (§5.1)
 //!
@@ -48,7 +55,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::authorization::validate_resource_indicator;
+use hekatekey_identity::authorization::{
+    is_valid_pkce_value, validate_resource_indicator, verify_pkce, PKCE_METHOD_S256,
+};
 use hekatekey_identity::client::is_valid_scope_name;
 use hekatekey_identity::device::{
     format_user_code, generate_device_code, generate_user_code, hash_device_code,
@@ -107,6 +116,60 @@ pub struct DeviceAuthorizationResponse {
     pub interval: i64,
 }
 
+/// The device's S256 challenge, or nothing when it sent none.
+/// `plain` and a malformed challenge are `invalid_request`.
+fn device_pkce(body: &[u8]) -> Result<(Option<String>, Option<String>), OAuthError> {
+    let params = Params::parse(body);
+    let challenge = params
+        .get("code_challenge")
+        .map_err(|_| OAuthError::invalid_request("`code_challenge` appears more than once"))?
+        .map(str::to_string);
+    let method = params
+        .get("code_challenge_method")
+        .map_err(|_| OAuthError::invalid_request("`code_challenge_method` appears more than once"))?
+        .map(str::to_string);
+    match (challenge.as_deref(), method.as_deref()) {
+        (None, Some(_)) => Err(OAuthError::invalid_request(
+            "code_challenge_method without code_challenge",
+        )),
+        (Some(_), Some(method)) if method != PKCE_METHOD_S256 => Err(OAuthError::invalid_request(
+            "code_challenge_method must be S256 (plain is not supported)",
+        )),
+        (Some(_), None) => Err(OAuthError::invalid_request(
+            "code_challenge_method is required (S256)",
+        )),
+        (Some(value), _) if !is_valid_pkce_value(value) => Err(OAuthError::invalid_request(
+            "code_challenge must be 43 to 128 unreserved characters",
+        )),
+        _ => Ok((challenge, method)),
+    }
+}
+
+/// A stored challenge needs its verifier. A verifier with no challenge is
+/// refused. Either failure leaves the device code for a later poll.
+fn check_device_pkce(stored: &DeviceRequest, verifier: Option<&str>) -> Result<(), OAuthError> {
+    match (&stored.code_challenge, verifier) {
+        (Some(challenge), Some(verifier)) => {
+            let method = stored.code_challenge_method.as_deref().unwrap_or_default();
+            if !verify_pkce(method, challenge, verifier) {
+                return Err(OAuthError::invalid_grant("code_verifier does not match"));
+            }
+        }
+        (Some(_), None) => {
+            return Err(OAuthError::invalid_grant(
+                "code_verifier is required (the authorization used PKCE)",
+            ))
+        }
+        (None, Some(_)) => {
+            return Err(OAuthError::invalid_grant(
+                "code_verifier was sent but the authorization used no PKCE",
+            ))
+        }
+        (None, None) => {}
+    }
+    Ok(())
+}
+
 fn not_enabled() -> OAuthError {
     OAuthError::new(
         StatusCode::NOT_FOUND,
@@ -118,8 +181,9 @@ fn not_enabled() -> OAuthError {
 /// Validate a requested `scope` for `client` the way the authorization
 /// endpoint does: OpenID Connect scopes (in a realm, the client's client
 /// scopes, the default ones added), and the API scopes the client
-/// registered (as far as the catalog still has them). `offline_access`
-/// is dropped unless it can yield a refresh token.
+/// registered (as far as the catalog still has them). Outside a realm,
+/// `offline_access` is dropped unless `openid` was asked. It is also
+/// dropped when it cannot yield a refresh token. A realm keeps it.
 pub(crate) async fn requested_scopes(
     state: &HekatekeyState,
     client: &OAuthClient,
@@ -148,16 +212,19 @@ pub(crate) async fn requested_scopes(
         }
         scopes.push(token.to_string());
     }
+    let mut from_realm = false;
     if let Some(found) = crate::keycloak::claims::requested_scopes(&client.client_id, &scopes, api)
         .await
         .map_err(|e| OAuthError::server("the client's scopes", e))?
     {
         scopes = found.map_err(|name| unavailable(&name))?;
+        from_realm = true;
     }
     scopes.sort();
     scopes.dedup();
-    let openid = scopes.iter().any(|s| s == "openid");
-    if !openid || !client.allows_grant(GRANT_REFRESH_TOKEN) {
+    // Same rule as the authorization endpoint.
+    let openid = scopes.iter().any(|scope| scope == "openid");
+    if (!from_realm && !openid) || !client.allows_grant(GRANT_REFRESH_TOKEN) {
         scopes.retain(|s| s != "offline_access");
     }
     Ok(scopes)
@@ -242,6 +309,76 @@ pub async fn device_authorization(
     }
 }
 
+/// The client's device lifespan and polling interval, when each is an
+/// integer inside the realm's bounds (60 to 3600 seconds, every 1 to 60).
+/// A longer code, or a poll every 0 seconds, is ignored: the realm's stays.
+async fn client_device_seconds(
+    client: &OAuthClient,
+) -> Result<(Option<i64>, Option<i64>), OAuthError> {
+    let Some(realm) = crate::keycloak::current() else {
+        return Ok((None, None));
+    };
+    let extras = realm
+        .keycloak()
+        .client_extras(&client.client_id)
+        .await
+        .map_err(|e| OAuthError::server("the client's device lifetimes", e))?;
+    let attr = |name: &str| {
+        extras
+            .as_ref()
+            .and_then(|extras| extras.pointer(&format!("/attributes/{name}")))
+            .and_then(Value::as_str)
+    };
+    Ok((
+        bounded_seconds(attr("oauth2.device.code.lifespan"), 60, 3600),
+        bounded_seconds(attr("oauth2.device.polling.interval"), 1, 60),
+    ))
+}
+
+/// The verification URI a device is shown. A realm attribute
+/// `shortVerificationUri` replaces `{issuer}/device` when it is https, or
+/// http on a loopback host, with no userinfo and no fragment. Blank is the
+/// issuer's page. A stored value that is not such a URL is not used.
+async fn realm_verification_uri(
+    state: &HekatekeyState,
+    org_id: Option<Uuid>,
+    default: String,
+) -> Result<String, OAuthError> {
+    let Some(org_id) = org_id else {
+        return Ok(default);
+    };
+    let Some(realm) = crate::keycloak::current() else {
+        return Ok(default);
+    };
+    if realm.org_id != org_id {
+        return Ok(default);
+    }
+    let document = state
+        .keycloak()
+        .realm_document(org_id)
+        .await
+        .map_err(|e| OAuthError::server("the realm verification URI", e))?;
+    let attributes = document.get("attributes").and_then(Value::as_object);
+    Ok(
+        hekatekey_identity::keycloak_realm::short_verification_uri(attributes)
+            .ok()
+            .flatten()
+            .unwrap_or(default),
+    )
+}
+
+/// `raw` as a whole integer from `min` to `max`, after trimming.
+/// Blank or anything else is none.
+fn bounded_seconds(raw: Option<&str>, min: i64, max: i64) -> Option<i64> {
+    let text = raw?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    text.parse::<i64>()
+        .ok()
+        .filter(|seconds| (min..=max).contains(seconds))
+}
+
 async fn authorize_device(
     state: &HekatekeyState,
     client_ctx: &ClientContext,
@@ -289,6 +426,26 @@ async fn authorize_device(
             "this client is not registered for the device_code grant",
         ));
     }
+    let (code_challenge, code_challenge_method) = device_pkce(body)?;
+    if code_challenge.is_none() {
+        let explicit_pkce = state
+            .keycloak()
+            .client_extras(&client.client_id)
+            .await
+            .map_err(|e| OAuthError::server("loading client attributes", e))?
+            .and_then(|extras| {
+                extras
+                    .pointer("/attributes/pkce.code.challenge.method")
+                    .and_then(Value::as_str)
+                    .map(|m| m == PKCE_METHOD_S256)
+            })
+            .unwrap_or(false);
+        if explicit_pkce {
+            return Err(OAuthError::invalid_request(
+                "code_challenge is required for this client (pkce.code.challenge.method=S256)",
+            ));
+        }
+    }
     let scopes = requested_scopes(state, client, request.scope.as_deref()).await?;
     let resources = requested_resources(state, client.org_id, &request.resource).await?;
     let authorization_details = match request.authorization_details.as_deref() {
@@ -302,14 +459,17 @@ async fn authorize_device(
             Some(Value::Array(entries))
         }
     };
-    // How long, and how often it may ask: its organization's.
+    // How long, and how often it may ask: the realm's, unless the client
+    // names an integer inside the same bounds.
     let grants = &settings_of(state, client.org_id)
         .await
         .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?
         .grants;
+    let (lifespan, polling) = client_device_seconds(client).await?;
     let device_code = generate_device_code();
-    let expires_at = Utc::now() + grants.device_code_ttl;
-    let interval = grants.device_interval;
+    let expires_at =
+        Utc::now() + lifespan.map_or(grants.device_code_ttl, chrono::Duration::seconds);
+    let interval = polling.unwrap_or(grants.device_interval);
     let mut user_code = String::new();
     let mut stored = false;
     for _ in 0..5 {
@@ -326,6 +486,8 @@ async fn authorize_device(
                     scopes: scopes.clone(),
                     resources: resources.clone(),
                     authorization_details: authorization_details.clone(),
+                    code_challenge: code_challenge.clone(),
+                    code_challenge_method: code_challenge_method.clone(),
                 },
                 interval_seconds: interval,
                 expires_at,
@@ -348,7 +510,8 @@ async fn authorize_device(
             "no free user code",
         ));
     }
-    let verification_uri = config.endpoint_url("/device");
+    let verification_uri =
+        realm_verification_uri(state, client.org_id, config.endpoint_url("/device")).await?;
     let shown = format_user_code(&user_code);
     let complete = super::append_query(&verification_uri, &[("user_code", &shown)]);
     let mut response = (
@@ -602,6 +765,8 @@ pub async fn device_submit(
         openid: authorization.request.scopes.iter().any(|s| s == "openid"),
         scopes: authorization.request.scopes.clone(),
         nonce: None,
+        // PKCE stays on the stored device authorization. This interaction
+        // only approves it; the token endpoint checks the verifier.
         code_challenge: None,
         code_challenge_method: None,
         prompt: Prompt {
@@ -632,6 +797,8 @@ pub async fn device_submit(
         kc_action: None,
         idp_hint: None,
         fapi_profile: crate::fapi::FapiProfile::None,
+        response_type_none: false,
+        additional_params: Default::default(),
     };
     let client =
         crate::clients::lookup_client_even_disabled(&state, &authorization.client_id).await;
@@ -745,7 +912,15 @@ pub(crate) async fn approve(
         .map_err(|e| crate::internal_error("approving a device", e))?;
     if !approved {
         let _ = state.sessions.revoke_session(session.session_id).await;
-        let response = outcome_page(state, Some(org_id), locale, "device", "expired", None).await;
+        let response = device_result(
+            state,
+            org_id,
+            locale,
+            "expired",
+            Some("expired_token"),
+            None,
+        )
+        .await;
         return Ok(Some(interaction::with_cookies(
             response,
             std::mem::take(&mut flow.cookies),
@@ -773,12 +948,12 @@ pub(crate) async fn approve(
             })),
     )
     .await;
-    let response = outcome_page(
+    let response = device_result(
         state,
-        Some(org_id),
+        org_id,
         locale,
-        "device",
         "approved",
+        None,
         Some(flow.client.display_name(Some(locale.tag())).to_string()),
     )
     .await;
@@ -824,14 +999,15 @@ pub(crate) async fn ended_without_approval(
             return crate::internal_error("reading a device authorization", e).into_response()
         }
     };
-    if let Err(e) = state
+    let recorded = match state
         .provider
         .device
         .deny(device_code_hash, Utc::now())
         .await
     {
-        return crate::internal_error("recording a declined device", e).into_response();
-    }
+        Ok(recorded) => recorded,
+        Err(e) => return crate::internal_error("recording a declined device", e).into_response(),
+    };
     login_hardening::record(
         state,
         client_ctx
@@ -843,7 +1019,107 @@ pub(crate) async fn ended_without_approval(
             })),
     )
     .await;
-    outcome_page(state, None, locale, "device", "denied", None).await
+    // Keycloak maps a denial of a code that is already gone to expired_token.
+    // Any other ending of this flow stays the denial page.
+    let (outcome, query) = if error == "access_denied" && !recorded {
+        ("expired", Some("expired_token"))
+    } else {
+        ("denied", Some("access_denied"))
+    };
+    let org_id = match authorization.as_ref() {
+        Some(found) => organization_of(state, &found.client_id).await,
+        None => None,
+    };
+    match org_id {
+        Some(org_id) => device_result(state, org_id, locale, outcome, query, None).await,
+        None => outcome_page(state, None, locale, "device", outcome, None).await,
+    }
+}
+
+/// The realm of `client_id`, when that client still belongs to one.
+async fn organization_of(state: &HekatekeyState, client_id: &str) -> Option<Uuid> {
+    crate::clients::lookup_client_even_disabled(state, client_id)
+        .await
+        .ok()
+        .and_then(|client| client.org_id)
+}
+
+/// A realm shows the decision at `/realms/{realm}/device/status`. An
+/// organization with no slug keeps the outcome on this response. The
+/// consent form is posted to the global issuer, so the realm name is the
+/// organization's slug when the request itself is not under `/realms`.
+async fn device_result(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    locale: Locale,
+    outcome: &str,
+    error: Option<&str>,
+    client_name: Option<String>,
+) -> Response {
+    if let Some(redirect) = realm_status(state, org_id, error).await {
+        return redirect;
+    }
+    outcome_page(state, Some(org_id), locale, "device", outcome, client_name).await
+}
+
+/// `303` to the realm status page, or `None` when `org_id` has no slug.
+async fn realm_status(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    error: Option<&str>,
+) -> Option<Response> {
+    let name = if let Some(realm) = crate::keycloak::current() {
+        realm.name
+    } else {
+        match state.storage.oidc.organization_slug(org_id).await {
+            Ok(Some(name)) if !name.is_empty() => name,
+            _ => return None,
+        }
+    };
+    if name.is_empty() {
+        return None;
+    }
+    let path = format!("/realms/{name}/device/status");
+    let location = match error {
+        Some(error) => super::append_query(&path, &[("error", error)]),
+        None => path,
+    };
+    Some(super::see_other(&location))
+}
+
+/// Keycloak's `DeviceEndpoint.status`. An empty error is success.
+fn status_outcome(error: Option<&str>) -> &'static str {
+    match error.map(str::trim).filter(|error| !error.is_empty()) {
+        None => "approved",
+        Some("access_denied") => "denied",
+        Some("expired_token") => "expired",
+        Some(_) => "failed",
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DeviceStatusQuery {
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// The page after a realm device verification. No session is required.
+pub(crate) async fn device_status(
+    State(state): State<HekatekeyState>,
+    headers: HeaderMap,
+    Query(query): Query<DeviceStatusQuery>,
+) -> Response {
+    let locale = render::locale_for(&headers, &[], None);
+    let org = crate::keycloak::current().map(|realm| realm.org_id);
+    outcome_page(
+        &state,
+        org,
+        locale,
+        "device",
+        status_outcome(query.error.as_deref()),
+        None,
+    )
+    .await
 }
 
 // ── the token endpoint ───────────────────────────────────────────────────
@@ -926,6 +1202,8 @@ pub(crate) async fn device_code_grant(
         }
         DeviceStatus::Approved => {}
     }
+    // Only an approved code is checked, and a mismatch does not spend it.
+    check_device_pkce(&authorization.request, request.code_verifier.as_deref())?;
     let grant = state
         .provider
         .device
@@ -961,6 +1239,7 @@ pub(crate) async fn device_code_grant(
             openid,
             offline_access: offline,
             authorization_details: grant.authorization_details,
+            additional_params: Default::default(),
             agent_id: None,
             push_auth_req_id: None,
         },

@@ -16,6 +16,18 @@
 //!   request.
 //! - `resource` / `audience` (repeatable), `scope`, `requested_token_type`
 //!   (`...:access_token`; `...:id-jag` is recognized and refused for now).
+//!   On a realm, `...:id_token` is issued for the holder's own access token:
+//!   the ID token is the `access_token` field, `token_type` is `N_A`, and
+//!   `issued_token_type` is the ID token type. `...:refresh_token` is issued
+//!   only when the client attribute
+//!   `standard.token.exchange.enableRefreshRequestedTokenType` is exactly
+//!   `SAME_SESSION`, `use.refresh.tokens` is on, and the subject is that
+//!   same client's live online session. The new refresh token is another
+//!   family of that session. It keeps the scopes, audiences and
+//!   authorization details of the token just issued, and the client
+//!   certificate when that token is bound to one. A later refresh that names
+//!   a subset of those scopes issues only that subset. Neither token
+//!   outlives the subject token.
 //!
 //! # What gets issued
 //!
@@ -23,9 +35,11 @@
 //! token: its scope a subset of the subject token's (and of the acting
 //! agent's ceiling), its audience a subset of the subject token's (a token
 //! for the deployment as a whole may be narrowed to any registered
-//! resource; one for a resource stays with that resource), its lifetime no
-//! longer than the subject token's. Which of three cases applies depends on
-//! who asks:
+//! resource; under a realm, `audience` may also name a client id the
+//! subject token already carries, which is Keycloak's standard token
+//! exchange, and that parameter does not add a client the token does not
+//! already name), its lifetime no longer than the subject token's. Which of
+//! three cases applies depends on who asks:
 //!
 //! - **Downscoping** — the token's own holder (the client it was issued to,
 //!   or, for a DPoP-bound token, whoever proves its key) narrows it. The
@@ -66,9 +80,12 @@
 //! lineage row: revoking the subject access token (RFC 7009) revokes every
 //! token exchanged from it, recursively, and a token exchanged from a user's
 //! token keeps that user's refresh family, so ending the sign-in ends them
-//! all.
+//! all. An ID token exchange records the issued ID token's `jti`, not the
+//! access token minted to decide its scope and expiry.
 
-use axum::http::HeaderMap;
+use std::collections::BTreeMap;
+
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::agent::Agent;
@@ -79,12 +96,13 @@ use hekatekey_identity::delegation::{
     NarrowingError, RequestedTokenType,
 };
 use hekatekey_identity::refresh::{
-    hash_refresh_token, is_family_live, looks_like_refresh_token, RefreshFamily,
+    family_absolute_expiry, generate_refresh_token, hash_refresh_token, is_family_live,
+    looks_like_refresh_token, next_idle_expiry, GrantContext, NewRefreshFamily, RefreshFamily,
 };
 use hekatekey_identity::role::Role;
 use hekatekey_identity::token::{
-    parse_scope_string, AccessTokenGrant, ActorClaim, Audience, MayAct, TokenSubjectKind,
-    FIRST_PARTY_CLIENT_ID,
+    parse_scope_string, AccessTokenClaims, AccessTokenGrant, ActorClaim, Audience, MayAct,
+    TokenSubjectKind, FIRST_PARTY_CLIENT_ID,
 };
 use hekatekey_resource::dpop::VerifiedProof;
 use hekatekey_resource::jose::{
@@ -96,10 +114,10 @@ use uuid::Uuid;
 
 use super::login_hardening::{record, ClientContext};
 use super::token_routes::{
-    audience_of, authenticate_token_client, issued_at, lifetimes_of, live_agent,
-    member_in_good_standing, member_standing, org_config, refresh_use, resolve_access_token,
-    role_scopes, token_type_of, AudienceRule, ClaimExtras, OAuthError, TokenClient, TokenConfig,
-    TokenRequest, TokenResponse,
+    audience_of, authenticate_token_client, client_not_before, issued_at, lifetimes_of, live_agent,
+    member_in_good_standing, member_standing, org_config, refresh_family_id, refresh_use,
+    resolve_access_token, role_scopes, token_type_of, user_not_before, AudienceRule, ClaimExtras,
+    OAuthError, TokenClient, TokenConfig, TokenRequest, TokenResponse,
 };
 use super::{HekatekeyState, Principal};
 use crate::keycloak::claims::{ClientScopes, RealmContext};
@@ -131,6 +149,9 @@ struct TokenFacts {
     /// The TLS client certificate it is bound to (RFC 8705).
     cnf_x5t: Option<String>,
     family_id: Option<Uuid>,
+    /// The user session, when `sid` on the subject token is that session
+    /// and the family lives in `grant_id`.
+    session_sid: Option<String>,
     /// Its `jti`, when it is an access token (lineage).
     jti: Option<Uuid>,
     exp: i64,
@@ -140,6 +161,14 @@ struct TokenFacts {
     authorization_details: Option<Value>,
     /// Whether this token (or one it was exchanged from) was downscoped.
     downscoped: bool,
+    /// When the user last authenticated, from the token or its grant.
+    auth_time: Option<i64>,
+    /// Authentication context class of that sign-in.
+    acr: Option<String>,
+    /// Authentication methods of that sign-in.
+    amr: Option<Vec<String>>,
+    /// Notes of the sign-in. They live on the refresh family, not the JWT.
+    notes: BTreeMap<String, String>,
 }
 
 fn invalid_subject(why: &str) -> OAuthError {
@@ -225,6 +254,15 @@ pub(crate) async fn grant(
         return Err(OAuthError::invalid_request(
             "issuing identity assertion grants (id-jag) is not supported yet",
         ));
+    }
+    // Outside a realm this stays the access-token exchange. Keycloak's
+    // refresh and ID-token requested types are realm token exchange.
+    if matches!(
+        requested_type,
+        RequestedTokenType::RefreshToken | RequestedTokenType::IdToken
+    ) && crate::keycloak::current().is_none()
+    {
+        return Err(refresh_type_unsupported());
     }
     let mut targets: Vec<String> = Vec::new();
     for resource in &request.resource {
@@ -351,6 +389,26 @@ pub(crate) async fn grant(
         }
     }
 
+    // A refresh token is another online family of this client's own live
+    // session. An ID token is only for that same holder. Checked before
+    // anything is minted.
+    if requested_type == RequestedTokenType::IdToken
+        && (!holder
+            || request.requested_actor.is_some()
+            || request.actor_token.is_some()
+            || subject.kind != TokenSubjectKind::User)
+    {
+        return Err(refresh_type_unsupported());
+    }
+    let same_session = if requested_type == RequestedTokenType::RefreshToken {
+        if !holder || request.requested_actor.is_some() || request.actor_token.is_some() {
+            return Err(refresh_type_unsupported());
+        }
+        Some(same_session_refresh(auth, &config, &client, &subject).await?)
+    } else {
+        None
+    };
+
     let acting_agent: Option<Agent> = match (actor_token_agent, agent_of(&client)) {
         (Some(agent), _) => Some(agent),
         (None, Some(agent)) if !holder => Some(agent.clone()),
@@ -437,7 +495,7 @@ pub(crate) async fn grant(
     let mut outcome = outcome;
     // What is handed to an agent is the agent's to present, not the client's.
     if client_x5t.is_some() && outcome.mode != "handoff" {
-        outcome.extras.cnf_x5t = client_x5t;
+        outcome.extras.cnf_x5t = client_x5t.clone();
     }
     // RFC 9396: the subject's authorization details, narrowed by the
     // request's when it sends any, and filtered to the issued audiences (§9.1).
@@ -463,28 +521,64 @@ pub(crate) async fn grant(
             .map(Value::Array)
     };
     outcome.extras.authorization_details = details.clone();
+    let access_alg = match &client {
+        TokenClient::OAuth { client, .. } => crate::fapi::access_token_algorithm(
+            client
+                .client
+                .metadata
+                .access_token_signed_response_alg
+                .as_deref(),
+            config.access_token_alg(),
+            config.settings.pqc_only,
+        ),
+        TokenClient::ApiKey(_) | TokenClient::Public => config.access_token_alg(),
+    };
     let (access_token, claims) = auth
         .tokens
         .mint_with_downscoped(
-            config.access_token_alg(),
+            access_alg,
             outcome.grant,
             outcome.extras,
             outcome.mode == "downscope" || subject.downscoped,
         )
         .await
         .map_err(|e| OAuthError::server("minting an access token", e))?;
-    let jti = Uuid::parse_str(&claims.jti).map_err(|e| OAuthError::server("jti", e))?;
-    let expires_at = claims
+    let access_jti = Uuid::parse_str(&claims.jti).map_err(|e| OAuthError::server("jti", e))?;
+    let access_expires = claims
         .expires_at()
         .ok_or_else(|| OAuthError::server("minting an access token", "bad exp"))?;
+    // Issue the ID token before lineage or the audit. A refusal writes
+    // neither, and the recorded jti is the issued ID token's, not this
+    // access token's.
+    let exchanged_id = if requested_type == RequestedTokenType::IdToken {
+        Some(issue_exchanged_id_token(auth, &config, &client, &subject, &claims).await?)
+    } else {
+        None
+    };
+    let (lineage_jti, lineage_exp, audit_jti, audit_aud, audit_bound) = match &exchanged_id {
+        Some(id) => (
+            id.jti,
+            id.expires_at,
+            id.jti.to_string(),
+            id.aud.clone(),
+            false,
+        ),
+        None => (
+            access_jti,
+            access_expires,
+            claims.jti.clone(),
+            serde_json::json!(claims.aud),
+            claims.cnf.is_some(),
+        ),
+    };
     auth.dpop
         .bindings()
         .record_lineage(
-            jti,
+            lineage_jti,
             claims.org_id,
             subject.jti,
             subject.family_id,
-            expires_at,
+            lineage_exp,
         )
         .await
         .map_err(|e| OAuthError::server("recording token lineage", e))?;
@@ -507,11 +601,11 @@ pub(crate) async fn grant(
             "subjectKind": subject.kind.as_str(),
             "clientId": client_id,
             "actors": actors,
-            "audience": claims.aud,
+            "audience": audit_aud,
             "scope": claims.scope,
-            "jti": claims.jti,
+            "jti": audit_jti,
             "parentJti": subject.jti,
-            "bound": claims.cnf.is_some(),
+            "bound": audit_bound,
         }));
     if subject.kind == TokenSubjectKind::User {
         event = event.target_user(subject.sub);
@@ -519,19 +613,421 @@ pub(crate) async fn grant(
     if let TokenClient::ApiKey(api_key) = &client {
         event = event.actor_client(api_key.client_id);
     }
+    let (refresh_token, issued_token_type) = if exchanged_id.is_some() {
+        (None, token_type::ID_TOKEN)
+    } else if let Some(same) = same_session {
+        let refresh = issue_same_session_refresh(
+            auth,
+            SameSessionRefreshInput {
+                config: &config,
+                client: &client,
+                same: &same,
+                issued: &claims,
+                authorization_details: details.as_ref(),
+                proof,
+                x5t: client_x5t.as_deref(),
+            },
+        )
+        .await?;
+        (Some(refresh), token_type::REFRESH_TOKEN)
+    } else {
+        (None, token_type::ACCESS_TOKEN)
+    };
+    // After the refresh family or the ID token exists, so a refusal does
+    // not record an exchange that the client never received.
     record(auth, event).await;
+    let (access_token, token_type, expires_in) = match exchanged_id {
+        Some(id) => (id.token, "N_A".to_string(), id.expires_in),
+        None => (
+            access_token,
+            token_type_of(&claims),
+            claims.exp - claims.iat,
+        ),
+    };
     Ok(crate::oauth::code_grant::token_response_with_details(
         TokenResponse {
             access_token,
-            token_type: token_type_of(&claims),
-            expires_in: claims.exp - claims.iat,
-            refresh_token: None,
+            token_type,
+            expires_in,
+            refresh_token,
             scope: claims.scope,
-            issued_token_type: Some(token_type::ACCESS_TOKEN.to_string()),
+            issued_token_type: Some(issued_token_type.to_string()),
             id_token: None,
         },
         details.as_ref(),
     ))
+}
+
+/// Why a refresh `requested_token_type` was refused. Same error as an
+/// unknown type: the client is not allowed to ask for one.
+fn refresh_type_unsupported() -> OAuthError {
+    OAuthError::invalid_request(
+        "requested_token_type must be urn:ietf:params:oauth:token-type:access_token",
+    )
+}
+
+struct ExchangedIdToken {
+    token: String,
+    expires_in: i64,
+    jti: Uuid,
+    expires_at: DateTime<Utc>,
+    aud: Value,
+}
+
+/// The ID token Keycloak returns for `requested_token_type` `...:id_token`.
+/// It takes the access token's expiry, so it does not outlive the subject,
+/// and it carries the scopes that access token was given.
+async fn issue_exchanged_id_token(
+    auth: &HekatekeyState,
+    config: &TokenConfig,
+    client: &TokenClient,
+    subject: &TokenFacts,
+    access: &AccessTokenClaims,
+) -> Result<ExchangedIdToken, OAuthError> {
+    if subject.downscoped
+        || subject.act.is_some()
+        || subject.may_act.is_some()
+        || !subject
+            .aud
+            .is_general(&config.audience(), subject.azp.as_deref())
+    {
+        return Err(OAuthError::invalid_grant(
+            "a downscoped, delegated, or audience-restricted token cannot be exchanged for an ID token",
+        ));
+    }
+    let TokenClient::OAuth {
+        client: authenticated,
+        ..
+    } = client
+    else {
+        return Err(refresh_type_unsupported());
+    };
+    let realm = crate::keycloak::current().ok_or_else(refresh_type_unsupported)?;
+    let oauth_client = &authenticated.client;
+    let source =
+        crate::keycloak::claims::Source::load(&realm, &oauth_client.client_id, Some(subject.sub))
+            .await
+            .map_err(|e| OAuthError::server("the client's scopes and the user", e))?;
+    let settings = auth
+        .org_settings(subject.org_id)
+        .await
+        .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?;
+    let subjects = auth
+        .oauth
+        .subject_resolver()
+        .await
+        .map_err(|e| OAuthError::server("subject identifiers", e))?;
+    let published = crate::keycloak::client_ids::published(&oauth_client.client_id)
+        .await
+        .map_err(|e| OAuthError::server("client lookup", e))?;
+    let alg =
+        crate::oauth::code_grant::id_token_algorithm(authenticated.profile, oauth_client, config);
+    let known_auth_time = access.auth_time.or(subject.auth_time);
+    let auth_time_at = known_auth_time.and_then(|stamp| DateTime::from_timestamp(stamp, 0));
+    // `IdTokenGrant.auth_time` cannot be absent. A placeholder is cleared
+    // below when the subject and its grant recorded none.
+    let auth_time = auth_time_at.unwrap_or_else(Utc::now);
+    let acr = access.acr.clone().or_else(|| subject.acr.clone());
+    let amr = access
+        .amr
+        .clone()
+        .or_else(|| subject.amr.clone())
+        .unwrap_or_default();
+    let jti = Uuid::new_v4();
+    let mut extra = Map::new();
+    extra.insert("org_id".into(), Value::String(subject.org_id.to_string()));
+    extra.insert("jti".into(), Value::String(jti.to_string()));
+    if let Some(family) = subject.family_id {
+        extra.insert(GRANT_ID_CLAIM.into(), Value::String(family.to_string()));
+    }
+    let mut id_claims = hekatekey_identity::oidc::IdTokenClaims::new(
+        hekatekey_identity::oidc::IdTokenGrant {
+            issuer: config.issuer.clone(),
+            subject: subjects.subject_for(oauth_client, subject.sub),
+            client_id: published,
+            auth_time,
+            nonce: None,
+            acr,
+            amr,
+            sid: access.sid.map(|id| id.to_string()),
+            access_token: None,
+            code: None,
+            alg,
+            ttl: settings.oauth.id_token_ttl,
+            extra,
+        },
+        Utc::now(),
+    );
+    if auth_time_at.is_none() {
+        id_claims.auth_time = None;
+    }
+    if id_claims.exp > access.exp {
+        id_claims.exp = access.exp;
+    }
+    if id_claims.exp <= id_claims.iat {
+        return Err(refresh_type_unsupported());
+    }
+    let names = issued_scope_names(access);
+    let sign_in = hekatekey_identity::protocol_mapper::SignIn {
+        auth_time: auth_time_at.map(|stamp| stamp.timestamp()),
+        acr: id_claims.acr.clone(),
+        amr: id_claims.amr.clone(),
+        session_id: access
+            .sid
+            .map(|id| id.to_string())
+            .or_else(|| subject.session_sid.clone()),
+        notes: subject.notes.clone(),
+        ..hekatekey_identity::protocol_mapper::SignIn::default()
+    };
+    crate::keycloak::claims::enrich_id_token(
+        &realm,
+        (
+            &source,
+            crate::keycloak::claims::Scopes {
+                requested: &names,
+                granted: Some(&names),
+                issued: Some(&names),
+            },
+        ),
+        access.role,
+        sign_in,
+        &|name| name == "auth_time" && oauth_client.requires_auth_time(),
+        &mut id_claims,
+        alg,
+    )
+    .await
+    .map_err(|e| OAuthError::server("the ID token's claims", e))?;
+    let token = auth
+        .tokens
+        .sign(
+            alg,
+            Some(hekatekey_identity::oidc::ID_TOKEN_TYP),
+            &id_claims,
+        )
+        .await
+        .map_err(|e| OAuthError::server("signing the ID token", e))?;
+    let issued_jti = id_claims
+        .extra
+        .get("jti")
+        .and_then(Value::as_str)
+        .and_then(|raw| Uuid::parse_str(raw).ok())
+        .ok_or_else(|| OAuthError::server("the ID token's jti", "missing"))?;
+    let expires_at = DateTime::from_timestamp(id_claims.exp, 0)
+        .ok_or_else(|| OAuthError::server("the ID token's exp", "bad exp"))?;
+    let aud = serde_json::to_value(&id_claims.aud)
+        .map_err(|e| OAuthError::server("the ID token's audience", e))?;
+    Ok(ExchangedIdToken {
+        token,
+        expires_in: id_claims.exp - id_claims.iat,
+        jti: issued_jti,
+        expires_at,
+        aud,
+    })
+}
+
+/// The live online session a refresh token may be added to.
+struct SameSessionRefresh {
+    org_id: Uuid,
+    user_id: Uuid,
+    session_id: Uuid,
+    remember_me: bool,
+    session_expires_at: chrono::DateTime<Utc>,
+    /// The sign-in's session facts (time, acr, nonce, sid). The scopes,
+    /// audiences and authorization details are replaced by the exchanged token.
+    context: Option<hekatekey_identity::refresh::GrantContext>,
+    subject_exp: i64,
+}
+
+const REFRESH_REQUESTED_ATTRIBUTE: &str = "standard.token.exchange.enableRefreshRequestedTokenType";
+
+/// `SAME_SESSION` is the only value Keycloak honors. Absent, `NO`, and any
+/// other spelling, including `true`, stay off.
+async fn refresh_requested_same_session(
+    client: &hekatekey_identity::oauth_client::OAuthClient,
+) -> Result<bool, OAuthError> {
+    let Some(realm) = crate::keycloak::current() else {
+        return Ok(false);
+    };
+    let extras = realm
+        .keycloak()
+        .client_extras(&client.client_id)
+        .await
+        .map_err(|e| OAuthError::server("the client's token exchange", e))?;
+    let value = extras
+        .as_ref()
+        .and_then(|extras| extras.pointer(&format!("/attributes/{REFRESH_REQUESTED_ATTRIBUTE}")))
+        .and_then(Value::as_str);
+    Ok(value == Some("SAME_SESSION"))
+}
+
+/// The subject's own online session, when this client may add a refresh
+/// token to it. Anything else is [`refresh_type_unsupported`] and creates
+/// no session.
+async fn same_session_refresh(
+    auth: &HekatekeyState,
+    config: &TokenConfig,
+    client: &TokenClient,
+    subject: &TokenFacts,
+) -> Result<SameSessionRefresh, OAuthError> {
+    let TokenClient::OAuth { client, .. } = client else {
+        return Err(refresh_type_unsupported());
+    };
+    if !refresh_requested_same_session(&client.client).await? {
+        return Err(refresh_type_unsupported());
+    }
+    if !client.client.metadata.issues_refresh_token() {
+        return Err(refresh_type_unsupported());
+    }
+    if subject.kind != TokenSubjectKind::User {
+        return Err(refresh_type_unsupported());
+    }
+    let Some(family_id) = subject.family_id else {
+        return Err(refresh_type_unsupported());
+    };
+    let status = auth
+        .tokens
+        .refresh_store()
+        .family_status(family_id)
+        .await
+        .map_err(|e| OAuthError::server("reading the session", e))?;
+    let Some(status) = status else {
+        return Err(refresh_type_unsupported());
+    };
+    if status.family.offline || status.family.client_id != client.client.client_id {
+        return Err(refresh_type_unsupported());
+    }
+    let Some(session) = status.session else {
+        return Err(refresh_type_unsupported());
+    };
+    if !session.is_active(&config.settings.sessions.rule(), Utc::now()) {
+        return Err(refresh_type_unsupported());
+    }
+    Ok(SameSessionRefresh {
+        org_id: status.family.org_id,
+        user_id: status.family.user_id,
+        session_id: status.family.session_id,
+        remember_me: session.remember_me,
+        session_expires_at: session.expires_at,
+        context: status.family.context,
+        subject_exp: subject.exp,
+    })
+}
+
+/// Scopes the exchanged access token carries: those in `scope`, and the
+/// client scopes that claim leaves out. A later refresh of this family
+/// reissues these, not the sign-in that the subject token was narrowed from.
+fn issued_scope_names(claims: &AccessTokenClaims) -> Vec<String> {
+    let mut names: Vec<String> = claims
+        .scope
+        .split_whitespace()
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect();
+    if let Some(extra) = claims
+        .extra
+        .get(hekatekey_identity::protocol_mapper::APPLIED_SCOPES)
+        .and_then(Value::as_array)
+    {
+        for name in extra.iter().filter_map(Value::as_str) {
+            if !names.iter().any(|have| have == name) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+struct SameSessionRefreshInput<'a> {
+    config: &'a TokenConfig,
+    client: &'a TokenClient,
+    same: &'a SameSessionRefresh,
+    issued: &'a AccessTokenClaims,
+    authorization_details: Option<&'a Value>,
+    proof: Option<&'a VerifiedProof>,
+    x5t: Option<&'a str>,
+}
+
+/// A new online refresh family on `same`'s session. Its absolute end is the
+/// session's, and never later than the subject token. Its grant is the
+/// exchanged token's, so a refresh cannot widen what this exchange narrowed.
+async fn issue_same_session_refresh(
+    auth: &HekatekeyState,
+    input: SameSessionRefreshInput<'_>,
+) -> Result<String, OAuthError> {
+    let SameSessionRefreshInput {
+        config,
+        client,
+        same,
+        issued,
+        authorization_details,
+        proof,
+        x5t,
+    } = input;
+    let TokenClient::OAuth { client, .. } = client else {
+        return Err(refresh_type_unsupported());
+    };
+    let now = Utc::now();
+    let policy = config
+        .settings
+        .sessions
+        .refresh(false, same.remember_me, &client.lifetimes);
+    let subject_end = chrono::DateTime::from_timestamp(same.subject_exp, 0).unwrap_or(now);
+    let absolute = family_absolute_expiry(now, policy, same.session_expires_at).min(subject_end);
+    if absolute <= now {
+        return Err(refresh_type_unsupported());
+    }
+    let refresh_token = generate_refresh_token();
+    let scopes = issued_scope_names(issued);
+    let mut context = same.context.clone().unwrap_or_default();
+    context.openid = scopes.iter().any(|scope| scope == "openid");
+    context.scopes = scopes.clone();
+    // Stops a refresh from applying default client scopes this exchange left out.
+    context.issued = Some(scopes.clone());
+    context.resources = match &issued.aud {
+        Audience::One(one) => vec![one.clone()],
+        Audience::Many(many) => many.clone(),
+    };
+    context.authorization_details = authorization_details.cloned();
+    context.downscoped = context.downscoped || issued.downscoped;
+    context.role_ceiling = match (context.role_ceiling, issued.role) {
+        (Some(existing), Some(cap)) => Some(existing.lesser(cap)),
+        (Some(existing), None) => Some(existing),
+        (None, Some(cap)) => Some(cap),
+        (None, None) => None,
+    };
+    let family = auth
+        .tokens
+        .refresh_store()
+        .create_family(
+            NewRefreshFamily {
+                org_id: same.org_id,
+                user_id: same.user_id,
+                session_id: same.session_id,
+                scopes: ScopeSet::from_stored(&scopes),
+                absolute_expires_at: absolute,
+                client_id: client.client.client_id.clone(),
+                offline: false,
+                context: Some(context),
+            },
+            &hash_refresh_token(&refresh_token),
+            next_idle_expiry(now, policy.idle_timeout, absolute),
+        )
+        .await
+        .map_err(|e| OAuthError::server("starting a token family", e))?;
+    if let Some(proof) = proof {
+        auth.dpop
+            .bindings()
+            .bind_family(family.family_id, &proof.jkt)
+            .await
+            .map_err(|e| OAuthError::server("binding a token family", e))?;
+    }
+    if let Some(x5t) = x5t {
+        super::token_routes::bind_refresh_family_to_certificate(auth, family.family_id, x5t)
+            .await?;
+    }
+    Ok(refresh_token)
 }
 
 struct Outcome {
@@ -606,6 +1102,33 @@ fn narrowing_base(config: &TokenConfig, subject: &TokenFacts) -> Audience {
     }
 }
 
+/// The audience [`narrow_audience`] sees.
+///
+/// A requested client id that the subject token already carries stays in
+/// the base, including `azp`, which [`narrowing_base`] sets aside when it is
+/// only there for Keycloak clients. A general token stays general: callers
+/// register a client id only when the subject token already names it, so
+/// generality does not mint an audience the token did not have.
+fn base_for(config: &TokenConfig, subject: &TokenFacts, requested: &[String]) -> Audience {
+    let base = narrowing_base(config, subject);
+    if base.is_only(&config.audience()) {
+        return base;
+    }
+    let mut many = match base {
+        Audience::One(one) => vec![one],
+        Audience::Many(many) => many,
+    };
+    for target in requested {
+        if subject.aud.contains(target) && !many.iter().any(|aud| aud == target) {
+            many.push(target.clone());
+        }
+    }
+    match many.len() {
+        1 => Audience::One(many.remove(0)),
+        _ => Audience::Many(many),
+    }
+}
+
 fn grant_for(
     config: &TokenConfig,
     subject: &TokenFacts,
@@ -625,9 +1148,9 @@ fn grant_for(
         family_id: subject.family_id,
         ttl,
         more_audiences: Vec::new(),
-        auth_time: None,
-        acr: None,
-        amr: None,
+        auth_time: subject.auth_time,
+        acr: subject.acr.clone(),
+        amr: subject.amr.clone(),
     }
 }
 
@@ -640,11 +1163,96 @@ fn realm_context(subject: &TokenFacts) -> RealmContext {
         roles,
         ..
     } = subject.client_scopes.clone();
-    RealmContext {
+    let mut context = RealmContext {
         roles,
         issued: Some(said.into_iter().chain(unsaid).collect()),
         ..RealmContext::default()
+    };
+    context.sign_in.session_id = subject.session_sid.clone();
+    context.sign_in.auth_time = subject.auth_time;
+    context.sign_in.acr = subject.acr.clone();
+    context.sign_in.amr = subject.amr.clone();
+    context.sign_in.notes = subject.notes.clone();
+    context
+}
+
+/// Keycloak's answer when `audience` does not name a client (HTTP 400, not
+/// the 401 of a failed client authentication).
+fn audience_not_a_client(description: &str) -> OAuthError {
+    OAuthError::new(StatusCode::BAD_REQUEST, "invalid_client", description)
+}
+
+/// Audiences for an exchange.
+///
+/// A `resource` is already an absolute URI and stays on the RFC 8693 path.
+/// Under a realm, any other `audience` is a Keycloak `clientId`
+/// (`AbstractTokenExchangeProvider.getTargetAudienceClients`): an unknown id
+/// is `invalid_client` ("Audience not found"), a disabled client is
+/// `invalid_client` ("Client disabled"), and an enabled client the subject
+/// token does not already name is `invalid_request` ("Requested audience not
+/// available"). The parameter restricts; it does not add an audience.
+async fn exchange_targets(
+    auth: &HekatekeyState,
+    org_id: Uuid,
+    subject_aud: &Audience,
+    targets: &[String],
+) -> Result<(Vec<String>, Vec<String>), OAuthError> {
+    let mut registered = crate::oauth::resources::registered_resources(auth, Some(org_id))
+        .await
+        .map_err(|e| OAuthError::server("listing resources", e.message()))?;
+    let mut resolved = Vec::with_capacity(targets.len());
+    let mut missing: Vec<String> = Vec::new();
+    let in_realm = crate::keycloak::current().is_some();
+    for target in targets {
+        let absolute = hekatekey_identity::delegation::is_absolute_uri_without_fragment(target);
+        if absolute || registered.iter().any(|resource| resource == target) {
+            resolved.push(target.clone());
+            continue;
+        }
+        if !in_realm {
+            resolved.push(target.clone());
+            continue;
+        }
+        // The caller names the Keycloak `clientId`. The store keeps
+        // Hekatekey's own id. The token's `aud` keeps the name the caller
+        // sent.
+        let internal = match auth.keycloak().hekatekey_client_id(org_id, target).await {
+            Ok(Some(internal)) => internal,
+            Ok(None) => target.clone(),
+            Err(error) => {
+                return Err(OAuthError::server("looking up an audience client", error));
+            }
+        };
+        match auth.oauth.store.get_in_org(org_id, &internal).await {
+            Ok(client) if !client.enabled => {
+                return Err(audience_not_a_client("Client disabled"));
+            }
+            Ok(_) => {
+                let audience = target.clone();
+                if subject_aud.contains(&audience) {
+                    if !registered.iter().any(|resource| resource == &audience) {
+                        registered.push(audience.clone());
+                    }
+                    resolved.push(audience);
+                } else {
+                    missing.push(audience);
+                }
+            }
+            Err(error) if error.is_not_found() => {
+                return Err(audience_not_a_client("Audience not found"));
+            }
+            Err(error) => {
+                return Err(OAuthError::server("looking up an audience client", error));
+            }
+        }
     }
+    if !missing.is_empty() {
+        return Err(OAuthError::invalid_request(format!(
+            "Requested audience not available: {}",
+            missing.join(", ")
+        )));
+    }
+    Ok((resolved, registered))
 }
 
 struct DelegationInput<'a> {
@@ -711,13 +1319,13 @@ async fn delegate(
     }
     let scopes = narrow_scopes(requested, &subject.scopes, &[&agent.allowed_scopes])
         .map_err(narrowing_error)?;
+    let (resolved, registered) =
+        exchange_targets(auth, subject.org_id, &subject.aud, targets).await?;
     let audiences = narrow_audience(
-        targets,
-        &narrowing_base(config, subject),
+        &resolved,
+        &base_for(config, subject, &resolved),
         &config.audience(),
-        &crate::oauth::resources::registered_resources(auth, Some(subject.org_id))
-            .await
-            .map_err(|e| OAuthError::server("listing resources", e.message()))?,
+        &registered,
     )
     .map_err(narrowing_error)?;
     refuse_other_resources(config, agent, &audiences)?;
@@ -796,13 +1404,13 @@ async fn downscope(
     }
     let refs: Vec<&ScopeSet> = ceilings.iter().collect();
     let scopes = narrow_scopes(requested, &subject.scopes, &refs).map_err(narrowing_error)?;
+    let (resolved, registered) =
+        exchange_targets(auth, subject.org_id, &subject.aud, targets).await?;
     let audiences = narrow_audience(
-        targets,
-        &narrowing_base(config, subject),
+        &resolved,
+        &base_for(config, subject, &resolved),
         &config.audience(),
-        &crate::oauth::resources::registered_resources(auth, Some(subject.org_id))
-            .await
-            .map_err(|e| OAuthError::server("listing resources", e.message()))?,
+        &registered,
     )
     .map_err(narrowing_error)?;
     if let Some(agent) = agent_of(client) {
@@ -917,21 +1525,26 @@ async fn impersonate(
     }
     let scopes =
         narrow_scopes(requested, &subject.scopes, &[&api_key.scopes]).map_err(narrowing_error)?;
+    let (resolved, registered) =
+        exchange_targets(auth, subject.org_id, &subject.aud, targets).await?;
     let audiences = narrow_audience(
-        targets,
-        &narrowing_base(config, subject),
+        &resolved,
+        &base_for(config, subject, &resolved),
         &config.audience(),
-        &crate::oauth::resources::registered_resources(auth, Some(subject.org_id))
-            .await
-            .map_err(|e| OAuthError::server("listing resources", e.message()))?,
+        &registered,
     )
     .map_err(narrowing_error)?;
     let ttl = ttl_within(config, client, subject, None)?;
+    let mut realm = realm_context(subject);
+    realm.sign_in.notes.insert(
+        hekatekey_identity::protocol_mapper::IMPERSONATOR_CLIENT.to_string(),
+        api_key.client_id.to_string(),
+    );
     Ok(Outcome {
         mode: "impersonation",
         grant: grant_for(config, subject, scopes, api_key.client_id.to_string(), ttl),
         extras: ClaimExtras {
-            realm: realm_context(subject),
+            realm,
             cnf_jkt: proof.map(|p| p.jkt.clone()),
             cnf_x5t: None,
             act: subject.act.clone(),
@@ -948,6 +1561,26 @@ async fn impersonate(
 
 /// The ID token claim naming the grant (the refresh family) it came from.
 pub(crate) const GRANT_ID_CLAIM: &str = "grant_id";
+
+/// Sign-in claims a refresh family recorded. Notes are not on the JWT.
+type RecordedSignIn = (
+    Option<i64>,
+    Option<String>,
+    Option<Vec<String>>,
+    BTreeMap<String, String>,
+);
+
+fn recorded_sign_in(context: Option<&GrantContext>) -> RecordedSignIn {
+    let Some(context) = context else {
+        return (None, None, None, BTreeMap::new());
+    };
+    (
+        context.auth_time.map(|stamp| stamp.timestamp()),
+        context.acr.clone(),
+        (!context.amr.is_empty()).then(|| context.amr.clone()),
+        context.notes.clone(),
+    )
+}
 
 async fn subject_facts(
     auth: &HekatekeyState,
@@ -991,9 +1624,29 @@ async fn access_token_facts(auth: &HekatekeyState, token: &str) -> Result<TokenF
     let client_scopes = ClientScopes::of_token(&claims).await.map_err(|_| ())?;
     // The member's role now, and no more than the token says.
     let role = role.and_then(|now| Some(now.lesser(client_scopes.role?)));
+    let sub = match &principal {
+        Principal::User { user_id, .. } => *user_id,
+        _ => claims.subject_uuid().ok_or(())?,
+    };
+    let family_id = refresh_family_id(&claims);
+    // A missing family, or a store error, does not reject the token. Notes
+    // exist only on the grant, so they stay empty when it cannot be read.
+    let recorded = match family_id {
+        Some(id) => auth
+            .tokens
+            .refresh_store()
+            .family_status(id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|status| status.family.context),
+        None => None,
+    };
+    let (recorded_auth_time, recorded_acr, recorded_amr, notes) =
+        recorded_sign_in(recorded.as_ref());
     Ok(TokenFacts {
         kind: claims.kind,
-        sub: claims.subject_uuid().ok_or(())?,
+        sub,
         org_id: claims.org_id,
         scopes,
         client_scopes,
@@ -1008,12 +1661,23 @@ async fn access_token_facts(auth: &HekatekeyState, token: &str) -> Result<TokenF
         may_act: claims.may_act.clone(),
         cnf_jkt: claims.bound_jkt().map(str::to_string),
         cnf_x5t: claims.bound_x5t().map(str::to_string),
-        family_id: claims.sid,
+        family_id,
+        session_sid: claims
+            .extra
+            .get(GRANT_ID_CLAIM)
+            .and_then(Value::as_str)
+            .is_some()
+            .then(|| claims.sid.map(|id| id.to_string()))
+            .flatten(),
         jti: Uuid::parse_str(&claims.jti).ok(),
         exp: claims.exp,
         role,
         authorization_details: claims.authorization_details.clone(),
         downscoped: claims.downscoped,
+        auth_time: claims.auth_time.or(recorded_auth_time),
+        acr: claims.acr.clone().or(recorded_acr),
+        amr: claims.amr.clone().or(recorded_amr),
+        notes,
     })
 }
 
@@ -1063,7 +1727,18 @@ async fn family_facts(
     let standing = member_standing(auth, family.org_id, family.user_id)
         .await
         .map_err(|_| OAuthError::server("checking membership", "membership check failed"))?;
-    if standing.is_stale(issued_at) {
+    let client_clock = client_not_before(auth, &family.client_id)
+        .await
+        .map_err(|e| OAuthError::server("checking access", e.message()))?;
+    let user_clock = user_not_before(auth, family.org_id, family.user_id)
+        .await
+        .map_err(|e| OAuthError::server("checking access", e.message()))?;
+    let issued = issued_at.timestamp();
+    let client_stale =
+        hekatekey_identity::keycloak_representation::client::issued_before(client_clock, issued);
+    let user_stale =
+        hekatekey_identity::keycloak_representation::client::issued_before(user_clock, issued);
+    if standing.is_stale(issued_at) || client_stale || user_stale {
         return Err(invalid_subject(
             "the token is older than its organization accepts",
         ));
@@ -1071,12 +1746,15 @@ async fn family_facts(
     let role = standing
         .role
         .ok_or_else(|| invalid_subject("the user is not a member in good standing"))?;
+    let context = family.context.as_ref();
+    let role = context
+        .and_then(|context| context.role_ceiling)
+        .map_or(role, |cap| role.lesser(cap));
     let mut scopes = family.scopes.intersect(
         &role_scopes(auth, family.org_id, role)
             .await
             .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?,
     );
-    let context = family.context.as_ref();
     let act = match context.and_then(|context| context.agent_id) {
         Some(agent_id) => {
             let agent = live_agent(auth, family.org_id, agent_id)
@@ -1107,6 +1785,7 @@ async fn family_facts(
         .await
         .map_err(|e| OAuthError::server("the client's scopes", e))?;
     let role = client_scopes.role;
+    let (auth_time, acr, amr, notes) = recorded_sign_in(context);
     Ok(TokenFacts {
         kind: TokenSubjectKind::User,
         sub: family.user_id,
@@ -1122,10 +1801,15 @@ async fn family_facts(
         cnf_jkt,
         cnf_x5t,
         family_id: Some(family.family_id),
+        session_sid: None,
         jti: None,
         exp,
         role,
-        downscoped: false,
+        downscoped: context.is_some_and(|context| context.downscoped),
+        auth_time,
+        acr,
+        amr,
+        notes,
     })
 }
 
@@ -1191,7 +1875,12 @@ async fn id_token_facts(
     let time = |name| claims.get(name).and_then(Value::as_i64).unwrap_or(0);
     let issued = issued_at(time("iat"));
     let expires = time("exp").min(judged.ends_at(&status.family).timestamp());
-    family_facts(auth, config, status.family, issued, expires).await
+    let mut facts = family_facts(auth, config, status.family, issued, expires).await?;
+    facts.session_sid = claims
+        .get("sid")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Ok(facts)
 }
 
 /// Verify a JWT this deployment signed that is NOT an access token (an ID

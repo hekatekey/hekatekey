@@ -387,6 +387,12 @@ impl TokenService {
             })
             .unwrap_or_default();
         let jwks = self.jwks().await?;
+        if audiences.is_empty() {
+            let mut options = config.verify_options();
+            options.skip_audience = true;
+            let claims = verify_access_token(token, &jwks, &options)?;
+            return with_hekatekey_client_id(claims).await;
+        }
         for audience in audiences {
             let mut options = config.verify_options();
             options.audience = audience;
@@ -526,8 +532,11 @@ pub(crate) async fn token_config(
         None => auth.global_settings().await?,
     };
     Ok(settings.issuer.as_deref().map(|issuer| {
+        // `Realm::load` already folded an accepted `frontendUrl` into
+        // `realm.issuer`. Recomputing from the deployment issuer would
+        // publish discovery and access tokens on a different host.
         let issuer = match &realm {
-            Some(realm) => realm.issuer_under(issuer),
+            Some(realm) => realm.issuer.clone(),
             None => issuer.to_string(),
         };
         TokenConfig::new(&issuer).with_settings(settings.tokens.clone())
@@ -637,6 +646,17 @@ fn is_api_scope(api: &ScopeSet, scope: &str) -> bool {
 /// from a request presenting that TLS client certificate (RFC 8705 §3),
 /// whatever the scheme — and a certificate never replaces a DPoP proof,
 /// nor a proof a certificate.
+pub(crate) async fn principal_of_any_audience(
+    auth: &HekatekeyState,
+    token: &str,
+    dpop: Option<(&str, &str, &HeaderMap)>,
+    certificate: &PresentedCertificate,
+) -> Result<ResolvedToken, ApiError> {
+    let resolved = resolve_access_token(auth, token, AudienceRule::Any).await?;
+    check_binding(auth, &resolved.claims, token, dpop, certificate).await?;
+    Ok(resolved)
+}
+
 pub(crate) async fn principal_from_presented_token(
     auth: &HekatekeyState,
     token: &str,
@@ -681,11 +701,27 @@ pub(crate) async fn client_from_realm_token(
 ) -> Result<ResolvedToken, ApiError> {
     let org_id = realm.org_id;
     let resolved = crate::keycloak::scoped(
-        realm,
-        resolve_access_token(auth, token, AudienceRule::Default),
+        realm.clone(),
+        resolve_access_token(auth, token, AudienceRule::Any),
     )
     .await?;
-    if resolved.claims.kind != TokenSubjectKind::Client || resolved.claims.org_id != org_id {
+    if resolved.claims.kind != TokenSubjectKind::Client
+        || resolved.claims.org_id != org_id
+        || resolved.claims.downscoped
+    {
+        return Err(ApiError::invalid_token());
+    }
+    let Some(config) = crate::keycloak::scoped(realm, token_config(auth, Some(org_id))).await?
+    else {
+        return Err(ApiError::invalid_token());
+    };
+    let aud = &resolved.claims.aud;
+    let azp = resolved
+        .claims
+        .extra
+        .get("azp")
+        .and_then(serde_json::Value::as_str);
+    if !aud.is_general(&config.audience(), azp) && !aud.contains("realm-management") {
         return Err(ApiError::invalid_token());
     }
     check_binding(auth, &resolved.claims, token, dpop, certificate).await?;
@@ -869,6 +905,48 @@ pub(crate) fn issued_at(iat: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(iat, 0).unwrap_or(DateTime::<Utc>::MIN_UTC)
 }
 
+/// The OAuth client's `notBefore`, in epoch seconds. `0` when the client
+/// has none, is not an OAuth client, or this deployment has no Keycloak
+/// store. The first-party session client is not an OAuth client.
+pub(crate) async fn client_not_before(
+    auth: &HekatekeyState,
+    client_id: &str,
+) -> Result<i64, ApiError> {
+    if !hekatekey_identity::oauth_client::looks_like_client_id(client_id) {
+        return Ok(0);
+    }
+    let Some(store) = auth.storage.keycloak.as_deref() else {
+        return Ok(0);
+    };
+    let stored = store
+        .client_extras(client_id)
+        .await
+        .map_err(|e| internal_error("reading a client's notBefore", e))?;
+    Ok(match stored {
+        Some(serde_json::Value::Object(map)) => {
+            hekatekey_identity::keycloak_representation::client::not_before_seconds(&map)
+        }
+        _ => 0,
+    })
+}
+
+/// A user's `notBefore`, in epoch seconds. `0` when they have none, or this
+/// deployment has no Keycloak store.
+pub(crate) async fn user_not_before(
+    auth: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<i64, ApiError> {
+    let Some(store) = auth.storage.keycloak.as_deref() else {
+        return Ok(0);
+    };
+    let stored = store
+        .user_not_before(org_id, &[user_id])
+        .await
+        .map_err(|e| internal_error("reading a user's notBefore", e))?;
+    Ok(stored.get(&user_id).copied().unwrap_or(0))
+}
+
 /// Whether a user may act in an organization, and with tokens from when.
 pub(crate) struct Standing {
     /// Their role, when they are an active, unsuspended member of an
@@ -995,6 +1073,56 @@ impl Live {
     }
 }
 
+/// `claims.sub` names `local`: it is that id, or the pairwise `sub` a mapper
+/// of the scopes this token was issued with writes for it.
+async fn subject_is_this_user(
+    auth: &HekatekeyState,
+    claims: &AccessTokenClaims,
+    local: Uuid,
+) -> Result<bool, ApiError> {
+    if claims.sub == local.to_string() {
+        return Ok(true);
+    }
+    let configuration = match auth
+        .keycloak()
+        .token_configuration(claims.org_id, &claims.client_id)
+        .await
+    {
+        Ok(configuration) => configuration,
+        Err(e) if e.is_not_found() => return Ok(false),
+        Err(e) => return Err(internal_error("token client configuration", e)),
+    };
+    let issued = crate::keycloak::claims::applied_scopes(claims);
+    let mut mappers: Vec<_> = configuration
+        .named(&issued)
+        .flat_map(|scope| scope.mappers.clone())
+        .collect();
+    mappers.extend(configuration.mappers);
+    let client = hekatekey_identity::protocol_mapper::TokenClient {
+        client_id: configuration.client_id,
+        redirect_uris: configuration.redirect_uris,
+        ..Default::default()
+    };
+    Ok(hekatekey_identity::protocol_mapper::accepts_pairwise_sub(
+        &mappers,
+        &client,
+        &local.to_string(),
+        &claims.sub,
+    ))
+}
+
+/// The refresh family of `claims`. A realm access token keeps it in
+/// `grant_id` and uses `sid` for the user session. Any other token still
+/// keeps the family in `sid`.
+pub(crate) fn refresh_family_id(claims: &AccessTokenClaims) -> Option<Uuid> {
+    claims
+        .extra
+        .get("grant_id")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .or(claims.sid)
+}
+
 pub(super) async fn live_principal(
     auth: &HekatekeyState,
     claims: &AccessTokenClaims,
@@ -1007,6 +1135,13 @@ pub(super) async fn live_principal(
         .is_denied(jti)
         .await
         .map_err(|e| internal_error("access token denylist", e))?
+    {
+        return Err(ApiError::invalid_token());
+    }
+    // The client's clock, beside the realm's (checked with the principal).
+    // The same second is accepted.
+    let client_clock = client_not_before(auth, &claims.client_id).await?;
+    if hekatekey_identity::keycloak_representation::client::issued_before(client_clock, claims.iat)
     {
         return Err(ApiError::invalid_token());
     }
@@ -1027,7 +1162,7 @@ pub(super) async fn live_principal(
     }
     match claims.kind {
         TokenSubjectKind::User => {
-            let family = match claims.sid {
+            let family = match refresh_family_id(claims) {
                 Some(family_id) => {
                     let status = service
                         .refresh
@@ -1039,7 +1174,22 @@ pub(super) async fn live_principal(
                     let live =
                         is_family_live(&status, &settings.tokens.sessions.rule(), Utc::now());
                     let family = status.family;
-                    if !live || family.org_id != claims.org_id || family.user_id != subject {
+                    if !live || family.org_id != claims.org_id {
+                        return Err(ApiError::invalid_token());
+                    }
+                    // `sub` is the user id, or the pairwise value this client's
+                    // mappers write for that id. A UUID that is neither is
+                    // another account.
+                    if !subject_is_this_user(auth, claims, family.user_id).await? {
+                        return Err(ApiError::invalid_token());
+                    }
+                    // The user's clock, beside the realm's and the client's.
+                    // The same second is accepted. Issuance itself does not
+                    // check it: a future clock still signs the user in.
+                    let user_clock = user_not_before(auth, family.org_id, family.user_id).await?;
+                    if hekatekey_identity::keycloak_representation::client::issued_before(
+                        user_clock, claims.iat,
+                    ) {
                         return Err(ApiError::invalid_token());
                     }
                     family
@@ -1059,7 +1209,7 @@ pub(super) async fn live_principal(
                     return Err(ApiError::invalid_token());
                 }
             }
-            let role = member_standing(auth, org_id, subject)
+            let role = member_standing(auth, org_id, family.user_id)
                 .await?
                 .role_for_token(issued_at(claims.iat))
                 .ok_or_else(ApiError::invalid_token)?;
@@ -1072,7 +1222,7 @@ pub(super) async fn live_principal(
                 is_partial: claims.downscoped
                     || !family.scopes.intersect(&role_allowed).is_subset_of(&scopes),
                 principal: Principal::User {
-                    user_id: subject,
+                    user_id: family.user_id,
                     org_id,
                     role,
                     session_id: family.session_id,

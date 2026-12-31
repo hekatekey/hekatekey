@@ -26,6 +26,10 @@ fn scim_user_key(org_id: Uuid, user_id: Uuid) -> Key {
     Key::new(org_pk(org_id), format!("SCIMUSER#{user_id}"))
 }
 
+pub(crate) fn user_not_before_key(org_id: Uuid, user_id: Uuid) -> Key {
+    Key::new(org_pk(org_id), format!("KC#USER_NOT_BEFORE#{user_id}"))
+}
+
 fn object_attributes(item: &Item) -> Result<Map<String, Value>, Error> {
     Ok(item
         .opt_json("attributes")?
@@ -107,6 +111,63 @@ impl DynamoKeycloakStore {
             }
         }
         Err(super::lost_race("Keycloak user attributes"))
+    }
+
+    pub async fn user_not_before(
+        &self,
+        org_id: Uuid,
+        user_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, i64>, Error> {
+        if user_ids.is_empty() || live(self.table.get(org_key(org_id)).await?)?.is_none() {
+            return Ok(HashMap::new());
+        }
+        let keys: Vec<_> = user_ids
+            .iter()
+            .map(|user_id| user_not_before_key(org_id, *user_id))
+            .collect();
+        let mut clocks = HashMap::new();
+        for item in self.table.get_many(&keys).await?.into_iter().flatten() {
+            clocks.insert(item.uuid("user_id")?, item.int("not_before")?);
+        }
+        Ok(clocks)
+    }
+
+    pub async fn set_user_not_before(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        not_before: i64,
+    ) -> Result<(), Error> {
+        let Some(seconds) = i32::try_from(not_before)
+            .ok()
+            .filter(|seconds| *seconds >= 0)
+        else {
+            return Err(Error::bad_request(
+                "notBefore: seconds since the epoch, or 0 for no limit",
+            ));
+        };
+        if live(self.table.get(member_key(org_id, user_id)).await?)?.is_none() {
+            return Err(Error::not_found("Membership", user_id.to_string()));
+        }
+        let key = user_not_before_key(org_id, user_id);
+        let mut tx = Tx::new();
+        let member = super::super::org::tie_to_member(&self.table, &mut tx, org_id, user_id);
+        if seconds == 0 {
+            tx.delete(&self.table, key, None);
+        } else {
+            let item = Item::new(key, "keycloak_user_not_before")
+                .with("org_id", org_id)
+                .with("user_id", user_id)
+                .with("not_before", i64::from(seconds));
+            tx.put(&self.table, item, None);
+        }
+        self.table.commit(tx).await.map_err(|e| {
+            if e.failed_at(member) {
+                Error::not_found("Membership", user_id.to_string())
+            } else {
+                e.unexpected("set a user's notBefore")
+            }
+        })
     }
 
     async fn subject_groups(
@@ -266,6 +327,7 @@ impl DynamoKeycloakStore {
     pub async fn role_claims(&self, org_id: Uuid, user_id: Uuid) -> Result<RoleClaims, Error> {
         let held = self.effective_roles(org_id, user_id).await?;
         let mut client_names = self.keycloak_client_ids(org_id).await?;
+        let enabled = self.enabled_client_ids(org_id).await?;
         let all = self.all_roles(org_id).await?;
         let has_saml_role = all.iter().any(|r| {
             held.contains(&r.role_id)
@@ -288,6 +350,9 @@ impl DynamoKeycloakStore {
             match role.client_id {
                 None => claims.realm.push(role.name),
                 Some(client_id) => {
+                    if !client_id.starts_with("saml:") && !enabled.contains(&client_id) {
+                        continue;
+                    }
                     let name = client_names.get(&client_id).unwrap_or(&client_id);
                     claims
                         .clients

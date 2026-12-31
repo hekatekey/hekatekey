@@ -418,7 +418,7 @@ async fn verify_client_secret(
 
 /// The label a client's secret is sealed under.
 pub(crate) fn secret_label(client_id: &str) -> String {
-    format!("oauth-client-secret:{client_id}")
+    hekatekey_identity::oauth_client::client_secret_seal_label(client_id)
 }
 
 /// Whether `client` is one of the realm the request came in under: its own, or
@@ -608,6 +608,20 @@ pub async fn authenticate(
                 .as_deref()
                 .or(credentials.basic.as_ref().map(|(_, s)| s.as_str()))
                 .unwrap_or_default();
+            if secret.is_empty() {
+                return Err(ClientAuthError::client(
+                    "client authentication failed",
+                    via_basic,
+                ));
+            }
+            // Keycloak returns before trying the rotated secret when the
+            // current one is expired.
+            if client.secret_expired(now) {
+                return Err(ClientAuthError::client(
+                    "the client secret has expired",
+                    via_basic,
+                ));
+            }
             let verified = verify_client_secret(
                 state,
                 &client.client_id,
@@ -616,17 +630,27 @@ pub async fn authenticate(
                 credentials.client_context.as_ref(),
             )
             .await?;
-            if !verified || secret.is_empty() {
-                return Err(ClientAuthError::client(
-                    "client authentication failed",
-                    via_basic,
-                ));
-            }
-            if client.secret_expired(now) {
-                return Err(ClientAuthError::client(
-                    "the client secret has expired",
-                    via_basic,
-                ));
+            if !verified {
+                let rotated = client.rotated_secret_hash(now).map(str::to_string);
+                let rotated_ok = match rotated {
+                    Some(hash) => {
+                        verify_client_secret(
+                            state,
+                            &client.client_id,
+                            Some(hash),
+                            secret,
+                            credentials.client_context.as_ref(),
+                        )
+                        .await?
+                    }
+                    None => false,
+                };
+                if !rotated_ok {
+                    return Err(ClientAuthError::client(
+                        "client authentication failed",
+                        via_basic,
+                    ));
+                }
             }
         }
         TokenEndpointAuthMethod::ClientSecretJwt | TokenEndpointAuthMethod::PrivateKeyJwt => {

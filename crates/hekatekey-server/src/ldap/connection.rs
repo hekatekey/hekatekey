@@ -152,11 +152,24 @@ impl Connection {
         let host = server.host.trim_end_matches('.').to_string();
         let name = ServerName::try_from(host)
             .map_err(|_| DirectoryError::Tls("the host name cannot be verified".into()))?;
-        let handshake = Box::pin(outbound.connector().connect(name, stream));
-        match tokio::time::timeout(timeout, handshake).await {
+        let connector = outbound.connector().clone();
+        struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+        impl<T> Drop for AbortOnDrop<T> {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        // Run the TLS handshake on a fresh task so deep caller stacks do not
+        // overflow a worker stack during ML-KEM-768 decapsulation in debug builds.
+        // Abort the spawned task if the timeout fires or this future is dropped.
+        let mut handshake = AbortOnDrop(tokio::spawn(async move {
+            connector.connect(name, stream).await
+        }));
+        match tokio::time::timeout(timeout, &mut handshake.0).await {
             Err(_) => Err(DirectoryError::Timeout),
-            Ok(Ok(tls)) => Ok(Box::new(tls)),
-            Ok(Err(e)) => Err(DirectoryError::Tls(e.to_string())),
+            Ok(Ok(Ok(tls))) => Ok(Box::new(tls)),
+            Ok(Ok(Err(e))) => Err(DirectoryError::Tls(e.to_string())),
+            Ok(Err(_)) => Err(DirectoryError::Tls("tls handshake task aborted".into())),
         }
     }
 

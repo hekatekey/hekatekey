@@ -1110,7 +1110,7 @@ async fn logout_confirms_frames_the_rps_and_returns() {
     assert!(chrome.has("#logged-out").await);
     chrome.shot("12-logged-out").await;
 
-    // "Stay signed in" keeps the session; an unverifiable request says so.
+    // A redirect with no client is refused. The browser stays signed in.
     id_token_for(&app, &chrome, &client_id, rp, &hits, &user).await;
     let query = form_urlencoded::Serializer::new(String::new())
         .append_pair("post_logout_redirect_uri", &bye)
@@ -1118,12 +1118,8 @@ async fn logout_confirms_frames_the_rps_and_returns() {
     chrome
         .goto(&format!("{}/oauth/logout?{query}", app.base))
         .await;
-    assert!(chrome.has("#logout-problem").await);
+    assert_eq!(chrome.text("#error").await, "invalid_request");
     chrome.shot("13-logout-unverified").await;
-    chrome.click("button#logout-cancel").await;
-    assert!(chrome.has(".ws-logout-cancelled").await);
-    assert!(chrome.text("h1").await.contains("still signed in"));
-    chrome.shot("14-logout-cancelled").await;
     chrome.close().await;
     db.cleanup().await;
 }

@@ -8,12 +8,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hekatekey_identity::jose::{JwsAlgorithm, JwsSigningKey};
+use hekatekey_identity::storage::SettingsScope;
 use hekatekey_server::outbound::{Outbound, OutboundConfig, ProxyMappings};
-use hekatekey_server::testing::oauth::now;
-use hekatekey_server::testing::oidc::{
-    decode_jwt, query_params, signup, Authorize, Browser, Landing, Page, PASSWORD,
+use hekatekey_server::testing::oauth::{
+    create_api_key, now, secret_of, ACCESS_TOKEN_TYPE, TOKEN_EXCHANGE,
 };
-use hekatekey_server::testing::realm::{world_on, world_reaching, World, REDIRECT};
+use hekatekey_server::testing::oidc::{
+    decode_jwt, query_params, signup, verify_with_jwks, Authorize, Browser, Landing, Page, PASSWORD,
+};
+use hekatekey_server::testing::realm::{world, world_on, world_reaching, World, REDIRECT};
 use hekatekey_server::testing::scim::{bearer, send, Resp};
 use hekatekey_server::testing::tls::{Route, TestHttps, TestProxy};
 use hekatekey_server::testing::{isolated_pool, serve, spawn_with_outbound};
@@ -1326,6 +1329,8 @@ async fn applications_read_the_tokens_a_provider_issued() {
     let Some(net) = Net::new("idp_tokens").await else {
         return;
     };
+    let cors = net.world.set_client(json!({ "webOrigins": ["+"] })).await;
+    assert_eq!(cors.status, 204, "{}", cors.text);
     let settings = json!({"storeTokens": true, "grantReadToken": true});
     net.create("generic_oidc", json!({ "settings": settings }))
         .await;
@@ -2028,4 +2033,202 @@ async fn a_sign_in_with_a_provider_asks_for_consent_again() {
     let page = browser.follow(page).await.page();
     assert!(page.has("button#consent-approve"), "{}", page.body);
     net.done().await;
+}
+
+fn session_note(name: &str, note: &str) -> Value {
+    json!({
+        "name": name,
+        "protocol": "openid-connect",
+        "protocolMapper": "oidc-usersessionmodel-note-mapper",
+        "config": {
+            "user.session.note": note,
+            "claim.name": note,
+            "jsonType.label": "String",
+            "access.token.claim": "true",
+            "id.token.claim": "true",
+            "userinfo.token.claim": "true",
+            "introspection.token.claim": "true",
+        }
+    })
+}
+
+async fn userinfo(app: &hekatekey_server::testing::App, token: &str) -> Value {
+    let answer =
+        send(bearer(token).get(app.url("/realms/acme/protocol/openid-connect/userinfo"))).await;
+    assert_eq!(answer.status, 200, "{}", answer.text);
+    answer.body
+}
+
+async fn introspect(
+    app: &hekatekey_server::testing::App,
+    client: (&str, &str),
+    token: &str,
+) -> Value {
+    let answer = send(
+        reqwest::Client::new()
+            .post(app.url("/realms/acme/protocol/openid-connect/token/introspect"))
+            .basic_auth(client.0, Some(client.1))
+            .form(&[("token", token)]),
+    )
+    .await;
+    assert_eq!(answer.status, 200, "{}", answer.text);
+    answer.body
+}
+
+/// A broker sign-in records `identity_provider` and `identity_provider_identity`
+/// on the browser session. A session-note mapper puts them on the access token,
+/// the ID token, UserInfo, introspection and a refresh. A password sign-in of
+/// the same client does not gain them. `FEDERATED_ACCESS_TOKEN` stays refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broker_sign_in_keeps_the_identity_provider_notes() {
+    let Some(net) = Net::new("idp_session_notes").await else {
+        return;
+    };
+    net.create("generic_oidc", json!({})).await;
+    let world = &net.world;
+    let models = format!("/clients/{}/protocol-mappers/models", world.client);
+    for (name, note) in [
+        ("provider", "identity_provider"),
+        ("upstream", "identity_provider_identity"),
+    ] {
+        let made = world
+            .admin(Method::POST, &models, session_note(name, note))
+            .await;
+        assert_eq!(made.status, 201, "{note}: {}", made.text);
+    }
+    let refused = world
+        .admin(
+            Method::POST,
+            &models,
+            session_note("federated", "FEDERATED_ACCESS_TOKEN"),
+        )
+        .await;
+    assert_eq!(refused.status, 400, "{}", refused.text);
+
+    let password = world.sign_in(&Browser::new(&world.app), "openid").await;
+    let owner = verify_with_jwks(&world.app, password["access_token"].as_str().unwrap()).await;
+    assert!(owner.get("identity_provider").is_none(), "{owner}");
+    assert!(owner.get("identity_provider_identity").is_none(), "{owner}");
+
+    let ada = json!({
+        "sub": "u-up",
+        "email": "ada-up@acme.test",
+        "email_verified": true,
+        "preferred_username": "upstream-ada",
+    });
+    let (browser, page) = net.with_claims(ada).await;
+    signed_in(&page);
+    let (landing, request) = world.authorize(&browser, "openid").await;
+    let tokens = world.redeem(&landing, &request).await;
+    let access_token = tokens["access_token"].as_str().unwrap();
+    let access = verify_with_jwks(&world.app, access_token).await;
+    let id = verify_with_jwks(&world.app, tokens["id_token"].as_str().unwrap()).await;
+    let info = userinfo(&world.app, access_token).await;
+    let seen = introspect(&world.app, ("web", "web-secret"), access_token).await;
+    for claims in [&access, &id, &info, &seen] {
+        assert_eq!(claims["identity_provider"], "up", "{claims}");
+        assert_eq!(
+            claims["identity_provider_identity"], "upstream-ada",
+            "{claims}"
+        );
+    }
+
+    let again = world.refresh(&tokens).await;
+    assert_eq!(again.status, 200, "{}", again.text);
+    let refreshed =
+        verify_with_jwks(&world.app, again.body["access_token"].as_str().unwrap()).await;
+    assert_eq!(refreshed["identity_provider"], "up");
+    assert_eq!(refreshed["identity_provider_identity"], "upstream-ada");
+    let refreshed_info = userinfo(&world.app, again.body["access_token"].as_str().unwrap()).await;
+    assert_eq!(refreshed_info["identity_provider"], "up");
+    net.done().await;
+}
+
+/// An allowed API-key impersonation records `IMPERSONATOR_CLIENT` (that key's
+/// id) on the access token and on introspection. It issues no ID token and no
+/// refresh token, and it does not invent an impersonating user.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_allowed_api_key_impersonation_names_its_client() {
+    let Some(world) = world("kc_impersonator_note").await else {
+        return;
+    };
+    let scopes = world
+        .admin(Method::GET, "/client-scopes", Value::Null)
+        .await;
+    assert_eq!(scopes.status, 200, "{}", scopes.text);
+    let profile = scopes
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|scope| scope["name"] == "profile")
+        .expect("profile");
+    let models = format!(
+        "/client-scopes/{}/protocol-mappers/models",
+        profile["id"].as_str().unwrap()
+    );
+    let made = world
+        .admin(
+            Method::POST,
+            &models,
+            session_note("impersonator", "IMPERSONATOR_CLIENT"),
+        )
+        .await;
+    assert_eq!(made.status, 201, "{}", made.text);
+
+    world
+        .app
+        .state
+        .storage()
+        .settings
+        .put(
+            SettingsScope::Organization(world.owner.org.parse().unwrap()),
+            &json!({ "allowImpersonation": true }),
+            None,
+        )
+        .await
+        .unwrap();
+    world.app.state.reload_settings().await.unwrap();
+
+    let (client_id, key) = create_api_key(&world.app, &world.owner.api, json!([])).await;
+    let secret = secret_of(&key);
+    let tokens = world.sign_in(&Browser::new(&world.app), "openid").await;
+    let subject = tokens["access_token"].as_str().unwrap().to_string();
+    let before = userinfo(&world.app, &subject).await;
+    assert!(before.get("IMPERSONATOR_CLIENT").is_none(), "{before}");
+
+    let exchanged = world
+        .token_as(
+            Some((&client_id, &secret)),
+            &[
+                ("grant_type", TOKEN_EXCHANGE),
+                ("subject_token", &subject),
+                ("subject_token_type", ACCESS_TOKEN_TYPE),
+            ],
+        )
+        .await;
+    assert_eq!(exchanged.status, 200, "{}", exchanged.text);
+    assert!(
+        exchanged.body.get("id_token").is_none(),
+        "{}",
+        exchanged.body
+    );
+    assert!(
+        exchanged.body.get("refresh_token").is_none(),
+        "{}",
+        exchanged.body
+    );
+    let access_token = exchanged.body["access_token"].as_str().unwrap();
+    let access = verify_with_jwks(&world.app, access_token).await;
+    assert_eq!(access["IMPERSONATOR_CLIENT"], client_id);
+    assert!(access.get("IMPERSONATOR_ID").is_none(), "{access}");
+    assert!(access.get("IMPERSONATOR_USERNAME").is_none(), "{access}");
+
+    let seen = introspect(&world.app, (&client_id, &secret), access_token).await;
+    assert_eq!(seen["active"], true);
+    assert_eq!(seen["IMPERSONATOR_CLIENT"], client_id);
+
+    let after = userinfo(&world.app, &subject).await;
+    assert!(after.get("IMPERSONATOR_CLIENT").is_none(), "{after}");
+    world.done().await;
 }

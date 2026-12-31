@@ -6,21 +6,22 @@
 //! Parameters (query for `GET`, form body for `POST`, §2): `id_token_hint`,
 //! `logout_hint`, `client_id`, `post_logout_redirect_uri`, `state`,
 //! `ui_locales`. Validation never refuses to let the user sign out; it
-//! decides whether the browser may be sent back to the RP afterwards:
+//! decides whether the browser may be sent back to the RP afterwards, and
+//! whether the request is refused outright, as Keycloak's `LogoutEndpoint`:
 //!
 //! - `id_token_hint` must be an ID token this issuer signed (signature
 //!   against the published keys, `iss`); an expired one is fine (§2). Its
-//!   `aud` (or `azp`) names the client. A hint that does not verify is
-//!   ignored and makes the request unverified (§4).
+//!   `aud` (or `azp`) names the client. A hint that does not verify is a
+//!   400, and the browser stays signed in (`LogoutEndpoint.java`).
 //! - `client_id`, with a hint, must be one of the hint's audiences (§2).
+//!   A different client is a 400. A disabled client is a 400.
 //! - `post_logout_redirect_uri` is honoured only when the client is known
 //!   (from the hint or `client_id`) and the URI exactly matches one it
-//!   registered (§2, §3). Otherwise the user is never redirected: they see
-//!   the signed-out page, told why (§4).
+//!   registered (§2, §3). A redirect with no client, or one that is not
+//!   registered, is a 400. A repeated parameter is a 400.
+//! - An unknown `client_id` with no hint still asks: confirming signs this
+//!   browser out and does not redirect.
 //! - `state` is echoed on the redirect, and only there.
-//!
-//! Any problem is shown on the pages; nothing about an unverified request
-//! is ever used to redirect (§4).
 //!
 //! # The confirmation
 //!
@@ -32,7 +33,12 @@
 //! browser's session and user (and a matching `logout_hint`, if any). The
 //! pending request is stored, bound to the browser (the `hekatekey_browser`
 //! cookie), with its own CSRF token, and single-use. A browser without a
-//! session has nothing to end and goes straight on.
+//! session ends the live session that valid hint names only on a realm
+//! logout, or on the native logout when skip confirmation is on: the token
+//! was issued once that session had started, the session belongs to this
+//! realm (or to the client, unless it is shared), and a `logout_hint`, if
+//! any, is that same user. Otherwise it continues and the session stays. A
+//! hint that names nothing goes straight on.
 //!
 //! A `POST` from an RP is cross-site, so it carries no `SameSite=Lax`
 //! cookie: the request is stored unbound and the browser is sent to
@@ -48,15 +54,19 @@
 //! and the back-channel worker is woken to notify every RP of the session
 //! that registered a `backchannel_logout_uri`. RPs with a
 //! `frontchannel_logout_uri` are signed out by the next page, which loads
-//! each in an iframe (with `iss` and `sid`) and then continues to the
-//! post-logout redirect URI, if any.
+//! each in an iframe (with `iss` and `sid`, unless that client set
+//! front-channel session required to false). When the client that started
+//! the logout has confirmation on, and no SAML provider is still waiting,
+//! that page shows a continue link and does not navigate on its own.
+//! Otherwise it continues to the post-logout redirect URI, or to the next
+//! SAML provider, when either exists.
 
 use axum::body::Bytes;
 use axum::extract::{Form, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
-use hekatekey_identity::admin::session_ref;
+use hekatekey_identity::admin::{find_by_ref, session_ref};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::authorization::constant_time_eq;
 use hekatekey_identity::logout::{frontchannel_logout_url, origin_of};
@@ -96,13 +106,19 @@ pub struct LogoutRequest {
     pub state: Option<String>,
     #[serde(default)]
     pub ui_locales: Vec<String>,
+    /// The page locale a `kc_locale` link selected. Set only when it was
+    /// exactly a supported locale and internationalization was on.
+    #[serde(default)]
+    pub locale: Option<String>,
     #[serde(default)]
     pub logout_hint: Option<String>,
-    /// `sid` and `sub` of a verified `id_token_hint`.
+    /// `sid`, `sub` and `iat` of a verified `id_token_hint`.
     #[serde(default)]
     pub hint_sid: Option<String>,
     #[serde(default)]
     pub hint_sub: Option<String>,
+    #[serde(default)]
+    pub hint_iat: Option<i64>,
     /// What was wrong with the request (a UI string key), shown to the
     /// user; the RP is then never redirected to.
     #[serde(default)]
@@ -166,6 +182,8 @@ pub(crate) async fn parse_request(
         .take(MAX_UI_LOCALES_COUNT)
         .map(str::to_string)
         .collect();
+    request.locale = render::selected_kc_locale(get("kc_locale").as_deref())
+        .map(|locale| locale.tag().to_string());
     request.state = get("state").filter(|v| v.len() <= 2048);
     request.logout_hint = get("logout_hint").filter(|v| v.len() <= 320);
 
@@ -183,6 +201,7 @@ pub(crate) async fn parse_request(
             Ok(claims) => {
                 request.hint_sub = Some(claims.sub);
                 request.hint_sid = claims.sid;
+                request.hint_iat = Some(claims.iat);
                 hint_audience = Some(claims.aud);
                 hint_azp = claims.azp;
             }
@@ -236,6 +255,10 @@ pub(crate) async fn parse_request(
                 } else {
                     Some(client)
                 }
+            }
+            Err(crate::clients::ClientLookupError::Disabled) => {
+                request.fail("logout.problem.client_disabled");
+                None
             }
             Err(_) => {
                 request.fail("logout.problem.unknown_client");
@@ -327,13 +350,17 @@ pub async fn logout_get(
         {
             return expired_page(&state, &headers, locale).await;
         }
-        return present(&state, &headers, &client_ctx, &config, request, Some(id)).await;
+        let chosen = request.locale.clone();
+        let response = present(&state, &headers, &client_ctx, &config, request, Some(id)).await;
+        return render::with_chosen_locale_cookie(&state, response, chosen.as_deref()).await;
     }
     let request = match parse_request(&state, &headers, &config, &params).await {
         Ok(request) => request,
         Err(response) => return response,
     };
-    present(&state, &headers, &client_ctx, &config, request, None).await
+    let chosen = request.locale.clone();
+    let response = present(&state, &headers, &client_ctx, &config, request, None).await;
+    render::with_chosen_locale_cookie(&state, response, chosen.as_deref()).await
 }
 
 /// The end-session endpoint, `POST` with a form body (§2). The request is
@@ -432,7 +459,21 @@ async fn hint_names_session(
                 state.oauth.subject_resolver().await,
             ) {
                 (Ok(client), Ok(subjects)) => {
-                    subjects.subject_for(&client, session.user_id) == *sub
+                    if subjects.subject_for(&client, session.user_id) == *sub {
+                        true
+                    } else {
+                        match crate::keycloak::current() {
+                            Some(realm) => crate::keycloak::claims::pairwise_hint_matches(
+                                &realm,
+                                &client.client_id,
+                                session.user_id,
+                                sub,
+                            )
+                            .await
+                            .unwrap_or(false),
+                            None => false,
+                        }
+                    }
                 }
                 _ => false,
             }
@@ -442,13 +483,186 @@ async fn hint_names_session(
     if !sub_matches {
         return false;
     }
+    logout_hint_matches(state, request, session.org_id, session.user_id).await
+}
+
+/// `logout_hint`, when present, names this session's user.
+async fn logout_hint_matches(
+    state: &HekatekeyState,
+    request: &LogoutRequest,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> bool {
     match &request.logout_hint {
         None => true,
-        // Who the hint signs in as, in the session's organization.
-        Some(hint) => sign_in_name::member_id(state, session.org_id, hint)
+        Some(hint) => sign_in_name::member_id(state, org_id, hint)
             .await
-            .is_ok_and(|member| member == Some(session.user_id)),
+            .is_ok_and(|member| member == Some(user_id)),
     }
+}
+
+/// The session is in the realm this logout is for, or, on the native
+/// logout, in the client's organization unless the client is shared.
+async fn session_is_in_this_logout(
+    state: &HekatekeyState,
+    request: &LogoutRequest,
+    org_id: Uuid,
+) -> bool {
+    if let Some(realm) = crate::keycloak::current() {
+        return org_id == realm.org_id;
+    }
+    let Some(client_id) = request.client_id.as_deref() else {
+        return false;
+    };
+    let Ok(client) = crate::clients::lookup_client(state, client_id, None).await else {
+        return false;
+    };
+    let shared = state
+        .provider
+        .oidc
+        .client_policy(&client.client_id)
+        .await
+        .is_ok_and(|policy| policy.all_organizations);
+    shared || client.org_id == Some(org_id)
+}
+
+/// Keycloak answers 400, and does not sign the browser out, for these.
+fn logout_is_refused(request: &LogoutRequest) -> bool {
+    matches!(
+        request.problem.as_deref(),
+        Some(
+            "logout.problem.invalid_request"
+                | "logout.problem.invalid_hint"
+                | "logout.problem.client_mismatch"
+                | "logout.problem.unverified_redirect"
+                | "logout.problem.unregistered_redirect"
+                | "logout.problem.client_disabled"
+        )
+    )
+}
+
+async fn refused_logout(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    locale: Locale,
+    key: Option<&str>,
+) -> Response {
+    render::error_page(
+        state,
+        headers,
+        None,
+        locale,
+        "invalid_request",
+        key.unwrap_or("logout.problem.invalid_request"),
+    )
+    .await
+}
+
+/// The session a verified hint names, when this browser has none of its own.
+enum NamedSession {
+    Absent,
+    /// The token was issued before that session started.
+    Stale,
+    Open(BrowserSession),
+}
+
+async fn session_named_by_hint(
+    state: &HekatekeyState,
+    request: &LogoutRequest,
+) -> Result<NamedSession, crate::ApiError> {
+    if request.problem.is_some() {
+        return Ok(NamedSession::Absent);
+    }
+    let (Some(sub), Some(sid)) = (request.hint_sub.as_deref(), request.hint_sid.as_deref()) else {
+        return Ok(NamedSession::Absent);
+    };
+    let Ok(sid) = Uuid::parse_str(sid) else {
+        return Ok(NamedSession::Absent);
+    };
+    let Some(user_id) = user_named_by_hint(state, request, sub).await? else {
+        return Ok(NamedSession::Absent);
+    };
+    let sessions = state
+        .sessions
+        .list_active_sessions_for_user(user_id)
+        .await
+        .map_err(|e| crate::internal_error("listing sessions", e))?;
+    let Some(session) = find_by_ref(&sessions, sid) else {
+        return Ok(NamedSession::Absent);
+    };
+    if !logout_hint_matches(state, request, session.org_id, session.user_id).await {
+        return Ok(NamedSession::Absent);
+    }
+    if !session_is_in_this_logout(state, request, session.org_id).await {
+        return Ok(NamedSession::Absent);
+    }
+    // Keycloak `checkTokenIssuedAt`: one second of slack, then 400.
+    if request
+        .hint_iat
+        .is_some_and(|iat| iat.saturating_add(1) < session.created_at.timestamp())
+    {
+        return Ok(NamedSession::Stale);
+    }
+    let session_id = session.session_id;
+    Ok(
+        match interaction::session_to_end(state, session_id).await? {
+            Some(session) => NamedSession::Open(session),
+            None => NamedSession::Absent,
+        },
+    )
+}
+
+/// The user `sub` names for this client. A public `sub` is the user id. A
+/// pairwise `sub` is compared with each member of the client's organization.
+async fn user_named_by_hint(
+    state: &HekatekeyState,
+    request: &LogoutRequest,
+    sub: &str,
+) -> Result<Option<Uuid>, crate::ApiError> {
+    let Some(client_id) = request.client_id.as_deref() else {
+        return Ok(None);
+    };
+    let client = match crate::clients::lookup_client(state, client_id, None).await {
+        Ok(client) => client,
+        Err(_) => return Ok(None),
+    };
+    let subjects = state
+        .oauth
+        .subject_resolver()
+        .await
+        .map_err(|e| crate::internal_error("subject identifiers", e))?;
+    if let Ok(user_id) = Uuid::parse_str(sub) {
+        if subjects.subject_for(&client, user_id) == sub {
+            return Ok(Some(user_id));
+        }
+    }
+    let Some(org_id) = client.org_id else {
+        return Ok(None);
+    };
+    let members = state
+        .orgs
+        .list_members(org_id)
+        .await
+        .map_err(|e| crate::internal_error("listing members", e))?;
+    for member in members {
+        if subjects.subject_for(&client, member.user_id) == sub {
+            return Ok(Some(member.user_id));
+        }
+        if let Some(realm) = crate::keycloak::current() {
+            let matches = crate::keycloak::claims::pairwise_hint_matches(
+                &realm,
+                &client.client_id,
+                member.user_id,
+                sub,
+            )
+            .await
+            .unwrap_or(false);
+            if matches {
+                return Ok(Some(member.user_id));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Show a validated request: straight on without a session (or when the
@@ -461,7 +675,7 @@ async fn present(
     request: LogoutRequest,
     stored: Option<Uuid>,
 ) -> Response {
-    let locale = render::locale_for(headers, &request.ui_locales, None);
+    let locale = render::locale_for(headers, &request.ui_locales, request.locale.as_deref());
     let settings = match state.global_settings().await {
         Ok(settings) => settings,
         Err(e) => return e.into_response(),
@@ -482,12 +696,56 @@ async fn present(
     };
     let mut request = request;
     let client = scoped_client_of(state, &mut request, browser.as_ref().map(|s| s.org_id)).await;
-    let Some(session) = browser else {
-        // Nothing to end.
-        return finish(state, config, &request, client.as_ref(), None, locale).await;
-    };
+    if logout_is_refused(&request) {
+        return refused_logout(state, headers, locale, request.problem.as_deref()).await;
+    }
+    // The same gate as a browser that already has a cookie: a realm logout,
+    // or the native logout when the operator turned confirmation off.
     let hint_is_enough = settings.logout.skip_confirmation_with_id_token_hint
         || crate::keycloak::current().is_some();
+    let Some(session) = browser else {
+        if !hint_is_enough {
+            return finish(state, config, &request, client.as_ref(), None, locale).await;
+        }
+        match session_named_by_hint(state, &request).await {
+            Err(error) => return error.into_response(),
+            Ok(NamedSession::Stale) => {
+                return refused_logout(
+                    state,
+                    headers,
+                    locale,
+                    Some("logout.problem.session_not_active"),
+                )
+                .await;
+            }
+            Ok(NamedSession::Open(session)) => {
+                let ended = match end_session(
+                    state,
+                    client_ctx,
+                    &session,
+                    request.client_id.as_deref(),
+                    settings.logout.revoke_offline_tokens,
+                )
+                .await
+                {
+                    Ok(ended) => ended,
+                    Err(error) => return error.into_response(),
+                };
+                return finish(
+                    state,
+                    config,
+                    &request,
+                    client.as_ref(),
+                    Some(ended),
+                    locale,
+                )
+                .await;
+            }
+            Ok(NamedSession::Absent) => {
+                return finish(state, config, &request, client.as_ref(), None, locale).await;
+            }
+        }
+    };
     if hint_is_enough && hint_names_session(state, &request, &session).await {
         let ended = end_session(
             state,
@@ -672,7 +930,7 @@ pub async fn logout_confirm(
         Ok(false) => return expired_page(&state, &headers, fallback_locale).await,
         Err(e) => return crate::internal_error("completing a logout request", e).into_response(),
     }
-    let locale = render::locale_for(&headers, &request.ui_locales, None);
+    let locale = render::locale_for(&headers, &request.ui_locales, request.locale.as_deref());
     let browser = match interaction::browser_session_to_end(&state, &headers).await {
         Ok(browser) => browser,
         Err(e) => return e.into_response(),
@@ -847,7 +1105,15 @@ pub(crate) async fn frontchannel_urls(
             continue;
         };
         if let Some(uri) = &rp.metadata.frontchannel_logout_uri {
-            urls.push(frontchannel_logout_url(uri, &config.issuer, &sid));
+            // Keycloak adds iss and sid together, and only when the client
+            // requires the session. False omits both (§2: both or neither).
+            // Absent or true keeps them.
+            let url = if rp.metadata.frontchannel_logout_session_required == Some(false) {
+                uri.clone()
+            } else {
+                frontchannel_logout_url(uri, &config.issuer, &sid)
+            };
+            urls.push(url);
         }
     }
     urls
@@ -861,7 +1127,11 @@ pub(crate) async fn signed_out(
 ) -> Result<Response, crate::ApiError> {
     let mut request = request.clone();
     let client = scoped_client_of(state, &mut request, Some(org_id)).await;
-    let locale = render::locale_for(&HeaderMap::new(), &request.ui_locales, None);
+    let locale = render::locale_for(
+        &HeaderMap::new(),
+        &request.ui_locales,
+        request.locale.as_deref(),
+    );
     Ok(last_page(state, &request, client.as_ref(), Some(org_id), locale).await)
 }
 
@@ -907,6 +1177,7 @@ async fn finish(
             Ok(next) => {
                 let origins: Vec<String> = frames.iter().filter_map(|f| origin_of(f)).collect();
                 let problem = problem_text(state, org, locale, request.problem.as_deref()).await;
+                let frontchannel = json!({ "frames": frames, "continue": next });
                 render::render_frontchannel_page(
                     state,
                     org,
@@ -915,7 +1186,7 @@ async fn finish(
                         "cancelled": false,
                         "problem": problem,
                         "client": client.map(|c| crate::oauth::pages::client_context(c, locale)),
-                        "frontchannel": { "frames": frames, "continue": next },
+                        "frontchannel": frontchannel,
                     }),
                     &origins,
                 )
@@ -944,8 +1215,14 @@ async fn last_page(
     org: Option<Uuid>,
     locale: Locale,
 ) -> Response {
-    if let Some(target) = request.redirect_target() {
-        return crate::oauth::see_other(&target);
+    // Keycloak shows the signed-out page, with the post-logout URI as a
+    // continue link, when the client asks for confirmation. The session is
+    // already ended. The page does not navigate on its own.
+    let confirm =
+        client.is_some_and(|client| client.metadata.logout_confirmation_enabled == Some(true));
+    let target = request.redirect_target();
+    if let Some(target) = target.as_deref().filter(|_| !confirm) {
+        return crate::oauth::see_other(target);
     }
     let problem = problem_text(state, org, locale, request.problem.as_deref()).await;
     render::render_page(
@@ -956,6 +1233,7 @@ async fn last_page(
         json!({
             "cancelled": false,
             "problem": problem,
+            "continue": target.filter(|_| confirm),
             "client": client.map(|c| crate::oauth::pages::client_context(c, locale)),
         }),
         StatusCode::OK,

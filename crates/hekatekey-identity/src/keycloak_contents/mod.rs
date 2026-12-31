@@ -515,13 +515,18 @@ impl Reader<'_> {
         if !has_any {
             return;
         }
+        let amr_aliases = not_supported::amr_config_aliases(self.body, &self.stock);
         match keycloak_auth_flows::plan_imported_flows(
             self.rules.realm,
             self.body,
-            |_alias, flow| self.stock.is_stock_item(keycloak_auth_flows::FIELD, flow),
-            |_alias, cfg| {
+            |_alias, flow| {
+                self.stock.is_stock_item(keycloak_auth_flows::FIELD, flow)
+                    || self.stock.flow_is_stock_plus_amr(flow, &amr_aliases)
+            },
+            |alias, cfg| {
                 self.stock
                     .is_stock_item(keycloak_auth_flows::CONFIG_FIELD, cfg)
+                    || amr_aliases.contains(alias)
             },
         ) {
             Ok(imported) => {
@@ -948,8 +953,7 @@ impl Reader<'_> {
             (authz.enabled == Some(true)).then(|| authz.settings.unwrap_or_else(|| json!({})));
         self.client_fields(subject, id, &body_copy, authorization.is_some());
         if !client::is_valid_client_id(id) {
-            let message = "clientId: 1 to 255 characters of letters, digits and - . _ ~ :";
-            return self.refused.invalid(subject, message);
+            return self.refused.invalid(subject, client::CLIENT_ID_REFUSAL);
         }
         let parts = match client::create(&body_copy, ClientParts::new(self.rules.fapi)) {
             Ok(parts) => parts,

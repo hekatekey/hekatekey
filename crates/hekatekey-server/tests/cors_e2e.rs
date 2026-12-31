@@ -337,7 +337,9 @@ async fn the_account_api_answers_the_origins_of_the_tokens_client() {
     };
     let app = spawn(&db, json!({})).await;
     let (owner, _) = acme(&app).await;
+    make_operator(&app, &owner).await;
     let (client_id, secret) = register(&app, &owner, web_client(REDIRECT)).await;
+    set_policy(&app, &owner, &client_id, json!({ "webOrigins": ["+"] })).await;
 
     for path in ["/realms/acme/account", "/realms/acme/account/sessions"] {
         let headers = preflight(&app, path, APP, "DELETE").await;

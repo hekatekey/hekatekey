@@ -929,8 +929,10 @@ async fn pqc_only_enforces_ml_dsa_across_jar_assertions_dpop_exchange_and_id_tok
     )
     .await;
     assert!(
-        es_logout.text.contains("id=\"logout-problem\""),
-        "ES256 id_token_hint must trigger logout-problem in pqcOnly mode: status={} body={}",
+        es_logout.status == 400
+            && (es_logout.text.contains("invalid_request")
+                || es_logout.text.contains("id=\"logout-problem\"")),
+        "ES256 id_token_hint must be rejected on /oauth/logout in pqcOnly mode: status={} body={}",
         es_logout.status,
         es_logout.text
     );
@@ -942,7 +944,9 @@ async fn pqc_only_enforces_ml_dsa_across_jar_assertions_dpop_exchange_and_id_tok
     )
     .await;
     assert!(
-        !ml_logout.text.contains("id=\"logout-problem\""),
+        ml_logout.status == 200
+            && !ml_logout.text.contains("id=\"logout-problem\"")
+            && !ml_logout.text.contains("invalid_request"),
         "ML-DSA-65 id_token_hint must be accepted on /oauth/logout: status={} body={}",
         ml_logout.status,
         ml_logout.text

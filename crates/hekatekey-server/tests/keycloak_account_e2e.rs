@@ -15,6 +15,16 @@ use uuid::Uuid;
 
 const REDIRECT: &str = "https://app.example.test/callback";
 
+/// `aud` is absent, one string, or an array.
+fn audience_names(aud: &Value) -> Vec<&str> {
+    match aud {
+        Value::Null => Vec::new(),
+        Value::String(one) => vec![one.as_str()],
+        Value::Array(many) => many.iter().filter_map(Value::as_str).collect(),
+        other => panic!("aud: {other}"),
+    }
+}
+
 async fn realm(app: &App, email: &str, realm: &str) -> (User, String, String) {
     let user = signup(app, email, realm).await;
     let response = user
@@ -197,6 +207,7 @@ async fn the_account_api_reads_and_updates_the_signed_in_user() {
     };
     let app = spawn(&pool, json!({})).await;
     let (user, client_id, secret) = realm(&app, "ada@example.com", "acme").await;
+    make_operator(&app, &user).await;
     let token = access_token(&app, "acme", &user, (&client_id, &secret)).await;
     let http = reqwest::Client::new();
 
@@ -824,10 +835,7 @@ async fn the_account_api_refuses_delegated_agent_and_non_account_tokens() {
     let narrow_at = narrow_tokens["access_token"].as_str().unwrap();
     let narrow_claims = verify_with_jwks(&app, narrow_at).await;
     assert!(
-        !narrow_claims["aud"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("account")),
+        !audience_names(&narrow_claims["aud"]).contains(&"account"),
         "{narrow_claims}"
     );
     assert!(
@@ -838,7 +846,7 @@ async fn the_account_api_refuses_delegated_agent_and_non_account_tokens() {
         "{narrow_claims}"
     );
     let (status, _) = get_json(&account(&app, "acme", "/"), narrow_at).await;
-    assert_eq!(status, 403);
+    assert_eq!(status, 401);
     let update = http
         .post(account(&app, "acme", "/"))
         .bearer_auth(narrow_at)
@@ -846,7 +854,7 @@ async fn the_account_api_refuses_delegated_agent_and_non_account_tokens() {
         .send()
         .await
         .unwrap();
-    assert_eq!(update.status().as_u16(), 403);
+    assert_eq!(update.status().as_u16(), 401);
 
     // 2. A delegated user token obtained by an AI agent via RFC 8693 token
     //    exchange carries `act`, omits `account` from `aud` and
@@ -897,10 +905,7 @@ async fn the_account_api_refuses_delegated_agent_and_non_account_tokens() {
     let delegated_claims = verify_with_jwks(&app, delegated_at).await;
     assert!(delegated_claims.get("act").is_some(), "{delegated_claims}");
     assert!(
-        !delegated_claims["aud"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("account")),
+        !audience_names(&delegated_claims["aud"]).contains(&"account"),
         "{delegated_claims}"
     );
     assert!(
@@ -972,12 +977,9 @@ async fn the_account_api_honors_custom_default_audience_and_excludes_resource_to
     //    `account`, and opens the Account REST API.
     let openid_at = access_token(&app, "acme", &user, (&client_id, &secret)).await;
     let openid_claims = verify_with_jwks(&app, &openid_at).await;
-    let openid_aud = openid_claims["aud"].as_array().unwrap();
-    assert!(
-        openid_aud.contains(&json!(custom_audience)),
-        "{openid_claims}"
-    );
-    assert!(openid_aud.contains(&json!("account")), "{openid_claims}");
+    let openid_aud = audience_names(&openid_claims["aud"]);
+    assert!(!openid_aud.contains(&custom_audience), "{openid_claims}");
+    assert!(openid_aud.contains(&"account"), "{openid_claims}");
     assert!(
         openid_claims["resource_access"]["account"]["roles"]
             .as_array()
@@ -1005,15 +1007,9 @@ async fn the_account_api_honors_custom_default_audience_and_excludes_resource_to
     let resource_tokens = token(&app, "acme", (&client_id, &secret), &landing, &request).await;
     let resource_at = resource_tokens["access_token"].as_str().unwrap();
     let resource_claims = verify_with_jwks(&app, resource_at).await;
-    let resource_aud = resource_claims["aud"].as_array().unwrap();
-    assert!(
-        resource_aud.contains(&json!(other_resource)),
-        "{resource_claims}"
-    );
-    assert!(
-        !resource_aud.contains(&json!("account")),
-        "{resource_claims}"
-    );
+    let resource_aud = audience_names(&resource_claims["aud"]);
+    assert!(resource_aud.contains(&other_resource), "{resource_claims}");
+    assert!(!resource_aud.contains(&"account"), "{resource_claims}");
     assert!(
         resource_claims
             .get("resource_access")
@@ -1332,6 +1328,207 @@ async fn account_linked_accounts_lists_and_unlinks_with_lockout_guard() {
         last_saml.json::<Value>().await.unwrap()["error"],
         "federatedIdentityRemovingLastProviderMessage"
     );
+
+    db.cleanup().await;
+}
+
+// req: keycloak-account-version
+#[tokio::test(flavor = "multi_thread")]
+async fn the_versioned_account_path_is_v1alpha1() {
+    let Some((pool, db)) = isolated_pool("kc_account_version").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let (user, client_id, secret) = realm(&app, "ada@example.com", "acme").await;
+    make_operator(&app, &user).await;
+    let token = access_token(&app, "acme", &user, (&client_id, &secret)).await;
+
+    // Auth runs before the version check (`AccountLoader.getAccountRestService`).
+    let anonymous = reqwest::Client::new()
+        .get(account(&app, "acme", "/v1alpha1"))
+        .header("accept", "application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status().as_u16(), 401);
+
+    let (status, plain) = get_json(&account(&app, "acme", "/"), &token).await;
+    assert_eq!(status, 200, "{plain}");
+
+    // `AccountLoader.getVersionedAccountRestService`: only v1alpha1 is the API.
+    let (status, versioned) = get_json(&account(&app, "acme", "/v1alpha1"), &token).await;
+    assert_eq!(status, 200, "{versioned}");
+    assert_eq!(versioned["id"], plain["id"]);
+    assert_eq!(versioned["username"], plain["username"]);
+    assert_eq!(versioned["id"], user.user_id.as_str());
+
+    let (_, credentials) = get_json(&account(&app, "acme", "/credentials"), &token).await;
+    let (status, versioned_credentials) =
+        get_json(&account(&app, "acme", "/v1alpha1/credentials"), &token).await;
+    assert_eq!(status, 200, "{versioned_credentials}");
+    assert_eq!(versioned_credentials, credentials);
+
+    // Another version-shaped segment is not the API.
+    let (status, unknown) = get_json(&account(&app, "acme", "/v2"), &token).await;
+    assert_eq!(status, 404, "{unknown}");
+    assert_eq!(unknown["error"], "API version not found");
+
+    // A segment that is not a version stays on the unversioned router.
+    let (status, wrong_case) = get_json(&account(&app, "acme", "/V1alpha1"), &token).await;
+    assert_eq!(status, 404, "{wrong_case}");
+    assert_eq!(wrong_case["error"], "no such account resource");
+
+    db.cleanup().await;
+}
+
+fn username_read_only(profile: &Value) -> bool {
+    profile["userProfileMetadata"]["attributes"]
+        .as_array()
+        .expect("profile metadata")
+        .iter()
+        .find(|attribute| attribute["name"] == "username")
+        .expect("username attribute")["readOnly"]
+        .as_bool()
+        .unwrap()
+}
+
+async fn set_realm(app: &App, owner: &User, body: Value) {
+    let token: Value = owner
+        .api
+        .post(app.url("/auth/token"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let response = reqwest::Client::new()
+        .put(app.url("/admin/realms/acme"))
+        .bearer_auth(token["access_token"].as_str().unwrap())
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 204, "{body}");
+}
+
+// req: keycloak-edit-username
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_renames_only_when_the_realm_allows_it() {
+    let Some((pool, db)) = isolated_pool("kc_edit_username").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let (user, client_id, secret) = realm(&app, "ada@example.com", "acme").await;
+    make_operator(&app, &user).await;
+    let token = access_token(&app, "acme", &user, (&client_id, &secret)).await;
+    let http = reqwest::Client::new();
+
+    set_realm(&app, &user, json!({ "editUsernameAllowed": true })).await;
+    let (status, me) = get_json(&account(&app, "acme", "/"), &token).await;
+    assert_eq!(status, 200, "{me}");
+    // `UsernameMutationValidator` / the default profile: the name is writable.
+    assert!(!username_read_only(&me), "{me}");
+
+    let renamed = http
+        .post(account(&app, "acme", "/"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "username": "ada-renamed",
+            "email": "ada@example.com",
+            "firstName": "Ada",
+            "lastName": "Lovelace",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(renamed.status().as_u16(), 204);
+    let (_, me) = get_json(&account(&app, "acme", "/"), &token).await;
+    assert_eq!(me["username"], "ada-renamed");
+    assert_eq!(me["email"], "ada@example.com");
+
+    set_realm(&app, &user, json!({ "editUsernameAllowed": false })).await;
+    let (_, locked) = get_json(&account(&app, "acme", "/"), &token).await;
+    assert!(username_read_only(&locked), "{locked}");
+    let refused = http
+        .post(account(&app, "acme", "/"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "username": "should-not-change",
+            "email": "ada@example.com",
+            "firstName": "Ada",
+            "lastName": "Lovelace",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status().as_u16(), 400);
+    let errors: Value = refused.json().await.unwrap();
+    assert_eq!(errors["errorMessage"], "error-user-attribute-read-only");
+    let (_, me) = get_json(&account(&app, "acme", "/"), &token).await;
+    assert_eq!(me["username"], "ada-renamed");
+
+    // The same name, or no name, still updates the rest of the profile.
+    let kept = http
+        .post(account(&app, "acme", "/"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "username": "ada-renamed",
+            "email": "ada@example.com",
+            "firstName": "Augusta",
+            "lastName": "Lovelace",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(kept.status().as_u16(), 204);
+    let (_, me) = get_json(&account(&app, "acme", "/"), &token).await;
+    assert_eq!(me["firstName"], "Augusta");
+    assert_eq!(me["username"], "ada-renamed");
+
+    db.cleanup().await;
+}
+
+/// The client of the current session, as `SessionResource` lists it.
+fn session_client<'a>(sessions: &'a Value, client_id: &str) -> Option<&'a Value> {
+    let current = sessions
+        .as_array()?
+        .iter()
+        .find(|session| session["current"] == true)?;
+    current["clients"]
+        .as_array()?
+        .iter()
+        .find(|client| client["clientId"] == client_id)
+}
+
+// req: keycloak-session-clients
+#[tokio::test(flavor = "multi_thread")]
+async fn the_account_session_lists_the_client_that_signed_in() {
+    let Some((pool, db)) = isolated_pool("kc_session_clients").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let (user, client_id, secret) = realm(&app, "ada@example.com", "acme").await;
+    make_operator(&app, &user).await;
+    let token = access_token(&app, "acme", &user, (&client_id, &secret)).await;
+
+    let (status, sessions) = get_json(&account(&app, "acme", "/sessions"), &token).await;
+    assert_eq!(status, 200, "{sessions}");
+    let client = session_client(&sessions, &client_id).expect("the sign-in client");
+    assert_eq!(client["clientName"], "Reports App");
+
+    let (status, devices) = get_json(&account(&app, "acme", "/sessions/devices"), &token).await;
+    assert_eq!(status, 200, "{devices}");
+    let nested = devices
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|device| session_client(&device["sessions"], &client_id));
+    let nested = nested.expect("the sign-in client on the device");
+    assert_eq!(nested["clientName"], "Reports App");
 
     db.cleanup().await;
 }

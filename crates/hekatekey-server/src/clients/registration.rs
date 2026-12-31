@@ -129,7 +129,7 @@ pub(crate) fn client_information(
             let path = format!("/oauth/register/{}", client.client_id);
             format!("{issuer}{}", crate::keycloak::public_path(&path))
         }),
-        metadata: client.metadata.to_json(),
+        metadata: client.metadata.to_public_json(),
     }
 }
 
@@ -798,6 +798,11 @@ async fn register(
     let global = state.global_settings().await.map_err(Reply::from)?;
     enforce_registration_rate_limit(state, &global, context).await?;
     let body = json_body(headers, body)?;
+    if let Some(field) = ADMIN_ONLY_METADATA.iter().find(|f| body.contains_key(**f)) {
+        return Err(metadata_error(format!(
+            "{field} is managed by an administrator and must not be set by self-service registration"
+        )));
+    }
     let (org_id, with_token) = registration_org(state, headers, &global).await?;
     let settings = state.org_settings(org_id).await.map_err(Reply::from)?;
     let policy = self_registration_policy(&settings, None);
@@ -975,6 +980,17 @@ const SERVER_ASSIGNED: [&str; 4] = [
     "client_id_issued_at",
 ];
 
+/// Admin-managed or internal metadata members that self-service DCR / RFC 7592
+/// clients may not supply or overwrite.
+const ADMIN_ONLY_METADATA: [&str; 6] = [
+    "secret_expiration_time",
+    "secret_rotated_hash",
+    "secret_rotated_creation_time",
+    "secret_rotated_expiration_time",
+    "jwt_authorization_grant_idp",
+    "jwt_authorization_grant_audience",
+];
+
 /// Replace a client's metadata (RFC 7592 §2.2).
 #[utoipa::path(
     put,
@@ -1019,6 +1035,11 @@ async fn update(
             "{field} is assigned by the server and must not be sent"
         )));
     }
+    if let Some(field) = ADMIN_ONLY_METADATA.iter().find(|f| body.contains_key(**f)) {
+        return Err(metadata_error(format!(
+            "{field} is managed by an administrator and must not be sent"
+        )));
+    }
     match body.get("client_id").and_then(Value::as_str) {
         Some(id) if id == client.client_id => {}
         Some(_) => {
@@ -1056,7 +1077,14 @@ async fn update(
         .ok_or_else(|| server_error("updating a client", "client without organization"))?;
     let settings = state.org_settings(org_id).await.map_err(Reply::from)?;
     let policy = self_registration_policy(&settings, Some(&client.metadata));
-    let metadata = prepare_metadata(state, &settings, &policy, &body).await?;
+    let mut metadata = prepare_metadata(state, &settings, &policy, &body).await?;
+    metadata.secret_expiration_time = client.metadata.secret_expiration_time;
+    metadata.secret_rotated_hash = client.metadata.secret_rotated_hash.clone();
+    metadata.secret_rotated_creation_time = client.metadata.secret_rotated_creation_time;
+    metadata.secret_rotated_expiration_time = client.metadata.secret_rotated_expiration_time;
+    metadata.jwt_authorization_grant_idp = client.metadata.jwt_authorization_grant_idp.clone();
+    metadata.jwt_authorization_grant_audience =
+        client.metadata.jwt_authorization_grant_audience.clone();
     check_open_registration_grants(&metadata, Some(&client.metadata))?;
     check_resource_server(state, &client.client_id, &metadata).await?;
     let new_secret =

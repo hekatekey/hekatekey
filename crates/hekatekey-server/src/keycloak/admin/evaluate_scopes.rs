@@ -244,7 +244,12 @@ impl Example {
             requested: Some(requested.clone()),
             ..RealmContext::default()
         };
-        enrich_access_token(&tokens, &mut claims, config.access_token_alg(), context).await?;
+        let access_alg = crate::fapi::access_token_algorithm(
+            client.metadata.access_token_signed_response_alg.as_deref(),
+            config.access_token_alg(),
+            config.settings.pqc_only,
+        );
+        enrich_access_token(&tokens, &mut claims, access_alg, context).await?;
         let id_token_alg = id_token_algorithm(
             crate::fapi::profile_for(state, &client)
                 .await
@@ -334,7 +339,6 @@ pub(super) async fn id_token(
     Query(query): Query<Evaluated>,
 ) -> KcResult<Json<Value>> {
     let example = Example::new(&state, &admin, path, &query).await?;
-    let settings = state.org_settings(example.realm.org_id).await?;
     let now = Utc::now();
     let mut extra = Map::new();
     extra.insert("org_id".into(), json!(example.realm.org_id));
@@ -351,11 +355,12 @@ pub(super) async fn id_token(
             access_token: None,
             code: None,
             alg: example.id_token_alg,
-            ttl: settings.oauth.id_token_ttl,
+            ttl: chrono::Duration::seconds((example.claims.exp - now.timestamp()).max(1)),
             extra,
         },
         now,
     );
+    claims.exp = example.claims.exp;
     enrich_id_token(
         &example.realm,
         (
@@ -371,7 +376,8 @@ pub(super) async fn id_token(
         &|_| false,
         &mut claims,
         example.id_token_alg,
-    )?;
+    )
+    .await?;
     Ok(Json(json!(claims)))
 }
 
@@ -384,7 +390,14 @@ pub(super) async fn userinfo(
     let example = Example::new(&state, &admin, path, &query).await?;
     let mut body = Map::new();
     let sign_in = example.sign_in();
-    extend_userinfo(&example.realm, &example.claims, sign_in, &mut body).await?;
-    body.insert("sub".into(), json!(example.claims.sub));
+    extend_userinfo(
+        &example.realm,
+        &example.claims,
+        example.source.local_user_id(),
+        sign_in,
+        &mut body,
+    )
+    .await?;
+    body.entry("sub").or_insert(json!(example.claims.sub));
     Ok(Json(Value::Object(body)))
 }

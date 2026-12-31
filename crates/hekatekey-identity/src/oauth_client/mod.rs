@@ -169,6 +169,12 @@ impl TokenEndpointAuthMethod {
     }
 }
 
+/// The label a client's recoverable secret is sealed under. The token
+/// endpoint opens that seal with this same label.
+pub fn client_secret_seal_label(client_id: &str) -> String {
+    format!("oauth-client-secret:{client_id}")
+}
+
 /// `application_type` (OpenID Connect Registration §2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -295,6 +301,20 @@ pub struct ClientMetadata {
     pub jwks_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwks: Option<Value>,
+    /// PEM X.509 certificate that is the `private_key_jwt` key when `jwks`
+    /// and `jwks_uri` are absent (Keycloak `jwt.credential.certificate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwt_credential_certificate: Option<String>,
+    /// PEM `SubjectPublicKeyInfo` that is the `private_key_jwt` key when
+    /// `jwks`, `jwks_uri` and the certificate are absent (Keycloak
+    /// `jwt.credential.public.key`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwt_credential_public_key: Option<String>,
+    /// `jwt.credential.kid` of that certificate or public key
+    /// (`ClientPublicKeyLoader.getSignatureValidationKey`). Absent means
+    /// verification uses the base64url SHA-256 of the SubjectPublicKeyInfo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwt_credential_kid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub software_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -311,6 +331,10 @@ pub struct ClientMetadata {
     pub subject_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id_token_signed_response_alg: Option<String>,
+    /// Keycloak `access.token.signed.response.alg`. Not an RFC 7591
+    /// parameter. Only ML-DSA-65 and ML-DSA-87 are signed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token_signed_response_alg: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id_token_encrypted_response_alg: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -340,6 +364,11 @@ pub struct ClientMetadata {
     /// RFC 9101 §10.5.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_signed_request_object: Option<bool>,
+    /// Keycloak `request.object.required` when it names one parameter:
+    /// `request only` or `request_uri only`. Absent means either parameter
+    /// satisfies a required request object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_object_required: Option<String>,
     /// OpenID Connect RP-Initiated Logout §3.1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_logout_redirect_uris: Option<Vec<String>>,
@@ -348,6 +377,38 @@ pub struct ClientMetadata {
     pub backchannel_logout_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backchannel_logout_session_required: Option<bool>,
+    /// Keycloak `backchannel.logout.revoke.offline.tokens`. When true, the
+    /// Logout Token carries `events.revoke_offline_access`. It does not
+    /// revoke offline refresh families on this server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backchannel_logout_revoke_offline_tokens: Option<bool>,
+    /// Keycloak `logout.confirmation.enabled`. When true, a valid
+    /// post-logout redirect is a continue link on the signed-out page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logout_confirmation_enabled: Option<bool>,
+    /// Keycloak `client.introspection.response.allow.jwt.claim.enabled`.
+    /// When true, introspection of an active access token includes `jwt`
+    /// (the presented access token) if `Accept` is exactly `application/jwt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub introspection_response_jwt_claim: Option<bool>,
+    /// Keycloak `client.secret.expiration.time`: epoch seconds. Only a value
+    /// above zero expires the current secret. An expired current secret is
+    /// refused before the rotated secret is tried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_expiration_time: Option<i64>,
+    /// Argon2id hash of Keycloak `client.secret.rotated`. Never the secret,
+    /// and not returned on a client read (that read shows a mask).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_rotated_hash: Option<String>,
+    /// Keycloak `client.secret.rotated.creation.time`, epoch seconds.
+    /// `0` counts as set. Absent means the rotated secret is not tried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_rotated_creation_time: Option<i64>,
+    /// Keycloak `client.secret.rotated.expiration.time`, epoch seconds.
+    /// Absent, or a value strictly before now, means it is expired. The same
+    /// second is still valid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_rotated_expiration_time: Option<i64>,
     /// OpenID Connect Front-Channel Logout §2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frontchannel_logout_uri: Option<String>,
@@ -430,6 +491,29 @@ pub struct ClientMetadata {
     pub introspection_encrypted_response_alg: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub introspection_encrypted_response_enc: Option<String>,
+    /// Keycloak `client.use.lightweight.access.token.enabled`
+    /// (`Boolean.parseBoolean`: only `true`, in any letter case).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_lightweight_access_token: Option<bool>,
+    /// Keycloak `allow.userinfo.with.lightweight.access.token`, read on the
+    /// client that issued the access token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_userinfo_with_lightweight_access_token: Option<bool>,
+    /// Keycloak `use.refresh.tokens` (`Boolean.parseBoolean`).
+    /// Absent means a refresh token is issued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_refresh_tokens: Option<bool>,
+    /// Keycloak `oauth2.jwt.authorization.grant.idp`, kept as stored.
+    /// Absent does not limit the jwt-bearer grant. A present value, including
+    /// empty, is the `##` list the assertion issuer must be in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwt_authorization_grant_idp: Option<String>,
+    /// Keycloak `oauth2.jwt.authorization.grant.audience`, kept as stored.
+    /// Absent keeps the issuer and the token endpoint. A present value,
+    /// including empty, is the JSON `{key,value}` list. A key equal to the
+    /// assertion issuer replaces those default audiences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwt_authorization_grant_audience: Option<String>,
     /// `client_name#fr` → value, for every [`LOCALIZABLE_FIELDS`] member
     /// sent with a language tag. Keys are kept exactly as sent.
     #[serde(flatten)]
@@ -570,6 +654,14 @@ impl ClientMetadata {
         }
     }
 
+    /// [`Self::to_json`] without the rotated-secret hash. Storage keeps the
+    /// hash; a registration response and the native admin view do not.
+    pub fn to_public_json(&self) -> Map<String, Value> {
+        let mut map = self.to_json();
+        map.remove("secret_rotated_hash");
+        map
+    }
+
     /// A localized variant of `field` for `language`, matched
     /// case-insensitively (RFC 7591 §2.2: language tags are
     /// case-insensitive), falling back to the untagged value.
@@ -693,6 +785,12 @@ impl ClientMetadata {
         Some(policy)
     }
 
+    /// Keycloak `OIDCAdvancedConfigWrapper.isUseRefreshToken`.
+    /// Absent issues a refresh token.
+    pub fn issues_refresh_token(&self) -> bool {
+        self.use_refresh_tokens.unwrap_or(true)
+    }
+
     pub fn response_types(&self) -> Vec<String> {
         self.response_types
             .clone()
@@ -701,7 +799,7 @@ impl ClientMetadata {
 }
 
 /// Every metadata member [`ClientMetadata`] understands.
-const KNOWN_MEMBERS: [&str; 59] = [
+const KNOWN_MEMBERS: [&str; 76] = [
     "redirect_uris",
     "token_endpoint_auth_method",
     "token_endpoint_auth_signing_alg",
@@ -717,6 +815,9 @@ const KNOWN_MEMBERS: [&str; 59] = [
     "policy_uri",
     "jwks_uri",
     "jwks",
+    "jwt_credential_certificate",
+    "jwt_credential_public_key",
+    "jwt_credential_kid",
     "software_id",
     "software_version",
     "software_statement",
@@ -724,6 +825,7 @@ const KNOWN_MEMBERS: [&str; 59] = [
     "sector_identifier_uri",
     "subject_type",
     "id_token_signed_response_alg",
+    "access_token_signed_response_alg",
     "id_token_encrypted_response_alg",
     "id_token_encrypted_response_enc",
     "userinfo_signed_response_alg",
@@ -738,9 +840,17 @@ const KNOWN_MEMBERS: [&str; 59] = [
     "initiate_login_uri",
     "request_uris",
     "require_signed_request_object",
+    "request_object_required",
     "post_logout_redirect_uris",
     "backchannel_logout_uri",
     "backchannel_logout_session_required",
+    "backchannel_logout_revoke_offline_tokens",
+    "logout_confirmation_enabled",
+    "introspection_response_jwt_claim",
+    "secret_expiration_time",
+    "secret_rotated_hash",
+    "secret_rotated_creation_time",
+    "secret_rotated_expiration_time",
     "frontchannel_logout_uri",
     "frontchannel_logout_session_required",
     "dpop_bound_access_tokens",
@@ -761,6 +871,11 @@ const KNOWN_MEMBERS: [&str; 59] = [
     "introspection_signed_response_alg",
     "introspection_encrypted_response_alg",
     "introspection_encrypted_response_enc",
+    "use_lightweight_access_token",
+    "allow_userinfo_with_lightweight_access_token",
+    "use_refresh_tokens",
+    "jwt_authorization_grant_idp",
+    "jwt_authorization_grant_audience",
 ];
 
 /// Metadata members of the device, CIBA and RAR extensions (kept apart
@@ -772,10 +887,17 @@ const GRANT_EXTENSION_MEMBERS: [&str; 5] = [
     "backchannel_user_code_parameter",
     "authorization_details_types",
 ];
-/// Response modes a client may register in `response_modes` (the ones the
-/// authorization endpoint serves: RFC 6749 query, OAuth 2.0 Form Post, and
-/// JARM's `query.jwt`, `form_post.jwt` and `jwt`).
-pub const RESPONSE_MODES: [&str; 5] = ["query", "form_post", "jwt", "query.jwt", "form_post.jwt"];
+/// Response modes a client may register in `response_modes`: the ones the
+/// authorization endpoint serves (`OIDCResponseMode`).
+pub const RESPONSE_MODES: [&str; 7] = [
+    "query",
+    "fragment",
+    "form_post",
+    "jwt",
+    "query.jwt",
+    "fragment.jwt",
+    "form_post.jwt",
+];
 
 mod validate;
 #[allow(unused_imports)]

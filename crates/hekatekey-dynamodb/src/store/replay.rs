@@ -39,6 +39,17 @@ impl JwtReplayStore for DynamoJwtReplayStore {
         remember(&self.table, &["jwt", namespace, jti], expires_at).await
     }
 
+    async fn contains(&self, namespace: &str, jti: &str) -> Result<bool, Error> {
+        let key = Key::meta(format!("SEEN#{}", hashed(&["jwt", namespace, jti])));
+        let Some(item) = self.table.get(key).await? else {
+            return Ok(false);
+        };
+        // `remember` treats `expires_at <= now` as already expired.
+        Ok(item
+            .opt_time("expires_at")?
+            .is_some_and(|expires_at| expires_at > now()))
+    }
+
     /// DynamoDB deletes them.
     async fn purge_expired(&self, _now: DateTime<Utc>) -> Result<u64, Error> {
         Ok(0)

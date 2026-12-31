@@ -141,6 +141,12 @@ pub struct DeviceRequest {
     /// RFC 9396 authorization details, validated.
     #[serde(default)]
     pub authorization_details: Option<serde_json::Value>,
+    /// RFC 7636 S256 challenge, when the device sent one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_challenge: Option<String>,
+    /// `S256` when `code_challenge` is set. `plain` is not stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_challenge_method: Option<String>,
 }
 
 /// What the user granted: everything the token endpoint needs to mint.
