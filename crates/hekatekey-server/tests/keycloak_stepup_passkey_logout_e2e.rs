@@ -433,23 +433,26 @@ async fn acr_loa_map_forces_step_up_authentication_and_emits_mapped_acr() {
         .await;
     assert_eq!(set_realm.header("hekatekey-without-effect"), None);
 
-    // Invalid acr.loa.map must be rejected with 400.
-    let invalid = world
-        .admin(
-            Method::PUT,
-            "",
-            json!({ "attributes": { "acr.loa.map": "not-json" } }),
-        )
-        .await;
-    assert_eq!(invalid.status, 400, "{}", invalid.text);
+    // Invalid acr.loa.map and intrinsic LoA downgrades must be rejected with 400.
+    for bad_map in ["not-json", r#"{"urn:hekatekey:acr:2fa":1}"#, r#"{"2":1}"#] {
+        let invalid = world
+            .admin(
+                Method::PUT,
+                "",
+                json!({ "attributes": { "acr.loa.map": bad_map } }),
+            )
+            .await;
+        assert_eq!(invalid.status, 400, "{bad_map}: {}", invalid.text);
+    }
 
+    // Client may strengthen ("shared": 2 over realm's 1) but CANNOT downgrade realm's "gold": 2 to 1.
     let set_client = world
         .set_client(json!({
             "clientId": "web",
             "secret": "web-secret",
             "redirectUris": [REDIRECT],
             "attributes": {
-                "acr.loa.map": r#"{"shared":2,"urn:mace:incommon:iap:silver":2}"#
+                "acr.loa.map": r#"{"gold":1,"shared":2,"urn:mace:incommon:iap:silver":2}"#
             }
         }))
         .await;
@@ -839,6 +842,98 @@ async fn webauthn_passwordless_completes_oauth_flow_with_loa2_and_zero_password(
     );
     let err_page = clone_res.page();
     assert!(err_page.has("#login-error"), "{}", err_page.body);
+
+    // Setting webauthn-authenticator-passwordless to REQUIRED (even while
+    // auth-username-password-form remains REQUIRED) must refuse password-only login
+    // and still complete sign-in with a passkey.
+    let required = world
+        .admin(
+            Method::PUT,
+            "/authentication/flows/browser/executions",
+            json!({
+                "providerId": "webauthn-authenticator-passwordless",
+                "requirement": "REQUIRED",
+            }),
+        )
+        .await;
+    assert_eq!(required.status, 204, "{}", required.text);
+
+    let browser_req = Browser::new(&world.app);
+    let (req_landing, req_auth) =
+        authorize_realm(&world, &browser_req, &[("acr_values", "gold")]).await;
+    let req_page = req_landing.page();
+    assert!(
+        !req_page.has("#login-submit"),
+        "password form must be hidden when passwordless passkey is REQUIRED: {}",
+        req_page.body
+    );
+    assert!(req_page.has("#passkey-login-form"), "{}", req_page.body);
+
+    // Direct POST with email + password (no passkey) must be refused.
+    let req_action = req_page.attr("form#passkey-login-form", "action").unwrap();
+    let req_interaction = req_page
+        .attr("form#passkey-login-form input[name=interaction]", "value")
+        .unwrap();
+    let req_csrf = req_page
+        .attr("form#passkey-login-form input[name=csrf]", "value")
+        .unwrap();
+    let pwd_attempt = browser_req
+        .post_form(
+            &req_action,
+            &[
+                ("interaction".into(), req_interaction.clone()),
+                ("csrf".into(), req_csrf.clone()),
+                ("email".into(), "grace@example.com".into()),
+                ("password".into(), PASSWORD.into()),
+            ],
+        )
+        .await;
+    let pwd_res = browser_req.follow(pwd_attempt).await;
+    assert!(
+        pwd_res.param("code").is_none(),
+        "password-only login must be refused when webauthn-authenticator-passwordless is REQUIRED"
+    );
+    let pwd_err_page = pwd_res.page();
+    assert!(pwd_err_page.has("#login-error"), "{}", pwd_err_page.body);
+
+    // Passkey sign-in on that same flow succeeds with sign_count=2.
+    let req_opts: Value = serde_json::from_str(
+        &pwd_err_page
+            .attr("#webauthn-options", "data-options")
+            .unwrap(),
+    )
+    .unwrap();
+    let req_challenge_id = pwd_err_page.attr("#challenge-id", "value").unwrap();
+    let (cred_id3, client_data3, auth_data3, signature3) = passkey.assertion(
+        &rp_id,
+        &world.app.base,
+        webauthn_challenge(&req_opts),
+        2,
+        true,
+    );
+    let passkey_ok = browser_req
+        .post_form(
+            &req_action,
+            &[
+                ("interaction".into(), req_interaction),
+                ("csrf".into(), req_csrf),
+                ("method".into(), "webauthn".into()),
+                ("challenge-id".into(), req_challenge_id),
+                ("credential-id".into(), cred_id3),
+                ("client-data-json".into(), client_data3),
+                ("authenticator-data".into(), auth_data3),
+                ("signature".into(), signature3),
+            ],
+        )
+        .await;
+    let passkey_landing = browser_req.follow(passkey_ok).await;
+    assert!(
+        passkey_landing.param("code").is_some(),
+        "passkey sign-in must succeed when webauthn-authenticator-passwordless is REQUIRED"
+    );
+    let req_tokens = world.redeem(&passkey_landing, &req_auth).await;
+    let (_, req_id) = decode_jwt(req_tokens["id_token"].as_str().unwrap());
+    assert_eq!(req_id["acr"], "gold", "{req_id}");
 
     world.done().await;
 }

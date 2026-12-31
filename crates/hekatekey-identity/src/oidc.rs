@@ -242,6 +242,13 @@ impl AcrLoaMap {
                     ))
                 }
             };
+            if let Some(intrinsic) = intrinsic_loa(name) {
+                if loa < intrinsic {
+                    return Err(format!(
+                        "acr.loa.map[{name}] cannot be lower than its intrinsic LoA ({intrinsic})"
+                    ));
+                }
+            }
             entries.insert(name.to_string(), loa);
         }
         Ok(Self {
@@ -260,17 +267,26 @@ impl AcrLoaMap {
             .unwrap_or_default()
     }
 
-    /// Merge realm and client maps; client entries take precedence over realm
-    /// entries for the same ACR name and when selecting an alias for an
-    /// achieved LoA.
+    /// Merge realm and client maps; a client may strengthen a realm alias or
+    /// add new aliases, never downgrade a realm alias or an intrinsic LoA.
     pub fn merge(realm: Self, client: Self) -> Self {
-        let mut entries = realm.entries;
-        for (key, loa) in &client.entries {
-            entries.insert(key.clone(), *loa);
+        let mut entries = BTreeMap::new();
+        for (key, loa) in realm.entries {
+            let effective = intrinsic_loa(&key).map_or(loa, |min| loa.max(min));
+            entries.insert(key, effective);
+        }
+        let mut client_entries = BTreeMap::new();
+        for (key, loa) in client.entries {
+            let floor = entries.get(&key).copied().unwrap_or(0);
+            let effective = intrinsic_loa(&key)
+                .map_or(loa, |min| loa.max(min))
+                .max(floor);
+            entries.insert(key.clone(), effective);
+            client_entries.insert(key, effective);
         }
         Self {
             entries,
-            client_entries: client.entries,
+            client_entries,
         }
     }
 
@@ -286,17 +302,15 @@ impl AcrLoaMap {
         self.entries.keys().map(String::as_str)
     }
 
-    /// Resolve an ACR value to its numeric LoA: explicit map entry first, then
-    /// built-in Hekatekey ACR URNs, then direct ASCII non-negative integers
-    /// (e.g. `"1"`, `"2"`).
+    /// Resolve an ACR value to its numeric LoA: explicit map entry clamped
+    /// upward by any intrinsic LoA (built-in Hekatekey URNs and ASCII integers)
+    /// so neither realms nor clients can downgrade intrinsic LoA guarantees.
     pub fn loa_for_acr(&self, acr: &str) -> Option<u32> {
-        if let Some(&loa) = self.entries.get(acr) {
-            return Some(loa);
-        }
-        match acr {
-            ACR_ONE_FACTOR => Some(1),
-            ACR_TWO_FACTOR => Some(2),
-            other => parse_numeric_loa(other),
+        match (self.entries.get(acr).copied(), intrinsic_loa(acr)) {
+            (Some(mapped), Some(intrinsic)) => Some(mapped.max(intrinsic)),
+            (Some(mapped), None) => Some(mapped),
+            (None, Some(intrinsic)) => Some(intrinsic),
+            (None, None) => None,
         }
     }
 
@@ -333,16 +347,17 @@ impl AcrLoaMap {
             }
         }
         // 3. Explicit alias for the achieved LoA from acr.loa.map (client first,
-        //    then realm).
+        //    then realm), always checked against effective (non-downgradable) LoA.
         if let Some(alias) = self
             .client_entries
-            .iter()
-            .find_map(|(name, &loa)| (loa == achieved_loa).then(|| name.clone()))
+            .keys()
+            .find(|name| self.loa_for_acr(name) == Some(achieved_loa))
             .or_else(|| {
                 self.entries
-                    .iter()
-                    .find_map(|(name, &loa)| (loa == achieved_loa).then(|| name.clone()))
+                    .keys()
+                    .find(|name| self.loa_for_acr(name) == Some(achieved_loa))
             })
+            .cloned()
         {
             return alias;
         }
@@ -373,6 +388,14 @@ impl AcrLoaMap {
         requested.iter().any(|acr| {
             acr == emitted && self.loa_for_acr(acr).is_some_and(|loa| loa <= achieved_loa)
         })
+    }
+}
+
+fn intrinsic_loa(acr: &str) -> Option<u32> {
+    match acr {
+        ACR_ONE_FACTOR => Some(1),
+        ACR_TWO_FACTOR => Some(2),
+        other => parse_numeric_loa(other),
     }
 }
 
@@ -1082,5 +1105,28 @@ mod tests {
         assert!(AcrLoaMap::parse("not json").is_err());
         assert!(AcrLoaMap::parse(r#"{"bad": -1}"#).is_err());
         assert!(AcrLoaMap::parse(r#"{"bad": "nope"}"#).is_err());
+
+        // Intrinsic LoAs (built-in URNs and numeric levels) can never be downgraded.
+        assert!(AcrLoaMap::parse(r#"{"urn:hekatekey:acr:2fa": 1}"#).is_err());
+        assert!(AcrLoaMap::parse(r#"{"2": 1}"#).is_err());
+        assert!(AcrLoaMap::parse(r#"{"1": 0}"#).is_err());
+        // Defense-in-depth even if a raw map contained a downgraded intrinsic entry.
+        let mut raw_downgrade = AcrLoaMap::default();
+        raw_downgrade.entries.insert(ACR_TWO_FACTOR.to_string(), 1);
+        raw_downgrade.entries.insert("2".to_string(), 1);
+        assert_eq!(raw_downgrade.loa_for_acr(ACR_TWO_FACTOR), Some(2));
+        assert_eq!(raw_downgrade.loa_for_acr("2"), Some(2));
+        assert_eq!(raw_downgrade.emit_acr(&[], 1, false), ACR_ONE_FACTOR);
+
+        // A client map can strengthen a realm alias, never downgrade it.
+        let realm = AcrLoaMap::parse(r#"{"gold": 2, "silver": 1}"#).unwrap();
+        let client_attempt = AcrLoaMap::parse(r#"{"gold": 1, "silver": 2}"#).unwrap();
+        let hardened = AcrLoaMap::merge(realm, client_attempt);
+        assert_eq!(hardened.loa_for_acr("gold"), Some(2));
+        assert_eq!(hardened.loa_for_acr("silver"), Some(2));
+        assert_eq!(
+            hardened.emit_acr(&["gold".into()], 1, false),
+            ACR_ONE_FACTOR
+        );
     }
 }

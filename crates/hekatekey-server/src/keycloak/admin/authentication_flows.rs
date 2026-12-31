@@ -658,9 +658,14 @@ pub(crate) async fn browser_login_methods(
         _ => PasskeyPasswordlessMode::Disabled,
     };
     let password_disabled = requirement_of("auth-username-password-form") == Some("DISABLED");
-    // Never leave the browser form with zero local login methods.
-    let password_enabled =
-        !password_disabled || passkey_passwordless == PasskeyPasswordlessMode::Disabled;
+    // When passwordless WebAuthn is REQUIRED, password-only sign-in must not
+    // be accepted; when DISABLED, keep password sign-in available so a realm
+    // cannot end up with zero local sign-in methods.
+    let password_enabled = match passkey_passwordless {
+        PasskeyPasswordlessMode::Required => false,
+        PasskeyPasswordlessMode::Alternative => !password_disabled,
+        PasskeyPasswordlessMode::Disabled => true,
+    };
     Ok(BrowserLoginMethods {
         password_enabled,
         passkey_passwordless,
