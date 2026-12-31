@@ -51,6 +51,7 @@ pub(crate) mod client_ids;
 pub mod login_status;
 pub(crate) mod mail;
 pub mod oidc;
+pub mod uma;
 
 // [`admin`]: the Keycloak Admin REST API under `/admin/realms`, and the
 // `admin-cli` token endpoint of the `master` realm.

@@ -116,22 +116,48 @@ pub(crate) fn client_auth_error(e: ClientAuthError) -> OAuthError {
             error.description = description;
             error
         }
+        ClientAuthError::RateLimited {
+            status,
+            description,
+            headers,
+        } => OAuthError::new(
+            status,
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                "too_many_requests"
+            } else {
+                "temporarily_unavailable"
+            },
+            description,
+        )
+        .with_headers(headers),
         ClientAuthError::Server {
             description,
             sealed,
-        } => OAuthError::new(
+        } => {
+            let err = OAuthError::new(
+                if sealed {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                },
+                if sealed {
+                    "temporarily_unavailable"
+                } else {
+                    "server_error"
+                },
+                description,
+            );
             if sealed {
-                StatusCode::SERVICE_UNAVAILABLE
+                let mut headers = axum::http::HeaderMap::new();
+                headers.insert(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from_static("5"),
+                );
+                err.with_headers(headers)
             } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            },
-            if sealed {
-                "temporarily_unavailable"
-            } else {
-                "server_error"
-            },
-            description,
-        ),
+                err
+            }
+        }
     }
 }
 
@@ -221,7 +247,8 @@ pub(crate) async fn oauth_client_grant(
         .grant_type
         .as_deref()
         .ok_or_else(|| OAuthError::invalid_request("grant_type is required"))?;
-    let client = authenticate(state, credentials, AuthEndpoint::Token)
+    let credentials = credentials.clone().with_client_context(client_ctx.clone());
+    let client = Box::pin(authenticate(state, &credentials, AuthEndpoint::Token))
         .await
         .map_err(client_auth_error)?;
     let device = hekatekey_identity::device::GRANT_DEVICE_CODE;
@@ -232,8 +259,10 @@ pub(crate) async fn oauth_client_grant(
         | GRANT_JWT_BEARER
         | GRANT_REFRESH_TOKEN => {}
         g if g == device || g == ciba => {}
-        // Whether the client may is `password_grant`'s to say.
+        // Whether the client may is `password_grant`'s to say. The same
+        // for the UMA ticket grant: a resource server does not register it.
         GRANT_PASSWORD if crate::keycloak::current().is_some() => {}
+        grant if grant == crate::keycloak::uma::GRANT && crate::keycloak::current().is_some() => {}
         _ => {
             return Err(OAuthError::new(
                 StatusCode::BAD_REQUEST,
@@ -248,53 +277,67 @@ pub(crate) async fn oauth_client_grant(
         && crate::auth::agent_routes::agent_for_client(state, &client.client)
             .await?
             .is_some();
-    let says_itself = grant_type == GRANT_PASSWORD || agent_polls;
+    let says_itself =
+        grant_type == GRANT_PASSWORD || grant_type == crate::keycloak::uma::GRANT || agent_polls;
     if !client.client.allows_grant(grant_type) && !says_itself {
         return Err(unauthorized_client(format!(
             "this client is not registered for the {grant_type} grant"
         )));
     }
     require_sender_constraint(&client, proof)?;
+    if grant_type == crate::keycloak::uma::GRANT {
+        return crate::keycloak::uma::ticket_grant(state, &client, request, proof).await;
+    }
     let agent = crate::auth::agent_routes::agent_for_client(state, &client.client).await?;
     if grant_type == device {
-        return crate::oauth::device::device_code_grant(state, client_ctx, &client, request, proof)
-            .await;
+        return Box::pin(crate::oauth::device::device_code_grant(
+            state, client_ctx, &client, request, proof,
+        ))
+        .await;
     }
     if grant_type == ciba {
-        return crate::oauth::ciba::ciba_grant(state, client_ctx, &client, request, proof).await;
+        return Box::pin(crate::oauth::ciba::ciba_grant(
+            state, client_ctx, &client, request, proof,
+        ))
+        .await;
     }
     match (grant_type, agent) {
         (GRANT_CLIENT_CREDENTIALS, Some(agent)) => {
-            crate::auth::agent_routes::agent_client_credentials(
+            Box::pin(crate::auth::agent_routes::agent_client_credentials(
                 state, &agent, &client, request, proof,
-            )
+            ))
             .await
         }
         (GRANT_CLIENT_CREDENTIALS, None) => {
-            client_credentials(state, client_ctx, &client, request, proof).await
+            Box::pin(client_credentials(
+                state, client_ctx, &client, request, proof,
+            ))
+            .await
         }
         (GRANT_PASSWORD, None) => {
-            crate::oauth::password_grant::password_grant(state, client_ctx, &client, request, proof)
-                .await
+            Box::pin(crate::oauth::password_grant::password_grant(
+                state, client_ctx, &client, request, proof,
+            ))
+            .await
         }
         // The authorization-code grant and refresh tokens bound to this
         // client belong to the OpenID Provider (`crate::oauth::code_grant`).
         (GRANT_AUTHORIZATION_CODE, None) => {
-            crate::oauth::code_grant::authorization_code_grant(
+            Box::pin(crate::oauth::code_grant::authorization_code_grant(
                 state, client_ctx, &client, request, proof,
-            )
+            ))
             .await
         }
         (GRANT_REFRESH_TOKEN, None) => {
-            crate::oauth::code_grant::oauth_client_refresh(
+            Box::pin(crate::oauth::code_grant::oauth_client_refresh(
                 state, client_ctx, &client, request, proof,
-            )
+            ))
             .await
         }
         (_, Some(_)) => Err(unauthorized_client(
             "an agent obtains tokens with client_credentials and token exchange only",
         )),
-        (_, None) => jwt_bearer(state, client_ctx, &client, request, proof).await,
+        (_, None) => Box::pin(jwt_bearer(state, client_ctx, &client, request, proof)).await,
     }
 }
 
@@ -487,6 +530,11 @@ async fn jwt_bearer(
     request: &TokenRequest,
     proof: Option<&VerifiedProof>,
 ) -> Result<Response, OAuthError> {
+    if client.method == TokenEndpointAuthMethod::None {
+        return Err(unauthorized_client(
+            "a public client cannot use the jwt-bearer grant",
+        ));
+    }
     let org_id = client.client.org_id.ok_or_else(|| {
         unauthorized_client("a client ID metadata document client cannot use the jwt-bearer grant")
     })?;
@@ -597,7 +645,7 @@ async fn jwt_bearer(
             .oauth
             .replay
             .record(
-                &format!("grant:{}", grant.issuer),
+                &format!("grant:{org_id}:{}", grant.issuer),
                 jti,
                 rules.time.accepted_until(grant.exp),
             )

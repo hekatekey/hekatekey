@@ -185,7 +185,7 @@ where
 }
 
 /// Everything of the realm that has a name, but its users.
-async fn directory(state: &HekatekeyState, realm: &Realm) -> KcResult<Directory> {
+pub(crate) async fn directory(state: &HekatekeyState, realm: &Realm) -> KcResult<Directory> {
     let ids = ClientIds::load(state, realm).await?;
     let stored = all_stored(state, realm.org_id).await?;
     let roles = (MEMBERSHIP.into_iter())
@@ -711,6 +711,9 @@ pub(super) async fn turn_on(
         String::new(),
     )
     .await;
+    crate::keycloak::uma::grant_protection(state, realm.org_id, &client.client_id)
+        .await
+        .map_err(db("granting uma_protection"))?;
     Ok(())
 }
 
@@ -881,9 +884,14 @@ async fn filtered(
     let mut query = ResourceQuery {
         uri: given(&filter.uri),
         kind_like: given(&filter.kind),
-        first: filter.first.unwrap_or(0),
-        // Below zero: no bound but that of one answer.
-        max: Some(filter.max.unwrap_or(DEFAULT_MAX)).filter(|max| *max >= 0),
+        first: filter.first.unwrap_or(0).max(0),
+        // `server.bounded` below hard-caps both item count (10_000) and total
+        // serialized byte size (16 MiB), returning 400 when exceeded.
+        max: match filter.max {
+            None => Some(DEFAULT_MAX),
+            Some(max) if max < 0 => None,
+            Some(max) => Some(max),
+        },
         ..ResourceQuery::default()
     };
     if let Some(id) = given(&filter.id) {

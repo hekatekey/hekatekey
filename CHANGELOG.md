@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/hekatekey/hekatekey/compare/v0.2.2...v0.3.0) - 2026-12-31
+
+### Added
+- **Native AWS Lambda Web Functions (`hekatekey-lambda`)**: Direct `lambda_http` integration over the `axum::Router` supporting AWS Lambda Function URLs, API Gateway HTTP API v2, REST API v1, and ALB with cold-start `OnceCell` initialization, AWS-verified `source_ip` extraction, multi-value `Set-Cookie` preservation, and zeroized secret configuration.
+- **AWS SAM / CloudFormation IaC (`deploy/aws-lambda/`)**: Ready-to-deploy ARM64 `provided.al2023` Lambda Function URL + single-table Amazon DynamoDB On-Demand template with GSIs, TTL, PITR, and least-privilege IAM.
+- **Complete Amazon DynamoDB Storage Backend & CLI Wiring**: Full `Storage` bundle, Keycloak sessions/realm utilities/Authorization Services/storage port, `dynamodb://` URL scheme and `--create-table` in the `hekatekey` binary, boxed DynamoDB SDK and OAuth grant futures with 8 MiB worker stacks, and bounded paginated CIBA grant scans with minimum lease enforcement.
+- **Post-Quantum ML-KEM-768 (FIPS 203) Hybrid Root-Key Sealing in CLI & Lambda**: `--root-key-provider hybrid-ml-kem-768` and `--unseal-ml-kem-seed-file` across `init`, `serve`, `import-keycloak`, and `hekatekey-lambda`, paired with default `ML-DSA-65` / `ML-DSA-87` (FIPS 204) token signing and `X25519MLKEM768` TLS 1.3 hybrid key exchange.
+- **Keycloak UMA 2.0 Protection API, `uma-ticket` Grants, Organizations, and IdP Mappers**: Realm UMA 2.0 discovery, PAT-protected resource-set and permission-ticket endpoints backed by single-use replay storage, `urn:ietf:params:oauth:grant-type:uma-ticket` RPT/decision/permissions issuance, realm Organizations Admin API, and Identity Provider mappers CRUD.
+- **Keycloak Master Realm Sub-Resources, Group Moves/Descriptions, and Realm Import Parity**: Operator-only `/admin/realms/master/*` sub-resources, cycle-safe group moves and descriptions across PostgreSQL/MongoDB/DynamoDB, SAML protocol mappers with assertion emission, and expanded realm import/export completeness.
+- **PQC & Security Regression Test Suites**: Dedicated NIST FIPS 203/204 negative cryptographic test suite (`pqc_security_tests.rs`) and end-to-end security verification suite (`security_vulnerabilities_e2e.rs`).
+
+### Security & Hardening
+- Bounded Argon2id semaphore wait timeouts (`503 Service Unavailable` + `Retry-After`) and per-IP/per-client rate limiting ahead of uncached client-secret and API-key verification across token, introspection, revocation, PAR, device, CIBA, UMA protection, and middleware paths.
+- Cache eviction protection on verified client secrets with explicit eviction on rotation/update/deletion, uniform client authentication failures, and duplicate `Authorization` header rejection.
+- Second-factor requirement for disabling active MFA or regenerating backup codes, and organization-scoped session revocation on federated password changes.
+- Process-wide outbound fetch concurrency bounds, per-URL singleflight coalescing, short JWKS negative caching, key-mismatch-only JAR JWKS retries, and registration/update-time validation blocking private, loopback, link-local, and cloud-metadata URLs (including AWS IMDS, ECS metadata, Azure Wireserver, and `AWS_LAMBDA_RUNTIME_API`).
+- Preserved `RegistrationPolicy` in CIMD validation, confidential client enforcement on RFC 7523 `jwt-bearer` grant with org-scoped `jti` replay keys, protection of AI agent OAuth clients from generic client mutation/secret rotation, `check_vouching()` enforcement on `partialImport`, operator-only restriction on `all_organizations` service accounts, exact FIPS 204 AKP public key byte-length checks, and outer HTTP request timeout/observability wrapping across realm routes.
+- Hardened MongoDB / Firestore Enterprise SCIM, Keycloak, and SSF durability and index definitions.
+
 ## [0.2.2](https://github.com/hekatekey/hekatekey/compare/v0.2.1...v0.2.2) - 2026-12-28
 
 ### Added

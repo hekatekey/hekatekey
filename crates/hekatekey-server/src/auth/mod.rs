@@ -439,6 +439,12 @@ async fn resolve_principal(
     peer: Option<SocketAddr>,
     certificate: &crate::mtls::PresentedCertificate,
 ) -> Result<Option<Resolved>, ApiError> {
+    if headers.get_all(header::AUTHORIZATION).iter().count() > 1 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "multiple Authorization headers are not allowed",
+        ));
+    }
     let realm = match dpop_token(headers).or_else(|| bearer_token(headers)) {
         Some(token) => crate::keycloak::oidc::issuing_realm(auth, path, token).await?,
         None => None,
@@ -630,7 +636,14 @@ async fn verify_api_key(
         .is_some_and(|hash| cache.contains(&name, hash, secret));
     if !known {
         if let Some(client) = from {
-            let policy = auth.global_settings().await?.oauth_rate_limit;
+            let settings = auth.global_settings().await?;
+            let policy = if settings.oauth_rate_limit.max_requests
+                < settings.hardening.rate_limit.max_requests
+            {
+                settings.oauth_rate_limit
+            } else {
+                settings.hardening.rate_limit
+            };
             let bucket = login_hardening::rate_limit_bucket(client.ip);
             login_hardening::count_request(auth, "api-key", &bucket, client, policy)
                 .await
@@ -648,7 +661,19 @@ async fn verify_api_key(
             &UNKNOWN_KEY_HASH,
         )
         .await
-        .map_err(|e| crate::internal_error("api key verification", e))?;
+        .map_err(|e| {
+            if argon2_pool::is_overloaded(&e) {
+                let mut headers = HeaderMap::new();
+                headers.insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "temporarily unavailable; try again",
+                )
+                .with_headers(headers)
+            } else {
+                crate::internal_error("api key verification", e)
+            }
+        })?;
         let Some(hash) = stored.filter(|_| verified) else {
             return Ok(None);
         };

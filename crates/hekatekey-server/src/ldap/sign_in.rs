@@ -90,13 +90,15 @@ pub(crate) async fn check(
         tracing::error!(org_id = %org, error = %e, "the organization's directories cannot be used");
         Vec::new()
     });
-    Attempt {
-        state,
-        org,
-        directories,
-        client,
-    }
-    .run(name, known, before, password)
+    Box::pin(
+        Attempt {
+            state,
+            org,
+            directories,
+            client,
+        }
+        .run(name, known, before, password),
+    )
     .await
 }
 

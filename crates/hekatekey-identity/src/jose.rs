@@ -419,13 +419,17 @@ fn parse_key(key: &Map<String, Value>) -> Result<Jwk, String> {
             jwk.x = b64_member(key, "x")?;
         }
         "AKP" => {
-            match jwk.alg.as_deref() {
-                Some("ML-DSA-65") | Some("ML-DSA-87") => {}
+            let expected_len = match jwk.alg.as_deref() {
+                Some("ML-DSA-65") => 1952,
+                Some("ML-DSA-87") => 2592,
                 _ => return Err("`alg` must be `ML-DSA-65` or `ML-DSA-87` for an AKP key".into()),
-            }
+            };
             jwk.akp_pub = b64_member(key, "pub")?;
-            if jwk.akp_pub.is_empty() {
-                return Err("`pub` must not be empty".to_string());
+            if jwk.akp_pub.len() != expected_len {
+                return Err(format!(
+                    "`pub` has the wrong length for {} (expected {expected_len} bytes)",
+                    jwk.alg.as_deref().unwrap_or_default()
+                ));
             }
         }
         "oct" => {}

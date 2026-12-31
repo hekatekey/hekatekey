@@ -184,6 +184,7 @@ fn agent_of(client: &TokenClient) -> Option<&Agent> {
 #[tracing::instrument(skip_all, name = "oauth.token_exchange")]
 pub(crate) async fn grant(
     auth: &HekatekeyState,
+    client_ctx: &ClientContext,
     global: &TokenConfig,
     headers: &HeaderMap,
     request: &TokenRequest,
@@ -245,7 +246,7 @@ pub(crate) async fn grant(
     };
 
     // ── who asks ──
-    let client = authenticate_token_client(auth, headers, request).await?;
+    let client = authenticate_token_client(auth, client_ctx, headers, request).await?;
     let client_id = client_id_of(&client);
     if let TokenClient::OAuth { client, .. } = &client {
         if !client
@@ -733,6 +734,7 @@ async fn delegate(
             agent_id: Some(agent.agent_id),
             audience: Some(audience_of(audiences)),
             authorization_details: None,
+            authorization: None,
         },
     })
 }
@@ -822,6 +824,7 @@ async fn downscope(
             agent_id,
             audience: Some(audience_of(audiences)),
             authorization_details: None,
+            authorization: None,
         },
     })
 }
@@ -879,6 +882,7 @@ async fn handoff(
             agent_id: None,
             audience: Some(Audience::One(config.token_endpoint())),
             authorization_details: None,
+            authorization: None,
         },
     })
 }
@@ -935,6 +939,7 @@ async fn impersonate(
             agent_id: None,
             audience: Some(audience_of(audiences)),
             authorization_details: None,
+            authorization: None,
         },
     })
 }

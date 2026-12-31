@@ -1,0 +1,795 @@
+//! Keycloak organizations inside a realm.
+//!
+//! A realm is already one Hekatekey organization. These records are a second
+//! list, stored on the realm document under `_hkOrganizations`, and they do
+//! not get clients or an issuer of their own. Domains are stored and do not
+//! change sign-in.
+
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use hekatekey_core::Error;
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use uuid::Uuid;
+
+use super::users::{self, representations};
+use super::{absolute, page, Admin, KcError, KcResult, Realm};
+use crate::HekatekeyState;
+
+const ORGS: &str = "_hkOrganizations";
+const MAX_ORGS: usize = 1_000;
+const MAX_MEMBERS: usize = 10_000;
+const MAX_DOMAINS: usize = 100;
+const MAX_NAME: usize = 255;
+const MAX_TEXT: usize = 4_000;
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct OrgQuery {
+    search: Option<String>,
+    q: Option<String>,
+    #[serde(default, deserialize_with = "super::lenient_bool")]
+    exact: Option<bool>,
+    first: Option<i64>,
+    max: Option<i64>,
+    #[serde(default, deserialize_with = "super::lenient_bool")]
+    brief_representation: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct PageQuery {
+    first: Option<i64>,
+    max: Option<i64>,
+}
+
+pub(super) async fn list(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path(realm): Path<String>,
+    Query(query): Query<OrgQuery>,
+) -> KcResult<Json<Vec<Value>>> {
+    let realm = admin.realm(&state, &realm).await?;
+    let brief = query.brief_representation.unwrap_or(true);
+    let matched = matching(&load(&state, &realm).await?, &query)?;
+    let page = page(matched, query.first, query.max.or(Some(100)));
+    Ok(Json(page.iter().map(|org| public(org, brief)).collect()))
+}
+
+pub(super) async fn count(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path(realm): Path<String>,
+    Query(query): Query<OrgQuery>,
+) -> KcResult<Json<usize>> {
+    let realm = admin.realm(&state, &realm).await?;
+    let matched = matching(&load(&state, &realm).await?, &query)?;
+    Ok(Json(matched.len()))
+}
+
+pub(super) async fn create(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path(realm): Path<String>,
+    Json(body): Json<Value>,
+) -> KcResult<Response> {
+    let realm = admin.realm(&state, &realm).await?;
+    let body = super::object(body)?;
+    let id = Uuid::now_v7().to_string();
+    state
+        .keycloak()
+        .update_realm_document(realm.org_id, &|doc| insert(doc, &id, &body))
+        .await?;
+    let org = one(&load(&state, &realm).await?, &id)?;
+    created_at(
+        &state,
+        &realm,
+        &format!("organizations/{id}"),
+        public(&org, false),
+    )
+    .await
+}
+
+pub(super) async fn get(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id)): Path<(String, String)>,
+) -> KcResult<Json<Value>> {
+    let realm = admin.realm(&state, &realm).await?;
+    let org = one(&load(&state, &realm).await?, &id)?;
+    Ok(Json(public(&org, false)))
+}
+
+pub(super) async fn update(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> KcResult<StatusCode> {
+    let realm = admin.realm(&state, &realm).await?;
+    let body = super::object(body)?;
+    state
+        .keycloak()
+        .update_realm_document(realm.org_id, &|doc| revise(doc, &id, &body))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn delete(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id)): Path<(String, String)>,
+) -> KcResult<StatusCode> {
+    let realm = admin.realm(&state, &realm).await?;
+    state
+        .keycloak()
+        .update_realm_document(realm.org_id, &|doc| remove(doc, &id))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn members(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id)): Path<(String, String)>,
+    Query(query): Query<PageQuery>,
+) -> KcResult<Json<Vec<Value>>> {
+    let realm = admin.realm(&state, &realm).await?;
+    let org = one(&load(&state, &realm).await?, &id)?;
+    let ids = member_ids(&org);
+    let records = member_records(&state, realm.org_id, &ids).await?;
+    let shown = page(records, query.first, query.max.or(Some(100)));
+    Ok(Json(representations(&state, realm.org_id, &shown).await?))
+}
+
+pub(super) async fn member_count(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id)): Path<(String, String)>,
+) -> KcResult<Json<usize>> {
+    let realm = admin.realm(&state, &realm).await?;
+    let org = one(&load(&state, &realm).await?, &id)?;
+    let records = member_records(&state, realm.org_id, &member_ids(&org)).await?;
+    Ok(Json(records.len()))
+}
+
+pub(super) async fn add_member(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> KcResult<Response> {
+    let realm = admin.realm(&state, &realm).await?;
+    let member = member_body(&body)?;
+    users::record(&state, realm.org_id, &member).await?;
+    state
+        .keycloak()
+        .update_realm_document(realm.org_id, &|doc| link_member(doc, &id, &member))
+        .await?;
+    created_at(
+        &state,
+        &realm,
+        &format!("organizations/{id}/members/{member}"),
+        json!({ "id": member }),
+    )
+    .await
+}
+
+pub(super) async fn member(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id, member)): Path<(String, String, String)>,
+) -> KcResult<Json<Value>> {
+    let realm = admin.realm(&state, &realm).await?;
+    let org = one(&load(&state, &realm).await?, &id)?;
+    if !member_ids(&org).iter().any(|held| held == &member) {
+        return Err(KcError::not_found("User not found"));
+    }
+    let record = users::record(&state, realm.org_id, &member).await?;
+    let shown = representations(&state, realm.org_id, &[record]).await?;
+    shown
+        .into_iter()
+        .next()
+        .map(Json)
+        .ok_or_else(|| KcError::not_found("User not found"))
+}
+
+pub(super) async fn remove_member(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id, member)): Path<(String, String, String)>,
+) -> KcResult<StatusCode> {
+    let realm = admin.realm(&state, &realm).await?;
+    users::record(&state, realm.org_id, &member).await?;
+    state
+        .keycloak()
+        .update_realm_document(realm.org_id, &|doc| unlink_member(doc, &id, &member))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn of_member(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, member)): Path<(String, String)>,
+) -> KcResult<Json<Vec<Value>>> {
+    let realm = admin.realm(&state, &realm).await?;
+    users::record(&state, realm.org_id, &member).await?;
+    let orgs = load(&state, &realm).await?;
+    let found = orgs
+        .into_iter()
+        .filter(|org| member_ids(org).iter().any(|id| id == &member))
+        .map(|org| public(&org, false))
+        .collect();
+    Ok(Json(found))
+}
+
+pub(super) async fn providers(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id)): Path<(String, String)>,
+) -> KcResult<Json<Vec<Value>>> {
+    let realm = admin.realm(&state, &realm).await?;
+    let org = one(&load(&state, &realm).await?, &id)?;
+    Ok(Json(
+        provider_ids(&org).into_iter().map(provider_json).collect(),
+    ))
+}
+
+pub(super) async fn add_provider(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> KcResult<Response> {
+    let realm = admin.realm(&state, &realm).await?;
+    let alias = provider_body(&body)?;
+    let alias = known_provider(&state, realm.org_id, &alias).await?;
+    state
+        .keycloak()
+        .update_realm_document(realm.org_id, &|doc| link_provider(doc, &id, &alias))
+        .await?;
+    created_at(
+        &state,
+        &realm,
+        &format!("organizations/{id}/identity-providers/{alias}"),
+        provider_json(alias),
+    )
+    .await
+}
+
+pub(super) async fn remove_provider(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id, alias)): Path<(String, String, String)>,
+) -> KcResult<StatusCode> {
+    let realm = admin.realm(&state, &realm).await?;
+    state
+        .keycloak()
+        .update_realm_document(realm.org_id, &|doc| unlink_provider(doc, &id, &alias))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The stored alias of an identity provider in this realm, OIDC or SAML.
+pub(super) async fn known_provider(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    alias: &str,
+) -> KcResult<String> {
+    let oidc = state.storage.identity_providers.list(org_id).await?;
+    if let Some(found) = oidc
+        .iter()
+        .find(|provider| provider.alias.eq_ignore_ascii_case(alias))
+    {
+        return Ok(found.alias.clone());
+    }
+    let saml = state.storage.saml.list_providers(org_id).await?;
+    if let Some(found) = saml
+        .iter()
+        .find(|provider| provider.alias.eq_ignore_ascii_case(alias))
+    {
+        return Ok(found.alias.clone());
+    }
+    Err(KcError::not_found("Identity provider not found"))
+}
+
+fn insert(doc: &mut Value, id: &str, body: &Map<String, Value>) -> Result<(), Error> {
+    let mut orgs = read_orgs(doc);
+    if orgs
+        .iter()
+        .any(|org| text(org, "id").as_deref() == Some(id))
+    {
+        return Ok(());
+    }
+    if orgs.len() >= MAX_ORGS {
+        return Err(Error::bad_request("too many organizations"));
+    }
+    let org = draft(id, body)?;
+    unique(
+        &orgs,
+        text(&org, "name").as_deref().unwrap_or(""),
+        text(&org, "alias").as_deref().unwrap_or(""),
+        None,
+    )?;
+    orgs.push(org);
+    write_orgs(doc, orgs);
+    Ok(())
+}
+
+fn revise(doc: &mut Value, id: &str, body: &Map<String, Value>) -> Result<(), Error> {
+    let mut orgs = read_orgs(doc);
+    let Some(index) = position(&orgs, id) else {
+        return Err(Error::not_found("Organization", id));
+    };
+    let mut org = orgs[index].clone();
+    apply(&mut org, body)?;
+    let name = text(&org, "name").unwrap_or_default();
+    let alias = text(&org, "alias").unwrap_or_default();
+    unique(&orgs, &name, &alias, Some(id))?;
+    orgs[index] = org;
+    write_orgs(doc, orgs);
+    Ok(())
+}
+
+fn remove(doc: &mut Value, id: &str) -> Result<(), Error> {
+    let mut orgs = read_orgs(doc);
+    let before = orgs.len();
+    orgs.retain(|org| text(org, "id").as_deref() != Some(id));
+    if orgs.len() == before {
+        return Err(Error::not_found("Organization", id));
+    }
+    write_orgs(doc, orgs);
+    Ok(())
+}
+
+fn link_member(doc: &mut Value, id: &str, member: &str) -> Result<(), Error> {
+    edit(doc, id, |org| {
+        let mut members = member_ids(org);
+        if members.iter().any(|held| held == member) {
+            return Err(Error::Conflict(format!(
+                "user {member} is already a member"
+            )));
+        }
+        if members.len() >= MAX_MEMBERS {
+            return Err(Error::bad_request("too many members"));
+        }
+        members.push(member.to_string());
+        org["members"] = json!(members);
+        Ok(())
+    })
+}
+
+fn unlink_member(doc: &mut Value, id: &str, member: &str) -> Result<(), Error> {
+    edit(doc, id, |org| {
+        let mut members = member_ids(org);
+        let before = members.len();
+        members.retain(|held| held != member);
+        if members.len() == before {
+            return Err(Error::not_found("Organization member", member));
+        }
+        org["members"] = json!(members);
+        Ok(())
+    })
+}
+
+fn link_provider(doc: &mut Value, id: &str, alias: &str) -> Result<(), Error> {
+    edit(doc, id, |org| {
+        let mut aliases = provider_ids(org);
+        if aliases.iter().any(|held| held == alias) {
+            return Err(Error::Conflict(format!(
+                "provider {alias} is already linked"
+            )));
+        }
+        aliases.push(alias.to_string());
+        org["identityProviders"] = json!(aliases);
+        Ok(())
+    })
+}
+
+fn unlink_provider(doc: &mut Value, id: &str, alias: &str) -> Result<(), Error> {
+    edit(doc, id, |org| {
+        let mut aliases = provider_ids(org);
+        let before = aliases.len();
+        aliases.retain(|held| !held.eq_ignore_ascii_case(alias));
+        if aliases.len() == before {
+            return Err(Error::not_found("Organization identity provider", alias));
+        }
+        org["identityProviders"] = json!(aliases);
+        Ok(())
+    })
+}
+
+fn edit(
+    doc: &mut Value,
+    id: &str,
+    change: impl Fn(&mut Value) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut orgs = read_orgs(doc);
+    let Some(index) = position(&orgs, id) else {
+        return Err(Error::not_found("Organization", id));
+    };
+    change(&mut orgs[index])?;
+    write_orgs(doc, orgs);
+    Ok(())
+}
+
+fn draft(id: &str, body: &Map<String, Value>) -> Result<Value, Error> {
+    let name = required(body, "name")?;
+    let alias = match optional(body, "alias")? {
+        Some(alias) if !alias.is_empty() => bound(&alias, "alias")?,
+        _ => name.clone(),
+    };
+    let mut org = json!({
+        "id": id,
+        "name": name,
+        "alias": alias,
+        "enabled": flag(body)?.unwrap_or(true),
+        "domains": domains(body.get("domains"))?,
+        "attributes": attributes(body.get("attributes"))?,
+        "members": [],
+        "identityProviders": [],
+    });
+    copy_text(&mut org, body, "description")?;
+    copy_text(&mut org, body, "redirectUrl")?;
+    Ok(org)
+}
+
+fn apply(org: &mut Value, body: &Map<String, Value>) -> Result<(), Error> {
+    if body.contains_key("name") {
+        org["name"] = json!(required(body, "name")?);
+    }
+    if body.contains_key("alias") {
+        let alias = required(body, "alias")?;
+        org["alias"] = json!(alias);
+    }
+    if let Some(enabled) = flag(body)? {
+        org["enabled"] = json!(enabled);
+    }
+    if body.contains_key("domains") {
+        org["domains"] = json!(domains(body.get("domains"))?);
+    }
+    if body.contains_key("attributes") {
+        org["attributes"] = attributes(body.get("attributes"))?;
+    }
+    copy_text(org, body, "description")?;
+    copy_text(org, body, "redirectUrl")?;
+    Ok(())
+}
+
+fn unique(orgs: &[Value], name: &str, alias: &str, except: Option<&str>) -> Result<(), Error> {
+    let taken = orgs.iter().any(|org| {
+        text(org, "id").as_deref() != except
+            && (text(org, "name").as_deref() == Some(name)
+                || text(org, "alias").as_deref() == Some(alias)
+                || text(org, "name").as_deref() == Some(alias)
+                || text(org, "alias").as_deref() == Some(name))
+    });
+    if taken {
+        return Err(Error::Conflict(format!(
+            "organization `{name}` already exists"
+        )));
+    }
+    Ok(())
+}
+
+fn matching(orgs: &[Value], query: &OrgQuery) -> Result<Vec<Value>, KcError> {
+    if query.first.is_some_and(|value| value < 0) || query.max.is_some_and(|value| value < 0) {
+        return Err(KcError::bad_request("first and max must be zero or more"));
+    }
+    let clauses = clauses(query.q.as_deref())?;
+    let search = query.search.as_deref().unwrap_or("").trim();
+    let exact = query.exact.unwrap_or(false);
+    Ok(orgs
+        .iter()
+        .filter(|org| hits(org, search, exact) && attrs(org, &clauses))
+        .cloned()
+        .collect())
+}
+
+fn hits(org: &Value, search: &str, exact: bool) -> bool {
+    if search.is_empty() {
+        return true;
+    }
+    let name = text(org, "name").unwrap_or_default();
+    let alias = text(org, "alias").unwrap_or_default();
+    if exact {
+        return name == search || alias == search;
+    }
+    let needle = search.to_lowercase();
+    name.to_lowercase().contains(&needle)
+        || alias.to_lowercase().contains(&needle)
+        || domain_names(org)
+            .iter()
+            .any(|domain| domain.to_lowercase().contains(&needle))
+}
+
+fn attrs(org: &Value, clauses: &[(String, String)]) -> bool {
+    clauses.iter().all(|(key, wanted)| {
+        let Some(Value::Array(values)) = org.get("attributes").and_then(|attrs| attrs.get(key))
+        else {
+            return false;
+        };
+        values.iter().any(|value| value.as_str() == Some(wanted))
+    })
+}
+
+fn clauses(raw: Option<&str>) -> Result<Vec<(String, String)>, KcError> {
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for part in raw.split_whitespace() {
+        let Some((key, value)) = part.split_once(':') else {
+            return Err(KcError::bad_request("q must be key:value pairs"));
+        };
+        if key.is_empty() {
+            return Err(KcError::bad_request("q must be key:value pairs"));
+        }
+        out.push((key.to_string(), value.to_string()));
+    }
+    Ok(out)
+}
+
+fn public(org: &Value, brief: bool) -> Value {
+    let mut out = json!({
+        "id": org.get("id").cloned().unwrap_or(Value::Null),
+        "name": org.get("name").cloned().unwrap_or(Value::Null),
+        "alias": org.get("alias").cloned().unwrap_or(Value::Null),
+        "enabled": org.get("enabled").cloned().unwrap_or(Value::Bool(true)),
+        "domains": org.get("domains").cloned().unwrap_or(json!([])),
+    });
+    copy_shown(&mut out, org, "description");
+    copy_shown(&mut out, org, "redirectUrl");
+    if !brief {
+        out["attributes"] = org.get("attributes").cloned().unwrap_or(json!({}));
+    }
+    out
+}
+
+fn copy_shown(out: &mut Value, org: &Value, key: &str) {
+    if let Some(value) = text(org, key).filter(|value| !value.is_empty()) {
+        out[key] = json!(value);
+    }
+}
+
+fn required(body: &Map<String, Value>, key: &str) -> Result<String, Error> {
+    let value = optional(body, key)?.filter(|value| !value.is_empty());
+    let Some(value) = value else {
+        return Err(Error::bad_request(format!("{key} is required")));
+    };
+    bound(&value, key)
+}
+
+fn optional(body: &Map<String, Value>, key: &str) -> Result<Option<String>, Error> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(Error::bad_request(format!("{key} must be a string"))),
+    }
+}
+
+fn bound(value: &str, key: &str) -> Result<String, Error> {
+    let limit = if key == "name" || key == "alias" {
+        MAX_NAME
+    } else {
+        MAX_TEXT
+    };
+    if value.len() > limit {
+        return Err(Error::bad_request(format!("{key} is too long")));
+    }
+    Ok(value.to_string())
+}
+
+fn copy_text(org: &mut Value, body: &Map<String, Value>, key: &str) -> Result<(), Error> {
+    if let Some(value) = optional(body, key)? {
+        org[key] = json!(bound(&value, key)?);
+    }
+    Ok(())
+}
+
+fn flag(body: &Map<String, Value>) -> Result<Option<bool>, Error> {
+    match body.get("enabled") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(Error::bad_request("enabled must be a boolean")),
+    }
+}
+
+fn domains(value: Option<&Value>) -> Result<Vec<Value>, Error> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = value.as_array() else {
+        return Err(Error::bad_request("domains must be an array"));
+    };
+    if items.len() > MAX_DOMAINS {
+        return Err(Error::bad_request("too many domains"));
+    }
+    items.iter().map(one_domain).collect()
+}
+
+fn one_domain(value: &Value) -> Result<Value, Error> {
+    let Some(domain) = value.as_object() else {
+        return Err(Error::bad_request("a domain must be an object"));
+    };
+    let name = domain.get("name").and_then(Value::as_str).unwrap_or("");
+    if name.is_empty() || name.len() > MAX_NAME {
+        return Err(Error::bad_request("a domain needs a name"));
+    }
+    let verified = match domain.get("verified") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(Error::bad_request("verified must be a boolean")),
+    };
+    Ok(json!({ "name": name, "verified": verified }))
+}
+
+fn attributes(value: Option<&Value>) -> Result<Value, Error> {
+    let Some(value) = value else {
+        return Ok(json!({}));
+    };
+    let Some(map) = value.as_object() else {
+        return Err(Error::bad_request("attributes must be an object"));
+    };
+    let mut out = Map::new();
+    for (key, item) in map {
+        out.insert(key.clone(), Value::Array(attribute_values(item)?));
+    }
+    Ok(Value::Object(out))
+}
+
+fn attribute_values(value: &Value) -> Result<Vec<Value>, Error> {
+    match value {
+        Value::String(text) => Ok(vec![Value::String(text.clone())]),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(|text| Value::String(text.to_string()))
+                    .ok_or_else(|| Error::bad_request("attribute values must be strings"))
+            })
+            .collect(),
+        _ => Err(Error::bad_request("attribute values must be strings")),
+    }
+}
+
+fn member_body(body: &Value) -> Result<String, KcError> {
+    let raw = match body {
+        Value::String(id) => id.as_str(),
+        Value::Object(map) => map
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| KcError::bad_request("member id is required"))?,
+        _ => return Err(KcError::bad_request("the body must be a user id")),
+    };
+    Uuid::parse_str(raw).map_err(|_| KcError::bad_request("member id must be a uuid"))?;
+    Ok(raw.to_string())
+}
+
+fn provider_body(body: &Value) -> Result<String, KcError> {
+    let raw = match body {
+        Value::String(alias) => alias.as_str(),
+        Value::Object(map) => map
+            .get("alias")
+            .and_then(Value::as_str)
+            .ok_or_else(|| KcError::bad_request("alias is required"))?,
+        _ => {
+            return Err(KcError::bad_request(
+                "the body must name an identity provider",
+            ))
+        }
+    };
+    if raw.is_empty() {
+        return Err(KcError::bad_request("alias is required"));
+    }
+    Ok(raw.to_string())
+}
+
+fn provider_json(alias: String) -> Value {
+    json!({ "alias": alias })
+}
+
+async fn member_records(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    ids: &[String],
+) -> KcResult<Vec<hekatekey_identity::scim::store::ScimUserRecord>> {
+    let mut records = Vec::new();
+    for id in ids {
+        if let Ok(record) = users::record(state, org_id, id).await {
+            records.push(record);
+        }
+    }
+    Ok(records)
+}
+
+async fn load(state: &HekatekeyState, realm: &Realm) -> KcResult<Vec<Value>> {
+    let doc = state.keycloak().realm_document(realm.org_id).await?;
+    Ok(read_orgs(&doc))
+}
+
+fn one(orgs: &[Value], id: &str) -> KcResult<Value> {
+    orgs.iter()
+        .find(|org| text(org, "id").as_deref() == Some(id))
+        .cloned()
+        .ok_or_else(|| KcError::not_found("Organization not found"))
+}
+
+fn read_orgs(doc: &Value) -> Vec<Value> {
+    doc.get(ORGS)
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn write_orgs(doc: &mut Value, orgs: Vec<Value>) {
+    if !doc.is_object() {
+        *doc = json!({});
+    }
+    if let Some(map) = doc.as_object_mut() {
+        map.insert(ORGS.to_string(), Value::Array(orgs));
+    }
+}
+
+fn position(orgs: &[Value], id: &str) -> Option<usize> {
+    orgs.iter()
+        .position(|org| text(org, "id").as_deref() == Some(id))
+}
+
+fn text(value: &Value, key: &str) -> Option<String> {
+    value.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+fn member_ids(org: &Value) -> Vec<String> {
+    string_list(org.get("members"))
+}
+
+fn provider_ids(org: &Value) -> Vec<String> {
+    string_list(org.get("identityProviders"))
+}
+
+fn domain_names(org: &Value) -> Vec<String> {
+    org.get("domains")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|domain| {
+                    domain
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn string_list(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn created_at(
+    state: &HekatekeyState,
+    realm: &Realm,
+    tail: &str,
+    body: Value,
+) -> KcResult<Response> {
+    let path = format!("/admin/realms/{}/{tail}", realm.name);
+    let location = absolute(state, &path).await;
+    let mut response = (StatusCode::CREATED, Json(body)).into_response();
+    if let Ok(value) = HeaderValue::from_str(&location) {
+        response.headers_mut().insert(header::LOCATION, value);
+    }
+    Ok(response)
+}

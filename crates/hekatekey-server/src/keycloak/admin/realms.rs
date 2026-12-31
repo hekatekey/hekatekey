@@ -64,7 +64,9 @@ async fn representation(state: &HekatekeyState, org: &KeycloakRealm) -> KcResult
     let mut realm = realm_json(&id, &name, &org.name, is_master || !org.suspended);
     if let Value::Object(stored) = state.keycloak().realm_document(org.org_id).await? {
         // One kept before it had a place of its own is not in force.
-        let kept = stored.into_iter().filter(|(key, _)| !is_setting(key));
+        let kept = stored
+            .into_iter()
+            .filter(|(key, _)| !is_setting(key) && !key.starts_with("_hk"));
         for (key, value) in kept {
             realm[key] = value;
         }
@@ -562,6 +564,7 @@ fn kept_document(mut document: Value, body: &Map<String, Value>) -> Value {
     for (key, value) in body {
         let key = key.as_str();
         if value.is_null()
+            || key.starts_with("_hk")
             || LIVE.contains(&key)
             || is_setting(key)
             || REALM_COLLECTIONS.contains(&key)

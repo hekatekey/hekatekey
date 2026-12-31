@@ -235,13 +235,27 @@ fn sealed() -> Reply {
     )
 }
 
-fn bearer(headers: &HeaderMap) -> Option<&str> {
-    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let (scheme, token) = value.split_once(' ')?;
-    scheme
+fn bearer(headers: &HeaderMap) -> Result<Option<&str>, Reply> {
+    if headers.get_all(header::AUTHORIZATION).iter().count() > 1 {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "multiple Authorization headers are not allowed",
+        ));
+    }
+    let Some(value) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return Ok(None);
+    };
+    let Some((scheme, token)) = value.split_once(' ') else {
+        return Ok(None);
+    };
+    Ok(scheme
         .eq_ignore_ascii_case("bearer")
         .then(|| token.trim())
-        .filter(|t| !t.is_empty())
+        .filter(|t| !t.is_empty()))
 }
 
 fn json_body(headers: &HeaderMap, body: &Bytes) -> Result<Map<String, Value>, Reply> {
@@ -300,11 +314,50 @@ pub(crate) async fn prepare_metadata(
     };
     let metadata = ClientMetadata::from_json(&Value::Object(merged)).map_err(registration_error)?;
     let metadata = validate_metadata(metadata, policy).map_err(registration_error)?;
+    check_outbound_urls(state.oauth.fetcher.as_ref(), &metadata).map_err(registration_error)?;
     let timeout = settings.clients.metadata_document_timeout;
     confirm_sector(state.oauth.fetcher.as_ref(), &metadata, timeout)
         .await
         .map_err(registration_error)?;
     Ok(metadata)
+}
+
+/// Reject client-supplied server-fetched URLs targeting special-use, private,
+/// loopback, or cloud-metadata destinations at registration / update time.
+fn check_outbound_urls(
+    fetcher: &dyn Fetcher,
+    metadata: &ClientMetadata,
+) -> Result<(), RegistrationError> {
+    let fields: [(&str, Option<&str>); 4] = [
+        ("jwks_uri", metadata.jwks_uri.as_deref()),
+        (
+            "sector_identifier_uri",
+            metadata.sector_identifier_uri.as_deref(),
+        ),
+        (
+            "backchannel_client_notification_endpoint",
+            metadata.backchannel_client_notification_endpoint.as_deref(),
+        ),
+        (
+            "backchannel_logout_uri",
+            metadata.backchannel_logout_uri.as_deref(),
+        ),
+    ];
+    for (field, uri) in fields {
+        if let Some(uri) = uri {
+            fetcher
+                .check_registration_url(uri)
+                .map_err(|e| RegistrationError::metadata(format!("{field}: {e}")))?;
+        }
+    }
+    if let Some(request_uris) = &metadata.request_uris {
+        for uri in request_uris {
+            fetcher
+                .check_registration_url(uri)
+                .map_err(|e| RegistrationError::metadata(format!("request_uris: {e}")))?;
+        }
+    }
+    Ok(())
 }
 
 /// Refuse to make a client with authorization services one that is public or
@@ -470,6 +523,7 @@ pub(crate) async fn reconcile_secret(
             )
             .await
             .map_err(|e| server_error("storing a client secret", e))?;
+        state.oauth.verified_secrets.remove(&client.client_id);
         return Ok(Some(secret.plaintext));
     }
     if !wants && client.has_secret {
@@ -479,6 +533,7 @@ pub(crate) async fn reconcile_secret(
             .set_secret(&client.client_id, None, None)
             .await
             .map_err(|e| server_error("removing a client secret", e))?;
+        state.oauth.verified_secrets.remove(&client.client_id);
     }
     if wants
         && metadata.auth_method() == TokenEndpointAuthMethod::ClientSecretJwt
@@ -503,6 +558,7 @@ pub(crate) async fn reconcile_secret(
             )
             .await
             .map_err(|e| server_error("storing a client secret", e))?;
+        state.oauth.verified_secrets.remove(&client.client_id);
         return Ok(Some(secret.plaintext));
     }
     Ok(None)
@@ -637,7 +693,7 @@ async fn registration_org(
     headers: &HeaderMap,
     global: &EffectiveSettings,
 ) -> Result<(Uuid, bool), Reply> {
-    let (org_id, with_token) = match bearer(headers) {
+    let (org_id, with_token) = match bearer(headers)? {
         Some(token) => {
             let org = if token.starts_with("wsi_") {
                 state
@@ -813,7 +869,7 @@ async fn configured_client(
             "too many client configuration requests; try again later",
         ));
     }
-    let Some(token) = bearer(headers) else {
+    let Some(token) = bearer(headers)? else {
         return Err(bearer_error(
             false,
             "the registration access token is required",
@@ -1062,6 +1118,7 @@ pub async fn delete_client(
             .delete(&client.client_id)
             .await
             .map_err(|e| server_error("deleting a client", e))?;
+        state.oauth.verified_secrets.remove(&client.client_id);
         crate::oauth::resources::forget_client(&state, &client.client_id).await;
         audit(
             &state,

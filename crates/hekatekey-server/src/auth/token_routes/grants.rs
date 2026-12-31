@@ -252,7 +252,15 @@ pub async fn token_endpoint(
             )
             .await
             .map_err(|e| proof_error(&e, None))?;
-        token_grant(&state, &client, &config, &headers, request, proof.as_ref()).await
+        Box::pin(token_grant(
+            &state,
+            &client,
+            &config,
+            &headers,
+            request,
+            proof.as_ref(),
+        ))
+        .await
     }
     .await;
     match &result {
@@ -272,8 +280,8 @@ pub async fn token_endpoint(
 }
 
 /// The form body of a token request: `application/x-www-form-urlencoded`,
-/// every parameter at most once except the repeatable `resource` and
-/// `audience`. Parameters without a value are treated as omitted and
+/// every parameter at most once except the repeatable `resource`,
+/// `audience` and `permission`. Parameters without a value are treated as omitted and
 /// unknown ones are ignored (RFC 6749 §3.2).
 pub(crate) fn parse_token_form(
     headers: &HeaderMap,
@@ -298,6 +306,7 @@ pub(crate) fn parse_token_form(
     })?;
     let mut resource = Vec::new();
     let mut audience = Vec::new();
+    let mut permission = Vec::new();
     let mut single: Vec<(String, String)> = Vec::new();
     for (name, value) in pairs {
         if value.is_empty() {
@@ -306,6 +315,7 @@ pub(crate) fn parse_token_form(
         match name.as_str() {
             "resource" => resource.push(value),
             "audience" => audience.push(value),
+            "permission" => permission.push(value),
             _ => {
                 if single.iter().any(|(seen, _)| *seen == name) {
                     return Err(OAuthError::invalid_request(format!(
@@ -322,6 +332,7 @@ pub(crate) fn parse_token_form(
         .map_err(|_| OAuthError::invalid_request("malformed token request"))?;
     request.resource = resource;
     request.audience = audience;
+    request.permission = permission;
     Ok(request)
 }
 
@@ -347,6 +358,7 @@ pub(crate) enum TokenClient {
 /// `client_secret_post`, or nothing (the public first-party client).
 pub(crate) async fn authenticate_token_client(
     auth: &HekatekeyState,
+    client_ctx: &ClientContext,
     headers: &HeaderMap,
     request: &TokenRequest,
 ) -> Result<TokenClient, OAuthError> {
@@ -358,7 +370,8 @@ pub(crate) async fn authenticate_token_client(
         request.client_assertion.as_deref(),
     )
     .map_err(crate::clients::jwt_bearer::client_auth_error)?
-    .with_certificate(request.client_certificate.clone());
+    .with_certificate(request.client_certificate.clone())
+    .with_client_context(client_ctx.clone());
     if credentials.is_for_oauth_client() {
         let client = crate::clients::authenticator::authenticate(
             auth,
@@ -379,7 +392,7 @@ pub(crate) async fn authenticate_token_client(
         request.client_secret.as_deref(),
     )? {
         Some(presented) => Ok(TokenClient::ApiKey(
-            authenticate_client(auth, &presented).await?,
+            authenticate_client(auth, &presented, client_ctx).await?,
         )),
         None => Ok(TokenClient::Public),
     }
@@ -401,7 +414,10 @@ pub(super) async fn token_grant(
         return Err(OAuthError::invalid_request("grant_type is required"));
     };
     if grant_type == hekatekey_identity::delegation::TOKEN_EXCHANGE_GRANT {
-        return super::super::token_exchange::grant(auth, config, headers, &request, proof).await;
+        return Box::pin(super::super::token_exchange::grant(
+            auth, client_ctx, config, headers, &request, proof,
+        ))
+        .await;
     }
     let credentials = crate::clients::authenticator::PresentedCredentials::from_request(
         headers,
@@ -415,13 +431,13 @@ pub(super) async fn token_grant(
     if credentials.is_for_oauth_client()
         || grant_type == hekatekey_identity::oauth_client::GRANT_JWT_BEARER
     {
-        return crate::clients::jwt_bearer::oauth_client_grant(
+        return Box::pin(crate::clients::jwt_bearer::oauth_client_grant(
             auth,
             client_ctx,
             &credentials,
             &request,
             proof,
-        )
+        ))
         .await;
     }
     let presented = presented_client(
@@ -432,8 +448,11 @@ pub(super) async fn token_grant(
     match grant_type {
         "client_credentials" => {
             let presented = presented.ok_or_else(|| OAuthError::invalid_client(false))?;
-            let client = authenticate_client(auth, &presented).await?;
-            api_key_client_credentials(auth, client_ctx, client, &request, proof).await
+            let client = authenticate_client(auth, &presented, client_ctx).await?;
+            Box::pin(api_key_client_credentials(
+                auth, client_ctx, client, &request, proof,
+            ))
+            .await
         }
         "refresh_token" => {
             // Refresh tokens are issued to the first-party session, a
@@ -441,14 +460,14 @@ pub(super) async fn token_grant(
             // credentials that ARE presented are still refused rather than
             // ignored.
             if let Some(presented) = &presented {
-                authenticate_client(auth, presented).await?;
+                authenticate_client(auth, presented, client_ctx).await?;
             }
             let presented_token = request
                 .refresh_token
                 .as_deref()
                 .filter(|t| !t.is_empty())
                 .ok_or_else(|| OAuthError::invalid_request("refresh_token is required"))?;
-            refresh_grant_with(
+            Box::pin(refresh_grant_with(
                 auth,
                 client_ctx,
                 presented_token,
@@ -456,13 +475,17 @@ pub(super) async fn token_grant(
                 proof,
                 request.client_certificate.as_deref(),
                 None,
-            )
+            ))
             .await
         }
-        // Only the realm's clients have it, and this is none of them.
-        "password" if crate::keycloak::current().is_some() => Err(OAuthError::invalid_client(
-            headers.contains_key(header::AUTHORIZATION),
-        )),
+        // Only the realm's clients have these, and this is none of them.
+        // A published id that did not resolve stays off the OAuth-client
+        // path, so password and UMA report invalid_client.
+        "password" | crate::keycloak::uma::GRANT if crate::keycloak::current().is_some() => {
+            Err(OAuthError::invalid_client(
+                headers.contains_key(header::AUTHORIZATION),
+            ))
+        }
         _ => Err(OAuthError::new(
             StatusCode::BAD_REQUEST,
             "unsupported_grant_type",

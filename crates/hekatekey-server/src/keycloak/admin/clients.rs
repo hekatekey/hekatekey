@@ -622,6 +622,7 @@ async fn make(
     if let Err(e) = finished {
         // Half a client must not stay behind.
         state.oauth.store.delete(&client.client_id).await?;
+        state.oauth.verified_secrets.remove(&client.client_id);
         return Err(e);
     }
     audit(
@@ -830,6 +831,7 @@ pub(super) async fn update(
             .store
             .set_secret(&client.client_id, None, None)
             .await?;
+        state.oauth.verified_secrets.remove(&client.client_id);
     }
     audit(
         &state,
@@ -871,6 +873,7 @@ async fn set_secret(
             secret.expires_at,
         )
         .await?;
+    state.oauth.verified_secrets.remove(client_id);
     Ok(secret.plaintext)
 }
 
@@ -899,6 +902,7 @@ pub(super) async fn delete(
         }
     }
     state.oauth.store.delete(&client.client_id).await?;
+    state.oauth.verified_secrets.remove(&client.client_id);
     crate::oauth::resources::forget_client(&state, &client.client_id).await;
     audit(
         &state,

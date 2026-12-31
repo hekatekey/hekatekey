@@ -25,6 +25,8 @@ pub struct OAuthError {
     basic_challenge: bool,
     /// `DPoP-Nonce` to send with the error (RFC 9449 §8).
     dpop_nonce: Option<String>,
+    /// Additional response headers (such as `Retry-After` / `X-RateLimit-*`).
+    extra_headers: Option<Box<HeaderMap>>,
 }
 
 impl OAuthError {
@@ -39,7 +41,13 @@ impl OAuthError {
             description: description.into(),
             basic_challenge: false,
             dpop_nonce: None,
+            extra_headers: None,
         }
+    }
+
+    pub(crate) fn with_headers(mut self, headers: HeaderMap) -> Self {
+        self.extra_headers = Some(Box::new(headers));
+        self
     }
 
     /// The error code, e.g. `invalid_request`.
@@ -132,6 +140,9 @@ impl IntoResponse for OAuthError {
             );
         }
         set_dpop_nonce(&mut response, self.dpop_nonce);
+        if let Some(headers) = self.extra_headers {
+            response.headers_mut().extend(*headers);
+        }
         response
     }
 }
@@ -246,6 +257,24 @@ pub struct TokenRequest {
     /// RFC 8693 audiences (repeatable).
     #[serde(skip_deserializing)]
     pub audience: Vec<String>,
+    /// UMA 2.0 permission ticket.
+    pub ticket: Option<String>,
+    /// UMA 2.0: `decision`, `permissions` or `jwt`.
+    pub response_mode: Option<String>,
+    /// Pushed claims. Refused until a later release.
+    pub claim_token: Option<String>,
+    pub claim_token_format: Option<String>,
+    /// `true` asks only to file the permission request. Refused.
+    pub submit_request: Option<String>,
+    /// Persisted claims token. Refused.
+    pub pct: Option<String>,
+    /// An existing requesting party token. Refused; the grant mints a new one.
+    pub rpt: Option<String>,
+    pub permission_resource_format: Option<String>,
+    pub permission_resource_matching_uri: Option<String>,
+    /// UMA 2.0 permissions (repeatable). Filled from the form.
+    #[serde(skip_deserializing)]
+    pub permission: Vec<String>,
     /// The request's TLS client certificate (RFC 8705), filled by the
     /// endpoint from the connection, never from the form.
     #[serde(skip)]
@@ -518,6 +547,7 @@ pub(super) fn presented_client(
 pub(super) async fn authenticate_client(
     auth: &HekatekeyState,
     presented: &PresentedClient,
+    client_ctx: &ClientContext,
 ) -> Result<AuthenticatedClient, OAuthError> {
     let reject = || OAuthError::invalid_client(presented.via_basic);
     let client_id = Uuid::parse_str(presented.client_id.trim()).unwrap_or(Uuid::nil());
@@ -538,9 +568,33 @@ pub(super) async fn authenticate_client(
     } else {
         presented.secret.as_str()
     };
-    let scopes = verify_api_key(auth, org_id, client_id, secret, None)
+    let scopes = verify_api_key(auth, org_id, client_id, secret, Some(client_ctx))
         .await
-        .map_err(|_| OAuthError::server("client verification", "api key verification failed"))?;
+        .map_err(|mut err| match err.status() {
+            StatusCode::TOO_MANY_REQUESTS => {
+                let mut oauth_err = OAuthError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too_many_requests",
+                    err.message().to_string(),
+                );
+                if let Some(headers) = err.take_headers() {
+                    oauth_err = oauth_err.with_headers(headers);
+                }
+                oauth_err
+            }
+            StatusCode::SERVICE_UNAVAILABLE => {
+                let mut oauth_err = OAuthError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "temporarily_unavailable",
+                    err.message().to_string(),
+                );
+                if let Some(headers) = err.take_headers() {
+                    oauth_err = oauth_err.with_headers(headers);
+                }
+                oauth_err
+            }
+            _ => OAuthError::server("client verification", "api key verification failed"),
+        })?;
     match scopes {
         Some(scopes) if !client_id.is_nil() && !secret.is_empty() => Ok(AuthenticatedClient {
             client_id,

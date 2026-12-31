@@ -240,7 +240,9 @@ pub async fn verify_authorization_request_under(
                 .map_err(|e| JarError::InvalidRequestObject(format!("the client's keys: {e}")))?;
             let Some(keys) = keys else { break };
             result = verify_request_object(&raw, VerificationKeys::Public(&keys), &rules);
-            if result.is_ok() || client.inline_jwks().is_some() {
+            let retry = result.as_ref().err().is_some_and(JarError::is_key_mismatch)
+                && client.inline_jwks().is_none();
+            if !retry {
                 break;
             }
         }

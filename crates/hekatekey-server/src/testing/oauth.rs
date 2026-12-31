@@ -358,3 +358,74 @@ pub async fn mint_token_with_agent_actor(
         .expect("mint access token");
     token
 }
+
+/// Mints a signed user access token carrying a `may_act` claim naming `agent`.
+pub async fn mint_user_token_with_may_act(
+    app: &App,
+    org_id: Uuid,
+    user_id: Uuid,
+    session_id: Uuid,
+    scopes: &[&str],
+    agent: Uuid,
+) -> String {
+    let config = crate::auth::token_routes::token_config(&app.state, Some(org_id))
+        .await
+        .expect("token config")
+        .expect("tokens configured");
+    let stored: Vec<String> = scopes.iter().map(|s| (*s).to_string()).collect();
+    let scope_set = ScopeSet::from_stored(&stored);
+    let expires = chrono::Utc::now() + chrono::Duration::hours(1);
+    let family = app
+        .state
+        .tokens
+        .refresh
+        .create_family(
+            hekatekey_identity::refresh::NewRefreshFamily {
+                org_id,
+                user_id,
+                session_id,
+                scopes: scope_set.clone(),
+                absolute_expires_at: expires,
+                client_id: hekatekey_identity::token::FIRST_PARTY_CLIENT_ID.to_string(),
+                offline: false,
+                context: None,
+            },
+            &hekatekey_identity::refresh::hash_refresh_token(
+                &hekatekey_identity::refresh::generate_refresh_token(),
+            ),
+            expires,
+        )
+        .await
+        .expect("create refresh family");
+    let grant = AccessTokenGrant {
+        issuer: config.issuer.clone(),
+        audience: config.audience(),
+        kind: TokenSubjectKind::User,
+        subject: user_id,
+        org_id,
+        scopes: scope_set,
+        client_id: hekatekey_identity::token::FIRST_PARTY_CLIENT_ID.to_string(),
+        role: Some(hekatekey_identity::role::Role::Owner),
+        family_id: Some(family.family_id),
+        ttl: config.access_token_ttl(),
+        more_audiences: Vec::new(),
+        auth_time: Some(now()),
+        acr: None,
+        amr: None,
+    };
+    let extras = crate::auth::token_routes::ClaimExtras {
+        may_act: Some(hekatekey_identity::token::MayAct {
+            sub: agent.to_string(),
+            kind: Some(TokenSubjectKind::Agent),
+            aud: None,
+        }),
+        ..Default::default()
+    };
+    let (token, _) = app
+        .state
+        .tokens
+        .mint_with(config.access_token_alg(), grant, extras)
+        .await
+        .expect("mint may_act access token");
+    token
+}
