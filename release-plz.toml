@@ -67,6 +67,11 @@ version_group = "hekatekey"
 changelog_update = false
 
 [[package]]
+name = "hekatekey-lambda"
+version_group = "hekatekey"
+changelog_update = false
+
+[[package]]
 name = "hekatekey-storage-contract"
 release = false
 changelog_update = false

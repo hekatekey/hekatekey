@@ -12,14 +12,14 @@ use hekatekey_identity::keycloak_import::{
     Severity, TotpSeeds,
 };
 use hekatekey_identity::role::Role;
-use hekatekey_identity::seal::{KeyProvider, PassphraseKeyProvider, RootKey};
+use hekatekey_identity::seal::RootKey;
 use hekatekey_identity::storage::Storage;
 use hekatekey_identity::totp_seed::TotpSeedKeeper;
 use hekatekey_server::setup::{self, NotReady};
 
 use crate::backend;
 use crate::cli::{ImportKeycloakArgs, ReportFormat};
-use crate::config::{database_url, read_secret_file};
+use crate::config::{database_url, unseal_provider_from_files};
 use crate::realm_files::{Reader, Realm};
 
 /// Exit status when the report has errors (nothing was written).
@@ -137,9 +137,12 @@ fn print_summary(summary: &ImportSummary) {
     }
 }
 
-async fn root_key(storage: &Storage, passphrase_file: &Path) -> Result<RootKey, String> {
-    let passphrase = read_secret_file(passphrase_file, "unseal passphrase")?;
-    let provider = PassphraseKeyProvider::new(&passphrase).map_err(|e| e.to_string())?;
+async fn root_key(
+    storage: &Storage,
+    passphrase_file: &Path,
+    ml_kem_seed_file: Option<&Path>,
+) -> Result<RootKey, String> {
+    let provider = unseal_provider_from_files(passphrase_file, ml_kem_seed_file)?;
     let sealed = storage
         .seal
         .get()
@@ -240,7 +243,9 @@ pub async fn import_keycloak(args: ImportKeycloakArgs) -> Result<ExitCode, Strin
         .global();
     let policy = hekatekey_server::clients::administrator_policy(&settings);
     let root = match &args.unseal_passphrase_file {
-        Some(path) => Some(root_key(&storage, path).await?),
+        Some(path) => {
+            Some(root_key(&storage, path, args.unseal_ml_kem_seed_file.as_deref()).await?)
+        }
         None => None,
     };
     let totp_seeds = match &root {

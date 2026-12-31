@@ -10,7 +10,6 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::Router;
-use hekatekey_identity::seal::PassphraseKeyProvider;
 use hekatekey_identity::smtp_server::DEFAULT_TIMEOUT;
 use hekatekey_server::outbound::Outbound;
 use hekatekey_server::setup::{self, NotReady};
@@ -19,7 +18,9 @@ use hekatekey_server::HekatekeyState;
 use super::{bind, serve_http, Shutdown};
 use crate::backend;
 use crate::cli::ServeArgs;
-use crate::config::{database_url, read_secret_file, relative_to_config, ConfigFile};
+use crate::config::{
+    database_url, read_secret_file, relative_to_config, unseal_provider_from_files, ConfigFile,
+};
 
 /// Interval between background TTL garbage-collection passes.
 const PRUNE_INTERVAL: Duration = Duration::from_secs(10 * 60);
@@ -120,10 +121,10 @@ pub async fn serve(
         .map_err(|e| format!("loading settings: {}", e.message()))?;
     match &args.unseal_passphrase_file {
         Some(path) => {
-            let passphrase = read_secret_file(path, "unseal passphrase")?;
-            let provider = PassphraseKeyProvider::new(&passphrase).map_err(|e| e.to_string())?;
+            let provider =
+                unseal_provider_from_files(path, args.unseal_ml_kem_seed_file.as_deref())?;
             state
-                .unseal(&provider)
+                .unseal(provider.as_ref())
                 .await
                 .map_err(|e| format!("unsealing: {e}"))?;
         }
