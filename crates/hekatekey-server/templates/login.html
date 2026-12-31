@@ -21,6 +21,7 @@
   <button class="ws-button" id="login-submit" type="submit">{{ t["login.submit"] }}</button>
 </form>
 {% if reset_password_url %}<p class="ws-note"><a id="forgot-password" href="{{ reset_password_url }}">{{ t["login.forgot_password"] }}</a></p>{% endif %}
+{% if registration_url %}<p class="ws-note"><a id="register-link" href="{{ registration_url }}">{{ t["login.register"] }}</a></p>{% endif %}
 {% if identity_providers %}
 <div class="ws-divider" role="separator"><span>{{ t["login.or"] }}</span></div>
 <div class="ws-idp-list">

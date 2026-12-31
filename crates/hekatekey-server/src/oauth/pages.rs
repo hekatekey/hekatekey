@@ -16,6 +16,8 @@ use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use chrono::Utc;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::mfa::SecondFactorCode;
@@ -23,17 +25,25 @@ use hekatekey_identity::mfa_challenge::{generate_challenge_token, hash_challenge
 use hekatekey_identity::oauth_client::OAuthClient;
 use hekatekey_identity::oidc::amr_for;
 use hekatekey_identity::org_store::User;
+use hekatekey_identity::webauthn::{
+    build_authentication_options, generate_challenge, verify_authentication,
+    AuthenticationResponse, WebAuthnChallengeKind,
+};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::authorize::{self, InteractionQuery, OrganizationChoice, Step};
 use super::interaction::{self, Authenticated, Interaction, PendingSecondFactor};
 use super::params::Params;
+use crate::auth::evidence::Evidence;
 use crate::auth::federated::vouched_by_directory;
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::sign_in_name;
 use crate::auth::HekatekeyState;
 use crate::ldap::sign_in::{self, Checked, Verified};
+use crate::scim::auth::{Actor, Caller};
+use crate::scim::render::Base;
+use crate::scim::service;
 use crate::ui::i18n::{self, Locale};
 use crate::ui::render::{self, render_page};
 use crate::ui::templates::Page;
@@ -100,13 +110,19 @@ pub(crate) async fn login(
     // was signed in.
     interaction.state.forget_sign_in();
     interaction.state.must_change_password = must_change;
-    let mfa = state
+    let totp = state
         .hardening
         .mfa
         .is_totp_enabled(user.user_id)
         .await
         .map_err(|e| crate::internal_error("reading MFA status", e))?;
-    if mfa {
+    let passkeys = state
+        .storage
+        .webauthn
+        .list_credentials_for_account(user.user_id)
+        .await
+        .map_err(|e| crate::internal_error("reading WebAuthn credentials", e))?;
+    if totp || !passkeys.is_empty() {
         let policy = super::resources::client_policy(state, &client).await?;
         let client_org = client.org_id.filter(|_| !policy.all_organizations);
         let mut orgs = authorize::eligible_organizations(state, user.user_id, client_org).await?;
@@ -629,6 +645,17 @@ pub async fn login_page(
             interaction.id
         )),
     };
+    let registration_url = match sign_in_org {
+        Some(org_id) => match state.org_settings(org_id).await {
+            Ok(settings) if settings.registration_allowed => Some(format!(
+                "{base}/login/register?interaction={}",
+                interaction.id
+            )),
+            Ok(_) => None,
+            Err(e) => return e.into_response(),
+        },
+        None => None,
+    };
     let identity_providers: Vec<Value> = match org {
         Some(org_id) => match crate::broker::offered(&state, org_id).await {
             Ok(offered) => offered
@@ -667,6 +694,7 @@ pub async fn login_page(
                 "remembered": interaction.state.remember_me,
                 "identity_providers": identity_providers,
                 "reset_password_url": reset_password_url,
+                "registration_url": registration_url,
             })
         },
         StatusCode::OK,
@@ -833,6 +861,267 @@ pub async fn login_submit(
     }
 }
 
+/// The self-registration page of an authorization started with `prompt=create`.
+#[utoipa::path(get, path = "/login/register", security(()), tag = "oauth",
+    params(("interaction" = String, Query, description = "The interaction id")),
+    responses((status = 200, description = "The page", content_type = "text/html", body = String)))]
+pub async fn register_page(
+    State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
+    headers: HeaderMap,
+    Query(query): Query<InteractionQuery>,
+) -> Response {
+    let interaction = match load_or_expired(&state, &headers, &query).await {
+        Ok(interaction) => interaction,
+        Err(response) => return response,
+    };
+    let (mut flow, step) = match current_step(&state, &headers, &client_ctx, interaction).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    if !matches!(&step, Step::Registration) {
+        return elsewhere(flow, step);
+    }
+    let interaction = flow.interaction.take().expect("an interaction flow");
+    let org_id = crate::keycloak::current()
+        .map(|realm| realm.org_id)
+        .or(flow.client.org_id);
+    let settings = match org_id {
+        Some(org_id) => state.org_settings(org_id).await.ok(),
+        None => None,
+    };
+    let email_as_username = settings.is_some_and(|s| s.registration_email_as_username);
+    render_step_page(
+        &state,
+        &headers,
+        interaction,
+        Page::Register,
+        "/login/register",
+        |interaction| {
+            json!({
+                "email_as_username": email_as_username,
+                "form": {
+                    "username": interaction.state.login_name.clone(),
+                },
+            })
+        },
+        StatusCode::OK,
+    )
+    .await
+}
+
+/// Create an account through the realm's self-registration flow.
+#[utoipa::path(post, path = "/login/register", security(()), tag = "oauth",
+    request_body(content = String, content_type = "application/x-www-form-urlencoded",
+                 description = "interaction, csrf, email, password, and optionally username and names"),
+    responses((status = 303, description = "To the next authorization step, or back to the form")))]
+pub async fn register_submit(
+    State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let params = form(&body);
+    let mut interaction = match posted_interaction(&state, &headers, &params).await {
+        Ok(interaction) => interaction,
+        Err(response) => return response,
+    };
+    let (mut flow, step) =
+        match current_step(&state, &headers, &client_ctx, interaction.clone()).await {
+            Ok(found) => found,
+            Err(response) => return response,
+        };
+    if !matches!(&step, Step::Registration) {
+        return elsewhere(flow, step);
+    }
+    let cookies = std::mem::take(&mut flow.cookies);
+    if login_hardening::enforce_rate_limit(&state, "registration", &client_ctx)
+        .await
+        .is_some()
+    {
+        let response = back_to(
+            &state,
+            &mut interaction,
+            "/login/register",
+            "login.error.rate_limited",
+        )
+        .await;
+        return interaction::with_cookies(response, cookies);
+    }
+    let field = |name: &str| {
+        params
+            .get(name)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let password = params
+        .get("password")
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .to_string();
+    let confirmation = params
+        .get("password-confirm")
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .to_string();
+    let email = field("email").to_lowercase();
+    let mut username = field("username").to_lowercase();
+    interaction.state.login_name = Some(username.clone());
+    let Some(org_id) = crate::keycloak::current()
+        .map(|realm| realm.org_id)
+        .or(flow.client.org_id)
+    else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let settings = match state.org_settings(org_id).await {
+        Ok(settings) => settings,
+        Err(e) => return e.into_response(),
+    };
+    if settings.registration_email_as_username {
+        username = email.clone();
+    }
+    if password != confirmation {
+        let response = back_to(
+            &state,
+            &mut interaction,
+            "/login/register",
+            "register.error",
+        )
+        .await;
+        return interaction::with_cookies(response, cookies);
+    }
+    let scim = json!({
+        "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+        "userName": username,
+        "emails": [{ "value": email, "primary": true, "type": "work" }],
+        "name": {
+            "givenName": field("firstName"),
+            "familyName": field("lastName"),
+        },
+        "password": password,
+    });
+    let caller = Caller {
+        org_id,
+        domain: hekatekey_identity::scim::token::DEFAULT_PROVISIONING_DOMAIN.to_string(),
+        read_only: false,
+        actor: Actor::Token(Uuid::nil()),
+        acting_as: hekatekey_identity::role::Role::Admin,
+    };
+    let ctx = service::Ctx {
+        state: state.clone(),
+        caller,
+        base: Base::new(settings.issuer.as_deref(), org_id),
+        settings,
+        client: client_ctx.clone(),
+        user_name_is_email: false,
+    };
+    let created = match service::create_user_who_must(&ctx, &scim, &[]).await {
+        Ok(created) => created,
+        Err(e) if e.status >= 500 => {
+            return ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "registration failed".to_string(),
+            )
+            .into_response()
+        }
+        Err(_) => {
+            let response = back_to(
+                &state,
+                &mut interaction,
+                "/login/register",
+                "register.error",
+            )
+            .await;
+            return interaction::with_cookies(response, cookies);
+        }
+    };
+    let Some(user_id) = created
+        .resource
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|id| Uuid::parse_str(id).ok())
+    else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let evidence = match Evidence::of(&state, user_id).await {
+        Ok(evidence) => evidence,
+        Err(e) => return e.into_response(),
+    };
+    interaction.state.forget_sign_in();
+    interaction.state.organization_id = Some(org_id);
+    interaction.state.authenticated = Some(Authenticated {
+        user_id,
+        auth_time: Utc::now(),
+        amr: amr_for(None),
+        federated_org: None,
+        evidence: Some(evidence),
+    });
+    if let Err(e) = interaction::save(&state, &interaction).await {
+        return e.into_response();
+    }
+    let response = authorize::run_interaction(&state, &headers, &client_ctx, interaction).await;
+    interaction::with_cookies(response, cookies)
+}
+
+async fn webauthn_context(
+    state: &HekatekeyState,
+    interaction: &Interaction,
+) -> Result<Option<Value>, ApiError> {
+    let Some(pending) = &interaction.state.pending_second_factor else {
+        return Ok(None);
+    };
+    let credentials = state
+        .storage
+        .webauthn
+        .list_credentials_for_account(pending.user_id)
+        .await
+        .map_err(|e| crate::internal_error("listing WebAuthn credentials", e))?;
+    if credentials.is_empty() {
+        return Ok(None);
+    }
+    let mfa = state
+        .hardening
+        .challenges
+        .find_open_challenge(&pending.challenge_hash, Utc::now())
+        .await
+        .map_err(|e| crate::internal_error("reading an MFA challenge", e))?;
+    let Some(mfa) = mfa else {
+        return Ok(None);
+    };
+    let (rp, cfg) = crate::auth::webauthn_routes::resolve_relying_party(state).await?;
+    let challenge = state
+        .storage
+        .webauthn
+        .create_challenge(
+            &generate_challenge(),
+            WebAuthnChallengeKind::Authentication,
+            Some(pending.user_id),
+            Some(mfa.org_id),
+            cfg.require_user_verification,
+            cfg.challenge_ttl,
+        )
+        .await
+        .map_err(|e| crate::internal_error("starting WebAuthn authentication", e))?;
+    let options = build_authentication_options(
+        &rp,
+        &challenge.challenge,
+        &credentials,
+        cfg.require_user_verification,
+        cfg.challenge_ttl,
+    );
+    let options = serde_json::to_string(&options)
+        .map_err(|e| crate::internal_error("serializing WebAuthn options", e))?;
+    Ok(Some(json!({
+        "challengeId": challenge.id,
+        "optionsJson": options,
+    })))
+}
+
 /// The second-factor page.
 #[utoipa::path(get, path = "/login/mfa", security(()), tag = "oauth",
     params(("interaction" = String, Query, description = "The interaction id")),
@@ -850,16 +1139,165 @@ pub async fn mfa_page(
     if interaction.state.pending_second_factor.is_none() {
         return authorize::run_interaction(&state, &headers, &client_ctx, interaction).await;
     }
+    let webauthn = match webauthn_context(&state, &interaction).await {
+        Ok(context) => context,
+        Err(e) => return e.into_response(),
+    };
+    let user_id = interaction
+        .state
+        .pending_second_factor
+        .as_ref()
+        .map(|pending| pending.user_id)
+        .unwrap_or_default();
+    let totp = match state.hardening.mfa.is_totp_enabled(user_id).await {
+        Ok(enabled) => enabled,
+        Err(e) => return crate::internal_error("reading MFA status", e).into_response(),
+    };
     render_step_page(
         &state,
         &headers,
         interaction,
         Page::Mfa,
         "/login/mfa",
-        |_| json!({}),
+        move |_| json!({ "webauthn": webauthn, "totp": totp }),
         StatusCode::OK,
     )
     .await
+}
+
+async fn webauthn_second_factor(
+    state: &HekatekeyState,
+    client_ctx: &ClientContext,
+    interaction: &mut Interaction,
+    params: &Params,
+) -> Result<Outcome, ApiError> {
+    let Some(pending) = interaction.state.pending_second_factor.clone() else {
+        return Ok(Outcome::Refused("mfa.error.expired"));
+    };
+    let field = |name: &str| params.get(name).ok().flatten().unwrap_or_default();
+    let challenge_id = Uuid::parse_str(field("challenge-id")).ok();
+    let client_data = field("client-data-json");
+    let ceremony = crate::auth::webauthn_routes::consume_ceremony_challenge(
+        state,
+        challenge_id,
+        client_data,
+        WebAuthnChallengeKind::Authentication,
+    )
+    .await?;
+    let Some(ceremony) = ceremony.filter(|challenge| challenge.account_id == Some(pending.user_id))
+    else {
+        return Ok(Outcome::Refused("mfa.error.expired"));
+    };
+    let mfa = state
+        .hardening
+        .challenges
+        .find_open_challenge(&pending.challenge_hash, Utc::now())
+        .await
+        .map_err(|e| crate::internal_error("reading an MFA challenge", e))?;
+    let holds = match pending.evidence {
+        Some(evidence) => evidence.holds(state, pending.user_id, None).await?,
+        None => false,
+    };
+    let mfa = mfa.filter(|mfa| holds && ceremony.org_id == Some(mfa.org_id));
+    let Some(mfa) = mfa else {
+        interaction.state.pending_second_factor = None;
+        interaction::save(state, interaction).await?;
+        return Ok(Outcome::Refused("mfa.error.expired"));
+    };
+    let raw_id = field("credential-id");
+    let credential = match URL_SAFE_NO_PAD.decode(raw_id) {
+        Ok(raw) => state
+            .storage
+            .webauthn
+            .get_credential_by_credential_id(&raw)
+            .await
+            .map_err(|e| crate::internal_error("reading a WebAuthn credential", e))?,
+        Err(_) => None,
+    };
+    let Some(credential) = credential.filter(|credential| credential.account_id == pending.user_id)
+    else {
+        return Ok(Outcome::Refused("mfa.error.code"));
+    };
+    let (rp, _) = crate::auth::webauthn_routes::resolve_relying_party(state).await?;
+    let verified = verify_authentication(
+        &rp,
+        &ceremony.challenge,
+        ceremony.require_user_verification,
+        &credential,
+        &AuthenticationResponse {
+            id: raw_id.to_string(),
+            client_data_json: client_data.to_string(),
+            authenticator_data: field("authenticator-data").to_string(),
+            signature: field("signature").to_string(),
+            user_handle: Some(field("user-handle").to_string()).filter(|raw| !raw.is_empty()),
+        },
+    );
+    let verified = match verified {
+        Ok(verified) => verified,
+        Err(_) => {
+            login_hardening::record_credential_failure(
+                state,
+                pending.user_id,
+                Some(mfa.org_id),
+                hekatekey_identity::lockout::FailedFactor::Second,
+                client_ctx,
+            )
+            .await;
+            login_hardening::record(
+                state,
+                client_ctx
+                    .event(AuditEventType::MfaFailed)
+                    .org(mfa.org_id)
+                    .target_user(pending.user_id)
+                    .metadata(json!({ "method": "webauthn" })),
+            )
+            .await;
+            return Ok(Outcome::Refused("mfa.error.code"));
+        }
+    };
+    let updated = state
+        .storage
+        .webauthn
+        .update_credential_usage(
+            credential.id,
+            verified.new_sign_count,
+            verified.backup_eligible,
+            verified.backup_state,
+            Utc::now(),
+        )
+        .await
+        .map_err(|e| crate::internal_error("updating WebAuthn usage", e))?;
+    if !updated {
+        return Ok(Outcome::Refused("mfa.error.code"));
+    }
+    if !state
+        .hardening
+        .challenges
+        .consume_challenge(mfa.challenge_id, Utc::now())
+        .await
+        .map_err(|e| crate::internal_error("completing an MFA challenge", e))?
+    {
+        return Ok(Outcome::Refused("mfa.error.expired"));
+    }
+    login_hardening::record(
+        state,
+        client_ctx
+            .event(AuditEventType::MfaVerified)
+            .org(mfa.org_id)
+            .actor_user(pending.user_id)
+            .metadata(json!({ "method": "webauthn" })),
+    )
+    .await;
+    interaction.state.pending_second_factor = None;
+    interaction.state.authenticated = Some(Authenticated {
+        user_id: pending.user_id,
+        auth_time: Utc::now(),
+        amr: signed_in_by(amr_for(Some("webauthn")), pending.federated_org),
+        federated_org: pending.federated_org,
+        evidence: pending.evidence,
+    });
+    interaction::save(state, interaction).await?;
+    Ok(Outcome::Advanced)
 }
 
 /// Submit a second-factor code.
@@ -878,13 +1316,18 @@ pub async fn mfa_submit(
         Ok(interaction) => interaction,
         Err(response) => return response,
     };
-    let code = params
-        .get("code")
-        .ok()
-        .flatten()
-        .unwrap_or_default()
-        .to_string();
-    match second_factor(&state, &client_ctx, &mut interaction, &code).await {
+    let outcome = if params.get("method").ok().flatten() == Some("webauthn") {
+        webauthn_second_factor(&state, &client_ctx, &mut interaction, &params).await
+    } else {
+        let code = params
+            .get("code")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .to_string();
+        second_factor(&state, &client_ctx, &mut interaction, &code).await
+    };
+    match outcome {
         Ok(Outcome::Advanced) => {
             authorize::run_interaction(&state, &headers, &client_ctx, interaction).await
         }

@@ -54,6 +54,10 @@ pub const BUILT_IN: &[(&str, &str)] = &[
         include_str!("../../templates/base.html"),
     ),
     ("login.html", include_str!("../../templates/login.html")),
+    (
+        "register.html",
+        include_str!("../../templates/register.html"),
+    ),
     ("mfa.html", include_str!("../../templates/mfa.html")),
     (
         "organization.html",
@@ -91,6 +95,7 @@ pub const BUILT_IN: &[(&str, &str)] = &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Page {
     Login,
+    Register,
     Mfa,
     Organization,
     Consent,
@@ -135,6 +140,7 @@ impl Page {
     pub fn template(self) -> &'static str {
         match self {
             Page::Login => "login.html",
+            Page::Register => "register.html",
             Page::Mfa => "mfa.html",
             Page::Organization => "organization.html",
             Page::Consent => "consent.html",
@@ -155,6 +161,7 @@ impl Page {
     pub fn name(self) -> &'static str {
         match self {
             Page::Login => "login",
+            Page::Register => "register",
             Page::Mfa => "mfa",
             Page::Organization => "organization",
             Page::Consent => "consent",
@@ -362,7 +369,11 @@ pub fn fixture_context(page: Page) -> Value {
                 "sign_in_with": "username_or_email",
             })
         }
-        Page::Mfa => json!({"form": {"error": null}}),
+        Page::Register => json!({
+            "form": {"username": "ada", "error": null},
+            "email_as_username": false,
+        }),
+        Page::Mfa => json!({"form": {"error": null}, "totp": true}),
         Page::Organization => json!({
             "form": {"error": null},
             "organizations": [
@@ -443,6 +454,11 @@ pub fn contract(page: Page) -> &'static [&'static str] {
             "input[name=email]",
             "input[name=password]",
             "button#login-submit",
+        ],
+        Page::Register => &[
+            "input[name=email]",
+            "input[name=password]",
+            "button#register-submit",
         ],
         Page::Mfa => &["input[name=code]", "button#mfa-submit"],
         Page::Organization => &["button[name=organization_id]", "#organization-first"],

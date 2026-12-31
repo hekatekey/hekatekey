@@ -152,7 +152,8 @@ const LIFETIMES: [Lifetime; 6] = [
 const ACCESS_TOKEN_LIFESPAN: &str = "accessTokenLifespan";
 
 /// How users sign in, from the settings (see [`sign_in`]).
-const SIGN_IN: [&str; 4] = [
+const SIGN_IN: [&str; 5] = [
+    "registrationAllowed",
     "verifyEmail",
     "loginWithEmailAllowed",
     "registrationEmailAsUsername",
@@ -454,6 +455,9 @@ fn changed_settings(
     }
     let switches = sign_in_switches(body)?;
     let changed = |wanted: Option<bool>, current: bool| wanted.filter(|wanted| *wanted != current);
+    if let Some(allowed) = changed(switches.registration_allowed, in_force.registration_allowed) {
+        settings.registration_allowed = Some(allowed);
+    }
     if let Some(allowed) = changed(
         switches.login_with_email_allowed,
         in_force.login_with_email_allowed,
@@ -487,6 +491,7 @@ fn changed_settings(
 }
 
 struct SignInSwitches {
+    registration_allowed: Option<bool>,
     verify_email: Option<bool>,
     login_with_email_allowed: Option<bool>,
     registration_email_as_username: Option<bool>,
@@ -508,6 +513,7 @@ fn sign_in_switches(body: &Map<String, Value>) -> KcResult<SignInSwitches> {
         ));
     }
     Ok(SignInSwitches {
+        registration_allowed: switch("registrationAllowed")?,
         verify_email: switch("verifyEmail")?,
         login_with_email_allowed: switch("loginWithEmailAllowed")?,
         registration_email_as_username: switch("registrationEmailAsUsername")?,
@@ -605,6 +611,7 @@ fn lifetimes(
 }
 
 fn sign_in(realm: &mut Value, settings: &EffectiveSettings) {
+    realm["registrationAllowed"] = json!(settings.registration_allowed);
     realm["verifyEmail"] = json!(settings.verify_email);
     realm["loginWithEmailAllowed"] = json!(settings.login_with_email_allowed);
     realm["registrationEmailAsUsername"] = json!(settings.registration_email_as_username);

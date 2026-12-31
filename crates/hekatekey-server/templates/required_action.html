@@ -36,6 +36,12 @@
     <label class="ws-label" for="lastName">{{ t["action.last_name"] }}</label>
     <input class="ws-input" id="lastName" name="lastName" type="text" autocomplete="family-name" value="{{ profile.lastName }}" required>
   </div>
+  {% elif action.alias == "UPDATE_EMAIL" %}
+  <p class="ws-subtitle">{{ t["action.update_email_help"] }}</p>
+  <div class="ws-field">
+    <label class="ws-label" for="email">{{ t["action.email"] }}</label>
+    <input class="ws-input" id="email" name="email" type="email" autocomplete="email" required autofocus>
+  </div>
   {% elif action.alias == "VERIFY_EMAIL" %}
   <p class="ws-subtitle">{{ t["action.email_sent"] }} <strong id="email-address">{{ verify.address }}</strong></p>
   <div class="ws-field">

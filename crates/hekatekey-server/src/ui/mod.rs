@@ -34,3 +34,4 @@ pub(crate) mod reset_password;
 pub(crate) mod template_language;
 pub mod templates;
 pub mod theme;
+pub(crate) mod update_email;

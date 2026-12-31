@@ -18,6 +18,7 @@ pub enum RequiredAction {
     UpdatePassword,
     UpdateProfile,
     VerifyEmail,
+    UpdateEmail,
     ConfigureTotp,
     WebAuthnRegister,
     TermsAndConditions,
@@ -25,10 +26,11 @@ pub enum RequiredAction {
 }
 
 impl RequiredAction {
-    pub const ALL: [RequiredAction; 7] = [
+    pub const ALL: [RequiredAction; 8] = [
         RequiredAction::UpdatePassword,
         RequiredAction::UpdateProfile,
         RequiredAction::VerifyEmail,
+        RequiredAction::UpdateEmail,
         RequiredAction::ConfigureTotp,
         RequiredAction::WebAuthnRegister,
         RequiredAction::TermsAndConditions,
@@ -41,6 +43,7 @@ impl RequiredAction {
             RequiredAction::UpdatePassword => "UPDATE_PASSWORD",
             RequiredAction::UpdateProfile => "UPDATE_PROFILE",
             RequiredAction::VerifyEmail => "VERIFY_EMAIL",
+            RequiredAction::UpdateEmail => "UPDATE_EMAIL",
             RequiredAction::ConfigureTotp => "CONFIGURE_TOTP",
             RequiredAction::WebAuthnRegister => "webauthn-register",
             RequiredAction::TermsAndConditions => "TERMS_AND_CONDITIONS",
@@ -91,6 +94,7 @@ impl RealmAction {
             RequiredAction::TermsAndConditions => ("Terms and Conditions", false, 20),
             RequiredAction::UpdateProfile => ("Update Profile", true, 40),
             RequiredAction::VerifyEmail => ("Verify Email", true, 50),
+            RequiredAction::UpdateEmail => ("Update Email", true, 55),
             RequiredAction::ConfigureTotp => ("Configure OTP", true, 54),
             RequiredAction::UpdatePassword => ("Update Password", true, 57),
             RequiredAction::DeleteAccount => ("Delete Account", false, 60),
@@ -272,6 +276,7 @@ mod tests {
             [
                 UpdateProfile,
                 VerifyEmail,
+                UpdateEmail,
                 ConfigureTotp,
                 UpdatePassword,
                 WebAuthnRegister

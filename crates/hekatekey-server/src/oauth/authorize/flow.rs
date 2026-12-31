@@ -265,6 +265,7 @@ pub struct OrganizationChoice {
 /// What the user must do next.
 pub(crate) enum Step {
     Login,
+    Registration,
     SecondFactor,
     Organization {
         choices: Vec<OrganizationChoice>,
@@ -445,6 +446,37 @@ pub(crate) async fn advance(
         })
     {
         return Err(error(flow, "login_required", "the user is not signed in"));
+    }
+
+    // A registration request always starts at its form, even when this browser
+    // already has a session. Once the new account is authenticated, the normal
+    // organization, required-action and consent steps apply to it.
+    if request.prompt.create
+        && flow
+            .interaction
+            .as_ref()
+            .is_none_or(|interaction| interaction.state.authenticated.is_none())
+    {
+        let realm_org = crate::keycloak::current().map(|realm| realm.org_id);
+        let org_id = match realm_org {
+            Some(org_id) => Some(org_id),
+            None => super::host_org(state, headers)
+                .await?
+                .or(flow.client.org_id),
+        };
+        let Some(org_id) = org_id else {
+            return Err(Rejection::Page {
+                code: "invalid_request",
+                description_key: "error.registration_not_allowed",
+            });
+        };
+        if !state.org_settings(org_id).await?.registration_allowed {
+            return Err(Rejection::Page {
+                code: "invalid_request",
+                description_key: "error.registration_not_allowed",
+            });
+        }
+        return Ok(Step::Registration);
     }
 
     // 1. Who.

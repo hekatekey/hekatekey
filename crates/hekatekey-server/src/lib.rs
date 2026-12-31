@@ -233,6 +233,7 @@ fn api_routes() -> OpenApiRouter<HekatekeyState> {
         .routes(routes!(saml::signing_keys::prepare_saml_signing_key))
         .routes(routes!(saml::signing_keys::activate_saml_signing_key))
         .routes(routes!(saml::signing_keys::retire_saml_signing_key))
+        .routes(routes!(mfa_routes::start_webauthn_mfa))
         .routes(routes!(mfa_routes::verify_mfa))
         .routes(routes!(mfa_routes::mfa_status))
         .routes(routes!(mfa_routes::enroll_mfa))
@@ -374,6 +375,7 @@ fn oauth_routes() -> OpenApiRouter<HekatekeyState> {
         .routes(routes!(authorize::authorize_resume))
         .routes(routes!(par::pushed_authorization_request))
         .routes(routes!(pages::login_page, pages::login_submit))
+        .routes(routes!(pages::register_page, pages::register_submit))
         .routes(routes!(pages::mfa_page, pages::mfa_submit))
         .routes(routes!(
             pages::organization_page,
@@ -388,6 +390,7 @@ fn oauth_routes() -> OpenApiRouter<HekatekeyState> {
             ui::reset_password::reset_password_page,
             ui::reset_password::reset_password_submit
         ))
+        .routes(routes!(ui::update_email::confirm))
         .routes(routes!(device::device_authorization))
         .routes(routes!(device::device_page, device::device_submit))
         .routes(routes!(ciba::backchannel_authentication))

@@ -986,7 +986,7 @@ pub async fn login(
         return Err(forbidden("your password has expired; reset it to sign in"));
     }
     let challenge =
-        super::mfa_routes::begin_mfa_challenge(auth, user.user_id, chosen, &client, &before);
+        super::mfa_routes::begin_mfa_challenge(auth, user.user_id, chosen, &client, &before, true);
     if let Some(challenge) = challenge.await? {
         return Ok(challenge);
     }
@@ -2135,6 +2135,7 @@ pub async fn accept_invitation(
                 invitation.org_id,
                 &client,
                 &before,
+                true,
             );
             if let Some(challenge) = challenge.await? {
                 return Ok(challenge);

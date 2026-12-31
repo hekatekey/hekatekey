@@ -18,8 +18,8 @@
 //!
 //! And `GET /realms/{realm}` answers Keycloak's realm public information;
 //! keycloak-js's third-party-cookie check and login status iframe are
-//! Keycloak's (see [`super::login_status`]), and its `register()` lands on
-//! Keycloak's "registration not allowed" page.
+//! Keycloak's (see [`super::login_status`]), and its `register()` starts the
+//! realm's hosted self-registration flow with `prompt=create`.
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{Request, State};
@@ -241,9 +241,39 @@ async fn serve(
             return super::login_status::third_party_cookies(page, request.uri().query())
                 .unwrap_or_else(|| error(StatusCode::NOT_FOUND, "not_found", "no such endpoint"));
         }
+        if tail == REGISTRATIONS {
+            if !matches!(*request.method(), Method::GET | Method::HEAD) {
+                return StatusCode::METHOD_NOT_ALLOWED.into_response();
+            }
+            let (mut parts, body) = request.into_parts();
+            let query = {
+                let query = parts.uri.query().unwrap_or_default();
+                let mut serializer = form_urlencoded::Serializer::new(String::new());
+                for (name, value) in form_urlencoded::parse(query.as_bytes()) {
+                    if name != "prompt" {
+                        serializer.append_pair(&name, &value);
+                    }
+                }
+                serializer.append_pair("prompt", "create");
+                serializer.finish()
+            };
+            let path = format!("/oauth/authorize?{query}");
+            parts.uri = path
+                .parse()
+                .unwrap_or_else(|_| Uri::from_static("/oauth/authorize"));
+            return handle(
+                &state,
+                api,
+                &realm,
+                &issuer,
+                "/oauth/authorize",
+                Request::from_parts(parts, body),
+            )
+            .await;
+        }
         if matches!(
             tail.as_str(),
-            LOGIN_STATUS_IFRAME | LOGIN_STATUS_INIT | LOGIN_STATUS_SESSION | REGISTRATIONS
+            LOGIN_STATUS_IFRAME | LOGIN_STATUS_INIT | LOGIN_STATUS_SESSION
         ) {
             if !matches!(*request.method(), Method::GET | Method::HEAD) {
                 return StatusCode::METHOD_NOT_ALLOWED.into_response();
@@ -253,11 +283,10 @@ async fn serve(
             return match tail.as_str() {
                 LOGIN_STATUS_IFRAME => super::login_status::iframe(query),
                 LOGIN_STATUS_INIT => login_status_init(&state, &realm, &issuer, query).await,
-                LOGIN_STATUS_SESSION => {
+                _ => {
                     let sid = query_param(query, "sid");
                     super::login_status::session_of(&state, realm.org_id, sid.as_deref()).await
                 }
-                _ => registrations(&state, &realm, &parts.headers).await,
             };
         }
         if let Some(rest) = tail.strip_prefix("/broker/") {
@@ -327,22 +356,9 @@ async fn login_status_init(
     .await
 }
 
-/// keycloak-js's `register()` (`OIDCLoginProtocolService.java:159`):
-/// Keycloak refuses before reading the request when the realm does not
-/// allow registration (`AuthorizationEndpoint.register`, `:280`), and a
-/// Hekatekey organization gains members by invitation only.
-async fn registrations(state: &HekatekeyState, realm: &Realm, headers: &HeaderMap) -> Response {
-    let locale = crate::ui::render::locale_for(headers, &[], None);
-    crate::ui::render::error_page(
-        state,
-        headers,
-        Some(realm.org_id),
-        locale,
-        "invalid_request",
-        "error.registration_not_allowed",
-    )
-    .await
-}
+// keycloak-js's `register()` starts the same validated authorization flow
+// with `prompt=create`; the flow checks `registrationAllowed` before serving
+// the registration form.
 
 /// Serve `request` with Hekatekey's `route`.
 async fn handle(

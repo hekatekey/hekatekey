@@ -100,6 +100,22 @@ pub const KEYS: &[(&str, &str, &str)] = &[
     ("login.or", "or", "ou"),
     ("login.continue_with", "Continue with", "Continuar com"),
     ("login.forgot_password", "Forgot password?", "Esqueceu a senha?"),
+    ("login.register", "Create an account", "Criar uma conta"),
+    ("register.title", "Create an account", "Criar uma conta"),
+    ("register.heading", "Create an account", "Criar uma conta"),
+    ("register.username", "Username", "Nome de usuário"),
+    ("register.email", "Email", "E-mail"),
+    ("register.first_name", "First name", "Nome"),
+    ("register.last_name", "Last name", "Sobrenome"),
+    ("register.password", "Password", "Senha"),
+    ("register.password_confirm", "Confirm password", "Confirme a senha"),
+    ("register.submit", "Register", "Cadastrar"),
+    ("register.sign_in", "Back to sign in", "Voltar ao login"),
+    (
+        "register.error",
+        "Registration could not be completed. Check the fields and password rules, then try again.",
+        "Não foi possível concluir o cadastro. Confira os campos e as regras de senha e tente novamente.",
+    ),
     (
         "login.notice.reset_sent",
         "If the account exists and has an email, you will soon get a message with what to do next.",
@@ -149,6 +165,7 @@ pub const KEYS: &[(&str, &str, &str)] = &[
     ),
     ("mfa.code", "Verification code", "Código de verificação"),
     ("mfa.submit", "Verify", "Verificar"),
+    ("mfa.webauthn", "Use your security key", "Use sua chave de segurança"),
     ("mfa.error.code", "That code is not valid.", "Esse código não é válido."),
     (
         "mfa.error.expired",
@@ -234,6 +251,11 @@ pub const KEYS: &[(&str, &str, &str)] = &[
         "error.invalid_redirect_uri",
         "The application asked to return to an address that is not registered.",
         "O aplicativo pediu para voltar a um endereço que não está registrado.",
+    ),
+    (
+        "error.update_email_token",
+        "This email confirmation link is invalid, expired, or was already used.",
+        "Este link de confirmação de e-mail é inválido, expirou ou já foi usado.",
     ),
     (
         "error.registration_not_allowed",
@@ -370,6 +392,12 @@ pub const KEYS: &[(&str, &str, &str)] = &[
     ("action.email", "Email", "E-mail"),
     ("action.error.email", "Enter a valid email address.", "Digite um e-mail válido."),
     ("action.error.profile", "These details could not be saved.", "Não foi possível salvar estes dados."),
+    ("action.UPDATE_EMAIL.heading", "Update your email", "Atualizar seu e-mail"),
+    (
+        "action.update_email_help",
+        "Enter the new address. We will send it a single-use confirmation link. Sign in again after confirming it.",
+        "Digite o novo endereço. Enviaremos um link de confirmação de uso único. Entre novamente após confirmá-lo.",
+    ),
     ("action.VERIFY_EMAIL.heading", "Verify your email", "Verificar seu e-mail"),
     ("action.email_sent", "Enter the code we sent to:", "Digite o código que enviamos para:"),
     ("action.email_code", "Code", "Código"),
@@ -439,6 +467,12 @@ pub const KEYS: &[(&str, &str, &str)] = &[
     ("action.deleted.heading", "Account deleted", "Conta excluída"),
     ("action.deleted", "Your account has been deleted.", "Sua conta foi excluída."),
     ("result.title", "Done", "Pronto"),
+    ("result.updateEmail.approved.heading", "Email updated", "E-mail atualizado"),
+    (
+        "result.updateEmail.approved",
+        "Your new address is verified. Sign in again.",
+        "Seu novo endereço foi verificado. Entre novamente.",
+    ),
     ("result.device.approved.heading", "Device connected", "Dispositivo conectado"),
     (
         "result.device.approved",
@@ -518,6 +552,23 @@ pub const KEYS: &[(&str, &str, &str)] = &[
         "email.ignore",
         "If you did not ask for this, ignore this email.",
         "Se você não pediu isto, ignore este e-mail.",
+    ),
+    ("email.update.subject", "Confirm your new email", "Confirme seu novo e-mail"),
+    (
+        "email.update.why",
+        "Someone asked to use this address for an account. Confirm it with the single-use link below.",
+        "Alguém pediu para usar este endereço em uma conta. Confirme com o link de uso único abaixo.",
+    ),
+    ("email.update.link", "Confirm new email", "Confirmar novo e-mail"),
+    (
+        "email.update.once",
+        "This link works once and expires in {minutes} minutes.",
+        "Este link funciona uma vez e expira em {minutes} minutos.",
+    ),
+    (
+        "email.update.ignore",
+        "If you did not ask for this, ignore this email. Your address will not be changed.",
+        "Se você não pediu isto, ignore este e-mail. Seu endereço não será alterado.",
     ),
     ("email.reset.subject", "Reset your password", "Redefina sua senha"),
     (

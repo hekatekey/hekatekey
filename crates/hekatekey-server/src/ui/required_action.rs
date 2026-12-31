@@ -29,7 +29,9 @@
 //! `CONFIGURE_TOTP` sets up the one authenticator a Hekatekey account has:
 //! with one already set up it ends `error`, or is done if it was demanded.
 //! `VERIFY_EMAIL` is done at once for a verified address; otherwise the page
-//! asks for a code sent to it, where Keycloak sends a link.
+//! asks for a code sent to it, where Keycloak sends a link. `UPDATE_EMAIL`
+//! sends a signed single-use confirmation to the new address and completes
+//! only when that link is consumed.
 
 use axum::body::Bytes;
 use axum::extract::{Query, State};
@@ -739,6 +741,23 @@ pub async fn action_submit(
                     at.session_id,
                 )
                 .await
+            }
+            RequiredAction::UpdateEmail => {
+                match crate::ui::update_email::request(&state, org_id, user_id, &field("email"))
+                    .await
+                {
+                    Ok(crate::ui::update_email::RequestOutcome::Sent) => {
+                        if let Err(e) = end_sign_in(&state, &mut at.interaction).await {
+                            return e.into_response();
+                        }
+                        Ok(Done::Ended)
+                    }
+                    Ok(crate::ui::update_email::RequestOutcome::Unchanged) => Ok(Done::Success),
+                    Ok(crate::ui::update_email::RequestOutcome::Invalid) => {
+                        Ok(Done::Again("action.error.email"))
+                    }
+                    Err(e) => Err(e),
+                }
             }
             RequiredAction::VerifyEmail => {
                 let (code, again) = (field("code"), present("resend"));

@@ -152,6 +152,23 @@ impl Letters {
         )
     }
 
+    /// The single-use link that confirms a new account email.
+    pub(crate) fn update_email(&self, to: &str, link: &str, minutes: i64) -> EmailMessage {
+        let minutes = minutes.to_string();
+        let parts = [
+            self.text("email.update.why", &[]),
+            self.link("email.update.link", link),
+            self.text("email.update.once", &[("minutes", &minutes)]),
+            self.text("email.update.ignore", &[]),
+        ];
+        compose(
+            to,
+            &self.look,
+            &self.say("email.update.subject", &[]),
+            &parts,
+        )
+    }
+
     /// The link with which an administrator gives an account its first
     /// password.
     pub(crate) fn first_password(

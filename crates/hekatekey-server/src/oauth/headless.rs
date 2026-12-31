@@ -195,6 +195,10 @@ async fn describe(
                 Err(e) => return e.into_response(),
             }
         }
+        Ok(Step::Registration) => json!({
+            "step": "register",
+            "requiredInputs": ["email", "password", "password-confirm"],
+        }),
         Ok(Step::SecondFactor) => json!({ "step": "mfa", "requiredInputs": ["code"] }),
         Ok(Step::Organization {
             choices,

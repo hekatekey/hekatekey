@@ -91,7 +91,11 @@ pub(crate) async fn barriers(
             }
         }
     }
-    let of_profile = [RequiredAction::UpdateProfile, RequiredAction::VerifyEmail];
+    let of_profile = [
+        RequiredAction::UpdateProfile,
+        RequiredAction::VerifyEmail,
+        RequiredAction::UpdateEmail,
+    ];
     if !actions.iter().any(|action| of_profile.contains(action)) {
         return Ok(found);
     }
@@ -110,7 +114,7 @@ pub(crate) async fn barriers(
     let profile_first = may_complete && actions.contains(&RequiredAction::UpdateProfile);
     for action in actions {
         match action {
-            RequiredAction::UpdateProfile if !may_complete => {
+            RequiredAction::UpdateProfile | RequiredAction::UpdateEmail if !may_complete => {
                 found.push((*action, Barrier::Directory))
             }
             // The profile's page asks for one.
@@ -187,6 +191,25 @@ async fn demanded(
             .unwrap_or_default(),
         None => Vec::new(),
     };
+    if crate::keycloak::admin::authentication_flows::mfa_required(state, org_id).await?
+        && !raw.contains(&RequiredAction::ConfigureTotp)
+    {
+        let totp = state
+            .hardening
+            .mfa
+            .is_totp_enabled(user_id)
+            .await
+            .map_err(failed)?;
+        let passkeys = state
+            .storage
+            .webauthn
+            .list_credentials_for_account(user_id)
+            .await
+            .map_err(failed)?;
+        if !totp && passkeys.is_empty() {
+            raw.push(RequiredAction::ConfigureTotp);
+        }
+    }
     if state.org_settings(org_id).await?.verify_email
         && !raw.contains(&RequiredAction::VerifyEmail)
         && matches!(
