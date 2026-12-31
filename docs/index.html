@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>HekateKey — Authentication, Delegation &amp; Kill Switch for AI Agents</title>
-<meta name="description" content="Give every AI agent and MCP client a cryptographic identity tied to a human sponsor — with hard scope ceilings, RFC 8693 nested act delegation chains, CIBA/RAR human approvals, and an instant kill switch. One Apache-2.0 Rust binary over PostgreSQL, post-quantum by default.">
+<meta name="description" content="Give every AI agent and MCP client a cryptographic identity tied to a human sponsor — plus a Keycloak-compatible, post-quantum identity server in one pure-rustls Rust binary over PostgreSQL, MongoDB, DynamoDB (AWS Lambda), or Firestore Native, with Hexagonal OTP (SMTP, Meta WhatsApp Cloud API, Telegram Gateway/Bot API) and Strict PQC-Only mode.">
 <link rel="canonical" href="https://hekatekey.dev/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="HekateKey">
@@ -27,12 +27,12 @@
   "name": "HekateKey",
     "applicationCategory": "DeveloperApplication",
   "operatingSystem": "Linux, macOS, Windows",
-  "softwareVersion": "0.2.1",
+  "softwareVersion": "0.7.0",
   "license": "https://www.apache.org/licenses/LICENSE-2.0",
   "url": "https://hekatekey.dev/",
   "downloadUrl": "https://crates.io/crates/hekatekey",
   "codeRepository": "https://github.com/hekatekey/hekatekey",
-  "description": "Open-source identity, delegation, and kill-switch server for AI agents, MCP clients, and regulated APIs in one Apache-2.0 Rust binary over PostgreSQL — with human sponsor binding, RFC 8693 nested act chains, CIBA/RAR approvals, 0.34s cold start, 882 OIDF conformance runs with 0 failures, and NIST post-quantum cryptography.",
+  "description": "Open-source identity, delegation, and kill-switch server for AI agents, MCP clients, and Keycloak-compatible regulated APIs in one pure-rustls Apache-2.0 Rust binary over PostgreSQL, MongoDB, DynamoDB (including native AWS Lambda Web Functions), or Firestore Native — with 41-locale hosted UI, Account Console, UMA 2.0, Hexagonal OTP (SMTP, Meta WhatsApp Cloud API, Telegram Gateway/Bot API), 882 OIDF conformance runs with 0 failures, and NIST FIPS 203/204 post-quantum cryptography.",
   "author": {
     "@type": "Organization",
     "name": "HekateKey",
@@ -732,7 +732,7 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
     <a class="brand" href="#">
       <img src="logo-mark.svg" alt="HekateKey mark" width="30" height="30">
       <span>hekatekey</span>
-      <span class="brand-ver">v0.2.1</span>
+      <span class="brand-ver">v0.7.0+</span>
     </a>
 
     <nav class="nav-links" aria-label="Primary">
@@ -807,7 +807,7 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
       <div>
         <span class="eyebrow" data-i18n="hero.eyebrow">Open-source identity &amp; delegation server for AI agents</span>
         <h1 data-i18n="hero.title">Auth, delegation, and a kill switch for AI agents.</h1>
-        <p class="hero-sub" data-i18n="hero.sub">Give every AI agent and MCP client a cryptographic identity tied to a human sponsor — with hard scope ceilings, nested delegation audit trails, human-in-the-loop approvals, and an instant kill switch. One Apache-2.0 Rust binary over PostgreSQL, post-quantum by default.</p>
+        <p class="hero-sub" data-i18n="hero.sub">Give every AI agent and MCP client a cryptographic identity tied to a human sponsor — with hard scope ceilings, nested delegation audit trails, human-in-the-loop approvals, and an instant kill switch. One pure-rustls Rust binary over PostgreSQL, MongoDB, DynamoDB (AWS Lambda), or Firestore Native — post-quantum by default.</p>
         <div class="hero-ctas">
           <a class="btn-primary" href="#quickstart" data-i18n="hero.ctaPrimary">Start in 2 minutes</a>
           <a class="btn-secondary" href="docs.html#sender-constrained" data-i18n="hero.ctaSecondary">Read Agent Auth Docs</a>
@@ -971,7 +971,7 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
               <th data-i18n="cmp.th_cap">Capability</th>
               <th data-i18n="cmp.th_keys">Static API Keys</th>
               <th data-i18n="cmp.th_iam">Legacy IAM (Auth0 / Okta / Keycloak)</th>
-              <th class="ws-col">HekateKey v0.2.1</th>
+              <th class="ws-col">HekateKey v0.7.0+</th>
             </tr>
           </thead>
           <tbody>
@@ -1205,9 +1205,9 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
   <section class="section" id="pqc">
     <div class="container pqc-grid">
       <div>
-        <span class="eyebrow" data-i18n="pqc.eyebrow">Standards &amp; cryptographic moat · v0.2.1</span>
-        <h2 style="margin:0 0 14px;font-size:clamp(26px,3vw,36px);line-height:1.14;letter-spacing:-0.02em;color:var(--ty-ink);" data-i18n="pqc.title">OIDF conformance tests and post-quantum crypto — zero legacy baggage.</h2>
-        <p style="margin:0;font-size:16px;line-height:1.65;color:var(--ty-ink-2);" data-i18n="pqc.lead">Unlike bolt-on agent wrappers, HekateKey is a complete, standards-verified identity server in one ~25 MB Rust binary over PostgreSQL — with WebAuthn Passkeys, OIDC Brokering, SAML 2.0, a Keycloak-compatible API (partial), FAPI 2.0, SCIM 2.0, CIBA/RAR, OpenTelemetry OTLP, Prometheus /metrics, and NIST FIPS 203/204 out of the box.</p>
+        <span class="eyebrow" data-i18n="pqc.eyebrow">Standards &amp; cryptographic moat · v0.7.0+</span>
+        <h2 style="margin:0 0 14px;font-size:clamp(26px,3vw,36px);line-height:1.14;letter-spacing:-0.02em;color:var(--ty-ink);" data-i18n="pqc.title">OIDF conformance, Keycloak 26.8.4 parity &amp; post-quantum crypto — zero OpenSSL.</h2>
+        <p style="margin:0;font-size:16px;line-height:1.65;color:var(--ty-ink-2);" data-i18n="pqc.lead">Unlike bolt-on agent wrappers, HekateKey is a complete, standards-verified identity server in one pure-rustls Rust binary (zero OpenSSL) over PostgreSQL, MongoDB, DynamoDB (native AWS Lambda Web Functions), or Firestore Native — with 41-locale hosted UI, Account Console, full UMA 2.0, verified official Keycloak clients (kcadm, Java Admin/Authz/PolicyEnforcer, Terraform, python-keycloak), Hexagonal OTP (SMTP, Meta WhatsApp Cloud API, Telegram Gateway/Bot API), WebAuthn Passkeys, FAPI 2.0, SCIM 2.0, CIBA/RAR, and NIST FIPS 203/204 out of the box.</p>
 
         <div class="reward-card">
           <h3 data-i18n="pqc.barTitle">CI-enforced cryptographic &amp; standards guarantees</h3>
@@ -1217,7 +1217,7 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
             <div class="reward-seg gold"><strong>FIPS 203</strong><span>ML-KEM + TLS</span></div>
             <div class="reward-seg"><strong>AWS-LC</strong><span>Constant-time</span></div>
           </div>
-          <p class="reward-note" data-i18n="pqc.barNote">cargo-deny blocks ring, rsa 0.9, p256, and crypto-bigint. Zero runtime env vars; signing keys, TOTP seeds, and broker secrets stay AES-256-GCM encrypted at rest.</p>
+          <p class="reward-note" data-i18n="pqc.barNote">100% pure rustls + aws-lc-rs (zero OpenSSL). cargo-deny blocks ring, rsa 0.9, p256, and crypto-bigint. Signing keys, TOTP seeds, and broker secrets stay AES-256-GCM encrypted under Argon2id or hybrid ML-KEM-768.</p>
           <pre class="neural-cmd" data-hl="bash">cargo tree -i ring          # empty
 cargo tree -i rsa           # empty
 cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
@@ -1230,7 +1230,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
             <h3 data-i18n="pqc.l1t">Transport: Hybrid TLS 1.3 (FIPS 203)</h3>
             <span class="layer-mod" data-i18n="pqc.l1m">X25519MLKEM768 · aws-lc-rs</span>
           </div>
-          <p data-i18n="pqc.l1d">Inbound HTTPS/mTLS, outbound OIDC/JWKS/CIBA/SSF calls, SMTP, and PostgreSQL all negotiate post-quantum hybrid key exchange.</p>
+          <p data-i18n="pqc.l1d">Inbound HTTPS/mTLS, outbound OIDC/JWKS/CIBA/SSF/OTP calls, SMTP, and all 4 database backends negotiate X25519MLKEM768 (with optional --tls-pqc-only strict enforcement).</p>
         </article>
 
         <article class="layer-card">
@@ -1238,7 +1238,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
             <h3 data-i18n="pqc.l2t">Tokens: Native ML-DSA-65 &amp; ML-DSA-87 (FIPS 204)</h3>
             <span class="layer-mod" data-i18n="pqc.l2m">kty: "AKP" · RFC 7638</span>
           </div>
-          <p data-i18n="pqc.l2d">Sign agent and user tokens with ML-DSA-65/87 alongside ES256/RS256/PS256 in the same JWKS for zero-downtime PQC migration.</p>
+          <p data-i18n="pqc.l2d">Sign agent and user tokens with ML-DSA-65/87 (SHAKE256 at_hash/c_hash) alongside ES256/RS256/PS256 — or enforce quantum-only tokens with tokens.pqcOnly: true.</p>
         </article>
 
         <article class="layer-card">
@@ -1246,7 +1246,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
             <h3 data-i18n="pqc.l3t">Custody &amp; Observability: Argon2id, OpenTelemetry &amp; Helm</h3>
             <span class="layer-mod" data-i18n="pqc.l3m">Sealed root key · OTLP · /metrics</span>
           </div>
-          <p data-i18n="pqc.l3d">Argon2id root-key sealing, NIST SP 800-63B-4 breached-password defense, W3C traceparent OTLP tracing, native Prometheus /metrics, and a hardened Helm chart for Kubernetes.</p>
+          <p data-i18n="pqc.l3d">Hybrid ML-KEM-768 + Argon2id root-key sealing in CLI &amp; AWS Lambda, Hexagonal OTP (SMTP, official Meta WhatsApp Cloud API, Telegram Gateway/Bot API), NIST SP 800-63B-4 breached-password defense, OTLP tracing, /metrics, SAM &amp; Helm.</p>
         </article>
       </div>
     </div>
@@ -1900,7 +1900,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
       <div>
         <span class="eyebrow" data-i18n="qs.eyebrow">2-Minute Agent Auth Quickstart</span>
         <h2 style="margin:0 0 14px;font-size:clamp(24px,2.6vw,32px);color:var(--ty-ink);letter-spacing:-0.02em;" data-i18n="qs.title">Register your first agent, delegate, and verify offline.</h2>
-        <p style="margin:0 0 22px;color:var(--ty-ink-2);" data-i18n="qs.sub">Copy real curl, TypeScript/MCP, Axum, or Kubernetes commands — running against PostgreSQL in under two minutes.</p>
+        <p style="margin:0 0 22px;color:var(--ty-ink-2);" data-i18n="qs.sub">Copy real curl, MCP, Axum, AWS Lambda, or Kubernetes commands — running over PostgreSQL, MongoDB, DynamoDB, or Firestore Native in under two minutes.</p>
 
         <div class="cli-box">
           <div class="cli-tabs">
@@ -1927,7 +1927,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
           <div class="gtm-card">
             <span class="gtm-tag" data-i18n="gtm.ossTag">Open Source · Apache-2.0</span>
             <h3 data-i18n="gtm.ossTitle">Self-host the full engine</h3>
-            <p data-i18n="gtm.ossDesc">Unlimited AI agents, Passkeys (FIDO2), OIDC Brokering, SAML 2.0, a Keycloak-compatible API (partial), FAPI 2.0, SCIM 2.0, CIBA/RAR, OpenTelemetry OTLP, /metrics, and post-quantum crypto in one Rust binary over PostgreSQL.</p>
+            <p data-i18n="gtm.ossDesc">Unlimited AI agents, Keycloak 26.8.4 parity (41 locales, Account Console, UMA 2.0, verified official clients), Hexagonal OTP (SMTP, Meta WhatsApp Cloud API, Telegram Gateway/Bot API), Passkeys (FIDO2), SAML 2.0, FAPI 2.0, SCIM 2.0, CIBA/RAR, and Strict PQC-Only crypto in one pure-rustls Rust binary over PostgreSQL, MongoDB, DynamoDB (AWS Lambda), or Firestore Native.</p>
             <a class="gtm-cta" href="docs.html" data-i18n="gtm.ossCta">Read full documentation →</a>
           </div>
           <div class="gtm-card ent">
@@ -1960,7 +1960,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
             <span class="spec-desc">io.github.hekatekey/hekatekey-mcp v0.2.3</span>
           </a>
           <a class="spec-link-row" href="openapi.json" target="_blank" rel="noopener">
-            <span class="spec-path">openapi.json (v0.2.1)</span>
+            <span class="spec-path">openapi.json (v0.7.0)</span>
             <span class="spec-desc">Complete OpenAPI 3.1 contract</span>
           </a>
         </div>
@@ -2020,11 +2020,11 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
 
   var CLI_SNIPPETS = {
     agent: '# 1. Register an AI agent with a human sponsor & hard ceilings (public keys only)\ncurl -sX POST https://auth.acme.com/organizations/current/agents \\\n  -H "Cookie: hekatekey_session=$SESSION" \\\n  -H "Content-Type: application/json" -d \'{\n    "name": "refund-subagent",\n    "sponsorUserId": "0192f000-7000-8000-ada",\n    "scopes": ["invoices:read", "refunds:create"],\n    "resources": ["https://mcp.acme.com/billing"],\n    "mayActFor": "sponsor",\n    "dpopBoundAccessTokens": true,\n    "jwks": { "keys": [{ "kty": "EC", "crv": "P-256", "x": "...", "y": "..." }] }\n  }\'\n\n# 2. RFC 8693 delegated token exchange (narrows scope & records nested act chain)\ncurl -sX POST https://auth.acme.com/oauth/token \\\n  -H "DPoP: $DPOP_PROOF_JWT" \\\n  -d "grant_type=urn:ietf:params:oauth:grant-type:token-exchange" \\\n  -d "client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer" \\\n  -d "client_assertion=$PRIVATE_KEY_JWT" \\\n  -d "subject_token=$USER_OR_PARENT_TOKEN" \\\n  -d "subject_token_type=urn:ietf:params:oauth:token-type:access_token" \\\n  -d "resource=https://mcp.acme.com/billing" \\\n  -d "scope=invoices:read"\n\n# 3. Instant one-way kill switch -> 200 OK (status: "disabled") + CAEP/RISC SSF\ncurl -sX POST https://auth.acme.com/organizations/current/agents/$AGENT_ID/disable \\\n  -H "Cookie: hekatekey_session=$SESSION" \\\n  -H "Content-Type: application/json" \\\n  -d \'{"reason":"anomalous refund volume"}\'',
-    mcp: '# Official HekateKey MCP Server (v0.2.3) — Official MCP Registry, Glama.ai & GHCR\n# Manage AI agents, inspect RFC 8693 delegations, and trigger the Kill Switch from Claude/Cursor\ndocker run --rm -i \\\n  -e HEKATEKEY_URL=https://auth.acme.com \\\n  -e HEKATEKEY_API_KEY=$HEKATEKEY_API_KEY \\\n  ghcr.io/hekatekey/hekatekey-mcp:0.2.3\n\n# Or add to claude_desktop_config.json / Cursor MCP settings:\n# {\n#   "mcpServers": {\n#     "hekatekey": {\n#       "command": "npx",\n#       "args": ["-y", "github:hekatekey/hekatekey-mcp"],\n#       "env": { "HEKATEKEY_URL": "https://auth.acme.com", "HEKATEKEY_API_KEY": "..." }\n#     }\n#   }\n# }',
+    mcp: '# Built-in HekateKey MCP Server (`hekatekey mcp`) — manage AI agents, realms, inspect\n# RFC 8693 delegations, and trigger the Kill Switch from any MCP client\nhekatekey mcp \\\n  --url https://auth.acme.com \\\n  --api-key "$HEKATEKEY_API_KEY"\n\n# Or configure stdio MCP in your MCP client:\n# {\n#   "mcpServers": {\n#     "hekatekey": {\n#       "command": "hekatekey",\n#       "args": ["mcp", "--url", "https://auth.acme.com"],\n#       "env": { "HEKATEKEY_API_KEY": "..." }\n#     }\n#   }\n# }',
     ts: '// Any language: ask the server about the token (RFC 7662)\nconst answer = await fetch("https://auth.acme.com/oauth/introspect", {\n  method: "POST",\n  headers: { Authorization: "Basic " + btoa(`${clientId}:${clientSecret}`) },\n  body: new URLSearchParams({ token }),\n});\nconst auth = await answer.json();\nif (!auth.active || !auth.scope.split(" ").includes("invoices:read")) {\n  throw new Error("forbidden");\n}\n\n// Always know BOTH the human authorizer and the acting agent chain:\nconsole.log(auth.sub, auth.act);',
-    axum: '// Cargo.toml: hekatekey-resource = "0.2" (offline ES256 + ML-DSA-65/87 + DPoP + RFC 9728)\nuse std::sync::Arc;\nuse axum::{routing::post, Router};\nuse hekatekey_resource::{DpopMode, ResourceServer, ResourceServerConfig};\nuse hekatekey_resource::axum::{metadata_router, ResourceLayer, Token};\n\nlet mut config = ResourceServerConfig::new(\n    "https://mcp.acme.com/billing",\n    "https://auth.acme.com",\n);\nconfig.dpop = DpopMode::Required;\nlet rs = Arc::new(ResourceServer::new(config)?);\n\nlet app = Router::new()\n    .route("/mcp", post(mcp_handler))\n    .layer(ResourceLayer::new(Arc::clone(&rs)).require_scopes(&["invoices:read"]))\n    .merge(metadata_router(rs)); // RFC 9728 Protected Resource Metadata for MCP clients\n\nasync fn mcp_handler(Token(auth): Token) -> String {\n    format!("human={} actor={:?}", auth.token.sub, auth.token.current_actor())\n}',
-    deploy: '# Run locally in 60 seconds\ncargo install hekatekey\ncreatedb hekatekey\necho \'database_url = "postgres://localhost/hekatekey"\' > hekatekey.toml\nhekatekey init\nhekatekey serve --bind 127.0.0.1:8080\n\n# Or deploy multi-arch GHCR image to Kubernetes via Helm\ndocker pull ghcr.io/hekatekey/hekatekey:0.2.1\nhelm install hekatekey ./deploy/helm/hekatekey \\\n  --set configSecretName=hekatekey-config \\\n  --set metrics.scrape=true',
-    kms: '# hekatekey.toml — zero runtime env vars (PG* and OTEL_* cleared at boot)\ndatabase_url = "postgres://hekatekey@db.internal/hekatekey?sslmode=verify-full"\n\n[telemetry]\notlp_endpoint = "https://otel-collector.internal:4318/v1/traces"\nservice_name = "hekatekey-prod"\nsample_ratio = 1.0\nmetrics_bind = "127.0.0.1:9090"   # dedicated OpenMetrics /metrics listener (off by default)\n\n# Unseal the root key with a passphrase file at boot:\n# hekatekey serve --bind 0.0.0.0:8080 --log-format json --unseal-passphrase-file /run/secrets/unseal'
+    axum: '// Cargo.toml: hekatekey-resource = "0.7" (offline ES256 + ML-DSA-65/87 + DPoP + RFC 9728)\nuse std::sync::Arc;\nuse axum::{routing::post, Router};\nuse hekatekey_resource::{DpopMode, ResourceServer, ResourceServerConfig};\nuse hekatekey_resource::axum::{metadata_router, ResourceLayer, Token};\n\nlet mut config = ResourceServerConfig::new(\n    "https://mcp.acme.com/billing",\n    "https://auth.acme.com",\n);\nconfig.dpop = DpopMode::Required;\nlet rs = Arc::new(ResourceServer::new(config)?);\n\nlet app = Router::new()\n    .route("/mcp", post(mcp_handler))\n    .layer(ResourceLayer::new(Arc::clone(&rs)).require_scopes(&["invoices:read"]))\n    .merge(metadata_router(rs)); // RFC 9728 Protected Resource Metadata for MCP clients\n\nasync fn mcp_handler(Token(auth): Token) -> String {\n    format!("human={} actor={:?}", auth.token.sub, auth.token.current_actor())\n}',
+    deploy: '# Run locally in 60 seconds (PostgreSQL, MongoDB, DynamoDB, or Firestore Native)\ncargo install hekatekey\ncreatedb hekatekey\necho \'database_url = "postgres://localhost/hekatekey"\' > hekatekey.toml\nhekatekey init\nhekatekey serve --bind 127.0.0.1:8080\n\n# Deploy scale-to-zero ARM64 AWS Lambda Function URL + DynamoDB\n./deploy/aws-lambda/build-arm64.sh\nsam deploy --template-file deploy/aws-lambda/template.yaml --guided\n\n# Or deploy multi-arch GHCR image to Kubernetes via Helm\ndocker pull ghcr.io/hekatekey/hekatekey:0.7.0\nhelm install hekatekey ./deploy/helm/hekatekey \\\n  --set configSecretName=hekatekey-config \\\n  --set metrics.scrape=true',
+    kms: '# hekatekey.toml — PostgreSQL, MongoDB, DynamoDB, or Firestore Native + Hexagonal OTP\ndatabase_url = "postgres://hekatekey@db.internal/hekatekey?sslmode=verify-full"\n# Or: "firestore://my-gcp-project/(default)?firestoreAuth=metadata"\n\n[otp]\nemail_enabled = true\n[otp.whatsapp]\nphone_number_id = "123456789012345"\naccess_token_file = "/run/secrets/wa-token"\ntemplate_name = "hekatekey_auth_code"\n[otp.telegram]\nmode = "gateway"\ntoken_file = "/run/secrets/telegram-token"\n\n# Unseal with Argon2id + optional FIPS 203 hybrid ML-KEM-768 seed & --tls-pqc-only:\n# hekatekey serve --bind 0.0.0.0:8080 --unseal-passphrase-file /run/secrets/unseal --unseal-ml-kem-seed-file /run/secrets/ml-kem'
   };
   var CLI_LANG = { agent: 'bash', mcp: 'bash', ts: 'rust', axum: 'rust', deploy: 'bash', kms: 'toml' };
 

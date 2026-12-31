@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>HekateKey Documentation — Complete Reference</title>
-<meta name="description" content="Searchable reference documentation for HekateKey v0.2.1: installation, zero-env configuration, post-quantum cryptography (ML-DSA-65/87, ML-KEM-768, TLS 1.3 X25519MLKEM768), OAuth 2.1, OIDC, FAPI 2.0, DPoP, mTLS, CIBA, RAR, SCIM 2.0, SSF/CAEP, Tesseral UI, and Axum SDK.">
+<meta name="description" content="Searchable reference documentation for HekateKey v0.7.0+: 4 storage backends (PostgreSQL, MongoDB, DynamoDB/AWS Lambda, Firestore Native), post-quantum cryptography (ML-DSA-65/87, ML-KEM-768, TLS 1.3 X25519MLKEM768, PQC-Only), Keycloak 26.8.4 parity, UMA 2.0, Hexagonal OTP (SMTP, Meta WhatsApp Cloud API, Telegram Gateway/Bot API), OAuth 2.1, OIDC, FAPI 2.0, SCIM 2.0, SSF/CAEP, and Axum SDK.">
 <link rel="canonical" href="https://hekatekey.dev/docs.html">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="HekateKey">
 <meta property="og:title" content="HekateKey Documentation — Complete Reference">
-<meta property="og:description" content="Complete reference documentation for HekateKey v0.2.1 with ⌘K instant search and deep anchors on every section.">
+<meta property="og:description" content="Complete reference documentation for HekateKey v0.7.0+ with ⌘K instant search and deep anchors on every section.">
 <meta property="og:url" content="https://hekatekey.dev/docs.html">
 <meta property="og:image" content="https://hekatekey.dev/og-card.png">
 <link rel="icon" href="logo-mark.svg" type="image/svg+xml">
@@ -216,7 +216,7 @@ dialog.search-dialog::backdrop { background: rgba(0, 0, 0, 0.52); backdrop-filte
       <a class="brand" href="index.html">
         <img src="logo-mark.svg" alt="HekateKey mark" width="28" height="28">
         <span>hekatekey</span>
-        <span class="brand-sub">docs · v0.2.1</span>
+        <span class="brand-sub">docs · v0.7.0+</span>
       </a>
     </div>
 
@@ -280,26 +280,26 @@ dialog.search-dialog::backdrop { background: rgba(0, 0, 0, 0.52); backdrop-filte
     <div class="nav-group">
       <div class="nav-group-hd" data-doc-grp="3">UI, SDK &amp; Reference</div>
       <ul>
-        <li><a href="#ui-console" data-doc-nav="ui-console">Tesseral UI &amp; Admin Console</a></li>
-        <li><a href="#crates-sdk" data-doc-nav="crates-sdk">8 Crates &amp; Axum SDK</a></li>
-        <li><a href="#conformance" data-doc-nav="conformance">OIDF Conformance</a></li>
+        <li><a href="#ui-console" data-doc-nav="ui-console">Hosted UI, Account &amp; Console</a></li>
+        <li><a href="#crates-sdk" data-doc-nav="crates-sdk">11 Crates &amp; Axum SDK</a></li>
+        <li><a href="#conformance" data-doc-nav="conformance">OIDF &amp; Keycloak Interop</a></li>
       </ul>
     </div>
   </aside>
 
   <main class="doc-main">
     <section class="doc-section" id="overview">
-      <div class="doc-kicker" data-doc-s="overview_k">HekateKey v0.2.1</div>
+      <div class="doc-kicker" data-doc-s="overview_k">HekateKey v0.7.0+</div>
       <h1><span data-doc-s="overview_h">Overview &amp; Architectural Guarantees</span> <a class="anchor-link" href="#overview">#</a></h1>
-      <p data-doc-html="overview_p">HekateKey replaces heavy JVM identity servers and per-MAU SaaS bills with one Apache-2.0 Rust binary (<code>hekatekey</code>) over PostgreSQL: WebAuthn Passkeys, encrypted TOTP, per-org OIDC brokering, OAuth 2.1, FAPI 2.0, AI agent delegation, Prometheus <code>/metrics</code>, and end-to-end NIST post-quantum crypto.</p>
+      <p data-doc-html="overview_p">HekateKey replaces heavy JVM identity servers and per-MAU SaaS bills with one Apache-2.0 Rust binary (<code>hekatekey</code>, plus native ARM64 <code>hekatekey-lambda</code>) over PostgreSQL, MongoDB, Amazon DynamoDB, or Google Cloud Firestore Native — 100% pure <code>rustls</code> + <code>aws-lc-rs</code> with zero OpenSSL: Keycloak 26.8.4 parity (41 locales, Account Console, UMA 2.0), Hexagonal OTP (SMTP, official Meta WhatsApp Cloud API, official Telegram Gateway/Bot API), WebAuthn Passkeys, OAuth 2.1, FAPI 2.0, AI agent delegation &amp; MCP, and end-to-end NIST post-quantum crypto.</p>
       <div class="table-wrap">
         <table>
           <thead><tr><th data-doc-s="overview_th1">Guarantee</th><th data-doc-s="overview_th2">Enforcement</th></tr></thead>
           <tbody>
-            <tr><td><strong data-doc-s="overview_r1k">Zero environment variables</strong></td><td data-doc-html="overview_r1v">The server reads no env vars at runtime and clears <code>PG*</code> libpq vars on start. All tunables live validated in <code>hekatekey_settings</code> in PostgreSQL.</td></tr>
-            <tr><td><strong data-doc-s="overview_r2k">Pure domain crate</strong></td><td data-doc-html="overview_r2v"><code>hekatekey-identity</code> performs zero I/O; storage is strictly behind traits implemented in <code>hekatekey-postgres</code>.</td></tr>
+            <tr><td><strong data-doc-s="overview_r1k">Zero environment variables (CLI)</strong></td><td data-doc-html="overview_r1v">The standalone <code>hekatekey</code> binary reads no env vars at runtime and clears <code>PG*</code> libpq vars on start; all tunables live validated in <code>hekatekey_settings</code>. Serverless <code>hekatekey-lambda</code> reads explicit <code>HEKATEKEY_*</code> env vars with <code>Zeroizing</code> secret handling.</td></tr>
+            <tr><td><strong data-doc-s="overview_r2k">Pure domain crate &amp; 4 backends</strong></td><td data-doc-html="overview_r2v"><code>hekatekey-identity</code> performs zero I/O; storage is strictly behind traits verified by <code>hekatekey-storage-contract</code> across <code>hekatekey-postgres</code>, <code>hekatekey-mongodb</code>, <code>hekatekey-dynamodb</code>, and <code>hekatekey-firestore</code>.</td></tr>
             <tr><td><strong data-doc-s="overview_r3k">Organization isolation</strong></td><td data-doc-html="overview_r3v">Every multi-tenant query scopes by <code>org_id</code>; cross-org existence is indistinguishable from non-existence.</td></tr>
-            <tr><td><strong data-doc-s="overview_r4k">Post-quantum &amp; constant-time</strong></td><td data-doc-html="overview_r4v">Unified on <code>aws-lc-rs</code> (TLS 1.3 <code>X25519MLKEM768</code>, constant-time RSA/ECDSA/Ed25519) + <code>ML-DSA-65/87</code> (FIPS 204) + <code>ML-KEM-768</code> hybrid seal (FIPS 203). Zero <code>ring</code>, zero <code>rsa 0.9</code>, zero <code>p256</code>.</td></tr>
+            <tr><td><strong data-doc-s="overview_r4k">Post-quantum &amp; zero OpenSSL</strong></td><td data-doc-html="overview_r4v">Unified on pure <code>rustls</code> + <code>aws-lc-rs</code> (TLS 1.3 <code>X25519MLKEM768</code>, <code>--tls-pqc-only</code>, <code>ML-DSA-65/87</code> FIPS 204, <code>tokens.pqcOnly</code>) + <code>ML-KEM-768</code> hybrid seal (FIPS 203). Zero OpenSSL, zero <code>ring</code>, zero <code>rsa 0.9</code>, zero <code>p256</code>.</td></tr>
           </tbody>
         </table>
       </div>
@@ -308,30 +308,50 @@ dialog.search-dialog::backdrop { background: rgba(0, 0, 0, 0.52); backdrop-filte
     <section class="doc-section" id="install">
       <div class="doc-kicker" data-doc-s="install_k">Getting Started</div>
       <h2><span data-doc-s="install_h">Installation &amp; Prebuilt Binaries</span> <a class="anchor-link" href="#install">#</a></h2>
-      <p data-doc-html="install_p">Install directly from <code>crates.io</code> or download verified archives with <code>SHA256SUMS.txt</code> from <a href="https://github.com/hekatekey/hekatekey/releases" target="_blank" rel="noopener">GitHub Releases</a> (Linux x86_64/arm64 with glibc 2.34+, macOS arm64/x86_64, Windows x86_64).</p>
+      <p data-doc-html="install_p">Install directly from <code>crates.io</code>, deploy native ARM64 <code>hekatekey-lambda</code> on AWS Lambda Function URLs (<code>deploy/aws-lambda/</code>), or download verified archives with <code>SHA256SUMS.txt</code> from <a href="https://github.com/hekatekey/hekatekey/releases" target="_blank" rel="noopener">GitHub Releases</a> (Linux x86_64/arm64 with glibc 2.34+, macOS arm64/x86_64, Windows x86_64).</p>
       <pre data-code-lang="bash"><code># Install from crates.io (installs the `hekatekey` binary)
 cargo install hekatekey
 
-# Or pull the multi-arch container image from GHCR
-docker pull ghcr.io/hekatekey/hekatekey:0.2.1</code></pre>
+# Pull the multi-arch container image from GHCR
+docker pull ghcr.io/hekatekey/hekatekey:0.7.0
+
+# Or build native ARM64 AWS Lambda Web Functions binary (`bootstrap`)
+./deploy/aws-lambda/build-arm64.sh</code></pre>
     </section>
 
     <section class="doc-section" id="configuration">
       <div class="doc-kicker" data-doc-s="config_k">Configuration</div>
-      <h2><span data-doc-s="config_h">Zero-Env Configuration &amp; Seed Provisioning</span> <a class="anchor-link" href="#configuration">#</a></h2>
-      <p data-doc-html="config_p1"><code>hekatekey.toml</code> accepts only <code>database_url</code> and optional <code>[smtp]</code>, <code>[outbound]</code> and <code>[telemetry]</code> sections. Any unknown key is rejected on startup.</p>
+      <h2><span data-doc-s="config_h">Storage URLs, Hexagonal OTP &amp; Seed Provisioning</span> <a class="anchor-link" href="#configuration">#</a></h2>
+      <p data-doc-html="config_p1"><code>hekatekey.toml</code> accepts <code>database_url</code> (<code>postgres://</code>, <code>mongodb://</code>, <code>dynamodb://</code>, or <code>firestore://</code>) and optional <code>[smtp]</code>, <code>[otp]</code> (Email SMTP, Official Meta WhatsApp Cloud API, Official Telegram Gateway/Bot API, HMAC-SHA256 Webhook), <code>[outbound]</code>, and <code>[telemetry]</code> sections. Any unknown key is rejected on startup.</p>
       <pre data-code-lang="toml"><code>database_url = "postgres://hekatekey@db.internal/hekatekey?sslmode=verify-full"
+# Or: "mongodb://host/hekatekey?replicaSet=rs0"
+# Or: "dynamodb://hekatekey-prod?region=us-east-1"
+# Or: "firestore://my-gcp-project/(default)?firestoreAuth=metadata"
 
-[smtp] # optional; without it, mail logs to stdout
+[smtp] # optional; STARTTLS / implicit TLS via aws-lc-rs
 host = "smtp.example.com"
 port = 587
 from = "HekateKey &lt;auth@example.com&gt;"
 tls = "starttls" # "starttls" | "tls" | "none"
 username = "smtp-user"
-password_file = "smtp-password"</code></pre>
+password_file = "smtp-password"
+
+[otp] # optional hexagonal OTP delivery (v0.8.0)
+email_enabled = true
+
+[otp.whatsapp] # Official Meta WhatsApp Cloud API (direct Graph API)
+phone_number_id = "123456789012345"
+access_token_file = "wa-token"
+template_name = "hekatekey_auth_code"
+template_language = "en_US"
+
+[otp.telegram] # Official Telegram Gateway API ("gateway") or Bot API ("bot")
+mode = "gateway"
+token_file = "telegram-token"</code></pre>
       <h3 data-doc-s="config_h3">Unattended first-boot seeding</h3>
-      <p data-doc-html="config_p2">Run <code>hekatekey init --seed seed.toml</code> to atomically provision the initial operator, organizations, users, RFC 8707 resources, OAuth clients, and deployment settings in a single transaction:</p>
+      <p data-doc-html="config_p2">Run <code>hekatekey init --seed seed.toml</code> to atomically provision the initial operator, organizations, users, RFC 8707 resources, OAuth clients, and deployment settings (add <code>unseal_ml_kem_seed_file</code> for FIPS 203 hybrid sealing):</p>
       <pre data-code-lang="toml"><code>unseal_passphrase_file = "passphrase.txt"
+unseal_ml_kem_seed_file = "ml-kem-seed.hex" # optional FIPS 203 hybrid seal
 
 [operator]
 email = "ops@example.com"
@@ -346,24 +366,25 @@ secureCookies = true
 scopeCatalog = ["reports:read", "reports:write"]
 
 [settings.tokens]
-signingAlgorithm = "ML-DSA-65"</code></pre>
+signingAlgorithm = "ML-DSA-65"
+pqcOnly = false # set true to enforce ML-DSA-65/87 only</code></pre>
     </section>
 
     <section class="doc-section" id="sealed-start">
       <div class="doc-kicker" data-doc-s="seal_k">Key Custody</div>
       <h2><span data-doc-s="seal_h">Sealed Start &amp; Unseal</span> <a class="anchor-link" href="#sealed-start">#</a></h2>
-      <p data-doc-html="seal_p">At <code>hekatekey init</code>, a random 256-bit root key is wrapped with AES-256-GCM under a key derived from the unseal passphrase with Argon2id. Signing keys, TOTP seeds, and OIDC broker secrets stay AES-256-GCM encrypted at rest under this root key.</p>
-      <div class="callout" data-doc-html="seal_callout"><strong>Operational behavior while sealed:</strong> sign-in, sessions, API keys, OIDC discovery, <code>/.well-known/jwks.json</code>, introspection, and revocation stay available immediately. Token issuance and key rotation answer <code>503</code> until unsealed via <code>--unseal-passphrase-file</code> or <code>POST /admin/unseal</code>.</div>
+      <p data-doc-html="seal_p">At <code>hekatekey init</code>, a random 256-bit root key is wrapped with AES-256-GCM under Argon2id (or hybrid <strong>ML-KEM-768 + Argon2id</strong> via <code>--unseal-ml-kem-seed-file</code> or <code>HEKATEKEY_ROOT_KEY_PROVIDER</code> set to <code>hybrid-ml-kem-768</code>). Signing keys, TOTP seeds, and OIDC/SAML broker secrets stay AES-256-GCM encrypted at rest under this root key.</p>
+      <div class="callout" data-doc-html="seal_callout"><strong>Operational behavior while sealed:</strong> sign-in, sessions, API keys, OIDC discovery, <code>/.well-known/jwks.json</code>, introspection, and revocation stay available immediately. Token issuance and key rotation answer <code>503</code> until unsealed via <code>--unseal-passphrase-file</code> (+ optional <code>--unseal-ml-kem-seed-file</code>) or <code>POST /admin/unseal</code>.</div>
     </section>
 
     <section class="doc-section" id="pqc">
-      <div class="doc-kicker" data-doc-s="pqc_k">Cryptography · v0.2.1</div>
+      <div class="doc-kicker" data-doc-s="pqc_k">Cryptography · v0.7.0+</div>
       <h2><span data-doc-s="pqc_h">Post-Quantum Cryptography (FIPS 203 &amp; 204)</span> <a class="anchor-link" href="#pqc">#</a></h2>
       <ul>
-        <li data-doc-html="pqc_li1"><strong>TLS 1.3 Hybrid Key Exchange (<code>X25519MLKEM768</code>, FIPS 203):</strong> Native TLS termination (<code>hekatekey serve --tls-cert</code>), outbound HTTP clients (JWKS, CIMD, CIBA, SSF), SMTP (<code>lettre</code>), and PostgreSQL (<code>sqlx</code>) run exclusively on <code>rustls 0.23.49</code> + <code>aws-lc-rs</code>.</li>
-        <li data-doc-html="pqc_li2"><strong>Post-Quantum Token Signing (<code>ML-DSA-65</code> / <code>ML-DSA-87</code>, FIPS 204):</strong> Native <code>SigningAlgorithm::MlDsa65</code> and <code>MlDsa87</code> emit <code>kty: "AKP"</code> JWKs with <code>pub</code> public key bytes and RFC 7638 SHA-256 thumbprints. Any private <code>priv</code> member in a public JWK set is strictly rejected.</li>
-        <li data-doc-html="pqc_li3"><strong>Hybrid Root-Key Sealing (<code>HybridMlKem768KeyProvider</code>, library only):</strong> Domain-separated SHA-256 combiner over Argon2id output and ML-KEM-768 decapsulated shared secret before AES-256-GCM wrapping.</li>
-        <li data-doc-html="pqc_li4"><strong>Zero timing-advisory legacy crypto:</strong> All RSA-2048 (<code>RS256</code>/<code>PS256</code>), P-256 (<code>ES256</code>), Ed25519 (<code>EdDSA</code>), and HMAC operations run in constant-time <code>aws-lc-rs</code>.</li>
+        <li data-doc-html="pqc_li1"><strong>TLS 1.3 Hybrid Key Exchange (<code>X25519MLKEM768</code>, FIPS 203) &amp; <code>--tls-pqc-only</code>:</strong> Native TLS termination (<code>hekatekey serve --tls-cert</code>), outbound HTTP clients (JWKS, CIMD, CIBA, SSF, Meta/Telegram OTP), SMTP, and database connections run exclusively on pure <code>rustls</code> + <code>aws-lc-rs</code> with zero OpenSSL. Pass <code>--tls-pqc-only</code> to require <code>X25519MLKEM768</code> exclusively.</li>
+        <li data-doc-html="pqc_li2"><strong>Post-Quantum Token Signing (<code>ML-DSA-65</code> / <code>ML-DSA-87</code>, FIPS 204) &amp; <code>tokens.pqcOnly</code>:</strong> Native <code>SigningAlgorithm::MlDsa65</code> and <code>MlDsa87</code> emit <code>kty: "AKP"</code> JWKs with <code>SHAKE256</code> <code>at_hash</code>/<code>c_hash</code>. Enabling <code>tokens.pqcOnly: true</code> restricts discovery and client registration to <code>ML-DSA-65</code>/<code>ML-DSA-87</code> only.</li>
+        <li data-doc-html="pqc_li3"><strong>Hybrid Root-Key Sealing (<code>HybridMlKem768KeyProvider</code>, CLI &amp; Lambda):</strong> Domain-separated SHA-256 combiner over Argon2id output and ML-KEM-768 decapsulated shared secret before AES-256-GCM wrapping — supported in both <code>hekatekey</code> CLI and <code>hekatekey-lambda</code>.</li>
+        <li data-doc-html="pqc_li4"><strong>Zero OpenSSL &amp; zero timing-advisory legacy crypto:</strong> All RSA-2048 (<code>RS256</code>/<code>PS256</code>), P-256 (<code>ES256</code>), Ed25519 (<code>EdDSA</code>), and HMAC operations run in constant-time <code>aws-lc-rs</code>.</li>
       </ul>
     </section>
 
@@ -375,21 +396,21 @@ signingAlgorithm = "ML-DSA-65"</code></pre>
 
     <section class="doc-section" id="oauth-fapi">
       <div class="doc-kicker" data-doc-s="oauth_k">Protocols</div>
-      <h2><span data-doc-s="oauth_h">OAuth 2.1, OpenID Connect &amp; FAPI 2.0</span> <a class="anchor-link" href="#oauth-fapi">#</a></h2>
+      <h2><span data-doc-s="oauth_h">OAuth 2.1, OIDC, UMA 2.0 &amp; FAPI 2.0</span> <a class="anchor-link" href="#oauth-fapi">#</a></h2>
       <ul>
-        <li data-doc-html="oauth_li1"><strong>OAuth 2.1 Authorization Code:</strong> mandatory PKCE <code>S256</code>, exact redirect-URI matching, <code>iss</code> response parameter (RFC 9207), <code>form_post</code>, JARM (<code>jwt</code>, <code>query.jwt</code>, <code>form_post.jwt</code>), single-use codes with replay revocation.</li>
-        <li data-doc-html="oauth_li2"><strong>OpenID Connect:</strong> ID tokens, plain or signed UserInfo, discovery with RFC 8414 path insertion, signed Request Objects (RFC 9101), PAR (RFC 9126), dynamic registration (RFC 7591/7592), Client ID Metadata Documents (CIMD), pairwise subjects, and full Logout (RP-Initiated, Front-Channel, Back-Channel, Session Management).</li>
+        <li data-doc-html="oauth_li1"><strong>OAuth 2.1 &amp; UMA 2.0 Authorization Services:</strong> mandatory PKCE <code>S256</code>, exact redirect-URI matching, <code>iss</code> (RFC 9207), JARM, plus full UMA 2.0 (<code>/.well-known/uma2-configuration</code>, Protection API, <code>uma-ticket</code> with <code>claim_token</code>, <code>pct</code>, re-evaluated <code>rpt</code> upgrade, <code>submit_request</code>, and Bearer grant) verified against official Java <code>keycloak-authz-client</code>, <code>keycloak-policy-enforcer</code>, and <code>keycloak-connect</code>.</li>
+        <li data-doc-html="oauth_li2"><strong>OpenID Connect &amp; Brokering:</strong> ID tokens, UserInfo, discovery, signed Request Objects (RFC 9101), PAR (RFC 9126), dynamic registration (RFC 7591/7592), CIMD, pairwise subjects, <code>acr.loa.map</code> step-up, RP-Initiated GET &amp; POST Logout, SAML 2.0 mappers &amp; multi-cert rollover, First Broker Login, and 16+ social/OIDC presets (including Gov.br, Mercado Livre, TikTok, Amazon, Discord, Slack, Instagram).</li>
         <li data-doc-html="oauth_li3"><strong>FAPI 2.0 Security Profile &amp; Message Signing:</strong> enabled per deployment, organization, or client via <code>fapiProfile</code>: PAR only, PKCE, sender-constrained tokens, <code>private_key_jwt</code> or mTLS, 60-second authorization codes, and signed request/response enforcement.</li>
       </ul>
     </section>
 
     <section class="doc-section" id="sender-constrained">
-      <div class="doc-kicker" data-doc-s="sender_k">Sender Constraints &amp; Delegation</div>
-      <h2><span data-doc-s="sender_h">DPoP, Mutual TLS &amp; AI Agent Principals</span> <a class="anchor-link" href="#sender-constrained">#</a></h2>
+      <div class="doc-kicker" data-doc-s="sender_k">Sender Constraints, Delegation &amp; MCP</div>
+      <h2><span data-doc-s="sender_h">DPoP, Mutual TLS, AI Agents &amp; MCP</span> <a class="anchor-link" href="#sender-constrained">#</a></h2>
       <ul>
         <li data-doc-html="sender_li1"><strong>DPoP (RFC 9449):</strong> Asymmetric proofs verified at token and API endpoints, cluster-wide <code>jti</code> replay defense, optional stateless HMAC server nonces, <code>cnf.jkt</code> access and refresh token binding.</li>
         <li data-doc-html="sender_li2"><strong>Mutual TLS (RFC 8705):</strong> <code>tls_client_auth</code> (PKI chain + subject DN/SAN), <code>self_signed_tls_client_auth</code>, <code>cnf.x5t#S256</code> binding, and <code>mtls_endpoint_aliases</code>.</li>
-        <li data-doc-html="sender_li3"><strong>AI Agents &amp; Token Exchange (RFC 8693):</strong> Agents are first-class principals with a human sponsor, scope and RFC 8707 resource ceilings, <code>private_key_jwt</code> + DPoP by default, nested <code>act</code> delegation chains (<code>user → agent → sub-agent</code>), and an instant kill switch.</li>
+        <li data-doc-html="sender_li3"><strong>AI Agents, RFC 8693 &amp; <code>hekatekey mcp</code>:</strong> Agents are first-class principals with a human sponsor, scope and RFC 8707 resource ceilings, <code>private_key_jwt</code> + DPoP by default, nested <code>act</code> delegation chains (<code>user → agent → sub-agent</code>), an instant kill switch, and a built-in MCP server (<code>hekatekey mcp</code>).</li>
       </ul>
     </section>
 
@@ -408,24 +429,29 @@ signingAlgorithm = "ML-DSA-65"</code></pre>
 
     <section class="doc-section" id="ui-console">
       <div class="doc-kicker" data-doc-s="ui_k">Interfaces</div>
-      <h2><span data-doc-s="ui_h">Tesseral Hosted UI &amp; Built-in Admin Console</span> <a class="anchor-link" href="#ui-console">#</a></h2>
-      <p data-doc-html="ui_p1">Hosted pages (<code>login</code>, <code>mfa</code>, <code>consent</code>, <code>organization</code>, <code>device</code>, <code>approve</code>, <code>logout</code>) are server-rendered with <strong>zero JavaScript</strong> (only the passkey button needs it), strict CSP (<code>frame-ancestors 'none'</code>), EN/PT-BR localization, and per-organization theme/CSS/template customization verified against the OIDF UI contract.</p>
-      <p data-doc-html="ui_p2">The embedded <strong>Admin Console</strong> at <code>/console</code> requires no build step and manages unseal, signing-key rotation (including PQC keys), organizations, members, sessions, OAuth clients, API keys, AI agents, RFC 8707 resources, SCIM tokens, audit logs, deployment settings, and live Tesseral UI previews.</p>
+      <h2><span data-doc-s="ui_h">Hosted Auth UI, Account Console &amp; Admin Console</span> <a class="anchor-link" href="#ui-console">#</a></h2>
+      <p data-doc-html="ui_p1">Hosted pages (<code>login</code>, <code>mfa</code>, <code>consent</code>, <code>organization</code>, <code>device</code>, <code>approve</code>, <code>logout</code>) and the self-service <strong>Account Console</strong> (<code>/realms/{realm}/account</code>) are server-rendered with <strong>zero JavaScript</strong> (only the passkey button uses it), strict CSP (<code>script-src 'none'</code>, <code>frame-ancestors 'none'</code>), pure-Rust ISO/IEC 18004 SVG TOTP QR codes, <strong>41 languages</strong> (including automatic <code>dir="rtl"</code> for Arabic and Persian), and per-organization theme/CSS/template customization.</p>
+      <p data-doc-html="ui_p2">The embedded <strong>Admin Console</strong> at <code>/console</code> requires no build step and manages unseal, signing-key rotation (including PQC keys), organizations, members, sessions, OAuth clients, API keys, AI agents, RFC 8707 resources, SCIM tokens, audit logs, deployment settings, and live <strong>HekateKey UI Studio</strong> previews.</p>
     </section>
 
     <section class="doc-section" id="crates-sdk">
       <div class="doc-kicker" data-doc-s="crates_k">Rust Workspace</div>
-      <h2><span data-doc-s="crates_h">8 Crates &amp; Axum Resource SDK</span> <a class="anchor-link" href="#crates-sdk">#</a></h2>
+      <h2><span data-doc-s="crates_h">11 Crates &amp; Axum Resource SDK</span> <a class="anchor-link" href="#crates-sdk">#</a></h2>
       <div class="table-wrap">
         <table>
           <thead><tr><th data-doc-s="crates_th1">Crate</th><th data-doc-s="crates_th2">Version</th><th data-doc-s="crates_th3">Purpose</th></tr></thead>
           <tbody>
-            <tr><td><code>hekatekey-core</code></td><td>0.2.1</td><td data-doc-html="crates_r1">Shared error types across the workspace.</td></tr>
-            <tr><td><code>hekatekey-identity</code></td><td>0.2.1</td><td data-doc-html="crates_r2">Pure domain logic, OAuth/OIDC/FAPI/SCIM/SSF rules, <code>aws-lc-rs</code> + <code>ML-DSA-65/87</code> + <code>ML-KEM-768</code>, storage traits.</td></tr>
-            <tr><td><code>hekatekey-postgres</code></td><td>0.2.1</td><td data-doc-html="crates_r3">PostgreSQL storage implementations, schema migrations, settings, seal, and init.</td></tr>
-            <tr><td><code>hekatekey-resource</code></td><td>0.2.1</td><td data-doc-html="crates_r4">Resource-server SDK with Axum layer: offline JWT/introspection, DPoP, mTLS binding, RFC 9728 metadata.</td></tr>
-            <tr><td><code>hekatekey-server</code></td><td>0.2.1</td><td data-doc-html="crates_r5">Embeddable HTTP server (<code>router</code>, <code>HekateKeyState</code>), HekateKey hosted UI, <code>/console</code>, SMTP mailer.</td></tr>
-            <tr><td><code>hekatekey</code></td><td>0.2.1</td><td data-doc-html="crates_r6">Standalone <code>hekatekey</code> CLI binary (<code>init</code>, <code>serve</code>, <code>import-keycloak</code>, <code>openapi</code>).</td></tr>
+            <tr><td><code>hekatekey-core</code></td><td>0.7.0</td><td data-doc-html="crates_r1">Shared error types across the workspace.</td></tr>
+            <tr><td><code>hekatekey-identity</code></td><td>0.7.0</td><td data-doc-html="crates_r2">Pure domain logic, OAuth/OIDC/FAPI/UMA/SCIM/SSF rules, <code>aws-lc-rs</code> + <code>ML-DSA-65/87</code> + <code>ML-KEM-768</code>, storage traits.</td></tr>
+            <tr><td><code>hekatekey-postgres</code></td><td>0.7.0</td><td data-doc-html="crates_r3">PostgreSQL storage implementations, schema migrations, settings, seal, and init.</td></tr>
+            <tr><td><code>hekatekey-mongodb</code></td><td>0.7.0</td><td>MongoDB &amp; Firestore Enterprise (MongoDB-compatible) storage implementations and migrations.</td></tr>
+            <tr><td><code>hekatekey-dynamodb</code></td><td>0.7.0</td><td>Amazon DynamoDB single-table storage adapter and automatic table creation (<code>--create-table</code>).</td></tr>
+            <tr><td><code>hekatekey-firestore</code></td><td>0.7.0</td><td>Google Cloud Firestore Native storage adapter on pure <code>rustls</code> + <code>aws-lc-rs</code> (zero OpenSSL).</td></tr>
+            <tr><td><code>hekatekey-storage-contract</code></td><td>0.7.0</td><td>Shared storage contract test suite verified across all four adapters.</td></tr>
+            <tr><td><code>hekatekey-resource</code></td><td>0.7.0</td><td data-doc-html="crates_r4">Resource-server SDK with Axum layer: offline <code>ML-DSA-65/87</code>/<code>ES256</code>/<code>RS256</code>/<code>PS256</code> &amp; introspection, DPoP, mTLS binding, RFC 9728 metadata.</td></tr>
+            <tr><td><code>hekatekey-server</code></td><td>0.7.0</td><td data-doc-html="crates_r5">Embeddable HTTP server (<code>router</code>, <code>HekateKeyState</code>), 41-locale hosted UI, Account Console, <code>/console</code>, SMTP mailer, and Hexagonal OTP adapters.</td></tr>
+            <tr><td><code>hekatekey</code></td><td>0.7.0</td><td data-doc-html="crates_r6">Standalone <code>hekatekey</code> CLI binary (<code>init</code>, <code>serve</code>, <code>import-keycloak</code>, <code>openapi</code>, <code>mcp</code>).</td></tr>
+            <tr><td><code>hekatekey-lambda</code></td><td>0.7.0</td><td>Native ARM64 AWS Lambda Web Functions binary (<code>bootstrap</code>) for Function URLs, API Gateway, and ALB.</td></tr>
           </tbody>
         </table>
       </div>
@@ -443,20 +469,21 @@ let router = axum::Router::new()
 
     <section class="doc-section" id="conformance">
       <div class="doc-kicker" data-doc-s="conf_k">Verification</div>
-      <h2><span data-doc-s="conf_h">OIDF Conformance (882 runs, 0 failed)</span> <a class="anchor-link" href="#conformance">#</a></h2>
+      <h2><span data-doc-s="conf_h">OIDF Conformance &amp; Official Keycloak Client Interop</span> <a class="anchor-link" href="#conformance">#</a></h2>
       <div class="table-wrap">
         <table>
-          <thead><tr><th data-doc-s="conf_th1">Suite</th><th data-doc-s="conf_th2">Profiles</th><th data-doc-s="conf_th3">Status</th></tr></thead>
+          <thead><tr><th data-doc-s="conf_th1">Suite</th><th data-doc-s="conf_th2">Profiles / Official Clients</th><th data-doc-s="conf_th3">Status</th></tr></thead>
           <tbody>
             <tr><td><strong>OIDC Core OP</strong></td><td>Config, Basic, Form Post</td><td><span class="badge-ok" data-doc-s="conf_badge">0 failed</span></td></tr>
-            <tr><td><strong>OIDC Logout</strong></td><td>RP-Initiated, Front-Channel, Back-Channel, Session Management</td><td><span class="badge-ok" data-doc-s="conf_badge">0 failed</span></td></tr>
+            <tr><td><strong>OIDC Logout</strong></td><td>RP-Initiated (GET &amp; POST), Front-Channel, Back-Channel, Session Management</td><td><span class="badge-ok" data-doc-s="conf_badge">0 failed</span></td></tr>
             <tr><td><strong>FAPI 2.0</strong></td><td>Security Profile &amp; Message Signing (PAR, DPoP, mTLS, private_key_jwt)</td><td><span class="badge-ok" data-doc-s="conf_badge">0 failed</span></td></tr>
             <tr><td><strong>FAPI-CIBA</strong></td><td>Poll &amp; Ping delivery modes, signed backchannel requests</td><td><span class="badge-ok" data-doc-s="conf_badge">0 failed</span></td></tr>
             <tr><td><strong>Shared Signals</strong></td><td>SSF 1.0 / CAEP Stream Management, Push &amp; Poll delivery</td><td><span class="badge-ok" data-doc-s="conf_badge">0 failed</span></td></tr>
+            <tr><td><strong>Keycloak 26.8.4 Interop</strong></td><td><code>kcadm.sh</code> (42/42), Java <code>keycloak-admin-client</code> (32/32 · 11/11 strict Jackson), Java <code>keycloak-authz-client</code> &amp; <code>keycloak-policy-enforcer</code> (9/9), <code>keycloak-connect</code> (17/17), Terraform (22/22), <code>python-keycloak</code> (88/88), <code>@keycloak/keycloak-admin-client</code> (78/78)</td><td><span class="badge-ok">100% passed</span></td></tr>
           </tbody>
         </table>
       </div>
-      <p data-doc-html="conf_p">Suite 5.3.1, run locally on 2026-12-25: 296 passed, 550 with warnings (532 only because the suite does not know ML-DSA keys yet), 26 for manual review, 10 skipped, 0 failed. This is not an OpenID certification. Full OpenAPI 3.1 contract: <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.</p>
+      <p data-doc-html="conf_p">OIDF Suite 5.3.1 (882 runs, 0 failed; 296 passed, 550 with warnings — 532 only because the suite does not know ML-DSA keys yet; not an OpenID certification), plus 274/274 passing black-box security &amp; FIPS 204 probe checks on live AWS Lambda. Full OpenAPI 3.1 contract: <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.</p>
     </section>
   </main>
 </div>
