@@ -62,7 +62,7 @@ pub struct ProviderSettingsBody {
     /// GitHub and GitLab: the installation confirms its users' emails, so
     /// that one it marks verified counts as such.
     confirms_emails: Option<bool>,
-    /// PayPal.
+    /// PayPal and Gov.br: sandbox / staging environment.
     sandbox: Option<bool>,
     /// Stack Overflow: the application's request key.
     request_key: Option<String>,
@@ -135,7 +135,8 @@ pub struct IdentityProviderView {
     pub alias: String,
     pub display_name: String,
     /// `google`, `github`, `microsoft`, `apple`, `facebook`, `linkedin`, `gitlab`,
-    /// `x`, `bitbucket`, `paypal`, `openshift`, `stack_overflow`,
+    /// `x`, `bitbucket`, `paypal`, `openshift`, `stack_overflow`, `amazon`,
+    /// `tiktok`, `discord`, `govbr`, `slack`, `mercadolivre`,
     /// `generic_oidc` or `generic_oauth2`.
     pub provider_preset: String,
     pub issuer_url: String,
@@ -190,7 +191,8 @@ pub struct CreateIdentityProviderRequest {
     pub alias: String,
     pub display_name: Option<String>,
     /// `google`, `github`, `microsoft`, `apple`, `facebook`, `linkedin`, `gitlab`,
-    /// `x`, `bitbucket`, `paypal`, `openshift`, `stack_overflow`,
+    /// `x`, `bitbucket`, `paypal`, `openshift`, `stack_overflow`, `amazon`,
+    /// `tiktok`, `discord`, `govbr`, `slack`, `mercadolivre`,
     /// `generic_oidc` or `generic_oauth2`.
     #[serde(default = "default_preset")]
     pub provider_preset: String,

@@ -66,7 +66,7 @@ pub struct ProviderSettings {
     /// that its word on one counts ([`super::IdentityProvider::confirms_emails`]).
     #[serde(skip_serializing_if = "is_false")]
     pub confirms_emails: bool,
-    /// PayPal: the sandbox.
+    /// PayPal and Gov.br: sandbox / staging environment.
     #[serde(skip_serializing_if = "is_false")]
     pub sandbox: bool,
     /// Stack Overflow: the application's request key, which is no secret.
@@ -263,7 +263,11 @@ impl ProviderSettings {
                 self.confirms_emails,
                 matches!(preset, P::Github | P::Gitlab),
             ),
-            ("sandbox", self.sandbox, preset == P::Paypal),
+            (
+                "sandbox",
+                self.sandbox,
+                matches!(preset, P::Paypal | P::Govbr),
+            ),
             (
                 "request_key",
                 self.request_key.is_some(),

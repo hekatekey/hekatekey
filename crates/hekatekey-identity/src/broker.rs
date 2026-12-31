@@ -31,7 +31,7 @@ mod token;
 pub use client_auth::{
     apple_client_secret, assertion_claims, secret_assertion, ClientAuthMethod, ClientCredentials,
 };
-pub use preset::{Endpoints, ProviderPreset, SignInAge};
+pub use preset::{Endpoints, ProviderPreset, SignInAge, GOVBR_ISSUER, GOVBR_STAGING_ISSUER};
 pub use profile::{identity_from_profile, profile_request, ProfileRequest};
 pub use settings::{claim, ClaimFilter, ClaimNames, ProviderSettings};
 pub use token::{parse_token_response, refresh_due, refreshed_token, token_to_keep};
@@ -302,8 +302,10 @@ impl ProviderInput {
             value.map(str::to_string)
         };
         let kept = |issuer: &String| self.discover && same_issuer(issuer, &before.issuer_url);
-        let words = self.scopes.iter().flatten();
-        let words = words.flat_map(|item| item.split_whitespace().map(str::to_string));
+        let words = split_scopes(
+            self.preset,
+            self.scopes.iter().flatten().map(String::as_str),
+        );
         UpdateIdentityProvider {
             display_name: before.display_name.clone(),
             provider_preset: self.preset,
@@ -319,7 +321,7 @@ impl ProviderInput {
                 .or_else(|| before.userinfo_endpoint.clone()),
             client_id: self.client_id.trim().to_string(),
             encrypted_client_secret: before.encrypted_client_secret.clone(),
-            scopes: words.collect(),
+            scopes: words,
             enabled: self.enabled,
             jit_provisioning: self.jit_provisioning,
             link_by_verified_email: self.link_by_verified_email,
@@ -704,9 +706,27 @@ impl GeneratedBrokerAuth {
     }
 }
 
+/// Split raw scope strings into individual scope tokens, also splitting on
+/// commas for providers whose authorization URL uses comma-separated scopes
+/// (TikTok Login Kit v2).
+pub fn split_scopes<'a>(
+    preset: ProviderPreset,
+    items: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let comma = preset.scope_separator() == ",";
+    items
+        .into_iter()
+        .flat_map(|item| {
+            item.split(move |c: char| c.is_whitespace() || (comma && c == ','))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .collect()
+}
+
 /// Build the upstream authorization redirect URL carrying `response_type=code`,
-/// `client_id`, `redirect_uri`, `scope`, `state`, PKCE `S256` (where the
-/// provider has it), and `nonce` (for OIDC providers).
+/// `client_id` (or `client_key` for TikTok), `redirect_uri`, `scope`, `state`,
+/// PKCE `S256` (where the provider has it), and `nonce` (for OIDC providers).
 pub fn build_authorization_url(
     provider: &IdentityProvider,
     redirect_uri: &str,
@@ -724,11 +744,11 @@ pub fn build_authorization_url(
     if preset == ProviderPreset::Microsoft && !scopes.contains(&"profile") {
         scopes.push("profile");
     }
-    let scope = scopes.join(" ");
+    let scope = scopes.join(preset.scope_separator());
     {
         let mut pairs = url.query_pairs_mut();
         pairs.append_pair("response_type", "code");
-        pairs.append_pair("client_id", &provider.client_id);
+        pairs.append_pair(preset.client_id_param(), &provider.client_id);
         pairs.append_pair("redirect_uri", redirect_uri);
         if !scope.is_empty() {
             pairs.append_pair("scope", &scope);
@@ -1465,6 +1485,44 @@ mod tests {
         let overflow = ask(&sample_provider(ProviderPreset::StackOverflow));
         assert!(!overflow.contains_key("scope") && !overflow.contains_key("nonce"));
         assert!(ask(&sample_provider(ProviderPreset::X)).contains_key("code_challenge"));
+
+        let mut tiktok = sample_provider(ProviderPreset::Tiktok);
+        tiktok.scopes = vec!["user.info.basic".into(), "user.info.profile".into()];
+        let tiktok = ask(&tiktok);
+        assert_eq!(
+            tiktok.get("client_key").map(String::as_str),
+            Some("broker-client-123")
+        );
+        assert!(!tiktok.contains_key("client_id"));
+        assert_eq!(
+            tiktok.get("scope").map(String::as_str),
+            Some("user.info.basic,user.info.profile")
+        );
+        assert_eq!(
+            tiktok.get("code_challenge_method").map(String::as_str),
+            Some(PKCE_METHOD_S256)
+        );
+        assert!(!tiktok.contains_key("nonce"));
+
+        let govbr = ask(&sample_provider(ProviderPreset::Govbr));
+        assert_eq!(
+            govbr.get("client_id").map(String::as_str),
+            Some("broker-client-123")
+        );
+        assert_eq!(
+            govbr.get("scope").map(String::as_str),
+            Some("openid email profile govbr_confiabilidades")
+        );
+        assert_eq!(
+            govbr.get("nonce").map(String::as_str),
+            Some(auth.nonce.as_str())
+        );
+        assert!(govbr.contains_key("code_challenge"));
+
+        let ml = ask(&sample_provider(ProviderPreset::MercadoLivre));
+        assert!(!ml.contains_key("scope"));
+        assert!(ml.contains_key("code_challenge"));
+        assert!(!ml.contains_key("nonce"));
     }
 
     #[test]

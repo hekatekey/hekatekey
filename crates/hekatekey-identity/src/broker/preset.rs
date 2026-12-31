@@ -22,6 +22,13 @@ pub enum ProviderPreset {
     Paypal,
     Openshift,
     StackOverflow,
+    Amazon,
+    Tiktok,
+    Discord,
+    Govbr,
+    Slack,
+    #[serde(rename = "mercadolivre")]
+    MercadoLivre,
     /// Any OpenID Provider.
     GenericOidc,
     /// Any OAuth 2.0 server with an endpoint that describes the user.
@@ -78,8 +85,21 @@ impl Endpoints {
 /// work and school accounts.
 const MICROSOFT_ANY_TENANT: &str = "common";
 
+/// Gov.br production OIDC issuer.
+pub const GOVBR_ISSUER: &str = "https://sso.acesso.gov.br";
+
+/// Gov.br staging OIDC issuer.
+pub const GOVBR_STAGING_ISSUER: &str = "https://sso.staging.acesso.gov.br";
+
+fn govbr_endpoints(base: &str) -> Endpoints {
+    let base = base.trim_end_matches('/');
+    endpoints(base, &format!("{base}/authorize"), &format!("{base}/token"))
+        .jwks(&format!("{base}/jwk"))
+        .userinfo(&format!("{base}/userinfo"))
+}
+
 impl ProviderPreset {
-    pub const ALL: [ProviderPreset; 14] = [
+    pub const ALL: [ProviderPreset; 20] = [
         ProviderPreset::Google,
         ProviderPreset::Github,
         ProviderPreset::Microsoft,
@@ -92,6 +112,12 @@ impl ProviderPreset {
         ProviderPreset::Paypal,
         ProviderPreset::Openshift,
         ProviderPreset::StackOverflow,
+        ProviderPreset::Amazon,
+        ProviderPreset::Tiktok,
+        ProviderPreset::Discord,
+        ProviderPreset::Govbr,
+        ProviderPreset::Slack,
+        ProviderPreset::MercadoLivre,
         ProviderPreset::GenericOidc,
         ProviderPreset::GenericOauth2,
     ];
@@ -110,6 +136,12 @@ impl ProviderPreset {
             ProviderPreset::Paypal => "paypal",
             ProviderPreset::Openshift => "openshift",
             ProviderPreset::StackOverflow => "stack_overflow",
+            ProviderPreset::Amazon => "amazon",
+            ProviderPreset::Tiktok => "tiktok",
+            ProviderPreset::Discord => "discord",
+            ProviderPreset::Govbr => "govbr",
+            ProviderPreset::Slack => "slack",
+            ProviderPreset::MercadoLivre => "mercadolivre",
             ProviderPreset::GenericOidc => "generic_oidc",
             ProviderPreset::GenericOauth2 => "generic_oauth2",
         }
@@ -121,6 +153,8 @@ impl ProviderPreset {
         match raw.as_str() {
             "entra" | "azure" => Some(ProviderPreset::Microsoft),
             "oidc" | "keycloak-oidc" => Some(ProviderPreset::GenericOidc),
+            "gov.br" | "gov_br" => Some(ProviderPreset::Govbr),
+            "mercado_livre" => Some(ProviderPreset::MercadoLivre),
             _ => Self::ALL
                 .into_iter()
                 .find(|p| p.as_str() == raw || p.keycloak_id() == raw),
@@ -154,6 +188,12 @@ impl ProviderPreset {
             ProviderPreset::Paypal => "PayPal",
             ProviderPreset::Openshift => "OpenShift",
             ProviderPreset::StackOverflow => "Stack Overflow",
+            ProviderPreset::Amazon => "Amazon",
+            ProviderPreset::Tiktok => "TikTok",
+            ProviderPreset::Discord => "Discord",
+            ProviderPreset::Govbr => "Gov.br",
+            ProviderPreset::Slack => "Slack",
+            ProviderPreset::MercadoLivre => "Mercado Livre",
             ProviderPreset::GenericOidc => "OpenID Connect",
             ProviderPreset::GenericOauth2 => "OAuth 2.0",
         }
@@ -165,6 +205,7 @@ impl ProviderPreset {
             | ProviderPreset::Microsoft
             | ProviderPreset::Linkedin
             | ProviderPreset::Paypal
+            | ProviderPreset::Slack
             | ProviderPreset::GenericOidc => &["openid", "email", "profile"],
             ProviderPreset::Github => &["user:email"],
             ProviderPreset::Apple => &["openid", "email", "name"],
@@ -173,7 +214,13 @@ impl ProviderPreset {
             ProviderPreset::X => &["users.read", "tweet.read", "users.email"],
             ProviderPreset::Bitbucket => &["account", "email"],
             ProviderPreset::Openshift => &["user:info"],
-            ProviderPreset::StackOverflow | ProviderPreset::GenericOauth2 => &[],
+            ProviderPreset::Amazon => &["profile"],
+            ProviderPreset::Tiktok => &["user.info.basic"],
+            ProviderPreset::Discord => &["identify", "email"],
+            ProviderPreset::Govbr => &["openid", "email", "profile", "govbr_confiabilidades"],
+            ProviderPreset::StackOverflow
+            | ProviderPreset::MercadoLivre
+            | ProviderPreset::GenericOauth2 => &[],
         }
     }
 
@@ -186,6 +233,8 @@ impl ProviderPreset {
                 | ProviderPreset::Microsoft
                 | ProviderPreset::Apple
                 | ProviderPreset::Linkedin
+                | ProviderPreset::Govbr
+                | ProviderPreset::Slack
                 | ProviderPreset::GenericOidc
         )
     }
@@ -194,9 +243,11 @@ impl ProviderPreset {
     /// claim, and OAuth 2.0 alone has no word for it.
     pub fn sign_in_age(self) -> SignInAge {
         match self {
-            ProviderPreset::GenericOidc | ProviderPreset::Microsoft => SignInAge::PromptAndMaxAge,
+            ProviderPreset::GenericOidc | ProviderPreset::Microsoft | ProviderPreset::Govbr => {
+                SignInAge::PromptAndMaxAge
+            }
             ProviderPreset::Google => SignInAge::EssentialClaim,
-            ProviderPreset::Apple => SignInAge::Unasked,
+            ProviderPreset::Apple | ProviderPreset::Slack => SignInAge::Unasked,
             ProviderPreset::Linkedin
             | ProviderPreset::Github
             | ProviderPreset::Facebook
@@ -206,6 +257,10 @@ impl ProviderPreset {
             | ProviderPreset::Paypal
             | ProviderPreset::Openshift
             | ProviderPreset::StackOverflow
+            | ProviderPreset::Amazon
+            | ProviderPreset::Tiktok
+            | ProviderPreset::Discord
+            | ProviderPreset::MercadoLivre
             | ProviderPreset::GenericOauth2 => SignInAge::Unknown,
         }
     }
@@ -238,13 +293,33 @@ impl ProviderPreset {
                 | ProviderPreset::X
                 | ProviderPreset::Openshift
                 | ProviderPreset::StackOverflow
+                | ProviderPreset::Tiktok
         )
+    }
+
+    /// The parameter name carrying this client's identifier in authorization
+    /// and token requests (`client_key` for TikTok Login Kit v2; `client_id`
+    /// for standard OAuth 2.0 / OIDC providers).
+    pub fn client_id_param(self) -> &'static str {
+        match self {
+            ProviderPreset::Tiktok => "client_key",
+            _ => "client_id",
+        }
+    }
+
+    /// The delimiter joining scopes in the authorization URL (`","` for TikTok
+    /// Login Kit v2; `" "` for standard OAuth 2.0 / OIDC providers).
+    pub fn scope_separator(self) -> &'static str {
+        match self {
+            ProviderPreset::Tiktok => ",",
+            _ => " ",
+        }
     }
 
     /// How this server authenticates there unless its settings say otherwise.
     pub fn default_client_auth(self) -> ClientAuthMethod {
         match self {
-            ProviderPreset::X => ClientAuthMethod::ClientSecretBasic,
+            ProviderPreset::X | ProviderPreset::Govbr => ClientAuthMethod::ClientSecretBasic,
             _ => ClientAuthMethod::ClientSecretPost,
         }
     }
@@ -365,8 +440,69 @@ impl ProviderPreset {
             .userinfo(
                 "https://api.stackexchange.com/2.3/me?order=desc&sort=name&site=stackoverflow",
             ),
+            ProviderPreset::Amazon => endpoints(
+                "https://www.amazon.com",
+                "https://www.amazon.com/ap/oa",
+                "https://api.amazon.com/auth/o2/token",
+            )
+            .userinfo("https://api.amazon.com/user/profile"),
+            ProviderPreset::Tiktok => endpoints(
+                "https://www.tiktok.com",
+                "https://www.tiktok.com/v2/auth/authorize/",
+                "https://open.tiktokapis.com/v2/oauth/token/",
+            )
+            .userinfo(
+                "https://open.tiktokapis.com/v2/user/info/?fields=open_id,union_id,display_name,avatar_url",
+            ),
+            ProviderPreset::Discord => endpoints(
+                "https://discord.com",
+                "https://discord.com/oauth2/authorize",
+                "https://discord.com/api/oauth2/token",
+            )
+            .userinfo("https://discord.com/api/users/@me"),
+            ProviderPreset::Govbr => {
+                let base = if settings.sandbox {
+                    GOVBR_STAGING_ISSUER
+                } else {
+                    GOVBR_ISSUER
+                };
+                govbr_endpoints(base)
+            }
+            ProviderPreset::Slack => endpoints(
+                "https://slack.com",
+                "https://slack.com/openid/connect/authorize",
+                "https://slack.com/api/openid.connect.token",
+            )
+            .jwks("https://slack.com/openid/connect/keys")
+            .userinfo("https://slack.com/api/openid.connect.userInfo"),
+            ProviderPreset::MercadoLivre => endpoints(
+                "https://auth.mercadolivre.com.br",
+                "https://auth.mercadolivre.com.br/authorization",
+                "https://api.mercadolibre.com/oauth/token",
+            )
+            .userinfo("https://api.mercadolibre.com/users/me"),
             ProviderPreset::GenericOidc | ProviderPreset::GenericOauth2 => Endpoints::default(),
         }
+    }
+
+    /// The provider's endpoints under `settings`, also honoring Gov.br's
+    /// staging environment when `issuer` names [`GOVBR_STAGING_ISSUER`].
+    pub fn endpoints_for_issuer(
+        self,
+        settings: &ProviderSettings,
+        issuer: Option<&str>,
+    ) -> Endpoints {
+        if self == ProviderPreset::Govbr {
+            if let Some(iss) = issuer.map(str::trim) {
+                if super::same_issuer(iss, GOVBR_STAGING_ISSUER) {
+                    return govbr_endpoints(GOVBR_STAGING_ISSUER);
+                }
+                if super::same_issuer(iss, GOVBR_ISSUER) {
+                    return govbr_endpoints(GOVBR_ISSUER);
+                }
+            }
+        }
+        self.endpoints(settings)
     }
 
     /// Where the provider describes its endpoints (RFC 8414) when nothing
@@ -460,6 +596,188 @@ mod tests {
         assert_eq!(
             paypal.token.as_deref(),
             Some("https://api.sandbox.paypal.com/v1/identity/openidconnect/tokenservice")
+        );
+    }
+
+    #[test]
+    fn new_social_presets_have_expected_endpoints_and_capabilities() {
+        let none = ProviderSettings::default();
+
+        // Amazon (Login with Amazon)
+        let amazon = ProviderPreset::Amazon;
+        assert_eq!(ProviderPreset::parse("amazon"), Some(amazon));
+        assert_eq!(amazon.default_scopes(), &["profile"]);
+        assert!(!amazon.signs_id_tokens());
+        assert!(amazon.uses_pkce());
+        assert!(!amazon.may_lack_email());
+        assert_eq!(amazon.client_id_param(), "client_id");
+        assert_eq!(amazon.scope_separator(), " ");
+        let ep = amazon.endpoints(&none);
+        assert_eq!(
+            ep.authorization.as_deref(),
+            Some("https://www.amazon.com/ap/oa")
+        );
+        assert_eq!(
+            ep.token.as_deref(),
+            Some("https://api.amazon.com/auth/o2/token")
+        );
+        assert_eq!(
+            ep.userinfo.as_deref(),
+            Some("https://api.amazon.com/user/profile")
+        );
+
+        // TikTok (Login Kit v2)
+        let tiktok = ProviderPreset::Tiktok;
+        assert_eq!(ProviderPreset::parse("tiktok"), Some(tiktok));
+        assert_eq!(tiktok.default_scopes(), &["user.info.basic"]);
+        assert!(!tiktok.signs_id_tokens());
+        assert!(tiktok.uses_pkce());
+        assert!(tiktok.may_lack_email());
+        assert_eq!(tiktok.client_id_param(), "client_key");
+        assert_eq!(tiktok.scope_separator(), ",");
+        let ep = tiktok.endpoints(&none);
+        assert_eq!(
+            ep.authorization.as_deref(),
+            Some("https://www.tiktok.com/v2/auth/authorize/")
+        );
+        assert_eq!(
+            ep.token.as_deref(),
+            Some("https://open.tiktokapis.com/v2/oauth/token/")
+        );
+        assert_eq!(
+            ep.userinfo.as_deref(),
+            Some("https://open.tiktokapis.com/v2/user/info/?fields=open_id,union_id,display_name,avatar_url")
+        );
+
+        // Discord
+        let discord = ProviderPreset::Discord;
+        assert_eq!(ProviderPreset::parse("discord"), Some(discord));
+        assert_eq!(discord.default_scopes(), &["identify", "email"]);
+        assert!(!discord.signs_id_tokens());
+        assert!(discord.uses_pkce());
+        assert!(!discord.may_lack_email());
+        let ep = discord.endpoints(&none);
+        assert_eq!(
+            ep.authorization.as_deref(),
+            Some("https://discord.com/oauth2/authorize")
+        );
+        assert_eq!(
+            ep.token.as_deref(),
+            Some("https://discord.com/api/oauth2/token")
+        );
+        assert_eq!(
+            ep.userinfo.as_deref(),
+            Some("https://discord.com/api/users/@me")
+        );
+
+        // Gov.br (production + staging via issuer or sandbox)
+        let govbr = ProviderPreset::Govbr;
+        assert_eq!(ProviderPreset::parse("govbr"), Some(govbr));
+        assert_eq!(ProviderPreset::parse("gov.br"), Some(govbr));
+        assert_eq!(ProviderPreset::parse("gov_br"), Some(govbr));
+        assert_eq!(
+            govbr.default_scopes(),
+            &["openid", "email", "profile", "govbr_confiabilidades"]
+        );
+        assert!(govbr.signs_id_tokens());
+        assert!(govbr.uses_pkce());
+        assert!(govbr.requires_nonce());
+        assert_eq!(govbr.sign_in_age(), SignInAge::PromptAndMaxAge);
+        assert_eq!(
+            govbr.default_client_auth(),
+            ClientAuthMethod::ClientSecretBasic
+        );
+        let prod = govbr.endpoints(&none);
+        assert_eq!(prod.issuer.as_deref(), Some(GOVBR_ISSUER));
+        assert_eq!(
+            prod.authorization.as_deref(),
+            Some("https://sso.acesso.gov.br/authorize")
+        );
+        assert_eq!(
+            prod.token.as_deref(),
+            Some("https://sso.acesso.gov.br/token")
+        );
+        assert_eq!(prod.jwks.as_deref(), Some("https://sso.acesso.gov.br/jwk"));
+        assert_eq!(
+            prod.userinfo.as_deref(),
+            Some("https://sso.acesso.gov.br/userinfo")
+        );
+        let staging_by_issuer = govbr.endpoints_for_issuer(&none, Some(GOVBR_STAGING_ISSUER));
+        assert_eq!(
+            staging_by_issuer.issuer.as_deref(),
+            Some(GOVBR_STAGING_ISSUER)
+        );
+        assert_eq!(
+            staging_by_issuer.authorization.as_deref(),
+            Some("https://sso.staging.acesso.gov.br/authorize")
+        );
+        assert_eq!(
+            staging_by_issuer.token.as_deref(),
+            Some("https://sso.staging.acesso.gov.br/token")
+        );
+        assert_eq!(
+            staging_by_issuer.jwks.as_deref(),
+            Some("https://sso.staging.acesso.gov.br/jwk")
+        );
+        assert_eq!(
+            staging_by_issuer.userinfo.as_deref(),
+            Some("https://sso.staging.acesso.gov.br/userinfo")
+        );
+        let staging_by_sandbox = govbr.endpoints(&ProviderSettings {
+            sandbox: true,
+            ..ProviderSettings::default()
+        });
+        assert_eq!(staging_by_sandbox, staging_by_issuer);
+
+        // Slack (Sign in with Slack OIDC)
+        let slack = ProviderPreset::Slack;
+        assert_eq!(ProviderPreset::parse("slack"), Some(slack));
+        assert_eq!(slack.default_scopes(), &["openid", "email", "profile"]);
+        assert!(slack.signs_id_tokens());
+        assert!(slack.uses_pkce());
+        assert!(slack.requires_nonce());
+        assert_eq!(slack.sign_in_age(), SignInAge::Unasked);
+        let ep = slack.endpoints(&none);
+        assert_eq!(ep.issuer.as_deref(), Some("https://slack.com"));
+        assert_eq!(
+            ep.authorization.as_deref(),
+            Some("https://slack.com/openid/connect/authorize")
+        );
+        assert_eq!(
+            ep.token.as_deref(),
+            Some("https://slack.com/api/openid.connect.token")
+        );
+        assert_eq!(
+            ep.jwks.as_deref(),
+            Some("https://slack.com/openid/connect/keys")
+        );
+        assert_eq!(
+            ep.userinfo.as_deref(),
+            Some("https://slack.com/api/openid.connect.userInfo")
+        );
+
+        // Mercado Livre / Mercado Pago
+        let ml = ProviderPreset::MercadoLivre;
+        assert_eq!(ProviderPreset::parse("mercadolivre"), Some(ml));
+        assert_eq!(ProviderPreset::parse("mercado_livre"), Some(ml));
+        assert_eq!(ml.as_str(), "mercadolivre");
+        assert_eq!(serde_json::json!(ml), "mercadolivre");
+        assert!(ml.default_scopes().is_empty());
+        assert!(!ml.signs_id_tokens());
+        assert!(ml.uses_pkce());
+        assert!(!ml.may_lack_email());
+        let ep = ml.endpoints(&none);
+        assert_eq!(
+            ep.authorization.as_deref(),
+            Some("https://auth.mercadolivre.com.br/authorization")
+        );
+        assert_eq!(
+            ep.token.as_deref(),
+            Some("https://api.mercadolibre.com/oauth/token")
+        );
+        assert_eq!(
+            ep.userinfo.as_deref(),
+            Some("https://api.mercadolibre.com/users/me")
         );
     }
 }

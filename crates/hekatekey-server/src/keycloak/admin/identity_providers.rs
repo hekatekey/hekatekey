@@ -820,6 +820,15 @@ mod tests {
             Some(("linkedin-openid-connect", "LinkedIn"))
         );
         assert_eq!(provider_factory("twitter"), Some(("twitter", "X")));
+        assert_eq!(provider_factory("amazon"), Some(("amazon", "Amazon")));
+        assert_eq!(provider_factory("tiktok"), Some(("tiktok", "TikTok")));
+        assert_eq!(provider_factory("discord"), Some(("discord", "Discord")));
+        assert_eq!(provider_factory("govbr"), Some(("govbr", "Gov.br")));
+        assert_eq!(provider_factory("slack"), Some(("slack", "Slack")));
+        assert_eq!(
+            provider_factory("mercadolivre"),
+            Some(("mercadolivre", "Mercado Livre"))
+        );
         assert_eq!(provider_factory("nonexistent"), None);
     }
 

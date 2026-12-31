@@ -48,6 +48,7 @@ fn credentials(
     let settings = &provider.settings;
     let preset = provider.provider_preset;
     let client_id = provider.client_id.as_str();
+    let client_id_param = preset.client_id_param();
     let now = Utc::now();
     let secret = client_secret(state, provider)?;
     let secret = secret.as_ref().map(|s| s.as_str());
@@ -58,7 +59,11 @@ fn credentials(
     if let (Some(team), Some(key)) = (&settings.team_id, &settings.key_id) {
         let jwt = apple_client_secret(required()?, team, key, client_id, now)
             .map_err(|e| internal_error("signing the Apple client secret", e))?;
-        return Ok(ClientCredentials::post(client_id, Some(&jwt)));
+        return Ok(ClientCredentials::post_named(
+            client_id_param,
+            client_id,
+            Some(&jwt),
+        ));
     }
     let algorithm = settings
         .assertion_algorithm(preset)
@@ -69,16 +74,20 @@ fn credentials(
         let claims = assertion_claims(client_id, audience, now);
         let assertion = secret_assertion(alg, required()?, &claims)
             .map_err(|e| internal_error("signing an upstream client assertion", e))?;
-        return Ok(ClientCredentials::assertion(client_id, assertion));
+        return Ok(ClientCredentials::assertion_named(
+            client_id_param,
+            client_id,
+            assertion,
+        ));
     }
     Ok(match settings.client_auth(preset) {
         ClientAuthMethod::ClientSecretBasic => {
-            ClientCredentials::basic(client_id, required()?, false)
+            ClientCredentials::basic_named(client_id_param, client_id, required()?, false)
         }
         ClientAuthMethod::ClientSecretBasicUnencoded => {
-            ClientCredentials::basic(client_id, required()?, true)
+            ClientCredentials::basic_named(client_id_param, client_id, required()?, true)
         }
-        _ => ClientCredentials::post(client_id, secret),
+        _ => ClientCredentials::post_named(client_id_param, client_id, secret),
     })
 }
 
@@ -115,8 +124,10 @@ pub(super) async fn request_token(
     }
     let answer = parse_token_response(&response.body, response.content_type.as_deref())
         .map_err(|_| bad_gateway("upstream token endpoint did not return a token response"))?;
-    // GitHub's errors come with a 200.
-    if answer.get("error").is_some_and(|error| !error.is_null()) {
+    // GitHub and Slack return errors with HTTP 200.
+    if answer.get("error").is_some_and(|error| !error.is_null())
+        || answer.get("ok").and_then(Value::as_bool) == Some(false)
+    {
         return Err(bad_gateway("upstream token endpoint refused the request"));
     }
     Ok(answer)

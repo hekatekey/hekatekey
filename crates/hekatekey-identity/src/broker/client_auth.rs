@@ -67,7 +67,13 @@ pub struct ClientCredentials {
 impl ClientCredentials {
     /// The client id, and `secret` in the form.
     pub fn post(client_id: &str, secret: Option<&str>) -> Self {
-        let mut form = vec![("client_id".to_string(), client_id.to_string())];
+        Self::post_named("client_id", client_id, secret)
+    }
+
+    /// As [`Self::post`], with a provider-specific client identifier field
+    /// name (such as TikTok's `client_key`).
+    pub fn post_named(param: &str, client_id: &str, secret: Option<&str>) -> Self {
+        let mut form = vec![(param.to_string(), client_id.to_string())];
         if let Some(secret) = secret {
             form.push(("client_secret".to_string(), secret.to_string()));
         }
@@ -77,6 +83,12 @@ impl ClientCredentials {
     /// HTTP Basic, each part encoded unless `raw`. The client id goes in the
     /// form too: some servers look for it there, and it is no secret.
     pub fn basic(client_id: &str, secret: &str, raw: bool) -> Self {
+        Self::basic_named("client_id", client_id, secret, raw)
+    }
+
+    /// As [`Self::basic`], with a provider-specific client identifier field
+    /// name in the form.
+    pub fn basic_named(param: &str, client_id: &str, secret: &str, raw: bool) -> Self {
         let encode = |text: &str| {
             if raw {
                 text.to_string()
@@ -86,12 +98,18 @@ impl ClientCredentials {
         };
         ClientCredentials {
             basic: Some((encode(client_id), encode(secret))),
-            ..ClientCredentials::post(client_id, None)
+            ..Self::post_named(param, client_id, None)
         }
     }
 
     pub fn assertion(client_id: &str, assertion: String) -> Self {
-        let mut credentials = ClientCredentials::post(client_id, None);
+        Self::assertion_named("client_id", client_id, assertion)
+    }
+
+    /// As [`Self::assertion`], with a provider-specific client identifier field
+    /// name in the form.
+    pub fn assertion_named(param: &str, client_id: &str, assertion: String) -> Self {
+        let mut credentials = Self::post_named(param, client_id, None);
         credentials.form.extend([
             (
                 "client_assertion_type".to_string(),
@@ -201,5 +219,18 @@ mod tests {
         ] {
             assert!(apple_client_secret(wrong, "T", "K", "app", Utc::now()).is_err());
         }
+    }
+
+    #[test]
+    fn named_credentials_carry_custom_client_id_param() {
+        let post = ClientCredentials::post_named("client_key", "tk-app", Some("tk-sec"));
+        assert_eq!(
+            post.form,
+            vec![
+                ("client_key".to_string(), "tk-app".to_string()),
+                ("client_secret".to_string(), "tk-sec".to_string()),
+            ]
+        );
+        assert_eq!(post.basic, None);
     }
 }
