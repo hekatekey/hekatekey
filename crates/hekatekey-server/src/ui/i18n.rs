@@ -1,6 +1,7 @@
 //! The hosted pages' languages and every string they show.
 //!
-//! Two locales, `en` and `pt-BR`. The locale of a page is the first
+//! All 41 Keycloak 26.8.4 login locales are supported, with `dir="rtl"` for
+//! Arabic (`ar`) and Persian (`fa`). The locale of a page is the first
 //! supported entry of the authorization request's `ui_locales`, else the
 //! best `Accept-Language` match, else English ([`negotiate`]).
 //!
@@ -10,46 +11,340 @@
 //! the global one, which wins over the built-in text ([`strings`]).
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
-/// A language the hosted pages are written in.
+/// A language the hosted pages are written in (matching Keycloak 26.8.4's
+/// 41 login theme locales).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum Locale {
     #[serde(rename = "en")]
     En,
+    #[serde(rename = "ar")]
+    Ar,
+    #[serde(rename = "az")]
+    Az,
+    #[serde(rename = "ca")]
+    Ca,
+    #[serde(rename = "cs")]
+    Cs,
+    #[serde(rename = "da")]
+    Da,
+    #[serde(rename = "de")]
+    De,
+    #[serde(rename = "el")]
+    El,
+    #[serde(rename = "es")]
+    Es,
+    #[serde(rename = "eu")]
+    Eu,
+    #[serde(rename = "fa")]
+    Fa,
+    #[serde(rename = "fi")]
+    Fi,
+    #[serde(rename = "fr")]
+    Fr,
+    #[serde(rename = "hr")]
+    Hr,
+    #[serde(rename = "hu")]
+    Hu,
+    #[serde(rename = "hy")]
+    Hy,
+    #[serde(rename = "id")]
+    Id,
+    #[serde(rename = "it")]
+    It,
+    #[serde(rename = "ja")]
+    Ja,
+    #[serde(rename = "ka")]
+    Ka,
+    #[serde(rename = "kk")]
+    Kk,
+    #[serde(rename = "ko")]
+    Ko,
+    #[serde(rename = "ky")]
+    Ky,
+    #[serde(rename = "lt")]
+    Lt,
+    #[serde(rename = "lv")]
+    Lv,
+    #[serde(rename = "nl")]
+    Nl,
+    #[serde(rename = "no")]
+    No,
+    #[serde(rename = "pl")]
+    Pl,
+    #[serde(rename = "pt")]
+    Pt,
     #[serde(rename = "pt-BR")]
     PtBr,
+    #[serde(rename = "ro")]
+    Ro,
+    #[serde(rename = "ru")]
+    Ru,
+    #[serde(rename = "sk")]
+    Sk,
+    #[serde(rename = "sl")]
+    Sl,
+    #[serde(rename = "sv")]
+    Sv,
+    #[serde(rename = "th")]
+    Th,
+    #[serde(rename = "tr")]
+    Tr,
+    #[serde(rename = "uk")]
+    Uk,
+    #[serde(rename = "vi")]
+    Vi,
+    #[serde(rename = "zh-Hans")]
+    ZhHans,
+    #[serde(rename = "zh-Hant")]
+    ZhHant,
 }
 
 impl Locale {
-    pub const ALL: [Locale; 2] = [Locale::En, Locale::PtBr];
+    pub const ALL: [Locale; 41] = [
+        Locale::En,
+        Locale::Ar,
+        Locale::Az,
+        Locale::Ca,
+        Locale::Cs,
+        Locale::Da,
+        Locale::De,
+        Locale::El,
+        Locale::Es,
+        Locale::Eu,
+        Locale::Fa,
+        Locale::Fi,
+        Locale::Fr,
+        Locale::Hr,
+        Locale::Hu,
+        Locale::Hy,
+        Locale::Id,
+        Locale::It,
+        Locale::Ja,
+        Locale::Ka,
+        Locale::Kk,
+        Locale::Ko,
+        Locale::Ky,
+        Locale::Lt,
+        Locale::Lv,
+        Locale::Nl,
+        Locale::No,
+        Locale::Pl,
+        Locale::Pt,
+        Locale::PtBr,
+        Locale::Ro,
+        Locale::Ru,
+        Locale::Sk,
+        Locale::Sl,
+        Locale::Sv,
+        Locale::Th,
+        Locale::Tr,
+        Locale::Uk,
+        Locale::Vi,
+        Locale::ZhHans,
+        Locale::ZhHant,
+    ];
 
-    /// The BCP 47 tag (`lang` attribute, settings keys).
+    /// The canonical BCP-47 tag (`lang` attribute, settings keys).
     pub fn tag(self) -> &'static str {
         match self {
             Locale::En => "en",
+            Locale::Ar => "ar",
+            Locale::Az => "az",
+            Locale::Ca => "ca",
+            Locale::Cs => "cs",
+            Locale::Da => "da",
+            Locale::De => "de",
+            Locale::El => "el",
+            Locale::Es => "es",
+            Locale::Eu => "eu",
+            Locale::Fa => "fa",
+            Locale::Fi => "fi",
+            Locale::Fr => "fr",
+            Locale::Hr => "hr",
+            Locale::Hu => "hu",
+            Locale::Hy => "hy",
+            Locale::Id => "id",
+            Locale::It => "it",
+            Locale::Ja => "ja",
+            Locale::Ka => "ka",
+            Locale::Kk => "kk",
+            Locale::Ko => "ko",
+            Locale::Ky => "ky",
+            Locale::Lt => "lt",
+            Locale::Lv => "lv",
+            Locale::Nl => "nl",
+            Locale::No => "no",
+            Locale::Pl => "pl",
+            Locale::Pt => "pt",
             Locale::PtBr => "pt-BR",
+            Locale::Ro => "ro",
+            Locale::Ru => "ru",
+            Locale::Sk => "sk",
+            Locale::Sl => "sl",
+            Locale::Sv => "sv",
+            Locale::Th => "th",
+            Locale::Tr => "tr",
+            Locale::Uk => "uk",
+            Locale::Vi => "vi",
+            Locale::ZhHans => "zh-Hans",
+            Locale::ZhHant => "zh-Hant",
         }
     }
 
-    /// The supported locale a BCP 47 tag asks for: `pt`, `pt-BR` and any
-    /// other `pt-*` → Portuguese; `en`, `en-*` → English.
-    pub fn from_tag(tag: &str) -> Option<Locale> {
-        let primary = tag
-            .trim()
-            .split(['-', '_'])
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        match primary.as_str() {
-            "en" => Some(Locale::En),
-            "pt" => Some(Locale::PtBr),
+    /// HTML text direction (`rtl` for Arabic and Persian, `ltr` for all others).
+    pub fn dir(self) -> &'static str {
+        match self {
+            Locale::Ar | Locale::Fa => "rtl",
+            _ => "ltr",
+        }
+    }
+
+    /// Native display name for language switchers.
+    pub fn native_name(self) -> &'static str {
+        match self {
+            Locale::En => "English",
+            Locale::Ar => "العربية",
+            Locale::Az => "Azərbaycan dili",
+            Locale::Ca => "Català",
+            Locale::Cs => "Čeština",
+            Locale::Da => "Dansk",
+            Locale::De => "Deutsch",
+            Locale::El => "Ελληνικά",
+            Locale::Es => "Español",
+            Locale::Eu => "Euskara",
+            Locale::Fa => "فارسی",
+            Locale::Fi => "Suomi",
+            Locale::Fr => "Français",
+            Locale::Hr => "Hrvatski",
+            Locale::Hu => "Magyar",
+            Locale::Hy => "Հայերեն",
+            Locale::Id => "Bahasa Indonesia",
+            Locale::It => "Italiano",
+            Locale::Ja => "日本語",
+            Locale::Ka => "ქართული",
+            Locale::Kk => "Қазақша",
+            Locale::Ko => "한국어",
+            Locale::Ky => "Кыргызча",
+            Locale::Lt => "Lietuvių",
+            Locale::Lv => "Latviešu",
+            Locale::Nl => "Nederlands",
+            Locale::No => "Norsk",
+            Locale::Pl => "Polski",
+            Locale::Pt => "Português",
+            Locale::PtBr => "Português (Brasil)",
+            Locale::Ro => "Română",
+            Locale::Ru => "Русский",
+            Locale::Sk => "Slovenčina",
+            Locale::Sl => "Slovenščina",
+            Locale::Sv => "Svenska",
+            Locale::Th => "ไทย",
+            Locale::Tr => "Türkçe",
+            Locale::Uk => "Українська",
+            Locale::Vi => "Tiếng Việt",
+            Locale::ZhHans => "简体中文",
+            Locale::ZhHant => "繁體中文",
+        }
+    }
+
+    /// Sibling fallback within the same macrolanguage when a realm only offers
+    /// one regional/script variant (e.g. `pt` <-> `pt-BR`, `zh-Hans` <-> `zh-Hant`).
+    pub fn sibling(self) -> Option<Locale> {
+        match self {
+            Locale::Pt => Some(Locale::PtBr),
+            Locale::PtBr => Some(Locale::Pt),
+            Locale::ZhHans => Some(Locale::ZhHant),
+            Locale::ZhHant => Some(Locale::ZhHans),
             _ => None,
         }
     }
 
-    /// Exact settings-key spelling (`en`, `pt-BR`).
+    /// The supported locale a BCP-47 or underscore tag asks for:
+    /// - `pt_BR` / `pt-BR` -> `PtBr`, `pt` / `pt-PT` -> `Pt`
+    /// - `zh_CN` / `zh-CN` / `zh_Hans` / `zh-Hans` / `zh-SG` / `zh` -> `ZhHans`
+    /// - `zh_TW` / `zh-TW` / `zh_Hant` / `zh-Hant` / `zh-HK` / `zh-MO` -> `ZhHant`
+    /// - `nb` / `nn` -> `No`, `in` -> `Id`
+    pub fn from_tag(tag: &str) -> Option<Locale> {
+        let mut subtags = tag
+            .trim()
+            .split(['-', '_'])
+            .filter(|part| !part.is_empty())
+            .map(str::to_ascii_lowercase);
+        let primary = subtags.next()?;
+        let rest: Vec<String> = subtags.collect();
+        match primary.as_str() {
+            "en" => Some(Locale::En),
+            "ar" => Some(Locale::Ar),
+            "az" => Some(Locale::Az),
+            "ca" => Some(Locale::Ca),
+            "cs" => Some(Locale::Cs),
+            "da" => Some(Locale::Da),
+            "de" => Some(Locale::De),
+            "el" => Some(Locale::El),
+            "es" => Some(Locale::Es),
+            "eu" => Some(Locale::Eu),
+            "fa" => Some(Locale::Fa),
+            "fi" => Some(Locale::Fi),
+            "fr" => Some(Locale::Fr),
+            "hr" => Some(Locale::Hr),
+            "hu" => Some(Locale::Hu),
+            "hy" => Some(Locale::Hy),
+            "id" | "in" => Some(Locale::Id),
+            "it" => Some(Locale::It),
+            "ja" => Some(Locale::Ja),
+            "ka" => Some(Locale::Ka),
+            "kk" => Some(Locale::Kk),
+            "ko" => Some(Locale::Ko),
+            "ky" => Some(Locale::Ky),
+            "lt" => Some(Locale::Lt),
+            "lv" => Some(Locale::Lv),
+            "nl" => Some(Locale::Nl),
+            "no" | "nb" | "nn" => Some(Locale::No),
+            "pl" => Some(Locale::Pl),
+            "pt" => {
+                if rest.iter().any(|s| s == "br") {
+                    Some(Locale::PtBr)
+                } else {
+                    Some(Locale::Pt)
+                }
+            }
+            "ro" => Some(Locale::Ro),
+            "ru" => Some(Locale::Ru),
+            "sk" => Some(Locale::Sk),
+            "sl" => Some(Locale::Sl),
+            "sv" => Some(Locale::Sv),
+            "th" => Some(Locale::Th),
+            "tr" => Some(Locale::Tr),
+            "uk" => Some(Locale::Uk),
+            "vi" => Some(Locale::Vi),
+            "zh" => {
+                if rest
+                    .iter()
+                    .any(|s| matches!(s.as_str(), "hant" | "tw" | "hk" | "mo"))
+                {
+                    Some(Locale::ZhHant)
+                } else {
+                    Some(Locale::ZhHans)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Exact settings-key spelling (canonical BCP-47 tag such as `en`, `pt-BR`, `zh-Hans`).
     pub fn parse_exact(tag: &str) -> Option<Locale> {
         Locale::ALL.into_iter().find(|locale| locale.tag() == tag)
+    }
+
+    /// Match `tag` against `offered`, falling back to a sibling variant when
+    /// only one variant of the same macrolanguage is offered (e.g. `pt` -> `pt-BR`).
+    pub fn match_offered(offered: &[Locale], tag: &str) -> Option<Locale> {
+        let locale = Locale::from_tag(tag)?;
+        if offered.contains(&locale) {
+            return Some(locale);
+        }
+        locale.sibling().filter(|sib| offered.contains(sib))
     }
 }
 
@@ -60,7 +355,7 @@ pub fn negotiate(
     ui_locales: &[String],
     accept_language: Option<&str>,
 ) -> Option<Locale> {
-    let one_of = |tag: &str| Locale::from_tag(tag).filter(|locale| offered.contains(locale));
+    let one_of = |tag: &str| Locale::match_offered(offered, tag);
     if let Some(locale) = ui_locales.iter().find_map(|tag| one_of(tag)) {
         return Some(locale);
     }
@@ -812,22 +1107,128 @@ pub fn is_known_key(key: &str) -> bool {
     KEYS.iter().any(|(known, _, _)| *known == key)
 }
 
+macro_rules! embedded_bundle {
+    ($name:ident, $path:literal) => {
+        static $name: LazyLock<BTreeMap<String, String>> = LazyLock::new(|| {
+            serde_json::from_str(include_str!($path)).expect("embedded locale JSON is valid")
+        });
+    };
+}
+
+embedded_bundle!(BUNDLE_AR, "../../locales/ar.json");
+embedded_bundle!(BUNDLE_AZ, "../../locales/az.json");
+embedded_bundle!(BUNDLE_CA, "../../locales/ca.json");
+embedded_bundle!(BUNDLE_CS, "../../locales/cs.json");
+embedded_bundle!(BUNDLE_DA, "../../locales/da.json");
+embedded_bundle!(BUNDLE_DE, "../../locales/de.json");
+embedded_bundle!(BUNDLE_EL, "../../locales/el.json");
+embedded_bundle!(BUNDLE_ES, "../../locales/es.json");
+embedded_bundle!(BUNDLE_EU, "../../locales/eu.json");
+embedded_bundle!(BUNDLE_FA, "../../locales/fa.json");
+embedded_bundle!(BUNDLE_FI, "../../locales/fi.json");
+embedded_bundle!(BUNDLE_FR, "../../locales/fr.json");
+embedded_bundle!(BUNDLE_HR, "../../locales/hr.json");
+embedded_bundle!(BUNDLE_HU, "../../locales/hu.json");
+embedded_bundle!(BUNDLE_HY, "../../locales/hy.json");
+embedded_bundle!(BUNDLE_ID, "../../locales/id.json");
+embedded_bundle!(BUNDLE_IT, "../../locales/it.json");
+embedded_bundle!(BUNDLE_JA, "../../locales/ja.json");
+embedded_bundle!(BUNDLE_KA, "../../locales/ka.json");
+embedded_bundle!(BUNDLE_KK, "../../locales/kk.json");
+embedded_bundle!(BUNDLE_KO, "../../locales/ko.json");
+embedded_bundle!(BUNDLE_KY, "../../locales/ky.json");
+embedded_bundle!(BUNDLE_LT, "../../locales/lt.json");
+embedded_bundle!(BUNDLE_LV, "../../locales/lv.json");
+embedded_bundle!(BUNDLE_NL, "../../locales/nl.json");
+embedded_bundle!(BUNDLE_NO, "../../locales/no.json");
+embedded_bundle!(BUNDLE_PL, "../../locales/pl.json");
+embedded_bundle!(BUNDLE_PT, "../../locales/pt.json");
+embedded_bundle!(BUNDLE_RO, "../../locales/ro.json");
+embedded_bundle!(BUNDLE_RU, "../../locales/ru.json");
+embedded_bundle!(BUNDLE_SK, "../../locales/sk.json");
+embedded_bundle!(BUNDLE_SL, "../../locales/sl.json");
+embedded_bundle!(BUNDLE_SV, "../../locales/sv.json");
+embedded_bundle!(BUNDLE_TH, "../../locales/th.json");
+embedded_bundle!(BUNDLE_TR, "../../locales/tr.json");
+embedded_bundle!(BUNDLE_UK, "../../locales/uk.json");
+embedded_bundle!(BUNDLE_VI, "../../locales/vi.json");
+embedded_bundle!(BUNDLE_ZH_HANS, "../../locales/zh-Hans.json");
+embedded_bundle!(BUNDLE_ZH_HANT, "../../locales/zh-Hant.json");
+
+fn external_bundle(locale: Locale) -> Option<&'static BTreeMap<String, String>> {
+    match locale {
+        Locale::En | Locale::PtBr => None,
+        Locale::Ar => Some(&BUNDLE_AR),
+        Locale::Az => Some(&BUNDLE_AZ),
+        Locale::Ca => Some(&BUNDLE_CA),
+        Locale::Cs => Some(&BUNDLE_CS),
+        Locale::Da => Some(&BUNDLE_DA),
+        Locale::De => Some(&BUNDLE_DE),
+        Locale::El => Some(&BUNDLE_EL),
+        Locale::Es => Some(&BUNDLE_ES),
+        Locale::Eu => Some(&BUNDLE_EU),
+        Locale::Fa => Some(&BUNDLE_FA),
+        Locale::Fi => Some(&BUNDLE_FI),
+        Locale::Fr => Some(&BUNDLE_FR),
+        Locale::Hr => Some(&BUNDLE_HR),
+        Locale::Hu => Some(&BUNDLE_HU),
+        Locale::Hy => Some(&BUNDLE_HY),
+        Locale::Id => Some(&BUNDLE_ID),
+        Locale::It => Some(&BUNDLE_IT),
+        Locale::Ja => Some(&BUNDLE_JA),
+        Locale::Ka => Some(&BUNDLE_KA),
+        Locale::Kk => Some(&BUNDLE_KK),
+        Locale::Ko => Some(&BUNDLE_KO),
+        Locale::Ky => Some(&BUNDLE_KY),
+        Locale::Lt => Some(&BUNDLE_LT),
+        Locale::Lv => Some(&BUNDLE_LV),
+        Locale::Nl => Some(&BUNDLE_NL),
+        Locale::No => Some(&BUNDLE_NO),
+        Locale::Pl => Some(&BUNDLE_PL),
+        Locale::Pt => Some(&BUNDLE_PT),
+        Locale::Ro => Some(&BUNDLE_RO),
+        Locale::Ru => Some(&BUNDLE_RU),
+        Locale::Sk => Some(&BUNDLE_SK),
+        Locale::Sl => Some(&BUNDLE_SL),
+        Locale::Sv => Some(&BUNDLE_SV),
+        Locale::Th => Some(&BUNDLE_TH),
+        Locale::Tr => Some(&BUNDLE_TR),
+        Locale::Uk => Some(&BUNDLE_UK),
+        Locale::Vi => Some(&BUNDLE_VI),
+        Locale::ZhHans => Some(&BUNDLE_ZH_HANS),
+        Locale::ZhHant => Some(&BUNDLE_ZH_HANT),
+    }
+}
+
 /// Every string for `locale`: built-in text, then each override layer in
 /// order (later wins).
 pub fn strings(
     locale: Locale,
     overrides: &[&BTreeMap<String, BTreeMap<String, String>>],
 ) -> BTreeMap<String, String> {
-    let mut out: BTreeMap<String, String> = KEYS
-        .iter()
-        .map(|(key, en, pt)| {
-            let text = match locale {
-                Locale::En => en,
-                Locale::PtBr => pt,
-            };
-            (key.to_string(), text.to_string())
-        })
-        .collect();
+    let mut out: BTreeMap<String, String> = match external_bundle(locale) {
+        Some(bundle) => KEYS
+            .iter()
+            .map(|(key, en, _)| {
+                let text = bundle
+                    .get(*key)
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(*en);
+                (key.to_string(), text.to_string())
+            })
+            .collect(),
+        None => KEYS
+            .iter()
+            .map(|(key, en, pt)| {
+                let text = match locale {
+                    Locale::PtBr => *pt,
+                    _ => *en,
+                };
+                (key.to_string(), text.to_string())
+            })
+            .collect(),
+    };
     for layer in overrides {
         if let Some(texts) = layer.get(locale.tag()) {
             for (key, value) in texts {
@@ -861,7 +1262,10 @@ mod tests {
 
     #[test]
     fn the_pages_are_in_the_languages_said_to_be_written() {
-        for tag in ["en", "en-GB", "pt", "pt_BR", "de", "es", ""] {
+        for tag in [
+            "en", "en-GB", "pt", "pt_BR", "de", "es", "ar", "fa", "zh_Hans", "zh-TW", "nb", "nn",
+            "eo", "tlh", "",
+        ] {
             let written = hekatekey_identity::languages::is_written(tag);
             assert_eq!(Locale::from_tag(tag).is_some(), written, "{tag}");
         }
@@ -870,22 +1274,93 @@ mod tests {
         assert_eq!(all, Locale::ALL.map(Some));
     }
 
+    #[test]
+    fn all_41_locales_resolve_with_complete_translations_and_rtl_flags() {
+        assert_eq!(Locale::ALL.len(), 41);
+
+        // Aliases & underscore normalization
+        assert_eq!(Locale::from_tag("pt_BR"), Some(Locale::PtBr));
+        assert_eq!(Locale::from_tag("pt-br"), Some(Locale::PtBr));
+        assert_eq!(Locale::from_tag("pt"), Some(Locale::Pt));
+        assert_eq!(Locale::from_tag("pt-PT"), Some(Locale::Pt));
+        assert_eq!(Locale::from_tag("zh_Hans"), Some(Locale::ZhHans));
+        assert_eq!(Locale::from_tag("zh-CN"), Some(Locale::ZhHans));
+        assert_eq!(Locale::from_tag("zh_CN"), Some(Locale::ZhHans));
+        assert_eq!(Locale::from_tag("zh_Hant"), Some(Locale::ZhHant));
+        assert_eq!(Locale::from_tag("zh-TW"), Some(Locale::ZhHant));
+        assert_eq!(Locale::from_tag("zh_TW"), Some(Locale::ZhHant));
+        assert_eq!(Locale::from_tag("nb"), Some(Locale::No));
+        assert_eq!(Locale::from_tag("nn-NO"), Some(Locale::No));
+        assert_eq!(Locale::from_tag("in"), Some(Locale::Id));
+
+        let en = strings(Locale::En, &[]);
+        for locale in Locale::ALL {
+            assert_eq!(Locale::parse_exact(locale.tag()), Some(locale));
+            assert_eq!(Locale::from_tag(locale.tag()), Some(locale));
+            assert!(!locale.native_name().is_empty(), "{}", locale.tag());
+            let expected_dir = if matches!(locale, Locale::Ar | Locale::Fa) {
+                "rtl"
+            } else {
+                "ltr"
+            };
+            assert_eq!(locale.dir(), expected_dir, "{}", locale.tag());
+
+            let bundle = strings(locale, &[]);
+            assert_eq!(bundle.len(), KEYS.len(), "{}", locale.tag());
+            if let Some(ext) = external_bundle(locale) {
+                assert_eq!(
+                    ext.len(),
+                    KEYS.len(),
+                    "locale {} JSON has wrong key count",
+                    locale.tag()
+                );
+                for (key, _, _) in KEYS {
+                    let val = ext
+                        .get(*key)
+                        .unwrap_or_else(|| panic!("missing key {key} in {}", locale.tag()));
+                    assert!(
+                        !val.trim().is_empty(),
+                        "empty key {key} in {}",
+                        locale.tag()
+                    );
+                }
+            }
+            if locale != Locale::En {
+                assert_ne!(
+                    bundle["login.submit"],
+                    en["login.submit"],
+                    "locale {} login.submit fell back to English",
+                    locale.tag()
+                );
+                assert_ne!(
+                    bundle["common.language"],
+                    en["common.language"],
+                    "locale {} common.language fell back to English",
+                    locale.tag()
+                );
+            }
+        }
+    }
+
     // req: oidc-core-15.1-e
     #[test]
     fn ui_locales_win_then_accept_language_then_english() {
         assert_eq!(negotiate(&["pt-BR".into()], Some("en")), Locale::PtBr);
-        assert_eq!(negotiate(&["fr".into(), "pt".into()], None), Locale::PtBr);
+        assert_eq!(negotiate(&["eo".into(), "pt".into()], None), Locale::Pt);
+        assert_eq!(negotiate(&["fr".into(), "pt".into()], None), Locale::Fr);
         assert_eq!(
-            negotiate(&["fr".into()], Some("pt-PT;q=0.8, en;q=0.9")),
+            negotiate(&["eo".into()], Some("pt-PT;q=0.8, en;q=0.9")),
             Locale::En
         );
-        assert_eq!(negotiate(&[], Some("de, pt-BR;q=0.5")), Locale::PtBr);
+        assert_eq!(negotiate(&[], Some("de;q=0.4, pt-BR;q=0.9")), Locale::PtBr);
         assert_eq!(negotiate(&[], Some("pt;q=0")), Locale::En);
         assert_eq!(negotiate(&[], None), Locale::En);
         assert_eq!(
             negotiate(&["zz-ZZ".into()], Some("garbage;;q=x")),
             Locale::En
         );
+        assert_eq!(negotiate(&["ar".into()], Some("en")), Locale::Ar);
+        assert_eq!(negotiate(&["zh_TW".into()], None), Locale::ZhHant);
     }
 
     #[test]

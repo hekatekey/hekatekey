@@ -685,7 +685,7 @@ pub async fn preview(
         .ok_or_else(|| bad_request("page must be login, mfa, organization, consent or error"))?;
     let mut fixture = templates::fixture_context(page);
     if let Some(object) = fixture.as_object_mut() {
-        for shared in ["page", "locale", "t", "theme", "urls"] {
+        for shared in ["page", "locale", "locale_dir", "t", "theme", "urls"] {
             object.remove(shared);
         }
     }

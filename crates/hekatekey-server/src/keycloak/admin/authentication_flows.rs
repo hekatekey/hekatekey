@@ -1,4 +1,7 @@
-//! Authentication flows and their executions, persisted in the realm document.
+//! Authentication flows, subflows, executions, priority ordering, and
+//! authenticator configurations, persisted in the realm document.
+
+use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -13,7 +16,28 @@ use super::{created, db, object, Admin, KcError, KcResult, Realm};
 use crate::HekatekeyState;
 
 const FIELD: &str = "authenticationFlows";
-const REQUIREMENTS: [&str; 3] = ["REQUIRED", "ALTERNATIVE", "DISABLED"];
+const CONFIG_FIELD: &str = "authenticatorConfig";
+const REQUIREMENTS: [&str; 4] = ["REQUIRED", "ALTERNATIVE", "CONDITIONAL", "DISABLED"];
+const FLOW_TYPES: [&str; 4] = ["basic-flow", "form-flow", "client-flow", "generic"];
+const FLOW_BINDINGS: [&str; 7] = [
+    "browserFlow",
+    "registrationFlow",
+    "directGrantFlow",
+    "resetCredentialsFlow",
+    "clientAuthenticationFlow",
+    "dockerAuthenticationFlow",
+    "firstBrokerLoginFlow",
+];
+
+const MAX_FLOWS: usize = 64;
+const MAX_EXECUTIONS_PER_FLOW: usize = 64;
+const MAX_CONFIGS: usize = 256;
+const MAX_CONFIG_ENTRIES: usize = 64;
+const MAX_CONFIG_KEY_LEN: usize = 256;
+const MAX_CONFIG_VAL_LEN: usize = 4096;
+const MAX_ALIAS_LEN: usize = 255;
+const MAX_DESC_LEN: usize = 1024;
+const MAX_FLOW_DEPTH: usize = 8;
 
 fn id(org_id: Uuid, alias: &str) -> Uuid {
     Uuid::new_v5(
@@ -33,6 +57,7 @@ fn execution(org_id: Uuid, flow: &str, provider: &str, requirement: &str, priori
         "requirement": requirement,
         "priority": priority,
         "authenticatorFlow": false,
+        "authenticationFlow": false,
     })
 }
 
@@ -185,10 +210,16 @@ fn merged_flows(org_id: Uuid, document: &Value) -> Vec<Value> {
                 .get("alias")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            match all
-                .iter_mut()
-                .find(|known| known.get("alias").and_then(Value::as_str) == Some(alias))
-            {
+            let flow_id = flow.get("id").and_then(Value::as_str).unwrap_or_default();
+            let is_top = flow
+                .get("topLevel")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            match all.iter_mut().find(|known| {
+                (is_top && known.get("alias").and_then(Value::as_str) == Some(alias))
+                    || (!flow_id.is_empty()
+                        && known.get("id").and_then(Value::as_str) == Some(flow_id))
+            }) {
                 Some(known) => *known = flow.clone(),
                 None => all.push(flow.clone()),
             }
@@ -197,13 +228,21 @@ fn merged_flows(org_id: Uuid, document: &Value) -> Vec<Value> {
     all
 }
 
-async fn flows(state: &HekatekeyState, org_id: Uuid) -> KcResult<Vec<Value>> {
+fn stored_configs(document: &Value) -> Vec<Value> {
+    document
+        .get(CONFIG_FIELD)
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+async fn load_state(state: &HekatekeyState, org_id: Uuid) -> KcResult<(Vec<Value>, Vec<Value>)> {
     let document = state
         .keycloak()
         .realm_document(org_id)
         .await
         .map_err(db("loading authentication flows"))?;
-    Ok(merged_flows(org_id, &document))
+    Ok((merged_flows(org_id, &document), stored_configs(&document)))
 }
 
 fn flow<'a>(flows: &'a [Value], wanted: &str, by_alias: bool) -> KcResult<&'a Value> {
@@ -219,17 +258,43 @@ fn flow<'a>(flows: &'a [Value], wanted: &str, by_alias: bool) -> KcResult<&'a Va
         .ok_or_else(|| KcError::not_found("Authentication flow not found"))
 }
 
-fn text(body: &Map<String, Value>, name: &str, required: bool) -> KcResult<String> {
+fn text(body: &Map<String, Value>, name: &str, required: bool, max_len: usize) -> KcResult<String> {
     match body.get(name) {
         Some(Value::String(value)) if !required || !value.trim().is_empty() => {
-            Ok(value.trim().to_string())
+            let trimmed = value.trim();
+            if trimmed.len() > max_len {
+                return Err(KcError::bad_request(format!(
+                    "{name}: at most {max_len} characters"
+                )));
+            }
+            if trimmed.chars().any(char::is_control) {
+                return Err(KcError::bad_request(format!(
+                    "{name}: control characters are not allowed"
+                )));
+            }
+            Ok(trimmed.to_string())
         }
-        _ if !required => Ok(String::new()),
+        None | Some(Value::Null) if !required => Ok(String::new()),
         _ => Err(KcError::bad_request(format!("{name}: a non-empty string"))),
     }
 }
 
+fn validate_requirement(raw: &str) -> KcResult<&'static str> {
+    REQUIREMENTS
+        .iter()
+        .copied()
+        .find(|&known| known == raw)
+        .ok_or_else(|| {
+            KcError::bad_request("requirement: REQUIRED, ALTERNATIVE, CONDITIONAL or DISABLED")
+        })
+}
+
 fn validate_executions(executions: &[Value]) -> KcResult<()> {
+    if executions.len() > MAX_EXECUTIONS_PER_FLOW {
+        return Err(KcError::bad_request(format!(
+            "authenticationExecutions: at most {MAX_EXECUTIONS_PER_FLOW} executions per flow"
+        )));
+    }
     for execution in executions {
         let object = execution
             .as_object()
@@ -238,17 +303,18 @@ fn validate_executions(executions: &[Value]) -> KcResult<()> {
             .get("requirement")
             .and_then(Value::as_str)
             .ok_or_else(|| KcError::bad_request("requirement is required"))?;
-        if !REQUIREMENTS.contains(&requirement) {
-            return Err(KcError::bad_request(
-                "requirement: REQUIRED, ALTERNATIVE or DISABLED",
-            ));
-        }
+        validate_requirement(requirement)?;
+        let is_flow = object
+            .get("authenticatorFlow")
+            .or_else(|| object.get("authenticationFlow"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let provider = object
             .get("providerId")
             .or_else(|| object.get("authenticator"))
             .and_then(Value::as_str)
-            .is_some_and(|provider| !provider.trim().is_empty());
-        if !provider {
+            .is_some_and(|provider| !provider.trim().is_empty() && provider.trim().len() <= 255);
+        if !is_flow && !provider {
             return Err(KcError::bad_request(
                 "providerId or authenticator is required for every execution",
             ));
@@ -284,16 +350,20 @@ fn ensure_execution_ids(org_id: Uuid, alias: &str, flow: &mut Map<String, Value>
             );
             object.insert("id".into(), json!(generated));
         }
+        if !object.contains_key("priority") {
+            object.insert("priority".into(), json!((index as i64 + 1) * 10));
+        }
     }
 }
 
 fn validate_flow(body: &Map<String, Value>) -> KcResult<String> {
-    let alias = text(body, "alias", true)?;
-    if alias.len() > 255 {
-        return Err(KcError::bad_request("alias: at most 255 characters"));
-    }
-    for name in ["description", "providerId"] {
-        text(body, name, false)?;
+    let alias = text(body, "alias", true, MAX_ALIAS_LEN)?;
+    text(body, "description", false, MAX_DESC_LEN)?;
+    let provider_id = text(body, "providerId", false, MAX_ALIAS_LEN)?;
+    if !provider_id.is_empty() && !FLOW_TYPES.contains(&provider_id.as_str()) {
+        return Err(KcError::bad_request(
+            "providerId: basic-flow, form-flow, client-flow or generic",
+        ));
     }
     if let Some(executions) = body.get("authenticationExecutions") {
         let executions = executions
@@ -304,19 +374,468 @@ fn validate_flow(body: &Map<String, Value>) -> KcResult<String> {
     Ok(alias)
 }
 
-async fn store_flows(
+fn validate_config_body(body: &Map<String, Value>) -> KcResult<(String, Map<String, Value>)> {
+    let alias = text(body, "alias", true, MAX_ALIAS_LEN)?;
+    let mut cleaned = Map::new();
+    if let Some(raw_config) = body.get("config") {
+        if !raw_config.is_null() {
+            let map = raw_config
+                .as_object()
+                .ok_or_else(|| KcError::bad_request("config: an object of string key/values"))?;
+            if map.len() > MAX_CONFIG_ENTRIES {
+                return Err(KcError::bad_request(format!(
+                    "config: at most {MAX_CONFIG_ENTRIES} entries"
+                )));
+            }
+            for (k, v) in map {
+                let key = k.trim();
+                if key.is_empty() || key.len() > MAX_CONFIG_KEY_LEN {
+                    return Err(KcError::bad_request(format!(
+                        "config key must be 1..={MAX_CONFIG_KEY_LEN} bytes"
+                    )));
+                }
+                if key.chars().any(char::is_control) {
+                    return Err(KcError::bad_request(
+                        "config key must not contain control characters",
+                    ));
+                }
+                let val = match v {
+                    Value::String(s) => s.clone(),
+                    Value::Bool(b) => b.to_string(),
+                    Value::Number(n) => n.to_string(),
+                    Value::Null => String::new(),
+                    _ => {
+                        return Err(KcError::bad_request(format!(
+                            "config.{key}: must be a string value"
+                        )));
+                    }
+                };
+                if val.len() > MAX_CONFIG_VAL_LEN {
+                    return Err(KcError::bad_request(format!(
+                        "config.{key}: at most {MAX_CONFIG_VAL_LEN} bytes"
+                    )));
+                }
+                cleaned.insert(key.to_string(), Value::String(val));
+            }
+        }
+    }
+    Ok((alias, cleaned))
+}
+
+fn is_built_in(flow: &Value) -> bool {
+    flow.get("builtIn").and_then(Value::as_bool) == Some(true)
+}
+
+fn next_priority(executions: &[Value]) -> i64 {
+    executions
+        .iter()
+        .filter_map(|e| e.get("priority").and_then(Value::as_i64))
+        .max()
+        .map_or(10, |max| max.saturating_add(10))
+}
+
+fn sort_executions_by_priority(executions: &mut Vec<Value>) {
+    let mut indexed: Vec<(i64, usize, Value)> = executions
+        .drain(..)
+        .enumerate()
+        .map(|(i, exec)| {
+            let prio = exec
+                .get("priority")
+                .and_then(Value::as_i64)
+                .unwrap_or((i as i64 + 1) * 10);
+            (prio, i, exec)
+        })
+        .collect();
+    indexed.sort_by_key(|(prio, i, _)| (*prio, *i));
+    *executions = indexed.into_iter().map(|(_, _, exec)| exec).collect();
+}
+
+fn normalize_priorities(executions: &mut [Value]) {
+    for (idx, exec) in executions.iter_mut().enumerate() {
+        if let Some(obj) = exec.as_object_mut() {
+            obj.insert("priority".into(), json!((idx as i64 + 1) * 10));
+        }
+    }
+}
+
+fn config_id_of(execution: &Value) -> Option<&str> {
+    execution
+        .get("authenticatorConfig")
+        .or_else(|| execution.get("authenticationConfig"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+fn collect_referenced_config_ids(flows: &[Value]) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for flow in flows {
+        if let Some(execs) = flow
+            .get("authenticationExecutions")
+            .and_then(Value::as_array)
+        {
+            for exec in execs {
+                if let Some(cid) = config_id_of(exec) {
+                    ids.insert(cid.to_string());
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn prune_orphaned_configs(flows: &[Value], configs: &mut Vec<Value>) {
+    let used = collect_referenced_config_ids(flows);
+    configs.retain(|cfg| {
+        cfg.get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| used.contains(id))
+    });
+}
+
+fn collect_subflow_ids(
+    flows: &[Value],
+    root_flow_id: &str,
+    out: &mut HashSet<String>,
+    depth: usize,
+) {
+    if depth >= MAX_FLOW_DEPTH {
+        return;
+    }
+    let Some(f) = flows
+        .iter()
+        .find(|f| f.get("id").and_then(Value::as_str) == Some(root_flow_id))
+    else {
+        return;
+    };
+    let Some(execs) = f.get("authenticationExecutions").and_then(Value::as_array) else {
+        return;
+    };
+    for exec in execs {
+        if let Some(sub_id) = exec.get("flowId").and_then(Value::as_str) {
+            if out.insert(sub_id.to_string()) {
+                collect_subflow_ids(flows, sub_id, out, depth + 1);
+            }
+        }
+    }
+}
+
+fn flow_depth_of(flows: &[Value], target_flow_id: &str) -> usize {
+    let mut depth = 0usize;
+    let mut current = target_flow_id.to_string();
+    let mut seen = HashSet::new();
+    seen.insert(current.clone());
+    while depth < MAX_FLOW_DEPTH + 1 {
+        let parent = flows.iter().find(|f| {
+            f.get("authenticationExecutions")
+                .and_then(Value::as_array)
+                .is_some_and(|execs| {
+                    execs
+                        .iter()
+                        .any(|e| e.get("flowId").and_then(Value::as_str) == Some(current.as_str()))
+                })
+        });
+        let Some(parent_id) = parent.and_then(|p| p.get("id").and_then(Value::as_str)) else {
+            break;
+        };
+        if !seen.insert(parent_id.to_string()) {
+            break;
+        }
+        current = parent_id.to_string();
+        depth += 1;
+    }
+    depth
+}
+
+fn flow_is_bound(document: &Value, alias: &str) -> bool {
+    FLOW_BINDINGS
+        .iter()
+        .any(|binding| document.get(*binding).and_then(Value::as_str) == Some(alias))
+}
+
+fn flow_representation(all_flows: &[Value], flow: &Value, configs: &[Value]) -> Value {
+    let mut out = Map::new();
+    if let Some(v) = flow.get("id") {
+        out.insert("id".into(), v.clone());
+    }
+    if let Some(v) = flow.get("alias") {
+        out.insert("alias".into(), v.clone());
+    }
+    if let Some(v) = flow.get("description") {
+        out.insert("description".into(), v.clone());
+    }
+    if let Some(v) = flow.get("providerId") {
+        out.insert("providerId".into(), v.clone());
+    }
+    out.insert(
+        "topLevel".into(),
+        json!(flow
+            .get("topLevel")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)),
+    );
+    out.insert(
+        "builtIn".into(),
+        json!(flow
+            .get("builtIn")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)),
+    );
+    let mut execs = flow
+        .get("authenticationExecutions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    sort_executions_by_priority(&mut execs);
+    let projected: Vec<Value> = execs
+        .into_iter()
+        .enumerate()
+        .map(|(idx, exec)| {
+            let mut item = Map::new();
+            let is_flow = exec
+                .get("authenticatorFlow")
+                .or_else(|| exec.get("authenticationFlow"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || exec.get("flowId").and_then(Value::as_str).is_some();
+            if let Some(auth) = exec
+                .get("authenticator")
+                .or_else(|| exec.get("providerId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                item.insert("authenticator".into(), json!(auth));
+            }
+            item.insert("authenticatorFlow".into(), json!(is_flow));
+            if let Some(flow_alias) = exec
+                .get("flowAlias")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    exec.get("flowId").and_then(Value::as_str).and_then(|fid| {
+                        all_flows
+                            .iter()
+                            .find(|f| f.get("id").and_then(Value::as_str) == Some(fid))
+                            .and_then(|f| f.get("alias").and_then(Value::as_str))
+                            .map(str::to_string)
+                    })
+                })
+                .or_else(|| {
+                    is_flow
+                        .then(|| {
+                            exec.get("alias")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .flatten()
+                })
+            {
+                item.insert("flowAlias".into(), json!(flow_alias));
+            }
+            if let Some(req) = exec.get("requirement").and_then(Value::as_str) {
+                item.insert("requirement".into(), json!(req));
+            }
+            let prio = exec
+                .get("priority")
+                .and_then(Value::as_i64)
+                .unwrap_or((idx as i64 + 1) * 10);
+            item.insert("priority".into(), json!(prio));
+            if let Some(cid) = config_id_of(&exec) {
+                let alias = configs
+                    .iter()
+                    .find(|c| c.get("id").and_then(Value::as_str) == Some(cid))
+                    .and_then(|c| c.get("alias").and_then(Value::as_str))
+                    .unwrap_or(cid);
+                item.insert("authenticatorConfig".into(), json!(alias));
+            }
+            item.insert(
+                "userSetupAllowed".into(),
+                json!(exec
+                    .get("userSetupAllowed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)),
+            );
+            Value::Object(item)
+        })
+        .collect();
+    out.insert("authenticationExecutions".into(), Value::Array(projected));
+    Value::Object(out)
+}
+
+fn execution_info_list(
+    flows: &[Value],
+    configs: &[Value],
+    root_flow: &Value,
+    level: usize,
+    out: &mut Vec<Value>,
+    visited: &mut HashSet<String>,
+) {
+    if level > MAX_FLOW_DEPTH {
+        return;
+    }
+    let Some(flow_id) = root_flow.get("id").and_then(Value::as_str) else {
+        return;
+    };
+    if !visited.insert(flow_id.to_string()) {
+        return;
+    }
+    let mut execs = root_flow
+        .get("authenticationExecutions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    sort_executions_by_priority(&mut execs);
+    for (index, exec) in execs.into_iter().enumerate() {
+        let is_subflow = exec
+            .get("authenticatorFlow")
+            .or_else(|| exec.get("authenticationFlow"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || exec.get("flowId").and_then(Value::as_str).is_some();
+        let sub_id = exec
+            .get("flowId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let sub_flow = sub_id.as_deref().and_then(|sid| {
+            flows
+                .iter()
+                .find(|f| f.get("id").and_then(Value::as_str) == Some(sid))
+        });
+
+        let mut info = Map::new();
+        if let Some(id_val) = exec.get("id").and_then(Value::as_str) {
+            info.insert("id".into(), json!(id_val));
+        }
+        if let Some(req) = exec.get("requirement").and_then(Value::as_str) {
+            info.insert("requirement".into(), json!(req));
+        }
+        let provider_id = exec
+            .get("providerId")
+            .or_else(|| exec.get("authenticator"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        if let Some(pid) = provider_id {
+            info.insert("providerId".into(), json!(pid));
+        }
+        if let Some(display) = exec
+            .get("displayName")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| sub_flow.and_then(|f| f.get("alias").and_then(Value::as_str)))
+            .or(provider_id)
+        {
+            info.insert("displayName".into(), json!(display));
+        }
+        if let Some(cid) = config_id_of(&exec) {
+            info.insert("authenticationConfig".into(), json!(cid));
+            if let Some(cfg_alias) = configs
+                .iter()
+                .find(|c| c.get("id").and_then(Value::as_str) == Some(cid))
+                .and_then(|c| c.get("alias").and_then(Value::as_str))
+            {
+                info.insert("alias".into(), json!(cfg_alias));
+            }
+        } else if let Some(alias) = exec
+            .get("alias")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| sub_flow.and_then(|f| f.get("alias").and_then(Value::as_str)))
+        {
+            info.insert("alias".into(), json!(alias));
+        }
+        if let Some(desc) = exec
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                sub_flow.and_then(|f| {
+                    f.get("description")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+            })
+        {
+            info.insert("description".into(), json!(desc));
+        }
+        info.insert("requirementChoices".into(), json!(REQUIREMENTS));
+        info.insert("configurable".into(), json!(!is_subflow));
+        info.insert("authenticationFlow".into(), json!(is_subflow));
+        if let Some(ref sid) = sub_id {
+            info.insert("flowId".into(), json!(sid));
+        }
+        info.insert("level".into(), json!(level));
+        info.insert("index".into(), json!(index));
+        let prio = exec
+            .get("priority")
+            .and_then(Value::as_i64)
+            .unwrap_or((index as i64 + 1) * 10);
+        info.insert("priority".into(), json!(prio));
+
+        out.push(Value::Object(info));
+        if let Some(sub) = sub_flow {
+            execution_info_list(flows, configs, sub, level + 1, out, visited);
+        }
+    }
+}
+
+fn execution_representation(parent_id: &str, exec: &Value) -> Value {
+    let mut out = Map::new();
+    if let Some(id_val) = exec.get("id").and_then(Value::as_str) {
+        out.insert("id".into(), json!(id_val));
+    }
+    if let Some(auth) = exec
+        .get("authenticator")
+        .or_else(|| exec.get("providerId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert("authenticator".into(), json!(auth));
+    }
+    let is_flow = exec
+        .get("authenticatorFlow")
+        .or_else(|| exec.get("authenticationFlow"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || exec.get("flowId").and_then(Value::as_str).is_some();
+    out.insert("authenticatorFlow".into(), json!(is_flow));
+    if let Some(cid) = config_id_of(exec) {
+        out.insert("authenticatorConfig".into(), json!(cid));
+    }
+    if let Some(req) = exec.get("requirement").and_then(Value::as_str) {
+        out.insert("requirement".into(), json!(req));
+    }
+    if let Some(prio) = exec.get("priority").and_then(Value::as_i64) {
+        out.insert("priority".into(), json!(prio));
+    }
+    out.insert("parentFlow".into(), json!(parent_id));
+    if let Some(fid) = exec
+        .get("flowId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert("flowId".into(), json!(fid));
+    }
+    Value::Object(out)
+}
+
+async fn store_document<F>(
     state: &HekatekeyState,
     admin: &Admin,
     realm: &Realm,
-    change: &(dyn for<'v> Fn(&'v mut Vec<Value>) -> Result<(), Error> + Send + Sync),
+    change: F,
     what: Value,
-) -> KcResult<()> {
+) -> KcResult<()>
+where
+    F: Fn(&mut Value, &mut Vec<Value>, &mut Vec<Value>) -> Result<(), Error> + Send + Sync,
+{
     state
         .keycloak()
         .update_realm_document(realm.org_id, &|document| {
             let mut flows = merged_flows(realm.org_id, document);
-            change(&mut flows)?;
+            let mut configs = stored_configs(document);
+            change(document, &mut flows, &mut configs)?;
             document[FIELD] = Value::Array(flows);
+            document[CONFIG_FIELD] = Value::Array(configs);
             Ok(())
         })
         .await
@@ -333,13 +852,21 @@ async fn store_flows(
     Ok(())
 }
 
+// ── Flows CRUD + Copy ────────────────────────────────────────────────────
+
 pub(super) async fn list(
     State(state): State<HekatekeyState>,
     admin: Admin,
     Path(realm): Path<String>,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
-    Ok(Json(Value::Array(flows(&state, realm.org_id).await?)))
+    let (flows, configs) = load_state(&state, realm.org_id).await?;
+    let top_level: Vec<Value> = flows
+        .iter()
+        .filter(|f| f.get("topLevel").and_then(Value::as_bool).unwrap_or(true))
+        .map(|f| flow_representation(&flows, f, &configs))
+        .collect();
+    Ok(Json(Value::Array(top_level)))
 }
 
 pub(super) async fn create(
@@ -349,6 +876,7 @@ pub(super) async fn create(
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
+    admin.check_vouching()?;
     let body = object(body)?;
     let alias = validate_flow(&body)?;
     let flow_id = id(realm.org_id, &alias);
@@ -364,11 +892,16 @@ pub(super) async fn create(
         .or_insert_with(|| json!([]));
     ensure_execution_ids(realm.org_id, &alias, &mut created_flow);
     let what = json!({ "changes": [FIELD], "alias": alias });
-    store_flows(
+    store_document(
         &state,
         &admin,
         &realm,
-        &move |flows| {
+        move |_, flows, _| {
+            if flows.len() >= MAX_FLOWS {
+                return Err(Error::bad_request(format!(
+                    "At most {MAX_FLOWS} authentication flows per realm"
+                )));
+            }
             if flows.iter().any(|flow| flow["alias"] == json!(alias)) {
                 return Err(Error::Conflict("Authentication flow already exists".into()));
             }
@@ -394,8 +927,9 @@ pub(super) async fn get(
     Path((realm, flow_id)): Path<(String, String)>,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
-    let flows = flows(&state, realm.org_id).await?;
-    Ok(Json(flow(&flows, &flow_id, false)?.clone()))
+    let (flows, configs) = load_state(&state, realm.org_id).await?;
+    let found = flow(&flows, &flow_id, false)?;
+    Ok(Json(flow_representation(&flows, found, &configs)))
 }
 
 pub(super) async fn update(
@@ -405,22 +939,23 @@ pub(super) async fn update(
     Json(body): Json<Value>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
+    admin.check_vouching()?;
     let body = object(body)?;
     let alias = validate_flow(&body)?;
     let mut body = body;
     ensure_execution_ids(realm.org_id, &alias, &mut body);
     let what = json!({ "changes": [FIELD], "id": flow_id });
-    store_flows(
+    store_document(
         &state,
         &admin,
         &realm,
-        &move |flows| {
+        move |_, flows, _| {
             let at = flows
                 .iter()
                 .position(|flow| flow["id"] == json!(flow_id))
                 .ok_or_else(|| Error::not_found("authentication flow", flow_id.clone()))?;
             let current = flows[at].clone();
-            if current["builtIn"] == json!(true) && current["alias"] != json!(alias) {
+            if is_built_in(&current) && current["alias"] != json!(alias) {
                 return Err(Error::bad_request("A built-in flow cannot be renamed"));
             }
             if current["alias"] != json!(alias)
@@ -450,20 +985,52 @@ pub(super) async fn delete(
     Path((realm, flow_id)): Path<(String, String)>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
+    admin.check_vouching()?;
     let what = json!({ "changes": [FIELD], "id": flow_id });
-    store_flows(
+    store_document(
         &state,
         &admin,
         &realm,
-        &move |flows| {
+        move |document, flows, configs| {
             let at = flows
                 .iter()
                 .position(|flow| flow["id"] == json!(flow_id))
                 .ok_or_else(|| Error::not_found("authentication flow", flow_id.clone()))?;
-            if flows[at]["builtIn"] == json!(true) {
+            if is_built_in(&flows[at]) {
                 return Err(Error::bad_request("A built-in flow cannot be deleted"));
             }
-            flows.remove(at);
+            let alias = flows[at]
+                .get("alias")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if flow_is_bound(document, &alias) {
+                return Err(Error::bad_request(
+                    "Authentication flow is currently bound to the realm",
+                ));
+            }
+            let mut to_remove = HashSet::new();
+            to_remove.insert(flow_id.clone());
+            collect_subflow_ids(flows, &flow_id, &mut to_remove, 0);
+            flows.retain(|f| {
+                !f.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| to_remove.contains(id))
+            });
+            // Remove any parent execution referencing this subflow.
+            for parent in flows.iter_mut() {
+                if let Some(execs) = parent
+                    .get_mut("authenticationExecutions")
+                    .and_then(Value::as_array_mut)
+                {
+                    execs.retain(|e| {
+                        !e.get("flowId")
+                            .and_then(Value::as_str)
+                            .is_some_and(|fid| to_remove.contains(fid))
+                    });
+                }
+            }
+            prune_orphaned_configs(flows, configs);
             Ok(())
         },
         what,
@@ -472,15 +1039,201 @@ pub(super) async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn clone_flow_tree(
+    source_id: &str,
+    new_alias: Option<String>,
+    top_level: bool,
+    all_flows: &[Value],
+    all_configs: &[Value],
+    new_flows: &mut Vec<Value>,
+    new_configs: &mut Vec<Value>,
+    config_map: &mut HashMap<String, String>,
+    depth: usize,
+) -> Result<Uuid, Error> {
+    if depth > MAX_FLOW_DEPTH {
+        return Err(Error::bad_request("Authentication flow nesting too deep"));
+    }
+    let src = all_flows
+        .iter()
+        .find(|f| f.get("id").and_then(Value::as_str) == Some(source_id))
+        .ok_or_else(|| Error::not_found("authentication flow", source_id.to_string()))?;
+    let mut cloned = src.as_object().cloned().unwrap_or_default();
+    let new_id = Uuid::new_v4();
+    let src_alias = cloned
+        .get("alias")
+        .and_then(Value::as_str)
+        .unwrap_or("flow")
+        .to_string();
+    let alias =
+        new_alias.unwrap_or_else(|| format!("{src_alias} copy {}", &new_id.to_string()[..8]));
+    cloned.insert("id".into(), json!(new_id));
+    cloned.insert("alias".into(), json!(alias));
+    cloned.insert("builtIn".into(), json!(false));
+    cloned.insert("topLevel".into(), json!(top_level));
+
+    let src_execs = src
+        .get("authenticationExecutions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut copied_execs = Vec::with_capacity(src_execs.len());
+    for exec in src_execs {
+        let mut e = exec.as_object().cloned().unwrap_or_default();
+        e.insert("id".into(), json!(Uuid::new_v4()));
+        if let Some(sub_id) = e.get("flowId").and_then(Value::as_str).map(str::to_string) {
+            let copied_sub_id = clone_flow_tree(
+                &sub_id,
+                None,
+                false,
+                all_flows,
+                all_configs,
+                new_flows,
+                new_configs,
+                config_map,
+                depth + 1,
+            )?;
+            let copied_sub_alias = new_flows
+                .iter()
+                .find(|f| f.get("id").and_then(Value::as_str) == Some(&copied_sub_id.to_string()))
+                .and_then(|f| f.get("alias").and_then(Value::as_str))
+                .unwrap_or_default()
+                .to_string();
+            e.insert("flowId".into(), json!(copied_sub_id));
+            if !copied_sub_alias.is_empty() {
+                e.insert("alias".into(), json!(copied_sub_alias));
+                e.insert("displayName".into(), json!(copied_sub_alias));
+            }
+        }
+        if let Some(old_cid) = e
+            .get("authenticatorConfig")
+            .or_else(|| e.get("authenticationConfig"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
+            let new_cid = if let Some(existing) = config_map.get(&old_cid) {
+                existing.clone()
+            } else if let Some(src_cfg) = all_configs
+                .iter()
+                .find(|c| c.get("id").and_then(Value::as_str) == Some(old_cid.as_str()))
+            {
+                let fresh_id = Uuid::new_v4().to_string();
+                let mut copied_cfg = src_cfg.as_object().cloned().unwrap_or_default();
+                copied_cfg.insert("id".into(), json!(fresh_id));
+                new_configs.push(Value::Object(copied_cfg));
+                config_map.insert(old_cid, fresh_id.clone());
+                fresh_id
+            } else {
+                String::new()
+            };
+            if new_cid.is_empty() {
+                e.remove("authenticatorConfig");
+                e.remove("authenticationConfig");
+            } else {
+                e.insert("authenticatorConfig".into(), json!(new_cid));
+                e.insert("authenticationConfig".into(), json!(new_cid));
+            }
+        }
+        copied_execs.push(Value::Object(e));
+    }
+    cloned.insert(
+        "authenticationExecutions".into(),
+        Value::Array(copied_execs),
+    );
+    new_flows.push(Value::Object(cloned));
+    Ok(new_id)
+}
+
+pub(super) async fn copy_flow(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, alias)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> KcResult<Response> {
+    let realm = admin.realm(&state, &realm).await?;
+    admin.check_vouching()?;
+    let body = object(body)?;
+    let new_name = text(&body, "newName", true, MAX_ALIAS_LEN)?;
+    let new_id_cell = std::sync::Arc::new(std::sync::Mutex::new(None::<Uuid>));
+    let cell_clone = new_id_cell.clone();
+    let what = json!({ "changes": [FIELD], "source": alias, "newName": new_name });
+    store_document(
+        &state,
+        &admin,
+        &realm,
+        move |_, flows, configs| {
+            let source_id = flows
+                .iter()
+                .find(|f| f.get("alias").and_then(Value::as_str) == Some(alias.as_str()))
+                .and_then(|f| f.get("id").and_then(Value::as_str))
+                .map(str::to_string)
+                .ok_or_else(|| Error::not_found("authentication flow", alias.clone()))?;
+            if flows
+                .iter()
+                .any(|f| f.get("alias").and_then(Value::as_str) == Some(new_name.as_str()))
+            {
+                return Err(Error::Conflict("Authentication flow already exists".into()));
+            }
+            let mut added_flows = Vec::new();
+            let mut added_configs = Vec::new();
+            let mut config_map = HashMap::new();
+            let root_id = clone_flow_tree(
+                &source_id,
+                Some(new_name.clone()),
+                true,
+                flows,
+                configs,
+                &mut added_flows,
+                &mut added_configs,
+                &mut config_map,
+                0,
+            )?;
+            if flows.len() + added_flows.len() > MAX_FLOWS {
+                return Err(Error::bad_request(format!(
+                    "At most {MAX_FLOWS} authentication flows per realm"
+                )));
+            }
+            if configs.len() + added_configs.len() > MAX_CONFIGS {
+                return Err(Error::bad_request(format!(
+                    "At most {MAX_CONFIGS} authenticator configs per realm"
+                )));
+            }
+            flows.extend(added_flows);
+            configs.extend(added_configs);
+            if let Ok(mut slot) = cell_clone.lock() {
+                *slot = Some(root_id);
+            }
+            Ok(())
+        },
+        what,
+    )
+    .await?;
+    let new_id = new_id_cell
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+        .unwrap_or_else(Uuid::new_v4);
+    Ok(created(
+        &state,
+        &format!("/admin/realms/{}/authentication/flows/{new_id}", realm.name),
+    )
+    .await)
+}
+
+// ── Executions & Subflows ────────────────────────────────────────────────
+
 pub(super) async fn executions(
     State(state): State<HekatekeyState>,
     admin: Admin,
     Path((realm, alias)): Path<(String, String)>,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
-    let flows = flows(&state, realm.org_id).await?;
-    let executions = flow(&flows, &alias, true)?["authenticationExecutions"].clone();
-    Ok(Json(executions))
+    let (flows, configs) = load_state(&state, realm.org_id).await?;
+    let root = flow(&flows, &alias, true)?;
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    execution_info_list(&flows, &configs, root, 0, &mut out, &mut visited);
+    Ok(Json(Value::Array(out)))
 }
 
 pub(super) async fn update_executions(
@@ -490,16 +1243,14 @@ pub(super) async fn update_executions(
     Json(body): Json<Value>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
+    admin.check_vouching()?;
     let body = object(body)?;
     let requirement = body
         .get("requirement")
         .and_then(Value::as_str)
         .ok_or_else(|| KcError::bad_request("requirement is required"))?;
-    if !REQUIREMENTS.contains(&requirement) {
-        return Err(KcError::bad_request(
-            "requirement: REQUIRED, ALTERNATIVE or DISABLED",
-        ));
-    }
+    let requirement = validate_requirement(requirement)?;
+    let new_priority = body.get("priority").and_then(Value::as_i64);
     let wanted_id = body
         .get("id")
         .and_then(Value::as_str)
@@ -520,21 +1271,33 @@ pub(super) async fn update_executions(
     }
     let requirement = Value::String(requirement.to_string());
     let what = json!({ "changes": [FIELD], "alias": alias });
-    store_flows(
+    store_document(
         &state,
         &admin,
         &realm,
-        &move |flows| {
-            let flow = flows
-                .iter_mut()
+        move |_, flows, _| {
+            let root_id = flows
+                .iter()
                 .find(|flow| flow["alias"] == json!(alias))
+                .and_then(|f| f.get("id").and_then(Value::as_str))
+                .map(str::to_string)
                 .ok_or_else(|| Error::not_found("authentication flow", alias.clone()))?;
-            let executions = flow["authenticationExecutions"]
-                .as_array_mut()
-                .ok_or_else(|| Error::bad_request("authenticationExecutions: an array"))?;
-            let execution = executions
-                .iter_mut()
-                .find(|execution| {
+            let mut scope_ids = HashSet::new();
+            scope_ids.insert(root_id.clone());
+            collect_subflow_ids(flows, &root_id, &mut scope_ids, 0);
+
+            for flow in flows.iter_mut() {
+                let in_scope = flow
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|fid| scope_ids.contains(fid));
+                if !in_scope {
+                    continue;
+                }
+                let Some(executions) = flow["authenticationExecutions"].as_array_mut() else {
+                    continue;
+                };
+                if let Some(execution) = executions.iter_mut().find(|execution| {
                     wanted_id
                         .as_ref()
                         .is_some_and(|id| execution["id"] == json!(id))
@@ -543,23 +1306,676 @@ pub(super) async fn update_executions(
                                 execution["providerId"] == json!(provider)
                                     || execution["authenticator"] == json!(provider)
                             }))
+                }) {
+                    execution["requirement"] = requirement.clone();
+                    if let Some(prio) = new_priority {
+                        execution["priority"] = json!(prio);
+                    }
+                    return Ok(());
+                }
+            }
+            Err(Error::not_found(
+                "authentication execution",
+                wanted_id
+                    .clone()
+                    .or_else(|| wanted_provider.clone())
+                    .unwrap_or_default(),
+            ))
+        },
+        what,
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn add_execution_flow(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, alias)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> KcResult<Response> {
+    let realm = admin.realm(&state, &realm).await?;
+    admin.check_vouching()?;
+    let body = object(body)?;
+    let sub_alias = text(&body, "alias", true, MAX_ALIAS_LEN)?;
+    let flow_type = text(&body, "type", false, MAX_ALIAS_LEN)?;
+    let flow_type = if flow_type.is_empty() {
+        "basic-flow".to_string()
+    } else if FLOW_TYPES.contains(&flow_type.as_str()) {
+        flow_type
+    } else {
+        return Err(KcError::bad_request(
+            "type: basic-flow, form-flow, client-flow or generic",
+        ));
+    };
+    let provider = text(&body, "provider", false, MAX_ALIAS_LEN)?;
+    let description = text(&body, "description", false, MAX_DESC_LEN)?;
+
+    let subflow_id = Uuid::new_v4();
+    let exec_id = Uuid::new_v4();
+    let what = json!({ "changes": [FIELD], "parent": alias, "subflow": sub_alias });
+    store_document(
+        &state,
+        &admin,
+        &realm,
+        move |_, flows, _| {
+            if flows.len() >= MAX_FLOWS {
+                return Err(Error::bad_request(format!(
+                    "At most {MAX_FLOWS} authentication flows per realm"
+                )));
+            }
+            if flows
+                .iter()
+                .any(|f| f.get("alias").and_then(Value::as_str) == Some(sub_alias.as_str()))
+            {
+                return Err(Error::Conflict("Authentication flow already exists".into()));
+            }
+            let parent_idx = flows
+                .iter()
+                .position(|f| f.get("alias").and_then(Value::as_str) == Some(alias.as_str()))
+                .ok_or_else(|| Error::not_found("authentication flow", alias.clone()))?;
+            if is_built_in(&flows[parent_idx]) {
+                return Err(Error::bad_request("A built-in flow cannot be modified"));
+            }
+            let parent_id = flows[parent_idx]
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if flow_depth_of(flows, &parent_id) + 1 >= MAX_FLOW_DEPTH {
+                return Err(Error::bad_request("Authentication flow nesting too deep"));
+            }
+            let execs = flows[parent_idx]["authenticationExecutions"]
+                .as_array_mut()
+                .ok_or_else(|| Error::bad_request("authenticationExecutions: an array"))?;
+            if execs.len() >= MAX_EXECUTIONS_PER_FLOW {
+                return Err(Error::bad_request(format!(
+                    "At most {MAX_EXECUTIONS_PER_FLOW} executions per flow"
+                )));
+            }
+            let prio = next_priority(execs);
+            let mut exec = json!({
+                "id": exec_id,
+                "flowId": subflow_id,
+                "alias": sub_alias,
+                "displayName": sub_alias,
+                "requirement": "DISABLED",
+                "priority": prio,
+                "authenticatorFlow": true,
+                "authenticationFlow": true,
+                "parentFlow": parent_id,
+            });
+            if !provider.is_empty() {
+                exec["providerId"] = json!(provider);
+                exec["authenticator"] = json!(provider);
+            }
+            execs.push(exec);
+            flows.push(json!({
+                "id": subflow_id,
+                "alias": sub_alias,
+                "description": description,
+                "providerId": flow_type,
+                "topLevel": false,
+                "builtIn": false,
+                "authenticationExecutions": [],
+            }));
+            Ok(())
+        },
+        what,
+    )
+    .await?;
+    Ok(created(
+        &state,
+        &format!(
+            "/admin/realms/{}/authentication/flows/{subflow_id}",
+            realm.name
+        ),
+    )
+    .await)
+}
+
+pub(super) async fn add_execution(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, alias)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> KcResult<Response> {
+    let realm = admin.realm(&state, &realm).await?;
+    admin.check_vouching()?;
+    let body = object(body)?;
+    let provider = match text(&body, "provider", false, MAX_ALIAS_LEN)? {
+        s if !s.is_empty() => s,
+        _ => text(&body, "authenticator", true, MAX_ALIAS_LEN)?,
+    };
+    let exec_id = Uuid::new_v4();
+    let what = json!({ "changes": [FIELD], "parent": alias, "provider": provider });
+    store_document(
+        &state,
+        &admin,
+        &realm,
+        move |_, flows, _| {
+            let parent = flows
+                .iter_mut()
+                .find(|f| f.get("alias").and_then(Value::as_str) == Some(alias.as_str()))
+                .ok_or_else(|| Error::not_found("authentication flow", alias.clone()))?;
+            if is_built_in(parent) {
+                return Err(Error::bad_request("A built-in flow cannot be modified"));
+            }
+            let parent_id = parent
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let execs = parent["authenticationExecutions"]
+                .as_array_mut()
+                .ok_or_else(|| Error::bad_request("authenticationExecutions: an array"))?;
+            if execs.len() >= MAX_EXECUTIONS_PER_FLOW {
+                return Err(Error::bad_request(format!(
+                    "At most {MAX_EXECUTIONS_PER_FLOW} executions per flow"
+                )));
+            }
+            let prio = next_priority(execs);
+            execs.push(json!({
+                "id": exec_id,
+                "providerId": provider,
+                "authenticator": provider,
+                "requirement": "DISABLED",
+                "priority": prio,
+                "authenticatorFlow": false,
+                "authenticationFlow": false,
+                "parentFlow": parent_id,
+            }));
+            Ok(())
+        },
+        what,
+    )
+    .await?;
+    Ok(created(
+        &state,
+        &format!(
+            "/admin/realms/{}/authentication/executions/{exec_id}",
+            realm.name
+        ),
+    )
+    .await)
+}
+
+pub(super) async fn create_execution(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path(realm): Path<String>,
+    Json(body): Json<Value>,
+) -> KcResult<Response> {
+    let realm = admin.realm(&state, &realm).await?;
+    admin.check_vouching()?;
+    let body = object(body)?;
+    let parent_ref = text(&body, "parentFlow", true, MAX_ALIAS_LEN)?;
+    let authenticator = match text(&body, "authenticator", false, MAX_ALIAS_LEN)? {
+        s if !s.is_empty() => s,
+        _ => text(&body, "providerId", true, MAX_ALIAS_LEN)?,
+    };
+    let requirement = match body.get("requirement").and_then(Value::as_str) {
+        Some(raw) => validate_requirement(raw)?,
+        None => "DISABLED",
+    };
+    let explicit_priority = body.get("priority").and_then(Value::as_i64);
+    let exec_id = Uuid::new_v4();
+    let what = json!({
+        "changes": [FIELD],
+        "parentFlow": parent_ref,
+        "authenticator": authenticator,
+    });
+    store_document(
+        &state,
+        &admin,
+        &realm,
+        move |_, flows, _| {
+            let parent = flows
+                .iter_mut()
+                .find(|f| {
+                    f.get("id").and_then(Value::as_str) == Some(parent_ref.as_str())
+                        || f.get("alias").and_then(Value::as_str) == Some(parent_ref.as_str())
                 })
-                .ok_or_else(|| {
-                    Error::not_found(
+                .ok_or_else(|| Error::not_found("authentication flow", parent_ref.clone()))?;
+            if is_built_in(parent) {
+                return Err(Error::bad_request("A built-in flow cannot be modified"));
+            }
+            let parent_id = parent
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let execs = parent["authenticationExecutions"]
+                .as_array_mut()
+                .ok_or_else(|| Error::bad_request("authenticationExecutions: an array"))?;
+            if execs.len() >= MAX_EXECUTIONS_PER_FLOW {
+                return Err(Error::bad_request(format!(
+                    "At most {MAX_EXECUTIONS_PER_FLOW} executions per flow"
+                )));
+            }
+            let prio = explicit_priority.unwrap_or_else(|| next_priority(execs));
+            execs.push(json!({
+                "id": exec_id,
+                "providerId": authenticator,
+                "authenticator": authenticator,
+                "requirement": requirement,
+                "priority": prio,
+                "authenticatorFlow": false,
+                "authenticationFlow": false,
+                "parentFlow": parent_id,
+            }));
+            Ok(())
+        },
+        what,
+    )
+    .await?;
+    Ok(created(
+        &state,
+        &format!(
+            "/admin/realms/{}/authentication/executions/{exec_id}",
+            realm.name
+        ),
+    )
+    .await)
+}
+
+fn find_execution(flows: &[Value], exec_id: &str) -> Option<(String, Value)> {
+    for flow in flows {
+        let parent_id = flow
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if let Some(execs) = flow
+            .get("authenticationExecutions")
+            .and_then(Value::as_array)
+        {
+            if let Some(exec) = execs
+                .iter()
+                .find(|e| e.get("id").and_then(Value::as_str) == Some(exec_id))
+            {
+                let mut obj = exec.as_object().cloned().unwrap_or_default();
+                obj.insert("parentFlow".into(), json!(parent_id));
+                return Some((parent_id, Value::Object(obj)));
+            }
+        }
+    }
+    None
+}
+
+pub(super) async fn get_execution(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, exec_id)): Path<(String, String)>,
+) -> KcResult<Json<Value>> {
+    let realm = admin.realm(&state, &realm).await?;
+    let (flows, _) = load_state(&state, realm.org_id).await?;
+    let (parent_id, exec) = find_execution(&flows, &exec_id)
+        .ok_or_else(|| KcError::not_found("Authentication execution not found"))?;
+    Ok(Json(execution_representation(&parent_id, &exec)))
+}
+
+pub(super) async fn delete_execution(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, exec_id)): Path<(String, String)>,
+) -> KcResult<StatusCode> {
+    let realm = admin.realm(&state, &realm).await?;
+    admin.check_vouching()?;
+    let what = json!({ "changes": [FIELD], "deletedExecution": exec_id });
+    store_document(
+        &state,
+        &admin,
+        &realm,
+        move |_, flows, configs| {
+            let mut target_flow_idx = None;
+            let mut target_exec_idx = None;
+            for (fi, f) in flows.iter().enumerate() {
+                if let Some(execs) = f.get("authenticationExecutions").and_then(Value::as_array) {
+                    if let Some(ei) = execs
+                        .iter()
+                        .position(|e| e.get("id").and_then(Value::as_str) == Some(exec_id.as_str()))
+                    {
+                        target_flow_idx = Some(fi);
+                        target_exec_idx = Some(ei);
+                        break;
+                    }
+                }
+            }
+            let (fi, ei) = match (target_flow_idx, target_exec_idx) {
+                (Some(fi), Some(ei)) => (fi, ei),
+                _ => {
+                    return Err(Error::not_found(
                         "authentication execution",
-                        wanted_id
-                            .clone()
-                            .or_else(|| wanted_provider.clone())
-                            .unwrap_or_default(),
-                    )
-                })?;
-            execution["requirement"] = requirement.clone();
+                        exec_id.clone(),
+                    ));
+                }
+            };
+            if is_built_in(&flows[fi]) {
+                return Err(Error::bad_request(
+                    "An execution in a built-in flow cannot be deleted",
+                ));
+            }
+            let removed = flows[fi]["authenticationExecutions"]
+                .as_array_mut()
+                .ok_or_else(|| Error::bad_request("authenticationExecutions: an array"))?
+                .remove(ei);
+            if let Some(sub_id) = removed.get("flowId").and_then(Value::as_str) {
+                let mut to_remove = HashSet::new();
+                to_remove.insert(sub_id.to_string());
+                collect_subflow_ids(flows, sub_id, &mut to_remove, 0);
+                flows.retain(|f| {
+                    !f.get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| to_remove.contains(id))
+                });
+            }
+            prune_orphaned_configs(flows, configs);
             Ok(())
         },
         what,
     )
     .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn move_priority(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &Realm,
+    exec_id: String,
+    raise: bool,
+) -> KcResult<StatusCode> {
+    admin.check_vouching()?;
+    let what = json!({
+        "changes": [FIELD],
+        "execution": exec_id,
+        "action": if raise { "raise-priority" } else { "lower-priority" },
+    });
+    store_document(
+        state,
+        admin,
+        realm,
+        move |_, flows, _| {
+            for f in flows.iter_mut() {
+                let has_exec = f
+                    .get("authenticationExecutions")
+                    .and_then(Value::as_array)
+                    .is_some_and(|execs| {
+                        execs
+                            .iter()
+                            .any(|e| e.get("id").and_then(Value::as_str) == Some(exec_id.as_str()))
+                    });
+                if !has_exec {
+                    continue;
+                }
+                if is_built_in(f) {
+                    return Err(Error::bad_request(
+                        "Executions in a built-in flow cannot be reordered",
+                    ));
+                }
+                let execs = f["authenticationExecutions"]
+                    .as_array_mut()
+                    .ok_or_else(|| Error::bad_request("authenticationExecutions: an array"))?;
+                sort_executions_by_priority(execs);
+                let pos = execs
+                    .iter()
+                    .position(|e| e.get("id").and_then(Value::as_str) == Some(exec_id.as_str()))
+                    .ok_or_else(|| Error::not_found("authentication execution", exec_id.clone()))?;
+                if raise && pos > 0 {
+                    execs.swap(pos, pos - 1);
+                } else if !raise && pos + 1 < execs.len() {
+                    execs.swap(pos, pos + 1);
+                }
+                normalize_priorities(execs);
+                return Ok(());
+            }
+            Err(Error::not_found(
+                "authentication execution",
+                exec_id.clone(),
+            ))
+        },
+        what,
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn raise_priority(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, exec_id)): Path<(String, String)>,
+) -> KcResult<StatusCode> {
+    let realm = admin.realm(&state, &realm).await?;
+    move_priority(&state, &admin, &realm, exec_id, true).await
+}
+
+pub(super) async fn lower_priority(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, exec_id)): Path<(String, String)>,
+) -> KcResult<StatusCode> {
+    let realm = admin.realm(&state, &realm).await?;
+    move_priority(&state, &admin, &realm, exec_id, false).await
+}
+
+// ── Authenticator Config CRUD ────────────────────────────────────────────
+
+pub(super) async fn get_execution_config(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, exec_id)): Path<(String, String)>,
+) -> KcResult<Json<Value>> {
+    let realm = admin.realm(&state, &realm).await?;
+    let (flows, configs) = load_state(&state, realm.org_id).await?;
+    let (_, exec) = find_execution(&flows, &exec_id)
+        .ok_or_else(|| KcError::not_found("Authentication execution not found"))?;
+    let cid =
+        config_id_of(&exec).ok_or_else(|| KcError::not_found("Authenticator config not found"))?;
+    let cfg = configs
+        .into_iter()
+        .find(|c| c.get("id").and_then(Value::as_str) == Some(cid))
+        .ok_or_else(|| KcError::not_found("Authenticator config not found"))?;
+    Ok(Json(cfg))
+}
+
+pub(super) async fn create_execution_config(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, exec_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> KcResult<Response> {
+    let realm = admin.realm(&state, &realm).await?;
+    admin.check_vouching()?;
+    let body = object(body)?;
+    let (alias, config_map) = validate_config_body(&body)?;
+    let config_id = Uuid::new_v4();
+    let what = json!({
+        "changes": [CONFIG_FIELD],
+        "execution": exec_id,
+        "alias": alias,
+    });
+    store_document(
+        &state,
+        &admin,
+        &realm,
+        move |_, flows, configs| {
+            let mut found = false;
+            for f in flows.iter_mut() {
+                let built_in = is_built_in(f);
+                let Some(execs) = f
+                    .get_mut("authenticationExecutions")
+                    .and_then(Value::as_array_mut)
+                else {
+                    continue;
+                };
+                if let Some(exec) = execs
+                    .iter_mut()
+                    .find(|e| e.get("id").and_then(Value::as_str) == Some(exec_id.as_str()))
+                {
+                    if built_in {
+                        return Err(Error::bad_request(
+                            "An execution in a built-in flow cannot be configured",
+                        ));
+                    }
+                    exec["authenticatorConfig"] = json!(config_id);
+                    exec["authenticationConfig"] = json!(config_id);
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Err(Error::not_found(
+                    "authentication execution",
+                    exec_id.clone(),
+                ));
+            }
+            prune_orphaned_configs(flows, configs);
+            if configs.len() >= MAX_CONFIGS {
+                return Err(Error::bad_request(format!(
+                    "At most {MAX_CONFIGS} authenticator configs per realm"
+                )));
+            }
+            configs.push(json!({
+                "id": config_id,
+                "alias": alias,
+                "config": Value::Object(config_map.clone()),
+            }));
+            Ok(())
+        },
+        what,
+    )
+    .await?;
+    Ok(created(
+        &state,
+        &format!(
+            "/admin/realms/{}/authentication/config/{config_id}",
+            realm.name
+        ),
+    )
+    .await)
+}
+
+pub(super) async fn get_config(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, config_id)): Path<(String, String)>,
+) -> KcResult<Json<Value>> {
+    let realm = admin.realm(&state, &realm).await?;
+    let (_, configs) = load_state(&state, realm.org_id).await?;
+    let cfg = configs
+        .into_iter()
+        .find(|c| c.get("id").and_then(Value::as_str) == Some(config_id.as_str()))
+        .ok_or_else(|| KcError::not_found("Authenticator config not found"))?;
+    Ok(Json(cfg))
+}
+
+fn config_used_by_built_in(flows: &[Value], config_id: &str) -> bool {
+    flows.iter().any(|f| {
+        is_built_in(f)
+            && f.get("authenticationExecutions")
+                .and_then(Value::as_array)
+                .is_some_and(|execs| execs.iter().any(|e| config_id_of(e) == Some(config_id)))
+    })
+}
+
+pub(super) async fn update_config(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, config_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> KcResult<StatusCode> {
+    let realm = admin.realm(&state, &realm).await?;
+    admin.check_vouching()?;
+    let body = object(body)?;
+    let (alias, config_map) = validate_config_body(&body)?;
+    let what = json!({ "changes": [CONFIG_FIELD], "id": config_id, "alias": alias });
+    store_document(
+        &state,
+        &admin,
+        &realm,
+        move |_, flows, configs| {
+            if config_used_by_built_in(flows, &config_id) {
+                return Err(Error::bad_request(
+                    "A built-in flow authenticator config cannot be modified",
+                ));
+            }
+            let slot = configs
+                .iter_mut()
+                .find(|c| c.get("id").and_then(Value::as_str) == Some(config_id.as_str()))
+                .ok_or_else(|| Error::not_found("authenticator config", config_id.clone()))?;
+            *slot = json!({
+                "id": config_id,
+                "alias": alias,
+                "config": Value::Object(config_map.clone()),
+            });
+            Ok(())
+        },
+        what,
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn delete_config(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, config_id)): Path<(String, String)>,
+) -> KcResult<StatusCode> {
+    let realm = admin.realm(&state, &realm).await?;
+    admin.check_vouching()?;
+    let what = json!({ "changes": [CONFIG_FIELD], "deletedConfig": config_id });
+    store_document(
+        &state,
+        &admin,
+        &realm,
+        move |_, flows, configs| {
+            if config_used_by_built_in(flows, &config_id) {
+                return Err(Error::bad_request(
+                    "A built-in flow authenticator config cannot be deleted",
+                ));
+            }
+            let pos = configs
+                .iter()
+                .position(|c| c.get("id").and_then(Value::as_str) == Some(config_id.as_str()))
+                .ok_or_else(|| Error::not_found("authenticator config", config_id.clone()))?;
+            configs.remove(pos);
+            for f in flows.iter_mut() {
+                if let Some(execs) = f
+                    .get_mut("authenticationExecutions")
+                    .and_then(Value::as_array_mut)
+                {
+                    for exec in execs.iter_mut() {
+                        if config_id_of(exec) == Some(config_id.as_str()) {
+                            if let Some(obj) = exec.as_object_mut() {
+                                obj.remove("authenticatorConfig");
+                                obj.remove("authenticationConfig");
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+        what,
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ── Runtime Flow Evaluation Helpers ──────────────────────────────────────
+
+fn collect_flow_executions(flows: &[Value], root_alias: &str) -> Vec<Value> {
+    let Some(root) = flows
+        .iter()
+        .find(|f| f.get("alias").and_then(Value::as_str) == Some(root_alias))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    execution_info_list(flows, &[], root, 0, &mut out, &mut visited);
+    out
 }
 
 pub(crate) async fn mfa_required(
@@ -575,22 +1991,15 @@ pub(crate) async fn mfa_required(
         .get("browserFlow")
         .and_then(Value::as_str)
         .unwrap_or("browser");
-    let required = document
-        .get(FIELD)
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|flow| flow["alias"] == json!(binding))
-        .and_then(|flow| flow["authenticationExecutions"].as_array())
-        .into_iter()
-        .flatten()
-        .any(|execution| {
-            let provider = execution["providerId"]
-                .as_str()
-                .or_else(|| execution["authenticator"].as_str());
-            matches!(provider, Some("auth-otp-form" | "webauthn-authenticator"))
-                && execution["requirement"] == json!("REQUIRED")
-        });
+    let all = merged_flows(org_id, &document);
+    let executions = collect_flow_executions(&all, binding);
+    let required = executions.iter().any(|execution| {
+        let provider = execution["providerId"]
+            .as_str()
+            .or_else(|| execution["authenticator"].as_str());
+        matches!(provider, Some("auth-otp-form" | "webauthn-authenticator"))
+            && execution["requirement"] == json!("REQUIRED")
+    });
     Ok(required)
 }
 
@@ -639,13 +2048,10 @@ pub(crate) async fn browser_login_methods(
         .and_then(Value::as_str)
         .unwrap_or("browser");
     let all = merged_flows(org_id, &document);
-    let Some(executions) = all
-        .iter()
-        .find(|flow| flow["alias"] == json!(binding))
-        .and_then(|flow| flow["authenticationExecutions"].as_array())
-    else {
+    let executions = collect_flow_executions(&all, binding);
+    if executions.is_empty() {
         return Ok(BrowserLoginMethods::default());
-    };
+    }
     let requirement_of = |name: &str| {
         executions.iter().find_map(|execution| {
             let provider = execution["providerId"]

@@ -3584,7 +3584,7 @@ mod tests {
                 "xFrameOptions": "SAMEORIGIN", "xRobotsTag": "none", "xXSSProtection": "1"
             },
             "internationalizationEnabled": true,
-            "supportedLocales": ["pt-BR", "de"], "defaultLocale": "pt-BR",
+            "supportedLocales": ["pt-BR", "eo"], "defaultLocale": "pt-BR",
             "smtpServer": { "host": "mail.acme.test", "password": "**********" }
         }));
         let settings = serde_json::to_value(&plan.organization_settings).unwrap();
@@ -3596,7 +3596,7 @@ mod tests {
             findings.any(|f| f.subject == subject && f.message.contains(words))
         };
         assert!(said("realm", "browserSecurityHeaders.xXSSProtection"));
-        assert!(said("realm", "supportedLocales.de"));
+        assert!(said("realm", "supportedLocales.eo"));
         assert!(said("realm.smtpServer", "Admin API"));
 
         let plan = of(serde_json::json!({

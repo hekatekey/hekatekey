@@ -51,8 +51,7 @@ const LOGIN_PASSKEY_SCRIPT: &str = include_str!("../../static/login-passkey.js")
 /// and its default for none of them.
 pub fn locale_for(headers: &HeaderMap, ui_locales: &[String], explicit: Option<&str>) -> Locale {
     let offered = offered_locales();
-    let explicit = explicit.and_then(Locale::from_tag);
-    if let Some(locale) = explicit.filter(|locale| offered.contains(locale)) {
+    if let Some(locale) = explicit.and_then(|tag| Locale::match_offered(&offered, tag)) {
         return locale;
     }
     let accept = headers
@@ -106,7 +105,7 @@ pub fn language_links(current: Locale, href: impl Fn(Locale) -> String) -> Vec<V
     let link = |option: Locale| {
         json!({
             "tag": option.tag(),
-            "label": match option { Locale::En => "English", Locale::PtBr => "Português (Brasil)" },
+            "label": option.native_name(),
             "href": href(option),
             "current": option == current,
         })
@@ -227,6 +226,7 @@ pub async fn base_context(
     let mut context = Map::new();
     context.insert("page".into(), json!(page.name()));
     context.insert("locale".into(), json!(locale.tag()));
+    context.insert("locale_dir".into(), json!(locale.dir()));
     context.insert("t".into(), json!(strings));
     context.insert(
         "theme".into(),

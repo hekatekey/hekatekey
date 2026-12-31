@@ -5,8 +5,21 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-/// The languages the pages are written in, by primary subtag.
-const WRITTEN: [&str; 2] = ["en", "pt"];
+/// The 41 canonical BCP-47 locale tags the hosted pages are written in
+/// (matching Keycloak 26.8.4's login theme bundles).
+pub const SUPPORTED_LOCALES: [&str; 41] = [
+    "en", "ar", "az", "ca", "cs", "da", "de", "el", "es", "eu", "fa", "fi", "fr", "hr", "hu", "hy",
+    "id", "it", "ja", "ka", "kk", "ko", "ky", "lt", "lv", "nl", "no", "pl", "pt", "pt-BR", "ro",
+    "ru", "sk", "sl", "sv", "th", "tr", "uk", "vi", "zh-Hans", "zh-Hant",
+];
+
+/// Primary language subtags recognized by [`is_written`] (including legacy or
+/// macrolanguage aliases `in` -> `id`, `nb`/`nn` -> `no`, `zh` -> `zh-Hans`/`zh-Hant`).
+const WRITTEN: [&str; 42] = [
+    "en", "ar", "az", "ca", "cs", "da", "de", "el", "es", "eu", "fa", "fi", "fr", "hr", "hu", "hy",
+    "id", "in", "it", "ja", "ka", "kk", "ko", "ky", "lt", "lv", "nb", "nl", "nn", "no", "pl", "pt",
+    "ro", "ru", "sk", "sl", "sv", "th", "tr", "uk", "vi", "zh",
+];
 
 /// The fields of a realm these are.
 pub const FIELDS: [&str; 3] = [ENABLED, SUPPORTED, DEFAULT];
@@ -31,7 +44,7 @@ impl Default for Languages {
     fn default() -> Self {
         Self {
             enabled: true,
-            supported: vec!["en".to_string(), "pt-BR".to_string()],
+            supported: SUPPORTED_LOCALES.iter().map(|s| (*s).to_string()).collect(),
             fallback: None,
         }
     }
@@ -39,7 +52,7 @@ impl Default for Languages {
 
 /// Whether the pages are written in the language of `tag`.
 pub fn is_written(tag: &str) -> bool {
-    let primary = tag.split(['-', '_']).next().unwrap_or_default();
+    let primary = tag.trim().split(['-', '_']).next().unwrap_or_default();
     WRITTEN.iter().any(|own| own.eq_ignore_ascii_case(primary))
 }
 
@@ -147,18 +160,18 @@ mod tests {
     #[test]
     fn a_realms_languages_are_read_as_keycloak_reads_them() {
         let own = with(json!({
-            "internationalizationEnabled": true, "supportedLocales": ["de", "pt-BR", "de"],
+            "internationalizationEnabled": true, "supportedLocales": ["eo", "pt-BR", "eo"],
             "defaultLocale": "pt-BR"
         }));
         let own = own.unwrap();
-        assert_eq!(own.supported, ["de", "pt-BR"]);
+        assert_eq!(own.supported, ["eo", "pt-BR"]);
         assert_eq!(own.offered().collect::<Vec<_>>(), ["pt-BR"]);
         assert_eq!(own.otherwise(), Some("pt-BR"));
         // What is read, written back, changes nothing, in any order.
         let shown = own.fields().map(|(name, value)| (name.to_string(), value));
         let shown: Map<String, Value> = shown.into_iter().collect();
         assert_eq!(own.with(&shown), Ok(own.clone()));
-        let turned = json!({ "supportedLocales": ["pt-BR", "de"] });
+        let turned = json!({ "supportedLocales": ["pt-BR", "eo"] });
         assert_eq!(own.with(turned.as_object().unwrap()), Ok(own.clone()));
 
         let off = own.with(
@@ -180,9 +193,12 @@ mod tests {
 
     #[test]
     fn a_language_without_pages_is_named() {
-        let body = json!({ "supportedLocales": ["en", "de"], "defaultLocale": "fr" });
+        let body = json!({ "supportedLocales": ["en", "de", "eo"], "defaultLocale": "tlh" });
         let names = without_effect(body.as_object().unwrap());
-        assert_eq!(names, ["supportedLocales.de", "defaultLocale"]);
+        assert_eq!(names, ["supportedLocales.eo", "defaultLocale"]);
         assert!(without_effect(json!({ "defaultLocale": "" }).as_object().unwrap()).is_empty());
+        for tag in ["de", "ar", "fa", "pt_BR", "zh_Hans", "zh-TW", "nb", "nn"] {
+            assert!(is_written(tag), "{tag} should be written");
+        }
     }
 }

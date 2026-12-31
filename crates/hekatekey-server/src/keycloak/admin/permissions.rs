@@ -132,10 +132,19 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         {
             either(&[READ_CLIENTS], &[&[ManageClients], &[ManageRealm]])
         }
-        // authentication flows
+        // authentication flows, executions and authenticator configs
         "/authentication/flows"
         | "/authentication/flows/{id}"
-        | "/authentication/flows/{alias}/executions" => either(&[READ_REALM], &[&[ManageRealm]]),
+        | "/authentication/flows/{alias}/copy"
+        | "/authentication/flows/{alias}/executions"
+        | "/authentication/flows/{alias}/executions/flow"
+        | "/authentication/flows/{alias}/executions/execution"
+        | "/authentication/executions"
+        | "/authentication/executions/{id}"
+        | "/authentication/executions/{id}/raise-priority"
+        | "/authentication/executions/{id}/lower-priority"
+        | "/authentication/executions/{id}/config"
+        | "/authentication/config/{id}" => either(&[READ_REALM], &[&[ManageRealm]]),
         // users
         "/authentication/required-actions"
         | "/authentication/required-actions/{alias}"
@@ -655,6 +664,46 @@ mod tests {
             Method::PUT,
             "/authentication/flows/{alias}/executions",
             &[ManageRealm]
+        ));
+        assert!(allows(
+            Method::POST,
+            "/authentication/flows/{alias}/copy",
+            &[ManageRealm]
+        ));
+        assert!(!allows(
+            Method::POST,
+            "/authentication/flows/{alias}/copy",
+            &[ViewRealm]
+        ));
+        assert!(allows(
+            Method::GET,
+            "/authentication/executions/{id}",
+            &[ViewRealm]
+        ));
+        assert!(!allows(
+            Method::DELETE,
+            "/authentication/executions/{id}",
+            &[ViewRealm]
+        ));
+        assert!(allows(
+            Method::POST,
+            "/authentication/executions/{id}/raise-priority",
+            &[ManageRealm]
+        ));
+        assert!(allows(
+            Method::GET,
+            "/authentication/config/{id}",
+            &[ViewRealm]
+        ));
+        assert!(allows(
+            Method::PUT,
+            "/authentication/config/{id}",
+            &[ManageRealm]
+        ));
+        assert!(!allows(
+            Method::DELETE,
+            "/authentication/config/{id}",
+            &[ViewRealm]
         ));
         assert!(!allows(Method::DELETE, "/events", &[ViewEvents]));
     }

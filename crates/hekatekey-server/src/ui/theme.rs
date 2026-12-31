@@ -222,7 +222,7 @@ impl ThemeSettings {
             if Locale::parse_exact(locale).is_none() {
                 push(
                     format!("text.{locale}"),
-                    "the locale must be `en` or `pt-BR`",
+                    "must be one of the supported locale tags",
                 );
                 continue;
             }
@@ -370,7 +370,7 @@ mod tests {
                 url: "http://acme.example/terms".into(),
             }]),
             text: BTreeMap::from([
-                ("fr".into(), BTreeMap::new()),
+                ("eo".into(), BTreeMap::new()),
                 ("en".into(), BTreeMap::from([("nope".into(), "x".into())])),
             ]),
             ..ThemeSettings::default()
@@ -384,7 +384,7 @@ mod tests {
             "font",
             "layout",
             "footerLinks[0].url",
-            "text.fr",
+            "text.eo",
             "text.en.nope",
         ] {
             assert!(

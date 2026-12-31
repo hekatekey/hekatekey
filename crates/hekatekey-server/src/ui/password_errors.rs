@@ -75,137 +75,132 @@ pub(crate) fn decode_flash(locale: Locale, raw: &str) -> Option<String> {
 
 /// Render a localized human-readable explanation listing every violated rule.
 pub(crate) fn format_violations(locale: Locale, violations: &[PasswordViolation]) -> String {
+    let is_pt = matches!(locale, Locale::Pt | Locale::PtBr);
     if violations.is_empty() {
-        return match locale {
-            Locale::En => "That password does not meet the organization's policy.".to_string(),
-            Locale::PtBr => "Essa senha não atende à política da organização.".to_string(),
+        return if is_pt {
+            "Essa senha não atende à política da organização.".to_string()
+        } else {
+            "That password does not meet the organization's policy.".to_string()
         };
     }
-    let parts: Vec<String> = violations.iter().map(|v| describe(locale, *v)).collect();
-    match locale {
-        Locale::En => format!("Password does not meet requirements: {}.", parts.join("; ")),
-        Locale::PtBr => format!("A senha não atende aos requisitos: {}.", parts.join("; ")),
+    let parts: Vec<String> = violations.iter().map(|v| describe(is_pt, *v)).collect();
+    if is_pt {
+        format!("A senha não atende aos requisitos: {}.", parts.join("; "))
+    } else {
+        format!("Password does not meet requirements: {}.", parts.join("; "))
     }
 }
 
-fn describe(locale: Locale, violation: PasswordViolation) -> String {
-    match (locale, violation) {
-        (Locale::En, PasswordViolation::TooShort(n)) => {
+fn describe(is_pt: bool, violation: PasswordViolation) -> String {
+    match (is_pt, violation) {
+        (false, PasswordViolation::TooShort(n)) => {
             if n == 1 {
                 "at least 1 character".to_string()
             } else {
                 format!("at least {n} characters")
             }
         }
-        (Locale::PtBr, PasswordViolation::TooShort(n)) => {
+        (true, PasswordViolation::TooShort(n)) => {
             if n == 1 {
                 "pelo menos 1 caractere".to_string()
             } else {
                 format!("pelo menos {n} caracteres")
             }
         }
-        (Locale::En, PasswordViolation::TooLong(n)) => format!("at most {n} characters"),
-        (Locale::PtBr, PasswordViolation::TooLong(n)) => format!("no máximo {n} caracteres"),
-        (Locale::En, PasswordViolation::Digits(n)) => {
+        (false, PasswordViolation::TooLong(n)) => format!("at most {n} characters"),
+        (true, PasswordViolation::TooLong(n)) => format!("no máximo {n} caracteres"),
+        (false, PasswordViolation::Digits(n)) => {
             if n == 1 {
                 "at least 1 digit".to_string()
             } else {
                 format!("at least {n} digits")
             }
         }
-        (Locale::PtBr, PasswordViolation::Digits(n)) => {
+        (true, PasswordViolation::Digits(n)) => {
             if n == 1 {
                 "pelo menos 1 dígito".to_string()
             } else {
                 format!("pelo menos {n} dígitos")
             }
         }
-        (Locale::En, PasswordViolation::LowerCase(n)) => {
+        (false, PasswordViolation::LowerCase(n)) => {
             if n == 1 {
                 "at least 1 lowercase letter".to_string()
             } else {
                 format!("at least {n} lowercase letters")
             }
         }
-        (Locale::PtBr, PasswordViolation::LowerCase(n)) => {
+        (true, PasswordViolation::LowerCase(n)) => {
             if n == 1 {
                 "pelo menos 1 letra minúscula".to_string()
             } else {
                 format!("pelo menos {n} letras minúsculas")
             }
         }
-        (Locale::En, PasswordViolation::UpperCase(n)) => {
+        (false, PasswordViolation::UpperCase(n)) => {
             if n == 1 {
                 "at least 1 uppercase letter".to_string()
             } else {
                 format!("at least {n} uppercase letters")
             }
         }
-        (Locale::PtBr, PasswordViolation::UpperCase(n)) => {
+        (true, PasswordViolation::UpperCase(n)) => {
             if n == 1 {
                 "pelo menos 1 letra maiúscula".to_string()
             } else {
                 format!("pelo menos {n} letras maiúsculas")
             }
         }
-        (Locale::En, PasswordViolation::SpecialChars(n)) => {
+        (false, PasswordViolation::SpecialChars(n)) => {
             if n == 1 {
                 "at least 1 special character".to_string()
             } else {
                 format!("at least {n} special characters")
             }
         }
-        (Locale::PtBr, PasswordViolation::SpecialChars(n)) => {
+        (true, PasswordViolation::SpecialChars(n)) => {
             if n == 1 {
                 "pelo menos 1 caractere especial".to_string()
             } else {
                 format!("pelo menos {n} caracteres especiais")
             }
         }
-        (Locale::En, PasswordViolation::UserName) => "must not equal the username".to_string(),
-        (Locale::PtBr, PasswordViolation::UserName) => {
-            "não pode ser igual ao nome de usuário".to_string()
-        }
-        (Locale::En, PasswordViolation::ContainsUserName) => {
-            "must not contain the username".to_string()
-        }
-        (Locale::PtBr, PasswordViolation::ContainsUserName) => {
+        (false, PasswordViolation::UserName) => "must not equal the username".to_string(),
+        (true, PasswordViolation::UserName) => "não pode ser igual ao nome de usuário".to_string(),
+        (false, PasswordViolation::ContainsUserName) => "must not contain the username".to_string(),
+        (true, PasswordViolation::ContainsUserName) => {
             "não pode conter o nome de usuário".to_string()
         }
-        (Locale::En, PasswordViolation::Email) => "must not equal the email address".to_string(),
-        (Locale::PtBr, PasswordViolation::Email) => {
-            "não pode ser igual ao endereço de e-mail".to_string()
-        }
-        (Locale::En, PasswordViolation::Pattern) => "must match the required format".to_string(),
-        (Locale::PtBr, PasswordViolation::Pattern) => "deve seguir o formato exigido".to_string(),
-        (Locale::En, PasswordViolation::Common) => {
+        (false, PasswordViolation::Email) => "must not equal the email address".to_string(),
+        (true, PasswordViolation::Email) => "não pode ser igual ao endereço de e-mail".to_string(),
+        (false, PasswordViolation::Pattern) => "must match the required format".to_string(),
+        (true, PasswordViolation::Pattern) => "deve seguir o formato exigido".to_string(),
+        (false, PasswordViolation::Common) => {
             "must not be a commonly breached password".to_string()
         }
-        (Locale::PtBr, PasswordViolation::Common) => {
-            "não pode ser uma senha comum ou vazada".to_string()
-        }
-        (Locale::En, PasswordViolation::BreachedInHibp) => {
+        (true, PasswordViolation::Common) => "não pode ser uma senha comum ou vazada".to_string(),
+        (false, PasswordViolation::BreachedInHibp) => {
             "must not appear in known data breaches".to_string()
         }
-        (Locale::PtBr, PasswordViolation::BreachedInHibp) => {
+        (true, PasswordViolation::BreachedInHibp) => {
             "não pode constar em vazamentos de dados conhecidos".to_string()
         }
-        (Locale::En, PasswordViolation::History(n)) => {
+        (false, PasswordViolation::History(n)) => {
             format!("must not reuse the current or last {n} passwords")
         }
-        (Locale::PtBr, PasswordViolation::History(n)) => {
+        (true, PasswordViolation::History(n)) => {
             format!("não pode reutilizar a senha atual ou as últimas {n} senhas")
         }
-        (Locale::En, PasswordViolation::Age(days)) => {
+        (false, PasswordViolation::Age(days)) => {
             format!("must not reuse a password used in the last {days} days")
         }
-        (Locale::PtBr, PasswordViolation::Age(days)) => {
+        (true, PasswordViolation::Age(days)) => {
             format!("não pode reutilizar uma senha usada nos últimos {days} dias")
         }
-        (Locale::En, PasswordViolation::Unreadable) => {
+        (false, PasswordViolation::Unreadable) => {
             "the organization's password policy could not be read".to_string()
         }
-        (Locale::PtBr, PasswordViolation::Unreadable) => {
+        (true, PasswordViolation::Unreadable) => {
             "a política de senha da organização não pôde ser lida".to_string()
         }
     }

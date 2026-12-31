@@ -313,6 +313,11 @@ async fn only_an_operator_changes_what_a_realm_sends_and_shows() {
     let owner = world.owner.user_id.parse().unwrap();
     let admin = world.db.storage().admin;
     admin.revoke_platform_admin(owner).await.unwrap();
+    let mut reversed_locales = read["supportedLocales"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    reversed_locales.reverse();
     for (body, status) in [
         // Repeating what there is changes nothing.
         (json!({ "smtpServer": read["smtpServer"] }), 204),
@@ -320,7 +325,7 @@ async fn only_an_operator_changes_what_a_realm_sends_and_shows() {
             json!({ "browserSecurityHeaders": read["browserSecurityHeaders"] }),
             204,
         ),
-        (json!({ "supportedLocales": ["pt-BR", "en"] }), 204),
+        (json!({ "supportedLocales": reversed_locales }), 204),
         (json!({ "smtpServer": {} }), 403),
         (
             json!({ "smtpServer": { "host": "m", "from": "a@b.test" } }),
@@ -499,21 +504,22 @@ async fn a_realms_pages_are_in_its_languages() {
         let metadata = send(reqwest::Client::new().get(world.app.url(url))).await;
         metadata.body["ui_locales_supported"].clone()
     };
-    assert_eq!(shown("pt", "").await, ("pt-BR".to_string(), true));
-    assert_eq!(shown("de", "").await, ("en".to_string(), true));
-    assert_eq!(offered().await, json!(["en", "pt-BR"]));
+    assert_eq!(shown("pt-BR", "").await, ("pt-BR".to_string(), true));
+    assert_eq!(shown("de", "").await, ("de".to_string(), true));
+    assert_eq!(shown("eo", "").await, ("en".to_string(), true));
+    assert_eq!(offered().await.as_array().map(Vec::len), Some(41));
 
     let set = world
         .set(json!({
-            "internationalizationEnabled": true, "supportedLocales": ["de", "en", "pt-BR"],
+            "internationalizationEnabled": true, "supportedLocales": ["eo", "en", "pt-BR"],
             "defaultLocale": "pt-BR"
         }))
         .await;
     assert_eq!(
         set.header("hekatekey-without-effect").as_deref(),
-        Some("supportedLocales.de")
+        Some("supportedLocales.eo")
     );
-    assert_eq!(shown("de", "").await, ("pt-BR".to_string(), true));
+    assert_eq!(shown("eo", "").await, ("pt-BR".to_string(), true));
     assert_eq!(shown("en", "").await, ("en".to_string(), true));
 
     world.set(json!({ "supportedLocales": ["pt-BR"] })).await;

@@ -381,6 +381,7 @@ pub fn fixture_context(page: Page) -> Value {
     let mut context = json!({
         "page": page.name(),
         "locale": "en",
+        "locale_dir": "ltr",
         "t": super::i18n::strings(super::i18n::Locale::En, &[]),
         "theme": {
             "name": "Fixture Co",

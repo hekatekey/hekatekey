@@ -46,9 +46,8 @@ pub(crate) async fn language_of(
 
 fn in_language(languages: &Languages, theirs: Option<&str>) -> Locale {
     let offered: Vec<Locale> = languages.offered().filter_map(Locale::from_tag).collect();
-    let theirs = theirs.and_then(Locale::from_tag);
     theirs
-        .filter(|locale| offered.contains(locale))
+        .and_then(|tag| Locale::match_offered(&offered, tag))
         .or_else(|| languages.otherwise().and_then(Locale::from_tag))
         .unwrap_or(Locale::En)
 }
