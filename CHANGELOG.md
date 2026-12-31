@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [Unreleased]
+
+## [0.5.0](https://github.com/hekatekey/hekatekey/compare/v0.4.0...v0.5.0) - 2026-12-31
+
+### Added
+- **6 Native Social & OIDC Identity Provider Presets**: Built-in `amazon` (Login with Amazon), `tiktok` (Login Kit v2 with `client_key`, comma-separated scopes, strict `open_id`, `may_lack_email`, and API error rejection), `discord` (`verified` email), `govbr` (Gov.br Brazil production `https://sso.acesso.gov.br/` and staging `https://sso.staging.acesso.gov.br/` OIDC + PKCE + CPF `sub`), `slack` (Sign in with Slack OIDC + `ok: false` rejection), and `mercadolivre` (OAuth 2.0 + PKCE), all enforcing strict `email_verified` auto-link safety ([#500](https://github.com/hekatekey/hekatekey/pull/500)).
+- **Step-Up Authentication (`acr_values` / `acr.loa.map`), WebAuthn Passwordless, and RP-Initiated Logout `POST`**: Client-over-realm `acr.loa.map` with intrinsic/realm LoA floor protection (preventing downgrade), LoA 1 -> LoA 2 MFA step-up, `webauthn-authenticator-passwordless` discoverable passkey browser login with nonce-gated CSP and `REQUIRED` password suppression, and same-site/cross-site RP-initiated logout `POST` with `tokens.pqcOnly` enforcement ([#499](https://github.com/hekatekey/hekatekey/pull/499)).
+- **First Broker Login (`idp-review-profile` & `idp-confirm-link`) and Organization Domain Identity-First Sign-In**: Deterministic verified organization domain matching (`exact > longest wildcard suffix > ANY`) with identity-first IdP routing, hosted `idp-review-profile` (`off`/`missing`/`on`) with collision rejection, and `idp-confirm-link` requiring real password + TOTP/WebAuthn passkey verification, AEAD-sealed `storeTokens`, and IdP mapper execution ([#497](https://github.com/hekatekey/hekatekey/pull/497)).
+- **OIDC/SAML IdP Mappers Execution & Realm Import (`identityProviderMappers`)**: 15 Keycloak 26.8.4 OIDC/SAML attribute, role, group, and hardcoded mappers with `syncMode` (`IMPORT`/`FORCE`/`LEGACY`), transitive realm-admin escalation protection, managing-role email overwrite protection, `check_vouching()` on CRUD, IdP delete mapper cleanup, and `POST /admin/realms` / `partialImport` / `partial-export` support ([#496](https://github.com/hekatekey/hekatekey/pull/496)).
+- **SAML Attribute & Role Mappers, Multi-Certificate Rollover, Realm Login Switches, and Lockout Clear on Enable**: Full execution of all 6 SAML assertion mappers with XML escaping, `PUT /admin/realms/{realm}/identity-provider/instances/{alias}` for SAML zero-downtime certificate rollover with `check_vouching()`, real enforcement of `resetPasswordAllowed` and `editUsernameAllowed`, and brute-force lockout clearing when `PUT /users/{id}` sets `enabled: true` ([#495](https://github.com/hekatekey/hekatekey/pull/495), [#498](https://github.com/hekatekey/hekatekey/pull/498)).
+- **Complete Realm & Partial Import of `authorizationSettings` (UMA), `organizations`, and `users[].federatedIdentities`**: Full validation, bounded `org_attributes`, `uma_protection` service-account role grants, `check_vouching()` enforcement across `partialImport`/`partial-export`, and updated `docs/keycloak-parity/storage-backends.md` ([#498](https://github.com/hekatekey/hekatekey/pull/498)).
+
+### Fixed
+- **Pure `rustls` + `aws-lc-rs` for Google Cloud Firestore (Zero OpenSSL)**: Switched `firestore` workspace dependency to `tls-webpki-roots` + `auth-default-crypto`, completely removing `openssl-sys` and `native-tls` from the workspace dependency tree and enabling clean AlmaLinux 9 Linux release binaries and slim Docker images ([#494](https://github.com/hekatekey/hekatekey/pull/494)).
+
 ## [0.4.0](https://github.com/hekatekey/hekatekey/compare/v0.3.0...v0.4.0) - 2026-12-31
 
 ### Added
