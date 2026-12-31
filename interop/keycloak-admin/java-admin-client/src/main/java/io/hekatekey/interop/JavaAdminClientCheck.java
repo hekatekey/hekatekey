@@ -2,6 +2,8 @@ package io.hekatekey.interop;
 
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.ws.rs.ForbiddenException;
+import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.Response;
 import org.keycloak.OAuth2Constants;
 import org.keycloak.admin.client.CreatedResponseUtil;
@@ -376,6 +378,9 @@ public final class JavaAdminClientCheck {
                 UserRepresentation after = ur.toRepresentation();
                 require("Ada".equals(after.getFirstName()), "expected updated firstName=Ada");
                 require("Byron".equals(after.getLastName()), "expected updated lastName=Byron");
+                Map<String, List<String>> attrs = after.getAttributes();
+                require(attrs != null && List.of("platform").equals(attrs.get("department")),
+                        "expected attributes.department=[platform], got: " + attrs);
             });
 
             step("users().get(id).resetPassword(CredentialRepresentation) & credentials()", () -> {
@@ -587,6 +592,28 @@ public final class JavaAdminClientCheck {
             });
 
             // 12. Service-account client_credentials auth on non-master realm
+            //     First verify 403 Forbidden BEFORE granting realm-management/realm-admin,
+            //     then grant the role and verify read access succeeds.
+            step("KeycloakBuilder client_credentials denied (403) before realm-admin grant", () -> {
+                try (Keycloak svcKc = KeycloakBuilder.builder()
+                        .serverUrl(baseUrl)
+                        .realm(realmName)
+                        .grantType(OAuth2Constants.CLIENT_CREDENTIALS)
+                        .clientId(clientId)
+                        .clientSecret(clientSecret)
+                        .build()) {
+                    boolean denied403 = false;
+                    try {
+                        svcKc.realm(realmName).users().search("alice");
+                    } catch (ForbiddenException ex) {
+                        denied403 = true;
+                    } catch (WebApplicationException ex) {
+                        denied403 = ex.getResponse() != null && ex.getResponse().getStatus() == 403;
+                    }
+                    require(denied403, "expected 403 Forbidden before granting realm-management/realm-admin");
+                }
+            });
+
             step("KeycloakBuilder client_credentials on non-master realm (realm-management/realm-admin)", () -> {
                 List<ClientRepresentation> rmClients = realm.clients().findByClientId("realm-management");
                 require(rmClients != null && !rmClients.isEmpty(), "expected realm-management client");
@@ -609,6 +636,7 @@ public final class JavaAdminClientCheck {
 
             // 13. Cleanup / Teardown
             step("users().get(id).logout() & remove()", () -> {
+                require(userId[0] != null, "user was not created");
                 UserResource ur = realm.users().get(userId[0]);
                 ur.logout();
                 ur.remove();
@@ -643,19 +671,32 @@ public final class JavaAdminClientCheck {
         return failed == 0 ? 0 : 1;
     }
 
+    private static String envOrArg(String envName, String[] args, int idx) {
+        String env = System.getenv(envName);
+        if (env != null && !env.isEmpty()) {
+            return env;
+        }
+        return (args.length > idx && !args[idx].isEmpty()) ? args[idx] : null;
+    }
+
     public static void main(String[] args) throws Exception {
-        if (args.length < 3) {
-            System.err.println("Usage: JavaAdminClientCheck <baseUrl> <username> <password> [realmName] [reportPath]");
+        String baseUrl = envOrArg("HEKATEKEY_BASE_URL", args, 0);
+        String username = envOrArg("HEKATEKEY_ADMIN_USERNAME", args, 1);
+        String password = envOrArg("HEKATEKEY_ADMIN_PASSWORD", args, 2);
+        String realmArg = envOrArg("HEKATEKEY_REALM", args, 3);
+        String reportArg = envOrArg("HEKATEKEY_REPORT_PATH", args, 4);
+
+        if (baseUrl == null || username == null || password == null) {
+            System.err.println(
+                    "Provide HEKATEKEY_BASE_URL, HEKATEKEY_ADMIN_USERNAME, HEKATEKEY_ADMIN_PASSWORD "
+                            + "(or pass <baseUrl> <username> <password> [realmName] [reportPath])");
             System.exit(2);
         }
-        String baseUrl = args[0];
-        String username = args[1];
-        String password = args[2];
-        String realmName = (args.length >= 4 && !args[3].isBlank())
-                ? args[3]
+        String realmName = (realmArg != null && !realmArg.isBlank())
+                ? realmArg
                 : "java-" + randomHex(4);
-        Path reportPath = (args.length >= 5 && !args[4].isBlank())
-                ? Path.of(args[4])
+        Path reportPath = (reportArg != null && !reportArg.isBlank())
+                ? Path.of(reportArg)
                 : null;
 
         int exit = new JavaAdminClientCheck().execute(baseUrl, username, password, realmName, reportPath);

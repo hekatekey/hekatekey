@@ -5,17 +5,20 @@ Exercises the official Maven Central artifact `org.keycloak:keycloak-admin-clien
 backend workflows, `Location` header parsing (`CreatedResponseUtil.getCreatedId`),
 and strict Jackson deserialization (`DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES=true`).
 
-## Coverage (31 checks)
+## Coverage (32 checks)
 
-- **Authentication**: `KeycloakBuilder` password grant on `master`/`admin-cli` and
-  `OAuth2Constants.CLIENT_CREDENTIALS` on a non-`master` realm via `realm-management`/`realm-admin`.
+- **Authentication**: `KeycloakBuilder` password grant on `master`/`admin-cli`,
+  plus `OAuth2Constants.CLIENT_CREDENTIALS` on a non-`master` realm (verified
+  denied `403` before `realm-management`/`realm-admin` is granted, and allowed
+  after).
 - **Server Info & Realms**: `serverInfo().getInfo()`, `realms().findAll()`, `create`,
   `toRepresentation`, `update`, `keys().getKeyMetadata()`, `getEvents()`, `getAdminEvents()`.
 - **Clients & Mappers**: `clients().create`, `findByClientId`, `get`, `getSecret`,
   client roles CRUD, `getServiceAccountUser`, `getProtocolMappers().createMapper/getMappers`.
 - **Client Scopes, Realm Roles & Groups**: CRUD, `group(id).members()`.
-- **Users & Brute Force**: `create`, `search`, `count`, `get`, `update`, `resetPassword`,
-  `credentials`, `roles().realmLevel()` (`add`/`listAll`/`remove`), `joinGroup`/`groups`/`leaveGroup`,
+- **Users & Brute Force**: `create`, `search`, `count`, `get`, `update` (including
+  `attributes.department` persistence), `resetPassword`, `credentials`,
+  `roles().realmLevel()` (`add`/`listAll`/`remove`), `joinGroup`/`groups`/`leaveGroup`,
   `attackDetection().bruteForceUserStatus`, `getUserSessions`, `logout`, `remove`.
 - **Identity Providers, Organizations & Auth Flows**: OIDC IdP CRUD, Organizations CRUD,
   `flows().getFlows()`, `flows().getExecutions("browser")`.

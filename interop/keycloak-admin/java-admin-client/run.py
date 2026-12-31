@@ -10,8 +10,9 @@ Usage:
   interop/keycloak-admin/java-admin-client/run.py \\
       --base-url http://127.0.0.1:8080 --username ops@example.com --password '...'
 
-For PostgreSQL, the database URL must allow CREATE DATABASE. For DynamoDB,
-the script uses a unique scratch table (prefix kcj_) and --create-table.
+Credentials are passed to the Java process via environment variables
+(HEKATEKEY_BASE_URL, HEKATEKEY_ADMIN_USERNAME, HEKATEKEY_ADMIN_PASSWORD,
+HEKATEKEY_REALM, HEKATEKEY_REPORT_PATH) rather than command-line arguments.
 Gradle build output is written into a temporary directory so the working tree
 stays clean.
 """
@@ -33,7 +34,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 OPERATOR_EMAIL = "ops@example.com"
-OPERATOR_PASSWORD = "operator-password-" + secrets.token_hex(6)
+OPERATOR_PASSWORD = "operator password " + secrets.token_hex(6)
 PASSPHRASE = "passphrase-" + secrets.token_hex(12)
 
 
@@ -88,9 +89,15 @@ def drop_database(admin_url: str, db_url: str, db_name: str) -> None:
         )
 
 
+def print_log_tail(log_path: Path, lines: int = 40) -> None:
+    if log_path.exists():
+        print("=== HekateKey serve.log tail ===", file=sys.stderr)
+        print("\n".join(log_path.read_text(errors="replace").splitlines()[-lines:]), file=sys.stderr)
+
+
 def start_hekatekey(
-    binary: str, workdir: Path, db_url: str, port: int
-) -> subprocess.Popen:
+    binary: Path, workdir: Path, db_url: str, port: int
+) -> tuple[subprocess.Popen, Path]:
     base = f"http://127.0.0.1:{port}"
     (workdir / "passphrase").write_text(PASSPHRASE + "\n")
     (workdir / "password").write_text(OPERATOR_PASSWORD + "\n")
@@ -102,42 +109,45 @@ def start_hekatekey(
         f'[settings]\nissuer = "{base}"\n'
         "keycloakAdmin = { passwordGrant = true }\n"
     )
-    init_cmd = [binary, "init", "--seed", "seed.toml"]
+    init_cmd = [str(binary), "init", "--seed", "seed.toml"]
     if is_dynamodb(db_url):
         init_cmd.append("--create-table")
     init = run(init_cmd, cwd=workdir)
     if init.returncode:
         sys.exit(f"hekatekey init failed: {init.stdout[-400:]}{init.stderr[-500:]}")
 
-    log = (workdir / "serve.log").open("wb")
+    log_path = workdir / "serve.log"
     env = {"PATH": os.environ.get("PATH", "")}
     if is_dynamodb(db_url):
         env.update(
             {k: v for k, v in os.environ.items() if k.startswith("AWS_")}
         )
-    proc = subprocess.Popen(
-        [
-            binary,
-            "serve",
-            "--bind",
-            f"127.0.0.1:{port}",
-            "--unseal-passphrase-file",
-            "passphrase",
-        ],
-        cwd=workdir,
-        stdout=log,
-        stderr=subprocess.STDOUT,
-        env=env,
-    )
+    with log_path.open("wb") as log_f:
+        proc = subprocess.Popen(
+            [
+                str(binary),
+                "serve",
+                "--bind",
+                f"127.0.0.1:{port}",
+                "--unseal-passphrase-file",
+                "passphrase",
+            ],
+            cwd=workdir,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            env=env,
+        )
     for _ in range(150):
         try:
-            with urllib.request.urlopen(f"{base}/healthz", timeout=1) as r:
+            with urllib.request.urlopen(f"{base}/readyz", timeout=1) as r:
                 if r.status == 200:
-                    return proc
+                    return proc, log_path
         except Exception:  # noqa: BLE001
             time.sleep(0.1)
     proc.kill()
-    sys.exit(f"hekatekey did not start; see {workdir / 'serve.log'}")
+    proc.wait(timeout=5)
+    print_log_tail(log_path)
+    sys.exit("hekatekey did not become ready on /readyz")
 
 
 def run_gradle(
@@ -158,19 +168,17 @@ def run_gradle(
             proj,
             ignore=shutil.ignore_patterns(".gradle", "build", "__pycache__"),
         )
-        args_list = [base_url, username, password, realm]
+        env = os.environ.copy()
+        env["HEKATEKEY_BASE_URL"] = base_url
+        env["HEKATEKEY_ADMIN_USERNAME"] = username
+        env["HEKATEKEY_ADMIN_PASSWORD"] = password
+        env["HEKATEKEY_REALM"] = realm
         if report:
-            args_list.append(str(Path(report).resolve()))
-        cli_args = " ".join(args_list)
-        cmd = [
-            gradle,
-            "--no-daemon",
-            "--console=plain",
-            "-q",
-            "run",
-            f"--args={cli_args}",
-        ]
-        res = subprocess.run(cmd, cwd=proj)
+            env["HEKATEKEY_REPORT_PATH"] = str(Path(report).resolve())
+        else:
+            env.pop("HEKATEKEY_REPORT_PATH", None)
+        cmd = [gradle, "--no-daemon", "--console=plain", "-q", "run"]
+        res = subprocess.run(cmd, cwd=proj, env=env)
         return res.returncode
     finally:
         shutil.rmtree(stage, ignore_errors=True)
@@ -185,12 +193,14 @@ def main() -> int:
     ap.add_argument("--binary", default="target/debug/hekatekey")
     ap.add_argument("--base-url", help="Use an already-running server URL")
     ap.add_argument("--username", default=OPERATOR_EMAIL)
-    ap.add_argument("--password", default=OPERATOR_PASSWORD)
+    ap.add_argument("--password", default=None)
     ap.add_argument("--realm", default=f"java-{secrets.token_hex(4)}")
     ap.add_argument("--report", help="Optional path to write JSON report")
     args = ap.parse_args()
 
     if args.base_url:
+        if not args.password:
+            sys.exit("--password is required when using --base-url")
         return run_gradle(
             args.base_url, args.username, args.password, args.realm, args.report
         )
@@ -198,20 +208,28 @@ def main() -> int:
     if not args.database_url:
         sys.exit("either --database-url or --base-url is required")
 
-    binary = str(Path(args.binary).resolve())
+    binary = Path(args.binary).resolve()
+    if not binary.exists():
+        sys.exit(f"hekatekey binary not found: {binary}")
+
     workdir = Path(tempfile.mkdtemp(prefix="kc-java-admin-srv-"))
     db_url, db_name = scratch_database_url(args.database_url)
     if not is_dynamodb(db_url):
         psql(args.database_url, f"CREATE DATABASE {db_name}")
 
-    proc = None
+    proc: subprocess.Popen | None = None
+    log_path: Path | None = None
+    rc = 1
     try:
         port = free_port()
-        proc = start_hekatekey(binary, workdir, db_url, port)
+        proc, log_path = start_hekatekey(binary, workdir, db_url, port)
         base_url = f"http://127.0.0.1:{port}"
-        return run_gradle(
+        rc = run_gradle(
             base_url, OPERATOR_EMAIL, OPERATOR_PASSWORD, args.realm, args.report
         )
+        if rc != 0 and log_path is not None:
+            print_log_tail(log_path)
+        return rc
     finally:
         if proc is not None:
             proc.terminate()
@@ -219,6 +237,7 @@ def main() -> int:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                proc.wait(timeout=5)
         drop_database(args.database_url, db_url, db_name)
         shutil.rmtree(workdir, ignore_errors=True)
 
