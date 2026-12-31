@@ -7,7 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [Unreleased]
+## [0.6.0](https://github.com/hekatekey/hekatekey/compare/v0.5.0...v0.6.0) - 2026-12-31
+
+### Added
+- **Hosted Account Console Web UI (`/realms/{realm}/account`)**: Full server-rendered self-service console under strict `script-src 'none'` CSP with `en` and `pt-BR` localization covering Personal info, Signing in (password change, TOTP enrollment/disable, passkey management), Device activity (active session listing and revocation), Linked accounts (federated identity links), and `/content.json`, hardened with canonical `return_to` allowlisting, `referrer_uri` validation, mandatory MFA / required-action login gating, and fail-closed credential checks ([#501](https://github.com/hekatekey/hekatekey/pull/501)).
+- **Pure-Rust Inline SVG TOTP QR Codes, Social Provider Icons, Detailed `passwordPolicy` Feedback, and Two-Step Identifier-First Login**: Zero-unsafe ISO/IEC 18004 QR SVG encoder rendered inline in `CONFIGURE_TOTP` and Account Console `/signing-in`, inline SVG icons for all 16 social/OIDC/SAML providers, conditional Register / Forgot password / Passkey links on `/login`, validated "Back to application" links on `error.html`, multi-violation localized (`en` / `pt-BR`) `passwordPolicy` feedback across all password flows, and two-step `auth-username-form` / `auth-password-form` identifier-first login with organization domain SSO routing ([#504](https://github.com/hekatekey/hekatekey/pull/504)).
+- **Expanded Black-Box Security & PQC Probe (`interop/security-probe/probe.py`)**: Expanded from 232 to 281 automated black-box checks covering strict `PQC-Only` enforcement, Step-Up `acr.loa.map`, RP-initiated logout `POST`, social/OIDC broker presets, realm switches and attribute bounds, and SAML hardening ([#503](https://github.com/hekatekey/hekatekey/pull/503)).
+
+### Fixed
+- **Google Cloud Firestore Native Concurrency, Ordering, and ~10x Performance Improvement**: Fixed `Bson::Binary` UUID ordering in `plan::order`, added retriable handling for concurrent SAML/signing-key/installation state transitions, added exponential jittered backoff to write/backfill retry loops, eliminated transaction lock leaks and AB-BA lock-order deadlocks via canonical `BTreeMap` ordering and guaranteed rollback on error, added `scanned_catalog_rev` phantom-write detection, and implemented lock-free optimistic commits (`Precondition::UpdateTime` / `Exists(false)` + atomic `FieldTransform::Increment(1)`), cutting the 212-test Firestore Native contract suite from ~437s to 46.66s ([#505](https://github.com/hekatekey/hekatekey/pull/505)).
+- **Bounded User & Group Attributes and SAML Persistent NameID Target Validation**: Enforced attribute count, key/value byte length, and 64 KiB total size ceilings across `POST/PUT /users`, `POST/PUT /groups`, service accounts, and merged user updates, while restricting `saml.persistent.name.id.for.*` keys on users to `*` or configured SAML Service Providers and rejecting them on groups and service accounts ([#503](https://github.com/hekatekey/hekatekey/pull/503)).
 
 ## [0.5.0](https://github.com/hekatekey/hekatekey/compare/v0.4.0...v0.5.0) - 2026-12-31
 
