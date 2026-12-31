@@ -97,6 +97,11 @@ pub const KEYS: &[(&str, &str, &str)] = &[
     ("login.password", "Password", "Senha"),
     ("login.remember_me", "Remember me", "Lembrar de mim"),
     ("login.submit", "Sign in", "Entrar"),
+    (
+        "login.passkey",
+        "Sign in with a passkey",
+        "Entrar com uma chave de acesso",
+    ),
     ("login.or", "or", "ou"),
     ("login.continue_with", "Continue with", "Continuar com"),
     ("login.forgot_password", "Forgot password?", "Esqueceu a senha?"),

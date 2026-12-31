@@ -228,7 +228,6 @@ const REALM_ATTRIBUTES: Inert = &[
     ("parRequestUriLifespan", &[]),
     ("realmReusableOtpCode", &["\"false\""]),
     ("frontendUrl", EMPTY),
-    ("acr.loa.map", &["\"\"", "\"{}\""]),
     ("acr.uri.map", &["\"\"", "\"{}\""]),
     (
         "client-policies.profiles",
@@ -305,7 +304,6 @@ const ON: &[&str] = &["\"\"", "\"true\""];
 const CLIENT_ATTRIBUTES: Inert = &[
     ("access.token.signed.response.alg", EMPTY),
     ("access.token.header.type.rfc9068", ON),
-    ("acr.loa.map", &["\"\"", "\"{}\""]),
     ("acr.uri.map", &["\"\"", "\"{}\""]),
     ("minimum.acr.value", EMPTY),
     ("allow.oidc.params.in.redirect.uris", OFF),

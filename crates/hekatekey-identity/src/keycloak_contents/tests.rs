@@ -387,16 +387,17 @@ fn a_realm_that_asks_for_more_than_this_server_does_is_refused() {
         "resetPasswordAllowed": false, "editUsernameAllowed": true,
         "otpPolicyLookAheadWindow": 3, "otpPolicyPeriod": 60,
         "webAuthnPolicyPasswordlessUserVerificationRequirement": "required",
-        "sslRequired": "none", "attributes": { "acr.loa.map": "{\"gold\":2}" }
+        "sslRequired": "none", "attributes": { "acr.loa.map": "{\"gold\":2}", "acr.uri.map": "{\"gold\":\"https://example.test/gold\"}" }
     }));
     let told = told.ok().unwrap().left_out;
     assert!(!told.contains("resetPasswordAllowed"), "{told:?}");
     assert!(!told.contains("editUsernameAllowed"), "{told:?}");
+    assert!(!told.contains("attributes.acr.loa.map"), "{told:?}");
     for field in [
         "otpPolicyLookAheadWindow",
         "otpPolicyPeriod",
         "sslRequired",
-        "attributes.acr.loa.map",
+        "attributes.acr.uri.map",
     ] {
         assert!(told.contains(field), "{field}: {told:?}");
     }

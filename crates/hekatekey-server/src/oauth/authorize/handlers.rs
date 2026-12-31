@@ -83,6 +83,7 @@ pub(super) async fn start(
         left,
         cookies: Vec::new(),
         in_browser: true,
+        pending_step_up: None,
     };
     let step = match advance(state, headers, client_ctx, &mut flow).await {
         Ok(step) => step,
@@ -104,10 +105,17 @@ pub(super) async fn start(
         Err(e) => return e.into_response(),
     };
     let hint = matches!(step, Step::Login).then(|| take_hint(&mut flow.request));
-    let created = match interaction::create(state, &secret, flow.request.clone(), ttl).await {
+    let mut created = match interaction::create(state, &secret, flow.request.clone(), ttl).await {
         Ok(created) => created,
         Err(e) => return e.into_response(),
     };
+    if let Some((org_id, pending)) = flow.pending_step_up.take() {
+        created.state.organization_id = Some(org_id);
+        created.state.pending_second_factor = Some(pending);
+        if let Err(e) = interaction::save(state, &created).await {
+            return e.into_response();
+        }
+    }
     let mut cookies = std::mem::take(&mut flow.cookies);
     cookies.extend(binding_cookie);
 
@@ -402,6 +410,7 @@ pub(crate) async fn flow_for(
         left,
         cookies: Vec::new(),
         in_browser,
+        pending_step_up: None,
     })
 }
 
