@@ -150,7 +150,7 @@ lambda_http = { version = "1", default-features = false, features = ["apigw_http
 # crates write; `bson` 3 does not.
 mongodb = { version = "3.11", default-features = false, features = ["bson-3", "compat-3-3-0", "dns-resolver", "rustls-tls"] }
 # Native Firestore storage (gRPC + Application Default Credentials).
-firestore = "0.70.1"
+firestore = { version = "0.70.1", default-features = false, features = ["tls-webpki-roots", "auth-default-crypto"] }
 bson = { version = "3.1", features = ["serde", "uuid-1", "chrono-0_4", "serde_json-1"] }
 # Tests: certificates for the fetcher's local HTTPS server and for mTLS.
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
