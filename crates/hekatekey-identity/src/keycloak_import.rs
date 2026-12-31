@@ -275,6 +275,7 @@ pub struct RealmExport {
     pub registration_email_as_username: Option<bool>,
     pub verify_email: Option<bool>,
     pub reset_password_allowed: Option<bool>,
+    pub edit_username_allowed: Option<bool>,
     pub login_with_email_allowed: Option<bool>,
     pub duplicate_emails_allowed: Option<bool>,
     pub password_policy: Option<String>,
@@ -566,6 +567,8 @@ pub struct OrganizationSettingsPatch {
     pub verify_email: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset_password_allowed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edit_username_allowed: Option<bool>,
 }
 
 /// Settings that are deployment-wide in Hekatekey (`GlobalSettings`). The
@@ -1318,6 +1321,7 @@ fn plan_settings(
     org.registration_email_as_username = export.registration_email_as_username;
     org.verify_email = export.verify_email;
     org.reset_password_allowed = export.reset_password_allowed;
+    org.edit_username_allowed = export.edit_username_allowed;
     if let Some(allowed) = export.registration_allowed {
         global.signup = Some(if allowed { "open" } else { "invite-only" }.to_string());
     }

@@ -384,13 +384,15 @@ fn a_realm_that_asks_for_more_than_this_server_does_is_refused() {
         assert!(!format!("{refused:?}").contains("hidden"), "{refused:?}");
     }
     let told = read_body(json!({
-        "resetPasswordAllowed": false, "otpPolicyLookAheadWindow": 3, "otpPolicyPeriod": 60,
+        "resetPasswordAllowed": false, "editUsernameAllowed": true,
+        "otpPolicyLookAheadWindow": 3, "otpPolicyPeriod": 60,
         "webAuthnPolicyPasswordlessUserVerificationRequirement": "required",
         "sslRequired": "none", "attributes": { "acr.loa.map": "{\"gold\":2}" }
     }));
     let told = told.ok().unwrap().left_out;
+    assert!(!told.contains("resetPasswordAllowed"), "{told:?}");
+    assert!(!told.contains("editUsernameAllowed"), "{told:?}");
     for field in [
-        "resetPasswordAllowed",
         "otpPolicyLookAheadWindow",
         "otpPolicyPeriod",
         "sslRequired",

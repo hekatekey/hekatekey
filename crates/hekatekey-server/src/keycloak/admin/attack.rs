@@ -66,6 +66,34 @@ async fn clear(state: &HekatekeyState, admin: &Admin, org_id: Uuid, user_id: Uui
     Ok(())
 }
 
+/// Clear any active brute-force lockout or failure count for `user_id` in
+/// `org_id` when re-enabled via `PUT /users/{id}` (`enabled: true`). Returns
+/// `true` when any failure or lockout state existed and was cleared.
+pub(super) async fn clear_on_enable(
+    state: &HekatekeyState,
+    admin: &Admin,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> KcResult<bool> {
+    let has_state = |s: &hekatekey_identity::lockout::LockoutState| {
+        s.failed_attempts > 0
+            || s.second_factor_failures > 0
+            || s.temporary_lockouts > 0
+            || s.locked_until.is_some()
+            || s.permanent
+    };
+    let lockouts = &state.hardening.lockouts;
+    let own = LockoutKey::organization(user_id, org_id);
+    let mut had_state = has_state(&lockouts.get_lockout_state(own).await?);
+    lockouts.clear(own, Cleared::Everything).await?;
+    if admin.operator || !is_shared_account(state, user_id).await? {
+        let deployment = LockoutKey::deployment(user_id);
+        had_state |= has_state(&lockouts.get_lockout_state(deployment).await?);
+        lockouts.clear(deployment, Cleared::Everything).await?;
+    }
+    Ok(had_state)
+}
+
 /// `GET .../brute-force/users/{id}`.
 pub(super) async fn user_status(
     State(state): State<HekatekeyState>,

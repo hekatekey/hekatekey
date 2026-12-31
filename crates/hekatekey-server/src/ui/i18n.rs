@@ -387,10 +387,13 @@ pub const KEYS: &[(&str, &str, &str)] = &[
         "O diretório da sua organização não aceita esta senha.",
     ),
     ("action.UPDATE_PROFILE.heading", "Update account information", "Atualizar informações da conta"),
+    ("action.username", "Username", "Nome de usuário"),
     ("action.first_name", "First name", "Nome"),
     ("action.last_name", "Last name", "Sobrenome"),
     ("action.email", "Email", "E-mail"),
     ("action.error.email", "Enter a valid email address.", "Digite um e-mail válido."),
+    ("action.error.username", "This username cannot be used.", "Este nome de usuário não pode ser usado."),
+    ("action.error.username_taken", "This username is already taken.", "Este nome de usuário já está em uso."),
     ("action.error.profile", "These details could not be saved.", "Não foi possível salvar estes dados."),
     ("action.UPDATE_EMAIL.heading", "Update your email", "Atualizar seu e-mail"),
     (
