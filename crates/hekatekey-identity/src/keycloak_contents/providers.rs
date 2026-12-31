@@ -191,6 +191,7 @@ impl Reader<'_> {
             for message in found.left_out {
                 self.left_out(format!("{subject}: {message}"));
             }
+            self.providers.insert(alias.to_lowercase());
             self.contents.identity_providers.push(NewProvider {
                 alias: alias.to_string(),
                 representation: body.clone(),

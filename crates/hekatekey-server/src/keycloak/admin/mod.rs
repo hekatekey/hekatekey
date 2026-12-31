@@ -105,6 +105,11 @@ pub const ADMIN_SCOPE: &str = "realm-admin";
 /// The platform's realm.
 pub const MASTER_REALM: &str = "master";
 
+/// Deterministic organization ID backing the `master` platform realm.
+/// Provisioned lazily on first operator access to `/admin/realms/master/...`
+/// and never exposed to non-operators.
+pub(crate) const MASTER_ORG_ID: Uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_6d61_7374_6572);
+
 /// The Keycloak version this API answers like, in `/admin/serverinfo`
 /// (tools pick request shapes by it).
 pub const COMPATIBLE_VERSION: &str = "26.0.0";
@@ -1062,13 +1067,50 @@ pub(crate) struct Realm {
 
 /// The realm name of an organization.
 pub(crate) fn realm_name(org_id: Uuid, slug: Option<String>) -> String {
+    if org_id == MASTER_ORG_ID {
+        return MASTER_REALM.to_string();
+    }
     slug.unwrap_or_else(|| org_id.to_string())
 }
 
-/// The organization a realm name names, if any.
+/// Ensure the backing organization for the `master` realm exists and return
+/// its [`Realm`] handle. Only called after verifying `admin.operator`.
+pub(crate) async fn ensure_master_realm(state: &HekatekeyState) -> KcResult<Realm> {
+    if state
+        .keycloak()
+        .realm(MASTER_ORG_ID)
+        .await
+        .map_err(db("checking the master realm"))?
+        .is_none()
+    {
+        match state
+            .orgs
+            .create_organization_with_id(MASTER_ORG_ID, "Hekatekey")
+            .await
+        {
+            Ok(_) => {}
+            Err(e) if e.status_code() == 409 => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(Realm {
+        org_id: MASTER_ORG_ID,
+        name: MASTER_REALM.to_string(),
+    })
+}
+
+/// The organization a realm name names, if any. Never resolves `master` or
+/// `MASTER_ORG_ID`: callers must go through [`Admin::realm`], which enforces
+/// platform-operator access for `master`.
 pub(crate) async fn find_realm(state: &HekatekeyState, name: &str) -> KcResult<Option<Realm>> {
+    if name.eq_ignore_ascii_case(MASTER_REALM) {
+        return Ok(None);
+    }
     let oidc = &state.storage.oidc;
     if let Some((org_id, slug)) = oidc.organization_by_slug(name).await? {
+        if org_id == MASTER_ORG_ID {
+            return Ok(None);
+        }
         let realm = Realm { org_id, name: slug };
         // Realm names are told apart by case, as in Keycloak.
         return Ok(Some(realm).filter(|realm| realm.name == name));
@@ -1076,6 +1118,9 @@ pub(crate) async fn find_realm(state: &HekatekeyState, name: &str) -> KcResult<O
     let Ok(org_id) = Uuid::parse_str(name) else {
         return Ok(None);
     };
+    if org_id == MASTER_ORG_ID {
+        return Ok(None);
+    }
     let exists = state
         .keycloak()
         .realm(org_id)
@@ -1095,6 +1140,9 @@ impl Admin {
     /// Whether the caller may do this in `org_id`: `Ok(true)` yes, `Ok(false)`
     /// it is the caller's organization but they may not, `Err` not theirs.
     fn manages(&self, org_id: Uuid) -> Result<bool, ()> {
+        if org_id == MASTER_ORG_ID {
+            return if self.operator { Ok(true) } else { Err(()) };
+        }
         if self.operator {
             return Ok(true);
         }
@@ -1106,7 +1154,14 @@ impl Admin {
 
     /// The realm `name`, if the caller may do this there (404 when it is not
     /// theirs or does not exist, 403 when it is theirs but they may not).
+    /// `master` is resolved exclusively for platform operators.
     pub async fn realm(&self, state: &HekatekeyState, name: &str) -> KcResult<Realm> {
+        if name == MASTER_REALM {
+            if !self.operator {
+                return Err(realm_not_found());
+            }
+            return ensure_master_realm(state).await;
+        }
         let realm = find_realm(state, name).await?.ok_or_else(realm_not_found)?;
         match self.manages(realm.org_id) {
             Ok(true) => Ok(realm),

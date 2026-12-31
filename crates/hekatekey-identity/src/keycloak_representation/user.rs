@@ -3,6 +3,7 @@
 use serde_json::{Map, Value};
 
 use super::Refusal;
+use crate::keycloak_import::{password_hash_from_keycloak, CredentialExport};
 use crate::org_store::usable_email;
 use crate::required_actions::{RealmActions, RequiredAction};
 
@@ -13,8 +14,43 @@ pub struct Password {
     pub temporary: bool,
 }
 
-/// The password among a representation's `credentials`.
+/// A password credential on user creation: either a plaintext value or a
+/// ready-made Keycloak hash (`secretData` / `credentialData`) converted to PHC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PasswordSecret {
+    Plain(String),
+    Hashed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PasswordCredential {
+    pub secret: PasswordSecret,
+    /// To be changed at the next sign-in.
+    pub temporary: bool,
+}
+
+/// The password among a representation's `credentials` (plaintext only).
 pub fn password(body: &Map<String, Value>) -> Result<Option<Password>, Refusal> {
+    match password_credential(body)? {
+        None => Ok(None),
+        Some(PasswordCredential {
+            secret: PasswordSecret::Plain(value),
+            temporary,
+        }) => Ok(Some(Password { value, temporary })),
+        Some(PasswordCredential {
+            secret: PasswordSecret::Hashed(_),
+            ..
+        }) => Err(Refusal::unsupported(
+            "pre-hashed passwords are only supported when creating a user",
+        )),
+    }
+}
+
+/// The password credential among a representation's `credentials`, accepting
+/// either plaintext `value` or Keycloak's `secretData`/`credentialData` hashes.
+pub fn password_credential(
+    body: &Map<String, Value>,
+) -> Result<Option<PasswordCredential>, Refusal> {
     let Some(credentials) = body.get("credentials").and_then(Value::as_array) else {
         return Ok(None);
     };
@@ -28,11 +64,43 @@ pub fn password(body: &Map<String, Value>) -> Result<Option<Password>, Refusal> 
                 "credentials of type {kind:?} are not supported: only password"
             )));
         }
-        if let Some(value) = credential.get("value").and_then(Value::as_str) {
-            let temporary = credential.get("temporary").and_then(Value::as_bool);
-            return Ok(Some(Password {
-                value: value.to_string(),
-                temporary: temporary == Some(true),
+        let temporary = credential
+            .get("temporary")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if let Some(value) = credential
+            .get("value")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+        {
+            return Ok(Some(PasswordCredential {
+                secret: PasswordSecret::Plain(value.to_string()),
+                temporary,
+            }));
+        }
+        let secret_data = credential
+            .get("secretData")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let credential_data = credential
+            .get("credentialData")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if secret_data.is_some() || credential_data.is_some() {
+            let export = CredentialExport {
+                kind: "password".to_string(),
+                secret_data,
+                credential_data,
+                priority: None,
+                temporary: Some(temporary),
+            };
+            let hash = password_hash_from_keycloak(&export)
+                .map_err(|_| Refusal::invalid("invalid or unsupported password hash credential"))?;
+            return Ok(Some(PasswordCredential {
+                secret: PasswordSecret::Hashed(hash),
+                temporary,
             }));
         }
     }

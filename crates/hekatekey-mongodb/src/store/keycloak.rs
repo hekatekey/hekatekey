@@ -3294,6 +3294,64 @@ impl KeycloakStore for MongoKeycloakStore {
         })
     }
 
+    #[tracing::instrument(skip(self), fields(%org_id, %group_id, ?parent_group_id))]
+    async fn move_group(
+        &self,
+        org_id: Uuid,
+        group_id: Uuid,
+        parent_group_id: Option<Uuid>,
+    ) -> Result<(), Error> {
+        transaction!(&self.db, |tx| {
+            let docs = tx.list(GROUPS, doc! { "org_id": uuid(org_id) }).await?;
+            let mut parents = HashMap::with_capacity(docs.len());
+            let mut has_scim_rev = false;
+            for doc in &docs {
+                let id = doc.uuid("_id")?;
+                if id == group_id {
+                    has_scim_rev = doc.get("scim_revision").is_some();
+                }
+                parents.insert(id, doc.opt_uuid("parent_group_id")?);
+            }
+            if !parents.contains_key(&group_id) {
+                return Err(Error::not_found("Group", group_id.to_string()).into());
+            }
+            if let Some(parent) = parent_group_id {
+                if !parents.contains_key(&parent) {
+                    return Err(Error::not_found("Group", parent.to_string()).into());
+                }
+                let mut cursor = Some(parent);
+                let mut steps = 0usize;
+                while let Some(id) = cursor {
+                    if id == group_id {
+                        return Err(Error::bad_request(
+                            "a group cannot be moved under itself or one of its sub-groups",
+                        )
+                        .into());
+                    }
+                    steps += 1;
+                    if steps > parents.len() {
+                        break;
+                    }
+                    cursor = parents.get(&id).copied().flatten();
+                }
+            }
+            authorization_changed(tx, org_id).await?;
+            let update = if has_scim_rev {
+                doc! {
+                    "$set": {
+                        "parent_group_id": parent_group_id.map(uuid),
+                        "scim_updated_at": micros(now()),
+                    },
+                    "$inc": { "scim_revision": 1_i64 },
+                }
+            } else {
+                doc! { "$set": { "parent_group_id": parent_group_id.map(uuid) } }
+            };
+            tx.update(GROUPS, uuid(group_id), update).await?;
+            Ok(())
+        })
+    }
+
     #[tracing::instrument(skip(self), fields(%org_id))]
     async fn group_attributes(&self, org_id: Uuid) -> Result<HashMap<Uuid, Value>, Error> {
         let (live, docs) = try_join(
@@ -3346,6 +3404,63 @@ impl KeycloakStore for MongoKeycloakStore {
                 doc! { "$set": { "attributes": &encoded } },
             )
             .await?;
+            Ok(())
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn group_descriptions(&self, org_id: Uuid) -> Result<HashMap<Uuid, String>, Error> {
+        let (live, docs) = try_join(
+            self.org_is_live(org_id),
+            self.db.list_projected(
+                GROUPS,
+                doc! { "org_id": uuid(org_id) },
+                doc! { "_id": 1, "description": 1 },
+            ),
+        )
+        .await?;
+        if !live {
+            return Ok(HashMap::new());
+        }
+        let mut out = HashMap::new();
+        for doc in &docs {
+            if let Some(description) = doc.opt_text("description")? {
+                if !description.is_empty() {
+                    out.insert(doc.uuid("_id")?, description);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    #[tracing::instrument(skip(self, description), fields(%org_id, %group_id))]
+    async fn set_group_description(
+        &self,
+        org_id: Uuid,
+        group_id: Uuid,
+        description: Option<&str>,
+    ) -> Result<(), Error> {
+        let description = description.filter(|d| !d.is_empty());
+        transaction!(&self.db, |tx| {
+            if tx
+                .find(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
+                .await?
+                .is_none()
+                || tx
+                    .find(
+                        GROUPS,
+                        doc! { "_id": uuid(group_id), "org_id": uuid(org_id) },
+                    )
+                    .await?
+                    .is_none()
+            {
+                return Ok(());
+            }
+            let update = match description {
+                Some(text) => doc! { "$set": { "description": text } },
+                None => doc! { "$unset": { "description": "" } },
+            };
+            tx.update(GROUPS, uuid(group_id), update).await?;
             Ok(())
         })
     }

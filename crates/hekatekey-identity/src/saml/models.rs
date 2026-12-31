@@ -291,6 +291,17 @@ pub enum AssertionAttributes {
     None,
 }
 
+/// A Keycloak SAML protocol mapper attached to a SAML Service Provider client.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SamlProtocolMapper {
+    pub id: Uuid,
+    pub name: String,
+    pub protocol_mapper: String,
+    #[serde(default)]
+    pub config: BTreeMap<String, String>,
+}
+
 /// How a Service Provider is served beyond its URLs and certificate. The
 /// default is a client registered with the native API.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -335,6 +346,9 @@ pub struct SamlClientSettings {
     pub idp_initiated_url_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idp_initiated_relay_state: Option<String>,
+    /// SAML protocol mappers configured on this client.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub protocol_mappers: Vec<SamlProtocolMapper>,
 }
 
 impl Default for SamlClientSettings {
@@ -360,6 +374,7 @@ impl Default for SamlClientSettings {
             frontchannel_logout: true,
             idp_initiated_url_name: None,
             idp_initiated_relay_state: None,
+            protocol_mappers: Vec::new(),
         }
     }
 }

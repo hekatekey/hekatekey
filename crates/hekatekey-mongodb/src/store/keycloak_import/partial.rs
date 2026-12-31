@@ -185,6 +185,7 @@ async fn plan_partial(
         there: &there,
         hashes,
         ended: &mut replaced.ended,
+        jobs: &mut replaced.jobs,
         summary: &mut summary,
     };
     write(tx, &mut ctx).await?;
@@ -205,6 +206,7 @@ struct PartialWriteCtx<'a> {
     there: &'a There,
     hashes: &'a BTreeMap<String, String>,
     ended: &'a mut Ended,
+    jobs: &'a mut Vec<Pending>,
     summary: &'a mut ImportSummary,
 }
 
@@ -356,6 +358,32 @@ async fn write(tx: &mut Tx, ctx: &mut PartialWriteCtx<'_>) -> Result<(), TxError
                 &made.username,
                 made.user_id,
             );
+        }
+    }
+    for client in &ctx.plan.clients {
+        let written_id = clients.get(client.keycloak_client_id.as_str());
+        if let (Some(client_id), Some(exported)) = (written_id, &client.authorization) {
+            tx.part();
+            let refused_why = crate::store::authorization_services::import_in_tx(
+                tx,
+                org_id,
+                client_id,
+                exported,
+                ctx.run.dry_run,
+                ctx.jobs,
+            )
+            .await?;
+            if let Some(why) = refused_why {
+                finding(
+                    ctx.summary,
+                    Severity::Error,
+                    format!("client:{}", client.keycloak_client_id),
+                    format!(
+                        "none of its authorization settings are imported, so that no \
+                         decision is made on part of them: {why}"
+                    ),
+                );
+            }
         }
     }
     Ok(())

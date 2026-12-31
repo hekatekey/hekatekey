@@ -86,6 +86,8 @@ pub struct NewClient {
     /// `None` for the realm's default and optional scopes.
     pub scopes: Option<ScopeNames>,
     pub mappers: Vec<ProtocolMapper>,
+    /// Its `authorizationSettings`, when `authorizationServicesEnabled` is true.
+    pub authorization: Option<Value>,
 }
 
 /// A user to create.
@@ -250,6 +252,8 @@ struct Reader<'a> {
     /// Those the realm has already.
     known_roles: BTreeSet<roles::RoleKey>,
     groups: BTreeSet<String>,
+    /// Identity provider aliases (lowercase) present in the realm or being created.
+    providers: BTreeSet<String>,
 }
 
 /// Read what `body`, the representation of a new realm, holds. Its own
@@ -262,8 +266,8 @@ pub fn read(body: &Map<String, Value>, rules: Rules<'_>) -> Result<Contents, Ref
     reader.clients();
     reader.roles();
     reader.groups();
-    reader.users();
     reader.identity_providers();
+    reader.users();
     reader.role_cycles();
     reader.scope_mappings();
     if reader.refused.is_empty() {
@@ -343,6 +347,7 @@ impl<'a> Reader<'a> {
             roles: BTreeMap::new(),
             known_roles: BTreeSet::new(),
             groups: BTreeSet::new(),
+            providers: BTreeSet::new(),
         }
     }
 }
@@ -637,7 +642,13 @@ impl Reader<'_> {
     }
 
     /// The fields of a client nothing is done with.
-    fn client_fields(&mut self, subject: &str, id: &str, body: &Map<String, Value>) {
+    fn client_fields(
+        &mut self,
+        subject: &str,
+        id: &str,
+        body: &Map<String, Value>,
+        has_authorization: bool,
+    ) {
         not_supported::check(Of::Client, subject, body, &mut self.refused);
         match body.get("attributes") {
             None | Some(Value::Null) => {}
@@ -652,6 +663,9 @@ impl Reader<'_> {
             self.refused.invalid(subject, &message);
         }
         for field in keycloak_realm::client_without_effect(body) {
+            if has_authorization && field == "authorizationSettings" {
+                continue;
+            }
             self.left_out(format!("clients.{id}.{field}"));
         }
         if body.contains_key("id") {
@@ -660,7 +674,7 @@ impl Reader<'_> {
     }
 
     fn saml_client(&mut self, subject: &str, id: &str, body: &Map<String, Value>) {
-        self.client_fields(subject, id, body);
+        self.client_fields(subject, id, body, false);
         match saml_client::apply(body, None) {
             Err(message) => self.refused.invalid(subject, &without_values(&message)),
             Ok(wanted) => {
@@ -685,16 +699,26 @@ impl Reader<'_> {
     }
 
     fn client(&mut self, subject: &str, id: &str, body: &Map<String, Value>) {
-        self.client_fields(subject, id, body);
+        let mut body_copy = body.clone();
+        let authz = match client::authorization_services(&mut body_copy, false) {
+            Ok(authz) => authz,
+            Err(refusal) => {
+                self.refused.refusal(subject, &refusal);
+                return;
+            }
+        };
+        let authorization =
+            (authz.enabled == Some(true)).then(|| authz.settings.unwrap_or_else(|| json!({})));
+        self.client_fields(subject, id, &body_copy, authorization.is_some());
         if !client::is_valid_client_id(id) {
             let message = "clientId: 1 to 255 characters of letters, digits and - . _ ~ :";
             return self.refused.invalid(subject, message);
         }
-        let parts = match client::create(body, ClientParts::new(self.rules.fapi)) {
+        let parts = match client::create(&body_copy, ClientParts::new(self.rules.fapi)) {
             Ok(parts) => parts,
             Err(refusal) => return self.refused.refusal(subject, &refusal),
         };
-        let mappers = mapper::given(body).unwrap_or_else(|refusal| {
+        let mappers = mapper::given(&body_copy).unwrap_or_else(|refusal| {
             self.refused.refusal(subject, &refusal);
             None
         });
@@ -706,14 +730,14 @@ impl Reader<'_> {
                 .invalid(subject, &without_values(&e.description));
         }
         // Kept as it is written, as at the client's own route.
-        let uris = body.get("redirectUris").and_then(Value::as_array);
+        let uris = body_copy.get("redirectUris").and_then(Value::as_array);
         let mut uris = uris.into_iter().flatten().filter_map(Value::as_str);
         if uris.any(|uri| uri.ends_with('*')) {
             let why = "a wildcard matches no redirect: they are compared exactly";
             self.left_out(format!("clients.{id}.redirectUris ({why})"));
         }
         // An export for others to read has asterisks in its place.
-        let secret = string(body, "secret").filter(|secret| !secret.is_empty());
+        let secret = string(&body_copy, "secret").filter(|secret| !secret.is_empty());
         let masked = secret.is_some_and(|secret| secret.chars().all(|c| c == '*'));
         if masked {
             self.left_out(format!("clients.{id}.secret (masked: a new one is made)"));
@@ -721,10 +745,10 @@ impl Reader<'_> {
         let lists = ["defaultClientScopes", "optionalClientScopes"];
         let scopes = lists
             .iter()
-            .any(|field| body.get(*field).is_some_and(Value::is_array));
+            .any(|field| body_copy.get(*field).is_some_and(Value::is_array));
         let scopes = scopes.then(|| {
             let kept = lists.map(|field| {
-                let names = self.names(subject, body, field).into_iter();
+                let names = self.names(subject, &body_copy, field).into_iter();
                 let (kept, unknown): (Vec<String>, Vec<String>) =
                     names.partition(|name| self.scopes.contains_key(name));
                 // As Keycloak, which logs it.
@@ -745,12 +769,13 @@ impl Reader<'_> {
         self.contents.clients.push(NewClient {
             client_id: id.to_string(),
             parts,
-            enabled: flag(body, "enabled") != Some(false),
+            enabled: flag(&body_copy, "enabled") != Some(false),
             secret: secret
                 .filter(|_| !masked)
                 .map(|secret| Zeroizing::new(secret.to_string())),
             scopes,
             mappers: mappers.unwrap_or_default(),
+            authorization,
         });
     }
 }

@@ -61,12 +61,6 @@ const NOT_SUPPORTED: &[(Of, &str, Asks, &str)] = &[
         "mappers of an identity provider",
     ),
     (
-        Of::User,
-        "federatedIdentities",
-        holds,
-        "links to identity providers",
-    ),
-    (
         Of::Provider,
         "postBrokerLoginFlowAlias",
         holds,
@@ -77,32 +71,6 @@ const NOT_SUPPORTED: &[(Of, &str, Asks, &str)] = &[
         "organizationLinks",
         holds,
         "Keycloak organizations",
-    ),
-    // Required actions.
-    (
-        Of::User,
-        "requiredActions",
-        holds,
-        "required actions of a user",
-    ),
-    (
-        Of::Credential,
-        "temporary",
-        holds,
-        "a password to change at the first sign-in",
-    ),
-    // Authorization Services.
-    (
-        Of::Client,
-        "authorizationServicesEnabled",
-        holds,
-        "Authorization Services",
-    ),
-    (
-        Of::Client,
-        "authorizationSettings",
-        holds,
-        "Authorization Services",
     ),
     // What a realm asks of whoever signs in. Dropped, it would let more in.
     (

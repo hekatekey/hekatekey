@@ -444,6 +444,15 @@ impl KeycloakStore for DynamoKeycloakStore {
         DynamoKeycloakStore::rename_group(self, org_id, group_id, name).await
     }
 
+    async fn move_group(
+        &self,
+        org_id: Uuid,
+        group_id: Uuid,
+        parent_group_id: Option<Uuid>,
+    ) -> Result<(), Error> {
+        DynamoKeycloakStore::move_group(self, org_id, group_id, parent_group_id).await
+    }
+
     async fn group_attributes(&self, org_id: Uuid) -> Result<HashMap<Uuid, Value>, Error> {
         DynamoKeycloakStore::group_attributes(self, org_id).await
     }
@@ -455,6 +464,19 @@ impl KeycloakStore for DynamoKeycloakStore {
         attributes: &Value,
     ) -> Result<(), Error> {
         DynamoKeycloakStore::set_group_attributes(self, org_id, group_id, attributes).await
+    }
+
+    async fn group_descriptions(&self, org_id: Uuid) -> Result<HashMap<Uuid, String>, Error> {
+        DynamoKeycloakStore::group_descriptions(self, org_id).await
+    }
+
+    async fn set_group_description(
+        &self,
+        org_id: Uuid,
+        group_id: Uuid,
+        description: Option<&str>,
+    ) -> Result<(), Error> {
+        DynamoKeycloakStore::set_group_description(self, org_id, group_id, description).await
     }
 
     async fn client_extras(&self, client_id: &str) -> Result<Option<Value>, Error> {
