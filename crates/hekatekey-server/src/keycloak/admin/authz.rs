@@ -882,11 +882,13 @@ async fn filtered(
         uri: given(&filter.uri),
         kind_like: given(&filter.kind),
         first: filter.first.unwrap_or(0).max(0),
-        max: Some(match filter.max {
-            None => DEFAULT_MAX,
-            Some(max) if max < 0 => super::MAX_PAGE as i64,
-            Some(max) => max.min(super::MAX_PAGE as i64),
-        }),
+        // `server.bounded` below hard-caps both item count (10_000) and total
+        // serialized byte size (16 MiB), returning 400 when exceeded.
+        max: match filter.max {
+            None => Some(DEFAULT_MAX),
+            Some(max) if max < 0 => None,
+            Some(max) => Some(max),
+        },
         ..ResourceQuery::default()
     };
     if let Some(id) = given(&filter.id) {
