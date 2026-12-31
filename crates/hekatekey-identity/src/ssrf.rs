@@ -157,13 +157,18 @@ fn needs_exact_entry(ip: IpAddr) -> bool {
     }
 }
 
-/// The private destinations the operator lets outbound connections reach.
-/// Empty by default: none.
+/// The private destinations the operator lets outbound connections reach, plus
+/// any explicitly hard-blocked hosts or addresses (such as the AWS Lambda
+/// Runtime API or cloud metadata endpoints) that are refused even if an
+/// allowlist entry would otherwise permit them.
+/// Empty by default: no private destinations are permitted.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PrivateHosts {
     names: HashSet<String>,
     addresses: HashSet<IpAddr>,
     networks: Vec<Cidr>,
+    blocked_names: HashSet<String>,
+    blocked_addresses: HashSet<IpAddr>,
 }
 
 /// A host name as allowances compare it: lower case, no root dot.
@@ -215,17 +220,91 @@ impl PrivateHosts {
         self.names.is_empty() && self.addresses.is_empty() && self.networks.is_empty()
     }
 
+    /// Unconditionally block a host, IP address, or `host:port` / `[ipv6]:port`
+    /// endpoint from all outbound fetches, overriding any allowlist entry.
+    pub fn block_host(&mut self, host_or_endpoint: &str) {
+        let trimmed = host_or_endpoint.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        // Strip scheme if accidentally passed (e.g. "http://127.0.0.1:9001").
+        let authority = trimmed
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(trimmed);
+        let authority = authority.split('/').next().unwrap_or(authority);
+        if let Ok(sock) = authority.parse::<std::net::SocketAddr>() {
+            self.blocked_addresses.insert(sock.ip().to_canonical());
+            return;
+        }
+        let host = if let Some(bracketed) = authority.strip_prefix('[') {
+            bracketed.split(']').next().unwrap_or(bracketed)
+        } else if let Some((h, port)) = authority.rsplit_once(':') {
+            if port.chars().all(|c| c.is_ascii_digit()) && !h.contains(':') {
+                h
+            } else {
+                authority
+            }
+        } else {
+            authority
+        };
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            self.blocked_addresses.insert(ip.to_canonical());
+        } else {
+            let norm = normalized(host);
+            if !norm.is_empty() {
+                self.blocked_names.insert(norm);
+            }
+        }
+    }
+
+    /// Hard-block AWS IMDS, ECS task metadata, loopback, and the AWS Lambda
+    /// Runtime API endpoint (including any custom `AWS_LAMBDA_RUNTIME_API`
+    /// host:port) so no outbound SSRF can reach them even if an allowlist
+    /// includes private ranges.
+    pub fn block_lambda_metadata_and_runtime(&mut self, runtime_api: Option<&str>) {
+        for fixed in [
+            "169.254.169.254",
+            "169.254.170.2",
+            "fd00:ec2::254",
+            "127.0.0.1",
+            "::1",
+            "localhost",
+        ] {
+            self.block_host(fixed);
+        }
+        if let Some(api) = runtime_api {
+            self.block_host(api);
+        }
+    }
+
+    /// Whether `host` is on the hard-block list.
+    pub fn is_blocked_name(&self, host: &str) -> bool {
+        let norm = normalized(host);
+        if self.blocked_names.contains(&norm) {
+            return true;
+        }
+        if let Ok(ip) = norm.parse::<IpAddr>() {
+            return self.blocked_addresses.contains(&ip.to_canonical());
+        }
+        false
+    }
+
     /// Whether `host` is allowed by its name.
     pub fn names(&self, host: &str) -> bool {
-        self.names.contains(&normalized(host))
+        !self.is_blocked_name(host) && self.names.contains(&normalized(host))
     }
 
     /// Whether a connection to `host`, at the address `ip`, may be made:
-    /// `ip` is public, or an entry allows it. Neither a host name nor a
-    /// network opens link-local and metadata addresses, whoever controls
-    /// that name's DNS: only an entry with the address itself does.
+    /// `ip` is public, or an entry allows it, AND neither `host` nor `ip` is
+    /// on the hard-block list. Neither a host name nor a network opens
+    /// link-local and metadata addresses, whoever controls that name's DNS:
+    /// only an entry with the address itself does.
     pub fn permits(&self, host: &str, ip: IpAddr) -> bool {
         let ip = ip.to_canonical();
+        if self.blocked_addresses.contains(&ip) || self.is_blocked_name(host) {
+            return false;
+        }
         if !is_special_use(ip) || self.addresses.contains(&ip) {
             return true;
         }
@@ -410,5 +489,43 @@ mod tests {
         ] {
             assert!(!is_special_use(public.parse().unwrap()), "{public}");
         }
+    }
+
+    #[test]
+    fn lambda_metadata_and_runtime_api_are_always_blocked_even_if_allowlisted() {
+        let mut hosts = PrivateHosts::parse(&[
+            "127.0.0.1",
+            "::1",
+            "169.254.169.254",
+            "169.254.170.2",
+            "fd00:ec2::254",
+            "10.0.0.0/8",
+            "localhost",
+            "runtime.lambda.internal",
+        ])
+        .unwrap();
+        hosts.block_lambda_metadata_and_runtime(Some("10.1.2.3:9001"));
+        hosts.block_host("runtime.lambda.internal:9001");
+        hosts.block_host("[fd00:1234::9]:9001");
+
+        for (host, ip) in [
+            ("169.254.169.254", "169.254.169.254"),
+            ("169.254.170.2", "169.254.170.2"),
+            ("imds", "fd00:ec2::254"),
+            ("localhost", "127.0.0.1"),
+            ("localhost", "::1"),
+            ("127.0.0.1", "::ffff:127.0.0.1"),
+            ("10.1.2.3", "10.1.2.3"),
+            ("runtime.lambda.internal", "93.184.216.34"),
+            ("v6-runtime", "fd00:1234::9"),
+        ] {
+            assert!(
+                !hosts.permits(host, ip.parse().unwrap()),
+                "must block {host} ({ip})"
+            );
+        }
+        // Unrelated public and allowlisted private hosts remain permitted.
+        assert!(hosts.permits("idp.example.com", "93.184.216.34".parse().unwrap()));
+        assert!(hosts.permits("corp.internal", "10.2.3.4".parse().unwrap()));
     }
 }

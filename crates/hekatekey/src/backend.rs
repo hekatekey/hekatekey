@@ -16,7 +16,7 @@ use hekatekey_server::outbound::{to_pem, Outbound};
 use uuid::Uuid;
 
 /// The schemes [`open`] understands.
-const SUPPORTED: &str = "postgres://, mongodb://, mongodb+srv://, or firestore://";
+const SUPPORTED: &str = "postgres://, mongodb://, mongodb+srv://, firestore://, or dynamodb://";
 
 /// Connect to the backend `url` names, trusting the certificate authorities of
 /// `outbound` too. Writes nothing.
@@ -31,6 +31,7 @@ pub async fn open(url: &str, max_connections: u32, outbound: &Outbound) -> Resul
         Some(scheme) if matches!(scheme.as_str(), "mongodb" | "mongodb+srv" | "firestore") => {
             mongodb(url, max_connections, outbound).await
         }
+        Some(scheme) if scheme == "dynamodb" => dynamodb(url).await,
         // The URL may carry a password: name the scheme only.
         Some(scheme) => Err(format!(
             "no storage backend for `{scheme}://`: the database URL must start with {SUPPORTED}"
@@ -40,6 +41,28 @@ pub async fn open(url: &str, max_connections: u32, outbound: &Outbound) -> Resul
             "the database URL has no scheme: it must start with {SUPPORTED}"
         )),
     }
+}
+
+/// If `url` targets DynamoDB, ensure the table exists (creating it if absent
+/// with on-demand billing, GSIs, and TTL). For custom local endpoints,
+/// deletion protection and PITR are disabled automatically because DynamoDB
+/// Local does not support them.
+pub async fn ensure_dynamodb_table(url: &str) -> Result<(), String> {
+    let target = hekatekey_dynamodb::connect::parse_url(url).map_err(|e| e.to_string())?;
+    let table = hekatekey_dynamodb::connect::open_target(&target)
+        .await
+        .map_err(|e| format!("connecting to DynamoDB: {e}"))?;
+    let options = if target.endpoint_url.is_some() {
+        hekatekey_dynamodb::schema::TableOptions {
+            deletion_protection: false,
+            point_in_time_recovery: false,
+        }
+    } else {
+        hekatekey_dynamodb::schema::TableOptions::default()
+    };
+    hekatekey_dynamodb::connect::ensure_table(&table, options)
+        .await
+        .map_err(|e| format!("preparing DynamoDB table: {e}"))
 }
 
 /// The driver's options for `url`, trusting the certificate authorities of
@@ -165,6 +188,13 @@ async fn mongodb(url: &str, max_connections: u32, outbound: &Outbound) -> Result
     Ok(hekatekey_mongodb::storage(db))
 }
 
+async fn dynamodb(url: &str) -> Result<Storage, String> {
+    let table = hekatekey_dynamodb::connect::open(url)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(hekatekey_dynamodb::storage(table))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,6 +212,18 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!error.contains("hunter2"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn dynamodb_urls_are_dispatched_without_leaking_credentials() {
+        let outbound = Outbound::default();
+        let error = open("dynamodb://user:hunter2@us-east-1/hekatekey", 1, &outbound)
+            .await
+            .unwrap_err();
+        assert!(!error.contains("hunter2"), "{error}");
+
+        let error = open("dynamodb://", 1, &outbound).await.unwrap_err();
+        assert!(error.contains("table"), "{error}");
     }
 
     #[tokio::test]
