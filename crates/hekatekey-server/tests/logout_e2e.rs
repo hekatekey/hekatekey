@@ -450,7 +450,7 @@ async fn logout_asks_ends_the_session_and_returns_to_the_rp_with_state() {
                 ("id_token_hint", &online.id_token),
                 ("post_logout_redirect_uri", BYE),
                 ("state", "bye-state"),
-                ("ui_locales", "fr-CA pt-BR"),
+                ("ui_locales", "eo-ZZ pt-BR"),
                 ("logout_hint", "ada@example.com"),
             ],
         ))
