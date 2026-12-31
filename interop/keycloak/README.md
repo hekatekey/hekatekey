@@ -56,4 +56,12 @@ The Keycloak side is configured by `setup_keycloak.py` through the Admin
 REST API (realm, user, confidential client with an audience mapper: Keycloak
 26 introspects a token only for a client in its audience); the Hekatekey side
 by `setup_hekatekey.py` (`hekatekey init`, `hekatekey serve`, the organization's
-slug, a confidential first-party client).
+slug, a confidential first-party client). Pass
+`--keycloak-admin-password-grant` to that setup script when the fixture also
+needs Admin REST credentials for `security-probe/probe.py`.
+
+## Results
+
+[The 2026-12-31 Keycloak 26.8.4 result](results-keycloak-26.8.4.md) records
+28/28 passing client checks on each target and all 58 representation
+differences.

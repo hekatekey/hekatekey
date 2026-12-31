@@ -24,12 +24,26 @@ interop/keycloak-admin/run.py --database-url postgres://postgres:postgres@127.0.
 docker rm -f kc-admin-interop
 ```
 
-The script creates a scratch database (prefix `kc3_`), runs `hekatekey init`
-with an operator and `keycloakAdmin.passwordGrant = true`, serves on a free
-port, runs each tool, runs them again against Keycloak when one answers on
-`--keycloak-url`, and prints the fields where the representations the tools
-read back differ. It needs `node`/`npm`, `python3`, `psql` and (for the
-provider) `terraform`. The tools are installed into a temporary directory.
+The script creates a scratch database or table (prefix `kc3_`), runs
+`hekatekey init` with an operator and `keycloakAdmin.passwordGrant = true`,
+serves on a free port, runs each tool, runs them again against Keycloak when
+one answers on `--keycloak-url`, and prints the fields where the
+representations the tools read back differ. It needs `node`/`npm`, `python3`
+and (for the provider) `terraform`; PostgreSQL runs also need `psql`, and
+DynamoDB cleanup uses the AWS CLI. The tools are installed into a temporary
+directory.
+
+For DynamoDB, use a binary with the `dynamodb://` backend and `--create-table`
+support. The runner passes the standard `AWS_*` environment to the server,
+adds `--create-table` to initialization and deletes only the unique scratch
+table:
+
+```sh
+export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_REGION=us-east-1
+interop/keycloak-admin/run.py \
+  --database-url 'dynamodb://kc3_seed?region=us-east-1&endpoint_url=http%3A%2F%2F127.0.0.1%3A58000' \
+  --keycloak-url http://127.0.0.1:18084 --no-terraform
+```
 
 ## Signing in: the admin-cli password grant
 
@@ -62,18 +76,10 @@ with the `realm-admin` scope, need no setting.
 
 ## Results
 
-Last run: 2026-12-24. Against Keycloak 26 `start-dev` with the earlier,
-smaller set (62, 61 steps); against Hekatekey with the current one
-(provider 5.12.0).
-
-| Tool | Hekatekey | Keycloak |
-|---|---|---|
-| keycloak-admin-client | 78/78 | 62/62 (earlier set) |
-| python-keycloak | 88/88 | 61/61 (earlier set) |
-| Terraform provider (apply, empty plan, destroy) | pass | pass (earlier set) |
-
-The representation diff after a run shows defaults, not contract
-differences. Keycloak's realm has many settings Hekatekey does not have
+[The 2026-12-31 Keycloak 26.8.4 result](results-keycloak-26.8.4.md) records
+78/78 Node and 88/88 Python checks passing on Hekatekey, Terraform passing on
+both targets, every Keycloak-side driver failure and every representation
+difference. Keycloak's realm has many settings Hekatekey does not have
 (flows, WebAuthn, OTP and brute-force policies, SMTP). The lifetimes are
 Hekatekey's real ones: 600 s access tokens, refresh families that rotate
 (`revokeRefreshToken: true`), and an absolute refresh lifetime.
