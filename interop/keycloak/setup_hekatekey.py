@@ -43,6 +43,7 @@ def main() -> int:
     ap.add_argument("--workdir", required=True)
     ap.add_argument("--realm", default="interop")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--keycloak-admin-password-grant", action="store_true")
     args = ap.parse_args()
 
     args.binary = str(Path(args.binary).resolve())
@@ -63,6 +64,7 @@ def main() -> int:
         f'[operator]\nemail = "{USER_EMAIL}"\npassword_file = "password"\n\n'
         '[organization]\nname = "Interop"\n\n'
         f'[settings]\nissuer = "{base}"\n'
+        + ("keycloakAdmin = { passwordGrant = true }\n" if args.keycloak_admin_password_grant else "")
     )
     subprocess.run([args.binary, "init", "--seed", "seed.toml"], cwd=workdir, check=True, capture_output=True)
     log = (workdir / "serve.log").open("wb")

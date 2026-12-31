@@ -46,8 +46,7 @@ Parameters:
     MinLength: 12
     Description: >
       Operator unseal passphrase (minimum 12 characters). Prefer resolving via
-      CloudFormation dynamic references to AWS Secrets Manager in production:
-      {{resolve:secretsmanager:hekatekey/unseal:SecretString:passphrase}}
+      CloudFormation Secrets Manager dynamic references in production.
 
   MlKemSeedHex:
     Type: String
@@ -125,11 +124,6 @@ Parameters:
       - debug
     Description: Structured JSON log level.
 
-  CodeUri:
-    Type: String
-    Default: ../../target/lambda/hekatekey-lambda/
-    Description: Path to the compiled ARM64 Lambda bootstrap package directory.
-
 Conditions:
   EnablePitr: !Equals [!Ref PointInTimeRecovery, 'true']
   EnableDeletionProtection: !Equals [!Ref DeletionProtection, 'true']
@@ -200,7 +194,7 @@ Resources:
       Handler: bootstrap
       Architectures:
         - arm64
-      CodeUri: !Ref CodeUri
+      CodeUri: ../../target/lambda/hekatekey-lambda/
       MemorySize: !Ref MemorySize
       Timeout: 30
       FunctionUrlConfig:

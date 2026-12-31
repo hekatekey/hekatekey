@@ -28,9 +28,10 @@ pub async fn open(url: &str, max_connections: u32, outbound: &Outbound) -> Resul
         Some(scheme) if matches!(scheme.as_str(), "postgres" | "postgresql") => {
             postgres(url, max_connections, outbound).await
         }
-        Some(scheme) if matches!(scheme.as_str(), "mongodb" | "mongodb+srv" | "firestore") => {
+        Some(scheme) if matches!(scheme.as_str(), "mongodb" | "mongodb+srv") => {
             mongodb(url, max_connections, outbound).await
         }
+        Some(scheme) if scheme == "firestore" => native_firestore(url, max_connections).await,
         Some(scheme) if scheme == "dynamodb" => dynamodb(url).await,
         // The URL may carry a password: name the scheme only.
         Some(scheme) => Err(format!(
@@ -188,6 +189,16 @@ async fn mongodb(url: &str, max_connections: u32, outbound: &Outbound) -> Result
     Ok(hekatekey_mongodb::storage(db))
 }
 
+async fn native_firestore(url: &str, max_connections: u32) -> Result<Storage, String> {
+    let options = hekatekey_firestore::connect::options(url, max_connections)
+        .await
+        .map_err(|error| error.to_string())?;
+    let db = hekatekey_firestore::connect::open(options)
+        .await
+        .map_err(|error| format!("connecting to native Firestore: {error}"))?;
+    Ok(hekatekey_firestore::storage(db))
+}
+
 async fn dynamodb(url: &str) -> Result<Storage, String> {
     let table = hekatekey_dynamodb::connect::open(url)
         .await
@@ -227,27 +238,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn firestore_urls_are_dispatched_without_leaking_passwords() {
+    async fn firestore_urls_are_validated_without_leaking_passwords() {
         let outbound = Outbound::default();
         let error = open(
-            "firestore://user:hunter2@uid.us-central1.firestore.goog:443/db?retryWrites=true",
+            "firestore://user:hunter2@project/database?retryWrites=true",
             1,
             &outbound,
         )
         .await
         .unwrap_err();
-        assert!(error.contains("retryWrites"), "{error}");
+        assert!(error.contains("firestore://"), "{error}");
         assert!(!error.contains("hunter2"), "{error}");
 
-        let error = open(
-            "firestore://uid.us-central1.firestore.goog:443/",
-            1,
-            &outbound,
-        )
-        .await
-        .unwrap_err();
+        let error = open("firestore://project/", 1, &outbound)
+            .await
+            .unwrap_err();
         assert!(error.contains("database ID"), "{error}");
-        assert!(!error.contains("firestore.goog"), "{error}");
+        assert!(!error.contains("//project"), "{error}");
     }
 
     #[tokio::test]

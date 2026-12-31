@@ -1,0 +1,1317 @@
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bson::{doc, Bson, Document};
+use firestore::{
+    FirestoreConsistencySelector, FirestoreTransactionOps, FirestoreWritePrecondition,
+};
+use hekatekey_core::Error;
+use rand_core::{OsRng, RngCore};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+use crate::db::{document_id, encode_document, Db, StoredDocument, CATALOG};
+use crate::error::{db_error, invalid, is_contention, is_duplicate, DbError};
+use crate::plan::Plan;
+use crate::value::{uuids, IN};
+
+pub(crate) const MAX_ATTEMPTS: u32 = 32;
+pub(crate) const LOCKS: &str = "locks";
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Query {
+    pub filter: Document,
+    pub sort: Option<Document>,
+    pub projection: Option<Document>,
+    pub skip: u64,
+    pub limit: Option<i64>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum WriteOp {
+    Insert {
+        collection: String,
+        documents: Vec<Document>,
+    },
+    Update {
+        collection: String,
+        filter: Document,
+        update: Document,
+        upsert: bool,
+        many: bool,
+    },
+    Replace {
+        collection: String,
+        filter: Document,
+        replacement: Document,
+        upsert: bool,
+    },
+    Delete {
+        collection: String,
+        filter: Document,
+        many: bool,
+    },
+    FindAndUpdate {
+        collection: String,
+        filter: Document,
+        update: Document,
+        sort: Option<Document>,
+        upsert: bool,
+        after: bool,
+    },
+    FindAndDelete {
+        collection: String,
+        filter: Document,
+        sort: Option<Document>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum WriteOutcome {
+    Inserted(bool),
+    Updated(UpdateResult),
+    Deleted(DeleteResult),
+    Document(Option<Document>),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct UpdateResult {
+    pub matched_count: u64,
+    pub modified_count: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DeleteResult {
+    pub deleted_count: u64,
+}
+
+#[derive(Debug)]
+pub enum TxError {
+    Answer(Error),
+    Raced,
+    Driver(DbError),
+}
+
+impl From<Error> for TxError {
+    fn from(error: Error) -> Self {
+        Self::Answer(error)
+    }
+}
+
+impl From<DbError> for TxError {
+    fn from(error: DbError) -> Self {
+        Self::Driver(error)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Versioned {
+    base: Option<Document>,
+    current: Option<Document>,
+}
+
+#[derive(Debug, Default)]
+struct CollectionState {
+    documents: HashMap<String, Versioned>,
+}
+
+#[derive(Debug, Default)]
+struct SessionState {
+    collections: HashMap<String, CollectionState>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClientSession {
+    db: Db,
+    state: Arc<Mutex<SessionState>>,
+}
+
+impl ClientSession {
+    pub(crate) fn new(db: Db) -> Self {
+        Self {
+            db,
+            state: Arc::new(Mutex::new(SessionState::default())),
+        }
+    }
+
+    pub async fn start_transaction(&mut self) -> Result<(), DbError> {
+        *self.state.lock().await = SessionState::default();
+        Ok(())
+    }
+
+    pub async fn abort_transaction(&mut self) -> Result<(), DbError> {
+        *self.state.lock().await = SessionState::default();
+        Ok(())
+    }
+
+    pub async fn commit_transaction(&mut self) -> Result<(), DbError> {
+        let state = std::mem::take(&mut *self.state.lock().await);
+        commit(&self.db, state).await
+    }
+
+    pub(crate) async fn query(
+        &mut self,
+        collection: &str,
+        query: &Query,
+    ) -> Result<Vec<Document>, DbError> {
+        let mut state = self.state.lock().await;
+        ensure_collection(&self.db, &mut state, collection).await?;
+        let Some(collection) = state.collections.get(collection) else {
+            return Ok(Vec::new());
+        };
+        let mut documents = Vec::new();
+        for versioned in collection.documents.values() {
+            if let Some(document) = &versioned.current {
+                if crate::plan::matches(document, &query.filter)
+                    .map_err(|error| invalid(error.to_string()))?
+                {
+                    documents.push(document.clone());
+                }
+            }
+        }
+        let mut rows = documents
+            .into_iter()
+            .map(|document| {
+                let id = document.get("_id").cloned().unwrap_or(Bson::Null);
+                Ok((document_id(&id)?, document))
+            })
+            .collect::<Result<Vec<_>, DbError>>()?;
+        sort_documents(&mut rows, query.sort.as_ref())?;
+        let documents = rows.into_iter().map(|(_, document)| document);
+        let skip = usize::try_from(query.skip).unwrap_or(usize::MAX);
+        let documents = documents.skip(skip);
+        let limit = query
+            .limit
+            .and_then(|limit| usize::try_from(limit.max(0)).ok())
+            .unwrap_or(usize::MAX);
+        Ok(documents
+            .take(limit)
+            .map(|document| match &query.projection {
+                Some(projection) => crate::db::project(document, projection),
+                None => document,
+            })
+            .collect())
+    }
+
+    pub(crate) async fn write(&mut self, operation: WriteOp) -> Result<WriteOutcome, DbError> {
+        match operation {
+            WriteOp::Insert {
+                collection,
+                documents,
+            } => {
+                let mut state = self.state.lock().await;
+                ensure_collection(&self.db, &mut state, &collection).await?;
+                let mut inserted = true;
+                for document in documents {
+                    let id = document
+                        .get("_id")
+                        .cloned()
+                        .ok_or_else(|| invalid("an inserted document has no _id"))?;
+                    let key = document_id(&id)?;
+                    let state = state
+                        .collections
+                        .get_mut(&collection)
+                        .expect("loaded collection");
+                    if state
+                        .documents
+                        .get(&key)
+                        .is_some_and(|versioned| versioned.current.is_some())
+                    {
+                        inserted = false;
+                        break;
+                    }
+                    let base = state
+                        .documents
+                        .get(&key)
+                        .and_then(|versioned| versioned.base.clone());
+                    state.documents.insert(
+                        key,
+                        Versioned {
+                            base,
+                            current: Some(document),
+                        },
+                    );
+                }
+                Ok(WriteOutcome::Inserted(inserted))
+            }
+            WriteOp::Update {
+                collection,
+                filter,
+                update,
+                upsert,
+                many,
+            } => {
+                let mut state = self.state.lock().await;
+                ensure_collection(&self.db, &mut state, &collection).await?;
+                update_documents(
+                    &mut state,
+                    &collection,
+                    &filter,
+                    &update,
+                    upsert,
+                    many,
+                    None,
+                )
+                .map(WriteOutcome::Updated)
+            }
+            WriteOp::Replace {
+                collection,
+                filter,
+                replacement,
+                upsert,
+            } => {
+                let mut state = self.state.lock().await;
+                ensure_collection(&self.db, &mut state, &collection).await?;
+                replace_document(&mut state, &collection, &filter, replacement, upsert)
+                    .map(WriteOutcome::Updated)
+            }
+            WriteOp::Delete {
+                collection,
+                filter,
+                many,
+            } => {
+                let mut state = self.state.lock().await;
+                ensure_collection(&self.db, &mut state, &collection).await?;
+                let keys = matching_keys(&state, &collection, &filter, None, many)?;
+                let mut deleted_count = 0_u64;
+                for key in keys {
+                    if let Some(versioned) = state
+                        .collections
+                        .get_mut(&collection)
+                        .and_then(|collection| collection.documents.get_mut(&key))
+                    {
+                        if versioned.current.take().is_some() {
+                            deleted_count += 1;
+                        }
+                    }
+                }
+                Ok(WriteOutcome::Deleted(DeleteResult { deleted_count }))
+            }
+            WriteOp::FindAndUpdate {
+                collection,
+                filter,
+                update,
+                sort,
+                upsert,
+                after,
+            } => {
+                let mut state = self.state.lock().await;
+                ensure_collection(&self.db, &mut state, &collection).await?;
+                let keys = matching_keys(&state, &collection, &filter, sort.as_ref(), false)?;
+                let before = keys.first().and_then(|key| {
+                    state
+                        .collections
+                        .get(&collection)
+                        .and_then(|collection| collection.documents.get(key))
+                        .and_then(|versioned| versioned.current.clone())
+                });
+                let result_key = match keys.first() {
+                    Some(key) => Some(key.clone()),
+                    None if upsert => {
+                        let mut inserted = upsert_seed(&filter)?;
+                        crate::plan::change_with_insert(&mut inserted, &update, true)
+                            .map_err(|error| invalid(error.to_string()))?;
+                        inserted.get("_id").map(document_id).transpose()?
+                    }
+                    None => None,
+                };
+                update_documents(
+                    &mut state,
+                    &collection,
+                    &filter,
+                    &update,
+                    upsert,
+                    false,
+                    sort.as_ref(),
+                )?;
+                let current = if after {
+                    result_key.and_then(|key| {
+                        state
+                            .collections
+                            .get(&collection)
+                            .and_then(|collection| collection.documents.get(&key))
+                            .and_then(|versioned| versioned.current.clone())
+                    })
+                } else {
+                    before
+                };
+                Ok(WriteOutcome::Document(current))
+            }
+            WriteOp::FindAndDelete {
+                collection,
+                filter,
+                sort,
+            } => {
+                let mut state = self.state.lock().await;
+                ensure_collection(&self.db, &mut state, &collection).await?;
+                let keys = matching_keys(&state, &collection, &filter, sort.as_ref(), false)?;
+                let Some(key) = keys.first() else {
+                    return Ok(WriteOutcome::Document(None));
+                };
+                let found = state
+                    .collections
+                    .get_mut(&collection)
+                    .and_then(|collection| collection.documents.get_mut(key))
+                    .and_then(|versioned| versioned.current.take());
+                Ok(WriteOutcome::Document(found))
+            }
+        }
+    }
+}
+
+async fn ensure_collection(
+    db: &Db,
+    state: &mut SessionState,
+    collection: &str,
+) -> Result<(), DbError> {
+    if state.collections.contains_key(collection) {
+        return Ok(());
+    }
+    let documents = db.list_native(collection).await?;
+    let mut loaded = CollectionState::default();
+    for document in documents {
+        let id = document
+            .get("_id")
+            .ok_or_else(|| invalid("a stored document has no _id"))?;
+        let key = document_id(id)?;
+        loaded.documents.insert(
+            key,
+            Versioned {
+                base: Some(document.clone()),
+                current: Some(document),
+            },
+        );
+    }
+    state.collections.insert(collection.to_string(), loaded);
+    Ok(())
+}
+
+fn matching_keys(
+    state: &SessionState,
+    collection: &str,
+    filter: &Document,
+    sort: Option<&Document>,
+    many: bool,
+) -> Result<Vec<String>, DbError> {
+    let Some(collection) = state.collections.get(collection) else {
+        return Ok(Vec::new());
+    };
+    let mut documents = Vec::new();
+    for (key, versioned) in &collection.documents {
+        if let Some(document) = &versioned.current {
+            if crate::plan::matches(document, filter).map_err(|error| invalid(error.to_string()))? {
+                documents.push((key.clone(), document.clone()));
+            }
+        }
+    }
+    let mut rows = documents;
+    sort_documents(&mut rows, sort.or(Some(&doc! { "_id": 1 })))?;
+    let mut keys: Vec<String> = rows.into_iter().map(|(key, _)| key).collect();
+    if !many {
+        keys.truncate(1);
+    }
+    Ok(keys)
+}
+
+fn sort_documents(
+    documents: &mut [(String, Document)],
+    sort: Option<&Document>,
+) -> Result<(), DbError> {
+    let Some(sort) = sort else { return Ok(()) };
+    documents.sort_by(|left, right| {
+        for (field, direction) in sort {
+            let direction = match direction {
+                Bson::Int32(direction) => i64::from(*direction),
+                Bson::Int64(direction) => *direction,
+                _ => 1,
+            };
+            let ordering = crate::plan::order(
+                crate::plan::field(&left.1, field).unwrap_or(&Bson::Null),
+                crate::plan::field(&right.1, field).unwrap_or(&Bson::Null),
+            )
+            .unwrap_or(Ordering::Equal);
+            if ordering != Ordering::Equal {
+                return if direction < 0 {
+                    ordering.reverse()
+                } else {
+                    ordering
+                };
+            }
+        }
+        left.0.cmp(&right.0)
+    });
+    Ok(())
+}
+
+fn update_documents(
+    state: &mut SessionState,
+    collection: &str,
+    filter: &Document,
+    update: &Document,
+    upsert: bool,
+    many: bool,
+    sort: Option<&Document>,
+) -> Result<UpdateResult, DbError> {
+    let keys = matching_keys(state, collection, filter, sort, many)?;
+    let mut modified_count = 0_u64;
+    for key in &keys {
+        let Some(versioned) = state
+            .collections
+            .get_mut(collection)
+            .and_then(|collection| collection.documents.get_mut(key))
+        else {
+            continue;
+        };
+        let Some(mut next) = versioned.current.clone() else {
+            continue;
+        };
+        crate::plan::change_with_insert(&mut next, update, false)
+            .map_err(|error| invalid(error.to_string()))?;
+        if Some(&next) != versioned.current.as_ref() {
+            versioned.current = Some(next);
+            modified_count += 1;
+        }
+    }
+    if keys.is_empty() && upsert {
+        let mut next = upsert_seed(filter)?;
+        crate::plan::change_with_insert(&mut next, update, true)
+            .map_err(|error| invalid(error.to_string()))?;
+        if !next.contains_key("_id") {
+            next.insert("_id", Bson::String(Uuid::new_v4().to_string()));
+        }
+        let id = next.get("_id").cloned().expect("upsert ID");
+        insert_versioned(state, collection, &id, next)?;
+    }
+    Ok(UpdateResult {
+        matched_count: keys.len() as u64,
+        modified_count,
+    })
+}
+
+fn replace_document(
+    state: &mut SessionState,
+    collection: &str,
+    filter: &Document,
+    replacement: Document,
+    upsert: bool,
+) -> Result<UpdateResult, DbError> {
+    let keys = matching_keys(state, collection, filter, None, false)?;
+    if let Some(key) = keys.first() {
+        let versioned = state
+            .collections
+            .get_mut(collection)
+            .and_then(|collection| collection.documents.get_mut(key))
+            .expect("matched document");
+        let mut next = replacement;
+        if !next.contains_key("_id") {
+            if let Some(id) = versioned
+                .current
+                .as_ref()
+                .and_then(|current| current.get("_id"))
+            {
+                next.insert("_id", id.clone());
+            }
+        }
+        let modified = Some(&next) != versioned.current.as_ref();
+        versioned.current = Some(next);
+        return Ok(UpdateResult {
+            matched_count: 1,
+            modified_count: u64::from(modified),
+        });
+    }
+    if upsert {
+        let mut next = replacement;
+        if !next.contains_key("_id") {
+            for (name, value) in upsert_seed(filter)? {
+                next.entry(name).or_insert(value);
+            }
+        }
+        if !next.contains_key("_id") {
+            next.insert("_id", Bson::String(Uuid::new_v4().to_string()));
+        }
+        let id = next.get("_id").cloned().expect("upsert ID");
+        insert_versioned(state, collection, &id, next)?;
+    }
+    Ok(UpdateResult::default())
+}
+
+fn insert_versioned(
+    state: &mut SessionState,
+    collection: &str,
+    id: &Bson,
+    next: Document,
+) -> Result<(), DbError> {
+    let collection = state
+        .collections
+        .get_mut(collection)
+        .expect("loaded collection");
+    let key = document_id(id)?;
+    if collection
+        .documents
+        .get(&key)
+        .is_some_and(|versioned| versioned.current.is_some())
+    {
+        return Err(DbError::Duplicate);
+    }
+    let base = collection
+        .documents
+        .get(&key)
+        .and_then(|versioned| versioned.base.clone());
+    collection.documents.insert(
+        key,
+        Versioned {
+            base,
+            current: Some(next),
+        },
+    );
+    Ok(())
+}
+
+fn upsert_seed(filter: &Document) -> Result<Document, DbError> {
+    let mut seed = Document::new();
+    for (name, value) in filter {
+        match (name.as_str(), value) {
+            ("$and", Bson::Array(filters)) => {
+                for filter in filters {
+                    let filter = filter
+                        .as_document()
+                        .ok_or_else(|| invalid("an upsert filter is not a document"))?;
+                    for (name, value) in upsert_seed(filter)? {
+                        seed.entry(name).or_insert(value);
+                    }
+                }
+            }
+            (name, _) if name.starts_with('$') => {}
+            (name, Bson::Document(tests)) if tests.keys().any(|key| key.starts_with('$')) => {
+                if let Some(value) = tests.get("$eq") {
+                    seed.insert(name, value.clone());
+                }
+            }
+            (name, value) => {
+                seed.insert(name, value.clone());
+            }
+        }
+    }
+    Ok(seed)
+}
+
+async fn commit(db: &Db, state: SessionState) -> Result<(), DbError> {
+    let changed = state.collections.iter().any(|(_, collection)| {
+        collection
+            .documents
+            .values()
+            .any(|versioned| versioned.base != versioned.current)
+    });
+    if !changed {
+        return Ok(());
+    }
+    let mut transaction = db.native().begin_transaction().await?;
+    let transaction_db =
+        db.native()
+            .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
+                transaction.transaction_id().clone(),
+            ));
+    let transaction_db = Db::new(transaction_db).with_namespace(db.namespace());
+
+    for (collection, documents) in &state.collections {
+        let native_catalog = db.native_collection(CATALOG);
+        let native_collection = db.native_collection(collection);
+        let catalog_id = Bson::String(collection.clone());
+        let catalog = transaction_db.get_native(CATALOG, &catalog_id).await?;
+        let revision = catalog
+            .as_ref()
+            .and_then(|document| document.get_i64("revision").ok())
+            .unwrap_or(0)
+            .saturating_add(1);
+        let catalog = doc! { "_id": collection, "revision": revision };
+        let stored = StoredDocument {
+            payload: encode_document(&catalog)?,
+        };
+        transaction.update_object(
+            native_catalog.as_str(),
+            document_id(&catalog_id)?,
+            &stored,
+            None,
+            None,
+            Vec::new(),
+        )?;
+
+        for (key, versioned) in &documents.documents {
+            if versioned.base == versioned.current {
+                continue;
+            }
+            let id = versioned
+                .current
+                .as_ref()
+                .or(versioned.base.as_ref())
+                .and_then(|document| document.get("_id"))
+                .cloned()
+                .ok_or_else(|| invalid("a changed document has no _id"))?;
+            let current = transaction_db.get_native(collection, &id).await?;
+            if current != versioned.base {
+                transaction.rollback().await.ok();
+                return Err(DbError::Contention);
+            }
+            match &versioned.current {
+                Some(next) if versioned.base.is_none() => {
+                    let stored = StoredDocument {
+                        payload: encode_document(next)?,
+                    };
+                    transaction.create_object(
+                        native_collection.as_str(),
+                        Some(document_id(&id)?),
+                        &stored,
+                    )?;
+                }
+                Some(next) => {
+                    let stored = StoredDocument {
+                        payload: encode_document(next)?,
+                    };
+                    transaction.update_object(
+                        native_collection.as_str(),
+                        document_id(&id)?,
+                        &stored,
+                        None,
+                        Some(FirestoreWritePrecondition::Exists(true)),
+                        Vec::new(),
+                    )?;
+                }
+                None => {
+                    transaction.delete_by_id(
+                        native_collection.as_str(),
+                        document_id(&id)?,
+                        Some(FirestoreWritePrecondition::Exists(true)),
+                    )?;
+                }
+            }
+            let _ = key;
+        }
+    }
+    transaction.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn run_write(db: &Db, operation: WriteOp) -> Result<WriteOutcome, DbError> {
+    for _ in 0..MAX_ATTEMPTS {
+        let mut session = ClientSession::new(db.clone());
+        session.start_transaction().await?;
+        match session.write(operation.clone()).await {
+            Ok(outcome @ WriteOutcome::Inserted(false)) => return Ok(outcome),
+            Ok(outcome) => match session.commit_transaction().await {
+                Ok(()) => return Ok(outcome),
+                Err(error) if is_duplicate(&error) => return Err(error),
+                Err(error) if is_contention(&error) => continue,
+                Err(error) => return Err(error),
+            },
+            Err(error) if is_duplicate(&error) => return Err(error),
+            Err(error) if is_contention(&error) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(DbError::Contention)
+}
+
+#[derive(Debug)]
+pub struct Tx {
+    pub db: Db,
+    pub session: ClientSession,
+    pub(crate) plan: Option<Box<Plan>>,
+}
+
+impl Tx {
+    pub async fn insert_new(
+        &mut self,
+        collection: &str,
+        document: Document,
+        taken: impl FnOnce() -> Error,
+    ) -> Result<(), TxError> {
+        if self.insert(collection, document).await? {
+            Ok(())
+        } else {
+            Err(TxError::Answer(taken()))
+        }
+    }
+
+    pub async fn insert_missing(
+        &mut self,
+        collection: &str,
+        document: Document,
+    ) -> Result<(), TxError> {
+        if self.insert(collection, document).await? {
+            Ok(())
+        } else {
+            Err(TxError::Raced)
+        }
+    }
+
+    pub(crate) async fn insert(
+        &mut self,
+        collection: &str,
+        document: Document,
+    ) -> Result<bool, TxError> {
+        if let Some(plan) = &mut self.plan {
+            let id = document.get("_id").cloned().unwrap_or(Bson::Null);
+            if plan.get(&self.db, collection, &id).await?.is_some() {
+                return Ok(false);
+            }
+            plan.set(&self.db, collection, id, Some(document)).await?;
+            return Ok(true);
+        }
+        match self
+            .session
+            .write(WriteOp::Insert {
+                collection: collection.to_string(),
+                documents: vec![document],
+            })
+            .await?
+        {
+            WriteOutcome::Inserted(inserted) => Ok(inserted),
+            _ => unreachable!(),
+        }
+    }
+
+    pub(crate) async fn insert_all(
+        &mut self,
+        collection: &str,
+        documents: Vec<Document>,
+    ) -> Result<bool, TxError> {
+        if documents.is_empty() {
+            return Ok(true);
+        }
+        if self.plan.is_some() {
+            for document in documents {
+                if !self.insert(collection, document).await? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        match self
+            .session
+            .write(WriteOp::Insert {
+                collection: collection.to_string(),
+                documents,
+            })
+            .await?
+        {
+            WriteOutcome::Inserted(inserted) => Ok(inserted),
+            _ => unreachable!(),
+        }
+    }
+
+    pub(crate) async fn find(
+        &mut self,
+        collection: &str,
+        filter: Document,
+    ) -> Result<Option<Document>, TxError> {
+        if let Some(plan) = &mut self.plan {
+            let mut found = plan.list(&self.db, collection, &filter).await?;
+            return Ok((!found.is_empty()).then(|| found.swap_remove(0)));
+        }
+        Ok(self
+            .session
+            .query(
+                collection,
+                &Query {
+                    filter,
+                    limit: Some(1),
+                    ..Query::default()
+                },
+            )
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    pub(crate) async fn list_limited(
+        &mut self,
+        collection: &str,
+        filter: Document,
+        limit: i64,
+    ) -> Result<Vec<Document>, TxError> {
+        if let Some(plan) = &mut self.plan {
+            let mut found = plan.list(&self.db, collection, &filter).await?;
+            found.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+            return Ok(found);
+        }
+        Ok(self
+            .session
+            .query(
+                collection,
+                &Query {
+                    filter,
+                    limit: Some(limit),
+                    ..Query::default()
+                },
+            )
+            .await?)
+    }
+
+    pub(crate) async fn list_sorted_limited(
+        &mut self,
+        collection: &str,
+        filter: Document,
+        sort: Document,
+        limit: i64,
+    ) -> Result<Vec<Document>, TxError> {
+        if self.plan.is_some() {
+            return Err(Error::Internal("a sorted read in a plan".into()).into());
+        }
+        Ok(self
+            .session
+            .query(
+                collection,
+                &Query {
+                    filter,
+                    sort: Some(sort),
+                    limit: Some(limit),
+                    ..Query::default()
+                },
+            )
+            .await?)
+    }
+
+    pub(crate) async fn list(
+        &mut self,
+        collection: &str,
+        filter: Document,
+    ) -> Result<Vec<Document>, TxError> {
+        if let Some(plan) = &mut self.plan {
+            return plan.list(&self.db, collection, &filter).await;
+        }
+        Ok(self
+            .session
+            .query(
+                collection,
+                &Query {
+                    filter,
+                    ..Query::default()
+                },
+            )
+            .await?)
+    }
+
+    pub(crate) async fn list_by_id(
+        &mut self,
+        collection: &str,
+        ids: &[Uuid],
+    ) -> Result<Vec<Document>, TxError> {
+        let mut found = Vec::with_capacity(ids.len());
+        for ids in ids.chunks(IN) {
+            let these = doc! { "_id": { "$in": uuids(ids.iter().copied()) } };
+            found.extend(self.list(collection, these).await?);
+        }
+        Ok(found)
+    }
+
+    pub(crate) async fn list_projected(
+        &mut self,
+        collection: &str,
+        filter: Document,
+        projection: Document,
+    ) -> Result<Vec<Document>, TxError> {
+        if let Some(plan) = &mut self.plan {
+            return Ok(plan
+                .list(&self.db, collection, &filter)
+                .await?
+                .into_iter()
+                .map(|document| crate::db::project(document, &projection))
+                .collect());
+        }
+        Ok(self
+            .session
+            .query(
+                collection,
+                &Query {
+                    filter,
+                    projection: Some(projection),
+                    ..Query::default()
+                },
+            )
+            .await?)
+    }
+
+    pub(crate) async fn count(
+        &mut self,
+        collection: &str,
+        filter: Document,
+    ) -> Result<u64, TxError> {
+        Ok(self.list(collection, filter).await?.len() as u64)
+    }
+
+    pub(crate) async fn update(
+        &mut self,
+        collection: &str,
+        id: impl Into<Bson>,
+        update: Document,
+    ) -> Result<bool, TxError> {
+        if let Some(plan) = &mut self.plan {
+            return plan.update(&self.db, collection, id.into(), &update).await;
+        }
+        match self
+            .session
+            .write(WriteOp::Update {
+                collection: collection.to_string(),
+                filter: doc! { "_id": id.into() },
+                update,
+                upsert: false,
+                many: false,
+            })
+            .await?
+        {
+            WriteOutcome::Updated(result) => Ok(result.matched_count == 1),
+            _ => unreachable!(),
+        }
+    }
+
+    pub(crate) async fn update_all(
+        &mut self,
+        collection: &str,
+        filter: Document,
+        update: Document,
+    ) -> Result<u64, TxError> {
+        if let Some(plan) = &mut self.plan {
+            let found = plan.list(&self.db, collection, &filter).await?;
+            for document in &found {
+                let id = document.get("_id").cloned().unwrap_or(Bson::Null);
+                plan.update(&self.db, collection, id, &update).await?;
+            }
+            return Ok(found.len() as u64);
+        }
+        match self
+            .session
+            .write(WriteOp::Update {
+                collection: collection.to_string(),
+                filter,
+                update,
+                upsert: false,
+                many: true,
+            })
+            .await?
+        {
+            WriteOutcome::Updated(result) => Ok(result.matched_count),
+            _ => unreachable!(),
+        }
+    }
+
+    pub(crate) async fn delete(
+        &mut self,
+        collection: &str,
+        filter: Document,
+    ) -> Result<u64, TxError> {
+        if let Some(plan) = &mut self.plan {
+            let found = plan.list(&self.db, collection, &filter).await?;
+            for document in &found {
+                let id = document.get("_id").cloned().unwrap_or(Bson::Null);
+                plan.set(&self.db, collection, id, None).await?;
+            }
+            return Ok(found.len() as u64);
+        }
+        match self
+            .session
+            .write(WriteOp::Delete {
+                collection: collection.to_string(),
+                filter,
+                many: true,
+            })
+            .await?
+        {
+            WriteOutcome::Deleted(result) => Ok(result.deleted_count),
+            _ => unreachable!(),
+        }
+    }
+
+    pub(crate) async fn find_and_delete(
+        &mut self,
+        collection: &str,
+        filter: Document,
+    ) -> Result<Option<Document>, TxError> {
+        if self.plan.is_some() {
+            let found = self.find(collection, filter).await?;
+            if let Some(id) = found.as_ref().and_then(|found| found.get("_id")) {
+                self.delete(collection, doc! { "_id": id }).await?;
+            }
+            return Ok(found);
+        }
+        match self
+            .session
+            .write(WriteOp::FindAndDelete {
+                collection: collection.to_string(),
+                filter,
+                sort: None,
+            })
+            .await?
+        {
+            WriteOutcome::Document(document) => Ok(document),
+            _ => unreachable!(),
+        }
+    }
+
+    pub(crate) async fn put(
+        &mut self,
+        collection: &str,
+        id: impl Into<Bson>,
+        document: Document,
+    ) -> Result<(), TxError> {
+        if let Some(plan) = &mut self.plan {
+            return plan
+                .set(&self.db, collection, id.into(), Some(document))
+                .await;
+        }
+        let id = id.into();
+        match self
+            .session
+            .write(WriteOp::Replace {
+                collection: collection.to_string(),
+                filter: doc! { "_id": id },
+                replacement: document,
+                upsert: true,
+            })
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) if crate::error::is_duplicate(&error) => Err(TxError::Raced),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub async fn touch(&mut self, collection: &str, id: impl Into<Bson>) -> Result<bool, TxError> {
+        if let Some(plan) = &mut self.plan {
+            return plan.touch(&self.db, collection, id.into()).await;
+        }
+        self.update(collection, id, doc! { "$inc": { "rev": 1_i64 } })
+            .await
+    }
+
+    pub async fn lock(&mut self, name: &str) -> Result<(), TxError> {
+        if self.plan.is_some() {
+            self.touch(LOCKS, name).await?;
+            return Ok(());
+        }
+        match self
+            .session
+            .write(WriteOp::Update {
+                collection: LOCKS.to_string(),
+                filter: doc! { "_id": name },
+                update: doc! { "$inc": { "rev": 1_i64 } },
+                upsert: true,
+                many: false,
+            })
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) if crate::error::is_duplicate(&error) => Err(TxError::Raced),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Attempts {
+    tx: Tx,
+    made: u32,
+}
+
+impl Attempts {
+    pub async fn new(db: &Db) -> Result<Self, Error> {
+        Ok(Self {
+            tx: Tx {
+                db: db.clone(),
+                session: ClientSession::new(db.clone()),
+                plan: None,
+            },
+            made: 0,
+        })
+    }
+
+    pub async fn begin(&mut self) -> Result<&mut Tx, Error> {
+        self.made += 1;
+        self.tx
+            .session
+            .start_transaction()
+            .await
+            .map_err(db_error)?;
+        Ok(&mut self.tx)
+    }
+
+    pub async fn end<T>(&mut self, outcome: Result<T, TxError>) -> Result<Option<T>, Error> {
+        let error = match outcome {
+            Ok(value) => match self.commit().await {
+                Ok(()) => return Ok(Some(value)),
+                Err(error) => {
+                    self.abort().await;
+                    TxError::Driver(error)
+                }
+            },
+            Err(error) => {
+                self.abort().await;
+                error
+            }
+        };
+        self.retry(error).await?;
+        Ok(None)
+    }
+
+    pub(crate) async fn end_with<T, E>(
+        &mut self,
+        outcome: Result<Result<T, E>, TxError>,
+    ) -> Result<Option<Result<T, E>>, Error> {
+        let error = match outcome {
+            Ok(Ok(value)) => match self.commit().await {
+                Ok(()) => return Ok(Some(Ok(value))),
+                Err(error) => {
+                    self.abort().await;
+                    TxError::Driver(error)
+                }
+            },
+            Ok(Err(domain)) => {
+                self.abort().await;
+                return Ok(Some(Err(domain)));
+            }
+            Err(error) => {
+                self.abort().await;
+                error
+            }
+        };
+        self.retry(error).await?;
+        Ok(None)
+    }
+
+    async fn abort(&mut self) {
+        if let Err(error) = self.tx.session.abort_transaction().await {
+            tracing::debug!(%error, "aborting a transaction");
+        }
+    }
+
+    async fn retry(&mut self, error: TxError) -> Result<(), Error> {
+        match error {
+            TxError::Answer(error) => return Err(error),
+            TxError::Raced => {}
+            TxError::Driver(error) if is_contention(&error) => {}
+            TxError::Driver(error) => return Err(db_error(error)),
+        }
+        if self.made >= MAX_ATTEMPTS {
+            return Err(Error::Database(format!(
+                "a transaction still conflicted after {MAX_ATTEMPTS} attempts"
+            )));
+        }
+        tracing::debug!(attempt = self.made, "transaction conflict, trying again");
+        backoff(self.made).await;
+        Ok(())
+    }
+
+    async fn commit(&mut self) -> Result<(), DbError> {
+        self.tx.session.commit_transaction().await
+    }
+}
+
+pub(crate) async fn backoff(attempt: u32) {
+    let ceiling = (20_000_u64 << attempt.min(7)).min(2_000_000);
+    tokio::time::sleep(Duration::from_micros(OsRng.next_u64() % ceiling)).await;
+}
+
+#[macro_export]
+macro_rules! transaction {
+    ($db:expr, |$tx:ident| $body:block) => {
+        async {
+            let mut attempts = $crate::tx::Attempts::new($db).await?;
+            loop {
+                let $tx: &mut $crate::Tx = attempts.begin().await?;
+                let outcome: ::std::result::Result<_, $crate::TxError> = async { $body }.await;
+                if let Some(value) = attempts.end(outcome).await? {
+                    break ::std::result::Result::<_, ::hekatekey_core::Error>::Ok(value);
+                }
+            }
+        }
+        .await
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use bson::doc;
+
+    use super::{insert_versioned, sort_documents, CollectionState, SessionState, Versioned};
+
+    #[test]
+    fn recreating_a_deleted_document_keeps_its_base_version() {
+        let id = bson::Bson::from("unique");
+        let before = doc! { "_id": "unique", "owner": "before" };
+        let after = doc! { "_id": "unique", "owner": "after" };
+        let mut state = SessionState::default();
+        state.collections.insert(
+            "unique".into(),
+            CollectionState {
+                documents: [(
+                    crate::db::document_id(&id).unwrap(),
+                    Versioned {
+                        base: Some(before.clone()),
+                        current: None,
+                    },
+                )]
+                .into_iter()
+                .collect(),
+            },
+        );
+        insert_versioned(&mut state, "unique", &id, after.clone()).unwrap();
+        let versioned = state.collections["unique"]
+            .documents
+            .values()
+            .next()
+            .unwrap();
+        assert_eq!(versioned.base, Some(before));
+        assert_eq!(versioned.current, Some(after));
+    }
+
+    #[test]
+    fn an_upsert_does_not_replace_a_live_document_that_did_not_match() {
+        let id = bson::Bson::from("lease");
+        let live = doc! { "_id": "lease", "holder": "current" };
+        let mut state = SessionState::default();
+        state.collections.insert(
+            "leases".into(),
+            CollectionState {
+                documents: [(
+                    crate::db::document_id(&id).unwrap(),
+                    Versioned {
+                        base: Some(live.clone()),
+                        current: Some(live.clone()),
+                    },
+                )]
+                .into_iter()
+                .collect(),
+            },
+        );
+        let error = insert_versioned(
+            &mut state,
+            "leases",
+            &id,
+            doc! { "_id": "lease", "holder": "other" },
+        )
+        .unwrap_err();
+        assert!(crate::error::is_duplicate(&error));
+        let versioned = state.collections["leases"]
+            .documents
+            .values()
+            .next()
+            .unwrap();
+        assert_eq!(versioned.current, Some(live));
+    }
+
+    #[test]
+    fn int32_sort_directions_are_honored() {
+        let mut documents = vec![
+            ("a".into(), doc! { "_id": "a", "created_at": 1_i64 }),
+            ("b".into(), doc! { "_id": "b", "created_at": 3_i64 }),
+            ("c".into(), doc! { "_id": "c", "created_at": 2_i64 }),
+        ];
+        sort_documents(&mut documents, Some(&doc! { "created_at": -1 })).unwrap();
+        let ordered: Vec<_> = documents
+            .into_iter()
+            .map(|(_, document)| document.get_i64("created_at").unwrap())
+            .collect();
+        assert_eq!(ordered, [3, 2, 1]);
+    }
+}

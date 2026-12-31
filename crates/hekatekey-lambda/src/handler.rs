@@ -23,7 +23,7 @@ use axum::body::Body as AxumBody;
 use axum::extract::ConnectInfo;
 use axum::Router;
 use hekatekey_server::HekatekeyState;
-use http::header::CONTENT_TYPE;
+use http::header::{HeaderValue, CONTENT_TYPE, STRICT_TRANSPORT_SECURITY};
 use http::Request as HttpRequest;
 use lambda_http::request::RequestContext;
 use lambda_http::{Body as LambdaBody, Error as LambdaError, Request, RequestExt, Response};
@@ -31,27 +31,72 @@ use tower::ServiceExt;
 use tower_service::Service;
 
 /// Fallback peer address used only when a Lambda event carries no `source_ip`
-/// (e.g. synthetic unit tests or ALB without context).
+/// (e.g. synthetic unit tests or ALB without `X-Forwarded-For`).
 const FALLBACK_PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 
+const DEFAULT_HSTS: &str = "max-age=31536000; includeSubDomains";
+
+fn parse_ip(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim();
+    trimmed
+        .parse::<IpAddr>()
+        .ok()
+        .or_else(|| trimmed.parse::<SocketAddr>().ok().map(|s| s.ip()))
+        .map(|ip| ip.to_canonical())
+}
+
+/// Extract the rightmost valid IP address from `X-Forwarded-For`.
+/// AWS Application Load Balancer always appends the verified TCP peer IP
+/// as the rightmost entry, regardless of any client-supplied prefix.
+fn rightmost_forwarded_ip(req: &Request) -> Option<IpAddr> {
+    req.headers()
+        .get_all("x-forwarded-for")
+        .iter()
+        .rev()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.rsplit(','))
+        .find_map(parse_ip)
+}
+
 /// Extract the AWS-verified client peer address from a Lambda HTTP request
-/// context (Function URL / API Gateway v2 / API Gateway v1).
+/// context (Function URL / API Gateway v2 / API Gateway v1 / ALB).
 pub fn extract_source_peer(req: &Request) -> SocketAddr {
-    let raw_ip = req.request_context_ref().and_then(|ctx| match ctx {
-        RequestContext::ApiGatewayV2(v2) => v2.http.source_ip.as_deref(),
-        RequestContext::ApiGatewayV1(v1) => v1.identity.source_ip.as_deref(),
+    let ip = req.request_context_ref().and_then(|ctx| match ctx {
+        RequestContext::ApiGatewayV2(v2) => v2.http.source_ip.as_deref().and_then(parse_ip),
+        RequestContext::ApiGatewayV1(v1) => v1.identity.source_ip.as_deref().and_then(parse_ip),
+        RequestContext::Alb(_) => rightmost_forwarded_ip(req),
         _ => None,
     });
-    raw_ip
-        .and_then(|raw| {
-            let trimmed = raw.trim();
-            trimmed
-                .parse::<IpAddr>()
-                .ok()
-                .or_else(|| trimmed.parse::<SocketAddr>().ok().map(|s| s.ip()))
-        })
-        .map(|ip| SocketAddr::new(ip.to_canonical(), 0))
+    ip.map(|addr| SocketAddr::new(addr, 0))
         .unwrap_or(FALLBACK_PEER)
+}
+
+/// Whether the incoming Lambda HTTP request was served over HTTPS (Lambda
+/// Function URLs, API Gateway, or HTTPS ALB with `x-forwarded-proto: https`).
+pub fn is_https_request(req: &Request) -> bool {
+    if req
+        .uri()
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+    {
+        return true;
+    }
+    if req.headers().get("x-forwarded-proto").is_some_and(|v| {
+        v.to_str()
+            .ok()
+            .and_then(|s| s.split(',').next())
+            .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
+    }) {
+        return true;
+    }
+    matches!(
+        req.request_context_ref(),
+        Some(RequestContext::ApiGatewayV2(v2))
+            if v2
+                .domain_name
+                .as_deref()
+                .is_some_and(|d| d.to_ascii_lowercase().ends_with(".on.aws"))
+    )
 }
 
 /// Whether `content_type` represents a binary payload that Lambda should
@@ -161,6 +206,7 @@ impl LambdaApp {
 
     /// Invoke Hekatekey for one Lambda HTTP event.
     pub async fn handle(&self, req: Request) -> Result<Response<LambdaBody>, LambdaError> {
+        let https = is_https_request(&req);
         let axum_req = to_axum_request(req)?;
         let router = self.router.clone();
         // Box the router future so deep Axum middleware stacks never overflow
@@ -168,7 +214,13 @@ impl LambdaApp {
         let axum_resp = Box::pin(router.oneshot(axum_req))
             .await
             .unwrap_or_else(|e: Infallible| match e {});
-        from_axum_response(axum_resp).await
+        let mut resp = from_axum_response(axum_resp).await?;
+        if https {
+            resp.headers_mut()
+                .entry(STRICT_TRANSPORT_SECURITY)
+                .or_insert(HeaderValue::from_static(DEFAULT_HSTS));
+        }
+        Ok(resp)
     }
 }
 
@@ -192,13 +244,14 @@ mod tests {
     use super::*;
     use axum::http::header::{HeaderValue, SET_COOKIE};
     use axum::routing::get;
+    use lambda_http::aws_lambda_events::alb::AlbTargetGroupRequestContext;
     use lambda_http::aws_lambda_events::apigw::{
         ApiGatewayProxyRequestContext, ApiGatewayRequestIdentity, ApiGatewayV2httpRequestContext,
         ApiGatewayV2httpRequestContextHttpDescription,
     };
 
     #[test]
-    fn extracts_aws_verified_source_ip_from_function_url_and_apigw_contexts() {
+    fn extracts_aws_verified_source_ip_from_function_url_apigw_and_alb_contexts() {
         let mut v2_ctx = ApiGatewayV2httpRequestContext::default();
         v2_ctx.http = ApiGatewayV2httpRequestContextHttpDescription::default();
         v2_ctx.http.source_ip = Some("203.0.113.42".to_string());
@@ -225,6 +278,74 @@ mod tests {
             extract_source_peer(&req_v1).ip(),
             "2001:db8::9".parse::<IpAddr>().unwrap()
         );
+
+        // ALB context: rightmost X-Forwarded-For entry is the ALB-appended peer IP,
+        // so spoofed left-side entries must be ignored.
+        let mut req_alb = Request::default();
+        req_alb
+            .extensions_mut()
+            .insert(RequestContext::Alb(AlbTargetGroupRequestContext::default()));
+        req_alb.headers_mut().insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 203.0.113.9"),
+        );
+        assert_eq!(
+            extract_source_peer(&req_alb).ip(),
+            "203.0.113.9".parse::<IpAddr>().unwrap()
+        );
+
+        // Multiple X-Forwarded-For headers on ALB: rightmost valid IP wins.
+        let mut req_alb_multi = Request::default();
+        req_alb_multi
+            .extensions_mut()
+            .insert(RequestContext::Alb(AlbTargetGroupRequestContext::default()));
+        req_alb_multi
+            .headers_mut()
+            .append("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+        req_alb_multi.headers_mut().append(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.5, 2001:db8::42"),
+        );
+        assert_eq!(
+            extract_source_peer(&req_alb_multi).ip(),
+            "2001:db8::42".parse::<IpAddr>().unwrap()
+        );
+
+        // ALB without X-Forwarded-For falls back to loopback.
+        let mut req_alb_empty = Request::default();
+        req_alb_empty
+            .extensions_mut()
+            .insert(RequestContext::Alb(AlbTargetGroupRequestContext::default()));
+        assert_eq!(extract_source_peer(&req_alb_empty), FALLBACK_PEER);
+    }
+
+    #[test]
+    fn detects_https_requests_for_hsts_without_affecting_plain_http() {
+        let mut req_http = Request::default();
+        req_http
+            .headers_mut()
+            .insert("x-forwarded-proto", HeaderValue::from_static("http"));
+        assert!(!is_https_request(&req_http));
+
+        let mut req_https_hdr = Request::default();
+        req_https_hdr
+            .headers_mut()
+            .insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert!(is_https_request(&req_https_hdr));
+
+        let mut v2_fn_url = ApiGatewayV2httpRequestContext::default();
+        v2_fn_url.domain_name = Some("example123.lambda-url.us-east-1.on.aws".to_string());
+        let mut req_fn_url = Request::default();
+        req_fn_url
+            .extensions_mut()
+            .insert(RequestContext::ApiGatewayV2(v2_fn_url));
+        assert!(is_https_request(&req_fn_url));
+
+        let req_https_uri = HttpRequest::builder()
+            .uri("https://auth.example.com/healthz")
+            .body(LambdaBody::Empty)
+            .unwrap();
+        assert!(is_https_request(&req_https_uri));
     }
 
     #[tokio::test]

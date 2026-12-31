@@ -1,0 +1,38 @@
+[package]
+name = "hekatekey-firestore"
+description = "Native Google Cloud Firestore storage for Hekatekey."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["oauth2", "oidc", "firestore", "identity", "authentication"]
+categories = ["authentication", "database"]
+publish = false
+
+[dependencies]
+hekatekey-core = { workspace = true }
+hekatekey-identity = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+bson = { workspace = true }
+chrono = { workspace = true }
+firestore = { workspace = true }
+futures-util = { workspace = true }
+rand_core = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+hekatekey-storage-contract = { workspace = true }
+
+[lints]
+workspace = true

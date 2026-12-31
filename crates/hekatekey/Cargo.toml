@@ -20,6 +20,7 @@ hekatekey-core = { workspace = true }
 hekatekey-dynamodb = { workspace = true }
 hekatekey-identity = { workspace = true }
 hekatekey-mongodb = { workspace = true }
+hekatekey-firestore = { workspace = true }
 hekatekey-postgres = { workspace = true }
 hekatekey-server = { workspace = true }
 axum = { workspace = true }

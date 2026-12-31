@@ -198,9 +198,8 @@ async fn demanded(
             .unwrap_or_default(),
         None => Vec::new(),
     };
-    if crate::keycloak::admin::authentication_flows::mfa_required(state, org_id).await?
-        && !raw.contains(&RequiredAction::ConfigureTotp)
-    {
+    let mut mandatory_mfa = false;
+    if crate::keycloak::admin::authentication_flows::mfa_required(state, org_id).await? {
         let totp = state
             .hardening
             .mfa
@@ -214,7 +213,10 @@ async fn demanded(
             .await
             .map_err(failed)?;
         if !totp && passkeys.is_empty() {
-            raw.push(RequiredAction::ConfigureTotp);
+            mandatory_mfa = true;
+            if !raw.contains(&RequiredAction::ConfigureTotp) {
+                raw.push(RequiredAction::ConfigureTotp);
+            }
         }
     }
     if state.org_settings(org_id).await?.verify_email
@@ -229,6 +231,9 @@ async fn demanded(
     if !raw.is_empty() {
         let actions = realm_actions(state, org_id).await.map_err(failed)?;
         demands.asked = actions.asked(&raw);
+        if mandatory_mfa && !demands.asked.contains(&RequiredAction::ConfigureTotp) {
+            demands.asked.push(RequiredAction::ConfigureTotp);
+        }
     }
     if demands.asked.is_empty() {
         return Ok(demands);

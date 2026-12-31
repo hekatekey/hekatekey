@@ -77,7 +77,8 @@ enum Command {
 #[derive(Args, Debug)]
 pub struct DatabaseArgs {
     /// Storage URL; its scheme chooses the backend (`postgres://...`, `mongodb://...`,
-    /// `firestore://...`, or `dynamodb://...`). Overrides the configuration file.
+    /// native Firestore `firestore://<project>/<database>`, or `dynamodb://...`).
+    /// Overrides the configuration file.
     #[arg(long)]
     pub database_url: Option<String>,
     /// The configuration file (`database_url` and optional `[smtp]`,

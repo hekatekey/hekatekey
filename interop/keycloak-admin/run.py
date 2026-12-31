@@ -13,10 +13,11 @@ Usage:
       [--binary target/debug/hekatekey] [--keycloak-url http://127.0.0.1:18083] \\
       [--no-keycloak] [--no-terraform]
 
-The database URL must allow CREATE DATABASE: the script creates and drops
-its own scratch database (prefix kc3_). The tools are installed into a
-temporary directory (npm, a venv); nothing is installed globally. A real
-Keycloak to compare with can be started with:
+For PostgreSQL, the database URL must allow CREATE DATABASE. For DynamoDB,
+the script uses a unique scratch table and --create-table. Both are removed
+at the end (prefix kc3_). The tools are installed into a temporary directory
+(npm, a venv); nothing is installed globally. A real Keycloak to compare
+with can be started with:
 
   docker run -d --name kc-admin-interop -p 18083:8080 \\
       -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin \\
@@ -62,6 +63,36 @@ def psql(admin_url: str, sql: str) -> None:
     subprocess.run(["psql", admin_url, "-v", "ON_ERROR_STOP=1", "-qc", sql], check=True, capture_output=True)
 
 
+def is_dynamodb(url: str) -> bool:
+    return urllib.parse.urlsplit(url).scheme.lower() == "dynamodb"
+
+
+def scratch_database_url(url: str) -> tuple[str, str]:
+    name = f"kc3_{secrets.token_hex(4)}"
+    parsed = urllib.parse.urlsplit(url)
+    if is_dynamodb(url):
+        if not parsed.hostname:
+            raise ValueError("the DynamoDB URL must name a table in its host")
+        return urllib.parse.urlunsplit(parsed._replace(netloc=name)), name
+    return urllib.parse.urlunsplit(parsed._replace(path=f"/{name}")), name
+
+
+def drop_database(admin_url: str, db_url: str, db_name: str) -> None:
+    if not is_dynamodb(db_url):
+        psql(admin_url, f"DROP DATABASE IF EXISTS {db_name} WITH (FORCE)")
+        return
+    parsed = urllib.parse.urlsplit(db_url)
+    query = urllib.parse.parse_qs(parsed.query)
+    command = ["aws", "dynamodb", "delete-table", "--table-name", db_name]
+    if query.get("region"):
+        command += ["--region", query["region"][-1]]
+    if query.get("endpoint_url"):
+        command += ["--endpoint-url", query["endpoint_url"][-1]]
+    result = run(command)
+    if result.returncode and "ResourceNotFoundException" not in result.stderr:
+        print(f"warning: could not drop DynamoDB table {db_name}: {result.stderr[-500:]}", file=sys.stderr)
+
+
 def install_tools(tools: Path, terraform: bool) -> None:
     node = tools / "node"
     node.mkdir(parents=True, exist_ok=True)
@@ -103,16 +134,22 @@ def start_hekatekey(binary: str, workdir: Path, db_url: str, port: int) -> subpr
         # The admin-cli password grant is off by default (OAuth 2.1).
         "keycloakAdmin = { passwordGrant = true }\n"
     )
-    init = run([binary, "init", "--seed", "seed.toml"], cwd=workdir)
+    init_command = [binary, "init", "--seed", "seed.toml"]
+    if is_dynamodb(db_url):
+        init_command.append("--create-table")
+    init = run(init_command, cwd=workdir)
     if init.returncode:
         sys.exit(f"hekatekey init failed: {init.stderr[-500:]}")
     log = (workdir / "serve.log").open("wb")
+    env = {"PATH": os.environ.get("PATH", "")}
+    if is_dynamodb(db_url):
+        env.update({key: value for key, value in os.environ.items() if key.startswith("AWS_")})
     proc = subprocess.Popen(
         [binary, "serve", "--bind", f"127.0.0.1:{port}", "--unseal-passphrase-file", "passphrase"],
         cwd=workdir,
         stdout=log,
         stderr=subprocess.STDOUT,
-        env={"PATH": os.environ.get("PATH", "")},
+        env=env,
     )
     for _ in range(150):
         try:
@@ -201,10 +238,9 @@ def main() -> int:
     install_tools(tools, terraform)
     out = Path(tempfile.mkdtemp(prefix="kc-admin-out-"))
     workdir = Path(tempfile.mkdtemp(prefix="kc-admin-hekatekey-"))
-    db_name = f"kc3_{secrets.token_hex(4)}"
-    parsed = urllib.parse.urlsplit(args.database_url)
-    db_url = urllib.parse.urlunsplit(parsed._replace(path=f"/{db_name}"))
-    psql(args.database_url, f"CREATE DATABASE {db_name}")
+    db_url, db_name = scratch_database_url(args.database_url)
+    if not is_dynamodb(db_url):
+        psql(args.database_url, f"CREATE DATABASE {db_name}")
     proc = None
     summaries: dict = {}
     try:
@@ -223,7 +259,7 @@ def main() -> int:
         if proc:
             proc.terminate()
             proc.wait(timeout=10)
-        psql(args.database_url, f"DROP DATABASE IF EXISTS {db_name} WITH (FORCE)")
+        drop_database(args.database_url, db_url, db_name)
     print("\n== Summary")
     for target, summary in summaries.items():
         for tool, ok in summary.items():
