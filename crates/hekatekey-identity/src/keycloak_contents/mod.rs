@@ -14,6 +14,7 @@
 
 mod limits;
 mod not_supported;
+mod organizations;
 pub mod partial;
 mod providers;
 mod roles;
@@ -23,6 +24,7 @@ mod tests;
 mod users;
 
 pub use limits::{MAX_ITEMS, MAX_LINKS, MAX_SECRETS};
+pub use organizations::{NewOrganization, NewOrganizationDomain, NewOrganizationMember};
 pub use providers::{unmapped, Unmapped};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -117,6 +119,7 @@ pub struct Contents {
     pub service_accounts: Vec<PlannedServiceAccount>,
     pub scope_mappings: Vec<PlannedScopeMapping>,
     pub identity_providers: Vec<NewProvider>,
+    pub organizations: Vec<NewOrganization>,
     /// Normalized identity provider mapper records stored under `_hkIdpMappers`.
     pub identity_provider_mappers: Vec<Value>,
     /// The configuration of its user profile, when it is not Keycloak's.
@@ -256,6 +259,12 @@ struct Reader<'a> {
     groups: BTreeSet<String>,
     /// Identity provider aliases (lowercase -> canonical) present in the realm or being created.
     providers: BTreeSet<String>,
+    /// Existing users of the realm (used during partialImport).
+    known_users: Vec<partial::KnownUser>,
+    /// Existing organization names/aliases in the realm (used during partialImport).
+    known_org_names: BTreeSet<String>,
+    /// Count of existing non-replaced organizations in the realm.
+    known_org_count: usize,
     provider_aliases: BTreeMap<String, String>,
 }
 
@@ -272,6 +281,7 @@ pub fn read(body: &Map<String, Value>, rules: Rules<'_>) -> Result<Contents, Ref
     reader.identity_providers();
     reader.identity_provider_mappers();
     reader.users();
+    reader.organizations();
     reader.role_cycles();
     reader.scope_mappings();
     if reader.refused.is_empty() {
@@ -352,6 +362,9 @@ impl<'a> Reader<'a> {
             known_roles: BTreeSet::new(),
             groups: BTreeSet::new(),
             providers: BTreeSet::new(),
+            known_users: Vec::new(),
+            known_org_names: BTreeSet::new(),
+            known_org_count: 0,
             provider_aliases: BTreeMap::new(),
         }
     }

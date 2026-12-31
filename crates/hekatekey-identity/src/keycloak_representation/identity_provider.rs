@@ -7,7 +7,7 @@ use serde_json::{json, Map, Value};
 use super::Refusal;
 use crate::broker::{
     ClaimFilter, ClientAuthMethod, IdentityProvider, ProviderInput, ProviderPreset,
-    ProviderSettings,
+    ProviderSettings, UpdateProfileMode,
 };
 use crate::idp_mapper::SyncMode;
 
@@ -67,7 +67,7 @@ fn switches(settings: &mut ProviderSettings) -> [(&'static str, &mut bool); 4] {
 const UNSUPPORTED: [&str; 3] = ["userIp", "jwtX509HeadersEnabled", "doNotStoreUsers"];
 
 /// The other members of `config` this server reads.
-const CONFIG_KNOWN: [&str; 17] = [
+const CONFIG_KNOWN: [&str; 19] = [
     "issuer",
     "authorizationUrl",
     "tokenUrl",
@@ -83,6 +83,8 @@ const CONFIG_KNOWN: [&str; 17] = [
     "filteredByClaim",
     "claimFilterName",
     "claimFilterValue",
+    "updateProfileOnFirstLogin",
+    "update.profile.on.first.login",
     "syncMode",
     TOKEN_READERS,
 ];
@@ -101,7 +103,7 @@ const CONFIG_IN_FORCE: [(&str, &str); 4] = [
 ];
 
 /// The members of an instance this server reads or repeats.
-const KNOWN: [&str; 14] = [
+const KNOWN: [&str; 15] = [
     "alias",
     "displayName",
     "internalId",
@@ -114,6 +116,7 @@ const KNOWN: [&str; 14] = [
     "addReadTokenRoleOnCreate",
     "authenticateByDefault",
     "hideOnLogin",
+    "updateProfileFirstLoginMode",
     "firstBrokerLoginFlowAlias",
     "postBrokerLoginFlowAlias",
 ];
@@ -256,6 +259,22 @@ fn read_settings(
             }
         }
     }
+    if let Some(raw_mode) = text("update.profile.on.first.login")
+        .or_else(|| text("updateProfileOnFirstLogin"))
+        .or_else(|| {
+            body.get("updateProfileFirstLoginMode")
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        settings.update_profile_on_first_login =
+            UpdateProfileMode::parse(raw_mode).ok_or_else(|| {
+                Refusal::invalid(format!(
+                    "`updateProfileFirstLoginMode` must be one of: on, missing, off (got {raw_mode:?})"
+                ))
+            })?;
+    }
     let part = |key: &str, kept: fn(&ClaimFilter) -> &String| {
         let kept = settings.claim_filter.as_ref().map(kept).cloned();
         text(key).map(str::to_string).or(kept)
@@ -319,6 +338,12 @@ pub fn representation(p: &IdentityProvider) -> Value {
         set("claimFilterName", &filter.name);
         set("claimFilterValue", &filter.value);
     }
+    if !settings.update_profile_on_first_login.is_off() {
+        set(
+            "update.profile.on.first.login",
+            settings.update_profile_on_first_login.as_str(),
+        );
+    }
 
     let mut representation = json!({
         "alias": p.alias,
@@ -331,6 +356,10 @@ pub fn representation(p: &IdentityProvider) -> Value {
         "firstBrokerLoginFlowAlias": FIRST_LOGIN_FLOW,
         "config": Value::Object(config),
     });
+    if !settings.update_profile_on_first_login.is_off() {
+        representation["updateProfileFirstLoginMode"] =
+            json!(settings.update_profile_on_first_login.as_str());
+    }
     for (key, value) in switches(&mut settings) {
         representation[key] = json!(*value);
     }

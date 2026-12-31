@@ -715,6 +715,12 @@ pub async fn login_page(
     } else {
         None
     };
+    let org_discovery = match sign_in_org.or(org) {
+        Some(org_id) => {
+            crate::keycloak::admin::organizations::has_domain_routing(&state, org_id).await
+        }
+        None => false,
+    };
     render_step_page(
         &state,
         &headers,
@@ -735,6 +741,7 @@ pub async fn login_page(
                 "remember_me": remember_me,
                 "remembered": interaction.state.remember_me,
                 "identity_providers": identity_providers,
+                "org_discovery": org_discovery,
                 "reset_password_url": reset_password_url,
                 "registration_url": registration_url,
             })
@@ -1167,6 +1174,53 @@ pub async fn login_submit(
             .flatten()
             .unwrap_or_default()
             .to_string();
+        let wants_discover = params.get("discover").ok().flatten().is_some();
+        if wants_discover || (password.is_empty() && !email.trim().is_empty()) {
+            if login_hardening::enforce_rate_limit(&state, "login", &client_ctx)
+                .await
+                .is_some()
+            {
+                return back_to(
+                    &state,
+                    &mut interaction,
+                    "/login",
+                    "login.error.rate_limited",
+                )
+                .await;
+            }
+            let trimmed = email.trim();
+            let org = match authorize::client_of(&state, &interaction.state.request).await {
+                Ok(client) => sign_in_name::organization_of(&state, &client)
+                    .await
+                    .ok()
+                    .flatten()
+                    .or(client.org_id),
+                Err(_) => None,
+            };
+            if let Some(org_id) = org {
+                if let Ok(Some(alias)) = crate::keycloak::admin::organizations::discover_provider(
+                    &state, org_id, trimmed,
+                )
+                .await
+                {
+                    let base = render::base_path(&state).await;
+                    let url = crate::broker::sign_in_url(&base, org_id, &alias, interaction.id);
+                    let target = super::append_query(&url, &[("login_hint", trimmed)]);
+                    return super::see_other(&target);
+                }
+            }
+            if wants_discover {
+                interaction.state.login_name =
+                    Some(trimmed.to_lowercase()).filter(|n| n.len() <= 320);
+                return back_to(
+                    &state,
+                    &mut interaction,
+                    "/login",
+                    "login.error.credentials",
+                )
+                .await;
+            }
+        }
         login(
             &state,
             &client_ctx,

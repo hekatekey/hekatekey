@@ -21,6 +21,8 @@ pub(crate) fn step_url(
         }
         Step::Registration => "/login/register",
         Step::SecondFactor => "/login/mfa",
+        Step::BrokerReview => "/login/broker-review",
+        Step::BrokerConfirmLink => "/login/broker-confirm-link",
         Step::Organization { .. } => "/login/organization",
         Step::Consent { .. } => "/consent",
         Step::RequiredAction { .. } => "/login/action",
@@ -166,10 +168,17 @@ async fn provider_to_go_to(
         None => p.is_default && (any_age || p.dates_sign_ins),
     });
     // Two from before an alias was one provider's: the page says so.
-    let (Some(provider), None) = (named.next(), named.next()) else {
-        return None;
+    let provider_alias = match (named.next(), named.next()) {
+        (Some(provider), None) => provider.alias.clone(),
+        (None, None) if hint.is_none() => {
+            let login_hint = flow.request.login_hint.as_deref()?;
+            crate::keycloak::admin::organizations::discover_provider(state, org_id, login_hint)
+                .await
+                .ok()??
+        }
+        _ => return None,
     };
-    let url = crate::broker::sign_in_url(&flow.config.issuer, org_id, &provider.alias, interaction);
+    let url = crate::broker::sign_in_url(&flow.config.issuer, org_id, &provider_alias, interaction);
     Some(match flow.request.login_hint.as_deref() {
         Some(login) => super::super::append_query(&url, &[("login_hint", login)]),
         None => url,
