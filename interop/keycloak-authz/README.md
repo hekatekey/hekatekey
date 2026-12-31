@@ -62,9 +62,20 @@ Dependencies from `package.json` (`express`, `express-session`,
 `keycloak-connect`, `keycloak-js`) are installed in a temporary scratch
 directory by `run.py` so the repository working tree stays clean.
 
-## Results against HekateKey `v0.6.0`
+To run the official Java `org.keycloak:keycloak-authz-client:26.0.13` and
+`org.keycloak:keycloak-policy-enforcer:26.0.13` suite (see
+`java-authz-client/README.md`):
+
+```bash
+python3 interop/keycloak-authz/java-authz-client/run.py \
+  --database-url 'postgres://postgres:postgres@127.0.0.1:5432/postgres' \
+  --binary target/debug/hekatekey
+```
+
+## Results against HekateKey
 
 | Suite | Result |
 |---|---|
 | `authz_clients_check.mjs` (`keycloak-connect@26.1.1` + UMA 2.0 Protection API + RS256 JWKS + `ML-DSA-65` RPT) | **17/17 passed** |
+| Official Java `org.keycloak:keycloak-authz-client:26.0.13` + `org.keycloak:keycloak-policy-enforcer:26.0.13` (`java-authz-client/run.py`) | **9/9 passed** |
 | Official Keycloak 26.8.4 `kcadm.sh` (`interop/keycloak-admin/kcadm_check.sh`) | **42/42 passed** |
