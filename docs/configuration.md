@@ -42,27 +42,25 @@ timeout_seconds = 30                   # default; for a whole send, not only for
 
 [otp]                                  # optional; hexagonal OTP delivery (v0.8.0)
 email_enabled = true                   # sends OTP codes via [smtp] when configured
-code_length = 6                        # default 6 digits
-ttl_seconds = 300                      # default 5 minutes
 
 [otp.whatsapp]                         # Official Meta WhatsApp Cloud API (direct HTTPS, zero intermediaries)
 phone_number_id = "123456789012345"    # WhatsApp Business Phone Number ID from Meta Developer Portal
 access_token_file = "wa-token"         # permanent System User token (relative to this file)
 template_name = "hekatekey_auth_code"  # approved Meta Authentication template
 template_language = "en_US"            # e.g. "en_US", "pt_BR"
+include_button_param = true            # optional; default true (passes code to URL/copy-code button param)
 api_version = "v22.0"                  # Meta Graph API version
 timeout_seconds = 10                   # default
 
 [otp.telegram]                         # Official Telegram Gateway API (phone OTP) or Bot API (chat_id)
 mode = "gateway"                       # "gateway" (https://gatewayapi.telegram.org) | "bot" (https://api.telegram.org)
 token_file = "telegram-token"          # Telegram Gateway API token or BotFather token
-sender_username = "HekateKeyAuthBot"   # optional (gateway mode, verified Fragment username)
-ttl_seconds = 300                      # gateway delivery TTL (60–3600)
 timeout_seconds = 10                   # default
 
 [otp.webhook]                          # optional; generic HMAC-SHA256 signed HTTPS webhook
 url = "https://notify.example.com/otp"
-secret_file = "otp-webhook-secret"     # used for X-HekateKey-Signature: sha256=<hex>
+signing_secret_file = "otp-webhook-secret"  # used for X-HekateKey-Signature: sha256=<hex>
+channels = ["sms"]                     # channels routed to this webhook ("sms", "whatsapp", "telegram", "email")
 timeout_seconds = 10                   # default
 
 [telemetry]                            # optional
@@ -110,7 +108,7 @@ over `rustls` + `aws-lc-rs` with zero third-party aggregators:
 When `[otp.webhook]` is configured, HekateKey sends a JSON `POST` payload
 (`{"channel", "recipient", "code", "purpose", "ttlSeconds", "locale", "organizationId"}`)
 signed with `X-HekateKey-Timestamp` and `X-HekateKey-Signature: sha256=<hmac-hex>`
-computed over `<timestamp>.<raw-body>` using `secret_file`, subject to the
+computed over `<timestamp>.<raw-body>` using `signing_secret_file` (or `signing_secret_env` / `signing_secret`), subject to the
 outbound SSRF guard.
 
 The binary also clears libpq's `PG*` variables (`PGHOST`, `PGPASSWORD`, …) at start, so the driver cannot fill in what the URL leaves out: put host, user, password, database and `sslmode` in the URL.
@@ -1262,8 +1260,8 @@ the ready-to-deploy ARM64 SAM/CloudFormation template.
 | `HEKATEKEY_SMTP_HOST`, `HEKATEKEY_SMTP_PORT`, `HEKATEKEY_SMTP_FROM`, `HEKATEKEY_SMTP_TLS`, `HEKATEKEY_SMTP_USERNAME`, `HEKATEKEY_SMTP_PASSWORD` | no | — | Outbound SMTP relay for email invitations, password resets, and Email OTP. |
 | `HEKATEKEY_OTP_EMAIL_ENABLED` | no | `false` | Enable Email OTP channel over `HEKATEKEY_SMTP_*`. |
 | `HEKATEKEY_OTP_WHATSAPP_PHONE_NUMBER_ID`, `HEKATEKEY_OTP_WHATSAPP_ACCESS_TOKEN`, `HEKATEKEY_OTP_WHATSAPP_TEMPLATE_NAME`, `HEKATEKEY_OTP_WHATSAPP_TEMPLATE_LANGUAGE`, `HEKATEKEY_OTP_WHATSAPP_API_VERSION` | no | `v22.0` | Official Meta WhatsApp Cloud API OTP delivery. |
-| `HEKATEKEY_OTP_TELEGRAM_MODE`, `HEKATEKEY_OTP_TELEGRAM_TOKEN`, `HEKATEKEY_OTP_TELEGRAM_SENDER_USERNAME` | no | `gateway` | Official Telegram Gateway API (`gateway`) or Bot API (`bot`) OTP delivery. |
-| `HEKATEKEY_OTP_WEBHOOK_URL`, `HEKATEKEY_OTP_WEBHOOK_SECRET` | no | — | Generic HMAC-SHA256 signed OTP delivery webhook. |
+| `HEKATEKEY_OTP_TELEGRAM_MODE`, `HEKATEKEY_OTP_TELEGRAM_TOKEN` | no | `gateway` | Official Telegram Gateway API (`gateway`) or Bot API (`bot`) OTP delivery. |
+| `HEKATEKEY_OTP_WEBHOOK_URL`, `HEKATEKEY_OTP_WEBHOOK_SIGNING_SECRET`, `HEKATEKEY_OTP_WEBHOOK_CHANNELS` | no | — | Generic HMAC-SHA256 signed OTP delivery webhook (`CHANNELS` is comma-separated, e.g. `sms`). |
 
 ## Per-API-key token settings
 
