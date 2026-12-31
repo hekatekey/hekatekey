@@ -555,7 +555,7 @@ pub fn validate(mapper: &ProtocolMapper) -> Result<(), String> {
     }
     if kind.names_its_claim() {
         let name = mapper
-            .config(CLAIM_NAME)
+            .claim_name()
             .ok_or_else(|| format!("{CLAIM_NAME} is required"))?;
         may_write(kind, mapper, &claim_path(name))?;
     }
@@ -842,6 +842,16 @@ impl ProtocolMapper {
             .get(key)
             .map(String::as_str)
             .filter(|v| !v.trim().is_empty())
+    }
+
+    /// `claim.name` as stored. Keycloak reads it raw: a name of spaces is
+    /// still that name, and an empty string is absent. `config` drops a
+    /// trim-empty string, so this read does not use it.
+    fn claim_name(&self) -> Option<&str> {
+        self.config
+            .get(CLAIM_NAME)
+            .map(String::as_str)
+            .filter(|name| !name.is_empty())
     }
 
     fn flag(&self, key: &str) -> bool {
@@ -1542,7 +1552,7 @@ impl Run<'_> {
         value: Value,
         multivalued: bool,
     ) {
-        let Some(name) = mapper.config(CLAIM_NAME) else {
+        let Some(name) = mapper.claim_name() else {
             return;
         };
         let name = match client {
@@ -1648,7 +1658,7 @@ impl Run<'_> {
         if all.is_empty() {
             return;
         }
-        let Some(name) = mapper.config(CLAIM_NAME) else {
+        let Some(name) = mapper.claim_name() else {
             return;
         };
         let name = match client {
