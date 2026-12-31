@@ -241,6 +241,20 @@ impl At {
         self.session_id.filter(|_| !signed_in)
     }
 
+    async fn is_federated(&self, state: &HekatekeyState) -> Result<bool, ApiError> {
+        match self.session_id {
+            Some(sid) => is_federated_session(state, sid).await,
+            None => Ok(self
+                .interaction
+                .state
+                .authenticated
+                .as_ref()
+                .is_none_or(|a| {
+                    a.federated_org.is_some() || crate::auth::federated::is_federated(&a.amr)
+                })),
+        }
+    }
+
     fn is_demanded(&self) -> bool {
         self.why == Why::Demanded
     }
@@ -681,14 +695,9 @@ pub async fn action_submit(
                 if present("username") {
                     body.insert("username".into(), Value::String(field("username")));
                 }
-                let federated = match at.session_id {
-                    Some(sid) => match is_federated_session(&state, sid).await {
-                        Ok(federated) => federated,
-                        Err(e) => return e.into_response(),
-                    },
-                    None => at.interaction.state.authenticated.as_ref().is_none_or(|a| {
-                        a.federated_org.is_some() || crate::auth::federated::is_federated(&a.amr)
-                    }),
+                let federated = match at.is_federated(&state).await {
+                    Ok(federated) => federated,
+                    Err(e) => return e.into_response(),
                 };
                 let acting_as = if federated { Role::Member } else { Role::Owner };
                 let updated = account::update_profile(
@@ -765,20 +774,38 @@ pub async fn action_submit(
                 .await
             }
             RequiredAction::UpdateEmail => {
-                match crate::ui::update_email::request(&state, org_id, user_id, &field("email"))
+                let federated = match at.is_federated(&state).await {
+                    Ok(federated) => federated,
+                    Err(e) => return e.into_response(),
+                };
+                if federated {
+                    Err(ApiError::new(
+                        StatusCode::FORBIDDEN,
+                        "you signed in through your organization's identity provider; sign in \
+                         directly to update your email",
+                    ))
+                } else {
+                    match crate::ui::update_email::request(
+                        &state,
+                        org_id,
+                        user_id,
+                        false,
+                        &field("email"),
+                    )
                     .await
-                {
-                    Ok(crate::ui::update_email::RequestOutcome::Sent) => {
-                        if let Err(e) = end_sign_in(&state, &mut at.interaction).await {
-                            return e.into_response();
+                    {
+                        Ok(crate::ui::update_email::RequestOutcome::Sent) => {
+                            if let Err(e) = end_sign_in(&state, &mut at.interaction).await {
+                                return e.into_response();
+                            }
+                            Ok(Done::Ended)
                         }
-                        Ok(Done::Ended)
+                        Ok(crate::ui::update_email::RequestOutcome::Unchanged) => Ok(Done::Success),
+                        Ok(crate::ui::update_email::RequestOutcome::Invalid) => {
+                            Ok(Done::Again("action.error.email"))
+                        }
+                        Err(e) => Err(e),
                     }
-                    Ok(crate::ui::update_email::RequestOutcome::Unchanged) => Ok(Done::Success),
-                    Ok(crate::ui::update_email::RequestOutcome::Invalid) => {
-                        Ok(Done::Again("action.error.email"))
-                    }
-                    Err(e) => Err(e),
                 }
             }
             RequiredAction::VerifyEmail => {

@@ -63,7 +63,7 @@ use hekatekey_identity::oauth_client::{
 };
 use hekatekey_identity::rate_limit::check_rate_limit;
 use hekatekey_identity::signing_key::SealedPrivateKey;
-use hekatekey_identity::software_statement::{apply_statement, verify_statement};
+use hekatekey_identity::software_statement::{apply_statement, verify_statement_with_pqc};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use utoipa::ToSchema;
@@ -289,11 +289,12 @@ pub(crate) async fn prepare_metadata(
     let merged = match body.get("software_statement") {
         Some(Value::String(raw)) => {
             let leeway = settings.tokens.clock_leeway.num_seconds();
-            let claims = verify_statement(
+            let claims = verify_statement_with_pqc(
                 raw,
                 &settings.clients.software_statement_issuers,
                 Utc::now(),
                 leeway,
+                settings.tokens.pqc_only,
             )
             .map_err(registration_error)?;
             apply_statement(body, raw, &claims)

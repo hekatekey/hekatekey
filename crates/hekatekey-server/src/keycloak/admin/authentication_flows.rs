@@ -28,6 +28,15 @@ const FLOW_BINDINGS: [&str; 7] = [
     "dockerAuthenticationFlow",
     "firstBrokerLoginFlow",
 ];
+const FLOW_BINDING_DEFAULTS: [(&str, &str); 7] = [
+    ("browserFlow", "browser"),
+    ("registrationFlow", "registration"),
+    ("directGrantFlow", "direct grant"),
+    ("resetCredentialsFlow", "reset credentials"),
+    ("clientAuthenticationFlow", "clients"),
+    ("dockerAuthenticationFlow", "docker auth"),
+    ("firstBrokerLoginFlow", "first broker login"),
+];
 
 const MAX_FLOWS: usize = 64;
 const MAX_EXECUTIONS_PER_FLOW: usize = 64;
@@ -2065,17 +2074,69 @@ fn collect_runtime_executions_rec(
     }
 }
 
-fn collect_runtime_executions(flows: &[Value], root_alias: &str) -> Vec<RuntimeExecution> {
-    let Some(root) = flows
+/// Validate any authentication flow binding fields present in a realm update.
+///
+/// Changing any flow binding requires the same vouching privilege as modifying
+/// authentication flows directly, and any referenced flow alias must exist in
+/// the realm (or be the built-in default for that binding).
+pub(super) async fn check_flow_bindings(
+    state: &HekatekeyState,
+    admin: &Admin,
+    org_id: Uuid,
+    body: &Map<String, Value>,
+) -> KcResult<()> {
+    let any_present = FLOW_BINDING_DEFAULTS
         .iter()
-        .find(|f| f.get("alias").and_then(Value::as_str) == Some(root_alias))
-    else {
-        return Vec::new();
-    };
+        .any(|(binding, _)| body.get(*binding).is_some_and(|v| !v.is_null()));
+    if !any_present {
+        return Ok(());
+    }
+    let document = state
+        .keycloak()
+        .realm_document(org_id)
+        .await
+        .map_err(db("loading authentication flows"))?;
+    let all = merged_flows(org_id, &document);
+    for (binding, default_alias) in FLOW_BINDING_DEFAULTS {
+        let Some(raw) = body.get(binding).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let wanted = raw
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| KcError::bad_request(format!("{binding}: a non-empty string")))?;
+        let current = document
+            .get(binding)
+            .and_then(Value::as_str)
+            .unwrap_or(default_alias);
+        if wanted != current {
+            admin.check_vouching()?;
+        }
+        let exists = wanted == default_alias
+            || all.iter().any(|flow| {
+                flow.get("topLevel")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true)
+                    && flow.get("alias").and_then(Value::as_str) == Some(wanted)
+            });
+        if !exists {
+            return Err(KcError::bad_request(format!(
+                "{binding}: authentication flow `{wanted}` does not exist"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn collect_runtime_executions(flows: &[Value], root_alias: &str) -> Option<Vec<RuntimeExecution>> {
+    let root = flows
+        .iter()
+        .find(|f| f.get("alias").and_then(Value::as_str) == Some(root_alias))?;
     let mut out = Vec::new();
     let mut visited = HashSet::new();
     collect_runtime_executions_rec(flows, root, true, 0, &mut out, &mut visited);
-    out
+    Some(out)
 }
 
 pub(crate) async fn mfa_required(
@@ -2092,7 +2153,11 @@ pub(crate) async fn mfa_required(
         .and_then(Value::as_str)
         .unwrap_or("browser");
     let all = merged_flows(org_id, &document);
-    let executions = collect_runtime_executions(&all, binding);
+    let Some(executions) = collect_runtime_executions(&all, binding) else {
+        // Fail closed: an unresolvable bound browserFlow must never silently
+        // downgrade mandatory MFA enforcement.
+        return Ok(true);
+    };
     let required = executions.iter().any(|execution| {
         matches!(
             execution.provider.as_str(),
@@ -2147,7 +2212,13 @@ pub(crate) async fn browser_login_methods(
         .and_then(Value::as_str)
         .unwrap_or("browser");
     let all = merged_flows(org_id, &document);
-    let executions = collect_runtime_executions(&all, binding);
+    let Some(executions) = collect_runtime_executions(&all, binding) else {
+        return Ok(BrowserLoginMethods {
+            password_enabled: false,
+            passkey_passwordless: PasskeyPasswordlessMode::Required,
+            identifier_first: false,
+        });
+    };
     if executions.is_empty() {
         return Ok(BrowserLoginMethods::default());
     }
@@ -2220,5 +2291,12 @@ mod tests {
         let copied = bounded_copy_alias(&long_utf8, "deadbeef");
         assert!(copied.len() <= MAX_ALIAS_LEN);
         assert!(copied.ends_with(" copy deadbeef"));
+    }
+
+    #[test]
+    fn missing_flow_alias_returns_none_for_fail_closed_evaluation() {
+        let flows = built_ins(Uuid::nil());
+        assert!(collect_runtime_executions(&flows, "browser").is_some());
+        assert!(collect_runtime_executions(&flows, "no-such-flow").is_none());
     }
 }

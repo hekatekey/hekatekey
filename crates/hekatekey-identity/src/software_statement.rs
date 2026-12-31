@@ -37,6 +37,18 @@ pub fn verify_statement(
     now: DateTime<Utc>,
     leeway_seconds: i64,
 ) -> Result<Map<String, Value>, RegistrationError> {
+    verify_statement_with_pqc(raw, trusted, now, leeway_seconds, false)
+}
+
+/// Verify `raw` against `trusted`, enforcing post-quantum-only signature
+/// algorithms (`ML-DSA-65`, `ML-DSA-87`) when `pqc_only` is `true`.
+pub fn verify_statement_with_pqc(
+    raw: &str,
+    trusted: &[TrustedStatementIssuer],
+    now: DateTime<Utc>,
+    leeway_seconds: i64,
+    pqc_only: bool,
+) -> Result<Map<String, Value>, RegistrationError> {
     let jws = CompactJws::parse(raw.trim())
         .map_err(|e| RegistrationError::software_statement(format!("not a signed JWT: {e}")))?;
     if jws.algorithm().is_none() {
@@ -55,11 +67,13 @@ pub fn verify_statement(
             "the software statement's issuer is not trusted by this server",
         ));
     };
-    jws.verify(
-        VerificationKeys::Public(&trust.keys),
-        &JwsAlgorithm::ASYMMETRIC,
-    )
-    .map_err(|e| RegistrationError::software_statement(format!("signature: {e}")))?;
+    let allowed: &[JwsAlgorithm] = if pqc_only {
+        &JwsAlgorithm::POST_QUANTUM
+    } else {
+        &JwsAlgorithm::ASYMMETRIC
+    };
+    jws.verify(VerificationKeys::Public(&trust.keys), allowed)
+        .map_err(|e| RegistrationError::software_statement(format!("signature: {e}")))?;
     let claims = jws.claims().map_err(|_| {
         RegistrationError::software_statement("the software statement is not a JSON object")
     })?;
@@ -206,5 +220,41 @@ mod tests {
         assert_eq!(merged["software_statement"], raw.as_str());
         assert!(merged.get("iss").is_none());
         assert!(merged.get("iat").is_none());
+    }
+
+    #[test]
+    fn pqc_only_rejects_classical_statement_and_accepts_ml_dsa() {
+        let (ec_key, ec_trust) = issuer();
+        let ec_raw = statement(
+            &ec_key,
+            json!({"iss": "https://vendor.example", "iat": Utc::now().timestamp(), "client_name": "EC App"}),
+        );
+        assert!(
+            verify_statement_with_pqc(&ec_raw, &[ec_trust.clone()], Utc::now(), 30, false).is_ok()
+        );
+        assert_eq!(
+            verify_statement_with_pqc(&ec_raw, &[ec_trust], Utc::now(), 30, true)
+                .unwrap_err()
+                .code,
+            RegistrationErrorCode::InvalidSoftwareStatement
+        );
+
+        let pqc_key = JwsSigningKey::generate_ml_dsa(JwsAlgorithm::MlDsa65).unwrap();
+        let pqc_keys =
+            parse_public_jwk_set(&json!({"keys": [pqc_key.public_jwk("ss-pqc").unwrap()]}))
+                .unwrap();
+        let pqc_trust = TrustedStatementIssuer {
+            issuer: "https://vendor.example".into(),
+            keys: pqc_keys,
+        };
+        let pqc_raw = pqc_key
+            .sign(
+                &json!({"kid": "ss-pqc"}),
+                &json!({"iss": "https://vendor.example", "iat": Utc::now().timestamp(), "client_name": "PQC App"}),
+            )
+            .unwrap();
+        let claims =
+            verify_statement_with_pqc(&pqc_raw, &[pqc_trust], Utc::now(), 30, true).unwrap();
+        assert_eq!(claims["client_name"], "PQC App");
     }
 }
