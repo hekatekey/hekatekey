@@ -104,10 +104,7 @@ impl DynamoScimStore {
         }
         let admin = DynamoAdminStore::new(self.table.clone());
         use hekatekey_identity::admin::UserAdminStore;
-        if admin.is_platform_admin(user_id).await? {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(!admin.is_platform_admin(user_id).await?)
     }
 
     #[allow(clippy::too_many_arguments)]
