@@ -8,6 +8,28 @@
 <form class="ws-form" method="post" action="{{ urls.action }}">
   <input type="hidden" name="interaction" value="{{ interaction }}">
   <input type="hidden" name="csrf" value="{{ csrf }}">
+  {% if login_step == "username" %}
+  <input type="hidden" name="step" value="username">
+  <div class="ws-field">
+    <label class="ws-label" for="email">{{ t["login." ~ sign_in_with] }}</label>
+    <input class="ws-input" id="email" name="email" type="{% if sign_in_with == 'email' %}email{% else %}text{% endif %}" autocomplete="username" autocapitalize="none" spellcheck="false" required value="{{ form.email or '' }}" autofocus{% if form.error %} aria-invalid="true" aria-describedby="login-error"{% endif %}>
+  </div>
+  <button class="ws-button" id="login-continue" type="submit">{{ t["login.continue"] }}</button>
+  {% elif login_step == "password" %}
+  <div class="ws-login-user-bar">
+    <span id="login-username-display">{{ form.email }}</span>
+    {% if change_user_url %}<a id="change-user" href="{{ change_user_url }}">{{ t["login.change_user"] }}</a>{% endif %}
+  </div>
+  <input type="hidden" name="email" value="{{ form.email or '' }}">
+  <div class="ws-field">
+    <label class="ws-label" for="password">{{ t["login.password"] }}</label>
+    <input class="ws-input" id="password" name="password" type="password" autocomplete="current-password" required autofocus{% if form.error %} aria-invalid="true" aria-describedby="login-error"{% endif %}>
+  </div>
+  {% if remember_me %}
+  <label class="ws-check"><input type="checkbox" id="remember-me" name="rememberMe" value="on"{% if remembered %} checked{% endif %}> {{ t["login.remember_me"] }}</label>
+  {% endif %}
+  <button class="ws-button" id="login-submit" type="submit">{{ t["login.submit"] }}</button>
+  {% else %}
   <div class="ws-field">
     <label class="ws-label" for="email">{{ t["login." ~ sign_in_with] }}</label>
     <input class="ws-input" id="email" name="email" type="{% if sign_in_with == 'email' %}email{% else %}text{% endif %}" autocomplete="username" autocapitalize="none" spellcheck="false" required value="{{ form.email or '' }}"{% if not form.email %} autofocus{% endif %}{% if form.error %} aria-invalid="true" aria-describedby="login-error"{% endif %}>
@@ -22,6 +44,7 @@
   <button class="ws-button" id="login-submit" type="submit">{{ t["login.submit"] }}</button>
   {% if org_discovery %}
   <button class="ws-button ws-button-secondary" id="org-discover-submit" name="discover" value="1" type="submit" formnovalidate>{{ t["login.continue_sso"] }}</button>
+  {% endif %}
   {% endif %}
 </form>
 {% endif %}
@@ -50,7 +73,7 @@
 <div class="ws-divider" role="separator"><span>{{ t["login.or"] }}</span></div>
 <div class="ws-idp-list">
   {% for idp in identity_providers %}
-  <a class="ws-button ws-button-secondary ws-idp-button" id="idp-{{ idp.alias }}" href="{{ idp.href }}">{{ t["login.continue_with"] }} {{ idp.display_name }}</a>
+  <a class="ws-button ws-button-secondary ws-idp-button" id="idp-{{ idp.alias }}"{% if idp.icon %} data-provider-icon="{{ idp.icon.key }}"{% endif %} href="{{ idp.href }}">{% if idp.icon %}<svg class="ws-idp-icon" viewBox="{{ idp.icon.view_box }}" width="18" height="18" aria-hidden="true" focusable="false">{% for p in idp.icon.paths %}<path d="{{ p.d }}" fill="{{ p.fill }}"/>{% endfor %}</svg>{% endif %}<span>{{ t["login.continue_with"] }} {{ idp.display_name }}</span></a>
   {% endfor %}
 </div>
 {% endif %}

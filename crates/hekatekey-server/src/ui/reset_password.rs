@@ -283,7 +283,40 @@ pub async fn reset_password_submit(
                 render_reset(&state, &frame, view, StatusCode::OK).await
             }
             Err(NotReset::Limited(response)) => response,
-            Err(NotReset::Password(e) | NotReset::Directory(e)) => {
+            Err(NotReset::Password(e)) => {
+                let status = match e.status().is_client_error() {
+                    true => e.status(),
+                    false => StatusCode::BAD_REQUEST,
+                };
+                let (email, message) = match open_reset(&state, token).await {
+                    Ok(Some((reset, _))) => {
+                        let msg = match crate::auth::new_password::check_violations(
+                            &state,
+                            crate::auth::new_password::Holder::Account(reset.user_id),
+                            password,
+                        )
+                        .await
+                        {
+                            Ok(Err(violations)) => {
+                                super::password_errors::format_violations(frame.locale, &violations)
+                            }
+                            _ => e.message().to_string(),
+                        };
+                        (Some(reset.email), msg)
+                    }
+                    _ => (None, e.message().to_string()),
+                };
+                let view = ResetView {
+                    mode: "choose",
+                    allowed: true,
+                    email: email.as_deref(),
+                    token: Some(token),
+                    error: Some(message),
+                    name: None,
+                };
+                render_reset(&state, &frame, view, status).await
+            }
+            Err(NotReset::Directory(e)) => {
                 let status = match e.status().is_client_error() {
                     true => e.status(),
                     false => StatusCode::BAD_REQUEST,

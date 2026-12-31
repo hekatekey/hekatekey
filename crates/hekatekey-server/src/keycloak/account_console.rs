@@ -29,6 +29,7 @@ use hekatekey_identity::admin::session_ref;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::authorization::constant_time_eq;
 use hekatekey_identity::lockout::FailedFactor;
+use hekatekey_identity::mfa::{otpauth_url_for, SecondFactorCode};
 use hekatekey_identity::mfa_challenge::{generate_challenge_token, hash_challenge_token};
 use hekatekey_identity::oidc::amr_for;
 use hekatekey_identity::refresh::FamilyRevocationReason;
@@ -196,6 +197,31 @@ pub(super) async fn handle(
         }
         "/signing-in/password" => {
             post_change_password(
+                state,
+                realm,
+                &session,
+                &client_ctx,
+                locale,
+                referrer.as_ref(),
+                &csrf,
+                &params,
+            )
+            .await
+        }
+        "/signing-in/totp/setup" => {
+            post_setup_totp(
+                state,
+                realm,
+                &session,
+                &client_ctx,
+                locale,
+                referrer.as_ref(),
+                &csrf,
+            )
+            .await
+        }
+        "/signing-in/totp/confirm" => {
+            post_confirm_totp(
                 state,
                 realm,
                 &session,
@@ -1087,6 +1113,28 @@ async fn render_console(
     notice_key: Option<&str>,
     status: StatusCode,
 ) -> Response {
+    render_console_with_extra(
+        state, realm, session, locale, tab, referrer, csrf, error_key, None, notice_key, None,
+        status,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_console_with_extra(
+    state: &HekatekeyState,
+    realm: &Realm,
+    session: &BrowserSession,
+    locale: Locale,
+    tab: &str,
+    referrer: Option<&ValidReferrer>,
+    csrf: &str,
+    error_key: Option<&str>,
+    error_text: Option<String>,
+    notice_key: Option<&str>,
+    totp_setup: Option<Value>,
+    status: StatusCode,
+) -> Response {
     let record = match account::member(state, realm.org_id, session.user_id).await {
         Ok(r) => r,
         Err(e) => return e.into_response(),
@@ -1111,6 +1159,8 @@ async fn render_console(
         "device_activity": with_referrer(format!("{base}/device-activity"), referrer),
         "linked_accounts": with_referrer(format!("{base}/linked-accounts"), referrer),
         "change_password": with_referrer(format!("{base}/signing-in/password"), referrer),
+        "setup_totp": with_referrer(format!("{base}/signing-in/totp/setup"), referrer),
+        "confirm_totp": with_referrer(format!("{base}/signing-in/totp/confirm"), referrer),
         "disable_totp": with_referrer(format!("{base}/signing-in/totp/disable"), referrer),
         "delete_passkey": with_referrer(format!("{base}/signing-in/passkeys/delete"), referrer),
         "sign_out_one": with_referrer(format!("{base}/device-activity/sign-out"), referrer),
@@ -1216,7 +1266,10 @@ async fn render_console(
         Vec::new()
     };
 
-    let error = ui_text(state, realm.org_id, locale, error_key).await;
+    let error = match error_text {
+        Some(text) => Some(text),
+        None => ui_text(state, realm.org_id, locale, error_key).await,
+    };
     let notice = ui_text(state, realm.org_id, locale, notice_key).await;
     render::render_page(
         state,
@@ -1240,6 +1293,7 @@ async fn render_console(
                     "last_name": fields["lastName"],
                 },
                 "credentials": credentials,
+                "totp_setup": totp_setup,
                 "sessions": sessions,
                 "linked_accounts": linked_accounts,
             },
@@ -1512,10 +1566,11 @@ async fn post_change_password(
         }
         Err(e) => return e.into_response(),
     }
-    match new_password::check(state, Holder::Account(session.user_id), new).await {
-        Ok(()) => {}
-        Err(e) if e.status() == StatusCode::BAD_REQUEST => {
-            return render_console(
+    match new_password::check_violations(state, Holder::Account(session.user_id), new).await {
+        Ok(Ok(())) => {}
+        Ok(Err(violations)) => {
+            let reason = crate::ui::password_errors::format_violations(locale, &violations);
+            return render_console_with_extra(
                 state,
                 realm,
                 session,
@@ -1523,7 +1578,9 @@ async fn post_change_password(
                 "signing-in",
                 referrer,
                 csrf,
-                Some("action.error.password_weak"),
+                None,
+                Some(reason),
+                None,
                 None,
                 StatusCode::BAD_REQUEST,
             )
@@ -1677,6 +1734,246 @@ async fn post_change_password(
     )
     .await;
     interaction::with_cookies(response, cookies)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn post_setup_totp(
+    state: &HekatekeyState,
+    realm: &Realm,
+    session: &BrowserSession,
+    client_ctx: &ClientContext,
+    locale: Locale,
+    referrer: Option<&ValidReferrer>,
+    csrf: &str,
+) -> Response {
+    if login_hardening::enforce_rate_limit(state, "mfa", client_ctx)
+        .await
+        .is_some()
+    {
+        return render_console(
+            state,
+            realm,
+            session,
+            locale,
+            "signing-in",
+            referrer,
+            csrf,
+            Some("login.error.rate_limited"),
+            None,
+            StatusCode::TOO_MANY_REQUESTS,
+        )
+        .await;
+    }
+    let federated = match is_federated_session(state, session.session_id).await {
+        Ok(f) => f,
+        Err(e) => return e.into_response(),
+    };
+    if federated {
+        return render_console(
+            state,
+            realm,
+            session,
+            locale,
+            "signing-in",
+            referrer,
+            csrf,
+            Some("account.error.federated"),
+            None,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    }
+    let already_enabled = match state.hardening.mfa.is_totp_enabled(session.user_id).await {
+        Ok(enabled) => enabled,
+        Err(e) => return crate::internal_error("reading MFA status", e).into_response(),
+    };
+    if already_enabled {
+        return render_console(
+            state,
+            realm,
+            session,
+            locale,
+            "signing-in",
+            referrer,
+            csrf,
+            None,
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    }
+    match Evidence::by_session(
+        state,
+        session.user_id,
+        session.session_id,
+        Some(realm.org_id),
+    )
+    .await
+    {
+        Ok(Some(_)) => {}
+        Ok(None) => return redirect_to_login(realm, "/signing-in", ""),
+        Err(e) => return e.into_response(),
+    }
+    let enrollment = match state
+        .hardening
+        .mfa
+        .enroll_totp(realm.org_id, session.user_id)
+        .await
+    {
+        Ok(enrollment) => enrollment,
+        Err(e) => return crate::internal_error("starting MFA enrollment", e).into_response(),
+    };
+    let user = match state.orgs.get_user(session.user_id).await {
+        Ok(user) => user,
+        Err(e) => return crate::internal_error("loading user", e).into_response(),
+    };
+    let label = match sign_in_name::label(state, realm.org_id, &user).await {
+        Ok(label) => label,
+        Err(e) => return e.into_response(),
+    };
+    let issuer = match state.global_settings().await {
+        Ok(settings) => settings.hardening.totp_issuer.clone(),
+        Err(e) => return e.into_response(),
+    };
+    let url = otpauth_url_for(&enrollment.secret_base32, &issuer, &label).unwrap_or_default();
+    let qr = crate::ui::qr::encode_svg(&url);
+    render_console_with_extra(
+        state,
+        realm,
+        session,
+        locale,
+        "signing-in",
+        referrer,
+        csrf,
+        None,
+        None,
+        None,
+        Some(json!({
+            "secret": enrollment.secret_base32,
+            "url": url,
+            "qr": qr,
+        })),
+        StatusCode::OK,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn post_confirm_totp(
+    state: &HekatekeyState,
+    realm: &Realm,
+    session: &BrowserSession,
+    client_ctx: &ClientContext,
+    locale: Locale,
+    referrer: Option<&ValidReferrer>,
+    csrf: &str,
+    params: &Params,
+) -> Response {
+    if login_hardening::enforce_rate_limit(state, "mfa", client_ctx)
+        .await
+        .is_some()
+    {
+        return render_console(
+            state,
+            realm,
+            session,
+            locale,
+            "signing-in",
+            referrer,
+            csrf,
+            Some("login.error.rate_limited"),
+            None,
+            StatusCode::TOO_MANY_REQUESTS,
+        )
+        .await;
+    }
+    let federated = match is_federated_session(state, session.session_id).await {
+        Ok(f) => f,
+        Err(e) => return e.into_response(),
+    };
+    if federated {
+        return render_console(
+            state,
+            realm,
+            session,
+            locale,
+            "signing-in",
+            referrer,
+            csrf,
+            Some("account.error.federated"),
+            None,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    }
+    let typed = params.get("code").ok().flatten().unwrap_or_default();
+    let classified = SecondFactorCode::classify(typed);
+    let SecondFactorCode::Totp(code) = &classified else {
+        return render_console(
+            state,
+            realm,
+            session,
+            locale,
+            "signing-in",
+            referrer,
+            csrf,
+            Some("mfa.error.code"),
+            None,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    };
+    let evidence = match Evidence::by_session(
+        state,
+        session.user_id,
+        session.session_id,
+        Some(realm.org_id),
+    )
+    .await
+    {
+        Ok(Some(evidence)) => evidence,
+        Ok(None) => return redirect_to_login(realm, "/signing-in", ""),
+        Err(e) => return e.into_response(),
+    };
+    match state
+        .hardening
+        .mfa
+        .confirm_totp_enrollment_with_proof(realm.org_id, session.user_id, code, evidence.proof())
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return redirect_to_login(realm, "/signing-in", ""),
+        Err(e) if matches!(e.status_code(), 403 | 404) => {
+            return render_console(
+                state,
+                realm,
+                session,
+                locale,
+                "signing-in",
+                referrer,
+                csrf,
+                Some("mfa.error.code"),
+                None,
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        }
+        Err(e) => return crate::internal_error("confirming MFA enrollment", e).into_response(),
+    }
+    crate::auth::mfa_routes::enrolled(state, client_ctx, session.user_id, realm.org_id, 0).await;
+    render_console(
+        state,
+        realm,
+        session,
+        locale,
+        "signing-in",
+        referrer,
+        csrf,
+        None,
+        Some("account.notice.totp_enabled"),
+        StatusCode::OK,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]

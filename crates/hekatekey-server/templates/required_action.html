@@ -56,6 +56,14 @@
   </div>
   {% elif action.alias == "CONFIGURE_TOTP" %}
   <p class="ws-subtitle">{{ t["action.totp_help"] }}</p>
+  {% if totp.qr %}
+  <div class="ws-qr" id="totp-qr">
+    <svg viewBox="0 0 {{ totp.qr.size }} {{ totp.qr.size }}" width="200" height="200" role="img" aria-label="{{ t['action.totp_qr_label'] }}" focusable="false">
+      <rect width="100%" height="100%" fill="#ffffff"/>
+      <path fill="#000000" d="{{ totp.qr.path }}"/>
+    </svg>
+  </div>
+  {% endif %}
   <p class="ws-code-display" id="totp-secret">{{ totp.secret }}</p>
   <p class="ws-note"><a id="totp-url" href="{{ totp.url }}">{{ totp.url }}</a></p>
   <div class="ws-field">

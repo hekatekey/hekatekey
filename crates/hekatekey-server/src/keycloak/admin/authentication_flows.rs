@@ -608,6 +608,9 @@ pub(crate) enum PasskeyPasswordlessMode {
 pub(crate) struct BrowserLoginMethods {
     pub password_enabled: bool,
     pub passkey_passwordless: PasskeyPasswordlessMode,
+    /// Two-step identifier-first login (`auth-username-form` enabled in the
+    /// bound browser flow).
+    pub identifier_first: bool,
 }
 
 impl Default for BrowserLoginMethods {
@@ -615,6 +618,7 @@ impl Default for BrowserLoginMethods {
         Self {
             password_enabled: true,
             passkey_passwordless: PasskeyPasswordlessMode::Disabled,
+            identifier_first: false,
         }
     }
 }
@@ -666,8 +670,14 @@ pub(crate) async fn browser_login_methods(
         PasskeyPasswordlessMode::Alternative => !password_disabled,
         PasskeyPasswordlessMode::Disabled => true,
     };
+    let identifier_first = password_enabled
+        && matches!(
+            requirement_of("auth-username-form"),
+            Some("REQUIRED" | "ALTERNATIVE")
+        );
     Ok(BrowserLoginMethods {
         password_enabled,
         passkey_passwordless,
+        identifier_first,
     })
 }

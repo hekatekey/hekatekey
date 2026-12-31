@@ -509,7 +509,14 @@ async fn totp_page(
         Err(e) => return e.into_response(),
     };
     let url = otpauth_url_for(&enrollment.secret_base32, &issuer, &label).unwrap_or_default();
-    let totp = json!({ "totp": { "secret": enrollment.secret_base32, "url": url } });
+    let qr = super::qr::encode_svg(&url);
+    let totp = json!({
+        "totp": {
+            "secret": enrollment.secret_base32,
+            "url": url,
+            "qr": qr,
+        }
+    });
     render(state, headers, at, totp).await
 }
 
@@ -785,6 +792,9 @@ pub async fn action_submit(
                 // CONFIGURE_TOTP: the page shows a new secret.
                 pages::back_to(&state, &mut at.interaction, PATH, key).await
             }
+            Ok(Done::AgainMessage(flash)) => {
+                pages::back_to(&state, &mut at.interaction, PATH, &flash).await
+            }
             Ok(Done::Declined) => {
                 at.interaction.state.denied = true;
                 if let Err(e) = interaction::save(&state, &at.interaction).await {
@@ -810,6 +820,8 @@ enum Done {
     Success,
     /// Back to the form, with this message.
     Again(&'static str),
+    /// Back to the form, with an encoded structured flash message.
+    AgainMessage(String),
     /// The terms were declined: `access_denied`.
     Declined,
     /// The sign-in has ended: the user signs in again.
@@ -988,12 +1000,13 @@ async fn update_password(
     {
         return Ok(Done::Again("login.error.rate_limited"));
     }
-    match new_password::check(state, Holder::Account(user_id), new).await {
+    match new_password::check_violations(state, Holder::Account(user_id), new).await? {
         Ok(()) => {}
-        Err(e) if e.status() == StatusCode::BAD_REQUEST => {
-            return Ok(Done::Again("action.error.password_weak"));
+        Err(violations) => {
+            return Ok(Done::AgainMessage(super::password_errors::encode_flash(
+                &violations,
+            )));
         }
-        Err(e) => return Err(e),
     }
     let Some(evidence) = evidence_of(state, interaction, user_id, org_id, session_id).await? else {
         return Ok(Done::Ended);

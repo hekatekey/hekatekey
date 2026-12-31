@@ -216,29 +216,39 @@ impl PasswordRules {
 
     /// Check everything but the previous passwords.
     pub fn check(&self, password: &str, owner: PasswordOwner<'_>) -> Result<(), RuleViolation> {
-        if self.unreadable {
-            return Err(RuleViolation::Unreadable);
+        match self.check_all(password, owner).into_iter().next() {
+            Some(violation) => Err(violation),
+            None => Ok(()),
         }
+    }
+
+    /// Return every rule violated by `password` (excluding password history /
+    /// age checks that require stored hashes).
+    pub fn check_all(&self, password: &str, owner: PasswordOwner<'_>) -> Vec<RuleViolation> {
+        if self.unreadable {
+            return vec![RuleViolation::Unreadable];
+        }
+        let mut violations = Vec::new();
         let characters = password.chars().count();
         let having = |is: fn(char) -> bool| password.chars().filter(|c| is(*c)).count();
         let least = |min: Option<usize>, has: usize| min.filter(|min| has < *min);
         if let Some(min) = least(self.length, characters) {
-            return Err(RuleViolation::TooShort(min));
+            violations.push(RuleViolation::TooShort(min));
         }
         if let Some(max) = self.max_length.filter(|max| characters > *max) {
-            return Err(RuleViolation::TooLong(max));
+            violations.push(RuleViolation::TooLong(max));
         }
         if let Some(min) = least(self.digits, having(|c| c.is_numeric())) {
-            return Err(RuleViolation::Digits(min));
+            violations.push(RuleViolation::Digits(min));
         }
         if let Some(min) = least(self.lower_case, having(char::is_lowercase)) {
-            return Err(RuleViolation::LowerCase(min));
+            violations.push(RuleViolation::LowerCase(min));
         }
         if let Some(min) = least(self.upper_case, having(char::is_uppercase)) {
-            return Err(RuleViolation::UpperCase(min));
+            violations.push(RuleViolation::UpperCase(min));
         }
         if let Some(min) = least(self.special_chars, having(|c| !c.is_alphanumeric())) {
-            return Err(RuleViolation::SpecialChars(min));
+            violations.push(RuleViolation::SpecialChars(min));
         }
         let folded = password.to_lowercase();
         if let Some(name) = owner
@@ -247,22 +257,22 @@ impl PasswordRules {
             .map(str::to_lowercase)
         {
             if self.not_username && folded == name {
-                return Err(RuleViolation::UserName);
+                violations.push(RuleViolation::UserName);
             }
             if self.not_contains_username && folded.contains(&name) {
-                return Err(RuleViolation::ContainsUserName);
+                violations.push(RuleViolation::ContainsUserName);
             }
         }
         if self.not_email && owner.email.is_some_and(|e| e.to_lowercase() == folded) {
-            return Err(RuleViolation::Email);
+            violations.push(RuleViolation::Email);
         }
         if self.pattern.as_ref().is_some_and(|p| !p.is_match(password)) {
-            return Err(RuleViolation::Pattern);
+            violations.push(RuleViolation::Pattern);
         }
         if self.common_passwords && crate::password_policy::is_common_breached_password(password) {
-            return Err(RuleViolation::Common);
+            violations.push(RuleViolation::Common);
         }
-        Ok(())
+        violations
     }
 
     /// Why a password that was replaced at `replaced`-th place (1 the most

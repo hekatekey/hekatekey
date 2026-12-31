@@ -4,7 +4,8 @@
 
 use chrono::Utc;
 use hekatekey_core::Error;
-use hekatekey_identity::password_rules::{PasswordOwner, PasswordRules};
+use hekatekey_identity::password_policy::PasswordPolicyViolation;
+use hekatekey_identity::password_rules::{PasswordOwner, PasswordRules, RuleViolation};
 use hekatekey_identity::session::PasswordSeen;
 use uuid::Uuid;
 
@@ -12,6 +13,142 @@ use super::routes::{bad_request, validate_password_for_policy};
 use super::{argon2_pool, sign_in_name, HekatekeyState};
 use crate::ldap::password::{is_kept_here, keeper, Keeper};
 use crate::{internal_error, ApiError};
+
+/// Structured password policy violation safe for localized UI rendering
+/// (contains only rule thresholds, never user-supplied secrets or PII).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PasswordViolation {
+    TooShort(usize),
+    TooLong(usize),
+    Digits(usize),
+    LowerCase(usize),
+    UpperCase(usize),
+    SpecialChars(usize),
+    UserName,
+    ContainsUserName,
+    Email,
+    Pattern,
+    Common,
+    BreachedInHibp,
+    History(usize),
+    Age(i64),
+    Unreadable,
+}
+
+impl From<RuleViolation> for PasswordViolation {
+    fn from(value: RuleViolation) -> Self {
+        match value {
+            RuleViolation::TooShort(n) => Self::TooShort(n),
+            RuleViolation::TooLong(n) => Self::TooLong(n),
+            RuleViolation::Digits(n) => Self::Digits(n),
+            RuleViolation::LowerCase(n) => Self::LowerCase(n),
+            RuleViolation::UpperCase(n) => Self::UpperCase(n),
+            RuleViolation::SpecialChars(n) => Self::SpecialChars(n),
+            RuleViolation::UserName => Self::UserName,
+            RuleViolation::ContainsUserName => Self::ContainsUserName,
+            RuleViolation::Email => Self::Email,
+            RuleViolation::Pattern => Self::Pattern,
+            RuleViolation::Common => Self::Common,
+            RuleViolation::History(n) => Self::History(n),
+            RuleViolation::Age(days) => Self::Age(days),
+            RuleViolation::Unreadable => Self::Unreadable,
+        }
+    }
+}
+
+impl From<PasswordPolicyViolation> for PasswordViolation {
+    fn from(value: PasswordPolicyViolation) -> Self {
+        match value {
+            PasswordPolicyViolation::TooShort { required, .. } => Self::TooShort(required),
+            PasswordPolicyViolation::TooLong { max, .. } => Self::TooLong(max),
+            PasswordPolicyViolation::CommonlyBreached => Self::Common,
+            PasswordPolicyViolation::BreachedInHibp { .. } => Self::BreachedInHibp,
+        }
+    }
+}
+
+fn push_violation(out: &mut Vec<PasswordViolation>, violation: PasswordViolation) {
+    match violation {
+        PasswordViolation::TooShort(n) => {
+            if let Some(PasswordViolation::TooShort(existing)) = out
+                .iter_mut()
+                .find(|v| matches!(v, PasswordViolation::TooShort(_)))
+            {
+                *existing = (*existing).max(n);
+                return;
+            }
+        }
+        PasswordViolation::TooLong(n) => {
+            if let Some(PasswordViolation::TooLong(existing)) = out
+                .iter_mut()
+                .find(|v| matches!(v, PasswordViolation::TooLong(_)))
+            {
+                *existing = (*existing).min(n);
+                return;
+            }
+        }
+        PasswordViolation::Digits(n) => {
+            if let Some(PasswordViolation::Digits(existing)) = out
+                .iter_mut()
+                .find(|v| matches!(v, PasswordViolation::Digits(_)))
+            {
+                *existing = (*existing).max(n);
+                return;
+            }
+        }
+        PasswordViolation::LowerCase(n) => {
+            if let Some(PasswordViolation::LowerCase(existing)) = out
+                .iter_mut()
+                .find(|v| matches!(v, PasswordViolation::LowerCase(_)))
+            {
+                *existing = (*existing).max(n);
+                return;
+            }
+        }
+        PasswordViolation::UpperCase(n) => {
+            if let Some(PasswordViolation::UpperCase(existing)) = out
+                .iter_mut()
+                .find(|v| matches!(v, PasswordViolation::UpperCase(_)))
+            {
+                *existing = (*existing).max(n);
+                return;
+            }
+        }
+        PasswordViolation::SpecialChars(n) => {
+            if let Some(PasswordViolation::SpecialChars(existing)) = out
+                .iter_mut()
+                .find(|v| matches!(v, PasswordViolation::SpecialChars(_)))
+            {
+                *existing = (*existing).max(n);
+                return;
+            }
+        }
+        PasswordViolation::History(n) => {
+            if let Some(PasswordViolation::History(existing)) = out
+                .iter_mut()
+                .find(|v| matches!(v, PasswordViolation::History(_)))
+            {
+                *existing = (*existing).max(n);
+                return;
+            }
+        }
+        PasswordViolation::Age(days) => {
+            if let Some(PasswordViolation::Age(existing)) = out
+                .iter_mut()
+                .find(|v| matches!(v, PasswordViolation::Age(_)))
+            {
+                *existing = (*existing).max(days);
+                return;
+            }
+        }
+        other => {
+            if out.contains(&other) {
+                return;
+            }
+        }
+    }
+    out.push(violation);
+}
 
 /// Who a password is checked for.
 #[derive(Clone, Copy)]
@@ -102,6 +239,126 @@ async fn organizations(state: &HekatekeyState, user_id: Uuid) -> Result<Vec<Uuid
     Ok(organizations.into_iter().map(|org| org.org_id).collect())
 }
 
+/// Check `password` for `holder` and return every violated policy rule so
+/// hosted UI pages can present specific, localized feedback.
+pub(crate) async fn check_violations(
+    state: &HekatekeyState,
+    holder: Holder<'_>,
+    password: &str,
+) -> Result<Result<(), Vec<PasswordViolation>>, ApiError> {
+    let mut violations = Vec::new();
+    let policy = state
+        .settings
+        .snapshot()
+        .await
+        .map_err(|e| internal_error("loading password policy", e))?
+        .global()
+        .password_policy
+        .clone();
+
+    let user_id = match holder {
+        Holder::Member {
+            org_id,
+            user_name,
+            email,
+        } => {
+            if let Err(v) = policy.validate(password, false) {
+                push_violation(&mut violations, v.into());
+            }
+            let settings = state.org_settings(org_id).await?;
+            let user_name = user_name.or(email);
+            let owner = PasswordOwner { user_name, email };
+            for v in settings.password_rules.check_all(password, owner) {
+                push_violation(&mut violations, v.into());
+            }
+            if violations.is_empty() && policy.hibp_check_enabled {
+                if let Err(e) = validate_password_for_policy(state, password, false).await {
+                    if e.status() == axum::http::StatusCode::BAD_REQUEST {
+                        push_violation(&mut violations, PasswordViolation::BreachedInHibp);
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
+            return Ok(if violations.is_empty() {
+                Ok(())
+            } else {
+                Err(violations)
+            });
+        }
+        Holder::Account(user_id) => user_id,
+    };
+
+    let mfa = state
+        .hardening
+        .mfa
+        .is_totp_enabled(user_id)
+        .await
+        .unwrap_or(false);
+    if let Err(v) = policy.validate(password, mfa) {
+        push_violation(&mut violations, v.into());
+    }
+    let in_directory = match keeper(state, user_id).await? {
+        Keeper::Directory(directory, _) if !directory.validate_password_policy => {
+            if violations.is_empty() && policy.hibp_check_enabled {
+                if let Err(e) = validate_password_for_policy(state, password, mfa).await {
+                    if e.status() == axum::http::StatusCode::BAD_REQUEST {
+                        push_violation(&mut violations, PasswordViolation::BreachedInHibp);
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
+            return Ok(if violations.is_empty() {
+                Ok(())
+            } else {
+                Err(violations)
+            });
+        }
+        Keeper::Directory(..) => true,
+        Keeper::Here | Keeper::ReadOnly => false,
+    };
+    let user = state
+        .orgs
+        .get_user(user_id)
+        .await
+        .map_err(|e| internal_error("loading the user", e))?;
+    let mut looking_back = Vec::new();
+    for org_id in organizations(state, user_id).await? {
+        let settings = state.org_settings(org_id).await?;
+        let own = sign_in_name::user_name(state, org_id, user_id).await?;
+        let owner = PasswordOwner {
+            user_name: own.as_deref().or(user.email.as_deref()),
+            email: user.email.as_deref(),
+        };
+        for v in settings.password_rules.check_all(password, owner) {
+            push_violation(&mut violations, v.into());
+        }
+        if settings.password_rules.looks_back() && !in_directory {
+            looking_back.push(settings.password_rules.clone());
+        }
+    }
+    if violations.is_empty() && policy.hibp_check_enabled {
+        if let Err(e) = validate_password_for_policy(state, password, mfa).await {
+            if e.status() == axum::http::StatusCode::BAD_REQUEST {
+                push_violation(&mut violations, PasswordViolation::BreachedInHibp);
+            } else {
+                return Err(e);
+            }
+        }
+    }
+    if violations.is_empty() && !looking_back.is_empty() {
+        if let Some(v) = find_used_before(state, user_id, password, &looking_back).await? {
+            push_violation(&mut violations, v.into());
+        }
+    }
+    Ok(if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    })
+}
+
 /// One Argon2 verification per password still remembered.
 async fn not_used_before(
     state: &HekatekeyState,
@@ -109,6 +366,18 @@ async fn not_used_before(
     password: &str,
     rules: &[PasswordRules],
 ) -> Result<(), ApiError> {
+    match find_used_before(state, user_id, password, rules).await? {
+        Some(violation) => Err(bad_request(violation.to_string())),
+        None => Ok(()),
+    }
+}
+
+async fn find_used_before(
+    state: &HekatekeyState,
+    user_id: Uuid,
+    password: &str,
+    rules: &[PasswordRules],
+) -> Result<Option<RuleViolation>, ApiError> {
     let failed = |e: Error| internal_error("reading the previous passwords", e);
     let now = Utc::now();
     let mut used = Vec::new();
@@ -128,10 +397,10 @@ async fn not_used_before(
         let Some(violation) = violation else { continue };
         let same = argon2_pool::verify_password(password.to_string(), hash).await;
         if same.map_err(failed)? {
-            return Err(bad_request(violation.to_string()));
+            return Ok(Some(violation));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// How many of the account's previous passwords its organizations look back

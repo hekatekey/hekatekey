@@ -413,6 +413,17 @@ pub fn fixture_context(page: Page) -> Value {
                 "form": {"email": "ada@fixture.example", "error": "Wrong username or password."},
                 "sign_in_with": "username_or_email",
                 "password_enabled": true,
+                "login_step": "combined",
+                "change_user_url": "/login?interaction=0190f1e2-0000-7000-8000-000000000000&restart_user=1",
+                "identity_providers": [
+                    {
+                        "alias": "google",
+                        "display_name": "Google",
+                        "preset": "google",
+                        "icon": super::provider_icons::icon_json("google", "google"),
+                        "href": "/oauth/broker/0190f1e2-0000-7000-8000-000000000001/google?interaction=0190f1e2-0000-7000-8000-000000000000",
+                    }
+                ],
             })
         }
         Page::Register => json!({
@@ -519,6 +530,8 @@ pub fn fixture_context(page: Page) -> Value {
                     "device_activity": "/realms/acme/account/device-activity",
                     "linked_accounts": "/realms/acme/account/linked-accounts",
                     "change_password": "/realms/acme/account/signing-in/password",
+                    "setup_totp": "/realms/acme/account/signing-in/totp/setup",
+                    "confirm_totp": "/realms/acme/account/signing-in/totp/confirm",
                     "disable_totp": "/realms/acme/account/signing-in/totp/disable",
                     "delete_passkey": "/realms/acme/account/signing-in/passkeys/delete",
                     "sign_out_one": "/realms/acme/account/device-activity/sign-out",
@@ -936,6 +949,23 @@ pub fn check_output(page: Page, html: &str, context: &Value) -> Vec<String> {
     let document = Html::parse_document(html);
     let mut problems = Vec::new();
     for required in contract(page) {
+        if page == Page::Login {
+            let password_enabled = context["password_enabled"].as_bool().unwrap_or(true);
+            let login_step = context["login_step"].as_str().unwrap_or("combined");
+            if !password_enabled
+                && matches!(
+                    *required,
+                    "input[name=email]" | "input[name=password]" | "button#login-submit"
+                )
+            {
+                continue;
+            }
+            if login_step == "username"
+                && matches!(*required, "input[name=password]" | "button#login-submit")
+            {
+                continue;
+            }
+        }
         if document.select(&selector(required)).next().is_none() {
             problems.push(format!("missing required element `{required}`"));
         }
