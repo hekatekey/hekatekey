@@ -5,11 +5,19 @@
 
 use std::time::Duration;
 
-use bson::{doc, Document};
+use bson::{doc, Bson, Document};
 use chrono::Utc;
+use firestore::{
+    FirestoreConsistencySelector, FirestoreDocument, FirestoreTransactionOps,
+    FirestoreWritePrecondition,
+};
 use hekatekey_core::Error;
 
-use crate::db::{db_error, Db};
+use crate::db::{
+    build_write, db_error, decode_native_document, document_id, encode_native_fields,
+    is_contention, Db,
+};
+use crate::error::DbError;
 use crate::lease::{Lease, LEASES};
 use crate::store::{
     AGENTS, AUDIT_EVENTS, AUTHORIZATION_CODES, AUTHZ_POLICIES, AUTHZ_RESOURCES, AUTHZ_SCOPES,
@@ -31,6 +39,7 @@ use crate::store::{
     USER_ATTRIBUTES, WEBAUTHN_CHALLENGES, WEBAUTHN_CREDENTIALS,
 };
 use crate::tx::LOCKS;
+use crate::tx::{chunk_ids, MAX_ATTEMPTS, MAX_WRITE_BATCH};
 use crate::unique::UNIQUE;
 use crate::work::WORK;
 
@@ -542,6 +551,21 @@ const STEPS: &[Step] = &[
             index(REFRESH_TOKENS, &[("family_id", 1), ("used_at", 1)]),
         ],
     },
+    // Native Firestore promoted-field & TimestampValue `ttl` backfill (schema v25),
+    // plus Shared Signals push head lookup metadata.
+    Step {
+        collections: &[],
+        indexes: &[
+            index(
+                SSF_DELIVERIES,
+                &[("stream_id", 1), ("status", 1), ("_id", 1)],
+            ),
+            index(
+                SSF_DELIVERIES,
+                &[("stream_id", 1), ("status", 1), ("control", 1), ("_id", 1)],
+            ),
+        ],
+    },
 ];
 
 /// The version this binary brings a database to.
@@ -643,9 +667,11 @@ async fn run(db: &Db, lease: &Lease) -> Result<(), Error> {
         return Ok(());
     }
     keep(lease).await?;
+    backfill_promoted_fields(db, lease).await?;
+    keep(lease).await?;
     crate::store::ssf::index_existing_subject_keys(db).await?;
-    // Native queries do not need secondary indexes. The only data migration is
-    // idempotent, so an older database reaches the current version in one write.
+    // Schema backfill and subject-key indexing are idempotent, so an older
+    // database reaches the current version cleanly.
     db.collection::<Document>(SCHEMA)
         .update_one(
             doc! { "_id": SCHEMA },
@@ -658,6 +684,102 @@ async fn run(db: &Db, lease: &Lease) -> Result<(), Error> {
     Ok(())
 }
 
+/// Returns `Some(_id)` when `raw` does not yet carry the current promoted
+/// native Firestore fields (such as a schema v24 payload-only document).
+pub(crate) fn needs_backfill(raw: &FirestoreDocument) -> Result<Option<Bson>, DbError> {
+    let document = decode_native_document(raw)?;
+    let expected = encode_native_fields(&document)?;
+    if raw.fields == expected {
+        return Ok(None);
+    }
+    Ok(document.get("_id").cloned())
+}
+
+/// Idempotently backfill promoted top-level Firestore fields (`ttl` as
+/// `TimestampValue`, scalar/UUID filter fields, and origin arrays) onto
+/// existing documents in bounded `< 400`-write transactions.
+async fn backfill_promoted_fields(db: &Db, lease: &Lease) -> Result<(), Error> {
+    let mut rewritten_total = 0_u64;
+    for collection in all_collections() {
+        if collection == LEASES || collection == SCHEMA {
+            continue;
+        }
+        keep(lease).await?;
+        let raw_docs = db.list_raw_native(collection).await.map_err(db_error)?;
+        let mut stale_ids = Vec::new();
+        for raw in &raw_docs {
+            if let Some(id) = needs_backfill(raw).map_err(db_error)? {
+                stale_ids.push(id);
+            }
+        }
+        if stale_ids.is_empty() {
+            continue;
+        }
+        for chunk in chunk_ids(&stale_ids, MAX_WRITE_BATCH) {
+            keep(lease).await?;
+            rewritten_total += backfill_chunk(db, collection, chunk)
+                .await
+                .map_err(db_error)?;
+        }
+    }
+    if rewritten_total > 0 {
+        tracing::info!(
+            documents = rewritten_total,
+            "backfilled promoted native Firestore fields"
+        );
+    }
+    Ok(())
+}
+
+async fn backfill_chunk(db: &Db, collection: &str, chunk: &[Bson]) -> Result<u64, DbError> {
+    let native_collection = db.native_collection(collection);
+    for _ in 0..MAX_ATTEMPTS {
+        let mut transaction = db.native().begin_transaction().await?;
+        let transaction_db =
+            db.native()
+                .clone_with_consistency_selector(FirestoreConsistencySelector::Transaction(
+                    transaction.transaction_id().clone(),
+                ));
+        let transaction_db = Db::new(transaction_db).with_namespace(db.namespace());
+        let documents_path = transaction.get_documents_path().clone();
+
+        let mut writes = 0_u64;
+        for id in chunk {
+            let Some(raw) = transaction_db.get_native_raw(collection, id).await? else {
+                continue;
+            };
+            if needs_backfill(&raw)?.is_none() {
+                continue;
+            }
+            let current = decode_native_document(&raw)?;
+            let write = build_write(
+                &documents_path,
+                native_collection.as_str(),
+                &document_id(id)?,
+                &current,
+                Some(FirestoreWritePrecondition::Exists(true)),
+            )?;
+            transaction.add(write)?;
+            writes += 1;
+        }
+        if writes == 0 {
+            transaction.rollback().await.ok();
+            return Ok(0);
+        }
+        match transaction.commit().await {
+            Ok(_) => return Ok(writes),
+            Err(error) => {
+                let error: DbError = error.into();
+                if is_contention(&error) {
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+    }
+    Err(DbError::Contention)
+}
+
 async fn keep(lease: &Lease) -> Result<(), Error> {
     if lease.renew(Utc::now()).await? {
         return Ok(());
@@ -665,4 +787,74 @@ async fn keep(lease: &Lease) -> Result<(), Error> {
     Err(Error::Database(
         "the migration took longer than its lease and another instance took over".into(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use bson::{doc, Bson};
+    use chrono::{TimeZone, Utc};
+    use firestore::gcloud_sdk::google::firestore::v1::value::ValueType;
+    use firestore::gcloud_sdk::google::firestore::v1::Value as ProtoValue;
+    use firestore::FirestoreDocument;
+    use uuid::Uuid;
+
+    use super::{needs_backfill, VERSION};
+    use crate::db::{decode_native_document, encode_document, encode_native_fields};
+
+    #[test]
+    fn schema_version_includes_promoted_field_backfill_step() {
+        assert_eq!(VERSION, 25);
+    }
+
+    #[test]
+    fn backfill_detects_legacy_v24_docs_and_preserves_payload_losslessly() {
+        let org_id = Uuid::new_v4();
+        let ttl = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+        let doc_bson = doc! {
+            "_id": "legacy-token-1",
+            "org_id": crate::value::uuid(org_id),
+            "ttl": crate::value::date(ttl),
+            "expires_at": ttl.timestamp_micros(),
+            "nested": { "k": 42_i32 },
+        };
+
+        // Legacy v24 document has ONLY `payload`.
+        let mut legacy_fields = HashMap::new();
+        legacy_fields.insert(
+            "payload".to_string(),
+            ProtoValue {
+                value_type: Some(ValueType::StringValue(encode_document(&doc_bson).unwrap())),
+            },
+        );
+        let legacy_raw = FirestoreDocument {
+            name: "projects/p/databases/d/documents/jwt_replay/legacy-token-1".into(),
+            fields: legacy_fields,
+            create_time: None,
+            update_time: None,
+        };
+        assert_eq!(
+            needs_backfill(&legacy_raw).unwrap(),
+            Some(Bson::String("legacy-token-1".into()))
+        );
+
+        // After backfill, `fields` carry promoted `ttl` TimestampValue + `org_id` + `payload`,
+        // `needs_backfill` returns None, and BSON decoding is byte-for-byte identical.
+        let backfilled_raw = FirestoreDocument {
+            name: legacy_raw.name.clone(),
+            fields: encode_native_fields(&doc_bson).unwrap(),
+            create_time: None,
+            update_time: None,
+        };
+        assert_eq!(needs_backfill(&backfilled_raw).unwrap(), None);
+        assert_eq!(decode_native_document(&backfilled_raw).unwrap(), doc_bson);
+        assert!(matches!(
+            backfilled_raw
+                .fields
+                .get("ttl")
+                .and_then(|v| v.value_type.as_ref()),
+            Some(ValueType::TimestampValue(ts)) if ts.seconds == ttl.timestamp()
+        ));
+    }
 }

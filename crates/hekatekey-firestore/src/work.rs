@@ -335,6 +335,7 @@ impl Pending {
             Job::Import(org_id, slug) => {
                 org::delete_imported_members(db, *org_id, self).await?;
                 self.delete_organization(db, *org_id).await?;
+                crate::unique::sweep_import_orphans(db, *org_id, self).await?;
                 // Last: until then another import finds it taken.
                 org::release_slug(db, *org_id, slug, self).await?;
             }

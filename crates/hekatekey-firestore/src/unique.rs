@@ -10,10 +10,25 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::db::Db;
+use crate::store::{
+    CLIENT_SCOPES, DIRECTORY_USERS, IDENTITY_PROVIDERS, KEYCLOAK_ROLES, OAUTH_CLIENTS,
+    ORGANIZATIONS, SAML_IDENTITY_PROVIDERS, SAML_SERVICE_PROVIDERS, SCIM_USERS, SERVICE_ACCOUNTS,
+    SETTINGS, USERS,
+};
+use crate::transaction;
 use crate::tx::{Tx, TxError};
 use crate::value::{date, uuid, Fields};
+use crate::work::Pending;
 
 pub(crate) const UNIQUE: &str = "unique";
+
+/// Tag stamped on `unique` sentinels newly inserted during a multi-batch
+/// `Job::Import` build so interrupted imports can sweep any orphaned claims
+/// without scanning unrelated tenants.
+pub(crate) const IMPORT_ORG_ID: &str = "import_org_id";
+
+/// How many orphan `unique` sentinels are checked and reaped per transaction.
+const SWEEP_BATCH: usize = 30;
 
 /// SHA-256 of `parts`, each preceded by its length, so that no two lists of
 /// parts have the same hash.
@@ -147,6 +162,143 @@ async fn read_owner(
     }
 }
 
+/// Extract the `Unique::kind` prefix from a `unique` sentinel `_id` (`"<kind>:<hash>"`).
+pub(crate) fn unique_kind(id: &str) -> &str {
+    id.split_once(':').map_or(id, |(kind, _)| kind)
+}
+
+/// Whether `unique` sentinel `id` is eligible for orphan sweeping during
+/// `Job::Import` cleanup (`org_slug` is always released last by `org::release_slug`).
+pub(crate) fn is_sweepable_import_kind(id: &str) -> bool {
+    unique_kind(id) != "org_slug"
+}
+
+async fn sentinel_owner_exists(
+    tx: &mut Tx,
+    org_id: Uuid,
+    kind: &str,
+    owner: &str,
+) -> Result<bool, TxError> {
+    let owner_uuid = Uuid::parse_str(owner).ok();
+    let found = match kind {
+        "email" => match owner_uuid {
+            Some(id) => tx.find(USERS, doc! { "_id": uuid(id) }).await?.is_some(),
+            None => false,
+        },
+        "user_name" => {
+            let member_id = format!("{org_id}:{owner}");
+            tx.find(SCIM_USERS, doc! { "_id": member_id })
+                .await?
+                .is_some()
+        }
+        "client_name" | "registration_token" => {
+            let oauth = tx
+                .find(OAUTH_CLIENTS, doc! { "_id": owner })
+                .await?
+                .is_some();
+            if oauth {
+                true
+            } else if let Some(id) = owner_uuid {
+                tx.find(SAML_SERVICE_PROVIDERS, doc! { "_id": uuid(id) })
+                    .await?
+                    .is_some()
+            } else {
+                false
+            }
+        }
+        "saml_url_name" => match owner_uuid {
+            Some(id) => tx
+                .find(SAML_SERVICE_PROVIDERS, doc! { "_id": uuid(id) })
+                .await?
+                .is_some(),
+            None => false,
+        },
+        "provider_alias" | "default_provider" => match owner_uuid {
+            Some(id) => {
+                tx.find(IDENTITY_PROVIDERS, doc! { "_id": uuid(id) })
+                    .await?
+                    .is_some()
+                    || tx
+                        .find(SAML_IDENTITY_PROVIDERS, doc! { "_id": uuid(id) })
+                        .await?
+                        .is_some()
+            }
+            None => false,
+        },
+        "client_scope" => match owner_uuid {
+            Some(id) => tx
+                .find(CLIENT_SCOPES, doc! { "_id": uuid(id) })
+                .await?
+                .is_some(),
+            None => false,
+        },
+        "keycloak_role" => match owner_uuid {
+            Some(id) => tx
+                .find(KEYCLOAK_ROLES, doc! { "_id": uuid(id) })
+                .await?
+                .is_some(),
+            None => false,
+        },
+        "service_account_client" | "service_account_username" => match owner_uuid {
+            Some(id) => tx
+                .find(SERVICE_ACCOUNTS, doc! { "_id": uuid(id) })
+                .await?
+                .is_some(),
+            None => false,
+        },
+        "directory_entry" => tx
+            .find(DIRECTORY_USERS, doc! { "_id": owner })
+            .await?
+            .is_some(),
+        "custom_domain" => tx.find(SETTINGS, doc! { "_id": owner }).await?.is_some(),
+        _ => tx
+            .find(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
+            .await?
+            .is_some(),
+    };
+    Ok(found)
+}
+
+/// Sweep any orphaned `unique` sentinels tagged with `import_org_id == org_id`
+/// whose owner document does not exist after an interrupted `Job::Import`.
+pub(crate) async fn sweep_import_orphans(
+    db: &Db,
+    org_id: Uuid,
+    work: &Pending,
+) -> Result<u64, Error> {
+    let candidates = db
+        .list(UNIQUE, doc! { IMPORT_ORG_ID: uuid(org_id) })
+        .await?;
+    let ids: Vec<String> = candidates
+        .into_iter()
+        .filter_map(|doc| doc.get_str("_id").ok().map(str::to_string))
+        .filter(|id| is_sweepable_import_kind(id))
+        .collect();
+    let mut swept = 0_u64;
+    for chunk in ids.chunks(SWEEP_BATCH) {
+        let deleted: u64 = transaction!(db, |tx| {
+            work.require(tx).await?;
+            let mut count = 0_u64;
+            for sentinel_id in chunk {
+                let Some(doc) = tx.find(UNIQUE, doc! { "_id": sentinel_id }).await? else {
+                    continue;
+                };
+                if doc.opt_uuid(IMPORT_ORG_ID)? != Some(org_id) {
+                    continue;
+                }
+                let kind = unique_kind(sentinel_id);
+                let owner = doc.text("owner")?;
+                if !sentinel_owner_exists(tx, org_id, kind, &owner).await? {
+                    count += tx.delete(UNIQUE, doc! { "_id": sentinel_id }).await?;
+                }
+            }
+            Ok(count)
+        })?;
+        swept += deleted;
+    }
+    Ok(swept)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,5 +308,21 @@ mod tests {
         assert_ne!(hashed(&["ab", "c"]), hashed(&["a", "bc"]));
         assert_ne!(hashed(&["ab"]), hashed(&["ab", ""]));
         assert_eq!(hashed(&["ab", "c"]), hashed(&["ab", "c"]));
+    }
+
+    #[test]
+    fn import_orphan_sweep_identifies_kinds_and_preserves_org_slug() {
+        assert_eq!(unique_kind("email:abc123"), "email");
+        assert_eq!(unique_kind("user_name:xyz"), "user_name");
+        assert_eq!(unique_kind("org_slug:acme"), "org_slug");
+
+        assert!(is_sweepable_import_kind("email:abc123"));
+        assert!(is_sweepable_import_kind("user_name:xyz"));
+        assert!(is_sweepable_import_kind("client_name:app"));
+        assert!(is_sweepable_import_kind("keycloak_role:admin"));
+        assert!(is_sweepable_import_kind("client_scope:openid"));
+        assert!(is_sweepable_import_kind("provider_alias:google"));
+        assert!(is_sweepable_import_kind("service_account_client:sa"));
+        assert!(!is_sweepable_import_kind("org_slug:acme"));
     }
 }
