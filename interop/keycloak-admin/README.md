@@ -11,6 +11,7 @@ Hekatekey binary, and against a real Keycloak to compare:
 | `@keycloak/keycloak-admin-client` (npm) | `admin-client.mjs` | 78 steps: admin-cli sign-in, realm (unmapped fields kept, events config), clients and secrets, service account, realm and client roles with a composite, a group tree, users (CRUD, search, count, paging, reset password, credentials, user profile), group and role mappings, client scopes (CRUD, realm and client default/optional), attack detection, keys, events, admin events, sessions, logout, logout-all, push-revocation, deletes |
 | `python-keycloak` `KeycloakAdmin` (PyPI) | `python_keycloak_check.py` | 88 steps over the same ground, through python-keycloak's own calls |
 | `keycloak/keycloak` Terraform provider | `terraform/main.tf` | `apply` of a realm (with attributes), its events config, a client scope with a user attribute mapper and a role mapped to it, the realm's and a client's scope assignments, a confidential client without the full scope, with a role in its scope and audience, group, role and hardcoded claim mappers, realm, client and composite roles, a group tree, group roles, a user with a password, groups and roles; then a `plan` that must be empty; then `destroy` |
+| Official Keycloak `kcadm.sh` CLI (26.8.4) | `kcadm_check.sh` | 38 steps through the official `/opt/keycloak/bin/kcadm.sh` (via `quay.io/keycloak/keycloak` Docker image or `$KCADM_BIN`): `--help`, `config credentials` (password grant on `master`/`admin-cli` and `client_credentials` on a non-`master` realm via `realm-management`/`realm-admin`), `create`/`get`/`update`/`delete` realms, clients, roles and users, `set-password`, `get-roles`, `add-roles`, and `remove-roles` |
 
 ## Run
 
@@ -79,7 +80,10 @@ with the `realm-admin` scope, need no setting.
 [The 2026-12-31 Keycloak 26.8.4 result](results-keycloak-26.8.4.md) records
 78/78 Node and 88/88 Python checks passing on Hekatekey, Terraform passing on
 both targets, every Keycloak-side driver failure and every representation
-difference. Keycloak's realm has many settings Hekatekey does not have
+difference. The official Keycloak 26.8.4 `kcadm.sh` CLI suite
+(`interop/keycloak-admin/kcadm_check.sh`) records **38/38** passing against
+Hekatekey, covering both `master`/`admin-cli` password authentication and
+non-`master` service-account `client_credentials` authentication. Keycloak's realm has many settings Hekatekey does not have
 (flows, WebAuthn, OTP and brute-force policies, SMTP). The lifetimes are
 Hekatekey's real ones: 600 s access tokens, refresh families that rotate
 (`revokeRefreshToken: true`), and an absolute refresh lifetime.

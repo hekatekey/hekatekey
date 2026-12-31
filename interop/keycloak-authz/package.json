@@ -1,0 +1,12 @@
+{
+  "name": "hekatekey-keycloak-authz-interop",
+  "private": true,
+  "type": "module",
+  "description": "Keycloak UMA 2.0 & Authorization Services interop suite (keycloak-js/authz, keycloak-connect enforcer, AuthzClient, and Policy Enforcer) against HekateKey.",
+  "dependencies": {
+    "express": "^4.21.2",
+    "express-session": "^1.18.1",
+    "keycloak-connect": "^26.1.1",
+    "keycloak-js": "^26.2.5"
+  }
+}
