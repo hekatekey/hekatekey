@@ -574,6 +574,10 @@ pub struct OrganizationSettings {
     /// The FAPI 2.0 profile this organization's clients are held to; it
     /// can only be stricter than the deployment's (the stricter applies).
     pub fapi_profile: Option<crate::fapi::FapiProfile>,
+    /// Whether people may create their own account in this organization
+    /// through its hosted registration page (default `false`; Keycloak's
+    /// `registrationAllowed`).
+    pub registration_allowed: Option<bool>,
     /// Whether members sign in with their email besides their user name
     /// where the organization is known: its realm endpoints and its own
     /// clients (default `true`; Keycloak's `loginWithEmailAllowed`). A

@@ -1020,6 +1020,11 @@ impl ScimStore for MongoScimStore {
                 None => None,
             };
 
+            if account.is_some() && !write.allow_existing_account {
+                return Ok(Err(ScimStoreError::Conflict(
+                    "an account with this email already exists".into(),
+                )));
+            }
             if name_or_email_taken(tx, org_id, &write.user_name_key, account).await? {
                 return Ok(Err(ScimStoreError::Uniqueness(
                     "userName is already in use in this organization".into(),

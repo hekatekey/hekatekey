@@ -367,6 +367,7 @@ impl UserInput {
             keep_passwords: 0,
             account_email,
             account_display_name: account_display_name(self),
+            allow_existing_account: true,
             acting_as: caller.acting_as,
             required_actions: Vec::new(),
         }
@@ -558,6 +559,24 @@ pub(crate) async fn create_user_who_must(
     body: &Value,
     required_actions: &[RequiredAction],
 ) -> Result<Outcome, ScimError> {
+    create_user_with_account_policy(ctx, body, required_actions, true).await
+}
+
+/// Self-registration may create only a new global account, never link one.
+pub(crate) async fn create_user_who_must_be_new(
+    ctx: &Ctx,
+    body: &Value,
+    required_actions: &[RequiredAction],
+) -> Result<Outcome, ScimError> {
+    create_user_with_account_policy(ctx, body, required_actions, false).await
+}
+
+async fn create_user_with_account_policy(
+    ctx: &Ctx,
+    body: &Value,
+    required_actions: &[RequiredAction],
+    allow_existing_account: bool,
+) -> Result<Outcome, ScimError> {
     ctx.caller.require_write()?;
     let object = body
         .as_object()
@@ -575,6 +594,7 @@ pub(crate) async fn create_user_who_must(
         None => None,
     };
     let mut write = input.write(&ctx.caller, password_hash, AccountEmail::Set(email));
+    write.allow_existing_account = allow_existing_account;
     write.required_actions = required_actions.to_vec();
     let created = ctx
         .store()

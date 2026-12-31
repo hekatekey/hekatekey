@@ -54,6 +54,10 @@ pub const BUILT_IN: &[(&str, &str)] = &[
         include_str!("../../templates/base.html"),
     ),
     ("login.html", include_str!("../../templates/login.html")),
+    (
+        "register.html",
+        include_str!("../../templates/register.html"),
+    ),
     ("mfa.html", include_str!("../../templates/mfa.html")),
     (
         "organization.html",
@@ -71,6 +75,10 @@ pub const BUILT_IN: &[(&str, &str)] = &[
     (
         "reset_password.html",
         include_str!("../../templates/reset_password.html"),
+    ),
+    (
+        "update_email.html",
+        include_str!("../../templates/update_email.html"),
     ),
     (
         "form_post.html",
@@ -91,6 +99,7 @@ pub const BUILT_IN: &[(&str, &str)] = &[
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Page {
     Login,
+    Register,
     Mfa,
     Organization,
     Consent,
@@ -115,6 +124,8 @@ pub enum Page {
     RequiredAction,
     /// Asking for a password reset link, or choosing a password from one.
     Reset,
+    /// Confirming a new account email without changing it on the link's GET.
+    UpdateEmail,
 }
 
 impl Page {
@@ -135,6 +146,7 @@ impl Page {
     pub fn template(self) -> &'static str {
         match self {
             Page::Login => "login.html",
+            Page::Register => "register.html",
             Page::Mfa => "mfa.html",
             Page::Organization => "organization.html",
             Page::Consent => "consent.html",
@@ -148,6 +160,7 @@ impl Page {
             Page::FrontchannelLogout => "frontchannel_logout.html",
             Page::RequiredAction => "required_action.html",
             Page::Reset => "reset_password.html",
+            Page::UpdateEmail => "update_email.html",
         }
     }
 
@@ -155,6 +168,7 @@ impl Page {
     pub fn name(self) -> &'static str {
         match self {
             Page::Login => "login",
+            Page::Register => "register",
             Page::Mfa => "mfa",
             Page::Organization => "organization",
             Page::Consent => "consent",
@@ -168,6 +182,7 @@ impl Page {
             Page::FrontchannelLogout => "frontchannel_logout",
             Page::RequiredAction => "required_action",
             Page::Reset => "reset_password",
+            Page::UpdateEmail => "update_email",
         }
     }
 }
@@ -362,7 +377,11 @@ pub fn fixture_context(page: Page) -> Value {
                 "sign_in_with": "username_or_email",
             })
         }
-        Page::Mfa => json!({"form": {"error": null}}),
+        Page::Register => json!({
+            "form": {"username": "ada", "error": null},
+            "email_as_username": false,
+        }),
+        Page::Mfa => json!({"form": {"error": null}, "totp": true}),
         Page::Organization => json!({
             "form": {"error": null},
             "organizations": [
@@ -426,6 +445,9 @@ pub fn fixture_context(page: Page) -> Value {
             "form": {"error": null, "name": null},
             "reset": {"mode": "choose", "allowed": true, "email": "ada@fixture.example", "token": "t"},
         }),
+        Page::UpdateEmail => json!({
+            "update_email": {"token": "t"},
+        }),
     };
     if let (Some(base), Some(extra)) = (context.as_object_mut(), extra.as_object()) {
         for (key, value) in extra {
@@ -444,6 +466,11 @@ pub fn contract(page: Page) -> &'static [&'static str] {
             "input[name=password]",
             "button#login-submit",
         ],
+        Page::Register => &[
+            "input[name=email]",
+            "input[name=password]",
+            "button#register-submit",
+        ],
         Page::Mfa => &["input[name=code]", "button#mfa-submit"],
         Page::Organization => &["button[name=organization_id]", "#organization-first"],
         Page::Consent => &["button#consent-approve", "button#consent-deny"],
@@ -457,6 +484,7 @@ pub fn contract(page: Page) -> &'static [&'static str] {
         Page::FrontchannelLogout => &["#logged-out", "iframe"],
         Page::RequiredAction => &[".ws-title"],
         Page::Reset => &[".ws-title"],
+        Page::UpdateEmail => &["#update-email-confirmation", "button#update-email-submit"],
     }
 }
 

@@ -158,6 +158,7 @@ pub async fn new_members_have_the_default_actions(stores: &Stores) {
         keep_passwords: 0,
         account_email: AccountEmail::Set(None),
         account_display_name: None,
+        allow_existing_account: true,
         acting_as: Role::Owner,
         required_actions: Vec::new(),
     };

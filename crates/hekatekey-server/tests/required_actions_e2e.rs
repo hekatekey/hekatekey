@@ -99,7 +99,7 @@ async fn a_realm_says_which_actions_it_uses_and_in_what_order() {
         (actions, aliases)
     };
     let (actions, before) = list().await;
-    assert_eq!(before.len(), 7, "{before:?}");
+    assert_eq!(before.len(), 8, "{before:?}");
     let terms = actions
         .iter()
         .find(|a| a["alias"] == "TERMS_AND_CONDITIONS");

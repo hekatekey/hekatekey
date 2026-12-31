@@ -123,6 +123,9 @@ pub struct Prompt {
     pub login: bool,
     pub consent: bool,
     pub select_account: bool,
+    /// Initiating User Registration via OpenID Connect 1.0 §4.1.
+    #[serde(default)]
+    pub create: bool,
 }
 
 /// The `organization` a request asked for.

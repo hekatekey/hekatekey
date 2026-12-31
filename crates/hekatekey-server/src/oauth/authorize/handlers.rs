@@ -19,6 +19,7 @@ pub(crate) fn step_url(
             }
             "/login"
         }
+        Step::Registration => "/login/register",
         Step::SecondFactor => "/login/mfa",
         Step::Organization { .. } => "/login/organization",
         Step::Consent { .. } => "/consent",

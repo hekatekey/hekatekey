@@ -97,6 +97,7 @@ impl GlobalSettings {
             security_headers: BrowserHeaders::default(),
             languages: Languages::default(),
             brute_force: None,
+            registration_allowed: false,
             registration_email_as_username: false,
             verify_email: false,
             reset_password_allowed: true,
@@ -333,6 +334,9 @@ impl OrganizationSettings {
         if let Some(allowed) = self.login_with_email_allowed {
             effective.login_with_email_allowed = allowed;
         }
+        if let Some(allowed) = self.registration_allowed {
+            effective.registration_allowed = allowed;
+        }
         if let Some(email) = self.registration_email_as_username {
             effective.registration_email_as_username = email;
         }
@@ -399,6 +403,7 @@ pub struct EffectiveSettings {
     /// whether that is their user name, and whether their email must be
     /// verified before signing in (per organization only).
     pub login_with_email_allowed: bool,
+    pub registration_allowed: bool,
     pub registration_email_as_username: bool,
     pub verify_email: bool,
     pub reset_password_allowed: bool,

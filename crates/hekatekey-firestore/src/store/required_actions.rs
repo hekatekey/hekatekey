@@ -2,10 +2,10 @@
 //!
 //! Layout:
 //! - [`REALM_REQUIRED_ACTIONS`]: one document per organization (`_id = uuid(org_id)`)
-//!   containing the array of customized [`RealmAction`] entries (at most 7).
+//!   containing the array of customized [`RealmAction`] entries (at most 8).
 //! - [`MEMBER_REQUIRED_ACTIONS`]: one document per membership
 //!   (`_id = member_id(org_id, user_id)`) containing the member's pending
-//!   actions (at most 7) plus `has_demanded_by_someone: bool` for indexed
+//!   actions (at most 8) plus `has_demanded_by_someone: bool` for indexed
 //!   lookups without partial indexes.
 
 use std::collections::HashMap;

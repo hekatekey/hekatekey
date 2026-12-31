@@ -4217,6 +4217,40 @@
         ]
       }
     },
+    "/auth/mfa/webauthn/start": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Start a WebAuthn assertion against the account named by an MFA challenge.",
+        "operationId": "start_webauthn_mfa",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MfaChallengeToken"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "WebAuthn request options",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyLoginStartResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
     "/auth/options": {
       "get": {
         "tags": [
@@ -6182,6 +6216,67 @@
         ]
       }
     },
+    "/login/register": {
+      "get": {
+        "tags": [
+          "oauth"
+        ],
+        "summary": "The self-registration page of an authorization started with `prompt=create`.",
+        "operationId": "register_page",
+        "parameters": [
+          {
+            "name": "interaction",
+            "in": "query",
+            "description": "The interaction id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The page",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      },
+      "post": {
+        "tags": [
+          "oauth"
+        ],
+        "summary": "Create an account through the realm's self-registration flow.",
+        "operationId": "register_submit",
+        "requestBody": {
+          "description": "interaction, csrf, email, password, and optionally username and names",
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "303": {
+            "description": "To the next authorization step, or back to the form"
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
     "/login/reset-password": {
       "get": {
         "tags": [
@@ -6263,6 +6358,91 @@
           },
           "303": {
             "description": "Back to sign in"
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/login/update-email": {
+      "get": {
+        "tags": [
+          "oauth"
+        ],
+        "operationId": "page",
+        "parameters": [
+          {
+            "name": "token",
+            "in": "query",
+            "description": "The single-use confirmation token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Confirmation page",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid, expired or used token",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      },
+      "post": {
+        "tags": [
+          "oauth"
+        ],
+        "operationId": "confirm",
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Email updated",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid, expired or used token",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -14121,6 +14301,17 @@
           }
         }
       },
+      "MfaChallengeToken": {
+        "type": "object",
+        "required": [
+          "challengeToken"
+        ],
+        "properties": {
+          "challengeToken": {
+            "type": "string"
+          }
+        }
+      },
       "MfaCodeRequest": {
         "type": "object",
         "required": [
@@ -14225,8 +14416,7 @@
         "type": "object",
         "description": "Deliberately not `Debug`: it carries a live credential.",
         "required": [
-          "challengeToken",
-          "code"
+          "challengeToken"
         ],
         "properties": {
           "challengeToken": {
@@ -14235,6 +14425,17 @@
           "code": {
             "type": "string",
             "description": "A 6-digit code from the authenticator app, or an unused backup code."
+          },
+          "webauthn": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WebAuthnMfaAssertion",
+                "description": "A WebAuthn assertion instead of a code."
+              }
+            ]
           }
         }
       },
@@ -14640,6 +14841,14 @@
               "null"
             ],
             "description": "Password rules of this organization, on top of the deployment's\n`passwordPolicy`, in Keycloak's syntax: `length(12) and digits(1)`\n(see docs/configuration.md).",
+            "default": null
+          },
+          "registrationAllowed": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether people may create their own account in this organization\nthrough its hosted registration page (default `false`; Keycloak's\n`registrationAllowed`).",
             "default": null
           },
           "registrationEmailAsUsername": {
@@ -17414,6 +17623,42 @@
           "version": {
             "type": "integer",
             "format": "int32"
+          }
+        }
+      },
+      "WebAuthnMfaAssertion": {
+        "type": "object",
+        "required": [
+          "id",
+          "clientDataJson",
+          "authenticatorData",
+          "signature"
+        ],
+        "properties": {
+          "authenticatorData": {
+            "type": "string"
+          },
+          "challengeId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "clientDataJson": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "signature": {
+            "type": "string"
+          },
+          "userHandle": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },

@@ -40,6 +40,7 @@
 //! Creations answer 201 with the new resource's `Location`.
 
 mod attack;
+pub(crate) mod authentication_flows;
 mod authz;
 pub(crate) use authz::directory as authorization_directory;
 mod cache;
@@ -130,6 +131,20 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
         .at(
             r,
             get(realms::get).put(realms::update).delete(realms::delete),
+        )
+        .at(
+            &format!("{r}/authentication/flows"),
+            get(authentication_flows::list).post(authentication_flows::create),
+        )
+        .at(
+            &format!("{r}/authentication/flows/{{id}}"),
+            get(authentication_flows::get)
+                .put(authentication_flows::update)
+                .delete(authentication_flows::delete),
+        )
+        .at(
+            &format!("{r}/authentication/flows/{{alias}}/executions"),
+            get(authentication_flows::executions).put(authentication_flows::update_executions),
         )
         .only(&format!("{r}/partialImport"), post(partial::import))
         .only(&format!("{r}/partial-export"), post(partial::export))

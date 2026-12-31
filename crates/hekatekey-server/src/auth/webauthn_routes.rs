@@ -186,7 +186,7 @@ pub(crate) async fn resolve_relying_party(
     Ok((rp, settings.webauthn.clone()))
 }
 
-async fn consume_ceremony_challenge(
+pub(crate) async fn consume_ceremony_challenge(
     state: &HekatekeyState,
     challenge_id: Option<Uuid>,
     client_data_json: &str,
@@ -838,7 +838,7 @@ pub async fn login_passkey_finish(
     // Without user verification the passkey is one factor, like a password.
     if !verified.user_verified {
         if let Some(challenge) =
-            super::mfa_routes::begin_mfa_challenge(auth, user_id, chosen, &client, &evidence)
+            super::mfa_routes::begin_mfa_challenge(auth, user_id, chosen, &client, &evidence, false)
                 .await?
         {
             return Ok(challenge);

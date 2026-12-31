@@ -43,6 +43,7 @@ pub const BASE_STYLESHEET: &str = include_str!("../../static/hekatekey.css");
 /// Has the browser make the passkey that the page's `#webauthn-options`
 /// describe, when its form is sent, and fills the form with the answer.
 const PASSKEY_SCRIPT: &str = include_str!("../../static/passkey-register.js");
+const MFA_WEBAUTHN_SCRIPT: &str = include_str!("../../static/mfa-webauthn.js");
 
 /// The page locale: an explicit choice (`lang` on a page), then
 /// `ui_locales`, then `Accept-Language`; under a realm, only its languages,
@@ -361,7 +362,10 @@ async fn render_with(
 ) -> Response {
     let mut context = base_context(state, org, locale, page).await;
     merge(&mut context, extra);
-    let passkey = page == Page::RequiredAction && context.contains_key("webauthn");
+    let passkey = matches!(page, Page::RequiredAction | Page::Mfa)
+        && context
+            .get("webauthn")
+            .is_some_and(|webauthn| !webauthn.is_null());
     let scripted = passkey || matches!(page, Page::FormPost | Page::FrontchannelLogout);
     let nonce = scripted.then(super::super::oauth::interaction::random_token);
     if let Some(nonce) = &nonce {
@@ -405,7 +409,12 @@ async fn render_with(
     // Added here, for a template cannot carry a script.
     let html = match &nonce {
         Some(nonce) if passkey => {
-            let script = format!("<script nonce=\"{nonce}\">{PASSKEY_SCRIPT}</script>");
+            let source = if page == Page::Mfa {
+                MFA_WEBAUTHN_SCRIPT
+            } else {
+                PASSKEY_SCRIPT
+            };
+            let script = format!("<script nonce=\"{nonce}\">{source}</script>");
             match html.rfind("</body>") {
                 Some(at) => format!("{}{script}{}", &html[..at], &html[at..]),
                 None => html + &script,

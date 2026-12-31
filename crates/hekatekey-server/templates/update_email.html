@@ -1,0 +1,10 @@
+{% extends "base_builtin.html" %}
+{% block title %}{{ t["action.UPDATE_EMAIL.heading"] }}{% endblock %}
+{% block content %}
+<h1 class="ws-title" id="update-email-confirmation">{{ t["action.UPDATE_EMAIL.heading"] }}</h1>
+<p class="ws-subtitle">{{ t["action.update_email_confirm"] }}</p>
+<form class="ws-form" method="post" action="{{ urls.action }}">
+  <input type="hidden" name="token" value="{{ update_email.token }}">
+  <button class="ws-button" id="update-email-submit" type="submit">{{ t["action.update_email_submit"] }}</button>
+</form>
+{% endblock %}

@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block title %}{{ t["register.title"] }}{% endblock %}
+{% block content %}
+<h1 class="ws-title">{{ t["register.heading"] }}</h1>
+{% if client %}<p class="ws-subtitle">{{ t["login.continue_to"] }} <strong>{{ client.name }}</strong></p>{% endif %}
+{% if form.error %}<div class="ws-alert" role="alert" id="register-error">{{ form.error }}</div>{% endif %}
+<form class="ws-form" method="post" action="{{ urls.action }}">
+  <input type="hidden" name="interaction" value="{{ interaction }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  {% if not email_as_username %}
+  <div class="ws-field">
+    <label class="ws-label" for="username">{{ t["register.username"] }}</label>
+    <input class="ws-input" id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required maxlength="320" value="{{ form.username or '' }}" autofocus>
+  </div>
+  {% endif %}
+  <div class="ws-field">
+    <label class="ws-label" for="email">{{ t["register.email"] }}</label>
+    <input class="ws-input" id="email" name="email" type="email" autocomplete="email" required maxlength="320"{% if email_as_username %} autofocus{% endif %}>
+  </div>
+  <div class="ws-field">
+    <label class="ws-label" for="firstName">{{ t["register.first_name"] }}</label>
+    <input class="ws-input" id="firstName" name="firstName" type="text" autocomplete="given-name" maxlength="320">
+  </div>
+  <div class="ws-field">
+    <label class="ws-label" for="lastName">{{ t["register.last_name"] }}</label>
+    <input class="ws-input" id="lastName" name="lastName" type="text" autocomplete="family-name" maxlength="320">
+  </div>
+  <div class="ws-field">
+    <label class="ws-label" for="password">{{ t["register.password"] }}</label>
+    <input class="ws-input" id="password" name="password" type="password" autocomplete="new-password" required>
+  </div>
+  <div class="ws-field">
+    <label class="ws-label" for="password-confirm">{{ t["register.password_confirm"] }}</label>
+    <input class="ws-input" id="password-confirm" name="password-confirm" type="password" autocomplete="new-password" required>
+  </div>
+  <button class="ws-button" id="register-submit" type="submit">{{ t["register.submit"] }}</button>
+</form>
+<p class="ws-note"><a id="register-sign-in" href="{{ urls.restart }}">{{ t["register.sign_in"] }}</a></p>
+{% endblock %}

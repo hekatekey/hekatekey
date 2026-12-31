@@ -151,6 +151,7 @@ async fn scim_delete_user_cleans_member_required_actions() {
         keep_passwords: 0,
         account_email: AccountEmail::Set(Some("bob@acme.test".into())),
         account_display_name: Some("Bob".into()),
+        allow_existing_account: true,
         acting_as: Role::Owner,
         required_actions: vec![RequiredAction::UpdatePassword, RequiredAction::VerifyEmail],
     };

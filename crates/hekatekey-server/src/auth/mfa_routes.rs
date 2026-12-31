@@ -2,9 +2,9 @@
 //! backup codes, and the second step of signing in.
 //!
 //! **Signing in with MFA.** `POST /auth/login` checks the password; for an
-//! account with confirmed TOTP it answers 202 with a challenge token
+//! account with confirmed TOTP or WebAuthn it answers 202 with a challenge token
 //! instead of a session (see [`begin_mfa_challenge`]). `POST /auth/mfa/verify`
-//! takes that token and a TOTP code or a backup code and, only then, starts
+//! takes that token and a TOTP code, backup code or WebAuthn assertion and, only then, starts
 //! the session. The token is single use, lives five minutes, and survives
 //! at most five wrong codes; every wrong code also counts toward the
 //! account's lockout, so knowing the password buys a handful of guesses at
@@ -26,11 +26,17 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::mfa::{otpauth_url_for, SecondFactorCode, DEFAULT_BACKUP_CODE_COUNT};
 use hekatekey_identity::mfa_challenge::{generate_challenge_token, hash_challenge_token};
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
+use hekatekey_identity::webauthn::{
+    build_authentication_options, generate_challenge, verify_authentication,
+    AuthenticationResponse, WebAuthnChallengeKind,
+};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -69,7 +75,28 @@ pub struct MfaChallengeResponse {
 pub struct MfaVerifyRequest {
     pub challenge_token: String,
     /// A 6-digit code from the authenticator app, or an unused backup code.
+    #[serde(default)]
     pub code: String,
+    /// A WebAuthn assertion instead of a code.
+    pub webauthn: Option<WebAuthnMfaAssertion>,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WebAuthnMfaAssertion {
+    pub challenge_id: Option<Uuid>,
+    pub id: String,
+    #[serde(alias = "clientDataJSON")]
+    pub client_data_json: String,
+    pub authenticator_data: String,
+    pub signature: String,
+    pub user_handle: Option<String>,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MfaChallengeToken {
+    pub challenge_token: String,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -271,14 +298,21 @@ pub(crate) async fn begin_mfa_challenge(
     org_id: Uuid,
     client: &ClientContext,
     evidence: &Evidence,
+    allow_webauthn: bool,
 ) -> Result<Option<Response>, ApiError> {
-    let enabled = auth
+    let totp = auth
         .hardening
         .mfa
         .is_totp_enabled(user_id)
         .await
         .map_err(|e| internal_error("reading MFA status", e))?;
-    if !enabled {
+    let passkeys = auth
+        .storage
+        .webauthn
+        .list_credentials_for_account(user_id)
+        .await
+        .map_err(|e| internal_error("reading WebAuthn credentials", e))?;
+    if !totp && (!allow_webauthn || passkeys.is_empty()) {
         return Ok(None);
     }
     let token = generate_challenge_token();
@@ -303,16 +337,196 @@ pub(crate) async fn begin_mfa_challenge(
             .target_user(user_id),
     )
     .await;
+    let mut methods = Vec::new();
+    if totp {
+        methods.extend(["totp".to_string(), "backup_code".to_string()]);
+    }
+    if allow_webauthn && !passkeys.is_empty() {
+        methods.push("webauthn".to_string());
+    }
     let body = MfaChallengeResponse {
         mfa_required: true,
         challenge_token: token,
         expires_at: challenge.expires_at,
-        methods: vec!["totp".to_string(), "backup_code".to_string()],
+        methods,
     };
     Ok(Some((StatusCode::ACCEPTED, Json(body)).into_response()))
 }
 
 // ── sign-in, second step ─────────────────────────────────────────────────
+
+/// Start a WebAuthn assertion against the account named by an MFA challenge.
+#[utoipa::path(
+    post,
+    path = "/auth/mfa/webauthn/start",
+    security(()),
+    tag = "auth",
+    request_body = MfaChallengeToken,
+    responses((status = 200, description = "WebAuthn request options", body = super::webauthn_routes::PasskeyLoginStartResponse))
+)]
+pub async fn start_webauthn_mfa(
+    State(state): State<HekatekeyState>,
+    client: ClientContext,
+    headers: HeaderMap,
+    Json(body): Json<MfaChallengeToken>,
+) -> Result<Response, ApiError> {
+    require_same_origin(&headers)?;
+    if let Some(refused) = enforce_rate_limit(&state, "mfa", &client).await {
+        return Ok(refused);
+    }
+    let token_hash = hash_challenge_token(&body.challenge_token);
+    let invalid = || unauthorized("this sign-in has expired; sign in again");
+    let challenge = state
+        .hardening
+        .challenges
+        .find_open_challenge(&token_hash, Utc::now())
+        .await
+        .map_err(|e| internal_error("reading an MFA challenge", e))?
+        .ok_or_else(invalid)?;
+    let user_id = challenge.user_id;
+    let _turn = turn(&state, user_id).await;
+    let challenge = state
+        .hardening
+        .challenges
+        .find_open_challenge(&token_hash, Utc::now())
+        .await
+        .map_err(|e| internal_error("reading an MFA challenge", e))?
+        .filter(|open| open.user_id == user_id)
+        .ok_or_else(invalid)?;
+    if Held::by_challenge(&state, &challenge).await?.is_none() {
+        evidence::record_ended(&state, &client, user_id, Some(challenge.org_id)).await;
+        return Err(invalid());
+    }
+    if is_account_locked(&state, user_id, Some(challenge.org_id)).await? {
+        let _ = state
+            .hardening
+            .challenges
+            .consume_challenge(challenge.challenge_id, Utc::now())
+            .await;
+        return Err(too_many_attempts());
+    }
+    let window = state
+        .org_settings(challenge.org_id)
+        .await?
+        .hardening
+        .mfa_challenge_ttl;
+    let per_challenge = hekatekey_identity::rate_limit::RateLimitPolicy {
+        max_requests: hekatekey_identity::mfa_challenge::MAX_MFA_CHALLENGE_ATTEMPTS,
+        window,
+    };
+    if let Err(over) = super::login_hardening::count_request(
+        &state,
+        "mfa_webauthn_start",
+        &challenge.challenge_id.to_string(),
+        &client,
+        per_challenge,
+    )
+    .await
+    {
+        return Ok(over.into_response());
+    }
+    let credentials = state
+        .storage
+        .webauthn
+        .list_credentials_for_account(challenge.user_id)
+        .await
+        .map_err(|e| internal_error("listing WebAuthn credentials", e))?;
+    if credentials.is_empty() {
+        return Err(unauthorized("WebAuthn is not enrolled for this account"));
+    }
+    let (rp, cfg) = super::webauthn_routes::resolve_relying_party(&state).await?;
+    let ceremony = state
+        .storage
+        .webauthn
+        .create_challenge(
+            &generate_challenge(),
+            WebAuthnChallengeKind::Authentication,
+            Some(challenge.user_id),
+            Some(challenge.org_id),
+            cfg.require_user_verification,
+            cfg.challenge_ttl,
+        )
+        .await
+        .map_err(|e| internal_error("starting WebAuthn authentication", e))?;
+    let options = build_authentication_options(
+        &rp,
+        &ceremony.challenge,
+        &credentials,
+        cfg.require_user_verification,
+        cfg.challenge_ttl,
+    );
+    let options = serde_json::to_value(options)
+        .map_err(|e| internal_error("serializing WebAuthn options", e))?;
+    Ok(Json(super::webauthn_routes::PasskeyLoginStartResponse {
+        challenge_id: ceremony.id,
+        expires_at: ceremony.expires_at,
+        options,
+    })
+    .into_response())
+}
+
+async fn check_webauthn_second_factor(
+    auth: &HekatekeyState,
+    challenge: &hekatekey_identity::mfa_challenge::MfaChallenge,
+    assertion: &WebAuthnMfaAssertion,
+) -> Result<Option<&'static str>, ApiError> {
+    let ceremony = super::webauthn_routes::consume_ceremony_challenge(
+        auth,
+        assertion.challenge_id,
+        &assertion.client_data_json,
+        WebAuthnChallengeKind::Authentication,
+    )
+    .await?;
+    let Some(ceremony) = ceremony.filter(|ceremony| {
+        ceremony.account_id == Some(challenge.user_id) && ceremony.org_id == Some(challenge.org_id)
+    }) else {
+        return Ok(None);
+    };
+    let credential = match URL_SAFE_NO_PAD.decode(assertion.id.trim()) {
+        Ok(raw) => auth
+            .storage
+            .webauthn
+            .get_credential_by_credential_id(&raw)
+            .await
+            .map_err(|e| internal_error("reading a WebAuthn credential", e))?,
+        Err(_) => None,
+    };
+    let Some(credential) =
+        credential.filter(|credential| credential.account_id == challenge.user_id)
+    else {
+        return Ok(None);
+    };
+    let (rp, _) = super::webauthn_routes::resolve_relying_party(auth).await?;
+    let verified = verify_authentication(
+        &rp,
+        &ceremony.challenge,
+        ceremony.require_user_verification,
+        &credential,
+        &AuthenticationResponse {
+            id: assertion.id.clone(),
+            client_data_json: assertion.client_data_json.clone(),
+            authenticator_data: assertion.authenticator_data.clone(),
+            signature: assertion.signature.clone(),
+            user_handle: assertion.user_handle.clone(),
+        },
+    );
+    let Ok(verified) = verified else {
+        return Ok(None);
+    };
+    let updated = auth
+        .storage
+        .webauthn
+        .update_credential_usage(
+            credential.id,
+            verified.new_sign_count,
+            verified.backup_eligible,
+            verified.backup_state,
+            Utc::now(),
+        )
+        .await
+        .map_err(|e| internal_error("updating WebAuthn usage", e))?;
+    Ok(updated.then_some("webauthn"))
+}
 
 /// Complete a sign-in with a second factor and start the session.
 #[utoipa::path(
@@ -376,7 +590,11 @@ pub async fn verify_mfa(
         return Err(too_many_attempts());
     }
 
-    let Some(method) = check_second_factor(auth, user_id, &body.code).await? else {
+    let checked = match &body.webauthn {
+        Some(assertion) => check_webauthn_second_factor(auth, &challenge, assertion).await?,
+        None => check_second_factor(auth, user_id, &body.code).await?,
+    };
+    let Some(method) = checked else {
         if let Err(e) = challenges
             .record_failed_attempt(challenge.challenge_id)
             .await
@@ -391,18 +609,21 @@ pub async fn verify_mfa(
             &client,
         )
         .await;
+        let failed_method = if body.webauthn.is_some() {
+            "webauthn"
+        } else {
+            SecondFactorCode::classify(&body.code).method()
+        };
         record(
             auth,
             client
                 .event(AuditEventType::MfaFailed)
                 .org(challenge.org_id)
                 .target_user(user_id)
-                .metadata(serde_json::json!({
-                    "method": SecondFactorCode::classify(&body.code).method(),
-                })),
+                .metadata(serde_json::json!({ "method": failed_method })),
         )
         .await;
-        return Err(unauthorized("wrong code"));
+        return Err(unauthorized("wrong second factor"));
     };
 
     // Where the password was accepted, and nowhere else: whoever is no longer

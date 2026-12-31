@@ -593,16 +593,11 @@ fn parse_prompt(params: &Params, target: &RequestTarget) -> Result<Prompt, Rejec
             "login" => prompt.login = true,
             "consent" => prompt.consent = true,
             "select_account" => prompt.select_account = true,
-            // Initiating User Registration via OpenID Connect 1.0 §4.1, as
-            // Keycloak answers it for a realm without self-registration
-            // (`AuthorizationEndpoint.java:248-251`): an error page, not a
-            // response to the client. A Hekatekey organization (the realm)
-            // gains members by invitation only.
-            "create" => return Err(page("invalid_request", "error.registration_not_allowed")),
+            "create" => prompt.create = true,
             _ => {}
         }
     }
-    if prompt.none && (prompt.login || prompt.consent || prompt.select_account) {
+    if prompt.none && (prompt.login || prompt.consent || prompt.select_account || prompt.create) {
         return Err(target.error(
             "invalid_request",
             "prompt=none cannot be combined with other values",

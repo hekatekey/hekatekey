@@ -441,7 +441,7 @@ async fn hash_secret(secret: String, for_client: bool) -> Result<String, ApiErro
 
 /// Signup and login do not carry a session yet, so the middleware's
 /// cross-site check does not cover them; refuse cross-site ones here.
-pub(super) fn require_same_origin(headers: &HeaderMap) -> Result<(), ApiError> {
+pub(crate) fn require_same_origin(headers: &HeaderMap) -> Result<(), ApiError> {
     if is_same_origin(headers) {
         Ok(())
     } else {
@@ -986,7 +986,7 @@ pub async fn login(
         return Err(forbidden("your password has expired; reset it to sign in"));
     }
     let challenge =
-        super::mfa_routes::begin_mfa_challenge(auth, user.user_id, chosen, &client, &before);
+        super::mfa_routes::begin_mfa_challenge(auth, user.user_id, chosen, &client, &before, true);
     if let Some(challenge) = challenge.await? {
         return Ok(challenge);
     }
@@ -2149,6 +2149,7 @@ pub async fn accept_invitation(
                 invitation.org_id,
                 &client,
                 &before,
+                true,
             );
             if let Some(challenge) = challenge.await? {
                 return Ok(challenge);

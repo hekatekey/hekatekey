@@ -91,7 +91,11 @@ pub(crate) async fn barriers(
             }
         }
     }
-    let of_profile = [RequiredAction::UpdateProfile, RequiredAction::VerifyEmail];
+    let of_profile = [
+        RequiredAction::UpdateProfile,
+        RequiredAction::VerifyEmail,
+        RequiredAction::UpdateEmail,
+    ];
     if !actions.iter().any(|action| of_profile.contains(action)) {
         return Ok(found);
     }
@@ -102,15 +106,22 @@ pub(crate) async fn barriers(
             .as_str()
             .is_some_and(|text| !text.trim().is_empty()),
     };
-    let mut may_complete = true;
-    if link.is_some() && !["email", "firstName", "lastName"].into_iter().all(has) {
+    let mut may_complete_profile = true;
+    let mut may_edit_directory = true;
+    if link.is_some() {
         let mode = edit_mode(state, user_id).await.map_err(failed)?;
-        may_complete = matches!(mode, None | Some(EditMode::Unsynced));
+        may_edit_directory = matches!(mode, None | Some(EditMode::Unsynced));
+        if !["email", "firstName", "lastName"].into_iter().all(has) {
+            may_complete_profile = may_edit_directory;
+        }
     }
-    let profile_first = may_complete && actions.contains(&RequiredAction::UpdateProfile);
+    let profile_first = may_complete_profile && actions.contains(&RequiredAction::UpdateProfile);
     for action in actions {
         match action {
-            RequiredAction::UpdateProfile if !may_complete => {
+            RequiredAction::UpdateProfile if !may_complete_profile => {
+                found.push((*action, Barrier::Directory))
+            }
+            RequiredAction::UpdateEmail if !may_edit_directory => {
                 found.push((*action, Barrier::Directory))
             }
             // The profile's page asks for one.
@@ -187,6 +198,27 @@ async fn demanded(
             .unwrap_or_default(),
         None => Vec::new(),
     };
+    let mut mandatory_mfa = false;
+    if crate::keycloak::admin::authentication_flows::mfa_required(state, org_id).await? {
+        let totp = state
+            .hardening
+            .mfa
+            .is_totp_enabled(user_id)
+            .await
+            .map_err(failed)?;
+        let passkeys = state
+            .storage
+            .webauthn
+            .list_credentials_for_account(user_id)
+            .await
+            .map_err(failed)?;
+        if !totp && passkeys.is_empty() {
+            mandatory_mfa = true;
+            if !raw.contains(&RequiredAction::ConfigureTotp) {
+                raw.push(RequiredAction::ConfigureTotp);
+            }
+        }
+    }
     if state.org_settings(org_id).await?.verify_email
         && !raw.contains(&RequiredAction::VerifyEmail)
         && matches!(
@@ -199,6 +231,9 @@ async fn demanded(
     if !raw.is_empty() {
         let actions = realm_actions(state, org_id).await.map_err(failed)?;
         demands.asked = actions.asked(&raw);
+        if mandatory_mfa && !demands.asked.contains(&RequiredAction::ConfigureTotp) {
+            demands.asked.push(RequiredAction::ConfigureTotp);
+        }
     }
     if demands.asked.is_empty() {
         return Ok(demands);
