@@ -267,6 +267,8 @@ pub(crate) enum Step {
     Login,
     Registration,
     SecondFactor,
+    BrokerReview,
+    BrokerConfirmLink,
     Organization {
         choices: Vec<OrganizationChoice>,
         not_member: bool,
@@ -504,6 +506,15 @@ pub(crate) async fn advance(
         .is_some_and(|i| i.state.pending_second_factor.is_some())
     {
         return Ok(Step::SecondFactor);
+    } else if let Some(pending) = flow
+        .interaction
+        .as_ref()
+        .and_then(|i| i.state.pending_broker.as_ref())
+    {
+        return Ok(match pending.kind {
+            crate::oauth::interaction::PendingBrokerKind::ReviewProfile => Step::BrokerReview,
+            crate::oauth::interaction::PendingBrokerKind::ConfirmLink => Step::BrokerConfirmLink,
+        });
     } else {
         let again = flow
             .interaction
