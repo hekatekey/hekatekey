@@ -204,7 +204,7 @@ pub(crate) async fn authorization_code_grant(
     }
     // RFC 9449 §10: a code authorized for a DPoP key needs a proof by it.
     crate::auth::dpop::check_dpop_jkt(code_record.dpop_jkt.as_deref(), proof)?;
-    let (response, family_id, issued) = issue_user_grant(
+    let (response, family_id, issued) = Box::pin(issue_user_grant(
         auth,
         client_ctx,
         authenticated,
@@ -228,7 +228,7 @@ pub(crate) async fn authorization_code_grant(
         },
         request,
         proof,
-    )
+    ))
     .await?;
     let issued = IssuedFromCode {
         family_id: Some(family_id),

@@ -261,13 +261,14 @@ impl Table {
         let mut token = Uuid::new_v4().to_string();
         let mut conditions = Vec::new();
         for attempt in 0..MAX_ATTEMPTS {
-            let error = match self
-                .client()
-                .transact_write_items()
-                .client_request_token(&token)
-                .set_transact_items(Some(tx.actions.clone()))
-                .send()
-                .await
+            let error = match Box::pin(
+                self.client()
+                    .transact_write_items()
+                    .client_request_token(&token)
+                    .set_transact_items(Some(tx.actions.clone()))
+                    .send(),
+            )
+            .await
             {
                 Ok(_) => return Ok(()),
                 Err(error) => error,
