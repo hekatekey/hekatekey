@@ -7,6 +7,7 @@
 
 use std::fmt;
 
+use hekatekey_identity::otp_channel::OtpChannel;
 use hekatekey_identity::proxy::TrustedProxies;
 use hekatekey_identity::seal::{
     HybridMlKem768KeyProvider, KeyProvider, MlKem768Keypair, PassphraseKdfParams,
@@ -45,6 +46,75 @@ impl RootKeyProviderConfig {
     }
 }
 
+/// Optional SMTP configuration parsed from `HEKATEKEY_SMTP_*` environment variables.
+pub struct LambdaSmtpConfig {
+    pub host: String,
+    pub port: Option<u16>,
+    pub from: String,
+    pub username: Option<String>,
+    pub password: Option<Zeroizing<String>>,
+    pub tls: Option<String>,
+}
+
+impl ZeroizeOnDrop for LambdaSmtpConfig {}
+
+impl fmt::Debug for LambdaSmtpConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LambdaSmtpConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("from", &self.from)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("tls", &self.tls)
+            .finish()
+    }
+}
+
+/// Optional Twilio OTP configuration parsed from `HEKATEKEY_OTP_TWILIO_*` env vars.
+pub struct LambdaTwilioOtpConfig {
+    pub account_sid: String,
+    pub auth_token: Zeroizing<String>,
+    pub sms_from: Option<String>,
+    pub whatsapp_from: Option<String>,
+    pub whatsapp_content_sid: Option<String>,
+    pub api_base_url: Option<String>,
+}
+
+impl ZeroizeOnDrop for LambdaTwilioOtpConfig {}
+
+impl fmt::Debug for LambdaTwilioOtpConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LambdaTwilioOtpConfig")
+            .field("account_sid", &self.account_sid)
+            .field("auth_token", &"[REDACTED]")
+            .field("sms_from", &self.sms_from)
+            .field("whatsapp_from", &self.whatsapp_from)
+            .field("whatsapp_content_sid", &self.whatsapp_content_sid)
+            .field("api_base_url", &self.api_base_url)
+            .finish()
+    }
+}
+
+/// Optional Webhook OTP configuration parsed from `HEKATEKEY_OTP_WEBHOOK_*` env vars.
+pub struct LambdaWebhookOtpConfig {
+    pub url: String,
+    pub signing_secret: Zeroizing<String>,
+    pub channels: Vec<OtpChannel>,
+}
+
+impl ZeroizeOnDrop for LambdaWebhookOtpConfig {}
+
+impl fmt::Debug for LambdaWebhookOtpConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LambdaWebhookOtpConfig")
+            .field("url", &self.url)
+            .field("signing_secret", &"[REDACTED]")
+            .field("channels", &self.channels)
+            .finish()
+    }
+}
+
 /// Complete Lambda runtime configuration parsed from environment variables.
 pub struct LambdaConfig {
     pub database_url: String,
@@ -63,6 +133,10 @@ pub struct LambdaConfig {
     pub trusted_proxies: Vec<String>,
     pub allowed_private_hosts: Vec<String>,
     pub log_level: String,
+    pub smtp: Option<LambdaSmtpConfig>,
+    pub otp_email_enabled: Option<bool>,
+    pub otp_twilio: Option<LambdaTwilioOtpConfig>,
+    pub otp_webhook: Option<LambdaWebhookOtpConfig>,
     /// Optional KDF override (used only in tests; production always uses OWASP defaults).
     pub kdf_params: PassphraseKdfParams,
 }
@@ -99,6 +173,10 @@ impl fmt::Debug for LambdaConfig {
             .field("trusted_proxies", &self.trusted_proxies)
             .field("allowed_private_hosts", &self.allowed_private_hosts)
             .field("log_level", &self.log_level)
+            .field("smtp", &self.smtp)
+            .field("otp_email_enabled", &self.otp_email_enabled)
+            .field("otp_twilio", &self.otp_twilio)
+            .field("otp_webhook", &self.otp_webhook)
             .finish()
     }
 }
@@ -236,6 +314,96 @@ impl LambdaConfig {
         let allowed_private_hosts = parse_csv(get("HEKATEKEY_ALLOWED_PRIVATE_HOSTS"));
         let log_level = non_empty(get("HEKATEKEY_LOG_LEVEL")).unwrap_or_else(|| "info".to_string());
 
+        let smtp = match non_empty(get("HEKATEKEY_SMTP_HOST")) {
+            Some(host) => {
+                let from = non_empty(get("HEKATEKEY_SMTP_FROM")).ok_or_else(|| {
+                    "HEKATEKEY_SMTP_FROM is required when HEKATEKEY_SMTP_HOST is set".to_string()
+                })?;
+                let port = match non_empty(get("HEKATEKEY_SMTP_PORT")) {
+                    Some(raw) => Some(
+                        raw.parse::<u16>()
+                            .map_err(|_| format!("invalid HEKATEKEY_SMTP_PORT `{raw}`"))?,
+                    ),
+                    None => None,
+                };
+                Some(LambdaSmtpConfig {
+                    host,
+                    port,
+                    from,
+                    username: non_empty(get("HEKATEKEY_SMTP_USERNAME")),
+                    password: non_empty_secret(get("HEKATEKEY_SMTP_PASSWORD")),
+                    tls: non_empty(get("HEKATEKEY_SMTP_TLS")),
+                })
+            }
+            None => None,
+        };
+
+        let otp_email_enabled = match non_empty(get("HEKATEKEY_OTP_EMAIL_ENABLED")) {
+            Some(raw) => Some(parse_bool("HEKATEKEY_OTP_EMAIL_ENABLED", &raw)?),
+            None => None,
+        };
+
+        let otp_twilio = match non_empty(get("HEKATEKEY_OTP_TWILIO_ACCOUNT_SID")) {
+            Some(account_sid) => {
+                let auth_token = non_empty_secret(get("HEKATEKEY_OTP_TWILIO_AUTH_TOKEN"))
+                    .ok_or_else(|| {
+                        "HEKATEKEY_OTP_TWILIO_AUTH_TOKEN is required when HEKATEKEY_OTP_TWILIO_ACCOUNT_SID is set"
+                            .to_string()
+                    })?;
+                let sms_from = non_empty(get("HEKATEKEY_OTP_TWILIO_SMS_FROM"));
+                let whatsapp_from = non_empty(get("HEKATEKEY_OTP_TWILIO_WHATSAPP_FROM"));
+                if sms_from.is_none() && whatsapp_from.is_none() {
+                    return Err(
+                        "HEKATEKEY_OTP_TWILIO_SMS_FROM or HEKATEKEY_OTP_TWILIO_WHATSAPP_FROM is required"
+                            .to_string(),
+                    );
+                }
+                Some(LambdaTwilioOtpConfig {
+                    account_sid,
+                    auth_token,
+                    sms_from,
+                    whatsapp_from,
+                    whatsapp_content_sid: non_empty(get(
+                        "HEKATEKEY_OTP_TWILIO_WHATSAPP_CONTENT_SID",
+                    )),
+                    api_base_url: non_empty(get("HEKATEKEY_OTP_TWILIO_API_BASE_URL")),
+                })
+            }
+            None => None,
+        };
+
+        let otp_webhook = match non_empty(get("HEKATEKEY_OTP_WEBHOOK_URL")) {
+            Some(url) => {
+                let signing_secret = non_empty_secret(get("HEKATEKEY_OTP_WEBHOOK_SIGNING_SECRET"))
+                    .ok_or_else(|| {
+                        "HEKATEKEY_OTP_WEBHOOK_SIGNING_SECRET is required when HEKATEKEY_OTP_WEBHOOK_URL is set"
+                            .to_string()
+                    })?;
+                let raw_channels = parse_csv(get("HEKATEKEY_OTP_WEBHOOK_CHANNELS"));
+                let mut channels = Vec::with_capacity(raw_channels.len());
+                for ch_str in raw_channels {
+                    let ch: OtpChannel = ch_str.parse().map_err(|e: hekatekey_core::Error| {
+                        format!("HEKATEKEY_OTP_WEBHOOK_CHANNELS: {e}")
+                    })?;
+                    if !channels.contains(&ch) {
+                        channels.push(ch);
+                    }
+                }
+                if channels.is_empty() {
+                    return Err(
+                        "HEKATEKEY_OTP_WEBHOOK_CHANNELS must specify at least one channel (e.g. sms,whatsapp)"
+                            .to_string(),
+                    );
+                }
+                Some(LambdaWebhookOtpConfig {
+                    url,
+                    signing_secret,
+                    channels,
+                })
+            }
+            None => None,
+        };
+
         let cfg = LambdaConfig {
             database_url,
             issuer,
@@ -253,6 +421,10 @@ impl LambdaConfig {
             trusted_proxies,
             allowed_private_hosts,
             log_level,
+            smtp,
+            otp_email_enabled,
+            otp_twilio,
+            otp_webhook,
             kdf_params: PassphraseKdfParams::default(),
         };
         // Validate root key provider material eagerly before doing any I/O.
@@ -422,5 +594,39 @@ mod tests {
             ("HEKATEKEY_ROOT_KEY_PROVIDER", hybrid_provider),
         ]))
         .is_err());
+    }
+
+    #[test]
+    fn parses_smtp_and_otp_env_vars_and_redacts_secrets() {
+        let cfg = LambdaConfig::from_lookup(lookup(&[
+            ("HEKATEKEY_DATABASE_URL", "dynamodb://us-east-1/hekatekey"),
+            ("HEKATEKEY_ROOT_KEY_PASSPHRASE", "passphrase-for-test"),
+            ("HEKATEKEY_SMTP_HOST", "smtp.example.com"),
+            ("HEKATEKEY_SMTP_PORT", "587"),
+            ("HEKATEKEY_SMTP_FROM", "Hekatekey <no-reply@example.com>"),
+            ("HEKATEKEY_SMTP_USERNAME", "smtp-user"),
+            ("HEKATEKEY_SMTP_PASSWORD", "smtp-secret-999"),
+            ("HEKATEKEY_OTP_EMAIL_ENABLED", "true"),
+            ("HEKATEKEY_OTP_TWILIO_ACCOUNT_SID", "AC123456"),
+            ("HEKATEKEY_OTP_TWILIO_AUTH_TOKEN", "twilio-secret-999"),
+            ("HEKATEKEY_OTP_TWILIO_SMS_FROM", "+15551234567"),
+            ("HEKATEKEY_OTP_TWILIO_WHATSAPP_FROM", "+15551234567"),
+            ("HEKATEKEY_OTP_WEBHOOK_URL", "https://otp.example.com/hook"),
+            ("HEKATEKEY_OTP_WEBHOOK_SIGNING_SECRET", "webhook-secret-999"),
+            ("HEKATEKEY_OTP_WEBHOOK_CHANNELS", "sms,whatsapp"),
+        ]))
+        .unwrap();
+
+        assert!(cfg.smtp.is_some());
+        assert_eq!(cfg.otp_email_enabled, Some(true));
+        assert!(cfg.otp_twilio.is_some());
+        assert_eq!(
+            cfg.otp_webhook.as_ref().unwrap().channels,
+            vec![OtpChannel::Sms, OtpChannel::WhatsApp]
+        );
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("smtp-secret-999"), "{dbg}");
+        assert!(!dbg.contains("twilio-secret-999"), "{dbg}");
+        assert!(!dbg.contains("webhook-secret-999"), "{dbg}");
     }
 }

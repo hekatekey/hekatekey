@@ -197,6 +197,10 @@ impl OidcStore for PgOidcStore {
         PgOidcStore::verify_email(self, user_id, address).await
     }
 
+    async fn user_by_verified_phone(&self, phone_number: &str) -> Result<Option<Uuid>, Error> {
+        PgOidcStore::user_by_verified_phone(self, phone_number).await
+    }
+
     async fn organization_by_slug(&self, slug: &str) -> Result<Option<(Uuid, String)>, Error> {
         PgOidcStore::organization_by_slug(self, slug).await
     }

@@ -8,8 +8,9 @@ use hekatekey_identity::client::ClientStore;
 use hekatekey_identity::credential::CredentialStore;
 use hekatekey_identity::invitation::InvitationStore;
 use hekatekey_identity::ldap::client::DirectoryClient;
-use hekatekey_identity::mailer::Mailer;
+use hekatekey_identity::mailer::{LogMailer, Mailer};
 use hekatekey_identity::org_store::OrganizationStore;
+use hekatekey_identity::otp_channel::OtpSender;
 use hekatekey_identity::password_reset::PasswordResetStore;
 use hekatekey_identity::seal::{KeyProvider, RootKey, SealError};
 use hekatekey_identity::security_event::{SecurityEvent, SecurityEventSink};
@@ -29,6 +30,7 @@ use crate::clients::fetch::{Fetcher, SafeFetcher};
 use crate::clients::OAuthClients;
 use crate::ldap::client::LdapClient;
 use crate::oauth::OAuthService;
+use crate::otp_adapters::CompositeOtpSender;
 use crate::outbound::Outbound;
 use crate::settings::{EffectiveSettings, SettingsCache, SettingsSnapshot};
 use crate::{internal_error, ApiError};
@@ -49,6 +51,11 @@ pub struct HekatekeyState {
     /// Replaces the mailer the `mailer` setting selects (tests, or a
     /// deployment with its own delivery provider).
     pub(crate) mailer_override: Option<Arc<dyn Mailer>>,
+    /// Hexagonal multi-channel OTP delivery port (Email, SMS, WhatsApp).
+    pub otp_sender: Arc<dyn OtpSender>,
+    /// Tracks whether [`Self::with_otp_sender`] was explicitly called so a
+    /// later [`Self::with_mailer`] does not clobber a custom composite sender.
+    otp_sender_override: bool,
     /// Tokens, signing keys, and whether this process is unsealed.
     pub(crate) tokens: Arc<TokenService>,
     /// DPoP proofs: replay cache, server nonces, per-client settings.
@@ -124,6 +131,8 @@ impl HekatekeyState {
             provisioner: storage.provisioner.clone(),
             password_resets: storage.password_resets.clone(),
             mailer_override: None,
+            otp_sender: Arc::new(CompositeOtpSender::from_mailer(Arc::new(LogMailer))),
+            otp_sender_override: false,
             tokens: Arc::new(TokenService::with_storage(&storage)),
             dpop: Arc::new(DpopService::with_storage(&storage)),
             agents: storage.agents.clone(),
@@ -172,9 +181,20 @@ impl HekatekeyState {
     }
 
     /// Deliver every email through `mailer` instead of the one the `mailer`
-    /// setting selects.
+    /// setting selects. Unless [`Self::with_otp_sender`] was explicitly set,
+    /// also wires `mailer` as the default Email OTP adapter.
     pub fn with_mailer(mut self, mailer: Arc<dyn Mailer>) -> Self {
+        if !self.otp_sender_override {
+            self.otp_sender = Arc::new(CompositeOtpSender::from_mailer(mailer.clone()));
+        }
         self.mailer_override = Some(mailer);
+        self
+    }
+
+    /// Replace the multi-channel OTP delivery adapter (Email / SMS / WhatsApp).
+    pub fn with_otp_sender(mut self, sender: Arc<dyn OtpSender>) -> Self {
+        self.otp_sender = sender;
+        self.otp_sender_override = true;
         self
     }
 

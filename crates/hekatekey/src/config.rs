@@ -38,6 +38,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use hekatekey_identity::otp_channel::OtpChannel;
 use hekatekey_identity::seal::{
     HybridMlKem768KeyProvider, KeyProvider, MlKem768Keypair, PassphraseKeyProvider,
 };
@@ -65,6 +66,8 @@ pub struct ConfigFile {
     #[serde(default)]
     pub smtp: Option<SmtpSection>,
     #[serde(default)]
+    pub otp: Option<OtpSection>,
+    #[serde(default)]
     pub telemetry: Option<TelemetrySection>,
     #[serde(default)]
     pub outbound: OutboundSection,
@@ -76,6 +79,7 @@ impl std::fmt::Debug for ConfigFile {
         f.debug_struct("ConfigFile")
             .field("database_url", &self.database_url.as_ref().map(|_| ".."))
             .field("smtp", &self.smtp)
+            .field("otp", &self.otp)
             .field("telemetry", &self.telemetry)
             .field("outbound", &self.outbound)
             .finish()
@@ -348,6 +352,187 @@ pub struct SmtpSection {
     pub timeout_seconds: Option<u64>,
 }
 
+/// `[otp]`: multi-channel one-time passcode delivery (Email, SMS, WhatsApp).
+#[derive(Deserialize, Debug, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct OtpSection {
+    /// Enable Email OTP over the configured `[smtp]` mailer (defaults to `true`
+    /// when `[smtp]` is configured).
+    pub email_enabled: Option<bool>,
+    /// Optional Twilio Messaging API adapter (SMS and/or WhatsApp).
+    pub twilio: Option<TwilioOtpSection>,
+    /// Optional HMAC-SHA256 signed HTTP webhook adapter.
+    pub webhook: Option<WebhookOtpSection>,
+}
+
+impl OtpSection {
+    fn validate(&self) -> Result<(), String> {
+        if let Some(tw) = &self.twilio {
+            tw.validate()?;
+        }
+        if let Some(wh) = &self.webhook {
+            wh.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// `[otp.twilio]`: Twilio Messaging API settings for SMS and WhatsApp OTPs.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TwilioOtpSection {
+    pub account_sid: String,
+    #[serde(default)]
+    pub auth_token: Option<String>,
+    #[serde(default)]
+    pub auth_token_env: Option<String>,
+    #[serde(default)]
+    pub auth_token_file: Option<PathBuf>,
+    #[serde(default)]
+    pub sms_from: Option<String>,
+    #[serde(default)]
+    pub whatsapp_from: Option<String>,
+    #[serde(default)]
+    pub whatsapp_content_sid: Option<String>,
+    #[serde(default)]
+    pub api_base_url: Option<String>,
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+}
+
+impl std::fmt::Debug for TwilioOtpSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TwilioOtpSection")
+            .field("account_sid", &self.account_sid)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("auth_token_env", &self.auth_token_env)
+            .field("auth_token_file", &self.auth_token_file)
+            .field("sms_from", &self.sms_from)
+            .field("whatsapp_from", &self.whatsapp_from)
+            .field("whatsapp_content_sid", &self.whatsapp_content_sid)
+            .field("api_base_url", &self.api_base_url)
+            .field("timeout_seconds", &self.timeout_seconds)
+            .finish()
+    }
+}
+
+impl TwilioOtpSection {
+    fn validate(&self) -> Result<(), String> {
+        if self.account_sid.trim().is_empty() {
+            return Err("`otp.twilio.account_sid` must not be empty".to_string());
+        }
+        let secret_sources = usize::from(self.auth_token.is_some())
+            + usize::from(self.auth_token_env.is_some())
+            + usize::from(self.auth_token_file.is_some());
+        if secret_sources == 0 {
+            return Err(
+                "`otp.twilio` requires one of `auth_token_env`, `auth_token_file`, or `auth_token`"
+                    .to_string(),
+            );
+        }
+        if secret_sources > 1 {
+            return Err(
+                "`otp.twilio` accepts only one of `auth_token_env`, `auth_token_file`, or `auth_token`"
+                    .to_string(),
+            );
+        }
+        if self
+            .sms_from
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+            && self
+                .whatsapp_from
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+        {
+            return Err(
+                "`otp.twilio` requires at least one of `sms_from` or `whatsapp_from`".to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// `[otp.webhook]`: signed HTTP webhook delivery for OTP codes.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookOtpSection {
+    pub url: String,
+    #[serde(default)]
+    pub signing_secret: Option<String>,
+    #[serde(default)]
+    pub signing_secret_env: Option<String>,
+    #[serde(default)]
+    pub signing_secret_file: Option<PathBuf>,
+    pub channels: Vec<String>,
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+}
+
+impl std::fmt::Debug for WebhookOtpSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebhookOtpSection")
+            .field("url", &self.url)
+            .field(
+                "signing_secret",
+                &self.signing_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("signing_secret_env", &self.signing_secret_env)
+            .field("signing_secret_file", &self.signing_secret_file)
+            .field("channels", &self.channels)
+            .field("timeout_seconds", &self.timeout_seconds)
+            .finish()
+    }
+}
+
+impl WebhookOtpSection {
+    pub fn parsed_channels(&self) -> Result<Vec<OtpChannel>, String> {
+        let mut out = Vec::with_capacity(self.channels.len());
+        for raw in &self.channels {
+            let ch: OtpChannel = raw
+                .parse()
+                .map_err(|e: hekatekey_core::Error| format!("`otp.webhook.channels`: {e}"))?;
+            if !out.contains(&ch) {
+                out.push(ch);
+            }
+        }
+        if out.is_empty() {
+            return Err("`otp.webhook.channels` must contain at least one channel".to_string());
+        }
+        Ok(out)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.url.trim().is_empty() {
+            return Err("`otp.webhook.url` must not be empty".to_string());
+        }
+        let secret_sources = usize::from(self.signing_secret.is_some())
+            + usize::from(self.signing_secret_env.is_some())
+            + usize::from(self.signing_secret_file.is_some());
+        if secret_sources == 0 {
+            return Err(
+                "`otp.webhook` requires one of `signing_secret_env`, `signing_secret_file`, or `signing_secret`"
+                    .to_string(),
+            );
+        }
+        if secret_sources > 1 {
+            return Err(
+                "`otp.webhook` accepts only one of `signing_secret_env`, `signing_secret_file`, or `signing_secret`"
+                    .to_string(),
+            );
+        }
+        let _ = self.parsed_channels()?;
+        Ok(())
+    }
+}
+
 /// Parse TOML that may hold secrets: an error says where the problem is and
 /// what was expected, never the line or the value found there.
 pub fn parse_toml<T: DeserializeOwned>(raw: &str) -> Result<T, String> {
@@ -417,12 +602,15 @@ fn describe(path: &str, message: &str) -> String {
 pub fn parse_config_file(raw: &str) -> Result<ConfigFile, String> {
     let config: ConfigFile = parse_toml(raw).map_err(|e| {
         format!(
-            "{e} (the configuration file may only contain `database_url`, `[smtp]`, \
+            "{e} (the configuration file may only contain `database_url`, `[smtp]`, `[otp]`, \
              `[outbound]` and `[telemetry]`; every other setting lives in the database)"
         )
     })?;
     if let Some(telemetry) = &config.telemetry {
         telemetry.validate()?;
+    }
+    if let Some(otp) = &config.otp {
+        otp.validate()?;
     }
     Ok(config)
 }
@@ -722,6 +910,61 @@ x-api-key = "super-secret-value"
         .is_err());
         assert!(parse_config_file(
             "[telemetry]\n[telemetry.resource_attributes]\n\"service.name\" = \"other\"\n"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parses_otp_section_and_redacts_secrets() {
+        let cfg = parse_config_file(
+            r#"
+[otp]
+email_enabled = true
+
+[otp.twilio]
+account_sid = "AC1234567890"
+auth_token = "super-secret-twilio-tok"
+sms_from = "+15551234567"
+whatsapp_from = "+15551234567"
+whatsapp_content_sid = "HX1234567890"
+
+[otp.webhook]
+url = "https://otp.example.com/deliver"
+signing_secret = "super-secret-webhook-key"
+channels = ["sms", "whatsapp"]
+"#,
+        )
+        .unwrap();
+        let otp = cfg.otp.expect("otp section parsed");
+        assert_eq!(otp.email_enabled, Some(true));
+        let tw = otp.twilio.as_ref().unwrap();
+        assert_eq!(tw.account_sid, "AC1234567890");
+        let wh = otp.webhook.as_ref().unwrap();
+        assert_eq!(
+            wh.parsed_channels().unwrap(),
+            vec![OtpChannel::Sms, OtpChannel::WhatsApp]
+        );
+
+        let dbg = format!("{otp:?}");
+        assert!(!dbg.contains("super-secret-twilio-tok"), "{dbg}");
+        assert!(!dbg.contains("super-secret-webhook-key"), "{dbg}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
+
+        // Validation errors.
+        assert!(parse_config_file(
+            "[otp.twilio]\naccount_sid = \"AC1\"\nsms_from = \"+15551234567\"\n"
+        )
+        .is_err());
+        assert!(
+            parse_config_file("[otp.twilio]\naccount_sid = \"AC1\"\nauth_token_env = \"T\"\n")
+                .is_err()
+        );
+        assert!(parse_config_file(
+            "[otp.webhook]\nurl = \"https://otp.example.com\"\nsigning_secret_env = \"S\"\nchannels = []\n"
+        )
+        .is_err());
+        assert!(parse_config_file(
+            "[otp.webhook]\nurl = \"https://otp.example.com\"\nsigning_secret_env = \"S\"\nchannels = [\"fax\"]\n"
         )
         .is_err());
     }

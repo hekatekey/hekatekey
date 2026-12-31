@@ -181,6 +181,7 @@ pub mod mtls;
 pub mod oauth_client;
 pub mod oidc;
 pub mod org_store;
+pub mod otp_channel;
 pub mod par;
 pub mod password_policy;
 pub mod password_reset;

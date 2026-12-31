@@ -292,6 +292,10 @@ pub trait OidcStore: Send + Sync {
     /// whatever the case. Whether it was.
     async fn verify_email(&self, user_id: Uuid, address: &str) -> Result<bool, Error>;
 
+    /// Look up the single user whose profile holds this verified E.164 phone
+    /// number (`phone_number == phone_number && phone_number_verified == true`).
+    async fn user_by_verified_phone(&self, phone_number: &str) -> Result<Option<Uuid>, Error>;
+
     /// The organization whose slug is `slug`, whatever the case, and its
     /// slug as it was written.
     async fn organization_by_slug(&self, slug: &str) -> Result<Option<(Uuid, String)>, Error>;

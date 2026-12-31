@@ -248,12 +248,33 @@ async fn store(
             .phone_number_verified
             .filter(|_| current.phone_number == profile.phone_number);
     }
+    if profile.phone_number_verified == Some(true) {
+        if let Some(phone) = profile.phone_number.as_deref() {
+            if let Some(existing_uid) = state
+                .provider
+                .oidc
+                .user_by_verified_phone(phone)
+                .await
+                .map_err(|e| internal_error("checking verified phone uniqueness", e))?
+            {
+                if existing_uid != user_id {
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        "this phone number is already verified on another account",
+                    ));
+                }
+            }
+        }
+    }
     state
         .provider
         .oidc
         .set_user_profile(user_id, &profile)
         .await
-        .map_err(|e| internal_error("saving the profile", e))?;
+        .map_err(|e| match e {
+            hekatekey_core::Error::Conflict(msg) => ApiError::new(StatusCode::CONFLICT, msg),
+            other => internal_error("saving the profile", other),
+        })?;
     load(state, user_id).await
 }
 

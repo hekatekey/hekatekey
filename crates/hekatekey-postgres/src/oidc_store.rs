@@ -242,6 +242,24 @@ impl PgOidcStore {
         Ok(done.rows_affected() == 1)
     }
 
+    /// Look up the single user whose profile holds this verified E.164 phone
+    /// number (`phone_number == phone_number && phone_number_verified == true`).
+    #[tracing::instrument(skip(self, phone_number))]
+    pub async fn user_by_verified_phone(&self, phone_number: &str) -> Result<Option<Uuid>, Error> {
+        let row = sqlx::query(
+            "SELECT user_id FROM hekatekey_users \
+             WHERE profile->>'phone_number' = $1 \
+               AND profile->>'phone_number_verified' = 'true' \
+             LIMIT 1",
+        )
+        .bind(phone_number)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.map(|r| r.try_get("user_id").map_err(db_err))
+            .transpose()
+    }
+
     // ── organizations ───────────────────────────────────────────────────
 
     /// The organization whose slug is `slug` (case-insensitive).

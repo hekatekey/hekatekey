@@ -260,10 +260,14 @@ impl OidcStore for MongoOidcStore {
             phone_number_verified: profile.phone_number_verified,
             address: profile.address.clone(),
         };
+        let verified_phone = (profile.phone_number_verified == Some(true))
+            .then_some(profile.phone_number.as_deref())
+            .flatten();
         let update = doc! {
             "$set": {
                 "profile": json(&stored_profile)?,
                 "display_name": &profile.name,
+                "verified_phone_number": verified_phone,
                 "updated_at": micros(now()),
             },
             "$inc": { "rev": 1_i64 },
@@ -278,6 +282,20 @@ impl OidcStore for MongoOidcStore {
             return Err(no_user(user_id));
         }
         Ok(())
+    }
+
+    #[tracing::instrument(skip(self, phone_number))]
+    async fn user_by_verified_phone(&self, phone_number: &str) -> Result<Option<Uuid>, Error> {
+        let Some(user) = self
+            .db
+            .collection::<Document>(USERS)
+            .find_one(doc! { "verified_phone_number": phone_number })
+            .await
+            .map_err(db_error)?
+        else {
+            return Ok(None);
+        };
+        user.uuid("_id").map(Some)
     }
 
     #[tracing::instrument(skip(self), fields(%user_id, verified))]
