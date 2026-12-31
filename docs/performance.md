@@ -1,8 +1,187 @@
-# Performance: Hekatekey vs Keycloak
+# Performance
 
-Measured on 2026-12-24 with the harness in [`bench/`](../bench/README.md).
-Every number below comes from that harness's output files; nothing is
-extrapolated. Where Keycloak is faster, the table says so.
+Every number in this document comes from real, reproducible runs of the
+harnesses in [`bench/`](../bench/README.md); nothing is extrapolated. Where
+Keycloak is faster or where shared-host contention affected a run, the text
+says so directly.
+
+---
+
+## v0.7.0 Release Benchmarks (2026-12-31)
+
+Measured on **2026-12-31** against release tag **`v0.7.0`** (`bf76f197`,
+`rustc 1.98.1`, `--release`, zero OpenSSL dependencies — unified `aws-lc-rs` +
+`rustls` stack) using [`bench/local_bench.py`](../bench/local_bench.py) on:
+
+- **Workstation**: Apple M4 Pro (12-core ARM64, 24 GiB RAM, macOS ARM64), native
+  PostgreSQL 18.7 (`max_connections=200`, `shared_buffers=256MB`), Cloud
+  Firestore Emulator (`schema v25`, post-`#505`), and Docker
+  `quay.io/keycloak/keycloak:26.8.4` (`start --optimized`, 2 vCPUs / 2 GiB,
+  PostgreSQL 17).
+- **AWS Serverless**: Native `hekatekey-lambda` `v0.7.0` ARM64 binary on
+  **AWS Lambda Function URL** (`provided.al2023`, `us-east-1`) backed by
+  single-table **Amazon DynamoDB** with NIST FIPS 203 **ML-KEM-768** hybrid
+  root-key sealing.
+
+> **Methodology note**: Local workstation runs used the standard-library Python
+> 3 multi-process keep-alive harness (`bench/local_bench.py`, up to 4 loadgen
+> processes, 10 s measured after 2 s warmup, default `--log-level info` access
+> logging enabled) on a shared developer host under heavy background load (load
+> average ~32–60). Relative comparisons across endpoints and signing algorithms
+> are valid; absolute peak RPS on an idle host with Go `k6` is higher (see the
+> dedicated Docker `k6` comparison below).
+
+### 1. Footprint, Startup & Memory (`v0.7.0` vs Keycloak 26.8.4)
+
+| Target | Build / Runtime | Binary / Package Size | Initial Setup (`init` / migrations) | Cold Start (median) | Idle / Under-Load RSS | OpenSSL Dependency |
+|---|---|---:|---:|---:|---:|---|
+| **HekateKey `v0.7.0`** (PostgreSQL 18.7) | Native ARM64 (`rustc 1.98.1`, all 4 backends) | `114 MiB` stripped (`140.5 MiB` unstripped) | **`0.646 s`** | **`0.170 s`** (`0.140–0.222 s`, 5 runs) | **`33–84.5 MiB`** (`83–98 MiB` right after Argon2id unseal) | **None** (`aws-lc-rs` + `rustls`) |
+| **HekateKey `v0.7.0`** (Firestore Native Emulator) | Native ARM64 (`schema v25`, post-`#505`) | `114 MiB` stripped | `2.385 s` | **`0.158 s`** (`0.157–0.201 s`, 3 runs) | **`36–66.3 MiB`** | **None** (`aws-lc-rs` + `rustls`) |
+| **HekateKey `v0.7.0` (`hekatekey-lambda`)** | AWS Lambda ARM64 (`provided.al2023`, DynamoDB + `ML-KEM-768`) | **`36 MiB` ELF** (**`14.6 MiB` zip**) | Auto-init / pre-init | **`1.87 s`** public HTTPS scale-to-zero (incl. WAN TCP+TLS) | Lambda Init eager unseal | **None** (`GLIBC_2.34`) |
+| **Keycloak `26.8.4`** (PostgreSQL 17) | Optimized Docker container (`kc.sh build`, 2 vCPUs / 2 GiB) | `475 MiB` OCI image | `18.044 s` | `42.79 s` (`26.18, 42.79, 43.06 s`, 3 runs) | `447–503 MiB` idle (`650–1,009 MiB` under load) | JVM / container base |
+
+HekateKey `v0.7.0` boots **>150× faster** than Keycloak 26.8.4's best-case cold
+start (`0.170 s` vs `26.18 s`) and **>250× faster** than its median (`42.79 s`),
+while using **~8–12× less memory** (`33–85 MiB` vs `447–1,009 MiB`).
+
+### 2. Core HTTP & Keycloak-Realm Endpoints (`v0.7.0`, PostgreSQL 18.7)
+
+All 15 endpoint runs completed with **`0` errors** across >1.6M requests:
+
+| Endpoint | Concurrency | p50 ms | p95 ms | p99 ms | req/s | Errors | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `GET /healthz` | 1 | 0.10 | 0.30 | 0.59 | 7,146 | 0 | 33.1 MiB |
+| `GET /healthz` | 16 | 0.31 | 1.35 | 3.38 | 32,039 | 0 | 39.2 MiB |
+| `GET /healthz` | 64 | 1.23 | 3.90 | 7.38 | **39,597** | 0 | 42.6 MiB |
+| `GET /.well-known/openid-configuration` | 1 | 0.27 | 0.98 | 2.39 | 2,456 | 0 | 39.7 MiB |
+| `GET /.well-known/openid-configuration` | 16 | 0.81 | 2.94 | 12.40 | **11,990** | 0 | 40.1 MiB |
+| `GET /.well-known/openid-configuration` | 64 | 3.91 | 12.11 | 32.85 | 11,680 | 0 | 61.5 MiB |
+| `GET /.well-known/jwks.json` | 1 | 0.09 | 0.46 | 0.94 | 5,595 | 0 | 61.5 MiB |
+| `GET /.well-known/jwks.json` | 16 | 0.52 | 2.15 | 11.56 | 13,556 | 0 | 52.4 MiB |
+| `GET /.well-known/jwks.json` | 64 | 2.09 | 6.55 | 25.48 | **19,806** | 0 | 45.7 MiB |
+| `POST /oauth/introspect` | 1 | 3.02 | 11.00 | 33.39 | 218 | 0 | 35.2 MiB |
+| `POST /oauth/introspect` | 16 | 5.78 | 18.71 | 47.11 | **1,982** | 0 | 47.4 MiB |
+| `POST /oauth/introspect` | 64 | 39.98 | 131.72 | 229.52 | 1,212 | 0 | 59.8 MiB |
+| `GET /realms/{realm}/protocol/openid-connect/userinfo` | 1 | 5.03 | 27.72 | 74.07 | 110 | 0 | 34.5 MiB |
+| `GET /realms/{realm}/protocol/openid-connect/userinfo` | 16 | 13.29 | 126.43 | 199.33 | 556 | 0 | 64.6 MiB |
+| `GET /realms/{realm}/protocol/openid-connect/userinfo` | 64 | 56.23 | 154.39 | 193.79 | **921** | 0 | 84.5 MiB |
+
+### 3. Post-Quantum Signing Cost: `ES256` vs `RS256` vs `ML-DSA-65` vs `ML-DSA-87`
+
+Measured on `POST /oauth/token` (`grant_type=client_credentials`, HTTP Basic)
+with live algorithm switching via `PUT /admin/settings` and verified JWT `alg`
+headers on every configuration (`0` errors across all 12 runs, PostgreSQL 18.7
+loopback):
+
+| Signing Algorithm | Standard / Security | Signed JWT Size | 1 VU (`req/s` · `p50 / p95 / p99 ms`) | 16 VUs (`req/s` · `p50 / p95 / p99 ms`) | 64 VUs (`req/s` · `p50 / p95 / p99 ms`) | Peak RSS |
+|---|---|---:|---:|---:|---:|---:|
+| **`ES256`** | ECDSA P-256 (Classical) | `625 B` (`1.0×`) | **`602`** · `1.21 / 4.01 / 6.89` | **`3,349`** · `3.33 / 11.02 / 27.26` | `2,615` · `17.46 / 64.90 / 103.77` | `76.2 MiB` |
+| **`RS256`** | RSA-2048 PKCS#1 v1.5 (Classical) | `881 B` (`1.4×`) | `309` · `2.62 / 6.94 / 13.71` | `1,785` · `4.58 / 31.08 / 69.51` | `1,390` · `28.67 / 130.04 / 247.36` | `65.8 MiB` |
+| **`ML-DSA-65`** | NIST FIPS 204 Level 3 (Post-Quantum) | `4,956 B` (`7.9×`) | `392` · `1.46 / 6.05 / 20.30` | `2,528` · `4.02 / 17.54 / 43.46` | `2,997` · `16.64 / 48.07 / 74.71` | `62.8 MiB` |
+| **`ML-DSA-87`** | NIST FIPS 204 Level 5 (Post-Quantum) | `6,714 B` (`10.7×`) | `461` · `1.62 / 4.99 / 10.69` | `3,346` · `3.52 / 10.98 / 24.97` | **`3,302`** · `15.23 / 39.87 / 70.99` | `65.5 MiB` |
+
+**Key findings on PQC overhead in `v0.7.0`**:
+
+1. **ML-DSA outperforms classical RSA-2048 (`RS256`) at every concurrency level**:
+   `LocalMlDsaSigner` caches the expanded `aws-lc-rs` `PqdsaKeyPair` on unseal,
+   and ARM64 SHA-3/Keccak hardware acceleration makes both `ML-DSA-65`
+   (`1.46 ms` p50 at 1 VU) and `ML-DSA-87` (`1.62 ms` p50) substantially faster
+   than `RS256` (`2.62 ms` p50).
+2. **Real-world throughput is DB-bound before PQC saturates multi-core CPUs**:
+   At 16–64 VUs against PostgreSQL, both `ML-DSA-65` and `ML-DSA-87` track
+   close to `ES256` (run-to-run scheduling variance on the shared host accounts
+   for `ML-DSA-87` slightly outpacing `ML-DSA-65` in this series; under a strict
+   2-vCPU container cap in the `k6` section below, `ML-DSA-65` becomes CPU-bound
+   at `3,156 req/s` vs `5,328 req/s` for `ES256`).
+3. **Wire size is the main trade-off**: An `ML-DSA-65` compact JWS access token
+   is `4,956 B` (`7.9×` `ES256`), and `ML-DSA-87` is `6,714 B` (`10.7×`). Keep
+   HTTP header size limits (`>= 16 KiB`) in mind on reverse proxies and API
+   gateways when issuing `ML-DSA-87` tokens.
+
+### 4. Storage Backends & Native AWS Lambda Web Functions (`v0.7.0`)
+
+#### Summary Across Storage Backends
+
+| Backend | Version / Architecture | Key Verified Performance & Contract Metrics |
+|---|---|---|
+| **PostgreSQL** (`hekatekey-postgres`) | `sqlx` + async rate-limit upsert + single-tx refresh rotation | `0.170 s` native cold start; `39.6k req/s` `/healthz`, `3.35k req/s` `client_credentials` (`ES256` / `ML-DSA-87`) on native loopback; `67.2k req/s` JWKS & `5.33k req/s` `client_credentials` on 2-vCPU Docker `k6` |
+| **Cloud Firestore Native** (`hekatekey-firestore`) | `schema v25` gRPC + lock-free optimistic commits (`#505`) | **`~9.4×` faster storage contract E2E**: `212/212` contract tests dropped from `~437 s` → **`46.66 s`** after replacing read-to-write lock upgrades with `UpdateTime`/`Exists(false)` preconditions and atomic `FieldTransform::Increment(1)` catalog bumps; `281`-check security probe completes in **`13 s`** |
+| **Amazon DynamoDB + AWS Lambda** (`hekatekey-lambda`) | Native ARM64 `provided.al2023` + `ML-KEM-768` hybrid sealing | **`36 MiB` ELF (`14.6 MiB` zip)**, zero OpenSSL, zero API Gateway/sidecar, **`1.87 s`** first scale-to-zero public HTTPS cold start (`us-east-1`), `< 10 ms` warm server-side delta over `/healthz` |
+
+#### Cloud Firestore Native Emulator (`v0.7.0`, `schema v25`, post-`#505`)
+
+Measured with `bench/local_bench.py` against `gcloud beta emulators firestore`
+(`0` errors across all runs, including concurrent 8-worker writes):
+
+| Scenario | 1 VU (`req/s` · `p50 / p95 ms`) | 8 VUs (`req/s` · `p50 / p95 ms`) | Peak RSS |
+|---|---:|---:|---:|
+| `GET /healthz` | `6,128` · `0.06 / 0.43` | `25,562` · `0.20 / 0.64` | `42.0 MiB` |
+| `GET /.well-known/openid-configuration` | `1,173` · `0.59 / 2.11` | `6,398` · `1.02 / 2.64` | `48.5 MiB` |
+| `GET /.well-known/jwks.json` | `5,977` · `0.08 / 0.46` | `17,972` · `0.31 / 0.80` | `44.6 MiB` |
+| `POST /oauth/token` (`ES256`) | `141` · `5.68 / 15.49` | `234` · `8.00 / 132.45` | `58.4 MiB` |
+| `POST /oauth/token` (`ML-DSA-65`) | `106` · `6.65 / 26.66` | `239` · `7.69 / 115.89` | `37.2 MiB` |
+| `POST /oauth/introspect` | `131` · `6.75 / 13.46` | `174` · `14.71 / 165.08` | `44.9 MiB` |
+| `GET /realms/{realm}/protocol/openid-connect/userinfo` | `78` · `11.18 / 25.02` | `105` · `65.79 / 147.94` | `66.3 MiB` |
+
+#### Live AWS Lambda Web Functions (`v0.7.0`, ARM64 `provided.al2023`, `us-east-1`)
+
+Measured live on **2026-12-31** against a deployed **AWS Lambda Function URL**
+running `hekatekey-lambda` `v0.7.0` (`provided.al2023`, ARM64, DynamoDB +
+`ML-KEM-768` hybrid root-key sealing, publishing all 5 JWKS key sets:
+`ML-DSA-65`, `ML-DSA-87`, `PS256`, `RS256`, `ES256`). Requests originated from a
+remote client in South America (~`152–167 ms` cross-continent WAN RTT included
+in every latency figure; `0` errors across all 690 measured requests):
+
+- **First scale-to-zero cold start (`GET /healthz`, fresh TCP + TLS + Lambda Init + DynamoDB unseal)**: **`1.87 s`** (`TCP 179 ms`, `TLS 332 ms`, `TTFB 1,868 ms`).
+
+| Endpoint | Payload Size | Concurrency 1 (`n=30`, keep-alive) `min / p50 / p95 / p99 ms` | Concurrency 8 (`n=200`, keep-alive) `min / p50 / p95 / p99 ms` | Concurrency 8 RPS | Errors |
+|---|---:|---:|---:|---:|---:|
+| `GET /healthz` | `0 B` | `167.5 / 173.3 / 260.3 / 488.9` | `151.9 / 170.3 / 515.8 / 1025.1` | `33.7` | 0 |
+| `GET /.well-known/openid-configuration` | `4,932 B` | `172.7 / 182.3 / 288.4 / 497.6` | `153.9 / 172.3 / 255.4 / 544.3` | `37.7` | 0 |
+| `GET /.well-known/jwks.json` | `7,388 B` | `157.5 / 168.2 / 198.1 / 522.6` | `152.0 / 171.7 / 236.5 / 525.2` | `38.2` | 0 |
+
+Warm `/.well-known/openid-configuration` and `/.well-known/jwks.json` p50 times
+are within **`< 10 ms`** of the empty `/healthz` baseline, confirming minimal
+in-function compute overhead after the eager Lambda `Init` phase.
+
+### Reproduce `v0.7.0` Benchmarks
+
+```sh
+# 1. Build the release binary
+cargo build --release --bin hekatekey
+
+# 2. PostgreSQL + ES256 / RS256 / ML-DSA-65 / ML-DSA-87 matrix
+python3 bench/local_bench.py \
+  --binary target/release/hekatekey \
+  --database-url postgres://postgres:bench@127.0.0.1:5432/bench \
+  --algorithms ES256,RS256,ML-DSA-65,ML-DSA-87 \
+  --concurrency 1,16,64 \
+  --duration 10
+
+# 3. Cloud Firestore Native Emulator (requires Java 25+ on PATH)
+gcloud beta emulators firestore start --host-port=127.0.0.1:8085 &
+FIRESTORE_EMULATOR_HOST=127.0.0.1:8085 python3 bench/local_bench.py \
+  --binary target/release/hekatekey \
+  --database-url 'firestore://bench-project/(default)' \
+  --algorithms ES256,ML-DSA-65 \
+  --concurrency 1,8 \
+  --duration 8
+
+# 4. External HTTPS deployment (e.g., AWS Lambda Function URL)
+python3 bench/local_bench.py \
+  --external-url https://auth.example.com \
+  --concurrency 1,8 \
+  --requests-per-worker 25
+```
+
+---
+
+## Docker k6 Comparison: Hekatekey vs Keycloak (2026-12-24)
+
+Measured on 2026-12-24 with the Docker `k6` harness in
+[`bench/`](../bench/README.md). Every number below comes from that harness's
+output files; nothing is extrapolated. Where Keycloak is faster, the table says
+so.
 
 ## Short version
 

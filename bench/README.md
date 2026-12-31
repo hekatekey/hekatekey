@@ -78,3 +78,39 @@ the report shows it.
 
 Everything the harness creates is under `bench/out/` (ignored by git) and
 in containers named `wsbench-*`; `bench/run.sh down` removes them.
+
+## Native & Post-Quantum benchmark (`local_bench.py`)
+
+`bench/local_bench.py` runs directly against a compiled release `hekatekey`
+binary using Python 3's standard library only (no Docker or k6 required). It
+measures binary size, cold starts, idle/peak RSS, core HTTP & Keycloak-realm
+endpoints (`/healthz`, discovery, JWKS, `/oauth/introspect`,
+`/realms/{realm}/protocol/openid-connect/userinfo`), and the full signing
+algorithm matrix (`ES256`, `RS256`, `ML-DSA-65`, `ML-DSA-87`) on
+`client_credentials`.
+
+```sh
+cargo build --release --bin hekatekey
+
+# PostgreSQL (native or containerized)
+python3 bench/local_bench.py \
+  --binary target/release/hekatekey \
+  --database-url postgres://postgres:bench@127.0.0.1:5432/bench \
+  --algorithms ES256,RS256,ML-DSA-65,ML-DSA-87 \
+  --concurrency 1,16,64 \
+  --duration 10
+
+# Cloud Firestore Native Emulator
+FIRESTORE_EMULATOR_HOST=127.0.0.1:8085 python3 bench/local_bench.py \
+  --binary target/release/hekatekey \
+  --database-url 'firestore://bench-project/(default)' \
+  --algorithms ES256,ML-DSA-65 \
+  --concurrency 1,8 \
+  --duration 8
+
+# External HTTP/HTTPS deployment (e.g. AWS Lambda Function URL)
+python3 bench/local_bench.py \
+  --external-url https://auth.example.com \
+  --concurrency 1,8 \
+  --requests-per-worker 25
+```
