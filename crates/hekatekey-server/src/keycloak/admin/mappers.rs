@@ -14,11 +14,16 @@ use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_representation::{client::client_uuid, mapper};
 use hekatekey_identity::keycloak_storage::{MapperContainer, MapperWrite};
 use hekatekey_identity::protocol_mapper::{too_many, ProtocolMapper};
+use hekatekey_identity::saml::keycloak as saml_rules;
+use hekatekey_identity::saml::models::{
+    SamlProtocolMapper, SamlServiceProvider, UpdateSamlServiceProvider,
+};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::clients::{client_by_uuid, client_to_change};
-use super::{created, scopes, Admin, KcError, KcResult, Realm};
+use super::{created, saml_clients, scopes, Admin, KcError, KcResult, Realm};
+use crate::saml::sign_in::client_id as saml_client_id;
 use crate::HekatekeyState;
 
 /// What an audit event says of a client or scope whose mappers changed.
@@ -35,7 +40,7 @@ pub(super) enum On {
     Scope,
 }
 
-/// The scope or client a path names.
+/// The scope or client a path names (also reused by `scope_mappings`).
 pub(super) struct Target {
     pub realm: Realm,
     pub container: MapperContainer,
@@ -77,30 +82,6 @@ pub(super) async fn target(
 }
 
 impl Target {
-    async fn mappers(&self, state: &HekatekeyState) -> KcResult<Vec<ProtocolMapper>> {
-        Ok(state
-            .keycloak()
-            .protocol_mappers(self.realm.org_id, &self.container)
-            .await?)
-    }
-
-    async fn mapper(&self, state: &HekatekeyState, id: &str) -> KcResult<ProtocolMapper> {
-        let id = Uuid::parse_str(id).map_err(|_| model_not_found())?;
-        self.mappers(state)
-            .await?
-            .into_iter()
-            .find(|m| m.id == id)
-            .ok_or_else(model_not_found)
-    }
-
-    async fn add(&self, state: &HekatekeyState, mappers: &[ProtocolMapper]) -> KcResult<()> {
-        let added = state
-            .keycloak()
-            .add_protocol_mappers(self.realm.org_id, &self.container, mappers)
-            .await?;
-        written(added)
-    }
-
     /// Record that `changed`, a part of the client or scope, was written.
     pub(super) async fn audit(&self, state: &HekatekeyState, admin: &Admin, changed: &str) {
         let (event, metadata) = match &self.container {
@@ -116,6 +97,99 @@ impl Target {
         admin
             .audit(state, self.realm.org_id, event, None, metadata)
             .await;
+    }
+}
+
+/// The backing container for `/protocol-mappers` routes, supporting OIDC
+/// clients, client scopes, and SAML clients.
+enum MapperTarget {
+    Oidc(Target),
+    Saml {
+        realm: Realm,
+        sp: Box<SamlServiceProvider>,
+        path: String,
+    },
+}
+
+async fn mapper_target(
+    state: &HekatekeyState,
+    admin: &Admin,
+    on: On,
+    change: bool,
+    realm_name: &str,
+    id: &str,
+) -> KcResult<MapperTarget> {
+    if matches!(on, On::Client) {
+        let realm = admin.realm(state, realm_name).await?;
+        if let Some(sp) = saml_clients::find(state, &realm, id).await? {
+            admin.check_token_settings(change)?;
+            if change {
+                admin
+                    .check_client(state, &realm, &saml_clients::as_client(&sp))
+                    .await?;
+            }
+            let path = format!("clients/{}", client_uuid(&saml_client_id(sp.id)));
+            return Ok(MapperTarget::Saml {
+                realm,
+                sp: Box::new(sp),
+                path,
+            });
+        }
+    }
+    Ok(MapperTarget::Oidc(
+        target(state, admin, on, change, realm_name, id).await?,
+    ))
+}
+
+fn saml_update_with_mappers(
+    sp: &SamlServiceProvider,
+    mappers: Vec<SamlProtocolMapper>,
+) -> UpdateSamlServiceProvider {
+    let mut settings = sp.settings.clone();
+    settings.protocol_mappers = mappers;
+    UpdateSamlServiceProvider {
+        entity_id: sp.entity_id.clone(),
+        acs_url: sp.acs_url.clone(),
+        slo_url: sp.slo_url.clone(),
+        sp_x509_cert_pem: sp.sp_x509_cert_pem.clone(),
+        sign_response: sp.sign_response,
+        sign_assertion: sp.sign_assertion,
+        name_id_format: sp.name_id_format.clone(),
+        enabled: sp.enabled,
+        settings,
+    }
+}
+
+impl MapperTarget {
+    fn realm(&self) -> &Realm {
+        match self {
+            Self::Oidc(t) => &t.realm,
+            Self::Saml { realm, .. } => realm,
+        }
+    }
+
+    fn path(&self) -> &str {
+        match self {
+            Self::Oidc(t) => &t.path,
+            Self::Saml { path, .. } => path,
+        }
+    }
+
+    async fn audit(&self, state: &HekatekeyState, admin: &Admin, changed: &str) {
+        match self {
+            Self::Oidc(t) => t.audit(state, admin, changed).await,
+            Self::Saml { realm, sp, .. } => {
+                admin
+                    .audit(
+                        state,
+                        realm.org_id,
+                        AuditEventType::SamlClientUpdated,
+                        None,
+                        json!({ "clientId": saml_client_id(sp.id), "changed": changed }),
+                    )
+                    .await;
+            }
+        }
     }
 }
 
@@ -144,8 +218,23 @@ async fn models(
     on: On,
     (realm, id): (String, String),
 ) -> KcResult<Json<Value>> {
-    let target = target(&state, &admin, on, false, &realm, &id).await?;
-    Ok(list(&target.mappers(&state).await?))
+    let target = mapper_target(&state, &admin, on, false, &realm, &id).await?;
+    match &target {
+        MapperTarget::Oidc(t) => {
+            let mappers = state
+                .keycloak()
+                .protocol_mappers(t.realm.org_id, &t.container)
+                .await?;
+            Ok(list(&mappers))
+        }
+        MapperTarget::Saml { sp, .. } => Ok(Json(Value::Array(
+            sp.settings
+                .protocol_mappers
+                .iter()
+                .map(saml_rules::mapper_representation)
+                .collect(),
+        ))),
+    }
 }
 
 async fn by_protocol(
@@ -154,10 +243,29 @@ async fn by_protocol(
     on: On,
     (realm, id, protocol): (String, String, String),
 ) -> KcResult<Json<Value>> {
-    let target = target(&state, &admin, on, false, &realm, &id).await?;
-    let mut mappers = target.mappers(&state).await?;
-    mappers.retain(|m| m.protocol == protocol);
-    Ok(list(&mappers))
+    let target = mapper_target(&state, &admin, on, false, &realm, &id).await?;
+    match &target {
+        MapperTarget::Oidc(t) => {
+            let mut mappers = state
+                .keycloak()
+                .protocol_mappers(t.realm.org_id, &t.container)
+                .await?;
+            mappers.retain(|m| m.protocol == protocol);
+            Ok(list(&mappers))
+        }
+        MapperTarget::Saml { sp, .. } => {
+            if protocol != saml_rules::PROTOCOL {
+                return Ok(Json(Value::Array(Vec::new())));
+            }
+            Ok(Json(Value::Array(
+                sp.settings
+                    .protocol_mappers
+                    .iter()
+                    .map(saml_rules::mapper_representation)
+                    .collect(),
+            )))
+        }
+    }
 }
 
 async fn create(
@@ -167,15 +275,45 @@ async fn create(
     (realm, id): (String, String),
     body: Value,
 ) -> KcResult<Response> {
-    let target = target(&state, &admin, on, true, &realm, &id).await?;
-    let mapper = ProtocolMapper::parse(&body).map_err(KcError::bad_request)?;
-    target.add(&state, std::slice::from_ref(&mapper)).await?;
+    let target = mapper_target(&state, &admin, on, true, &realm, &id).await?;
+    let mapper_id = match &target {
+        MapperTarget::Oidc(t) => {
+            let mapper = ProtocolMapper::parse(&body).map_err(KcError::bad_request)?;
+            let added = state
+                .keycloak()
+                .add_protocol_mappers(t.realm.org_id, &t.container, std::slice::from_ref(&mapper))
+                .await?;
+            written(added)?;
+            mapper.id
+        }
+        MapperTarget::Saml { realm, sp, .. } => {
+            let mapper = saml_rules::parse_mapper(&body, None).map_err(KcError::bad_request)?;
+            let mut mappers = sp.settings.protocol_mappers.clone();
+            if mappers.iter().any(|existing| existing.name == mapper.name) {
+                return Err(taken());
+            }
+            if mappers.len() >= saml_rules::MAX_SAML_MAPPERS {
+                return Err(KcError::bad_request(too_many()));
+            }
+            let id = mapper.id;
+            mappers.push(mapper);
+            let updated = saml_update_with_mappers(sp, mappers);
+            state
+                .saml
+                .store
+                .update_service_provider(realm.org_id, sp.id, &updated)
+                .await?
+                .ok_or_else(|| KcError::not_found("Could not find client"))?;
+            id
+        }
+    };
     target.audit(&state, &admin, MAPPERS).await;
     Ok(created(
         &state,
         &format!(
-            "/admin/realms/{}/{}/protocol-mappers/models/{}",
-            target.realm.name, target.path, mapper.id
+            "/admin/realms/{}/{}/protocol-mappers/models/{mapper_id}",
+            target.realm().name,
+            target.path()
         ),
     )
     .await)
@@ -188,8 +326,39 @@ async fn create_all(
     (realm, id): (String, String),
     body: Value,
 ) -> KcResult<StatusCode> {
-    let target = target(&state, &admin, on, true, &realm, &id).await?;
-    target.add(&state, &mapper::parse_all(&body)?).await?;
+    let target = mapper_target(&state, &admin, on, true, &realm, &id).await?;
+    match &target {
+        MapperTarget::Oidc(t) => {
+            let added = state
+                .keycloak()
+                .add_protocol_mappers(t.realm.org_id, &t.container, &mapper::parse_all(&body)?)
+                .await?;
+            written(added)?;
+        }
+        MapperTarget::Saml { realm, sp, .. } => {
+            let items = body
+                .as_array()
+                .ok_or_else(|| KcError::bad_request("expected a list of protocol mappers"))?;
+            let mut mappers = sp.settings.protocol_mappers.clone();
+            if mappers.len().saturating_add(items.len()) > saml_rules::MAX_SAML_MAPPERS {
+                return Err(KcError::bad_request(too_many()));
+            }
+            for item in items {
+                let parsed = saml_rules::parse_mapper(item, None).map_err(KcError::bad_request)?;
+                if mappers.iter().any(|existing| existing.name == parsed.name) {
+                    return Err(taken());
+                }
+                mappers.push(parsed);
+            }
+            let updated = saml_update_with_mappers(sp, mappers);
+            state
+                .saml
+                .store
+                .update_service_provider(realm.org_id, sp.id, &updated)
+                .await?
+                .ok_or_else(|| KcError::not_found("Could not find client"))?;
+        }
+    }
     target.audit(&state, &admin, MAPPERS).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -198,39 +367,93 @@ async fn get(
     state: HekatekeyState,
     admin: Admin,
     on: On,
-    (realm, id, mapper): (String, String, String),
+    (realm, id, mapper_id): (String, String, String),
 ) -> KcResult<Json<Value>> {
-    let target = target(&state, &admin, on, false, &realm, &id).await?;
-    Ok(Json(mapper::representation(
-        &target.mapper(&state, &mapper).await?,
-    )))
+    let target = mapper_target(&state, &admin, on, false, &realm, &id).await?;
+    let wanted_id = Uuid::parse_str(&mapper_id).map_err(|_| model_not_found())?;
+    match &target {
+        MapperTarget::Oidc(t) => {
+            let found = state
+                .keycloak()
+                .protocol_mappers(t.realm.org_id, &t.container)
+                .await?
+                .into_iter()
+                .find(|m| m.id == wanted_id)
+                .ok_or_else(model_not_found)?;
+            Ok(Json(mapper::representation(&found)))
+        }
+        MapperTarget::Saml { sp, .. } => {
+            let found = sp
+                .settings
+                .protocol_mappers
+                .iter()
+                .find(|m| m.id == wanted_id)
+                .ok_or_else(model_not_found)?;
+            Ok(Json(saml_rules::mapper_representation(found)))
+        }
+    }
 }
 
 async fn update(
     state: HekatekeyState,
     admin: Admin,
     on: On,
-    (realm, id, mapper): (String, String, String),
+    (realm, id, mapper_id): (String, String, String),
     body: Value,
 ) -> KcResult<StatusCode> {
-    let target = target(&state, &admin, on, true, &realm, &id).await?;
-    let current = target.mapper(&state, &mapper).await?;
+    let target = mapper_target(&state, &admin, on, true, &realm, &id).await?;
+    let wanted_id = Uuid::parse_str(&mapper_id).map_err(|_| model_not_found())?;
     if let Some(given) = body.get("id").and_then(Value::as_str) {
-        if Uuid::parse_str(given).ok() != Some(current.id) {
+        if Uuid::parse_str(given).ok() != Some(wanted_id) {
             return Err(KcError::bad_request(
                 "Protocol mapper id does not match path id",
             ));
         }
     }
-    let wanted = ProtocolMapper {
-        id: current.id,
-        ..ProtocolMapper::parse(&body).map_err(KcError::bad_request)?
-    };
-    let updated = state
-        .keycloak()
-        .update_protocol_mapper(target.realm.org_id, &target.container, &wanted)
-        .await?;
-    written(updated)?;
+    match &target {
+        MapperTarget::Oidc(t) => {
+            let current = state
+                .keycloak()
+                .protocol_mappers(t.realm.org_id, &t.container)
+                .await?
+                .into_iter()
+                .find(|m| m.id == wanted_id)
+                .ok_or_else(model_not_found)?;
+            let wanted = ProtocolMapper {
+                id: current.id,
+                ..ProtocolMapper::parse(&body).map_err(KcError::bad_request)?
+            };
+            let updated = state
+                .keycloak()
+                .update_protocol_mapper(t.realm.org_id, &t.container, &wanted)
+                .await?;
+            written(updated)?;
+        }
+        MapperTarget::Saml { realm, sp, .. } => {
+            let mut mappers = sp.settings.protocol_mappers.clone();
+            let pos = mappers
+                .iter()
+                .position(|m| m.id == wanted_id)
+                .ok_or_else(model_not_found)?;
+            let parsed =
+                saml_rules::parse_mapper(&body, Some(wanted_id)).map_err(KcError::bad_request)?;
+            if mappers
+                .iter()
+                .enumerate()
+                .any(|(idx, existing)| idx != pos && existing.name == parsed.name)
+            {
+                return Err(taken());
+            }
+            mappers[pos] = parsed;
+            let updated = saml_update_with_mappers(sp, mappers);
+            state
+                .saml
+                .store
+                .update_service_provider(realm.org_id, sp.id, &updated)
+                .await?
+                .ok_or_else(|| KcError::not_found("Could not find client"))?;
+        }
+    }
     target.audit(&state, &admin, MAPPERS).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -239,14 +462,42 @@ async fn delete(
     state: HekatekeyState,
     admin: Admin,
     on: On,
-    (realm, id, mapper): (String, String, String),
+    (realm, id, mapper_id): (String, String, String),
 ) -> KcResult<StatusCode> {
-    let target = target(&state, &admin, on, true, &realm, &id).await?;
-    let mapper = target.mapper(&state, &mapper).await?;
-    state
-        .keycloak()
-        .delete_protocol_mapper(target.realm.org_id, &target.container, mapper.id)
-        .await?;
+    let target = mapper_target(&state, &admin, on, true, &realm, &id).await?;
+    let wanted_id = Uuid::parse_str(&mapper_id).map_err(|_| model_not_found())?;
+    match &target {
+        MapperTarget::Oidc(t) => {
+            let exists = state
+                .keycloak()
+                .protocol_mappers(t.realm.org_id, &t.container)
+                .await?
+                .iter()
+                .any(|m| m.id == wanted_id);
+            if !exists {
+                return Err(model_not_found());
+            }
+            state
+                .keycloak()
+                .delete_protocol_mapper(t.realm.org_id, &t.container, wanted_id)
+                .await?;
+        }
+        MapperTarget::Saml { realm, sp, .. } => {
+            let mut mappers = sp.settings.protocol_mappers.clone();
+            let before = mappers.len();
+            mappers.retain(|m| m.id != wanted_id);
+            if mappers.len() == before {
+                return Err(model_not_found());
+            }
+            let updated = saml_update_with_mappers(sp, mappers);
+            state
+                .saml
+                .store
+                .update_service_provider(realm.org_id, sp.id, &updated)
+                .await?
+                .ok_or_else(|| KcError::not_found("Could not find client"))?;
+        }
+    }
     target.audit(&state, &admin, MAPPERS).await;
     Ok(StatusCode::NO_CONTENT)
 }

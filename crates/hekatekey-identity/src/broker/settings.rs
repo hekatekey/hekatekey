@@ -3,6 +3,8 @@
 //! A setting that would keep somebody out is enforced, or refused when it is
 //! saved ([`ProviderSettings::validate`]): never kept and ignored.
 
+use std::collections::BTreeMap;
+
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -16,6 +18,8 @@ use crate::jose::JwsAlgorithm;
 
 const MAX_SETTING_LEN: usize = 512;
 const MAX_TOKEN_READERS: usize = 100;
+const MAX_EXTRA_CONFIG_ENTRIES: usize = 64;
+const MAX_EXTRA_CONFIG_KEY_LEN: usize = 128;
 
 /// The settings of a provider. All of them have a default, which is what a
 /// provider from before they existed has.
@@ -99,6 +103,11 @@ pub struct ProviderSettings {
     /// Synchronization mode for profile updates and IdP mappers (`IMPORT`, `FORCE`, `LEGACY`).
     #[serde(default, skip_serializing_if = "is_default_sync_mode")]
     pub sync_mode: SyncMode,
+    /// Non-restrictive Keycloak `config` metadata preserved for Admin API
+    /// round-tripping (such as `guiOrder` or `loginHint`). Never holds
+    /// restrictive keys or credentials.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_config: BTreeMap<String, String>,
 }
 
 fn is_default_sync_mode(mode: &SyncMode) -> bool {
@@ -272,6 +281,15 @@ impl ProviderSettings {
             }
         }
         self.token_readers = readers;
+        let mut extra = BTreeMap::new();
+        for (key, value) in std::mem::take(&mut self.extra_config) {
+            let key = key.trim();
+            let value = value.trim();
+            if !key.is_empty() && !value.is_empty() {
+                extra.insert(key.to_string(), value.to_string());
+            }
+        }
+        self.extra_config = extra;
         self
     }
 
@@ -405,6 +423,35 @@ impl ProviderSettings {
         if self.grant_read_token && !self.store_tokens {
             return Err(refuse("grant_read_token", "needs store_tokens"));
         }
+        if self.extra_config.len() > MAX_EXTRA_CONFIG_ENTRIES {
+            return Err(refuse("extra_config", "has too many entries"));
+        }
+        for (key, value) in &self.extra_config {
+            if key.is_empty()
+                || key.len() > MAX_EXTRA_CONFIG_KEY_LEN
+                || key.chars().any(char::is_control)
+                || value.len() > MAX_SETTING_LEN
+                || value.chars().any(char::is_control)
+            {
+                return Err(refuse(
+                    "extra_config",
+                    "contains an invalid or overlong entry",
+                ));
+            }
+            let lower = key.to_ascii_lowercase();
+            if ["domain", "tenant", "filter", "restrict"]
+                .iter()
+                .any(|word| lower.contains(word))
+            {
+                return Err(refuse("extra_config", "cannot hold a restrictive setting"));
+            }
+            if ["secret", "password", "private"]
+                .iter()
+                .any(|word| lower.contains(word))
+            {
+                return Err(refuse("extra_config", "cannot hold a credential setting"));
+            }
+        }
         self.assertion_algorithm(preset).map(|_| ())
     }
 
@@ -492,6 +539,7 @@ impl ProviderSettings {
             grant_read_token: false,
             default_provider: false,
             hide_on_login: false,
+            extra_config: BTreeMap::new(),
             ..self.clone()
         }
     }
@@ -748,5 +796,41 @@ mod tests {
         assert_eq!(before.trust(), stored.trust());
         let widened = settings(json!({"claims": {"subject": "email"}}));
         assert_ne!(before.trust(), widened.trust());
+    }
+
+    #[test]
+    fn extra_config_enforces_bounds_and_rejects_restrictive_or_secret_keys() {
+        let ok = settings(json!({"extraConfig": {"guiOrder": "1", "loginHint": "true"}}));
+        assert_eq!(ok.validate(ProviderPreset::GenericOidc), Ok(()));
+        assert!(!ProviderSettings::default().widened_by(&ok));
+
+        for bad in [
+            json!({"extraConfig": {"hostedDomains": "corp.test"}}),
+            json!({"extraConfig": {"tenantRule": "t1"}}),
+            json!({"extraConfig": {"customFilter": "x"}}),
+            json!({"extraConfig": {"restrictLogin": "true"}}),
+            json!({"extraConfig": {"extraSecret": "s"}}),
+            json!({"extraConfig": {"apiPassword": "p"}}),
+            json!({"extraConfig": {"privateKeyPem": "k"}}),
+            json!({"extraConfig": {"bad\nkey": "v"}}),
+            json!({"extraConfig": {"guiOrder": "bad\nval"}}),
+        ] {
+            assert!(
+                settings(bad.clone())
+                    .validate(ProviderPreset::GenericOidc)
+                    .is_err(),
+                "{bad}"
+            );
+        }
+
+        let mut too_many = BTreeMap::new();
+        for i in 0..=MAX_EXTRA_CONFIG_ENTRIES {
+            too_many.insert(format!("k{i}"), "v".to_string());
+        }
+        let over = ProviderSettings {
+            extra_config: too_many,
+            ..ProviderSettings::default()
+        };
+        assert!(over.validate(ProviderPreset::GenericOidc).is_err());
     }
 }

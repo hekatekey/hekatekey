@@ -131,6 +131,15 @@ fn restricts(name: &str) -> bool {
     words.iter().any(|word| name.contains(word))
 }
 
+/// Whether the name of an unknown setting looks like a credential or secret
+/// that must never be stored in plaintext metadata.
+fn looks_secret(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["secret", "password", "private"]
+        .iter()
+        .any(|word| name.contains(word))
+}
+
 /// `null`, a switch that is off and what is empty ask for nothing.
 fn asks(value: &Value) -> bool {
     match value {
@@ -286,12 +295,35 @@ fn read_settings(
         name: name.unwrap_or_default(),
         value: value.unwrap_or_default(),
     });
+
+    if body.get("config").is_some_and(Value::is_object) {
+        let mut known_keys: Vec<&str> = CONFIG_KNOWN.to_vec();
+        known_keys.extend(UNSUPPORTED);
+        known_keys.extend(CONFIG_IN_FORCE.iter().map(|(k, _)| *k));
+        let mut scratch = ProviderSettings::default();
+        known_keys.extend(config_texts(&mut scratch).map(|(k, _)| k));
+        known_keys.extend(config_switches(&mut scratch).map(|(k, _)| k));
+
+        let mut extra = std::collections::BTreeMap::new();
+        for (key, value) in config {
+            if known_keys.contains(&key.as_str()) || restricts(key) || looks_secret(key) {
+                continue;
+            }
+            if let Some(text) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                extra.insert(key.clone(), text.to_string());
+            }
+        }
+        settings.extra_config = extra;
+    }
     Ok(settings)
 }
 
 /// `p` as Keycloak shows it, its secret masked.
 pub fn representation(p: &IdentityProvider) -> Value {
     let mut config = Map::new();
+    for (key, value) in &p.settings.extra_config {
+        config.insert(key.clone(), json!(value));
+    }
     let mut set = |key: &str, value: &str| {
         config.insert(key.into(), json!(value));
     };
@@ -529,5 +561,51 @@ mod tests {
         let top = json!({"providerId": "facebook"});
         let (_, unread) = read(&body(top, json!({"pkceEnabled": "false"})), None).unwrap();
         assert!(unread.is_empty());
+
+        // Non-restrictive unknown config keys are preserved in extra_config for
+        // round-tripping while still listed in unread (X-Hekatekey-Without-Effect),
+        // and secret-looking keys are never stored in extra_config.
+        let (input, unread) = read(
+            &body(
+                json!({}),
+                json!({
+                    "guiOrder": "2",
+                    "loginHint": "true",
+                    "disableUserInfo": "false",
+                    "customSecret": "never-stored",
+                    "useJwksUrl": "true"
+                }),
+            ),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            input
+                .settings
+                .extra_config
+                .get("guiOrder")
+                .map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            input
+                .settings
+                .extra_config
+                .get("loginHint")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            input
+                .settings
+                .extra_config
+                .get("disableUserInfo")
+                .map(String::as_str),
+            Some("false")
+        );
+        assert!(!input.settings.extra_config.contains_key("customSecret"));
+        assert!(!input.settings.extra_config.contains_key("useJwksUrl"));
+        assert!(unread.contains(&"config.guiOrder".to_string()));
+        assert!(unread.contains(&"config.loginHint".to_string()));
     }
 }
