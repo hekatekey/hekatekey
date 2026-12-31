@@ -1,0 +1,28 @@
+plugins {
+    id 'java'
+    id 'application'
+}
+
+repositories {
+    mavenCentral()
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
+}
+
+dependencies {
+    implementation 'org.keycloak:keycloak-admin-client:26.0.13'
+    runtimeOnly 'org.slf4j:slf4j-simple:2.0.17'
+}
+
+application {
+    mainClass = 'io.hekatekey.interop.JavaAdminClientCheck'
+}
+
+tasks.named('run') {
+    // Allow forwarding CLI arguments cleanly via -Pargs="..." or --args="..."
+    standardOutput = System.out
+    errorOutput = System.err
+}
