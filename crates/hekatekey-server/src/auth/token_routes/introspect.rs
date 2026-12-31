@@ -260,15 +260,13 @@ pub async fn introspect(
     }
     let (body, introspected) = introspect_token(auth, &config, caller, token).await?;
     let mut response = if jwt {
+        let org_settings = auth
+            .org_settings(caller_org_id)
+            .await
+            .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?;
         let alg = match signing_alg {
-            Some(alg) => alg,
-            None => {
-                auth.org_settings(caller_org_id)
-                    .await
-                    .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?
-                    .tokens
-                    .response_signing_algorithm
-            }
+            Some(alg) if !org_settings.tokens.pqc_only || alg.is_post_quantum() => alg,
+            _ => org_settings.tokens.response_signing_algorithm,
         };
         let claims = serde_json::json!({
             "iss": config.issuer,

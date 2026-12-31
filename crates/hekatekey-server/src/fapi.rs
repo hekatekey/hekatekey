@@ -223,10 +223,16 @@ pub(crate) async fn profile_and_lifetimes_for_org(
         _ => FapiProfile::None,
     };
     let policy = crate::oauth::resources::client_policy(state, client).await?;
-    let profile = settings
-        .fapi_profile
-        .max(target_profile)
-        .max(policy.fapi_profile.unwrap_or_default());
+    let profile = if settings.tokens.pqc_only {
+        // Strict PQC-only mode takes precedence over any pre-existing stored
+        // FAPI profile so classical FAPI algorithms cannot bypass `pqcOnly`.
+        FapiProfile::None
+    } else {
+        settings
+            .fapi_profile
+            .max(target_profile)
+            .max(policy.fapi_profile.unwrap_or_default())
+    };
     Ok((profile, policy.lifetimes))
 }
 

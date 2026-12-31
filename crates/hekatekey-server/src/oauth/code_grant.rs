@@ -478,11 +478,7 @@ pub(crate) async fn issue_user_grant(
             Value::String(auth_req_id.clone()),
         );
         if returns_refresh_token {
-            let alg = id_token_algorithm(
-                authenticated.profile,
-                client,
-                config.settings.response_signing_algorithm,
-            );
+            let alg = id_token_algorithm(authenticated.profile, client, &config);
             id_extra.insert(
                 hekatekey_identity::backchannel::RT_HASH_CLAIM.into(),
                 Value::String(hekatekey_identity::oidc::half_hash(alg, &refresh_token)),
@@ -757,17 +753,22 @@ async fn issue(
 pub(crate) fn id_token_algorithm(
     profile: crate::fapi::FapiProfile,
     client: &OAuthClient,
-    default: SigningAlgorithm,
+    config: &crate::auth::token_routes::TokenConfig,
 ) -> SigningAlgorithm {
     let registered = client
         .metadata
         .id_token_signed_response_alg
         .as_deref()
         .and_then(SigningAlgorithm::parse);
-    if profile.is_fapi() {
+    let alg = if profile.is_fapi() {
         crate::fapi::fapi_signing_algorithm(registered)
     } else {
-        registered.unwrap_or(default)
+        registered.unwrap_or(config.settings.response_signing_algorithm)
+    };
+    if config.settings.pqc_only && !alg.is_post_quantum() {
+        config.settings.response_signing_algorithm
+    } else {
+        alg
     }
 }
 
@@ -843,11 +844,7 @@ async fn id_token_with(
     let effective_profile = crate::fapi::profile_for_org(auth, client, Some(family.org_id))
         .await?
         .max(authenticated.profile);
-    let alg = id_token_algorithm(
-        effective_profile,
-        client,
-        config.settings.response_signing_algorithm,
-    );
+    let alg = id_token_algorithm(effective_profile, client, &config);
     let subjects = auth
         .oauth
         .subject_resolver()
@@ -928,11 +925,7 @@ pub(crate) async fn service_account_id_token(
             .await
             .map_err(|_| OAuthError::server("loading FAPI profile", "profile lookup failed"))?
             .max(authenticated.profile);
-    let alg = id_token_algorithm(
-        effective_profile,
-        &authenticated.client,
-        config.settings.response_signing_algorithm,
-    );
+    let alg = id_token_algorithm(effective_profile, &authenticated.client, config);
     let now = Utc::now();
     let mut claims = IdTokenClaims::new(
         IdTokenGrant {

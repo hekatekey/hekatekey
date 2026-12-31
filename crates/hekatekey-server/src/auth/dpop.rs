@@ -127,12 +127,15 @@ impl DpopService {
 
     fn verifier(&self, config: &TokenConfig, site: ProofSite<'_>) -> DpopVerifier {
         let dpop = &config.settings.dpop;
-        let policy = DpopPolicy {
+        let mut policy = DpopPolicy {
             algorithms: dpop.algorithms.clone(),
             max_age_seconds: dpop.proof_max_age.num_seconds(),
             max_future_seconds: config.clock_leeway().num_seconds().min(30),
             require_nonce: site == ProofSite::TokenEndpoint && dpop.require_nonce,
         };
+        if config.settings.pqc_only {
+            policy.restrict_to_pqc();
+        }
         let verifier =
             DpopVerifier::new(policy, Arc::new(StoredReplayCache(self.bindings.clone())));
         match (site, self.nonces(config)) {

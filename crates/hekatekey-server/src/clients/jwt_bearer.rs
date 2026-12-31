@@ -572,9 +572,13 @@ async fn jwt_bearer(
     if let Some(alias) = &config.settings.mtls.base_url {
         audiences.push(format!("{alias}/oauth/token"));
     }
+    let mut allowed_algs = issuer.algorithms.clone();
+    if config.settings.pqc_only {
+        allowed_algs.retain(|alg| alg.is_post_quantum());
+    }
     let rules = AssertionRules {
         audiences,
-        allowed_algs: issuer.algorithms.clone(),
+        allowed_algs,
         time: TimeRules {
             now,
             leeway_seconds: config.clock_leeway().num_seconds(),

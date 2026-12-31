@@ -29,9 +29,7 @@ use hekatekey_identity::keycloak_representation::client::client_uuid;
 use hekatekey_identity::keycloak_storage::{KeycloakRole, KeycloakStore, RoleHolder};
 use hekatekey_identity::oauth_client::client_subject_uuid;
 use hekatekey_identity::role::Role;
-use hekatekey_identity::token::{
-    typ_matches, verify_jws, AccessTokenGrant, Audience, TokenSubjectKind,
-};
+use hekatekey_identity::token::{typ_matches, AccessTokenGrant, Audience, TokenSubjectKind};
 use hekatekey_resource::dpop::VerifiedProof;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -680,13 +678,18 @@ async fn accept_ticket(
     client_id: &str,
     ticket: &str,
 ) -> Result<Vec<AskedPerm>, OAuthError> {
+    let config = org_config(state, realm.org_id).await?;
     let jwks = state
         .tokens
         .jwks()
         .await
         .map_err(|e| OAuthError::server("reading the signing keys", e))?;
-    let verified = verify_jws(ticket, jwks.as_ref())
-        .map_err(|_| OAuthError::invalid_grant("the permission ticket is not a valid signature"))?;
+    let verified = hekatekey_identity::token::verify_jws_with_pqc(
+        ticket,
+        jwks.as_ref(),
+        config.settings.pqc_only,
+    )
+    .map_err(|_| OAuthError::invalid_grant("the permission ticket is not a valid signature"))?;
     if !verified
         .typ
         .as_deref()
@@ -698,7 +701,7 @@ async fn accept_ticket(
     }
     let payload: TicketPayload = serde_json::from_slice(&verified.payload)
         .map_err(|_| OAuthError::invalid_grant("the permission ticket is not readable"))?;
-    let issuer = org_config(state, realm.org_id).await?.issuer;
+    let issuer = config.issuer;
     if payload.iss != issuer || payload.org_id != realm.org_id {
         return Err(OAuthError::invalid_grant(
             "the permission ticket belongs to another realm",

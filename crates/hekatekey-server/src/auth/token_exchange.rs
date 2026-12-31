@@ -1147,12 +1147,13 @@ async fn id_token_facts(
         .ok()
         .and_then(|value| parse_public_jwk_set(&value).ok())
         .ok_or_else(|| OAuthError::server("loading the key set", "unusable key set"))?;
-    let claims = verify_signed_jwt(
+    let claims = verify_signed_jwt_with_pqc(
         token,
         &jwks,
         &config.issuer,
         config.clock_leeway().num_seconds(),
         Utc::now().timestamp(),
+        config.settings.pqc_only,
     )
     .map_err(invalid_subject)?;
     let audience = crate::keycloak::client_ids::published(client_id)
@@ -1194,8 +1195,9 @@ async fn id_token_facts(
 }
 
 /// Verify a JWT this deployment signed that is NOT an access token (an ID
-/// token): ES256 or RS256 under the published keys, `typ` absent or `JWT`, `iss`
-/// exactly the issuer, unexpired. Returns its claims.
+/// token): under the published keys, `typ` absent or `JWT`, `iss` exactly the
+/// issuer, unexpired. Returns its claims.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn verify_signed_jwt(
     token: &str,
     jwks: &JwkSet,
@@ -1203,23 +1205,37 @@ pub(crate) fn verify_signed_jwt(
     leeway: i64,
     now: i64,
 ) -> Result<Map<String, Value>, &'static str> {
+    verify_signed_jwt_with_pqc(token, jwks, issuer, leeway, now, false)
+}
+
+/// [`verify_signed_jwt`], restricting the signature algorithm allowlist to
+/// post-quantum algorithms (`ML-DSA-65`, `ML-DSA-87`) when `pqc_only` is true.
+pub(crate) fn verify_signed_jwt_with_pqc(
+    token: &str,
+    jwks: &JwkSet,
+    issuer: &str,
+    leeway: i64,
+    now: i64,
+    pqc_only: bool,
+) -> Result<Map<String, Value>, &'static str> {
     let jws = CompactJws::parse(token).map_err(|_| "not a JWT")?;
     match jws.header.typ.as_deref() {
         None => {}
         Some(typ) if typ.eq_ignore_ascii_case("JWT") => {}
         Some(_) => return Err("not an ID token (typ)"),
     }
-    match jws.verify(
-        VerificationKeys::Public(jwks),
-        // Every algorithm this server signs ID tokens with.
+    let allowed: &[JwsAlgorithm] = if pqc_only {
+        &JwsAlgorithm::POST_QUANTUM
+    } else {
         &[
             JwsAlgorithm::MlDsa65,
             JwsAlgorithm::MlDsa87,
             JwsAlgorithm::Es256,
             JwsAlgorithm::Ps256,
             JwsAlgorithm::Rs256,
-        ],
-    ) {
+        ]
+    };
+    match jws.verify(VerificationKeys::Public(jwks), allowed) {
         Ok(_) => {}
         Err(JwsError::AlgorithmNotAllowed(_)) => return Err("algorithm not accepted"),
         Err(JwsError::NoMatchingKey) => return Err("signed by no published key"),

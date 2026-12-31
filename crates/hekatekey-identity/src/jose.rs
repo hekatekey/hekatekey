@@ -106,6 +106,9 @@ impl JwsAlgorithm {
         JwsAlgorithm::Hs512,
     ];
 
+    /// Every post-quantum signature algorithm (NIST FIPS 204).
+    pub const POST_QUANTUM: [JwsAlgorithm; 2] = [JwsAlgorithm::MlDsa65, JwsAlgorithm::MlDsa87];
+
     pub fn as_str(self) -> &'static str {
         match self {
             JwsAlgorithm::Rs256 => "RS256",
@@ -134,6 +137,11 @@ impl JwsAlgorithm {
 
     pub fn is_symmetric(self) -> bool {
         Self::SYMMETRIC.contains(&self)
+    }
+
+    /// Whether this algorithm is post-quantum (NIST FIPS 204).
+    pub fn is_post_quantum(self) -> bool {
+        Self::POST_QUANTUM.contains(&self)
     }
 
     /// The `kty` a key must have to verify this algorithm.

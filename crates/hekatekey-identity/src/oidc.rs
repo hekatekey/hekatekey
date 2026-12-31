@@ -30,7 +30,7 @@
 use std::collections::BTreeMap;
 
 use crate::signing_key::{Jwks, SigningAlgorithm};
-use crate::token::{typ_matches, verify_jws, Audience, TokenError};
+use crate::token::{typ_matches, verify_jws_with_pqc, Audience, TokenError};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, Utc};
@@ -537,7 +537,18 @@ pub fn verify_id_token_hint(
     jwks: &Jwks,
     issuer: &str,
 ) -> Result<IdTokenClaims, TokenError> {
-    let verified = verify_jws(token, jwks)?;
+    verify_id_token_hint_with_pqc(token, jwks, issuer, false)
+}
+
+/// Like [`verify_id_token_hint`], rejecting classical signature algorithms
+/// when `pqc_only` is `true` (only `ML-DSA-65` and `ML-DSA-87` are accepted).
+pub fn verify_id_token_hint_with_pqc(
+    token: &str,
+    jwks: &Jwks,
+    issuer: &str,
+    pqc_only: bool,
+) -> Result<IdTokenClaims, TokenError> {
+    let verified = verify_jws_with_pqc(token, jwks, pqc_only)?;
     if let Some(typ) = &verified.typ {
         if !typ_matches(typ, ID_TOKEN_TYP) {
             return Err(TokenError::WrongType);

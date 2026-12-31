@@ -509,3 +509,78 @@ async fn ml_kem_768_hybrid_seal_negative_security_tests() {
         SealError::WeakPassphrase
     );
 }
+
+#[test]
+fn verify_access_token_pqc_only_rejects_classical_and_accepts_ml_dsa() {
+    use hekatekey_identity::client::ScopeSet;
+    use hekatekey_identity::token::{
+        verify_access_token, AccessTokenClaims, AccessTokenGrant, TokenError, TokenSubjectKind,
+        VerifyOptions, ACCESS_TOKEN_TYP,
+    };
+    use uuid::Uuid;
+
+    let now = chrono::Utc::now();
+    let es_key = JwsSigningKey::generate_ec(JwsAlgorithm::Es256).unwrap();
+    let ml65_key = JwsSigningKey::generate_ml_dsa(JwsAlgorithm::MlDsa65).unwrap();
+    let ml87_key = JwsSigningKey::generate_ml_dsa(JwsAlgorithm::MlDsa87).unwrap();
+
+    let raw_jwks = json!({
+        "keys": [
+            es_key.public_jwk("es1").unwrap(),
+            ml65_key.public_jwk("ml65").unwrap(),
+            ml87_key.public_jwk("ml87").unwrap(),
+        ]
+    });
+    let jwks: Jwks = serde_json::from_value(raw_jwks).unwrap();
+
+    let claims = AccessTokenClaims::new(
+        AccessTokenGrant {
+            issuer: "https://id.example.test".into(),
+            audience: "https://id.example.test".into(),
+            kind: TokenSubjectKind::Client,
+            subject: Uuid::now_v7(),
+            org_id: Uuid::now_v7(),
+            scopes: ScopeSet::empty(),
+            client_id: "wsc_test".into(),
+            role: None,
+            family_id: None,
+            ttl: chrono::Duration::minutes(5),
+            more_audiences: Vec::new(),
+            auth_time: None,
+            acr: None,
+            amr: None,
+        },
+        now,
+    );
+    let claims_val = serde_json::to_value(&claims).unwrap();
+    let sign_token = |key: &JwsSigningKey, kid: &str| {
+        key.sign(
+            &json!({
+                "alg": key.algorithm().as_str(),
+                "kid": kid,
+                "typ": ACCESS_TOKEN_TYP,
+            }),
+            &claims_val,
+        )
+        .unwrap()
+    };
+
+    let es256_token = sign_token(&es_key, "es1");
+    let mldsa65_token = sign_token(&ml65_key, "ml65");
+    let mldsa87_token = sign_token(&ml87_key, "ml87");
+
+    let mut default_opts = VerifyOptions::new("https://id.example.test", "https://id.example.test");
+    default_opts.now = now;
+    assert!(verify_access_token(&es256_token, &jwks, &default_opts).is_ok());
+    assert!(verify_access_token(&mldsa65_token, &jwks, &default_opts).is_ok());
+    assert!(verify_access_token(&mldsa87_token, &jwks, &default_opts).is_ok());
+
+    let mut pqc_opts = default_opts;
+    pqc_opts.pqc_only = true;
+    assert_eq!(
+        verify_access_token(&es256_token, &jwks, &pqc_opts).unwrap_err(),
+        TokenError::AlgorithmNotAllowed
+    );
+    assert!(verify_access_token(&mldsa65_token, &jwks, &pqc_opts).is_ok());
+    assert!(verify_access_token(&mldsa87_token, &jwks, &pqc_opts).is_ok());
+}

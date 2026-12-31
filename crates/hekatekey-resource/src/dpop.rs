@@ -124,6 +124,19 @@ impl Default for DpopPolicy {
 }
 
 impl DpopPolicy {
+    /// Restrict accepted DPoP proof algorithms to post-quantum signature
+    /// algorithms (`ML-DSA-65`, `ML-DSA-87`).
+    pub fn restrict_to_pqc(&mut self) {
+        self.algorithms.retain(|alg| alg.is_post_quantum());
+    }
+
+    /// Return a copy of this policy restricted to post-quantum signature
+    /// algorithms (`ML-DSA-65`, `ML-DSA-87`).
+    pub fn pqc_only(mut self) -> Self {
+        self.restrict_to_pqc();
+        self
+    }
+
     /// The `dpop_signing_alg_values_supported` / `algs` list.
     pub fn algorithm_names(&self) -> Vec<String> {
         self.algorithms
@@ -1228,5 +1241,18 @@ mod tests {
             check_bound_key(Some(&key.thumbprint()), None),
             Err(DpopError::KeyMismatch)
         );
+    }
+
+    #[test]
+    fn pqc_only_policy_keeps_only_post_quantum_algorithms_and_rejects_es256() {
+        let policy = DpopPolicy::default().pqc_only();
+        assert_eq!(
+            policy.algorithms,
+            vec![JwsAlgorithm::MlDsa65, JwsAlgorithm::MlDsa87]
+        );
+        let key = EcKey::generate();
+        let proof = proof_with(&key, header(&key), claims());
+        let err = verify_proof(&proof, &request(), &policy, None, NOW).unwrap_err();
+        assert_eq!(err, DpopError::AlgorithmNotAllowed);
     }
 }

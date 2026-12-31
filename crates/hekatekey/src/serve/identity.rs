@@ -51,6 +51,7 @@ pub async fn serve(
         Err(e) => return Err(e.to_string()),
     }
     tracing::info!(?outbound, "outbound connections");
+    let tls_pqc_only = args.tls_pqc_only || parse_env_bool("HEKATEKEY_TLS_PQC_ONLY")?;
     let tls = match (&args.tls_cert, &args.tls_key) {
         (Some(cert), Some(key)) => {
             let read = |path: &Path, what: &str| {
@@ -61,16 +62,30 @@ pub async fn serve(
                 Some(path) => Some(read(path, "client CA file")?),
                 None => None,
             };
+            if tls_pqc_only {
+                tracing::info!(
+                    "native TLS restricted to TLS 1.3 with X25519MLKEM768 key exchange only"
+                );
+            }
             Some(
-                hekatekey_server::mtls::tls::NativeTls::from_pem(
+                hekatekey_server::mtls::tls::NativeTls::from_pem_with_options(
                     &read(cert, "TLS certificate")?,
                     &read(key, "TLS private key")?,
                     client_cas.as_deref(),
+                    tls_pqc_only,
                 )
                 .map_err(|e| format!("TLS: {e}"))?,
             )
         }
-        _ => None,
+        _ => {
+            if tls_pqc_only {
+                return Err(
+                    "HEKATEKEY_TLS_PQC_ONLY / --tls-pqc-only requires --tls-cert and --tls-key"
+                        .to_string(),
+                );
+            }
+            None
+        }
     };
     let metrics_bind = resolve_metrics_bind(args.bind, args.metrics_bind, &config)?;
     let mut state = HekatekeyState::with_storage(storage).with_outbound(outbound.clone());
@@ -384,6 +399,28 @@ fn resolve_metrics_bind(
     Ok(resolved)
 }
 
+/// Parse an optional boolean environment variable (`1`/`true`/`yes`/`on` vs
+/// `0`/`false`/`no`/`off`, case-insensitive). Absent or empty returns `false`.
+fn parse_env_bool(name: &str) -> Result<bool, String> {
+    match std::env::var(name) {
+        Ok(raw) => parse_bool_flag(name, &raw),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("{name} must be valid UTF-8 (`true` or `false`)"))
+        }
+    }
+}
+
+fn parse_bool_flag(name: &str, raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "no" | "off" => Ok(false),
+        "1" | "true" | "yes" | "on" => Ok(true),
+        _ => Err(format!(
+            "{name} must be a boolean (`true`/`false`/`1`/`0`), got {raw:?}"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,5 +500,16 @@ mod tests {
             stuck_abort.is_finished(),
             "stuck worker must be aborted when the shutdown deadline expires"
         );
+    }
+
+    #[test]
+    fn parse_bool_flag_accepts_standard_values_and_rejects_garbage() {
+        for truthy in ["1", "true", "TRUE", "yes", "On", " true "] {
+            assert!(parse_bool_flag("HEKATEKEY_TLS_PQC_ONLY", truthy).unwrap());
+        }
+        for falsy in ["", "0", "false", "FALSE", "no", "off"] {
+            assert!(!parse_bool_flag("HEKATEKEY_TLS_PQC_ONLY", falsy).unwrap());
+        }
+        assert!(parse_bool_flag("HEKATEKEY_TLS_PQC_ONLY", "maybe").is_err());
     }
 }

@@ -199,6 +199,22 @@ pub fn registration_policy(settings: &EffectiveSettings) -> RegistrationPolicy {
         // sender-constrained).
         policy.allow_backchannel_push = false;
     }
+    if settings.tokens.pqc_only {
+        // Under strict PQC-only mode, asymmetric client auth, request objects,
+        // and server-signed responses must use post-quantum algorithms
+        // (ML-DSA-65 / ML-DSA-87). Symmetric HMAC methods for client_secret_jwt
+        // remain allowed on `auth_signing_algs`.
+        policy
+            .auth_signing_algs
+            .retain(|alg| alg.is_post_quantum() || alg.is_symmetric());
+        policy
+            .request_object_algs
+            .retain(|alg| alg.is_post_quantum());
+        policy.id_token_algs.retain(|alg| {
+            hekatekey_identity::signing_key::SigningAlgorithm::parse(alg)
+                .is_some_and(hekatekey_identity::signing_key::SigningAlgorithm::is_post_quantum)
+        });
+    }
     policy
 }
 

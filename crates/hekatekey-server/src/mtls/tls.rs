@@ -46,12 +46,14 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 pub struct NativeTls {
     config: Arc<rustls::ServerConfig>,
     client_cas: TrustAnchors,
+    pqc_only: bool,
 }
 
 impl std::fmt::Debug for NativeTls {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NativeTls")
             .field("client_cas", &self.client_cas.len())
+            .field("pqc_only", &self.pqc_only)
             .finish_non_exhaustive()
     }
 }
@@ -116,11 +118,26 @@ impl ClientCertVerifier for RequestClientCertificates {
 
 impl NativeTls {
     /// From PEM: this server's certificate chain, its private key (PKCS #8,
-    /// PKCS #1 or SEC1) and, optionally, the client CAs.
+    /// PKCS #1 or SEC1) and, optionally, the client CAs. Keeps TLS 1.3 with
+    /// post-quantum hybrid `X25519MLKEM768` preferred and classical fallback
+    /// enabled for clients that do not yet support ML-KEM.
     pub fn from_pem(
         certificate_chain: &str,
         private_key: &str,
         client_cas: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::from_pem_with_options(certificate_chain, private_key, client_cas, false)
+    }
+
+    /// Like [`Self::from_pem`], with strict post-quantum TLS mode: when
+    /// `pqc_only` is `true`, restricts the server to TLS 1.3 only and the
+    /// `X25519MLKEM768` (FIPS 203) key-exchange group only, rejecting TLS 1.2
+    /// and classical-only key exchange groups at the handshake.
+    pub fn from_pem_with_options(
+        certificate_chain: &str,
+        private_key: &str,
+        client_cas: Option<&str>,
+        pqc_only: bool,
     ) -> Result<Self, String> {
         use rustls::pki_types::pem::PemObject;
         let chain: Vec<CertificateDer<'static>> = pem_certificates(certificate_chain)
@@ -150,15 +167,25 @@ impl NativeTls {
             })
             .collect();
         // AWS-LC crypto provider enables TLS 1.3 post-quantum hybrid key
-        // exchange (X25519MLKEM768, FIPS 203) by default.
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        // exchange (X25519MLKEM768, FIPS 203) by default. In strict PQC-only
+        // mode, restrict to TLS 1.3 and X25519MLKEM768 exclusively.
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        if pqc_only {
+            provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+        }
+        let provider = Arc::new(provider);
         let verifier = Arc::new(RequestClientCertificates {
             hints,
             algorithms: provider.signature_verification_algorithms,
         });
-        let mut config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| format!("TLS configuration: {e}"))?
+        let builder = rustls::ServerConfig::builder_with_provider(provider);
+        let builder = if pqc_only {
+            builder.with_protocol_versions(&[&rustls::version::TLS13])
+        } else {
+            builder.with_safe_default_protocol_versions()
+        }
+        .map_err(|e| format!("TLS configuration: {e}"))?;
+        let mut config = builder
             .with_client_cert_verifier(verifier)
             .with_single_cert(chain, key)
             .map_err(|e| format!("the TLS certificate and key: {e}"))?;
@@ -166,7 +193,14 @@ impl NativeTls {
         Ok(NativeTls {
             config: Arc::new(config),
             client_cas,
+            pqc_only,
         })
+    }
+
+    /// Whether this TLS listener is restricted to TLS 1.3 with
+    /// `X25519MLKEM768` only.
+    pub fn is_pqc_only(&self) -> bool {
+        self.pqc_only
     }
 
     /// The CAs of `--tls-client-ca`: trust anchors for `tls_client_auth`

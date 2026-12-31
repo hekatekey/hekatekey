@@ -181,6 +181,12 @@ pub struct TokenSettings {
     /// `PS256`); FAPI 2.0 clients always get PS256 or ES256 (see
     /// `crate::fapi::fapi_signing_algorithm`).
     pub response_signing_algorithm: SigningAlgorithm,
+    /// Post-quantum-only signature enforcement. Default `false`. When
+    /// enabled, only post-quantum JWS algorithms (`ML-DSA-65`, `ML-DSA-87`)
+    /// are permitted for server signing, client registration, inbound
+    /// assertions/JAR/DPoP/token-exchange verification, and discovery
+    /// metadata. Cannot be combined with a FAPI 2.0 profile.
+    pub pqc_only: bool,
     /// The longest lifetime of any JWT other than an access token that the
     /// signing keys sign: ID tokens, JARM responses, logout tokens. Filled
     /// from the OAuth and logout settings; a demoted key stays published
@@ -267,6 +273,7 @@ impl Default for TokenSettings {
             sessions: SessionLifetimes::new(Duration::hours(168), None, refresh),
             signing_algorithm: SigningAlgorithm::MlDsa65,
             response_signing_algorithm: SigningAlgorithm::MlDsa65,
+            pqc_only: false,
             max_response_jwt_ttl: Duration::hours(1),
             key_retire_grace: Duration::seconds(90),
             clock_leeway: Duration::seconds(DEFAULT_LEEWAY_SECONDS),

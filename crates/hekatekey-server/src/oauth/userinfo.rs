@@ -434,6 +434,9 @@ async fn render(
             Ok(_) => {}
             Err(e) => return e.into_response(),
         }
+        if config.settings.pqc_only && signed.is_some_and(|alg| !alg.is_post_quantum()) {
+            signed = Some(config.settings.response_signing_algorithm);
+        }
     }
     let mut response = match signed {
         Some(alg) => {

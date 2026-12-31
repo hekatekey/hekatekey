@@ -574,4 +574,90 @@ mod tests {
             SigningAlgorithm::Es256
         );
     }
+
+    #[test]
+    fn tokens_pqc_only_validation_and_fapi_incompatibility() {
+        use hekatekey_identity::signing_key::SigningAlgorithm;
+
+        // Default is false.
+        assert!(!GlobalSettings::default().tokens.pqc_only);
+
+        // Valid with default ML-DSA-65 or ML-DSA-87.
+        let pqc_default = parse_global(&json!({ "tokens": { "pqcOnly": true } }))
+            .unwrap()
+            .to_effective();
+        assert!(pqc_default.tokens.pqc_only);
+        assert_eq!(
+            pqc_default.tokens.signing_algorithm,
+            SigningAlgorithm::MlDsa65
+        );
+        assert_eq!(
+            pqc_default.tokens.dpop.algorithms,
+            vec![
+                hekatekey_resource::JwsAlgorithm::MlDsa65,
+                hekatekey_resource::JwsAlgorithm::MlDsa87,
+            ]
+        );
+        assert!(parse_global(&json!({
+            "tokens": {
+                "pqcOnly": true,
+                "signingAlgorithm": "ML-DSA-87",
+                "responseSigningAlgorithm": "ML-DSA-87"
+            }
+        }))
+        .is_ok());
+
+        // Rejects classical signing algorithms when pqcOnly is true.
+        for bad_alg in ["ES256", "RS256", "PS256"] {
+            let err = parse_global(&json!({
+                "tokens": { "pqcOnly": true, "signingAlgorithm": bad_alg }
+            }))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("tokens.signingAlgorithm"), "{bad_alg}: {err}");
+
+            let err = parse_global(&json!({
+                "tokens": { "pqcOnly": true, "responseSigningAlgorithm": bad_alg }
+            }))
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("tokens.responseSigningAlgorithm"),
+                "{bad_alg}: {err}"
+            );
+        }
+
+        // Rejects FAPI 2.0 + pqcOnly combination.
+        let err = parse_global(&json!({
+            "tokens": { "pqcOnly": true },
+            "fapiProfile": "fapi2-security"
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("tokens.pqcOnly"), "{err}");
+
+        // Rejects DPoP config with zero PQC algorithms when pqcOnly is true.
+        let err = parse_global(&json!({
+            "tokens": { "pqcOnly": true },
+            "dpop": { "signingAlgValues": ["ES256", "PS256"] }
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("dpop.signingAlgValues"), "{err}");
+
+        // Organization overrides cannot introduce classical signing or FAPI under global pqcOnly.
+        let bad_org = parse_organization(&json!({
+            "signingAlgorithm": "ES256",
+            "responseSigningAlgorithm": "RS256",
+            "fapiProfile": "fapi2-security"
+        }))
+        .unwrap();
+        let err = bad_org
+            .validate_against_global(&pqc_default)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("signingAlgorithm"), "{err}");
+        assert!(err.contains("responseSigningAlgorithm"), "{err}");
+        assert!(err.contains("fapiProfile"), "{err}");
+    }
 }
