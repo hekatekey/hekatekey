@@ -156,11 +156,13 @@ const LIFETIMES: [Lifetime; 6] = [
 const ACCESS_TOKEN_LIFESPAN: &str = "accessTokenLifespan";
 
 /// How users sign in, from the settings (see [`sign_in`]).
-const SIGN_IN: [&str; 5] = [
+const SIGN_IN: [&str; 7] = [
     "registrationAllowed",
     "verifyEmail",
     "loginWithEmailAllowed",
     "registrationEmailAsUsername",
+    "resetPasswordAllowed",
+    "editUsernameAllowed",
     "duplicateEmailsAllowed",
 ];
 
@@ -489,6 +491,12 @@ fn changed_settings(
     ) {
         settings.reset_password_allowed = Some(reset);
     }
+    if let Some(edit) = changed(
+        switches.edit_username_allowed,
+        in_force.edit_username_allowed,
+    ) {
+        settings.edit_username_allowed = Some(edit);
+    }
     if settings != *before {
         if !admin.operator {
             return Err(KcError::forbidden());
@@ -506,6 +514,7 @@ struct SignInSwitches {
     login_with_email_allowed: Option<bool>,
     registration_email_as_username: Option<bool>,
     reset_password_allowed: Option<bool>,
+    edit_username_allowed: Option<bool>,
 }
 
 /// The sign-in switches `body` sets. Two users of a realm never share an
@@ -528,6 +537,7 @@ fn sign_in_switches(body: &Map<String, Value>) -> KcResult<SignInSwitches> {
         login_with_email_allowed: switch("loginWithEmailAllowed")?,
         registration_email_as_username: switch("registrationEmailAsUsername")?,
         reset_password_allowed: switch("resetPasswordAllowed")?,
+        edit_username_allowed: switch("editUsernameAllowed")?,
     })
 }
 
@@ -627,6 +637,7 @@ fn sign_in(realm: &mut Value, settings: &EffectiveSettings) {
     realm["loginWithEmailAllowed"] = json!(settings.login_with_email_allowed);
     realm["registrationEmailAsUsername"] = json!(settings.registration_email_as_username);
     realm["resetPasswordAllowed"] = json!(settings.reset_password_allowed);
+    realm["editUsernameAllowed"] = json!(settings.edit_username_allowed);
     realm["duplicateEmailsAllowed"] = json!(false);
 }
 

@@ -336,24 +336,86 @@ async fn name_id(
     }
 }
 
+/// Collect the user's effective SAML role names, applying any configured
+/// `saml-hardcode-role-mapper` and `saml-role-name-mapper` protocol mappers.
+async fn effective_roles(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+    mappers: &[hekatekey_identity::saml::models::SamlProtocolMapper],
+) -> Result<Vec<String>, ApiError> {
+    let failed = |e| internal_error("loading the user's roles", e);
+    let membership = state.orgs.get_membership(org_id, user_id).await;
+    let mut entries: Vec<(Option<String>, String)> =
+        vec![(None, membership.map_err(failed)?.role.as_str().to_string())];
+    if let Some(keycloak) = &state.storage.keycloak {
+        let held = keycloak
+            .role_claims(org_id, user_id)
+            .await
+            .map_err(failed)?;
+        for role in held.realm {
+            entries.push((None, role));
+        }
+        for (client, roles) in held.clients {
+            for role in roles {
+                entries.push((Some(client.clone()), role));
+            }
+        }
+    }
+    for mapper in mappers {
+        if matches!(
+            mapper.protocol_mapper.as_str(),
+            "saml-hardcode-role-mapper" | "saml-hardcoded-role-mapper"
+        ) {
+            if let Some(role) = mapper_cfg(mapper, "role") {
+                entries.push((None, role.to_string()));
+            }
+        }
+    }
+    for mapper in mappers {
+        if mapper.protocol_mapper == "saml-role-name-mapper" {
+            if let (Some(from), Some(to)) = (
+                mapper_cfg(mapper, "role"),
+                mapper_cfg(mapper, "new.role.name"),
+            ) {
+                for (client, name) in &mut entries {
+                    let matches = name == from
+                        || client
+                            .as_deref()
+                            .is_some_and(|c| format!("{c}.{name}") == from);
+                    if matches {
+                        *client = None;
+                        *name = to.to_string();
+                    }
+                }
+            }
+        }
+    }
+    let names: BTreeSet<String> = entries.into_iter().map(|(_, name)| name).collect();
+    Ok(names.into_iter().collect())
+}
+
+fn mapper_cfg<'a>(
+    mapper: &'a hekatekey_identity::saml::models::SamlProtocolMapper,
+    key: &str,
+) -> Option<&'a str> {
+    mapper
+        .config
+        .get(key)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 /// Keycloak's default mapper: one `Role` attribute per role the user has,
 /// the membership role among them, as in a realm's access tokens.
 async fn roles(
     state: &HekatekeyState,
     org_id: Uuid,
     user_id: Uuid,
+    mappers: &[hekatekey_identity::saml::models::SamlProtocolMapper],
 ) -> Result<Vec<SamlAttribute>, ApiError> {
-    let failed = |e| internal_error("loading the user's roles", e);
-    let membership = state.orgs.get_membership(org_id, user_id).await;
-    let mut names = BTreeSet::from([membership.map_err(failed)?.role.as_str().to_string()]);
-    if let Some(keycloak) = &state.storage.keycloak {
-        let held = keycloak
-            .role_claims(org_id, user_id)
-            .await
-            .map_err(failed)?;
-        names.extend(held.realm);
-        names.extend(held.clients.into_values().flatten());
-    }
+    let names = effective_roles(state, org_id, user_id, mappers).await?;
     Ok(names
         .into_iter()
         .map(|name| SamlAttribute {
@@ -421,10 +483,17 @@ async fn assertion(
     };
     let (profile, groups);
     let mut mapped_attributes: Vec<SamlAttribute> = Vec::new();
+    let has_role_list_mapper = settings
+        .protocol_mappers
+        .iter()
+        .any(|m| m.protocol_mapper == "saml-role-list-mapper");
     match settings.attributes {
         AssertionAttributes::None => {}
         AssertionAttributes::Roles => {
-            mapped_attributes.extend(self::roles(state, org_id, user_id).await?);
+            if !has_role_list_mapper {
+                mapped_attributes
+                    .extend(self::roles(state, org_id, user_id, &settings.protocol_mappers).await?);
+            }
         }
         AssertionAttributes::Profile => {
             profile = state
@@ -509,38 +578,63 @@ async fn mapped_saml_attributes(
 ) -> Result<Vec<SamlAttribute>, ApiError> {
     let mut out = Vec::new();
     let mut loaded_profile: Option<hekatekey_identity::oidc::UserProfile> = None;
+    let mut loaded_scim: Option<Option<hekatekey_identity::scim::store::ScimUserRecord>> = None;
     let mut loaded_attrs: Option<serde_json::Map<String, serde_json::Value>> = None;
     let mut loaded_groups: Option<Vec<String>> = None;
-    let mut loaded_roles: Option<Vec<SamlAttribute>> = None;
+    let mut loaded_roles: Option<Vec<String>> = None;
 
     for mapper in mappers {
-        let cfg = |key: &str| {
-            mapper
-                .config
-                .get(key)
-                .map(String::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+        let cfg = |key: &str| mapper_cfg(mapper, key);
+        if matches!(
+            mapper.protocol_mapper.as_str(),
+            "saml-role-name-mapper" | "saml-hardcode-role-mapper" | "saml-hardcoded-role-mapper"
+        ) {
+            continue;
+        }
+        let default_attr_name = if mapper.protocol_mapper == "saml-role-list-mapper" {
+            "Role"
+        } else {
+            &mapper.name
         };
-        let attr_name = cfg("attribute.name").unwrap_or(&mapper.name).to_string();
+        let attr_name = cfg("attribute.name")
+            .unwrap_or(default_attr_name)
+            .to_string();
         let friendly_name = cfg("friendly.name").map(str::to_string);
         let name_format = cfg("attribute.nameformat")
             .map(|fmt| match fmt {
-                "Basic" => ATTRNAME_FORMAT_BASIC.to_string(),
-                "URI Reference" => "urn:oasis:names:tc:SAML:2.0:attrname-format:uri".to_string(),
-                "Unspecified" => {
+                "Basic" | "basic" => ATTRNAME_FORMAT_BASIC.to_string(),
+                "URI Reference" | "URI" | "uri" => {
+                    "urn:oasis:names:tc:SAML:2.0:attrname-format:uri".to_string()
+                }
+                "Unspecified" | "unspecified" => {
                     "urn:oasis:names:tc:SAML:2.0:attrname-format:unspecified".to_string()
                 }
                 other => other.to_string(),
             })
             .or_else(|| Some(ATTRNAME_FORMAT_BASIC.to_string()));
 
+        let mut split_per_value = false;
         let values: Vec<String> = match mapper.protocol_mapper.as_str() {
-            "saml-hardcode-attribute-mapper" => cfg("attribute.value")
-                .map(|v| vec![v.to_string()])
-                .unwrap_or_default(),
+            "saml-hardcode-attribute-mapper" | "saml-hardcoded-attribute-mapper" => {
+                cfg("attribute.value")
+                    .map(|v| vec![v.to_string()])
+                    .unwrap_or_default()
+            }
             "saml-user-property-mapper" => {
                 let prop = cfg("user.attribute").unwrap_or("");
+                if loaded_scim.is_none() {
+                    let record = state
+                        .storage
+                        .scim
+                        .get_user(
+                            org_id,
+                            hekatekey_identity::scim::token::DEFAULT_PROVISIONING_DOMAIN,
+                            user.user_id,
+                        )
+                        .await
+                        .map_err(|e| internal_error("loading user SCIM record", e))?;
+                    loaded_scim = Some(record);
+                }
                 if loaded_profile.is_none() {
                     loaded_profile = Some(
                         state
@@ -552,20 +646,48 @@ async fn mapped_saml_attributes(
                             .unwrap_or_default(),
                     );
                 }
+                let scim_doc = loaded_scim
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .and_then(|r| r.provisioned.as_ref())
+                    .map(|p| &p.document);
+                let scim_text = |path: &[&str]| -> Option<String> {
+                    let mut cur = scim_doc?.get(path[0])?;
+                    for key in &path[1..] {
+                        cur = cur.get(*key)?;
+                    }
+                    cur.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                };
                 let profile = loaded_profile.as_ref().expect("loaded above");
                 let value = match prop {
-                    "email" => user.email.clone(),
-                    "firstName" => profile.given_name.clone(),
-                    "lastName" => profile.family_name.clone(),
+                    "email" => loaded_scim
+                        .as_ref()
+                        .and_then(Option::as_ref)
+                        .and_then(crate::keycloak::account::email)
+                        .or_else(|| user.email.clone()),
+                    "firstName" => {
+                        scim_text(&["name", "givenName"]).or_else(|| profile.given_name.clone())
+                    }
+                    "lastName" => {
+                        scim_text(&["name", "familyName"]).or_else(|| profile.family_name.clone())
+                    }
                     "username" => sign_in_name::user_name(state, org_id, user.user_id)
                         .await?
                         .or_else(|| user.email.clone()),
+                    "id" => Some(user.user_id.to_string()),
+                    "fullName" | "displayName" => {
+                        profile.name.clone().or_else(|| user.display_name.clone())
+                    }
                     _ => None,
                 };
                 value.into_iter().collect()
             }
             "saml-user-attribute-mapper" => {
                 let key = cfg("user.attribute").unwrap_or("");
+                split_per_value = cfg("single").is_some_and(|v| v.eq_ignore_ascii_case("false"));
                 if loaded_attrs.is_none() {
                     let attrs = match &state.storage.keycloak {
                         Some(kc) => kc
@@ -579,19 +701,18 @@ async fn mapped_saml_attributes(
                     };
                     loaded_attrs = Some(attrs);
                 }
-                loaded_attrs
-                    .as_ref()
-                    .and_then(|m| m.get(key))
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default()
+                match loaded_attrs.as_ref().and_then(|m| m.get(key)) {
+                    Some(serde_json::Value::Array(arr)) => arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect(),
+                    Some(serde_json::Value::String(s)) if !s.is_empty() => vec![s.clone()],
+                    _ => Vec::new(),
+                }
             }
             "saml-group-membership-mapper" => {
                 let full_path = cfg("full.path").is_none_or(|v| v != "false");
+                split_per_value = cfg("single").is_some_and(|v| v.eq_ignore_ascii_case("false"));
                 if loaded_groups.is_none() {
                     let paths = match &state.storage.keycloak {
                         Some(kc) => kc
@@ -613,26 +734,35 @@ async fn mapped_saml_attributes(
                 }
             }
             "saml-role-list-mapper" => {
+                let single = cfg("single").is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                split_per_value = !single;
                 if loaded_roles.is_none() {
-                    loaded_roles = Some(self::roles(state, org_id, user.user_id).await?);
+                    loaded_roles =
+                        Some(effective_roles(state, org_id, user.user_id, mappers).await?);
                 }
-                loaded_roles
-                    .as_ref()
-                    .expect("loaded above")
-                    .iter()
-                    .flat_map(|a| a.values.iter().cloned())
-                    .collect()
+                loaded_roles.as_ref().expect("loaded above").clone()
             }
             _ => Vec::new(),
         };
 
         if !values.is_empty() {
-            out.push(SamlAttribute {
-                name: attr_name,
-                name_format,
-                friendly_name,
-                values,
-            });
+            if split_per_value {
+                for value in values {
+                    out.push(SamlAttribute {
+                        name: attr_name.clone(),
+                        name_format: name_format.clone(),
+                        friendly_name: friendly_name.clone(),
+                        values: vec![value],
+                    });
+                }
+            } else {
+                out.push(SamlAttribute {
+                    name: attr_name,
+                    name_format,
+                    friendly_name,
+                    values,
+                });
+            }
         }
     }
     Ok(out)
