@@ -6264,7 +6264,7 @@
         "tags": [
           "oauth"
         ],
-        "summary": "First broker login: atomically consume an `IdpVerifyAccountLink` action\ntoken, link the external identity (replacing any prior link when confirmed),\nand establish the federated session.",
+        "summary": "First broker login: atomically consume an `IdpVerifyAccountLink` action\ntoken, link the external identity (replacing any prior link when confirmed),\nand resume the matching browser interaction (or render a standalone\nconfirmation without minting a session).",
         "operationId": "verify_link_submit",
         "requestBody": {
           "description": "token, optional confirm_override",
@@ -6279,7 +6279,7 @@
         },
         "responses": {
           "200": {
-            "description": "Account linked and federated session established",
+            "description": "Account linked (no standalone session issued)",
             "content": {
               "text/html": {
                 "schema": {

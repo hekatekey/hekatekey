@@ -140,9 +140,9 @@ pub fn validate_entry(key: &str, value: &str) -> Result<(), String> {
     if value.len() > max_len {
         return Err(format!("{key}: template must be at most {max_len} bytes"));
     }
-    if part == EmailTemplatePart::Subject && value.chars().any(char::is_control) {
+    if part == EmailTemplatePart::Subject && value.chars().any(is_subject_forbidden_char) {
         return Err(format!(
-            "{key}: subject template must not contain control characters"
+            "{key}: subject template must not contain control or line-break characters"
         ));
     }
     template_language::check_inline(value).map_err(|e| format!("{key}: {e}"))?;
@@ -377,12 +377,15 @@ fn render_part(
     template_language::render(&template, context, max_bytes)
 }
 
+fn is_subject_forbidden_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}')
+}
+
 fn sanitize_subject(raw: &str) -> String {
-    raw.split(|c: char| c.is_control())
+    raw.split(is_subject_forbidden_char)
+        .flat_map(str::split_whitespace)
         .collect::<Vec<_>>()
         .join(" ")
-        .trim()
-        .to_string()
 }
 
 fn wrap_html_if_fragment(rendered: &str, look: &Look, subject: &str) -> String {
@@ -636,5 +639,23 @@ mod tests {
             .get(EmailTemplateKind::EmailVerificationWithCode)
             .unwrap();
         assert_eq!(ov_fr.subject.as_deref(), Some("PT subject"));
+    }
+
+    #[test]
+    fn sanitize_subject_strips_crlf_and_unicode_line_breaks() {
+        assert_eq!(
+            sanitize_subject("Hello\r\nBcc: attacker@evil.test\nSubject: Spoofed\u{2028}Line"),
+            "Hello Bcc: attacker@evil.test Subject: Spoofed Line"
+        );
+        assert!(validate_entry(
+            "emailTemplate.executeActions.subject",
+            "Reset\r\nBcc: evil@test"
+        )
+        .is_err());
+        assert!(validate_entry(
+            "emailTemplate.executeActions.subject",
+            "Reset\u{2028}Bcc: evil@test"
+        )
+        .is_err());
     }
 }

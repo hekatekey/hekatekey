@@ -1985,7 +1985,8 @@ pub async fn verify_link_page(
 
 /// First broker login: atomically consume an `IdpVerifyAccountLink` action
 /// token, link the external identity (replacing any prior link when confirmed),
-/// and establish the federated session.
+/// and resume the matching browser interaction (or render a standalone
+/// confirmation without minting a session).
 #[utoipa::path(
     post,
     path = "/login/broker-verify-link",
@@ -1995,7 +1996,7 @@ pub async fn verify_link_page(
                  description = "token, optional confirm_override"),
     responses(
         (status = 303, description = "Resumes the active OAuth interaction with the linked federated session"),
-        (status = 200, description = "Account linked and federated session established", content_type = "text/html", body = String),
+        (status = 200, description = "Account linked (no standalone session issued)", content_type = "text/html", body = String),
         (status = 400, description = "Invalid, expired, replayed, or unconfirmed override token", content_type = "text/html", body = String)
     )
 )]
@@ -2196,68 +2197,11 @@ pub async fn verify_link_submit(
     }
 
     // Standalone confirmation (no active matching browser interaction):
-    // establish a federated session directly when eligible and render success.
-    let mut cookies = Vec::new();
-    if let Ok(Some(ev)) = Evidence::since(&state, claims.user_id, began_at).await {
-        let by_provider = ev.by_provider(org_id, provider.id, Protocol::Oidc);
-        if let Ok(Some(held)) = by_provider
-            .check(&state, claims.user_id, Some(org_id))
-            .await
-        {
-            let signed_in = SignedIn {
-                auth_time: Utc::now(),
-                amr: vec![AMR_FEDERATED.to_string()],
-                remember_me: false,
-                proof: held,
-            };
-            if let Ok(Some(session)) = account::start_session(
-                &state,
-                &client_ctx,
-                org_id,
-                claims.user_id,
-                &signed_in,
-                None,
-            )
-            .await
-            {
-                let _ = state
-                    .provider
-                    .oidc
-                    .set_session_authentication(
-                        session.session_id,
-                        signed_in.auth_time,
-                        &signed_in.amr,
-                    )
-                    .await;
-                login_hardening::record(
-                    &state,
-                    client_ctx
-                        .event(AuditEventType::BrokerLoginSucceeded)
-                        .org(org_id)
-                        .actor_user(claims.user_id)
-                        .metadata(json!({
-                            "providerId": provider.id,
-                            "alias": provider.alias,
-                            "issuer": provider.issuer_url,
-                            "resolution": "confirmed_link_email_standalone",
-                        })),
-                )
-                .await;
-                crate::ssf::events::session_established(
-                    &state,
-                    claims.user_id,
-                    org_id,
-                    session.session_id,
-                    None,
-                )
-                .await;
-                cookies.push(session.cookie);
-            }
-        }
-    }
-
+    // never mint a standalone session cookie here so pending required actions,
+    // MFA, and post-login IdP mappers cannot be bypassed. The user signs in
+    // normally through the realm/IdP flow with the newly created link.
     let locale = render::locale_for(&headers, &[], None);
-    let response = render::render_page(
+    render::render_page(
         &state,
         Some(org_id),
         locale,
@@ -2274,6 +2218,5 @@ pub async fn verify_link_submit(
         }),
         StatusCode::OK,
     )
-    .await;
-    interaction::with_cookies(response, cookies)
+    .await
 }

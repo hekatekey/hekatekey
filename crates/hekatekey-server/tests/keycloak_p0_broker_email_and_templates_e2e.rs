@@ -26,9 +26,10 @@ use hekatekey_server::testing::oidc::{query_params, Authorize, Browser, Landing,
 use hekatekey_server::testing::realm::{world_mailing, world_on, World, REDIRECT};
 use hekatekey_server::testing::scim::{bearer, send, Resp};
 use hekatekey_server::testing::tls::{Route, TestHttps};
-use hekatekey_server::testing::{database, spawn_with_routes};
+use hekatekey_server::testing::{database, spawn_with_routes, Stored as _};
 use reqwest::Method;
 use serde_json::{json, Value};
+use uuid::Uuid;
 
 const SECRET: &str = "broker-email-link-secret-99";
 
@@ -1293,6 +1294,169 @@ async fn custom_per_realm_email_templates_escape_xss_and_fall_back_cleanly() {
         !default_mail.subject.starts_with("[CUSTOM-ACTIONS]"),
         "expected fallback to built-in template, got: {}",
         default_mail.subject
+    );
+
+    env.done().await;
+}
+
+// ── 6. Standalone verify-link: no session minted, required actions enforced ──
+
+#[tokio::test(flavor = "multi_thread")]
+async fn standalone_broker_verify_link_mints_no_session_and_enforces_required_actions() {
+    let Some(env) = BrokerMailEnv::new("kc_p0_broker_standalone", json!({})).await else {
+        return;
+    };
+
+    // Existing verified member with a pending required action (`UPDATE_PROFILE`).
+    let user_resp = env
+        .world
+        .admin(
+            Method::POST,
+            "/users",
+            json!({
+                "username": "standalone",
+                "email": "standalone@acme.test",
+                "emailVerified": true,
+                "enabled": true,
+                "requiredActions": ["UPDATE_PROFILE"]
+            }),
+        )
+        .await;
+    assert_eq!(user_resp.status, 201, "{}", user_resp.text);
+    let user_id = user_resp
+        .header("location")
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_string();
+    let user_uuid: Uuid = user_id.parse().unwrap();
+
+    env.create_idp(
+        "standalone-idp",
+        "Standalone IdP",
+        json!({ "trustEmail": false }),
+    )
+    .await;
+
+    // 1. Browser A initiates broker login and requests the email confirmation token.
+    let browser_a = Browser::new(&env.world.app);
+    let cb = env
+        .broker_callback_for(
+            &browser_a,
+            "standalone-idp",
+            json!({
+                "sub": "ext-standalone-1",
+                "email": "standalone@acme.test",
+                "email_verified": false
+            }),
+        )
+        .await;
+    assert_eq!(cb.status, 303, "{}", cb.body);
+    let confirm_page = browser_a.get(&cb.location().unwrap()).await;
+    let send_resp = browser_a
+        .post_form(
+            "/realms/acme/login/broker-confirm-link",
+            &[
+                (
+                    "interaction".into(),
+                    input_val(&confirm_page, "interaction"),
+                ),
+                ("csrf".into(), input_val(&confirm_page, "csrf")),
+                ("method".into(), "email".into()),
+            ],
+        )
+        .await;
+    assert_eq!(send_resp.status, 303, "{}", send_resp.body);
+
+    let mail = env.take_last_mail();
+    let token = extract_link_token(&mail, "/login/broker-verify-link");
+
+    // 2. Separate Browser B (no matching interaction cookie -> standalone mode)
+    //    confirms the email link.
+    let browser_b = Browser::new(&env.world.app);
+    let verify_get = browser_b
+        .get(&format!(
+            "/realms/acme/login/broker-verify-link?token={token}"
+        ))
+        .await;
+    assert_eq!(verify_get.status, 200, "{}", verify_get.body);
+    assert!(verify_get.has("#broker-verify-link-heading"));
+
+    let verify_post = browser_b
+        .post_form(
+            "/realms/acme/login/broker-verify-link",
+            &[("token".into(), token.clone())],
+        )
+        .await;
+    assert_eq!(verify_post.status, 200, "{}", verify_post.body);
+    assert!(
+        verify_post.has("#broker-verify-link-success"),
+        "expected standalone link confirmation page: {}",
+        verify_post.body
+    );
+    assert!(
+        verify_post.headers.get_all("set-cookie").iter().count() == 0,
+        "standalone verify-link must never mint a session cookie: {:?}",
+        verify_post.headers
+    );
+
+    // Zero active sessions in storage for the user after standalone linking.
+    let active_sessions = env
+        .world
+        .db
+        .storage()
+        .sessions
+        .list_active_sessions_for_user(user_uuid)
+        .await
+        .unwrap();
+    assert!(
+        active_sessions.is_empty(),
+        "standalone verify-link must not create a session in storage"
+    );
+
+    // Federated identity link IS persisted.
+    let links = env
+        .world
+        .admin(
+            Method::GET,
+            &format!("/users/{user_id}/federated-identity"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(links.status, 200);
+    let links = links.body.as_array().unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0]["identityProvider"], "standalone-idp");
+    assert_eq!(links[0]["userId"], "ext-standalone-1");
+
+    // 3. Subsequent sign-in through the linked IdP enforces pending `UPDATE_PROFILE`
+    //    before issuing any authorization code.
+    let next_cb = env
+        .broker_callback_for(
+            &browser_b,
+            "standalone-idp",
+            json!({
+                "sub": "ext-standalone-1",
+                "email": "standalone@acme.test",
+                "email_verified": true
+            }),
+        )
+        .await;
+    assert_eq!(next_cb.status, 303, "{}", next_cb.body);
+    let next_loc = next_cb.location().unwrap();
+    assert!(
+        next_loc.contains("/login/action?interaction="),
+        "expected pending required action enforcement after standalone link, got: {next_loc}"
+    );
+    let action_page = browser_b.get(&next_loc).await;
+    assert_eq!(
+        action_page
+            .attr("input[name=execution]", "value")
+            .as_deref(),
+        Some("UPDATE_PROFILE"),
+        "{}",
+        action_page.body
     );
 
     env.done().await;
