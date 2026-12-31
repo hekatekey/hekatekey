@@ -392,10 +392,7 @@ pub(super) async fn needs_fresh_login(
         return Ok(true);
     }
     let wanted = request.claims_request().requested_subjects();
-    if !wanted.is_empty() && !wanted.contains(&subject) {
-        return Ok(true);
-    }
-    Ok(false)
+    Ok(!wanted.is_empty() && !wanted.contains(&subject))
 }
 
 /// Effective `acr.loa.map` for `client` in `org_id` (client overrides realm).
