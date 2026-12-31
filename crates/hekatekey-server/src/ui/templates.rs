@@ -88,6 +88,11 @@ pub const BUILT_IN: &[(&str, &str)] = &[
         "broker_confirm_link.html",
         include_str!("../../templates/broker_confirm_link.html"),
     ),
+    ("account.html", include_str!("../../templates/account.html")),
+    (
+        "account_login.html",
+        include_str!("../../templates/account_login.html"),
+    ),
     (
         "form_post.html",
         include_str!("../../templates/form_post.html"),
@@ -138,6 +143,10 @@ pub enum Page {
     BrokerReview,
     /// First broker login: confirm linking to an existing local account.
     BrokerConfirmLink,
+    /// Hosted Keycloak-compatible Account Console.
+    Account,
+    /// Direct sign-in form for the hosted Account Console.
+    AccountLogin,
 }
 
 impl Page {
@@ -175,6 +184,8 @@ impl Page {
             Page::UpdateEmail => "update_email.html",
             Page::BrokerReview => "broker_review.html",
             Page::BrokerConfirmLink => "broker_confirm_link.html",
+            Page::Account => "account.html",
+            Page::AccountLogin => "account_login.html",
         }
     }
 
@@ -199,6 +210,8 @@ impl Page {
             Page::UpdateEmail => "update_email",
             Page::BrokerReview => "broker_review",
             Page::BrokerConfirmLink => "broker_confirm_link",
+            Page::Account => "account",
+            Page::AccountLogin => "account_login",
         }
     }
 }
@@ -230,6 +243,8 @@ impl PageTemplates {
                 | Page::UpdateEmail
                 | Page::BrokerReview
                 | Page::BrokerConfirmLink
+                | Page::Account
+                | Page::AccountLogin
         );
         self.overridden.contains(page.template())
             || (extends_layout && self.overridden.contains("base.html"))
@@ -491,6 +506,50 @@ pub fn fixture_context(page: Page) -> Value {
                 "webauthn": null,
             },
         }),
+        Page::Account => json!({
+            "account": {
+                "tab": "personal-info",
+                "user_label": "ada@fixture.example",
+                "referrer": null,
+                "error": null,
+                "notice": null,
+                "urls": {
+                    "personal_info": "/realms/acme/account/personal-info",
+                    "signing_in": "/realms/acme/account/signing-in",
+                    "device_activity": "/realms/acme/account/device-activity",
+                    "linked_accounts": "/realms/acme/account/linked-accounts",
+                    "change_password": "/realms/acme/account/signing-in/password",
+                    "disable_totp": "/realms/acme/account/signing-in/totp/disable",
+                    "delete_passkey": "/realms/acme/account/signing-in/passkeys/delete",
+                    "sign_out_one": "/realms/acme/account/device-activity/sign-out",
+                    "sign_out_all": "/realms/acme/account/device-activity/sign-out-all",
+                    "unlink": "/realms/acme/account/linked-accounts/unlink",
+                    "logout": "/realms/acme/account/logout",
+                },
+                "profile": {
+                    "username": "ada",
+                    "username_editable": false,
+                    "email": "ada@fixture.example",
+                    "first_name": "Ada",
+                    "last_name": "Lovelace",
+                },
+                "credentials": {
+                    "has_password": true,
+                    "totp_enabled": false,
+                    "passkeys": [],
+                },
+                "sessions": [],
+                "linked_accounts": [],
+            },
+        }),
+        Page::AccountLogin => json!({
+            "form": {"error": null, "email": "ada@fixture.example"},
+            "account_login": {
+                "return_to": "/realms/acme/account",
+                "sign_in_with": "username_or_email",
+                "mfa_challenge_id": null,
+            },
+        }),
     };
     if let (Some(base), Some(extra)) = (context.as_object_mut(), extra.as_object()) {
         for (key, value) in extra {
@@ -535,6 +594,8 @@ pub fn contract(page: Page) -> &'static [&'static str] {
             "button#broker-review-submit",
         ],
         Page::BrokerConfirmLink => &["input[name=password]", "button#broker-confirm-link-submit"],
+        Page::Account => &["#nav-personal-info", "#personal-info-submit"],
+        Page::AccountLogin => &["#account-login-form", "button#account-login-submit"],
     }
 }
 

@@ -44,6 +44,7 @@
 //! are served under the realm prefix with their own paths.
 
 pub mod account;
+mod account_console;
 pub mod admin;
 mod broker_token;
 pub mod claims;

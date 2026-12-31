@@ -93,6 +93,11 @@ pub(crate) async fn handle(
     request: Request,
 ) -> Response {
     let (parts, body) = request.into_parts();
+    let has_auth = parts.headers.contains_key(header::AUTHORIZATION);
+    let path = tail.trim_end_matches('/');
+    if !has_auth && (path == "/content.json" || !wants_json(&parts.headers)) {
+        return super::account_console::handle(state, realm, tail, parts, body).await;
+    }
     if !wants_json(&parts.headers) {
         return error(StatusCode::NOT_FOUND, "no account console under the realm");
     }
@@ -849,23 +854,31 @@ async fn credentials(state: &HekatekeyState, user: &AccountUser) -> Result<Respo
 
 // ── sessions ─────────────────────────────────────────────────────────────
 
-async fn realm_sessions(
+pub(super) async fn realm_sessions_for(
     state: &HekatekeyState,
     realm: &Realm,
-    user: &AccountUser,
+    user_id: Uuid,
 ) -> Result<Vec<Session>, ApiError> {
     let mut sessions = state
         .sessions
-        .list_active_sessions_for_user(user.user_id)
+        .list_active_sessions_for_user(user_id)
         .await
         .map_err(|e| crate::internal_error("listing sessions", e))?;
     sessions.retain(|session| session.org_id == realm.org_id);
     crate::auth::active_sessions(state, sessions).await
 }
 
+async fn realm_sessions(
+    state: &HekatekeyState,
+    realm: &Realm,
+    user: &AccountUser,
+) -> Result<Vec<Session>, ApiError> {
+    realm_sessions_for(state, realm, user.user_id).await
+}
+
 /// The browser and system a `User-Agent` names, as the account console
 /// shows them (`DeviceActivityManager`'s `ua-parser` fields, coarsely).
-fn device_of(user_agent: Option<&str>) -> (String, String, bool) {
+pub(super) fn device_of(user_agent: Option<&str>) -> (String, String, bool) {
     let ua = user_agent.unwrap_or_default();
     let browser = ["Edg", "Firefox", "Chrome", "Safari"]
         .iter()
@@ -1051,12 +1064,12 @@ const MAX_LINKED_SEARCH_LEN: usize = 256;
 /// Largest page size returned by `GET /linked-accounts`.
 const MAX_LINKED_PAGE_SIZE: usize = 1000;
 
-struct AccountProvider {
-    id: Uuid,
-    alias: String,
-    display_name: String,
-    social: bool,
-    enabled: bool,
+pub(super) struct AccountProvider {
+    pub(super) id: Uuid,
+    pub(super) alias: String,
+    pub(super) display_name: String,
+    pub(super) social: bool,
+    pub(super) enabled: bool,
 }
 
 impl AccountProvider {
@@ -1095,7 +1108,7 @@ impl AccountProvider {
     }
 }
 
-async fn all_realm_providers(
+pub(super) async fn all_realm_providers(
     state: &HekatekeyState,
     org_id: Uuid,
 ) -> Result<Vec<AccountProvider>, ApiError> {
@@ -1116,7 +1129,7 @@ async fn all_realm_providers(
     Ok(out)
 }
 
-async fn user_federated_links(
+pub(super) async fn user_federated_links(
     state: &HekatekeyState,
     org_id: Uuid,
     user_id: Uuid,
@@ -1290,30 +1303,28 @@ async fn linked_accounts(
     Ok(Json(Value::Array(items)).into_response())
 }
 
-/// `DELETE /realms/{realm}/account/linked-accounts/{providerAlias}`
-/// (`LinkedAccountsResource.removeLinkedAccount`): unlinks the provider when
-/// another viable sign-in method remains (password, passkey, directory link, or
-/// another enabled linked provider), and cascades removal of stored broker
-/// tokens.
-async fn remove_linked_account(
+/// Outcome of attempting to unlink a federated identity provider.
+pub(super) enum UnlinkResult {
+    Removed,
+    Refused(&'static str),
+}
+
+pub(super) async fn unlink_provider(
     state: &HekatekeyState,
     realm: &Realm,
-    user: &AccountUser,
+    user_id: Uuid,
     client: ClientContext,
     raw_alias: &str,
-) -> Result<Response, ApiError> {
+) -> Result<UnlinkResult, ApiError> {
     let Some(alias) = decode_path_segment(raw_alias)
         .filter(|a| !a.trim().is_empty() && !a.contains('/') && !a.chars().any(char::is_control))
     else {
-        return Ok(error(
-            StatusCode::BAD_REQUEST,
-            "missingIdentityProviderMessage",
-        ));
+        return Ok(UnlinkResult::Refused("missingIdentityProviderMessage"));
     };
 
-    let record = member(state, realm.org_id, user.user_id).await?;
+    let record = member(state, realm.org_id, user_id).await?;
     if record.status != hekatekey_identity::role::MemberStatus::Active {
-        return Ok(error(StatusCode::BAD_REQUEST, "accountDisabledMessage"));
+        return Ok(UnlinkResult::Refused("accountDisabledMessage"));
     }
 
     let (provider_id, canonical_alias, protocol, is_saml) = if let Some(oidc) = state
@@ -1333,18 +1344,12 @@ async fn remove_linked_account(
     {
         (saml.id, saml.alias, "saml", true)
     } else {
-        return Ok(error(
-            StatusCode::BAD_REQUEST,
-            "identityProviderNotFoundMessage",
-        ));
+        return Ok(UnlinkResult::Refused("identityProviderNotFoundMessage"));
     };
 
-    let links = user_federated_links(state, realm.org_id, user.user_id).await?;
+    let links = user_federated_links(state, realm.org_id, user_id).await?;
     if !links.iter().any(|l| l.provider_id == provider_id) {
-        return Ok(error(
-            StatusCode::BAD_REQUEST,
-            "federatedIdentityNotActiveMessage",
-        ));
+        return Ok(UnlinkResult::Refused("federatedIdentityNotActiveMessage"));
     }
 
     // Refuse removing the last viable sign-in method so the user cannot lock
@@ -1361,7 +1366,7 @@ async fn remove_linked_account(
     let has_password = if !has_other_enabled_link {
         state
             .keycloak()
-            .credential_dates(user.user_id)
+            .credential_dates(user_id)
             .await
             .map_err(|e| crate::internal_error("checking user credentials", e))?
             .password
@@ -1373,7 +1378,7 @@ async fn remove_linked_account(
         !state
             .storage
             .webauthn
-            .list_credentials_for_account(user.user_id)
+            .list_credentials_for_account(user_id)
             .await
             .map_err(|e| crate::internal_error("checking user passkeys", e))?
             .is_empty()
@@ -1383,7 +1388,7 @@ async fn remove_linked_account(
     let has_directory = if !(has_other_enabled_link || has_password || has_passkey) {
         match &state.storage.directories {
             Some(store) => match store
-                .link_of(realm.org_id, user.user_id)
+                .link_of(realm.org_id, user_id)
                 .await
                 .map_err(|e| crate::internal_error("checking user directory link", e))?
             {
@@ -1405,8 +1410,7 @@ async fn remove_linked_account(
         false
     };
     if !(has_other_enabled_link || has_password || has_passkey || has_directory) {
-        return Ok(error(
-            StatusCode::BAD_REQUEST,
+        return Ok(UnlinkResult::Refused(
             "federatedIdentityRemovingLastProviderMessage",
         ));
     }
@@ -1417,14 +1421,11 @@ async fn remove_linked_account(
         state.storage.broker_identities.as_ref()
     };
     let removed = store
-        .unlink(realm.org_id, user.user_id, provider_id)
+        .unlink(realm.org_id, user_id, provider_id)
         .await
         .map_err(|e| crate::internal_error("removing a federated identity", e))?;
     if !removed {
-        return Ok(error(
-            StatusCode::BAD_REQUEST,
-            "federatedIdentityNotActiveMessage",
-        ));
+        return Ok(UnlinkResult::Refused("federatedIdentityNotActiveMessage"));
     }
 
     login_hardening::record(
@@ -1432,8 +1433,8 @@ async fn remove_linked_account(
         client
             .event(AuditEventType::ScimUserUpdated)
             .org(realm.org_id)
-            .actor_user(user.user_id)
-            .target_user(user.user_id)
+            .actor_user(user_id)
+            .target_user(user_id)
             .metadata(json!({
                 "federatedIdentity": "removed",
                 "selfService": true,
@@ -1444,7 +1445,25 @@ async fn remove_linked_account(
     )
     .await;
 
-    Ok(StatusCode::NO_CONTENT.into_response())
+    Ok(UnlinkResult::Removed)
+}
+
+/// `DELETE /realms/{realm}/account/linked-accounts/{providerAlias}`
+/// (`LinkedAccountsResource.removeLinkedAccount`): unlinks the provider when
+/// another viable sign-in method remains (password, passkey, directory link, or
+/// another enabled linked provider), and cascades removal of stored broker
+/// tokens.
+async fn remove_linked_account(
+    state: &HekatekeyState,
+    realm: &Realm,
+    user: &AccountUser,
+    client: ClientContext,
+    raw_alias: &str,
+) -> Result<Response, ApiError> {
+    match unlink_provider(state, realm, user.user_id, client, raw_alias).await? {
+        UnlinkResult::Removed => Ok(StatusCode::NO_CONTENT.into_response()),
+        UnlinkResult::Refused(msg) => Ok(error(StatusCode::BAD_REQUEST, msg)),
+    }
 }
 
 #[cfg(test)]
