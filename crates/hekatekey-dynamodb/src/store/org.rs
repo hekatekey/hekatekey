@@ -71,7 +71,7 @@ pub(super) fn normalized(email: &str) -> String {
     email.to_lowercase()
 }
 
-fn email_sentinel<'a>(normalized: &'a [&'a str]) -> Unique<'a> {
+pub(super) fn email_sentinel<'a>(normalized: &'a [&'a str]) -> Unique<'a> {
     Unique {
         kind: "EMAIL",
         value: normalized,
@@ -195,6 +195,20 @@ pub(crate) fn create_member(
     role: Role,
     status: MemberStatus,
 ) -> Result<(Membership, usize), Error> {
+    create_member_with_suspension(table, tx, org_id, user_id, role, status, None)
+}
+
+/// Add a member, optionally already suspended from creation (atomic initial
+/// suspension for SCIM `active: false`).
+pub(crate) fn create_member_with_suspension(
+    table: &Table,
+    tx: &mut Tx,
+    org_id: Uuid,
+    user_id: Uuid,
+    role: Role,
+    status: MemberStatus,
+    suspended_at: Option<DateTime<Utc>>,
+) -> Result<(Membership, usize), Error> {
     if role == Role::SuperAdmin {
         return Err(Error::bad_request(
             "SuperAdmin cannot be persisted as an organization member",
@@ -208,7 +222,8 @@ pub(crate) fn create_member(
         .with("member_role", role.as_str())
         .with("member_status", status.as_str())
         .with("invited_at", at)
-        .with_opt("joined_at", joined_at);
+        .with_opt("joined_at", joined_at)
+        .with_opt("suspended_at", suspended_at);
     let membership = membership_from(&item)?;
     let put = tx.put(table, item, Some(Expr::absent()));
     let pointer = Item::new(user_org_key(user_id, org_id), "user_org").with("org_id", org_id);
@@ -226,7 +241,7 @@ pub(crate) fn tie_to_member(table: &Table, tx: &mut Tx, org_id: Uuid, user_id: U
 
 /// The items that end with a membership, each next to its reverse, and what
 /// has to hold to delete it.
-async fn tied_to_member(
+pub(super) async fn tied_to_member(
     table: &Table,
     org_id: Uuid,
     user_id: Uuid,
@@ -449,13 +464,33 @@ impl OrganizationStore for DynamoOrganizationStore {
                 return Err(one_organization_only());
             }
             let (old, new) = (user.email.as_deref().map(normalized), email.map(normalized));
-            let update = Expr::new(match (email, display_name) {
-                (Some(_), Some(_)) => "SET email = :email, display_name = :name, v = v + :one",
-                (Some(_), None) => "SET email = :email, v = v + :one REMOVE display_name",
-                (None, Some(_)) => "SET display_name = :name, v = v + :one REMOVE email",
-                (None, None) => "SET v = v + :one REMOVE email, display_name",
-            })
-            .value(":one", 1);
+            let email_changed = old != new;
+            let update_expr = match (email, display_name, email_changed) {
+                (Some(_), Some(_), true) => {
+                    "SET email = :email, display_name = :name, email_verified = :unverified, v = v + :one"
+                }
+                (Some(_), Some(_), false) => {
+                    "SET email = :email, display_name = :name, v = v + :one"
+                }
+                (Some(_), None, true) => {
+                    "SET email = :email, email_verified = :unverified, v = v + :one REMOVE display_name"
+                }
+                (Some(_), None, false) => "SET email = :email, v = v + :one REMOVE display_name",
+                (None, Some(_), true) => {
+                    "SET display_name = :name, email_verified = :unverified, v = v + :one REMOVE email"
+                }
+                (None, Some(_), false) => "SET display_name = :name, v = v + :one REMOVE email",
+                (None, None, true) => {
+                    "SET email_verified = :unverified, v = v + :one REMOVE email, display_name"
+                }
+                (None, None, false) => "SET v = v + :one REMOVE email, display_name",
+            };
+            let update = Expr::new(update_expr).value(":one", 1);
+            let update = if email_changed {
+                update.value(":unverified", false)
+            } else {
+                update
+            };
             let update = match email {
                 Some(email) => update.value(":email", email),
                 None => update,
@@ -467,7 +502,7 @@ impl OrganizationStore for DynamoOrganizationStore {
             let unchanged = Expr::at_revision(current.revision()?);
             let put = tx.update(&self.table, user_key(user_id), update, Some(unchanged));
             let mut claim = None;
-            if old != new {
+            if email_changed {
                 super::password_reset::end_latest(&self.table, &mut tx, user_id).await?;
                 let owner = user_id.to_string();
                 if let Some(old) = &old {
