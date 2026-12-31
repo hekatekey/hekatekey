@@ -849,6 +849,55 @@ async fn organization_identity_first_alias_auto_redirect_and_requires_membership
         "refused non-member must not be JIT-provisioned"
     );
 
+    // Direct / non-interactive broker login (without an OAuth interaction) MUST
+    // ALSO reject non-members with 403 BEFORE account::resolve (zero JIT creation).
+    let direct_browser = Browser::new(&world.app);
+    let direct_start = direct_browser
+        .get(&world.app.url("/realms/acme/broker/idp-first/login"))
+        .await;
+    assert_eq!(direct_start.status, 303, "{}", direct_start.body);
+    let direct_up = direct_start.location().unwrap();
+    let direct_asked: HashMap<String, String> = query_params(&direct_up).into_iter().collect();
+    let direct_id_token = key
+        .sign(
+            &json!({ "kid": "k1" }),
+            &json!({
+                "iss": up.url(""),
+                "aud": "org-client",
+                "sub": "sub-direct-unknown",
+                "email": "direct-unknown@members.example.test",
+                "email_verified": true,
+                "nonce": direct_asked["nonce"],
+                "iat": now(),
+                "exp": now() + 300,
+            }),
+        )
+        .unwrap();
+    up.set(
+        "/token",
+        Route::json(&json!({ "access_token": "at", "id_token": direct_id_token })),
+    );
+    let direct_cb = format!(
+        "{}?code=auth-code&state={}",
+        direct_asked["redirect_uri"], direct_asked["state"]
+    );
+    let direct_resp = direct_browser.get(&direct_cb).await;
+    assert_eq!(direct_resp.status, 403, "{}", direct_resp.body);
+    assert_eq!(direct_resp.body, outsider_resp.body);
+    let direct_lookup = world
+        .admin(
+            Method::GET,
+            "/users?email=direct-unknown@members.example.test&exact=true",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(direct_lookup.status, 200, "{}", direct_lookup.text);
+    assert_eq!(
+        direct_lookup.body,
+        json!([]),
+        "direct non-interactive refusal must not JIT-provision any user"
+    );
+
     world.done().await;
 }
 
