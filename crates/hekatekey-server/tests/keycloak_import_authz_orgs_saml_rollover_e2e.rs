@@ -669,6 +669,155 @@ async fn realm_import_imports_authz_settings_organizations_and_federated_identit
     .await;
     assert_eq!(denied.status, 403, "{}", denied.text);
 
+    // Limited realm-admin (`Access::Limited`, `covers_all`) cannot import organizations
+    // via partialImport and does not receive organizations in partial-export.
+    let denied_org_import = admin_req(
+        &world,
+        &bot_api,
+        Method::POST,
+        "/studio/partialImport",
+        &json!({
+            "organizations": [{
+                "name": "Sneaky Org",
+                "alias": "sneaky-org",
+                "domains": [{ "name": "sneaky.test", "verified": true }]
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(denied_org_import.status, 403, "{}", denied_org_import.text);
+
+    let limited_export = admin_req(
+        &world,
+        &bot_api,
+        Method::POST,
+        "/studio/partial-export",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(limited_export.status, 200, "{}", limited_export.text);
+    assert!(
+        limited_export.body.get("organizations").is_none(),
+        "limited admin must not receive organizations in partial-export: {}",
+        limited_export.text
+    );
+
+    // Limited realm-admin cannot alter trust/identity-mapping fields or re-enable a
+    // disabled SAML provider via PUT /identity-provider/instances/{alias}.
+    let corp_get = admin_req(
+        &world,
+        &api,
+        Method::GET,
+        "/studio/identity-provider/instances/corp",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(corp_get.status, 200, "{}", corp_get.text);
+    let base_corp = corp_get.body;
+
+    // 1. Changing principalType / principalAttribute -> 403.
+    let mut bad_principal = base_corp.clone();
+    bad_principal["config"]["principalType"] = json!("ATTRIBUTE");
+    bad_principal["config"]["principalAttribute"] = json!("uid");
+    let r = admin_req(
+        &world,
+        &bot_api,
+        Method::PUT,
+        "/studio/identity-provider/instances/corp",
+        &bad_principal,
+    )
+    .await;
+    assert_eq!(
+        r.status, 403,
+        "principalType change must require vouching: {}",
+        r.text
+    );
+
+    // 2. Changing nameIDPolicyFormat -> 403.
+    let mut bad_nameid = base_corp.clone();
+    bad_nameid["config"]["nameIDPolicyFormat"] =
+        json!("urn:oasis:names:tc:SAML:2.0:nameid-format:persistent");
+    let r = admin_req(
+        &world,
+        &bot_api,
+        Method::PUT,
+        "/studio/identity-provider/instances/corp",
+        &bad_nameid,
+    )
+    .await;
+    assert_eq!(
+        r.status, 403,
+        "nameIDPolicyFormat change must require vouching: {}",
+        r.text
+    );
+
+    // 3. Changing syncMode -> 403.
+    let mut bad_sync = base_corp.clone();
+    bad_sync["config"]["syncMode"] = json!("FORCE");
+    let r = admin_req(
+        &world,
+        &bot_api,
+        Method::PUT,
+        "/studio/identity-provider/instances/corp",
+        &bad_sync,
+    )
+    .await;
+    assert_eq!(
+        r.status, 403,
+        "syncMode change must require vouching: {}",
+        r.text
+    );
+
+    // 4. Disabling an enabled SAML provider without changing trust/mapping is allowed.
+    let mut disable_corp = base_corp.clone();
+    disable_corp["enabled"] = json!(false);
+    let r = admin_req(
+        &world,
+        &bot_api,
+        Method::PUT,
+        "/studio/identity-provider/instances/corp",
+        &disable_corp,
+    )
+    .await;
+    assert_eq!(
+        r.status, 204,
+        "disabling SAML provider should succeed: {}",
+        r.text
+    );
+
+    // 5. Re-enabling a disabled SAML provider (explicit enabled=true or omitted) -> 403.
+    let mut reenable_explicit = base_corp.clone();
+    reenable_explicit["enabled"] = json!(true);
+    let r = admin_req(
+        &world,
+        &bot_api,
+        Method::PUT,
+        "/studio/identity-provider/instances/corp",
+        &reenable_explicit,
+    )
+    .await;
+    assert_eq!(
+        r.status, 403,
+        "re-enabling SAML provider must require vouching: {}",
+        r.text
+    );
+
+    let mut reenable_omitted = base_corp.clone();
+    reenable_omitted.as_object_mut().unwrap().remove("enabled");
+    let r = admin_req(
+        &world,
+        &bot_api,
+        Method::PUT,
+        "/studio/identity-provider/instances/corp",
+        &reenable_omitted,
+    )
+    .await;
+    assert_eq!(
+        r.status, 403,
+        "omitting enabled on disabled SAML provider must require vouching: {}",
+        r.text
+    );
+
     world.done().await;
 }
 

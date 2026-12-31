@@ -16,6 +16,10 @@ const MAX_MEMBERS: usize = 10_000;
 const MAX_DOMAINS: usize = 100;
 const MAX_NAME: usize = 255;
 const MAX_TEXT: usize = 4_000;
+const MAX_ATTR_KEYS: usize = 100;
+const MAX_ATTR_VALUES: usize = 100;
+const MAX_ATTR_KEY_LEN: usize = MAX_NAME;
+const MAX_ATTR_VALUE_LEN: usize = MAX_TEXT;
 
 const KNOWN: [&str; 10] = [
     "id",
@@ -271,18 +275,42 @@ impl Reader<'_> {
                 .invalid(subject, "attributes must be an object");
             return BTreeMap::new();
         };
+        if map.len() > MAX_ATTR_KEYS {
+            self.refused.invalid(subject, "too many attributes");
+            return BTreeMap::new();
+        }
         let mut out = BTreeMap::new();
         for (key, item) in map {
+            if key.is_empty() || key.len() > MAX_ATTR_KEY_LEN {
+                self.refused
+                    .invalid(subject, "attribute name is empty or too long");
+                continue;
+            }
             match item {
                 Value::String(text) => {
+                    if text.len() > MAX_ATTR_VALUE_LEN {
+                        self.refused.invalid(subject, "attribute value is too long");
+                        continue;
+                    }
                     out.insert(key.clone(), vec![text.clone()]);
                 }
                 Value::Array(items) => {
+                    if items.len() > MAX_ATTR_VALUES {
+                        self.refused.invalid(subject, "too many attribute values");
+                        continue;
+                    }
                     let mut values = Vec::with_capacity(items.len());
                     let mut ok = true;
                     for entry in items {
                         match entry.as_str() {
-                            Some(text) => values.push(text.to_string()),
+                            Some(text) if text.len() <= MAX_ATTR_VALUE_LEN => {
+                                values.push(text.to_string());
+                            }
+                            Some(_) => {
+                                self.refused.invalid(subject, "attribute value is too long");
+                                ok = false;
+                                break;
+                            }
                             None => {
                                 self.refused
                                     .invalid(subject, "attribute values must be strings");

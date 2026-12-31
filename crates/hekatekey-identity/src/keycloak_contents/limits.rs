@@ -73,7 +73,8 @@ impl Count {
         for org in each("organizations") {
             count.links += list(org, "domains").len()
                 + list(org, "members").len()
-                + list(org, "identityProviders").len();
+                + list(org, "identityProviders").len()
+                + names(org, "attributes");
         }
         for scope in each("clientScopes") {
             count.links += list(scope, "protocolMappers").len();

@@ -25,6 +25,7 @@ use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::broker::{
     IdentityProvider, NewIdentityProvider, ProviderPreset, UpdateIdentityProvider,
 };
+use hekatekey_identity::idp_mapper::SyncMode;
 use hekatekey_identity::keycloak_contents::{unmapped, Unmapped};
 use hekatekey_identity::keycloak_representation::identity_provider::{read, representation};
 use hekatekey_identity::keycloak_representation::{string, switch};
@@ -131,6 +132,11 @@ fn saml_input(alias: &str, body: &Map<String, Value>) -> KcResult<saml::Provider
     // Keycloak keeps the attribute of a provider that went back to SUBJECT.
     let principal_attribute = cfg_str(config, "principalAttribute")
         .filter(|_| principal_type != SamlPrincipalType::Subject);
+    let sync_mode = match cfg_str(config, "syncMode") {
+        None => SyncMode::Import,
+        Some(raw) => SyncMode::parse(&raw)
+            .ok_or_else(|| KcError::bad_request("config.syncMode: IMPORT, FORCE or LEGACY"))?,
+    };
     Ok(saml::ProviderInput {
         display_name: string(body, "displayName")
             .filter(|name| !name.trim().is_empty())
@@ -151,6 +157,7 @@ fn saml_input(alias: &str, body: &Map<String, Value>) -> KcResult<saml::Provider
         principal_attribute,
         metadata_url,
         metadata_certificate_pem: None,
+        sync_mode,
     })
 }
 
@@ -164,6 +171,7 @@ fn saml_representation(p: &SamlIdentityProvider) -> Value {
         "nameIDPolicyFormat": p.name_id_format,
         "wantAssertionsSigned": p.want_assertions_signed.to_string(),
         "validateSignature": "true",
+        "syncMode": p.settings.sync_mode.as_str(),
     });
     let (kind, attribute) = match &p.settings.principal {
         SamlPrincipal::Subject => ("SUBJECT", None),
@@ -672,12 +680,29 @@ async fn update_saml(
         .and_then(|m| m.certificate_pem.clone());
 
     let existing_metadata_url = existing.settings.metadata.as_ref().map(|m| m.url.as_str());
+    let (existing_principal_type, existing_principal_attribute) = match &existing.settings.principal
+    {
+        SamlPrincipal::Subject => (SamlPrincipalType::Subject, None),
+        SamlPrincipal::Attribute(attr) => (SamlPrincipalType::Attribute, Some(attr.as_str())),
+        SamlPrincipal::FriendlyAttribute(attr) => {
+            (SamlPrincipalType::FriendlyAttribute, Some(attr.as_str()))
+        }
+    };
+    let requested_name_id_format = input
+        .name_id_format
+        .as_deref()
+        .unwrap_or(hekatekey_identity::saml::NAMEID_FORMAT_EMAIL);
     let trust_changed = input.entity_id.as_deref() != Some(existing.entity_id.as_str())
         || input.sso_url.as_deref() != Some(existing.sso_url.as_str())
         || input.x509_certs_pem.as_deref() != Some(existing.x509_certs_pem.as_slice())
         || input.metadata_url.as_deref() != existing_metadata_url
         || input.want_assertions_signed != existing.want_assertions_signed
-        || input.jit_provisioning != existing.jit_provisioning;
+        || input.jit_provisioning != existing.jit_provisioning
+        || (input.enabled && !existing.enabled)
+        || requested_name_id_format != existing.name_id_format
+        || (input.principal_type, input.principal_attribute.as_deref())
+            != (existing_principal_type, existing_principal_attribute)
+        || input.sync_mode != existing.settings.sync_mode;
     if trust_changed {
         admin.check_vouching()?;
     }
@@ -791,6 +816,7 @@ pub(super) async fn delete(
             .store
             .delete_provider(realm.org_id, provider.id)
             .await?;
+        super::idp_mappers::purge_for_provider(&state, realm.org_id, &provider.alias).await?;
         let event = AuditEventType::SamlProviderDeleted;
         let told = json!({ "providerId": provider.id, "alias": provider.alias });
         admin.audit(&state, realm.org_id, event, None, told).await;
@@ -805,6 +831,7 @@ pub(super) async fn delete(
     if !deleted {
         return Err(KcError::not_found("Identity provider not found"));
     }
+    super::idp_mappers::purge_for_provider(&state, realm.org_id, &alias).await?;
 
     let mut event = client_ctx
         .event(AuditEventType::IdentityProviderDeleted)

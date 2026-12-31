@@ -603,4 +603,7 @@ pub struct OrganizationSettings {
     /// (default `true`; Keycloak's `resetPasswordAllowed`). An administrator
     /// may still send one.
     pub reset_password_allowed: Option<bool>,
+    /// Whether a member may change their own user name through self-service
+    /// profile endpoints (default `false`; Keycloak's `editUsernameAllowed`).
+    pub edit_username_allowed: Option<bool>,
 }

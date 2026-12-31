@@ -7,6 +7,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::idp_mapper::SyncMode;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::saml::metadata::parse_idp_metadata;
 use hekatekey_identity::saml::models::{
@@ -369,6 +370,7 @@ pub(crate) struct ProviderInput {
     pub principal_attribute: Option<String>,
     pub metadata_url: Option<String>,
     pub metadata_certificate_pem: Option<String>,
+    pub sync_mode: SyncMode,
 }
 
 fn given(value: Option<String>) -> Option<String> {
@@ -516,6 +518,7 @@ async fn prepare(
             group_mappings,
             metadata: source,
             principal,
+            sync_mode: input.sync_mode,
         },
         metadata_valid_until: valid_until,
         metadata_refresh_at: refresh_at,
@@ -667,6 +670,7 @@ pub async fn create_saml_provider(
         principal_attribute: body.principal_attribute,
         metadata_url: body.metadata_url,
         metadata_certificate_pem: body.metadata_certificate_pem,
+        sync_mode: SyncMode::Import,
     };
     let provider = new_provider(&state, user.org_id, &alias, input).await?;
     let created = state
@@ -824,6 +828,7 @@ pub async fn update_saml_provider(
         principal_attribute: body.principal_attribute,
         metadata_url: body.metadata_url,
         metadata_certificate_pem: body.metadata_certificate_pem,
+        sync_mode: existing.settings.sync_mode,
     };
     let fields = prepare(&state, user.org_id, input, Some(&existing)).await?;
     let updated = state

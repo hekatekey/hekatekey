@@ -11,6 +11,7 @@ use uuid::Uuid;
 use super::client_auth::{check_apple_key, ClientAuthMethod};
 use super::preset::ProviderPreset;
 use super::{validate_https_url, BrokerError};
+use crate::idp_mapper::SyncMode;
 use crate::jose::JwsAlgorithm;
 
 const MAX_SETTING_LEN: usize = 512;
@@ -92,6 +93,13 @@ pub struct ProviderSettings {
     /// Not shown on the sign-in page; `kc_idp_hint` still names it.
     #[serde(skip_serializing_if = "is_false")]
     pub hide_on_login: bool,
+    /// Synchronization mode for profile updates and IdP mappers (`IMPORT`, `FORCE`, `LEGACY`).
+    #[serde(default, skip_serializing_if = "is_default_sync_mode")]
+    pub sync_mode: SyncMode,
+}
+
+fn is_default_sync_mode(mode: &SyncMode) -> bool {
+    *mode == SyncMode::Import
 }
 
 fn is_false(value: &bool) -> bool {

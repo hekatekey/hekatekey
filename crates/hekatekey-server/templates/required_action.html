@@ -24,6 +24,12 @@
   </div>
   <label class="ws-check"><input type="checkbox" id="logout-sessions" name="logout-sessions" value="on" checked> {{ t["action.logout_sessions"] }}</label>
   {% elif action.alias == "UPDATE_PROFILE" %}
+  {% if profile.editUsernameAllowed %}
+  <div class="ws-field">
+    <label class="ws-label" for="username">{{ t["action.username"] }}</label>
+    <input class="ws-input" id="username" name="username" type="text" autocomplete="username" value="{{ profile.username }}" required>
+  </div>
+  {% endif %}
   <div class="ws-field">
     <label class="ws-label" for="email">{{ t["action.email"] }}</label>
     <input class="ws-input" id="email" name="email" type="email" autocomplete="email" value="{{ profile.email }}" required>

@@ -33,8 +33,9 @@ use uuid::Uuid;
 
 use super::clients::{actor, ClientIds};
 use super::{
-    clients, components, contents, groups, identity_providers, object, organizations, profile,
-    realms, roles, saml_clients, scopes, service_accounts, users, Admin, KcError, KcResult, Realm,
+    clients, components, contents, groups, identity_providers, idp_mappers, object, organizations,
+    profile, realms, roles, saml_clients, scopes, service_accounts, users, Admin, KcError,
+    KcResult, Realm,
 };
 use crate::settings::EffectiveSettings;
 use crate::ssf::events::LeavingMember;
@@ -59,7 +60,11 @@ pub(super) async fn import(
     let touches_providers = body
         .get("identityProviders")
         .and_then(Value::as_array)
-        .is_some_and(|providers| !providers.is_empty());
+        .is_some_and(|providers| !providers.is_empty())
+        || body
+            .get("identityProviderMappers")
+            .and_then(Value::as_array)
+            .is_some_and(|mappers| !mappers.is_empty());
     let touches_federated_links =
         body.get("users")
             .and_then(Value::as_array)
@@ -81,7 +86,11 @@ pub(super) async fn import(
                     || c.get("authorizationSettings").is_some_and(|v| !v.is_null())
             })
         });
-    if touches_providers || touches_federated_links || touches_authz {
+    let touches_organizations = body
+        .get("organizations")
+        .and_then(Value::as_array)
+        .is_some_and(|orgs| !orgs.is_empty());
+    if touches_providers || touches_federated_links || touches_authz || touches_organizations {
         admin.check_vouching()?;
     }
     if touches_federated_links {
@@ -100,7 +109,11 @@ pub(super) async fn import(
     let read = contents::partial_plan(&state, &admin, place, &settings, &body, &known).await?;
     if !read.0.identity_providers.is_empty()
         || !read.0.saml_identity_providers.is_empty()
+        || !read.0.identity_provider_mappers.is_empty()
         || !read.1.replaced.providers.is_empty()
+        || !read.1.replaced_mapper_ids.is_empty()
+        || !read.1.contents.organizations.is_empty()
+        || !read.1.replaced_organizations.is_empty()
         || read.0.clients.iter().any(|c| c.authorization.is_some())
         || read
             .0
@@ -184,6 +197,19 @@ async fn known(state: &HekatekeyState, realm: &Realm) -> KcResult<Known> {
         email: users::email(record),
     });
     let scopes = scopes::all(state, realm).await?.into_iter();
+    let provider_mappers = idp_mappers::all(state, realm.org_id)
+        .await?
+        .into_iter()
+        .filter_map(|mapper| {
+            let alias = mapper
+                .get("identityProviderAlias")?
+                .as_str()?
+                .to_lowercase();
+            let name = mapper.get("name")?.as_str()?.to_string();
+            let id = mapper.get("id")?.as_str()?.to_string();
+            Some(((alias, name), id))
+        })
+        .collect();
     Ok(Known {
         scopes: scopes.map(|scope| scope.name).collect(),
         clients,
@@ -192,6 +218,7 @@ async fn known(state: &HekatekeyState, realm: &Realm) -> KcResult<Known> {
         users: users.collect(),
         providers: identity_providers::by_alias(state, realm.org_id).await?,
         organizations: organizations::known(state, realm).await?,
+        provider_mappers,
     })
 }
 
@@ -222,6 +249,13 @@ async fn write(
         ..ImportRun::new(contents::totp_seeds(&state)?)
     };
     let mut summary = contents::write(&state, &settings, &plan, run).await?;
+    idp_mappers::apply_imported(
+        &state,
+        org_id,
+        &partial.replaced_mapper_ids,
+        &plan.identity_provider_mappers,
+    )
+    .await?;
 
     for client in &plan.clients {
         if client.authorization.is_some() {
@@ -308,6 +342,9 @@ async fn write(
 /// Keycloak.
 fn id_of(item: &Item, known: &Known, summary: &ImportSummary) -> Option<Uuid> {
     let written = |kind, name: String| summary.written.get(&(kind, name)).copied();
+    if item.resource == ResourceType::IdentityProviderMapper {
+        return item.existing;
+    }
     if let Some(client) = &item.client {
         return written(ResourceType::Client, client.clone())
             .or_else(|| known.clients.get(client).map(|client| client.id));
@@ -337,7 +374,7 @@ async fn tell(
         ResourceType::RealmRole | ResourceType::ClientRole => {
             (Event::RoleCreated, Event::RoleUpdated)
         }
-        ResourceType::IdentityProvider => (
+        ResourceType::IdentityProvider | ResourceType::IdentityProviderMapper => (
             Event::IdentityProviderCreated,
             Event::IdentityProviderUpdated,
         ),
@@ -363,6 +400,10 @@ async fn tell(
         ResourceType::IdentityProvider => {
             told["alias"] = json!(item.name);
             told["providerId"] = json!(id);
+        }
+        ResourceType::IdentityProviderMapper => {
+            told["alias"] = json!(item.client);
+            told["mapper"] = json!(item.name);
         }
         ResourceType::Group => told["groupId"] = json!(id),
         ResourceType::User => target = id,
@@ -430,6 +471,10 @@ pub(super) async fn export(
     out["keycloakVersion"] = json!(super::COMPATIBLE_VERSION);
     scopes::export(&state, &realm, &mut out).await?;
     out["identityProviders"] = json!(identity_providers::all(&state, realm.org_id).await?);
+    let mappers = idp_mappers::all(&state, realm.org_id).await?;
+    if !mappers.is_empty() {
+        out["identityProviderMappers"] = Value::Array(mappers);
+    }
     let mut components = components::export(&state, &realm).await?;
     components.extend(profile::export(&state, &realm).await?);
     out["components"] = Value::Object(components);
@@ -454,9 +499,11 @@ pub(super) async fn export(
     if with_clients {
         out["users"] = holders.service_accounts(&state, &realm, with_roles).await?;
     }
-    let exported_orgs = organizations::export(&state, &realm).await?;
-    if !exported_orgs.is_empty() {
-        out["organizations"] = json!(exported_orgs);
+    if admin.check_vouching().is_ok() {
+        let exported_orgs = organizations::export(&state, &realm).await?;
+        if !exported_orgs.is_empty() {
+            out["organizations"] = json!(exported_orgs);
+        }
     }
     Ok(Json(out))
 }

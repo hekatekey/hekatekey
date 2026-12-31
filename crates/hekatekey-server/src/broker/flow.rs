@@ -558,6 +558,21 @@ async fn complete(
         }
     };
     let user_id = resolved.user_id;
+    let first_login = resolved.how != "existing_link";
+    super::mappers::apply_oidc(
+        state,
+        client_ctx,
+        super::mappers::Context {
+            org_id,
+            provider_id: provider.id,
+            alias: &provider.alias,
+            sync_mode: provider.settings.sync_mode,
+            user_id,
+            first_login,
+        },
+        &verified,
+    )
+    .await?;
     // Before anything else that may end the sign-in: the account is new, and
     // gets the role, only once.
     if provider.settings.store_tokens {

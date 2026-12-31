@@ -100,6 +100,7 @@ fn every_collection_is_read_or_refused() {
         "defaultOptionalClientScopes",
         "groups",
         "identityProviders",
+        "identityProviderMappers",
         "organizations",
         "roles",
         "scopeMappings",
@@ -139,10 +140,6 @@ fn each_unsupported_part_is_named_without_its_value() {
             json!({ "identityProviders": [{ "alias": "up", "providerId": "oidc",
                 "firstBrokerLoginFlowAlias": "hidden" }] }),
             "a flow of its own",
-        ),
-        (
-            json!({ "identityProviderMappers": [{ "name": "hidden" }] }),
-            "identityProviderMappers",
         ),
         (json!({ "defaultGroups": ["/hidden"] }), "defaultGroups"),
         (
@@ -268,8 +265,7 @@ fn a_provider_has_what_its_route_reads_and_the_rest_is_told() {
     let up = "identityProviders up";
     let secret = format!("{up}: clientSecret (masked: set it again)");
     let pkce = format!("{up}: config.pkceEnabled");
-    let mode = format!("{up}: config.syncMode");
-    assert_eq!(told, [secret, pkce, mode]);
+    assert_eq!(told, [secret, pkce]);
 
     // What SAML has no place for, and what nobody knows the effect of.
     let saml = json!({ "alias": "corp", "providerId": "saml", "storeToken": true,
@@ -279,10 +275,9 @@ fn a_provider_has_what_its_route_reads_and_the_rest_is_told() {
         .unwrap();
     let corp = "identityProviders corp";
     let signature = format!("{corp}: config.validateSignature");
-    let mode = format!("{corp}: config.syncMode");
     let told = contents.left_out.told();
     let token = format!("{corp}: storeToken");
-    assert_eq!(told, [mode, signature, token]);
+    assert_eq!(told, [signature, token]);
     let refused = refused(
         json!({ "identityProviders": [{ "alias": "up", "providerId": "oidc",
         "config": { "clientId": "x", "somethingNew": "hidden" } }] }),
@@ -385,13 +380,15 @@ fn a_realm_that_asks_for_more_than_this_server_does_is_refused() {
         assert!(!format!("{refused:?}").contains("hidden"), "{refused:?}");
     }
     let told = read_body(json!({
-        "resetPasswordAllowed": false, "otpPolicyLookAheadWindow": 3, "otpPolicyPeriod": 60,
+        "resetPasswordAllowed": false, "editUsernameAllowed": true,
+        "otpPolicyLookAheadWindow": 3, "otpPolicyPeriod": 60,
         "webAuthnPolicyPasswordlessUserVerificationRequirement": "required",
         "sslRequired": "none", "attributes": { "acr.loa.map": "{\"gold\":2}" }
     }));
     let told = told.ok().unwrap().left_out;
+    assert!(!told.contains("resetPasswordAllowed"), "{told:?}");
+    assert!(!told.contains("editUsernameAllowed"), "{told:?}");
     for field in [
-        "resetPasswordAllowed",
         "otpPolicyLookAheadWindow",
         "otpPolicyPeriod",
         "sslRequired",
@@ -579,6 +576,7 @@ mod partial_import {
             }],
             providers: [("hub".to_string(), ID(11))].into(),
             organizations: Vec::new(),
+            provider_mappers: BTreeMap::new(),
         }
     }
 
@@ -724,8 +722,14 @@ mod partial_import {
         for left_out in ["clients.account", "roles.account", "verifyEmail"] {
             assert!(partial.contents.left_out.contains(left_out), "{left_out}");
         }
-        let mappers = json!({ "identityProviderMappers": [{ "name": "x" }] });
-        assert!(!refused(mappers).unsupported.is_empty());
+        let bad_mapper = json!({
+            "identityProviderMappers": [{
+                "name": "x",
+                "identityProviderAlias": "missing-idp",
+                "identityProviderMapper": "oidc-role-idp-mapper",
+            }]
+        });
+        assert!(!refused(bad_mapper).invalid.is_empty());
         let nowhere = json!({ "roles": { "client": { "nowhere": [{ "name": "x" }] } } });
         assert!(!refused(nowhere).invalid.is_empty());
     }
@@ -1010,12 +1014,26 @@ fn organizations_are_read_and_validated() {
     assert_eq!(org.identity_providers, ["corp-oidc"]);
 
     type Change = fn(&mut Value);
-    let wrong: [Change; 5] = [
+    let wrong: [Change; 10] = [
         |r| r["organizations"][0]["name"] = json!(""),
         |r| r["organizations"][0]["domains"] = json!("not-an-array"),
         |r| r["organizations"][0]["domains"][0]["name"] = json!("https://bad.example/path"),
         |r| r["organizations"][0]["members"][0]["username"] = json!("ghost"),
         |r| r["organizations"][0]["identityProviders"][0]["alias"] = json!("missing-idp"),
+        |r| r["organizations"][0]["attributes"] = json!({ "": ["v"] }),
+        |r| r["organizations"][0]["attributes"] = json!({ "k".repeat(256): ["v"] }),
+        |r| r["organizations"][0]["attributes"] = json!({ "k": ["v".repeat(4_001)] }),
+        |r| {
+            let mut attrs = serde_json::Map::new();
+            for i in 0..101 {
+                attrs.insert(format!("k{i}"), json!(["v"]));
+            }
+            r["organizations"][0]["attributes"] = Value::Object(attrs);
+        },
+        |r| {
+            let vals: Vec<Value> = (0..101).map(|i| json!(format!("v{i}"))).collect();
+            r["organizations"][0]["attributes"] = json!({ "many": vals });
+        },
     ];
     for change in wrong {
         let mut bad = realm.clone();
@@ -1057,6 +1075,7 @@ fn partial_import_handles_organization_conflicts() {
         users: Vec::new(),
         providers: Default::default(),
         organizations: Vec::new(),
+        provider_mappers: Default::default(),
     };
     existing.organizations.push(KnownOrganization {
         id: existing_id,

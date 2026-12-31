@@ -708,6 +708,7 @@ pub async fn an_identity_provider_keeps_its_settings(SamlStores { saml, stores, 
             certificate_pem: Some("pinned".into()),
         }),
         principal: SamlPrincipal::Attribute("employeeNumber".into()),
+        sync_mode: hekatekey_identity::idp_mapper::SyncMode::Force,
     };
     let update = UpdateSamlIdentityProvider {
         display_name: plain.display_name.clone(),
