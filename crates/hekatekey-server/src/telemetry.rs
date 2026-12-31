@@ -431,6 +431,59 @@ fn normalize_auth_failure_kind(raw: &str) -> &'static str {
 
 // ── Axum middleware & /metrics handler ───────────────────────────────────
 
+/// Matched route template passed back from the inner router to the outer
+/// [`middleware`] so normalized `MatchedPath` labels survive `keycloak::wrap`.
+#[derive(Clone, Debug)]
+pub(crate) struct TelemetryRoute(pub String);
+
+/// Inner Axum middleware that captures [`MatchedPath`] and attaches it to the
+/// response extensions for [`middleware`] to record.
+pub async fn capture_matched_path(req: Request, next: Next) -> Response {
+    let matched = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|m| m.as_str().to_string());
+    let mut response = Box::pin(next.run(req)).await;
+    if let Some(route) = matched {
+        response.extensions_mut().insert(TelemetryRoute(route));
+    }
+    response
+}
+
+/// Bounded-cardinality fallback route label for requests answered before
+/// reaching an inner Axum route (for example direct `/realms/{realm}/...`
+/// endpoints handled by `keycloak::oidc`). Never echoes tenant slugs or IDs.
+fn fallback_route_label(path: &str) -> &'static str {
+    let Some(rest) = path.strip_prefix("/realms/") else {
+        return "unmatched";
+    };
+    let tail = match rest.split_once('/') {
+        Some((_, tail)) => tail,
+        None => "",
+    };
+    if tail.is_empty() {
+        "/realms/{realm}"
+    } else if tail == "account" || tail.starts_with("account/") {
+        "/realms/{realm}/account"
+    } else if tail == "protocol/saml/descriptor" {
+        "/realms/{realm}/protocol/saml/descriptor"
+    } else if tail == "protocol/saml" {
+        "/realms/{realm}/protocol/saml"
+    } else if tail.starts_with("protocol/saml/clients/") {
+        "/realms/{realm}/protocol/saml/clients/{client}"
+    } else if tail.starts_with("protocol/openid-connect/login-status-iframe.html") {
+        "/realms/{realm}/protocol/openid-connect/login-status-iframe.html"
+    } else if tail.starts_with("protocol/openid-connect/3p-cookies/") {
+        "/realms/{realm}/protocol/openid-connect/3p-cookies/{page}"
+    } else if tail == "protocol/openid-connect/registrations" {
+        "/realms/{realm}/protocol/openid-connect/registrations"
+    } else if tail.starts_with("broker/") {
+        "/realms/{realm}/broker/{alias}"
+    } else {
+        "/realms/{realm}/*"
+    }
+}
+
 /// Axum HTTP observability middleware:
 /// 1. Generates or preserves `X-Request-Id` and echoes it on every response.
 /// 2. Extracts incoming W3C `traceparent` / `tracestate` and parents the HTTP span.
@@ -449,18 +502,18 @@ pub async fn middleware(
 
     let parent_cx = extract_trace_context(req.headers());
     let method = normalize_method(req.method().as_str());
-    let route = req
+    let initial_matched = req
         .extensions()
         .get::<MatchedPath>()
-        .map(|matched| matched.as_str().to_string())
-        .unwrap_or_else(|| "unmatched".to_string());
+        .map(|matched| matched.as_str().to_string());
+    let raw_path = req.uri().path().to_string();
 
     let span = tracing::info_span!(
         "http.request",
         request_id = %request_id,
         otel.trace_id = tracing::field::Empty,
         http.method = %method,
-        http.route = %route,
+        http.route = tracing::field::Empty,
         http.status_code = tracing::field::Empty,
         latency_ms = tracing::field::Empty,
     );
@@ -484,11 +537,19 @@ pub async fn middleware(
         span.record("otel.trace_id", trace_id.as_str());
     }
 
-    let mut response = next.run(req).instrument(span.clone()).await;
+    let mut response = Box::pin(next.run(req)).instrument(span.clone()).await;
+
+    let route = response
+        .extensions_mut()
+        .remove::<TelemetryRoute>()
+        .map(|TelemetryRoute(route)| route)
+        .or(initial_matched)
+        .unwrap_or_else(|| fallback_route_label(&raw_path).to_string());
 
     let elapsed = start.elapsed();
     let status = response.status();
     let latency_ms = elapsed.as_secs_f64() * 1000.0;
+    span.record("http.route", route.as_str());
     span.record("http.status_code", status.as_u16());
     span.record("latency_ms", latency_ms);
 

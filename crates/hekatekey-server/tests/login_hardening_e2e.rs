@@ -286,15 +286,24 @@ async fn mfa_enrollment_two_step_sign_in_backup_codes_and_disabling() {
     let (_, body) = call(ada.get(app.url("/auth/mfa"))).await;
     assert_eq!(body["backupCodesRemaining"], 9);
 
-    // Regenerating needs proof, and replaces the whole set.
+    // Regenerating needs a second factor (password alone is refused), and replaces the whole set.
     let (status, _) = call(ada.post(app.url("/auth/mfa/backup-codes")).json(&json!({}))).await;
     assert_eq!(status, 400);
-    let (status, fresh) = call(
+    let (status, _) = call(
         ada.post(app.url("/auth/mfa/backup-codes"))
             .json(&json!({ "password": PASSWORD })),
     )
     .await;
-    assert_eq!(status, 200);
+    assert_eq!(
+        status, 400,
+        "password alone must not regenerate backup codes"
+    );
+    let (status, fresh) = call(
+        ada.post(app.url("/auth/mfa/backup-codes"))
+            .json(&json!({ "code": backup_codes[2] })),
+    )
+    .await;
+    assert_eq!(status, 200, "{fresh}");
     assert_eq!(fresh["backupCodes"].as_array().unwrap().len(), 10);
     let third = browser();
     let (_, challenge) = call(
@@ -671,7 +680,7 @@ async fn a_federated_session_changes_neither_the_second_factor_nor_the_password(
     };
     let app = spawn(&db, json!({})).await;
     let (ada, me) = signup(&app, "ada@example.com", "Acme").await;
-    enable_mfa(&app, &ada).await;
+    let (_, backup_codes) = enable_mfa(&app, &ada).await;
     let (user, org) = (id_of(&me, "user"), id_of(&me, "organization"));
     let storage = db.storage();
     let sessions = storage.admin.list_active_sessions_for_org(org, Some(user));
@@ -703,7 +712,13 @@ async fn a_federated_session_changes_neither_the_second_factor_nor_the_password(
     assert!(storage.mfa.is_totp_enabled(user).await.unwrap());
 
     vouched(&["pwd", "otp"]).await;
-    let (status, answer) = call(ada.post(app.url("/auth/mfa/disable")).json(&password)).await;
+    let (status, _) = call(ada.post(app.url("/auth/mfa/disable")).json(&password)).await;
+    assert_eq!(status, 400, "password alone must not disable active MFA");
+    let (status, answer) = call(
+        ada.post(app.url("/auth/mfa/disable"))
+            .json(&json!({ "code": backup_codes[0] })),
+    )
+    .await;
     assert_eq!(status, 204, "{answer}");
     db.cleanup().await;
 }

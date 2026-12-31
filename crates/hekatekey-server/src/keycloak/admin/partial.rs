@@ -58,6 +58,7 @@ pub(super) async fn import(
     let known = known(&state, &realm).await?;
     let place = (realm.org_id, realm.name.as_str());
     let read = contents::partial_plan(&state, &admin, place, &settings, &body, &known).await?;
+    check_vouching_providers(&admin, &read.0, &read.1.replaced.providers)?;
     check_replaced_clients(&state, &admin, &realm, &read.1.replaced.clients).await?;
     // Once begun it goes on, told and all, when the caller does not wait.
     let written = tokio::spawn(write(state, admin, realm, settings, known, read));
@@ -65,6 +66,29 @@ pub(super) async fn import(
         .await
         .map_err(|e| KcError::internal("importing into a realm", e))??;
     Ok(Json(answer))
+}
+
+/// Refuse to create a provider that links accounts by email (`trustEmail`),
+/// or to replace any existing identity provider, unless the caller holds
+/// full organization administration (`Admin::check_vouching`).
+fn check_vouching_providers(
+    admin: &Admin,
+    plan: &ImportPlan,
+    replaced_providers: &[Uuid],
+) -> KcResult<()> {
+    let vouches = !replaced_providers.is_empty()
+        || plan
+            .identity_providers
+            .iter()
+            .any(|p| p.link_by_verified_email)
+        || plan
+            .saml_identity_providers
+            .iter()
+            .any(|p| p.settings.link_by_email);
+    if vouches {
+        admin.check_vouching()?;
+    }
+    Ok(())
 }
 
 /// Refuse to overwrite a client the caller could not change on its own:

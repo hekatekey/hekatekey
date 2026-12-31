@@ -852,9 +852,12 @@ async fn filtered(
     let mut query = ResourceQuery {
         uri: given(&filter.uri),
         kind_like: given(&filter.kind),
-        first: filter.first.unwrap_or(0),
-        // Below zero: no bound but that of one answer.
-        max: Some(filter.max.unwrap_or(DEFAULT_MAX)).filter(|max| *max >= 0),
+        first: filter.first.unwrap_or(0).max(0),
+        max: Some(match filter.max {
+            None => DEFAULT_MAX,
+            Some(max) if max < 0 => super::MAX_PAGE as i64,
+            Some(max) => max.min(super::MAX_PAGE as i64),
+        }),
         ..ResourceQuery::default()
     };
     if let Some(id) = given(&filter.id) {

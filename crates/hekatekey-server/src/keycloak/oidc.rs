@@ -392,10 +392,13 @@ async fn handle(
                 | "/oauth/device_authorization"
                 | "/oauth/bc-authorize"
         );
-    let takes_refresh_token = matches!(
-        route.as_str(),
-        "/oauth/token" | "/oauth/revoke" | "/oauth/introspect" | "/oauth/logout"
-    );
+    // Only unwrap the exact parameter each route accepts, and refuse duplicate
+    // occurrences so callers cannot cause token-parameter confusion.
+    let unwrap_param = match route.as_str() {
+        "/oauth/introspect" | "/oauth/revoke" => Some("token"),
+        "/oauth/token" | "/oauth/logout" => Some("refresh_token"),
+        _ => None,
+    };
     let mut back_channel_logout = false;
     let mut presented = None;
     let body = if form_route {
@@ -408,13 +411,22 @@ async fn handle(
         };
         let mut fields: Vec<(String, String)> =
             form_urlencoded::parse(&bytes).into_owned().collect();
+        if let Some(param) = unwrap_param {
+            if fields.iter().filter(|(name, _)| name == param).count() > 1 {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "duplicate token parameter",
+                );
+            }
+        }
         for (name, value) in fields.iter_mut() {
             if name == "client_id" {
                 if let Some(id) = resolve_client_id(value).await {
                     *value = id;
                 }
             }
-            if takes_refresh_token && matches!(name.as_str(), "refresh_token" | "token") {
+            if unwrap_param.is_some_and(|param| name == param) {
                 if let Some((inner, claims)) = unwrap_refresh_token(state, issuer, value).await {
                     *value = inner;
                     presented = Some(claims);

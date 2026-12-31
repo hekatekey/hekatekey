@@ -516,6 +516,29 @@ impl Outbound {
         Ok(())
     }
 
+    /// Syntactic SSRF check for a client-supplied outbound URL at registration
+    /// or update time without performing DNS lookup: requires `https` with no
+    /// embedded credentials, and rejects forbidden special-use IP literals
+    /// (loopback, RFC 1918, link-local, cloud metadata, IPv4-mapped IPv6,
+    /// etc.) and local-only hostnames unless explicitly permitted by
+    /// `private_hosts`.
+    pub fn check_registration_url(&self, raw: &str) -> Result<(), OutboundError> {
+        let url = url::Url::parse(raw).map_err(|_| OutboundError::NotHttps)?;
+        if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+            return Err(OutboundError::NotHttps);
+        }
+        let (host, literal) = host_of(&url).ok_or(OutboundError::NotHttps)?;
+        let allowed = &self.config.private_hosts;
+        if let Some(ip) = literal {
+            if !allowed.permits(&host, ip) {
+                return Err(OutboundError::ForbiddenAddress);
+            }
+        } else if is_private_name(&host) && !allowed.names(&host) {
+            return Err(OutboundError::ForbiddenAddress);
+        }
+        Ok(())
+    }
+
     /// Where to connect for the mail server `host`, which an organization's
     /// settings name: its addresses, none unless all are permitted. Mail
     /// never goes through a proxy.
@@ -593,6 +616,51 @@ mod tests {
             let found = outbound(&[allowed]).smtp_addresses(host, limit).await;
             assert_eq!(found.unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn registration_url_rejects_private_and_metadata_destinations_by_default() {
+        let default = Outbound::default();
+        for forbidden in [
+            "https://169.254.169.254/latest/meta-data/",
+            "https://127.0.0.1:9001/jwks.json",
+            "https://[::1]/jwks.json",
+            "https://[::ffff:169.254.169.254]/jwks.json",
+            "https://[fd00:ec2::254]/latest/meta-data/",
+            "https://168.63.129.16/metadata",
+            "https://10.0.0.5/jwks.json",
+            "https://192.168.1.1/jwks.json",
+            "https://localhost/jwks.json",
+            "https://svc.internal/jwks.json",
+        ] {
+            assert!(
+                matches!(
+                    default.check_registration_url(forbidden),
+                    Err(OutboundError::ForbiddenAddress)
+                ),
+                "expected ForbiddenAddress for {forbidden}"
+            );
+        }
+        assert!(matches!(
+            default.check_registration_url("http://client.example.com/jwks.json"),
+            Err(OutboundError::NotHttps)
+        ));
+        assert!(default
+            .check_registration_url("https://client.example.com/jwks.json")
+            .is_ok());
+
+        let with_localhost = Outbound::new(OutboundConfig {
+            private_hosts: PrivateHosts::parse(&["localhost"]).unwrap(),
+            ..OutboundConfig::default()
+        })
+        .unwrap();
+        assert!(with_localhost
+            .check_registration_url("https://localhost:8443/jwks.json")
+            .is_ok());
+        assert!(matches!(
+            with_localhost.check_registration_url("https://169.254.169.254/latest/meta-data/"),
+            Err(OutboundError::ForbiddenAddress)
+        ));
     }
 
     #[test]

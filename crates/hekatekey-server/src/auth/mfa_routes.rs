@@ -169,14 +169,23 @@ pub(crate) async fn check_second_factor(
 
 /// Proof beyond the session cookie for a sensitive MFA change — see the
 /// module doc comment. A wrong answer counts toward the lockout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StepUpFactor {
+    PasswordOnly,
+    SecondFactorOnly,
+}
+
 async fn require_step_up(
     auth: &HekatekeyState,
     user: &CurrentUser,
     body: &MfaStepUpRequest,
     client: &ClientContext,
-    allow_code: bool,
+    required: StepUpFactor,
 ) -> Result<(), ApiError> {
-    let password = body.password.as_deref().filter(|p| !p.is_empty());
+    let password = match required {
+        StepUpFactor::PasswordOnly => body.password.as_deref().filter(|p| !p.is_empty()),
+        StepUpFactor::SecondFactorOnly => None,
+    };
     let _turn = match password {
         Some(_) => password::turn(auth, user.user_id).await?,
         None => Turn::Here(turn(auth, user.user_id).await),
@@ -184,10 +193,10 @@ async fn require_step_up(
     if is_account_locked(auth, user.user_id, Some(user.org_id)).await? {
         return Err(too_many_attempts());
     }
-    let code = body
-        .code
-        .as_deref()
-        .filter(|c| allow_code && !c.trim().is_empty());
+    let code = match required {
+        StepUpFactor::SecondFactorOnly => body.code.as_deref().filter(|c| !c.trim().is_empty()),
+        StepUpFactor::PasswordOnly => None,
+    };
     let passed = match (password, code) {
         (Some(typed), _) => {
             let account = auth
@@ -217,10 +226,11 @@ async fn require_step_up(
         (None, None) => {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
-                if allow_code {
-                    "enter your password or a current code"
-                } else {
-                    "enter your password"
+                match required {
+                    StepUpFactor::SecondFactorOnly => {
+                        "enter a current TOTP code or unused backup code"
+                    }
+                    StepUpFactor::PasswordOnly => "enter your password",
                 }
                 .to_string(),
             ))
@@ -516,7 +526,7 @@ pub async fn enroll_mfa(
         password: Some(body.password),
         code: None,
     };
-    require_step_up(auth, &user, &step_up, &client, false).await?;
+    require_step_up(auth, &user, &step_up, &client, StepUpFactor::PasswordOnly).await?;
     let enrollment = auth
         .hardening
         .mfa
@@ -627,7 +637,8 @@ pub(crate) async fn enrolled(
     crate::ssf::events::assurance_changed(auth, user_id, 1, 2).await;
 }
 
-/// Turn MFA off. Needs the current password or a current code.
+/// Turn MFA off. When MFA is active, requires a current TOTP code or unused
+/// backup code (not a password alone).
 #[utoipa::path(
     post,
     path = "/auth/mfa/disable",
@@ -635,7 +646,7 @@ pub(crate) async fn enrolled(
     request_body = MfaStepUpRequest,
     responses(
         (status = 204, description = "MFA is off; the secret and backup codes are deleted"),
-        (status = 400, description = "Neither a password nor a code was given", body = ErrorResponse),
+        (status = 400, description = "A current TOTP or backup code is required when MFA is active", body = ErrorResponse),
         (status = 401, description = "Wrong password or code", body = ErrorResponse),
         (status = 403, description = "Signed in through an identity provider, which does not decide the account's second factor", body = ErrorResponse),
         (status = 429, description = "Too many failed attempts", body = ErrorResponse),
@@ -650,7 +661,18 @@ pub async fn disable_mfa(
 ) -> Result<StatusCode, ApiError> {
     let auth = &state;
     super::federated::require_own_second_factor(auth, &user).await?;
-    require_step_up(auth, &user, &body, &client, true).await?;
+    let enabled = auth
+        .hardening
+        .mfa
+        .is_totp_enabled(user.user_id)
+        .await
+        .map_err(|e| internal_error("reading MFA status", e))?;
+    let required = if enabled {
+        StepUpFactor::SecondFactorOnly
+    } else {
+        StepUpFactor::PasswordOnly
+    };
+    require_step_up(auth, &user, &body, &client, required).await?;
     auth.hardening
         .mfa
         .disable_totp(user.user_id)
@@ -677,8 +699,8 @@ pub async fn disable_mfa(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Replace every backup code with a new set, shown only here. Needs the
-/// current password or a current code.
+/// Replace every backup code with a new set, shown only here. Requires a
+/// current TOTP code or unused backup code (not a password alone).
 #[utoipa::path(
     post,
     path = "/auth/mfa/backup-codes",
@@ -686,8 +708,8 @@ pub async fn disable_mfa(
     request_body = MfaStepUpRequest,
     responses(
         (status = 200, description = "The new backup codes; the old ones no longer work", body = BackupCodes),
-        (status = 400, description = "MFA is off, or neither a password nor a code was given", body = ErrorResponse),
-        (status = 401, description = "Wrong password or code", body = ErrorResponse),
+        (status = 400, description = "MFA is off, or a current TOTP or backup code was not given", body = ErrorResponse),
+        (status = 401, description = "Wrong code", body = ErrorResponse),
         (status = 403, description = "Signed in through an identity provider, which does not decide the account's second factor", body = ErrorResponse),
         (status = 429, description = "Too many failed attempts", body = ErrorResponse),
         (status = 503, description = "The server is sealed", body = ErrorResponse),
@@ -713,7 +735,7 @@ pub async fn regenerate_backup_codes(
             "turn MFA on before generating backup codes".to_string(),
         ));
     }
-    require_step_up(auth, &user, &body, &client, true).await?;
+    require_step_up(auth, &user, &body, &client, StepUpFactor::SecondFactorOnly).await?;
     let backup_codes = fresh_backup_codes(auth, &user).await?;
     record(
         auth,

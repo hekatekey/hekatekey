@@ -236,7 +236,7 @@ pub async fn device_authorization(
     {
         return refused;
     }
-    match authorize_device(&state, &headers, certificate, &body).await {
+    match authorize_device(&state, &client_ctx, &headers, certificate, &body).await {
         Ok(response) => response,
         Err(e) => e.into_response(),
     }
@@ -244,6 +244,7 @@ pub async fn device_authorization(
 
 async fn authorize_device(
     state: &HekatekeyState,
+    client_ctx: &ClientContext,
     headers: &HeaderMap,
     certificate: PresentedCertificate,
     body: &[u8],
@@ -268,7 +269,8 @@ async fn authorize_device(
         request.client_assertion.as_deref(),
     )
     .map_err(crate::clients::jwt_bearer::client_auth_error)?
-    .with_certificate(certificate.0.clone());
+    .with_certificate(certificate.0.clone())
+    .with_client_context(client_ctx.clone());
     if credentials.is_empty() {
         return Err(OAuthError::invalid_request(
             "client_id is required (or client authentication)",

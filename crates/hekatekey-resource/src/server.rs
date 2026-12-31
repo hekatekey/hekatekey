@@ -185,6 +185,8 @@ pub enum ConfigError {
     BadIssuer,
     #[error("jwks_uri must be an https URL (http only on a loopback host)")]
     BadJwksUri,
+    #[error("dpop_policy.require_nonce requires dpop_nonces to be configured")]
+    MissingDpopNonces,
 }
 
 /// A request that passed [`ResourceServer::authenticate`].
@@ -317,6 +319,9 @@ impl ResourceServer {
             .is_none_or(|url| is_secure_for_issuer(&config.issuer, url))
         {
             return Err(ConfigError::BadJwksUri);
+        }
+        if config.dpop_policy.require_nonce && config.dpop_nonces.is_none() {
+            return Err(ConfigError::MissingDpopNonces);
         }
         let metadata_url =
             well_known_url(&config.resource).map_err(|_| ConfigError::BadResource)?;
@@ -1006,5 +1011,12 @@ mod tests {
             ResourceServer::new(ResourceServerConfig::new("https://api.example.com", "id"))
                 .is_err()
         );
+        let mut require_nonce_without_issuer =
+            ResourceServerConfig::new("https://api.example.com", "https://id.example.com");
+        require_nonce_without_issuer.dpop_policy.require_nonce = true;
+        assert!(matches!(
+            ResourceServer::new(require_nonce_without_issuer),
+            Err(ConfigError::MissingDpopNonces)
+        ));
     }
 }

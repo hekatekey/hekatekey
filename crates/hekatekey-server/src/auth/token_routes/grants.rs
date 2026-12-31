@@ -347,6 +347,7 @@ pub(crate) enum TokenClient {
 /// `client_secret_post`, or nothing (the public first-party client).
 pub(crate) async fn authenticate_token_client(
     auth: &HekatekeyState,
+    client_ctx: &ClientContext,
     headers: &HeaderMap,
     request: &TokenRequest,
 ) -> Result<TokenClient, OAuthError> {
@@ -358,7 +359,8 @@ pub(crate) async fn authenticate_token_client(
         request.client_assertion.as_deref(),
     )
     .map_err(crate::clients::jwt_bearer::client_auth_error)?
-    .with_certificate(request.client_certificate.clone());
+    .with_certificate(request.client_certificate.clone())
+    .with_client_context(client_ctx.clone());
     if credentials.is_for_oauth_client() {
         let client = crate::clients::authenticator::authenticate(
             auth,
@@ -379,7 +381,7 @@ pub(crate) async fn authenticate_token_client(
         request.client_secret.as_deref(),
     )? {
         Some(presented) => Ok(TokenClient::ApiKey(
-            authenticate_client(auth, &presented).await?,
+            authenticate_client(auth, &presented, client_ctx).await?,
         )),
         None => Ok(TokenClient::Public),
     }
@@ -401,7 +403,10 @@ pub(super) async fn token_grant(
         return Err(OAuthError::invalid_request("grant_type is required"));
     };
     if grant_type == hekatekey_identity::delegation::TOKEN_EXCHANGE_GRANT {
-        return super::super::token_exchange::grant(auth, config, headers, &request, proof).await;
+        return super::super::token_exchange::grant(
+            auth, client_ctx, config, headers, &request, proof,
+        )
+        .await;
     }
     let credentials = crate::clients::authenticator::PresentedCredentials::from_request(
         headers,
@@ -432,7 +437,7 @@ pub(super) async fn token_grant(
     match grant_type {
         "client_credentials" => {
             let presented = presented.ok_or_else(|| OAuthError::invalid_client(false))?;
-            let client = authenticate_client(auth, &presented).await?;
+            let client = authenticate_client(auth, &presented, client_ctx).await?;
             api_key_client_credentials(auth, client_ctx, client, &request, proof).await
         }
         "refresh_token" => {
@@ -441,7 +446,7 @@ pub(super) async fn token_grant(
             // credentials that ARE presented are still refused rather than
             // ignored.
             if let Some(presented) = &presented {
-                authenticate_client(auth, presented).await?;
+                authenticate_client(auth, presented, client_ctx).await?;
             }
             let presented_token = request
                 .refresh_token

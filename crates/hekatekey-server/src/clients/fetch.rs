@@ -13,12 +13,20 @@
 //! its own) inject another implementation through
 //! `HekatekeyState::with_fetcher`.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use tokio::sync::Semaphore;
 
 use crate::outbound::{Outbound, OutboundError};
+
+/// Process-wide cap on concurrent outbound HTTP fetches triggered by client
+/// metadata, JWKS, request objects, or upstream discovery.
+const MAX_CONCURRENT_FETCHES: usize = 64;
+
+static OUTBOUND_FETCH_SEMAPHORE: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_FETCHES)));
 
 /// Bounds for one fetch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +75,14 @@ pub trait Fetcher: Send + Sync {
     /// special-use address (used before redirecting to or storing an upstream
     /// endpoint URL).
     async fn check_url(&self, url: &str) -> Result<(), FetchError>;
+
+    /// Syntactic SSRF check for a client-supplied outbound URL at registration
+    /// or update time without performing DNS lookup.
+    fn check_registration_url(&self, url: &str) -> Result<(), FetchError> {
+        Outbound::default()
+            .check_registration_url(url)
+            .map_err(FetchError::from)
+    }
 
     /// `GET` with an `Authorization: Bearer <token>` header (e.g. OIDC/OAuth2
     /// UserInfo endpoints).
@@ -118,6 +134,10 @@ impl SafeFetcher {
         prepare: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder + Send,
     ) -> Result<FetchedResponse, FetchError> {
         let exchange = async {
+            let _permit = Arc::clone(&OUTBOUND_FETCH_SEMAPHORE)
+                .acquire_owned()
+                .await
+                .map_err(|_| FetchError::Transport)?;
             let mut response = self.outbound.send(method, url, prepare).await?;
             if response
                 .content_length()
@@ -171,6 +191,12 @@ impl Fetcher for SafeFetcher {
 
     async fn check_url(&self, url: &str) -> Result<(), FetchError> {
         Ok(self.outbound.check(url).await?)
+    }
+
+    fn check_registration_url(&self, url: &str) -> Result<(), FetchError> {
+        self.outbound
+            .check_registration_url(url)
+            .map_err(FetchError::from)
     }
 
     async fn get_with_bearer(

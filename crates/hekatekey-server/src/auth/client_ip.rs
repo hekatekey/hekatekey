@@ -149,6 +149,17 @@ mod tests {
             client_ip(peer("10.0.0.3"), &map, &trusted("10.0.0.0/8")),
             ip("10.0.0.2")
         );
+
+        // Single header with obs-text prefix followed by proxy-appended client IP.
+        let mut map = HeaderMap::new();
+        map.append(
+            FORWARDED_FOR,
+            HeaderValue::from_bytes(b"\x80, 203.0.113.9").unwrap(),
+        );
+        assert_eq!(
+            client_ip(peer("10.0.0.3"), &map, &trusted("10.0.0.0/8")),
+            ip("203.0.113.9")
+        );
     }
 
     #[test]

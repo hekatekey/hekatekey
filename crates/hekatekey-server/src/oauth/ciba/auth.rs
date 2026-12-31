@@ -379,7 +379,8 @@ pub(super) async fn authenticate_request(
         get("client_assertion"),
     )
     .map_err(crate::clients::jwt_bearer::client_auth_error)?
-    .with_certificate(certificate.0.clone());
+    .with_certificate(certificate.0.clone())
+    .with_client_context(client_ctx.clone());
     if credentials.is_empty() || !credentials.is_for_oauth_client() {
         return Err(OAuthError::invalid_client(credentials.basic.is_some()));
     }

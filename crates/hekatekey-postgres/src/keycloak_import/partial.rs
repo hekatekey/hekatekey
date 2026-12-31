@@ -20,6 +20,21 @@ pub(super) async fn import(
     run: &ImportRun,
     partial: &PartialRun,
 ) -> Result<ImportSummary, Error> {
+    if partial.limited
+        && (!partial.replaced.providers.is_empty()
+            || plan
+                .identity_providers
+                .iter()
+                .any(|p| p.link_by_verified_email)
+            || plan
+                .saml_identity_providers
+                .iter()
+                .any(|p| p.settings.link_by_email))
+    {
+        return Err(Error::forbidden(
+            "this would reach administration rights you do not hold",
+        ));
+    }
     let org_id = partial.org_id;
     let hashes = secret_hashes(plan).await?;
     let mut tx = pool.begin().await.map_err(db_err)?;
