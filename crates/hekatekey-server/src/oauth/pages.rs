@@ -25,11 +25,11 @@ use hekatekey_identity::mfa_challenge::{
     generate_challenge_token, hash_challenge_token, MfaChallenge,
 };
 use hekatekey_identity::oauth_client::OAuthClient;
-use hekatekey_identity::oidc::amr_for;
+use hekatekey_identity::oidc::{amr_for, amr_for_passkey};
 use hekatekey_identity::org_store::User;
 use hekatekey_identity::webauthn::{
     build_authentication_options, generate_challenge, verify_authentication,
-    AuthenticationResponse, WebAuthnChallengeKind,
+    AuthenticationResponse, WebAuthnChallengeKind, WebAuthnError,
 };
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -86,6 +86,15 @@ pub(crate) async fn login(
     interaction.state.remember_me = remember_me;
     let client = authorize::client_of(state, &interaction.state.request).await?;
     let org = sign_in_name::organization_of(state, &client).await?;
+    if let Some(org_id) = org {
+        let methods =
+            crate::keycloak::admin::authentication_flows::browser_login_methods(state, org_id)
+                .await?;
+        if !methods.password_enabled {
+            interaction::save(state, interaction).await?;
+            return Ok(Outcome::Refused("login.error.credentials"));
+        }
+    }
     let known = sign_in_name::resolve(state, org, &name).await?;
     let checked = sign_in::check(state, org, &name, known, password, client_ctx).await?;
     let Verified {
@@ -683,6 +692,29 @@ pub async fn login_page(
         },
         None => Vec::new(),
     };
+    let login_methods = match sign_in_org {
+        Some(org_id) => {
+            match crate::keycloak::admin::authentication_flows::browser_login_methods(
+                &state, org_id,
+            )
+            .await
+            {
+                Ok(methods) => methods,
+                Err(e) => return e.into_response(),
+            }
+        }
+        None => crate::keycloak::admin::authentication_flows::BrowserLoginMethods::default(),
+    };
+    let webauthn = if login_methods.passkey_passwordless
+        != crate::keycloak::admin::authentication_flows::PasskeyPasswordlessMode::Disabled
+    {
+        match login_webauthn_context(&state, sign_in_org).await {
+            Ok(context) => context,
+            Err(e) => return e.into_response(),
+        }
+    } else {
+        None
+    };
     let org_discovery = match sign_in_org.or(org) {
         Some(org_id) => {
             crate::keycloak::admin::organizations::has_domain_routing(&state, org_id).await
@@ -704,6 +736,8 @@ pub async fn login_page(
                         .or(signed_in),
                 },
                 "sign_in_with": asked_for,
+                "password_enabled": login_methods.password_enabled,
+                "webauthn": webauthn,
                 "remember_me": remember_me,
                 "remembered": interaction.state.remember_me,
                 "identity_providers": identity_providers,
@@ -715,6 +749,289 @@ pub async fn login_page(
         StatusCode::OK,
     )
     .await
+}
+
+async fn login_webauthn_context(
+    state: &HekatekeyState,
+    org_id: Option<Uuid>,
+) -> Result<Option<Value>, ApiError> {
+    let Ok((rp, cfg)) = crate::auth::webauthn_routes::resolve_relying_party(state).await else {
+        return Ok(None);
+    };
+    // Discoverable passwordless sign-in always requests user verification so a
+    // single passkey gesture earns LoA 2 (`amr: ["hwk", "user", "mfa"]`).
+    let require_uv = true;
+    let challenge = state
+        .storage
+        .webauthn
+        .create_challenge(
+            &generate_challenge(),
+            WebAuthnChallengeKind::Authentication,
+            None,
+            org_id,
+            require_uv,
+            cfg.challenge_ttl,
+        )
+        .await
+        .map_err(|e| crate::internal_error("starting WebAuthn passwordless login", e))?;
+    let options = build_authentication_options(
+        &rp,
+        &challenge.challenge,
+        &[],
+        require_uv,
+        cfg.challenge_ttl,
+    );
+    let options = serde_json::to_string(&options)
+        .map_err(|e| crate::internal_error("serializing WebAuthn login options", e))?;
+    Ok(Some(json!({
+        "challengeId": challenge.id,
+        "optionsJson": options,
+    })))
+}
+
+async fn login_passkey(
+    state: &HekatekeyState,
+    client_ctx: &ClientContext,
+    interaction: &mut Interaction,
+    params: &Params,
+    remember_me: bool,
+) -> Result<Outcome, ApiError> {
+    if login_hardening::enforce_rate_limit(state, "passkey_login", client_ctx)
+        .await
+        .is_some()
+    {
+        return Ok(Outcome::RateLimited);
+    }
+    let client = authorize::client_of(state, &interaction.state.request).await?;
+    let org = sign_in_name::organization_of(state, &client).await?;
+    let allowed = match org {
+        Some(org_id) => {
+            crate::keycloak::admin::authentication_flows::browser_login_methods(state, org_id)
+                .await?
+                .passkey_passwordless
+                != crate::keycloak::admin::authentication_flows::PasskeyPasswordlessMode::Disabled
+        }
+        None => false,
+    };
+    if !allowed {
+        return Ok(Outcome::Refused("login.error.credentials"));
+    }
+    let (rp, _cfg) = crate::auth::webauthn_routes::resolve_relying_party(state).await?;
+    let field = |name: &str| params.get(name).ok().flatten().unwrap_or_default();
+    let challenge_id = Uuid::parse_str(field("challenge-id")).ok();
+    let client_data = field("client-data-json");
+    let ceremony = crate::auth::webauthn_routes::consume_ceremony_challenge(
+        state,
+        challenge_id,
+        client_data,
+        WebAuthnChallengeKind::Authentication,
+    )
+    .await?;
+    let Some(ceremony) =
+        ceremony.filter(|challenge| challenge.account_id.is_none() && challenge.org_id == org)
+    else {
+        return Ok(Outcome::Refused("login.error.credentials"));
+    };
+    let raw_id = field("credential-id").trim();
+    let Ok(decoded_id) = URL_SAFE_NO_PAD.decode(raw_id) else {
+        return Ok(Outcome::Refused("login.error.credentials"));
+    };
+    let began_at = crate::auth::evidence::begin(state).await?;
+    let Some(credential) = state
+        .storage
+        .webauthn
+        .get_credential_by_credential_id(&decoded_id)
+        .await
+        .map_err(|e| crate::internal_error("looking up a passkey", e))?
+    else {
+        return Ok(Outcome::Refused("login.error.credentials"));
+    };
+    let user_handle = Some(field("user-handle").trim().to_string()).filter(|raw| !raw.is_empty());
+    if let Some(handle_b64) = user_handle.as_deref() {
+        let Ok(handle_bytes) = URL_SAFE_NO_PAD.decode(handle_b64) else {
+            return Ok(Outcome::Refused("login.error.credentials"));
+        };
+        if handle_bytes != credential.account_id.as_bytes() {
+            return Ok(Outcome::Refused("login.error.credentials"));
+        }
+    }
+    let user_id = credential.account_id;
+    let _turn = login_hardening::turn(state, user_id).await;
+    if login_hardening::is_account_locked(state, user_id, org).await? {
+        login_hardening::record(
+            state,
+            client_ctx
+                .event(AuditEventType::LoginFailed)
+                .target_user(user_id)
+                .metadata(json!({ "reason": "locked", "method": "passkey" })),
+        )
+        .await;
+        return Ok(Outcome::Refused("login.error.credentials"));
+    }
+    let verified = match verify_authentication(
+        &rp,
+        &ceremony.challenge,
+        ceremony.require_user_verification,
+        &credential,
+        &AuthenticationResponse {
+            id: raw_id.to_string(),
+            client_data_json: client_data.to_string(),
+            authenticator_data: field("authenticator-data").to_string(),
+            signature: field("signature").to_string(),
+            user_handle,
+        },
+    ) {
+        Ok(verified) => verified,
+        Err(WebAuthnError::SignCountRollback { stored, received }) => {
+            login_hardening::record(
+                state,
+                client_ctx
+                    .event(AuditEventType::PasskeyCloneDetected)
+                    .target_user(user_id)
+                    .metadata(json!({
+                        "credentialId": credential.id,
+                        "storedSignCount": stored,
+                        "receivedSignCount": received,
+                    })),
+            )
+            .await;
+            login_hardening::record_credential_failure(
+                state,
+                user_id,
+                org,
+                hekatekey_identity::lockout::FailedFactor::Password,
+                client_ctx,
+            )
+            .await;
+            login_hardening::record(
+                state,
+                client_ctx
+                    .event(AuditEventType::LoginFailed)
+                    .target_user(user_id)
+                    .metadata(json!({ "reason": "sign_count_rollback", "method": "passkey" })),
+            )
+            .await;
+            return Ok(Outcome::Refused("login.error.credentials"));
+        }
+        Err(err) => {
+            if matches!(err, WebAuthnError::InvalidSignature) {
+                login_hardening::record_credential_failure(
+                    state,
+                    user_id,
+                    org,
+                    hekatekey_identity::lockout::FailedFactor::Password,
+                    client_ctx,
+                )
+                .await;
+            }
+            login_hardening::record(
+                state,
+                client_ctx
+                    .event(AuditEventType::LoginFailed)
+                    .target_user(user_id)
+                    .metadata(json!({ "reason": "invalid_passkey", "method": "passkey" })),
+            )
+            .await;
+            return Ok(Outcome::Refused("login.error.credentials"));
+        }
+    };
+    if crate::auth::admin_routes::user_disabled(state, user_id).await? {
+        return Ok(Outcome::Refused("login.error.account"));
+    }
+    let policy = super::resources::client_policy(state, &client).await?;
+    let client_org = client.org_id.filter(|_| !policy.all_organizations);
+    let orgs = authorize::eligible_organizations(state, user_id, org.or(client_org)).await?;
+    let Some(first) = orgs.first() else {
+        return Ok(Outcome::Refused("login.error.account"));
+    };
+    if login_hardening::is_locked_at(state, user_id, first.id, client_ctx).await? {
+        return Ok(Outcome::Refused("login.error.credentials"));
+    }
+    let Some(evidence) = Evidence::since(state, user_id, began_at).await? else {
+        return Ok(Outcome::Refused("login.error.credentials"));
+    };
+    let now = Utc::now();
+    let updated = state
+        .storage
+        .webauthn
+        .update_credential_usage(
+            credential.id,
+            verified.new_sign_count,
+            verified.backup_eligible,
+            verified.backup_state,
+            now,
+        )
+        .await
+        .map_err(|e| crate::internal_error("updating passkey usage", e))?;
+    if !updated {
+        login_hardening::record(
+            state,
+            client_ctx
+                .event(AuditEventType::PasskeyCloneDetected)
+                .target_user(user_id)
+                .metadata(json!({
+                    "credentialId": credential.id,
+                    "storedSignCount": credential.sign_count,
+                    "receivedSignCount": verified.new_sign_count,
+                })),
+        )
+        .await;
+        return Ok(Outcome::Refused("login.error.credentials"));
+    }
+    interaction.state.forget_sign_in();
+    interaction.state.remember_me = remember_me;
+    if !verified.user_verified
+        && state
+            .hardening
+            .mfa
+            .is_totp_enabled(user_id)
+            .await
+            .map_err(|e| crate::internal_error("reading MFA status", e))?
+    {
+        let token = generate_challenge_token();
+        let hash = hash_challenge_token(&token);
+        state
+            .hardening
+            .challenges
+            .create_challenge(
+                user_id,
+                first.id,
+                &hash,
+                state
+                    .org_settings(first.id)
+                    .await?
+                    .hardening
+                    .mfa_challenge_ttl,
+                evidence.began_at(),
+                evidence.password().0,
+            )
+            .await
+            .map_err(|e| crate::internal_error("starting an MFA challenge", e))?;
+        login_hardening::record(
+            state,
+            client_ctx
+                .event(AuditEventType::MfaChallengeIssued)
+                .org(first.id)
+                .target_user(user_id),
+        )
+        .await;
+        interaction.state.pending_second_factor = Some(PendingSecondFactor {
+            user_id,
+            challenge_hash: hash,
+            federated_org: None,
+            evidence: Some(evidence),
+        });
+    } else {
+        interaction.state.authenticated = Some(Authenticated {
+            user_id,
+            auth_time: now,
+            amr: amr_for_passkey(verified.user_verified),
+            federated_org: None,
+            evidence: Some(evidence),
+        });
+    }
+    interaction::save(state, interaction).await?;
+    Ok(Outcome::Advanced)
 }
 
 /// What `user_id` types in the sign-in form.
@@ -837,73 +1154,84 @@ pub async fn login_submit(
         Ok(interaction) => interaction,
         Err(response) => return response,
     };
-    let email = params
-        .get("email")
+    let remember_me = params
+        .get("rememberMe")
         .ok()
         .flatten()
-        .unwrap_or_default()
-        .to_string();
-    let password = params
-        .get("password")
-        .ok()
-        .flatten()
-        .unwrap_or_default()
-        .to_string();
-    let remember_me = params.get("rememberMe").ok().flatten().is_some();
-    let wants_discover = params.get("discover").ok().flatten().is_some();
-    if wants_discover || (password.is_empty() && !email.trim().is_empty()) {
-        if login_hardening::enforce_rate_limit(&state, "login", &client_ctx)
-            .await
-            .is_some()
-        {
-            return back_to(
-                &state,
-                &mut interaction,
-                "/login",
-                "login.error.rate_limited",
-            )
-            .await;
-        }
-        let trimmed = email.trim();
-        let org = match authorize::client_of(&state, &interaction.state.request).await {
-            Ok(client) => sign_in_name::organization_of(&state, &client)
+        .is_some_and(|value| !value.is_empty() && value != "false" && value != "off");
+    let outcome = if params.get("method").ok().flatten() == Some("webauthn") {
+        login_passkey(&state, &client_ctx, &mut interaction, &params, remember_me).await
+    } else {
+        let email = params
+            .get("email")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .to_string();
+        let password = params
+            .get("password")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .to_string();
+        let wants_discover = params.get("discover").ok().flatten().is_some();
+        if wants_discover || (password.is_empty() && !email.trim().is_empty()) {
+            if login_hardening::enforce_rate_limit(&state, "login", &client_ctx)
                 .await
-                .ok()
-                .flatten()
-                .or(client.org_id),
-            Err(_) => None,
-        };
-        if let Some(org_id) = org {
-            if let Ok(Some(alias)) =
-                crate::keycloak::admin::organizations::discover_provider(&state, org_id, trimmed)
-                    .await
+                .is_some()
             {
-                let base = render::base_path(&state).await;
-                let url = crate::broker::sign_in_url(&base, org_id, &alias, interaction.id);
-                let target = super::append_query(&url, &[("login_hint", trimmed)]);
-                return super::see_other(&target);
+                return back_to(
+                    &state,
+                    &mut interaction,
+                    "/login",
+                    "login.error.rate_limited",
+                )
+                .await;
+            }
+            let trimmed = email.trim();
+            let org = match authorize::client_of(&state, &interaction.state.request).await {
+                Ok(client) => sign_in_name::organization_of(&state, &client)
+                    .await
+                    .ok()
+                    .flatten()
+                    .or(client.org_id),
+                Err(_) => None,
+            };
+            if let Some(org_id) = org {
+                if let Ok(Some(alias)) = crate::keycloak::admin::organizations::discover_provider(
+                    &state, org_id, trimmed,
+                )
+                .await
+                {
+                    let base = render::base_path(&state).await;
+                    let url = crate::broker::sign_in_url(&base, org_id, &alias, interaction.id);
+                    let target = super::append_query(&url, &[("login_hint", trimmed)]);
+                    return super::see_other(&target);
+                }
+            }
+            if wants_discover {
+                interaction.state.login_name =
+                    Some(trimmed.to_lowercase()).filter(|n| n.len() <= 320);
+                return back_to(
+                    &state,
+                    &mut interaction,
+                    "/login",
+                    "login.error.credentials",
+                )
+                .await;
             }
         }
-        if wants_discover {
-            interaction.state.login_name = Some(trimmed.to_lowercase()).filter(|n| n.len() <= 320);
-            return back_to(
-                &state,
-                &mut interaction,
-                "/login",
-                "login.error.credentials",
-            )
-            .await;
-        }
-    }
-    let signed_in = login(
-        &state,
-        &client_ctx,
-        &mut interaction,
-        &email,
-        &password,
-        remember_me,
-    );
-    match signed_in.await {
+        login(
+            &state,
+            &client_ctx,
+            &mut interaction,
+            &email,
+            &password,
+            remember_me,
+        )
+        .await
+    };
+    match outcome {
         Ok(Outcome::Advanced) => {
             authorize::run_interaction(&state, &headers, &client_ctx, interaction).await
         }

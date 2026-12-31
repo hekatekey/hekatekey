@@ -52,7 +52,7 @@ use hekatekey_identity::oauth_client::{
     ClientType, OAuthClient, GRANT_AUTHORIZATION_CODE, GRANT_REFRESH_TOKEN,
 };
 use hekatekey_identity::oidc::{
-    acr_for, acr_level, asking_for_auth_time, ClaimsRequest, ACR_TWO_FACTOR, OPENID_SCOPES,
+    asking_for_auth_time, session_loa, AcrLoaMap, ClaimsRequest, MAX_ACHIEVABLE_LOA, OPENID_SCOPES,
 };
 use hekatekey_identity::required_actions::RequiredAction;
 use serde::{Deserialize, Serialize};
@@ -225,14 +225,6 @@ impl AuthorizationRequest {
             }
         }
         (self.acr_values.clone(), false)
-    }
-
-    fn wants_two_factor(&self) -> bool {
-        let (values, _) = self.requested_acr();
-        !values.is_empty()
-            && values.iter().all(|value| {
-                acr_level(value) >= acr_level(ACR_TWO_FACTOR) && acr_level(value).is_some()
-            })
     }
 }
 

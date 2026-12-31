@@ -772,6 +772,13 @@ fn check_fields(body: &Map<String, Value>) -> KcResult<()> {
             "Unrecognized field {field:?} (class RealmRepresentation)"
         )));
     }
+    if let Some(raw) = body
+        .get("attributes")
+        .and_then(|attrs| attrs.get(hekatekey_identity::oidc::ACR_LOA_MAP_ATTRIBUTE))
+        .and_then(Value::as_str)
+    {
+        hekatekey_identity::oidc::AcrLoaMap::parse(raw).map_err(KcError::bad_request)?;
+    }
     if let Some(texts) = body.get("localizationTexts") {
         super::localization::validate_realm_field(texts)?;
     }

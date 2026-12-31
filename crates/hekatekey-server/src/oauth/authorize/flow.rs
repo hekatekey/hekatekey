@@ -252,6 +252,11 @@ pub(crate) struct Flow {
     /// Whether this request can set cookies in the user's browser (a
     /// top-level browser request, not the headless JSON API).
     pub in_browser: bool,
+    /// When `advance` triggers second-factor step-up before an interaction
+    /// exists yet (from an existing LoA 1 browser session), this holds the
+    /// target organization and challenge to persist onto the newly created
+    /// interaction.
+    pub pending_step_up: Option<(Uuid, interaction::PendingSecondFactor)>,
 }
 
 /// An organization the user may pick.
@@ -389,21 +394,30 @@ pub(super) async fn needs_fresh_login(
         return Ok(true);
     }
     let wanted = request.claims_request().requested_subjects();
-    if !wanted.is_empty() && !wanted.contains(&subject) {
-        return Ok(true);
-    }
-    if request.wants_two_factor() && !session.amr.iter().any(|m| m == "mfa") {
-        let enrolled = state
-            .hardening
-            .mfa
-            .is_totp_enabled(session.user_id)
-            .await
-            .map_err(|e| crate::internal_error("reading MFA status", e))?;
-        if enrolled {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(!wanted.is_empty() && !wanted.contains(&subject))
+}
+
+/// Effective `acr.loa.map` for `client` in `org_id` (client overrides realm).
+async fn acr_loa_map(
+    state: &HekatekeyState,
+    client: &OAuthClient,
+    org_id: Uuid,
+) -> Result<AcrLoaMap, ApiError> {
+    let Some(keycloak) = state.storage.keycloak.as_deref() else {
+        return Ok(AcrLoaMap::default());
+    };
+    let realm_doc = keycloak
+        .realm_document(org_id)
+        .await
+        .map_err(|e| crate::internal_error("reading realm acr.loa.map", e))?;
+    let realm_map = AcrLoaMap::from_attributes(realm_doc.get("attributes"));
+    let client_doc = keycloak
+        .client_extras(&client.client_id)
+        .await
+        .map_err(|e| crate::internal_error("reading client acr.loa.map", e))?;
+    let client_map =
+        AcrLoaMap::from_attributes(client_doc.as_ref().and_then(|doc| doc.get("attributes")));
+    Ok(AcrLoaMap::merge(realm_map, client_map))
 }
 
 /// Whether the user of `session` may run `action` without signing in again:
@@ -571,15 +585,6 @@ pub(crate) async fn advance(
     }
     if crate::auth::admin_routes::user_disabled(state, identity.user_id).await? {
         return Err(error(flow, "access_denied", "this account is disabled"));
-    }
-    let (acr_values, acr_essential) = request.requested_acr();
-    let achieved = acr_for(&identity.amr).to_string();
-    if acr_essential && !acr_values.is_empty() && !acr_values.contains(&achieved) {
-        return Err(error(
-            flow,
-            "unmet_authentication_requirements",
-            "the requested authentication context cannot be met",
-        ));
     }
 
     // 2. Which organization.
@@ -855,6 +860,156 @@ pub(crate) async fn advance(
             flow,
             "access_denied",
             "the user cannot sign in to this organization now",
+        ));
+    }
+
+    // Level-of-Authentication (LoA) step-up and `acr.loa.map` resolution.
+    let loa_map = acr_loa_map(state, &flow.client, org_id).await?;
+    let (acr_values, acr_essential) = request.requested_acr();
+    let achieved_loa = session_loa(&identity.amr);
+    let required_loa = loa_map.min_requested_loa(&acr_values);
+    if acr_essential
+        && !acr_values.is_empty()
+        && !required_loa.is_some_and(|loa| loa <= MAX_ACHIEVABLE_LOA)
+    {
+        return Err(error(
+            flow,
+            "unmet_authentication_requirements",
+            "the requested authentication context cannot be met",
+        ));
+    }
+    if required_loa.is_some_and(|loa| loa > achieved_loa) {
+        let totp = state
+            .hardening
+            .mfa
+            .is_totp_enabled(identity.user_id)
+            .await
+            .map_err(|e| crate::internal_error("reading MFA status", e))?;
+        let has_passkeys = !state
+            .storage
+            .webauthn
+            .list_credentials_for_account(identity.user_id)
+            .await
+            .map_err(|e| crate::internal_error("reading WebAuthn credentials", e))?
+            .is_empty();
+        if totp || has_passkeys {
+            if prompt_none {
+                return Err(error(
+                    flow,
+                    if acr_essential {
+                        "unmet_authentication_requirements"
+                    } else {
+                        "interaction_required"
+                    },
+                    "step-up authentication is required",
+                ));
+            }
+            let evidence = if identity.fresh {
+                flow.interaction
+                    .as_ref()
+                    .and_then(|i| i.state.authenticated.as_ref())
+                    .and_then(|done| done.evidence)
+            } else {
+                match flow.browser.as_ref() {
+                    Some(session) => {
+                        Evidence::by_session(
+                            state,
+                            session.user_id,
+                            session.session_id,
+                            Some(org_id),
+                        )
+                        .await?
+                    }
+                    None => None,
+                }
+            };
+            let Some(evidence) = evidence else {
+                return Ok(Step::Login);
+            };
+            let token = hekatekey_identity::mfa_challenge::generate_challenge_token();
+            let hash = hekatekey_identity::mfa_challenge::hash_challenge_token(&token);
+            let challenge_ttl = state
+                .org_settings(org_id)
+                .await?
+                .hardening
+                .mfa_challenge_ttl;
+            state
+                .hardening
+                .challenges
+                .create_challenge(
+                    identity.user_id,
+                    org_id,
+                    &hash,
+                    challenge_ttl,
+                    evidence.began_at(),
+                    evidence.password().0,
+                )
+                .await
+                .map_err(|e| crate::internal_error("starting a step-up MFA challenge", e))?;
+            login_hardening::record(
+                state,
+                client_ctx
+                    .event(AuditEventType::MfaChallengeIssued)
+                    .org(org_id)
+                    .target_user(identity.user_id),
+            )
+            .await;
+            let pending = interaction::PendingSecondFactor {
+                user_id: identity.user_id,
+                challenge_hash: hash,
+                federated_org: identity.federated_org,
+                evidence: Some(evidence),
+            };
+            if let Some(interaction) = flow.interaction.as_mut() {
+                interaction.state.authenticated = None;
+                interaction.state.organization_id = Some(org_id);
+                interaction.state.pending_second_factor = Some(pending);
+                interaction::save(state, interaction).await?;
+            } else {
+                flow.pending_step_up = Some((org_id, pending));
+            }
+            return Ok(Step::SecondFactor);
+        }
+        let allow_enroll = crate::keycloak::current().is_some()
+            || (!loa_map.is_empty() && acr_values.iter().any(|value| loa_map.contains(value)));
+        if allow_enroll && required_loa.is_some_and(|loa| loa <= MAX_ACHIEVABLE_LOA) {
+            let blocked = crate::auth::required_actions::barriers(
+                state,
+                org_id,
+                identity.user_id,
+                &[RequiredAction::ConfigureTotp],
+                None,
+            )
+            .await?;
+            if blocked.is_empty() {
+                return demand(
+                    state,
+                    flow,
+                    &identity,
+                    org_id,
+                    RequiredAction::ConfigureTotp,
+                    Why::Demanded,
+                )
+                .await;
+            }
+        }
+        if acr_essential {
+            return Err(error(
+                flow,
+                "unmet_authentication_requirements",
+                "the requested authentication context cannot be met",
+            ));
+        }
+    }
+    let achieved = loa_map.emit_acr(&acr_values, achieved_loa, acr_essential);
+    if acr_essential
+        && !acr_values.is_empty()
+        && !loa_map.satisfies_essential(&acr_values, achieved_loa, &achieved)
+    {
+        return Err(error(
+            flow,
+            "unmet_authentication_requirements",
+            "the requested authentication context cannot be met",
         ));
     }
 
@@ -1376,7 +1531,9 @@ pub(super) async fn establish_session(
     // stream (SSF), as for a sign-in through the API.
     let second_factor = if identity.amr.iter().any(|m| m == "otp") {
         Some("totp")
-    } else if identity.amr.iter().any(|m| m == "mfa") {
+    } else if identity.amr.iter().any(|m| m == "hwk") && identity.amr.iter().any(|m| m == "pwd") {
+        Some("webauthn")
+    } else if identity.amr.iter().any(|m| m == "mfa") && identity.amr.iter().any(|m| m == "pwd") {
         Some("backup_code")
     } else {
         None
@@ -1398,6 +1555,12 @@ pub(super) async fn establish_session(
             client_ctx,
             if identity.amr.iter().any(|m| m == "otp") {
                 "totp"
+            } else if identity.amr.iter().any(|m| m == "hwk")
+                && identity.amr.iter().any(|m| m == "pwd")
+            {
+                "webauthn"
+            } else if identity.amr.iter().any(|m| m == "hwk") {
+                "passkey"
             } else if identity.amr.iter().any(|m| m == "mfa") {
                 "backup_code"
             } else if identity.amr.iter().any(|m| m == "pwd") {

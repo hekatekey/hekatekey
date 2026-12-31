@@ -71,6 +71,13 @@ fn built_ins(org_id: Uuid) -> Vec<Value> {
                     "ALTERNATIVE",
                     40,
                 ),
+                execution(
+                    org_id,
+                    "browser",
+                    "webauthn-authenticator-passwordless",
+                    "DISABLED",
+                    50,
+                ),
             ],
         ),
         built_in(
@@ -585,4 +592,82 @@ pub(crate) async fn mfa_required(
                 && execution["requirement"] == json!("REQUIRED")
         });
     Ok(required)
+}
+
+/// Whether `webauthn-authenticator-passwordless` is enabled in the realm's
+/// bound browser flow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PasskeyPasswordlessMode {
+    Disabled,
+    Alternative,
+    Required,
+}
+
+/// Browser sign-in methods enabled by the realm's bound `browserFlow`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BrowserLoginMethods {
+    pub password_enabled: bool,
+    pub passkey_passwordless: PasskeyPasswordlessMode,
+}
+
+impl Default for BrowserLoginMethods {
+    fn default() -> Self {
+        Self {
+            password_enabled: true,
+            passkey_passwordless: PasskeyPasswordlessMode::Disabled,
+        }
+    }
+}
+
+pub(crate) async fn browser_login_methods(
+    state: &HekatekeyState,
+    org_id: Uuid,
+) -> Result<BrowserLoginMethods, crate::ApiError> {
+    let Some(keycloak) = state.storage.keycloak.as_deref() else {
+        return Ok(BrowserLoginMethods::default());
+    };
+    let document = keycloak
+        .realm_document(org_id)
+        .await
+        .map_err(|e| crate::internal_error("reading authentication flows", e))?;
+    let binding = document
+        .get("browserFlow")
+        .and_then(Value::as_str)
+        .unwrap_or("browser");
+    let all = merged_flows(org_id, &document);
+    let Some(executions) = all
+        .iter()
+        .find(|flow| flow["alias"] == json!(binding))
+        .and_then(|flow| flow["authenticationExecutions"].as_array())
+    else {
+        return Ok(BrowserLoginMethods::default());
+    };
+    let requirement_of = |name: &str| {
+        executions.iter().find_map(|execution| {
+            let provider = execution["providerId"]
+                .as_str()
+                .or_else(|| execution["authenticator"].as_str());
+            (provider == Some(name))
+                .then(|| execution["requirement"].as_str())
+                .flatten()
+        })
+    };
+    let passkey_passwordless = match requirement_of("webauthn-authenticator-passwordless") {
+        Some("REQUIRED") => PasskeyPasswordlessMode::Required,
+        Some("ALTERNATIVE") => PasskeyPasswordlessMode::Alternative,
+        _ => PasskeyPasswordlessMode::Disabled,
+    };
+    let password_disabled = requirement_of("auth-username-password-form") == Some("DISABLED");
+    // When passwordless WebAuthn is REQUIRED, password-only sign-in must not
+    // be accepted; when DISABLED, keep password sign-in available so a realm
+    // cannot end up with zero local sign-in methods.
+    let password_enabled = match passkey_passwordless {
+        PasskeyPasswordlessMode::Required => false,
+        PasskeyPasswordlessMode::Alternative => !password_disabled,
+        PasskeyPasswordlessMode::Disabled => true,
+    };
+    Ok(BrowserLoginMethods {
+        password_enabled,
+        passkey_passwordless,
+    })
 }

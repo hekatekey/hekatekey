@@ -397,6 +397,7 @@ pub fn fixture_context(page: Page) -> Value {
             json!({
                 "form": {"email": "ada@fixture.example", "error": "Wrong username or password."},
                 "sign_in_with": "username_or_email",
+                "password_enabled": true,
             })
         }
         Page::Register => json!({
