@@ -275,6 +275,10 @@ pub async fn put_organization_settings(
 ) -> Result<Json<OrganizationSettingsView>, ApiError> {
     require_operator(&state, &user).await?;
     let parsed = parse_organization(&body).map_err(|e| platform("validating settings", e))?;
+    let global = state.global_settings().await?;
+    parsed
+        .validate_against_global(&global)
+        .map_err(|e| platform("validating settings", e.into()))?;
     state
         .orgs
         .get_organization(org_id)

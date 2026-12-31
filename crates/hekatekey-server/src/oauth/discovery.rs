@@ -313,7 +313,45 @@ pub fn discovery_document(
         document.mtls_endpoint_aliases =
             Some(mtls_endpoint_aliases(&document, &config.issuer, base));
     }
+    if config.settings.pqc_only {
+        restrict_to_pqc(&mut document);
+    }
     document
+}
+
+/// Restrict every advertised signing algorithm list on `document` to
+/// post-quantum signature algorithms (`ML-DSA-65`, `ML-DSA-87`) when
+/// `tokens.pqcOnly` is enabled.
+pub fn restrict_to_pqc(document: &mut DiscoveryDocument) {
+    let jws = |list: &mut Vec<String>| {
+        list.retain(|alg| JwsAlgorithm::parse(alg).is_some_and(JwsAlgorithm::is_post_quantum))
+    };
+    jws(&mut document.token_endpoint_auth_signing_alg_values_supported);
+    jws(&mut document.introspection_endpoint_auth_signing_alg_values_supported);
+    jws(&mut document.revocation_endpoint_auth_signing_alg_values_supported);
+    jws(&mut document.request_object_signing_alg_values_supported);
+    jws(&mut document.dpop_signing_alg_values_supported);
+    let signed = |list: &mut Vec<String>| {
+        list.retain(|alg| {
+            SigningAlgorithm::parse(alg).is_some_and(SigningAlgorithm::is_post_quantum)
+        })
+    };
+    signed(&mut document.id_token_signing_alg_values_supported);
+    signed(&mut document.userinfo_signing_alg_values_supported);
+    signed(&mut document.authorization_signing_alg_values_supported);
+    signed(&mut document.introspection_signing_alg_values_supported);
+    signed(&mut document.access_token_signing_alg_values_supported);
+    if let Some(algs) = document
+        .extra
+        .get_mut("backchannel_authentication_request_signing_alg_values_supported")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        algs.retain(|alg| {
+            alg.as_str()
+                .and_then(JwsAlgorithm::parse)
+                .is_some_and(JwsAlgorithm::is_post_quantum)
+        });
+    }
 }
 /// A deployment under a FAPI 2.0 profile advertises only what its clients
 /// may use (see `crate::fapi`): `private_key_jwt` and mutual TLS, PS256,
@@ -425,6 +463,9 @@ pub async fn metadata_response(state: &HekatekeyState) -> Result<Response, ApiEr
     super::grant_settings::advertise(&mut document, &config, &settings.grants);
     if settings.fapi_profile.is_fapi() {
         restrict_to_fapi(&mut document, settings.fapi_profile);
+    }
+    if settings.tokens.pqc_only {
+        restrict_to_pqc(&mut document);
     }
     let mut response = Json(document).into_response();
     response.headers_mut().insert(

@@ -779,6 +779,9 @@ async fn verify_assertion(
         // FAPI 2.0 §5.4.1: PS256, ES256 or EdDSA.
         allowed.retain(|alg| crate::fapi::is_fapi_algorithm(*alg));
     }
+    if !symmetric && config.settings.pqc_only {
+        allowed.retain(|alg| alg.is_post_quantum());
+    }
     // RFC 7523 §3: the issuer identifier or the token endpoint URL. RFC 9126
     // §2 and CIBA Core §7.1 add the endpoint's own URL, there and nowhere
     // else. Each also by its mTLS alias (RFC 8705 §5).

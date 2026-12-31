@@ -567,6 +567,9 @@ pub struct VerifyOptions {
     pub audience: String,
     pub leeway: Duration,
     pub now: DateTime<Utc>,
+    /// When true, only post-quantum signature algorithms (`ML-DSA-65`,
+    /// `ML-DSA-87`) are accepted.
+    pub pqc_only: bool,
 }
 
 impl VerifyOptions {
@@ -576,6 +579,7 @@ impl VerifyOptions {
             audience: audience.into(),
             leeway: Duration::seconds(DEFAULT_LEEWAY_SECONDS),
             now: Utc::now(),
+            pqc_only: false,
         }
     }
 }
@@ -593,7 +597,10 @@ pub fn verify_access_token(
     let header_b64 = token.split('.').next().unwrap_or_default();
     if token.len() <= MAX_TOKEN_BYTES && token.split('.').count() == 3 {
         let header: Header = decode_json(header_b64)?;
-        if SigningAlgorithm::parse(&header.alg).is_none() {
+        let Some(alg) = SigningAlgorithm::parse(&header.alg) else {
+            return Err(TokenError::AlgorithmNotAllowed);
+        };
+        if options.pqc_only && !alg.is_post_quantum() {
             return Err(TokenError::AlgorithmNotAllowed);
         }
         if !header

@@ -160,6 +160,13 @@ pub struct ServeArgs {
     /// Client certificates stay optional either way.
     #[arg(long, requires = "tls_cert")]
     pub tls_client_ca: Option<PathBuf>,
+    /// Restrict native TLS to TLS 1.3 with post-quantum hybrid
+    /// `X25519MLKEM768` key exchange only, rejecting TLS 1.2 and
+    /// classical-only key exchange groups. Can also be enabled via the
+    /// `HEKATEKEY_TLS_PQC_ONLY` environment variable (`1`/`true`). Needs
+    /// `--tls-cert`.
+    #[arg(long, requires = "tls_cert")]
+    pub tls_pqc_only: bool,
 }
 
 #[derive(Args, Debug)]

@@ -184,6 +184,12 @@ pub struct TokenSettingsDocument {
     /// friends), e.g. `ES256` when its library cannot verify ML-DSA. FAPI
     /// 2.0 clients always get PS256 or ES256.
     pub response_signing_algorithm: String,
+    /// Require post-quantum JWS signature algorithms (`ML-DSA-65`, `ML-DSA-87`)
+    /// across token signing, client registration, inbound JWS verification
+    /// (JAR, `private_key_jwt`, `jwt-bearer`, DPoP, token exchange), and
+    /// discovery metadata. Default `false`. Cannot be combined with a FAPI 2.0
+    /// profile.
+    pub pqc_only: bool,
     /// How much longer than the access-token lifetime a demoted key stays
     /// published (0 to 86400 seconds; a safe floor always applies).
     pub key_retire_grace_seconds: i64,
@@ -205,6 +211,7 @@ impl Default for TokenSettingsDocument {
             refresh_absolute_lifetime_seconds: refresh.absolute_lifetime.num_seconds(),
             signing_algorithm: settings.signing_algorithm.as_str().to_string(),
             response_signing_algorithm: settings.response_signing_algorithm.as_str().to_string(),
+            pqc_only: settings.pqc_only,
             key_retire_grace_seconds: settings.key_retire_grace.num_seconds(),
             clock_leeway_seconds: settings.clock_leeway.num_seconds(),
             key_admin_org: settings.key_admin_org,

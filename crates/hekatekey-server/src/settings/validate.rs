@@ -312,12 +312,23 @@ impl GlobalSettings {
                 &tokens.response_signing_algorithm,
             ),
         ] {
-            if SigningAlgorithm::parse(value).is_none() {
-                errors.push(
+            match SigningAlgorithm::parse(value) {
+                None => errors.push(
                     field,
                     "must be `ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`",
-                );
+                ),
+                Some(alg) if tokens.pqc_only && !alg.is_post_quantum() => errors.push(
+                    field,
+                    "when `tokens.pqcOnly` is enabled, must be a post-quantum algorithm (`ML-DSA-65` or `ML-DSA-87`)",
+                ),
+                Some(_) => {}
             }
+        }
+        if tokens.pqc_only && self.fapi_profile.is_fapi() {
+            errors.push(
+                "tokens.pqcOnly",
+                "cannot be enabled together with a FAPI 2.0 profile (FAPI 2.0 mandates PS256, ES256 or EdDSA)",
+            );
         }
         errors.range(
             "tokens.keyRetireGraceSeconds",
@@ -345,6 +356,18 @@ impl GlobalSettings {
                     "must be an asymmetric JWS algorithm: RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512, EdDSA, ML-DSA-65 or ML-DSA-87",
                 );
             }
+        }
+        if self.tokens.pqc_only
+            && !self.dpop.signing_alg_values.is_empty()
+            && !self.dpop.signing_alg_values.iter().any(|alg| {
+                hekatekey_resource::JwsAlgorithm::parse(alg)
+                    .is_some_and(hekatekey_resource::JwsAlgorithm::is_post_quantum)
+            })
+        {
+            errors.push(
+                "dpop.signingAlgValues",
+                "when `tokens.pqcOnly` is enabled, must include at least one post-quantum algorithm (`ML-DSA-65` or `ML-DSA-87`)",
+            );
         }
         errors.range(
             "dpop.nonceRotationSeconds",
@@ -623,6 +646,43 @@ impl OrganizationSettings {
                 "authorizationDetailsTypes",
                 types,
             );
+        }
+        errors.into_result()
+    }
+
+    /// Additional rules that depend on the deployment's global settings
+    /// (for example `tokens.pqcOnly`).
+    pub fn validate_against_global(
+        &self,
+        global: &super::EffectiveSettings,
+    ) -> Result<(), SettingsErrors> {
+        let mut errors = SettingsErrors::default();
+        if global.tokens.pqc_only {
+            for (field, value) in [
+                ("signingAlgorithm", &self.signing_algorithm),
+                ("responseSigningAlgorithm", &self.response_signing_algorithm),
+            ] {
+                if let Some(alg) = value
+                    .as_deref()
+                    .and_then(SigningAlgorithm::parse)
+                    .filter(|alg| !alg.is_post_quantum())
+                {
+                    errors.push(
+                        field,
+                        format!(
+                            "`{}` is not allowed while deployment `tokens.pqcOnly` is enabled \
+                             (must be `ML-DSA-65` or `ML-DSA-87`)",
+                            alg.as_str()
+                        ),
+                    );
+                }
+            }
+            if self.fapi_profile.is_some_and(|profile| profile.is_fapi()) {
+                errors.push(
+                    "fapiProfile",
+                    "cannot be enabled while deployment `tokens.pqcOnly` is enabled",
+                );
+            }
         }
         errors.into_result()
     }

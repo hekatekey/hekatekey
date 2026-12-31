@@ -250,7 +250,7 @@ impl Example {
                 .await
                 .map_err(|e| KcError::internal("the client's profile", e.message()))?,
             &client,
-            config.settings.response_signing_algorithm,
+            &config,
         );
         let mut example = Self {
             realm: tokens,

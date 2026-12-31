@@ -183,6 +183,9 @@ pub async fn verify_authorization_request_under(
     if fapi {
         allowed_algs.retain(|alg| crate::fapi::is_fapi_algorithm(*alg));
     }
+    if config.settings.pqc_only {
+        allowed_algs.retain(|alg| alg.is_post_quantum());
+    }
     let leeway = config.clock_leeway().num_seconds();
     // `client_id` and `iss` must both be this one id of the client.
     let claimed = single_jwt(raw.trim())

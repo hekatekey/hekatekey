@@ -33,19 +33,17 @@ pub(super) async fn jarm_response(
     {
         crate::fapi::fapi_signing_algorithm(registered)
     } else {
+        let effective_org = client
+            .org_id
+            .or(org_id)
+            .or_else(|| crate::keycloak::current().map(|realm| realm.org_id));
+        let settings = match effective_org {
+            Some(org_id) => state.org_settings(org_id).await?,
+            None => state.global_settings().await?,
+        };
         match registered {
-            Some(alg) => alg,
-            None => {
-                let effective_org = client
-                    .org_id
-                    .or(org_id)
-                    .or_else(|| crate::keycloak::current().map(|realm| realm.org_id));
-                let settings = match effective_org {
-                    Some(org_id) => state.org_settings(org_id).await?,
-                    None => state.global_settings().await?,
-                };
-                settings.tokens.response_signing_algorithm
-            }
+            Some(alg) if !settings.tokens.pqc_only || alg.is_post_quantum() => alg,
+            _ => settings.tokens.response_signing_algorithm,
         }
     };
     let audience = crate::keycloak::client_ids::published(&client.client_id)

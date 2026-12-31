@@ -447,6 +447,12 @@ fn changed_settings(
                      `RS256` or `PS256`",
                 )
             })?;
+        if in_force.tokens.pqc_only && !wanted.is_post_quantum() {
+            return Err(KcError::bad_request(
+                "defaultSignatureAlgorithm: when `tokens.pqcOnly` is enabled, must be \
+                 `ML-DSA-65` or `ML-DSA-87`",
+            ));
+        }
         // An operator who declares the realm's algorithm (Terraform's
         // `default_signature_algorithm`) reads it back, even when it is
         // also the deployment's.

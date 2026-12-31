@@ -13089,6 +13089,7 @@
               "clockLeewaySeconds": 30,
               "keyAdminOrg": null,
               "keyRetireGraceSeconds": 90,
+              "pqcOnly": false,
               "refreshAbsoluteLifetimeSeconds": 2592000,
               "refreshIdleTimeoutSeconds": 1209600,
               "responseSigningAlgorithm": "ML-DSA-65",
@@ -16984,6 +16985,11 @@
             "format": "int64",
             "description": "How much longer than the access-token lifetime a demoted key stays\npublished (0 to 86400 seconds; a safe floor always applies).",
             "default": 90
+          },
+          "pqcOnly": {
+            "type": "boolean",
+            "description": "Require post-quantum JWS signature algorithms (`ML-DSA-65`, `ML-DSA-87`)\nacross token signing, client registration, inbound JWS verification\n(JAR, `private_key_jwt`, `jwt-bearer`, DPoP, token exchange), and\ndiscovery metadata. Default `false`. Cannot be combined with a FAPI 2.0\nprofile.",
+            "default": false
           },
           "refreshAbsoluteLifetimeSeconds": {
             "type": "integer",

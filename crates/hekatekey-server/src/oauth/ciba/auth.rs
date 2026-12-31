@@ -111,6 +111,9 @@ pub(super) async fn verify_signed_request(
         .global_settings()
         .await
         .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?;
+    if settings.tokens.pqc_only {
+        allowed.retain(|alg| alg.is_post_quantum());
+    }
     let mut verified = Err(invalid("the client has no registered keys".into()));
     for force in [false, true] {
         let keys = state

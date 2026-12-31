@@ -233,15 +233,13 @@ async fn signed_logout_token(
     {
         crate::fapi::fapi_signing_algorithm(registered)
     } else {
+        let effective = state
+            .org_settings(client.org_id.unwrap_or(logout.org_id))
+            .await
+            .map_err(|e| Error::Internal(format!("settings: {e:?}")))?;
         match registered {
-            Some(alg) => alg,
-            None => {
-                let effective = state
-                    .org_settings(client.org_id.unwrap_or(logout.org_id))
-                    .await
-                    .map_err(|e| Error::Internal(format!("settings: {e:?}")))?;
-                effective.tokens.response_signing_algorithm
-            }
+            Some(alg) if !effective.tokens.pqc_only || alg.is_post_quantum() => alg,
+            _ => effective.tokens.response_signing_algorithm,
         }
     };
     let mut claims = LogoutTokenClaims::new(

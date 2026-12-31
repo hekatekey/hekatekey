@@ -182,6 +182,7 @@ impl GlobalSettings {
                 &self.tokens.response_signing_algorithm,
             )
             .unwrap_or(SigningAlgorithm::MlDsa65),
+            pqc_only: self.tokens.pqc_only,
             max_response_jwt_ttl: Duration::seconds(self.oauth.id_token_ttl_seconds)
                 .max(self.logout.to_effective().logout_token_ttl)
                 .max(Duration::seconds(crate::oauth::authorize::JARM_TTL_SECONDS)),
@@ -189,13 +190,19 @@ impl GlobalSettings {
             clock_leeway: Duration::seconds(self.tokens.clock_leeway_seconds),
             key_admin_org: self.tokens.key_admin_org,
             dpop: DpopConfig {
-                algorithms: self
-                    .dpop
-                    .signing_alg_values
-                    .iter()
-                    .filter_map(|alg| hekatekey_resource::JwsAlgorithm::parse(alg))
-                    .filter(|alg| !alg.is_symmetric())
-                    .collect(),
+                algorithms: {
+                    let mut algs: Vec<_> = self
+                        .dpop
+                        .signing_alg_values
+                        .iter()
+                        .filter_map(|alg| hekatekey_resource::JwsAlgorithm::parse(alg))
+                        .filter(|alg| !alg.is_symmetric())
+                        .collect();
+                    if self.tokens.pqc_only {
+                        algs.retain(|alg| alg.is_post_quantum());
+                    }
+                    algs
+                },
                 require_nonce: self.dpop.require_nonce,
                 nonce_rotation: Duration::seconds(self.dpop.nonce_rotation_seconds),
                 proof_max_age: Duration::seconds(self.dpop.proof_max_age_seconds),
@@ -282,6 +289,7 @@ impl OrganizationSettings {
             .signing_algorithm
             .as_deref()
             .and_then(SigningAlgorithm::parse)
+            .filter(|alg| !global.tokens.pqc_only || alg.is_post_quantum())
         {
             effective.tokens.signing_algorithm = alg;
             if self.response_signing_algorithm.is_none() {
@@ -292,6 +300,7 @@ impl OrganizationSettings {
             .response_signing_algorithm
             .as_deref()
             .and_then(SigningAlgorithm::parse)
+            .filter(|alg| !global.tokens.pqc_only || alg.is_post_quantum())
         {
             effective.tokens.response_signing_algorithm = alg;
         }
@@ -328,7 +337,9 @@ impl OrganizationSettings {
             );
         }
         if let Some(profile) = self.fapi_profile {
-            effective.fapi_profile = global.fapi_profile.max(profile);
+            if !global.tokens.pqc_only {
+                effective.fapi_profile = global.fapi_profile.max(profile);
+            }
         }
         if let Some(allowed) = self.login_with_email_allowed {
             effective.login_with_email_allowed = allowed;

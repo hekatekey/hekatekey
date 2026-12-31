@@ -417,6 +417,7 @@ impl TokenConfig {
     pub(crate) fn verify_options(&self) -> VerifyOptions {
         let mut options = VerifyOptions::new(&self.issuer, self.audience());
         options.leeway = self.clock_leeway();
+        options.pqc_only = self.settings.pqc_only;
         options
     }
 
