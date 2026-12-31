@@ -10,7 +10,7 @@ replicaCount: 2
 image:
   repository: ghcr.io/hekatekey/hekatekey
   pullPolicy: IfNotPresent
-  tag: "0.6.0"
+  tag: "0.7.0"
 
 imagePullSecrets: []
 nameOverride: ""
