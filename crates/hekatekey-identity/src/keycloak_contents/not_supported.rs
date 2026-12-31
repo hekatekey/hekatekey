@@ -55,12 +55,6 @@ const OTP: &str = "one-time codes other than TOTP, SHA-1, 6 digits, 30 s, one st
 const NOT_SUPPORTED: &[(Of, &str, Asks, &str)] = &[
     // Identity providers.
     (
-        Of::Realm,
-        "identityProviderMappers",
-        holds,
-        "mappers of an identity provider",
-    ),
-    (
         Of::Provider,
         "postBrokerLoginFlowAlias",
         holds,

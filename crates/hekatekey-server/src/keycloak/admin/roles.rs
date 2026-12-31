@@ -805,6 +805,24 @@ pub(super) async fn group_grants(
     closure(state, org_id, &ids).await
 }
 
+/// Whether a role, itself or through its composites, administers the realm.
+pub(crate) async fn role_administers(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    role_id: Uuid,
+) -> Result<bool, crate::ApiError> {
+    if state.storage.keycloak.is_none() {
+        return Err(crate::ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "this storage does not say which roles administer the realm",
+        ));
+    }
+    let grants = closure(state, org_id, &[role_id])
+        .await
+        .map_err(|e| crate::ApiError::new(e.status(), e.message()))?;
+    Ok(!AdminRoles::among(org_id, &grants).is_empty())
+}
+
 /// Whether a member of the group administers the realm, in whole or part.
 pub(crate) async fn group_administers(
     state: &HekatekeyState,

@@ -11,6 +11,7 @@ use uuid::Uuid;
 use super::authn_context::RequestedAuthnContext;
 use super::xmldsig::{extract_public_key_from_pem, parse_x509_cert_der};
 use super::{SamlError, NAMEID_FORMAT_EMAIL};
+use crate::idp_mapper::SyncMode;
 
 /// SAML 2.0 transport binding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +65,9 @@ pub struct SamlProviderSettings {
     pub metadata: Option<MetadataSource>,
     /// What tells its users apart.
     pub principal: SamlPrincipal,
+    /// Synchronization mode for profile updates and IdP mappers (`IMPORT`, `FORCE`, `LEGACY`).
+    #[serde(default)]
+    pub sync_mode: SyncMode,
 }
 
 /// Where an assertion says which user of the provider it is about.

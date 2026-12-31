@@ -375,7 +375,7 @@ async fn an_import_with_one_item_refused_changes_nothing() {
         (400, "ifResourceExists", |body| {
             body["ifResourceExists"] = json!("REPLACE");
         }),
-        (501, "identityProviderMappers", |body| {
+        (400, "identityProviderMappers", |body| {
             body["identityProviderMappers"] = json!([{ "name": "x" }]);
         }),
         (501, "roles owner: a membership role", |body| {

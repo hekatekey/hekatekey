@@ -289,7 +289,7 @@ async fn a_realm_with_one_item_refused_is_not_created() {
         (400, "scopeMappings of client shop", |realm| {
             realm["scopeMappings"] = json!([{ "client": "shop", "roles": ["nobody's"] }]);
         }),
-        (501, "identityProviderMappers", |realm| {
+        (400, "identityProviderMappers", |realm| {
             realm["identityProviderMappers"] = json!([{ "name": "x" }]);
         }),
         (501, "identityProviders hub: config.somethingNew", |realm| {
