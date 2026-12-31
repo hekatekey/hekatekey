@@ -56,6 +56,26 @@ probe can obtain its Admin REST token through `admin-cli`.
   user-code throttling, logout redirects and cross-site logout attempts.
 - Hosted template injection, SVG active content, CSS imports, login CSRF,
   return-to/referrer redirects and login/reset account enumeration.
+- Strict `tokens.pqcOnly` mode: classical algorithm and FAPI conflict refusal,
+  ML-DSA-only discovery, classical client and realm signing rejection, and
+  ML-DSA-65 token issuance and `SHAKE256` `at_hash` verification.
+- Step-up authentication (`acr_values` / `acr.loa.map`): malformed and
+  intrinsic LoA downgrade refusal, client LoA downgrade prevention under
+  `prompt=none`, and `unmet_authentication_requirements` on unachievable LoA.
+- RP-initiated logout over `POST`: `application/json` rejection, unregistered
+  `post_logout_redirect_uri` refusal, unsigned and cross-realm `id_token_hint`
+  rejection, valid redirect with `state`, and post-logout session invalidation.
+- Social/OIDC broker presets (`amazon`, `tiktok`, `discord`, `govbr`, `slack`,
+  `mercadolivre`): canonical Gov.br issuer, TikTok `client_key` and PKCE
+  `S256`, missing/tampered/cross-realm callback `state` rejection, alias
+  traversal refusal, and private discovery/endpoint SSRF checks.
+- Realm login switches (`registrationAllowed`, `resetPasswordAllowed`,
+  `editUsernameAllowed`), organization domain validation and cross-realm
+  isolation, unverified vs. verified identity-first routing, IdP mapper cleanup
+  on delete, and user/group attribute size bounds.
+- SAML certificate validation, unsigned assertion refusal on ACS, metadata
+  descriptor validation, and XML escaping of special characters in mapped SAML
+  attributes.
 
 Results are `PASS`, `FAIL` or `WARN`. `WARN` marks an unexercised or
 inconclusive check; `FAIL` is a reproduced contract/security failure. Human

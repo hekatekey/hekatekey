@@ -197,7 +197,17 @@ pub(super) async fn update(
         account.last_name = name(last);
     }
     if let Some(attributes) = body.get("attributes").filter(|v| !v.is_null()) {
-        account.attributes = user::attributes(attributes)?;
+        let normalized = user::attributes(attributes)?;
+        if let Some(map) = normalized.as_object() {
+            for key in map.keys() {
+                if user::persistent_name_id_target(key).is_some() {
+                    return Err(KcError::bad_request(format!(
+                        "attribute '{key}' is reserved for user SAML persistent NameIDs"
+                    )));
+                }
+            }
+        }
+        account.attributes = normalized;
     }
     state
         .keycloak()

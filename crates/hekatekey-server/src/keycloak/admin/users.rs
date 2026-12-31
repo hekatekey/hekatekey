@@ -884,6 +884,54 @@ async fn set_email_verified(
     Ok(())
 }
 
+/// Validate user attributes against cardinality/size ceilings (including any
+/// server-preserved `saml.persistent.name.id.for.*` keys on updates) and ensure
+/// any incoming `saml.persistent.name.id.for.<target>` key references `*` or a
+/// configured SAML Service Provider in the realm.
+async fn validate_user_attributes(
+    state: &HekatekeyState,
+    realm: &Realm,
+    existing_user_id: Option<Uuid>,
+    raw: &Value,
+) -> KcResult<Value> {
+    let existing = match existing_user_id {
+        Some(uid) => state
+            .keycloak()
+            .user_attributes(realm.org_id, &[uid])
+            .await
+            .map_err(db("reading user attributes"))?
+            .remove(&uid),
+        None => None,
+    };
+    let normalized = user::merged_attributes(raw, existing.as_ref().and_then(Value::as_object))?;
+    let persistent_targets: Vec<&str> = normalized
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, _)| user::persistent_name_id_target(k))
+        .filter(|target| *target != "*")
+        .collect();
+    if !persistent_targets.is_empty() {
+        let configured: HashSet<String> = state
+            .saml
+            .store
+            .list_service_providers(realm.org_id)
+            .await?
+            .into_iter()
+            .map(|sp| sp.entity_id)
+            .collect();
+        for target in persistent_targets {
+            if !configured.contains(target) {
+                return Err(KcError::bad_request(format!(
+                    "attribute '{}{target}' must reference a configured SAML client or '*'",
+                    user::PERSISTENT_NAME_ID_PREFIX
+                )));
+            }
+        }
+    }
+    Ok(normalized)
+}
+
 /// What a representation sets beyond the SCIM attributes.
 async fn apply_extras(
     state: &HekatekeyState,
@@ -891,15 +939,16 @@ async fn apply_extras(
     realm: &Realm,
     user_id: Uuid,
     body: &Map<String, Value>,
+    validated_attributes: Option<&Value>,
 ) -> KcResult<()> {
     if let Some(verified) = body.get("emailVerified").and_then(Value::as_bool) {
         let address = body.get("email").and_then(Value::as_str).map(str::trim);
         set_email_verified(state, admin, realm, user_id, address, verified).await?;
     }
-    if let Some(attributes) = body.get("attributes").filter(|v| !v.is_null()) {
+    if let Some(attributes) = validated_attributes {
         state
             .keycloak()
-            .set_user_attributes(realm.org_id, user_id, &user::attributes(attributes)?)
+            .set_user_attributes(realm.org_id, user_id, attributes)
             .await
             .map_err(db("storing user attributes"))?;
     }
@@ -1087,6 +1136,10 @@ pub(super) async fn create(
     if email.is_none() && !asks_email && demanded.contains(&RequiredAction::VerifyEmail) {
         return Err(KcError::bad_request("VERIFY_EMAIL: the user has no email"));
     }
+    let validated_attributes = match body.get("attributes").filter(|v| !v.is_null()) {
+        Some(raw) => Some(validate_user_attributes(&state, &realm, None, raw).await?),
+        None => None,
+    };
     let ctx = admin.scim(&state, &realm, client).await?;
     let outcome = service::create_user_who_must(&ctx, &scim, &demanded)
         .await
@@ -1107,7 +1160,15 @@ pub(super) async fn create(
     }
     required_actions::audit(&state, &admin, realm.org_id, user_id, &demanded, &[]).await;
     required_actions::report_waiting(&state, &admin, realm.org_id, user_id, &demanded).await?;
-    apply_extras(&state, &admin, &realm, user_id, &body).await?;
+    apply_extras(
+        &state,
+        &admin,
+        &realm,
+        user_id,
+        &body,
+        validated_attributes.as_ref(),
+    )
+    .await?;
     for group in groups {
         state
             .storage
@@ -1295,9 +1356,10 @@ pub(super) async fn update(
         // from the account (its email as the userName).
         operations.insert(0, replace("userName", Value::String(current.user_name())));
     }
-    if let Some(attributes) = body.get("attributes").filter(|v| !v.is_null()) {
-        user::attributes(attributes)?;
-    }
+    let validated_attributes = match body.get("attributes").filter(|v| !v.is_null()) {
+        Some(raw) => Some(validate_user_attributes(&state, &realm, Some(user_id), raw).await?),
+        None => None,
+    };
     // Demanded before the password changes, lifted after everything else.
     let added = required_actions::demand(&state, &admin, org_id, user_id, &wanted, &[]).await?;
     if let Err(e) = patch(&ctx, user_id, operations, account_email).await {
@@ -1306,7 +1368,15 @@ pub(super) async fn update(
     }
     // The rest is applied by now, perhaps a new password: what is demanded
     // stays, and nothing is lifted.
-    let done = apply_extras(&state, &admin, &realm, user_id, &body).await;
+    let done = apply_extras(
+        &state,
+        &admin,
+        &realm,
+        user_id,
+        &body,
+        validated_attributes.as_ref(),
+    )
+    .await;
     done.map_err(|e| e.after("the user was changed, but not the attributes or emailVerified"))?;
     if enabling && super::attack::clear_on_enable(&state, &admin, org_id, user_id).await? {
         admin
