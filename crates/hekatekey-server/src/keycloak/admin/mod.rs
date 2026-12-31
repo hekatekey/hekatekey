@@ -41,6 +41,7 @@
 
 mod attack;
 mod authz;
+pub(crate) use authz::directory as authorization_directory;
 mod cache;
 mod clients;
 mod components;
@@ -52,11 +53,13 @@ mod events;
 mod federated_identity;
 mod groups;
 mod identity_providers;
+mod idp_mappers;
 mod initial_access;
 mod installation;
 mod keys;
 mod localization;
 mod mappers;
+mod organizations;
 mod partial;
 mod permissions;
 mod profile;
@@ -747,6 +750,20 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             &format!("{r}/identity-provider/instances/{{alias}}/export"),
             get(identity_providers::export),
         )
+        .at(
+            &format!("{r}/identity-provider/instances/{{alias}}/mappers"),
+            get(idp_mappers::list).post(idp_mappers::create),
+        )
+        .at(
+            &format!("{r}/identity-provider/instances/{{alias}}/mappers/{{id}}"),
+            get(idp_mappers::get)
+                .put(idp_mappers::update)
+                .delete(idp_mappers::delete),
+        )
+        .at(
+            &format!("{r}/identity-provider/instances/{{alias}}/mapper-types"),
+            get(idp_mappers::types),
+        )
         // required actions
         .at(
             &format!("{r}/authentication/required-actions"),
@@ -811,6 +828,44 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
         .at(
             &format!("{r}/user-storage/{{id}}/mappers/{{mapper}}/sync"),
             post(components::synchronize_mapper),
+        )
+        .at(
+            &format!("{r}/organizations"),
+            get(organizations::list).post(organizations::create),
+        )
+        .at(
+            &format!("{r}/organizations/count"),
+            get(organizations::count),
+        )
+        .at(
+            &format!("{r}/organizations/members/{{id}}/organizations"),
+            get(organizations::of_member),
+        )
+        .at(
+            &format!("{r}/organizations/{{id}}"),
+            get(organizations::get)
+                .put(organizations::update)
+                .delete(organizations::delete),
+        )
+        .at(
+            &format!("{r}/organizations/{{id}}/members"),
+            get(organizations::members).post(organizations::add_member),
+        )
+        .at(
+            &format!("{r}/organizations/{{id}}/members/count"),
+            get(organizations::member_count),
+        )
+        .at(
+            &format!("{r}/organizations/{{id}}/members/{{member}}"),
+            get(organizations::member).delete(organizations::remove_member),
+        )
+        .at(
+            &format!("{r}/organizations/{{id}}/identity-providers"),
+            get(organizations::providers).post(organizations::add_provider),
+        )
+        .at(
+            &format!("{r}/organizations/{{id}}/identity-providers/{{alias}}"),
+            delete(organizations::remove_provider),
         )
         .0
         // Many of the answers have a secret in them.

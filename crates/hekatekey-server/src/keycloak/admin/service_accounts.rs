@@ -297,6 +297,11 @@ pub(crate) async fn ensure(
             account.username
         )));
     }
+    if let Some(authz) = state.storage.authorization_services.as_deref() {
+        if authz.settings(&client.client_id).await?.is_some() {
+            crate::keycloak::uma::grant_protection(state, org_id, &client.client_id).await?;
+        }
+    }
     // Another request may have made it first.
     store.client_service_account(&client.client_id).await
 }

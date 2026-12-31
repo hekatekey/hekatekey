@@ -185,7 +185,7 @@ where
 }
 
 /// Everything of the realm that has a name, but its users.
-async fn directory(state: &HekatekeyState, realm: &Realm) -> KcResult<Directory> {
+pub(crate) async fn directory(state: &HekatekeyState, realm: &Realm) -> KcResult<Directory> {
     let ids = ClientIds::load(state, realm).await?;
     let stored = all_stored(state, realm.org_id).await?;
     let roles = (MEMBERSHIP.into_iter())
@@ -711,6 +711,9 @@ pub(super) async fn turn_on(
         String::new(),
     )
     .await;
+    crate::keycloak::uma::grant_protection(state, realm.org_id, &client.client_id)
+        .await
+        .map_err(db("granting uma_protection"))?;
     Ok(())
 }
 

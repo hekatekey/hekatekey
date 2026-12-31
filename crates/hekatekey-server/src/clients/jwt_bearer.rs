@@ -259,8 +259,10 @@ pub(crate) async fn oauth_client_grant(
         | GRANT_JWT_BEARER
         | GRANT_REFRESH_TOKEN => {}
         g if g == device || g == ciba => {}
-        // Whether the client may is `password_grant`'s to say.
+        // Whether the client may is `password_grant`'s to say. The same
+        // for the UMA ticket grant: a resource server does not register it.
         GRANT_PASSWORD if crate::keycloak::current().is_some() => {}
+        grant if grant == crate::keycloak::uma::GRANT && crate::keycloak::current().is_some() => {}
         _ => {
             return Err(OAuthError::new(
                 StatusCode::BAD_REQUEST,
@@ -275,13 +277,17 @@ pub(crate) async fn oauth_client_grant(
         && crate::auth::agent_routes::agent_for_client(state, &client.client)
             .await?
             .is_some();
-    let says_itself = grant_type == GRANT_PASSWORD || agent_polls;
+    let says_itself =
+        grant_type == GRANT_PASSWORD || grant_type == crate::keycloak::uma::GRANT || agent_polls;
     if !client.client.allows_grant(grant_type) && !says_itself {
         return Err(unauthorized_client(format!(
             "this client is not registered for the {grant_type} grant"
         )));
     }
     require_sender_constraint(&client, proof)?;
+    if grant_type == crate::keycloak::uma::GRANT {
+        return crate::keycloak::uma::ticket_grant(state, &client, request, proof).await;
+    }
     let agent = crate::auth::agent_routes::agent_for_client(state, &client.client).await?;
     if grant_type == device {
         return crate::oauth::device::device_code_grant(state, client_ctx, &client, request, proof)
