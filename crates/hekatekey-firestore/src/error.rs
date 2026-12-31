@@ -41,6 +41,20 @@ pub(crate) fn is_duplicate(error: &DbError) -> bool {
     )
 }
 
+pub(crate) fn is_precondition_conflict(error: &FirestoreError) -> bool {
+    match error {
+        FirestoreError::DataConflictError(_) | FirestoreError::DataNotFoundError(_) => true,
+        FirestoreError::DatabaseError(err) => {
+            err.retry_possible
+                || matches!(
+                    err.public.code.as_str(),
+                    "FailedPrecondition" | "Aborted" | "AlreadyExists" | "NotFound"
+                )
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn is_contention(error: &DbError) -> bool {
     match error {
         DbError::Contention | DbError::Duplicate => true,

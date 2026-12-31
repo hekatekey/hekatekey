@@ -733,7 +733,7 @@ async fn backfill_promoted_fields(db: &Db, lease: &Lease) -> Result<(), Error> {
 
 async fn backfill_chunk(db: &Db, collection: &str, chunk: &[Bson]) -> Result<u64, DbError> {
     let native_collection = db.native_collection(collection);
-    for _ in 0..MAX_ATTEMPTS {
+    for attempt in 1..=MAX_ATTEMPTS {
         let mut transaction = db.native().begin_transaction().await?;
         let transaction_db =
             db.native()
@@ -743,34 +743,50 @@ async fn backfill_chunk(db: &Db, collection: &str, chunk: &[Bson]) -> Result<u64
         let transaction_db = Db::new(transaction_db).with_namespace(db.namespace());
         let documents_path = transaction.get_documents_path().clone();
 
-        let mut writes = 0_u64;
-        for id in chunk {
-            let Some(raw) = transaction_db.get_native_raw(collection, id).await? else {
-                continue;
-            };
-            if needs_backfill(&raw)?.is_none() {
-                continue;
+        let prep: Result<u64, DbError> = async {
+            let mut writes = 0_u64;
+            for id in chunk {
+                let Some(raw) = transaction_db.get_native_raw(collection, id).await? else {
+                    continue;
+                };
+                if needs_backfill(&raw)?.is_none() {
+                    continue;
+                }
+                let current = decode_native_document(&raw)?;
+                let write = build_write(
+                    &documents_path,
+                    native_collection.as_str(),
+                    &document_id(id)?,
+                    &current,
+                    Some(FirestoreWritePrecondition::Exists(true)),
+                )?;
+                transaction.add(write)?;
+                writes += 1;
             }
-            let current = decode_native_document(&raw)?;
-            let write = build_write(
-                &documents_path,
-                native_collection.as_str(),
-                &document_id(id)?,
-                &current,
-                Some(FirestoreWritePrecondition::Exists(true)),
-            )?;
-            transaction.add(write)?;
-            writes += 1;
+            Ok(writes)
         }
-        if writes == 0 {
-            transaction.rollback().await.ok();
-            return Ok(0);
-        }
+        .await;
+        let writes = match prep {
+            Ok(0) => {
+                transaction.rollback().await.ok();
+                return Ok(0);
+            }
+            Ok(writes) => writes,
+            Err(error) => {
+                transaction.rollback().await.ok();
+                if is_contention(&error) {
+                    crate::tx::backoff(attempt).await;
+                    continue;
+                }
+                return Err(error);
+            }
+        };
         match transaction.commit().await {
             Ok(_) => return Ok(writes),
             Err(error) => {
                 let error: DbError = error.into();
                 if is_contention(&error) {
+                    crate::tx::backoff(attempt).await;
                     continue;
                 }
                 return Err(error);

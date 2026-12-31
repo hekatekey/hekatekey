@@ -227,9 +227,17 @@ impl SigningKeyStore for FirestoreSigningKeyStore {
             };
             tx.lock(LOCK).await?;
             let secret = held(tx, &next(alg)).await?;
-            let (_, sealed) = secret
-                .filter(|(kid, _)| *kid == due.kid)
-                .ok_or_else(|| Error::Database("the next signing key is incomplete".into()))?;
+            let Some((_, sealed)) = secret.filter(|(kid, _)| *kid == due.kid) else {
+                let fresh = self.db.read(SIGNING_KEYS, doc! { "_id": &due.kid }).await?;
+                if fresh
+                    .as_ref()
+                    .and_then(|doc| key_from(doc).ok())
+                    .is_some_and(|current| current.state != SigningKeyState::Next)
+                {
+                    return Err(TxError::Raced);
+                }
+                return Err(Error::Database("the next signing key is incomplete".into()).into());
+            };
             hold(tx, &active(alg), &due.kid, &sealed).await?;
             tx.delete(SIGNING_KEY_SECRETS, doc! { "_id": next(alg) })
                 .await?;
