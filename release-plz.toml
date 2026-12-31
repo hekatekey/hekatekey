@@ -57,6 +57,11 @@ version_group = "hekatekey"
 changelog_update = false
 
 [[package]]
+name = "hekatekey-firestore"
+version_group = "hekatekey"
+changelog_update = false
+
+[[package]]
 name = "hekatekey-server"
 version_group = "hekatekey"
 changelog_update = false
