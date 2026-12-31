@@ -7,11 +7,19 @@ use std::collections::HashMap;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use hekatekey_identity::seal::{MlKem768Keypair, PassphraseKdfParams, HYBRID_ML_KEM_768_PROVIDER};
+use hekatekey_identity::signing_key::{
+    generate_signing_key_for, KeyEncryptionKey, KeyEncryptionKeyRing, LocalEs256Signer,
+    SigningAlgorithm,
+};
+use hekatekey_identity::token::sign_jws;
 use hekatekey_lambda::{bootstrap_app, build_outbound, LambdaApp, LambdaConfig};
 use hekatekey_resource::jose::{parse_public_jwk_set, JwsAlgorithm};
 use hekatekey_resource::token::{verify_jwt, TokenValidation};
 use hekatekey_server::outbound::OutboundError;
-use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
+use http::header::{
+    AUTHORIZATION, CONTENT_TYPE, COOKIE, HOST, LOCATION, ORIGIN, SET_COOKIE,
+    STRICT_TRANSPORT_SECURITY,
+};
 use http::{Method, Request as HttpRequest, StatusCode};
 use lambda_http::aws_lambda_events::apigw::{
     ApiGatewayV2httpRequestContext, ApiGatewayV2httpRequestContextHttpDescription,
@@ -780,4 +788,390 @@ async fn lambda_outbound_ssrf_blocks_imds_ecs_loopback_and_custom_runtime_api() 
         matches!(res, Err(OutboundError::ForbiddenAddress)),
         "custom hostname AWS_LAMBDA_RUNTIME_API must be blocked, got {res:?}"
     );
+}
+
+#[test]
+fn lambda_hsts_and_jar_rfc9101_e2e() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(8 * 1024 * 1024)
+        .build()
+        .expect("build test runtime");
+    rt.block_on(lambda_hsts_and_jar_rfc9101_e2e_inner());
+}
+
+async fn lambda_hsts_and_jar_rfc9101_e2e_inner() {
+    let Some(endpoint) = dynamodb_endpoint() else {
+        eprintln!(
+            "skipping lambda_hsts_and_jar_rfc9101_e2e: HEKATEKEY_TEST_DYNAMODB_ENDPOINT unset"
+        );
+        return;
+    };
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    // Part 1: Plain HTTP issuer + plain HTTP request must NOT emit HSTS.
+    let http_table = format!("hk_lambda_http_{}", Uuid::new_v4().simple());
+    let http_db = format!("dynamodb://{endpoint}/{http_table}");
+    let mut http_env = HashMap::new();
+    http_env.insert("HEKATEKEY_DATABASE_URL".to_string(), http_db.clone());
+    http_env.insert(
+        "HEKATEKEY_ISSUER".to_string(),
+        "http://127.0.0.1:8080".to_string(),
+    );
+    http_env.insert(
+        "HEKATEKEY_ROOT_KEY_PASSPHRASE".to_string(),
+        UNSEAL_PASSPHRASE.to_string(),
+    );
+    http_env.insert("HEKATEKEY_AUTO_INIT".to_string(), "true".to_string());
+    http_env.insert("HEKATEKEY_CREATE_TABLE".to_string(), "true".to_string());
+    http_env.insert(
+        "HEKATEKEY_BOOTSTRAP_ADMIN_EMAIL".to_string(),
+        ADMIN_EMAIL.to_string(),
+    );
+    http_env.insert(
+        "HEKATEKEY_BOOTSTRAP_ADMIN_PASSWORD".to_string(),
+        ADMIN_PASSWORD.to_string(),
+    );
+    let http_cfg = LambdaConfig::from_lookup(|k| http_env.get(k).cloned()).unwrap();
+    let mut http_app = bootstrap_app(&http_cfg)
+        .await
+        .expect("bootstrap http lambda app");
+    let http_disc = invoke(
+        &mut http_app,
+        make_request(
+            Method::GET,
+            "/.well-known/openid-configuration",
+            REAL_IP,
+            &[],
+            LambdaBody::Empty,
+        ),
+    )
+    .await;
+    assert_eq!(http_disc.status(), StatusCode::OK);
+    assert!(
+        http_disc.headers().get(STRICT_TRANSPORT_SECURITY).is_none(),
+        "plain http:// issuer must not emit HSTS"
+    );
+    drop(http_app);
+    drop_table(&http_db).await;
+
+    // Part 2: HTTPS issuer + Lambda Function URL emits HSTS AND verifies RFC 9101 JAR
+    // cleanly for in-realm clients while isolating cross-realm clients.
+    let table = format!("hk_lambda_jar_{}", Uuid::new_v4().simple());
+    let database_url = format!("dynamodb://{endpoint}/{table}");
+    let seed = MlKem768Keypair::generate();
+    let seed_hex = seed.seed_hex();
+    let cfg = make_config(&database_url, seed_hex.as_str(), "ES256");
+    let mut app = bootstrap_app(&cfg).await.expect("bootstrap https app");
+
+    // Verify HSTS on root discovery and healthz under HTTPS issuer.
+    let disc = invoke(
+        &mut app,
+        make_request(
+            Method::GET,
+            "/.well-known/openid-configuration",
+            REAL_IP,
+            &[("x-forwarded-proto", "https")],
+            LambdaBody::Empty,
+        ),
+    )
+    .await;
+    assert_eq!(disc.status(), StatusCode::OK);
+    assert_eq!(
+        disc.headers()
+            .get(STRICT_TRANSPORT_SECURITY)
+            .and_then(|v| v.to_str().ok()),
+        Some("max-age=31536000; includeSubDomains")
+    );
+
+    // Log in as operator, enable Keycloak Admin, and create realm `jar-realm`.
+    let login = invoke(
+        &mut app,
+        make_request(
+            Method::POST,
+            "/auth/login",
+            REAL_IP,
+            &[("content-type", "application/json"), ("origin", ISSUER)],
+            LambdaBody::Text(json!({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).to_string()),
+        ),
+    )
+    .await;
+    assert_eq!(login.status(), StatusCode::OK);
+    let session_cookie = extract_cookie(&login, "hekatekey_session").unwrap();
+    let me = invoke(
+        &mut app,
+        make_request(
+            Method::GET,
+            "/auth/me",
+            REAL_IP,
+            &[(COOKIE.as_str(), &session_cookie)],
+            LambdaBody::Empty,
+        ),
+    )
+    .await;
+    let default_org_id = body_json(&me)["organization"]["organizationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let enable_kc = invoke(
+        &mut app,
+        make_request(
+            Method::PUT,
+            "/admin/settings",
+            REAL_IP,
+            &[
+                (COOKIE.as_str(), &session_cookie),
+                (CONTENT_TYPE.as_str(), "application/json"),
+                (ORIGIN.as_str(), ISSUER),
+            ],
+            LambdaBody::Text(
+                json!({
+                    "issuer": ISSUER,
+                    "publicUrl": ISSUER,
+                    "secureCookies": true,
+                    "keycloakAdmin": { "passwordGrant": true }
+                })
+                .to_string(),
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(enable_kc.status(), StatusCode::OK);
+
+    let tok_resp = invoke(
+        &mut app,
+        make_request(
+            Method::POST,
+            "/realms/master/protocol/openid-connect/token",
+            REAL_IP,
+            &[(CONTENT_TYPE.as_str(), "application/x-www-form-urlencoded")],
+            LambdaBody::Text(format!(
+                "grant_type=password&client_id=admin-cli&username={}&password={}",
+                ADMIN_EMAIL.replace('@', "%40"),
+                ADMIN_PASSWORD.replace('!', "%21").replace('#', "%23")
+            )),
+        ),
+    )
+    .await;
+    assert_eq!(tok_resp.status(), StatusCode::OK);
+    let bearer = format!(
+        "Bearer {}",
+        body_json(&tok_resp)["access_token"].as_str().unwrap()
+    );
+
+    let create_realm = invoke(
+        &mut app,
+        make_request(
+            Method::POST,
+            "/admin/realms",
+            REAL_IP,
+            &[
+                (AUTHORIZATION.as_str(), &bearer),
+                (CONTENT_TYPE.as_str(), "application/json"),
+            ],
+            LambdaBody::Text(json!({ "realm": "jar-realm", "enabled": true }).to_string()),
+        ),
+    )
+    .await;
+    assert_eq!(create_realm.status(), StatusCode::CREATED);
+
+    // Look up jar-realm's organization ID via Keycloak Admin API.
+    let realm_info = invoke(
+        &mut app,
+        make_request(
+            Method::GET,
+            "/admin/realms/jar-realm",
+            REAL_IP,
+            &[(AUTHORIZATION.as_str(), &bearer)],
+            LambdaBody::Empty,
+        ),
+    )
+    .await;
+    assert_eq!(realm_info.status(), StatusCode::OK);
+    let realm_org_id = body_json(&realm_info)["id"].as_str().unwrap().to_string();
+
+    // Generate an ES256 keypair for RFC 9101 JAR signing.
+    let kek = KeyEncryptionKey::from_bytes(&[7u8; 32]).unwrap();
+    let generated = generate_signing_key_for(SigningAlgorithm::Es256, &kek).unwrap();
+    let ring = KeyEncryptionKeyRing::new(kek);
+    let signer = LocalEs256Signer::open(&ring, &generated.kid, &generated.sealed_private).unwrap();
+    let jwk_json = serde_json::to_value(&generated.public_jwk).unwrap();
+
+    // Register a JAR client inside `jar-realm` AND another JAR client inside `Default` org.
+    let client_payload = json!({
+        "client_name": "JAR ES256 Client",
+        "redirect_uris": ["https://rp.example/cb"],
+        "grant_types": ["authorization_code"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "private_key_jwt",
+        "request_object_signing_alg": "ES256",
+        "scope": "openid",
+        "jwks": { "keys": [jwk_json] },
+    });
+    let in_realm_client_resp = invoke(
+        &mut app,
+        make_request(
+            Method::POST,
+            &format!("/admin/organizations/{realm_org_id}/clients"),
+            REAL_IP,
+            &[
+                (COOKIE.as_str(), &session_cookie),
+                (CONTENT_TYPE.as_str(), "application/json"),
+                (ORIGIN.as_str(), ISSUER),
+            ],
+            LambdaBody::Text(client_payload.to_string()),
+        ),
+    )
+    .await;
+    assert_eq!(in_realm_client_resp.status(), StatusCode::CREATED);
+    let in_realm_client_id = body_json(&in_realm_client_resp)["clientId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let other_org_client_resp = invoke(
+        &mut app,
+        make_request(
+            Method::POST,
+            &format!("/admin/organizations/{default_org_id}/clients"),
+            REAL_IP,
+            &[
+                (COOKIE.as_str(), &session_cookie),
+                (CONTENT_TYPE.as_str(), "application/json"),
+                (ORIGIN.as_str(), ISSUER),
+            ],
+            LambdaBody::Text(client_payload.to_string()),
+        ),
+    )
+    .await;
+    assert_eq!(other_org_client_resp.status(), StatusCode::CREATED);
+    let other_org_client_id = body_json(&other_org_client_resp)["clientId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let now = chrono::Utc::now().timestamp();
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(b"jar-verifier-0123456789"));
+    let realm_issuer = format!("{ISSUER}/realms/jar-realm");
+    let valid_claims = json!({
+        "iss": in_realm_client_id,
+        "sub": in_realm_client_id,
+        "aud": realm_issuer,
+        "client_id": in_realm_client_id,
+        "response_type": "code",
+        "scope": "openid",
+        "redirect_uri": "https://rp.example/cb",
+        "state": "jar-state",
+        "nonce": "jar-nonce",
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "iat": now,
+        "exp": now + 60,
+        "jti": Uuid::new_v4().to_string(),
+    });
+    let valid_jar = sign_jws(&signer, Some("oauth-authz-req+jwt"), &valid_claims)
+        .await
+        .expect("sign valid JAR");
+
+    let auth_path = format!(
+        "/realms/jar-realm/protocol/openid-connect/auth?client_id={}&request={}",
+        in_realm_client_id, valid_jar
+    );
+    let jar_resp = invoke(
+        &mut app,
+        make_request(
+            Method::GET,
+            &auth_path,
+            REAL_IP,
+            &[("x-forwarded-proto", "https")],
+            LambdaBody::Empty,
+        ),
+    )
+    .await;
+    let loc = jar_resp
+        .headers()
+        .get(LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        jar_resp.status() == StatusCode::OK
+            || (jar_resp.status().is_redirection() && !loc.contains("error=")),
+        "valid in-realm JAR must be accepted, got status={} location={loc}",
+        jar_resp.status()
+    );
+    assert_eq!(
+        jar_resp
+            .headers()
+            .get(STRICT_TRANSPORT_SECURITY)
+            .and_then(|v| v.to_str().ok()),
+        Some("max-age=31536000; includeSubDomains"),
+        "HTTPS realm authorization endpoint must emit HSTS"
+    );
+
+    // Replaying the exact same JAR jti must be rejected.
+    let replay_resp = invoke(
+        &mut app,
+        make_request(Method::GET, &auth_path, REAL_IP, &[], LambdaBody::Empty),
+    )
+    .await;
+    let replay_loc = replay_resp
+        .headers()
+        .get(LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        replay_loc.contains("error=invalid_request_object"),
+        "replayed JAR jti must be rejected, got status={} location={replay_loc}",
+        replay_resp.status()
+    );
+
+    // Cross-realm JAR (Default-org client targeting /realms/jar-realm) must be cleanly
+    // rejected as invalid_request (cross-realm isolation), not a server verification error.
+    let cross_claims = json!({
+        "iss": other_org_client_id,
+        "sub": other_org_client_id,
+        "aud": realm_issuer,
+        "client_id": other_org_client_id,
+        "response_type": "code",
+        "scope": "openid",
+        "redirect_uri": "https://rp.example/cb",
+        "state": "cross-state",
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "iat": now,
+        "exp": now + 60,
+        "jti": Uuid::new_v4().to_string(),
+    });
+    let cross_jar = sign_jws(&signer, Some("oauth-authz-req+jwt"), &cross_claims)
+        .await
+        .expect("sign cross-realm JAR");
+    let cross_resp = invoke(
+        &mut app,
+        make_request(
+            Method::GET,
+            &format!(
+                "/realms/jar-realm/protocol/openid-connect/auth?client_id={}&request={}",
+                other_org_client_id, cross_jar
+            ),
+            REAL_IP,
+            &[],
+            LambdaBody::Empty,
+        ),
+    )
+    .await;
+    let cross_loc = cross_resp
+        .headers()
+        .get(LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        cross_loc.contains("error=invalid_request&")
+            && !cross_loc.contains("could+not+be+verified"),
+        "cross-realm JAR must return clean invalid_request, got status={} location={cross_loc}",
+        cross_resp.status()
+    );
+
+    drop(app);
+    drop_table(&database_url).await;
 }

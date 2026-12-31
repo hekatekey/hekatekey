@@ -541,10 +541,13 @@ pub fn router_with(state: HekatekeyState, extra: OpenApiRouter<HekatekeyState>) 
         // `cors::middleware`: X-Request-Id, W3C traceparent extraction,
         // structured request span, and Prometheus HTTP metrics.
         .layer(axum::middleware::from_fn_with_state(
-            state,
+            state.clone(),
             telemetry::middleware,
         ))
-        .layer(axum::middleware::from_fn(default_security_headers))
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            default_security_headers,
+        ))
 }
 
 /// Dedicated router for Prometheus / OpenMetrics scraping (`GET /metrics`).
@@ -559,11 +562,21 @@ pub fn metrics_router(state: HekatekeyState) -> Router {
             StatusCode::REQUEST_TIMEOUT,
             HTTP_REQUEST_TIMEOUT,
         ))
-        .layer(axum::middleware::from_fn(default_security_headers))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            default_security_headers,
+        ))
         .with_state(state)
 }
 
+const DEFAULT_HSTS: &str = "max-age=31536000; includeSubDomains";
+
+fn is_https_url(url: Option<&str>) -> bool {
+    url.is_some_and(|raw| raw.trim().to_ascii_lowercase().starts_with("https://"))
+}
+
 async fn default_security_headers(
+    axum::extract::State(state): axum::extract::State<HekatekeyState>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
@@ -572,6 +585,16 @@ async fn default_security_headers(
         .headers_mut()
         .entry(axum::http::header::X_CONTENT_TYPE_OPTIONS)
         .or_insert(axum::http::HeaderValue::from_static("nosniff"));
+    let https_configured = state.global_settings().await.ok().is_some_and(|settings| {
+        is_https_url(settings.issuer.as_deref())
+            || is_https_url(settings.auth.public_url.as_deref())
+    });
+    if https_configured {
+        response
+            .headers_mut()
+            .entry(axum::http::header::STRICT_TRANSPORT_SECURITY)
+            .or_insert(axum::http::HeaderValue::from_static(DEFAULT_HSTS));
+    }
     response
 }
 
@@ -767,4 +790,19 @@ pub(crate) fn internal_error(context: &str, e: impl std::fmt::Display) -> ApiErr
         StatusCode::INTERNAL_SERVER_ERROR,
         format!("internal error: {context}"),
     )
+}
+
+#[cfg(test)]
+mod security_header_tests {
+    use super::is_https_url;
+
+    #[test]
+    fn https_url_detection_matches_only_https_origins() {
+        assert!(is_https_url(Some("https://auth.example.com")));
+        assert!(is_https_url(Some("  HTTPS://auth.example.com/prefix ")));
+        assert!(!is_https_url(Some("http://127.0.0.1:8080")));
+        assert!(!is_https_url(Some("http://localhost:8080")));
+        assert!(!is_https_url(Some("")));
+        assert!(!is_https_url(None));
+    }
 }
