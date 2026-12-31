@@ -15,6 +15,7 @@ use hekatekey_identity::broker::VerifiedUpstreamIdentity;
 use hekatekey_identity::idp_mapper::{
     evaluate, MapperEffects, MapperSource, SyncMode, MAX_USER_ATTRS, REALM_DOC_FIELD,
 };
+use hekatekey_identity::keycloak_admin_roles::AdminRoles;
 use hekatekey_identity::keycloak_storage::{KeycloakRole, RoleHolder};
 use hekatekey_identity::org_store::usable_email;
 use hekatekey_identity::role::Role;
@@ -327,15 +328,31 @@ async fn apply_profile(
         account::self_service(state, org_id, user_id, Role::Admin, client_ctx.clone()).await?;
     let id = user_id.to_string();
     let result = if let Some(email) = new_email.as_deref() {
-        // Try updating both SCIM email and account email; fall back to SCIM-only
-        // if the account belongs to multiple organizations or is not exclusive.
+        // Try updating both SCIM email and account email; on conflict/refusal,
+        // strip the `emails` operation before retrying non-email profile fields
+        // so a conflicting email is never written into the SCIM document either.
         match service::patch_user_and_email(&ctx, &id, &patch, Some(email)).await {
             Ok(_) => Ok(()),
             Err(e) if e.status == 400 || e.status == 403 || e.status == 409 => {
-                service::patch_user(&ctx, &id, &patch, None)
-                    .await
-                    .map(|_| ())
-                    .or(Ok(()))
+                let non_email_ops: Vec<Value> = operations
+                    .into_iter()
+                    .filter(|op| op.get("path").and_then(Value::as_str) != Some("emails"))
+                    .collect();
+                let has_profile_updates = non_email_ops
+                    .iter()
+                    .any(|op| op.get("path").and_then(Value::as_str) != Some("userName"));
+                if !has_profile_updates {
+                    Ok(())
+                } else {
+                    let fallback = json!({
+                        "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+                        "Operations": non_email_ops,
+                    });
+                    service::patch_user(&ctx, &id, &fallback, None)
+                        .await
+                        .map(|_| ())
+                        .or(Ok(()))
+                }
             }
             Err(e) => Err(e),
         }
@@ -370,13 +387,30 @@ async fn can_update_email(
     {
         return Ok(false);
     }
+    let orgs = state
+        .orgs
+        .list_organizations_for_user(user_id)
+        .await
+        .map_err(|e| internal_error("listing user organizations", e))?;
+    if orgs.len() != 1 || orgs[0].org_id != org_id {
+        return Ok(false);
+    }
     let membership = state
         .orgs
         .get_membership(org_id, user_id)
         .await
         .map_err(|e| internal_error("reading membership", e))?;
-    if membership.role == Role::Owner {
+    if membership.role.can_manage() {
         return Ok(false);
+    }
+    if let Some(keycloak) = &state.storage.keycloak {
+        let held = keycloak
+            .effective_roles(org_id, user_id)
+            .await
+            .map_err(|e| internal_error("checking effective roles", e))?;
+        if !AdminRoles::among(org_id, &held).is_empty() {
+            return Ok(false);
+        }
     }
     match state.orgs.get_user_by_email(email).await {
         Ok(other) if other.user_id != user_id => Ok(false),

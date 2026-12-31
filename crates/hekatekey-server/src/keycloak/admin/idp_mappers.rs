@@ -26,6 +26,31 @@ pub(super) async fn all(state: &HekatekeyState, org_id: Uuid) -> KcResult<Vec<Va
     Ok(read(&doc))
 }
 
+/// Remove every mapper belonging to `alias` (case-insensitive) when an IdP is deleted.
+pub(super) async fn purge_for_provider(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    alias: &str,
+) -> KcResult<()> {
+    let alias = alias.to_string();
+    state
+        .keycloak()
+        .update_realm_document(org_id, &move |doc| {
+            let mut mappers = read(doc);
+            let before = mappers.len();
+            mappers.retain(|mapper| {
+                !text(mapper, "identityProviderAlias")
+                    .is_some_and(|given| given.eq_ignore_ascii_case(&alias))
+            });
+            if mappers.len() != before {
+                write(doc, mappers);
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(())
+}
+
 pub(super) async fn apply_imported(
     state: &HekatekeyState,
     org_id: Uuid,
@@ -108,6 +133,7 @@ pub(super) async fn create(
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
+    admin.check_vouching()?;
     let alias = known_provider(&state, realm.org_id, &alias).await?;
     let body = super::object(body)?;
     check_alias(&body, &alias)?;
@@ -139,6 +165,7 @@ pub(super) async fn update(
     Json(body): Json<Value>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
+    admin.check_vouching()?;
     let alias = known_provider(&state, realm.org_id, &alias).await?;
     let body = super::object(body)?;
     check_alias(&body, &alias)?;
@@ -155,6 +182,7 @@ pub(super) async fn delete(
     Path((realm, alias, id)): Path<(String, String, String)>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
+    admin.check_vouching()?;
     let alias = known_provider(&state, realm.org_id, &alias).await?;
     state
         .keycloak()

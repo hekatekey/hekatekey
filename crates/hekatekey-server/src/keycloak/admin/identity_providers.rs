@@ -728,6 +728,7 @@ pub(super) async fn delete(
             .store
             .delete_provider(realm.org_id, provider.id)
             .await?;
+        super::idp_mappers::purge_for_provider(&state, realm.org_id, &provider.alias).await?;
         let event = AuditEventType::SamlProviderDeleted;
         let told = json!({ "providerId": provider.id, "alias": provider.alias });
         admin.audit(&state, realm.org_id, event, None, told).await;
@@ -742,6 +743,7 @@ pub(super) async fn delete(
     if !deleted {
         return Err(KcError::not_found("Identity provider not found"));
     }
+    super::idp_mappers::purge_for_provider(&state, realm.org_id, &alias).await?;
 
     let mut event = client_ctx
         .event(AuditEventType::IdentityProviderDeleted)

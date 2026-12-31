@@ -20,6 +20,7 @@ use hekatekey_server::testing::realm::{world, world_reaching, World};
 use hekatekey_server::testing::saml::signer;
 use hekatekey_server::testing::scim::{bearer, send, Resp};
 use hekatekey_server::testing::tls::{Route, TestHttps};
+use hekatekey_server::testing::Stored as _;
 use reqwest::Method;
 use serde_json::{json, Value};
 
@@ -52,7 +53,65 @@ async fn identity_provider_mapper_records() {
     let id = round_trip(&world).await;
     rejected(&world, &id).await;
     hidden(&world).await;
+    delete_provider_purges_mappers(&world).await;
     world.done().await;
+}
+
+async fn delete_provider_purges_mappers(world: &World) {
+    // `alpha-oidc` currently has the mapper created in `rejected()`.
+    let before = world
+        .admin(
+            Method::GET,
+            "/identity-provider/instances/alpha-oidc/mappers",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(before.status, 200, "{}", before.text);
+    assert_eq!(before.body.as_array().unwrap().len(), 1);
+
+    let del = world
+        .admin(
+            Method::DELETE,
+            "/identity-provider/instances/alpha-oidc",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(del.status, 204, "{}", del.text);
+
+    // Recreating an IdP with the same alias starts with zero mappers.
+    let recreated = world
+        .admin(
+            Method::POST,
+            "/identity-provider/instances",
+            json!({
+                "alias": "alpha-oidc",
+                "providerId": "oidc",
+                "enabled": true,
+                "config": {
+                    "issuer": "https://alpha.example.test",
+                    "authorizationUrl": "https://alpha.example.test/authorize",
+                    "tokenUrl": "https://alpha.example.test/token",
+                    "jwksUrl": "https://alpha.example.test/jwks",
+                    "clientId": "alpha-client",
+                    "clientSecret": "alpha-secret"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(recreated.status, 201, "{}", recreated.text);
+    let after = world
+        .admin(
+            Method::GET,
+            "/identity-provider/instances/alpha-oidc/mappers",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(after.status, 200, "{}", after.text);
+    assert!(
+        after.body.as_array().unwrap().is_empty(),
+        "stale mappers were not purged on IdP delete: {}",
+        after.text
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -628,6 +687,147 @@ async fn realm_import_and_partial_import_round_trip_identity_provider_mappers() 
     assert_eq!(after.status, 200, "{}", after.text);
     assert_eq!(after.body.as_array().unwrap().len(), 1);
     assert_eq!(after.body[0]["config"]["claim"], "updated_dept");
+
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idp_email_mapper_never_overwrites_realm_admin_email() {
+    let up = TestHttps::start().await;
+    let Some(world) = world_reaching("kc_idp_mappers_admin_email", json!({}), Some(&up)).await
+    else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let key = JwsSigningKey::generate_ec(JwsAlgorithm::Es256).unwrap();
+    let jwk = key.public_jwk("k1").unwrap();
+    up.set("/jwks", Route::json(&json!({ "keys": [jwk] })));
+
+    // Create a realm Admin user and a regular Member user.
+    let admin_user = world
+        .admin(
+            Method::POST,
+            "/users",
+            json!({
+                "username": "realm-admin-user",
+                "email": "admin-victim@example.com",
+                "emailVerified": true,
+                "enabled": true
+            }),
+        )
+        .await;
+    assert_eq!(admin_user.status, 201, "{}", admin_user.text);
+    let admin_id = created(&admin_user);
+    let admin_role = world
+        .admin(Method::GET, "/roles/admin", Value::Null)
+        .await
+        .body;
+    let promote = world
+        .admin(
+            Method::POST,
+            &format!("/users/{admin_id}/role-mappings/realm"),
+            json!([admin_role]),
+        )
+        .await;
+    assert_eq!(promote.status, 204, "{}", promote.text);
+
+    let member_user = world
+        .admin(
+            Method::POST,
+            "/users",
+            json!({
+                "username": "plain-member",
+                "email": "member-before@example.com",
+                "emailVerified": true,
+                "enabled": true
+            }),
+        )
+        .await;
+    assert_eq!(member_user.status, 201, "{}", member_user.text);
+    let member_id = created(&member_user);
+
+    let idp = world
+        .admin(
+            Method::POST,
+            "/identity-provider/instances",
+            json!({
+                "alias": "up",
+                "displayName": "Upstream OIDC",
+                "providerId": "oidc",
+                "enabled": true,
+                "trustEmail": true,
+                "config": {
+                    "issuer": up.url(""),
+                    "authorizationUrl": up.url("/authorize"),
+                    "tokenUrl": up.url("/token"),
+                    "jwksUrl": up.url("/jwks"),
+                    "clientId": "up-client",
+                    "clientSecret": "up-secret",
+                    "syncMode": "FORCE"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(idp.status, 201, "{}", idp.text);
+
+    let email_mapper = world
+        .admin(
+            Method::POST,
+            "/identity-provider/instances/up/mappers",
+            json!({
+                "name": "email-override",
+                "identityProviderMapper": "oidc-user-attribute-idp-mapper",
+                "config": { "claim": "alt_email", "user.attribute": "email" }
+            }),
+        )
+        .await;
+    assert_eq!(email_mapper.status, 201, "{}", email_mapper.text);
+
+    // Sign in as the Role::Admin user with an upstream alt_email claim.
+    oidc_broker_login(
+        &world,
+        &up,
+        &key,
+        json!({
+            "sub": "up-admin-victim",
+            "email": "admin-victim@example.com",
+            "email_verified": true,
+            "alt_email": "attacker@evil.example"
+        }),
+    )
+    .await;
+
+    let read_admin = world
+        .admin(Method::GET, &format!("/users/{admin_id}"), Value::Null)
+        .await;
+    assert_eq!(read_admin.status, 200, "{}", read_admin.text);
+    assert_eq!(read_admin.body["email"], "admin-victim@example.com");
+    assert!(world
+        .db
+        .storage()
+        .orgs
+        .get_user_by_email("attacker@evil.example")
+        .await
+        .is_err());
+
+    // A regular single-org Member user still receives the mapped email update.
+    oidc_broker_login(
+        &world,
+        &up,
+        &key,
+        json!({
+            "sub": "up-plain-member",
+            "email": "member-before@example.com",
+            "email_verified": true,
+            "alt_email": "member-after@example.com"
+        }),
+    )
+    .await;
+    let read_member = world
+        .admin(Method::GET, &format!("/users/{member_id}"), Value::Null)
+        .await;
+    assert_eq!(read_member.status, 200, "{}", read_member.text);
+    assert_eq!(read_member.body["email"], "member-after@example.com");
 
     world.done().await;
 }
