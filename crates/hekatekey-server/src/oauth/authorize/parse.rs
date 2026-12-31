@@ -695,7 +695,12 @@ async fn verify_id_token_hint_param(
     let audience = crate::keycloak::client_ids::published(&client.client_id)
         .await
         .map_err(|e| Rejection::Server(crate::internal_error("client lookup", e)))?;
-    match verify_id_token_hint(&hint, &jwks, &config.issuer) {
+    match hekatekey_identity::oidc::verify_id_token_hint_with_pqc(
+        &hint,
+        &jwks,
+        &config.issuer,
+        config.settings.pqc_only,
+    ) {
         Ok(claims) if claims.aud.contains(&audience) => Ok(Some(claims.sub)),
         _ => Err(target.error(
             "invalid_request",

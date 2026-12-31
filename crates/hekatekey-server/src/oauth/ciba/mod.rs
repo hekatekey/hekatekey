@@ -95,9 +95,7 @@ use hekatekey_identity::jose::{
     audiences, check_times, numeric_claim, string_claim, JwsAlgorithm, TimeRules, VerificationKeys,
 };
 use hekatekey_identity::oauth_client::OAuthClient;
-use hekatekey_identity::oidc::{
-    acr_for, acr_level, verify_id_token_hint, ClaimsRequest, ACR_TWO_FACTOR,
-};
+use hekatekey_identity::oidc::{acr_for, acr_level, ClaimsRequest, ACR_TWO_FACTOR};
 use hekatekey_identity::signing_key::SealedPrivateKey;
 use hekatekey_resource::dpop::VerifiedProof;
 use serde::{Deserialize, Serialize};

@@ -321,14 +321,22 @@ pub fn discovery_document(
 
 /// Restrict every advertised signing algorithm list on `document` to
 /// post-quantum signature algorithms (`ML-DSA-65`, `ML-DSA-87`) when
-/// `tokens.pqcOnly` is enabled.
+/// `tokens.pqcOnly` is enabled. For `*_endpoint_auth_signing_alg_values_supported`,
+/// symmetric HMAC algorithms (`HS256`/`HS384`/`HS512`, >= 128-bit post-quantum
+/// security under Grover's algorithm) remain aligned with `client_secret_jwt`
+/// registration policy.
 pub fn restrict_to_pqc(document: &mut DiscoveryDocument) {
+    let auth_jws = |list: &mut Vec<String>| {
+        list.retain(|alg| {
+            JwsAlgorithm::parse(alg).is_some_and(|alg| alg.is_post_quantum() || alg.is_symmetric())
+        })
+    };
+    auth_jws(&mut document.token_endpoint_auth_signing_alg_values_supported);
+    auth_jws(&mut document.introspection_endpoint_auth_signing_alg_values_supported);
+    auth_jws(&mut document.revocation_endpoint_auth_signing_alg_values_supported);
     let jws = |list: &mut Vec<String>| {
         list.retain(|alg| JwsAlgorithm::parse(alg).is_some_and(JwsAlgorithm::is_post_quantum))
     };
-    jws(&mut document.token_endpoint_auth_signing_alg_values_supported);
-    jws(&mut document.introspection_endpoint_auth_signing_alg_values_supported);
-    jws(&mut document.revocation_endpoint_auth_signing_alg_values_supported);
     jws(&mut document.request_object_signing_alg_values_supported);
     jws(&mut document.dpop_signing_alg_values_supported);
     let signed = |list: &mut Vec<String>| {

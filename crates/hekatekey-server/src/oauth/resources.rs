@@ -167,6 +167,12 @@ impl ClientPolicy {
                 ));
             }
         }
+        if tokens.pqc_only && self.fapi_profile.is_some_and(|p| p.is_fapi()) {
+            problems.push(
+                "fapiProfile: cannot be enabled while deployment `tokens.pqcOnly` is enabled"
+                    .to_string(),
+            );
+        }
         problems
     }
 }

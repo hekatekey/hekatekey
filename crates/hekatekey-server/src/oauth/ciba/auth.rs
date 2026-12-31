@@ -263,7 +263,13 @@ pub(super) async fn resolve_user(
                 .map_err(|e| OAuthError::server("loading the key set", e))?;
             // §14: an expired ID token is still a good hint; it must be
             // ours and issued to this client.
-            let claims = verify_id_token_hint(token, &jwks, &config.issuer).map_err(|_| {
+            let claims = hekatekey_identity::oidc::verify_id_token_hint_with_pqc(
+                token,
+                &jwks,
+                &config.issuer,
+                config.settings.pqc_only,
+            )
+            .map_err(|_| {
                 OAuthError::invalid_request("id_token_hint is not an ID token this server issued")
             })?;
             let audience = crate::keycloak::client_ids::published(&client.client_id)

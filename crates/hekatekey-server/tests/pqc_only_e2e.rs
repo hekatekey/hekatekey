@@ -237,20 +237,17 @@ async fn pqc_only_discovery_advertises_only_post_quantum_algorithms() {
             .await;
     assert_eq!(status, 200, "{doc}");
 
-    let alg_fields = [
+    let strictly_ml_dsa_fields = [
         "id_token_signing_alg_values_supported",
         "userinfo_signing_alg_values_supported",
         "authorization_signing_alg_values_supported",
         "introspection_signing_alg_values_supported",
         "access_token_signing_alg_values_supported",
         "request_object_signing_alg_values_supported",
-        "token_endpoint_auth_signing_alg_values_supported",
-        "introspection_endpoint_auth_signing_alg_values_supported",
-        "revocation_endpoint_auth_signing_alg_values_supported",
         "dpop_signing_alg_values_supported",
         "backchannel_authentication_request_signing_alg_values_supported",
     ];
-    for field in alg_fields {
+    for field in strictly_ml_dsa_fields {
         let list = doc[field]
             .as_array()
             .unwrap_or_else(|| panic!("missing discovery array `{field}`: {doc}"));
@@ -260,6 +257,28 @@ async fn pqc_only_discovery_advertises_only_post_quantum_algorithms() {
             assert!(
                 matches!(name, "ML-DSA-65" | "ML-DSA-87"),
                 "discovery `{field}` advertised non-PQC algorithm `{name}` in pqcOnly mode: {list:?}"
+            );
+        }
+    }
+
+    // Endpoint auth signing algs align with client registration policy:
+    // asymmetric ML-DSA + symmetric HMAC-SHA256+ (for `client_secret_jwt`),
+    // never classical asymmetric algorithms (`ES*`/`RS*`/`PS*`/`EdDSA`).
+    let auth_alg_fields = [
+        "token_endpoint_auth_signing_alg_values_supported",
+        "introspection_endpoint_auth_signing_alg_values_supported",
+        "revocation_endpoint_auth_signing_alg_values_supported",
+    ];
+    for field in auth_alg_fields {
+        let list = doc[field]
+            .as_array()
+            .unwrap_or_else(|| panic!("missing discovery array `{field}`: {doc}"));
+        assert!(!list.is_empty(), "`{field}` must not be empty");
+        for entry in list {
+            let name = entry.as_str().expect("string alg");
+            assert!(
+                matches!(name, "ML-DSA-65" | "ML-DSA-87" | "HS256" | "HS384" | "HS512"),
+                "discovery `{field}` advertised classical asymmetric algorithm `{name}` in pqcOnly mode: {list:?}"
             );
         }
     }
@@ -865,6 +884,159 @@ async fn pqc_only_enforces_ml_dsa_across_jar_assertions_dpop_exchange_and_id_tok
     assert_eq!(
         status, 401,
         "ES256 access token must be rejected at UserInfo in pqcOnly mode: {body}"
+    );
+
+    // Classical ES256 id_token_hint MUST be rejected on `/oauth/authorize` and
+    // `/oauth/logout`, while the ML-DSA-65 id_token_hint MUST be accepted!
+    let es_hint_auth = hekatekey_server::testing::oidc::Authorize::new(&es_cid, REDIRECT)
+        .set("id_token_hint", &es_id_token);
+    let es_hint_resp = send(
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+            .get(es_hint_auth.url(&world.app.base)),
+    )
+    .await;
+    let es_hint_loc = es_hint_resp.header("location").unwrap_or_default();
+    assert!(
+        es_hint_resp.status == 400 || es_hint_loc.contains("error=invalid_request"),
+        "ES256 id_token_hint must be rejected on /oauth/authorize in pqcOnly mode: status={} loc={es_hint_loc}",
+        es_hint_resp.status
+    );
+
+    let ml_hint_auth = hekatekey_server::testing::oidc::Authorize::new(&cid, REDIRECT)
+        .set("id_token_hint", id_token);
+    let ml_hint_resp = send(
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+            .get(ml_hint_auth.url(&world.app.base)),
+    )
+    .await;
+    let ml_hint_loc = ml_hint_resp.header("location").unwrap_or_default();
+    assert!(
+        ml_hint_resp.status == 303 && !ml_hint_loc.contains("error="),
+        "ML-DSA-65 id_token_hint must be accepted on /oauth/authorize: status={} loc={ml_hint_loc}",
+        ml_hint_resp.status
+    );
+
+    let es_logout = send(
+        reqwest::Client::new()
+            .get(world.app.url("/oauth/logout"))
+            .query(&[("id_token_hint", es_id_token.as_str())]),
+    )
+    .await;
+    assert!(
+        es_logout.text.contains("id=\"logout-problem\""),
+        "ES256 id_token_hint must trigger logout-problem in pqcOnly mode: status={} body={}",
+        es_logout.status,
+        es_logout.text
+    );
+
+    let ml_logout = send(
+        reqwest::Client::new()
+            .get(world.app.url("/oauth/logout"))
+            .query(&[("id_token_hint", id_token)]),
+    )
+    .await;
+    assert!(
+        !ml_logout.text.contains("id=\"logout-problem\""),
+        "ML-DSA-65 id_token_hint must be accepted on /oauth/logout: status={} body={}",
+        ml_logout.status,
+        ml_logout.text
+    );
+
+    world.done().await;
+}
+
+// ── 4b. Per-client fapiProfile rejected & pre-existing FAPI client cannot
+//        bypass pqcOnly on JARM responses ────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pqc_only_blocks_per_client_fapi_policy_and_enforces_pqc_jarm() {
+    let Some(world) = world("pqc_only_client_fapi").await else {
+        return;
+    };
+
+    let (cid, _) = register(
+        &world.app,
+        &world.owner,
+        json!({
+            "client_name": "Pre-existing FAPI Client",
+            "redirect_uris": [REDIRECT],
+            "grant_types": ["authorization_code"],
+            "response_types": ["code"],
+            "authorization_signed_response_alg": "PS256",
+            "scope": "openid",
+        }),
+    )
+    .await;
+
+    // While pqcOnly is false, setting per-client FAPI 2.0 Message Signing succeeds.
+    let policy_url = world.app.url(&format!("/admin/oauth-clients/{cid}/policy"));
+    let (status, _, body) = call(
+        world
+            .owner
+            .api
+            .put(&policy_url)
+            .json(&json!({ "fapiProfile": "fapi2-message-signing" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    // Now enable strict tokens.pqcOnly = true.
+    let (status, _, current) = call(world.owner.api.get(world.app.url("/admin/settings"))).await;
+    assert_eq!(status, 200, "{current}");
+    let mut strict = current["settings"].clone();
+    strict["tokens"]["pqcOnly"] = json!(true);
+    strict["tokens"]["signingAlgorithm"] = json!("ML-DSA-65");
+    strict["tokens"]["responseSigningAlgorithm"] = json!("ML-DSA-65");
+    let (status, _, body) = call(
+        world
+            .owner
+            .api
+            .put(world.app.url("/admin/settings"))
+            .json(&strict),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    // 1. Saving per-client fapiProfile under pqcOnly: true MUST be rejected (400).
+    let (status, _, body) = call(
+        world
+            .owner
+            .api
+            .put(&policy_url)
+            .json(&json!({ "fapiProfile": "fapi2-security" })),
+    )
+    .await;
+    assert_eq!(
+        status, 400,
+        "per-client fapiProfile must be rejected when tokens.pqcOnly=true: {body}"
+    );
+
+    // 2. Even with pre-existing fapiProfile + PS256 registered on the client,
+    //    a JARM response (`response_mode=query.jwt`) MUST be signed with ML-DSA-65,
+    //    never PS256/ES256!
+    let auth = hekatekey_server::testing::oidc::Authorize::new(&cid, REDIRECT)
+        .set("response_mode", "query.jwt");
+    let browser = Browser::new(&world.app);
+    let login = browser.open(&auth.url(&world.app.base)).await.page();
+    let consent = browser
+        .login(&login, &world.owner.email, PASSWORD)
+        .await
+        .page();
+    let jarm_jwt = browser
+        .approve(&consent)
+        .await
+        .param("response")
+        .expect("JARM response JWT parameter");
+    assert_eq!(
+        jwt_header(&jarm_jwt)["alg"],
+        json!("ML-DSA-65"),
+        "JARM response must use ML-DSA-65 under pqcOnly even for pre-existing FAPI client"
     );
 
     world.done().await;

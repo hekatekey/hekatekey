@@ -61,7 +61,7 @@ use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::authorization::constant_time_eq;
 use hekatekey_identity::logout::{frontchannel_logout_url, origin_of};
 use hekatekey_identity::oauth_client::OAuthClient;
-use hekatekey_identity::oidc::verify_id_token_hint;
+use hekatekey_identity::oidc::verify_id_token_hint_with_pqc;
 use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::security_event::InitiatingEntity;
 use serde::{Deserialize, Serialize};
@@ -173,7 +173,8 @@ pub(crate) async fn parse_request(
             .jwks()
             .await
             .map_err(|e| crate::internal_error("loading the key set", e).into_response())?;
-        match verify_id_token_hint(&hint, &jwks, &config.issuer) {
+        match verify_id_token_hint_with_pqc(&hint, &jwks, &config.issuer, config.settings.pqc_only)
+        {
             Ok(claims) => {
                 request.hint_sub = Some(claims.sub);
                 request.hint_sid = claims.sid;

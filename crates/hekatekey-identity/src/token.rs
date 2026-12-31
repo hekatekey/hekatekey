@@ -483,6 +483,18 @@ pub struct VerifiedJws {
 /// the caller's business — nothing in the payload is interpreted here.
 #[tracing::instrument(skip_all, name = "identity.token.verify_jws")]
 pub fn verify_jws(token: &str, jwks: &Jwks) -> Result<VerifiedJws, TokenError> {
+    verify_jws_with_pqc(token, jwks, false)
+}
+
+/// Like [`verify_jws`], rejecting classical signature algorithms when
+/// `pqc_only` is `true` (only NIST FIPS 204 `ML-DSA-65` and `ML-DSA-87` are
+/// accepted).
+#[tracing::instrument(skip_all, name = "identity.token.verify_jws_with_pqc")]
+pub fn verify_jws_with_pqc(
+    token: &str,
+    jwks: &Jwks,
+    pqc_only: bool,
+) -> Result<VerifiedJws, TokenError> {
     if token.len() > MAX_TOKEN_BYTES {
         return Err(TokenError::Malformed);
     }
@@ -497,6 +509,9 @@ pub fn verify_jws(token: &str, jwks: &Jwks) -> Result<VerifiedJws, TokenError> {
     };
     let header: Header = decode_json(header_b64)?;
     let alg = SigningAlgorithm::parse(&header.alg).ok_or(TokenError::AlgorithmNotAllowed)?;
+    if pqc_only && !alg.is_post_quantum() {
+        return Err(TokenError::AlgorithmNotAllowed);
+    }
     if header.crit.is_some() {
         return Err(TokenError::Malformed);
     }

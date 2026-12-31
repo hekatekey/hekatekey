@@ -27,24 +27,26 @@ pub(super) async fn jarm_response(
         .authorization_signed_response_alg
         .as_deref()
         .and_then(SigningAlgorithm::parse);
-    let alg = if crate::fapi::profile_for_org(state, &client, org_id)
+    let effective_org = client
+        .org_id
+        .or(org_id)
+        .or_else(|| crate::keycloak::current().map(|realm| realm.org_id));
+    let settings = match effective_org {
+        Some(org_id) => state.org_settings(org_id).await?,
+        None => state.global_settings().await?,
+    };
+    let alg = if settings.tokens.pqc_only {
+        match registered {
+            Some(alg) if alg.is_post_quantum() => alg,
+            _ => settings.tokens.response_signing_algorithm,
+        }
+    } else if crate::fapi::profile_for_org(state, &client, org_id)
         .await?
         .is_fapi()
     {
         crate::fapi::fapi_signing_algorithm(registered)
     } else {
-        let effective_org = client
-            .org_id
-            .or(org_id)
-            .or_else(|| crate::keycloak::current().map(|realm| realm.org_id));
-        let settings = match effective_org {
-            Some(org_id) => state.org_settings(org_id).await?,
-            None => state.global_settings().await?,
-        };
-        match registered {
-            Some(alg) if !settings.tokens.pqc_only || alg.is_post_quantum() => alg,
-            _ => settings.tokens.response_signing_algorithm,
-        }
+        registered.unwrap_or(settings.tokens.response_signing_algorithm)
     };
     let audience = crate::keycloak::client_ids::published(&client.client_id)
         .await

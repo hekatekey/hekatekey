@@ -749,8 +749,9 @@ async fn unwrap_refresh_token(
     if !hekatekey_identity::token::looks_like_jwt(token) {
         return None;
     }
+    let pqc_only = state.global_settings().await.ok()?.tokens.pqc_only;
     let jwks = state.tokens.jwks().await.ok()?;
-    let verified = hekatekey_identity::token::verify_jws(token, &jwks).ok()?;
+    let verified = hekatekey_identity::token::verify_jws_with_pqc(token, &jwks, pqc_only).ok()?;
     let mut claims: Map<String, Value> = serde_json::from_slice(&verified.payload).ok()?;
     let typ = claims.get("typ").and_then(Value::as_str);
     let ours = matches!(typ, Some(REFRESH_TYP | OFFLINE_TYP))
